@@ -1,8 +1,8 @@
-//! The Review section assembled: its toolbar (what is reviewed), the files and findings on
+//! The Review section assembled: its header tools and what is reviewed, the files and findings on
 //! the left, the code over the chosen finding on the right, and the dialogs.
 
 use domain::review::DismissReason;
-use weft::kit::{Banner, CodeEditor};
+use weft::kit::CodeEditor;
 use weft::{Align, col, row};
 
 use super::state::{Job, Modal, Source};
@@ -14,76 +14,73 @@ const SPLIT_CODE: &str = "code-review-code-split";
 /// short window still shows a screenful of lines.
 const MIN_CODE_H: f32 = 300.0;
 const MIN_FINDING_H: f32 = 140.0;
+const COMPACT_FINDING_H: f32 = 220.0;
 
-/// The header's actions for this section: scan, import and export.
-pub(super) fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
-    let busy = app.code_review.review.job;
-    let scan_label = busy.map_or("Scan with the built-in rules", Job::label);
-    vec![
-        ui::chrome_button("code-review-scan", scan_label, Builtin::Play)
-            .disabled(busy.is_some())
-            .on_press(|s: &mut App, _| scan::scan_action(s))
-            .build(cx),
-        ui::chrome_button(
+/// The header's tools for this section: what is reviewed, import, export and scan.
+pub(super) fn header_tools(
+    app: &App,
+    cx: &Cx,
+    tools: ui::HeaderTools<App>,
+) -> ui::HeaderTools<App> {
+    let t = cx.theme();
+    let r = &app.code_review.review;
+    let busy = r.job;
+    let labels = ["Folder", "Git range"];
+    let source = ui::segmented("code-review-source", "What to review", labels)
+        .chrome()
+        .selected(Some(match r.source {
+            Source::Folder => 0,
+            Source::Range => 1,
+        }))
+        .on_select(|s, _, i| {
+            scan::set_source(
+                s,
+                if i == 1 {
+                    Source::Range
+                } else {
+                    Source::Folder
+                },
+            );
+        })
+        .build(cx);
+    let source_w = crate::panes::intercept::table::segmented_w(t, &labels);
+    tools
+        .control(source, source_w)
+        .tool(
             "code-review-import",
             "Import a SARIF report",
             Builtin::Upload,
+            busy.is_some(),
+            |s: &mut App, _| scan::ask_import(s),
         )
-        .disabled(busy.is_some())
-        .on_press(|s: &mut App, _| scan::ask_import(s))
-        .build(cx),
-        ui::chrome_button(
+        .tool(
             "code-review-export",
             "Export findings as SARIF",
             Builtin::Download,
+            busy.is_some() || r.items.is_empty(),
+            |s: &mut App, _| scan::ask_export(s),
         )
-        .disabled(busy.is_some() || app.code_review.review.items.is_empty())
-        .on_press(|s: &mut App, _| scan::ask_export(s))
-        .build(cx),
-    ]
+        .primary(
+            "code-review-scan",
+            busy.map_or("Scan", Job::label),
+            Some(Builtin::Play),
+            busy.is_some(),
+            |s: &mut App, _| scan::scan_action(s),
+        )
 }
 
-/// What is reviewed: the source, the folder, the range, and Open.
-pub(super) fn toolbar(app: &App, cx: &Cx, pane_w: f32, size: Size) -> El<App> {
+/// What is reviewed, over the files: the folder and Open, and a git range's two refs.
+pub(super) fn source_form(app: &App, cx: &Cx) -> El<App> {
     let tk = Tokens::of(cx.theme());
     let st = &app.code_review;
     let r = &st.review;
-    let range = r.source == Source::Range;
-    // A git range needs two more fields: the source folds into a menu and Open into an icon.
-    let slim = size == Size::Compact || (range && size == Size::Regular);
-    let slim_size = if slim { Size::Compact } else { size };
-    let source = ui::segmented(
-        "code-review-source",
-        "What to review",
-        ["Folder", "Git range"],
-    )
-    .selected(Some(match r.source {
-        Source::Folder => 0,
-        Source::Range => 1,
-    }))
-    .on_select(|s, _, i| {
-        scan::set_source(
-            s,
-            if i == 1 {
-                Source::Range
-            } else {
-                Source::Folder
-            },
-        );
-    })
-    .fold(slim_size, false, |_, _| {})
-    .build(cx);
-    let source_w = if slim { 140.0 } else { 196.0 };
-    let ref_w = if slim { 80.0 } else { 120.0 };
-    let open_w = if slim { tk.control_h } else { 104.0 };
-    let path_min = if slim { 96.0 } else { 160.0 };
     let path = ui::field(
         cx,
         "code-review-repo-path",
         "Folder to review",
         st.repo_path.clone(),
     )
-    .placeholder(if slim { "Folder" } else { "Folder to review" })
+    .placeholder("Folder to review")
     .leading_icon(Builtin::Folder)
     .on_change(|s: &mut App, _, v| {
         s.code_review.repo_path = v;
@@ -91,34 +88,34 @@ pub(super) fn toolbar(app: &App, cx: &Cx, pane_w: f32, size: Size) -> El<App> {
         s.code_review.opened_repo_root = None;
     })
     .on_submit(|s: &mut App, _| open_folder(s))
-    .build(cx);
+    .build(cx)
+    .grow(1.0)
+    .min_w(80.0);
     let opening = r.job == Some(Job::Load);
-    let open = if slim {
-        ui::icon_button(
-            cx,
-            "code-review-open-repo",
-            if opening { "Opening…" } else { "Open" },
-            Builtin::Folder,
-        )
-        .disabled(r.job.is_some())
-        .on_press(|s: &mut App, _| open_folder(s))
-        .build(cx)
-    } else {
-        ui::button(
-            cx,
-            "code-review-open-repo",
-            if opening { "Opening…" } else { "Open" },
-            Kind::Quiet,
-        )
-        .icon(Builtin::Folder)
-        .disabled(r.job.is_some())
-        .on_press(|s: &mut App, _| open_folder(s))
-        .build(cx)
-    };
-    let mut bar = ui::toolbar("code-review-toolbar", pane_w)
-        .start(Item::new(source, source_w))
-        .start(Item::fill(path, path_min));
-    if range {
+    let open = ui::button(
+        cx,
+        "code-review-open-repo",
+        if opening { "Opening…" } else { "Open" },
+        Kind::Quiet,
+    )
+    .disabled(r.job.is_some())
+    .on_press(|s: &mut App, _| open_folder(s))
+    .build(cx);
+    let mut form = col()
+        .key("code-review-source-form")
+        .w_full()
+        .shrink(0.0)
+        .gap(tk.gap)
+        .pad_xy(tk.inset, tk.gap)
+        .child(
+            row()
+                .w_full()
+                .gap(tk.gap)
+                .align(Align::Center)
+                .child(path)
+                .child(open),
+        );
+    if r.source == Source::Range {
         let base = ui::field(
             cx,
             "code-review-range-base",
@@ -129,7 +126,8 @@ pub(super) fn toolbar(app: &App, cx: &Cx, pane_w: f32, size: Size) -> El<App> {
         .on_change(|s: &mut App, _, v| s.code_review.diff_base_ref = v)
         .on_submit(|s: &mut App, _| open_folder(s))
         .build(cx)
-        .w(ref_w);
+        .grow(1.0)
+        .min_w(0.0);
         let head = ui::field(
             cx,
             "code-review-range-head",
@@ -140,13 +138,19 @@ pub(super) fn toolbar(app: &App, cx: &Cx, pane_w: f32, size: Size) -> El<App> {
         .on_change(|s: &mut App, _, v| s.code_review.diff_head_ref = v)
         .on_submit(|s: &mut App, _| open_folder(s))
         .build(cx)
-        .w(ref_w);
-        bar = bar
-            .start(Item::new(base, ref_w))
-            .start(Item::new(ui::text::caption(cx.theme(), "to"), 16.0))
-            .start(Item::new(head, ref_w));
+        .grow(1.0)
+        .min_w(0.0);
+        form = form.child(
+            row()
+                .w_full()
+                .gap(tk.gap)
+                .align(Align::Center)
+                .child(base)
+                .child(ui::text::caption(cx.theme(), "to"))
+                .child(head),
+        );
     }
-    bar.end(Item::new(open, open_w)).build(app, cx)
+    form
 }
 
 /// Opens the folder typed: what is kept for it is read, its files listed.
@@ -160,18 +164,19 @@ fn open_folder(app: &mut App) {
 pub(super) fn body(app: &App, cx: &Cx) -> El<App> {
     let span = (
         app.pane_width(cx, Pane::CodeReview),
-        app.below_toolbar(cx, Pane::CodeReview),
+        app.body_box(cx, Pane::CodeReview).1,
     );
     let r = &app.code_review.review;
     let compact = app.pane_size(cx, Pane::CodeReview) == Size::Compact;
-    let outer = ui::split(
-        SPLIT_FILES,
-        "Resize the files and the code",
-        &r.splits.get(SPLIT_FILES),
-        span,
-    )
-    .list_detail(280.0, 400.0)
-    .stack(compact);
+    let split = r.splits.get(SPLIT_FILES);
+    let outer = ui::split(SPLIT_FILES, "Resize the files and the code", &split, span);
+    // Stacked, the code and the finding under it need more height than the files.
+    // Too narrow for the two side by side (280 + 400 and the split's slack).
+    let outer = if compact || span.0 < 728.0 {
+        outer.over(0.36)
+    } else {
+        outer.list_detail(280.0, 400.0)
+    };
     let room = outer.layout();
     let inner = ui::split(
         SPLIT_CODE,
@@ -179,8 +184,16 @@ pub(super) fn body(app: &App, cx: &Cx) -> El<App> {
         &r.splits.get(SPLIT_CODE),
         room.second,
     )
-    .over(0.62)
-    .min(MIN_CODE_H, MIN_FINDING_H)
+    // In a short span the finding keeps room for its decision buttons.
+    .over(if compact { 0.45 } else { 0.62 })
+    .min(
+        if compact { MIN_FINDING_H } else { MIN_CODE_H },
+        if compact {
+            COMPACT_FINDING_H
+        } else {
+            MIN_FINDING_H
+        },
+    )
     .build(cx, viewer::view(app, cx), detail::view(app, cx), |s| {
         s.code_review.review.splits.at(SPLIT_CODE)
     });
@@ -238,8 +251,11 @@ fn dismiss_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
         ))
         .focus("code-review-dismiss-note:area");
     if let Some(e) = &r.note_error {
-        d = d
-            .field(Banner::callout("code-review-dismiss-error", Tone::Danger, e.clone()).build(cx));
+        d = d.field(ui::form::error(
+            cx.theme(),
+            "code-review-dismiss-error",
+            &e.clone(),
+        ));
     }
     d.primary("Dismiss", |s: &mut App, _| scan::submit_dismiss(s))
         .on_dismiss(close)
@@ -272,7 +288,11 @@ fn link_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
             control,
         ));
     if let Some(e) = &r.note_error {
-        d = d.field(Banner::callout("code-review-link-error", Tone::Danger, e.clone()).build(cx));
+        d = d.field(ui::form::error(
+            cx.theme(),
+            "code-review-link-error",
+            &e.clone(),
+        ));
     }
     d.primary("Link", |s: &mut App, _| scan::submit_link(s))
         .primary_enabled(r.link_pick.is_some())
@@ -326,7 +346,11 @@ fn sarif_dialog(app: &App, cx: &Cx, import: bool) -> Vec<El<App>> {
     .field(ui::text::caption(cx.theme(), help).max_lines(4))
     .focus("code-review-sarif-path:input");
     if let Some(e) = &r.sarif_error {
-        d = d.field(Banner::callout("code-review-sarif-error", Tone::Danger, e.clone()).build(cx));
+        d = d.field(ui::form::error(
+            cx.theme(),
+            "code-review-sarif-error",
+            &e.clone(),
+        ));
     }
     d.primary(
         if import { "Import" } else { "Export" },
@@ -351,7 +375,11 @@ fn agent_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
         .width(680.0)
         .on_dismiss(close);
     if let Some(e) = &a.error {
-        d = d.field(Banner::callout("code-review-agent-error", Tone::Danger, e.clone()).build(cx));
+        d = d.field(ui::form::error(
+            cx.theme(),
+            "code-review-agent-error",
+            &e.clone(),
+        ));
     }
     if a.preparing {
         d = d.field(ui::text::caption(t, "Preparing the request…"));

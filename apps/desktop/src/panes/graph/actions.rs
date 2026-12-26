@@ -261,11 +261,11 @@ pub fn run_ingest(app: &mut App) {
                             app.toast(
                                 Tone::Success,
                                 format!(
-                                    "Ingested {}: +{} assets, +{} findings ({}), +{} coverage.",
+                                    "Ingested {}: +{} assets, +{} findings{}, +{} coverage.",
                                     report.format,
                                     report.assets_added,
                                     report.findings_added,
-                                    report.matched_findings(),
+                                    known_words(&report),
                                     report.coverage_added
                                 ),
                             );
@@ -277,6 +277,24 @@ pub fn run_ingest(app: &mut App) {
                 },
             );
         }
+    }
+}
+
+/// What an import met that was here before, in brackets after the count of new findings; empty
+/// when there was nothing.
+pub(super) fn known_words(report: &agent::ScanIngestionReport) -> String {
+    let words: Vec<String> = [
+        (report.findings_deduplicated, "already known"),
+        (report.findings_reopened, "reopened"),
+    ]
+    .into_iter()
+    .filter(|(n, _)| *n > 0)
+    .map(|(n, what)| format!("{n} {what}"))
+    .collect();
+    if words.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", words.join(", "))
     }
 }
 

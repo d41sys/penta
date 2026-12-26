@@ -210,9 +210,9 @@ pub fn menu(app: &App, cx: &Cx, log: Log, id: i64) -> Vec<MenuOption<App>> {
     }
     extra.push(
         MenuOption::new(if many {
-            "Save selected items"
+            "Save selected exchanges"
         } else {
-            "Save item"
+            "Save exchange"
         })
         .on_press(move |s: &mut App, _| {
             let ids = targets(s, log);
@@ -221,9 +221,9 @@ pub fn menu(app: &App, cx: &Cx, log: Log, id: i64) -> Vec<MenuOption<App>> {
     );
     let kind = kind.extra(extra).delete(
         &if many {
-            format!("Delete {} items", ids.len())
+            format!("Delete {} exchanges", ids.len())
         } else {
-            "Delete item".to_string()
+            "Delete exchange".to_string()
         },
         move |s: &mut App, _| {
             let ids = targets(s, log);
@@ -761,5 +761,12 @@ mod tests {
             (Tone::Neutral, "Deleted 3 frames.".to_string())
         );
         assert_eq!(blob_failure_message(&clean), None);
+    }
+
+    #[test]
+    fn links_are_the_href_src_and_action_values_once_each_without_fragments() {
+        let body = r##"<a href="/a#top">x</a><img SRC='/b.png'><form action = "/c">
+            <a href="/a">again</a><a href="#only">no</a>"##;
+        assert_eq!(super::links_in(body), ["/a", "/b.png", "/c"]);
     }
 }

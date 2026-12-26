@@ -960,7 +960,10 @@ pub fn validate_git_source(src: &GitSource) -> Result<(), String> {
             .bytes()
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     {
-        return Err("source.commit must be a full 40-character lowercase commit hash".to_string());
+        return Err(
+            "The commit (source.commit) must be the full 40-character hash, in lowercase."
+                .to_string(),
+        );
     }
     Ok(())
 }

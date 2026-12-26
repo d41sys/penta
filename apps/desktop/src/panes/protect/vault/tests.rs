@@ -415,6 +415,7 @@ fn deleting_a_secret_asks_first_and_then_removes_it_for_good() {
     add(&mut rt, "token", VALUE);
     add(&mut rt, "other", "another-value-123");
     let key = key_of(&rt, "token");
+    assert!(rt.press_key(&format!("protect-vault-row-{key}")));
     rt.update(|app, _| reveal(app, &key));
 
     assert!(rt.press_key(&format!("protect-vault-delete-{key}")));
@@ -1046,6 +1047,7 @@ fn a_row_that_fails_verification_is_listed_as_unreadable_and_only_deleting_is_of
         .find(|r| r.key == token)
         .unwrap();
     assert!(bad.unreadable);
+    assert!(rt.press_key(&format!("protect-vault-row-{token}")));
     let shown = scene(&mut rt);
     assert!(shown.contains("Cannot be read"));
     assert!(shown.contains(&format!("protect-vault-delete-{token}")));

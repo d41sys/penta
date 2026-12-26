@@ -222,6 +222,7 @@ pub(super) fn hex_view(app: &App, cx: &Cx, view: &Rc<Held<View>>, room: f32) -> 
                 cell = cell.child(
                     grid::data(&ink, format!("{b:02x}"), color)
                         .w_full()
+                        .grow(0.0)
                         .text_align(weft::TextAlign::Center),
                 );
                 line = line.child(cell);

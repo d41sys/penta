@@ -30,7 +30,7 @@ use crate::fingerprint::{compute_finding_fingerprint, names_a_place, normalize_v
 use crate::screenshot::Screenshot;
 use crate::store::{
     CoverageEntryRecord, FindingCvss4Record, FindingEvidenceRecord, FindingRecord,
-    FindingRetestRecord, FindingTriageRecord, PassiveAlertRecord, given_by_words,
+    FindingRetestRecord, FindingTriageRecord, PassiveAlertRecord, given_by_words, triage_label,
 };
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -519,8 +519,10 @@ fn markdown_marked(items: &[EnrichedFinding], now_ms: i64, stale_after_days: u64
             f.vuln_class
         ));
         out.push_str(&format!(
-            "- **Status:** {} | **Triage:** {} | **PoE Level:** {}\n",
-            f.status, triage, poe
+            "- **Lifecycle:** {} | **Status:** {} | **PoE Level:** {}\n",
+            f.status,
+            triage_label(triage),
+            poe
         ));
         if let Some(days) = staleness.age_days {
             out.push_str(&format!(
@@ -1408,7 +1410,7 @@ fn html_marked(
                 label = staleness.status.label(),
             )
         };
-        let rem = lookup_living_remediation(&f.vuln_class);
+        let rem = lookup_living_remediation(&f.vuln_class).plain();
         let ev_ids: Vec<String> = item
             .evidence
             .iter()
@@ -1469,7 +1471,7 @@ fn html_marked(
             cvss_badge = cvss_badge,
             vuln = html_escape(&f.vuln_class),
             poe = html_escape(poe),
-            triage = html_escape(triage),
+            triage = html_escape(triage_label(triage)),
             status = html_escape(&f.status),
             staleness_badge = staleness_badge,
             title = html_escape(&f.title),
@@ -1608,6 +1610,17 @@ pub struct LivingRemediation {
     pub standard_refs: Vec<String>,
     pub remediation: String,
     pub verification_step: String,
+}
+
+impl LivingRemediation {
+    /// The same entry for a place that shows plain text: without the code marks a Markdown
+    /// report keeps.
+    #[must_use]
+    pub fn plain(mut self) -> Self {
+        self.remediation.retain(|c| c != '`');
+        self.verification_step.retain(|c| c != '`');
+        self
+    }
 }
 
 /// Look up pre-approved, standards-grounded remediation text for a CWE/OWASP class so testers

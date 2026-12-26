@@ -49,14 +49,14 @@ impl ScanKind {
     pub const fn label(self) -> &'static str {
         match self {
             ScanKind::Crawl => "Crawl",
-            ScanKind::CrawlAndAudit => "Crawl + Audit",
-            ScanKind::Audit => "Active Audit",
-            ScanKind::Discovery => "Content Discovery",
-            ScanKind::Api => "API Schema Scan",
-            ScanKind::Desync => "HTTP Desync",
-            ScanKind::BrowserCrawl => "Browser Crawl",
-            ScanKind::BrowserCrawlAndAudit => "Browser Crawl + Audit",
-            ScanKind::ParamDiscovery => "Param Discovery",
+            ScanKind::CrawlAndAudit => "Crawl and audit",
+            ScanKind::Audit => "Active audit",
+            ScanKind::Discovery => "Content discovery",
+            ScanKind::Api => "API schema scan",
+            ScanKind::Desync => "HTTP desync",
+            ScanKind::BrowserCrawl => "Browser crawl",
+            ScanKind::BrowserCrawlAndAudit => "Browser crawl and audit",
+            ScanKind::ParamDiscovery => "Parameter discovery",
             ScanKind::Passive => "Passive scan",
         }
     }
@@ -379,7 +379,7 @@ impl TaskFilter {
         match self {
             TaskFilter::All => "All",
             TaskFilter::Running => "Running",
-            TaskFilter::Done => "Done",
+            TaskFilter::Done => "Finished",
         }
     }
 }

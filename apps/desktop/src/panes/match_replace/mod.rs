@@ -1,19 +1,18 @@
-//! Match and replace: one toolbar (Add rule, search, HTTP | WebSocket | Script, More), the
-//! rules of the chosen kind in a list on the left, and the selected rule's form on the right
-//! (one over the other when the pane is narrow), the two split by a divider that drags. HTTP rules rewrite proxied messages, WebSocket rules rewrite frame
-//! payloads, and Script lists the saved Luau hooks read-only.
+//! Match and replace: the rules of the chosen kind (HTTP | WebSocket | Script) in a rail on the
+//! left, the selected rule's form on the right (one over the other when the pane is narrow).
+//! Search, Add rule and More are in the island's header. HTTP rules rewrite proxied messages,
+//! WebSocket rules rewrite frame payloads, and Script lists the saved Luau hooks read-only.
 
 mod http;
 mod script;
 mod ws;
 
-use weft::kit::MenuOption;
-use weft::{Act, Builtin, Cx, El, Role, col};
+use weft::kit::{ButtonSize, Dropdown, MenuOption};
+use weft::{Act, Align, Builtin, Cx, El, Role, col, row};
 
 use crate::App;
 use crate::panes::Pane;
-use crate::panes::intercept::table::control_w;
-use ui::{self, Item, Kind, Size, Tokens, space, text_w};
+use ui::{self, Kind, space};
 
 /// Which rules the pane lists.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -26,10 +25,6 @@ pub enum Mode {
 
 const MODES: [&str; 3] = ["HTTP", "WebSocket", "Script"];
 
-/// The least the rules list keeps beside the form, and the least the form keeps.
-const MIN_RULES_W: f32 = 300.0;
-const MIN_FORM_W: f32 = 380.0;
-
 #[derive(Default)]
 pub struct State {
     mode: Mode,
@@ -40,6 +35,7 @@ pub struct State {
     script: script::State,
     /// The table's share of the body, as last dragged.
     split: ui::SplitState,
+    presets_open: bool,
 }
 
 fn load(app: &mut App) {
@@ -75,70 +71,18 @@ fn set_mode(app: &mut App, i: usize) {
     };
 }
 
-fn toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
+/// The header's tools: search and count while there are rules, More, and Add rule.
+pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     let s = &app.match_replace;
     let script = s.mode == Mode::Script;
-    let add_w = control_w(t, "Add rule", true);
-    let modes_w = MODES
-        .iter()
-        .map(|l| text_w(tk.text.body.size, l) + 2.0 * space::MD + space::XXS)
-        .sum::<f32>()
-        + 2.0 * space::XXS;
-    let search_w = (width - 2.0 * tk.inset - add_w - modes_w - tk.control_h - 3.0 * tk.gap)
-        .clamp(120.0, 320.0);
-    let add = ui::button(cx, "match-replace-add", "Add rule", Kind::Primary)
-        .icon(Builtin::Plus)
-        .disabled(script)
-        .on_press(add_rule)
-        .build(cx)
-        .tooltip(if script {
-            "Hooks are added in the Penta app"
-        } else {
-            "Add a rule of this kind"
-        });
-    let search = ui::field(cx, "match-replace-search", "Search rules", &s.search)
-        .placeholder("Search rules")
-        .on_change(|s: &mut App, _, v: String| s.match_replace.search = v)
-        .build(cx)
-        .w(search_w);
-    let mode = ui::segmented("match-replace-mode", "Rule kind", MODES)
-        .selected(Some(s.mode as usize))
-        .on_select(|s: &mut App, _, i| set_mode(s, i))
-        .build(cx);
+    let (count, any) = match s.mode {
+        Mode::Http => (s.http.rules.len(), !http::nothing(app)),
+        Mode::WebSocket => (s.ws.rules.len(), !ws::nothing(app)),
+        Mode::Script => (0, script::has_hooks(app)),
+    };
     let http_mode = s.mode == Mode::Http;
-    let presets: Vec<MenuOption<App>> = http::preset_names()
-        .enumerate()
-        .map(|(i, name)| {
-            MenuOption::new(name).on_press(move |s: &mut App, _| http::add_preset(s, i))
-        })
-        .collect();
-    ui::toolbar("match-replace-toolbar", width)
-        .start(Item::new(add, add_w))
-        .start(Item::new(search, search_w))
-        .end(
-            Item::new(mode, modes_w).fold(
-                1,
-                MenuOption::new("Rule kind").submenu(
-                    MODES
-                        .iter()
-                        .enumerate()
-                        .map(|(i, name)| {
-                            MenuOption::new(*name)
-                                .checked(s.mode as usize == i)
-                                .on_press(move |s: &mut App, _| set_mode(s, i))
-                        })
-                        .collect(),
-                ),
-            ),
-        )
+    let mut tools = ui::header_tools("match-replace-toolbar")
         .more(MenuOption::new("Variables…").on_press(|s: &mut App, _| http::open_variables(s)))
-        .more(
-            MenuOption::new("Add preset")
-                .disabled(!http_mode)
-                .submenu(presets),
-        )
         .more(
             MenuOption::new("Restore defaults…")
                 .disabled(!http_mode)
@@ -148,75 +92,176 @@ fn toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
             MenuOption::new("Reload rules")
                 .icon(Builtin::Refresh)
                 .on_press(|s: &mut App, _| load(s)),
+        );
+    if http_mode && any {
+        tools = tools
+            .more(MenuOption::separator())
+            .more(MenuOption::heading("Add preset"));
+        for preset in presets() {
+            tools = tools.more(preset);
+        }
+    }
+    // Nothing listed: no search and no count over the empty state.
+    if any {
+        tools = tools.search(
+            "match-replace-search",
+            "Search rules",
+            &s.search,
+            |s: &mut App, v| s.match_replace.search = v,
+        );
+        if count > 0 {
+            tools = tools.count(cx.plural("match_replace.rule_count", count as f64, &[]));
+        }
+    }
+    // While the page is empty its empty state holds the primary.
+    if !script && any {
+        tools = tools.primary(
+            "match-replace-add",
+            "Add rule",
+            Some(Builtin::Plus),
+            false,
+            add_rule,
+        );
+    }
+    tools
+}
+
+/// Which kind of rule the rail lists.
+fn mode_bar(app: &App, cx: &Cx) -> El<App> {
+    row()
+        .w_full()
+        .shrink(0.0)
+        .pad_xy(space::LG, space::SM)
+        .align(Align::Center)
+        .child(
+            ui::segmented("match-replace-mode", "Rule kind", MODES)
+                .selected(Some(app.match_replace.mode as usize))
+                .on_select(|s: &mut App, _, i| set_mode(s, i))
+                .build(cx),
         )
-        .build(app, cx)
+}
+
+/// The ready-made rules, as menu items.
+fn presets() -> Vec<MenuOption<App>> {
+    http::preset_names()
+        .enumerate()
+        .map(|(i, name)| {
+            MenuOption::new(name).on_press(move |s: &mut App, _| http::add_preset(s, i))
+        })
+        .collect()
+}
+
+/// The whole body while the chosen kind has no rule: what belongs here, Add rule, and over
+/// HTTP a ready-made rule beside it. The header has no primary of its own then.
+fn nothing(app: &App, cx: &Cx) -> El<App> {
+    let add = || {
+        ui::button(cx, "match-replace-add", "Add rule", Kind::Primary)
+            .icon(Builtin::Plus)
+            .on_press(add_rule)
+            .build(cx)
+    };
+    let with_presets = || {
+        row().gap(space::SM).child(add()).child(
+            Dropdown::new("match-replace-presets", "Add preset")
+                .items(presets())
+                .size(ButtonSize::Small)
+                .open(app.match_replace.presets_open)
+                .on_open(|s: &mut App, open| s.match_replace.presets_open = open)
+                .build(cx),
+        )
+    };
+    match app.match_replace.mode {
+        Mode::Http => ui::empty_state(
+            cx,
+            "intercept-rewrite-empty",
+            "No match and replace rules",
+            Some("Add a rule to rewrite headers, the first line, the path or the body in flight."),
+            Some(with_presets()),
+        ),
+        Mode::WebSocket => ui::empty_state(
+            cx,
+            "websockets-rules-empty",
+            "No WebSocket rules yet",
+            Some("Add a rule to rewrite WebSocket payloads live through the proxy."),
+            Some(add()),
+        ),
+        Mode::Script => ui::empty_state(
+            cx,
+            "intercept-hooks-empty",
+            "No saved Luau hooks",
+            Some("Hooks saved in the Penta app are listed here."),
+            None,
+        ),
+    }
 }
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
-    let width = app.pane_width(cx, Pane::MatchReplace);
     let s = &app.match_replace;
     let q = s.search.trim();
-    // The rules on the left, the chosen rule's form on the right; the kit stacks them when the
-    // two least widths do not fit.
-    let split = ui::split(
+    let split = ui::master_detail(
         "match-replace-split",
         "Resize rules and editor",
         &s.split,
-        (width, app.below_toolbar(cx, Pane::MatchReplace)),
-    )
-    .list_detail(MIN_RULES_W, MIN_FORM_W);
-    let layout = split.layout();
-    let size = Size::of(layout.first.0);
-    let form_w = layout.second.0;
-    // An empty list has nothing to edit: its empty state is the whole body (the WebSocket
-    // editor is also its add form, so it stays).
-    let (key, first, second) = match s.mode {
+        app.body_box(cx, Pane::MatchReplace),
+    );
+    let form_w = split.layout().second.0;
+    let (key, empty, problems) = match s.mode {
         Mode::Http => (
             "match-replace-http",
-            http::table(app, cx, size, q),
-            http::has_rules_or_draft(app).then(|| http::editor(app, cx, form_w)),
+            http::nothing(app),
+            http::problems(app, cx),
         ),
-        Mode::WebSocket => (
-            "match-replace-ws",
-            ws::table(app, cx, size, q),
-            Some(ws::editor(app, cx, form_w)),
-        ),
-        Mode::Script => (
-            "match-replace-script",
-            script::table(app, cx, size, q),
-            script::has_hooks(app).then(|| script::editor(app, cx)),
-        ),
+        Mode::WebSocket => ("match-replace-ws", ws::nothing(app), ws::problems(app, cx)),
+        Mode::Script => ("match-replace-script", !script::has_hooks(app), None),
     };
-    let title = match s.mode {
-        Mode::Http => http::editor_title(app).to_string(),
-        Mode::WebSocket => ws::editor_title(app).to_string(),
-        Mode::Script => script::editor_title(app),
-    };
-    let list = ui::part("match-replace-rules")
-        .bar(match s.mode {
-            Mode::Http => http::strip(cx, size),
-            Mode::WebSocket => ws::strip(cx, size),
-            Mode::Script => script::strip(cx, size),
-        })
-        .body([first])
-        .build(cx.theme());
-    let body = match second {
-        None => list,
-        Some(second) => split.build(
-            cx,
-            list,
-            ui::part("match-replace-editor")
-                .title(title)
-                .body([second])
-                .build(cx.theme()),
-            |s| &mut s.match_replace.split,
-        ),
+    let problems = problems.map(|p| col().w_full().pad_xy(space::LG, space::XS).child(p));
+    let body = if empty {
+        col()
+            .w_full()
+            .h_full()
+            .child(mode_bar(app, cx))
+            .children(problems)
+            .child(nothing(app, cx))
+    } else {
+        let (list_key, rows) = match s.mode {
+            Mode::Http => ("intercept-rewrite-rows", http::rows(app, cx, q)),
+            Mode::WebSocket => ("websockets-rules-rows", ws::rows(app, cx, q)),
+            Mode::Script => ("intercept-hooks-list", script::rows(app, q)),
+        };
+        let list = if rows.is_empty() && !q.is_empty() {
+            ui::empty_scene(
+                cx,
+                "match-replace-none",
+                ui::Art::NoResults,
+                "No rule matches the search",
+                None,
+                None,
+            )
+        } else {
+            ui::rail_list(cx, list_key, "Rules", rows)
+        };
+        let rail = col()
+            .key("match-replace-rules")
+            .w_full()
+            .h_full()
+            .child(mode_bar(app, cx))
+            .children(problems)
+            .child(list);
+        let detail = col()
+            .key("match-replace-editor")
+            .w_full()
+            .h_full()
+            .child(match s.mode {
+                Mode::Http => http::editor(app, cx, form_w),
+                Mode::WebSocket => ws::editor(app, cx, form_w),
+                Mode::Script => script::editor(app, cx),
+            });
+        split.build(cx, rail, detail, |s| &mut s.match_replace.split)
     };
     col()
         .key("match-replace-pane")
         .w_full()
         .h_full()
-        .child(toolbar(app, cx, width))
         .child(
             col()
                 .key(key)
@@ -262,19 +307,31 @@ mod tests {
         let form = rt.rect_of("match-replace-editor").expect("the form");
         assert!(form.x >= list.x + list.w, "{form:?} right of {list:?}");
         assert!((form.y - list.y).abs() < 0.5 && (form.h - list.h).abs() < 0.5);
-        assert!(
-            list.w >= MIN_RULES_W && form.w >= MIN_FORM_W,
-            "{list:?} {form:?}"
-        );
+        assert!(list.w >= 220.0 && form.w >= 360.0, "{list:?} {form:?}");
         assert!(
             rt.rect_of("intercept-rewrite-save")
                 .is_some_and(|r| r.x >= form.x)
         );
 
-        let (_t, mut rt) = window((640.0, 900.0));
+        let (_t, mut rt) = window((520.0, 900.0));
         let list = rt.rect_of("match-replace-rules").expect("the list");
         let form = rt.rect_of("match-replace-editor").expect("the form");
         assert!(form.y >= list.y + list.h, "{form:?} under {list:?}");
         assert!((form.w - list.w).abs() < 0.5, "{form:?} {list:?}");
+    }
+
+    #[test]
+    fn a_toast_stands_above_the_action_bar_and_its_buttons() {
+        for size in [(1600.0, 900.0), (900.0, 600.0)] {
+            let (_t, mut rt) = window(size);
+            rt.update(|app, _| app.toast(weft::kit::Tone::Success, "Saved."));
+            for _ in 0..4 {
+                rt.advance(0.1);
+                rt.frame();
+            }
+            let toast = rt.rect_of("shell-toasts").expect("the toast");
+            let bar = rt.rect_of("intercept-rewrite-bar").expect("the action bar");
+            assert!(toast.y + toast.h <= bar.y, "{toast:?} over {bar:?}");
+        }
     }
 }

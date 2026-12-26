@@ -16,7 +16,7 @@ use zeroize::Zeroizing;
 
 use super::add_form::add_form;
 use crate::App;
-use ui::{self, Kind, Size, Tokens, form, space, text};
+use ui::{self, Kind, Size, Tokens, form, space};
 
 const CERT_FILE: &str = "settings-upstream-cert-file";
 const KEY_FILE: &str = "settings-upstream-key-file";
@@ -553,13 +553,7 @@ fn rule_dialog(app: &App, cx: &Cx, f: &RuleForm) -> Vec<El<App>> {
     }
     if let Some(error) = &f.error {
         let t = cx.theme();
-        dialog = dialog.field(
-            text::caption(t, error.as_str())
-                .key("settings-upstream-error")
-                .color(t.colors.danger)
-                .max_lines(4)
-                .w_full(),
-        );
+        dialog = dialog.field(form::error(t, "settings-upstream-error", error).w_full());
     }
     dialog
         .primary(cx.text("settings.upstream.save"), |s: &mut App, _| {
@@ -691,8 +685,9 @@ fn cert_rows(cx: &Cx, size: Size, saved: &ListenerSettings) -> Vec<Row<App>> {
             )
         })
         .collect();
-    rows.push(Row::inline(
+    rows.push(Row::auto(
         cx,
+        size,
         "settings-row-upstream-cert-add",
         cx.text("settings.upstream.new_certificate"),
         cx.text("settings.upstream.certificate_help"),

@@ -730,7 +730,13 @@ pub(crate) async fn run_task_in_registry(
     if matches!(spec.kind, ScanKind::Crawl | ScanKind::CrawlAndAudit) {
         update_and_emit(&registry, &ui, id, |e| {
             e.summary.state = ScanState::Crawling;
-            e.log("info", format!("Crawling {} seed URL(s)", spec.seeds.len()));
+            e.log(
+                "info",
+                format!(
+                    "Crawling {}",
+                    ui::count_label(spec.seeds.len(), "seed URL", "seed URLs")
+                ),
+            );
         });
         let config = CrawlConfig {
             max_depth: spec.crawl.max_depth,
@@ -795,7 +801,10 @@ pub(crate) async fn run_task_in_registry(
             e.summary.state = ScanState::Crawling;
             e.log(
                 "info",
-                format!("Browser crawl of {} seed URL(s)", spec.seeds.len()),
+                format!(
+                    "Browser crawl of {}",
+                    ui::count_label(spec.seeds.len(), "seed URL", "seed URLs")
+                ),
             );
         });
         let ctx = AttackContext {

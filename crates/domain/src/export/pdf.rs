@@ -17,7 +17,7 @@ use super::{
     EnrichedFinding, ExportRedactor, deduplicate_enriched_findings, lookup_living_remediation,
 };
 use crate::screenshot::CleanPng;
-use crate::store::{FindingLane, given_by_words};
+use crate::store::{FindingLane, given_by_words, triage_label};
 
 /// Why a report could not be written: a fault in the bundled fonts or in compressing them.
 #[derive(Debug, thiserror::Error)]
@@ -605,7 +605,7 @@ pub fn export_findings_pdf<R: ExportRedactor + ?Sized>(
 
     blocks.push(PdfBlock::Heading("Findings".to_string()));
     blocks.push(PdfBlock::Table {
-        head: ["#", "Severity", "Title", "Lane", "Status", "CWE"]
+        head: ["#", "Severity", "Title", "State", "Status", "CWE"]
             .map(String::from)
             .to_vec(),
         widths: vec![0.4, 1.0, 3.6, 1.1, 1.2, 1.1],
@@ -618,7 +618,7 @@ pub fn export_findings_pdf<R: ExportRedactor + ?Sized>(
                     capitalised(&item.finding.severity),
                     item.finding.title.clone(),
                     lane_of(lanes, &item.finding.id).label().to_string(),
-                    triage_of(item).replace('_', " "),
+                    triage_label(triage_of(item)).to_string(),
                     item.finding.vuln_class.clone(),
                 ]
             })
@@ -629,10 +629,10 @@ pub fn export_findings_pdf<R: ExportRedactor + ?Sized>(
         let f = &item.finding;
         blocks.push(PdfBlock::Heading(format!("{}. {}", i + 1, f.title)));
         let mut facts = format!(
-            "Severity {}. Lane {}. Status {}.",
+            "Severity {}. State {}. Status {}.",
             capitalised(&f.severity),
             lane_of(lanes, &f.id).label(),
-            triage_of(item).replace('_', " "),
+            triage_label(triage_of(item)),
         );
         if let Some(cvss) = &item.cvss4 {
             let _ = write!(facts, " CVSS v4.0 {:.1}.", cvss.score);
@@ -670,7 +670,7 @@ pub fn export_findings_pdf<R: ExportRedactor + ?Sized>(
                 caption: shot.caption.clone(),
             }));
         }
-        let rem = lookup_living_remediation(&f.vuln_class);
+        let rem = lookup_living_remediation(&f.vuln_class).plain();
         blocks.push(PdfBlock::Subheading("Remediation".to_string()));
         blocks.push(PdfBlock::Paragraph(rem.remediation.to_string()));
         if !item.retests.is_empty() {

@@ -6,7 +6,7 @@ use std::rc::Rc;
 use proxy::active::{AuditIssue, Confidence};
 use proxy::api_scan::EndpointFinding;
 use proxy::scan_report::UntestedReason;
-use weft::kit::{Banner, ContextMenu, MenuOption, ProgressBar, Tone};
+use weft::kit::{ContextMenu, MenuOption, ProgressBar, Tone};
 use weft::{Act, Align, Builtin, ContextEvent, Cx, El, ScrollState, col, list, row};
 
 use super::model::{
@@ -397,7 +397,7 @@ fn scan_part(
     if size != Size::Compact {
         for c in [
             format!("{} pages", summary.pages_crawled),
-            format!("{} found", summary.paths_found),
+            ui::count_label(summary.paths_found, "path", "paths"),
             format!("{} requests", summary.requests_sent),
         ] {
             progress = progress.child(role::label(t, c).color(t.colors.text_muted).shrink(0.0));
@@ -437,7 +437,7 @@ fn scan_part(
             col()
                 .w_full()
                 .pad_edges(edges)
-                .child(Banner::callout("scans-task-error", Tone::Danger, err.clone()).build(cx)),
+                .child(ui::form::error(t, "scans-task-error", err).w_full()),
         );
     }
 
@@ -555,13 +555,15 @@ fn issues_view(cx: &Cx, detail: Option<&ScanTaskDetail>, width: f32) -> El<App> 
         && detail.endpoint_findings.is_empty()
         && detail.untested.total() == 0
     {
-        return ui::empty_state(
-            cx,
-            "scans-issues-empty",
-            "No issues yet",
-            Some("Confirmed issues appear here as the scan finds them."),
-            None,
-        );
+        let (title, words) = if detail.summary.state.is_running() {
+            (
+                "No issues yet",
+                Some("Confirmed issues appear here as the scan finds them."),
+            )
+        } else {
+            ("This scan found no issues", None)
+        };
+        return ui::empty_state(cx, "scans-issues-empty", title, words, None);
     }
 
     let row_h = grid::Ink::of(t).row_h;

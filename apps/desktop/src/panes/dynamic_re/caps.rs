@@ -138,7 +138,7 @@ pub fn install_hint(bin: &str) -> &'static str {
     match bin {
         "lldb" => "Install the Xcode command line tools: xcode-select --install",
         "frida" | "frida-trace" => "Install Frida's tools: pip install frida-tools",
-        _ => "This program comes with macOS but was not found on PATH.",
+        _ => "It comes with macOS.",
     }
 }
 

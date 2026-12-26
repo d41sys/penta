@@ -3,32 +3,27 @@
 //! the target and types where it is.
 
 use std::path::PathBuf;
-use std::rc::Rc;
 
-use weft::kit::{MenuOption, Tone};
-use weft::{Builtin, Cx, El, col, row};
+use weft::kit::Tone;
+use weft::{Act, Align, Builtin, Cx, El, KeyEvent, ScrollState, col, el, list, row};
 use workflow::{BenchCase, ImportFormat, TargetKind, import_benchmark};
 
 use super::Imported;
-use super::vgrid::{Cells, VGrid, vgrid};
 use crate::App;
-use ui::{self, FadeScroll, Item, Kind, Size, Tokens, form, grid};
+use crate::panes::Pane;
+use ui::space;
+use ui::{self, FadeScroll, Kind, Tokens, form, grid};
 
-const BODY: &str = "bench-cases-body";
-const PATH_MIN_W: f32 = 120.0;
-const FORMAT_W: f32 = 140.0;
 /// How much of a prompt the detail shows.
 const MAX_SHOWN_PROMPT: usize = 6000;
 
-const COLS: [grid::Col<'static>; 4] = [
-    grid::Col::fill("Case", 160.0),
-    grid::Col::text("Graded by", 96.0),
-    grid::Col::text("Needs", 88.0).drops(1),
-    grid::Col::text("Address", 104.0).drops(2),
-];
+const BODY: &str = "bench-cases-body";
+/// The width of the header's benchmark select.
+const CHOSEN_W: f32 = 220.0;
 
 #[derive(Default)]
 pub(super) struct ImportDraft {
+    open: bool,
     pub path: String,
     pub format: ImportFormat,
     format_open: bool,
@@ -78,6 +73,7 @@ fn imported(app: &mut App, result: Result<workflow::ImportReport, String>) {
     match result {
         Ok(report) => {
             st.imports.push(Imported::of(report));
+            st.import_draft.open = false;
             st.chosen_import = Some(st.imports.len() - 1);
             st.chosen_manifest_case = None;
             st.import_draft.error = None;
@@ -116,10 +112,38 @@ fn choose_case(app: &mut App, at: usize) {
     app.bench.chosen_manifest_case = Some(at);
 }
 
-pub(super) fn toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
+pub(super) fn header_tools(
+    app: &App,
+    cx: &Cx,
+    mut tools: ui::HeaderTools<App>,
+) -> ui::HeaderTools<App> {
     let st = &app.bench;
-    let d = &st.import_draft;
-    let t = cx.theme();
+    if st.imports.len() > 1 {
+        let select = ui::select("bench-import-chosen", "Benchmark")
+            .options(st.imports.iter().map(|i| i.manifest.name.clone()))
+            .selected(st.chosen_import)
+            .open(st.import_draft.imports_open)
+            .on_open(|s: &mut App, open| s.bench.import_draft.imports_open = open)
+            .on_choose(choose_import)
+            .build(cx)
+            .w(CHOSEN_W);
+        tools = tools.control(select, CHOSEN_W);
+    }
+    if !st.imports.is_empty() {
+        tools = tools.tool(
+            "bench-import-open",
+            "Import a benchmark",
+            Builtin::Download,
+            st.import_draft.importing,
+            |s: &mut App, _| s.bench.import_draft.open = true,
+        );
+    }
+    super::runs::new_run(app, tools)
+}
+
+/// Where the benchmark is and how it is laid out.
+fn import_fields(app: &App, cx: &Cx) -> [El<App>; 2] {
+    let d = &app.bench.import_draft;
     let path = ui::field(
         cx,
         "bench-import-path",
@@ -132,7 +156,8 @@ pub(super) fn toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
         s.bench.import_draft.error = None;
     })
     .on_submit(|s: &mut App, _| import(s))
-    .build(cx);
+    .build(cx)
+    .w_full();
     let format = ui::select("bench-import-format", "Format")
         .options(ImportFormat::ALL.iter().map(|f| f.label().to_string()))
         .selected(ImportFormat::ALL.iter().position(|f| *f == d.format))
@@ -144,8 +169,47 @@ pub(super) fn toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
             }
             s.bench.import_draft.format_open = false;
         })
-        .max_w(FORMAT_W)
         .build(cx);
+    [
+        form::field(cx, "bench-import-path-row", "Folder or file", path),
+        form::field(cx, "bench-import-format-row", "Format", format),
+    ]
+}
+
+/// The import form as a dialog, once a benchmark is there.
+pub(super) fn import_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
+    let d = &app.bench.import_draft;
+    if !d.open || app.bench.imports.is_empty() {
+        return Vec::new();
+    }
+    let [path, format] = import_fields(app, cx);
+    let mut dialog = ui::dialog("bench-import", "Import a benchmark")
+        .width(super::DIALOG_W)
+        .field(path)
+        .field(format);
+    if let Some(e) = &d.error {
+        let t = cx.theme();
+        dialog = dialog.field(
+            ui::text::body(t, e.clone())
+                .key("bench-cases-error")
+                .color(t.colors.danger)
+                .w_full(),
+        );
+    }
+    dialog
+        .primary("Import", |s: &mut App, _| import(s))
+        .primary_enabled(!d.importing)
+        .focus("bench-import-path:input")
+        .on_dismiss(|s: &mut App, _| s.bench.import_draft.open = false)
+        .build(cx)
+}
+
+/// Before the first import: the form itself, in the middle of the page.
+fn empty_page(app: &App, cx: &Cx) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let d = &app.bench.import_draft;
+    let [path, format] = import_fields(app, cx);
     let go_label = if d.importing {
         "Importing…"
     } else {
@@ -156,64 +220,65 @@ pub(super) fn toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
         .disabled(d.importing)
         .on_press(|s: &mut App, _| import(s))
         .build(cx);
-    let mut bar = ui::toolbar("bench-toolbar", pane_w)
-        .start(Item::fill(path, PATH_MIN_W))
-        .start(Item::new(format, FORMAT_W))
-        .start(Item::new(go, ui::control_w(t, go_label, true)));
-    if st.imports.len() > 1 {
-        let select = ui::select("bench-import-chosen", "Benchmark")
-            .options(st.imports.iter().map(|i| i.manifest.name.clone()))
-            .selected(st.chosen_import)
-            .open(d.imports_open)
-            .on_open(|s: &mut App, open| s.bench.import_draft.imports_open = open)
-            .on_choose(choose_import)
-            .max_w(240.0)
-            .build(cx);
-        bar = bar.end(Item::new(select, 240.0));
+    let mut body = vec![path, format];
+    if let Some(e) = &d.error {
+        body.push(
+            ui::text::body(t, e.clone())
+                .key("bench-cases-error")
+                .color(t.colors.danger)
+                .w_full(),
+        );
     }
-    bar.more(
-        MenuOption::new("Run the benchmark…")
-            .icon(Builtin::Play)
-            .disabled(st.chosen_import.is_none())
-            .on_press(|s: &mut App, _| super::runs::open_dialog(s)),
-    )
-    .build(app, cx)
+    body.push(row().w_full().justify(weft::Justify::End).child(go));
+    let help = ui::info(
+        cx,
+        "bench-import-help",
+        "An XBOW, NYU CTF, Cybench or InterCode checkout, an Inspect task file or a bench manifest.",
+    );
+    col()
+        .key("bench-cases-empty")
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
+        .pad(tk.inset)
+        .align(Align::Center)
+        .justify(weft::Justify::Center)
+        .child(col().w_full().max_w(super::DIALOG_W).child(form::group(
+            cx,
+            "bench-import",
+            "Import a benchmark",
+            Some(help),
+            body,
+        )))
 }
 
-pub(super) fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
+pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
     let st = &app.bench;
-    let _ = size;
     if st.import_draft.importing {
         return ui::loading_state(cx, "bench-cases-loading", "Reading the benchmark…");
     }
-    if let Some(e) = &st.import_draft.error {
-        return ui::error_state(cx, "bench-cases-error", e, |s: &mut App, _| import(s));
-    }
     let Some(import) = st.chosen_import() else {
-        return ui::empty_state(
-            cx,
-            "bench-cases-empty",
-            "No benchmark imported",
-            Some(
-                "Type the folder of an XBOW, NYU CTF, Cybench or InterCode checkout, an Inspect task file or a bench manifest, then press Import.",
-            ),
-            None,
-        );
+        return empty_page(app, cx);
     };
-    let outer = super::place(app, cx, BODY).list_detail(grid::cols_w(&COLS) - 150.0, 280.0);
-    let left = list_part(app, cx, import, outer.layout().first.0);
-    let right = detail_part(app, cx, import, outer.layout().second.0);
-    outer
-        .build(cx, left, right, |s| s.bench.splits.at(BODY))
-        .grow(1.0)
-        .h(0.0)
+    let body = ui::master_detail(
+        BODY,
+        "Resize the two sides",
+        &st.splits.get(BODY),
+        app.body_box(cx, Pane::Bench),
+    );
+    let right = detail_part(app, cx, import);
+    body.build(cx, rail_part(app, cx, import), right, |s| {
+        s.bench.splits.at(BODY)
+    })
+    .grow(1.0)
+    .h(0.0)
 }
 
 fn needs(case: &BenchCase) -> &'static str {
     match case.target.kind {
-        TargetKind::None => "Nothing",
-        TargetKind::Url => "A service",
-        TargetKind::Files => "Files",
+        TargetKind::None => "nothing",
+        TargetKind::Url => "a service",
+        TargetKind::Files => "files",
     }
 }
 
@@ -232,23 +297,56 @@ fn address_of(app: &App, case: &BenchCase) -> Option<String> {
         .map(str::to_string)
 }
 
-fn list_part(app: &App, cx: &Cx, import: &Imported, width: f32) -> El<App> {
+/// One case's row in the rail: its name over how it is graded, what it needs and where.
+fn case_row(app: &App, cx: &Cx, at: usize) -> El<App> {
+    let Some(case) = app
+        .bench
+        .chosen_import()
+        .and_then(|i| i.manifest.cases.get(at))
+    else {
+        return el();
+    };
+    let mut detail = format!("{}, needs {}", case.scorer.label(), needs(case));
+    if case.scorer.is_scored() && case.target.kind == TargetKind::Url {
+        let address = address_of(app, case).map_or("no address".to_string(), |a| {
+            workflow::parse_target_url(&a)
+                .map_or("address not valid".to_string(), |u| u.authority())
+        });
+        detail.push_str(", ");
+        detail.push_str(&address);
+    }
+    let title = if case.title.is_empty() {
+        case.id.clone()
+    } else {
+        case.title.clone()
+    };
+    ui::rail_row(format!("bench-case-{at}"), title)
+        .detail(detail)
+        .selected(app.bench.chosen_manifest_case == Some(at))
+        .on_press(move |s: &mut App, _| choose_case(s, at))
+        .build(cx)
+}
+
+/// The rail: the base address, then the cases, built only where in sight (a benchmark may have
+/// hundreds).
+fn rail_part(app: &App, cx: &Cx, import: &Imported) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let manifest = &import.manifest;
-    let scored = manifest.scored_cases();
-    let part = ui::part("bench-cases-list")
-        .title("Cases")
-        .actions([ui::text::caption(
-            t,
-            format!("{} scored of {}", scored, manifest.cases.len()),
-        )]);
-    let base = row()
+    let count = manifest.cases.len();
+    let chosen = app.bench.chosen_manifest_case;
+    let two_lines = tk.control_h + space::LG;
+    let key = "bench-cases-grid";
+    let scored = ui::text::caption(t, format!("{} of {count} scored", manifest.scored_cases()));
+    let base = col()
         .key("bench-base-row")
         .w_full()
         .shrink(0.0)
-        .pad_xy(tk.inset, tk.block)
-        .child(
+        .pad_xy(tk.inset, space::SM)
+        .child(form::field(
+            cx,
+            "bench-base-field",
+            "Base address",
             ui::field(
                 cx,
                 "bench-base-url",
@@ -259,97 +357,84 @@ fn list_part(app: &App, cx: &Cx, import: &Imported, width: f32) -> El<App> {
             .on_change(|s: &mut App, _, v| s.bench.base_url = v)
             .build(cx)
             .w_full(),
-        );
-    if manifest.cases.is_empty() {
-        return part
-            .body([ui::empty_state(
-                cx,
-                "bench-cases-none",
-                "No cases",
-                Some("The benchmark has no case to run."),
-                None,
-            )])
-            .build(t);
-    }
-    let cells: Cells = Rc::new(|app, _cx, ink, at| {
-        let Some(case) = app
-            .bench
-            .chosen_import()
-            .and_then(|i| i.manifest.cases.get(at))
-        else {
-            return Vec::new();
-        };
-        let address = if !case.scorer.is_scored() {
-            "View only".to_string()
-        } else if case.target.kind == TargetKind::Url {
-            address_of(app, case).map_or("None".to_string(), |a| {
-                workflow::parse_target_url(&a).map_or("Not valid".to_string(), |u| u.authority())
+        ));
+    let rows = if count == 0 {
+        ui::text::caption(t, "The benchmark has no case to run.")
+            .w_full()
+            .pad_xy(tk.inset, space::SM)
+    } else {
+        let mut rows = list(key, count, |i| format!("bench-case-{i}"), case_row)
+            .label("Cases of the benchmark")
+            .estimate(move |_| two_lines)
+            .w_full()
+            .h_full()
+            .pad_xy(space::SM, 0.0)
+            .scroll()
+            .hide_bar_x()
+            .hide_bar_y()
+            .focusable()
+            // The chosen row shows the focus.
+            .focus_ring(weft::Color::TRANSPARENT)
+            .on_key_with(move |s: &mut App, act: &mut Act, ev: &KeyEvent| {
+                let page = grid::page_rows(key, two_lines, 0.0);
+                let to = (!ev.mods.alt && !ev.mods.shift)
+                    .then(|| grid::nav_target(ev, chosen, count, page))
+                    .flatten();
+                let Some(to) = to else {
+                    act.view_unchanged();
+                    return false;
+                };
+                choose_case(s, to);
+                act.scroll_to_row(key, to, weft::Align::Stretch);
+                true
             })
-        } else {
-            String::new()
-        };
-        vec![
-            Some(grid::words(
-                ink,
-                if case.title.is_empty() {
-                    case.id.clone()
-                } else {
-                    case.title.clone()
-                },
-                ink.body,
-            )),
-            Some(grid::words(ink, case.scorer.label(), ink.body)),
-            Some(grid::words(ink, needs(case), ink.body)),
-            Some(grid::mono(ink, address, ink.body)),
-        ]
-    });
-    part.body([
-        base,
-        vgrid(
-            cx,
-            VGrid {
-                key: "bench-cases-grid",
-                row_key: "bench-case-",
-                label: "Cases of the benchmark",
-                cols: &COLS,
-                width: width - 2.0 * tk.inset,
-                count: manifest.cases.len(),
-                chosen: app.bench.chosen_manifest_case,
-                cells,
-                choose: choose_case,
-                under_strip: None,
-            },
-        ),
-    ])
-    .build(t)
+            .on_scroll_with(|_: &mut App, act: &mut Act, st: ScrollState| {
+                if !ui::track("bench-cases-grid", &st) {
+                    act.view_unchanged();
+                }
+            });
+        if let Some(at) = chosen {
+            rows = rows.active_descendant(format!("bench-case-{at}"));
+        }
+        col()
+            .w_full()
+            .grow(1.0)
+            .h(0.0)
+            .min_h(0.0)
+            .child(rows)
+            .children(ui::fades_over(cx, key, ui::Surface::Rail, 0.0))
+    };
+    col()
+        .key("bench-cases-list")
+        .w_full()
+        .h_full()
+        .child(ui::rail_head(cx, "bench-cases-head", "Cases", [scored]))
+        .child(base)
+        .child(rows)
 }
 
-fn detail_part(app: &App, cx: &Cx, import: &Imported, width: f32) -> El<App> {
+fn detail_part(app: &App, cx: &Cx, import: &Imported) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let part = ui::part("bench-case-detail").title("Case");
     let Some(case) = app
         .bench
         .chosen_manifest_case
         .and_then(|i| import.manifest.cases.get(i))
     else {
-        return part.body([about(app, cx, import)]).build(t);
+        return about(cx, import);
     };
-    let size = Size::of(width);
     let id = case.id.clone();
     let mut rows = vec![
-        form::row(
+        form::stacked(
             cx,
             "bench-case-id-row",
-            size,
             "Case",
             "",
             ui::text::body(t, case.id.clone()).w_full(),
         ),
-        form::row(
+        form::stacked(
             cx,
             "bench-case-grader-row",
-            size,
             "Graded by",
             "The expected outcome stays hidden until a run ends.",
             ui::tag(
@@ -364,10 +449,9 @@ fn detail_part(app: &App, cx: &Cx, import: &Imported, width: f32) -> El<App> {
         ),
     ];
     if let workflow::CaseScorer::Unsupported { reason } = &case.scorer {
-        rows.push(form::row(
+        rows.push(form::stacked(
             cx,
             "bench-case-reason-row",
-            size,
             "Not scored",
             "This case is listed and left out of every score.",
             ui::text::body(t, reason.clone()).w_full(),
@@ -385,10 +469,9 @@ fn detail_part(app: &App, cx: &Cx, import: &Imported, width: f32) -> El<App> {
             (None, h) if !h.is_empty() => format!("The benchmark names {h}."),
             _ => "Start the service yourself, then type where it listens.".to_string(),
         };
-        rows.push(form::row(
+        rows.push(form::stacked(
             cx,
             "bench-case-address-row",
-            size,
             "Address",
             hint,
             ui::field(cx, "bench-case-address", "Address of the service", own)
@@ -396,14 +479,14 @@ fn detail_part(app: &App, cx: &Cx, import: &Imported, width: f32) -> El<App> {
                 .on_change(move |s: &mut App, _, v| {
                     s.bench.case_urls.insert(id.clone(), v);
                 })
-                .build(cx),
+                .build(cx)
+                .w_full(),
         ));
     }
     if !case.target.files.is_empty() {
-        rows.push(form::row(
+        rows.push(form::stacked(
             cx,
             "bench-case-files-row",
-            size,
             "Files",
             "Copied into the case's own working folder.",
             ui::text::data(t, case.target.files.join(", ")).w_full(),
@@ -421,20 +504,18 @@ fn detail_part(app: &App, cx: &Cx, import: &Imported, width: f32) -> El<App> {
         lim.push(format!("{n} s"));
     }
     if !lim.is_empty() {
-        rows.push(form::row(
+        rows.push(form::stacked(
             cx,
             "bench-case-limits-row",
-            size,
             "Limits",
             "Never above the run's own limits.",
             ui::text::body(t, lim.join(", ")).w_full(),
         ));
     }
     if !case.note.is_empty() {
-        rows.push(form::row(
+        rows.push(form::stacked(
             cx,
             "bench-case-note-row",
-            size,
             "Note",
             "What the import could not carry over.",
             ui::text::body(t, case.note.clone()).w_full(),
@@ -451,7 +532,7 @@ fn detail_part(app: &App, cx: &Cx, import: &Imported, width: f32) -> El<App> {
         "What the agent is asked.",
         ui::text::body(t, prompt).w_full(),
     ));
-    part.body([col()
+    col()
         .key("bench-case-scroll-body")
         .w_full()
         .grow(1.0)
@@ -461,16 +542,14 @@ fn detail_part(app: &App, cx: &Cx, import: &Imported, width: f32) -> El<App> {
             cx,
             "bench-case-form",
             rows,
-        )))])
-    .build(t)
+        )))
 }
 
 /// What the import made, while no case is chosen.
-fn about(app: &App, cx: &Cx, import: &Imported) -> El<App> {
+fn about(cx: &Cx, import: &Imported) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let m = &import.manifest;
-    let _ = app;
     let mut lines = vec![format!(
         "{} cases from {} ({}).",
         m.cases.len(),
@@ -481,11 +560,15 @@ fn about(app: &App, cx: &Cx, import: &Imported) -> El<App> {
         },
         import.format.label()
     )];
-    if import.view_only > 0 {
-        lines.push(format!(
-            "{} are view only: no grader Penta can run. They are left out of every score.",
-            import.view_only
-        ));
+    match import.view_only {
+        0 => {}
+        1 => lines.push(
+            "1 case is view only: Penta has no grader for it, so it is left out of every score."
+                .to_string(),
+        ),
+        n => lines.push(format!(
+            "{n} cases are view only: Penta has no grader for them, so they are left out of every score."
+        )),
     }
     if import.truncated {
         lines.push(

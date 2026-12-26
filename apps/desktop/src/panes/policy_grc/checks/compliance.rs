@@ -17,16 +17,14 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
         })
         .max_w(180.0)
         .build(cx);
-    let bar = ui::toolbar("policy-grc-cm-bar", st.splits.input_w(width))
-        .start(Item::new(
-            section_select,
-            select_w(t, &GRC_EDITOR_LABELS, 180.0),
-        ))
-        .more(
-            MenuOption::new("Fill drift from workspace")
-                .on_press(|s: &mut App, _| fill_drift_from_workspace(s)),
-        )
-        .build(app, cx);
+    let bar = ui::part::title_strip(
+        t,
+        "policy-grc-cm-bar",
+        Some("Input"),
+        None,
+        None,
+        [section_select],
+    );
     let (editor_key, editor_label, editor_value) = match st.grc_input_section {
         GrcInputSection::Drift => (
             "policy-grc-drift-editor",
@@ -168,8 +166,8 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
                             ),
                             grid::mono(&ink, item.control_id.as_str(), ink.body),
                             grid::words(&ink, format!("{from} to {to}"), ink.body),
-                            grid::words(&ink, item.title.as_str(), ink.body),
-                            grid::words(&ink, item.detail.as_str(), ink.body),
+                            grid::words(&ink, item.title.replace('`', ""), ink.body),
+                            grid::words(&ink, item.detail.replace('`', ""), ink.body),
                         ],
                     )
                 })

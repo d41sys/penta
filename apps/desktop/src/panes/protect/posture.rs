@@ -174,6 +174,7 @@ pub(super) fn posture_keep(filter: PostureFilter, status: PostureStatus) -> bool
 
 /// One choice of a filter: outlined, filled while it is the chosen one (the shape of the
 /// History filter's chips).
+/// A filter's chip inside its header panel.
 pub(super) fn filter_chip(
     cx: &Cx,
     key: &str,
@@ -188,93 +189,79 @@ pub(super) fn filter_chip(
         .build(cx)
 }
 
-/// How wide a [`filter_chip`] with `label` needs to be.
-pub(super) fn filter_chip_w(cx: &Cx, label: &str) -> f32 {
-    let tk = Tokens::of(cx.theme());
-    ui::text_w(tk.text.body.size, label) + 2.0 * tk.block + tk.gap
-}
-
-pub(super) fn view_posture(app: &App, cx: &Cx, size: Size, pane_w: f32) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
+/// The score, and the one filter by status.
+pub(super) fn header_tools(
+    app: &App,
+    cx: &Cx,
+    tools: ui::HeaderTools<App>,
+) -> ui::HeaderTools<App> {
     let st = &app.protect;
-    let ink = grid::Ink::under_strip(t, ui::Surface::Island);
     let summary = compute_posture_score(&st.posture_checks);
-
-    let chip = |key: &str, words: String, filter: PostureFilter, priority: u8| {
-        let w = filter_chip_w(cx, &words);
-        let on = st.posture_filter == filter;
-        let item = Item::new(
-            filter_chip(cx, key, &words, on, move |s| {
-                s.protect.posture_filter = filter
-            }),
-            w,
-        );
-        if on || priority == 0 {
-            item
-        } else {
-            item.fold(
-                priority,
-                MenuOption::new(words)
-                    .on_press(move |s: &mut App, _| s.protect.posture_filter = filter),
-            )
-        }
-    };
     let score = if summary.assessed == 0 {
         "No score yet".to_string()
     } else {
         format!("Score {}%", summary.score_pct)
     };
-    let score_w = ui::text_w(tk.text.label.size, &score);
-    let bar = ui::toolbar("protect-posture-toolbar", pane_w)
-        .start(chip(
-            "protect-posture-all",
-            format!("All {}", summary.total),
-            PostureFilter::All,
-            0,
-        ))
-        .start(chip(
-            "protect-posture-pass",
-            format!("Pass {}", summary.pass),
-            PostureFilter::Pass,
-            4,
-        ))
-        .start(chip(
-            "protect-posture-warn",
-            format!("Warn {}", summary.warn),
-            PostureFilter::Warn,
-            3,
-        ))
-        .start(chip(
-            "protect-posture-fail",
-            format!("Fail {}", summary.fail),
-            PostureFilter::Fail,
-            2,
-        ))
-        .start(chip(
-            "protect-posture-na",
-            format!("Not assessed {}", summary.total - summary.assessed),
-            PostureFilter::NotAssessed,
-            1,
-        ))
-        .end(Item::new(ui::text::label(t, score.clone()), score_w).fold_info(5, score))
-        .build(app, cx);
-
-    let split = ui::split(
-        "protect-posture-split",
-        "Drag to resize",
-        &st.splits.get("protect-posture-split"),
-        app.body_span(cx, Pane::Protect),
+    let panel = (st.open == Some(OpenMenu::PostureFilter)).then(|| {
+        let chips = [
+            (
+                "protect-posture-all",
+                format!("All {}", summary.total),
+                PostureFilter::All,
+            ),
+            (
+                "protect-posture-pass",
+                format!("Pass {}", summary.pass),
+                PostureFilter::Pass,
+            ),
+            (
+                "protect-posture-warn",
+                format!("Warn {}", summary.warn),
+                PostureFilter::Warn,
+            ),
+            (
+                "protect-posture-fail",
+                format!("Fail {}", summary.fail),
+                PostureFilter::Fail,
+            ),
+            (
+                "protect-posture-na",
+                format!("Not assessed {}", summary.total - summary.assessed),
+                PostureFilter::NotAssessed,
+            ),
+        ]
+        .into_iter()
+        .map(|(key, words, filter)| {
+            filter_chip(cx, key, &words, st.posture_filter == filter, move |s| {
+                s.protect.posture_filter = filter
+            })
+        });
+        let tk = Tokens::of(cx.theme());
+        ui::popover_panel(
+            "protect-posture-filter-panel",
+            "protect-posture-filter",
+            "Filter",
+        )
+        .width(320.0)
+        .child(weft::wrap_row().w_full().gap(tk.gap).children(chips))
+        .on_reset(st.posture_filter != PostureFilter::All, |s: &mut App, _| {
+            s.protect.posture_filter = PostureFilter::All
+        })
+        .on_close(|s: &mut App, _| s.protect.open = None)
+        .build(cx)
+    });
+    tools.count(score).filter(
+        "protect-posture-filter",
+        usize::from(st.posture_filter != PostureFilter::All),
+        |s, open| s.protect.open = open.then_some(OpenMenu::PostureFilter),
+        panel,
     )
-    .axis(ui::Axis::Vertical)
-    .initial(0.6);
-    let table_w = split.layout().first.0;
-    let cols = [
-        Col::text("Area", if size == Size::Compact { 120.0 } else { 180.0 }).drops(1),
-        Col::fill("Control", 160.0),
-        Col::text("Status", 120.0),
-    ];
-    let table = grid::Table::new(&ink, &cols).fit(table_w);
+}
+
+pub(super) fn view_posture(app: &App, cx: &Cx) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let st = &app.protect;
     let chosen = st
         .posture_checks
         .get(st.posture_selected)
@@ -285,34 +272,8 @@ pub(super) fn view_posture(app: &App, cx: &Cx, size: Size, pane_w: f32) -> El<Ap
                 .iter()
                 .position(|c| posture_keep(st.posture_filter, c.status))
         });
-
-    let rows: Vec<El<App>> = st
-        .posture_checks
-        .iter()
-        .enumerate()
-        .filter(|(_, chk)| posture_keep(st.posture_filter, chk.status))
-        .map(|(idx, chk)| {
-            table
-                .row(
-                    chosen == Some(idx),
-                    [
-                        Some(grid::words(&ink, chk.area.as_str(), ink.muted)),
-                        Some(grid::words(&ink, chk.control.as_str(), ink.strong)),
-                        Some(grid::words(
-                            &ink,
-                            chk.status.label(),
-                            ui::tool::tone_ink(t, chk.status.tone()),
-                        )),
-                    ],
-                )
-                .key(format!("protect-posture-row-{}", chk.id))
-                .label(chk.control.clone())
-                .cursor(Cursor::Pointer)
-                .on_press(move |s: &mut App| s.protect.posture_selected = idx)
-        })
-        .collect();
-    let list = if rows.is_empty() {
-        ui::empty_state(
+    let Some((idx, chk)) = chosen.and_then(|i| st.posture_checks.get(i).map(|c| (i, c))) else {
+        return ui::empty_state(
             cx,
             "protect-posture-empty",
             "No checks match this filter",
@@ -323,85 +284,99 @@ pub(super) fn view_posture(app: &App, cx: &Cx, size: Size, pane_w: f32) -> El<Ap
                     .build(cx),
             ),
         )
-    } else {
-        table.body(
+        .grow(1.0)
+        .h(0.0);
+    };
+
+    let split = ui::master_detail(
+        "protect-posture-split",
+        "Drag to resize",
+        &st.splits.get("protect-posture-split"),
+        app.body_box(cx, Pane::Protect),
+    );
+    let rows = st
+        .posture_checks
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| posture_keep(st.posture_filter, c.status))
+        .map(|(i, c)| {
+            ui::rail_row(format!("protect-posture-row-{}", c.id), c.control.clone())
+                .detail(c.area.clone())
+                .trail(
+                    ui::text::label(t, c.status.label())
+                        .color(ui::tool::tone_ink(t, c.status.tone()))
+                        .shrink(0.0),
+                )
+                .selected(i == idx)
+                .on_press(move |s: &mut App, _| s.protect.posture_selected = i)
+        });
+    let list = col()
+        .key("protect-posture-list")
+        .w_full()
+        .h_full()
+        .child(ui::rail_list(
             cx,
             "protect-posture-table",
-            "protect-posture-scroll",
+            "Posture checks",
             rows,
-            None,
-        )
-    };
-    let list_part = ui::part("protect-posture-list")
-        .bar(table.strip(t, "protect-posture-list-strip"))
-        .body([list])
-        .build(t);
+        ));
 
-    let editor = chosen
-        .and_then(|i| st.posture_checks.get(i).map(|c| (i, c)))
-        .map(|(idx, chk)| {
-            let statuses = [
-                PostureStatus::Pass,
-                PostureStatus::Warn,
-                PostureStatus::Fail,
-                PostureStatus::NotAssessed,
-            ];
-            let at = statuses.iter().position(|s| *s == chk.status);
-            col()
-                .key("protect-posture-editor")
-                .w_full()
-                .grow(1.0)
-                .h(0.0)
-                .fade_scroll_y(cx, "protect-posture-editor-scroll", ui::Surface::Island)
-                .pad_xy(tk.inset, tk.block)
-                .gap(tk.gap)
-                .child(ui::text::title(t, chk.control.as_str()).tooltip(chk.control.clone()))
-                .child(ui::text::body(t, chk.guidance.as_str()).color(t.colors.text_muted))
-                .child(form::rows(
+    let statuses = [
+        PostureStatus::Pass,
+        PostureStatus::Warn,
+        PostureStatus::Fail,
+        PostureStatus::NotAssessed,
+    ];
+    let at = statuses.iter().position(|s| *s == chk.status);
+    let editor = col()
+        .key("protect-posture-editor")
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
+        .fade_scroll_y(cx, "protect-posture-editor-scroll", ui::Surface::Island)
+        .align(weft::Align::Center)
+        .pad_xy(tk.inset, tk.inset)
+        .child(form::group(
+            cx,
+            "protect-posture-status-row",
+            chk.area.as_str(),
+            None,
+            [
+                ui::text::body(t, chk.control.as_str()).min_w(0.0),
+                ui::text::body(t, chk.guidance.as_str())
+                    .color(t.colors.text_muted)
+                    .min_w(0.0),
+                form::field(
                     cx,
-                    "protect-posture-editor-rows",
-                    [form::row(
-                        cx,
-                        "protect-posture-status-row",
-                        size,
-                        "Status",
-                        chk.area.as_str(),
-                        ui::segmented(
-                            "protect-posture-status",
-                            "Check status",
-                            statuses.iter().map(|s| s.label()),
-                        )
-                        .selected(at)
-                        .on_select(move |s: &mut App, _, i| {
-                            if let (Some(item), Some(next)) =
-                                (s.protect.posture_checks.get_mut(idx), statuses.get(i))
-                            {
-                                item.status = *next;
-                            }
-                        })
-                        .build(cx),
-                    )],
-                ))
-        });
+                    "protect-posture-status-field",
+                    "Status",
+                    ui::segmented(
+                        "protect-posture-status",
+                        "Check status",
+                        statuses.iter().map(|s| s.label()),
+                    )
+                    .selected(at)
+                    .on_select(move |s: &mut App, _, i| {
+                        if let (Some(item), Some(next)) =
+                            (s.protect.posture_checks.get_mut(idx), statuses.get(i))
+                        {
+                            item.status = *next;
+                        }
+                    })
+                    .build(cx),
+                ),
+            ],
+        ));
     let detail = ui::part("protect-posture-detail")
         .title("Check")
-        .body([editor.unwrap_or_else(|| {
-            ui::empty_state(
-                cx,
-                "protect-posture-none",
-                "No check chosen",
-                Some("Choose a control to set its status."),
-                None,
-            )
-        })])
+        .body([editor])
         .build(t);
 
-    col().w_full().grow(1.0).h(0.0).child(bar).child(
-        split
-            .build(cx, list_part, detail, |s| {
-                s.protect.splits.at("protect-posture-split")
-            })
-            .grow(1.0)
-            .h(0.0),
-    )
+    split
+        .build(cx, list, detail.grow(1.0).h(0.0), |s| {
+            s.protect.splits.at("protect-posture-split")
+        })
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
 }

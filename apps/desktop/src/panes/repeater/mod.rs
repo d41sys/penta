@@ -1230,22 +1230,9 @@ pub fn subtabs(_app: &App) -> Vec<ui::SubTab> {
 /// The header's sub-tab at `index` was chosen.
 pub fn select_section(_app: &mut App, _index: usize) {}
 
-/// The island header's actions (`panes::header_actions`): New tab and From cURL.
-pub fn header_actions(_app: &App, cx: &weft::Cx) -> Vec<weft::El<App>> {
-    vec![
-        ui::chrome_button("repeater-new", "New tab", weft::Builtin::Plus)
-            .on_press(|s: &mut App, _| new_tab(s))
-            .build(cx)
-            .tooltip("New tab"),
-        ui::chrome_button(
-            "repeater-from-curl",
-            "From cURL",
-            weft::Builtin::SquareTerminal,
-        )
-        .on_press(|s: &mut App, _| s.repeater.curl = Some(String::new()))
-        .build(cx)
-        .tooltip("New tab from a curl command (bash, cmd or Firefox)"),
-    ]
+/// The island header's tools (`toolbar::header_tools`).
+pub fn header_actions(app: &App, cx: &weft::Cx) -> ui::HeaderTools<App> {
+    toolbar::header_tools(app, cx)
 }
 
 /// Load `msg` into this tool and show it (`panes::message::send`): its request goes into a

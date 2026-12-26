@@ -9,17 +9,14 @@ mod pipeline;
 use proxy::decoder::is_printable_text;
 use proxy::decoder_crypto::{AesMode, HmacAlgorithm, Sha3Bits};
 use proxy::{DecoderBytes, DecoderPipelineResult, DecoderStep, run_decoder_pipeline, smart_decode};
-use weft::kit::{MenuOption, Tone};
+use weft::kit::Tone;
 use weft::{Act, Builtin, Cx, El, col};
 
 use crate::App;
 use crate::panes::Pane;
 use crate::panes::message::{Message, Part};
-use ui::{self, Item, Kind, Size, Tokens, space};
 
 pub(crate) use jwt::set_jwt_input;
-
-const DEFAULT_INPUT: &str = r#"{"role":"auditor","scope":"lab"}"#;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecoderTab {
@@ -289,15 +286,13 @@ pub struct State {
 
 impl Default for State {
     fn default() -> Self {
-        let input = DEFAULT_INPUT.to_string();
-        let steps = vec![DecoderStep::Base64Encode];
-        let pipeline_result = run_decoder_pipeline(input.as_bytes(), &steps);
+        let pipeline_result = run_decoder_pipeline(b"", &[]);
         Self {
             tab: DecoderTab::Pipeline,
             open: None,
-            input,
+            input: String::new(),
             input_view: ByteView::Text,
-            steps,
+            steps: Vec::new(),
             output_view: None,
             pipeline_error: None,
             pipeline_result,
@@ -335,9 +330,26 @@ impl State {
         self.expanded = self.expanded.filter(|&i| i < self.steps.len());
     }
 
+    /// The first step that failed (the input's size limit counts as step 0) and why.
+    fn failed_step(&self) -> Option<(usize, &str)> {
+        self.pipeline_result
+            .steps
+            .iter()
+            .find_map(|st| Some((st.step_index, st.error.as_deref()?)))
+    }
+
+    /// What the chain put out: nothing when a step failed, never the value before the failure.
+    fn output(&self) -> &[u8] {
+        if self.failed_step().is_some() {
+            &[]
+        } else {
+            &self.pipeline_result.final_output.0
+        }
+    }
+
     fn effective_output_view(&self) -> ByteView {
         self.output_view.unwrap_or_else(|| {
-            if is_printable_text(&self.pipeline_result.final_output.0) {
+            if is_printable_text(self.output()) {
                 ByteView::Text
             } else {
                 ByteView::Hex
@@ -483,7 +495,16 @@ fn add_step(app: &mut App, op: usize) {
         ..StepFields::default()
     }));
     d.open = None;
+    d.output_view = None;
     d.recompute_pipeline();
+}
+
+/// [`add_step`], with the new step brought into view.
+fn add_step_shown(app: &mut App, act: &mut Act, op: usize) {
+    add_step(app, op);
+    if let Some(last) = app.decoder.steps.len().checked_sub(1) {
+        act.scroll_into_view(format!("decoder-step-block-{last}"));
+    }
 }
 
 fn remove_step(app: &mut App, index: usize) {
@@ -522,6 +543,7 @@ fn set_step_op(d: &mut State, index: usize, op: usize) {
     if let Some(step) = d.steps.get_mut(index) {
         let fields = StepFields::take(step);
         *step = kind.to_step(fields);
+        d.output_view = None;
         d.recompute_pipeline();
     }
 }
@@ -582,23 +604,24 @@ fn run_smart_decode(app: &mut App) {
     };
     let res = smart_decode(&bytes);
     let found = res.detected.len();
+    if found == 0 {
+        // The chain the user built stays.
+        app.toast(Tone::Neutral, app.text("decoder.smart_none"));
+        return;
+    }
     let d = &mut app.decoder;
     d.steps = res.detected;
     d.pipeline_result = res.pipeline;
     d.pipeline_error = None;
     d.output_view = None;
     d.expanded = None;
-    if found == 0 {
-        app.toast(Tone::Neutral, "No recognised encoding layer was found.");
-    } else {
-        app.toast(
-            Tone::Success,
-            format!(
-                "Smart decode peeled {found} {}.",
-                if found == 1 { "layer" } else { "layers" }
-            ),
-        );
-    }
+    app.toast(
+        Tone::Success,
+        format!(
+            "Smart decode peeled {found} {}.",
+            if found == 1 { "layer" } else { "layers" }
+        ),
+    );
 }
 
 fn use_bytes_as_input(app: &mut App, bytes: Vec<u8>) {
@@ -618,9 +641,21 @@ fn use_bytes_as_input(app: &mut App, bytes: Vec<u8>) {
 
 // ---- View ---------------------------------------------------------------------------------
 
-fn button_w(tk: &Tokens, label: &str, icon: bool) -> f32 {
-    let glyph = if icon { tk.icon + space::SM } else { 0.0 };
-    ui::text_w(tk.text.body.size, label) + 2.0 * space::MD + glyph
+/// What a check found, said at its place: a title in `tone`'s ink over one sentence.
+fn verdict(t: &weft::Theme, key: &str, tone: Tone, title: &str, words: String) -> El<App> {
+    col()
+        .key(key)
+        .w_full()
+        .gap(ui::space::XXS)
+        .role(weft::Role::Alert)
+        .child(ui::text::body_strong(t, title).color(ui::tool::tone_ink(t, tone)))
+        .child(
+            ui::text::body(t, words)
+                .color(t.colors.text_muted)
+                .w_full()
+                .wrap(true)
+                .break_words(true),
+        )
 }
 
 fn muted_label(t: &weft::Theme, words: impl Into<String>) -> El<App> {
@@ -633,10 +668,28 @@ fn opener(which: Open) -> impl Fn(&mut App, bool) + 'static {
     move |s: &mut App, open: bool| s.decoder.open = open.then_some(which)
 }
 
-/// The island header's actions (`panes::header_actions`): Decoder's actions sit in its
-/// toolbar and its parts beside what they act on.
-pub fn header_actions(_app: &App, _cx: &Cx) -> Vec<El<App>> {
-    Vec::new()
+/// The island header's tools: Clear steps and Smart decode, on the Pipeline.
+pub fn header_tools(app: &App, _cx: &Cx) -> ui::HeaderTools<App> {
+    let d = &app.decoder;
+    let tools = ui::header_tools("decoder-toolbar");
+    if d.tab != DecoderTab::Pipeline {
+        return tools;
+    }
+    tools
+        .tool(
+            "decoder-clear-steps",
+            "Clear steps",
+            Builtin::Trash,
+            d.steps.is_empty(),
+            |s: &mut App, _| clear_steps(s),
+        )
+        .primary(
+            "decoder-smart",
+            "Smart decode",
+            None,
+            d.input.is_empty(),
+            |s: &mut App, _| run_smart_decode(s),
+        )
 }
 
 /// Load one part of `msg` into this tool and show it (`panes::message::send`): the part's text
@@ -657,13 +710,10 @@ pub fn receive(app: &mut App, act: &mut Act, msg: &Message, part: Part) {
 }
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
-    let width = app.pane_width(cx, Pane::Decoder);
-    let size = Size::of(width);
+    let size = app.pane_size(cx, Pane::Decoder);
     let pane = col().key("decoder-pane").w_full().h_full();
     match app.decoder.tab {
-        DecoderTab::Pipeline => pane
-            .child(toolbar(app, width, cx))
-            .child(pipeline::view(app, size, cx)),
+        DecoderTab::Pipeline => pane.child(pipeline::view(app, size, cx)),
         DecoderTab::Jwt => pane.child(jwt::view(app, size, cx)),
     }
 }
@@ -685,31 +735,6 @@ pub fn select_section(app: &mut App, index: usize) {
         DecoderTab::Pipeline
     };
     app.decoder.open = None;
-}
-
-/// The Pipeline's toolbar: the actions on the whole chain.
-fn toolbar(app: &App, width: f32, cx: &Cx) -> El<App> {
-    let tk = Tokens::of(cx.theme());
-    let d = &app.decoder;
-    let smart_btn = ui::button(cx, "decoder-smart", "Smart decode", Kind::Primary)
-        .icon(Builtin::Search)
-        .on_press(|s: &mut App, _| run_smart_decode(s))
-        .build(cx);
-    let clear_btn = ui::button(cx, "decoder-clear-steps", "Clear steps", Kind::Ghost)
-        .disabled(d.steps.is_empty())
-        .on_press(|s: &mut App, _| clear_steps(s))
-        .build(cx);
-    ui::toolbar("decoder-toolbar", width)
-        .start(Item::new(smart_btn, button_w(&tk, "Smart decode", true)))
-        .end(
-            Item::new(clear_btn, button_w(&tk, "Clear steps", false)).fold(
-                1,
-                MenuOption::new("Clear steps")
-                    .disabled(d.steps.is_empty())
-                    .on_press(|s: &mut App, _| clear_steps(s)),
-            ),
-        )
-        .build(app, cx)
 }
 
 /// The text the shown section edits, for find and replace: the Pipeline's input, or the JWT

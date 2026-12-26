@@ -184,6 +184,9 @@ pub(super) fn pump(app: &mut App) {
 fn stored(app: &mut App, path: &str, text: String) {
     if let Some(d) = app.note.drafts.get_mut(path) {
         d.stored = text;
+        app.note
+            .dates
+            .insert(path.to_string(), crate::host::now_ms());
     }
 }
 

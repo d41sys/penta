@@ -18,7 +18,7 @@ use weft::{Act, Builtin, Cx, El, Role, col};
 use crate::App;
 use crate::panes::Pane;
 use crate::panes::intercept::table::segmented_w;
-use ui::{self, Column, Item, Size, Tokens};
+use ui::{self, Column, Size};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PayloadViewMode {
@@ -272,11 +272,6 @@ pub fn on_event(app: &mut App, _act: &mut Act, ev: &WorkspaceEvent) {
     }
 }
 
-/// The island header's actions (`panes::header_actions`): this pane has none.
-pub fn header_actions(_app: &App, _cx: &Cx) -> Vec<El<App>> {
-    Vec::new()
-}
-
 fn filter_panel(app: &App, cx: &Cx) -> El<App> {
     let f = app.websockets.filter;
     ui::popover_panel(
@@ -422,52 +417,46 @@ fn columns_panel(app: &App, cx: &Cx) -> El<App> {
     .build(cx)
 }
 
-fn toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
+/// The island header's tools: the stream kind, search, Filter and Table settings for frames,
+/// and More.
+pub fn header_actions(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     let t = cx.theme();
-    let tk = Tokens::of(t);
     let s = &app.websockets;
     let ws = s.mode == Mode::WebSocket;
-    let compact = Size::of(width) == Size::Compact;
-    let modes_w = if compact {
+    let size = Size::of(app.pane_width(cx, Pane::WebSockets));
+    let modes_w = if size == Size::Compact {
         ui::control_w(t, MODES[0], true)
     } else {
         segmented_w(t, &MODES)
     };
-    let search_w =
-        (width - 2.0 * tk.inset - modes_w - 3.0 * tk.control_h - 4.0 * tk.gap).clamp(160.0, 320.0);
-    let search = ui::field(cx, "websockets-search", "Search payloads", &s.search)
-        .placeholder(if ws {
-            "Search frame payloads"
-        } else {
-            "Search events"
-        })
-        .on_change(|s: &mut App, _, v: String| s.websockets.search = v)
-        .build(cx)
-        .w(search_w);
     let mode = ui::segmented("websockets-mode", "Stream kind", MODES)
+        .chrome()
         .selected(Some(s.mode as usize))
         .on_select(|s: &mut App, _, i| {
             s.websockets.mode = if i == 1 { Mode::Sse } else { Mode::WebSocket };
             s.websockets.mode_open = false;
         })
-        .fold(Size::of(width), s.mode_open, |s: &mut App, open| {
+        .fold(size, s.mode_open, |s: &mut App, open| {
             s.websockets.mode_open = open
         })
         .build(cx);
-    let mut bar = ui::toolbar("websockets-toolbar", width)
-        .start(Item::new(search, search_w))
-        .end(Item::new(mode, modes_w));
+    let mut bar = ui::header_tools("websockets-toolbar")
+        .control(mode, modes_w)
+        .search(
+            "websockets-search",
+            if ws { "Search frames" } else { "Search events" },
+            &s.search,
+            |s: &mut App, v| s.websockets.search = v,
+        );
     if ws {
         bar = bar
             .filter(
-                cx,
                 "websockets-filter",
                 s.filter.active(),
                 |s: &mut App, open| s.websockets.filter_open = open,
                 s.filter_open.then(|| filter_panel(app, cx)),
             )
             .table_settings(
-                cx,
                 "websockets-columns",
                 |s: &mut App, open| s.websockets.columns_open = open,
                 s.columns_open.then(|| columns_panel(app, cx)),
@@ -493,7 +482,6 @@ fn toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
                 }
             }),
     )
-    .build(app, cx)
 }
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
@@ -503,7 +491,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
     let body = match s.mode {
         Mode::Sse => sse::view(app, cx, size),
         Mode::WebSocket => {
-            let height = app.below_toolbar(cx, Pane::WebSockets);
+            let height = app.body_box(cx, Pane::WebSockets).1;
             // The tables take the whole body until a frame (or Resend, or Security) is chosen.
             if s.history.open {
                 let split = ui::split(
@@ -531,7 +519,6 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         .key("websockets-pane")
         .w_full()
         .h_full()
-        .child(toolbar(app, cx, width))
         .child(
             col()
                 .key(match s.mode {

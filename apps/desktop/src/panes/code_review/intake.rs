@@ -156,7 +156,10 @@ pub(super) fn run_triage_queue_action(app: &mut App) {
             app.code_review.triage_error = None;
             app.toast(
                 Tone::Success,
-                format!("Built triage queue: {count} item(s), {kev_count} CISA KEV."),
+                format!(
+                    "Built triage queue: {}, {kev_count} CISA KEV.",
+                    ui::count_label(count, "item", "items")
+                ),
             );
         }
         Err(err) => {
@@ -186,18 +189,26 @@ fn queue_copies(queue: &[TriageQueueEntry]) -> (String, String) {
     )
 }
 
-pub(super) fn triage_toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
+/// The header's tools: the intake format, the samples and copies, and Build triage queue.
+pub(super) fn header_tools(
+    app: &App,
+    cx: &Cx,
+    tools: ui::HeaderTools<App>,
+) -> ui::HeaderTools<App> {
     let st = &app.code_review;
+    let width = ui::tool::select_w(cx.theme(), &TRIAGE_SOURCE_OPTIONS, 180.0);
     let source = ui::select("code-review-triage-source", "Intake format")
         .options(TRIAGE_SOURCE_OPTIONS)
         .selected(Some(st.triage_source_idx))
         .open(st.triage_source_open)
         .on_open(|s: &mut App, open| s.code_review.triage_source_open = open)
         .on_choose(|s, idx| s.code_review.triage_source_idx = idx)
+        .max_w(width)
+        .chrome()
         .build(cx);
     let (markdown, csv) = queue_copies(&st.triage_queue);
-    ui::toolbar("code-review-toolbar", pane_w)
-        .start(Item::new(source, 160.0))
+    tools
+        .control(source, width)
         .more(
             MenuOption::new("Load HackerOne sample")
                 .on_press(|s: &mut App, _| load_triage_sample(s, SAMPLE_HACKERONE_JSON)),
@@ -227,7 +238,13 @@ pub(super) fn triage_toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
                     s.toast(Tone::Success, "Copied the triage queue as CSV.");
                 }),
         )
-        .build(app, cx)
+        .primary(
+            "code-review-build-triage",
+            "Build triage queue",
+            Some(Builtin::Play),
+            false,
+            |s: &mut App, _| run_triage_queue_action(s),
+        )
 }
 
 pub(super) const TRIAGE_COLS: [grid::Col<'static>; 5] = [

@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use weft::{
     Act, Align, Builtin, Cx, DragEvent, DragPhase, El, Family, Mods, Point, Role, ScrollState,
-    WheelEvent, col, list, rich, row, span,
+    WheelEvent, col, el, list, rich, row, span,
 };
 
 use super::Of;
@@ -381,7 +381,7 @@ fn cursor_y(items: &[Item], abs: u64, paint: &Paint) -> f32 {
 /// for a 32 px button with 4 px either side, so the buttons never touch the hairline.
 const BAR_H: f32 = 41.0;
 /// The height of a fold placeholder and of a refusal's line (it grows with its words).
-const FURNITURE_H: f32 = BAR_H;
+const FURNITURE_H: f32 = BAR_H + 7.0;
 
 /// A row of the screen or the scrollback.
 #[allow(clippy::too_many_arguments)]
@@ -429,7 +429,20 @@ fn prompt_glyph(tab: &TerminalTab, abs: u64) -> Option<(char, Ink)> {
     let block = tab.screen.blocks().at(abs)?;
     (block.input.map(|(r, _)| r) == Some(abs)).then(|| {
         let failed = block.prompt.as_ref().is_some_and(|p| p.status != 0);
-        ('\u{276F}', Ink::Index(if failed { 1 } else { 2 }))
+        // The status a prompt carries after a refused line says nothing about a command: no
+        // colour claims it does.
+        let list = tab.screen.blocks().list();
+        let after_refusal = list
+            .iter()
+            .position(|b| b.id == block.id)
+            .and_then(|i| list.get(i.checked_sub(1)?))
+            .is_some_and(|b| b.refused.is_some());
+        let ink = if after_refusal {
+            Ink::Default
+        } else {
+            Ink::Index(if failed { 1 } else { 2 })
+        };
+        ('\u{276F}', ink)
     })
 }
 
@@ -482,6 +495,7 @@ fn status_chip(cx: &Cx, paint: &Paint, b: &Block, key: &str) -> El<App> {
 /// The actions on a block, shown while its row is reached: fold, copy the command, copy the
 /// output, run it again.
 fn block_actions(cx: &Cx, of: Of, tab: &TerminalTab, b: &Block) -> El<App> {
+    let tk = Tokens::of(cx.theme());
     let sid = tab.id.clone();
     let id = b.id;
     let button = |key: &str, label: &str, icon: Builtin, f: fn(&mut App, &mut Act, &str, u64)| {
@@ -495,6 +509,9 @@ fn block_actions(cx: &Cx, of: Of, tab: &TerminalTab, b: &Block) -> El<App> {
         .on_press(move |app: &mut App, act: &mut Act| f(app, act, &sid, id))
         .build(cx)
     };
+    // Each action keeps its place, taken or not, so the status before them stands in one
+    // column down the console.
+    let gap = || el().size(tk.control_h, tk.control_h).shrink(0.0);
     let mut actions = row().gap(space::XS).align(Align::Center).shrink(0.0);
     if b.can_fold() || b.folded {
         actions = actions.child(button(
@@ -511,6 +528,8 @@ fn block_actions(cx: &Cx, of: Of, tab: &TerminalTab, b: &Block) -> El<App> {
             },
             actions::toggle_fold,
         ));
+    } else {
+        actions = actions.child(gap());
     }
     if b.finished() || b.running() {
         actions = actions.child(button(
@@ -519,6 +538,8 @@ fn block_actions(cx: &Cx, of: Of, tab: &TerminalTab, b: &Block) -> El<App> {
             Builtin::Copy,
             actions::copy_command,
         ));
+    } else {
+        actions = actions.child(gap());
     }
     if b.finished() && b.output_rows() > 0 {
         actions = actions.child(button(
@@ -527,6 +548,8 @@ fn block_actions(cx: &Cx, of: Of, tab: &TerminalTab, b: &Block) -> El<App> {
             Builtin::Clipboard,
             actions::copy_output,
         ));
+    } else {
+        actions = actions.child(gap());
     }
     if b.finished() {
         actions = actions.child(button(
@@ -535,6 +558,8 @@ fn block_actions(cx: &Cx, of: Of, tab: &TerminalTab, b: &Block) -> El<App> {
             Builtin::RotateCcw,
             actions::rerun,
         ));
+    } else {
+        actions = actions.child(gap());
     }
     actions.show_on_hover()
 }
@@ -610,8 +635,35 @@ fn bar_row(
         }
     }
     bar = bar.child(row().grow(1.0).min_w(0.0));
+    if b.refused.is_some() {
+        bar = bar.child(
+            row()
+                .key(of.key(&format!("terminal-block-{id}-status")))
+                .gap(tk.gap)
+                .align(Align::Center)
+                .shrink(0.0)
+                .child(
+                    weft::icon(Builtin::CircleX)
+                        .size(paint.size)
+                        .color(t.colors.danger)
+                        .el(),
+                )
+                .child(
+                    rich([span(cx.text("terminal.refused").to_string()).color(t.colors.danger)])
+                        .family(Family::Mono)
+                        .font_size(paint.size)
+                        .line_height(paint.line_h)
+                        .max_lines(1),
+                ),
+        );
+        // It has no actions: their room stays empty, so its status stands with the others'.
+        bar = bar.child(
+            el().size(4.0 * tk.control_h + 3.0 * space::XS, tk.control_h)
+                .shrink(0.0),
+        );
+    }
     // A shell that ended mid-command is not running it.
-    if b.finished() || (b.running() && tab.life == super::Life::Running) {
+    else if b.finished() || (b.running() && tab.life == super::Life::Running) {
         bar = bar.child(status_chip(
             cx,
             paint,
@@ -699,6 +751,7 @@ fn folded_row(cx: &Cx, tab: &TerminalTab, id: u64, key: String) -> El<App> {
         |sid: String| move |app: &mut App, act: &mut Act| actions::toggle_fold(app, act, &sid, id);
     row()
         .w_full()
+        .h(FURNITURE_H)
         .align(Align::Center)
         .on_press_with(show(sid.clone()))
         .child(
@@ -714,6 +767,21 @@ fn folded_row(cx: &Cx, tab: &TerminalTab, id: u64, key: String) -> El<App> {
         )
 }
 
+/// A refusal's reason as the console says it: without the words the line over it already
+/// has, and without the marks around a program's name.
+fn plain_reason(reason: &str) -> String {
+    let said = reason
+        .strip_prefix("Blocked by policy: ")
+        .unwrap_or(reason)
+        .replace(" is forbidden by policy", " is not allowed")
+        .replace('`', "");
+    let mut chars = said.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => said,
+    }
+}
+
 /// Why a command line did not run: it was refused and never reached the shell.
 fn refusal_row(cx: &Cx, of: Of, tab: &TerminalTab, paint: &Paint, id: u64, key: String) -> El<App> {
     let t = cx.theme();
@@ -721,10 +789,17 @@ fn refusal_row(cx: &Cx, of: Of, tab: &TerminalTab, paint: &Paint, id: u64, key: 
     let Some(why) = tab.screen.blocks().get(id).and_then(|b| b.refused.as_ref()) else {
         return row().h(BAR_H);
     };
+    let reason = plain_reason(&why.reason);
+    let mono = |words: String, color| {
+        rich([span(words).color(color)])
+            .family(Family::Mono)
+            .font_size(paint.size)
+            .line_height(paint.line_h)
+    };
     row()
         .key(key)
         .role(Role::Alert)
-        .label(format!("Not run: {}", why.reason))
+        .label(format!("Not run: {}. {reason}", why.command))
         .w_full()
         .min_h(BAR_H)
         .gap(tk.gap)
@@ -740,6 +815,10 @@ fn refusal_row(cx: &Cx, of: Of, tab: &TerminalTab, paint: &Paint, id: u64, key: 
                 .key(of.key(&format!("terminal-block-{id}-refused-text")))
                 .grow(1.0)
                 .min_w(0.0)
+                .child(mono(
+                    format!("\u{276F} {}", why.command),
+                    t.colors.text_body,
+                ))
                 .child(
                     rich([span("Not run. Penta's check refused this command.")
                         .color(t.colors.danger)
@@ -748,12 +827,7 @@ fn refusal_row(cx: &Cx, of: Of, tab: &TerminalTab, paint: &Paint, id: u64, key: 
                     .font_size(paint.size)
                     .line_height(paint.line_h),
                 )
-                .child(
-                    rich([span(why.reason.clone()).color(t.colors.text_muted)])
-                        .family(Family::Mono)
-                        .font_size(paint.size)
-                        .line_height(paint.line_h),
-                ),
+                .child(mono(reason, t.colors.text_muted)),
         )
 }
 

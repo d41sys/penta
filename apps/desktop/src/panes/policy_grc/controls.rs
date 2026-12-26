@@ -13,8 +13,8 @@ use super::model::{self, Load};
 use super::{PANE, evidence};
 use crate::App;
 use ui::listing::{self, Grid};
-use ui::tool::{select_w, tone_ink};
-use ui::{self, FadeScroll, Item, Kind, Size, Tokens, form, grid, space, text as role, text_w};
+use ui::tool::tone_ink;
+use ui::{self, FadeScroll, Kind, Size, Tokens, form, space, text as role};
 
 pub(super) const GRID_KEY: &str = "policy-grc-controls-grid";
 
@@ -27,20 +27,17 @@ pub(super) fn status_tone(s: ImplStatus) -> Tone {
     }
 }
 
-const COLS: [grid::Col<'static>; 4] = [
-    grid::Col::text("ID", 100.0),
-    grid::Col::fill("Title", 160.0),
-    grid::Col::text("Status", 124.0).drops(2),
-    grid::Col::num("Evidence", 84.0).drops(1),
-];
-
 fn framework_names(entries: &[Entry]) -> Vec<&str> {
     entries.iter().map(|e| e.name.as_str()).collect()
 }
 
-fn toolbar(app: &App, cx: &Cx, width: f32, shown: Option<usize>) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
+/// The header's tools: the framework, the family and status filter, the search, the count and
+/// Import.
+pub(super) fn header_tools(
+    app: &App,
+    cx: &Cx,
+    tools: ui::HeaderTools<App>,
+) -> ui::HeaderTools<App> {
     let st = &app.policy_grc;
     let names = framework_names(&st.entries);
     let chosen = st
@@ -56,19 +53,56 @@ fn toolbar(app: &App, cx: &Cx, width: f32, shown: Option<usize>) -> El<App> {
             if let Some(id) = s.policy_grc.entries.get(i).map(|e| e.id.clone()) {
                 model::choose_framework(s, &id);
             }
-        })
-        .max_w(220.0)
-        .build(cx);
-    let mut bar = ui::toolbar("policy-grc-controls-bar", width)
-        .start(Item::new(framework, select_w(t, &names, 220.0).max(150.0)));
-    let import = MenuOption::new("Import catalogue…")
-        .icon(Builtin::Plus)
-        .on_press(|s: &mut App, _| open_import(s));
+        });
+    let w = ui::tool::select_w(cx.theme(), &names, 220.0);
+    let framework = framework.max_w(w).chrome().build(cx);
+    let mut tools = tools.control(framework, w).tool(
+        "policy-grc-import",
+        "Import catalogue",
+        Builtin::Plus,
+        false,
+        |s: &mut App, _| open_import(s),
+    );
     let Some(open) = &st.open else {
-        return bar.more(import).build(app, cx);
+        return tools;
     };
+    if let Some(listing) = st.controls_listing() {
+        let n = listing.len();
+        tools = tools.count(if n == open.cat.controls.len() {
+            ui::count_label(n, "control", "controls")
+        } else {
+            format!("{n} of {}", open.cat.controls.len())
+        });
+    }
+    tools
+        .search(
+            "policy-grc-search",
+            "Search controls",
+            &st.query,
+            |s: &mut App, v| s.policy_grc.query = v,
+        )
+        .filter(
+            "policy-grc-filter",
+            usize::from(st.family.is_some()) + usize::from(st.status.is_some()),
+            set_filters_open,
+            st.filters_open.then(|| filter_panel(app, cx)),
+        )
+        .more(MenuOption::new("Save as drift baseline").on_press(|s: &mut App, _| save_baseline(s)))
+}
+
+fn set_filters_open(app: &mut App, on: bool) {
+    let st = &mut app.policy_grc;
+    st.filters_open = on;
+    st.family_open = false;
+    st.status_open = false;
+}
+
+/// The family and status the list is limited to.
+fn filter_panel(app: &App, cx: &Cx) -> El<App> {
+    let st = &app.policy_grc;
+    let families = st.open.as_ref().map(|o| o.cat.families.as_slice());
     let family_labels: Vec<&str> = std::iter::once("All families")
-        .chain(open.cat.families.iter().map(String::as_str))
+        .chain(families.unwrap_or_default().iter().map(String::as_str))
         .collect();
     let family = ui::select("policy-grc-family", "Family")
         .options(family_labels.iter().copied())
@@ -76,7 +110,6 @@ fn toolbar(app: &App, cx: &Cx, width: f32, shown: Option<usize>) -> El<App> {
         .open(st.family_open)
         .on_open(|s: &mut App, o| s.policy_grc.family_open = o)
         .on_choose(|s: &mut App, i| s.policy_grc.family = i.checked_sub(1))
-        .max_w(200.0)
         .build(cx);
     let status_labels: Vec<&str> = std::iter::once("All statuses")
         .chain(ImplStatus::ALL.map(ImplStatus::label))
@@ -96,56 +129,30 @@ fn toolbar(app: &App, cx: &Cx, width: f32, shown: Option<usize>) -> El<App> {
                 .checked_sub(1)
                 .and_then(|p| ImplStatus::ALL.get(p).copied());
         })
-        .max_w(160.0)
         .build(cx);
-    let two_rows = super::two_rows(width);
-    let search_w = (width * 0.2).clamp(140.0, 240.0);
-    let search = ui::field(cx, "policy-grc-search", "Search controls", st.query.clone())
-        .placeholder("Search id or title…")
-        .on_change(|s: &mut App, _, v| s.policy_grc.query = v)
-        .build(cx);
-    let family = Item::new(family, select_w(t, &family_labels, 200.0));
-    let status = Item::new(status, select_w(t, &status_labels, 160.0));
-    let count = shown.map(|n| {
-        let words = if n == open.cat.controls.len() {
-            ui::count_label(n, "control", "controls")
-        } else {
-            format!("{n} of {}", open.cat.controls.len())
-        };
-        let w = text_w(tk.text.label.size, &words) + space::XS;
-        Item::new(
-            role::label(t, words.clone())
-                .key("policy-grc-count")
-                .tabular_nums(),
-            w,
+    ui::popover_panel("policy-grc-filter-panel", "policy-grc-filter", "Filter")
+        .width(320.0)
+        .child(form::field(
+            cx,
+            "policy-grc-family-field",
+            "Family",
+            family.w_full(),
+        ))
+        .child(form::field(
+            cx,
+            "policy-grc-status-field",
+            "Status",
+            status.w_full(),
+        ))
+        .on_reset(
+            st.family.is_some() || st.status.is_some(),
+            |s: &mut App, _| {
+                s.policy_grc.family = None;
+                s.policy_grc.status = None;
+            },
         )
-        .fold_info(1, words)
-    });
-    let baseline =
-        MenuOption::new("Save as drift baseline").on_press(|s: &mut App, _| save_baseline(s));
-    if two_rows {
-        let mut filters = ui::toolbar("policy-grc-filter-bar", width)
-            .start(family)
-            .start(status);
-        if let Some(count) = count {
-            filters = filters.end(count);
-        }
-        let filters = filters.build(app, cx);
-        let top = bar
-            .start(Item::fill(search, 120.0))
-            .more(baseline)
-            .more(import)
-            .build(app, cx);
-        return col().w_full().child(top).child(filters);
-    }
-    bar = bar
-        .start(family)
-        .start(status)
-        .start(Item::new(search.w(search_w), search_w));
-    if let Some(count) = count {
-        bar = bar.end(count);
-    }
-    bar.more(baseline).more(import).build(app, cx)
+        .on_close(|s: &mut App, _| set_filters_open(s, false))
+        .build(cx)
 }
 
 pub(super) fn open_import(app: &mut App) {
@@ -185,7 +192,6 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         Load::Ready => {}
     }
     let listing = st.controls_listing();
-    let bar = toolbar(app, cx, width, listing.as_ref().map(|l| l.len()));
     let body = if st.opening {
         ui::loading_state(cx, "policy-grc-opening", "Opening the framework…")
     } else if let Some(listing) = listing {
@@ -196,7 +202,7 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
             "policy-grc-no-framework",
             "No framework chosen",
             Some(
-                "Choose a framework in the toolbar to record what is in place for each control, or import a licensed catalogue.",
+                "Choose a framework in the header to record what is in place for each control, or import a licensed catalogue.",
             ),
             Some(
                 ui::button(
@@ -211,7 +217,7 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
             ),
         )
     };
-    let mut root = col().w_full().h_full().child(bar).child(body);
+    let mut root = col().w_full().h_full().child(body);
     if st.import.is_some() {
         root = root.children(import_dialog(app, cx));
     }
@@ -225,42 +231,34 @@ fn master(
     width: f32,
     listing: Rc<ui::Held<listing::Listing<usize>>>,
 ) -> El<App> {
-    let t = cx.theme();
     let st = &app.policy_grc;
-    let split = ui::split(
+    let split = ui::master_detail(
         "policy-grc-controls-split",
         "Resize the list and the detail",
         &st.controls_split,
-        (
-            width,
-            app.below_toolbar(cx, PANE) - super::extra_bar_h(cx, width),
-        ),
+        (width, app.body_box(cx, PANE).1),
+    );
+    let _ = size;
+    split.build(
+        cx,
+        list_body(app, cx, listing),
+        detail(app, cx).w_full().h_full(),
+        |s: &mut App| &mut s.policy_grc.controls_split,
     )
-    .master(size);
-    let layout = split.layout();
-    let list = ui::part("policy-grc-controls-list")
-        .body([list_body(app, cx, layout.first.0, listing)])
-        .build(t);
-    let detail = detail(app, cx);
-    split
-        .build(cx, list, detail, |s: &mut App| {
-            &mut s.policy_grc.controls_split
-        })
-        .grow(1.0)
-        .h(0.0)
 }
 
-fn list_body(
-    app: &App,
-    cx: &Cx,
-    width: f32,
-    listing: Rc<ui::Held<listing::Listing<usize>>>,
-) -> El<App> {
+/// A control's two lines with their room.
+const CONTROL_ROW_H: f32 = 42.0;
+
+fn list_body(app: &App, cx: &Cx, listing: Rc<ui::Held<listing::Listing<usize>>>) -> El<App> {
     let st = &app.policy_grc;
-    let head: listing::HeadFn<App> = Rc::new(move |_: &App, cx: &Cx| {
-        grid::Table::new(&grid::Ink::of(cx.theme()), &COLS)
-            .fit(width)
-            .head()
+    let head: listing::HeadFn<App> = Rc::new(|app: &App, cx: &Cx| {
+        let name = app
+            .policy_grc
+            .open
+            .as_ref()
+            .map_or("Controls", |o| o.cat.name.as_str());
+        ui::rail_head(cx, "policy-grc-controls-head", name, std::iter::empty())
     });
     if listing.is_empty() {
         return col()
@@ -279,7 +277,6 @@ fn list_body(
         let listing = Rc::clone(&listing);
         Rc::new(move |app: &App, cx: &Cx, r: usize| {
             let t = cx.theme();
-            let ink = grid::Ink::of(t);
             let (Some(open), Some(&at)) = (app.policy_grc.open.as_ref(), listing.rows.get(r))
             else {
                 return el();
@@ -290,48 +287,45 @@ fn list_body(
             let status = open.posture.status_of(&c.id);
             let links = open.posture.get(&c.id).map_or(0, |s| s.evidence.len());
             let chosen = app.policy_grc.selected.as_deref() == Some(c.id.as_str());
-            let cells = vec![
-                Some(grid::mono(&ink, c.id.as_str(), ink.body)),
-                Some(grid::words(&ink, c.title.as_str(), ink.body)),
-                Some(grid::words(
-                    &ink,
-                    status.label(),
-                    tone_ink(t, status_tone(status)),
-                )),
-                Some(grid::figure(
-                    &ink,
-                    if links == 0 {
-                        "-".to_string()
-                    } else {
-                        links.to_string()
-                    },
-                )),
-            ];
             let id = c.id.clone();
-            grid::Table::new(&ink, &COLS)
-                .fit(width)
-                .row(chosen, cells)
-                .cursor(weft::Cursor::Pointer)
-                .on_press_with(move |app: &mut App, act: &mut Act| {
-                    act.focus(GRID_KEY);
-                    model::select_control(app, id.clone());
-                })
+            let mut item = ui::rail_row(
+                format!("policy-grc-control-{}", c.id),
+                format!("{} {}", c.id, c.title),
+            )
+            .detail(status.label())
+            .lead(
+                el().size(8.0, 8.0)
+                    .shrink(0.0)
+                    .radius(4.0)
+                    .fill(tone_ink(t, status_tone(status))),
+            )
+            .selected(chosen)
+            .on_press(move |app: &mut App, act: &mut Act| {
+                act.focus(GRID_KEY);
+                model::select_control(app, id.clone());
+            });
+            if links > 0 {
+                item = item.trail(role::label(t, ui::count_label(links, "link", "links")));
+            }
+            item.edge_to_edge().build(cx)
         })
     };
-    listing::grid(
+    listing::grid_on(
         cx,
         Grid {
             key: GRID_KEY,
             row_key: "policy-grc-control-",
             label: "Controls",
             listing,
-            columns: COLS.len(),
+            columns: 1,
             head,
             row,
             chosen: st.selected.clone(),
             choose: model::select_control,
             space: None,
         },
+        ui::Surface::Rail,
+        CONTROL_ROW_H,
     )
 }
 
@@ -607,7 +601,7 @@ pub(super) fn import_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
         .field(
             role::body(
                 t,
-                "Choose, or type the absolute path of, an OSCAL catalog (JSON) or a CSV file with id, title and family columns. This is how a licensed catalogue such as SCF or CIS comes in: Penta bundles none of them.",
+                "Choose, or type the absolute path of, an OSCAL catalog (JSON) or a CSV file with ID, title and family columns. This is how a licensed catalogue such as SCF or CIS comes in: Penta bundles none of them.",
             )
             .w_full(),
         )

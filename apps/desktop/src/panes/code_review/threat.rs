@@ -216,9 +216,10 @@ pub(super) fn load_arch_sample(app: &mut App, sample: &str) {
     run_threat_model_action(app);
 }
 
-pub(super) fn threat_toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
+/// The header's tools: the samples and copies, the threat count and Generate.
+pub(super) fn header_tools(app: &App, tools: ui::HeaderTools<App>) -> ui::HeaderTools<App> {
     let st = &app.code_review;
-    let mut bar = ui::toolbar("code-review-toolbar", pane_w)
+    let mut tools = tools
         .more(
             MenuOption::new("Load AI and web sample")
                 .on_press(|s: &mut App, _| load_arch_sample(s, SAMPLE_ARCH_AI_JSON)),
@@ -234,9 +235,8 @@ pub(super) fn threat_toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
             report.stride_checklist.len(),
             report.atlas_checklist.len()
         );
-        let w = ui::text_w(Tokens::of(cx.theme()).text.caption.size, &summary);
-        bar = bar
-            .start(Item::new(ui::text::caption(cx.theme(), summary), w))
+        tools = tools
+            .count(summary)
             .more(MenuOption::separator())
             .more(
                 MenuOption::new("Copy Mermaid diagram")
@@ -255,13 +255,19 @@ pub(super) fn threat_toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
                     }),
             );
     }
-    bar.build(app, cx)
+    tools.primary(
+        "code-review-generate-threat-model",
+        "Generate",
+        Some(Builtin::Shield),
+        false,
+        |s: &mut App, _| run_threat_model_action(s),
+    )
 }
 
 pub(super) const THREAT_COLS: [grid::Col<'static>; 4] = [
     grid::Col::text("Threat", 120.0),
     grid::Col::text("Severity", 88.0),
-    grid::Col::text("Target", 120.0),
+    grid::Col::text("Target", 120.0).drops(1),
     grid::Col::fill("Title", 140.0),
 ];
 
@@ -442,16 +448,16 @@ pub(super) fn threat_parts(app: &App, cx: &Cx) -> (El<App>, Option<El<App>>) {
         Some(ThreatRow::Atlas(i)) => report.atlas_checklist.get(i).map(|item| {
             (
                 format!("{}: {}", item.technique_name, item.title),
-                item.rationale.as_str(),
-                item.mitigation.as_str(),
+                item.rationale.clone(),
+                item.mitigation.clone(),
                 false,
             )
         }),
         Some(ThreatRow::Stride(i)) => report.stride_checklist.get(i).map(|item| {
             (
                 item.title.clone(),
-                item.rationale.as_str(),
-                item.mitigation.as_str(),
+                item.rationale.clone(),
+                item.mitigation.clone(),
                 item.crosses_trust_boundary,
             )
         }),

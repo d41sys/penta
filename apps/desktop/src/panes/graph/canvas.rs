@@ -391,7 +391,7 @@ pub fn canvas(app: &App, cx: &Cx, c: Canvas<'_>) -> El<App> {
     }
     canvas
         .child(stage)
-        .child(legend(cx, &c))
+        .child(legend(app, cx, &c))
         .child(hud(cx, &c, pct, content, view))
 }
 
@@ -458,9 +458,10 @@ fn swatch(t: &weft::Theme, style: usize) -> El<App> {
     }
 }
 
-/// The legend over the canvas's top left, collapsible: the groups of node and the kinds of
-/// edge that are drawn, in the marks and lines they are drawn with.
-fn legend(cx: &Cx, c: &Canvas<'_>) -> El<App> {
+/// The legend over the canvas's top left, collapsible: the groups of node in the graph, in the
+/// marks they are drawn with (a press hides or shows the group), and the kinds of edge drawn,
+/// in their lines.
+fn legend(app: &App, cx: &Cx, c: &Canvas<'_>) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let key = c.key;
@@ -488,46 +489,63 @@ fn legend(cx: &Cx, c: &Canvas<'_>) -> El<App> {
     if !open {
         return panel.child(toggle);
     }
-    let mut panel = panel
-        .pad(space::XXS)
-        .gap(space::XS)
-        .fill(t.colors.raised)
-        .border(1.0, t.colors.line)
-        .radius(tk.radius.control)
-        .child(toggle);
-    let mut body = col().pad_xy(space::SM, space::XS).gap(space::XS);
-    body = body.child(role::caption(t, "Nodes").color(t.colors.text_muted));
-    for &g in &c.scene.groups {
+    let mut body = col().pad_xy(space::XS, space::XS).gap(space::XXS);
+    for (g, on) in app.graph.legend_groups() {
         let group = &c.groups[g];
-        body = body.child(
-            row()
-                .key(format!("{key}-legend-node-{g}"))
-                .gap(space::SM)
-                .align(Align::Center)
-                .child(marker(t, group))
-                .child(role::label(t, group.name)),
-        );
+        let mut line = row()
+            .key(format!("{key}-legend-node-{g}"))
+            .role(Role::Button)
+            .label(if on {
+                format!("Hide {}", group.name)
+            } else {
+                format!("Show {}", group.name)
+            })
+            .selected(on)
+            .h(tk.row_h)
+            .pad_xy(space::SM, 0.0)
+            .gap(space::SM)
+            .align(Align::Center)
+            .radius(tk.radius.control)
+            .hover_fill(color::hover(t))
+            .cursor(Cursor::Pointer)
+            .focusable()
+            .focus_ring(t.colors.focus_ring)
+            .on_press_with(move |app: &mut App, _| {
+                app.graph.toggle_group(g);
+                super::rebuild(app);
+            })
+            .child(marker(t, group))
+            .child(role::label(t, group.name));
+        if !on {
+            line = line.opacity(0.4);
+        }
+        body = body.child(line);
     }
     if !c.scene.kinds.is_empty() {
-        body = body.child(
-            role::caption(t, "Edges")
-                .color(t.colors.text_muted)
-                .margin_edges(weft::Edges {
-                    top: space::XS,
-                    ..weft::Edges::default()
-                }),
-        );
+        body = body.child(ui::divider(t).margin_edges(weft::Edges {
+            top: space::XXS,
+            bottom: space::XXS,
+            ..weft::Edges::default()
+        }));
         for (i, kind) in c.scene.kinds.iter().enumerate() {
             body = body.child(
                 row()
                     .key(format!("{key}-legend-edge-{i}"))
+                    .h(tk.row_h)
+                    .pad_xy(space::SM, 0.0)
                     .gap(space::SM)
                     .align(Align::Center)
                     .child(swatch(t, kind.style))
-                    .child(role::label(t, kind.label.clone())),
+                    .child(role::label(t, kind.label.clone()).color(t.colors.text_muted)),
             );
         }
     }
-    panel = panel.child(body);
     panel
+        .pad(space::XXS)
+        .gap(space::XXS)
+        .fill(t.colors.raised)
+        .border(1.0, t.colors.line)
+        .radius(tk.radius.control)
+        .child(toggle)
+        .child(body)
 }

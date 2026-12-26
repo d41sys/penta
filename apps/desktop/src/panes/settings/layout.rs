@@ -9,7 +9,7 @@ use crate::App;
 use crate::host::now_ms;
 use crate::shell::layout_state::{
     DIM_STRENGTH_RANGE, GROUP, LayoutPrefs, NewPanePlacement, PANE_PADDING_RANGE, PRESETS_GROUP,
-    SIDE_TAB_WIDTH_RANGE, StatusBarStyle, default_status_segments,
+    SIDE_TAB_WIDTH_RANGE, StatusBarStyle, StatusSegmentKind, default_status_segments,
 };
 use settings_ui::page::{self, Group, Named, Row, Stepper, nudge};
 use ui::{self, Kind, Size, Tokens, space};
@@ -347,7 +347,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
     let seg_len = p.status_segments.len();
     for (idx, seg) in p.status_segments.iter().enumerate() {
         let kind_id = seg.kind.id();
-        let controls = row()
+        let mut controls = row()
             .gap(space::XS)
             .align(Align::Center)
             .child(
@@ -375,8 +375,10 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                     s.scope.layout.prefs.move_segment(idx, 1);
                 })
                 .build(cx),
-            )
-            .child(
+            );
+        let proxy = seg.kind == StatusSegmentKind::ProxyState;
+        if !proxy {
+            controls = controls.child(
                 ui::switch(format!("settings-seg-on-{kind_id}"), seg.kind.label())
                     .hide_label()
                     .on(seg.enabled)
@@ -387,10 +389,15 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                     })
                     .build(cx),
             );
+        }
         status_rows.push(Row::inline(
             cx,
             &format!("settings-row-seg-{kind_id}"),
-            seg.kind.label(),
+            if proxy {
+                cx.text("settings.layout.proxy_state_order")
+            } else {
+                seg.kind.label()
+            },
             cx.format(
                 "settings.layout.position_in_status_bar",
                 &[("idx", &(idx + 1))],
@@ -461,10 +468,24 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             &format!("settings-row-layout-preset-{idx}"),
             &preset.name,
             cx.format(
-                "settings.layout.tab_s_parked_pane_s_2",
+                "settings.layout.preset_counts",
                 &[
-                    ("tab_count", &tab_count),
-                    ("len", &(preset.parked_panes.len())),
+                    (
+                        "tabs",
+                        &cx.plural(
+                            "shell.palette.tab_count",
+                            tab_count as f64,
+                            &[("count", &tab_count)],
+                        ),
+                    ),
+                    (
+                        "parked",
+                        &cx.plural(
+                            "settings.layout.parked_count",
+                            preset.parked_panes.len() as f64,
+                            &[("count", &(preset.parked_panes.len()))],
+                        ),
+                    ),
                 ],
             ),
             row()
@@ -583,14 +604,15 @@ pub(super) fn dirty(app: &App) -> bool {
 }
 
 /// Puts the draft back at the defaults; Save keeps them.
-pub(super) fn reset_button(app: &App, cx: &Cx) -> El<App> {
-    ui::button(
-        cx,
-        "settings-layout-reset",
-        cx.text("settings.layout.reset_layout"),
-        Kind::Quiet,
-    )
-    .disabled(app.scope.layout.prefs == LayoutPrefs::default())
-    .on_press(|s: &mut App, _| s.scope.layout.prefs = LayoutPrefs::default())
-    .build(cx)
+pub(super) fn reset_button(app: &App, cx: &Cx) -> Option<El<App>> {
+    (app.scope.layout.prefs != LayoutPrefs::default()).then(|| {
+        ui::button(
+            cx,
+            "settings-layout-reset",
+            cx.text("settings.layout.reset_layout"),
+            Kind::Quiet,
+        )
+        .on_press(|s: &mut App, _| s.scope.layout.prefs = LayoutPrefs::default())
+        .build(cx)
+    })
 }

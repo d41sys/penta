@@ -252,7 +252,7 @@ impl Pane {
             Pane::History => "HTTP History",
             Pane::Intercept => "Intercept",
             Pane::Repeater => "Repeater",
-            Pane::SiteMap => "Site Map",
+            Pane::SiteMap => "Site map",
             Pane::WebSockets => "WebSockets",
             Pane::MatchReplace => "Match and replace",
             Pane::Intruder => "Intruder",
@@ -260,14 +260,14 @@ impl Pane {
             Pane::Comparer => "Comparer",
             Pane::Sequencer => "Sequencer",
             Pane::Organizer => "Organizer",
-            Pane::Sessions => "Session Rules",
+            Pane::Sessions => "Session rules",
             Pane::Authz => "Authorization",
             Pane::Collaborator => "Collaborator",
             Pane::Poc => "CSRF & Clickjacking PoC",
             Pane::Scans => "Scans",
             Pane::Dashboard => "Analytics & Logs",
             Pane::Findings => "Findings",
-            Pane::Graph => "Attack Graph",
+            Pane::Graph => "Attack graph",
             Pane::Workflows => "Workflows & Suites",
             Pane::Protect => "Protect & Vault",
             Pane::Agent => "Agent",
@@ -275,7 +275,7 @@ impl Pane {
             Pane::Extensions => "Extensions",
             Pane::Notes => "Knowledge & playbooks",
             Pane::Terminal => "Terminal",
-            Pane::CodeReview => "Code Review",
+            Pane::CodeReview => "Code review",
             Pane::Bench => "Bench & Eval",
             Pane::DynamicRe => "Dynamic RE & Protocols",
             Pane::BlueCrypto => "Crypto & Blue Ops",
@@ -283,7 +283,7 @@ impl Pane {
             Pane::PolicyGrc => "Policy & GRC",
             Pane::Scope => "Scope",
             Pane::Issues => "Issues",
-            Pane::Reverse => "Reverse Engineering",
+            Pane::Reverse => "Reverse engineering",
             Pane::File => "File",
             Pane::Note => "Note",
         }
@@ -515,7 +515,6 @@ pub fn subtabs(app: &App, pane: impl Into<Block>) -> Vec<SubTab> {
         Pane::Terminal => terminal::subtabs(app, block.instance),
         Pane::Reverse => reverse::subtabs(app),
         Pane::File => files::subtabs(app),
-        Pane::Note => note::subtabs(app),
         // Members of a group: the group's members are their header's tabs.
         Pane::History
         | Pane::Intercept
@@ -524,54 +523,56 @@ pub fn subtabs(app: &App, pane: impl Into<Block>) -> Vec<SubTab> {
         | Pane::SiteMap
         | Pane::Scope
         | Pane::Issues
-        | Pane::Agent => Vec::new(),
+        | Pane::Agent
+        | Pane::Note => Vec::new(),
     }
 }
 
-/// The actions `pane` puts in its island's header, after its sub-tabs and before the grip:
-/// 28 px chrome icon buttons ([`ui::chrome_button`]) with tooltips, its few primary actions.
-/// A pane's toolbar keeps the controls that act on what the toolbar filters.
-pub fn header_actions(app: &App, cx: &Cx, pane: impl Into<Block>) -> Vec<El<App>> {
+/// The tools `pane` puts in its island's header, after its sub-tabs and before the grip
+/// ([`ui::HeaderTools`] keeps their order and what folds when the island is narrow). A pane
+/// that has only buttons gives them as they are.
+pub fn header_actions(app: &App, cx: &Cx, pane: impl Into<Block>) -> ui::HeaderTools<App> {
     let block = pane.into();
-    match block.kind {
-        Pane::History => history::header_actions(app, cx, history::Log::History),
-        Pane::Intercept => intercept::header_actions(app, cx),
-        Pane::Repeater => repeater::header_actions(app, cx),
-        Pane::SiteMap => sitemap::header_actions(app, cx),
-        Pane::WebSockets => websockets::header_actions(app, cx),
-        Pane::MatchReplace => Vec::new(),
-        Pane::Intruder => intruder::header_actions(app, cx),
-        Pane::Decoder => decoder::header_actions(app, cx),
-        Pane::Comparer => comparer::header_actions(app, cx),
-        Pane::Sequencer => sequencer::header_actions(app, cx),
-        Pane::Organizer => organizer::header_actions(app, cx),
-        Pane::Sessions => sessions::header_actions(app, cx),
-        Pane::Authz => authz::header_actions(app, cx),
-        Pane::Collaborator => collaborator::header_actions(app, cx),
-        Pane::Poc => poc::header_actions(app, cx),
-        Pane::Scans => scans::header_actions(app, cx),
-        Pane::Dashboard => dashboard::header_actions(app, cx),
-        Pane::Findings => findings::header_actions(app, cx),
-        Pane::Graph => graph::header_actions(app, cx),
-        Pane::Workflows => workflows::header_actions(app, cx),
-        Pane::Protect => protect::header_actions(app, cx),
-        Pane::Agent => agent::header_actions(app, cx),
-        Pane::Tools => tools::header_actions(app, cx),
-        Pane::Extensions => extensions::header_actions(app, cx),
-        Pane::Notes => notes::header_actions(app, cx),
-        Pane::Terminal => terminal::header_actions(app, cx, block.instance),
-        Pane::CodeReview => code_review::header_actions(app, cx),
-        Pane::Bench => bench::header_actions(app, cx),
-        Pane::DynamicRe => dynamic_re::header_actions(app, cx),
-        Pane::BlueCrypto => blue_crypto::header_actions(app, cx),
-        Pane::Privacy => privacy::header_actions(app, cx),
-        Pane::PolicyGrc => policy_grc::header_actions(app, cx),
+    let buttons = match block.kind {
+        Pane::History => return history::header_actions(app, cx, history::Log::History),
+        Pane::Intercept => return intercept::header_actions(app, cx),
+        Pane::Repeater => return repeater::header_actions(app, cx),
+        Pane::SiteMap => return sitemap::header_actions(app, cx),
+        Pane::WebSockets => return websockets::header_actions(app, cx),
+        Pane::MatchReplace => return match_replace::header_tools(app, cx),
+        Pane::Intruder => return intruder::header_tools(app, cx),
+        Pane::Decoder => return decoder::header_tools(app, cx),
+        Pane::Comparer => return comparer::header_actions(app, cx),
+        Pane::Sequencer => return sequencer::header_actions(app, cx),
+        Pane::Organizer => return organizer::header_tools(app, cx),
+        Pane::Sessions => return sessions::header_tools(app),
+        Pane::Authz => return authz::header_tools(app, cx),
+        Pane::Collaborator => return collaborator::header_actions(app, cx),
+        Pane::Poc => return poc::header_tools(app, cx),
+        Pane::Scans => return scans::header_actions(app, cx),
+        Pane::Dashboard => return dashboard::header_tools(app, cx),
+        Pane::Findings => return findings::header_tools(app, cx),
+        Pane::Graph => return graph::header_tools(app, cx),
+        Pane::Workflows => return workflows::header_tools(app, cx),
+        Pane::Protect => return protect::header_tools(app, cx),
+        Pane::Agent => return agent::header_tools(app, cx),
+        Pane::Tools => return tools::header_tools(app, cx),
+        Pane::Extensions => return extensions::header_tools(app),
+        Pane::File => return files::header_tools(app, cx),
+        Pane::Notes => return notes::header_tools(app, cx),
+        Pane::Terminal => return terminal::header_tools(app, block.instance),
+        Pane::CodeReview => return code_review::header_tools(app, cx),
+        Pane::Bench => return bench::header_tools(app, cx),
+        Pane::DynamicRe => return dynamic_re::header_tools(app, cx),
+        Pane::BlueCrypto => return blue_crypto::header_tools(app, cx),
+        Pane::Privacy => return privacy::header_tools(app, cx),
+        Pane::PolicyGrc => return policy_grc::header_tools(app, cx),
         Pane::Scope => scope::header_actions(app, cx),
-        Pane::Issues => issues::header_actions(app, cx),
-        Pane::Reverse => reverse::header_actions(app, cx),
-        Pane::File => files::header_actions(app, cx),
-        Pane::Note => note::header_actions(app, cx),
-    }
+        Pane::Issues => return issues::header_tools(app, cx),
+        Pane::Reverse => return reverse::header_tools(app, cx),
+        Pane::Note => return note::header_tools(app, cx),
+    };
+    buttons.into()
 }
 
 /// The sub-tab at `index` of `pane`'s header was chosen.
@@ -613,7 +614,6 @@ pub fn select_subtab(app: &mut App, act: &mut Act, pane: impl Into<Block>, index
         Pane::Terminal => terminal::select_section(app, block.instance, index),
         Pane::Reverse => reverse::select_section(app, index),
         Pane::File => files::select_section(app, index),
-        Pane::Note => note::select_section(app, index),
         Pane::History
         | Pane::Intercept
         | Pane::WebSockets
@@ -621,7 +621,8 @@ pub fn select_subtab(app: &mut App, act: &mut Act, pane: impl Into<Block>, index
         | Pane::SiteMap
         | Pane::Scope
         | Pane::Issues
-        | Pane::Agent => {}
+        | Pane::Agent
+        | Pane::Note => {}
     }
 }
 

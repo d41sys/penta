@@ -1,7 +1,6 @@
 //! The collection dialogs on the shared small dialog: New collection (a name, Create) and
 //! Collection (rename in place; clearing and deleting set apart below it, each asking again).
 
-use weft::kit::{Banner, Tone};
 use weft::{Cx, El};
 
 use super::{
@@ -11,6 +10,10 @@ use super::{
 use crate::App;
 use domain::store::ORGANIZER_DEFAULT_COLLECTION_ID;
 use ui::{self, Kind, form, space};
+
+fn items(n: impl TryInto<usize>) -> String {
+    ui::count_label(n.try_into().unwrap_or(usize::MAX), "item", "items")
+}
 
 /// New collection: its name and Create.
 pub(super) fn new_collection(o: &State, cx: &Cx) -> Vec<El<App>> {
@@ -55,25 +58,27 @@ pub(super) fn collection(o: &State, cx: &Cx) -> Vec<El<App>> {
             ConfirmAction::Clear => (
                 "Clear collection",
                 format!(
-                    "This removes all {} items from {}. They cannot be brought back.",
-                    cur.item_count, cur.name
+                    "This removes all {} from {}. They cannot be brought back.",
+                    items(cur.item_count),
+                    cur.name
                 ),
                 "Clear collection",
             ),
             ConfirmAction::Delete => (
                 "Delete collection",
                 format!(
-                    "This deletes {}. Its {} items move to Default.",
-                    cur.name, cur.item_count
+                    "This deletes {}. Its {} move to Default.",
+                    cur.name,
+                    items(cur.item_count)
                 ),
                 "Delete collection",
             ),
         };
         return ui::dialog("organizer-collection-dialog", title)
             .field(
-                Banner::callout("organizer-confirm-words", Tone::Danger, words)
-                    .title("Are you sure?")
-                    .build(cx),
+                ui::text::body(t, words)
+                    .key("organizer-confirm-words")
+                    .wrap(true),
             )
             .primary(label, move |app: &mut App, _| match action {
                 ConfirmAction::Clear => clear_collection(app),

@@ -10,7 +10,7 @@ use super::model::{SEVERITIES, filter_passive_alerts, severity_bucket};
 use super::{Master, evidence, issues_placeholder, reload, select_alert};
 use crate::App;
 use crate::panes::message::{self, MenuKind, Message};
-use ui::{self, FadeScroll, Item, Kind, Size, Tokens, grid, space, text as role, text_w};
+use ui::{self, FadeScroll, Kind, Size, Tokens, grid, space, text as role};
 
 pub(super) fn promote_passive(app: &mut App, alert_id: i64) {
     let Some(host) = app.host.clone() else {
@@ -63,41 +63,42 @@ fn alert_message(alert: &PassiveAlertRecord) -> Option<Message> {
     })
 }
 
+/// The header's tools of Passive alerts: the search and how many it lists.
+pub(super) fn header_tools(app: &App) -> ui::HeaderTools<App> {
+    let f = &app.findings;
+    let tools = ui::header_tools("findings-passive-bar").tool(
+        "findings-refresh",
+        "Refresh",
+        Builtin::Refresh,
+        f.loading,
+        |app: &mut App, _| super::reload(app),
+    );
+    if f.passive_alerts.is_empty() {
+        return tools;
+    }
+    let visible = filter_passive_alerts(&f.passive_alerts, &f.passive_search).len();
+    let count = if visible == f.passive_alerts.len() {
+        ui::count_label(visible, "alert", "alerts")
+    } else {
+        format!("{visible} of {}", f.passive_alerts.len())
+    };
+    tools
+        .search(
+            "findings-passive-search",
+            "Search passive alerts",
+            &f.passive_search,
+            |app: &mut App, v| {
+                app.findings.passive_search = v;
+                super::sync_exchange(app);
+            },
+        )
+        .count(count)
+}
+
 pub(super) fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
     let t = cx.theme();
-    let tk = Tokens::of(t);
     let f = &app.findings;
     let visible = filter_passive_alerts(&f.passive_alerts, &f.passive_search);
-
-    let search_w = (width * 0.36).clamp(200.0, 360.0);
-    let search = ui::field(
-        cx,
-        "findings-passive-search",
-        "Search passive alerts",
-        f.passive_search.clone(),
-    )
-    .placeholder("Search alerts")
-    .on_change(|app: &mut App, _, v| {
-        app.findings.passive_search = v;
-        super::sync_exchange(app);
-    })
-    .build(cx)
-    .w(search_w);
-    let count_words = if visible.len() == f.passive_alerts.len() {
-        ui::count_label(visible.len(), "alert", "alerts")
-    } else {
-        format!("{} of {}", visible.len(), f.passive_alerts.len())
-    };
-    let count_w = text_w(tk.text.label.size, &count_words) + space::XS;
-    let toolbar = ui::toolbar("findings-passive-bar", width)
-        .start(Item::new(search, search_w))
-        .end(Item::new(
-            role::label(t, count_words)
-                .key("findings-passive-count")
-                .tabular_nums(),
-            count_w,
-        ))
-        .build(app, cx);
 
     let content = if let Some(stand_in) = issues_placeholder(app, cx) {
         stand_in
@@ -157,12 +158,7 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         .h(0.0)
     };
 
-    col()
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .child(toolbar)
-        .child(content)
+    col().w_full().grow(1.0).h(0.0).child(content)
 }
 
 fn table(app: &App, cx: &Cx, visible: &[&PassiveAlertRecord], width: f32) -> El<App> {

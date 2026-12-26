@@ -983,9 +983,17 @@ pub fn table(app: &App, cx: &Cx, size: Size) -> El<App> {
 }
 
 /// What the editor of a held message tells under its header: a refused target, a binary body.
-fn editor_notes(cx: &Cx, held: &Held, draft: Option<&String>) -> Option<El<App>> {
+fn editor_notes(
+    cx: &Cx,
+    held: &Held,
+    draft: Option<&String>,
+    target: Option<String>,
+) -> Option<El<App>> {
     let c = &cx.theme().colors;
     let mut notes = Vec::new();
+    if let Some(words) = target {
+        notes.push(note(cx, "intercept-target", words.clone(), c.text_muted).tooltip(words));
+    }
     if let Some(e) = draft.and_then(|d| target_error(&held.item, d)) {
         notes.push(note(cx, "intercept-target-error", e, c.danger).role(Role::Alert));
     }
@@ -1043,7 +1051,7 @@ fn http_editor(app: &App, cx: &Cx, held: &Held) -> El<App> {
     )
     .highlight("http")
     .actions([action])
-    .overlay(editor_notes(cx, held, draft));
+    .overlay(editor_notes(cx, held, draft, target_words(app)));
     let mut pair = Pair::new("intercept", &s.pair, |s| &mut s.intercept.pair)
         .width(app.pane_width(cx, Pane::Intercept));
     if request {
@@ -1087,7 +1095,7 @@ fn ws_editor(app: &App, cx: &Cx, frame: &HeldWsFrame) -> El<App> {
         })
         .build(cx);
     ui::part("intercept-ws")
-        .title("Frame")
+        .title(target_words(app).unwrap_or_else(|| "Frame".to_string()))
         .actions([tabs])
         .well(super::ws::editor(app, cx, frame))
         .build(cx.theme())

@@ -3,7 +3,11 @@ press shell-avatar
 tick 100
 settle
 == shell-about
-press shell-avatar-about
+press shell-avatar
+press shell-search
+tick 100
+type About Penta
+press shell-palette-row-about
 tick 300
 settle
 == shell-workspace-switcher
@@ -36,11 +40,11 @@ press shell-gate-create-submit
 tick 100
 settle
 == shell-workspace-gate-remote
-press shell-gate-kind-remote
+press shell-gate-kind:1
 tick 100
 settle
 == shell-workspace-gate-cloud
-press shell-gate-kind-cloud
+press shell-gate-kind:2
 tick 100
 settle
 == shell-tab-menu
@@ -226,7 +230,8 @@ tick 300
 settle
 expect shell-island-history w > 100
 expect shell-island-repeater w > 100
-expect shell-island-proxy-tabs:1 w > 0
+# Narrow, the sections are one menu button under the same key, with no tab of their own.
+expect shell-island-history-subtabs w > 0
 == shell-files-panel
 key Escape
 # Two panes beside the panel: a pane is not asked to hold its header in under ~220 px.

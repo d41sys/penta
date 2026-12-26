@@ -2,6 +2,8 @@
 //! time to remediate so far.
 
 use domain::SlaPolicy;
+use weft::Builtin;
+use weft::kit::MenuOption;
 use weft::kit::Tone;
 use weft::{Align, Cx, El, el, row};
 
@@ -42,6 +44,13 @@ pub(super) fn sla_from_fields(base: SlaPolicy, fields: &[String; 5]) -> Result<S
 }
 
 /// Close the SLA panel, storing its days when they changed.
+/// The More entry that opens the panel.
+pub(super) fn menu_entry() -> MenuOption<App> {
+    MenuOption::new("Remediation SLA…")
+        .icon(Builtin::Clock)
+        .on_press(|app: &mut App, _| open(app))
+}
+
 pub(super) fn close(app: &mut App) {
     app.findings.panel = None;
     let policy = match sla_from_fields(app.findings.sla, &app.findings.sla_fields) {
@@ -72,14 +81,18 @@ pub(super) fn panel(app: &App, cx: &Cx) -> El<App> {
     let tk = Tokens::of(t);
     let f = &app.findings;
     let mttr = mttr_by_severity(&f.issues);
-    let mut panel = ui::popover_panel("findings-sla-panel", "findings-sla", "Remediation SLA")
-        .child(
-            role::body(
-                t,
-                "Days to fix an open finding, counted from when it was raised.",
-            )
-            .color(t.colors.text_muted),
-        );
+    let mut panel = ui::popover_panel(
+        "findings-sla-panel",
+        "findings-issues-bar-more",
+        "Remediation SLA",
+    )
+    .child(
+        role::body(
+            t,
+            "Days to fix an open finding, counted from when it was raised.",
+        )
+        .color(t.colors.text_muted),
+    );
     for (i, name) in SEVERITIES.iter().enumerate() {
         let key = format!("findings-sla-{}", name.to_ascii_lowercase());
         let field = ui::field(

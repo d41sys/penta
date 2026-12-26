@@ -4,7 +4,7 @@
 //! filled and every one outlined.
 
 use domain::TrafficTool;
-use weft::{Align, Cx, El, col};
+use weft::{Cx, El, col};
 
 use super::actions::{self as a, set_filter};
 use super::filter::{
@@ -75,7 +75,7 @@ pub fn build(app: &App, cx: &Cx, log: Log) -> El<App> {
                     cx,
                     log,
                     &log.key("f-response"),
-                    "Hide items without response",
+                    "Hide exchanges without response",
                     f.hide_without_response,
                     |f| f.hide_without_response = !f.hide_without_response,
                 ),
@@ -179,7 +179,7 @@ pub fn build(app: &App, cx: &Cx, log: Log) -> El<App> {
                         log.key(&format!("f-mime-{}", m.as_db_str())),
                         label,
                         None,
-                        f.mime_shown(m),
+                        f.mime_picked(m),
                         move |f| f.toggle_mime(m),
                     ),
                     chip_w(cx, label, false),
@@ -187,18 +187,6 @@ pub fn build(app: &App, cx: &Cx, log: Log) -> El<App> {
             })
             .collect(),
     );
-    let mime = col()
-        .w_full()
-        .gap(tk.gap)
-        .align(Align::Start)
-        .child(mime)
-        .child(
-            ui::button(cx, &log.key("f-hide-all"), "Hide all", Kind::Ghost)
-                .disabled(f.hide_all_mime)
-                .on_press(move |s: &mut App, _| set_filter(s, log, HistoryFilter::hide_all))
-                .build(cx),
-        );
-
     let tools = chips(
         cx,
         form,

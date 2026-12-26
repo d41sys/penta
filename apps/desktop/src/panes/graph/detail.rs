@@ -165,11 +165,15 @@ fn asset(app: &App, cx: &Cx, id: &str) -> Option<NodePage> {
                 .gap(space::SM)
                 .align(Align::Center)
                 .child(role::label(t, asset_kind_label(node.kind)).shrink(0.0))
-                .child(
-                    role::data_muted(t, node.id.clone())
-                        .tooltip(node.id.clone())
-                        .min_w(0.0),
-                ),
+                .children({
+                    // The id's own kind prefix says nothing the label beside it does not.
+                    let id = node.id.strip_prefix("origin:").unwrap_or(&node.id);
+                    (id != node.label).then(|| {
+                        role::data_muted(t, id.to_string())
+                            .tooltip(node.id.clone())
+                            .min_w(0.0)
+                    })
+                }),
         );
     let actions = asset_message(app, &node.id)
         .map(|m| {
@@ -321,7 +325,11 @@ fn connections(
                         .min_w(0.0)
                         .grow(1.0),
                 )
-                .child(role::data_muted(t, e.relation.clone()).shrink(0.0)),
+                .child(
+                    role::label(t, super::scene::relation_label(&e.relation))
+                        .color(t.colors.text_muted)
+                        .shrink(0.0),
+                ),
         );
     }
     let inset = |el: El<App>| el.pad_xy(tk.inset, space::SM);

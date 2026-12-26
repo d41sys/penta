@@ -71,7 +71,7 @@ key Enter
 tick 200
 settle
 expect sitemap-pane w > 0
-expect shell-island-target-tabs:0 label = Site Map
+expect shell-island-target-tabs:0 label = Site map
 expect shell-island-target-tabs:1 label = Scope
 expect-missing shell-island-target-tabs:2
 

@@ -520,6 +520,32 @@ fn a_suggested_command_waits_at_the_prompt_and_tells_the_mentor() {
     assert_eq!(told.payload["auto_executed"], false);
 }
 
+#[test]
+fn a_refused_commands_reason_stays_until_escape() {
+    let (_guard, folder) = workspace("/bin/sh");
+    let mut rt = runtime(&folder);
+    step(&mut rt, &folder, "size 1280 800\nsettle\n");
+    rt.update(|app, act| super::paste_command(app, act, "echo penta-review"));
+    until(&mut rt, "the command at the prompt", |app| {
+        app.terminal
+            .active_tab()
+            .is_some_and(|t| t.life == Life::Running)
+    });
+    rt.update(|app, act| super::paste_command(app, act, "rm -rf /"));
+    until(&mut rt, "the refusal", |app| {
+        app.terminal.paste_blocked.is_some()
+    });
+    step(
+        &mut rt,
+        &folder,
+        &format!(
+            "tick 100\nsettle\nexpect terminal-paste-blocked label contains Blocked by policy\n\
+             focus {INPUT_KEY}\nkey Escape\ntick 100\nsettle\n\
+             expect-missing terminal-paste-blocked\n"
+        ),
+    );
+}
+
 /// The cell's centre in the window: `row` and `col` on the screen, from 0.
 fn cell_point(rt: &mut Runtime<App>, row: u16, col: u16) -> (f32, f32) {
     let row_rect = rt.rect_of(&format!("terminal-screen-{row}")).unwrap();

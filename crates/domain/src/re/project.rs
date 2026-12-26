@@ -156,7 +156,7 @@ pub fn validate_name(name: &str) -> Result<(), ReError> {
         || name.starts_with(|c: char| c.is_ascii_digit())
     {
         return Err(ReError::InvalidQuery(format!(
-            "'{}' is not a valid name: use 1 to {MAX_RE_USER_NAME_BYTES} letters, digits or _.$@:<>~- and do not start with a digit",
+            "'{}' is not a valid name: use 1 to {MAX_RE_USER_NAME_BYTES} letters, digits or _.$@:<>~- and do not start with a digit.",
             sanitize_re_text(name).chars().take(64).collect::<String>()
         )));
     }

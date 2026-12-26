@@ -42,6 +42,8 @@ const MAX_RUN_EXCHANGES: usize = 5_000;
 const PAGE: usize = 200;
 
 const VAULT_ROLES: [&str; 4] = ["user_a", "user_b", "admin", "anon"];
+/// The words a person reads for [`VAULT_ROLES`].
+const VAULT_ROLE_NAMES: [&str; 4] = ["User A", "User B", "Admin", "Anonymous"];
 
 const STATIC_EXTENSIONS: &[&str] = &[
     "js", "css", "png", "jpg", "jpeg", "gif", "svg", "ico", "woff", "woff2", "ttf", "map", "webp",
@@ -695,7 +697,7 @@ impl AuthzForm {
             _ => {
                 errors.push(FormError::new(
                     FormField::Similarity,
-                    "Similarity threshold must be a number between 0.0 and 1.0.".to_string(),
+                    "Similarity must be a number from 0 to 1.".to_string(),
                 ));
                 DEFAULT_SIMILARITY_THRESHOLD
             }
@@ -1700,28 +1702,30 @@ pub fn select_section(app: &mut App, index: usize) {
     app.authz.filter_open = false;
 }
 
-/// The island header's actions: Run (Stop while a run is going).
-pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
+/// The island header's tools: the results' search and filter, then Run, or Stop while a run
+/// is going.
+pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     let s = &app.authz;
-    if s.active_control.is_some() {
-        return vec![
-            ui::chrome_button("authz-stop-batch", "Stop the run", Builtin::Stop)
-                .on_press(|app: &mut App, _| stop_batch_check(app))
-                .build(cx),
-        ];
+    let mut tools = ui::header_tools("authz-toolbar");
+    if s.tab == SubTab::Matrix {
+        tools = matrix::header_tools(app, cx, tools);
     }
-    let tip = if s.configured() {
-        "Replay the newest in-scope requests as each identity"
-    } else {
-        "Add an identity first"
-    };
-    vec![
-        ui::chrome_button("authz-run-batch", "Run", Builtin::Play)
-            .disabled(!s.configured())
-            .on_press(|app: &mut App, _| start_batch_check(app))
-            .build(cx)
-            .tooltip(tip),
-    ]
+    if s.active_control.is_some() {
+        return tools.tool(
+            "authz-stop-batch",
+            "Stop the run",
+            Builtin::Stop,
+            false,
+            |app: &mut App, _| stop_batch_check(app),
+        );
+    }
+    tools.primary(
+        "authz-run-batch",
+        "Run",
+        Some(Builtin::Play),
+        !s.configured(),
+        |app: &mut App, _| start_batch_check(app),
+    )
 }
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
@@ -1847,10 +1851,7 @@ mod tests {
         });
         let errs = bad.to_settings().unwrap_err();
         assert!(errs.iter().any(|e| e.message.contains("listed twice")));
-        assert!(
-            errs.iter()
-                .any(|e| e.message.contains("between 0.0 and 1.0"))
-        );
+        assert!(errs.iter().any(|e| e.message.contains("from 0 to 1")));
     }
 
     #[test]

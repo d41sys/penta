@@ -2,7 +2,7 @@
 //!
 //! Installed holds what the workspace runs: plugins, saved Luau scripts and saved YAML checks.
 //! Available holds the plugins of the registry Penta ships that are not installed yet. A row
-//! says its name, version, kind, source, state and what it may do (badges); the detail part says
+//! says its name, kind, version and state; the detail beside it says
 //! all of it in words, shows the plugin's guide, and carries install, update and remove with
 //! their busy and error states.
 
@@ -10,16 +10,17 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use ::plugins::{LicenseClass, PluginManifest};
-use weft::kit::{Banner, SwitchSize, Tone};
+use weft::kit::{SwitchSize, Tone};
 use weft::md::Markdown;
-use weft::{Align, Builtin, Cursor, Cx, El, col, row};
+use weft::{Builtin, Cx, El, col};
 
-use super::permissions::{self, Badge, Permission};
+use super::permissions::{self, Permission};
 use super::plugins::{self, Failure, Work, license_tone, license_warning};
 use super::{ExtensionsTab, State};
 use crate::App;
+use crate::panes::Pane;
 use crate::panes::tools::LoadedPlugin;
-use ui::{self, FadeScroll, Item, Kind, Size, Tokens, form, grid, space, text as role};
+use ui::{self, FadeScroll, Kind, Size, Tokens, form, text as role};
 
 /// What is chosen in the Installed list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,8 +140,9 @@ pub(super) struct Row {
     pub version: String,
     pub kind: &'static str,
     pub source: String,
+    /// What it may do, in a few words.
+    pub may: String,
     pub state: StateCell,
-    pub badges: Vec<Badge>,
     pub enabled: Option<bool>,
     pub error: Option<String>,
     pub updated_at_ms: i64,
@@ -211,11 +213,8 @@ pub(super) fn installed_rows(st: &State) -> Vec<Row> {
             version: String::new(),
             kind: "Luau script",
             source: "This workspace".to_string(),
+            may: "sandboxed".to_string(),
             state: StateCell::plain("Ready"),
-            badges: vec![Badge {
-                label: "Sandboxed",
-                wide: false,
-            }],
             enabled: None,
             error: None,
             updated_at_ms: s.updated_at_ms,
@@ -241,18 +240,13 @@ pub(super) fn installed_rows(st: &State) -> Vec<Row> {
                 "Passive check"
             },
             source: "This workspace".to_string(),
-            state,
-            badges: vec![if active {
-                Badge {
-                    label: "Sends probes",
-                    wide: true,
-                }
+            may: if active {
+                "sends probes"
             } else {
-                Badge {
-                    label: "Reads History",
-                    wide: false,
-                }
-            }],
+                "reads History"
+            }
+            .to_string(),
+            state,
             enabled: Some(t.enabled),
             error: parsed.err(),
             updated_at_ms: t.updated_at_ms,
@@ -264,7 +258,6 @@ pub(super) fn installed_rows(st: &State) -> Vec<Row> {
         let m = &p.manifest;
         let id = &m.id;
         let in_registry = st.catalog.registry.iter().any(|a| &a.plugin.id == id);
-        let perms = permissions::of(m);
         let state = if let Some(work) = st.plugins.work.get(id) {
             StateCell::of(work.words(), Tone::Neutral, "")
         } else if let Some(f) = st.plugins.failed.get(id) {
@@ -287,8 +280,8 @@ pub(super) fn installed_rows(st: &State) -> Vec<Row> {
                 m.actions.is_empty() && m.runtime.skill.is_some(),
             ),
             source: source_of(m, in_registry),
+            may: permissions::short(&permissions::of(m)),
             state,
-            badges: permissions::badges(&perms),
             enabled: None,
             error: None,
             updated_at_ms: 0,
@@ -307,8 +300,8 @@ pub(super) fn installed_rows(st: &State) -> Vec<Row> {
             version: String::new(),
             kind: "Plugin",
             source: "This workspace".to_string(),
+            may: String::new(),
             state,
-            badges: Vec::new(),
             enabled: None,
             error: Some(err.clone()),
             updated_at_ms: 0,
@@ -329,8 +322,8 @@ pub(super) fn installed_rows(st: &State) -> Vec<Row> {
             version: String::new(),
             kind: "Plugin",
             source: "This workspace".to_string(),
+            may: String::new(),
             state,
-            badges: Vec::new(),
             enabled: None,
             error: None,
             updated_at_ms: 0,
@@ -374,193 +367,165 @@ pub(super) fn available_rows(st: &State) -> Vec<&Available> {
         .collect()
 }
 
-// ---- The tables ---------------------------------------------------------------------------
+// ---- The rail -----------------------------------------------------------------------------
 
-const COLS: [grid::Col<'static>; 6] = [
-    grid::Col::fill("Name", 160.0),
-    grid::Col::num("Version", 80.0).drops(4),
-    grid::Col::text("Kind", 120.0).drops(2),
-    grid::Col::text("Source", 176.0).drops(3),
-    grid::Col::text("State", 128.0),
-    grid::Col::text("Permissions", 264.0).drops(1),
-];
-
-/// What a table row shows; pressing it chooses it.
+/// What a rail row shows; pressing it chooses it.
 struct Entry {
     key: String,
     name: String,
     version: String,
     kind: String,
-    source: String,
+    may: String,
     state: StateCell,
-    badges: Vec<Badge>,
+    dim: bool,
     press: Rc<dyn Fn(&mut App)>,
 }
 
-fn badges_cell(cx: &Cx, badges: &[Badge]) -> El<App> {
-    if badges.is_empty() {
-        return grid::words(
-            &grid::Ink::of(cx.theme()),
-            "None",
-            cx.theme().colors.text_muted,
-        );
+impl Entry {
+    fn row(self, cx: &Cx, chosen: bool) -> ui::RailRow<App> {
+        // A pinned build reads "0.0.0+<commit>": the row shows the number.
+        let version = self.version.split('+').next().unwrap_or_default();
+        let mut detail = self.kind;
+        if !version.is_empty() {
+            detail = format!("{detail} {version}");
+        }
+        // What it may do, so risk is compared without opening each.
+        if !self.may.is_empty() {
+            detail = format!("{detail}, {}", self.may);
+        }
+        let press = self.press;
+        let mut row = ui::rail_row(self.key, self.name)
+            .detail(detail)
+            // What it may do is compared across rows, so it is not cut.
+            .wrap_name()
+            .selected(chosen)
+            .dim(self.dim)
+            .on_press(move |app: &mut App, _| press(app));
+        if !self.state.words.is_empty() {
+            let tag = ui::tag(cx, self.state.words, self.state.tone);
+            row = row.trail(if self.state.tip.is_empty() {
+                tag
+            } else {
+                tag.tooltip(self.state.tip)
+            });
+        }
+        row
     }
-    row().gap(space::XS).align(Align::Center).children(
-        badges
-            .iter()
-            .map(|b| ui::tag(cx, b.label, b.tone()).shrink(0.0)),
-    )
 }
 
-fn table(
+/// The list beside the chosen item's detail, the whole body.
+fn list_and_detail(
+    app: &App,
     cx: &Cx,
-    width: f32,
-    key: &str,
-    scroll: &str,
+    installed: bool,
+    above: Option<El<App>>,
     entries: Vec<Entry>,
     selected: Option<usize>,
-    note: String,
+    detail: impl FnOnce(f32) -> El<App>,
 ) -> El<App> {
-    let t = cx.theme();
-    let ink = grid::Ink::of(t);
-    let table = grid::Table::new(&ink, &COLS).fit(width);
+    let (split_key, list_key, label) = if installed {
+        (
+            "extensions-installed-split",
+            "extensions-installed-table",
+            "Installed extensions",
+        )
+    } else {
+        (
+            "extensions-available-split",
+            "extensions-available-table",
+            "Available plugins",
+        )
+    };
+    let state = app.extensions.splits.get(split_key);
+    let split = ui::master_detail(
+        split_key,
+        "Resize the list and the detail",
+        &state,
+        app.body_box(cx, Pane::Extensions),
+    );
+    let detail = detail(split.layout().second.0);
     let rows = entries
         .into_iter()
         .enumerate()
-        .map(|(i, e)| {
-            let state_ink = match e.state.tone {
-                Tone::Neutral => ink.body,
-                Tone::Accent => t.colors.accent,
-                tone => ui::tool::tone_ink(t, tone),
-            };
-            let state = grid::words(&ink, e.state.words.clone(), state_ink);
-            let state = if e.state.tip.is_empty() {
-                state
-            } else {
-                state.tooltip(e.state.tip.clone())
-            };
-            let cells = [
-                Some(grid::words(&ink, e.name.clone(), ink.strong)),
-                (!e.version.is_empty()).then(|| {
-                    // A pinned build reads "0.0.0+<commit>": the row shows the number, the tooltip all.
-                    let shown = e.version.split('+').next().unwrap_or_default();
-                    grid::figure(&ink, shown).tooltip(e.version.clone())
-                }),
-                Some(grid::words(&ink, e.kind, ink.body)),
-                Some(grid::words(&ink, e.source, ink.muted)),
-                Some(state),
-                Some(badges_cell(cx, &e.badges)),
-            ];
-            let press = e.press;
-            table
-                .row(selected == Some(i), cells)
-                .key(e.key)
-                .label(e.name)
-                .cursor(Cursor::Pointer)
-                .on_press(move |app: &mut App| press(app))
+        .map(|(i, e)| e.row(cx, selected == Some(i)))
+        .collect::<Vec<_>>();
+    let rail = col()
+        .w_full()
+        .h_full()
+        .children(above)
+        .child(ui::rail_list(cx, list_key, label, rows));
+    let body = if installed {
+        split.build(cx, rail, detail, |s: &mut App| {
+            s.extensions.splits.at("extensions-installed-split")
         })
-        .collect();
-    table.body(cx, key, scroll, rows, Some(note))
-}
-
-/// A list's part: the columns' names are its strip, `body` under it.
-fn list_part(cx: &Cx, key: &str, width: f32, body: Vec<El<App>>) -> El<App> {
-    let t = cx.theme();
-    let ink = grid::Ink::of(t);
-    ui::part(key)
-        .bar(
-            grid::Table::new(&ink, &COLS)
-                .fit(width)
-                .strip(t, &format!("{key}-strip")),
-        )
-        .body(body)
-        .build(t)
-}
-
-fn search(cx: &Cx, key: &str, words: &str, query: &str, installed: bool) -> El<App> {
-    ui::field(cx, key, words, query)
-        .placeholder(words)
-        .on_change(move |app: &mut App, _, v| {
-            let cat = &mut app.extensions.catalog;
-            if installed {
-                cat.installed_query = v;
-            } else {
-                cat.available_query = v;
-            }
+    } else {
+        split.build(cx, rail, detail, |s: &mut App| {
+            s.extensions.splits.at("extensions-available-split")
         })
-        .build(cx)
-}
-
-fn toolbar(app: &App, cx: &Cx, key: &str, width: f32, size: Size, search: El<App>) -> El<App> {
-    let search_w = if size == Size::Compact { 180.0 } else { 260.0 };
-    ui::toolbar(key, width)
-        .start(Item::new(search.w(search_w), search_w))
-        .build(app, cx)
+    };
+    body.grow(1.0).h(0.0)
 }
 
 // ---- Installed ----------------------------------------------------------------------------
 
-pub(super) fn view_installed(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
-    let st = &app.extensions;
-    let cat = &st.catalog;
-    let rows = installed_rows(st);
-    let total = st.scripts.len()
+/// What the Installed list holds in all.
+pub(super) fn installed_total(st: &State) -> usize {
+    st.scripts.len()
         + st.templates.len()
         + st.plugins.installed().len()
         + st.plugins.broken.len()
-        + leftovers(st).count();
-    let count = format!("{} of {total}", rows.len());
-    let bar = toolbar(
-        app,
-        cx,
-        "extensions-installed-toolbar",
-        width,
-        size,
-        search(
-            cx,
-            "extensions-installed-search",
-            "Search installed",
-            &cat.installed_query,
-            true,
-        ),
-    );
+        + leftovers(st).count()
+}
 
-    let selected = cat
-        .installed_sel
-        .as_ref()
-        .and_then(|sel| rows.iter().position(|r| &r.pick == sel))
-        .or(if rows.is_empty() { None } else { Some(0) });
+pub(super) fn view_installed(app: &App, cx: &Cx) -> El<App> {
+    let st = &app.extensions;
+    let cat = &st.catalog;
+    let rows = installed_rows(st);
+    let total = installed_total(st);
+    let load_error = match &st.plugins.list {
+        plugins::Load::Failed(err) => Some(ui::error_line(
+            cx,
+            "extensions-installed-plugins-error",
+            format!("Plugins could not be read: {err}"),
+            |app: &mut App, _| plugins::refresh(app),
+        )),
+        _ => None,
+    };
 
-    let loading =
-        total == 0 && matches!(st.plugins.list, plugins::Load::Loading) && app.host.is_some();
-    let body = if loading {
-        ui::loading_state(
-            cx,
-            "extensions-installed-loading",
-            "Reading installed extensions…",
-        )
-    } else if total == 0 {
-        ui::empty_state(
-            cx,
-            "extensions-installed-empty",
-            "Nothing installed yet",
-            Some("Install a plugin from Available, or write a Luau script or a YAML check."),
-            Some(
-                ui::button(
+    let empty = if total == 0 {
+        Some(
+            if matches!(st.plugins.list, plugins::Load::Loading) && app.host.is_some() {
+                ui::loading_state(
                     cx,
-                    "extensions-installed-open",
-                    "Open Available",
-                    Kind::Quiet,
+                    "extensions-installed-loading",
+                    "Reading installed extensions…",
                 )
-                .icon(Builtin::Plus)
-                .on_press(|app: &mut App, _| app.extensions.tab = ExtensionsTab::Available)
-                .build(cx),
-            ),
+            } else {
+                ui::empty_state(
+                    cx,
+                    "extensions-installed-empty",
+                    "Nothing installed yet",
+                    Some(
+                        "Install a plugin from Available, or write a Luau script or a YAML check.",
+                    ),
+                    Some(
+                        ui::button(
+                            cx,
+                            "extensions-installed-open",
+                            "Open Available",
+                            Kind::Primary,
+                        )
+                        .on_press(|app: &mut App, _| app.extensions.tab = ExtensionsTab::Available)
+                        .build(cx),
+                    ),
+                )
+            },
         )
     } else if rows.is_empty() {
-        ui::empty_state(
+        Some(ui::empty_scene(
             cx,
             "extensions-installed-none",
+            ui::Art::NoResults,
             "No extension matches",
             Some("Clear the search to list everything installed."),
             Some(
@@ -573,71 +538,56 @@ pub(super) fn view_installed(app: &App, cx: &Cx, width: f32, size: Size) -> El<A
                 .on_press(|app: &mut App, _| app.extensions.catalog.installed_query.clear())
                 .build(cx),
             ),
-        )
+        ))
     } else {
-        let entries = rows
-            .iter()
-            .map(|r| {
-                let key = match &r.pick {
-                    Pick::Script(id) => format!("script-{id}"),
-                    Pick::Check(id) => format!("check-{id}"),
-                    Pick::Plugin(id) => format!("plugin-{id}"),
-                };
-                let pick = r.pick.clone();
-                Entry {
-                    key: format!("extensions-installed-row-{key}"),
-                    name: r.name.clone(),
-                    version: r.version.clone(),
-                    kind: r.kind.to_string(),
-                    source: r.source.clone(),
-                    state: r.state.clone(),
-                    badges: r.badges.clone(),
-                    press: Rc::new(move |app: &mut App| {
-                        app.extensions.catalog.installed_sel = Some(pick.clone());
-                    }),
-                }
-            })
-            .collect();
-        table(
-            cx,
-            width,
-            "extensions-installed-table",
-            "extensions-installed-scroll",
-            entries,
-            selected,
-            count,
-        )
+        None
     };
-    let load_error = match &st.plugins.list {
-        plugins::Load::Failed(err) => Some(ui::error_line(
-            cx,
-            "extensions-installed-plugins-error",
-            format!("Plugins could not be read: {err}"),
-            |app: &mut App, _| plugins::refresh(app),
-        )),
-        _ => None,
-    };
-    let list = list_part(
-        cx,
-        "extensions-installed-list",
-        width,
-        load_error.into_iter().chain([body]).collect(),
-    );
-    let detail = selected.map(|i| installed_detail(app, cx, size, &rows[i]));
-    col()
+    let tab = col()
         .key("extensions-installed-tab")
         .grow(1.0)
         .h(0.0)
-        .w_full()
-        .child(bar)
-        .child(super::table_over_detail(
-            app,
-            cx,
-            "extensions-installed-split",
-            size,
-            list,
-            detail,
-        ))
+        .w_full();
+    if let Some(empty) = empty {
+        return tab.children(load_error).child(empty);
+    }
+
+    let selected = cat
+        .installed_sel
+        .as_ref()
+        .and_then(|sel| rows.iter().position(|r| &r.pick == sel))
+        .unwrap_or(0);
+    let entries = rows
+        .iter()
+        .map(|r| {
+            let key = match &r.pick {
+                Pick::Script(id) => format!("script-{id}"),
+                Pick::Check(id) => format!("check-{id}"),
+                Pick::Plugin(id) => format!("plugin-{id}"),
+            };
+            let pick = r.pick.clone();
+            Entry {
+                key: format!("extensions-installed-row-{key}"),
+                name: r.name.clone(),
+                version: r.version.clone(),
+                kind: r.kind.to_string(),
+                may: r.may.clone(),
+                state: r.state.clone(),
+                dim: r.enabled == Some(false),
+                press: Rc::new(move |app: &mut App| {
+                    app.extensions.catalog.installed_sel = Some(pick.clone());
+                }),
+            }
+        })
+        .collect();
+    tab.child(list_and_detail(
+        app,
+        cx,
+        true,
+        load_error,
+        entries,
+        Some(selected),
+        |width| installed_detail(app, cx, Size::of(width), &rows[selected]),
+    ))
 }
 
 fn installed_detail(app: &App, cx: &Cx, size: Size, r: &Row) -> El<App> {
@@ -702,7 +652,7 @@ fn broken_detail(app: &App, cx: &Cx, id: &str, error: Option<&str>) -> El<App> {
     let working = st.work.get(id).copied();
     let remove = {
         let id = id.to_string();
-        ui::button(cx, "extensions-detail-remove", "Remove", Kind::Ghost)
+        ui::button(cx, "extensions-detail-remove", "Remove", Kind::Quiet)
             .icon(Builtin::Trash)
             .disabled(working.is_some() || app.host.is_none())
             .on_press(move |app: &mut App, _| plugins::request_remove(app, id.clone()))
@@ -712,12 +662,7 @@ fn broken_detail(app: &App, cx: &Cx, id: &str, error: Option<&str>) -> El<App> {
     body = match error {
         Some(error) => body
             .child(
-                Banner::callout(
-                    "extensions-detail-invalid",
-                    Tone::Danger,
-                    format!("The manifest in plugins/{id} cannot be read: {error}"),
-                )
-                .build(cx),
+                ui::form::error(cx.theme(), "extensions-detail-invalid", &format!("The manifest in plugins/{id} cannot be read: {error}")),
             )
             .child(
                 role::body(
@@ -742,7 +687,7 @@ fn broken_detail(app: &App, cx: &Cx, id: &str, error: Option<&str>) -> El<App> {
         id,
         None,
         working.map(|w| (w.words().to_string(), Tone::Neutral)),
-        vec![remove],
+        (vec![remove], Vec::new()),
         body,
     )
 }
@@ -802,7 +747,7 @@ fn script_detail(app: &App, cx: &Cx, size: Size, r: &Row) -> El<App> {
                 cx,
                 "extensions-installed-type",
                 size,
-                "Type",
+                "Kind",
                 "",
                 ui::form::value(t, r.kind),
             )];
@@ -812,7 +757,7 @@ fn script_detail(app: &App, cx: &Cx, size: Size, r: &Row) -> El<App> {
                     cx,
                     "extensions-installed-enabled",
                     "Enabled",
-                    "On: the check runs in check runs and scans.",
+                    "When on, scans and Check runs use this check.",
                     ui::switch("extensions-installed-enabled-switch", "Enabled")
                         .on(on)
                         .size(SwitchSize::Small)
@@ -866,7 +811,7 @@ fn script_detail(app: &App, cx: &Cx, size: Size, r: &Row) -> El<App> {
                     },
                 ),
             ));
-            form::rows(cx, "extensions-installed-facts", facts)
+            form::group(cx, "extensions-installed-facts", "About", None, facts)
         }
         InstalledView::Output => match (&r.pick, &st.script_output) {
             (Pick::Script(_), Some(out)) if shown_script && !out.failed => {
@@ -912,7 +857,7 @@ fn script_detail(app: &App, cx: &Cx, size: Size, r: &Row) -> El<App> {
         Some(&r.name),
         Some(r.kind),
         None,
-        [tabs, edit],
+        [tabs],
     );
     ui::part("extensions-detail")
         .bar(strip)
@@ -921,45 +866,23 @@ fn script_detail(app: &App, cx: &Cx, size: Size, r: &Row) -> El<App> {
             .grow(1.0)
             .h(0.0)
             .fade_scroll_y(cx, "extensions-detail-scroll", ui::Surface::Island)
-            .pad_xy(tk.inset, tk.block)
-            .child(body)])
+            .pad(tk.inset)
+            .child(form::column("extensions-detail-column", body))])
+        .body([ui::action_bar(cx, "extensions-detail-actions", [], [edit])])
         .build(t)
+        .grow(1.0)
+        .h(0.0)
 }
 
 // ---- Available ----------------------------------------------------------------------------
 
-pub(super) fn view_available(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
+pub(super) fn view_available(app: &App, cx: &Cx) -> El<App> {
     let st = &app.extensions;
     let cat = &st.catalog;
     let rows = available_rows(st);
-    let waiting = cat
-        .registry
-        .iter()
-        .filter(|a| st.plugins.find(&a.plugin.id).is_none())
-        .count();
-    let count = format!("{} of {waiting}", rows.len());
-    let bar = toolbar(
-        app,
-        cx,
-        "extensions-available-toolbar",
-        width,
-        size,
-        search(
-            cx,
-            "extensions-available-search",
-            "Search available",
-            &cat.available_query,
-            false,
-        ),
-    );
-    let selected = cat
-        .available_sel
-        .as_deref()
-        .and_then(|id| rows.iter().position(|a| a.plugin.id == id))
-        .or(if rows.is_empty() { None } else { Some(0) });
-
-    let body = if cat.registry.is_empty() {
-        ui::empty_state(
+    let waiting = available_total(st);
+    let empty = if cat.registry.is_empty() {
+        Some(ui::empty_state(
             cx,
             "extensions-available-empty",
             "The registry is empty",
@@ -969,9 +892,9 @@ pub(super) fn view_available(app: &App, cx: &Cx, width: f32, size: Size) -> El<A
                     .on_press(|app: &mut App, _| super::actions::refresh_workspace_data(app))
                     .build(cx),
             ),
-        )
+        ))
     } else if waiting == 0 {
-        ui::empty_state(
+        Some(ui::empty_state(
             cx,
             "extensions-available-done",
             "Everything in the registry is installed",
@@ -986,11 +909,12 @@ pub(super) fn view_available(app: &App, cx: &Cx, width: f32, size: Size) -> El<A
                 .on_press(|app: &mut App, _| app.extensions.tab = ExtensionsTab::Installed)
                 .build(cx),
             ),
-        )
+        ))
     } else if rows.is_empty() {
-        ui::empty_state(
+        Some(ui::empty_scene(
             cx,
             "extensions-available-none",
+            ui::Art::NoResults,
             "Nothing matches",
             Some("Clear the search to list every available plugin."),
             Some(
@@ -1003,69 +927,75 @@ pub(super) fn view_available(app: &App, cx: &Cx, width: f32, size: Size) -> El<A
                 .on_press(|app: &mut App, _| app.extensions.catalog.available_query.clear())
                 .build(cx),
             ),
-        )
+        ))
     } else {
-        let entries = rows
-            .iter()
-            .map(|a| {
-                let p = &a.plugin;
-                let id = p.id.clone();
-                let state = if let Some(work) = st.plugins.work.get(&p.id) {
-                    StateCell::of(work.words(), Tone::Neutral, "")
-                } else if let Some(f) = st.plugins.failed.get(&p.id) {
-                    StateCell::of("Failed", Tone::Danger, f.message.clone())
-                } else {
-                    StateCell::of("Not installed", Tone::Neutral, "")
-                };
-                Entry {
-                    key: format!("extensions-available-row-{}", p.id),
-                    name: p.name.clone(),
-                    version: p.version.clone(),
-                    kind: plugin_kind(
-                        p.tier,
-                        a.manifest
-                            .as_ref()
-                            .is_some_and(|m| m.actions.is_empty() && m.runtime.skill.is_some()),
-                    )
-                    .to_string(),
-                    source: a
-                        .manifest
-                        .as_ref()
-                        .map_or_else(|| "Penta registry".to_string(), |m| source_of(m, true)),
-                    state,
-                    badges: permissions::badges(&a.permissions),
-                    press: Rc::new(move |app: &mut App| {
-                        app.extensions.catalog.available_sel = Some(id.clone());
-                    }),
-                }
-            })
-            .collect();
-        table(
-            cx,
-            width,
-            "extensions-available-table",
-            "extensions-available-scroll",
-            entries,
-            selected,
-            count,
-        )
+        None
     };
-    let list = list_part(cx, "extensions-available-list", width, vec![body]);
-    let detail = selected.map(|i| available_detail(app, cx, size, rows[i]));
-    col()
+    let tab = col()
         .key("extensions-available-tab")
         .grow(1.0)
         .h(0.0)
-        .w_full()
-        .child(bar)
-        .child(super::table_over_detail(
-            app,
-            cx,
-            "extensions-available-split",
-            size,
-            list,
-            detail,
-        ))
+        .w_full();
+    if let Some(empty) = empty {
+        return tab.child(empty);
+    }
+
+    let selected = cat
+        .available_sel
+        .as_deref()
+        .and_then(|id| rows.iter().position(|a| a.plugin.id == id))
+        .unwrap_or(0);
+    let entries = rows
+        .iter()
+        .map(|a| {
+            let p = &a.plugin;
+            let id = p.id.clone();
+            let state = if let Some(work) = st.plugins.work.get(&p.id) {
+                StateCell::of(work.words(), Tone::Neutral, "")
+            } else if let Some(f) = st.plugins.failed.get(&p.id) {
+                StateCell::of("Failed", Tone::Danger, f.message.clone())
+            } else {
+                // Every row of this list is not installed: only what differs gets a tag.
+                StateCell::of("", Tone::Neutral, "")
+            };
+            Entry {
+                key: format!("extensions-available-row-{}", p.id),
+                name: p.name.clone(),
+                version: p.version.clone(),
+                kind: plugin_kind(
+                    p.tier,
+                    a.manifest
+                        .as_ref()
+                        .is_some_and(|m| m.actions.is_empty() && m.runtime.skill.is_some()),
+                )
+                .to_string(),
+                may: permissions::short(&a.permissions),
+                state,
+                dim: false,
+                press: Rc::new(move |app: &mut App| {
+                    app.extensions.catalog.available_sel = Some(id.clone());
+                }),
+            }
+        })
+        .collect();
+    tab.child(list_and_detail(
+        app,
+        cx,
+        false,
+        None,
+        entries,
+        Some(selected),
+        |width| available_detail(app, cx, Size::of(width), rows[selected]),
+    ))
+}
+
+/// The registry's plugins that are not installed.
+pub(super) fn available_total(st: &State) -> usize {
+    st.catalog
+        .registry
+        .iter()
+        .filter(|a| st.plugins.find(&a.plugin.id).is_none())
+        .count()
 }
 
 fn available_detail(app: &App, cx: &Cx, size: Size, a: &Available) -> El<App> {
@@ -1165,14 +1095,14 @@ fn retry(app: &mut App, id: &str, work: Work) {
     }
 }
 
-/// The part of the chosen item: a strip with its name, version and actions, its content under
-/// it scrolling.
+/// The chosen item: its name, version and state over its content, which scrolls, and its
+/// actions at the foot.
 fn detail_part(
     cx: &Cx,
     id: &str,
     version: Option<&str>,
     status: Option<(String, Tone)>,
-    actions: Vec<El<App>>,
+    (start, end): (Vec<El<App>>, Vec<El<App>>),
     body: El<App>,
 ) -> El<App> {
     let t = cx.theme();
@@ -1184,18 +1114,20 @@ fn detail_part(
         Some(id),
         count.as_deref(),
         status,
-        actions,
+        [],
     );
-    ui::part("extensions-detail")
-        .bar(strip)
-        .body([col()
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .fade_scroll_y(cx, "extensions-detail-scroll", ui::Surface::Island)
-            .pad_xy(tk.inset, space::LG)
-            .child(body)])
-        .build(t)
+    let mut part = ui::part("extensions-detail").bar(strip).body([col()
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
+        .fade_scroll_y(cx, "extensions-detail-scroll", ui::Surface::Island)
+        .pad(tk.inset)
+        .child(form::column("extensions-detail-column", body))]);
+    if !start.is_empty() || !end.is_empty() {
+        part = part.body([ui::action_bar(cx, "extensions-detail-actions", start, end)]);
+    }
+    // It fills the column beside the list, so the bar sits at its foot.
+    part.build(t).grow(1.0).h(0.0)
 }
 
 fn plugin_detail(app: &App, cx: &Cx, size: Size, d: &Detail) -> El<App> {
@@ -1208,9 +1140,10 @@ fn plugin_detail(app: &App, cx: &Cx, size: Size, d: &Detail) -> El<App> {
     // Its folder is in use until a run stops: neither update nor remove then.
     let running = plugins::is_running(&st.plugins, d.id);
 
-    // Install, update and remove, in the part's strip.
-    // One primary: Update when there is one, else Install; Remove is plain.
-    let mut group = ui::button_row("extensions-detail-actions");
+    // Remove at the start of the foot bar; at its end one primary: Update when there is one,
+    // else Install.
+    let mut group = ui::button_row("extensions-detail-buttons");
+    let mut remove = None;
     if let Some(bundle) = &d.bundle {
         let (id, dir) = (d.id.to_string(), bundle.clone());
         let kind = if d.update.is_some() {
@@ -1251,18 +1184,14 @@ fn plugin_detail(app: &App, cx: &Cx, size: Size, d: &Detail) -> El<App> {
     if d.installed.is_some() {
         let id = d.id.to_string();
         let off = busy || app.host.is_none() || running;
-        group = group.button(
-            "extensions-detail-remove",
-            "Remove",
-            Kind::Ghost,
-            move |b| {
-                b.icon(Builtin::Trash)
-                    .disabled(off)
-                    .on_press(move |app: &mut App, _| plugins::request_remove(app, id.clone()))
-            },
+        remove = Some(
+            ui::button(cx, "extensions-detail-remove", "Remove", Kind::Quiet)
+                .icon(Builtin::Trash)
+                .disabled(off)
+                .on_press(move |app: &mut App, _| plugins::request_remove(app, id.clone()))
+                .build(cx),
         );
     }
-    let actions = vec![group.build(cx)];
     let status = match (work, failed) {
         (Some(w), _) => Some((w.words().to_string(), Tone::Neutral)),
         (None, Some(_)) => Some(("Failed".to_string(), Tone::Danger)),
@@ -1352,12 +1281,16 @@ fn plugin_detail(app: &App, cx: &Cx, size: Size, d: &Detail) -> El<App> {
     }
 
     let mut sections = vec![
-        form::section(cx, "extensions-detail-about", "About", None, about),
-        form::section(
+        form::group(cx, "extensions-detail-about", "About", None, about),
+        form::group(
             cx,
             "extensions-detail-permissions",
             "Permissions",
-            Some("What it may do on this computer. Every run still needs your approval."),
+            Some(ui::info(
+                cx,
+                "extensions-detail-permissions-info",
+                "What it may do on this computer. Every run still needs your approval.",
+            )),
             [permissions::list(
                 cx,
                 "extensions-detail-perm-list",
@@ -1381,15 +1314,22 @@ fn plugin_detail(app: &App, cx: &Cx, size: Size, d: &Detail) -> El<App> {
     }
     sections.push(guide_section(cx, &st.catalog, d.guide));
 
-    let mut body = col().w_full().gap(tk.block);
+    let mut body = col().w_full().gap(tk.inset);
     if !d.summary.is_empty() {
         body = body.child(role::body(t, d.summary).color(t.colors.text_muted));
     }
     if let Some(f) = failed {
         body = body.child(failure_line(cx, d.id, f));
     }
-    let body = body.child(form::sections("extensions-detail-sections", sections));
-    detail_part(cx, d.name, Some(d.version), status, actions, body)
+    let body = body.children(sections);
+    detail_part(
+        cx,
+        d.name,
+        Some(d.version),
+        status,
+        (remove.into_iter().collect(), vec![group.build(cx)]),
+        body,
+    )
 }
 
 /// The plugin's `GUIDE.md`, rendered.
@@ -1408,7 +1348,7 @@ fn guide_section(cx: &Cx, cat: &Catalog, guide: &str) -> El<App> {
             .w_full()
             .child(doc.view(cx))
     };
-    form::section(cx, "extensions-detail-guide", "Guide", None, [content])
+    form::group(cx, "extensions-detail-guide", "Guide", None, [content])
 }
 
 #[cfg(test)]

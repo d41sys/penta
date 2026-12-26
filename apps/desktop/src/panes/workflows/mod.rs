@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 
 use plugins::{DomainSuiteMeta, PluginRegistry, RegistryEntry};
 use policy::ActionRisk;
-use weft::kit::{MenuOption, Tone};
-use weft::{Act, Align, Builtin, Cursor, Cx, El, TextAlign, col, row};
+use weft::kit::Tone;
+use weft::{Act, Align, Builtin, Cx, El, TextAlign, col, el, row, wrap_row};
 use workflow::{
     CbomReadinessReport, CryptoAssetFinding, QuantumPosture, SuiteId, WorkflowMode,
     WorkflowNodeKind, WorkflowSpec, analyze_cbom_text, builtin_workflows,
@@ -22,12 +22,15 @@ use workflow::{
 use crate::App;
 use crate::panes::Pane;
 use ui::tool::tone_ink;
-use ui::{self, FadeScroll, Item, Kind, Size, Tokens, form, grid, space};
+use ui::{self, FadeScroll, Kind, Size, Tokens, form, space};
 
 const DEFAULT_CBOM_INPUT: &str = "ssl_ecdh_curve X25519MLKEM768;\n\
 legacy_cert RSA-2048;\n\
 legacy_hash MD5;\n\
 cipher AES-256-GCM;";
+
+/// The source a report names when none is typed.
+const PASTED: &str = "Pasted text";
 
 const TAB_LABELS: [&str; 4] = ["Workflows", "Domain suites", "Regression bench", "PQC CBOM"];
 
@@ -114,7 +117,7 @@ impl Default for State {
         let registry = build_fallback_registry();
         let selected_suite_id = registry.suites.first().map(|s| s.id.clone());
         let cbom_input = DEFAULT_CBOM_INPUT.to_string();
-        let cbom_location = "editor".to_string();
+        let cbom_location = PASTED.to_string();
         let cbom_report = Some(cbom::Analysis::new(analyze_cbom_text(
             &cbom_input,
             &cbom_location,
@@ -283,7 +286,11 @@ pub fn preview_workflow_dry_run(
             let scope_note = if scope_allow_count == 0 {
                 "scope allowlist empty (fail-closed for active targets)".to_string()
             } else {
-                format!("{scope_allow_count} in-scope host pattern(s)")
+                ui::count_label(
+                    scope_allow_count,
+                    "in-scope host pattern",
+                    "in-scope host patterns",
+                )
             };
             let summary = format!(
                 "DAG valid ({} stages), {scope_note}, {gated_count} gated, {blocked_count} blocked, cleanup: {}",
@@ -329,14 +336,22 @@ pub fn cbom_migration_recommendations(report: &CbomReadinessReport) -> Vec<Strin
     let mut recs = Vec::new();
     if report.deprecated_weak_count > 0 {
         recs.push(format!(
-            "Eliminate {} deprecated/weak primitive(s) immediately (MD5/SHA-1/RC4/3DES/RSA-1024) — replace hashes with SHA-256/SHA-384 and ciphers with AES-256-GCM or ChaCha20-Poly1305.",
-            report.deprecated_weak_count
+            "Eliminate {} immediately (MD5, SHA-1, RC4, 3DES, RSA-1024): replace hashes with SHA-256 or SHA-384 and ciphers with AES-256-GCM or ChaCha20-Poly1305.",
+            ui::count_label(
+                report.deprecated_weak_count,
+                "deprecated or weak primitive",
+                "deprecated or weak primitives"
+            )
         ));
     }
     if report.quantum_vulnerable_count > 0 {
         recs.push(format!(
-            "Plan hybrid PQC migration for {} quantum-vulnerable asymmetric asset(s): adopt X25519MLKEM768 (NIST FIPS 203) for TLS key exchange and ML-DSA (NIST FIPS 204) for signatures.",
-            report.quantum_vulnerable_count
+            "Plan hybrid PQC migration for {}: adopt X25519MLKEM768 (NIST FIPS 203) for TLS key exchange and ML-DSA (NIST FIPS 204) for signatures.",
+            ui::count_label(
+                report.quantum_vulnerable_count,
+                "quantum-vulnerable asymmetric asset",
+                "quantum-vulnerable asymmetric assets"
+            )
         ));
     }
     if report.pqc_ready_count == 0 && report.total_crypto_assets > 0 {
@@ -471,7 +486,7 @@ fn run_cbom_analysis(app: &mut App) {
         return;
     }
     let loc = app.workflows.cbom_location.trim();
-    let location = if loc.is_empty() { "editor" } else { loc };
+    let location = if loc.is_empty() { PASTED } else { loc };
     let report = analyze_cbom_text(&text, location);
     let score = compute_quantum_readiness_score(&report);
     app.toast(
@@ -567,66 +582,87 @@ pub fn select_section(app: &mut App, index: usize) {
     app.workflows.tab = WorkflowsTab::from_index(index);
 }
 
-/// The island header's actions (`panes::header_actions`): the section's primary actions.
-pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
+/// The island header's row (`panes::header_actions`): each section's search, choices and
+/// main action.
+pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     let st = &app.workflows;
-    let action = |key: &str, label: &str, glyph: Builtin| ui::chrome_button(key, label, glyph);
+    let tools = ui::header_tools("workflows-toolbar");
     match st.tab {
         WorkflowsTab::Canonical => {
+            let mut suites = vec!["All suites"];
+            suites.extend(ALL_SUITES.iter().map(|s| suite_short_name(*s)));
+            let suite_at = st
+                .suite_filter
+                .and_then(|f| ALL_SUITES.iter().position(|s| *s == f))
+                .map_or(0, |i| i + 1);
+            let suite_w = ui::tool::select_w(cx.theme(), &suites, 200.0);
+            let suite_select = ui::select("workflows-suite-filter", "Suite")
+                .options(suites)
+                .selected(Some(suite_at))
+                .open(st.suite_open)
+                .on_open(|s: &mut App, o| s.workflows.suite_open = o)
+                .on_choose(|s, i| {
+                    s.workflows.suite_open = false;
+                    canonical::filter_suite(
+                        s,
+                        i.checked_sub(1).and_then(|i| ALL_SUITES.get(i).copied()),
+                    );
+                })
+                .max_w(suite_w)
+                .chrome()
+                .build(cx)
+                .w(suite_w);
             let chosen = selected_workflow(st).map(|w| w.id.clone());
             let cli = chosen
                 .as_deref()
                 .map(|id| build_workflow_cli_command(&workspace_dir(app), id));
-            let dry = chosen.clone();
-            vec![
-                action("workflows-copy-cli", "Copy CLI command", Builtin::Copy)
-                    .disabled(cli.is_none())
-                    .on_press(move |s: &mut App, act: &mut Act| {
+            let none = chosen.is_none();
+            tools
+                .search(
+                    "workflows-search",
+                    "Search workflows",
+                    st.query.as_str(),
+                    |s: &mut App, v| s.workflows.query = v,
+                )
+                .control(suite_select, suite_w)
+                .count(format!(
+                    "{} of {}",
+                    shown_workflows(st).len(),
+                    st.workflows.len()
+                ))
+                .tool(
+                    "workflows-copy-cli",
+                    "Copy CLI command",
+                    Builtin::Copy,
+                    none,
+                    move |s: &mut App, act: &mut Act| {
                         if let Some(cmd) = &cli {
                             act.copy(cmd.clone());
                             s.toast(Tone::Success, "Copied the workflow's CLI command.");
                         }
-                    })
-                    .build(cx)
-                    .tooltip("Copy CLI command"),
-                action("workflows-dry-run", "Dry run", Builtin::Play)
-                    .disabled(dry.is_none())
-                    .on_press(move |s: &mut App, _| {
-                        if let Some(id) = &dry {
+                    },
+                )
+                .primary(
+                    "workflows-dry-run",
+                    "Dry run",
+                    Some(Builtin::Play),
+                    none,
+                    move |s: &mut App, _| {
+                        if let Some(id) = &chosen {
                             trigger_dry_run(s, id.clone());
                         }
-                    })
-                    .build(cx)
-                    .tooltip("Dry run"),
-            ]
+                    },
+                )
         }
-        WorkflowsTab::Suites => vec![
-            action(
-                "workflows-suites-refresh",
-                "Refresh registry",
-                Builtin::Refresh,
-            )
-            .on_press(|s: &mut App, _| reload_registry(s))
-            .build(cx)
-            .tooltip("Refresh registry"),
-        ],
-        WorkflowsTab::Bench => Vec::new(),
-        WorkflowsTab::Cbom => vec![
-            action(
-                "workflows-cbom-copy-json",
-                "Copy CycloneDX JSON",
-                Builtin::Copy,
-            )
-            .disabled(st.cbom_report.is_none())
-            .on_press(cbom::copy_cbom_json)
-            .build(cx)
-            .tooltip("Copy CycloneDX JSON"),
-            action("workflows-cbom-run", "Analyze", Builtin::Play)
-                .disabled(st.cbom_input.trim().is_empty())
-                .on_press(|s: &mut App, _| run_cbom_analysis(s))
-                .build(cx)
-                .tooltip("Analyze"),
-        ],
+        WorkflowsTab::Suites => tools.tool(
+            "workflows-suites-refresh",
+            "Refresh registry",
+            Builtin::Refresh,
+            false,
+            |s: &mut App, _| reload_registry(s),
+        ),
+        WorkflowsTab::Bench => regression::header_tools(app, tools),
+        WorkflowsTab::Cbom => cbom::header_tools(app, cx, tools),
     }
 }
 
@@ -671,13 +707,11 @@ fn last_run_words(st: &State, wf: &WorkflowSpec) -> (&'static str, Tone) {
 }
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
-    let pane_w = app.pane_width(cx, Pane::Workflows);
-    let size = app.pane_size(cx, Pane::Workflows);
     let body = match app.workflows.tab {
-        WorkflowsTab::Canonical => canonical::view_canonical(app, cx, size, pane_w),
-        WorkflowsTab::Suites => suites::view_suites(app, cx, size),
-        WorkflowsTab::Bench => regression::view(app, cx, size, pane_w),
-        WorkflowsTab::Cbom => cbom::view_cbom(app, cx, size, pane_w),
+        WorkflowsTab::Canonical => canonical::view_canonical(app, cx),
+        WorkflowsTab::Suites => suites::view_suites(app, cx),
+        WorkflowsTab::Bench => regression::view(app, cx),
+        WorkflowsTab::Cbom => cbom::view_cbom(app, cx),
     };
     col().key("workflows-root").w_full().h_full().child(body)
 }

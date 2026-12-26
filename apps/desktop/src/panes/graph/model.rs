@@ -35,7 +35,7 @@ impl GraphTab {
             GraphTab::AssetGraph => "Asset graph",
             GraphTab::ExplorationGraph => "Exploration graph",
             GraphTab::Hypotheses => "Hypotheses",
-            GraphTab::Ingest => "Ingest",
+            GraphTab::Ingest => "Import",
         }
     }
 }

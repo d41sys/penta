@@ -230,7 +230,7 @@ pub use store::{
     StoredBinaryTriageRecord, TaskGoalRecord, TestedSystem, TrafficAnnotationRecord, TrafficRecord,
     TrafficScheme, TrafficSearchHit, TrafficState, TrafficTool, VaultSecretRow, VerdictBy,
     WebSocketFrameRecord, WorkflowRunRow, WorkspaceStore, WsConnectionRecord, finding_is_open,
-    finding_is_resolved, given_by_words,
+    finding_is_resolved, given_by_words, triage_label,
 };
 pub use store::{
     AttachmentError, FindingAttachment, MAX_ALT_TEXT_CHARS, MAX_CAPTION_CHARS, MAX_MASKS,

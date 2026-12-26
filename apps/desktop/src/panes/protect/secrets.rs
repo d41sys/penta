@@ -21,7 +21,10 @@ pub(super) fn scan_for_secrets(app: &mut App) {
     app.protect.secrets_view = SecretsView::Findings;
     app.toast(
         if n == 0 { Tone::Success } else { Tone::Warning },
-        format!("Secret scan complete: {n} hit(s)."),
+        format!(
+            "Secret scan complete: {}.",
+            ui::count_label(n, "finding", "findings")
+        ),
     );
 }
 
@@ -32,15 +35,77 @@ pub(super) fn redact_for_export(app: &mut App) {
     app.protect.redacted_count = count;
     app.toast(
         Tone::Success,
-        format!("Redacted {count} secret/PII span(s) for export."),
+        format!(
+            "Redacted {} for export.",
+            ui::count_label(count, "secret or PII span", "secret or PII spans")
+        ),
     );
 }
 
-pub(super) fn view_secrets(app: &App, cx: &Cx, size: Size, pane_w: f32) -> El<App> {
+/// Scan and Redact, and which of their results shows.
+pub(super) fn header_tools(
+    app: &App,
+    cx: &Cx,
+    mut tools: ui::HeaderTools<App>,
+) -> ui::HeaderTools<App> {
+    let st = &app.protect;
+    let tk = Tokens::of(cx.theme());
+    let empty_input = st.scan_input.trim().is_empty();
+    if st.has_scanned && st.redacted_output.is_some() {
+        let views = ["Findings", "Redacted"];
+        let w: f32 = views
+            .iter()
+            .map(|v| ui::text_w(tk.text.label.size, v) + 2.0 * tk.block)
+            .sum();
+        tools = tools.control(
+            ui::segmented("protect-secrets-view", "Result", views)
+                .chrome()
+                .selected(Some(usize::from(st.secrets_view == SecretsView::Redacted)))
+                .on_select(|s: &mut App, _, i| {
+                    s.protect.secrets_view = if i == 1 {
+                        SecretsView::Redacted
+                    } else {
+                        SecretsView::Findings
+                    };
+                })
+                .build(cx),
+            w,
+        );
+    }
+    let redacted_shown = st
+        .redacted_output
+        .as_ref()
+        .filter(|_| st.secrets_view == SecretsView::Redacted);
+    if let Some(redacted) = redacted_shown {
+        let redacted = redacted.clone();
+        tools = tools.tool(
+            "protect-copy-redacted",
+            "Copy redacted text",
+            Builtin::Copy,
+            false,
+            move |s, act| {
+                act.copy(redacted.clone());
+                s.toast(Tone::Success, "Copied the redacted text.");
+            },
+        );
+    }
+    tools
+        .tool(
+            "protect-redact-btn",
+            "Redact for export",
+            Builtin::EyeOff,
+            empty_input,
+            |s, _| redact_for_export(s),
+        )
+        .primary("protect-scan-btn", "Scan", None, empty_input, |s, _| {
+            scan_for_secrets(s)
+        })
+}
+
+pub(super) fn view_secrets(app: &App, cx: &Cx, size: Size) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let st = &app.protect;
-    let empty_input = st.scan_input.trim().is_empty();
     let compact = size == Size::Compact;
     let split = ui::split(
         "protect-secrets-split",
@@ -52,108 +117,43 @@ pub(super) fn view_secrets(app: &App, cx: &Cx, size: Size, pane_w: f32) -> El<Ap
     .initial(if compact { 0.4 } else { 0.5 });
     let hits_w = split.layout().second.0;
 
-    let loc_w = if size == Size::Compact { 100.0 } else { 220.0 };
-    let (scan_l, redact_l) = ("Scan", "Redact");
-    let mut bar = ui::toolbar("protect-secrets-toolbar", pane_w)
-        .start(Item::fill(
-            ui::field(
-                cx,
-                "protect-scan-loc",
-                "Surface or file name",
-                st.scan_location.clone(),
-            )
-            .placeholder("Surface or file name")
-            .on_change(|s: &mut App, _, v| s.protect.scan_location = v)
-            .build(cx),
-            loc_w,
-        ))
-        .start(Item::new(
-            ui::button(cx, "protect-scan-btn", scan_l, Kind::Primary)
-                .disabled(empty_input)
-                .on_press(|s: &mut App, _| scan_for_secrets(s))
-                .build(cx),
-            ui::control_w(cx.theme(), scan_l, false),
-        ))
-        .start(
-            Item::new(
-                ui::button(cx, "protect-redact-btn", redact_l, Kind::Quiet)
-                    .disabled(empty_input)
-                    .on_press(|s: &mut App, _| redact_for_export(s))
-                    .build(cx),
-                ui::control_w(cx.theme(), redact_l, false),
-            )
-            .fold(
-                1,
-                MenuOption::new("Redact for export")
-                    .on_press(|s: &mut App, _| redact_for_export(s)),
-            ),
-        );
-    let have_both = st.has_scanned && st.redacted_output.is_some();
-    if have_both {
-        let views = ["Findings", "Redacted"];
-        let w: f32 = views
-            .iter()
-            .map(|v| ui::text_w(tk.text.label.size, v) + 2.0 * tk.block)
-            .sum();
-        bar = bar.end(Item::new(
-            ui::segmented("protect-secrets-view", "Result", views)
-                .selected(Some(usize::from(st.secrets_view == SecretsView::Redacted)))
-                .on_select(|s: &mut App, _, i| {
-                    s.protect.secrets_view = if i == 1 {
-                        SecretsView::Redacted
-                    } else {
-                        SecretsView::Findings
-                    };
-                })
-                .build(cx),
-            w,
-        ));
-    }
-    let redacted_shown = st
-        .redacted_output
-        .as_ref()
-        .filter(|_| st.secrets_view == SecretsView::Redacted);
-    if let Some(redacted) = redacted_shown {
-        let copy = |redacted: String| {
-            move |s: &mut App, act: &mut Act| {
-                act.copy(redacted.clone());
-                s.toast(Tone::Success, "Copied the redacted text.");
-            }
-        };
-        bar = bar.end(
-            Item::new(
-                ui::icon_button(
-                    cx,
-                    "protect-copy-redacted",
-                    "Copy redacted text",
-                    Builtin::Copy,
-                )
-                .on_press(copy(redacted.clone()))
-                .build(cx),
-                tk.control_h,
-            )
-            .fold(
-                2,
-                MenuOption::new("Copy redacted text")
-                    .icon(Builtin::Copy)
-                    .on_press(copy(redacted.clone())),
-            ),
-        );
-    }
+    let location = ui::field(
+        cx,
+        "protect-scan-loc",
+        "Surface or file name",
+        st.scan_location.clone(),
+    )
+    .placeholder("Surface or file name")
+    .on_change(|s: &mut App, _, v| s.protect.scan_location = v)
+    .build(cx)
+    .w_full();
 
     let input = ui::part("protect-scan-input-part")
         .title("Text to scan")
         .well(
-            ui::text_area(
-                "protect-scan-input",
-                "Text to scan or redact",
-                st.scan_input.clone(),
-            )
-            .placeholder("Paste a response, a log or a report to scan…")
-            .mono()
-            .fill()
-            .on_change(|s: &mut App, _, v| s.protect.scan_input = v)
-            .build(cx),
+            col()
+                .w_full()
+                .grow(1.0)
+                .h(0.0)
+                .child(
+                    row()
+                        .w_full()
+                        .shrink(0.0)
+                        .pad_xy(tk.inset, tk.gap)
+                        .child(location),
+                )
+                .child(
+                    ui::text_area(
+                        "protect-scan-input",
+                        "Text to scan or redact",
+                        st.scan_input.clone(),
+                    )
+                    .placeholder("Paste a response, a log or a report to scan…")
+                    .mono()
+                    .fill()
+                    .on_change(|s: &mut App, _, v| s.protect.scan_input = v)
+                    .build(cx),
+                ),
         )
         .build(t);
 
@@ -168,8 +168,8 @@ pub(super) fn view_secrets(app: &App, cx: &Cx, size: Size, pane_w: f32) -> El<Ap
         }
         _ => {
             let empty = |body: El<App>| {
-                let count = st
-                    .has_scanned
+                // With none, the scene under the title says so.
+                let count = (st.has_scanned && !st.scan_hits.is_empty())
                     .then(|| ui::count_label(st.scan_hits.len(), "finding", "findings"));
                 ui::part("protect-scan-result")
                     .bar(ui::part::title_strip(
@@ -215,25 +215,18 @@ pub(super) fn view_secrets(app: &App, cx: &Cx, size: Size, pane_w: f32) -> El<Ap
         }
     };
 
-    let split = split
+    split
         .build(cx, input, result, |s| {
             s.protect.splits.at("protect-secrets-split")
         })
         .grow(1.0)
-        .h(0.0);
-
-    col()
-        .w_full()
-        .grow(1.0)
         .h(0.0)
-        .child(bar.build(app, cx))
-        .child(split)
 }
 
 fn view_scan_hits(cx: &Cx, size: Size, hits: &[SecretScanHit], width: f32) -> El<App> {
     let t = cx.theme();
     let ink = grid::Ink::under_strip(t, ui::Surface::Island);
-    let preview_w = if size == Size::Wide { 200.0 } else { 140.0 };
+    let preview_w = if size == Size::Wide { 140.0 } else { 120.0 };
     let cols = [
         Col::fill("Finding", 120.0),
         Col::text("Severity", 80.0),

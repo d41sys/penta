@@ -69,7 +69,8 @@ pub(super) fn extract_and_correlate_routes_action(app: &mut App) {
                     app.toast(
                         Tone::Success,
                         format!(
-                            "Extracted {route_count} route(s); {matched_count} correlated with workspace traffic/assets."
+                            "Extracted {}; {matched_count} correlated with workspace traffic/assets.",
+                            ui::count_label(route_count, "route", "routes")
                         ),
                     );
                 }
@@ -366,12 +367,7 @@ pub(super) fn rule_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
         .gap(tk.block)
         .child(rows)
         .children(st.variant_error.as_ref().map(|err| {
-            Banner::callout(
-                "code-review-variant-dialog-error",
-                Tone::Danger,
-                err.clone(),
-            )
-            .build(cx)
+            ui::form::error(cx.theme(), "code-review-variant-dialog-error", &err.clone())
         }))
         .child(
             ui::button_row("code-review-variant-actions")
@@ -401,69 +397,82 @@ pub(super) fn rule_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
 
 // ---- The section --------------------------------------------------------------------------
 
-/// The header's actions: what each view of the section runs.
-pub(super) fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
+/// The header's tools: the view switch, then what the view runs.
+pub(super) fn header_tools(
+    app: &App,
+    cx: &Cx,
+    tools: ui::HeaderTools<App>,
+) -> ui::HeaderTools<App> {
+    let t = cx.theme();
     let st = &app.code_review;
+    let labels = ["Built-in rules", "Variant rule", "Routes"];
+    let folded = app.pane_width(cx, Pane::CodeReview) < 1100.0;
+    let view = ui::segmented("code-review-rules-view", "Rules view", labels)
+        .chrome()
+        .selected(Some(match st.rules_view {
+            RulesView::BuiltIn => 0,
+            RulesView::Variant => 1,
+            RulesView::Routes => 2,
+        }))
+        .on_select(|s: &mut App, _, i| {
+            s.code_review.rules_view = match i {
+                1 => RulesView::Variant,
+                2 => RulesView::Routes,
+                _ => RulesView::BuiltIn,
+            };
+            s.code_review.rules_view_open = false;
+        })
+        .fold(
+            if folded { Size::Compact } else { Size::Wide },
+            st.rules_view_open,
+            |s, open| s.code_review.rules_view_open = open,
+        )
+        .build(cx);
+    let w = if folded {
+        ui::tool::select_w(t, &labels, 200.0)
+    } else {
+        crate::panes::intercept::table::segmented_w(t, &labels)
+    };
+    let tools = tools.control(view, w);
     match st.rules_view {
-        RulesView::BuiltIn => Vec::new(),
-        RulesView::Routes => vec![run_action(
-            cx,
-            "code-review-extract-routes",
-            "Extract routes and correlate traffic",
-            st.routes_busy.then_some("Extracting routes…"),
-            Builtin::Refresh,
-            extract_and_correlate_routes_action,
-        )],
-        RulesView::Variant => vec![
-            run_action(
-                cx,
-                "code-review-variant-generate",
-                "Generate Opengrep rule",
-                None,
-                Builtin::CodeXml,
-                generate_opengrep_rule_action,
-            ),
-            run_action(
-                cx,
-                "code-review-run-opengrep",
-                "Run the rule with Opengrep",
-                (st.review.job == Some(state::Job::Opengrep)).then_some("Running Opengrep…"),
-                Builtin::Play,
-                scan::run_opengrep_action,
-            ),
-        ],
+        RulesView::BuiltIn => tools,
+        RulesView::Routes => {
+            let busy = st.routes_busy;
+            tools.primary(
+                "code-review-extract-routes",
+                if busy {
+                    "Extracting routes…"
+                } else {
+                    "Extract routes"
+                },
+                Some(Builtin::Refresh),
+                busy,
+                |s: &mut App, _| extract_and_correlate_routes_action(s),
+            )
+        }
+        RulesView::Variant => {
+            let running = st.review.job == Some(state::Job::Opengrep);
+            tools
+                .tool(
+                    "code-review-variant-generate",
+                    "Generate Opengrep rule",
+                    Builtin::CodeXml,
+                    false,
+                    |s: &mut App, _| generate_opengrep_rule_action(s),
+                )
+                .primary(
+                    "code-review-run-opengrep",
+                    if running {
+                        "Running Opengrep…"
+                    } else {
+                        "Run with Opengrep"
+                    },
+                    Some(Builtin::Play),
+                    running,
+                    |s: &mut App, _| scan::run_opengrep_action(s),
+                )
+        }
     }
-}
-
-pub(super) fn toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
-    let st = &app.code_review;
-    let size = app.pane_size(cx, Pane::CodeReview);
-    let view = ui::segmented(
-        "code-review-rules-view",
-        "Rules view",
-        ["Built-in rules", "Variant rule", "Routes"],
-    )
-    .selected(Some(match st.rules_view {
-        RulesView::BuiltIn => 0,
-        RulesView::Variant => 1,
-        RulesView::Routes => 2,
-    }))
-    .on_select(|s: &mut App, _, i| {
-        s.code_review.rules_view = match i {
-            1 => RulesView::Variant,
-            2 => RulesView::Routes,
-            _ => RulesView::BuiltIn,
-        };
-        s.code_review.rules_view_open = false;
-    })
-    .fold(size, st.rules_view_open, |s, open| {
-        s.code_review.rules_view_open = open;
-    })
-    .build(cx);
-    let w = if size == Size::Compact { 160.0 } else { 360.0 };
-    ui::toolbar("code-review-toolbar", pane_w)
-        .start(Item::new(view, w))
-        .build(app, cx)
 }
 
 pub(super) fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
@@ -474,7 +483,7 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
             let (table, bar, strip) = routes_parts(app, cx);
             let span = (
                 app.pane_width(cx, Pane::CodeReview),
-                app.below_toolbar(cx, Pane::CodeReview),
+                app.body_box(cx, Pane::CodeReview).1,
             );
             let routes = match bar {
                 Some(bar) => ui::part("code-review-routes-pane")
@@ -685,7 +694,9 @@ fn variant_view(app: &App, cx: &Cx) -> El<App> {
         rule_title,
         trailing,
         rule_body,
-    );
+    )
+    .grow(1.0)
+    .h(0.0);
     let run = opengrep_strip(app, cx);
     let mut out = col()
         .key("code-review-variant-body")
@@ -714,9 +725,11 @@ fn opengrep_strip(app: &App, cx: &Cx) -> El<App> {
     if st.review.job == Some(state::Job::Opengrep) {
         strip = strip.child(ui::text::body(t, "Running Opengrep…"));
     } else if let Some(err) = &st.variant_error {
-        strip = strip.child(
-            Banner::callout("code-review-opengrep-error", Tone::Danger, err.clone()).build(cx),
-        );
+        strip = strip.child(ui::form::error(
+            cx.theme(),
+            "code-review-opengrep-error",
+            &err.clone(),
+        ));
     } else if st.review.opengrep_hint.is_none() && reported > 0 {
         strip = strip.child(ui::strip_head(
             cx,

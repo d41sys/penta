@@ -169,6 +169,8 @@ pub fn default_status_segments() -> Vec<StatusSegmentItem> {
 #[serde(default)]
 pub struct LayoutPrefs {
     pub new_pane_placement: NewPanePlacement,
+    /// A note opens beside the focused pane instead of in a tab of its own.
+    pub note_at_right: bool,
     pub balance_splits_automatically: bool,
     pub dim_unfocused_strength: u8,
     pub pane_padding_h: u8,
@@ -187,6 +189,7 @@ impl Default for LayoutPrefs {
     fn default() -> LayoutPrefs {
         LayoutPrefs {
             new_pane_placement: NewPanePlacement::NewTab,
+            note_at_right: false,
             balance_splits_automatically: false,
             dim_unfocused_strength: 40,
             pane_padding_h: 0,
