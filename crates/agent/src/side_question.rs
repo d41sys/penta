@@ -8,6 +8,7 @@ use protect::{AgentVaultBroker, ModelVisibleScrubber};
 use serde::{Deserialize, Serialize};
 
 use crate::autonomous::{AgentMessage, HttpLlmBackend, LlmBackend};
+use crate::egress::ModelGate;
 use crate::knowledge::search_knowledge;
 use crate::llm::ModelProfile;
 use crate::pool::{LlmPool, PoolTurnTelemetry};
@@ -237,7 +238,8 @@ pub async fn answer_side_question(
     let mut llm_error: Option<String> = None;
 
     if let Some(model_profile) = profile {
-        let backend = HttpLlmBackend::new(model_profile, api_key);
+        let gate = ModelGate::for_workspace(store, "side_question", "");
+        let backend = HttpLlmBackend::new(model_profile, api_key, gate);
         let messages = build_side_question_messages(&snapshot, history, question, &scrubber);
         match backend.complete(&messages, &[]).await {
             Ok(turn) if !turn.content.trim().is_empty() => {

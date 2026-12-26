@@ -68,13 +68,21 @@ impl TriedAs<'_> {
             Self::Stated(role) => return (*role).clone(),
             Self::Carried(vault) => vault,
         };
-        let named = |exchange: &&TrafficRecord| {
+        let as_whom = |exchange: &&TrafficRecord| {
             let headers = HeaderList::from_json(&exchange.request_headers_json).ok()?;
-            headers.iter().find_map(|(_, value)| vault.role_of(value))
+            headers
+                .iter()
+                .find_map(|(_, value)| vault.role_of(value))
+                .map(Role::Named)
+                .or_else(|| {
+                    vault
+                        .sent_anonymously(exchange.id)
+                        .then_some(Role::Anonymous)
+                })
         };
-        let mut roles = sent.iter().map(named);
+        let mut roles = sent.iter().map(as_whom);
         match roles.next().flatten() {
-            Some(role) if roles.all(|other| other.as_deref() == Some(&role)) => Role::Named(role),
+            Some(role) if roles.all(|other| other.as_ref() == Some(&role)) => role,
             _ => Role::Unknown,
         }
     }

@@ -77,7 +77,7 @@ fn not_billed(error: &LlmError) -> bool {
         LlmError::Http(e) => {
             e.is_builder() || e.is_connect() || e.status().is_some_and(|s| s.is_client_error())
         }
-        LlmError::ContextOverflow(_) => true,
+        LlmError::ContextOverflow(_) | LlmError::LocalOnly(_) | LlmError::Unrecorded(_) => true,
         // A stopped request may have reached the model.
         LlmError::InvalidBaseUrl(_)
         | LlmError::InvalidResponse(_)

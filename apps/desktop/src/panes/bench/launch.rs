@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use agent::{HttpLlmBackend, ModelProfile};
+use agent::{HttpLlmBackend, ModelGate, ModelProfile};
 use policy::NoiseProfile;
 use weft::kit::Tone;
 use workflow::{
@@ -274,7 +274,8 @@ fn start_agent(app: &mut App, host: Arc<Host>) {
         .ok_or("The model is no longer linked. Link it again in Settings, under Agents.")?;
         // One model only: a failover to another would make the scores a mixture. The backend is
         // not the pool, because each attempt sets how many tokens a reply may ask for.
-        let backend = HttpLlmBackend::try_new(
+        let gate = ModelGate::for_workspace(&host.store, "bench", "");
+        let backend = HttpLlmBackend::new(
             ModelProfile {
                 id: cfg.id.clone(),
                 provider: cfg.provider.into(),
@@ -283,8 +284,8 @@ fn start_agent(app: &mut App, host: Arc<Host>) {
                 limits_override: None,
             },
             (!cfg.api_key.trim().is_empty()).then_some(cfg.api_key.clone()),
-        )
-        .map_err(|e| e.to_string())?;
+            gate,
+        );
         let noise = host
             .store
             .get_kv("noise_profile")

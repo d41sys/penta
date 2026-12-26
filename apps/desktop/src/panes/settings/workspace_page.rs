@@ -51,6 +51,7 @@ pub(super) struct WorkspacePageState {
     pub backup: Option<domain::BackupSettings>,
 
     pub trust: super::trust::State,
+    pub local_only: super::local_only::State,
 
     // Noise Governor
     pub noise_profile: NoiseProfile,
@@ -153,6 +154,7 @@ fn read(app: &mut App) {
     let Some(host) = app.host.clone() else { return };
     app.scope.workspace_page.loaded = true;
     super::trust::load(app);
+    super::local_only::load(app);
     app.spawn(
         async move {
             let vault_roles = host.vault_roles.lock().await.clone();

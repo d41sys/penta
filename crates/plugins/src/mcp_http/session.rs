@@ -573,6 +573,7 @@ mod tests {
             arguments: &json!({}),
             nonce: None,
             secret_broker: None,
+            held: None,
         };
         call_remote_mcp_tool(cfg, &policy, &admissions, call).await
     }

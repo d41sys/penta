@@ -23,7 +23,9 @@ pub use attachments::{
     AttachmentError, FindingAttachment, MAX_ALT_TEXT_CHARS, MAX_CAPTION_CHARS, MAX_MASKS,
     NewAttachment,
 };
+mod model_sends;
 mod ws_history;
+pub use model_sends::{MODEL_SENDS_KEPT, ModelSend, SendOutcome, SentRefs};
 pub use ws_history::{
     NewWsConnection, WebSocketFrameRecord, WsConnectionRecord, WsFrameAnnotation,
 };
@@ -41,7 +43,10 @@ pub use backup::{
     PurgedBackups, SalvageReport, back_up, back_up_if_due, list_backups, newest_good_backup,
     restore_backup, salvage_workspace, workspace_database,
 };
-pub use trust::{InactiveGrant, adopt_used_workspaces, trust_problem};
+pub use trust::{
+    InactiveGrant, LetThrough, LetThroughEntry, LocalOnly, adopt_used_workspaces,
+    new_workspaces_local_only, set_new_workspaces_local_only, trust_problem,
+};
 mod organizer;
 mod recording;
 pub use organizer::{
@@ -788,6 +793,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         ws_history::MIGRATION_0034_SQL,
     ),
     (subjects::MIGRATION_0035_NAME, subjects::MIGRATION_0035_SQL),
+    (
+        model_sends::MIGRATION_0036_NAME,
+        model_sends::MIGRATION_0036_SQL,
+    ),
 ];
 
 const MIGRATION_LEDGER_SQL: &str = "CREATE TABLE IF NOT EXISTS schema_migrations (

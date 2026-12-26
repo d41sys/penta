@@ -14,6 +14,7 @@ mod history_scale;
 mod import_property;
 mod js_deobf_adversarial;
 mod ledger_telemetry_re;
+mod local_only;
 mod newer_schema;
 mod parser_fuzz_gauntlet;
 mod pdf_report;

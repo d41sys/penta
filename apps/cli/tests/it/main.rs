@@ -14,6 +14,7 @@ mod juice_shop_mcp;
 mod juice_shop_text_samples;
 mod live_e2e_pipeline;
 mod live_r3_gate_e2e;
+mod local_only_cli;
 mod mcp_write_tools_cli;
 mod operator_controls_cli;
 mod plugin_install_cli;

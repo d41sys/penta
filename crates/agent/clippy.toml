@@ -1,0 +1,7 @@
+# A client of a model or an MCP server is built in `src/egress.rs` alone, which holds the
+# "data stays local" switch and writes the record of sends. Every other client here is for a
+# target and says so where it is allowed.
+disallowed-methods = [
+    { path = "reqwest::Client::new", reason = "go through egress::ModelGate" },
+    { path = "reqwest::Client::builder", reason = "go through egress::ModelGate" },
+]

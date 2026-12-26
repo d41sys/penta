@@ -143,19 +143,17 @@ pub(super) fn turns_so_far(body: &str) -> usize {
 }
 
 pub(super) fn backend(addr: SocketAddr) -> Arc<HttpLlmBackend> {
-    Arc::new(
-        HttpLlmBackend::try_new(
-            ModelProfile {
-                id: "fake".into(),
-                provider: LlmProviderKind::OpenAiCompatible,
-                base_url: format!("http://{addr}/v1/chat/completions"),
-                model: "fake-model".into(),
-                limits_override: None,
-            },
-            None,
-        )
-        .unwrap(),
-    )
+    Arc::new(HttpLlmBackend::new(
+        ModelProfile {
+            id: "fake".into(),
+            provider: LlmProviderKind::OpenAiCompatible,
+            base_url: format!("http://{addr}/v1/chat/completions"),
+            model: "fake-model".into(),
+            limits_override: None,
+        },
+        None,
+        agent::ModelGate::outside_any_workspace("test"),
+    ))
 }
 
 pub(super) fn config() -> RunConfig {

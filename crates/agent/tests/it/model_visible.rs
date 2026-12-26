@@ -1331,3 +1331,29 @@ async fn the_agent_may_not_ask_for_a_part_of_an_answer_to_a_role() -> TestResult
     assert!(wire.lock().map_err(|_| "poisoned")?.is_empty());
     Ok(())
 }
+
+#[tokio::test]
+async fn a_claim_on_a_request_sent_as_anon_records_anonymous() -> TestResult {
+    let (addr, _wire) = server("a=b; Path=/", "ok".into()).await?;
+    let env = Env::new(addr, "anon")?;
+    let url = format!("http://{addr}/open");
+    let backend = Recorder::new(vec![
+        call(
+            "http",
+            "http_request",
+            json!({ "url": url, "role": "anon" }),
+        ),
+        call(
+            "covered",
+            "record_coverage",
+            json!({
+                "surface": "/open", "risk_area": "IDOR", "outcome": "no_issue_found",
+                "traffic_ids": [1], "evidence": "nothing came back"
+            }),
+        ),
+    ]);
+    env.run(&backend, "Try it as nobody").await?;
+    let tried = env.store.tries()?.pop().ok_or("no try")?;
+    assert_eq!(tried.role, domain::Role::Anonymous);
+    Ok(())
+}

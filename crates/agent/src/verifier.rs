@@ -621,6 +621,8 @@ async fn send_limited_now(
                 .resolve_and_pin_client_proxy(policy, proxy_host, proxy_port)
                 .await
                 .map_err(|e| VerifyError::PolicyDenied(e.to_string()))?;
+            // Carries proof traffic to the target in scope, nothing to a model or an MCP server.
+            #[allow(clippy::disallowed_methods)]
             let mut builder = reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .proxy(reqwest::Proxy::all(proxy)?);

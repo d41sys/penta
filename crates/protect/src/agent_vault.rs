@@ -66,6 +66,9 @@ impl AuthRole {
 /// Which header each header credential belongs to, and which one each role uses.
 #[derive(Default)]
 struct HeaderBindings {
+    /// The ids of the recorded exchanges that were sent as no role: they carry no handle
+    /// that would say so.
+    anonymous: BTreeSet<i64>,
     /// Canonical vault key to what it is bound to.
     by_key: BTreeMap<String, HeaderBinding>,
     roles: BTreeMap<AuthRole, String>,
@@ -808,6 +811,17 @@ impl AgentVaultBroker {
             bound.hosts = Some(allowed);
         }
         Ok(handle_for(&key))
+    }
+
+    /// Remember that the recorded exchange `id` was sent as no role.
+    pub fn note_anonymous(&self, id: i64) {
+        self.lock_bindings().anonymous.insert(id);
+    }
+
+    /// Whether the recorded exchange `id` was sent as no role.
+    #[must_use]
+    pub fn sent_anonymously(&self, id: i64) -> bool {
+        self.lock_bindings().anonymous.contains(&id)
     }
 
     /// The role whose handle `value` holds, among those this vault has handed out.

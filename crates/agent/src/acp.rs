@@ -589,6 +589,7 @@ mod tests {
                 arguments: &json!({ "api_key": "{{vault:eng/remote/key}}" }),
                 nonce: Some("http-nonce-99"),
                 secret_broker: Some(&mcp_broker),
+                held: None,
             },
         )
         .await?;

@@ -10,6 +10,7 @@ mod budget;
 mod effect_gate;
 mod global_stop;
 mod ingest_adversarial;
+mod local_only;
 mod loop_upgrade;
 mod model_visible;
 #[cfg(unix)]
