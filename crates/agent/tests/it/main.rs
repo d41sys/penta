@@ -15,6 +15,7 @@ mod loop_upgrade;
 mod model_visible;
 #[cfg(unix)]
 mod plugin_tools;
+mod proof_cases;
 mod remote_mcp_and_attack_chains;
 mod run_modes;
 mod script_oracle;
