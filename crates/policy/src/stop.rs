@@ -24,6 +24,7 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use tokio::sync::{Notify, watch};
+use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 /// How long a child has to leave after `TERM` before it is killed.
@@ -286,7 +287,8 @@ impl Drop for HookGuard {
 
 /// Call `hook` at every stop, before running work is told. It does what a stop means for state
 /// that is not a running task (a saved switch, a queue), must not block for long, and returns
-/// what it could not do.
+/// what it could not do. The hooks run beside one another, in no order. Work a hook begins is
+/// reported when it is held until its ticket says stopped.
 #[must_use]
 pub fn on_stop(hook: impl Fn() -> Vec<String> + Send + Sync + 'static) -> HookGuard {
     let mut reg = registry();
@@ -325,19 +327,16 @@ const HOOK_HEAD_START: Duration = Duration::from_millis(500);
 pub async fn stop_all(wait: Duration) -> StopReport {
     let deadline = Instant::now() + wait;
     let hooks: Vec<Hook> = registry().hooks.values().cloned().collect();
-    let mut notes = hooks.is_empty().then(|| Ok(Vec::new()));
-    // A hook writes to disk, which may be busy: it goes first, but holds nothing back.
-    let mut hooking = (!hooks.is_empty()).then(|| {
-        tokio::task::spawn_blocking(move || {
-            hooks.iter().flat_map(|hook| hook()).collect::<Vec<_>>()
-        })
-    });
-    if let Some(running) = &mut hooking
-        && let Ok(done) = tokio::time::timeout(HOOK_HEAD_START.min(wait), running).await
-    {
-        notes = Some(done);
-        hooking = None;
+    // A hook writes to disk, which may be busy: it goes first, but holds nothing back. Each has
+    // a thread of its own, so work another one begins, such as ending a terminal's command, is
+    // there to be listed below.
+    let mut hooking = JoinSet::new();
+    for hook in hooks {
+        hooking.spawn_blocking(move || hook());
     }
+    let mut notes = Vec::new();
+    let head_start = Instant::now() + HOOK_HEAD_START.min(wait);
+    let mut all_seen = hooks_done(&mut hooking, head_start, &mut notes).await;
     // Whoever left a group is found while its parent is still there to lead to it.
     note_descendants();
     // What is running now. Its switches are set before its tickets say stopped, so whoever
@@ -355,13 +354,12 @@ pub async fn stop_all(wait: Duration) -> StopReport {
         !waited.iter().any(|(id, _)| reg.work.contains_key(id))
     })
     .await;
-    if let Some(late) = hooking {
-        notes = tokio::time::timeout_at(deadline, late).await.ok();
+    all_seen &= hooks_done(&mut hooking, deadline, &mut notes).await;
+    if !all_seen || !hooking.is_empty() {
+        notes.push(NOTE_UNSEEN.to_string());
     }
-    let notes = match notes {
-        Some(Ok(notes)) => notes,
-        Some(Err(_)) | None => vec![NOTE_UNSEEN.to_string()],
-    };
+    // One that has not even started still has to run.
+    hooking.detach_all();
     let mut report = StopReport {
         notes,
         ..StopReport::default()
@@ -376,6 +374,22 @@ pub async fn stop_all(wait: Duration) -> StopReport {
         *counts.entry(kind).or_default() += 1;
     }
     report
+}
+
+/// Collect what the hooks return, up to `deadline`; `false` when one of them panicked.
+async fn hooks_done(
+    hooking: &mut JoinSet<Vec<String>>,
+    deadline: Instant,
+    notes: &mut Vec<String>,
+) -> bool {
+    let mut whole = true;
+    while let Ok(Some(done)) = tokio::time::timeout_at(deadline, hooking.join_next()).await {
+        match done {
+            Ok(more) => notes.extend(more),
+            Err(_) => whole = false,
+        }
+    }
+    whole
 }
 
 /// Wait until `done`, checking each time some work ends, up to `deadline`.

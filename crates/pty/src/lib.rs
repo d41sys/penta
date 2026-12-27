@@ -874,6 +874,12 @@ impl PtyIo {
             while io.foreground_job() == Some(job) {
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
+            // A job that left at once waits for the stop to list it. Bounded: work begun after
+            // the list was taken is never told.
+            let give_up = std::time::Instant::now() + policy::stop::STOP_WAIT;
+            while !work.is_stopped() && std::time::Instant::now() < give_up {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
             drop(work);
         });
     }
