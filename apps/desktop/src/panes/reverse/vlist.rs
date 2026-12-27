@@ -15,12 +15,12 @@ pub(super) type Head = Rc<dyn Fn() -> El<App>>;
 /// Builds the row at a position, chosen or not.
 pub(super) type Row = Rc<dyn Fn(&App, &Cx, usize) -> El<App>>;
 
-pub(super) struct VList {
+pub(super) struct VList<'a> {
     /// The list's key; the head is `<key>:head`.
     pub key: String,
     /// What a row's key starts with; its position follows.
     pub row_key: &'static str,
-    pub label: &'static str,
+    pub label: &'a str,
     pub count: usize,
     pub columns: usize,
     pub head: Head,

@@ -166,8 +166,9 @@ impl Host {
         prefs: BrowserPrefs,
     ) -> impl Future<Output = Result<BrowserView, String>> + Send + 'static {
         let dir = self.workspace_dir.clone();
+        let words = crate::i18n::words();
         async move {
-            tokio::task::spawn_blocking(move || browser::save_prefs(&dir, &prefs))
+            tokio::task::spawn_blocking(move || browser::save_prefs(&dir, &prefs, &words))
                 .await
                 .map_err(|e| e.to_string())?
         }
@@ -190,21 +191,22 @@ impl Host {
         let proxy = Arc::clone(&self.proxy);
         let bus = self.bus.clone();
         let start = self.start_proxy();
+        let words = crate::i18n::words();
         async move {
             let prefs = browser::load_prefs(&dir);
             let browsers = browser::installed_browsers(browser::home().as_deref());
-            let chosen = browser::pick(&browsers, &prefs.browser)?.clone();
+            let chosen = browser::pick(&browsers, &prefs.browser, &words)?.clone();
             let (user_data_dir, profile_directory) = match prefs.profile_mode {
                 ProfileMode::Isolated => (dir.join("browser-profile"), None),
                 ProfileMode::Personal => {
                     let data = chosen.user_data_dir.clone().ok_or_else(|| {
-                        format!(
-                            "{} has no browser profile of its own; pick another browser or the isolated profile in Settings › Proxy.",
-                            chosen.name
+                        words.format(
+                            "shell.browser.no_own_profile_pick",
+                            &[("name", &chosen.name)],
                         )
                     })?;
                     if chosen.running {
-                        return Err(browser::already_running(&chosen.name));
+                        return Err(browser::already_running(&chosen.name, &words));
                     }
                     let profile = if prefs.profile_directory.is_empty() {
                         "Default".to_string()
@@ -228,7 +230,7 @@ impl Host {
                         .await
                         .as_ref()
                         .map(|p| (p.addr, p.ca_spki_sha256.clone()))
-                        .ok_or("the proxy stopped before the browser opened")?
+                        .ok_or_else(|| words.get("shell.browser.proxy_stopped").to_string())?
                 }
             };
             // A proxy on every interface is reached through loopback from this machine.
@@ -259,12 +261,17 @@ impl Host {
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .spawn()
-                .map_err(|e| format!("failed to start {}: {e}", chosen.name))?;
+                .map_err(|e| {
+                    words.format(
+                        "shell.browser.failed_to_start",
+                        &[("name", &chosen.name), ("e", &e)],
+                    )
+                })?;
             if profile_directory.is_some() {
                 let started = Instant::now();
                 while started.elapsed() < HANDOFF_WINDOW {
                     if child.try_wait().map_err(|e| e.to_string())?.is_some() {
-                        return Err(browser::already_running(&chosen.name));
+                        return Err(browser::already_running(&chosen.name, &words));
                     }
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }

@@ -7,6 +7,7 @@
 //! failing control and a fresh replay, L4 the PoC fails after a patch while the control behaves
 //! as before, L5 formal proof (reserved, never produced).
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -20,6 +21,7 @@ use policy::{
 };
 use protect::{AgentVaultBroker, extract_vault_handles};
 use proxy::Upstream;
+use proxy::authz::roles::refused_range;
 use proxy::browser::{OfflineRenderer, RecordedPage, ScriptSource, find_chromium};
 use proxy::{
     ReplayOptions, ReplayRequest, ToolSource, redact_response_with_vault, replay_with_options,
@@ -30,8 +32,11 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
 
+mod echo;
+mod fill;
 mod retest;
 mod scripts;
+pub use fill::Filled;
 pub use retest::{RecordedControl, RetestCheck, RetestReport, run_retest};
 use scripts::PageScriptSource;
 pub use scripts::{PageScripts, ScriptHistory, ServedScript};
@@ -48,9 +53,6 @@ const MAX_ORACLE_TERMS: usize = 16;
 /// Where a `script_executed` payload calls the harness: each request replaces it with a fresh
 /// function name that exists only in that request.
 pub const XSS_MARKER: &str = "{{xss_marker}}";
-/// The marker after percent-encoding its braces, upper-cased: it is matched against
-/// upper-cased text, so `%7b` and `%7B` both count.
-const XSS_MARKER_ENCODED: &str = "%7B%7BXSS_MARKER%7D%7D";
 /// How long one response may take to load and run in the offline browser.
 const RENDER_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -189,6 +191,14 @@ pub enum Oracle {
         name: String,
         pattern: String,
     },
+    /// The server computed with numbers only the gate knows. The attack holds `{{calc_a}}` and
+    /// `{{calc_b}}`, which each request replaces with two fresh numbers; the oracle holds when
+    /// their product stands on its own in the body or a header value.
+    Computed,
+    /// The server waited as long as the attack asked. The attack holds `{{delay_s}}`; it is sent
+    /// with 0 and with two other delays, and again with other delays as the replay, and each
+    /// answer must take its delay longer than the undelayed one.
+    Timed,
     /// The response took at least this long. Both attack runs must reach it and the control
     /// must not.
     TimeAtLeastMs {
@@ -211,6 +221,8 @@ enum CompiledOracle {
     Body(Regex),
     Header(String, Regex),
     Time(Duration),
+    Computed,
+    Timed,
     Script,
     All(Vec<CompiledOracle>),
 }
@@ -257,6 +269,8 @@ impl Oracle {
                 }
                 Ok(CompiledOracle::Time(Duration::from_millis(*ms)))
             }
+            Self::Computed => Ok(CompiledOracle::Computed),
+            Self::Timed => Ok(CompiledOracle::Timed),
             Self::ScriptExecuted => Ok(CompiledOracle::Script),
             Self::All { oracles } => {
                 if oracles.is_empty() || oracles.len() > MAX_ORACLE_TERMS {
@@ -275,6 +289,33 @@ impl Oracle {
                     .collect::<Result<_, _>>()
                     .map(CompiledOracle::All)
             }
+        }
+    }
+
+    /// Whether a term asks for something only the server could have worked out.
+    pub(crate) fn asks_server_work(&self) -> bool {
+        match self {
+            Self::Computed | Self::Timed => true,
+            Self::All { oracles } => oracles.iter().any(Self::asks_server_work),
+            _ => false,
+        }
+    }
+
+    /// Whether a term reads the `Location` header.
+    pub(crate) fn reads_location(&self) -> bool {
+        match self {
+            Self::HeaderRegex { name, .. } => name.trim().eq_ignore_ascii_case("location"),
+            Self::All { oracles } => oracles.iter().any(Self::reads_location),
+            _ => false,
+        }
+    }
+
+    /// Whether every term reads only the status.
+    pub(crate) fn status_only(&self) -> bool {
+        match self {
+            Self::Status { .. } => true,
+            Self::All { oracles } => oracles.iter().all(Self::status_only),
+            _ => false,
         }
     }
 
@@ -303,9 +344,29 @@ impl CompiledOracle {
         self.any(&|o| matches!(o, Self::Time(_)))
     }
 
+    fn is_computed(&self) -> bool {
+        self.any(&|o| matches!(o, Self::Computed))
+    }
+
+    fn is_timed(&self) -> bool {
+        self.any(&|o| matches!(o, Self::Timed))
+    }
+
     /// The oracle asks whether injected script ran, which a browser must show.
     fn is_script(&self) -> bool {
         self.any(&|o| matches!(o, Self::Script))
+    }
+
+    /// Whether the terms that do not read the status hold on `obs`; `None` when there are none.
+    fn holds_besides_status(&self, obs: &Observation) -> Option<bool> {
+        match self {
+            Self::Status(_) => None,
+            Self::All(all) => all
+                .iter()
+                .filter_map(|o| o.holds_besides_status(obs))
+                .reduce(|a, b| a && b),
+            other => Some(other.holds(obs)),
+        }
     }
 
     fn holds(&self, obs: &Observation) -> bool {
@@ -317,6 +378,15 @@ impl CompiledOracle {
                 .iter()
                 .any(|(k, v)| k.eq_ignore_ascii_case(name) && re.is_match(v)),
             Self::Time(min) => obs.elapsed >= *min,
+            Self::Computed => obs.filled.calc.is_some_and(|(a, b)| {
+                let product = u64::from(a) * u64::from(b);
+                fill::holds_number(&obs.body, product)
+                    || obs
+                        .headers
+                        .iter()
+                        .any(|(_, v)| fill::holds_number(v.as_bytes(), product))
+            }),
+            Self::Timed => obs.filled.followed_delays(),
             Self::Script => obs.script_ran == Some(true),
             Self::All(all) => all.iter().all(|o| o.holds(obs)),
         }
@@ -357,22 +427,43 @@ pub struct Observation {
     pub script_ran: Option<bool>,
     /// The scripts the page asked for in that browser.
     pub scripts: PageScripts,
+    /// What the gate put into the request, and the times of a timed proof.
+    pub filled: Filled,
 }
 
 impl Observation {
-    /// JSON for storage as a blob: status, headers, elapsed and the body in base64.
+    /// JSON for storage as a blob: status, headers, elapsed and the body in base64, and what the
+    /// gate put into the request, so a person can send it again.
     #[must_use]
     pub fn to_blob_json(&self) -> Vec<u8> {
-        serde_json::json!({
+        let millis = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+        let mut blob = serde_json::json!({
             "status": self.status,
             "headers": self.headers,
-            "elapsed_ms": u64::try_from(self.elapsed.as_millis()).unwrap_or(u64::MAX),
+            "elapsed_ms": millis(self.elapsed),
             "script_ran": self.script_ran,
             "scripts": self.scripts,
             "body_base64": base64::engine::general_purpose::STANDARD.encode(&self.body),
-        })
-        .to_string()
-        .into_bytes()
+        });
+        if let Some((a, b)) = self.filled.calc {
+            blob["calc_a"] = a.into();
+            blob["calc_b"] = b.into();
+        }
+        if let Some(delay) = self.filled.delay_s {
+            blob["delay_s"] = delay.into();
+        }
+        if let Some(undelayed) = self.filled.undelayed {
+            blob["undelayed_ms"] = millis(undelayed).into();
+            blob["delayed"] = self
+                .filled
+                .delayed
+                .iter()
+                .map(|(delay, took)| {
+                    serde_json::json!({ "delay_s": delay, "elapsed_ms": millis(*took) })
+                })
+                .collect();
+        }
+        blob.to_string().into_bytes()
     }
 }
 
@@ -446,7 +537,7 @@ pub struct ProofReport {
     /// L3 when the proof passed; L1 when it was dismissed.
     pub level: ProofLevel,
     pub dismissal: Option<DismissalReason>,
-    /// Redacted `curl` for the attack request.
+    /// Redacted `curl` for the attack request, with the numbers of the run filled in.
     pub curl_command: String,
 }
 
@@ -620,6 +711,8 @@ async fn send_limited_now(
                 .resolve_and_pin_client_proxy(policy, proxy_host, proxy_port)
                 .await
                 .map_err(|e| VerifyError::PolicyDenied(e.to_string()))?;
+            // Carries proof traffic to the target in scope, nothing to a model or an MCP server.
+            #[allow(clippy::disallowed_methods)]
             let mut builder = reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .proxy(reqwest::Proxy::all(proxy)?);
@@ -680,6 +773,7 @@ async fn send_limited_now(
         elapsed: started.elapsed(),
         script_ran: None,
         scripts: PageScripts::default(),
+        filled: Filled::default(),
     })
 }
 
@@ -709,6 +803,7 @@ fn check_proof(proof: &PocProof) -> Result<CompiledOracle, VerifyError> {
         ));
     }
     let oracle = proof.oracle.compile(0)?;
+    check_placeholders(proof, &oracle)?;
     // Every marker must be a call, not just a name: a parameter that takes only a function
     // name (a JSONP callback) would otherwise run the harness's function with nothing injected.
     if oracle.is_script() && !calls_marker(&proof.attack) {
@@ -717,12 +812,113 @@ fn check_proof(proof: &PocProof) -> Result<CompiledOracle, VerifyError> {
              {XSS_MARKER} must be that call with no arguments, where the injected script runs"
         )));
     }
-    if !oracle.is_script() && (holds_marker(&proof.attack) || holds_marker(&proof.control)) {
+    if !oracle.is_script()
+        && (fill::holds(&proof.attack, XSS_MARKER) || fill::holds(&proof.control, XSS_MARKER))
+    {
         return Err(VerifyError::InvalidSpec(format!(
             "{XSS_MARKER} belongs to a script_executed oracle"
         )));
     }
     Ok(oracle)
+}
+
+/// The numbers of a `computed` or `timed` proof go into its attack, all of them, and never into
+/// the control.
+fn check_placeholders(proof: &PocProof, oracle: &CompiledOracle) -> Result<(), VerifyError> {
+    for (marker, kind, asked) in [
+        (fill::CALC_A, "computed", oracle.is_computed()),
+        (fill::CALC_B, "computed", oracle.is_computed()),
+        (fill::DELAY_S, "timed", oracle.is_timed()),
+    ] {
+        let why = if fill::holds(&proof.control, marker) {
+            format!("the control must not hold {marker}: it is the request without the payload")
+        } else if fill::holds(&proof.attack, marker) == asked {
+            continue;
+        } else if asked {
+            format!("a {kind} oracle needs {marker} in the attack, where the injected code runs")
+        } else {
+            format!("{marker} belongs to a {kind} oracle")
+        };
+        return Err(VerifyError::InvalidSpec(why));
+    }
+    let why = if oracle.is_computed() && !fill::written_as_one_product(&proof.attack) {
+        "a computed oracle needs {{calc_a}}*{{calc_b}} written as one value where the injected \
+         code runs, for example q={{{{calc_a}}*{{calc_b}}}} or 1 UNION SELECT \
+         {{calc_a}}*{{calc_b}}"
+    } else if oracle.is_timed() && fill::delay_stands_alone(&proof.attack) {
+        "a timed oracle needs {{delay_s}} inside the injected code, not as a value of its own, \
+         for example q=1;sleep {{delay_s}}"
+    } else {
+        return Ok(());
+    };
+    Err(VerifyError::InvalidSpec(why.to_string()))
+}
+
+/// [`check_placeholders`] before the gate stores anything about the proof.
+pub(crate) fn check_filled_in(proof: &PocProof) -> Result<(), VerifyError> {
+    check_placeholders(proof, &proof.oracle.compile(0)?)
+}
+
+/// Whether the oracle of `proof` tells the attack from the control by more than the status: it
+/// has terms that do not read the status, and they fail on the control by themselves.
+pub(crate) fn shown_beyond_status(
+    proof: &PocProof,
+    report: &ProofReport,
+) -> Result<bool, VerifyError> {
+    let oracle = proof.oracle.compile(0)?;
+    let Some(control) = &report.control else {
+        return Ok(false);
+    };
+    let mut judged = Cow::Borrowed(control);
+    if oracle.is_computed() {
+        // Judged against the attack's numbers, as when the proof was run.
+        judged.to_mut().filled.calc = report.attack.filled.calc;
+    }
+    Ok(oracle.holds_besides_status(&judged) == Some(false))
+}
+
+/// Whether a `timed` proof was dismissed although nothing refutes it: every delayed answer took
+/// the delay asked for, and only the undelayed one, which they are measured from, was too slow
+/// for that to show. A server whose time does not change with the delay cannot look like this,
+/// since its answers cannot each be within a second of two delays 2 s apart.
+pub(crate) fn delay_not_refuted(
+    proof: &PocProof,
+    report: &ProofReport,
+) -> Result<bool, VerifyError> {
+    let oracle = proof.oracle.compile(0)?;
+    let page = match report.dismissal {
+        Some(DismissalReason::OracleFailedOnAttack) => Some(&report.attack),
+        Some(DismissalReason::ReplayDiverged) => report.replay.as_ref(),
+        _ => None,
+    };
+    let Some(page) = page.filter(|page| {
+        oracle.is_timed()
+            && !page.filled.followed_delays()
+            && (is_success(page.status) || oracle.names_status())
+    }) else {
+        return Ok(false);
+    };
+    // The rest of the oracle must hold, with the delays measured from nothing.
+    let mut from_zero = page.clone();
+    from_zero.filled.undelayed = Some(Duration::ZERO);
+    Ok(oracle.holds(&from_zero))
+}
+
+/// Whether the oracle of `proof` still holds on the attack and its replay once what only
+/// repeats the text the attack sent is left out of the answers.
+pub(crate) fn shown_beyond_echo(
+    proof: &PocProof,
+    cwe: &str,
+    report: &ProofReport,
+) -> Result<bool, VerifyError> {
+    let oracle = proof.oracle.compile(0)?;
+    let (Some(control), Some(replay)) = (&report.control, &report.replay) else {
+        return Ok(false);
+    };
+    Ok([&report.attack, replay].into_iter().all(|obs| {
+        let attack = obs.filled.apply(&proof.attack);
+        echo::holds_beyond_echo(cwe, &oracle, &attack, &proof.control, obs, control)
+    }))
 }
 
 fn texts(req: &PocRequest) -> impl Iterator<Item = &String> {
@@ -731,53 +927,18 @@ fn texts(req: &PocRequest) -> impl Iterator<Item = &String> {
         .chain(req.body.iter())
 }
 
-/// A stand-in for the marker that no request text holds.
-const MARKER_SEEN: &str = "\u{0}xss\u{0}";
-
-fn holds_marker(req: &PocRequest) -> bool {
-    texts(req).any(|text| fill_marker(text, MARKER_SEEN).contains(MARKER_SEEN))
-}
-
 /// `req` holds a marker, and every marker is followed by `()`, raw or percent-encoded.
 fn calls_marker(req: &PocRequest) -> bool {
-    holds_marker(req)
+    fill::holds(req, XSS_MARKER)
         && texts(req).all(|text| {
-            let filled = fill_marker(text, MARKER_SEEN);
-            filled.split(MARKER_SEEN).skip(1).all(|after| {
+            let filled = fill::fill(text, XSS_MARKER, fill::SEEN);
+            filled.split(fill::SEEN).skip(1).all(|after| {
                 let after = after.to_ascii_uppercase();
                 ["()", "(%29", "%28)", "%28%29"]
                     .iter()
                     .any(|call| after.starts_with(call))
             })
         })
-}
-
-/// `text` with every marker, raw or with its braces percent-encoded, replaced by `function`.
-fn fill_marker(text: &str, function: &str) -> String {
-    let text = text.replace(XSS_MARKER, function);
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text.as_str();
-    while let Some(i) = rest.to_ascii_uppercase().find(XSS_MARKER_ENCODED) {
-        out.push_str(&rest[..i]);
-        out.push_str(function);
-        rest = &rest[i + XSS_MARKER_ENCODED.len()..];
-    }
-    out.push_str(rest);
-    out
-}
-
-/// `req` with every marker replaced by `function`.
-fn with_marker(req: &PocRequest, function: &str) -> PocRequest {
-    PocRequest {
-        method: req.method.clone(),
-        url: fill_marker(&req.url, function),
-        headers: req
-            .headers
-            .iter()
-            .map(|(k, v)| (k.clone(), fill_marker(v, function)))
-            .collect(),
-        body: req.body.as_deref().map(|b| fill_marker(b, function)),
-    }
 }
 
 /// The offline browser a `script_executed` oracle loads responses in, started on first use and
@@ -902,6 +1063,15 @@ async fn send_vaulted(
     via: Via<'_>,
     vault: Option<&AgentVaultBroker>,
 ) -> Result<Observation, VerifyError> {
+    let headers: HeaderList = req
+        .headers
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    // Before the vault fills the handles in: they mark every header of a role.
+    if let Some(why) = refused_range(&req.url, &headers) {
+        return Err(VerifyError::PolicyDenied(why.to_string()));
+    }
     let via = match via {
         Via::Send(via) => via,
         Via::Recorded(store, blobs) => {
@@ -911,11 +1081,6 @@ async fn send_vaulted(
     let Some(vault) = vault else {
         return send_once(policy, req, via).await;
     };
-    let headers: HeaderList = req
-        .headers
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
     let injected = vault
         .inject_http_request(
             "verify_poc",
@@ -1022,6 +1187,7 @@ async fn send_recorded(
         elapsed: Duration::from_millis(resp.duration_ms),
         script_ran: None,
         scripts: PageScripts::default(),
+        filled: Filled::default(),
     })
 }
 
@@ -1055,8 +1221,9 @@ fn route<'a>(proof: &PocProof, proxy: ProxyRoute<'a>) -> Result<Via<'a>, VerifyE
 
 /// Send `req` once, or [`TIMING_SAMPLES`] times for a timing oracle and keep the response with
 /// the median elapsed time, so one slow or fast answer does not decide.
-/// For a script oracle the request first gets a fresh marker, and the response kept is loaded
-/// in `scripts`' browser.
+/// Each call puts fresh numbers in place of the placeholders: a marker for a script oracle,
+/// whose response is then loaded in `scripts`' browser, factors for a computed one, and for a
+/// timed one `delays` around a delay of 0.
 async fn sample(
     policy: &ScopePolicy,
     req: &PocRequest,
@@ -1064,35 +1231,81 @@ async fn sample(
     vault: Option<&AgentVaultBroker>,
     oracle: &CompiledOracle,
     scripts: &mut ScriptCheck<'_>,
+    delays: [u32; 2],
 ) -> Result<Observation, VerifyError> {
-    let n = if oracle.is_timing() {
-        TIMING_SAMPLES
-    } else {
-        1
-    };
     let marker = oracle
         .is_script()
-        .then(|| format!("pnt_{}", generate_run_nonce()));
-    let filled;
+        .then(|| format!("x{}", generate_run_nonce()));
+    let marked;
     let req = match &marker {
         Some(function) => {
-            filled = with_marker(req, function);
-            &filled
+            marked = fill::with(req, &[(XSS_MARKER, function)]);
+            &marked
         }
         None => req,
     };
-    let mut all = Vec::with_capacity(n);
-    for _ in 0..n {
-        all.push(send_vaulted(policy, req, via, vault).await?);
-    }
-    all.sort_by_key(|o| o.elapsed);
-    let mut kept = all.swap_remove(n / 2);
+    let filled = Filled {
+        calc: fill::holds(req, fill::CALC_A).then(fill::factors),
+        ..Filled::default()
+    };
+    let mut kept = if fill::holds(req, fill::DELAY_S) {
+        timed_run(policy, req, via, vault, filled, delays).await?
+    } else {
+        let wire = filled.apply(req);
+        let n = if oracle.is_timing() {
+            TIMING_SAMPLES
+        } else {
+            1
+        };
+        let mut all = Vec::with_capacity(n);
+        for _ in 0..n {
+            all.push(send_vaulted(policy, &wire, via, vault).await?);
+        }
+        all.sort_by_key(|o| o.elapsed);
+        let mut kept = all.swap_remove(n / 2);
+        kept.filled = filled;
+        kept
+    };
     if let Some(function) = &marker {
-        let (ran, asked) = scripts.ran(policy, &req.url, &kept, function).await?;
+        let url = kept.filled.apply(req).url;
+        let (ran, asked) = scripts.ran(policy, &url, &kept, function).await?;
         kept.script_ran = Some(ran);
         kept.scripts = asked;
     }
     Ok(kept)
+}
+
+/// Send `req` with the first of `delays`, with 0 and with the second, in that order: a server
+/// that only gets slower or faster answers one of the two on the wrong side of the undelayed
+/// one. The answer to the first is kept. A run that fails with an answer as slow as its delay
+/// is made once more, since one slow answer on a busy machine must not refute a real delay.
+async fn timed_run(
+    policy: &ScopePolicy,
+    req: &PocRequest,
+    via: Via<'_>,
+    vault: Option<&AgentVaultBroker>,
+    mut filled: Filled,
+    [first, second]: [u32; 2],
+) -> Result<Observation, VerifyError> {
+    let mut again = true;
+    loop {
+        let mut send = async |delay: u32| {
+            filled.delay_s = Some(delay);
+            send_vaulted(policy, &filled.apply(req), via, vault).await
+        };
+        let mut kept = send(first).await?;
+        let undelayed = send(0).await?;
+        let other = send(second).await?;
+        filled.delay_s = Some(first);
+        filled.undelayed = Some(undelayed.elapsed);
+        filled.delayed = vec![(first, kept.elapsed), (second, other.elapsed)];
+        if again && !filled.followed_delays() && filled.may_have_waited() {
+            again = false;
+            continue;
+        }
+        kept.filled = filled;
+        return Ok(kept);
+    }
 }
 
 fn is_success(status: u16) -> bool {
@@ -1139,13 +1352,14 @@ fn dismissed(
     level: ProofLevel,
     proof: &PocProof,
 ) -> ProofReport {
+    let curl_command = attack.filled.apply(&proof.attack).to_curl_command();
     ProofReport {
         attack,
         control,
         replay,
         level,
         dismissal: Some(reason),
-        curl_command: proof.attack.to_curl_command(),
+        curl_command,
     }
 }
 
@@ -1193,7 +1407,8 @@ async fn prove(
     oracle: &CompiledOracle,
     scripts: &mut ScriptCheck<'_>,
 ) -> Result<ProofReport, VerifyError> {
-    let attack = sample(policy, &proof.attack, via, vault, oracle, scripts).await?;
+    let (delays, replay_delays) = fill::delays();
+    let attack = sample(policy, &proof.attack, via, vault, oracle, scripts, delays).await?;
     if !oracle.holds(&attack) {
         return Ok(dismissed(
             attack,
@@ -1215,7 +1430,7 @@ async fn prove(
             proof,
         ));
     }
-    let control = sample(policy, &proof.control, via, vault, oracle, scripts).await?;
+    let mut control = sample(policy, &proof.control, via, vault, oracle, scripts, delays).await?;
     if !control_is_valid(attack.status, control.status, proof.expected_control_status) {
         let status = control.status;
         return Ok(dismissed(
@@ -1227,7 +1442,11 @@ async fn prove(
             proof,
         ));
     }
-    if oracle.holds(&control) {
+    // The control was sent no numbers: it is judged against the attack's.
+    control.filled.calc = attack.filled.calc;
+    let held = oracle.holds(&control) || fill::slow_control(&attack, &control);
+    control.filled.calc = None;
+    if held {
         return Ok(dismissed(
             attack,
             Some(control),
@@ -1244,6 +1463,7 @@ async fn prove(
         vault,
         oracle,
         scripts,
+        replay_delays,
     )
     .await?;
     if served_from_cache(&replay) {
@@ -1266,13 +1486,14 @@ async fn prove(
             proof,
         ));
     }
+    let curl_command = attack.filled.apply(&proof.attack).to_curl_command();
     Ok(ProofReport {
         attack,
         control: Some(control),
         replay: Some(replay),
         level: ProofLevel::L3Replayed,
         dismissal: None,
-        curl_command: proof.attack.to_curl_command(),
+        curl_command,
     })
 }
 
@@ -1412,6 +1633,28 @@ mod tests {
                     Err(VerifyError::InvalidSpec(_))
                 ),
                 "{bad:?} must be refused"
+            );
+        }
+
+        // A part of an answer can cut a secret in two, on every route a proof takes.
+        for name in ["Range", "If-Range", "Request-Range"] {
+            let mut part = proof(body_has("ok"));
+            part.attack.headers = [
+                ("Authorization".to_string(), "Bearer aaaa.bbbb".to_string()),
+                (name.to_string(), "bytes=0-7".to_string()),
+            ]
+            .into();
+            let refused = run_proof(
+                &policy,
+                &part,
+                ProxyRoute::Direct(&Upstream::direct()),
+                None,
+                None,
+            )
+            .await;
+            assert!(
+                matches!(&refused, Err(VerifyError::PolicyDenied(why)) if why.contains("part of the answer")),
+                "{name}: {refused:?}"
             );
         }
 
@@ -2234,6 +2477,7 @@ mod tests {
                     elapsed: Duration::ZERO,
                     script_ran: None,
                     scripts: PageScripts::default(),
+                    filled: Filled::default(),
                 };
                 let check = RetestCheck::new(
                     retest_proof(addr, body_has("HIT")),
@@ -2777,6 +3021,298 @@ mod tests {
         assert!(!seen.contains("transfer-encoding"), "{seen}");
         assert!(!seen.contains("upgrade"), "{seen}");
         assert!(seen.contains("x-keep: yes"), "{seen}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn placeholders_in_the_wrong_place_are_refused_with_nothing_sent() -> TestResult {
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let counted = std::sync::Arc::clone(&hits);
+        let addr = serve(move |_, _| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            (200, String::new(), zero())
+        })
+        .await?;
+        let both = "{{calc_a}}*{{calc_b}}";
+        for (attack, control, oracle) in [
+            (both, "{{calc_a}}", Oracle::Computed),
+            (both, "%7b%7bcalc_b%7d%7d", Oracle::Computed),
+            ("{{calc_a}}", "1", Oracle::Computed),
+            ("x", "1", Oracle::Computed),
+            (both, "1", body_has("ok")),
+            ("x", "1", Oracle::Timed),
+            // Two fields a server may multiply by itself, and one it may sleep for.
+            ("{{calc_a}}&price={{calc_b}}", "1", Oracle::Computed),
+            ("{{calc_a}}*{{calc_b}}&n={{calc_a}}", "1", Oracle::Computed),
+            ("{{delay_s}}", "1", Oracle::Timed),
+            ("%20'{{delay_s}}'%20", "1", Oracle::Timed),
+            ("{{delay_s}}s", "1", Oracle::Timed),
+            ("{{delay_s}}ms", "1", Oracle::Timed),
+            ("{{delay_s}}sec", "1", Oracle::Timed),
+            ("{{delay_s}}.0", "1", Oracle::Timed),
+            ("{{delay_s}}000", "1", Oracle::Timed),
+            ("{{delay_s}}", "{{delay_s}}0", Oracle::Timed),
+            ("{{delay_s}}", "1", Oracle::Computed),
+        ] {
+            let proof = PocProof {
+                expected_control_status: None,
+                attack: get(format!("http://{addr}/?q={attack}")),
+                control: get(format!("http://{addr}/?q={control}")),
+                oracle,
+            };
+            let refused = run_proof(
+                &local_policy(addr),
+                &proof,
+                ProxyRoute::Direct(&Upstream::direct()),
+                None,
+                None,
+            )
+            .await;
+            assert!(
+                matches!(refused, Err(VerifyError::InvalidSpec(_))),
+                "{attack} {control}: {refused:?}"
+            );
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+
+    /// What `q` holds after the last `=` or `;`.
+    fn asked(target: &str) -> &str {
+        target.rsplit(['=', ';']).next().unwrap_or_default()
+    }
+
+    #[test]
+    fn a_product_inside_a_longer_number_is_not_the_product() {
+        for (text, expected) in [
+            ("v123456789 ", true),
+            ("123456789", true),
+            ("91234567890", false),
+            ("1123456789", false),
+            ("1234567890, then 123456789.", true),
+            // Grouped in threes, as some template engines print a number.
+            ("total: 123,456,789.", true),
+            ("123.456.789", true),
+            ("123'456'789", true),
+            ("123\u{a0}456\u{a0}789", true),
+            ("123\u{202f}456\u{202f}789", true),
+            ("12,34,56,789", false),
+            ("123,456.789", false),
+            ("1,123,456,789", false),
+            ("123,456,789,000", false),
+        ] {
+            assert_eq!(
+                fill::holds_number(text.as_bytes(), 123_456_789),
+                expected,
+                "{text}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_retest_of_a_computed_proof_asks_with_new_numbers() -> TestResult {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let fixed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (log, patched) = (std::sync::Arc::clone(&seen), std::sync::Arc::clone(&fixed));
+        let addr = serve(move |target, _| {
+            let body = match asked(target).split_once('*') {
+                Some((a, b)) => {
+                    if let Ok(mut log) = log.lock() {
+                        log.push(asked(target).to_string());
+                    }
+                    match (a.parse::<u64>(), b.parse::<u64>()) {
+                        (Ok(a), Ok(b)) if !patched.load(Ordering::SeqCst) => {
+                            format!("result {}", a * b)
+                        }
+                        _ => "result".to_string(),
+                    }
+                }
+                None => "result".to_string(),
+            };
+            (200, body, zero())
+        })
+        .await?;
+        let proof = PocProof {
+            expected_control_status: None,
+            attack: get(format!("http://{addr}/?q={{{{calc_a}}}}*{{{{calc_b}}}}")),
+            control: get(format!("http://{addr}/?q=1")),
+            oracle: Oracle::Computed,
+        };
+        let policy = local_policy(addr);
+        let direct = Upstream::direct();
+        let report = run_proof(&policy, &proof, ProxyRoute::Direct(&direct), None, None).await?;
+        assert_eq!(report.dismissal, None, "{report:?}");
+        let first = seen.lock().map_err(|_| "poisoned")?[0].clone();
+        assert!(
+            report.curl_command.contains(&first),
+            "{}",
+            report.curl_command
+        );
+        let control = report.control.as_ref().ok_or("control")?;
+        let check = RetestCheck::new(proof, control, &report.attack.scripts);
+        for expected in [RetestVerdict::StillVulnerable, RetestVerdict::Fixed] {
+            fixed.store(expected == RetestVerdict::Fixed, Ordering::SeqCst);
+            let retest = run_retest(&policy, &check, ProxyRoute::Direct(&direct), None, None).await;
+            assert_eq!(retest.verdict, expected, "{retest:?}");
+        }
+        // Attack, replay and both retests.
+        let numbers = seen.lock().map_err(|_| "poisoned")?;
+        let distinct: std::collections::BTreeSet<_> = numbers.iter().collect();
+        assert_eq!((numbers.len(), distinct.len()), (4, 4), "{numbers:?}");
+        Ok(())
+    }
+
+    /// One run of a timed proof with delays of 2 and 4 s, against a server that waits
+    /// `wait(delay asked for, nth request)` seconds.
+    async fn timed_against(
+        wait: fn(u64, usize) -> u64,
+    ) -> Result<Observation, Box<dyn std::error::Error>> {
+        let addr = serve(move |target, nth| {
+            let delay = asked(target).parse().unwrap_or(0);
+            (200, String::new(), Duration::from_secs(wait(delay, nth)))
+        })
+        .await?;
+        let direct = Upstream::direct();
+        Ok(timed_run(
+            &local_policy(addr),
+            &get(format!("http://{addr}/?q=1;{{{{delay_s}}}}")),
+            Via::Send(SendVia::Direct(&direct)),
+            None,
+            Filled::default(),
+            [2, 4],
+        )
+        .await?)
+    }
+
+    #[tokio::test]
+    async fn one_slow_answer_does_not_refute_a_real_delay() -> TestResult {
+        // The first undelayed answer is 3 s late.
+        let seen = timed_against(|delay, nth| if nth == 1 { 3 } else { delay }).await?;
+        assert!(seen.filled.followed_delays(), "{:?}", seen.filled);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_server_that_only_gets_slower_does_not_follow_a_delay() -> TestResult {
+        // In the order 0, 2, 4 these times would follow the delays.
+        let seen = timed_against(|_, nth| [0, 2, 4][nth.min(2)]).await?;
+        assert!(!seen.filled.followed_delays(), "{:?}", seen.filled);
+        Ok(())
+    }
+
+    fn timed_proof(addr: std::net::SocketAddr) -> PocProof {
+        PocProof {
+            expected_control_status: None,
+            attack: get(format!("http://{addr}/s?q=1;{{{{delay_s}}}}")),
+            control: get(format!("http://{addr}/c")),
+            oracle: Oracle::Timed,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_slow_control_refutes_a_timed_proof() -> TestResult {
+        let addr = serve(|target, _| {
+            let secs = if target == "/c" {
+                Duration::from_millis(2_500)
+            } else {
+                Duration::from_secs(asked(target).parse().unwrap_or(0))
+            };
+            (200, String::new(), secs)
+        })
+        .await?;
+        let report = run_proof(
+            &local_policy(addr),
+            &timed_proof(addr),
+            ProxyRoute::Direct(&Upstream::direct()),
+            None,
+            None,
+        )
+        .await?;
+        assert_eq!(report.dismissal, Some(DismissalReason::OracleHeldOnControl));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_fixed_server_that_is_slow_throughout_is_read_as_fixed() -> TestResult {
+        // Every answer takes 3.1 s, whatever delay is asked for.
+        let addr = serve(|_, _| (200, "fine".to_string(), Duration::from_millis(3_100))).await?;
+        let proof = timed_proof(addr);
+        let control = Observation {
+            status: 200,
+            headers: Vec::new(),
+            body: b"fine".to_vec(),
+            elapsed: Duration::ZERO,
+            script_ran: None,
+            scripts: PageScripts::default(),
+            filled: Filled::default(),
+        };
+        let check = RetestCheck::new(proof, &control, &PageScripts::default());
+        let direct = Upstream::direct();
+        let policy = local_policy(addr);
+        let retest = run_retest(&policy, &check, ProxyRoute::Direct(&direct), None, None).await;
+        assert_eq!(retest.verdict, RetestVerdict::Fixed, "{retest:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_delay_behind_a_slow_undelayed_answer_is_not_read_as_fixed() -> TestResult {
+        // Each delay is kept to the second; without one the server takes 5 s.
+        let addr = serve(|target, _| {
+            let delay: u64 = asked(target).parse().unwrap_or(5);
+            let delay = if delay == 0 { 5 } else { delay };
+            (200, "fine".to_string(), Duration::from_secs(delay))
+        })
+        .await?;
+        let control = Observation {
+            status: 200,
+            headers: Vec::new(),
+            body: b"fine".to_vec(),
+            elapsed: Duration::ZERO,
+            script_ran: None,
+            scripts: PageScripts::default(),
+            filled: Filled::default(),
+        };
+        let check = RetestCheck::new(timed_proof(addr), &control, &PageScripts::default());
+        let direct = Upstream::direct();
+        let policy = local_policy(addr);
+        let retest = run_retest(&policy, &check, ProxyRoute::Direct(&direct), None, None).await;
+        assert_eq!(retest.verdict, RetestVerdict::Inconclusive, "{retest:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_delay_that_is_there_but_out_of_step_is_not_read_as_fixed() -> TestResult {
+        // Every delayed answer is 1.2 s later than asked, as on a server grown busy.
+        let addr = serve(|target, _| {
+            let delay: u64 = asked(target).parse().unwrap_or(0);
+            let late = if delay > 0 { 1_200 } else { 0 };
+            (
+                200,
+                "fine".to_string(),
+                Duration::from_millis(delay * 1_000 + late),
+            )
+        })
+        .await?;
+        let proof = timed_proof(addr);
+        let then = Observation {
+            status: 200,
+            headers: Vec::new(),
+            body: b"fine".to_vec(),
+            elapsed: zero(),
+            script_ran: None,
+            scripts: PageScripts::default(),
+            filled: Filled::default(),
+        };
+        let check = RetestCheck::new(proof, &then, &then.scripts);
+        let retest = run_retest(
+            &local_policy(addr),
+            &check,
+            ProxyRoute::Direct(&Upstream::direct()),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(retest.verdict, RetestVerdict::Inconclusive, "{retest:?}");
         Ok(())
     }
 }

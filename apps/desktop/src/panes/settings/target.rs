@@ -70,38 +70,38 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             cx,
             size,
             "settings-scope-lock",
-            scope::LOCK_LABEL,
-            scope::LOCK_HELP,
+            cx.text(scope::LOCK_LABEL),
+            cx.text(scope::LOCK_HELP),
             ui::tag(cx, cx.text("settings.target.locked"), Tone::Warning),
         ));
     }
     hosts.push(Row::stacked(
         cx,
         "settings-row-allow",
-        scope::ALLOW_LABEL,
-        scope::ALLOW_HELP,
+        cx.text(scope::ALLOW_LABEL),
+        cx.text(scope::ALLOW_HELP),
         scope::hosts_field(app, cx, "settings-scope-allow", false),
     ));
     hosts.push(Row::stacked(
         cx,
         "settings-row-deny",
-        scope::DENY_LABEL,
-        scope::DENY_HELP,
+        cx.text(scope::DENY_LABEL),
+        cx.text(scope::DENY_HELP),
         scope::hosts_field(app, cx, "settings-scope-deny", true),
     ));
     let behaviour = vec![
         Row::inline(
             cx,
             "settings-row-loopback",
-            scope::LOOPBACK_LABEL,
-            scope::LOOPBACK_HELP,
+            cx.text(scope::LOOPBACK_LABEL),
+            cx.text(scope::LOOPBACK_HELP),
             scope::loopback_switch(app, cx, "settings-scope-loopback"),
         ),
         Row::inline(
             cx,
             "settings-row-record",
-            scope::RECORD_LABEL,
-            scope::RECORD_HELP,
+            cx.text(scope::RECORD_LABEL),
+            cx.text(scope::RECORD_HELP),
             scope::record_switch(app, cx, "settings-record-out-of-scope"),
         ),
     ];
@@ -129,8 +129,8 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
     let rules = vec![Row::stacked(
         cx,
         "settings-row-rules",
-        scope::RULES_LABEL,
-        scope::RULES_HELP,
+        cx.text(scope::RULES_LABEL),
+        cx.text(scope::RULES_HELP),
         rules_control,
     )];
     vec![
@@ -165,7 +165,7 @@ pub(super) fn actions(app: &App, cx: &Cx) -> Option<El<App>> {
             .child(page::status_text(
                 cx,
                 "settings-scope-count",
-                s.count_words(),
+                s.count_words(cx.strings()),
             )),
         vec![
             ui::button_row("settings-scope-actions")

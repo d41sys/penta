@@ -109,8 +109,8 @@ tick 100
 press history-chip-filter
 tick 100
 settle
-== filter-hide-all
-press history-f-hide-all
+== filter-one-type
+press history-f-mime-json
 tick 200
 settle
 == filter-reverted

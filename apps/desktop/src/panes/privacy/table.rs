@@ -60,12 +60,12 @@ pub(super) fn stamp(parts: impl std::hash::Hash) -> u64 {
 pub(super) type RowFn = Rc<dyn Fn(&App, &Cx, usize) -> El<App>>;
 
 /// What a grid is made of: its key, its rows and how a key acts.
-pub(super) struct Grid {
+pub(super) struct Grid<'a> {
     /// The list's key.
     pub(super) key: &'static str,
     /// What a row's key starts with; the item's place follows.
     pub(super) row_key: &'static str,
-    pub(super) label: &'static str,
+    pub(super) label: &'a str,
     pub(super) listing: Rc<Held<Listing>>,
     pub(super) columns: usize,
     pub(super) row: RowFn,
@@ -79,7 +79,7 @@ pub(super) struct Grid {
 }
 
 /// The virtual grid: a row per listed item, `note` under them.
-pub(super) fn grid(cx: &Cx, g: Grid) -> El<App> {
+pub(super) fn grid(cx: &Cx, g: Grid<'_>) -> El<App> {
     let t = cx.theme();
     let row_h = grid::Ink::of(t).row_h;
     let count = g.listing.len();

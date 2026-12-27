@@ -19,21 +19,26 @@ pub(super) fn view_check_runs(app: &App, cx: &Cx, width: f32, size: Size) -> El<
             .gap(tk.gap)
             // The button hugs its words: a column would stretch it across the side.
             .align(Align::Start)
-            .child(role::body(t, "No passive check is on.").color(t.colors.text_muted))
+            .child(role::body(t, cx.text("extensions.runs.no_passive")).color(t.colors.text_muted))
             .child(
-                ui::button(cx, "extensions-runs-new-check", "New check", Kind::Quiet)
-                    .on_press(|app: &mut App, _| new_check(app))
-                    .build(cx),
+                ui::button(
+                    cx,
+                    "extensions-runs-new-check",
+                    cx.text("extensions.check.new"),
+                    Kind::Quiet,
+                )
+                .on_press(|app: &mut App, _| new_check(app))
+                .build(cx),
             )
     } else {
         let ids: Vec<String> = passive.iter().map(|t| t.id.clone()).collect();
         let ids_all = ids.clone();
-        let mut list = ui::option_list("extensions-run-tpls", "Chosen");
+        let mut list = ui::option_list("extensions-run-tpls", cx.text("extensions.runs.chosen"));
         for tpl in &passive {
             list = list.option(
                 format!("extensions-run-tpl-{}", tpl.id),
                 tpl.name.as_str(),
-                ui::text::capitalize(&tpl.severity),
+                severity_words(&tpl.severity),
                 st.chosen_templates.contains(&tpl.id),
             );
         }
@@ -58,13 +63,9 @@ pub(super) fn view_check_runs(app: &App, cx: &Cx, width: f32, size: Size) -> El<
     };
 
     let hosts: El<App> = if st.hosts.is_empty() {
-        role::body(
-            t,
-            "No hosts captured yet; every stored exchange is checked.",
-        )
-        .color(t.colors.text_muted)
+        role::body(t, cx.text("extensions.runs.no_hosts")).color(t.colors.text_muted)
     } else {
-        let mut list = ui::option_list("extensions-run-hosts", "Chosen");
+        let mut list = ui::option_list("extensions-run-hosts", cx.text("extensions.runs.chosen"));
         for host in &st.hosts {
             list = list.option(
                 format!("extensions-run-host-{host}"),
@@ -96,7 +97,7 @@ pub(super) fn view_check_runs(app: &App, cx: &Cx, width: f32, size: Size) -> El<
     let split_at = split(
         app,
         "extensions-runs-split",
-        (width, app.below_toolbar(cx, Pane::Extensions)),
+        (width, app.body_box(cx, Pane::Extensions).1),
     )
     .master(size);
     let config = col()
@@ -110,31 +111,31 @@ pub(super) fn view_check_runs(app: &App, cx: &Cx, width: f32, size: Size) -> El<
         .child(form::section(
             cx,
             "extensions-runs-checks",
-            "Checks",
+            cx.text("extensions.tab.checks"),
             None,
             [checks],
         ))
         .child(form::section(
             cx,
             "extensions-runs-hosts",
-            "Hosts",
-            Some("With none chosen, every host is checked."),
+            cx.text("extensions.runs.hosts"),
+            Some(cx.text("extensions.runs.hosts_note")),
             [hosts],
         ))
         .child(form::section(
             cx,
             "extensions-runs-limits",
-            "Run",
-            Some("Checks stored responses; nothing is sent."),
+            cx.text("ui.run"),
+            Some(cx.text("extensions.runs.run_note")),
             [form::stacked(
                 cx,
                 "extensions-run-limit-row",
-                "Max exchanges",
+                cx.text("extensions.runs.max"),
                 "",
                 ui::field(
                     cx,
                     "extensions-run-limit",
-                    "Max exchanges",
+                    cx.text("extensions.runs.max"),
                     st.check_limit_text.as_str(),
                 )
                 .placeholder("1000")
@@ -144,29 +145,36 @@ pub(super) fn view_check_runs(app: &App, cx: &Cx, width: f32, size: Size) -> El<
             )],
         ));
     let master = ui::part("extensions-runs-master")
-        .title("Run settings")
+        .title(cx.text("extensions.runs.settings"))
         .body([config])
         .build(t);
 
     let detail_w = split_at.layout().second.0;
     let summary = if st.check_running {
-        "Running…".to_string()
+        cx.text("extensions.runs.running").to_string()
     } else {
         match &st.last_run_outcome {
-            Some(o) if o.stopped => {
-                format!("Stopped after {} exchanges, {} matched.", o.done, o.matched)
-            }
-            Some(o) => format!("Checked {} exchanges, {} matched.", o.done, o.matched),
-            None => format!("{} stored matches.", st.check_matches.len()),
+            Some(o) => cx.format(
+                if o.stopped {
+                    "extensions.runs.stopped"
+                } else {
+                    "extensions.runs.checked"
+                },
+                &[("done", &o.done), ("matched", &o.matched)],
+            ),
+            None => cx.format(
+                "extensions.runs.stored",
+                &[("count", &st.check_matches.len())],
+            ),
         }
     };
 
     let cols = [
-        grid::Col::num("Exchange", 88.0).drops(3),
-        grid::Col::text("Check", 180.0),
-        grid::Col::text("Severity", 80.0).drops(1),
-        grid::Col::num("Status", 72.0).drops(2),
-        grid::Col::fill("Request", 160.0),
+        grid::Col::num(cx.text("extensions.runs.exchange"), 88.0).drops(3),
+        grid::Col::text(cx.text("extensions.runs.check"), 180.0),
+        grid::Col::text(cx.text("extensions.runs.severity"), 80.0).drops(1),
+        grid::Col::num(cx.text("ui.status"), 72.0).drops(2),
+        grid::Col::fill(cx.text("extensions.bench.request"), 160.0),
     ];
     let table = grid::Table::new(&ink, &cols).fit(detail_w);
     let chosen = st.match_sel.filter(|i| *i < st.check_matches.len());
@@ -188,7 +196,7 @@ pub(super) fn view_check_runs(app: &App, cx: &Cx, width: f32, size: Size) -> El<
                         ),
                         Some(grid::words(
                             &ink,
-                            ui::text::capitalize(&m.severity),
+                            severity_words(&m.severity),
                             ui::tool::tone_ink(t, ui::tool::severity_tone(&m.severity)),
                         )),
                         Some(grid::figure(&ink, m.status_code.to_string())),
@@ -205,13 +213,13 @@ pub(super) fn view_check_runs(app: &App, cx: &Cx, width: f32, size: Size) -> El<
         ui::empty_state(
             cx,
             "extensions-runs-empty",
-            "No matches yet",
-            Some("Choose checks and run them over History."),
+            cx.text("extensions.runs.no_matches"),
+            Some(cx.text("extensions.runs.no_matches_hint")),
             Some(
                 ui::button(
                     cx,
                     "extensions-runs-start-empty",
-                    "Run over History",
+                    cx.text("extensions.runs.start"),
                     Kind::Quiet,
                 )
                 .icon(Builtin::Play)
@@ -233,7 +241,7 @@ pub(super) fn view_check_runs(app: &App, cx: &Cx, width: f32, size: Size) -> El<
         .bar(ui::part::title_strip(
             t,
             "extensions-runs-summary",
-            Some("Matches"),
+            Some(cx.text("extensions.runs.matches")),
             Some(&summary),
             None,
             [],
@@ -242,7 +250,7 @@ pub(super) fn view_check_runs(app: &App, cx: &Cx, width: f32, size: Size) -> El<
         .build(t);
     let evidence = chosen.and_then(|i| st.check_matches.get(i)).map(|m| {
         ui::part("extensions-match-detail")
-            .title("Evidence")
+            .title(cx.text("extensions.runs.evidence"))
             .body([col()
                 .w_full()
                 .grow(1.0)

@@ -19,7 +19,7 @@ use domain::{TrafficScheme, TrafficState};
 use weft::kit::ContextMenu;
 use weft::{
     Act, Align, Builtin, Color, ContextEvent, Cursor, Cx, El, Family, KeyEvent, Role, ScrollState,
-    SortOrder, Theme, col, el, icon, list, memo, rich, row, span,
+    SortOrder, Strings, TextAlign, Theme, col, el, icon, list, memo, rich, row, span,
 };
 
 use super::filter::tool_name;
@@ -38,7 +38,8 @@ const NEAR_END: f32 = 600.0;
 /// lowest leaves first).
 pub struct Col {
     pub id: &'static str,
-    pub title: &'static str,
+    /// The message key of its title.
+    pub title_key: &'static str,
     width: f32,
     pub sort: TrafficSortColumn,
     pub default_on: bool,
@@ -47,7 +48,7 @@ pub struct Col {
 
 const fn c(
     id: &'static str,
-    title: &'static str,
+    title_key: &'static str,
     width: f32,
     sort: TrafficSortColumn,
     default_on: bool,
@@ -55,7 +56,7 @@ const fn c(
 ) -> Col {
     Col {
         id,
-        title,
+        title_key,
         width,
         sort,
         default_on,
@@ -64,70 +65,140 @@ const fn c(
 }
 
 pub const COLS: [Col; 21] = [
-    c("id", "#", 72.0, TrafficSortColumn::Id, true, 12),
-    c("tool", "Tool", 90.0, TrafficSortColumn::Tool, true, 7),
-    c("host", "Host", 168.0, TrafficSortColumn::Host, true, 8),
+    c(
+        "id",
+        "history.col.id",
+        72.0,
+        TrafficSortColumn::Id,
+        true,
+        12,
+    ),
+    c(
+        "tool",
+        "history.col.tool",
+        90.0,
+        TrafficSortColumn::Tool,
+        true,
+        7,
+    ),
+    c("host", "ui.host", 168.0, TrafficSortColumn::Host, true, 8),
     c(
         "method",
-        "Method",
+        "ui.method",
         80.0,
         TrafficSortColumn::Method,
         true,
         10,
     ),
-    c("url", "URL", 320.0, TrafficSortColumn::Url, true, 11),
+    c(
+        "url",
+        "history.col.url",
+        320.0,
+        TrafficSortColumn::Url,
+        true,
+        11,
+    ),
     c(
         "params",
-        "Params",
+        "history.col.params",
         64.0,
         TrafficSortColumn::Params,
         false,
         1,
     ),
-    c("status", "Status", 90.0, TrafficSortColumn::Status, true, 9),
-    c("length", "Length", 80.0, TrafficSortColumn::Length, true, 6),
-    c("mime", "MIME", 80.0, TrafficSortColumn::Mime, true, 4),
+    c(
+        "status",
+        "ui.status",
+        108.0,
+        TrafficSortColumn::Status,
+        true,
+        9,
+    ),
+    c(
+        "length",
+        "history.col.length",
+        80.0,
+        TrafficSortColumn::Length,
+        true,
+        6,
+    ),
+    c(
+        "mime",
+        "history.col.mime",
+        80.0,
+        TrafficSortColumn::Mime,
+        true,
+        4,
+    ),
     c(
         "extension",
-        "Ext",
+        "history.col.extension",
         60.0,
         TrafficSortColumn::Extension,
         false,
         1,
     ),
-    c("title", "Title", 140.0, TrafficSortColumn::Title, true, 1),
-    c("tls", "TLS", 52.0, TrafficSortColumn::Tls, false, 1),
+    c(
+        "title",
+        "history.col.title",
+        140.0,
+        TrafficSortColumn::Title,
+        true,
+        1,
+    ),
+    c(
+        "tls",
+        "history.col.tls",
+        52.0,
+        TrafficSortColumn::Tls,
+        false,
+        1,
+    ),
     c(
         "version",
-        "Version",
+        "history.col.version",
         96.0,
         TrafficSortColumn::Version,
         true,
         2,
     ),
-    c("time", "Time", 96.0, TrafficSortColumn::Time, false, 2),
+    c("time", "ui.time", 96.0, TrafficSortColumn::Time, false, 2),
     c(
         "duration",
-        "Duration",
+        "history.col.duration",
         90.0,
         TrafficSortColumn::Duration,
         true,
         5,
     ),
-    c("color", "Color", 64.0, TrafficSortColumn::Color, false, 3),
-    c("note", "Note", 160.0, TrafficSortColumn::Note, true, 3),
+    c(
+        "color",
+        "history.col.color",
+        64.0,
+        TrafficSortColumn::Color,
+        false,
+        3,
+    ),
+    c("note", "ui.note", 160.0, TrafficSortColumn::Note, true, 3),
     c(
         "edited",
-        "Edited",
+        "history.col.edited",
         64.0,
         TrafficSortColumn::Edited,
         false,
         1,
     ),
-    c("ip", "IP", 120.0, TrafficSortColumn::RemoteIp, false, 1),
+    c(
+        "ip",
+        "history.col.ip",
+        120.0,
+        TrafficSortColumn::RemoteIp,
+        false,
+        1,
+    ),
     c(
         "cookies",
-        "Cookies",
+        "history.col.cookies",
         140.0,
         TrafficSortColumn::Cookies,
         false,
@@ -135,7 +206,7 @@ pub const COLS: [Col; 21] = [
     ),
     c(
         "listener",
-        "Listener port",
+        "history.col.listener",
         96.0,
         TrafficSortColumn::ListenerPort,
         false,
@@ -246,9 +317,9 @@ pub type Rows = Vec<Rc<GridRow>>;
 pub fn format_bytes(n: Option<u64>) -> String {
     match n {
         None => String::new(),
-        Some(n) if n < 1024 => n.to_string(),
-        Some(n) if n < 1024 * 1024 => format!("{:.1}K", n as f64 / 1024.0),
-        Some(n) => format!("{:.1}M", n as f64 / (1024.0 * 1024.0)),
+        Some(n) if n < 1024 => format!("{n} B"),
+        Some(n) if n < 1024 * 1024 => format!("{:.1} KB", n as f64 / 1024.0),
+        Some(n) => format!("{:.1} MB", n as f64 / (1024.0 * 1024.0)),
     }
 }
 
@@ -261,15 +332,28 @@ pub fn format_duration(ms: Option<u64>) -> String {
     }
 }
 
+/// The words the cells say, in the window's language: read once a view, so that a memo can
+/// keep them.
+struct CellWords {
+    strings: Strings,
+}
+
 /// `exchangeStatus`: the code, or the exchange's state while it has none worth showing; true
 /// for a state (drawn muted).
-fn status_text(row: &TrafficQueryRow) -> (String, bool) {
+fn status_text(row: &TrafficQueryRow, words: &CellWords) -> (String, bool) {
     let r = &row.record;
+    let said = |key: &str| (words.strings.get(key).to_string(), true);
     match r.state {
-        TrafficState::Pending => ("pending".to_string(), true),
-        TrafficState::Failed | TrafficState::Interrupted => (r.state.as_db_str().to_string(), true),
-        TrafficState::Dropped if r.status_code > 0 => (format!("{} dropped", r.status_code), true),
-        TrafficState::Dropped => ("dropped".to_string(), true),
+        TrafficState::Pending => said("history.state.pending"),
+        TrafficState::Failed => said("history.state.failed"),
+        TrafficState::Interrupted => said("history.state.interrupted"),
+        TrafficState::Dropped if r.status_code > 0 => (
+            words
+                .strings
+                .format("history.state.code_dropped", &[("code", &r.status_code)]),
+            true,
+        ),
+        TrafficState::Dropped => said("history.state.dropped"),
         TrafficState::Complete if r.status_code > 0 => (r.status_code.to_string(), false),
         TrafficState::Complete => ("—".to_string(), false),
     }
@@ -288,49 +372,50 @@ fn duration_text(row: &TrafficQueryRow) -> String {
 enum Content {
     Plain(String, Color),
     Strong(String, Color),
+    /// A number that compares down its column: right-aligned.
+    Figure(String, Color),
     /// A highlight's colour, in a square of the tag radius.
     Swatch(Color, f32),
     Note(String, String),
     Empty,
 }
 
-fn content(t: &Theme, row: &TrafficQueryRow, col: usize) -> Content {
+fn content(t: &Theme, row: &TrafficQueryRow, col: usize, words: &CellWords) -> Content {
     let r = &row.record;
     let body = t.colors.text_body;
     let muted = t.colors.text_muted;
     let plain = |s: String| Content::Plain(s, body);
+    let flag = |on: bool| {
+        plain(if on {
+            words.strings.get("history.cell.yes").to_string()
+        } else {
+            String::new()
+        })
+    };
     match COLS.get(col).map(|c| c.id).unwrap_or_default() {
-        "id" => Content::Plain(format!("#{}", r.id), muted),
+        "id" => Content::Figure(format!("#{}", r.id), muted),
         "tool" => plain(ui::text::capitalize(tool_name(r.tool))),
         "host" => plain(r.host.clone()),
         "method" => Content::Strong(r.method.clone(), theme::method_color(t, &r.method)),
         "url" => plain(record_url(r)),
-        "params" => plain(if row.has_params { "yes" } else { "" }.to_string()),
-        "status" => match status_text(row) {
-            (s, true) if r.state == TrafficState::Pending => Content::Plain(s, muted),
+        "params" => flag(row.has_params),
+        "status" => match status_text(row, words) {
             (s, true) => Content::Plain(s, muted),
             (s, false) => Content::Strong(
                 s,
                 theme::status_color(t, (r.status_code > 0).then_some(r.status_code)),
             ),
         },
-        "length" => plain(format_bytes(row.response_length)),
+        "length" => Content::Figure(format_bytes(row.response_length), body),
         "mime" => plain(
             row.mime_type
                 .map_or_else(String::new, |m| m.as_db_str().to_string()),
         ),
         "extension" => plain(row.extension.clone()),
         "title" => plain(row.page_title.clone()),
-        "tls" => plain(
-            if r.scheme == TrafficScheme::Https {
-                "yes"
-            } else {
-                ""
-            }
-            .to_string(),
-        ),
+        "tls" => flag(r.scheme == TrafficScheme::Https),
         "version" => plain(r.http_version.clone()),
-        "edited" => plain(if row.edited { "yes" } else { "" }.to_string()),
+        "edited" => flag(row.edited),
         "ip" => plain(row.remote_ip.clone()),
         "cookies" => plain(set_cookie_names(&r.response_headers_json)),
         "listener" => plain(
@@ -338,7 +423,7 @@ fn content(t: &Theme, row: &TrafficQueryRow, col: usize) -> Content {
                 .map_or_else(String::new, |p| p.to_string()),
         ),
         "time" => plain(ui::clock_or(r.timestamp_ms, "")),
-        "duration" => plain(duration_text(row)),
+        "duration" => Content::Figure(duration_text(row), body),
         "color" => theme::highlight_color(t, &row.color).map_or(Content::Empty, |c| {
             Content::Swatch(c, Tokens::of(t).radius.tag)
         }),
@@ -370,6 +455,12 @@ fn cell_inner(label_key: String, what: Content, ink: &Ink) -> Option<El<App>> {
             grid::data(ink, s.clone(), c)
                 .key(label_key)
                 .weight(ink.semibold)
+                .tooltip(s),
+        ),
+        Content::Figure(s, c) => Some(
+            grid::data(ink, s.clone(), c)
+                .key(label_key)
+                .text_align(TextAlign::End)
                 .tooltip(s),
         ),
         Content::Swatch(c, radius) => Some(
@@ -423,17 +514,13 @@ fn build_row(
 }
 
 fn note_editor(cx: &Cx, log: Log, edit: &NoteEdit) -> El<App> {
-    let (label, placeholder) = if edit.tags {
-        (
-            format!("Tags for exchange #{}", edit.id),
-            "Tags, comma-separated: Enter saves, Esc cancels",
-        )
+    let (label_key, placeholder_key) = if edit.tags {
+        ("history.note_edit.tags_name", "history.note_edit.tags_hint")
     } else {
-        (
-            format!("Note for exchange #{}", edit.id),
-            "Note: Enter saves, Esc cancels",
-        )
+        ("history.note_edit.note_name", "history.note_edit.note_hint")
     };
+    let label = cx.format(label_key, &[("id", &edit.id)]);
+    let placeholder = cx.text(placeholder_key);
     row()
         .w_full()
         .align(Align::Center)
@@ -518,16 +605,17 @@ pub fn fit(shown: &Shown, room: f32, keep: Option<usize>) -> Fit {
     }
 }
 
-/// A memo's version from what its build reads.
-fn version(parts: &[u64]) -> u64 {
+/// A memo's version from what its build reads, the language of its words included.
+fn version(parts: &[u64], language: &str) -> u64 {
     let mut h = DefaultHasher::new();
     parts.hash(&mut h);
+    language.hash(&mut h);
     h.finish()
 }
 
 /// Body row `pos`: kept as it was unless its row, its choice, the columns or the appearance
 /// changed. The row whose note is being written is built each time, with its field.
-fn body_row(app: &App, cx: &Cx, log: Log, fit: &Fit, pos: usize) -> El<App> {
+fn body_row(app: &App, cx: &Cx, log: Log, fit: &Fit, words: &Rc<CellWords>, pos: usize) -> El<App> {
     let h = log.of(app);
     let Some(gr) = h.rows.get(pos) else {
         return el();
@@ -548,7 +636,7 @@ fn body_row(app: &App, cx: &Cx, log: Log, fit: &Fit, pos: usize) -> El<App> {
                 } else {
                     cell_inner(
                         log.key(&format!("r{id}-{}", COLS[c].id)),
-                        content(t, &gr.data, c),
+                        content(t, &gr.data, c, words),
                         &ink,
                     )
                 };
@@ -558,8 +646,12 @@ fn body_row(app: &App, cx: &Cx, log: Log, fit: &Fit, pos: usize) -> El<App> {
         return build_row(log, id, cells, tint, chosen, min_w, &ink);
     }
     let dark = t.scheme == weft::Scheme::Dark;
-    let version = version(&[gr.rev, fit.stamp, u64::from(chosen), u64::from(dark)]);
+    let version = version(
+        &[gr.rev, fit.stamp, u64::from(chosen), u64::from(dark)],
+        cx.language(),
+    );
     let gr = Rc::clone(gr);
+    let words = Rc::clone(words);
     let cols = Rc::clone(&fit.cols);
     let theme = t.clone();
     memo(format!("{}:r{id}", log.key("grid")), version, move || {
@@ -570,7 +662,7 @@ fn body_row(app: &App, cx: &Cx, log: Log, fit: &Fit, pos: usize) -> El<App> {
                     w,
                     cell_inner(
                         log.key(&format!("r{id}-{}", COLS[c].id)),
-                        content(&theme, &gr.data, c),
+                        content(&theme, &gr.data, c, &words),
                         &ink,
                     ),
                 )
@@ -589,22 +681,30 @@ fn header(app: &App, cx: &Cx, log: Log, fit: &Fit) -> El<App> {
     let sorted = COLS.iter().position(|k| k.sort == h.sort.column);
     let descending = h.sort.descending;
     let dark = t.scheme == weft::Scheme::Dark;
-    let version = version(&[
-        sorted.unwrap_or(COLS.len()) as u64,
-        u64::from(descending),
-        fit.stamp,
-        u64::from(dark),
-    ]);
+    let version = version(
+        &[
+            sorted.unwrap_or(COLS.len()) as u64,
+            u64::from(descending),
+            fit.stamp,
+            u64::from(dark),
+        ],
+        cx.language(),
+    );
     let ink = Ink::of(t);
     let strong = t.colors.text_strong;
+    let titles: Vec<String> = cols
+        .iter()
+        .map(|&(ci, _)| cx.text(COLS[ci].title_key).to_string())
+        .collect();
     memo(format!("{}:head", log.key("grid")), version, move || {
         let mut cells = Vec::with_capacity(cols.len());
-        for (d, &(ci, w)) in cols.iter().enumerate() {
+        for (d, (&(ci, w), title)) in cols.iter().zip(titles).enumerate() {
             let k = &COLS[ci];
             let on = sorted == Some(ci);
-            let mut cell = grid::header_cell(&ink, d, w, k.title, false)
+            let numeric = matches!(k.id, "id" | "length" | "duration");
+            let mut cell = grid::header_cell(&ink, d, w, &title, numeric)
                 .key(format!("{}:h:{}", log.key("grid"), k.id))
-                .label(k.title)
+                .label(title)
                 .gap(ui::space::XS)
                 .hover_fill(ink.hover)
                 .cursor(Cursor::Pointer)
@@ -775,6 +875,9 @@ pub fn view(app: &App, cx: &Cx, log: Log) -> El<App> {
     let row_h = Ink::of(t).row_h;
     let gk = log.key("grid");
     let (row_key, scroll_key) = (gk.clone(), gk.clone());
+    let words = Rc::new(CellWords {
+        strings: cx.strings().clone(),
+    });
     let mut grid = list(
         &gk,
         count + 1,
@@ -783,12 +886,12 @@ pub fn view(app: &App, cx: &Cx, log: Log) -> El<App> {
             None => format!("{row_key}:head"),
         },
         move |s: &App, cx: &Cx, i| match i.checked_sub(1) {
-            Some(pos) => body_row(s, cx, log, &fit, pos),
+            Some(pos) => body_row(s, cx, log, &fit, &words, pos),
             None => header(s, cx, log, &fit),
         },
     )
     .role(Role::Grid)
-    .label("HTTP traffic exchanges")
+    .label(cx.text("history.grid.name"))
     .a11y_grid(count + 1, ncols)
     .multiselectable()
     .estimate(move |_| row_h)
@@ -839,41 +942,40 @@ pub fn region(app: &App, cx: &Cx, log: Log) -> El<App> {
         return view(app, cx, log);
     }
     if !h.loaded {
-        return ui::empty_state(cx, &log.key("loading"), "Loading traffic", None, None);
+        return ui::loading_state(cx, &log.key("loading"), cx.text("history.grid.loading"));
     }
     if let Some(err) = &h.error {
-        let retry = ui::button(cx, &log.key("retry"), "Try again", ui::Kind::Quiet)
-            .on_press(move |s: &mut App, _| super::reload(s, log))
-            .build(cx);
-        return ui::empty_state(
-            cx,
-            &log.key("error"),
-            "Traffic could not be read",
-            Some(err),
-            Some(retry),
-        );
+        let words = cx.format("history.grid.failed", &[("error", err)]);
+        return ui::error_state(cx, &log.key("error"), &words, move |s: &mut App, _| {
+            super::reload(s, log);
+        });
     }
-    if h.total == 0 && h.filter.describe().is_empty() && h.filter.expression.is_empty() {
+    if h.total == 0
+        && h.filter.describe().is_empty()
+        && h.filter.expression.is_empty()
+        && h.filter.search.is_empty()
+    {
         return ui::empty_state(
             cx,
             &log.key("empty"),
-            "No HTTP traffic captured yet",
-            Some("Open a testing browser from Intercept, or send a request from Repeater."),
+            cx.text("history.empty.title"),
+            Some(cx.text("history.empty.body")),
             None,
         );
     }
     let clear = ui::button(
         cx,
         &log.key("empty-clear"),
-        "Clear filters",
+        cx.text("history.empty.clear"),
         ui::Kind::Quiet,
     )
     .on_press(move |s: &mut App, _| actions::reset_filter(s, log))
     .build(cx);
-    ui::empty_state(
+    ui::empty_scene(
         cx,
         &log.key("empty"),
-        "No exchanges match this filter",
+        ui::Art::NoResults,
+        cx.text("history.empty.no_match"),
         None,
         Some(clear),
     )

@@ -15,11 +15,19 @@ that the ledger has not seen; once a translator has read them, `ack` writes the 
     python3 scripts/i18n.py stale --check    the same, exit 1 when any (the `spec` gate)
     python3 scripts/i18n.py ack [KEY...]     record the current English as translated
                                              (every key, when none is named)
+    python3 scripts/i18n.py add FILE         write {"key": ["English", "tiếng Việt"]} from FILE into
+                                             every catalog and the ledger; safe to run side by side
+    python3 scripts/i18n.py drop KEY...      take keys out of every catalog and the ledger
+    python3 scripts/i18n.py literals PATH... string literals that read like words for a person and
+                                             are not in a catalog yet (a guide, not a gate)
 """
 
 import argparse
+import contextlib
+import fcntl
 import hashlib
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -112,6 +120,77 @@ def cmd_ack(source, args):
     return 0
 
 
+@contextlib.contextmanager
+def locked():
+    """One writer of the catalogs at a time."""
+    with open(__file__, "rb") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+def write_catalog(tag, words):
+    """One key a line, the keys of one area (the part before the first dot) side by side."""
+    areas = {}
+    for key, text in words.items():
+        areas.setdefault(key.split(".")[0], []).append((key, text))
+    lines = [
+        f"  {json.dumps(key)}: {json.dumps(text, ensure_ascii=False)}"
+        for area in areas.values()
+        for key, text in area
+    ]
+    path = LOCALES / f"{tag}.json"
+    part = path.with_name(f".{tag}.part")
+    part.write_text("{\n" + ",\n".join(lines) + "\n}\n", encoding="utf-8")
+    part.replace(path)
+
+
+def cmd_add(_source, args):
+    new = load(args.file)
+    tags = [SOURCE, *targets()]
+    bad = [k for k, texts in new.items() if not isinstance(texts, list) or len(texts) != len(tags)]
+    if bad:
+        print(f"each key takes [{', '.join(tags)}]: " + ", ".join(bad), file=sys.stderr)
+        return 1
+    with locked():
+        for i, tag in enumerate(tags):
+            write_catalog(tag, load(LOCALES / f"{tag}.json") | {k: texts[i] for k, texts in new.items()})
+        return cmd_ack(load(LOCALES / f"{SOURCE}.json"), argparse.Namespace(keys=list(new)))
+
+
+def cmd_drop(_source, args):
+    with locked():
+        for tag in [SOURCE, *targets()]:
+            have = load(LOCALES / f"{tag}.json")
+            write_catalog(tag, {k: text for k, text in have.items() if k not in args.keys})
+        source = load(LOCALES / f"{SOURCE}.json")
+        return cmd_ack(source, argparse.Namespace(keys=list(source)[:1]))
+
+
+# A comment, a raw string, a character or a string: read in one pass, so none is taken for another.
+TOKEN = re.compile(
+    r'//[^\n]*|/\*.*?\*/|\bb?r(#*)"(?P<raw>.*?)"\1' r"|b?'(?:\\.[^']*|[^\\'])'" r'|"(?P<text>(?:[^"\\]|\\.)*)"', re.S
+)
+WORDS = re.compile(r"^[A-Z][a-z]+(?:$|[ .,:?!…])|[A-Za-z]{2,} [a-z]{2,}")
+NOT_SHOWN = re.compile(r"(\b(trace|debug|info|warn|error)!\(|expect\(|\.english\(|assert\w*!\([^;]*)$", re.S)
+TEST_MODULE = re.compile(r"\n#\[cfg\(test\)\]\s*(?:pub(?:\(\w+\))? )?mod \w+ \{.*?\n\}", re.S)
+
+
+def cmd_literals(_source, args):
+    files = [f for p in map(Path, args.paths) for f in (sorted(p.rglob("*.rs")) if p.is_dir() else [p])]
+    total = 0
+    for path in files:
+        if "test" in path.stem or "live" in path.stem:
+            continue
+        code = TEST_MODULE.sub("\n", path.read_text(encoding="utf-8"))
+        for m in TOKEN.finditer(code):
+            words = m["text"]
+            if words and WORDS.search(words) and not NOT_SHOWN.search(code[max(0, m.start() - 80) : m.start()].rstrip()):
+                print(f"{path}: {words!r}")
+                total += 1
+    print(f"{total} literals")
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -120,9 +199,12 @@ def main():
     check.add_argument("--check", action="store_true")
     ack = sub.add_parser("ack")
     ack.add_argument("keys", nargs="*")
+    sub.add_parser("add").add_argument("file", type=Path)
+    sub.add_parser("drop").add_argument("keys", nargs="+")
+    sub.add_parser("literals").add_argument("paths", nargs="+")
     args = parser.parse_args()
     source = load(LOCALES / f"{SOURCE}.json")
-    run = {"missing": cmd_missing, "stale": cmd_stale, "ack": cmd_ack}[args.command]
+    run = {"missing": cmd_missing, "stale": cmd_stale, "ack": cmd_ack, "add": cmd_add, "drop": cmd_drop, "literals": cmd_literals}[args.command]
     return run(source, args)
 
 

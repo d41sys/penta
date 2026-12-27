@@ -15,11 +15,11 @@ use crate::panes::notes::write_confined_workspace_file;
 use crate::panes::{Pane, terminal};
 use ui::{self, FadeScroll, Kind, Size, Tokens, form, part, space, text as role};
 
-pub(super) const TEMPLATE_LABELS: [&str; 4] = [
-    "TLS pinning audit",
-    "Crypto API inventory",
-    "File I/O boundary audit",
-    "Symbol call observer",
+const TEMPLATE_KEYS: [&str; 4] = [
+    "dynamic_re.observer.tls",
+    "dynamic_re.observer.crypto",
+    "dynamic_re.observer.file_io",
+    "dynamic_re.observer.symbol_call",
 ];
 
 const TEMPLATES: [TelemetryObserverTemplate; 4] = [
@@ -84,9 +84,7 @@ pub(super) fn render(app: &mut App) {
             st.error = None;
         }
         Err(e) => {
-            let msg = e.to_string();
-            st.error = Some(msg.clone());
-            app.toast(Tone::Danger, format!("Observer validation failed: {msg}"));
+            st.error = Some(e.to_string());
         }
     }
 }
@@ -104,14 +102,15 @@ fn script_path(app: &App) -> Option<String> {
 
 /// The command Save and run pastes: frida loading the saved script into the program of Sessions.
 pub(super) fn command(app: &App) -> Result<String, String> {
-    let path = script_path(app).ok_or_else(|| "No workspace is open.".to_string())?;
+    let path = script_path(app).ok_or_else(|| app.text("dynamic_re.observer.no_workspace"))?;
     let target = &app.dynamic_re.session.form;
-    build::build(&Form {
+    let form = Form {
         kind: Session::Frida,
         reach: 0,
         script: path,
         ..target.clone()
-    })
+    };
+    build::build(&form, &|key, args| app.format(key, args))
 }
 
 fn save_and_run(app: &mut App) {
@@ -120,7 +119,7 @@ fn save_and_run(app: &mut App) {
     };
     let st = &mut app.dynamic_re.observer;
     if st.script.trim().is_empty() {
-        app.toast(Tone::Warning, "Render a template first.");
+        app.toast(Tone::Warning, app.text("dynamic_re.observer.render_first"));
         return;
     }
     st.saving = true;
@@ -140,7 +139,10 @@ fn save_and_run(app: &mut App) {
                 Ok(()) => terminal::paste_command(app, act, &cmd),
                 Err(why) => {
                     app.dynamic_re.observer.error = Some(why.clone());
-                    app.toast(Tone::Danger, format!("The script was not saved: {why}"));
+                    app.toast(
+                        Tone::Danger,
+                        app.format("dynamic_re.observer.not_saved", &[("error", &why)]),
+                    );
                 }
             }
         },
@@ -156,30 +158,33 @@ fn form_part(app: &App, cx: &Cx, size: Size) -> El<App> {
         cx,
         "dynamic-re-observer-template-row",
         size,
-        "Template",
-        "What the read-only script records.",
-        ui::select("dynamic-re-observer-template", "Observer template")
-            .options(TEMPLATE_LABELS)
-            .selected(Some(st.template))
-            .open(st.template_open)
-            .on_open(|s: &mut App, open| s.dynamic_re.observer.template_open = open)
-            .on_choose(|s, i| {
-                let st = &mut s.dynamic_re.observer;
-                st.select(i);
-                st.template_open = false;
-            })
-            .max_w(240.0)
-            .build(cx),
+        cx.text("dynamic_re.observer.template"),
+        cx.text("dynamic_re.observer.template_help"),
+        ui::select(
+            "dynamic-re-observer-template",
+            cx.text("dynamic_re.observer.template_label"),
+        )
+        .options(TEMPLATE_KEYS.map(|key| cx.text(key).to_string()))
+        .selected(Some(st.template))
+        .open(st.template_open)
+        .on_open(|s: &mut App, open| s.dynamic_re.observer.template_open = open)
+        .on_choose(|s, i| {
+            let st = &mut s.dynamic_re.observer;
+            st.select(i);
+            st.template_open = false;
+        })
+        .max_w(240.0)
+        .build(cx),
     );
     let symbol = form::stacked(
         cx,
         "dynamic-re-observer-symbol-row",
-        "Symbol",
-        "An identifier such as SSL_write; blank uses the template's own.",
+        cx.text("dynamic_re.observer.symbol"),
+        cx.text("dynamic_re.observer.symbol_help"),
         ui::field(
             cx,
             "dynamic-re-observer-symbol",
-            "Target symbol",
+            cx.text("dynamic_re.observer.target_symbol"),
             st.symbol.as_str(),
         )
         .on_change(|s: &mut App, _, v| s.dynamic_re.observer.set_symbol(v))
@@ -189,12 +194,12 @@ fn form_part(app: &App, cx: &Cx, size: Size) -> El<App> {
     let program = form::stacked(
         cx,
         "dynamic-re-observer-program-row",
-        "Program",
-        "The file frida starts with the script. Shared with Sessions.",
+        cx.text("dynamic_re.field.program"),
+        cx.text("dynamic_re.observer.program_help"),
         ui::field(
             cx,
             "dynamic-re-observer-program",
-            "Program",
+            cx.text("dynamic_re.field.program"),
             session.target.as_str(),
         )
         .placeholder("./hello")
@@ -202,27 +207,39 @@ fn form_part(app: &App, cx: &Cx, size: Size) -> El<App> {
         .build(cx)
         .w_full(),
     );
-    let render_btn = ui::button(cx, "dynamic-re-observer-render", "Render", Kind::Quiet)
-        .icon(Builtin::Play)
-        .on_press(|s: &mut App, _| render(s))
-        .build(cx);
+    let render_btn = ui::button(
+        cx,
+        "dynamic-re-observer-render",
+        cx.text("dynamic_re.observer.render"),
+        Kind::Quiet,
+    )
+    .icon(Builtin::Play)
+    .on_press(|s: &mut App, _| render(s))
+    .build(cx);
     let body = col()
         .w_full()
         .grow(1.0)
         .h(0.0)
         .fade_scroll_y(cx, "dynamic-re-observer-scroll", ui::Surface::Island)
+        .align(weft::Align::Center)
         .pad_xy(tk.inset, tk.inset)
         .gap(space::XL)
         .child(form::section(
             cx,
             "dynamic-re-observer-form",
-            "Observer",
-            Some("Every template only reads: it logs calls and never changes an argument or a result."),
+            cx.text("dynamic_re.tab.observer"),
+            Some(cx.text("dynamic_re.observer.reads_only")),
             [template, symbol],
         ))
-        .child(form::section(cx, "dynamic-re-observer-target", "Target", None, [program]));
+        .child(form::section(
+            cx,
+            "dynamic-re-observer-target",
+            cx.text("dynamic_re.field.target"),
+            None,
+            [program],
+        ));
     part("dynamic-re-observer-left")
-        .title("Input")
+        .title(cx.text("dynamic_re.observer.input"))
         .actions([render_btn])
         .body([body])
         .build(t)
@@ -234,7 +251,7 @@ fn script_part(app: &App, cx: &Cx) -> El<App> {
     let st = &app.dynamic_re.observer;
     if let Some(err) = &st.error {
         return part("dynamic-re-observer-right")
-            .title("Script")
+            .title(cx.text("dynamic_re.field.script"))
             .body([ui::error_state(
                 cx,
                 "dynamic-re-observer-error",
@@ -245,12 +262,12 @@ fn script_part(app: &App, cx: &Cx) -> El<App> {
     }
     let Some(r) = &st.rendered else {
         return part("dynamic-re-observer-right")
-            .title("Script")
+            .title(cx.text("dynamic_re.field.script"))
             .body([ui::empty_state(
                 cx,
                 "dynamic-re-observer-empty",
-                "No script yet",
-                Some("Pick a template and a symbol, then choose Render. You can edit the script before it is saved."),
+                cx.text("dynamic_re.observer.empty_title"),
+                Some(cx.text("dynamic_re.observer.empty_help")),
                 None,
             )])
             .build(t);
@@ -261,11 +278,14 @@ fn script_part(app: &App, cx: &Cx) -> El<App> {
         Err(why) => (String::new(), Some(why)),
     };
     let problem = problem.or_else(|| match frida {
-        Some(false) => Some(format!(
-            "frida is not on PATH. {}",
-            super::caps::install_hint("frida")
+        Some(false) => Some(cx.format(
+            "dynamic_re.run.not_on_path",
+            &[
+                ("bin", &"frida"),
+                ("hint", &super::caps::install_hint(cx, "frida")),
+            ],
         )),
-        None => Some("Looking for frida on PATH.".to_string()),
+        None => Some(cx.format("dynamic_re.run.looking", &[("bin", &"frida")])),
         Some(true) => None,
     });
     let ready = !cmd.is_empty() && frida == Some(true) && !st.saving;
@@ -279,7 +299,13 @@ fn script_part(app: &App, cx: &Cx) -> El<App> {
         .child(
             role::caption(
                 t,
-                format!("Hooks {}, read-only. {}", r.target_symbol, r.description),
+                cx.format(
+                    "dynamic_re.observer.hooks",
+                    &[
+                        ("symbol", &r.target_symbol),
+                        ("description", &r.description),
+                    ],
+                ),
             )
             .key("dynamic-re-observer-preview")
             .w_full()
@@ -308,20 +334,25 @@ fn script_part(app: &App, cx: &Cx) -> El<App> {
             .w_full()
             .gap(tk.gap)
             .child(
-                ui::button(cx, "dynamic-re-observer-copy", "Copy script", Kind::Ghost)
-                    .icon(Builtin::Copy)
-                    .on_press(move |s: &mut App, act: &mut Act| {
-                        act.copy(copy.clone());
-                        s.toast(Tone::Success, "Copied the observer script.");
-                    })
-                    .build(cx),
+                ui::button(
+                    cx,
+                    "dynamic-re-observer-copy",
+                    cx.text("dynamic_re.observer.copy"),
+                    Kind::Ghost,
+                )
+                .icon(Builtin::Copy)
+                .on_press(move |s: &mut App, act: &mut Act| {
+                    act.copy(copy.clone());
+                    s.toast(Tone::Success, s.text("dynamic_re.observer.copied"));
+                })
+                .build(cx),
             )
             .child(weft::el().grow(1.0))
             .child(
                 ui::button(
                     cx,
                     "dynamic-re-observer-run",
-                    "Save and run in terminal",
+                    cx.text("dynamic_re.observer.save_run"),
                     Kind::Primary,
                 )
                 .icon(Builtin::SquareTerminal)
@@ -331,11 +362,11 @@ fn script_part(app: &App, cx: &Cx) -> El<App> {
             ),
     );
     part("dynamic-re-observer-right")
-        .title("Script")
+        .title(cx.text("dynamic_re.field.script"))
         .body([
             ui::text_area(
                 "dynamic-re-observer-editor",
-                "Frida observer script",
+                cx.text("dynamic_re.observer.editor"),
                 st.script.clone(),
             )
             .mono()

@@ -15,8 +15,8 @@ use weft::{Act, Builtin, Cx, El, col};
 use workflow::{WorkflowSpec, find_builtin_workflow};
 
 use super::evidence::{
-    ExportPreviewFormat, control_status_label, control_status_tone, render_privacy_export,
-    workflow_kind_label, workflow_risk_label, workflow_risk_tone,
+    ExportPreviewFormat, control_status_key, control_status_tone, render_privacy_export,
+    workflow_kind_key, workflow_risk_key, workflow_risk_tone,
 };
 use super::model::{inventory, log_csv, log_json, log_records, ropa_csv, ropa_json, ropa_records};
 use super::samples::sample_evidence_pack_json;
@@ -26,7 +26,7 @@ use crate::host::now_ms;
 use crate::panes::Pane;
 use ui::grid::{self as cells, Col, Ink, Table};
 use ui::tool::{region, result_scroll, summary, tone_ink};
-use ui::{self, Held, Item, Kind};
+use ui::{self, Held, Kind};
 
 const W18_WORKFLOW_ID: &str = "privacy-lineage-dsar-audit";
 
@@ -54,14 +54,17 @@ const ALL: [Export; 8] = [
 ];
 
 impl Export {
-    fn label(self) -> String {
-        match self {
-            Export::RecordsCsv => "Records of processing, CSV".to_string(),
-            Export::RecordsJson => "Records of processing, JSON".to_string(),
-            Export::RequestsCsv => "Request log, CSV".to_string(),
-            Export::RequestsJson => "Request log, JSON".to_string(),
-            Export::Pack(f) => format!("Evidence pack: {}", f.label()),
-        }
+    fn label(self, cx: &Cx) -> String {
+        let key = match self {
+            Export::RecordsCsv => "privacy.exports.records_csv",
+            Export::RecordsJson => "privacy.exports.records_json",
+            Export::RequestsCsv => "privacy.exports.requests_csv",
+            Export::RequestsJson => "privacy.exports.requests_json",
+            Export::Pack(f) => {
+                return cx.format("privacy.exports.pack", &[("format", &cx.text(f.key()))]);
+            }
+        };
+        cx.text(key).to_string()
     }
 
     fn file_name(self) -> &'static str {
@@ -78,13 +81,25 @@ impl Export {
     }
 }
 
+/// A fact's value: a figure or a name, or the key of a word.
+enum Value {
+    Text(String),
+    Word(&'static str),
+}
+
+/// Why a pack does not render.
+pub(super) enum BuildError {
+    NotAPack(String),
+    Render(String),
+}
+
 /// A file made from what the pane holds, with what to say about it.
 pub(super) struct Built {
     pub(super) content: String,
-    /// What the file holds, for the summary line.
-    facts: Vec<(&'static str, String, Tone)>,
+    /// What the file holds, for the summary line: each fact's name is a key.
+    facts: Vec<(&'static str, Value, Tone)>,
     /// Why there is no file.
-    pub(super) error: Option<String>,
+    pub(super) error: Option<BuildError>,
     /// Nothing to put in a file yet.
     pub(super) empty: bool,
     controls: Vec<RegulatoryControlMapping>,
@@ -92,11 +107,11 @@ pub(super) struct Built {
 }
 
 impl Built {
-    fn error(message: String) -> Built {
+    fn error(error: BuildError) -> Built {
         Built {
             content: String::new(),
             facts: Vec::new(),
-            error: Some(message),
+            error: Some(error),
             empty: false,
             controls: Vec::new(),
             workflow: None,
@@ -176,9 +191,21 @@ fn build(app: &App, export: Export) -> Built {
             Built {
                 content,
                 facts: vec![
-                    ("Records", records.len().to_string(), Tone::Neutral),
-                    ("With a purpose", annotated.to_string(), Tone::Neutral),
-                    ("Values", "masked".to_string(), Tone::Success),
+                    (
+                        "privacy.records",
+                        Value::Text(records.len().to_string()),
+                        Tone::Neutral,
+                    ),
+                    (
+                        "privacy.exports.with_purpose",
+                        Value::Text(annotated.to_string()),
+                        Tone::Neutral,
+                    ),
+                    (
+                        "privacy.exports.values",
+                        Value::Word("privacy.exports.masked"),
+                        Tone::Success,
+                    ),
                 ],
                 error: None,
                 empty: false,
@@ -199,8 +226,16 @@ fn build(app: &App, export: Export) -> Built {
             Built {
                 content,
                 facts: vec![
-                    ("Requests", records.len().to_string(), Tone::Neutral),
-                    ("Free text", "redacted".to_string(), Tone::Success),
+                    (
+                        "privacy.tab.requests",
+                        Value::Text(records.len().to_string()),
+                        Tone::Neutral,
+                    ),
+                    (
+                        "privacy.exports.free_text",
+                        Value::Word("privacy.exports.redacted"),
+                        Tone::Success,
+                    ),
                 ],
                 error: None,
                 empty: false,
@@ -214,22 +249,36 @@ fn build(app: &App, export: Export) -> Built {
             }
             let parsed = match serde_json::from_str::<PrivacyEvidencePackInput>(&st.exports.pack) {
                 Ok(p) => p,
-                Err(e) => return Built::error(format!("This is not an evidence pack: {e}")),
+                Err(e) => return Built::error(BuildError::NotAPack(e.to_string())),
             };
             let controls = build_regulatory_control_mappings(&parsed);
             match render_privacy_export(&parsed, format) {
                 Ok(a) => Built {
                     facts: vec![
-                        ("Redactions", a.redaction_count.to_string(), Tone::Neutral),
-                        ("Schema", a.schema_version.clone(), Tone::Neutral),
-                        ("BLAKE3", a.content_blake3.clone(), Tone::Neutral),
                         (
-                            "Frameworks",
-                            a.frameworks_covered
-                                .iter()
-                                .map(|f| f.display_name())
-                                .collect::<Vec<_>>()
-                                .join(", "),
+                            "privacy.exports.redactions",
+                            Value::Text(a.redaction_count.to_string()),
+                            Tone::Neutral,
+                        ),
+                        (
+                            "privacy.exports.schema",
+                            Value::Text(a.schema_version.clone()),
+                            Tone::Neutral,
+                        ),
+                        (
+                            "privacy.exports.blake3",
+                            Value::Text(a.content_blake3.clone()),
+                            Tone::Neutral,
+                        ),
+                        (
+                            "privacy.exports.frameworks",
+                            Value::Text(
+                                a.frameworks_covered
+                                    .iter()
+                                    .map(|f| f.display_name())
+                                    .collect::<Vec<_>>()
+                                    .join(", "),
+                            ),
                             Tone::Neutral,
                         ),
                     ],
@@ -239,7 +288,7 @@ fn build(app: &App, export: Export) -> Built {
                     controls,
                     workflow: find_builtin_workflow(W18_WORKFLOW_ID),
                 },
-                Err(e) => Built::error(e),
+                Err(e) => Built::error(BuildError::Render(e)),
             }
         }
     }
@@ -288,7 +337,10 @@ fn save(app: &mut App) {
         move |app, _, result| match result {
             Ok(true) => app.privacy.exports.overwrite = Some(name),
             Ok(false) => write(app, name),
-            Err(e) => app.toast(Tone::Danger, format!("Save failed: {e}")),
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format("privacy.exports.save_failed", &[("e", &e)]),
+            ),
         },
     );
 }
@@ -301,8 +353,14 @@ fn write(app: &mut App, name: String) {
     app.spawn(
         host.findings_save_report(name, content),
         |app, _, result| match result {
-            Ok(path) => app.toast(Tone::Success, format!("Saved to {path}")),
-            Err(e) => app.toast(Tone::Danger, format!("Save failed: {e}")),
+            Ok(path) => app.toast(
+                Tone::Success,
+                app.format("privacy.exports.saved_to", &[("path", &path)]),
+            ),
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format("privacy.exports.save_failed", &[("e", &e)]),
+            ),
         },
     );
 }
@@ -312,21 +370,22 @@ pub(super) fn overwrite_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
     let Some(name) = app.privacy.exports.overwrite.clone() else {
         return Vec::new();
     };
-    ui::dialog("privacy-overwrite-dialog", "Replace this report?")
-        .field(ui::text::body(
-            cx.theme(),
-            format!(
-                "A report named {name} is already saved in this workspace. Saving replaces it."
-            ),
-        ))
-        .danger(true)
-        .primary("Replace", |app: &mut App, _| {
-            if let Some(name) = app.privacy.exports.overwrite.take() {
-                write(app, name);
-            }
-        })
-        .on_dismiss(|app: &mut App, _| app.privacy.exports.overwrite = None)
-        .build(cx)
+    ui::dialog(
+        "privacy-overwrite-dialog",
+        cx.text("privacy.exports.replace_title"),
+    )
+    .field(ui::text::body(
+        cx.theme(),
+        cx.format("privacy.exports.replace_body", &[("name", &name)]),
+    ))
+    .danger(true)
+    .primary(cx.text("privacy.exports.replace"), |app: &mut App, _| {
+        if let Some(name) = app.privacy.exports.overwrite.take() {
+            write(app, name);
+        }
+    })
+    .on_dismiss(|app: &mut App, _| app.privacy.exports.overwrite = None)
+    .build(cx)
 }
 
 // ---- The tab ------------------------------------------------------------------------------
@@ -346,7 +405,7 @@ fn controls_table(cx: &Cx, width: f32, controls: &[RegulatoryControlMapping]) ->
                     cells::words(&ink, c.evidence_summary.as_str(), ink.body),
                     cells::words(
                         &ink,
-                        control_status_label(&c.status),
+                        control_status_key(&c.status).map_or(c.status.as_str(), |k| cx.text(k)),
                         tone_ink(t, control_status_tone(&c.status)),
                     ),
                 ],
@@ -354,10 +413,10 @@ fn controls_table(cx: &Cx, width: f32, controls: &[RegulatoryControlMapping]) ->
         })
         .collect();
     let cols = [
-        Col::text("Citation", 140.0),
-        Col::fill("Control", 160.0),
-        Col::fill("Evidence", 160.0).drops(1),
-        Col::text("Status", 120.0),
+        Col::text(cx.text("privacy.exports.citation"), 140.0),
+        Col::fill(cx.text("privacy.exports.control"), 160.0),
+        Col::fill(cx.text("privacy.exports.evidence"), 160.0).drops(1),
+        Col::text(cx.text("ui.status"), 120.0),
     ];
     col()
         .w_full()
@@ -365,7 +424,7 @@ fn controls_table(cx: &Cx, width: f32, controls: &[RegulatoryControlMapping]) ->
         .child(ui::section_header(
             cx,
             "privacy-export-controls-title",
-            "Control coverage",
+            cx.text("privacy.exports.coverage"),
             [],
         ))
         .child(
@@ -387,17 +446,17 @@ fn workflow_table(cx: &Cx, width: f32, wf: &WorkflowSpec) -> El<App> {
                 format!("privacy-w18-node-{i}"),
                 vec![
                     cells::mono(&ink, n.id.as_str(), ink.body),
-                    cells::words(&ink, workflow_kind_label(n.kind), ink.body),
+                    cells::words(&ink, cx.text(workflow_kind_key(n.kind)), ink.body),
                     cells::words(
                         &ink,
-                        workflow_risk_label(n.risk),
+                        cx.text(workflow_risk_key(n.risk)),
                         tone_ink(t, workflow_risk_tone(n.risk)),
                     ),
                     cells::words(&ink, n.title.as_str(), ink.body),
                     cells::mono(
                         &ink,
                         if n.next.is_empty() {
-                            "End".to_string()
+                            cx.text("privacy.exports.end").to_string()
                         } else {
                             n.next.join(", ")
                         },
@@ -408,11 +467,11 @@ fn workflow_table(cx: &Cx, width: f32, wf: &WorkflowSpec) -> El<App> {
         })
         .collect();
     let cols = [
-        Col::text("Stage", 140.0),
-        Col::text("Kind", 132.0).drops(2),
-        Col::text("Risk", 80.0),
-        Col::fill("Step", 160.0),
-        Col::text("Next", 140.0).drops(1),
+        Col::text(cx.text("privacy.stage.other"), 140.0),
+        Col::text(cx.text("ui.kind"), 132.0).drops(2),
+        Col::text(cx.text("privacy.risk_word"), 80.0),
+        Col::fill(cx.text("privacy.step_word"), 160.0),
+        Col::text(cx.text("privacy.exports.next"), 140.0).drops(1),
     ];
     col()
         .w_full()
@@ -427,9 +486,21 @@ fn workflow_table(cx: &Cx, width: f32, wf: &WorkflowSpec) -> El<App> {
             cx,
             "privacy-w18-facts",
             [
-                ("Workflow", wf.id.clone(), Tone::Neutral),
-                ("Stages", wf.nodes.len().to_string(), Tone::Neutral),
-                ("Standards", wf.standards.join(", "), Tone::Neutral),
+                (
+                    cx.text("privacy.exports.workflow"),
+                    wf.id.clone(),
+                    Tone::Neutral,
+                ),
+                (
+                    cx.text("privacy.exports.stages"),
+                    wf.nodes.len().to_string(),
+                    Tone::Neutral,
+                ),
+                (
+                    cx.text("privacy.exports.standards"),
+                    wf.standards.join(", "),
+                    Tone::Neutral,
+                ),
             ],
         ))
         .child(
@@ -454,40 +525,61 @@ fn preview_text(content: &str) -> (String, Option<usize>) {
     )
 }
 
-fn result(cx: &Cx, width: f32, b: &Built, pack: bool) -> El<App> {
+fn result(app: &App, cx: &Cx, width: f32, b: &Built, pack: bool) -> El<App> {
     let t = cx.theme();
     let mut scroll = result_scroll(cx, "privacy-export-scroll");
     if let Some(e) = &b.error {
-        scroll = scroll.child(ui::tool::note(cx, "privacy-export-error", e, None));
-    } else if b.empty {
-        let words = if pack {
-            "Paste an evidence pack as JSON on the left, or insert a sample, to render it here with its secrets redacted."
-        } else {
-            "Nothing to export yet. Scan traffic, or add requests, and the file is built from them."
+        let words = match e {
+            BuildError::NotAPack(e) => cx.format("privacy.exports.not_a_pack", &[("e", e)]),
+            BuildError::Render(e) => e.clone(),
         };
+        scroll = scroll.child(ui::tool::note(cx, "privacy-export-error", &words, None));
+    } else if b.empty {
+        let words = cx.text(if pack {
+            "privacy.exports.empty_pack"
+        } else {
+            "privacy.exports.empty_files"
+        });
         let action = if pack {
             Some(
-                ui::button(cx, "privacy-pack-sample", "Insert sample pack", Kind::Ghost)
-                    .on_press(|app: &mut App, _| {
-                        app.privacy.exports.pack = sample_evidence_pack_json(false);
-                    })
-                    .build(cx),
+                ui::button(
+                    cx,
+                    "privacy-pack-sample",
+                    cx.text("privacy.load_demo"),
+                    Kind::Ghost,
+                )
+                .on_press(|app: &mut App, _| {
+                    app.privacy.exports.pack = sample_evidence_pack_json(false);
+                })
+                .build(cx),
             )
         } else {
             Some(
-                ui::button(cx, "privacy-demo-load", "Load demo data", Kind::Ghost)
-                    .on_press(|app: &mut App, _| super::load_demo(app))
-                    .build(cx),
+                ui::button(
+                    cx,
+                    "privacy-demo-load",
+                    cx.text("privacy.load_demo"),
+                    Kind::Ghost,
+                )
+                .on_press(|app: &mut App, _| super::load_demo(app))
+                .build(cx),
             )
         };
         return region(
             "privacy-export-result",
             t,
-            ui::part::title_strip(t, "privacy-export-strip", Some("Preview"), None, None, []),
+            ui::part::title_strip(
+                t,
+                "privacy-export-strip",
+                Some(cx.text("privacy.exports.preview")),
+                None,
+                None,
+                [],
+            ),
             [ui::empty_state(
                 cx,
                 "privacy-export-empty",
-                "Nothing to preview",
+                cx.text("privacy.exports.nothing"),
                 Some(words),
                 action,
             )],
@@ -496,14 +588,23 @@ fn result(cx: &Cx, width: f32, b: &Built, pack: bool) -> El<App> {
         scroll = scroll.child(summary(
             cx,
             "privacy-export-facts",
-            b.facts.iter().map(|(l, v, tone)| (*l, v.clone(), *tone)),
+            b.facts.iter().map(|(label, value, tone)| {
+                let value = match value {
+                    Value::Text(text) => text.clone(),
+                    Value::Word(key) => cx.text(key).to_string(),
+                };
+                (cx.text(label), value, *tone)
+            }),
         ));
         let (text, total) = preview_text(&b.content);
         if let Some(total) = total {
             scroll = scroll.child(ui::tool::note(
                 cx,
                 "privacy-export-cut",
-                &format!("The preview shows the first {PREVIEW_LINES} of {total} lines. The saved file has all of them."),
+                &cx.format(
+                    "privacy.exports.cut",
+                    &[("shown", &PREVIEW_LINES), ("total", &total)],
+                ),
                 None,
             ));
         }
@@ -515,12 +616,96 @@ fn result(cx: &Cx, width: f32, b: &Built, pack: bool) -> El<App> {
             scroll = scroll.child(workflow_table(cx, width, wf));
         }
     }
+    let actions = (b.error.is_none() && !b.empty).then(|| save_actions(app, cx, &b.content));
     region(
         "privacy-export-result",
         t,
-        ui::part::title_strip(t, "privacy-export-strip", Some("Preview"), None, None, []),
+        ui::part::title_strip(
+            t,
+            "privacy-export-strip",
+            Some(cx.text("privacy.exports.preview")),
+            None,
+            None,
+            actions.into_iter().flatten(),
+        ),
         [scroll],
     )
+}
+
+/// The header's tools: which export, the samples in More, and Save as report.
+pub(super) fn header_tools(
+    app: &App,
+    cx: &Cx,
+    mut tools: ui::HeaderTools<App>,
+) -> ui::HeaderTools<App> {
+    let t = cx.theme();
+    let st = &app.privacy.exports;
+    let which = st.which.min(ALL.len() - 1);
+    let b = built(app);
+    let labels: Vec<String> = ALL.iter().map(|e| e.label(cx)).collect();
+    let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let select_w = ui::tool::select_w(t, &label_refs, 240.0);
+    let format = ui::select("privacy-export-format", cx.text("ui.export"))
+        .options(labels.iter().cloned())
+        .selected(Some(which))
+        .open(st.which_open)
+        .on_open(|app: &mut App, open| app.privacy.exports.which_open = open)
+        .on_choose(choose)
+        .max_w(select_w)
+        .chrome()
+        .build(cx);
+    tools = tools.control(format, select_w);
+    if matches!(ALL[which], Export::Pack(_)) {
+        tools = tools
+            .more(
+                MenuOption::new(cx.text("privacy.load_demo")).on_press(|app: &mut App, _| {
+                    app.privacy.exports.pack = sample_evidence_pack_json(false);
+                }),
+            )
+            .more(
+                MenuOption::new(cx.text("privacy.exports.load_demo_secrets")).on_press(
+                    |app: &mut App, _| app.privacy.exports.pack = sample_evidence_pack_json(true),
+                ),
+            );
+    }
+    if b.content.is_empty() || b.error.is_some() {
+        return tools;
+    }
+    tools.primary(
+        "privacy-export-save",
+        cx.text("privacy.exports.save_report"),
+        Some(Builtin::Save),
+        false,
+        |app: &mut App, _| save(app),
+    )
+}
+
+/// The file's name and Copy, in the preview's strip.
+fn save_actions(app: &App, cx: &Cx, content: &str) -> [El<App>; 2] {
+    let name = ui::field(
+        cx,
+        "privacy-export-name",
+        cx.text("privacy.exports.file_name"),
+        app.privacy.exports.file_name.clone(),
+    )
+    .placeholder(cx.text("privacy.exports.file_name"))
+    .on_change(|app: &mut App, _, v| app.privacy.exports.file_name = v)
+    .on_submit(|app: &mut App, _| save(app))
+    .build(cx)
+    .w(240.0);
+    let content = content.to_string();
+    let copy = ui::icon_button(
+        cx,
+        "privacy-export-copy",
+        cx.text("privacy.exports.copy"),
+        Builtin::Copy,
+    )
+    .on_press(move |app: &mut App, act: &mut Act| {
+        act.copy(content.clone());
+        app.toast(Tone::Success, app.text("privacy.exports.copied"));
+    })
+    .build(cx);
+    [name, copy]
 }
 
 pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
@@ -528,104 +713,23 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
     let st = &app.privacy;
     let width = app.pane_width(cx, Pane::Privacy);
     let which = st.exports.which.min(ALL.len() - 1);
-    let export = ALL[which];
     let b = built(app);
-    let pack = matches!(export, Export::Pack(_));
-
-    let labels: Vec<String> = ALL.iter().map(|e| e.label()).collect();
-    let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-    let select_w = ui::tool::select_w(t, &label_refs, 300.0);
-    let format = ui::select("privacy-export-format", "Export")
-        .options(labels.iter().cloned())
-        .selected(Some(which))
-        .open(st.exports.which_open)
-        .on_open(|app: &mut App, open| app.privacy.exports.which_open = open)
-        .on_choose(choose)
-        .max_w(select_w)
-        .build(cx);
-    let name = ui::field(
-        cx,
-        "privacy-export-name",
-        "File name",
-        st.exports.file_name.clone(),
-    )
-    .placeholder("File name")
-    .on_change(|app: &mut App, _, v| app.privacy.exports.file_name = v)
-    .on_submit(|app: &mut App, _| save(app))
-    .build(cx);
-    let can_save = !b.content.is_empty() && b.error.is_none();
-    let save_button = ui::button(cx, "privacy-export-save", "Save as report", Kind::Primary)
-        .icon(Builtin::Save)
-        .disabled(!can_save)
-        .on_press(|app: &mut App, _| save(app))
-        .build(cx);
-    let copied = b.content.clone();
-    let copy = {
-        let content = b.content.clone();
-        ui::icon_button(cx, "privacy-export-copy", "Copy export", Builtin::Copy)
-            .disabled(!can_save)
-            .on_press(move |app: &mut App, act: &mut Act| {
-                act.copy(content.clone());
-                app.toast(Tone::Success, "Copied the masked export.");
-            })
-            .build(cx)
-    };
-    let mut bar = ui::toolbar("privacy-export-bar", width)
-        .start(Item::new(format, select_w))
-        .start(Item::fill(name, 140.0))
-        .end(
-            Item::new(copy, ui::Tokens::of(t).control_h).fold(
-                1,
-                MenuOption::new("Copy export")
-                    .icon(Builtin::Copy)
-                    .disabled(!can_save)
-                    .on_press(move |app: &mut App, act: &mut Act| {
-                        act.copy(copied.clone());
-                        app.toast(Tone::Success, "Copied the masked export.");
-                    }),
-            ),
-        )
-        .end(
-            Item::new(save_button, ui::control_w(t, "Save as report", true)).fold(
-                2,
-                MenuOption::new("Save as report")
-                    .icon(Builtin::Save)
-                    .disabled(!can_save)
-                    .on_press(|app: &mut App, _| save(app)),
-            ),
-        );
-    if pack {
-        bar = bar
-            .more(
-                MenuOption::new("Insert sample pack").on_press(|app: &mut App, _| {
-                    app.privacy.exports.pack = sample_evidence_pack_json(false);
-                }),
-            )
-            .more(
-                MenuOption::new("Insert sample pack with secrets to redact").on_press(
-                    |app: &mut App, _| app.privacy.exports.pack = sample_evidence_pack_json(true),
-                ),
-            );
-    }
-    let mut out = col()
-        .key("privacy-export-root")
-        .w_full()
-        .h_full()
-        .child(bar.build(app, cx));
+    let pack = matches!(ALL[which], Export::Pack(_));
+    let mut out = col().key("privacy-export-root").w_full().h_full();
     if st.demo {
-        out = out.child(super::demo_banner(cx));
+        out = out.child(super::demo_line(cx));
     }
     let split = pack.then(|| {
         ui::split(
             "privacy-export-split",
-            "Resize the pack and the preview",
+            cx.text("privacy.exports.resize"),
             &st.exports.split,
-            (width, app.below_toolbar(cx, Pane::Privacy)),
+            (width, app.body_box(cx, Pane::Privacy).1),
         )
         .list_detail(280.0, 440.0)
     });
     let rw = split.as_ref().map_or(width, |s| s.layout().second.0);
-    let result = result(cx, rw, &b, pack);
+    let result = result(app, cx, rw, &b, pack);
     let body = if let Some(split) = split {
         let input = region(
             "privacy-export-input",
@@ -633,7 +737,7 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
             ui::part::title_strip(
                 t,
                 "privacy-export-input-strip",
-                Some("Evidence pack JSON"),
+                Some(cx.text("privacy.exports.pack_json")),
                 None,
                 None,
                 [],
@@ -643,7 +747,7 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
                 "privacy-export-input-code",
                 CodeEditor::new(
                     "privacy-pack-editor",
-                    "Privacy evidence pack JSON",
+                    cx.text("privacy.exports.pack_editor"),
                     st.exports.pack.as_str(),
                 )
                 .language("json")

@@ -137,6 +137,8 @@ pub fn is_graphql_mutation_document(doc: &str) -> bool {
 /// One `query`, `mutation` or `subscription` of a document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GraphqlOperation<'a> {
+    /// `query`, `mutation` or `subscription`.
+    pub kind: &'a str,
     pub name: Option<&'a str>,
     /// The first fields (aliases resolved) and fragments its selection set asks for, never empty.
     pub root_fields: Vec<&'a str>,
@@ -149,16 +151,16 @@ pub fn graphql_operations(doc: &str) -> Vec<GraphqlOperation<'_>> {
     let mut operations = Vec::new();
     let mut tokens = Tokens::new(doc).peekable();
     while let Some(token) = tokens.next() {
-        let (is_operation, name) = match token {
-            Token::Punct(b'{') => (true, None),
-            Token::Name("query" | "mutation" | "subscription") => {
+        let (kind, name) = match token {
+            Token::Punct(b'{') => (Some("query"), None),
+            Token::Name(kind @ ("query" | "mutation" | "subscription")) => {
                 let name = match tokens.peek() {
                     Some(&Token::Name(name)) => Some(name),
                     _ => None,
                 };
-                (true, name)
+                (Some(kind), name)
             }
-            Token::Name("fragment") => (false, None),
+            Token::Name("fragment") => (None, None),
             _ => return Vec::new(),
         };
         if token != Token::Punct(b'{') && !skip_to_selection_set(&mut tokens) {
@@ -170,8 +172,12 @@ pub fn graphql_operations(doc: &str) -> Vec<GraphqlOperation<'_>> {
         if root_fields.is_empty() {
             return Vec::new();
         }
-        if is_operation {
-            operations.push(GraphqlOperation { name, root_fields });
+        if let Some(kind) = kind {
+            operations.push(GraphqlOperation {
+                kind,
+                name,
+                root_fields,
+            });
         }
     }
     operations

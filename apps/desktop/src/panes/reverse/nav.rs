@@ -15,30 +15,31 @@ use crate::App;
 use grid::Col;
 use ui::{self, Kind, Tokens, grid, space, text};
 
+// A column's title here is its catalog key: `head_of` says it, and a row reads no title.
 const FUNCTION_COLS: [Col; 3] = [
-    Col::fill("Function", 160.0),
-    Col::text("Address", 112.0).drops(1),
-    Col::num("Size", 64.0).drops(2),
+    Col::fill("reverse.col.function", 160.0),
+    Col::text("reverse.col.address", 112.0).drops(1),
+    Col::num("reverse.col.size", 64.0).drops(2),
 ];
 const SECTION_COLS: [Col; 6] = [
-    Col::fill("Name", 120.0),
-    Col::text("Address", 112.0).drops(2),
-    Col::num("Size", 80.0),
-    Col::num("Entropy", 64.0),
-    Col::text("Access", 56.0).drops(1),
-    Col::num("At", 80.0).drops(3),
+    Col::fill("reverse.col.name", 120.0),
+    Col::text("reverse.col.address", 112.0).drops(2),
+    Col::num("reverse.col.size", 80.0),
+    Col::num("reverse.col.entropy", 64.0),
+    Col::text("reverse.col.access", 68.0).drops(1),
+    Col::num("reverse.col.at", 80.0).drops(3),
 ];
 const SYMBOL_COLS: [Col; 4] = [
-    Col::text("Kind", 72.0),
-    Col::fill("Name", 160.0),
-    Col::text("Library", 120.0).drops(1),
-    Col::text("Address", 112.0).drops(2),
+    Col::text("reverse.col.kind", 72.0),
+    Col::fill("reverse.col.name", 160.0),
+    Col::fill("reverse.col.library", 120.0).drops(1),
+    Col::text("reverse.col.address", 112.0).drops(2),
 ];
 const STRING_COLS: [Col; 4] = [
-    Col::text("Offset", 104.0).drops(1),
-    Col::fill("String", 160.0),
-    Col::text("Kind", 56.0).drops(2),
-    Col::num("Uses", 48.0).drops(3),
+    Col::text("reverse.col.offset", 104.0).drops(1),
+    Col::fill("reverse.col.string", 160.0),
+    Col::text("reverse.col.kind", 56.0).drops(2),
+    Col::num("reverse.col.uses", 48.0).drops(3),
 ];
 
 /// Entropy (bits per byte) from which bytes read as compressed or encrypted.
@@ -94,8 +95,8 @@ pub(super) fn part(app: &App, cx: &Cx, doc: &Doc, w: f32) -> El<App> {
     let s = &app.reverse;
     let tabs = ui::segmented(
         "reverse-nav-tabs",
-        "Navigator",
-        Nav::ALL.iter().map(|n| n.words()),
+        cx.text("reverse.navigator"),
+        Nav::ALL.iter().map(|n| cx.text(n.key())),
     )
     .selected(Nav::ALL.iter().position(|n| *n == s.nav))
     .on_select(|app: &mut App, _, i| {
@@ -166,8 +167,8 @@ fn functions(s: &State, cx: &Cx, doc: &Doc, w: f32) -> El<App> {
     let strip = search_strip(
         cx,
         "reverse-function-search",
-        "Search functions",
-        "Search name or address",
+        cx.text("reverse.search.functions"),
+        cx.text("reverse.search.name_or_address"),
         &s.function_query,
         set_function_query,
         None,
@@ -178,10 +179,11 @@ fn functions(s: &State, cx: &Cx, doc: &Doc, w: f32) -> El<App> {
             ui::empty_state(
                 cx,
                 "reverse-functions-none",
-                &format!("No disassembly for {}", doc.summary.machine),
-                Some(
-                    "Functions are found in x86, x86-64 and AArch64 code. Sections, symbols, strings and the bytes are still here.",
+                &cx.format(
+                    "reverse.no_disassembly",
+                    &[("machine", &doc.summary.machine)],
                 ),
+                Some(cx.text("reverse.no_functions_arch")),
                 None,
             ),
             None,
@@ -194,22 +196,25 @@ fn functions(s: &State, cx: &Cx, doc: &Doc, w: f32) -> El<App> {
             ui::empty_state(
                 cx,
                 "reverse-functions-none",
-                "No functions match",
-                Some("Search by name or by address in hex."),
+                cx.text("reverse.no_function_match"),
+                Some(cx.text("reverse.search_by_address")),
                 Some(
-                    ui::button(cx, "reverse-functions-clear", "Clear search", Kind::Quiet)
-                        .on_press(|app: &mut App, _| set_function_query(app, String::new()))
-                        .build(cx),
+                    ui::button(
+                        cx,
+                        "reverse-functions-clear",
+                        cx.text("reverse.clear_search"),
+                        Kind::Quiet,
+                    )
+                    .on_press(|app: &mut App, _| set_function_query(app, String::new()))
+                    .build(cx),
                 ),
             )
         } else {
             ui::empty_state(
                 cx,
                 "reverse-functions-none",
-                "No functions found",
-                Some(
-                    "The analysis found no function to start from. Look at the symbols and the strings, or the bytes.",
-                ),
+                cx.text("reverse.no_functions"),
+                Some(cx.text("reverse.no_functions_help")),
                 None,
             )
         };
@@ -219,7 +224,7 @@ fn functions(s: &State, cx: &Cx, doc: &Doc, w: f32) -> El<App> {
     let chosen = current.and_then(|c| rows.iter().position(|f| f.addr == c));
     let ink = grid::Ink::of(cx.theme());
     let table = Rc::new(grid::Table::new(&ink, &FUNCTION_COLS).fit(w));
-    let (head, row) = (head_of(&table), {
+    let (head, row) = (head_of(cx, &FUNCTION_COLS, w), {
         let (table, rows) = (table.clone(), rows.clone());
         Rc::new(move |_: &App, _: &Cx, i: usize| {
             let f = &rows[i];
@@ -246,7 +251,7 @@ fn functions(s: &State, cx: &Cx, doc: &Doc, w: f32) -> El<App> {
         VList {
             key: "reverse-functions".into(),
             row_key: "reverse-function:",
-            label: "Functions",
+            label: cx.text("reverse.nav.functions"),
             count: rows.len(),
             columns: FUNCTION_COLS.len(),
             head,
@@ -257,9 +262,12 @@ fn functions(s: &State, cx: &Cx, doc: &Doc, w: f32) -> El<App> {
     );
     let total = doc.summary.functions;
     let words = if rows.len() == total {
-        ui::count_label(total, "function", "functions")
+        cx.plural("reverse.function_count", total as f64, &[("count", &total)])
     } else {
-        format!("{} of {total} functions", rows.len())
+        cx.format(
+            "reverse.functions_of",
+            &[("shown", &rows.len()), ("total", &total)],
+        )
     };
     frame(
         Some(strip),
@@ -290,8 +298,8 @@ fn sections(s: &State, cx: &Cx, doc: &Doc, w: f32) -> El<App> {
             ui::empty_state(
                 cx,
                 "reverse-sections-none",
-                "No sections",
-                Some("This file's headers list none."),
+                cx.text("reverse.no_sections"),
+                Some(cx.text("reverse.no_sections_help")),
                 None,
             ),
             None,
@@ -299,19 +307,20 @@ fn sections(s: &State, cx: &Cx, doc: &Doc, w: f32) -> El<App> {
     }
     let ink = grid::Ink::of(cx.theme());
     let table = Rc::new(grid::Table::new(&ink, &SECTION_COLS).fit(w));
-    let head = head_of(&table);
+    let head = head_of(cx, &SECTION_COLS, w);
     let row: Row = {
         let table = table.clone();
         Rc::new(move |app: &App, cx: &Cx, i: usize| {
             let Some(doc) = &app.reverse.doc else {
                 return col();
             };
-            let (name, kind, addr, size, offset, flags, entropy) = match section_rows(doc).get(i) {
+            let (name, segment, addr, size, offset, flags, entropy) = match section_rows(doc).get(i)
+            {
                 Some(SectionRow::Segment(n)) => {
                     let g = &doc.segments[n];
                     (
                         g.name.as_str(),
-                        "Segment",
+                        true,
                         g.addr,
                         g.size,
                         g.file_offset,
@@ -323,7 +332,7 @@ fn sections(s: &State, cx: &Cx, doc: &Doc, w: f32) -> El<App> {
                     let g = &doc.sections[n];
                     (
                         g.name.as_str(),
-                        "Section",
+                        false,
                         g.addr,
                         g.size,
                         g.file_offset,
@@ -338,25 +347,30 @@ fn sections(s: &State, cx: &Cx, doc: &Doc, w: f32) -> El<App> {
             let hot = entropy >= PACKED_MILLI;
             let entropy_cell = grid::figure(ink, format!("{:.2}", f64::from(entropy) / 1000.0))
                 .color(if hot { t.colors.warning } else { ink.body })
-                .tooltip(if hot {
-                    "Close to random: compressed or encrypted."
+                .tooltip(cx.text(if hot {
+                    "reverse.entropy_hot"
                 } else {
-                    "Bits per byte, 0 to 8."
-                });
-            let ink_name = if kind == "Segment" {
-                ink.muted
-            } else {
-                ink.strong
-            };
+                    "reverse.entropy_scale"
+                }));
+            let ink_name = if segment { ink.muted } else { ink.strong };
+            let tip = cx.format(
+                if segment {
+                    "reverse.segment_tip"
+                } else {
+                    "reverse.section_tip"
+                },
+                &[("name", &name)],
+            );
             table
                 .row(
                     app.reverse.chosen_section == Some(i),
                     [
-                        Some(grid::mono(ink, name, ink_name).tooltip(format!("{kind} {name}"))),
+                        Some(grid::mono(ink, name, ink_name).tooltip(tip)),
                         Some(grid::mono(ink, format!("0x{addr:x}"), ink.muted)),
                         Some(
-                            grid::figure(ink, super::summary::bytes_words(size))
-                                .tooltip(format!("{size} bytes")),
+                            grid::figure(ink, super::summary::bytes_words(size)).tooltip(
+                                cx.plural("reverse.byte_count", size as f64, &[("count", &size)]),
+                            ),
                         ),
                         Some(entropy_cell),
                         Some(grid::mono(ink, access(flags), ink.muted)),
@@ -373,7 +387,7 @@ fn sections(s: &State, cx: &Cx, doc: &Doc, w: f32) -> El<App> {
         VList {
             key: "reverse-sections".into(),
             row_key: "reverse-section:",
-            label: "Sections and segments",
+            label: cx.text("reverse.sections_segments"),
             count,
             columns: SECTION_COLS.len(),
             head,
@@ -382,17 +396,22 @@ fn sections(s: &State, cx: &Cx, doc: &Doc, w: f32) -> El<App> {
             choose: choose_section,
         },
     );
+    let segments = if lists_segments(doc) {
+        doc.segments.len()
+    } else {
+        0
+    };
     let words = format!(
         "{}, {}",
-        ui::count_label(doc.sections.len(), "section", "sections"),
-        ui::count_label(
-            if lists_segments(doc) {
-                doc.segments.len()
-            } else {
-                0
-            },
-            "segment",
-            "segments"
+        cx.plural(
+            "reverse.section_count",
+            doc.sections.len() as f64,
+            &[("count", &doc.sections.len())],
+        ),
+        cx.plural(
+            "reverse.segment_count",
+            segments as f64,
+            &[("count", &segments)],
         )
     );
     frame(
@@ -416,8 +435,8 @@ fn access((r, w, x): (bool, bool, bool)) -> String {
 fn symbols(s: &State, cx: &Cx, doc: &Doc, w: f32) -> El<App> {
     let filter = ui::segmented(
         "reverse-symbol-kind",
-        "Which symbols",
-        SymFilter::ALL.iter().map(|k| k.words()),
+        cx.text("reverse.which_symbols"),
+        SymFilter::ALL.iter().map(|k| k.words(cx)),
     )
     .selected(SymFilter::ALL.iter().position(|k| *k == s.sym_filter))
     .on_select(|app: &mut App, _, i| {
@@ -429,8 +448,8 @@ fn symbols(s: &State, cx: &Cx, doc: &Doc, w: f32) -> El<App> {
     let strip = search_strip(
         cx,
         "reverse-symbol-search",
-        "Search symbols",
-        "Search name or library",
+        cx.text("reverse.search.symbols"),
+        cx.text("reverse.search.name_or_library"),
         &s.symbol_query,
         set_symbol_query,
         Some(filter),
@@ -442,23 +461,28 @@ fn symbols(s: &State, cx: &Cx, doc: &Doc, w: f32) -> El<App> {
             ui::empty_state(
                 cx,
                 "reverse-symbols-none",
-                "No symbols",
-                Some("The file has no imports, exports or symbol table (it may be stripped)."),
+                cx.text("reverse.no_symbols"),
+                Some(cx.text("reverse.no_symbols_help")),
                 None,
             )
         } else {
             ui::empty_state(
                 cx,
                 "reverse-symbols-none",
-                "No symbols match",
-                Some("Search by name, by the demangled name or by library."),
+                cx.text("reverse.no_symbol_match"),
+                Some(cx.text("reverse.search_by_library")),
                 Some(
-                    ui::button(cx, "reverse-symbols-clear", "Clear search", Kind::Quiet)
-                        .on_press(|app: &mut App, _| {
-                            app.reverse.sym_filter = SymFilter::All;
-                            set_symbol_query(app, String::new());
-                        })
-                        .build(cx),
+                    ui::button(
+                        cx,
+                        "reverse-symbols-clear",
+                        cx.text("reverse.clear_search"),
+                        Kind::Quiet,
+                    )
+                    .on_press(|app: &mut App, _| {
+                        app.reverse.sym_filter = SymFilter::All;
+                        set_symbol_query(app, String::new());
+                    })
+                    .build(cx),
                 ),
             )
         };
@@ -466,10 +490,10 @@ fn symbols(s: &State, cx: &Cx, doc: &Doc, w: f32) -> El<App> {
     }
     let ink = grid::Ink::of(cx.theme());
     let table = Rc::new(grid::Table::new(&ink, &SYMBOL_COLS).fit(w));
-    let head = head_of(&table);
+    let head = head_of(cx, &SYMBOL_COLS, w);
     let row: Row = {
         let (table, rows) = (table.clone(), rows.clone());
-        Rc::new(move |app: &App, _: &Cx, i: usize| {
+        Rc::new(move |app: &App, cx: &Cx, i: usize| {
             let doc = app.reverse.doc.as_ref();
             let sym = doc.and_then(|d| {
                 let r = *d.symbols.get(*rows.get(i)? as usize)?;
@@ -477,10 +501,11 @@ fn symbols(s: &State, cx: &Cx, doc: &Doc, w: f32) -> El<App> {
             });
             let Some(sym) = sym else { return col() };
             let kind = match sym.kind {
-                SymKind::Import => "Import",
-                SymKind::Export => "Export",
-                SymKind::Defined => "Symbol",
+                SymKind::Import => "reverse.sym.import",
+                SymKind::Export => "reverse.sym.export",
+                SymKind::Defined => "reverse.sym.defined",
             };
+            let kind = cx.text(kind).to_string();
             let shown = demangle(sym.name);
             let tip = if shown == sym.name {
                 sym.name.to_string()
@@ -511,7 +536,7 @@ fn symbols(s: &State, cx: &Cx, doc: &Doc, w: f32) -> El<App> {
         VList {
             key: "reverse-symbols".into(),
             row_key: "reverse-symbol:",
-            label: "Symbols",
+            label: cx.text("reverse.nav.symbols"),
             count: rows.len(),
             columns: SYMBOL_COLS.len(),
             head,
@@ -521,9 +546,16 @@ fn symbols(s: &State, cx: &Cx, doc: &Doc, w: f32) -> El<App> {
         },
     );
     let words = if rows.len() == doc.symbols.len() {
-        ui::count_label(rows.len(), "symbol", "symbols")
+        cx.plural(
+            "reverse.symbol_count",
+            rows.len() as f64,
+            &[("count", &rows.len())],
+        )
     } else {
-        format!("{} of {} symbols", rows.len(), doc.symbols.len())
+        cx.format(
+            "reverse.symbols_of",
+            &[("shown", &rows.len()), ("total", &doc.symbols.len())],
+        )
     };
     frame(
         Some(strip),
@@ -537,8 +569,8 @@ fn symbols(s: &State, cx: &Cx, doc: &Doc, w: f32) -> El<App> {
 fn strings(s: &State, cx: &Cx, doc: &Doc, w: f32) -> El<App> {
     let enc = ui::segmented(
         "reverse-string-enc",
-        "Which strings",
-        StringEnc::ALL.iter().map(|e| e.words()),
+        cx.text("reverse.which_strings"),
+        StringEnc::ALL.iter().map(|e| e.words(cx)),
     )
     .selected(StringEnc::ALL.iter().position(|e| *e == s.string_enc))
     .on_select(|app: &mut App, _, i| {
@@ -550,8 +582,8 @@ fn strings(s: &State, cx: &Cx, doc: &Doc, w: f32) -> El<App> {
     let strip = search_strip(
         cx,
         "reverse-string-search",
-        "Search strings",
-        "Search strings",
+        cx.text("reverse.search.strings"),
+        cx.text("reverse.search.strings"),
         &s.string_query,
         set_string_query,
         Some(enc),
@@ -563,23 +595,40 @@ fn strings(s: &State, cx: &Cx, doc: &Doc, w: f32) -> El<App> {
             ui::empty_state(
                 cx,
                 "reverse-strings-none",
-                "No strings",
-                Some("No run of readable text is long enough to list."),
+                cx.text("reverse.no_strings"),
+                Some(cx.text("reverse.no_strings_help")),
                 None,
             )
         } else {
+            // With no search words the encoding alone left the list empty.
+            let searched = !s.string_query.is_empty();
+            let title = cx.text(match s.string_enc {
+                _ if searched => "reverse.no_string_match",
+                StringEnc::Utf16 => "reverse.no_utf16",
+                StringEnc::Ascii => "reverse.no_ascii",
+                StringEnc::All => "reverse.no_string_match",
+            });
             ui::empty_state(
                 cx,
                 "reverse-strings-none",
-                "No strings match",
-                Some("Search the text of a string, or choose another encoding."),
+                title,
+                searched.then(|| cx.text("reverse.search_by_text")),
                 Some(
-                    ui::button(cx, "reverse-strings-clear", "Clear search", Kind::Quiet)
-                        .on_press(|app: &mut App, _| {
-                            app.reverse.string_enc = StringEnc::All;
-                            set_string_query(app, String::new());
-                        })
-                        .build(cx),
+                    ui::button(
+                        cx,
+                        "reverse-strings-clear",
+                        cx.text(if searched {
+                            "reverse.clear_search"
+                        } else {
+                            "reverse.show_encodings"
+                        }),
+                        Kind::Quiet,
+                    )
+                    .on_press(|app: &mut App, _| {
+                        app.reverse.string_enc = StringEnc::All;
+                        set_string_query(app, String::new());
+                    })
+                    .build(cx),
                 ),
             )
         };
@@ -587,7 +636,7 @@ fn strings(s: &State, cx: &Cx, doc: &Doc, w: f32) -> El<App> {
     }
     let ink = grid::Ink::of(cx.theme());
     let table = Rc::new(grid::Table::new(&ink, &STRING_COLS).fit(w));
-    let head = head_of(&table);
+    let head = head_of(cx, &STRING_COLS, w);
     let row: Row = {
         let (table, rows) = (table.clone(), rows.clone());
         Rc::new(move |app: &App, _: &Cx, i: usize| {
@@ -623,7 +672,7 @@ fn strings(s: &State, cx: &Cx, doc: &Doc, w: f32) -> El<App> {
         VList {
             key: "reverse-strings".into(),
             row_key: "reverse-string:",
-            label: "Strings",
+            label: cx.text("reverse.nav.strings"),
             count: rows.len(),
             columns: STRING_COLS.len(),
             head,
@@ -633,9 +682,12 @@ fn strings(s: &State, cx: &Cx, doc: &Doc, w: f32) -> El<App> {
         },
     );
     let words = if rows.len() == total {
-        ui::count_label(total, "string", "strings")
+        cx.plural("reverse.string_count", total as f64, &[("count", &total)])
     } else {
-        format!("{} of {total} strings", rows.len())
+        cx.format(
+            "reverse.strings_of",
+            &[("shown", &rows.len()), ("total", &total)],
+        )
     };
     frame(
         Some(strip),
@@ -644,7 +696,17 @@ fn strings(s: &State, cx: &Cx, doc: &Doc, w: f32) -> El<App> {
     )
 }
 
-fn head_of(table: &Rc<grid::Table<'static>>) -> Head {
-    let table = table.clone();
-    Rc::new(move || table.head())
+/// The head of the table `cols` fitted to `w`, its titles (catalog keys) said in the language
+/// in use.
+fn head_of(cx: &Cx, cols: &'static [Col<'static>], w: f32) -> Head {
+    let ink = grid::Ink::of(cx.theme());
+    let titles: Vec<String> = cols.iter().map(|c| cx.text(c.title).to_string()).collect();
+    Rc::new(move || {
+        let said: Vec<Col> = cols
+            .iter()
+            .zip(&titles)
+            .map(|(c, title)| Col { title, ..*c })
+            .collect();
+        grid::Table::new(&ink, &said).fit(w).head()
+    })
 }

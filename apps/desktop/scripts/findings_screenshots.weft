@@ -18,8 +18,8 @@ expect findings-shot-canvas w > 300
 expect-missing findings-shot-mask-0
 expect findings-shot-delete-mask w > 20
 
-# A drag on the picture (576x360 at 457,772: 0.9 of 640x400) masks the password field.
-drag 655 952 835 981
+# A drag on the picture (576x360 at 297,878: 0.9 of 640x400) masks the password field.
+drag 495 1058 675 1087
 tick 500
 settle
 expect findings-shot-mask-0 label = Mask 1 of 1: 200 by 32 at 220, 200
@@ -35,7 +35,7 @@ settle
 expect findings-shot-mask-0 label = Mask 1 of 1: 200 by 33 at 230, 200
 
 # A drag on the mask moves it: 45 px left is 50 px of the picture.
-drag 700 966 655 966
+drag 540 1072 495 1072
 tick 500
 settle
 expect findings-shot-mask-0 label = Mask 1 of 1: 200 by 33 at 180, 200

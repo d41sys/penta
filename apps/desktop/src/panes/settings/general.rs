@@ -109,7 +109,7 @@ fn language_group(app: &App, cx: &Cx) -> Group<App> {
         vec![Row::inline(
             cx,
             "settings-row-language",
-            cx.text("settings.general.language"),
+            cx.text("settings.general.display_language"),
             cx.text("settings.general.language_help"),
             select.build(cx),
         )],

@@ -31,6 +31,8 @@ struct Scripted {
     script: Box<Script>,
     calls: Mutex<usize>,
     requests: Mutex<Vec<(Vec<AgentMessage>, usize)>>,
+    /// What the loop said it put into the conversation, for the record of sends.
+    put: Mutex<Vec<i64>>,
     limits: ModelLimits,
 }
 
@@ -42,6 +44,7 @@ impl Scripted {
             script: Box::new(script),
             calls: Mutex::new(0),
             requests: Mutex::new(Vec::new()),
+            put: Mutex::new(Vec::new()),
             limits: ModelLimits::DEFAULT,
         }
     }
@@ -69,6 +72,12 @@ impl LlmBackend for Scripted {
 
     fn limits(&self) -> ModelLimits {
         self.limits
+    }
+
+    fn put_in(&self, refs: domain::SentRefs) {
+        if let Ok(mut put) = self.put.lock() {
+            put.extend(refs.history_ids);
+        }
     }
 
     fn complete<'a>(
@@ -240,6 +249,7 @@ async fn long_run_compacts_and_still_cites_the_earliest_traffic_id() -> TestResu
     const SECRET: &str = "Bearer sekret-token-xyz-123";
     let addr = echo_target().await?;
     let env = Env::new(&addr.to_string())?;
+    super::bind_vault_roles(&env.store, &addr.to_string())?;
     env.vault
         .set_role_credential(AuthRole::UserA, "Authorization", SECRET)?;
 
@@ -668,7 +678,11 @@ fn reply_cap_is_at_least_8192_and_a_profile_can_raise_it() {
         model: "some-unlisted-model".into(),
         limits_override,
     };
-    let default = HttpLlmBackend::new(profile(None), None);
+    let default = HttpLlmBackend::new(
+        profile(None),
+        None,
+        agent::ModelGate::outside_any_workspace("test"),
+    );
     assert!(default.max_tokens >= 8192);
     let raised = HttpLlmBackend::new(
         profile(Some(ModelLimits {
@@ -676,6 +690,7 @@ fn reply_cap_is_at_least_8192_and_a_profile_can_raise_it() {
             max_output_tokens: 20_000,
         })),
         None,
+        agent::ModelGate::outside_any_workspace("test"),
     );
     assert_eq!(raised.max_tokens, 20_000);
     assert_eq!(raised.limits().context_tokens, 400_000);
@@ -754,6 +769,7 @@ async fn pool_reports_context_overflow_without_failing_over() -> TestResult {
     let pool = LlmPool::new(
         vec![pool_entry("a", first, 1), pool_entry("b", second, 2)],
         BreakerRegistry::new(),
+        agent::ModelGate::outside_any_workspace("test"),
     );
     let outcome = pool
         .complete(
@@ -786,6 +802,7 @@ async fn a_rate_limit_that_mentions_tokens_is_not_an_overflow() -> TestResult {
             limits_override: None,
         },
         None,
+        agent::ModelGate::outside_any_workspace("test"),
     );
     let outcome = backend
         .complete(
@@ -980,6 +997,7 @@ fn an_override_below_the_default_floor_is_sent_as_given() {
             limits_override: Some(limits),
         },
         None,
+        agent::ModelGate::outside_any_workspace("test"),
     );
     assert_eq!(backend.max_tokens, 2048);
     let body = request_body(
@@ -1006,7 +1024,12 @@ fn an_override_below_the_default_floor_is_sent_as_given() {
     };
     assert_eq!(entry.limits(), limits);
     assert_eq!(
-        LlmPool::new(vec![entry], BreakerRegistry::new()).limits(),
+        LlmPool::new(
+            vec![entry],
+            BreakerRegistry::new(),
+            agent::ModelGate::outside_any_workspace("test"),
+        )
+        .limits(),
         limits
     );
 }
@@ -1170,5 +1193,46 @@ async fn a_reply_without_usage_counts_against_the_token_limit() -> TestResult {
         matches!(ended, Err(AgentLoopError::TokenBudgetExceeded { .. })),
         "{ended:?}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_record_of_sends_is_told_the_exchanges_a_tool_showed() -> TestResult {
+    let env = Env::new("127.0.0.1:9")?;
+    let shown = env.store.record_traffic(&domain::TrafficRecord {
+        request_body_missing: false,
+        id: 0,
+        timestamp_ms: 1,
+        method: "GET".into(),
+        host: "127.0.0.1:9".into(),
+        path: "/invoices".into(),
+        status_code: 200,
+        request_blob_hash: None,
+        response_blob_hash: None,
+        request_headers_json: "{}".into(),
+        response_headers_json: "{}".into(),
+        scheme: domain::TrafficScheme::Http,
+        tool: domain::TrafficTool::Proxy,
+        http_version: String::new(),
+        state: domain::TrafficState::Complete,
+        state_reason: String::new(),
+    })?;
+    let backend = Scripted::new(|index, _, _| match index {
+        0 => reply(
+            "",
+            vec![call("c1", "search_traffic", json!({ "query": "invoices" }))],
+        ),
+        _ => reply("done", Vec::new()),
+    });
+    run_autonomous_loop_with_options(
+        &backend,
+        &AutonomousConfig::new("refs"),
+        "Look",
+        &env.ctx(),
+        &AutonomousRunOptions::default(),
+    )
+    .await?;
+    let put = backend.put.lock().map_err(|_| "poisoned")?.clone();
+    assert_eq!(put, [shown]);
     Ok(())
 }

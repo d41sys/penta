@@ -1,6 +1,11 @@
 use super::*;
 use domain::WorkspaceStore;
 
+#[allow(clippy::expect_used)]
+fn app() -> App {
+    App::new(tempfile::tempdir().expect("dir").path(), true)
+}
+
 #[test]
 fn honeytoken_values_are_masked_and_kinds_read_as_words() {
     let value = "AKIAEXAMPLE1234567890";
@@ -8,11 +13,12 @@ fn honeytoken_values_are_masked_and_kinds_read_as_words() {
     assert!(!shown.contains('A') && !shown.contains('1'));
     assert_eq!(shown.chars().count(), 16);
     assert_eq!(masked("ab").chars().count(), 8);
+    let app = app();
     assert_eq!(
-        honeytoken_kind_label(honeytoken_kind_str(HoneytokenKind::AwsStyleKey)),
+        honeytoken_kind_label(&app, honeytoken_kind_str(HoneytokenKind::AwsStyleKey)),
         "AWS-shaped key"
     );
-    assert_eq!(honeytoken_kind_label("custom_kind"), "custom kind");
+    assert_eq!(honeytoken_kind_label(&app, "custom_kind"), "custom kind");
 }
 
 #[test]
@@ -73,8 +79,9 @@ fn yara_rule_names_stay_within_sixty_characters() {
 
 #[test]
 fn capped_lists_say_how_many_they_leave_out() {
-    assert_eq!(shown_count(300, MAX_RE_STRINGS), "120 of 300 shown");
-    assert_eq!(shown_count(8, MAX_RE_STRINGS), "8 shown");
+    let app = app();
+    assert_eq!(shown_count(&app, 300, MAX_RE_STRINGS), "120 of 300 shown");
+    assert_eq!(shown_count(&app, 8, MAX_RE_STRINGS), "8 shown");
 }
 
 #[test]

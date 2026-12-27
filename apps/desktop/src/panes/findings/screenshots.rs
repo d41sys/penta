@@ -284,10 +284,10 @@ impl Host {
     }
 }
 
-fn choose(act: &mut Act, finding_id: &str) {
+fn choose(act: &mut Act, finding_id: &str, title: &str) {
     act.open_panel(
         format!("{ATTACH_TAG}{finding_id}"),
-        weft::OpenOptions::new().title("Attach screenshot"),
+        weft::OpenOptions::new().title(title),
     );
 }
 
@@ -304,7 +304,7 @@ pub fn on_file_choice(app: &mut App, choice: &FileChoice) {
 fn attach(app: &mut App, finding_id: String, path: PathBuf) {
     let Some(host) = app.host.clone() else { return };
     if app.findings.shots.attaching {
-        app.toast(Tone::Warning, "A screenshot is still being attached.");
+        app.toast(Tone::Warning, app.text("findings.shots.busy"));
         return;
     }
     app.findings.shots.attaching = true;
@@ -316,11 +316,17 @@ fn attach(app: &mut App, finding_id: String, path: PathBuf) {
                 Ok(shot) => {
                     app.findings.shots.close();
                     app.findings.shots.toggle(&shot);
-                    app.toast(Tone::Success, format!("Attached {}", shot.file_name));
+                    app.toast(
+                        Tone::Success,
+                        app.format("findings.shots.attached", &[("name", &shot.file_name)]),
+                    );
                     reload(app);
                     load_preview(app);
                 }
-                Err(e) => app.toast(Tone::Danger, format!("Attach failed: {e}")),
+                Err(e) => app.toast(
+                    Tone::Danger,
+                    app.format("findings.shots.attach_failed", &[("error", &e)]),
+                ),
             }
         },
     );
@@ -406,7 +412,10 @@ fn store_masks(app: &mut App) {
                     if shots.open.as_ref() == Some(&id) {
                         shots.close();
                     }
-                    app.toast(Tone::Danger, format!("Mask not saved: {e}"));
+                    app.toast(
+                        Tone::Danger,
+                        app.format("findings.shots.mask_failed", &[("error", &e)]),
+                    );
                 }
             }
             store_masks(app);
@@ -423,7 +432,10 @@ pub fn flush_pending(app: &mut App) {
         let saves = &mut app.findings.shots.saves;
         saves.seq += 1;
         if let Err(e) = write_masks(&gate, &host.store, &id, &masks, saves.seq) {
-            app.toast(Tone::Danger, format!("Mask not saved: {e}"));
+            app.toast(
+                Tone::Danger,
+                app.format("findings.shots.mask_failed", &[("error", &e)]),
+            );
         }
     }
 }
@@ -436,10 +448,13 @@ fn save_text(app: &mut App) {
         host.findings_set_screenshot_text(id, shots.caption.clone(), shots.alt_text.clone()),
         |app, _, result| match result {
             Ok(()) => {
-                app.toast(Tone::Success, "Saved the caption and description");
+                app.toast(Tone::Success, app.text("findings.shots.text_saved"));
                 reload(app);
             }
-            Err(e) => app.toast(Tone::Danger, format!("Not saved: {e}")),
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format("findings.shots.not_saved", &[("error", &e)]),
+            ),
         },
     );
 }
@@ -570,7 +585,7 @@ fn canvas(
         .shrink(0.0)
         .cursor(Cursor::Crosshair)
         .role(Role::Group)
-        .label("Screenshot as exported")
+        .label(cx.text("findings.shots.as_exported"))
         .on_drag_with(move |app: &mut App, _, ev: DragEvent| {
             let shots = &mut app.findings.shots;
             let here = (
@@ -616,14 +631,16 @@ fn canvas(
                 .key(format!("findings-shot-mask-{i}"))
                 // An area of the picture, not a control of a row's height.
                 .role(Role::Group)
-                .label(format!(
-                    "Mask {} of {}: {} by {} at {}, {}",
-                    i + 1,
-                    state.masks.len(),
-                    mask.width,
-                    mask.height,
-                    mask.x,
-                    mask.y
+                .label(cx.format(
+                    "findings.shots.mask_label",
+                    &[
+                        ("n", &(i + 1)),
+                        ("total", &state.masks.len()),
+                        ("width", &mask.width),
+                        ("height", &mask.height),
+                        ("x", &mask.x),
+                        ("y", &mask.y),
+                    ],
                 ))
                 .focusable()
                 .focus_ring(t.colors.focus_ring)
@@ -698,16 +715,26 @@ fn editor(app: &App, cx: &Cx, shot: &FindingAttachment, width: f32) -> El<App> {
         Some(Err(e)) => role::body(t, e.clone())
             .key("findings-shot-error")
             .color(t.colors.danger),
-        None => role::body(t, "Reading the screenshot…").color(t.colors.text_muted),
+        None => role::body(t, cx.text("findings.shots.reading")).color(t.colors.text_muted),
     };
     let (w, h) = (shot.width, shot.height);
-    let add = ui::button(cx, "findings-shot-add-mask", "Add mask", Kind::Quiet)
-        .on_press(move |app: &mut App, _| add_mask(app, w, h))
-        .build(cx);
-    let delete = ui::button(cx, "findings-shot-delete-mask", "Delete mask", Kind::Quiet)
-        .disabled(state.chosen.is_none())
-        .on_press(|app: &mut App, _| delete_mask(app))
-        .build(cx);
+    let add = ui::button(
+        cx,
+        "findings-shot-add-mask",
+        cx.text("findings.shots.add_mask"),
+        Kind::Quiet,
+    )
+    .on_press(move |app: &mut App, _| add_mask(app, w, h))
+    .build(cx);
+    let delete = ui::button(
+        cx,
+        "findings-shot-delete-mask",
+        cx.text("findings.shots.delete_mask"),
+        Kind::Quiet,
+    )
+    .disabled(state.chosen.is_none())
+    .on_press(|app: &mut App, _| delete_mask(app))
+    .build(cx);
     let words = |key: &str, label: &str, value: &str, set: fn(&mut State, String)| {
         ui::form::field(
             cx,
@@ -722,26 +749,43 @@ fn editor(app: &App, cx: &Cx, shot: &FindingAttachment, width: f32) -> El<App> {
         .w_full()
     };
     let changed = state.caption != shot.caption || state.alt_text != shot.alt_text;
-    let save = ui::button(cx, "findings-shot-save", "Save", Kind::Primary)
+    let save = ui::button(cx, "findings-shot-save", cx.text("ui.save"), Kind::Primary)
         .disabled(!changed)
         .on_press(|app: &mut App, _| save_text(app))
         .build(cx);
     let id = shot.id.clone();
     let name = shot.file_name.clone();
-    let remove = ui::button(cx, "findings-shot-remove", "Remove", Kind::Danger)
-        .on_press(move |app: &mut App, _| {
-            app.findings.shots.removing = Some((id.clone(), name.clone()));
-            app.findings.panel = Some(Panel::RemoveScreenshot);
-        })
-        .build(cx);
-    let undo_btn = ui::button(cx, "findings-shot-undo", "Undo", Kind::Quiet)
-        .disabled(state.before.is_none())
-        .on_press(|app: &mut App, _| undo(app))
-        .build(cx);
-    let zoom = ui::segmented("findings-shot-zoom", "Picture size", ["Fit", "Actual size"])
-        .selected(Some(usize::from(state.actual)))
-        .on_select(|app: &mut App, _, i| app.findings.shots.actual = i == 1)
-        .build(cx);
+    let remove = ui::button(
+        cx,
+        "findings-shot-remove",
+        cx.text("ui.remove"),
+        Kind::Danger,
+    )
+    .on_press(move |app: &mut App, _| {
+        app.findings.shots.removing = Some((id.clone(), name.clone()));
+        app.findings.panel = Some(Panel::RemoveScreenshot);
+    })
+    .build(cx);
+    let undo_btn = ui::button(
+        cx,
+        "findings-shot-undo",
+        cx.text("findings.shots.undo"),
+        Kind::Quiet,
+    )
+    .disabled(state.before.is_none())
+    .on_press(|app: &mut App, _| undo(app))
+    .build(cx);
+    let zoom = ui::segmented(
+        "findings-shot-zoom",
+        cx.text("findings.shots.picture_size"),
+        [
+            cx.text("findings.shots.fit"),
+            cx.text("findings.shots.actual_size"),
+        ],
+    )
+    .selected(Some(usize::from(state.actual)))
+    .on_select(|app: &mut App, _, i| app.findings.shots.actual = i == 1)
+    .build(cx);
     col()
         .key("findings-shot-editor")
         .w_full()
@@ -757,17 +801,13 @@ fn editor(app: &App, cx: &Cx, shot: &FindingAttachment, width: f32) -> El<App> {
                 .child(undo_btn),
         )
         .child(
-            role::body(
-                t,
-                "Drag on the picture to mask an area. The workspace and its archives keep the \
-                 original; only exports are masked.",
-            )
-            .key("findings-shot-note")
-            .color(t.colors.text_muted),
+            role::body(t, cx.text("findings.shots.mask_help"))
+                .key("findings-shot-note")
+                .color(t.colors.text_muted),
         )
         .child(words(
             "findings-shot-caption",
-            "Caption",
+            cx.text("findings.shots.caption"),
             &state.caption,
             |s, v| {
                 s.caption = v;
@@ -775,7 +815,7 @@ fn editor(app: &App, cx: &Cx, shot: &FindingAttachment, width: f32) -> El<App> {
         ))
         .child(words(
             "findings-shot-alt",
-            "Description",
+            cx.text("findings.field.description"),
             &state.alt_text,
             |s, v| s.alt_text = v,
         ))
@@ -788,14 +828,15 @@ pub(super) fn view(app: &App, cx: &Cx, issue: &IssueRow, width: f32) -> El<App> 
     let tk = Tokens::of(t);
     let state = &app.findings.shots;
     let finding_id = issue.finding.id.clone();
-    let attach_btn = ui::button(cx, "findings-shot-attach", "Attach screenshot", Kind::Quiet)
+    let title = cx.text("findings.shots.attach").to_string();
+    let attach_btn = ui::button(cx, "findings-shot-attach", &title, Kind::Quiet)
         .icon(Builtin::Folder)
         .disabled(state.attaching)
-        .on_press(move |_: &mut App, act| choose(act, &finding_id))
+        .on_press(move |_: &mut App, act| choose(act, &finding_id, &title))
         .build(cx);
     let mut body: Vec<El<App>> = Vec::new();
     if issue.screenshots.is_empty() {
-        body.push(role::body(t, "No screenshots.").color(t.colors.text_muted));
+        body.push(role::body(t, cx.text("findings.shots.none")).color(t.colors.text_muted));
     }
     for shot in &issue.screenshots {
         let open = state.open.as_deref() == Some(&shot.id);
@@ -818,12 +859,22 @@ pub(super) fn view(app: &App, cx: &Cx, issue: &IssueRow, width: f32) -> El<App> 
                         .min_w(0.0)
                         .grow(1.0),
                 )
-                .child(role::data_muted(t, ui::count_label(masks, "mask", "masks")).shrink(0.0))
+                .child(
+                    role::data_muted(
+                        t,
+                        cx.plural("findings.count.masks", masks as f64, &[("count", &masks)]),
+                    )
+                    .shrink(0.0),
+                )
                 .child(
                     ui::button(
                         cx,
                         &format!("findings-shot-open-{}", shot.id),
-                        if open { "Close" } else { "Edit" },
+                        if open {
+                            cx.text("ui.close")
+                        } else {
+                            cx.text("ui.edit")
+                        },
                         Kind::Ghost,
                     )
                     .on_press(move |app: &mut App, _| {
@@ -841,7 +892,7 @@ pub(super) fn view(app: &App, cx: &Cx, issue: &IssueRow, width: f32) -> El<App> 
     section(
         cx,
         "findings-sec-screenshots",
-        "Screenshots",
+        cx.text("findings.shots.title"),
         vec![attach_btn],
         body,
     )
@@ -864,36 +915,45 @@ pub(super) fn remove_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
         .removing
         .as_ref()
         .map_or_else(String::new, |(_, name)| name.clone());
-    ui::dialog("findings-shot-remove-dialog", "Remove this screenshot?")
-        .field(role::body(
-            t,
-            format!("{name} and its masks are removed from the finding and the workspace."),
-        ))
-        .danger(true)
-        .primary("Remove", |app: &mut App, _| {
-            let removing = app.findings.shots.removing.take();
-            app.findings.panel = None;
-            let (Some(host), Some((id, name))) = (app.host.clone(), removing) else {
-                return;
-            };
-            app.findings.shots.saves.forget(&id);
-            app.spawn(
-                host.findings_remove_screenshot(id),
-                move |app, _, result| match result {
-                    Ok(()) => {
-                        app.findings.shots.close();
-                        app.toast(Tone::Success, format!("Removed {name}"));
-                        reload(app);
-                    }
-                    Err(e) => app.toast(Tone::Danger, format!("Remove failed: {e}")),
-                },
-            );
-        })
-        .on_dismiss(|app: &mut App, _| {
-            app.findings.shots.removing = None;
-            app.findings.panel = None;
-        })
-        .build(cx)
+    ui::dialog(
+        "findings-shot-remove-dialog",
+        cx.text("findings.shots.remove_title"),
+    )
+    .field(role::body(
+        t,
+        cx.format("findings.shots.remove_help", &[("name", &name)]),
+    ))
+    .danger(true)
+    .primary(cx.text("ui.remove"), |app: &mut App, _| {
+        let removing = app.findings.shots.removing.take();
+        app.findings.panel = None;
+        let (Some(host), Some((id, name))) = (app.host.clone(), removing) else {
+            return;
+        };
+        app.findings.shots.saves.forget(&id);
+        app.spawn(
+            host.findings_remove_screenshot(id),
+            move |app, _, result| match result {
+                Ok(()) => {
+                    app.findings.shots.close();
+                    app.toast(
+                        Tone::Success,
+                        app.format("findings.shots.removed", &[("name", &name)]),
+                    );
+                    reload(app);
+                }
+                Err(e) => app.toast(
+                    Tone::Danger,
+                    app.format("findings.shots.remove_failed", &[("error", &e)]),
+                ),
+            },
+        );
+    })
+    .on_dismiss(|app: &mut App, _| {
+        app.findings.shots.removing = None;
+        app.findings.panel = None;
+    })
+    .build(cx)
 }
 
 #[cfg(test)]

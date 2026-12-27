@@ -13,6 +13,7 @@ use proxy::{
     validate_intercept_rules, validate_rewrite_rule,
 };
 use serde::{Deserialize, Serialize};
+use weft::Strings;
 
 use crate::host::Host;
 
@@ -36,11 +37,14 @@ fn rules_path(dir: &Path) -> PathBuf {
     dir.join(RULES_FILE)
 }
 
-fn load(dir: &Path) -> Result<Saved, String> {
+fn load(dir: &Path, words: &Strings) -> Result<Saved, String> {
     match std::fs::read(rules_path(dir)) {
-        Ok(bytes) => {
-            serde_json::from_slice(&bytes).map_err(|e| format!("{RULES_FILE} is unreadable: {e}"))
-        }
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
+            words.format(
+                "intercept.rules.unreadable",
+                &[("file", &RULES_FILE), ("error", &e)],
+            )
+        }),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Saved {
             rules: default_intercept_rules(),
             in_scope_only: true,
@@ -78,12 +82,23 @@ pub struct Snapshot {
     pub pending: Vec<PendingIntercept>,
 }
 
-/// Saved match & replace rules in the order the proxy applies them, and one message per saved
+/// Saved match & replace rules in the order the proxy applies them, and one problem per saved
 /// rule it cannot use.
 #[derive(Debug, Clone, Default)]
 pub struct RewriteRules {
     pub rules: Vec<RewriteRule>,
-    pub problems: Vec<String>,
+    pub problems: Vec<RewriteProblem>,
+}
+
+/// Why saved rules are not applied; the pane words it.
+#[derive(Debug, Clone)]
+pub enum RewriteProblem {
+    /// A rule the proxy cannot compile.
+    Skipped { name: String, error: String },
+    /// A stored rule that does not parse.
+    Unreadable { name: String, error: String },
+    /// The rules could not be read at all.
+    Read(String),
 }
 
 fn rewrite_view(store: &WorkspaceStore) -> Result<RewriteRules, String> {
@@ -93,14 +108,17 @@ fn rewrite_view(store: &WorkspaceStore) -> Result<RewriteRules, String> {
         match serde_json::from_str::<RewriteRule>(&row.rule_json) {
             Ok(rule) => {
                 if let Err(err) = validate_rewrite_rule(&rule) {
-                    view.problems
-                        .push(format!("'{}' is skipped by the proxy: {err}", row.name));
+                    view.problems.push(RewriteProblem::Skipped {
+                        name: row.name,
+                        error: err.to_string(),
+                    });
                 }
                 view.rules.push(rule);
             }
-            Err(err) => view
-                .problems
-                .push(format!("'{}' could not be read: {err}", row.name)),
+            Err(err) => view.problems.push(RewriteProblem::Unreadable {
+                name: row.name,
+                error: err.to_string(),
+            }),
         }
     }
     view.rules
@@ -116,6 +134,7 @@ impl Host {
     ) -> impl Future<Output = Result<Snapshot, String>> + Send + 'static {
         let proxy = Arc::clone(&self.proxy);
         let dir = self.workspace_dir.clone();
+        let words = crate::i18n::words();
         async move {
             let guard = proxy.lock().await;
             Ok(match guard.as_ref() {
@@ -134,7 +153,7 @@ impl Host {
                     }
                 }
                 None => {
-                    let saved = load(&dir)?;
+                    let saved = load(&dir, &words)?;
                     Snapshot {
                         in_scope_only: saved.in_scope_only,
                         rules: saved.rules,
@@ -153,12 +172,13 @@ impl Host {
     ) -> impl Future<Output = Result<(), String>> + Send + 'static {
         let proxy = Arc::clone(&self.proxy);
         let dir = self.workspace_dir.clone();
+        let words = crate::i18n::words();
         async move {
             validate_intercept_rules(&rules).map_err(|e| e.to_string())?;
             let guard = proxy.lock().await;
             let saved = Saved {
                 rules: rules.clone(),
-                ..load(&dir)?
+                ..load(&dir, &words)?
             };
             save(&dir, &saved)?;
             if let Some(p) = guard.as_ref() {
@@ -175,11 +195,12 @@ impl Host {
     ) -> impl Future<Output = Result<(), String>> + Send + 'static {
         let proxy = Arc::clone(&self.proxy);
         let dir = self.workspace_dir.clone();
+        let words = crate::i18n::words();
         async move {
             let guard = proxy.lock().await;
             let saved = Saved {
                 in_scope_only: on,
-                ..load(&dir)?
+                ..load(&dir, &words)?
             };
             save(&dir, &saved)?;
             if let Some(p) = guard.as_ref() {
@@ -198,22 +219,19 @@ impl Host {
     ) -> impl Future<Output = Result<InterceptRule, String>> + Send + 'static {
         let proxy = Arc::clone(&self.proxy);
         let dir = self.workspace_dir.clone();
+        // Said here, on the window's thread: the future runs on another.
+        let not_running = crate::i18n::text("intercept.not_running");
+        let gone = crate::i18n::format(
+            match kind {
+                QuickExclusion::Host | QuickExclusion::Directory => "intercept.no_longer_pending",
+                QuickExclusion::Extension => "intercept.no_extension",
+            },
+            &[("id", &id)],
+        );
         async move {
             let guard = proxy.lock().await;
-            let p = guard
-                .as_ref()
-                .ok_or_else(|| "The proxy is not running.".to_string())?;
-            let rule = p
-                .intercept
-                .add_quick_exclusion(id, kind)
-                .ok_or_else(|| match kind {
-                    QuickExclusion::Host | QuickExclusion::Directory => {
-                        format!("Intercept #{id} is no longer pending.")
-                    }
-                    QuickExclusion::Extension => {
-                        format!("Intercept #{id} is gone or its path has no file extension.")
-                    }
-                })?;
+            let p = guard.as_ref().ok_or(not_running)?;
+            let rule = p.intercept.add_quick_exclusion(id, kind).ok_or(gone)?;
             save(
                 &dir,
                 &Saved {
@@ -352,17 +370,17 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("penta-weft-icp-rules-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let fresh = load(&dir).unwrap();
+        let fresh = load(&dir, &crate::i18n::words()).unwrap();
         assert!(fresh.in_scope_only);
         assert_eq!(fresh.rules, default_intercept_rules());
         std::fs::write(rules_path(&dir), br#"{"rules":[]}"#).unwrap();
-        assert!(load(&dir).unwrap().in_scope_only);
+        assert!(load(&dir, &crate::i18n::words()).unwrap().in_scope_only);
         let saved = Saved {
             rules: Vec::new(),
             in_scope_only: false,
         };
         save(&dir, &saved).unwrap();
-        assert_eq!(load(&dir).unwrap(), saved);
+        assert_eq!(load(&dir, &crate::i18n::words()).unwrap(), saved);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

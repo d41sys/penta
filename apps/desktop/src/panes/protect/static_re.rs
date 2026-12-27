@@ -24,10 +24,14 @@ pub enum ReDetailTab {
     Yara,
 }
 
-pub(super) const RE_DETAIL_LABELS: [&str; 4] = ["Overview", "Sections", "Strings", "YARA-X"];
+const RE_DETAIL_KEYS: [&str; 3] = [
+    "protect.re.tab.overview",
+    "protect.re.tab.sections",
+    "protect.re.tab.strings",
+];
 
 /// Parse hexadecimal bytes (ignoring whitespace, `0x` prefixes, and commas).
-pub fn parse_hex_sample(raw: &str) -> Result<Vec<u8>, String> {
+pub fn parse_hex_sample(raw: &str) -> Result<Vec<u8>, FileError> {
     let mut hex_chars = String::with_capacity(raw.len());
     for token in raw.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
         let t = token.trim();
@@ -41,17 +45,16 @@ pub fn parse_hex_sample(raw: &str) -> Result<Vec<u8>, String> {
         hex_chars.push_str(stripped);
     }
     if hex_chars.is_empty() {
-        return Err("Enter hex bytes or pick a binary file.".to_string());
+        return Err(FileError::Said("protect.re.err.enter_hex"));
     }
     if !hex_chars.len().is_multiple_of(2) {
-        return Err("Hex sample must contain an even number of hex digits.".to_string());
+        return Err(FileError::Said("protect.re.err.odd"));
     }
     let mut out = Vec::with_capacity(hex_chars.len() / 2);
     let bytes = hex_chars.as_bytes();
     for pair in bytes.as_chunks::<2>().0 {
-        let s = std::str::from_utf8(pair).map_err(|_| "Invalid UTF-8 in hex input.".to_string())?;
-        let b =
-            u8::from_str_radix(s, 16).map_err(|_| format!("Invalid hex byte '{s}' in sample."))?;
+        let s = std::str::from_utf8(pair).map_err(|_| FileError::Said("protect.re.err.utf8"))?;
+        let b = u8::from_str_radix(s, 16).map_err(|_| FileError::HexByte(s.to_string()))?;
         out.push(b);
     }
     Ok(out)
@@ -136,20 +139,22 @@ pub(super) fn sanitize_yara_rule_name(raw: &str) -> String {
     name[..name.len().min(60)].to_string()
 }
 
-pub(super) fn read_file_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
-    let file = std::fs::File::open(path)
-        .map_err(|e| format!("Failed to open '{}': {e}", path.display()))?;
+pub(super) fn read_file_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, FileError> {
+    let file = std::fs::File::open(path).map_err(|e| FileError::Open {
+        path: path.display().to_string(),
+        why: e.to_string(),
+    })?;
     let mut limited = file.take(limit.saturating_add(1));
     let mut buf = Vec::new();
-    limited
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("Failed to read '{}': {e}", path.display()))?;
+    limited.read_to_end(&mut buf).map_err(|e| FileError::Read {
+        path: path.display().to_string(),
+        why: e.to_string(),
+    })?;
     if buf.len() as u64 > limit {
-        return Err(format!(
-            "File '{}' exceeds maximum allowed size of {} bytes.",
-            path.display(),
-            limit
-        ));
+        return Err(FileError::TooLarge {
+            path: path.display().to_string(),
+            limit,
+        });
     }
     Ok(buf)
 }
@@ -168,7 +173,10 @@ pub(super) fn load_saved_re_reports(app: &mut App) {
         },
         |app, _, res| match res {
             Ok(rows) => app.protect.re_saved_reports = rows,
-            Err(e) => app.toast(Tone::Danger, format!("Failed to load saved reports: {e}")),
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format("protect.re.load_failed", &[("error", &e)]),
+            ),
         },
     );
 }
@@ -180,13 +188,13 @@ pub(super) fn run_sample_re_triage(app: &mut App) {
         SampleInputMode::Hex => match parse_hex_sample(&raw) {
             Ok(b) => b,
             Err(err) => {
-                app.protect.re_error = Some(err);
+                app.protect.re_error = Some(err.say(app));
                 return;
             }
         },
         SampleInputMode::Text => {
             if raw.is_empty() {
-                app.protect.re_error = Some("Paste text or hex sample bytes first.".to_string());
+                app.protect.re_error = Some(app.text("protect.re.paste_first"));
                 return;
             }
             raw.into_bytes()
@@ -206,15 +214,16 @@ pub(super) fn triage_and_save_bytes(app: &mut App, file_name: String, bytes: Vec
     match triage_binary(&bytes) {
         Ok(report) => {
             let yara = build_auto_yara_rule(&rule_name, &report).ok();
-            app.toast(
-                Tone::Success,
-                format!(
-                    "Triaged {clean_name}: {}, {} strings, entropy {:.2}.",
-                    format_display_name(report.format),
-                    report.strings.len(),
-                    report.overall_entropy
-                ),
+            let words = app.format(
+                "protect.re.triaged_bytes",
+                &[
+                    ("name", &clean_name),
+                    ("format", &format_name(app, report.format)),
+                    ("strings", &report.strings.len()),
+                    ("entropy", &format!("{:.2}", report.overall_entropy)),
+                ],
             );
+            app.toast(Tone::Success, words);
             if let Some(host) = app.host.clone() {
                 let store = host.store.clone();
                 let r_clone = report.clone();
@@ -240,7 +249,8 @@ pub(super) fn triage_and_save_bytes(app: &mut App, file_name: String, bytes: Vec
                     |app, _, res| match res {
                         Ok(rows) => app.protect.re_saved_reports = rows,
                         Err(e) => {
-                            app.toast(Tone::Danger, format!("Failed to save the report: {e}"));
+                            let words = app.format("protect.re.save_failed", &[("error", &e)]);
+                            app.toast(Tone::Danger, words);
                         }
                     },
                 );
@@ -255,16 +265,21 @@ pub(super) fn triage_and_save_bytes(app: &mut App, file_name: String, bytes: Vec
     }
 }
 
-pub(super) fn format_display_name(fmt: BinaryFormat) -> &'static str {
+/// The format's name; `None` when the parser did not recognise the file.
+fn format_display_name(fmt: BinaryFormat) -> Option<&'static str> {
     match fmt {
-        BinaryFormat::Elf => "ELF",
-        BinaryFormat::Pe => "PE",
-        BinaryFormat::MachO => "Mach-O",
-        BinaryFormat::MachOFat => "Mach-O Fat",
-        BinaryFormat::Wasm => "Wasm",
-        BinaryFormat::Dex => "DEX",
-        BinaryFormat::Unknown => "Unknown",
+        BinaryFormat::Elf => Some("ELF"),
+        BinaryFormat::Pe => Some("PE"),
+        BinaryFormat::MachO => Some("Mach-O"),
+        BinaryFormat::MachOFat => Some("Mach-O Fat"),
+        BinaryFormat::Wasm => Some("Wasm"),
+        BinaryFormat::Dex => Some("DEX"),
+        BinaryFormat::Unknown => None,
     }
+}
+
+pub(super) fn format_name(app: &App, fmt: BinaryFormat) -> String {
+    format_display_name(fmt).map_or_else(|| app.text("protect.re.unknown"), str::to_string)
 }
 
 pub(super) fn load_sample_elf(s: &mut App) {
@@ -288,79 +303,95 @@ pub(super) fn view_static_re(app: &App, cx: &Cx, size: Size) -> El<App> {
     let ink = grid::Ink::under_strip(t, ui::Surface::Island);
     let split = ui::split(
         "protect-re-split",
-        "Drag to resize",
+        cx.text("protect.drag_resize"),
         &st.splits.get("protect-re-split"),
         app.body_span(cx, Pane::Protect),
     )
     .master(size);
     let (left_w, right_w) = (split.layout().first.0, split.layout().second.0);
 
-    let mode = ui::segmented("protect-re-sample-mode", "Sample encoding", ["Hex", "Text"])
-        .selected(Some(match st.re_sample_mode {
-            SampleInputMode::Hex => 0,
-            SampleInputMode::Text => 1,
-        }))
-        .on_select(|s: &mut App, _, idx| {
-            s.protect.re_sample_mode = if idx == 1 {
-                SampleInputMode::Text
-            } else {
-                SampleInputMode::Hex
-            };
-        })
-        .build(cx);
-    let triage_l = "Triage";
-    let mode_w = ["Hex", "Text"]
+    let modes = ["Hex", cx.text("protect.re.text")];
+    let mode = ui::segmented(
+        "protect-re-sample-mode",
+        cx.text("protect.re.encoding"),
+        modes,
+    )
+    .selected(Some(match st.re_sample_mode {
+        SampleInputMode::Hex => 0,
+        SampleInputMode::Text => 1,
+    }))
+    .on_select(|s: &mut App, _, idx| {
+        s.protect.re_sample_mode = if idx == 1 {
+            SampleInputMode::Text
+        } else {
+            SampleInputMode::Hex
+        };
+    })
+    .build(cx);
+    let triage_l = cx.text("protect.re.triage");
+    let mode_w = modes
         .iter()
         .map(|v| ui::text_w(tk.text.label.size, v) + 2.0 * tk.block)
         .sum::<f32>();
     let triage_w = ui::control_w(cx.theme(), triage_l, false);
-    let name_w =
-        (left_w - 2.0 * tk.inset - mode_w - triage_w - 2.0 * tk.gap - tk.control_h - tk.gap)
-            .max(96.0);
-    let bar = ui::toolbar("protect-re-input-bar", left_w)
-        .start(Item::new(
-            ui::field(
-                cx,
-                "protect-re-filename",
-                "Sample file name",
-                st.re_sample_name.clone(),
-            )
-            .placeholder("sample.elf")
-            .on_change(|s: &mut App, _, v| s.protect.re_sample_name = v)
-            .build(cx)
-            .w(name_w),
-            name_w,
-        ))
-        .start(Item::new(mode, mode_w))
-        .end(Item::new(
-            ui::button(cx, "protect-re-run-sample", triage_l, Kind::Primary)
-                .disabled(st.re_sample_input.trim().is_empty() || st.re_busy)
-                .on_press(|s: &mut App, _| run_sample_re_triage(s))
-                .build(cx),
-            triage_w,
-        ))
-        .build(app, cx);
+    let name_w = left_w - 2.0 * tk.inset - mode_w - triage_w - 2.0 * tk.gap;
+    // Under this the name is cut: it takes a row of its own.
+    let stacked = name_w < 160.0;
+    let name = ui::field(
+        cx,
+        "protect-re-filename",
+        cx.text("protect.re.file_name"),
+        st.re_sample_name.clone(),
+    )
+    .placeholder("sample.elf")
+    .on_change(|s: &mut App, _, v| s.protect.re_sample_name = v)
+    .build(cx);
+    let run = ui::button(cx, "protect-re-run-sample", triage_l, Kind::Primary)
+        .disabled(st.re_sample_input.trim().is_empty() || st.re_busy)
+        .on_press(|s: &mut App, _| run_sample_re_triage(s))
+        .build(cx);
+    let bar = ui::strip(cx, "protect-re-input-bar");
+    let bar = if stacked {
+        bar.child(name.w_full())
+            .child(ui::strip_head(cx, vec![mode], vec![run]))
+    } else {
+        bar.child(ui::strip_head(cx, vec![name.w(name_w), mode], vec![run]))
+    };
 
     let input = ui::part("protect-re-input-part")
         .bar(bar)
         .well(
-            ui::text_area(
-                "protect-re-sample-input",
-                "Sample bytes or text",
-                st.re_sample_input.clone(),
-            )
-            .placeholder("Paste hex bytes (7f 45 4c 46 …) or text")
-            .mono()
-            .fill()
-            .on_change(|s: &mut App, _, v| s.protect.re_sample_input = v)
-            .build(cx),
+            col()
+                .w_full()
+                .grow(1.0)
+                .h(0.0)
+                // What stopped the last triage is said here, by the input it was about.
+                .children(
+                    st.re_error
+                        .as_ref()
+                        .map(|e| note_line(cx, "protect-re-err", e.clone(), true)),
+                )
+                .child(
+                    col().w_full().grow(1.0).h(0.0).child(
+                        ui::text_area(
+                            "protect-re-sample-input",
+                            cx.text("protect.re.input_label"),
+                            st.re_sample_input.clone(),
+                        )
+                        .placeholder(cx.text("protect.re.input_placeholder"))
+                        .mono()
+                        .fill()
+                        .on_change(|s: &mut App, _, v| s.protect.re_sample_input = v)
+                        .build(cx),
+                    ),
+                ),
         )
         .build(t);
 
     let cols = [
-        Col::fill("Saved report", 120.0),
-        Col::text("Format", 72.0).drops(1),
-        Col::num("Anomalies", 80.0),
+        Col::fill(cx.text("protect.re.col.saved"), 120.0),
+        Col::text(cx.text("protect.re.col.format"), 72.0).drops(1),
+        Col::num(cx.text("protect.re.col.anomalies"), 80.0),
     ];
     let table = grid::Table::new(&ink, &cols).fit(left_w);
     let rows: Vec<El<App>> = st
@@ -372,10 +403,11 @@ pub(super) fn view_static_re(app: &App, cx: &Cx, size: Size) -> El<App> {
                 .re_report
                 .as_ref()
                 .is_some_and(|r| r.sha256 == rec.sha256);
-            let tip = format!(
-                "{}\nEntropy {:.2}\nsha256 {}",
-                rec.file_name, rec.overall_entropy, rec.sha256
+            let entropy = cx.format(
+                "protect.re.tip",
+                &[("entropy", &format!("{:.2}", rec.overall_entropy))],
             );
+            let tip = format!("{}\n{entropy}\nsha256 {}", rec.file_name, rec.sha256);
             table
                 .row(
                     active,
@@ -400,7 +432,8 @@ pub(super) fn view_static_re(app: &App, cx: &Cx, size: Size) -> El<App> {
                         s.protect.re_error = None;
                     }
                     Err(e) => {
-                        s.protect.re_error = Some(format!("Could not parse saved report: {e}"));
+                        s.protect.re_error =
+                            Some(s.format("protect.re.parse_failed", &[("error", &e)]));
                     }
                 })
         })
@@ -409,8 +442,8 @@ pub(super) fn view_static_re(app: &App, cx: &Cx, size: Size) -> El<App> {
         ui::empty_state(
             cx,
             "protect-re-saved-empty",
-            "No saved reports",
-            Some("Each triaged binary is saved here."),
+            cx.text("protect.re.saved_empty.title"),
+            Some(cx.text("protect.re.saved_empty.body")),
             None,
         )
     } else {
@@ -422,25 +455,15 @@ pub(super) fn view_static_re(app: &App, cx: &Cx, size: Size) -> El<App> {
             None,
         )
     };
-    let saved_body = col()
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .children(
-            st.re_error
-                .as_ref()
-                .map(|e| note_line(cx, "protect-re-err", e.clone(), true)),
-        )
-        .child(saved_body);
     let saved = ui::part("protect-re-saved-part")
         .bar(ui::part::title_strip(
             t,
             "protect-re-saved-strip",
-            Some("Saved reports"),
-            Some(&ui::count_label(
-                st.re_saved_reports.len(),
-                "report",
-                "reports",
+            Some(cx.text("protect.re.saved")),
+            Some(&cx.plural(
+                "protect.count.report",
+                st.re_saved_reports.len() as f64,
+                &[("count", &st.re_saved_reports.len())],
             )),
             None,
             [],
@@ -448,37 +471,49 @@ pub(super) fn view_static_re(app: &App, cx: &Cx, size: Size) -> El<App> {
         .body([saved_body])
         .build(t);
 
-    let left_split = ui::split(
-        "protect-re-left-split",
-        "Drag to resize",
-        &st.splits.get("protect-re-left-split"),
-        split.layout().first,
-    )
-    .axis(ui::Axis::Vertical)
-    .initial(0.55);
-    let left = left_split
+    // With nothing saved yet the paste box has the column to itself, and so has it while it
+    // shows an error in a column too short for both.
+    let short = st.re_error.is_some() && split.layout().first.1 < 400.0;
+    let left = if st.re_saved_reports.is_empty() || short {
+        input
+    } else {
+        ui::split(
+            "protect-re-left-split",
+            cx.text("protect.drag_resize"),
+            &st.splits.get("protect-re-left-split"),
+            split.layout().first,
+        )
+        .axis(ui::Axis::Vertical)
+        .initial(0.55)
         .build(cx, input, saved, |s| {
             s.protect.splits.at("protect-re-left-split")
         })
-        .key("protect-re-left");
+        .key("protect-re-left")
+    };
 
     let right = match &st.re_report {
         Some(report) => view_static_re_report(app, cx, Size::of(right_w), report, right_w),
         None => ui::part("protect-re-report")
-            .title("Report")
+            .title(cx.text("protect.re.report"))
             .body([if st.re_busy {
-                ui::empty_state(cx, "protect-re-busy", "Triaging…", None, None)
+                ui::empty_state(
+                    cx,
+                    "protect-re-busy",
+                    cx.text("protect.re.busy"),
+                    None,
+                    None,
+                )
             } else {
                 ui::empty_state(
                     cx,
                     "protect-re-empty",
-                    "No binary triaged yet",
-                    Some("Open an ELF, PE, Mach-O, Wasm or DEX file, or paste bytes and triage them."),
+                    cx.text("protect.re.empty.title"),
+                    Some(cx.text("protect.re.empty.body")),
                     Some(
                         ui::button(
                             cx,
                             "protect-re-sample-empty",
-                            "Load sample ELF",
+                            cx.text("protect.re.load_elf"),
                             Kind::Quiet,
                         )
                         .on_press(|s: &mut App, _| load_sample_elf(s))
@@ -495,32 +530,39 @@ pub(super) fn view_static_re(app: &App, cx: &Cx, size: Size) -> El<App> {
         .h(0.0)
 }
 
-pub(super) fn on_off(v: Option<bool>) -> (&'static str, Tone) {
+/// The catalog key and tone of a mitigation's state.
+fn on_off(v: Option<bool>) -> (&'static str, Tone) {
     match v {
-        Some(true) => ("On", Tone::Success),
-        Some(false) => ("Off", Tone::Danger),
-        None => ("Not applicable", Tone::Neutral),
+        Some(true) => ("protect.re.on", Tone::Success),
+        Some(false) => ("protect.re.off", Tone::Danger),
+        None => ("protect.re.na", Tone::Neutral),
     }
 }
 
-pub(super) fn anomaly_words(anom: &TriageAnomaly) -> String {
+fn anomaly_words(cx: &Cx, anom: &TriageAnomaly) -> String {
     match anom {
         TriageAnomaly::HighEntropySection {
             name,
             entropy_milli,
-        } => format!(
-            "High entropy section '{name}' ({:.2})",
-            f64::from(*entropy_milli) / 1000.0
+        } => cx.format(
+            "protect.re.anom.entropy",
+            &[
+                ("name", name),
+                (
+                    "entropy",
+                    &format!("{:.2}", f64::from(*entropy_milli) / 1000.0),
+                ),
+            ],
         ),
-        TriageAnomaly::RwxSection { name } => {
-            format!("Writable and executable section '{name}'")
+        TriageAnomaly::RwxSection { name } => cx.format("protect.re.anom.rwx", &[("name", name)]),
+        TriageAnomaly::TruncatedHeader { detail } => {
+            cx.format("protect.re.anom.truncated", &[("detail", detail)])
         }
-        TriageAnomaly::TruncatedHeader { detail } => format!("Truncated header: {detail}"),
         TriageAnomaly::OverlayPresent { overlay_bytes } => {
-            format!("Overlay of {overlay_bytes} bytes after the image")
+            cx.format("protect.re.anom.overlay", &[("bytes", overlay_bytes)])
         }
-        TriageAnomaly::MissingNx => "No NX or DEP".to_string(),
-        TriageAnomaly::MissingPieOrAslr => "No PIE or ASLR".to_string(),
+        TriageAnomaly::MissingNx => cx.text("protect.re.anom.no_nx").to_string(),
+        TriageAnomaly::MissingPieOrAslr => cx.text("protect.re.anom.no_pie").to_string(),
     }
 }
 
@@ -536,25 +578,30 @@ pub(super) fn view_static_re_report(
     let st = &app.protect;
     let ink = grid::Ink::of(t);
 
-    let tabs = ui::segmented("protect-re-detail-tabs", "Triage view", RE_DETAIL_LABELS)
-        .selected(Some(match st.re_detail_tab {
-            ReDetailTab::Overview => 0,
-            ReDetailTab::Sections => 1,
-            ReDetailTab::Strings => 2,
-            ReDetailTab::Yara => 3,
-        }))
-        .on_select(|s: &mut App, _, idx| {
-            s.protect.re_detail_tab = match idx {
-                1 => ReDetailTab::Sections,
-                2 => ReDetailTab::Strings,
-                3 => ReDetailTab::Yara,
-                _ => ReDetailTab::Overview,
-            };
-        })
-        .fold(size, st.open == Some(OpenMenu::ReDetailTab), |s, o| {
-            s.protect.open = o.then_some(OpenMenu::ReDetailTab);
-        })
-        .build(cx);
+    let [overview, sections, strings] = RE_DETAIL_KEYS.map(|key| cx.text(key));
+    let tabs = ui::segmented(
+        "protect-re-detail-tabs",
+        cx.text("protect.re.triage_view"),
+        [overview, sections, strings, "YARA-X"],
+    )
+    .selected(Some(match st.re_detail_tab {
+        ReDetailTab::Overview => 0,
+        ReDetailTab::Sections => 1,
+        ReDetailTab::Strings => 2,
+        ReDetailTab::Yara => 3,
+    }))
+    .on_select(|s: &mut App, _, idx| {
+        s.protect.re_detail_tab = match idx {
+            1 => ReDetailTab::Sections,
+            2 => ReDetailTab::Strings,
+            3 => ReDetailTab::Yara,
+            _ => ReDetailTab::Overview,
+        };
+    })
+    .fold(size, st.open == Some(OpenMenu::ReDetailTab), |s, o| {
+        s.protect.open = o.then_some(OpenMenu::ReDetailTab);
+    })
+    .build(cx);
     let head = ui::section_header(cx, "protect-re-report-head", &st.re_sample_name, [tabs]);
 
     let llm_hits: Vec<_> = report
@@ -566,9 +613,10 @@ pub(super) fn view_static_re_report(
         col().w_full().child(note_line(
             cx,
             "protect-re-llm-alert",
-            format!(
-                "{} string(s) in this binary try to instruct an AI. Treat its strings as hostile.",
-                llm_hits.len()
+            cx.plural(
+                "protect.re.llm",
+                llm_hits.len() as f64,
+                &[("count", &llm_hits.len())],
             ),
             true,
         ))
@@ -594,15 +642,20 @@ pub(super) fn view_static_re_report(
                     cx,
                     "protect-re-format",
                     size,
-                    "Format",
+                    cx.text("protect.re.col.format"),
                     "",
-                    ui::text::body(t, format_display_name(report.format)).max_lines(1),
+                    ui::text::body(
+                        t,
+                        format_display_name(report.format)
+                            .unwrap_or_else(|| cx.text("protect.re.unknown")),
+                    )
+                    .max_lines(1),
                 ),
                 form::row(
                     cx,
                     "protect-re-arch",
                     size,
-                    "Architecture",
+                    cx.text("protect.re.arch"),
                     "",
                     ui::text::body(t, report.architecture.clone()).max_lines(1),
                 ),
@@ -610,7 +663,7 @@ pub(super) fn view_static_re_report(
                     cx,
                     "protect-re-size",
                     size,
-                    "Size",
+                    cx.text("ui.size"),
                     "",
                     ui::text::figure(t, format!("{} B", report.size_bytes)),
                 ),
@@ -618,8 +671,8 @@ pub(super) fn view_static_re_report(
                     cx,
                     "protect-re-entropy",
                     size,
-                    "Entropy",
-                    "Above 7 suggests packed or encrypted data.",
+                    cx.text("protect.re.entropy"),
+                    cx.text("protect.re.entropy_help"),
                     ui::text::figure(t, format!("{:.2}", report.overall_entropy))
                         .color(ui::tool::tone_ink(t, ent_tone)),
                 ),
@@ -627,7 +680,7 @@ pub(super) fn view_static_re_report(
                     cx,
                     "protect-re-strings-n",
                     size,
-                    "Strings",
+                    cx.text("protect.re.strings"),
                     "",
                     ui::text::figure(t, report.strings.len().to_string()),
                 ),
@@ -635,7 +688,7 @@ pub(super) fn view_static_re_report(
                     cx,
                     "protect-re-xor-n",
                     size,
-                    "XOR indicators",
+                    cx.text("protect.re.xor"),
                     "",
                     ui::text::figure(t, report.xor_hits.len().to_string()),
                 ),
@@ -658,15 +711,15 @@ pub(super) fn view_static_re_report(
                             ui::icon_button(
                                 cx,
                                 "protect-re-copy-sha",
-                                "Copy SHA-256",
+                                cx.text("protect.re.copy_sha"),
                                 Builtin::Copy,
                             )
                             .on_press(move |s: &mut App, act: &mut Act| {
                                 act.copy(sha.clone());
-                                s.toast(Tone::Success, "Copied the SHA-256 digest.");
+                                s.toast(Tone::Success, s.text("protect.re.copied_sha"));
                             })
                             .build(cx)
-                            .tooltip("Copy SHA-256"),
+                            .tooltip(cx.text("protect.re.copy_sha")),
                         ),
                 ),
             ];
@@ -688,7 +741,7 @@ pub(super) fn view_static_re_report(
                     size,
                     name,
                     "",
-                    ui::text::body(t, words)
+                    ui::text::body(t, cx.text(words))
                         .max_lines(1)
                         .color(ui::tool::tone_ink(t, tone)),
                 )
@@ -698,7 +751,7 @@ pub(super) fn view_static_re_report(
                 vec![note_line(
                     cx,
                     "protect-re-no-anom",
-                    "No structural anomaly found.",
+                    cx.text("protect.re.no_anomaly"),
                     false,
                 )]
             } else {
@@ -712,7 +765,7 @@ pub(super) fn view_static_re_report(
                             .w_full()
                             .pad_xy(0.0, tk.gap)
                             .child(
-                                ui::text::body(t, anomaly_words(a))
+                                ui::text::body(t, anomaly_words(cx, a))
                                     .color(t.colors.warning)
                                     .min_w(0.0)
                                     .grow(1.0),
@@ -730,21 +783,21 @@ pub(super) fn view_static_re_report(
                 .child(form::section(
                     cx,
                     "protect-re-binary",
-                    "Binary",
+                    cx.text("protect.re.binary"),
                     None,
                     facts,
                 ))
                 .child(form::section(
                     cx,
                     "protect-re-mitigations",
-                    "Mitigations",
+                    cx.text("protect.re.mitigations"),
                     None,
                     mitigations,
                 ))
                 .child(form::section(
                     cx,
                     "protect-re-anomalies",
-                    "Anomalies",
+                    cx.text("protect.re.col.anomalies"),
                     None,
                     anomalies,
                 ));
@@ -753,9 +806,10 @@ pub(super) fn view_static_re_report(
                     .iter()
                     .enumerate()
                     .map(|(i, ev)| {
-                        let off = ev
-                            .offset
-                            .map_or_else(|| "No offset".to_string(), |o| format!("0x{o:x}"));
+                        let off = ev.offset.map_or_else(
+                            || cx.text("protect.re.no_offset").to_string(),
+                            |o| format!("0x{o:x}"),
+                        );
                         col()
                             .key(format!("protect-re-inj-{i}"))
                             .w_full()
@@ -780,7 +834,7 @@ pub(super) fn view_static_re_report(
                 body = body.child(form::section(
                     cx,
                     "protect-re-injection",
-                    "AI instruction strings",
+                    cx.text("protect.re.injection"),
                     None,
                     rows,
                 ));
@@ -789,11 +843,11 @@ pub(super) fn view_static_re_report(
         }
         ReDetailTab::Sections => {
             let sec_cols = [
-                Col::fill("Section", 120.0),
-                Col::text("Perms", 64.0),
-                Col::num("Address", 120.0).drops(2),
-                Col::num("Size", 96.0).drops(1),
-                Col::num("Entropy", 72.0),
+                Col::fill(cx.text("protect.re.col.section"), 120.0),
+                Col::text(cx.text("protect.re.col.perms"), 64.0),
+                Col::num(cx.text("protect.re.col.address"), 120.0).drops(2),
+                Col::num(cx.text("ui.size"), 96.0).drops(1),
+                Col::num(cx.text("protect.re.entropy"), 72.0),
             ];
             let sec_table = grid::Table::new(&ink, &sec_cols).fit(width);
             let mut sec_rows = col().w_full();
@@ -801,7 +855,7 @@ pub(super) fn view_static_re_report(
                 sec_rows = sec_rows.child(note_line(
                     cx,
                     "protect-re-no-sec",
-                    "No section was parsed.",
+                    cx.text("protect.re.no_section"),
                     false,
                 ));
             }
@@ -844,10 +898,10 @@ pub(super) fn view_static_re_report(
                 );
             }
             let xor_cols = [
-                Col::fill("Decoded", 120.0),
-                Col::num("Key", 64.0),
-                Col::num("Offset", 96.0).drops(1),
-                Col::text("Indicator", 120.0).drops(2),
+                Col::fill(cx.text("protect.re.col.decoded"), 120.0),
+                Col::num(cx.text("protect.re.col.key"), 64.0),
+                Col::num(cx.text("protect.re.col.offset"), 96.0).drops(1),
+                Col::text(cx.text("protect.re.col.indicator"), 120.0).drops(2),
             ];
             let xor_table = grid::Table::new(&ink, &xor_cols).fit(width);
             let mut xor_rows = col().w_full();
@@ -855,7 +909,7 @@ pub(super) fn view_static_re_report(
                 xor_rows = xor_rows.child(note_line(
                     cx,
                     "protect-re-no-xor",
-                    "No single-byte XOR indicator found.",
+                    cx.text("protect.re.no_xor"),
                     false,
                 ));
             }
@@ -890,11 +944,14 @@ pub(super) fn view_static_re_report(
                             .w_full()
                             .pad_xy(tk.inset, tk.block)
                             .align(Align::Center)
-                            .child(ui::text::title(t, "XOR indicators"))
+                            .child(ui::text::title(t, cx.text("protect.re.xor")))
                             .child(el().grow(1.0))
                             .child(
-                                ui::text::label(t, shown_count(report.xor_hits.len(), MAX_RE_XOR))
-                                    .shrink(0.0),
+                                ui::text::label(
+                                    t,
+                                    shown_count(app, report.xor_hits.len(), MAX_RE_XOR),
+                                )
+                                .shrink(0.0),
                             ),
                     )
                     .child(xor_table.head())
@@ -911,17 +968,17 @@ pub(super) fn view_static_re_report(
                         && (needle.is_empty() || s.value.to_ascii_lowercase().contains(&needle))
                 })
                 .collect();
-            let count = shown_count(filtered.len(), MAX_RE_STRINGS);
-            let chaff_l = "Hide chaff";
+            let count = shown_count(app, filtered.len(), MAX_RE_STRINGS);
+            let chaff_l = cx.text("protect.re.hide_chaff");
             let bar = ui::toolbar("protect-re-str-bar", width)
                 .start(Item::fill(
                     ui::field(
                         cx,
                         "protect-re-str-search",
-                        "Filter strings",
+                        cx.text("protect.re.filter"),
                         st.re_string_query.clone(),
                     )
-                    .placeholder("Filter strings")
+                    .placeholder(cx.text("protect.re.filter"))
                     .on_change(|s: &mut App, _, v| s.protect.re_string_query = v)
                     .build(cx),
                     120.0,
@@ -943,7 +1000,10 @@ pub(super) fn view_static_re_report(
                     .fold_info(0, count.clone()),
                 )
                 .build(app, cx);
-            let cols = [Col::num("Offset", 96.0), Col::fill("Value", 120.0)];
+            let cols = [
+                Col::num(cx.text("protect.re.col.offset"), 96.0),
+                Col::fill(cx.text("ui.value"), 120.0),
+            ];
             let table = grid::Table::new(&ink, &cols).fit(width);
             let mut rows = col().w_full().grow(1.0).h(0.0).fade_scroll_y(
                 cx,
@@ -954,7 +1014,7 @@ pub(super) fn view_static_re_report(
                 rows = rows.child(note_line(
                     cx,
                     "protect-re-no-str",
-                    "No string matches.",
+                    cx.text("protect.re.no_string"),
                     false,
                 ));
             }
@@ -992,15 +1052,18 @@ pub(super) fn view_static_re_report(
                     .unwrap_or_else(|| "// No YARA-X rule generated yet.".to_string()),
             );
             let copy = text.clone();
-            let regen_l = "Regenerate";
+            let regen_l = cx.text("protect.re.regen");
             let regenerate = |s: &mut App, _: &mut Act| {
                 if let Some(rep) = &s.protect.re_report {
                     match build_auto_yara_rule(&s.protect.re_rule_name, rep) {
                         Ok(rule) => {
                             s.protect.re_yara_rule = Some(rule);
-                            s.toast(Tone::Success, "Regenerated the YARA-X rule.");
+                            s.toast(Tone::Success, s.text("protect.re.regenerated"));
                         }
-                        Err(err) => s.toast(Tone::Danger, format!("YARA-X error: {err}")),
+                        Err(err) => s.toast(
+                            Tone::Danger,
+                            s.format("protect.re.yara_error", &[("error", &err)]),
+                        ),
                     }
                 }
             };
@@ -1009,10 +1072,10 @@ pub(super) fn view_static_re_report(
                     ui::field(
                         cx,
                         "protect-re-rule-name",
-                        "YARA-X rule name",
+                        cx.text("protect.re.rule_name_label"),
                         st.re_rule_name.clone(),
                     )
-                    .placeholder("Rule name")
+                    .placeholder(cx.text("protect.re.rule_name"))
                     .on_change(|s: &mut App, _, v| s.protect.re_rule_name = v)
                     .build(cx),
                     120.0,
@@ -1027,13 +1090,18 @@ pub(super) fn view_static_re_report(
                     .fold(1, MenuOption::new(regen_l).on_press(regenerate)),
                 )
                 .end(Item::new(
-                    ui::icon_button(cx, "protect-re-copy-yara", "Copy rule", Builtin::Copy)
-                        .on_press(move |s: &mut App, act: &mut Act| {
-                            act.copy(copy.clone());
-                            s.toast(Tone::Success, "Copied the YARA-X rule.");
-                        })
-                        .build(cx)
-                        .tooltip("Copy rule"),
+                    ui::icon_button(
+                        cx,
+                        "protect-re-copy-yara",
+                        cx.text("protect.re.copy_rule"),
+                        Builtin::Copy,
+                    )
+                    .on_press(move |s: &mut App, act: &mut Act| {
+                        act.copy(copy.clone());
+                        s.toast(Tone::Success, s.text("protect.re.copied_rule"));
+                    })
+                    .build(cx)
+                    .tooltip(cx.text("protect.re.copy_rule")),
                     tk.control_h,
                 ))
                 .build(app, cx);
@@ -1042,7 +1110,15 @@ pub(super) fn view_static_re_report(
                 col().w_full().grow(1.0).h(0.0).child(bar).child(
                     col()
                         .key("protect-re-yara")
-                        .child(ui::code_view("protect-re-yara-view", text, version).build(cx)),
+                        .w_full()
+                        .grow(1.0)
+                        .h(0.0)
+                        .child(
+                            ui::code_view("protect-re-yara-view", text, version)
+                                .build(cx)
+                                .w_full()
+                                .h_full(),
+                        ),
                 ),
             )
         }

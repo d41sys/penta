@@ -142,7 +142,6 @@ impl FrameBudgetPreset {
 pub struct MonitorPrefs {
     pub enabled: bool,
     pub background_profiling: bool,
-    pub show_hud_overlay: bool,
     pub frame_budget: FrameBudgetPreset,
     pub sample_interval_ms: u16,
 }
@@ -152,7 +151,6 @@ impl Default for MonitorPrefs {
         MonitorPrefs {
             enabled: true,
             background_profiling: false,
-            show_hud_overlay: false,
             frame_budget: FrameBudgetPreset::Ms16,
             sample_interval_ms: 1_000,
         }

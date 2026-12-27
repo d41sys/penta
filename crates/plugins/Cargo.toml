@@ -16,6 +16,7 @@ mlua.workspace = true
 domain = { path = "../domain" }
 policy = { path = "../policy" }
 proxy = { path = "../proxy" }
+rand.workspace = true
 protocol = { path = "../protocol" }
 settings = { path = "../settings" }
 regex.workspace = true

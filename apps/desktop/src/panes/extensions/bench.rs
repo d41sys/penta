@@ -22,68 +22,51 @@ pub(super) fn view_active_bench(app: &App, cx: &Cx, width: f32, size: Size) -> E
         .map(|h| (h.origin.clone(), h.raw_request.clone()))
         .collect();
 
-    let sample_l = "Active sample";
-    let mut bar = ui::toolbar("extensions-bench-controls", width);
-    if !active_names.is_empty() {
-        bar = bar.start(Item::new(
-            ui::select("extensions-bench-tpl", "Saved active check")
-                .options(active_names)
-                .open(st.open_menu == Some(OpenMenu::BenchTemplate))
-                .on_open(|app: &mut App, open| {
-                    app.extensions.open_menu = open.then_some(OpenMenu::BenchTemplate);
-                })
-                .on_choose(move |app, idx| {
-                    if let Some(yaml) = active_yamls.get(idx) {
-                        app.extensions.bench_yaml = yaml.clone();
-                        app.extensions.bench_error = None;
-                    }
-                    app.extensions.open_menu = None;
-                })
-                .max_w(200.0)
-                .build(cx),
-            200.0,
-        ));
-    }
-    bar = bar.start(
-        Item::new(
-            ui::button(cx, "extensions-bench-sample", sample_l, Kind::Quiet)
-                .on_press(|app: &mut App, _| {
-                    app.extensions.bench_yaml = sample_active_template_yaml().to_string();
-                    app.extensions.bench_error = None;
-                })
-                .build(cx),
-            ui::control_w(cx.theme(), sample_l, false),
+    let saved = (!active_names.is_empty()).then(|| {
+        let select = ui::select(
+            "extensions-bench-tpl",
+            cx.text("extensions.bench.saved_active"),
         )
-        .fold(
-            1,
-            MenuOption::new(sample_l).on_press(|app: &mut App, _| {
-                app.extensions.bench_yaml = sample_active_template_yaml().to_string();
+        .options(active_names)
+        .open(st.open_menu == Some(OpenMenu::BenchTemplate))
+        .on_open(|app: &mut App, open| {
+            app.extensions.open_menu = open.then_some(OpenMenu::BenchTemplate);
+        })
+        .on_choose(move |app, idx| {
+            if let Some(yaml) = active_yamls.get(idx) {
+                app.extensions.bench_yaml = yaml.clone();
                 app.extensions.bench_error = None;
-            }),
-        ),
-    );
-    if !hist_labels.is_empty() {
-        bar = bar.end(Item::new(
-            ui::select("extensions-bench-hist", "Request from History")
-                .options(hist_labels)
-                .open(st.open_menu == Some(OpenMenu::BenchHistory))
-                .on_open(|app: &mut App, open| {
-                    app.extensions.open_menu = open.then_some(OpenMenu::BenchHistory);
-                })
-                .on_choose(move |app, idx| {
-                    if let Some((origin, raw)) = hist_seeds.get(idx) {
-                        app.extensions.bench_origin = origin.clone();
-                        app.extensions.bench_raw_request = raw.clone();
-                        app.extensions.bench_error = None;
-                    }
-                    app.extensions.open_menu = None;
-                })
-                .max_w(240.0)
-                .build(cx),
-            240.0,
-        ));
-    }
-    let bar = bar.build(app, cx);
+            }
+            app.extensions.open_menu = None;
+        })
+        .max_w(360.0)
+        .build(cx);
+        let label = cx.text("extensions.bench.saved_check");
+        form::stacked(cx, "extensions-bench-tpl-row", label, "", select)
+    });
+    let history = (!hist_labels.is_empty()).then(|| {
+        let select = ui::select(
+            "extensions-bench-hist",
+            cx.text("extensions.bench.from_history_select"),
+        )
+        .options(hist_labels)
+        .open(st.open_menu == Some(OpenMenu::BenchHistory))
+        .on_open(|app: &mut App, open| {
+            app.extensions.open_menu = open.then_some(OpenMenu::BenchHistory);
+        })
+        .on_choose(move |app, idx| {
+            if let Some((origin, raw)) = hist_seeds.get(idx) {
+                app.extensions.bench_origin = origin.clone();
+                app.extensions.bench_raw_request = raw.clone();
+                app.extensions.bench_error = None;
+            }
+            app.extensions.open_menu = None;
+        })
+        .max_w(220.0)
+        .build(cx);
+        let label = cx.text("extensions.bench.from_history");
+        form::stacked(cx, "extensions-bench-hist-row", label, "", select)
+    });
 
     let active_valid = parse_yaml_template(&st.bench_yaml)
         .ok()
@@ -97,9 +80,9 @@ pub(super) fn view_active_bench(app: &App, cx: &Cx, width: f32, size: Size) -> E
             cx,
             "extensions-bench-yaml-state",
             if active_valid {
-                "A valid active check."
+                cx.text("extensions.bench.valid")
             } else {
-                "This YAML has no valid active section."
+                cx.text("extensions.bench.invalid_section")
             },
             if active_valid {
                 t.colors.text_muted
@@ -113,7 +96,7 @@ pub(super) fn view_active_bench(app: &App, cx: &Cx, width: f32, size: Size) -> E
                 "extensions-bench-yaml-ed",
                 CodeEditor::new(
                     "extensions-bench-yaml",
-                    "Active check YAML",
+                    cx.text("extensions.bench.yaml_editor"),
                     st.bench_yaml.as_str(),
                 )
                 .language("yaml")
@@ -122,7 +105,7 @@ pub(super) fn view_active_bench(app: &App, cx: &Cx, width: f32, size: Size) -> E
         );
 
     let yaml_pane = ui::part("extensions-bench-yaml-part")
-        .title("Active check")
+        .title(cx.text("extensions.bench.active_check"))
         .body([yaml_body])
         .build(t);
 
@@ -136,18 +119,18 @@ pub(super) fn view_active_bench(app: &App, cx: &Cx, width: f32, size: Size) -> E
         .child(form::section(
             cx,
             "extensions-bench-target",
-            "Target request",
-            Some("Sent in scope, through the workspace pacer."),
-            [
+            cx.text("extensions.bench.target"),
+            Some(cx.text("extensions.bench.target_note")),
+            saved.into_iter().chain(history).chain([
                 form::stacked(
                     cx,
                     "extensions-bench-origin-row",
-                    "Origin",
+                    cx.text("extensions.bench.origin"),
                     "",
                     ui::field(
                         cx,
                         "extensions-bench-origin",
-                        "Target origin",
+                        cx.text("extensions.bench.origin_field"),
                         st.bench_origin.as_str(),
                     )
                     .placeholder("http://127.0.0.1:3000")
@@ -158,12 +141,12 @@ pub(super) fn view_active_bench(app: &App, cx: &Cx, width: f32, size: Size) -> E
                 form::stacked(
                     cx,
                     "extensions-bench-headers-row",
-                    "Extra insertion headers",
-                    "Comma separated.",
+                    cx.text("extensions.bench.headers"),
+                    cx.text("extensions.bench.headers_note"),
                     ui::field(
                         cx,
                         "extensions-bench-headers",
-                        "Extra insertion headers",
+                        cx.text("extensions.bench.headers"),
                         st.bench_extra_headers.as_str(),
                     )
                     .placeholder("X-Forwarded-Host, X-Original-URL")
@@ -174,11 +157,11 @@ pub(super) fn view_active_bench(app: &App, cx: &Cx, width: f32, size: Size) -> E
                 form::stacked(
                     cx,
                     "extensions-bench-raw-row",
-                    "Raw request",
+                    cx.text("extensions.bench.raw"),
                     "",
                     ui::text_area(
                         "extensions-bench-raw",
-                        "Raw HTTP request",
+                        cx.text("extensions.bench.raw_field"),
                         st.bench_raw_request.as_str(),
                     )
                     .mono()
@@ -186,18 +169,22 @@ pub(super) fn view_active_bench(app: &App, cx: &Cx, width: f32, size: Size) -> E
                     .on_change(|app: &mut App, _, v: String| app.extensions.bench_raw_request = v)
                     .build(cx),
                 ),
-            ],
+            ]),
         ));
 
     let req_pane = ui::part("extensions-bench-req-part")
-        .title("Request")
+        .title(cx.text("extensions.bench.request"))
         .body([req_body])
         .build(t);
 
-    let span = (width, app.below_toolbar(cx, Pane::Extensions));
+    let span = (width, app.body_box(cx, Pane::Extensions).1);
     let vertical = split(app, "extensions-bench-split", span)
         .axis(ui::Axis::Vertical)
-        .initial(0.55);
+        .initial(if st.bench_report.is_some() || st.bench_busy {
+            0.55
+        } else {
+            0.8
+        });
     let top_span = vertical.layout().first;
     let editors = split(app, "extensions-bench-edit-split", top_span)
         .stack(size == Size::Compact)
@@ -211,7 +198,8 @@ pub(super) fn view_active_bench(app: &App, cx: &Cx, width: f32, size: Size) -> E
         .pad_xy(tk.inset, tk.inset)
         .gap(space::XL);
     if st.bench_busy {
-        results = results.child(role::body(t, "Sending probes…").color(t.colors.text_muted));
+        results = results
+            .child(role::body(t, cx.text("extensions.bench.sending")).color(t.colors.text_muted));
     } else if let Some(err) = &st.bench_error {
         results = results.child(
             row()
@@ -226,34 +214,40 @@ pub(super) fn view_active_bench(app: &App, cx: &Cx, width: f32, size: Size) -> E
                         .grow(1.0),
                 )
                 .child(
-                    ui::button(cx, "extensions-bench-retry", "Try again", Kind::Quiet)
-                        .disabled(app.host.is_none())
-                        .on_press(|app: &mut App, _| run_active_bench_action(app))
-                        .build(cx),
+                    ui::button(
+                        cx,
+                        "extensions-bench-retry",
+                        cx.text("extensions.bench.try_again"),
+                        Kind::Quiet,
+                    )
+                    .disabled(app.host.is_none())
+                    .on_press(|app: &mut App, _| run_active_bench_action(app))
+                    .build(cx),
                 ),
         );
     } else if let Some(report) = &st.bench_report {
-        let baseline = report
-            .baseline_status
-            .map_or_else(|| "No response".to_string(), |s| format!("HTTP {s}"));
+        let baseline = report.baseline_status.map_or_else(
+            || cx.text("extensions.bench.no_response").to_string(),
+            |s| format!("HTTP {s}"),
+        );
         let (verdict, color) = if !report.issues.is_empty() {
-            ("Issue confirmed", t.colors.danger)
+            (cx.text("extensions.bench.confirmed"), t.colors.danger)
         } else if report.steps.iter().any(|s| s.matched) {
-            ("Probes matched, nothing confirmed", t.colors.warning)
+            (cx.text("extensions.bench.unconfirmed"), t.colors.warning)
         } else {
-            ("No issue confirmed", t.colors.success)
+            (cx.text("extensions.bench.none"), t.colors.success)
         };
         results = results.child(form::section(
             cx,
             "extensions-bench-verdict",
-            "Verdict",
+            cx.text("extensions.bench.verdict"),
             None,
             [
                 form::row(
                     cx,
                     "extensions-bench-verdict-row",
                     size,
-                    "Result",
+                    cx.text("extensions.bench.result"),
                     "",
                     ui::form::value(t, verdict).color(color),
                 ),
@@ -261,9 +255,9 @@ pub(super) fn view_active_bench(app: &App, cx: &Cx, width: f32, size: Size) -> E
                     cx,
                     "extensions-bench-baseline",
                     size,
-                    "Baseline",
+                    cx.text("extensions.bench.baseline"),
                     if report.baseline_matched {
-                        "It already matched, so probes were skipped."
+                        cx.text("extensions.bench.baseline_matched")
                     } else {
                         ""
                     },
@@ -273,7 +267,7 @@ pub(super) fn view_active_bench(app: &App, cx: &Cx, width: f32, size: Size) -> E
                     cx,
                     "extensions-bench-sent",
                     size,
-                    "Requests sent",
+                    cx.text("extensions.bench.sent"),
                     "",
                     ui::text::figure(t, report.requests_sent.to_string()),
                 ),
@@ -288,7 +282,13 @@ pub(super) fn view_active_bench(app: &App, cx: &Cx, width: f32, size: Size) -> E
                     let proof = if issue.evidence.is_empty() {
                         issue.detail.clone()
                     } else {
-                        format!("{} Evidence: {}", issue.detail, issue.evidence.join("; "))
+                        cx.format(
+                            "extensions.bench.proof",
+                            &[
+                                ("detail", &issue.detail),
+                                ("evidence", &issue.evidence.join("; ")),
+                            ],
+                        )
                     };
                     col()
                         .key(format!("extensions-bench-issue-{i}"))
@@ -300,12 +300,15 @@ pub(super) fn view_active_bench(app: &App, cx: &Cx, width: f32, size: Size) -> E
                                 .w_full()
                                 .gap(tk.gap)
                                 .child(role::body_strong(t, issue.title.as_str()).min_w(0.0))
-                                .child(role::label(t, ui::text::capitalize(&issue.severity)).color(
+                                .child(role::label(t, severity_words(&issue.severity)).color(
                                     ui::tool::tone_ink(t, ui::tool::severity_tone(&issue.severity)),
                                 ))
                                 .child(role::label(
                                     t,
-                                    format!("{:?} confidence", issue.confidence),
+                                    cx.format(
+                                        "extensions.bench.confidence",
+                                        &[("level", &format_args!("{:?}", issue.confidence))],
+                                    ),
                                 )),
                         )
                         .child(role::body(t, proof))
@@ -314,7 +317,7 @@ pub(super) fn view_active_bench(app: &App, cx: &Cx, width: f32, size: Size) -> E
             results = results.child(form::section(
                 cx,
                 "extensions-bench-issues",
-                "Issues",
+                cx.text("extensions.bench.issues"),
                 None,
                 issues,
             ));
@@ -322,11 +325,11 @@ pub(super) fn view_active_bench(app: &App, cx: &Cx, width: f32, size: Size) -> E
         if !report.steps.is_empty() {
             let results_w = width - 2.0 * tk.inset;
             let cols = [
-                grid::Col::text("Insertion point", 140.0).drops(2),
-                grid::Col::text("Match", 72.0),
-                grid::Col::num("Status", 64.0).drops(1),
-                grid::Col::num("Length", 80.0).drops(3),
-                grid::Col::fill("Request", 160.0),
+                grid::Col::text(cx.text("extensions.bench.insertion"), 140.0).drops(2),
+                grid::Col::text(cx.text("extensions.bench.match"), 72.0),
+                grid::Col::num(cx.text("ui.status"), 64.0).drops(1),
+                grid::Col::num(cx.text("extensions.bench.length"), 80.0).drops(3),
+                grid::Col::fill(cx.text("extensions.bench.request"), 160.0),
             ];
             let table = grid::Table::new(&ink, &cols).fit(results_w);
             let rows: Vec<El<App>> = report
@@ -335,22 +338,29 @@ pub(super) fn view_active_bench(app: &App, cx: &Cx, width: f32, size: Size) -> E
                 .enumerate()
                 .map(|(idx, step)| {
                     let req = format!("{} {}", step.method, step.url);
-                    let tip = format!("Payload {}\n{}", step.payload, step.evidence);
+                    let tip = cx.format(
+                        "extensions.bench.payload_tip",
+                        &[("payload", &step.payload), ("evidence", &step.evidence)],
+                    );
                     table
                         .row(
                             false,
                             [
                                 Some(grid::words(
                                     &ink,
-                                    step.insertion_point
-                                        .clone()
-                                        .unwrap_or_else(|| "Request".to_string()),
+                                    step.insertion_point.clone().unwrap_or_else(|| {
+                                        cx.text("extensions.bench.request").to_string()
+                                    }),
                                     ink.body,
                                 )),
                                 Some(if step.matched {
-                                    grid::words(&ink, "Match", t.colors.warning)
+                                    grid::words(
+                                        &ink,
+                                        cx.text("extensions.bench.match"),
+                                        t.colors.warning,
+                                    )
                                 } else {
-                                    grid::words(&ink, "None", ink.muted)
+                                    grid::words(&ink, cx.text("ui.none"), ink.muted)
                                 }),
                                 Some(grid::figure(
                                     &ink,
@@ -369,20 +379,18 @@ pub(super) fn view_active_bench(app: &App, cx: &Cx, width: f32, size: Size) -> E
                     .key("extensions-bench-steps-section")
                     .w_full()
                     .gap(tk.gap)
-                    .child(ui::text::title(t, "Probe steps"))
+                    .child(ui::text::title(t, cx.text("extensions.bench.steps")))
                     .child(table.head())
                     .children(rows),
             );
         }
     } else {
-        results = results.child(
-            role::body(t, "Run sends the check's probes to the target and shows the baseline, each probe and the proof. Nothing is saved as a finding.")
-                .color(t.colors.text_muted),
-        );
+        results = results
+            .child(role::body(t, cx.text("extensions.bench.idle")).color(t.colors.text_muted));
     }
 
     let results_part = ui::part("extensions-bench-results-part")
-        .title("Results")
+        .title(cx.text("extensions.bench.results"))
         .body([col()
             .w_full()
             .grow(1.0)
@@ -395,7 +403,6 @@ pub(super) fn view_active_bench(app: &App, cx: &Cx, width: f32, size: Size) -> E
         .grow(1.0)
         .h(0.0)
         .w_full()
-        .child(bar)
         .child(
             vertical
                 .build(cx, editors.w_full().grow(1.0).h(0.0), results_part, |s| {

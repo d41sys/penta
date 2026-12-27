@@ -28,6 +28,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 
+use domain::path_fold::{FoldedPathParam, Segment, is_uuid, render_path, split_path};
 use domain::{
     BlobStore, ExportRedactionGate, ExportRedactor, HeaderList, PrivacyExportError, TrafficRecord,
     WorkspaceStore, assert_no_raw_pii_or_secrets,
@@ -43,6 +44,9 @@ use crate::credential_names::is_credential_name;
 use crate::encoding::{DEFAULT_MAX_DECODED_BYTES, decode_http_body};
 use crate::graphql_doc::{graphql_operations, is_graphql_mutation_document};
 use crate::next_data;
+
+mod subject;
+pub use subject::{RequestSubject, baseline_refusal, request_subjects, unanswered};
 
 /// Maximum number of HTTP exchanges inspected in a single synthesis pass.
 pub const MAX_SYNTH_EXCHANGES: usize = 5_000;
@@ -123,22 +127,6 @@ pub struct CapturedHttpSample {
     pub response_headers: Vec<(String, String)>,
     #[serde(default)]
     pub response_body: Vec<u8>,
-}
-
-/// Parameter extracted while folding dynamic path segments.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FoldedPathParam {
-    pub name: String,
-    pub schema_type: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub format: Option<String>,
-}
-
-/// Result of linear `O(N)` path parameter folding.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FoldedPath {
-    pub template: String,
-    pub params: Vec<FoldedPathParam>,
 }
 
 /// Structural parameter metadata included in [`ReadOnlyAction`] (never raw values).
@@ -255,253 +243,6 @@ fn is_valid_http_header_token(name: &str) -> bool {
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-}
-
-/// Linear `O(N)` path parameter folding (zero backtracking regexes).
-///
-/// Folds:
-/// - Standard 36-character UUIDs -> `{uuid}` (`string`, `format: "uuid"`)
-/// - Pure ASCII digit segments -> `{id}` (`integer`)
-/// - Long hex / base64-like opaque IDs (`>= 16` chars), JWTs, emails, and prefixed secrets
-///   -> `{token_id}` (`string`)
-///
-/// Repeated placeholder names within a single path receive deterministic suffixes
-/// (`{id}`, `{id_2}`, `{id_3}`, ...) so the resulting OpenAPI 3.1.0 path template is valid.
-#[must_use]
-pub fn fold_path_template(raw_path: &str) -> FoldedPath {
-    render_path(&split_path(raw_path))
-}
-
-/// One path segment. Only `Literal` holds captured text.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum Segment {
-    Literal(String),
-    Uuid,
-    Id,
-    Token,
-    Slug,
-}
-
-impl Segment {
-    fn classify(raw: &str) -> Self {
-        if is_uuid(raw) {
-            Self::Uuid
-        } else if is_pure_digits(raw) {
-            Self::Id
-        } else if is_opaque_token_segment(raw) {
-            Self::Token
-        } else {
-            Self::Literal(raw.to_string())
-        }
-    }
-
-    fn literal(&self) -> Option<&str> {
-        match self {
-            Self::Literal(text) => Some(text),
-            Self::Uuid | Self::Id | Self::Token | Self::Slug => None,
-        }
-    }
-}
-
-fn split_path(raw_path: &str) -> Vec<Segment> {
-    raw_path
-        .split('/')
-        .filter(|segment| !segment.is_empty())
-        .map(Segment::classify)
-        .collect()
-}
-
-fn render_path(segments: &[Segment]) -> FoldedPath {
-    let mut template = String::new();
-    let mut params: Vec<FoldedPathParam> = Vec::new();
-    let mut base_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
-    for segment in segments {
-        template.push('/');
-        let (base, schema_type, format) = match segment {
-            Segment::Literal(text) => {
-                template.push_str(text);
-                continue;
-            }
-            Segment::Uuid => ("uuid", "string", Some("uuid")),
-            Segment::Id => ("id", "integer", None),
-            Segment::Token => ("token_id", "string", None),
-            Segment::Slug => ("slug", "string", None),
-        };
-        let name = next_param_name(base, &mut base_counts);
-        template.push('{');
-        template.push_str(&name);
-        template.push('}');
-        params.push(FoldedPathParam {
-            name,
-            schema_type: schema_type.to_string(),
-            format: format.map(str::to_string),
-        });
-    }
-    if template.is_empty() {
-        template.push('/');
-    }
-    FoldedPath { template, params }
-}
-
-fn next_param_name(base: &'static str, counts: &mut BTreeMap<&'static str, usize>) -> String {
-    let entry = counts.entry(base).or_insert(0);
-    *entry += 1;
-    if *entry == 1 {
-        base.to_string()
-    } else {
-        format!("{base}_{}", *entry)
-    }
-}
-
-fn is_pure_digits(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
-}
-
-fn is_uuid(s: &str) -> bool {
-    let b = s.as_bytes();
-    if b.len() != 36 {
-        return false;
-    }
-    for (idx, &ch) in b.iter().enumerate() {
-        if matches!(idx, 8 | 13 | 18 | 23) {
-            if ch != b'-' {
-                return false;
-            }
-        } else if !ch.is_ascii_hexdigit() {
-            return false;
-        }
-    }
-    true
-}
-
-fn is_opaque_token_segment(seg: &str) -> bool {
-    // Fold email-like segments so raw PII never lands in path templates.
-    if is_email_like_segment(seg) {
-        return true;
-    }
-
-    // Fold JWT-like 3-part dot-separated base64url segments.
-    if is_jwt_like_segment(seg) {
-        return true;
-    }
-
-    // Fold well-known prefixed API token / credential segments.
-    if has_sensitive_token_prefix(seg) {
-        return true;
-    }
-
-    let bytes = seg.as_bytes();
-    if bytes.len() < 16 {
-        return false;
-    }
-
-    // Pure hex >= 16 chars (with at least one digit, or >= 24 hex chars).
-    let all_hex = bytes.iter().all(|b| b.is_ascii_hexdigit());
-    let digit_count = bytes.iter().filter(|b| b.is_ascii_digit()).count();
-    if all_hex && (digit_count > 0 || bytes.len() >= 24) {
-        return true;
-    }
-
-    // Base64 / base64url / opaque token >= 16 chars with mixed letters and digits.
-    let all_token_chars = bytes
-        .iter()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'+' | b'=' | b'~'));
-    if !all_token_chars {
-        return false;
-    }
-
-    let lower_count = bytes.iter().filter(|b| b.is_ascii_lowercase()).count();
-    let upper_count = bytes.iter().filter(|b| b.is_ascii_uppercase()).count();
-    let has_letter = lower_count > 0 || upper_count > 0;
-    if !has_letter || digit_count == 0 {
-        return false;
-    }
-
-    let has_hyphen = bytes.contains(&b'-');
-    let ends_with_pad = bytes.ends_with(b"=");
-    let mixed_case_and_digits = lower_count > 0 && upper_count > 0 && digit_count > 0;
-    let transitions = count_char_class_transitions(bytes);
-
-    if ends_with_pad || mixed_case_and_digits {
-        return true;
-    }
-    if !has_hyphen && digit_count >= 2 {
-        return true;
-    }
-    // High-entropy mixed-class strings even if they contain base64url hyphens.
-    digit_count * 5 >= bytes.len() && transitions >= 4
-}
-
-fn count_char_class_transitions(bytes: &[u8]) -> usize {
-    let mut transitions = 0usize;
-    let mut prev_class = 0u8;
-    for (idx, &b) in bytes.iter().enumerate() {
-        let cls = if b.is_ascii_digit() {
-            1
-        } else if b.is_ascii_uppercase() {
-            2
-        } else if b.is_ascii_lowercase() {
-            3
-        } else {
-            4
-        };
-        if idx > 0 && cls != prev_class {
-            transitions += 1;
-        }
-        prev_class = cls;
-    }
-    transitions
-}
-
-fn is_email_like_segment(seg: &str) -> bool {
-    let decoded = if seg.contains("%40") || seg.contains("%40".to_ascii_lowercase().as_str()) {
-        seg.replace("%40", "@")
-    } else {
-        seg.to_string()
-    };
-    let Some((local, domain)) = decoded.split_once('@') else {
-        return false;
-    };
-    !local.is_empty()
-        && !domain.is_empty()
-        && !domain.contains('@')
-        && domain.contains('.')
-        && !domain.starts_with('.')
-        && !domain.ends_with('.')
-}
-
-fn is_jwt_like_segment(seg: &str) -> bool {
-    let mut parts = seg.split('.');
-    let (Some(p1), Some(p2), Some(p3), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return false;
-    };
-    p1.len() >= 8
-        && p2.len() >= 8
-        && p3.len() >= 8
-        && [p1, p2, p3].iter().all(|p| {
-            p.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'='))
-        })
-}
-
-fn has_sensitive_token_prefix(seg: &str) -> bool {
-    seg.len() >= 12
-        && (seg.starts_with("sk-")
-            || seg.starts_with("sk_")
-            || seg.starts_with("pk_")
-            || seg.starts_with("ghp_")
-            || seg.starts_with("gho_")
-            || seg.starts_with("ghu_")
-            || seg.starts_with("ghs_")
-            || seg.starts_with("ghr_")
-            || seg.starts_with("glpat-")
-            || seg.starts_with("AKIA")
-            || seg.starts_with("ASIA")
-            || seg.starts_with("xoxb-")
-            || seg.starts_with("xoxp-")
-            || seg.starts_with("AIza"))
 }
 
 /// Linear `O(N)` RFC 3339 date-time detector (`YYYY-MM-DDTHH:MM:SS(.frac)?(Z|[+-]HH:MM)`).
@@ -1662,6 +1403,8 @@ pub enum Sighting {
     Untested,
     /// The endpoint is not listed, whatever its other exchanges say.
     Tested,
+    /// This exchange is tested; the endpoint is listed when another of its exchanges is not.
+    TestedSubject,
 }
 
 /// Build the OpenAPI 3.1.0 document of `samples`, which no redaction gate has passed yet. Paths
@@ -2331,6 +2074,7 @@ pub(crate) fn samples_from_records(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use domain::fold_path_template;
     use domain::{TrafficRecord, TrafficScheme, TrafficState, TrafficTool};
 
     #[test]

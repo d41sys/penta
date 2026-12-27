@@ -39,3 +39,15 @@ tick 100
 key Enter
 tick 500
 settle
+
+== at-the-right
+press note-toolbar-more
+tick 100
+press note-toolbar-more:menu:5
+tick 300
+settle
+
+== note-menu
+press note-toolbar-more
+tick 100
+settle

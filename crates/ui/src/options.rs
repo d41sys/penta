@@ -94,25 +94,38 @@ impl<S: 'static> OptionList<S> {
             .align(Align::Center)
             .child(text::body_strong(t, self.title.as_str()))
             .child(
-                text::label(t, format!("{on} of {total}"))
-                    .key(format!("{}-count", self.key))
-                    .tabular_nums(),
+                text::label(
+                    t,
+                    cx.format("ui.of_total", &[("on", &on), ("total", &total)]),
+                )
+                .key(format!("{}-count", self.key))
+                .tabular_nums(),
             )
             .child(el().grow(1.0));
         if let Some(all) = &self.on_all {
             let (a, b) = (Rc::clone(all), Rc::clone(all));
             head = head
                 .child(
-                    button(cx, &format!("{}-all", self.key), "All", Kind::Ghost)
-                        .disabled(on == total)
-                        .on_press(move |s: &mut S, act| a(s, act, true))
-                        .build(cx),
+                    button(
+                        cx,
+                        &format!("{}-all", self.key),
+                        cx.text("ui.all"),
+                        Kind::Ghost,
+                    )
+                    .disabled(on == total)
+                    .on_press(move |s: &mut S, act| a(s, act, true))
+                    .build(cx),
                 )
                 .child(
-                    button(cx, &format!("{}-none", self.key), "None", Kind::Ghost)
-                        .disabled(on == 0)
-                        .on_press(move |s: &mut S, act| b(s, act, false))
-                        .build(cx),
+                    button(
+                        cx,
+                        &format!("{}-none", self.key),
+                        cx.text("ui.none"),
+                        Kind::Ghost,
+                    )
+                    .disabled(on == 0)
+                    .on_press(move |s: &mut S, act| b(s, act, false))
+                    .build(cx),
                 );
         }
         let columns = self.columns;

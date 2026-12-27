@@ -259,7 +259,7 @@ fn an_update_that_asks_for_more_lists_the_new_permissions_in_its_confirmation() 
         "every new line is also in the list"
     );
     assert!(
-        added.iter().any(|p| p.words.contains("Penta proxy")),
+        added.iter().any(|p| p.words().contains("Penta proxy")),
         "the network line is new: {added:?}"
     );
     // Dismissing leaves the old version in place.

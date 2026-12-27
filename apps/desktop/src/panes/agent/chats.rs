@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
 use super::model::{AgentEntry, AgentTaskState, ChatId, Setup, ToolStatus};
+use crate::App;
 use crate::host::now_ms;
 
 /// Chats kept; at the limit the oldest idle, unpinned one makes room.
@@ -23,6 +24,26 @@ const INDEX_KEY: &str = "agent_chats_v1";
 
 fn chat_key(id: ChatId) -> String {
     format!("agent_chat_v1_{id}")
+}
+
+const GONE: &str = "This chat no longer exists.";
+const NOT_WAITING: &str = "This tool call is no longer waiting for approval.";
+/// What a read failure starts with; the store's own words follow.
+pub(super) const UNREADABLE: &str = "The saved chats could not be read: ";
+
+fn full_words() -> String {
+    format!("{MAX_CHATS} chats are pinned or working; delete one first.")
+}
+
+/// A registry refusal in the window's language. The registry runs off the window's thread too,
+/// so it answers in English.
+pub(super) fn say(app: &App, err: &str) -> String {
+    match err {
+        GONE => app.text("agent.chats.gone"),
+        NOT_WAITING => app.text("agent.chats.not_waiting"),
+        _ if err == full_words() => app.format("agent.chats.full", &[("count", &MAX_CHATS)]),
+        _ => err.to_string(),
+    }
 }
 
 /// What the list shows of a chat, and what the index saves.
@@ -51,7 +72,7 @@ pub struct ChatView {
     pub setup: Setup,
     pub entries: Vec<AgentEntry>,
     /// What "Always allow" would cover, for each waiting tool call that offers it.
-    pub offers: BTreeMap<String, String>,
+    pub offers: BTreeMap<String, ApprovalScope>,
     pub stream_text: String,
 }
 
@@ -167,7 +188,7 @@ impl TaskRecord {
             offers: self
                 .pending
                 .iter()
-                .filter_map(|(id, call)| Some((id.clone(), call.offer.as_ref()?.to_string())))
+                .filter_map(|(id, call)| Some((id.clone(), call.offer.clone()?)))
                 .collect(),
             stream_text: self.stream_text.clone(),
         }
@@ -310,9 +331,7 @@ impl TaskRegistry {
                 .min_by_key(|(_, t)| t.meta.updated_ms)
                 .map(|(k, _)| *k)
             else {
-                return Err(format!(
-                    "{MAX_CHATS} chats are pinned or working; delete one first."
-                ));
+                return Err(full_words());
             };
             guard.remove(&oldest);
         }
@@ -359,13 +378,11 @@ impl TaskRegistry {
     ) -> Result<(), String> {
         use super::autonomous::ToolCallDecision;
         let mut guard = self.lock();
-        let task = guard
-            .get_mut(&id)
-            .ok_or_else(|| "This chat no longer exists.".to_string())?;
+        let task = guard.get_mut(&id).ok_or_else(|| GONE.to_string())?;
         let call = task
             .pending
             .remove(call_id)
-            .ok_or_else(|| "This tool call is no longer waiting for approval.".to_string())?;
+            .ok_or_else(|| NOT_WAITING.to_string())?;
         let resolved = match decision {
             ToolCallDecision::Approve => ToolDecision::Allow,
             ToolCallDecision::ApproveAlways => {
@@ -441,8 +458,9 @@ impl TaskRegistry {
     /// Reads the saved chats of the workspace and adds the ones not already here.
     pub fn load(&self, store: &WorkspaceStore) -> Result<usize, String> {
         let index: Index = match store.get_kv(INDEX_KEY).map_err(|e| e.to_string())? {
-            Some(json) if !json.is_empty() => serde_json::from_str(&json)
-                .map_err(|e| format!("The saved chats could not be read: {e}"))?,
+            Some(json) if !json.is_empty() => {
+                serde_json::from_str(&json).map_err(|e| format!("{UNREADABLE}{e}"))?
+            }
             _ => return Ok(0),
         };
         let mut loaded = Vec::new();

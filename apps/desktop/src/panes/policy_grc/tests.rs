@@ -664,7 +664,8 @@ fn a_catalogue_of_twelve_hundred_builds_the_rows_in_sight_and_a_tab_switch_shape
         let r = w.rt.rect_of("policy-grc-control-SYN-0000").unwrap();
         w.sink.take();
         for i in 0..30 {
-            w.rt.pointer_move(r.x + 40.0, r.y + 4.0 + (i % 8) as f32 * r.h);
+            // In the row's left inset: over its words, a cut name's tooltip would draw.
+            w.rt.pointer_move(r.x + 4.0, r.y + 4.0 + (i % 8) as f32 * r.h);
             w.rt.advance(1.0 / 60.0);
             w.rt.frame();
         }

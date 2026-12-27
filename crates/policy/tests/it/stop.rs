@@ -150,6 +150,43 @@ async fn a_hook_that_hangs_does_not_hold_the_stop_past_its_limit() -> Outcome {
     Ok(())
 }
 
+#[tokio::test]
+async fn a_slow_hook_does_not_hide_the_work_another_one_begins() -> Outcome {
+    if !alone()? {
+        return Ok(());
+    }
+    // As a switch saved to a busy disk, registered before a terminal is opened.
+    let slow = stop::on_stop(|| {
+        std::thread::sleep(Duration::from_millis(1500));
+        vec!["saved".to_string()]
+    });
+    let terminal = stop::on_stop(|| {
+        let ending = stop::begin(WorkKind::Terminal);
+        std::thread::spawn(move || {
+            for _ in 0..250 {
+                if ending.is_stopped() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            drop(ending);
+        });
+        vec!["ended".to_string()]
+    });
+
+    let mut report = stop::stop_all(Duration::from_secs(10)).await;
+
+    assert_eq!(
+        report.stopped.get(&WorkKind::Terminal),
+        Some(&1),
+        "{report:?}"
+    );
+    report.notes.sort();
+    assert_eq!(report.notes, ["ended", "saved"]);
+    drop((slow, terminal));
+    Ok(())
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn a_descendant_that_left_the_group_is_not_said_to_have_stopped() -> Outcome {

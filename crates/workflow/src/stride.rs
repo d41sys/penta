@@ -358,6 +358,12 @@ pub fn sanitize_mermaid_id(raw: &str) -> String {
 /// and newlines/control characters.
 #[must_use]
 pub fn sanitize_mermaid_label(raw: &str) -> String {
+    escape_html(&label_text(raw))
+}
+
+/// [`sanitize_mermaid_label`] before HTML escaping: the words a checklist item holds. The
+/// diagrams and the Markdown report escape them where they are written.
+fn label_text(raw: &str) -> String {
     let mut stripped = String::with_capacity(raw.len().min(MAX_MERMAID_LABEL_CHARS));
     for ch in raw.trim().chars() {
         if stripped.chars().count() >= MAX_MERMAID_LABEL_CHARS {
@@ -388,7 +394,7 @@ pub fn sanitize_mermaid_label(raw: &str) -> String {
     let neutral_directives = neutralize_case_insensitive(&neutral_directives, "click ", "action ");
     let neutral_directives = neutralize_case_insensitive(&neutral_directives, "href ", "ref ");
 
-    escape_html(&collapse_spaces(&neutral_directives))
+    collapse_spaces(&neutral_directives)
 }
 
 fn collapse_spaces(raw: &str) -> String {
@@ -672,9 +678,9 @@ fn build_stride_checklist(
             continue;
         };
         let crosses = flow_crosses_boundary(flow, comp_by_id);
-        let flow_name = sanitize_mermaid_label(&flow.label);
-        let src_name = sanitize_mermaid_label(&src.name);
-        let dst_name = sanitize_mermaid_label(&dst.name);
+        let flow_name = label_text(&flow.label);
+        let src_name = label_text(&src.name);
+        let dst_name = label_text(&dst.name);
 
         if crosses || !flow.authenticated {
             let sev =
@@ -821,7 +827,7 @@ fn build_stride_checklist(
 
     // 2. Component-level STRIDE baseline checks
     for comp in comp_by_id.values() {
-        let name = sanitize_mermaid_label(&comp.name);
+        let name = label_text(&comp.name);
         match comp.kind {
             ComponentKind::AuthService => {
                 push_unique(DraftStride {
@@ -990,7 +996,7 @@ fn build_atlas_checklist(
         if !comp.kind.is_ai_component() {
             continue;
         }
-        let name = sanitize_mermaid_label(&comp.name);
+        let name = label_text(&comp.name);
 
         let receives_boundary_flow = input.flows.iter().any(|f| {
             f.to == comp.id
@@ -1107,9 +1113,11 @@ fn build_atlas_checklist(
     items
 }
 
-fn format_preescaped_markdown_cell(preescaped: &str) -> String {
-    let mut out = String::with_capacity(preescaped.len());
-    for ch in preescaped.chars() {
+/// A title as one cell of the report's Markdown table, HTML-escaped here and only here.
+fn markdown_cell(words: &str) -> String {
+    let escaped = escape_html(words);
+    let mut out = String::with_capacity(escaped.len());
+    for ch in escaped.chars() {
         match ch {
             '\r' | '\n' | '\t' => out.push(' '),
             '|' => out.push_str("\\|"),
@@ -1145,7 +1153,7 @@ fn render_summary_markdown(
             } else {
                 "no"
             },
-            format_preescaped_markdown_cell(&item.title),
+            markdown_cell(&item.title),
         ));
     }
 
@@ -1161,7 +1169,7 @@ fn render_summary_markdown(
                 item.technique_name,
                 item.severity.as_str(),
                 sanitize_mermaid_label(&item.component_id),
-                format_preescaped_markdown_cell(&item.title),
+                markdown_cell(&item.title),
             ));
         }
     }
@@ -1487,6 +1495,20 @@ mod tests {
         assert!(!report.summary_markdown.contains("&amp;lt"));
         assert!(!report.summary_markdown.contains("<xml>"));
         assert!(!report.summary_markdown.contains("<Agent>"));
+        // The checklist holds the words as written: a screen shows no entities.
+        let titles: Vec<&str> = report
+            .stride_checklist
+            .iter()
+            .map(|i| i.title.as_str())
+            .chain(report.atlas_checklist.iter().map(|i| i.title.as_str()))
+            .collect();
+        assert!(titles.iter().any(|t| t.contains("Prompt & Context <xml>")));
+        assert!(titles.iter().any(|t| t.contains("Triage & Search <Agent>")));
+        assert!(
+            titles
+                .iter()
+                .all(|t| !t.contains("&amp;") && !t.contains("&lt;"))
+        );
         Ok(())
     }
 

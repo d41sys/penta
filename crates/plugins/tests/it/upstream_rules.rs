@@ -173,6 +173,7 @@ async fn mcp_send_http_takes_the_saved_rule() -> TestResult {
         verifier: None,
         grants: Default::default(),
         docker: None,
+        view: plugins::workspace_view(&std::env::temp_dir()),
     };
     let request = JsonRpcRequest {
         jsonrpc: "2.0".to_string(),

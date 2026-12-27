@@ -2,12 +2,13 @@
 //! own (kept only while the app runs) and answers from a snapshot of the workspace with no
 //! tools; nothing of it is added to the chat, and the chat's messages are not sent with it.
 
-use agent::{LlmPool, SideQuestionExchange, answer_side_question_with_pool};
+use agent::{LlmPool, ModelGate, SideQuestionExchange, answer_side_question_with_pool};
 use weft::kit::Tone;
 use weft::{Align, Builtin, Cx, El, col, row};
 
 use super::autonomous::{Resolved, resolve_provider};
 use super::backend::provider_error_words;
+use super::said::said;
 use super::{chat, settings};
 use crate::App;
 use ui::{self, Kind, SplitState, Tokens};
@@ -15,10 +16,19 @@ use ui::{self, Kind, SplitState, Tokens};
 /// The most turns the panel keeps; the oldest go first.
 const MAX_TURNS: usize = 40;
 
-const EXAMPLES: [&str; 3] = [
-    "Which findings are still unverified?",
-    "Which in-scope hosts have no coverage yet?",
-    "What did History record for the login endpoints?",
+const EXAMPLES: [(&str, &str); 3] = [
+    (
+        "agent.starter.side_unverified",
+        "agent.starter.side_unverified_prompt",
+    ),
+    (
+        "agent.starter.side_coverage",
+        "agent.starter.side_coverage_prompt",
+    ),
+    (
+        "agent.starter.side_login",
+        "agent.starter.side_login_prompt",
+    ),
 ];
 
 #[derive(Debug, Clone)]
@@ -83,11 +93,11 @@ fn ask(app: &mut App, question: String) -> bool {
         return false;
     }
     if app.agent.side.busy {
-        app.toast(Tone::Neutral, "The side question is still being answered.");
+        app.toast(Tone::Neutral, app.text("agent.side.still_answering"));
         return false;
     }
     let Some(host) = app.host.clone() else {
-        app.toast(Tone::Danger, "Workspace is not open.");
+        app.toast(Tone::Danger, app.text("agent.no_workspace"));
         return false;
     };
     let history: Vec<SideQuestionExchange> = app
@@ -124,7 +134,8 @@ fn ask(app: &mut App, question: String) -> bool {
             .await
             .map_err(|e| e.to_string())??;
             let (entries, name, kind, base_url) = resolved;
-            let pool = LlmPool::new(entries, host.llm_breakers.clone());
+            let gate = ModelGate::for_workspace(&host.store, "side question", "");
+            let pool = LlmPool::new(entries, host.llm_breakers.clone(), gate);
             let answer = answer_side_question_with_pool(
                 &question,
                 &history,
@@ -192,12 +203,14 @@ pub fn side_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let tk = Tokens::of(t);
     let side = &app.agent.side;
     let body = if side.turns.is_empty() && !side.busy {
+        let starters = EXAMPLES.map(|(label, prompt)| (app.text(label), app.text(prompt)));
         chat::empty_chat(
             cx,
             "agent-side-empty",
             width,
-            "Ask on the side",
-            &EXAMPLES,
+            &app.text("agent.side.title"),
+            &app.text("agent.side.sentence"),
+            &starters,
             fill,
         )
     } else {
@@ -215,7 +228,7 @@ pub fn side_part(app: &App, cx: &Cx, width: f32) -> El<App> {
                     turns.push(chat::notice(
                         cx,
                         &format!("agent-side-offline-{i}"),
-                        "No model answered; this is what the workspace snapshot holds.",
+                        cx.text("agent.side.offline"),
                     ));
                 }
                 turns.push(chat::assistant_turn(
@@ -226,18 +239,24 @@ pub fn side_part(app: &App, cx: &Cx, width: f32) -> El<App> {
                 ));
             }
             if let Some(err) = &turn.error {
-                let retry_btn = (i + 1 == side.turns.len() && !side.busy)
-                    .then(|| chat::retry_button(cx, "agent-side-retry", retry));
+                let retry_btn = (i + 1 == side.turns.len() && !side.busy).then(|| {
+                    chat::retry_button(cx, "agent-side-retry", &app.text("agent.try_again"), retry)
+                });
                 turns.push(chat::error_turn(
                     cx,
                     &format!("agent-side-err-{i}"),
-                    err,
+                    &said(cx, err),
                     retry_btn,
                 ));
             }
         }
         if side.busy {
-            turns.push(chat::status_line(cx, "agent-side-busy", "Answering…"));
+            turns.push(chat::status_line(
+                cx,
+                "agent-side-busy",
+                &app.text("agent.side.answering"),
+                true,
+            ));
         }
         chat::transcript(cx, "agent-side-thread", width, turns)
     };
@@ -250,28 +269,38 @@ pub fn side_part(app: &App, cx: &Cx, width: f32) -> El<App> {
         .align(Align::Center)
         .pad_xy(chat::side_pad(cx, width), tk.block)
         .child(
-            ui::field(cx, "agent-side-input", "Side question", side.input.clone())
-                .placeholder("Ask a side question")
-                .on_change(|app: &mut App, _, v| app.agent.side.input = v)
-                .on_submit(|app: &mut App, _| ask_typed(app))
-                .build(cx)
-                .grow(1.0)
-                .min_w(0.0),
+            ui::field(
+                cx,
+                "agent-side-input",
+                cx.text("agent.side.question"),
+                side.input.clone(),
+            )
+            .placeholder(cx.text("agent.side.placeholder"))
+            .on_change(|app: &mut App, _, v| app.agent.side.input = v)
+            .on_submit(|app: &mut App, _| ask_typed(app))
+            .build(cx)
+            .grow(1.0)
+            .min_w(0.0),
         )
         .child(
-            ui::button(cx, "agent-side-send", "Ask", Kind::Primary)
-                .icon(Builtin::ArrowUp)
-                .disabled(side.input.trim().is_empty() || side.busy)
-                .on_press(|app: &mut App, _| ask_typed(app))
-                .build(cx),
+            ui::button(
+                cx,
+                "agent-side-send",
+                cx.text("agent.side.ask"),
+                Kind::Primary,
+            )
+            .icon(Builtin::ArrowUp)
+            .disabled(side.input.trim().is_empty() || side.busy)
+            .on_press(|app: &mut App, _| ask_typed(app))
+            .build(cx),
         );
     ui::part("agent-side")
-        .title("Side question")
+        .title(cx.text("agent.side.question"))
         .actions([
             ui::icon_button(
                 cx,
                 "agent-side-clear",
-                "Clear the side thread",
+                cx.text("agent.side.clear"),
                 Builtin::Trash,
             )
             .disabled(side.turns.is_empty())
@@ -280,7 +309,7 @@ pub fn side_part(app: &App, cx: &Cx, width: f32) -> El<App> {
             ui::icon_button(
                 cx,
                 "agent-side-close",
-                "Close the side panel",
+                cx.text("agent.side.close"),
                 Builtin::Close,
             )
             .on_press(|app: &mut App, _| app.agent.side.open = false)

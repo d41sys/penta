@@ -1,7 +1,6 @@
-# The Decoder's Pipeline over the seeded workspace: "Add step" sits directly under the last
-# step each time one is added (a step block is 68 px, 8 px of gap and a 1 px rule below it, so
-# the button is 76 px under the top of the last block), the step actions are named buttons, and a
-# step that outputs 5 KB of binary shows a bounded preview inside the pane.
+# The Decoder's Pipeline over the seeded workspace: it starts with no step, the common codecs
+# are one press away, a failed step is said at the output, the step actions are named buttons,
+# and a step that outputs 5 KB of binary shows a bounded preview inside the pane.
 size 1280 800
 a11y on
 settle
@@ -21,41 +20,69 @@ expect decoder-input x < 400
 expect decoder-output x > 500
 expect decoder-steps y > 300
 
-# No steps: Add step opens the chain.
-# The y values below follow from the pane body (y 130, h 648). The rows split gives its first
-# side 0.42 of the body less its 1 px bar: 271 px (Input and Output), then the bar (y 401), so
-# the Steps part starts at 402, its strip is 40 and its body starts at 442. A step block sits 8 px
-# into that body (450), a block is 68 px high plus the 8 px gap and the 1 px rule (85 px a step),
-# and Add step is 8 px under the last block. An empty chain is one 16 px line, then 8 px.
-press decoder-clear-steps
+# No steps at the start: a decode works on the input as typed.
+expect decoder-chain-empty w > 100
+focus decoder-input:area
+type aGVsbG8=
 tick 100
 settle
-expect decoder-chain-empty w > 100
-expect decoder-add-step y = 474
+expect decoder-output-text text = aGVsbG8=
+press decoder-add-decode-base64
+tick 100
+settle
+expect decoder-output-text text = hello
 
-# Three steps, Add step under the last one each time.
+# And an encode, one press as well.
+press decoder-clear-steps
+tick 100
+focus decoder-input:area
+select-all
+type hello
+press decoder-add-encode-base64
+tick 100
+settle
+expect decoder-output-text text = aGVsbG8=
+
+# A step that fails says why where the output was.
+press decoder-add-decode-gzip
+tick 100
+settle
+expect decoder-output-error text contains Step 2 (Gzip decompress) failed
+expect-missing decoder-output-text
+
+# A Smart decode that finds nothing keeps the chain.
+press decoder-clear-steps
+tick 100
+focus decoder-input:area
+select-all
+type hello
+press decoder-add-encode-hex
+tick 100
+press decoder-smart
+tick 100
+settle
+expect decoder-step-block-0 w > 100
+press decoder-clear-steps
+tick 100
+focus decoder-input:area
+select-all
+type {"role":"auditor","scope":"lab"}
+
+# Three steps, every one from the list of all operations.
 press decoder-add-step
 tick 100
 press decoder-add-step:list:4
 tick 100
-settle
-expect decoder-step-block-0 y = 450
-expect decoder-add-step y = 526
 press decoder-add-step
 tick 100
 press decoder-add-step:list:18
 tick 100
-settle
-expect decoder-step-block-1 y = 535
-expect decoder-add-step y = 611
 press decoder-add-step
 tick 100
 press decoder-add-step:list:28
 tick 100
 settle
-expect decoder-step-block-2 y = 620
-expect decoder-add-step y = 696
-expect decoder-add-step h = 32
+expect decoder-step-block-2 w > 100
 
 # The step actions are buttons with names.
 expect decoder-step-use-1 tooltip = Use step 2 output as input
@@ -65,17 +92,13 @@ expect decoder-remove-step-1 tooltip = Remove step 2
 expect decoder-step-up-0 disabled = true
 expect decoder-step-down-2 disabled = true
 
-# Removing the last step moves Add step up under the one before it.
 press decoder-remove-step-2
 tick 100
 settle
-expect decoder-add-step y = 611
-
-# Moving a step keeps the button where it was.
+expect-missing decoder-step-block-2
 press decoder-step-down-0
 tick 100
 settle
-expect decoder-add-step y = 611
 
 # 5 KB of binary out of a step stays inside the pane: a line or two, not the whole value.
 press decoder-clear-steps
@@ -94,7 +117,6 @@ expect decoder-step-block-0 w < 1262
 expect decoder-trace-step-0 w < 1262
 expect decoder-trace-step-0 h < 40
 expect decoder-step-block-0 h = 68
-expect decoder-add-step y = 526
 expect decoder-output-strip w < 700
 
 # Open, the whole output shows under the step, still inside the pane.
@@ -103,11 +125,10 @@ tick 100
 settle
 expect decoder-step-full-0 w < 1262
 expect decoder-step-full-0 h < 200
-expect decoder-add-step y > 532
 press decoder-step-expand-0
 tick 100
 settle
-expect decoder-add-step y = 526
+expect-missing decoder-step-full-0
 
 # The JWT Workbench: a token decodes into editable header and claims, and its signature verifies
 # with the right secret and not the wrong one.
@@ -120,8 +141,8 @@ type {jwt}
 tick 100
 settle
 expect decoder-jwt-colored w > 100
-expect decoder-jwt-header:area value = {"alg":"HS256","typ":"JWT"}
-expect decoder-jwt-payload:area value = {"sub":"user-101","role":"auditor","exp":4102444800}
+expect decoder-jwt-header:area value contains "alg": "HS256"
+expect decoder-jwt-payload:area value contains "role": "auditor"
 expect decoder-jwt-no-key text contains Enter a secret
 focus decoder-jwt-pasted-key:area
 type lab-secret
@@ -182,3 +203,514 @@ settle
 expect decoder-jwt-error w > 100
 expect-missing decoder-jwt-colored
 expect-missing decoder-jwt-header:area
+
+# Every operation of the list, run through the pane, gives the known answer (NIST, RFC and
+# openssl values). A compression and its reverse, and AES-GCM, are checked as a round trip.
+press decoder-tab:0
+tick 100
+# The bytes section above read its input as hex: binary is refused as text, so empty it first.
+focus decoder-input:area
+select-all
+key Backspace
+tick 100
+press decoder-input-view:0
+tick 100
+press decoder-clear-steps
+tick 100
+focus decoder-input:area
+select-all
+type a b&c
+press decoder-add-step
+tick 100
+press decoder-add-step:list:0
+tick 100
+settle
+expect decoder-output-text text = a%20b%26c
+press decoder-clear-steps
+tick 100
+focus decoder-input:area
+select-all
+type a%20b%26c
+press decoder-add-step
+tick 100
+press decoder-add-step:list:1
+tick 100
+settle
+expect decoder-output-text text = a b&c
+press decoder-clear-steps
+tick 100
+focus decoder-input:area
+select-all
+type <a>
+press decoder-add-step
+tick 100
+press decoder-add-step:list:2
+tick 100
+settle
+expect decoder-output-text text = &lt;a&gt;
+press decoder-clear-steps
+tick 100
+focus decoder-input:area
+select-all
+type &lt;a&gt;
+press decoder-add-step
+tick 100
+press decoder-add-step:list:3
+tick 100
+settle
+expect decoder-output-text text = <a>
+press decoder-clear-steps
+tick 100
+focus decoder-input:area
+select-all
+type hello
+press decoder-add-step
+tick 100
+press decoder-add-step:list:4
+tick 100
+settle
+expect decoder-output-text text = aGVsbG8=
+press decoder-clear-steps
+tick 100
+focus decoder-input:area
+select-all
+type aGVsbG8=
+press decoder-add-step
+tick 100
+press decoder-add-step:list:5
+tick 100
+settle
+expect decoder-output-text text = hello
+press decoder-clear-steps
+tick 100
+focus decoder-input:area
+select-all
+type hello?>
+press decoder-add-step
+tick 100
+press decoder-add-step:list:6
+tick 100
+settle
+expect decoder-output-text text = aGVsbG8_Pg
+press decoder-clear-steps
+tick 100
+focus decoder-input:area
+select-all
+type aGVsbG8_Pg
+press decoder-add-step
+tick 100
+press decoder-add-step:list:7
+tick 100
+settle
+expect decoder-output-text text = hello?>
+press decoder-clear-steps
+tick 100
+focus decoder-input:area
+select-all
+type hello
+press decoder-add-step
+tick 100
+press decoder-add-step:list:8
+tick 100
+settle
+expect decoder-output-text text = NBSWY3DP
+press decoder-clear-steps
+tick 100
+focus decoder-input:area
+select-all
+type NBSWY3DP
+press decoder-add-step
+tick 100
+press decoder-add-step:list:9
+tick 100
+settle
+expect decoder-output-text text = hello
+press decoder-clear-steps
+tick 100
+focus decoder-input:area
+select-all
+type hello
+press decoder-add-step
+tick 100
+press decoder-add-step:list:10
+tick 100
+settle
+expect decoder-output-text text = 68656c6c6f
+press decoder-clear-steps
+tick 100
+focus decoder-input:area
+select-all
+type 68656c6c6f
+press decoder-add-step
+tick 100
+press decoder-add-step:list:11
+tick 100
+settle
+expect decoder-output-text text = hello
+press decoder-clear-steps
+tick 100
+focus decoder-input:area
+select-all
+type hello
+press decoder-add-step
+tick 100
+press decoder-add-step:list:12
+tick 100
+settle
+expect decoder-output-text text = 68 65 6c 6c 6f
+press decoder-clear-steps
+tick 100
+focus decoder-input:area
+select-all
+type 68 65 6c 6c 6f
+press decoder-add-step
+tick 100
+press decoder-add-step:list:13
+tick 100
+settle
+expect decoder-output-text text = hello
+press decoder-clear-steps
+tick 100
+focus decoder-input:area
+select-all
+type hi
+press decoder-add-step
+tick 100
+press decoder-add-step:list:14
+tick 100
+settle
+expect decoder-output-text text = 150 151
+press decoder-clear-steps
+tick 100
+focus decoder-input:area
+select-all
+type 150 151
+press decoder-add-step
+tick 100
+press decoder-add-step:list:15
+tick 100
+settle
+expect decoder-output-text text = hi
+press decoder-clear-steps
+tick 100
+focus decoder-input:area
+select-all
+type hi
+press decoder-add-step
+tick 100
+press decoder-add-step:list:16
+tick 100
+settle
+expect decoder-output-text text = 01101000 01101001
+press decoder-clear-steps
+tick 100
+focus decoder-input:area
+select-all
+type 01101000 01101001
+press decoder-add-step
+tick 100
+press decoder-add-step:list:17
+tick 100
+settle
+expect decoder-output-text text = hi
+press decoder-clear-steps
+tick 100
+focus decoder-input:area
+select-all
+type é
+press decoder-add-step
+tick 100
+press decoder-add-step:list:24
+tick 100
+settle
+expect decoder-output-text text = \u00e9
+press decoder-clear-steps
+tick 100
+focus decoder-input:area
+select-all
+type \u00e9
+press decoder-add-step
+tick 100
+press decoder-add-step:list:25
+tick 100
+settle
+expect decoder-output-text text = é
+press decoder-clear-steps
+tick 100
+focus decoder-input:area
+select-all
+type hello
+press decoder-add-step
+tick 100
+press decoder-add-step:list:18
+tick 100
+press decoder-add-step
+tick 100
+press decoder-add-step:list:19
+tick 100
+settle
+expect decoder-output-text text = hello
+press decoder-clear-steps
+tick 100
+focus decoder-input:area
+select-all
+type hello
+press decoder-add-step
+tick 100
+press decoder-add-step:list:20
+tick 100
+press decoder-add-step
+tick 100
+press decoder-add-step:list:21
+tick 100
+settle
+expect decoder-output-text text = hello
+press decoder-clear-steps
+tick 100
+focus decoder-input:area
+select-all
+type hello
+press decoder-add-step
+tick 100
+press decoder-add-step:list:22
+tick 100
+press decoder-add-step
+tick 100
+press decoder-add-step:list:23
+tick 100
+settle
+expect decoder-output-text text = hello
+press decoder-clear-steps
+tick 100
+focus decoder-input:area
+select-all
+type hello
+press decoder-add-step
+tick 100
+press decoder-add-step:list:26
+tick 100
+settle
+expect decoder-output-text text contains 5d 41 40 2a bc 4b 2a 76 b9 71 9d 91 10 17 c5 92
+press decoder-clear-steps
+tick 100
+focus decoder-input:area
+select-all
+type hello
+press decoder-add-step
+tick 100
+press decoder-add-step:list:27
+tick 100
+settle
+expect decoder-output-text text contains aa f4 c6 1d dc c5 e8 a2 da be de 0f 3b 48 2c d9
+press decoder-clear-steps
+tick 100
+focus decoder-input:area
+select-all
+type hello
+press decoder-add-step
+tick 100
+press decoder-add-step:list:28
+tick 100
+settle
+expect decoder-output-text text contains 2c f2 4d ba 5f b0 a3 0e 26 e8 3b 2a c5 b9 e2 9e
+press decoder-clear-steps
+tick 100
+focus decoder-input:area
+select-all
+type hello
+press decoder-add-step
+tick 100
+press decoder-add-step:list:29
+tick 100
+settle
+expect decoder-output-text text contains 59 e1 74 87 77 44 8c 69 de 6b 80 0d 7a 33 bb fb
+press decoder-clear-steps
+tick 100
+focus decoder-input:area
+select-all
+type hello
+press decoder-add-step
+tick 100
+press decoder-add-step:list:30
+tick 100
+settle
+expect decoder-output-text text contains 9b 71 d2 24 bd 62 f3 78 5d 96 d4 6a d3 ea 3d 73
+press decoder-clear-steps
+tick 100
+focus decoder-input:area
+select-all
+type hello
+press decoder-add-step
+tick 100
+press decoder-add-step:list:31
+tick 100
+settle
+expect decoder-output-text text contains b8 7f 88 c7 27 02 ff f1 74 8e 58 b8 7e 91 41 a4
+press decoder-clear-steps
+tick 100
+focus decoder-input:area
+select-all
+type hello
+press decoder-add-step
+tick 100
+press decoder-add-step:list:32
+tick 100
+settle
+expect decoder-output-text text contains 33 38 be 69 4f 50 c5 f3 38 81 49 86 cd f0 68 64
+press decoder-clear-steps
+tick 100
+focus decoder-input:area
+select-all
+type hello
+press decoder-add-step
+tick 100
+press decoder-add-step:list:33
+tick 100
+settle
+expect decoder-output-text text contains 72 0a ea 11 01 9e f0 64 40 fb f0 5d 87 aa 24 68
+press decoder-clear-steps
+tick 100
+focus decoder-input:area
+select-all
+type hello
+press decoder-add-step
+tick 100
+press decoder-add-step:list:34
+tick 100
+settle
+expect decoder-output-text text contains 75 d5 27 c3 68 f2 ef e8 48 ec f6 b0 73 a3 67 67
+press decoder-clear-steps
+tick 100
+focus decoder-input:area
+select-all
+type The quick brown fox jumps over the lazy dog
+press decoder-add-step
+tick 100
+press decoder-add-step:list:35
+tick 100
+focus decoder-step-secret-0:input
+type key
+tick 100
+settle
+expect decoder-output-text text contains de 7c 9b 85 b8 b7 8a a6 bc 8a 7a 36 f7 0a 90 70
+press decoder-clear-steps
+tick 100
+focus decoder-input:area
+select-all
+type The quick brown fox jumps over the lazy dog
+press decoder-add-step
+tick 100
+press decoder-add-step:list:36
+tick 100
+focus decoder-step-secret-0:input
+type key
+tick 100
+settle
+expect decoder-output-text text contains f7 bc 83 f4 30 53 84 24 b1 32 98 e6 aa 6f b1 43
+press decoder-clear-steps
+tick 100
+focus decoder-input:area
+select-all
+type The quick brown fox jumps over the lazy dog
+press decoder-add-step
+tick 100
+press decoder-add-step:list:37
+tick 100
+focus decoder-step-secret-0:input
+type key
+tick 100
+settle
+expect decoder-output-text text contains d7 f4 72 7e 2c 0b 39 ae 0f 1e 40 cc 96 f6 02 42
+press decoder-clear-steps
+tick 100
+focus decoder-input:area
+select-all
+type The quick brown fox jumps over the lazy dog
+press decoder-add-step
+tick 100
+press decoder-add-step:list:38
+tick 100
+focus decoder-step-secret-0:input
+type key
+tick 100
+settle
+expect decoder-output-text text contains b4 2a f0 90 57 ba c1 e2 d4 17 08 e4 8a 90 2e 09
+press decoder-clear-steps
+tick 100
+focus decoder-input:area
+select-all
+type hello
+press decoder-add-step
+tick 100
+press decoder-add-step:list:39
+tick 100
+focus decoder-step-key-0:input
+type 000102030405060708090a0b0c0d0e0f
+tick 100
+settle
+expect decoder-output-text text contains 5d 87 49 e2 af 75 31 b2 bf 66 61 e9 e5 da f0 12
+press decoder-add-step
+tick 100
+press decoder-add-step:list:40
+tick 100
+focus decoder-step-key-1:input
+type 000102030405060708090a0b0c0d0e0f
+tick 100
+settle
+expect decoder-output-text text = hello
+press decoder-clear-steps
+tick 100
+focus decoder-input:area
+select-all
+type hello
+press decoder-add-step
+tick 100
+press decoder-add-step:list:41
+tick 100
+focus decoder-step-key-0:input
+type 000102030405060708090a0b0c0d0e0f
+tick 100
+focus decoder-step-iv-0:input
+type 000102030405060708090a0b0c0d0e0f
+tick 100
+settle
+expect decoder-output-text text contains 1d fe 83 6d f7 0e 89 31 0a 97 0a 31 fa 33 51 fd
+press decoder-add-step
+tick 100
+press decoder-add-step:list:42
+tick 100
+focus decoder-step-key-1:input
+type 000102030405060708090a0b0c0d0e0f
+tick 100
+focus decoder-step-iv-1:input
+type 000102030405060708090a0b0c0d0e0f
+tick 100
+settle
+expect decoder-output-text text = hello
+press decoder-clear-steps
+tick 100
+focus decoder-input:area
+select-all
+type hello
+press decoder-add-step
+tick 100
+press decoder-add-step:list:43
+tick 100
+focus decoder-step-key-0:input
+type 000102030405060708090a0b0c0d0e0f
+tick 100
+focus decoder-step-iv-0:input
+type 000102030405060708090a0b
+tick 100
+press decoder-add-step
+tick 100
+press decoder-add-step:list:44
+tick 100
+focus decoder-step-key-1:input
+type 000102030405060708090a0b0c0d0e0f
+tick 100
+focus decoder-step-iv-1:input
+type 000102030405060708090a0b
+tick 100
+settle
+expect decoder-output-text text = hello

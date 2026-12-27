@@ -80,8 +80,14 @@ pub fn export_csv(app: &mut App) {
     app.spawn(
         host.save_export(format!("logger-{}.csv", now_ms()), csv),
         |app, _, result| match result {
-            Ok(path) => app.toast(Tone::Neutral, format!("Saved CSV to {path}.")),
-            Err(e) => app.toast(Tone::Danger, format!("CSV export failed: {e}")),
+            Ok(path) => app.toast(
+                Tone::Neutral,
+                app.format("logger.csv_saved", &[("path", &path)]),
+            ),
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format("logger.csv_failed", &[("error", &e)]),
+            ),
         },
     );
 }

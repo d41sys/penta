@@ -39,7 +39,7 @@ impl Writer {
             host.privacy_write(key, json, seq, Arc::clone(&self.done)),
             |app, _, result| {
                 if let Err(e) = result {
-                    app.toast(Tone::Danger, format!("Privacy: could not save: {e}"));
+                    app.toast(Tone::Danger, app.format("privacy.not_saved", &[("e", &e)]));
                 }
             },
         );

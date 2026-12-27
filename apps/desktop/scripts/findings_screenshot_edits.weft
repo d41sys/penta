@@ -47,7 +47,7 @@ expect findings-shot-canvas h = 2400
 wheel 650 950 0 -2040
 tick 400
 settle
-drag 497 932 697 972
+drag 337 1038 537 1078
 tick 500
 settle
 expect findings-shot-mask-1 label = Mask 2 of 2: 200 by 40 at 40, 2200

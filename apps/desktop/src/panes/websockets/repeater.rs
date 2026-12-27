@@ -165,7 +165,7 @@ fn connect(app: &mut App) {
     }
     let url = s.url.trim().to_string();
     if url.is_empty() {
-        app.toast(Tone::Warning, "Enter a ws:// or wss:// target URL first.");
+        app.toast(Tone::Warning, app.text("websockets.rep.need_url"));
         return;
     }
     let headers = match parse_header_lines(&s.headers) {
@@ -195,7 +195,10 @@ fn connect(app: &mut App) {
                     app.websockets.repeater.frames.clear();
                     app.toast(
                         Tone::Success,
-                        format!("Connected WS Repeater #{conn_id} (HTTP {status})."),
+                        app.format(
+                            "websockets.rep.connected",
+                            &[("id", &conn_id), ("status", &status)],
+                        ),
                     );
                     refresh_frames(app);
                 }
@@ -228,7 +231,10 @@ fn disconnect(app: &mut App) {
             {
                 app.websockets.repeater.connected = false;
             }
-            app.toast(Tone::Neutral, format!("Closed WS Repeater #{conn_id}."));
+            app.toast(
+                Tone::Neutral,
+                app.format("websockets.rep.closed_toast", &[("id", &conn_id)]),
+            );
             refresh_frames(app);
         },
     );
@@ -238,7 +244,7 @@ fn send_frame(app: &mut App) {
     let Some(host) = app.host.clone() else { return };
     let s = &app.websockets.repeater;
     let Some(conn_id) = s.session.as_ref().map(|x| x.connection_id) else {
-        app.toast(Tone::Warning, "Connect to a WebSocket endpoint first.");
+        app.toast(Tone::Warning, app.text("websockets.rep.need_session"));
         return;
     };
     let opcode = s.opcode;
@@ -278,27 +284,22 @@ fn switch_composer_mode(app: &mut App, next: PayloadViewMode) {
                 s.message = text;
                 s.payload_mode = PayloadViewMode::Text;
             } else {
-                app.toast(Tone::Warning, "Hex bytes are not valid UTF-8 text.");
+                app.toast(Tone::Warning, app.text("websockets.rep.not_utf8"));
             }
         }
     }
 }
 
-fn log_cols(ink: &grid::Ink, size: Size) -> Vec<(&'static str, W)> {
-    if size == Size::Compact {
-        return vec![
-            ("Dir", fit(ink, 0, "Dir")),
-            ("Type", fit(ink, 1, "binary")),
-            ("Payload", W::Share(1.0)),
-        ];
+fn log_cols<'a>(cx: &'a Cx, ink: &grid::Ink, size: Size) -> Vec<(&'a str, W)> {
+    let dir = cx.text("websockets.col.dir");
+    let kind = cx.text("ui.type");
+    let mut out = vec![(dir, fit(ink, 0, dir)), (kind, fit(ink, 1, "binary"))];
+    if size != Size::Compact {
+        out.push((cx.text("websockets.col.length"), fit(ink, 2, "999.9 KB")));
+        out.push((cx.text("ui.time"), fit(ink, 3, "00:00:00.000")));
     }
-    vec![
-        ("Dir", fit(ink, 0, "Dir")),
-        ("Type", fit(ink, 1, "binary")),
-        ("Length", fit(ink, 2, "999.9 KB")),
-        ("Time", fit(ink, 3, "00:00:00.000")),
-        ("Payload", W::Share(1.0)),
-    ]
+    out.push(("Payload", W::Share(1.0)));
+    out
 }
 
 fn log_row(app: &App, cx: &Cx, i: usize, size: Size) -> El<App> {
@@ -310,7 +311,7 @@ fn log_row(app: &App, cx: &Cx, i: usize, size: Size) -> El<App> {
         return el();
     };
     let id = f.id;
-    let cols = log_cols(&ink, size);
+    let cols = log_cols(cx, &ink, size);
     let dir_el = data(&ink, direction_arrow(&f.direction), ink.strong)
         .tooltip(direction_label(&f.direction));
     let preview = format_frame_preview(&f.payload_preview, 100);
@@ -341,8 +342,11 @@ fn log_row(app: &App, cx: &Cx, i: usize, size: Size) -> El<App> {
     };
     row_of(format!("websockets-rep-frame-{id}"), &ink, false, cells)
         .on_press(move |s: &mut App| history::show_frame(s, conn_id, id))
-        .tooltip("Show this frame in the tables")
+        .tooltip(cx.text("websockets.rep.show_frame"))
 }
+
+/// The least composer width the opcode segments fit in.
+const OPCODES_W: f32 = 400.0;
 
 /// The composer width that keeps the opcode and the encoding on one line.
 const COMPOSER_ONE_LINE: f32 = 420.0;
@@ -364,8 +368,12 @@ fn composer_panel(app: &App, cx: &Cx, size: Size, room: f32) -> El<App> {
         .unwrap_or(0);
     let opcode_seg = ui::segmented(
         "websockets-rep-opcode",
-        "Frame opcode",
-        COMPOSER_OPCODES.iter().map(|(_, l)| *l),
+        cx.text("websockets.rep.opcode"),
+        COMPOSER_OPCODES.iter().map(|&(op, l)| match op {
+            WsOpcode::Text => cx.text("websockets.text"),
+            WsOpcode::Binary => cx.text("websockets.binary"),
+            _ => l,
+        }),
     )
     .selected(Some(op_idx))
     .on_select(|app: &mut App, _, i| {
@@ -374,56 +382,58 @@ fn composer_panel(app: &App, cx: &Cx, size: Size, room: f32) -> El<App> {
             app.websockets.repeater.opcode = *op;
         }
     })
-    .fold(size, s.opcode_open, |app: &mut App, open| {
-        app.websockets.repeater.opcode_open = open;
-    })
+    .fold(
+        // Its five words do not fit beside "Type" in a narrow composer.
+        if room < OPCODES_W {
+            Size::Compact
+        } else {
+            size
+        },
+        s.opcode_open,
+        |app: &mut App, open| {
+            app.websockets.repeater.opcode_open = open;
+        },
+    )
     .build(cx);
 
     let mode_idx = usize::from(s.payload_mode == PayloadViewMode::Hex);
-    let mode_seg = ui::segmented("websockets-rep-mode", "Payload encoding", ["Text", "Hex"])
-        .selected(Some(mode_idx))
-        .on_select(|app: &mut App, _, i| {
-            app.websockets.repeater.payload_mode_open = false;
-            switch_composer_mode(
-                app,
-                if i == 1 {
-                    PayloadViewMode::Hex
-                } else {
-                    PayloadViewMode::Text
-                },
-            );
-        })
-        .fold(size, s.payload_mode_open, |app: &mut App, open| {
-            app.websockets.repeater.payload_mode_open = open;
-        })
-        .build(cx);
+    let mode_seg = ui::segmented(
+        "websockets-rep-mode",
+        cx.text("websockets.rep.encoding_label"),
+        [cx.text("websockets.text"), "Hex"],
+    )
+    .selected(Some(mode_idx))
+    .on_select(|app: &mut App, _, i| {
+        app.websockets.repeater.payload_mode_open = false;
+        switch_composer_mode(
+            app,
+            if i == 1 {
+                PayloadViewMode::Hex
+            } else {
+                PayloadViewMode::Text
+            },
+        );
+    })
+    .fold(size, s.payload_mode_open, |app: &mut App, open| {
+        app.websockets.repeater.payload_mode_open = open;
+    })
+    .build(cx);
 
     let headers_label = match s.source_connection_id {
-        Some(id) => format!("Handshake headers, from connection #{id}"),
-        None => "Handshake headers".to_string(),
+        Some(id) => cx.format("websockets.rep.headers_from", &[("id", &id)]),
+        None => cx.text("websockets.rep.headers").to_string(),
     };
 
-    let mut out = col()
-        .w_full()
-        .pad_xy(tk.inset, tk.block)
-        .gap(tk.block)
-        .child(form::field(
-            cx,
-            "websockets-rep-headers-field",
-            &headers_label,
-            ui::text_area(
-                "websockets-rep-headers",
-                "Handshake headers",
-                s.headers.clone(),
-            )
-            .placeholder("Origin: https://app.example\nCookie: sid=...")
-            .min_height(tk.control_h * 3.0)
-            .on_change(|app: &mut App, _, v| app.websockets.repeater.headers = v)
-            .build(cx),
-        ));
-    if let Some(err) = header_err {
-        out = out.child(note(cx, "websockets-rep-hdr-err", err, t.colors.danger));
-    }
+    let mut out = col().w_full().pad_xy(tk.inset, tk.block).gap(tk.block);
+    let labelled = |words: &str, control: El<App>| {
+        row()
+            .gap(tk.gap)
+            .align(Align::Center)
+            .child(ui::text::label(t, words.to_string()).color(t.colors.text_muted))
+            .child(control)
+    };
+    let opcode_seg = labelled(cx.text("ui.type"), opcode_seg);
+    let mode_seg = labelled(cx.text("websockets.rep.encoding"), mode_seg);
     out = out
         .child(if size != Size::Compact && room < COMPOSER_ONE_LINE {
             col()
@@ -443,16 +453,20 @@ fn composer_panel(app: &App, cx: &Cx, size: Size, room: f32) -> El<App> {
         .child(form::field(
             cx,
             "websockets-rep-payload-field",
-            "Frame payload",
-            ui::text_area("websockets-rep-payload", "Frame payload", s.message.clone())
-                .placeholder(if s.payload_mode == PayloadViewMode::Hex {
-                    "48 65 6c 6c 6f"
-                } else {
-                    "{\"type\":\"ping\"}"
-                })
-                .min_height(tk.control_h * 4.0)
-                .on_change(|app: &mut App, _, v| app.websockets.repeater.message = v)
-                .build(cx),
+            cx.text("websockets.rep.payload"),
+            ui::text_area(
+                "websockets-rep-payload",
+                cx.text("websockets.rep.payload"),
+                s.message.clone(),
+            )
+            .placeholder(if s.payload_mode == PayloadViewMode::Hex {
+                "48 65 6c 6c 6f"
+            } else {
+                "{\"type\":\"ping\"}"
+            })
+            .min_height(tk.control_h * 4.0)
+            .on_change(|app: &mut App, _, v| app.websockets.repeater.message = v)
+            .build(cx),
         ));
     if let Some(err) = &hex_err {
         out = out.child(note(
@@ -462,17 +476,39 @@ fn composer_panel(app: &App, cx: &Cx, size: Size, room: f32) -> El<App> {
             t.colors.danger,
         ));
     }
+    out = out.child(form::field(
+        cx,
+        "websockets-rep-headers-field",
+        &headers_label,
+        ui::text_area(
+            "websockets-rep-headers",
+            cx.text("websockets.rep.headers"),
+            s.headers.clone(),
+        )
+        .placeholder("Origin: https://app.example\nCookie: sid=...")
+        .min_height(tk.control_h * 3.0)
+        .on_change(|app: &mut App, _, v| app.websockets.repeater.headers = v)
+        .build(cx),
+    ));
+    if let Some(err) = header_err {
+        out = out.child(note(cx, "websockets-rep-hdr-err", err, t.colors.danger));
+    }
     out = out.child(
         row().w_full().align(Align::Center).child(
-            ui::button(cx, "websockets-rep-send", "Send frame", Kind::Primary)
-                .disabled(!s.connected || hex_err.is_some())
-                .on_press(|app: &mut App, _| send_frame(app))
-                .build(cx)
-                .tooltip(if s.connected {
-                    "Send this frame on the session"
-                } else {
-                    "Connect first"
-                }),
+            ui::button(
+                cx,
+                "websockets-rep-send",
+                cx.text("websockets.rep.send"),
+                Kind::Primary,
+            )
+            .disabled(!s.connected || hex_err.is_some())
+            .on_press(|app: &mut App, _| send_frame(app))
+            .build(cx)
+            .tooltip(cx.text(if s.connected {
+                "websockets.rep.send_tip"
+            } else {
+                "websockets.rep.connect_first"
+            })),
         ),
     );
     col()
@@ -490,8 +526,8 @@ fn log_panel(app: &App, cx: &Cx, size: Size) -> El<App> {
     if s.frames.is_empty() {
         return empty(
             "websockets-rep-log-empty",
-            "No frames exchanged",
-            "Connect, then send a frame: the session's frames are listed here.",
+            cx.text("websockets.rep.log_empty"),
+            cx.text("websockets.rep.log_empty_body"),
             cx,
             None,
         );
@@ -504,7 +540,8 @@ fn log_panel(app: &App, cx: &Cx, size: Size) -> El<App> {
         .child(head(
             "websockets-rep-table-head",
             &ink,
-            &log_cols(&ink, size),
+            &log_cols(cx, &ink, size),
+            (size != Size::Compact).then_some(2),
         ))
         .child(
             col()
@@ -532,7 +569,12 @@ pub fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
     let s = &app.websockets.repeater;
 
     let headers_valid = parse_header_lines(&s.headers).is_ok();
-    let connect_label = if s.connected { "Reconnect" } else { "Connect" };
+    let connect_label = cx.text(if s.connected {
+        "websockets.rep.reconnect"
+    } else {
+        "websockets.rep.connect"
+    });
+    let disconnect_label = cx.text("websockets.rep.disconnect");
     let connect_btn = ui::button(
         cx,
         "websockets-rep-connect",
@@ -548,17 +590,23 @@ pub fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
     .build(cx);
     let status_text = s.session.as_ref().map(|sess| {
         if s.connected {
-            format!(
-                "#{} open, HTTP {}",
-                sess.connection_id, sess.handshake_status
+            cx.format(
+                "websockets.rep.status_open",
+                &[
+                    ("id", &sess.connection_id),
+                    ("status", &sess.handshake_status),
+                ],
             )
         } else {
-            format!("#{} closed", sess.connection_id)
+            cx.format(
+                "websockets.rep.status_closed",
+                &[("id", &sess.connection_id)],
+            )
         }
     });
     let used = crate::panes::intercept::table::control_w(t, connect_label, false)
         + if s.connected {
-            crate::panes::intercept::table::control_w(t, "Disconnect", false) + tk.gap
+            crate::panes::intercept::table::control_w(t, disconnect_label, false) + tk.gap
         } else {
             0.0
         }
@@ -574,22 +622,32 @@ pub fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         .gap(tk.gap)
         .align(Align::Center)
         .child(
-            ui::field(cx, "websockets-rep-url", "WebSocket URL", s.url.clone())
-                .placeholder("wss://target.example/ws")
-                .on_change(|app: &mut App, _, v| app.websockets.repeater.url = v)
-                .on_submit(|app: &mut App, _| connect(app))
-                .build(cx)
-                .w(url_w)
-                .shrink(1.0)
-                .min_w(0.0),
+            ui::field(
+                cx,
+                "websockets-rep-url",
+                cx.text("websockets.rep.url"),
+                s.url.clone(),
+            )
+            .placeholder("wss://target.example/ws")
+            .on_change(|app: &mut App, _, v| app.websockets.repeater.url = v)
+            .on_submit(|app: &mut App, _| connect(app))
+            .build(cx)
+            .w(url_w)
+            .shrink(1.0)
+            .min_w(0.0),
         )
         .child(connect_btn.shrink(0.0));
     if s.connected {
         target = target.child(
-            ui::button(cx, "websockets-rep-disconnect", "Disconnect", Kind::Danger)
-                .on_press(|app: &mut App, _| disconnect(app))
-                .build(cx)
-                .shrink(0.0),
+            ui::button(
+                cx,
+                "websockets-rep-disconnect",
+                disconnect_label,
+                Kind::Danger,
+            )
+            .on_press(|app: &mut App, _| disconnect(app))
+            .build(cx)
+            .shrink(0.0),
         );
     }
     if let Some(st) = status_text {
@@ -608,10 +666,10 @@ pub fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
     // The composer beside the session's frames (over them in a compact pane), the divider
     // moving the share.
     let compact = size == Size::Compact;
-    let height = (app.below_toolbar(cx, Pane::WebSockets) - tk.control_h - 2.0 * tk.gap).max(0.0);
+    let height = (app.body_box(cx, Pane::WebSockets).1 - tk.control_h - 2.0 * tk.gap).max(0.0);
     let split = ui::split(
         "websockets-rep-split",
-        "Resize the composer and the frames",
+        cx.text("websockets.rep.split"),
         &s.split,
         (width, height),
     )

@@ -305,13 +305,18 @@ fn covering(policy: &ScopePolicy, host: &str) -> String {
         .rules()
         .iter()
         .find(|r| r.spec().kind == ScopeRuleKind::Include && alone(Vec::new(), vec![(*r).clone()]))
-        .map_or_else(|| "a scope rule".to_string(), |r| r.spec().host.clone())
+        .map_or_else(|| A_RULE.to_string(), |r| r.spec().host.clone())
 }
+
+/// [`ScopeItem`]'s words for a rule it cannot name and for the deny list; the menu says them in
+/// the window's language.
+const A_RULE: &str = "a scope rule";
+const DENY_LIST: &str = "the deny list";
 
 /// What keeps `host` out of `policy` even with the host on the allow list.
 fn excluding(policy: &ScopePolicy, host: &str) -> String {
     if policy.denies(host) {
-        return "the deny list".to_string();
+        return DENY_LIST.to_string();
     }
     policy
         .rules()
@@ -322,10 +327,7 @@ fn excluding(policy: &ScopePolicy, host: &str) -> String {
                     .with_rules(vec![(*r).clone()])
                     .in_scope(host)
         })
-        .map_or_else(
-            || "a scope rule".to_string(),
-            |r| format!("rule {}", r.spec().host),
-        )
+        .map_or_else(|| A_RULE.to_string(), |r| format!("rule {}", r.spec().host))
 }
 
 /// The scope entry for `host` under the workspace's `policy` (`None` without a workspace, or
@@ -370,14 +372,21 @@ pub fn scope_option(app: &App, host: &str) -> Option<MenuOption<App>> {
     let item = scope_item(Some(&policy), host)?;
     let name = host.to_string();
     let option = match item {
-        ScopeItem::Add => MenuOption::new("Add host to scope")
+        ScopeItem::Add => MenuOption::new(app.text("message.scope.add"))
             .on_press(move |s: &mut App, _| change_scope(s, name.clone(), true)),
-        ScopeItem::Remove => MenuOption::new("Remove host from scope")
+        ScopeItem::Remove => MenuOption::new(app.text("message.scope.remove"))
             .on_press(move |s: &mut App, _| change_scope(s, name.clone(), false)),
-        ScopeItem::ByRule(rule) => MenuOption::new(format!("In scope by {rule}, edit scope…"))
-            .on_press(|s: &mut App, act| settings::open_section(s, act, settings::Section::Scope)),
-        ScopeItem::Excluded(by) => MenuOption::new(format!("Kept out by {by}, edit scope…"))
-            .on_press(|s: &mut App, act| settings::open_section(s, act, settings::Section::Scope)),
+        ScopeItem::ByRule(rule) => MenuOption::new(match rule.as_str() {
+            A_RULE => app.text("message.scope.in_by_a_rule"),
+            _ => app.format("message.scope.in_by", &[("rule", &rule)]),
+        })
+        .on_press(|s: &mut App, act| settings::open_section(s, act, settings::Section::Scope)),
+        ScopeItem::Excluded(by) => MenuOption::new(match (by.as_str(), by.strip_prefix("rule ")) {
+            (DENY_LIST, _) => app.text("message.scope.out_by_deny_list"),
+            (_, Some(host)) => app.format("message.scope.out_by_rule", &[("host", &host)]),
+            _ => app.text("message.scope.out_by_a_rule"),
+        })
+        .on_press(|s: &mut App, act| settings::open_section(s, act, settings::Section::Scope)),
     };
     Some(option.icon(Builtin::Target))
 }
@@ -399,9 +408,18 @@ fn change_scope(app: &mut App, name: String, add: bool) {
             scope.allow_loopback_lab(),
         );
         app.spawn(save, move |app, _, result| match result {
-            Ok(()) if add => app.toast(Tone::Success, format!("{name} added to scope")),
-            Ok(()) => app.toast(Tone::Success, format!("{name} removed from scope")),
-            Err(e) => app.toast(Tone::Danger, format!("Scope not saved: {e}")),
+            Ok(()) if add => {
+                let said = app.format("message.scope.added", &[("host", &name)]);
+                app.toast(Tone::Success, said);
+            }
+            Ok(()) => {
+                let said = app.format("message.scope.removed", &[("host", &name)]);
+                app.toast(Tone::Success, said);
+            }
+            Err(e) => {
+                let said = app.format("message.scope.not_saved", &[("error", &e)]);
+                app.toast(Tone::Danger, said);
+            }
         });
     });
 }
@@ -423,7 +441,10 @@ fn with_read(
         host.traffic_detail(id),
         move |app, act, result| match result {
             Ok(d) => then(app, act, &Message::from_detail(&d, &source)),
-            Err(e) => app.toast(Tone::Danger, format!("Could not read #{id}: {e}")),
+            Err(e) => {
+                let said = app.format("message.not_read", &[("id", &id), ("error", &e)]);
+                app.toast(Tone::Danger, said);
+            }
         },
     );
 }
@@ -536,7 +557,10 @@ fn annotate_color(app: &mut App, ids: Vec<i64>, color: &'static str) {
             Ok(()) => {
                 history::annotated(app, &what);
             }
-            Err(e) => app.toast(Tone::Danger, format!("Highlight not saved: {e}")),
+            Err(e) => {
+                let said = app.format("message.highlight_not_saved", &[("error", &e)]);
+                app.toast(Tone::Danger, said);
+            }
         },
     );
 }
@@ -592,11 +616,11 @@ pub fn menu(app: &App, _cx: &Cx, msg: &Message, kind: MenuKind) -> Vec<MenuOptio
     }
     items.push(MenuOption::separator());
     items.push(
-        MenuOption::new("Send to")
+        MenuOption::new(app.text("message.send_to"))
             .icon(Builtin::Send)
-            .submenu(send_to(&msg)),
+            .submenu(send_to(app, &msg)),
     );
-    items.push(MenuOption::new("Engagement tools").submenu(engagement(&msg)));
+    items.push(MenuOption::new(app.text("message.engagement")).submenu(engagement(app, &msg)));
     let MenuKind {
         highlight,
         note,
@@ -615,20 +639,22 @@ pub fn menu(app: &App, _cx: &Cx, msg: &Message, kind: MenuKind) -> Vec<MenuOptio
         notes.push(MenuOption::separator());
     }
     let for_issue = Rc::clone(&msg);
-    notes.push(
-        MenuOption::new("Record an issue…").on_press(move |s: &mut App, act| {
+    notes.push(MenuOption::new(app.text("message.record_issue")).on_press(
+        move |s: &mut App, act| {
             with_read(s, act, &for_issue, findings::record_issue);
-        }),
-    );
+        },
+    ));
     items.push(MenuOption::separator());
-    items.push(MenuOption::new("Annotate").submenu(notes));
+    items.push(MenuOption::new(app.text("message.annotate")).submenu(notes));
     if let Some((paint, current)) = highlight {
-        items.push(MenuOption::new("Highlight").submenu(colors(paint, &current)));
+        items.push(
+            MenuOption::new(app.text("message.highlight")).submenu(colors(app, paint, &current)),
+        );
     }
     items.push(
-        MenuOption::new("Copy")
+        MenuOption::new(app.text("ui.copy"))
             .icon(Builtin::Copy)
-            .submenu(copies(&msg)),
+            .submenu(copies(app, &msg)),
     );
     let entries = extra.len() + usize::from(delete.is_some());
     let mut own = extra;
@@ -658,24 +684,24 @@ pub fn menu(app: &App, _cx: &Cx, msg: &Message, kind: MenuKind) -> Vec<MenuOptio
 /// an active scan (the audit checks against the request), each a task in Scans; the CSRF and
 /// clickjacking PoCs; Find references, comments and scripts; then the response and the
 /// request in the testing browser.
-fn engagement(msg: &Rc<Message>) -> Vec<MenuOption<App>> {
+fn engagement(app: &App, msg: &Rc<Message>) -> Vec<MenuOption<App>> {
     let has_response = msg.response.is_some() || !msg.is_read();
-    let scan = |label: &str, active: bool| {
+    let scan = |key: &str, active: bool| {
         let msg = Rc::clone(msg);
-        MenuOption::new(label)
+        MenuOption::new(app.text(key))
             .on_press(move |s: &mut App, act| scans::scan_message(s, act, &msg, active))
     };
-    let poc_item = |label: &str, tab: PocTab| {
+    let poc_item = |key: &str, tab: PocTab| {
         let msg = Rc::clone(msg);
-        MenuOption::new(label).on_press(move |s: &mut App, act| {
+        MenuOption::new(app.text(key)).on_press(move |s: &mut App, act| {
             with_read(s, act, &msg, move |s, act, m| {
                 poc::receive_on(s, act, m, tab)
             });
         })
     };
-    let find = |label: &str, what: Find| {
+    let find = |key: &str, what: Find| {
         let msg = Rc::clone(msg);
-        MenuOption::new(label)
+        MenuOption::new(app.text(key))
             .disabled(what != Find::References && !has_response)
             .on_press(move |s: &mut App, act| find_in(s, act, &msg, what))
     };
@@ -683,38 +709,43 @@ fn engagement(msg: &Rc<Message>) -> Vec<MenuOption<App>> {
     let url = msg.url.clone();
     let method = msg.method.clone();
     vec![
-        scan("Passive scan this message", false),
-        scan("Active scan this message", true),
+        scan("message.passive_scan", false),
+        scan("message.active_scan", true),
         MenuOption::separator(),
-        poc_item("Generate CSRF PoC", PocTab::Csrf),
-        poc_item("Generate clickjacking PoC", PocTab::Clickjack),
+        poc_item("message.csrf_poc", PocTab::Csrf),
+        poc_item("message.clickjack_poc", PocTab::Clickjack),
         MenuOption::separator(),
-        find("Find references", Find::References),
-        find("Find comments", Find::Comments),
-        find("Find scripts", Find::Scripts),
+        find("message.find.references", Find::References),
+        find("message.find.comments", Find::Comments),
+        find("message.find.scripts", Find::Scripts),
         MenuOption::separator(),
-        MenuOption::new("Open response in browser")
+        MenuOption::new(app.text("message.open_response"))
             .disabled(!has_response)
             .on_press(move |s: &mut App, act| {
                 with_read(s, act, &for_show, |s, _, m| show_response(s, m));
             }),
-        MenuOption::new("Request in browser")
+        MenuOption::new(app.text("message.request_in_browser"))
             .on_press(move |s: &mut App, _| request_in_browser(s, &method, &url)),
     ]
 }
 
 /// Send to › Repeater, Intruder, Sequencer, Comparer (the request, and the response when there
 /// is one), Decoder, Organizer.
-fn send_to(msg: &Rc<Message>) -> Vec<MenuOption<App>> {
+fn send_to(app: &App, msg: &Rc<Message>) -> Vec<MenuOption<App>> {
     let mut items = vec![
         send_item("Repeater", msg, Pane::Repeater, Part::Request).hint(TO_REPEATER),
         send_item("Intruder", msg, Pane::Intruder, Part::Request).hint(TO_INTRUDER),
         send_item("Sequencer", msg, Pane::Sequencer, Part::Request),
-        send_item("Comparer (request)", msg, Pane::Comparer, Part::Request),
+        send_item(
+            &app.text("message.comparer_request"),
+            msg,
+            Pane::Comparer,
+            Part::Request,
+        ),
     ];
     if msg.response.is_some() || !msg.is_read() {
         items.push(send_item(
-            "Comparer (response)",
+            &app.text("message.comparer_response"),
             msg,
             Pane::Comparer,
             Part::Response,
@@ -727,20 +758,34 @@ fn send_to(msg: &Rc<Message>) -> Vec<MenuOption<App>> {
     items
 }
 
+/// The catalog key of a [`theme::HIGHLIGHTS`] name.
+pub(crate) fn highlight_key(name: &str) -> &'static str {
+    match name {
+        "red" => "message.colour.red",
+        "orange" => "message.colour.orange",
+        "yellow" => "message.colour.yellow",
+        "green" => "message.colour.green",
+        "cyan" => "message.colour.cyan",
+        "blue" => "message.colour.blue",
+        "magenta" => "message.colour.magenta",
+        _ => "message.colour.gray",
+    }
+}
+
 /// Highlight › the colours, the current one checked, then None.
-fn colors(paint: Paint, current: &str) -> Vec<MenuOption<App>> {
+fn colors(app: &App, paint: Paint, current: &str) -> Vec<MenuOption<App>> {
     let mut items: Vec<MenuOption<App>> = theme::HIGHLIGHTS
         .into_iter()
         .map(|name| {
             let paint = Rc::clone(&paint);
-            MenuOption::new(ui::text::capitalize(name))
+            MenuOption::new(app.text(highlight_key(name)))
                 .checked(current == name)
                 .on_press(move |s: &mut App, _| paint(s, name))
         })
         .collect();
     items.push(MenuOption::separator());
     items.push(
-        MenuOption::new("None")
+        MenuOption::new(app.text("ui.none"))
             .disabled(current.is_empty())
             .on_press(move |s: &mut App, _| paint(s, "")),
     );
@@ -749,18 +794,20 @@ fn colors(paint: Paint, current: &str) -> Vec<MenuOption<App>> {
 
 /// Copy › the URL, a curl command, code in each language (auth headers redacted), then the
 /// links the response holds.
-fn copies(msg: &Rc<Message>) -> Vec<MenuOption<App>> {
+fn copies(app: &App, msg: &Rc<Message>) -> Vec<MenuOption<App>> {
     let for_curl = Rc::clone(msg);
     let url = msg.url.clone();
     let mut items = vec![
         MenuOption::new("URL").on_press(move |s: &mut App, act| {
             act.copy(url.clone());
-            s.toast(Tone::Neutral, "URL copied");
+            let said = s.text("message.url_copied");
+            s.toast(Tone::Neutral, said);
         }),
-        MenuOption::new("curl command").on_press(move |s: &mut App, act| {
+        MenuOption::new(app.text("message.curl_command")).on_press(move |s: &mut App, act| {
             with_read(s, act, &for_curl, |s, act, m| {
                 act.copy(curl(m));
-                s.toast(Tone::Neutral, "curl command copied");
+                let said = s.text("message.curl_copied");
+                s.toast(Tone::Neutral, said);
             });
         }),
     ];
@@ -769,26 +816,27 @@ fn copies(msg: &Rc<Message>) -> Vec<MenuOption<App>> {
         MenuOption::new(name).on_press(move |s: &mut App, act| {
             with_read(s, act, &msg, move |s, act, m| {
                 act.copy(code(m, lang));
-                s.toast(
-                    Tone::Neutral,
-                    format!("Copied as {name}, auth headers redacted"),
-                );
+                let said = s.format("message.copied_as", &[("name", &name)]);
+                s.toast(Tone::Neutral, said);
             });
         })
     }));
     let for_links = Rc::clone(msg);
     items.push(MenuOption::separator());
     items.push(
-        MenuOption::new("Links in response")
+        MenuOption::new(app.text("message.links"))
             .disabled(msg.response.is_none() && msg.is_read())
             .on_press(move |s: &mut App, act| {
                 with_read(s, act, &for_links, |s, act, m| {
                     let links = linkfinder::links(response_body(m), &m.url);
                     if links.is_empty() {
-                        s.toast(Tone::Neutral, "The response holds no links");
+                        let said = s.text("message.no_links");
+                        s.toast(Tone::Neutral, said);
                     } else {
                         act.copy(links.join("\n"));
-                        s.toast(Tone::Neutral, format!("{} links copied", links.len()));
+                        let n = links.len();
+                        let said = s.plural("message.links_copied", n as f64, &[("count", &n)]);
+                        s.toast(Tone::Neutral, said);
                     }
                 });
             }),
@@ -828,27 +876,27 @@ enum Find {
 }
 
 impl Find {
-    const fn title(self) -> &'static str {
+    const fn title_key(self) -> &'static str {
         match self {
-            Find::References => "References",
-            Find::Comments => "Comments",
-            Find::Scripts => "Scripts",
+            Find::References => "message.find.references_title",
+            Find::Comments => "message.find.comments_title",
+            Find::Scripts => "message.find.scripts_title",
         }
     }
 
-    const fn columns(self) -> [&'static str; 2] {
+    const fn column_keys(self) -> [&'static str; 2] {
         match self {
-            Find::References => ["Request", "URL"],
-            Find::Comments => ["Kind", "Comment"],
-            Find::Scripts => ["Kind", "Script"],
+            Find::References => ["message.find.request", "message.find.url"],
+            Find::Comments => ["ui.kind", "message.find.comment"],
+            Find::Scripts => ["ui.kind", "message.find.script"],
         }
     }
 
-    const fn none(self) -> &'static str {
+    const fn none_key(self) -> &'static str {
         match self {
-            Find::References => "No recorded page links here",
-            Find::Comments => "The response has no comments",
-            Find::Scripts => "The response runs no scripts",
+            Find::References => "message.find.no_references",
+            Find::Comments => "message.find.no_comments",
+            Find::Scripts => "message.find.no_scripts",
         }
     }
 }
@@ -1003,38 +1051,63 @@ fn show_response(app: &mut App, msg: &Message) {
             async move {
                 tokio::task::spawn_blocking(move || stage_record(&store, &blobs, id, &url))
                     .await
-                    .map_err(|e| e.to_string())?
+                    .map_err(|e| NotStaged::Other(e.to_string()))?
             },
             |app, _, staged| open_staged(app, staged),
         );
         return;
     }
     let Some(resp) = msg.response.as_deref() else {
-        app.toast(Tone::Neutral, "The message has no response.");
+        let said = app.text("message.no_response");
+        app.toast(Tone::Neutral, said);
         return;
     };
     let (head, body) = proxy::show::split(resp);
     let staged = if is_text_type(&header_value(head, "content-type").unwrap_or_default()) {
-        proxy::show::stage(head, body, Some(&url)).map_err(|e| e.to_string())
+        proxy::show::stage(head, body, Some(&url)).map_err(|e| NotStaged::Other(e.to_string()))
     } else {
-        Err("Penta holds this response as text only, so it cannot show it as received. Open it from History, which keeps the bytes.".to_string())
+        Err(NotStaged::TextOnly)
     };
     open_staged(app, staged);
 }
 
-fn open_staged(app: &mut App, staged: Result<String, String>) {
+/// Why a response was not staged for the browser.
+#[derive(Debug)]
+enum NotStaged {
+    TextOnly,
+    Gone(i64),
+    NoBody,
+    Encoding(String, String),
+    Other(String),
+}
+
+fn open_staged(app: &mut App, staged: Result<String, NotStaged>) {
     let Some(host) = app.host.clone() else { return };
-    match staged {
-        Ok(link) => app.spawn(host.open_testing_browser_url(link), |app, _, result| {
-            if let Err(e) = result {
-                app.toast(
-                    Tone::Danger,
-                    format!("The testing browser did not open: {e}"),
-                );
-            }
-        }),
-        Err(e) => app.toast(Tone::Danger, format!("Not opened: {e}")),
-    }
+    let error = match staged {
+        Ok(link) => {
+            app.spawn(host.open_testing_browser_url(link), |app, _, result| {
+                if let Err(e) = result {
+                    browser_not_opened(app, &e.to_string());
+                }
+            });
+            return;
+        }
+        Err(NotStaged::TextOnly) => app.text("message.text_only"),
+        Err(NotStaged::Gone(id)) => app.format("message.exchange_gone", &[("id", &id)]),
+        Err(NotStaged::NoBody) => app.text("message.no_body"),
+        Err(NotStaged::Encoding(encoding, e)) => app.format(
+            "message.not_decoded",
+            &[("encoding", &encoding), ("error", &e)],
+        ),
+        Err(NotStaged::Other(e)) => e,
+    };
+    let said = app.format("message.not_opened", &[("error", &error)]);
+    app.toast(Tone::Danger, said);
+}
+
+fn browser_not_opened(app: &mut App, error: &str) {
+    let said = app.format("message.browser_not_opened", &[("error", &error)]);
+    app.toast(Tone::Danger, said);
 }
 
 /// Stage exchange `id`'s response from its stored bytes.
@@ -1043,21 +1116,22 @@ fn stage_record(
     blobs: &BlobStore,
     id: i64,
     url: &str,
-) -> Result<String, String> {
+) -> Result<String, NotStaged> {
+    let other = |e: String| NotStaged::Other(e);
     let record = store
         .get_traffic_by_id(id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("exchange #{id} is gone"))?;
+        .map_err(|e| other(e.to_string()))?
+        .ok_or(NotStaged::Gone(id))?;
     let hash = record
         .response_blob_hash
         .as_deref()
-        .ok_or("the exchange has no response body")?;
-    let raw = blobs.get(hash).map_err(|e| e.to_string())?;
+        .ok_or(NotStaged::NoBody)?;
+    let raw = blobs.get(hash).map_err(|e| other(e.to_string()))?;
     let headers = HeaderList::from_json(&record.response_headers_json).unwrap_or_default();
     let body = match headers.get_joined("content-encoding") {
         Some(enc) => {
             proxy::encoding::decode_http_body(Some(&enc), &raw, proxy::show::MAX_BYTES)
-                .map_err(|e| format!("the {enc} body could not be decoded: {e}"))?
+                .map_err(|e| NotStaged::Encoding(enc.to_string(), e.to_string()))?
                 .bytes
         }
         None => raw,
@@ -1067,7 +1141,7 @@ fn stage_record(
         "HTTP/1.1 {}\r\nContent-Type: {content_type}",
         record.status_code
     );
-    proxy::show::stage(&head, &body, Some(url)).map_err(|e| e.to_string())
+    proxy::show::stage(&head, &body, Some(url)).map_err(|e| other(e.to_string()))
 }
 
 /// The value of header `name` in a response head (status line, then header lines).
@@ -1112,19 +1186,13 @@ fn is_web_url(url: &str) -> bool {
 /// for another method the toast points to the CSRF PoC, which makes it from a page.
 fn request_in_browser(app: &mut App, method: &str, url: &str) {
     if !is_web_url(url) {
-        app.toast(
-            Tone::Neutral,
-            "Only an http or https URL opens in the browser.",
-        );
+        let said = app.text("message.only_web_url");
+        app.toast(Tone::Neutral, said);
         return;
     }
     if !method.eq_ignore_ascii_case("GET") {
-        app.toast(
-            Tone::Neutral,
-            format!(
-                "Only a GET opens in a browser. For this {method}, use Engagement tools › Generate CSRF PoC."
-            ),
-        );
+        let said = app.format("message.only_get", &[("method", &method)]);
+        app.toast(Tone::Neutral, said);
         return;
     }
     let Some(host) = app.host.clone() else { return };
@@ -1132,10 +1200,7 @@ fn request_in_browser(app: &mut App, method: &str, url: &str) {
         host.open_testing_browser_url(url.to_string()),
         |app, _, result| {
             if let Err(e) = result {
-                app.toast(
-                    Tone::Danger,
-                    format!("The testing browser did not open: {e}"),
-                );
+                browser_not_opened(app, &e.to_string());
             }
         },
     );
@@ -1153,10 +1218,10 @@ pub fn overlay(app: &App, cx: &Cx) -> Vec<El<App>> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let ink = grid::Ink::of(t);
-    let cols_titles = r.find.columns();
+    let cols_titles = r.find.column_keys();
     let cols = [
-        grid::Col::text(cols_titles[0], 140.0),
-        grid::Col::fill(cols_titles[1], 240.0),
+        grid::Col::text(cx.text(cols_titles[0]), 140.0),
+        grid::Col::fill(cx.text(cols_titles[1]), 240.0),
     ];
     let table = grid::Table::new(&ink, &cols);
     let what = r.find;
@@ -1165,7 +1230,7 @@ pub fn overlay(app: &App, cx: &Cx) -> Vec<El<App>> {
         Load::Loading => ui::loading_state(
             cx,
             "message-results-loading",
-            "Looking through the response",
+            cx.text("message.find.looking"),
         ),
         Load::Failed(e) => ui::error_state(cx, "message-results-error", e, move |s, act| {
             find_in(s, act, &retry_msg, what);
@@ -1173,11 +1238,11 @@ pub fn overlay(app: &App, cx: &Cx) -> Vec<El<App>> {
         Load::Ready(rows) if rows.is_empty() => ui::empty_state(
             cx,
             "message-results-empty",
-            what.none(),
-            Some(match what {
-                Find::References => "Only pages already in History are searched.",
-                _ => "Comments and scripts are read from the response body.",
-            }),
+            cx.text(what.none_key()),
+            Some(cx.text(match what {
+                Find::References => "message.find.history_only",
+                _ => "message.find.from_body",
+            })),
             None,
         ),
         Load::Ready(rows) => {
@@ -1187,7 +1252,15 @@ pub fn overlay(app: &App, cx: &Cx) -> Vec<El<App>> {
                     table.row(
                         false,
                         [
-                            Some(grid::words(&ink, a.clone(), t.colors.text_muted)),
+                            Some(grid::words(
+                                &ink,
+                                match a.as_str() {
+                                    "External" => cx.text("message.find.external").to_string(),
+                                    "Inline" => cx.text("message.find.inline").to_string(),
+                                    _ => a.clone(),
+                                },
+                                t.colors.text_muted,
+                            )),
                             Some(grid::mono(
                                 &ink,
                                 role::sanitize_display(b),
@@ -1215,19 +1288,28 @@ pub fn overlay(app: &App, cx: &Cx) -> Vec<El<App>> {
                 .join("\n");
             let n = rows.len();
             Some(
-                ui::button(cx, "message-results-copy", "Copy", ui::Kind::Quiet)
-                    .icon(Builtin::Copy)
-                    .on_press(move |s: &mut App, act| {
-                        act.copy(text.clone());
-                        s.toast(Tone::Neutral, format!("{n} rows copied"));
-                    })
-                    .build(cx),
+                ui::button(
+                    cx,
+                    "message-results-copy",
+                    cx.text("ui.copy"),
+                    ui::Kind::Quiet,
+                )
+                .icon(Builtin::Copy)
+                .on_press(move |s: &mut App, act| {
+                    act.copy(text.clone());
+                    let said = s.plural("message.rows_copied", n as f64, &[("count", &n)]);
+                    s.toast(Tone::Neutral, said);
+                })
+                .build(cx),
             )
         }
         _ => None,
     };
     let count = match &r.load {
-        Load::Ready(rows) => format!("{} found in {}", rows.len(), heading(&r.msg.url)),
+        Load::Ready(rows) => cx.format(
+            "message.find.found",
+            &[("n", &rows.len()), ("url", &heading(&r.msg.url))],
+        ),
         _ => heading(&r.msg.url),
     };
     let body = col()
@@ -1241,9 +1323,9 @@ pub fn overlay(app: &App, cx: &Cx) -> Vec<El<App>> {
         .child(col().w_full().h(RESULTS_H).min_h(0.0).child(region))
         .child(ui::dialog_footer(cx, copy.into_iter().collect()))
         .pad_xy(0.0, space::XS);
-    Dialog::new("message-results", what.title())
+    Dialog::new("message-results", cx.text(what.title_key()))
         .size(RESULTS_W)
-        .close_label("Close")
+        .close_label(cx.text("ui.close"))
         .child(body)
         .on_dismiss(|s: &mut App, _| s.message.results = None)
         .build(cx)

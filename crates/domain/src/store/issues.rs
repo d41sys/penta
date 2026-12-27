@@ -7,6 +7,7 @@ use std::fmt;
 use rusqlite::{TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
+use super::tries::{TryActor, end_deleted_finding, finding_stand, follow_finding};
 use super::trust::JsonRule;
 use super::{StoreError, WorkspaceStore, current_epoch_ms};
 use crate::{SlaPolicy, TrafficTool};
@@ -167,6 +168,21 @@ pub enum FindingLane {
     Refuted,
 }
 
+/// A finding's triage status in the words the app and the human-readable reports use; an empty
+/// or unknown status is new. Machine formats keep the stored value.
+#[must_use]
+pub fn triage_label(status: &str) -> &'static str {
+    match status.trim().to_ascii_lowercase().as_str() {
+        "confirmed" => "Confirmed",
+        "false_positive" => "False positive",
+        "fixed" => "Fixed",
+        "duplicate" => "Duplicate",
+        "ignored" => "Ignored",
+        "wont_fix" => "Won't fix",
+        _ => "New",
+    }
+}
+
 impl FindingLane {
     pub const ALL: [FindingLane; 3] = [
         FindingLane::Candidate,
@@ -188,7 +204,7 @@ impl FindingLane {
         match self {
             Self::Candidate => "Candidate",
             Self::Exploited => "Exploited",
-            Self::Refuted => "Refuted",
+            Self::Refuted => "Not exploitable",
         }
     }
 
@@ -245,7 +261,9 @@ impl WorkspaceStore {
         {
             let mut update = tx.prepare("UPDATE findings SET lane = ?2 WHERE id = ?1")?;
             for id in ids {
+                let before = finding_stand(&tx, id)?;
                 changed += update.execute(params![id, lane.as_str()])?;
+                follow_finding(&tx, id, &TryActor::Person, before)?;
             }
         }
         tx.commit()?;
@@ -345,7 +363,9 @@ impl WorkspaceStore {
                     updated_at_ms = excluded.updated_at_ms",
             )?;
             for id in ids {
+                let before = finding_stand(&tx, id)?;
                 changed += upsert.execute(params![id, state, now_ms])?;
+                follow_finding(&tx, id, &TryActor::Person, before)?;
             }
         }
         tx.commit()?;
@@ -364,6 +384,7 @@ impl WorkspaceStore {
         {
             let mut delete = tx.prepare("DELETE FROM findings WHERE id = ?1")?;
             for id in ids {
+                end_deleted_finding(&tx, id)?;
                 deleted += delete.execute(params![id])?;
             }
         }

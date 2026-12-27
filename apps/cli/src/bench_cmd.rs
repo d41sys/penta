@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use agent::{HttpLlmBackend, LlmProviderKind, ModelProfile};
+use agent::{HttpLlmBackend, LlmProviderKind, ModelGate, ModelProfile};
 use clap::{Args, ValueEnum};
 use domain::{WorkspaceLayout, WorkspaceStore};
 use policy::{NoiseProfile, ScopePolicy};
@@ -298,7 +298,9 @@ pub async fn run_suite(args: RunSuiteArgs) -> Result<(), String> {
         .api_key_env
         .as_deref()
         .and_then(|k| std::env::var(k).ok());
-    let backend = HttpLlmBackend::try_new(
+    // The run is kept in this workspace, so its switch holds for what is sent.
+    let gate = ModelGate::for_workspace(&open_store(&args.workspace)?, "bench", "");
+    let backend = HttpLlmBackend::new(
         ModelProfile {
             id: "bench".into(),
             provider: kind,
@@ -307,8 +309,8 @@ pub async fn run_suite(args: RunSuiteArgs) -> Result<(), String> {
             limits_override: None,
         },
         key,
-    )
-    .map_err(|e| e.to_string())?;
+        gate,
+    );
     let max_cost_usd = attempt_cap(args.max_cost_usd, args.input_usd, args.output_usd)?;
     let config = RunConfig {
         provider: format!("{:?}", args.provider),

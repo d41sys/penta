@@ -200,7 +200,7 @@ fn scopes(app: &App, pane: Pane) -> &'static [&'static str] {
         Pane::Intruder => match app.intruder.tab {
             intruder::Tab::Positions => &["shell.find.template"],
             intruder::Tab::Results => &["shell.find.request", "shell.find.response"],
-            intruder::Tab::Payloads | intruder::Tab::Settings => &[],
+            intruder::Tab::Settings => &[],
         },
         Pane::CodeReview if code_review::find_viewer(app) => &["shell.find.file"],
         Pane::Terminal => &["shell.find.output"],
@@ -525,6 +525,9 @@ fn input_size(tk: &Tokens) -> InputSize {
     }
 }
 
+/// The widest the find field gets.
+const QUERY_MAX_W: f32 = 480.0;
+
 /// The bar's height for `pane` this frame: 0 while it is closed for that pane. It reads no
 /// text: whether there is one, and the query's error, are enough.
 pub fn bar_height(app: &App, cx: &Cx, block: Block) -> f32 {
@@ -675,7 +678,9 @@ pub fn bar(app: &App, cx: &Cx, block: Block) -> Option<El<App>> {
         ))
         .build(cx)
         .grow(1.0)
-        .min_w(0.0);
+        .min_w(0.0)
+        // As wide as a long query needs; past that the bar's controls stay by it.
+        .max_w(QUERY_MAX_W);
 
     let count_words = match (st.replaced, total) {
         (Some(n), _) => cx.format("shell.find.replaced", &[("n", &n)]),

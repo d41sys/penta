@@ -24,6 +24,7 @@ mod general;
 mod hosts;
 mod keyboard;
 mod layout;
+mod local_only;
 mod logs;
 mod monitoring;
 mod network;
@@ -49,7 +50,100 @@ use crate::shell::browser::BrowserView;
 use crate::shell::host::ProxyPage;
 use crate::shell::icons;
 use settings_ui::page::{self, Group};
-use ui::{self, FadeScroll, Size, Tokens, space, text};
+use ui::{self, FadeScroll, Kind, Size, Tokens, space, text};
+
+/// A word another crate's enum says for one of its choices, in the window's language. A name
+/// that stays English in every language (a tool, a product) is its own.
+pub(super) fn word<'a>(cx: &'a Cx, english: &'a str) -> &'a str {
+    let key = match english {
+        "Right" => "settings.word.right",
+        "Below" => "settings.word.below",
+        "New tab" => "settings.word.new_tab",
+        "Auto" => "settings.word.auto",
+        "Separated" => "settings.word.separated",
+        "Minimal" => "settings.word.minimal",
+        "Flush" => "settings.word.flush",
+        "Workspace folder" => "settings.word.workspace_folder",
+        "Git branch" => "settings.word.git_branch",
+        "Memory usage" => "settings.word.memory_usage",
+        "Proxy state" => "settings.word.proxy_state",
+        "Active host" => "settings.word.active_host",
+        "Session name" => "settings.word.session_name",
+        "Frame stats" => "settings.word.frame_stats",
+        "Log alerts" => "settings.word.log_alerts",
+        "Display" => "settings.word.display",
+        "Errors" => "settings.word.errors",
+        "Warnings" => "settings.word.warnings",
+        "Info" => "settings.word.info",
+        "Block" => "settings.word.block",
+        "Bar" => "settings.word.bar",
+        "Underline" => "settings.word.underline",
+        "None" => "settings.word.none",
+        "Light" => "settings.word.light",
+        "Dark" => "settings.word.dark",
+        "Reduced" => "settings.word.reduced",
+        "Contrast" => "settings.word.contrast",
+        "Switch" => "settings.word.switch",
+        "Move here" => "settings.word.move_here",
+        "Ask" => "settings.word.ask",
+        "Allow" => "settings.word.allow",
+        "Deny" => "settings.word.deny",
+        "Split" => "settings.word.split",
+        "Replace" => "settings.word.replace",
+        "Local" => "settings.word.local",
+        "Remote" => "settings.word.remote",
+        "Disconnected" => "settings.word.disconnected",
+        "Connecting" => "settings.word.connecting",
+        "Connected" => "settings.word.connected",
+        "Reconnecting" => "settings.word.reconnecting",
+        "Failed" => "settings.word.failed",
+        "Default" => "settings.word.default",
+        "Prefix" => "settings.word.prefix",
+        "Off" => "settings.word.off",
+        "Left" => "settings.word.left",
+        "Both" => "settings.word.both",
+        "Passwords" => "settings.word.passwords",
+        "Always" => "settings.word.always",
+        "Global" => "settings.word.global",
+        "Editor" => "settings.word.editor",
+        "Reverse" => "settings.word.reverse",
+        "Find" => "settings.word.find",
+        "Modal" => "settings.word.modal",
+        "Window and palette" => "settings.word.window_and_palette",
+        "Tabs and splits" => "settings.word.tabs_and_splits",
+        "Proxy and web" => "settings.word.proxy_and_web",
+        "Reverse engineering" => "settings.word.reverse_engineering",
+        "Scrollback and find" => "settings.word.scrollback_and_find",
+        "Command palette" => "settings.word.command_palette",
+        "Command palette (outside text)" => "settings.word.command_palette_outside_text",
+        "Settings" => "settings.word.settings",
+        "Switch workspace" => "settings.word.switch_workspace",
+        "Show or hide files" => "settings.word.show_or_hide_files",
+        "Filter files" => "settings.word.filter_files",
+        "Quit Penta" => "settings.word.quit_penta",
+        "Close pane" => "settings.word.close_pane",
+        "Move pane left" => "settings.word.move_pane_left",
+        "Move pane right" => "settings.word.move_pane_right",
+        "Move pane up" => "settings.word.move_pane_up",
+        "Move pane down" => "settings.word.move_pane_down",
+        "Balance splits" => "settings.word.balance_splits",
+        "Forward held request" => "settings.word.forward_held_request",
+        "Drop held request" => "settings.word.drop_held_request",
+        "Findings" => "settings.word.findings",
+        "Attack graph" => "settings.word.attack_graph",
+        "Tools" => "settings.word.tools",
+        "Notes" => "settings.word.notes",
+        "Find and replace" => "settings.word.find_and_replace",
+        "Input" => "settings.word.input",
+        "Animation" => "settings.word.animation",
+        "Tick" => "settings.word.tick",
+        "Wake" => "settings.word.wake",
+        "Other" => "settings.word.other",
+        "OpenAI-compatible" => "settings.word.openai_compatible",
+        _ => return english,
+    };
+    cx.text(key)
+}
 
 /// Whether structured app logs are also appended to the workspace log file.
 pub fn logs_write_to_file(app: &App) -> bool {
@@ -86,8 +180,6 @@ pub fn active_host_label(app: &App) -> String {
 const PANEL_W: f32 = 1040.0;
 const PANEL_H: f32 = 720.0;
 const PANEL_MARGIN: f32 = 32.0;
-/// The nav down the panel's side.
-const NAV_W: f32 = 220.0;
 /// Below this width the nav folds into a select above the section.
 const FOLD_W: f32 = 640.0;
 /// The widest a section's rows run: past it a row's control is too far from its name to read
@@ -361,6 +453,8 @@ pub struct State {
     query: String,
     /// The section select of a folded nav.
     nav_open: bool,
+    /// The nav's share of the panel, as last dragged.
+    split: ui::SplitState,
     /// The listener and CA.
     proxy: Option<ProxyPage>,
     /// Why the proxy settings could not be read.
@@ -436,10 +530,16 @@ pub fn dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
         .size(panel_w)
         .initial_focus("settings-search:input")
         .on_dismiss(|s: &mut App, _| close(s))
-        .child(el().key("settings-body").w(w).h(h).child(frame(app, cx, w)))
+        .child(
+            el().key("settings-body")
+                .w(w)
+                .h(h)
+                .child(frame(app, cx, (w, h))),
+        )
         .build(cx)
         .into_iter()
         .chain(upstream::dialog(app, cx))
+        .chain(local_only::dialog(app, cx))
         .collect()
 }
 
@@ -542,29 +642,32 @@ fn change(app: &mut App, act: &mut Act, edit: impl FnOnce(&mut Appearance)) {
 
 // ---- The frame ----------------------------------------------------------------------------
 
-/// The section column's width class in a frame `w` wide, once the inset each side of the rows
-/// is taken off.
-fn section_size(w: f32, inset: f32) -> Size {
-    let room = if w < FOLD_W { w } else { w - NAV_W - 1.0 };
+/// The width class of a section column in `room`, once the inset each side of the rows is taken
+/// off.
+fn section_size(room: f32, inset: f32) -> Size {
     Size::of(room.min(PAGE_MAX_W + 2.0 * inset) - 2.0 * inset)
 }
 
 /// The settings file's place in the head: a press shows it in the file manager. Nothing when
 /// the settings are kept in memory only.
-fn file_button(app: &App, cx: &Cx) -> Option<El<App>> {
+fn file_button(app: &App, cx: &Cx, folded: bool) -> Option<El<App>> {
     let path = app.settings.path()?.to_path_buf();
-    Some(
-        ui::chrome_button(
-            "settings-file",
-            cx.text("settings.show_settings_json_your_settings"),
-            Builtin::File.icon(),
-        )
-        .on_press(move |s: &mut App, a: &mut Act| {
-            s.settings.ensure_on_disk();
-            a.reveal_in_file_manager(path.clone());
-        })
-        .build(cx),
-    )
+    let words = cx.text("settings.show_settings_json");
+    let open = move |s: &mut App, a: &mut Act| {
+        s.settings.ensure_on_disk();
+        a.reveal_in_file_manager(path.clone());
+    };
+    // In a narrow panel the room goes to the search.
+    Some(if folded {
+        ui::icon_button(cx, "settings-file", words, Builtin::File)
+            .on_press(open)
+            .build(cx)
+    } else {
+        ui::button(cx, "settings-file", words, Kind::Ghost)
+            .icon(Builtin::File.icon())
+            .on_press(open)
+            .build(cx)
+    })
 }
 
 /// Why the settings file does not read, above the section while it does not.
@@ -593,11 +696,21 @@ fn file_problem(app: &App, cx: &Cx) -> Option<El<App>> {
     )
 }
 
-/// The nav and the section, in a frame `w` wide.
-fn frame(app: &App, cx: &Cx, w: f32) -> El<App> {
+/// The nav and the section, in a frame of `area`.
+fn frame(app: &App, cx: &Cx, area: (f32, f32)) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let size = section_size(w, tk.inset);
+    let folded = area.0 < FOLD_W;
+    let split = (!folded).then(|| {
+        ui::master_detail(
+            "settings-split",
+            cx.text("settings.settings_sections"),
+            &app.scope.split,
+            area,
+        )
+    });
+    let room = split.as_ref().map_or(area.0, |s| s.layout().second.0);
+    let size = section_size(room, tk.inset);
     let found = results(app, cx, size);
     let section = if app.scope.searching() {
         shown_in(&found, app.scope.section)
@@ -605,7 +718,6 @@ fn frame(app: &App, cx: &Cx, w: f32) -> El<App> {
         Some(app.scope.section)
     };
     let counts: Vec<(Section, usize)> = found.iter().map(|(s, g)| (*s, page::count(g))).collect();
-    let folded = w < FOLD_W;
     // Folded, the section select stands where the title would, naming the same section.
     let lead = if folded {
         section_select(app, cx)
@@ -631,8 +743,9 @@ fn frame(app: &App, cx: &Cx, w: f32) -> El<App> {
         .gap(tk.gap)
         .align(Align::Center)
         .child(lead)
-        .child(el().grow(1.0))
-        .children(file_button(app, cx));
+        .children((!folded).then(|| el().grow(1.0)))
+        .children(folded.then(|| search(app, cx).grow(1.0).w(0.0).min_w(0.0)))
+        .children(file_button(app, cx, folded));
     let body = match section {
         Some(section) => {
             let groups = if app.scope.searching() {
@@ -662,7 +775,7 @@ fn frame(app: &App, cx: &Cx, w: f32) -> El<App> {
         .grow(1.0)
         .h(0.0)
         .min_h(0.0)
-        .fade_scroll_y(cx, "settings-scroll", ui::Surface::Well)
+        .fade_scroll_y(cx, "settings-scroll", ui::Surface::Island)
         .align(Align::Center)
         .pad_edges(Edges {
             top: 0.0,
@@ -677,11 +790,8 @@ fn frame(app: &App, cx: &Cx, w: f32) -> El<App> {
         .w(0.0)
         .min_w(0.0)
         .h_full()
-        // The page is a column of a readable width in the middle of the pane's room, in a
-        // well: the nav stands on the panel and the page is the dark step under it.
+        // The page is a column of a readable width in the middle of the detail's room.
         .align(Align::Center)
-        .radius(tk.radius.control)
-        .fill(ui::color::well(t))
         .child(head)
         .children(file_problem(app, cx))
         .child(scroll);
@@ -696,19 +806,22 @@ fn frame(app: &App, cx: &Cx, w: f32) -> El<App> {
         Section::ALL.to_vec()
     };
     let shown = section;
-    let frame = if folded {
-        col()
+    let frame = match split {
+        None => col()
             .key("settings-frame")
             .w_full()
             .h_full()
-            .child(content.w_full().h(0.0).grow(1.0))
-    } else {
-        row()
+            .child(content.w_full().h(0.0).grow(1.0)),
+        Some(split) => el()
             .key("settings-frame")
             .w_full()
             .h_full()
-            .child(nav(app, cx, &counts))
-            .child(content)
+            .child(split.build(
+                cx,
+                nav(app, cx, &counts),
+                content.w_full().h(0.0).grow(1.0),
+                |s: &mut App| &mut s.scope.split,
+            )),
     };
     frame.on_key(move |s: &mut App, ev: &KeyEvent| {
         if !ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || listed.is_empty() {
@@ -736,66 +849,33 @@ fn frame(app: &App, cx: &Cx, w: f32) -> El<App> {
 /// A row of the nav: an icon and a name, `trail` at its end.
 fn nav_row(
     cx: &Cx,
-    key: String,
     glyph: Icon,
-    name: &str,
+    section: Section,
     trail: Option<&str>,
     active: bool,
-    section: Section,
-) -> El<App> {
+) -> ui::RailRow<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let ink = if active {
-        t.colors.text_strong
-    } else {
-        t.colors.text_muted
-    };
-    let mut r = row()
-        .key(key)
-        .role(Role::Link)
-        .label(name)
-        .selected(active)
-        .focusable()
-        .focus_ring(t.colors.focus_ring)
-        .w_full()
-        .h(tk.control_h)
-        .pad_xy(space::SM, 0.0)
-        .radius(tk.radius.control)
-        .gap(space::SM)
-        .align(Align::Center)
-        .hover_fill(ui::color::hover(t))
-        .on_press(move |s: &mut App| select_section(s, section))
-        .child(icon(glyph).size(tk.icon).color(ink).el())
-        .child(
-            text::body(t, name)
-                .color(ink)
-                .tooltip(name)
-                .grow(1.0)
-                .min_w(0.0),
-        )
-        .children(trail.map(|words| text::caption(t, words).max_lines(1).shrink(0.0)));
-    if active {
-        r = r.fill(ui::color::selection(t));
+    let row = ui::rail_row(
+        format!("settings-nav-{}", section.id()),
+        cx.text(section.label()),
+    )
+    .lead(icon(glyph).size(tk.icon).color(t.colors.text_muted).el())
+    .selected(active)
+    .on_press(move |s: &mut App, _| select_section(s, section));
+    match trail {
+        Some(words) => row.trail(text::caption(t, words).max_lines(1).shrink(0.0)),
+        None => row,
     }
-    r
 }
 
-/// The nav: the search, then the sections; while a search is typed, the sections that hold
-/// rows it finds, each with how many.
-fn nav(app: &App, cx: &Cx, counts: &[(Section, usize)]) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    let s = &app.scope;
-    let current = if s.searching() {
-        shown_in_counts(counts, s.section)
-    } else {
-        Some(s.section)
-    };
-    let search = ui::field(
+/// The search over the sections' rows.
+fn search(app: &App, cx: &Cx) -> El<App> {
+    ui::field(
         cx,
         "settings-search",
         cx.text("settings.search_settings"),
-        s.query.clone(),
+        app.scope.query.clone(),
     )
     .placeholder(cx.text("settings.search_settings"))
     .on_change(|s: &mut App, _, v| {
@@ -803,63 +883,79 @@ fn nav(app: &App, cx: &Cx, counts: &[(Section, usize)]) -> El<App> {
         load(s);
     })
     .build(cx)
-    .w_full();
-    let mut list = col()
+}
+
+/// The nav: the search, then the sections; while a search is typed, the sections that hold
+/// rows it finds, each with how many.
+fn nav(app: &App, cx: &Cx, counts: &[(Section, usize)]) -> El<App> {
+    let tk = Tokens::of(cx.theme());
+    let s = &app.scope;
+    let current = if s.searching() {
+        shown_in_counts(counts, s.section)
+    } else {
+        Some(s.section)
+    };
+    let rows: Vec<ui::RailRow<App>> = if s.searching() {
+        counts
+            .iter()
+            .map(|(section, n)| {
+                let n = n.to_string();
+                nav_row(
+                    cx,
+                    section.icon(),
+                    *section,
+                    Some(&n),
+                    current == Some(*section),
+                )
+            })
+            .collect()
+    } else {
+        Section::ALL
+            .into_iter()
+            .map(|section| {
+                // A section the settings file changes says so.
+                let edited = section.edited(&app.settings);
+                nav_row(
+                    cx,
+                    section.icon(),
+                    section,
+                    edited.then_some(cx.text("settings.edited")),
+                    current == Some(section),
+                )
+            })
+            .collect()
+    };
+    col()
         .key("settings-nav")
         .role(Role::Navigation)
         .label(cx.text("settings.settings_sections"))
-        .w(NAV_W)
+        .w_full()
         .h_full()
-        .shrink(0.0)
-        .pad_xy(space::SM, tk.inset)
-        .gap(space::XXS)
-        // Up and Down move through the search and the sections.
+        // Up and Down move through the search and the sections, so the list here is not a
+        // `rail_list`, which keeps the arrows to its own rows.
         .arrow_nav(Nav::Vertical)
-        .child(el().w_full().pad_xy(space::SM, 0.0).child(search))
-        .child(el().h(tk.block - space::XXS));
-    if !s.searching() {
-        for section in Section::ALL {
-            // A section the settings file changes says so.
-            let edited = section.edited(&app.settings);
-            list = list.child(nav_row(
-                cx,
-                format!("settings-nav-{}", section.id()),
-                section.icon(),
-                cx.text(section.label()),
-                edited.then_some(cx.text("settings.edited")),
-                current == Some(section),
-                section,
-            ));
-        }
-        return list.fade_scroll_y(cx, "settings-nav", ui::Surface::Well);
-    }
-    if counts.is_empty() {
-        return list.child(
-            el().w_full().pad_xy(space::SM, 0.0).child(
-                text::label(
-                    t,
-                    cx.format(
-                        "settings.no_settings_match_2",
-                        &[("trim", &(s.query.trim()))],
-                    ),
-                )
-                .key("settings-search-none")
-                .max_lines(3),
-            ),
-        );
-    }
-    for (section, n) in counts {
-        list = list.child(nav_row(
-            cx,
-            format!("settings-nav-{}", section.id()),
-            section.icon(),
-            cx.text(section.label()),
-            Some(&n.to_string()),
-            current == Some(*section),
-            *section,
-        ));
-    }
-    list.fade_scroll_y(cx, "settings-nav", ui::Surface::Well)
+        .child(
+            el().w_full()
+                .pad_xy(space::SM, tk.block)
+                .child(search(app, cx).w_full()),
+        )
+        .child(
+            el().key("settings-nav-list")
+                .w_full()
+                .grow(1.0)
+                .h(0.0)
+                .min_h(0.0)
+                .fade_scroll_y(cx, "settings-nav-list-scroll", ui::Surface::Rail)
+                .child(
+                    col()
+                        .w_full()
+                        .gap(space::XXS)
+                        .pad_xy(space::SM, space::XS)
+                        .role(Role::List)
+                        .label(cx.text("settings.settings_sections"))
+                        .children(rows.into_iter().map(|r| r.build(cx))),
+                ),
+        )
 }
 
 /// [`shown_in`] over the counts the nav was given.
@@ -909,7 +1005,7 @@ mod tests {
     use weft::{CornerStyle, Density, Runtime, Scheme};
 
     use super::prefs::save_noise_profile;
-    use super::{Section, load, open_section, terminal_launch};
+    use super::{Section, load, local_only, open_section, terminal_launch};
     use crate::App;
     use crate::backend::approval_gate;
     use crate::backend::workspace_catalog::create_workspace_dir;
@@ -1093,7 +1189,7 @@ mod tests {
                 "and fills it: {frame:?} in {panel:?}"
             );
             let nav = rt.rect_of("settings-nav").unwrap();
-            assert_eq!(nav.w, super::NAV_W);
+            assert!((nav.w - 280.0).abs() <= 1.0, "the shared rail: {nav:?}");
             assert!(rt.rect_of("settings-nav-advanced").is_some());
             let group = rt.rect_of("settings-appearance").expect("the section");
             assert!(
@@ -1136,7 +1232,22 @@ mod tests {
         search(&mut rt, "gpu");
         assert_eq!(rt.state().scope.section, Section::Appearance);
         assert!(rt.rect_of("settings-nav-appearance").is_some());
-        assert!(rt.rect_of("settings-appearance-part-0").is_some());
+    }
+
+    #[test]
+    fn the_frame_stats_switch_shows_the_overlay_once_saved() {
+        let (_dir, mut rt) = window((1512.0, 949.0));
+        open_on(&mut rt, Section::Appearance);
+        rt.update(|app, _| app.scope.rendering.prefs.show_frame_stats_hud = true);
+        rt.run_proxied();
+        rt.advance(0.1);
+        assert!(rt.rect_of("shell-frame-hud").is_none(), "a draft only");
+        assert!(rt.press_key("settings-save"));
+        rt.run_proxied();
+        for _ in 0..5 {
+            rt.advance(0.1);
+        }
+        assert!(rt.rect_of("shell-frame-hud").is_some());
     }
 
     #[test]
@@ -1238,7 +1349,6 @@ mod tests {
         );
 
         search(&mut rt, "plaid");
-        assert!(rt.rect_of("settings-search-none").is_some());
         assert!(rt.rect_of("settings-search-empty").is_some());
         search(&mut rt, "  ");
         assert!(
@@ -1359,7 +1469,10 @@ mod tests {
     #[test]
     fn the_lines_look_takes_the_gaps_and_corners_away() {
         let (_dir, mut rt) = window((1280.0, 800.0));
-        appearance(&mut rt, |a| a.look.parts = ui::Parts::Surfaces);
+        appearance(&mut rt, |a| {
+            a.look.parts = ui::Parts::Surfaces;
+            a.look.corners = CornerStyle::Round;
+        });
         let islands = rt.rect_of(ISLAND).unwrap();
         assert!(radius(&mut rt, ISLAND) > 0.0);
         appearance(&mut rt, |a| a.look.parts = ui::Parts::Lines);
@@ -1481,8 +1594,9 @@ mod tests {
         appearance(&mut rt, |a| a.pane_headers = PaneHeaders::WhenSplit);
         assert!(rt.rect_of(bar).is_some(), "two panes: the headers stay");
         appearance(&mut rt, |a| a.pane_headers = PaneHeaders::Never);
-        assert!(rt.rect_of(bar).is_none());
+        // The name and the close go; a pane with tools keeps a slim bar so they stay in reach.
         assert!(rt.rect_of(close).is_none());
+        assert!(rt.rect_of(bar).is_some(), "Comparer's tools are in its bar");
     }
 
     #[test]
@@ -1548,6 +1662,8 @@ mod tests {
             (s::RECORD_LABEL, s::RECORD_HELP),
             (s::RULES_LABEL, s::RULES_HELP),
         ];
+        let words = crate::i18n::catalogs().unwrap().strings_for(&["en"]);
+        let shared = shared.map(|(label, help)| (words.get(label), words.get(help)));
         let (_dir, mut rt) = window((1512.0, 949.0));
         open_on(&mut rt, Section::Scope);
         let settings = drawn_text(&mut rt);
@@ -1697,6 +1813,145 @@ mod tests {
         assert!(rt.press_key("settings-agent-ask-delete"));
         settle(&mut rt);
         assert_eq!(off(&mut rt), (0, true), "and on again");
+    }
+
+    /// The switch shows what it lets through only while it is on, stores what its controls say,
+    /// and the record of sends is listed under it.
+    #[test]
+    fn keeping_data_local_is_set_from_its_rows() {
+        let (_dir, mut rt) = window((1280.0, 900.0));
+        let settle = |rt: &mut Runtime<App>| {
+            for _ in 0..8 {
+                rt.run_proxied();
+                rt.advance(0.1);
+            }
+        };
+        let switch = |rt: &mut Runtime<App>| {
+            let mut now = domain::LocalOnly::default();
+            rt.update(|app, _| now = app.host.as_ref().unwrap().store.local_only());
+            now
+        };
+        open_on(&mut rt, Section::Agents);
+        search(&mut rt, "workspace");
+        settle(&mut rt);
+        assert!(rt.rect_of("settings-row-local-hosts").is_none());
+        assert!(rt.press_key("settings-local-only"));
+        settle(&mut rt);
+        assert!(switch(&mut rt).on);
+        search(&mut rt, "host");
+        settle(&mut rt);
+
+        rt.update(|app, _| {
+            app.scope.workspace_page.local_only.draft_host = "gpu.lan:8000".to_string();
+        });
+        assert!(rt.press_key("settings-local-host-add"));
+        settle(&mut rt);
+        assert!(switch(&mut rt).allowed.hosts.is_empty(), "asked first");
+        picture(&mut rt, "local-confirm-host");
+        assert!(rt.press_key("settings-local-confirm-primary"));
+        settle(&mut rt);
+        assert!(switch(&mut rt).allowed.hosts.contains("gpu.lan:8000"));
+        picture(&mut rt, "local-on");
+        let field = rt.rect_of("settings-local-host").unwrap();
+        let add = rt.rect_of("settings-local-host-add").unwrap();
+        assert!((field.y + field.h / 2.0 - add.y - add.h / 2.0).abs() <= 0.5);
+        assert!(rt.press_key("settings-local-host-remove-0"));
+        settle(&mut rt);
+        assert!(switch(&mut rt).allowed.hosts.is_empty(), "one click back");
+
+        search(&mut rt, "outside");
+        settle(&mut rt);
+        assert!(rt.press_key("settings-local-outside-agents"));
+        settle(&mut rt);
+        assert!(!switch(&mut rt).allowed.outside_agents, "asked first");
+        assert!(rt.press_key("settings-local-confirm-primary"));
+        settle(&mut rt);
+        assert!(switch(&mut rt).allowed.outside_agents);
+        assert!(rt.press_key("settings-local-outside-agents"));
+        settle(&mut rt);
+        assert!(!switch(&mut rt).allowed.outside_agents, "one click back");
+
+        search(&mut rt, "workspace");
+        settle(&mut rt);
+        assert!(rt.press_key("settings-local-only"));
+        settle(&mut rt);
+        assert!(switch(&mut rt).on, "asked first");
+        picture(&mut rt, "local-confirm-off");
+        assert!(rt.press_key("settings-local-confirm-primary"));
+        settle(&mut rt);
+        assert!(!switch(&mut rt).on);
+        assert!(rt.press_key("settings-local-only"));
+        settle(&mut rt);
+        assert!(switch(&mut rt).on);
+
+        // Shown as on, not stored: the default is the person's, and other tests share the folder.
+        rt.update(|app, _| app.scope.workspace_page.local_only.new_workspaces = true);
+        assert!(rt.press_key("settings-local-new-workspaces"));
+        rt.update(|app, _| {
+            let asked = app.scope.workspace_page.local_only.confirm.take();
+            assert!(matches!(asked, Some(local_only::Loosen::OffForNew)));
+        });
+        // A list the Tools pane cannot read does not hide how the switch stands.
+        rt.update(|app, _| {
+            let store = &app.host.as_ref().unwrap().store;
+            store
+                .set_kv(crate::panes::tools::REMOTE_MCP_KV, "{", 1)
+                .unwrap();
+            app.scope.workspace_page.local_only = local_only::State::default();
+            local_only::load(app);
+        });
+        search(&mut rt, "host");
+        settle(&mut rt);
+        assert!(rt.rect_of("settings-row-local-hosts").is_some());
+        rt.update(|app, _| {
+            let store = &app.host.as_ref().unwrap().store;
+            store
+                .set_kv(crate::panes::tools::REMOTE_MCP_KV, "[]", 2)
+                .unwrap();
+        });
+
+        rt.update(|app, _| {
+            let store = &app.host.as_ref().unwrap().store;
+            ::agent::ModelGate::admit_outside_agent(store, "mcp serve", "").unwrap_err();
+            app.scope.workspace_page.loaded = false;
+        });
+        search(&mut rt, "");
+        search(&mut rt, "Purging History keeps");
+        settle(&mut rt);
+        assert!(rt.rect_of("settings-local-export").is_some());
+        picture(&mut rt, "local-sends");
+        // More rows than a page or a round number holds: the export has them all.
+        rt.update(|app, _| {
+            let store = &app.host.as_ref().unwrap().store;
+            let one = store.model_sends(1, false).unwrap().remove(0);
+            for _ in 0..10_001 {
+                store.record_model_send(&one).unwrap();
+            }
+        });
+        assert!(rt.press_key("settings-local-export"));
+        let folder = _dir.path().join("w/exports");
+        let mut rows = 0;
+        for _ in 0..500 {
+            rt.run_proxied();
+            let written = std::fs::read_dir(&folder)
+                .ok()
+                .and_then(|mut entries| entries.next())
+                .and_then(|entry| std::fs::read(entry.ok()?.path()).ok())
+                .and_then(|json| serde_json::from_slice::<Vec<serde_json::Value>>(&json).ok());
+            if let Some(written) = written {
+                rows = written.len();
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(rows, 10_002);
+        rt.update(|app, act| {
+            let mut next = app.shell.appearance;
+            next.theme = crate::shell::appearance::ThemePref::Dark;
+            app.set_appearance(act, next);
+        });
+        settle(&mut rt);
+        picture(&mut rt, "local-sends-dark");
     }
 
     /// Write a picture of the window when `PENTA_TRUST_SHOTS` names a folder.

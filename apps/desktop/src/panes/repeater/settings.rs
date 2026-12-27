@@ -22,13 +22,13 @@ pub(super) const KEY: &str = "repeater-settings";
 /// Wide enough for a row's words beside its control.
 const WIDTH: f32 = 460.0;
 
+/// The redirect modes, with the key of their words.
 pub(super) const REDIRECTS: [(RedirectMode, &str); 4] = [
-    (RedirectMode::Never, "Never"),
-    (RedirectMode::SameHost, "On-site only"),
-    (RedirectMode::InScope, "In-scope only"),
-    (RedirectMode::Always, "Always"),
+    (RedirectMode::Never, "repeater.redirect.never"),
+    (RedirectMode::SameHost, "repeater.redirect.same_host"),
+    (RedirectMode::InScope, "repeater.redirect.in_scope"),
+    (RedirectMode::Always, "repeater.redirect.always"),
 ];
-const REDIRECT_NOTE: &str = "Credentials stay with their origin: a redirect to another scheme, host or port takes only Accept, Content-Type, User-Agent and similar headers, never Authorization, cookies or custom headers.";
 
 /// A switch of a row, keyed `key`, that runs `toggle`.
 fn switch(cx: &Cx, key: &str, on: bool, disabled: bool, toggle: fn(&mut App)) -> El<App> {
@@ -43,8 +43,8 @@ fn switch(cx: &Cx, key: &str, on: bool, disabled: bool, toggle: fn(&mut App)) ->
 pub(super) fn panel(app: &App, tab: &Tab, cx: &Cx) -> El<App> {
     let r = &app.repeater;
     let busy = r.busy.is_some();
-    let redirect = ui::select("repeater-redirect", "Follow redirects")
-        .options(REDIRECTS.map(|(_, l)| l))
+    let redirect = ui::select("repeater-redirect", cx.text("repeater.settings.follow"))
+        .options(REDIRECTS.map(|(_, l)| cx.text(l)))
         .selected(REDIRECTS.iter().position(|(m, _)| *m == tab.redirect))
         .open(r.open == Some(Open::Redirect))
         .on_open(|s: &mut App, open| {
@@ -68,21 +68,21 @@ pub(super) fn panel(app: &App, tab: &Tab, cx: &Cx) -> El<App> {
     let redirects = form::section_notes(
         cx,
         "repeater-set-redirects",
-        "Redirects",
+        cx.text("repeater.settings.redirects"),
         None,
         [
             form::inline(
                 cx,
                 "repeater-set-redirect-row",
-                "Follow redirects",
-                "Which redirects a send goes on to follow.",
+                cx.text("repeater.settings.follow"),
+                cx.text("repeater.settings.follow_note"),
                 redirect,
             ),
             form::inline(
                 cx,
                 "repeater-set-cookies-row",
-                "Process cookies in redirects",
-                "Cookies a redirect sets go on to the next request on the same origin.",
+                cx.text("repeater.settings.redirect_cookies"),
+                cx.text("repeater.settings.redirect_cookies_note"),
                 switch(
                     cx,
                     "repeater-redirect-cookies",
@@ -92,26 +92,26 @@ pub(super) fn panel(app: &App, tab: &Tab, cx: &Cx) -> El<App> {
                 ),
             ),
         ],
-        [REDIRECT_NOTE],
+        [cx.text("repeater.settings.credentials_note")],
     );
     let connection = form::section(
         cx,
         "repeater-set-connection",
-        "Connection",
+        cx.text("repeater.settings.connection"),
         None,
         [
             form::inline(
                 cx,
                 "repeater-set-http2-row",
-                "Send over HTTP/2",
-                "Over HTTPS the server picks the protocol, so it may fall back to HTTP/1.1.",
+                cx.text("repeater.settings.http2"),
+                cx.text("repeater.settings.http2_note"),
                 switch(cx, "repeater-http2", tab.http2, false, toggle_http2),
             ),
             form::inline(
                 cx,
                 "repeater-set-reuse-row",
-                "Reuse connection",
-                "Send on the connection this tab's last send left open. Off: every send opens a new one.",
+                cx.text("repeater.settings.reuse"),
+                cx.text("repeater.settings.reuse_note"),
                 switch(
                     cx,
                     "repeater-reuse-connection",
@@ -125,14 +125,14 @@ pub(super) fn panel(app: &App, tab: &Tab, cx: &Cx) -> El<App> {
     let message = form::section(
         cx,
         "repeater-set-message",
-        "Request and response",
+        cx.text("repeater.settings.message"),
         None,
         [
             form::inline(
                 cx,
                 "repeater-set-length-row",
-                "Update Content-Length",
-                "Follows the body as you edit. Off: the request goes byte for byte as typed.",
+                cx.text("repeater.settings.length"),
+                cx.text("repeater.settings.length_note"),
                 switch(
                     cx,
                     "repeater-auto-length",
@@ -144,8 +144,8 @@ pub(super) fn panel(app: &App, tab: &Tab, cx: &Cx) -> El<App> {
             form::inline(
                 cx,
                 "repeater-set-unpack-row",
-                "Unpack compressed responses",
-                "Show gzip, deflate, Brotli and zstd bodies unpacked. Hex shows the wire bytes either way.",
+                cx.text("repeater.settings.unpack"),
+                cx.text("repeater.settings.unpack_note"),
                 switch(cx, "repeater-unpack", tab.unpack, false, toggle_unpack),
             ),
         ],
@@ -154,7 +154,7 @@ pub(super) fn panel(app: &App, tab: &Tab, cx: &Cx) -> El<App> {
     let race_field = ui::field(
         cx,
         "repeater-race-count",
-        "Race request count",
+        cx.text("repeater.settings.race_count"),
         r.race_count.clone(),
     )
     .on_change(|s: &mut App, _, v| s.repeater.race_count = v)
@@ -164,64 +164,76 @@ pub(super) fn panel(app: &App, tab: &Tab, cx: &Cx) -> El<App> {
     let testing = form::section(
         cx,
         "repeater-set-testing",
-        "Race and probe",
+        cx.text("repeater.settings.testing"),
         None,
         [
             form::inline(
                 cx,
                 "repeater-set-race-row",
-                "Requests per race",
-                format!("{RACE_MIN} to {RACE_MAX}. Run it from More."),
+                cx.text("repeater.settings.per_race"),
+                cx.format(
+                    "repeater.settings.per_race_note",
+                    &[("min", &RACE_MIN), ("max", &RACE_MAX)],
+                ),
                 race_field,
             ),
             form::inline(
                 cx,
                 "repeater-set-probe-row",
-                "Probe target",
-                "Fingerprint the URL with the built-in prober and add it to the Attack Graph.",
-                ui::button(cx, "repeater-probe", "Probe", Kind::Quiet)
-                    .icon(Builtin::Compass)
-                    .loading(r.busy == Some(Busy::Probe))
-                    .disabled(busy)
-                    .on_press(|s: &mut App, _| probe(s))
-                    .build(cx),
+                cx.text("repeater.settings.probe_target"),
+                cx.text("repeater.settings.probe_note"),
+                ui::button(
+                    cx,
+                    "repeater-probe",
+                    cx.text("repeater.settings.probe"),
+                    Kind::Quiet,
+                )
+                .icon(Builtin::Compass)
+                .loading(r.busy == Some(Busy::Probe))
+                .disabled(busy)
+                .on_press(|s: &mut App, _| probe(s))
+                .build(cx),
             ),
         ],
     );
 
-    ui::popover_panel("repeater-settings-panel", KEY, "Request settings")
-        .width(WIDTH)
-        .child(form::sections(
-            "repeater-settings-groups",
-            [
-                connection,
-                redirects,
-                message,
-                testing,
-                cookie_jar(app, cx),
-                macros(app, cx),
-            ],
-        ))
-        .on_reset(changed, |s: &mut App, _| {
-            set_redirect(s, RedirectMode::Never);
-            if s.repeater.tab().is_some_and(|t| t.http2) {
-                toggle_http2(s);
-            }
-            if s.repeater.tab().is_some_and(|t| !t.reuse_connection) {
-                toggle_reuse_connection(s);
-            }
-            if s.repeater.tab().is_some_and(|t| !t.auto_length) {
-                toggle_auto_length(s);
-            }
-            if s.repeater.tab().is_some_and(|t| !t.redirect_cookies) {
-                toggle_redirect_cookies(s);
-            }
-            if s.repeater.tab().is_some_and(|t| !t.unpack) {
-                toggle_unpack(s);
-            }
-        })
-        .on_close(|s: &mut App, _| s.repeater.open = None)
-        .build(cx)
+    ui::popover_panel(
+        "repeater-settings-panel",
+        KEY,
+        cx.text("repeater.settings.title"),
+    )
+    .width(WIDTH)
+    .child(form::sections(
+        "repeater-settings-groups",
+        [
+            connection,
+            redirects,
+            message,
+            testing,
+            cookie_jar(app, cx),
+            macros(app, cx),
+        ],
+    ))
+    .on_reset(changed, |s: &mut App, _| {
+        set_redirect(s, RedirectMode::Never);
+        if s.repeater.tab().is_some_and(|t| t.http2) {
+            toggle_http2(s);
+        }
+        if s.repeater.tab().is_some_and(|t| !t.reuse_connection) {
+            toggle_reuse_connection(s);
+        }
+        if s.repeater.tab().is_some_and(|t| !t.auto_length) {
+            toggle_auto_length(s);
+        }
+        if s.repeater.tab().is_some_and(|t| !t.redirect_cookies) {
+            toggle_redirect_cookies(s);
+        }
+        if s.repeater.tab().is_some_and(|t| !t.unpack) {
+            toggle_unpack(s);
+        }
+    })
+    .on_close(|s: &mut App, _| s.repeater.open = None)
+    .build(cx)
 }
 
 /// A text input of a form that sets `set`.
@@ -255,7 +267,7 @@ fn cookie_jar(app: &App, cx: &Cx) -> El<App> {
         .child(input(
             cx,
             "repeater-cookie-domain",
-            "Domain",
+            cx.text("repeater.cookie.domain"),
             &s.cookie_domain,
             "127.0.0.1",
             |s, v| s.repeater.session.cookie_domain = v,
@@ -263,7 +275,7 @@ fn cookie_jar(app: &App, cx: &Cx) -> El<App> {
         .child(input(
             cx,
             "repeater-cookie-name",
-            "Name",
+            cx.text("ui.name"),
             &s.cookie_name,
             "session",
             |s, v| s.repeater.session.cookie_name = v,
@@ -271,32 +283,37 @@ fn cookie_jar(app: &App, cx: &Cx) -> El<App> {
         .child(input(
             cx,
             "repeater-cookie-value",
-            "Value",
+            cx.text("ui.value"),
             &s.cookie_value,
-            "cookie value",
+            cx.text("repeater.cookie.value_hint"),
             |s, v| s.repeater.session.cookie_value = v,
         ))
         .child(
             row().child(
-                ui::button(cx, "repeater-cookie-add", "Add cookie", Kind::Quiet)
-                    .icon(Builtin::Plus)
-                    .on_press(|s: &mut App, _| add_cookie(s))
-                    .build(cx),
+                ui::button(
+                    cx,
+                    "repeater-cookie-add",
+                    cx.text("repeater.cookie.add"),
+                    Kind::Quiet,
+                )
+                .icon(Builtin::Plus)
+                .on_press(|s: &mut App, _| add_cookie(s))
+                .build(cx),
             ),
         );
     let mut rows = vec![form::stacked(
         cx,
         "repeater-set-cookie-add",
-        "Add a cookie",
-        "Goes out with every replay to its domain.",
+        cx.text("repeater.cookie.add_title"),
+        cx.text("repeater.cookie.add_note"),
         add,
     )];
     if s.cookies.is_empty() {
         rows.push(form::inline(
             cx,
             "repeater-set-cookies-none",
-            "No cookies yet",
-            "The cookies you add, and the ones sites set, show here.",
+            cx.text("repeater.cookie.none"),
+            cx.text("repeater.cookie.none_note"),
             col(),
         ));
     } else {
@@ -313,7 +330,7 @@ fn cookie_jar(app: &App, cx: &Cx) -> El<App> {
         rows.push(form::stacked(
             cx,
             "repeater-set-cookie-list",
-            "In the jar",
+            cx.text("repeater.cookie.in_jar"),
             "",
             jar,
         ));
@@ -321,7 +338,7 @@ fn cookie_jar(app: &App, cx: &Cx) -> El<App> {
     form::section(
         cx,
         "repeater-set-session",
-        &format!("Session cookie jar ({})", s.cookies.len()),
+        &cx.format("repeater.cookie.jar", &[("count", &s.cookies.len())]),
         None,
         rows,
     )
@@ -337,15 +354,15 @@ fn macros(app: &App, cx: &Cx) -> El<App> {
         .child(input(
             cx,
             "repeater-macro-name",
-            "Macro name",
+            cx.text("repeater.macro.name"),
             &s.macro_name,
-            "Macro name",
+            cx.text("repeater.macro.name"),
             |s, v| s.repeater.session.macro_name = v,
         ))
         .child(input(
             cx,
             "repeater-macro-url",
-            "Login URL",
+            cx.text("repeater.macro.login_url"),
             &s.macro_url,
             "http://127.0.0.1:3000/api/login",
             |s, v| s.repeater.session.macro_url = v,
@@ -353,23 +370,28 @@ fn macros(app: &App, cx: &Cx) -> El<App> {
         .child(input(
             cx,
             "repeater-macro-key",
-            "Token JSON key",
+            cx.text("repeater.macro.token_key"),
             &s.macro_key,
             "token",
             |s, v| s.repeater.session.macro_key = v,
         ))
         .child(
             row().child(
-                ui::button(cx, "repeater-macro-save", "Save macro", Kind::Quiet)
-                    .on_press(|s: &mut App, _| save_macro(s))
-                    .build(cx),
+                ui::button(
+                    cx,
+                    "repeater-macro-save",
+                    cx.text("repeater.macro.save"),
+                    Kind::Quiet,
+                )
+                .on_press(|s: &mut App, _| save_macro(s))
+                .build(cx),
             ),
         );
     let mut rows = vec![form::stacked(
         cx,
         "repeater-set-macro-add",
-        "Add a macro",
-        "Logs in, reads the token and puts it in this request's Authorization header.",
+        cx.text("repeater.macro.add_title"),
+        cx.text("repeater.macro.add_note"),
         add,
     )];
     for m in &s.macros {
@@ -382,7 +404,7 @@ fn macros(app: &App, cx: &Cx) -> El<App> {
             ui::button(
                 cx,
                 &format!("repeater-macro-run-{}", m.id),
-                "Run macro",
+                cx.text("repeater.macro.run"),
                 Kind::Quiet,
             )
             .on_press(move |s: &mut App, _| run_macro(s, id.clone()))
@@ -392,7 +414,7 @@ fn macros(app: &App, cx: &Cx) -> El<App> {
     form::section(
         cx,
         "repeater-set-macros",
-        &format!("Auth refresh macros ({})", s.macros.len()),
+        &cx.format("repeater.macro.list", &[("count", &s.macros.len())]),
         None,
         rows,
     )

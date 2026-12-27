@@ -13,9 +13,9 @@ key Enter
 tick 200
 settle
 
-# Nothing stashed yet: the table says how to send an item here.
+# Nothing stashed yet: the empty state says how to send an item here, with no detail under it.
 expect organizer-items-empty w > 100
-expect organizer-detail-empty w > 100
+expect-missing organizer-detail
 
 # Two items: the newest exchange, then a manual one. The second is the one shown.
 press organizer-stash-latest

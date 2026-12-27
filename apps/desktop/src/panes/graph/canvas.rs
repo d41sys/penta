@@ -391,7 +391,7 @@ pub fn canvas(app: &App, cx: &Cx, c: Canvas<'_>) -> El<App> {
     }
     canvas
         .child(stage)
-        .child(legend(cx, &c))
+        .child(legend(app, cx, &c))
         .child(hud(cx, &c, pct, content, view))
 }
 
@@ -413,29 +413,44 @@ fn hud(cx: &Cx, c: &Canvas<'_>, pct: i32, content: (f32, f32), view: (f32, f32))
         .border(1.0, t.colors.line)
         .radius(tk.radius.control)
         .child(
-            ui::icon_button(cx, &format!("{key}:out"), "Zoom out", Builtin::Minus)
-                .on_press(move |app: &mut App, _| get(app).zoom_by(1.0 / STEP, content, view))
-                .build(cx)
-                .tooltip("Zoom out (Cmd −)"),
+            ui::icon_button(
+                cx,
+                &format!("{key}:out"),
+                cx.text("graph.zoom.out"),
+                Builtin::Minus,
+            )
+            .on_press(move |app: &mut App, _| get(app).zoom_by(1.0 / STEP, content, view))
+            .build(cx)
+            .tooltip(cx.text("graph.zoom.out_tip")),
         )
         .child(
             ui::button(cx, &format!("{key}:reset"), &format!("{pct}%"), Kind::Quiet)
                 .on_press(move |app: &mut App, _| get(app).reset(content, view))
                 .build(cx)
                 .w(60.0)
-                .tooltip("Reset to 100% (Cmd 0)"),
+                .tooltip(cx.text("graph.zoom.reset_tip")),
         )
         .child(
-            ui::icon_button(cx, &format!("{key}:in"), "Zoom in", Builtin::Plus)
-                .on_press(move |app: &mut App, _| get(app).zoom_by(STEP, content, view))
-                .build(cx)
-                .tooltip("Zoom in (Cmd +)"),
+            ui::icon_button(
+                cx,
+                &format!("{key}:in"),
+                cx.text("graph.zoom.in"),
+                Builtin::Plus,
+            )
+            .on_press(move |app: &mut App, _| get(app).zoom_by(STEP, content, view))
+            .build(cx)
+            .tooltip(cx.text("graph.zoom.in_tip")),
         )
         .child(
-            ui::icon_button(cx, &format!("{key}:fit"), "Fit to view", Builtin::Expand)
-                .on_press(move |app: &mut App, _| get(app).fit())
-                .build(cx)
-                .tooltip("Fit to view (0)"),
+            ui::icon_button(
+                cx,
+                &format!("{key}:fit"),
+                cx.text("graph.fit"),
+                Builtin::Expand,
+            )
+            .on_press(move |app: &mut App, _| get(app).fit())
+            .build(cx)
+            .tooltip(cx.text("graph.fit_tip")),
         )
 }
 
@@ -458,15 +473,16 @@ fn swatch(t: &weft::Theme, style: usize) -> El<App> {
     }
 }
 
-/// The legend over the canvas's top left, collapsible: the groups of node and the kinds of
-/// edge that are drawn, in the marks and lines they are drawn with.
-fn legend(cx: &Cx, c: &Canvas<'_>) -> El<App> {
+/// The legend over the canvas's top left, collapsible: the groups of node in the graph, in the
+/// marks they are drawn with (a press hides or shows the group), and the kinds of edge drawn,
+/// in their lines.
+fn legend(app: &App, cx: &Cx, c: &Canvas<'_>) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let key = c.key;
     let toggle_key = format!("{key}-legend-toggle");
     let open = c.legend_open;
-    let toggle = ui::button(cx, &toggle_key, "Legend", Kind::Quiet)
+    let toggle = ui::button(cx, &toggle_key, cx.text("graph.legend.title"), Kind::Quiet)
         .icon(if open {
             Builtin::ChevronDown
         } else {
@@ -474,11 +490,11 @@ fn legend(cx: &Cx, c: &Canvas<'_>) -> El<App> {
         })
         .on_press(move |app: &mut App, _| app.graph.set_legend(!open))
         .build(cx)
-        .tooltip(if open {
-            "Hide the legend"
+        .tooltip(cx.text(if open {
+            "graph.legend.hide"
         } else {
-            "Show the legend"
-        });
+            "graph.legend.show"
+        }));
     let panel = col()
         .key(format!("{key}-legend"))
         .absolute()
@@ -488,46 +504,78 @@ fn legend(cx: &Cx, c: &Canvas<'_>) -> El<App> {
     if !open {
         return panel.child(toggle);
     }
-    let mut panel = panel
-        .pad(space::XXS)
-        .gap(space::XS)
-        .fill(t.colors.raised)
-        .border(1.0, t.colors.line)
-        .radius(tk.radius.control)
-        .child(toggle);
-    let mut body = col().pad_xy(space::SM, space::XS).gap(space::XS);
-    body = body.child(role::caption(t, "Nodes").color(t.colors.text_muted));
-    for &g in &c.scene.groups {
+    let mut body = col().pad_xy(space::XS, space::XS).gap(space::XXS);
+    for (g, on) in app.graph.legend_groups() {
         let group = &c.groups[g];
-        body = body.child(
-            row()
-                .key(format!("{key}-legend-node-{g}"))
-                .gap(space::SM)
-                .align(Align::Center)
-                .child(marker(t, group))
-                .child(role::label(t, group.name)),
-        );
+        let mut line = row()
+            .key(format!("{key}-legend-node-{g}"))
+            .role(Role::Button)
+            .label(cx.format(
+                if on {
+                    "graph.legend.hide_group"
+                } else {
+                    "graph.legend.show_group"
+                },
+                &[("group", &cx.text(group.key))],
+            ))
+            .selected(on)
+            .h(tk.row_h)
+            .pad_xy(space::SM, 0.0)
+            .gap(space::SM)
+            .align(Align::Center)
+            .radius(tk.radius.control)
+            .hover_fill(color::hover(t))
+            .cursor(Cursor::Pointer)
+            .focusable()
+            .focus_ring(t.colors.focus_ring)
+            .on_press_with(move |app: &mut App, _| {
+                app.graph.toggle_group(g);
+                super::rebuild(app);
+            })
+            .child(marker(t, group))
+            .child(role::label(t, cx.text(group.key)));
+        if !on {
+            line = line.opacity(0.4);
+        }
+        body = body.child(line);
     }
     if !c.scene.kinds.is_empty() {
-        body = body.child(
-            role::caption(t, "Edges")
-                .color(t.colors.text_muted)
-                .margin_edges(weft::Edges {
-                    top: space::XS,
-                    ..weft::Edges::default()
-                }),
-        );
+        body = body.child(ui::divider(t).margin_edges(weft::Edges {
+            top: space::XXS,
+            bottom: space::XXS,
+            ..weft::Edges::default()
+        }));
         for (i, kind) in c.scene.kinds.iter().enumerate() {
             body = body.child(
                 row()
                     .key(format!("{key}-legend-edge-{i}"))
+                    .h(tk.row_h)
+                    .pad_xy(space::SM, 0.0)
                     .gap(space::SM)
                     .align(Align::Center)
                     .child(swatch(t, kind.style))
-                    .child(role::label(t, kind.label.clone())),
+                    .child(
+                        role::label(
+                            t,
+                            if kind.other {
+                                cx.text("graph.legend.other").to_string()
+                            } else if kind.label == super::scene::LINKED {
+                                cx.text("graph.link.linked").to_string()
+                            } else {
+                                kind.label.clone()
+                            },
+                        )
+                        .color(t.colors.text_muted),
+                    ),
             );
         }
     }
-    panel = panel.child(body);
     panel
+        .pad(space::XXS)
+        .gap(space::XXS)
+        .fill(t.colors.raised)
+        .border(1.0, t.colors.line)
+        .radius(tk.radius.control)
+        .child(toggle)
+        .child(body)
 }

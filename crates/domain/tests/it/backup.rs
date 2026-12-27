@@ -160,11 +160,13 @@ fn a_damaged_database_offers_its_backup_and_salvage_leaves_it_alone() -> Outcome
     add(&db, 2000)?;
     back_up(&db, 5)?;
     sql(&db, "PRAGMA wal_checkpoint(TRUNCATE)")?;
-    let size = fs::metadata(&db)?.len();
-    let mut file = fs::OpenOptions::new().write(true).open(&db)?;
-    file.seek(SeekFrom::Start(size / 2 / 4096 * 4096))?;
-    file.write_all(&[0xA5; 8192])?;
-    drop(file);
+    // A page of rows: an index is built again, so a damaged one loses nothing.
+    let rows = rusqlite::Connection::open(&db)?.query_row(
+        "SELECT max(pageno) FROM dbstat WHERE name = 'traffic_exchanges' AND pagetype = 'leaf'",
+        [],
+        |row| row.get(0),
+    )?;
+    overwrite_page(&db, rows)?;
     let damaged = fs::read(&db)?;
 
     let refused = WorkspaceStore::open(&db)
@@ -456,13 +458,18 @@ fn damage(db: &Path) -> Outcome {
          INSERT INTO spare VALUES (zeroblob(100000));
          PRAGMA wal_checkpoint(TRUNCATE);",
     )?;
-    let (page, size): (u64, u64) = conn.query_row(
-        "SELECT rootpage, (SELECT page_size FROM pragma_page_size)
-         FROM sqlite_master WHERE name = 'spare'",
+    let page = conn.query_row(
+        "SELECT rootpage FROM sqlite_master WHERE name = 'spare'",
         [],
-        |row| Ok((row.get(0)?, row.get(1)?)),
+        |row| row.get(0),
     )?;
     drop(conn);
+    overwrite_page(db, page)
+}
+
+fn overwrite_page(db: &Path, page: u64) -> Outcome {
+    let size: u64 =
+        rusqlite::Connection::open(db)?.query_row("PRAGMA page_size", [], |row| row.get(0))?;
     let mut file = fs::OpenOptions::new().write(true).open(db)?;
     file.seek(SeekFrom::Start((page - 1) * size))?;
     file.write_all(&vec![0xAB; usize::try_from(size)?])?;

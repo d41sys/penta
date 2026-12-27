@@ -113,6 +113,7 @@ impl Harness {
             verifier,
             grants: Default::default(),
             docker: None,
+            view: plugins::workspace_view(&self.workspace),
         })
     }
 
@@ -1285,6 +1286,7 @@ async fn a_stop_ends_requests_to_a_remote_mcp_server() -> Result<(), Box<dyn Err
             arguments: &arguments,
             nonce: None,
             secret_broker: None,
+            held: None,
         };
         plugins::call_remote_mcp_tool(&server, &policy, &Default::default(), call)
             .await
@@ -1724,5 +1726,752 @@ async fn a_grant_alone_lets_a_login_post_through() -> TestResult {
     .await;
     assert!(!err, "{out}");
     assert_eq!(seen.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Roles by name, and what the agent may read
+// ---------------------------------------------------------------------------
+
+const ALICE: &str = "Bearer alice-Wq8sLmZ2xV7pTnRk";
+const BOB: &str = "Bearer bob-Hf3kPzQ9cJ4dYbNm";
+/// What the target hands out on every answer.
+const COOKIE: &str = "s3ssionC0okie9fGq2";
+const OPAQUE: &str = "opaqueT0kenVbn7Kd2x";
+
+/// A target that answers with a session cookie, a token and the `Authorization` it was sent,
+/// sends `/go` on to `redirect`, and keeps every request it read.
+async fn echo_target(
+    redirect: Option<String>,
+) -> Result<(u16, Arc<std::sync::Mutex<Vec<String>>>), Box<dyn Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = [0_u8; 8192];
+            let mut got = Vec::new();
+            while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => got.extend_from_slice(&buf[..n]),
+                }
+            }
+            let request = String::from_utf8_lossy(&got).into_owned();
+            let auth = request
+                .lines()
+                .find_map(|l| {
+                    l.split_once(':')
+                        .filter(|(n, _)| n.eq_ignore_ascii_case("authorization"))
+                        .map(|(_, v)| v.trim().to_string())
+                })
+                .unwrap_or_default();
+            let first = request.lines().next().unwrap_or_default().to_string();
+            if let Ok(mut log) = log.lock() {
+                log.push(request);
+            }
+            let response = match &redirect {
+                Some(to) if first.contains(" /go ") => format!(
+                    "HTTP/1.1 302 Found\r\nlocation: {to}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                ),
+                _ => {
+                    let body = format!(
+                        r#"{{"access_token":"{OPAQUE}","you_sent":"{auth}","invoice":102}}"#
+                    );
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nset-cookie: sid={COOKIE}; Path=/\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                }
+            };
+            let _ = stream.write_all(response.as_bytes()).await;
+        }
+    });
+    Ok((port, seen))
+}
+
+impl Harness {
+    /// Save `alice` and `bob`, and bind the ones `bound` names to `hosts`.
+    fn roles(&self, bound: &[&str], hosts: &[String]) -> TestResult {
+        let table: serde_json::Map<String, Value> = bound
+            .iter()
+            .map(|name| ((*name).to_string(), json!(hosts)))
+            .collect();
+        let settings = json!({ "config": {
+            "identities": [
+                { "name": "alice", "headers": { "Authorization": ALICE } },
+                { "name": "bob", "headers": { "Authorization": BOB } },
+            ],
+            "roleHosts": table,
+        }});
+        self.store
+            .set_kv(domain::AUTHZ_SETTINGS_KEY, &settings.to_string(), 1)?;
+        Ok(())
+    }
+}
+
+fn secrets() -> [&'static str; 4] {
+    [&ALICE[7..], &BOB[4..], COOKIE, OPAQUE]
+}
+
+fn assert_no_secret(what: &str, text: &str) {
+    for secret in secrets() {
+        assert!(!text.contains(secret), "{what} shows {secret}: {text}");
+    }
+}
+
+#[tokio::test]
+async fn a_role_is_used_by_name_and_no_token_reaches_the_agent() -> TestResult {
+    let h = Harness::new("roles")?;
+    let (port, seen) = echo_target(None).await?;
+    let url = format!("http://127.0.0.1:{port}/invoices/102");
+    h.roles(&["alice"], &[format!("http://127.0.0.1:{port}")])?;
+    let ctx = h.ctx(lab_scope(), None)?;
+
+    let (err, listed) = call(&ctx, "list_roles", json!({})).await;
+    assert!(!err, "{listed}");
+    assert_no_secret("list_roles", &listed.to_string());
+    assert_eq!(listed["roles"][0]["name"], "alice", "{listed}");
+    assert_eq!(listed["roles"][0]["headers"], json!(["Authorization"]));
+    assert!(listed["roles"][1]["unusable"].is_string(), "{listed}");
+
+    let args = json!({ "url": url, "role": "alice" });
+    let (err, first) = call(&ctx, "send_http", args.clone()).await;
+    assert!(!err, "{first}");
+    assert_eq!(first["role"], "alice");
+    assert!(seen.lock().map_err(|_| "lock")?[0].contains(ALICE));
+    assert_no_secret("send_http", &first.to_string());
+    // The same token reads the same, so a changed one would be seen.
+    let (_, second) = call(&ctx, "send_http", args).await;
+    let cookie = |v: &Value| v["headers"]["set-cookie"].as_str().map(str::to_string);
+    assert!(cookie(&first).is_some_and(|c| c.contains("[REDACTED:ID-")));
+    assert_eq!(cookie(&first), cookie(&second));
+
+    // History keeps the handle, which names the role.
+    let id = first["traffic_id"].as_i64().ok_or("id")?;
+    let row = h.store.get_traffic_by_id(id)?.ok_or("row")?;
+    assert!(row.request_headers_json.contains("{{vault:role/alice_"));
+    assert!(!row.request_headers_json.contains(&ALICE[7..]));
+
+    for (name, args) in [
+        ("query_traffic", json!({})),
+        ("api_map", json!({})),
+        ("list_assets", json!({})),
+    ] {
+        let resp = rpc(
+            &ctx,
+            "tools/call",
+            json!({ "name": name, "arguments": args }),
+        )
+        .await;
+        assert_no_secret(name, &resp.to_string());
+    }
+    for audit in h.store.list_approval_history(100)? {
+        assert_no_secret("audit log", &format!("{audit:?}"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_role_goes_only_where_it_is_bound() -> TestResult {
+    let h = Harness::new("bound")?;
+    let (other_port, other) = echo_target(None).await?;
+    let (port, seen) = echo_target(Some(format!("http://127.0.0.1:{other_port}/"))).await?;
+    h.roles(&["alice"], &[format!("http://127.0.0.1:{port}")])?;
+    h.allow("send_http")?;
+    let ctx = h.ctx(lab_scope(), None)?;
+    let at = |port: u16, path: &str| format!("http://127.0.0.1:{port}{path}");
+
+    // A host in scope that the role is not bound to, a role bound to nothing, one that is
+    // not there, a header beside the role, and a handle written out.
+    let (err, sent) = call(
+        &ctx,
+        "send_http",
+        json!({ "url": at(port, "/a"), "role": "alice" }),
+    )
+    .await;
+    assert!(!err, "{sent}");
+    let id = sent["traffic_id"].as_i64().ok_or("id")?;
+    let row = h.store.get_traffic_by_id(id)?.ok_or("row")?;
+    let handle = serde_json::from_str::<Vec<(String, String)>>(&row.request_headers_json)?
+        .into_iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case("authorization"))
+        .ok_or("authorization")?
+        .1;
+    for (args, why) in [
+        (
+            json!({ "url": at(other_port, "/a"), "role": "alice" }),
+            "bound to",
+        ),
+        (
+            json!({ "url": at(port, "/a"), "role": "bob" }),
+            "bound to no host",
+        ),
+        (
+            json!({ "url": at(port, "/a"), "role": "carol" }),
+            "unknown role",
+        ),
+        (
+            json!({ "url": at(port, "/a"), "role": "alice", "headers": { "authorization": "Bearer x" } }),
+            "also sets",
+        ),
+        (
+            json!({ "url": at(port, "/a"), "headers": { "Authorization": handle } }),
+            "cannot be written",
+        ),
+        (
+            json!({ "url": at(other_port, &format!("/a?t={handle}")) }),
+            "cannot be written",
+        ),
+        (
+            json!({ "url": at(port, "/a"), "method": "POST", "body": handle, "role": "alice" }),
+            "cannot be written",
+        ),
+    ] {
+        let (err, out) = call(&ctx, "send_http", args.clone()).await;
+        assert!(err && reason(&out).contains(why), "{args}: {out}");
+    }
+    let (err, out) = call(&ctx, "repeat_request", json!({ "traffic_id": id })).await;
+    assert!(err && reason(&out).contains("name the role"), "{out}");
+    assert_eq!(seen.lock().map_err(|_| "lock")?.len(), 1);
+    assert!(other.lock().map_err(|_| "lock")?.is_empty());
+
+    let (err, out) = call(
+        &ctx,
+        "repeat_request",
+        json!({ "traffic_id": id, "role": "alice" }),
+    )
+    .await;
+    assert!(!err, "{out}");
+
+    // A redirect to another host loses the credential.
+    let (err, out) = call(
+        &ctx,
+        "send_http",
+        json!({ "url": at(port, "/go"), "role": "alice", "follow_redirects": true }),
+    )
+    .await;
+    assert!(!err, "{out}");
+    assert!(out["role_not_sent_on"].is_string(), "{out}");
+    let other = other.lock().map_err(|_| "lock")?;
+    assert_eq!(other.len(), 1);
+    assert!(
+        !other[0].to_ascii_lowercase().contains("authorization:"),
+        "{}",
+        other[0]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_write_as_a_role_needs_the_same_grant_as_any_write() -> TestResult {
+    let h = Harness::new("role-write")?;
+    let (port, seen) = echo_target(None).await?;
+    h.roles(&["alice"], &[format!("http://127.0.0.1:{port}")])?;
+    let ctx = h.ctx(lab_scope(), None)?;
+    let (err, out) = call(
+        &ctx,
+        "send_http",
+        json!({ "method": "POST", "url": format!("http://127.0.0.1:{port}/x"), "role": "alice" }),
+    )
+    .await;
+    assert!(err && reason(&out).contains("refused"), "{out}");
+    assert!(seen.lock().map_err(|_| "lock")?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_body_with_a_secret_is_not_shown_as_bytes_however_late_it_is_known() -> TestResult {
+    let h = Harness::new("binary")?;
+    let (port, _) = echo_target(None).await?;
+    let ctx = h.ctx(lab_scope(), None)?;
+    let (err, sent) = call(
+        &ctx,
+        "send_http",
+        json!({ "url": format!("http://127.0.0.1:{port}/login") }),
+    )
+    .await;
+    assert!(!err, "{sent}");
+    let id = sent["traffic_id"].as_i64().ok_or("id")?;
+    let hash = h
+        .store
+        .get_traffic_by_id(id)?
+        .and_then(|r| r.response_blob_hash)
+        .ok_or("body")?;
+    // A page that cuts the token in two is refused like any other.
+    for (kind, offset) in [("strings", 0), ("slice", 0), ("slice", 27), ("sections", 0)] {
+        let resp = rpc(
+            &ctx,
+            "tools/call",
+            json!({ "name": "query_binary_re",
+                    "arguments": { "blob_hash": hash, "kind": kind, "offset": offset, "limit": 8 } }),
+        )
+        .await;
+        let message = resp["error"]["message"].as_str().unwrap_or("");
+        assert!(message.contains("repeat_request"), "{kind}: {resp}");
+        assert_no_secret(kind, &resp.to_string());
+    }
+
+    // A value nothing says is secret is shown until it is one.
+    let later = "q7Zr1mKd9sVx3Lp";
+    let blob = h
+        .blobs
+        .put(format!("note: {later}").as_bytes(), &domain::blobs::pin())?;
+    let args =
+        json!({ "name": "query_binary_re", "arguments": { "blob_hash": blob, "kind": "strings" } });
+    let shown = rpc(&ctx, "tools/call", args.clone()).await;
+    assert!(shown.to_string().contains(later), "{shown}");
+    let settings = json!({ "config": { "identities": [
+        { "name": "carol", "headers": { "X-Api-Key": later } }
+    ] } });
+    h.store
+        .set_kv(domain::AUTHZ_SETTINGS_KEY, &settings.to_string(), 2)?;
+    let refused = rpc(&ctx, "tools/call", args).await;
+    assert!(refused["error"].is_object(), "{refused}");
+    assert!(!refused.to_string().contains(later), "{refused}");
+    Ok(())
+}
+
+/// The choke point is the server's, not each tool's: whatever `tools/list` names, neither its
+/// answer nor its error shows a secret the workspace holds.
+#[tokio::test]
+async fn no_listed_tool_shows_a_known_secret() -> TestResult {
+    let h = Harness::new("every-tool")?;
+    let secret = "zK4mQv9TrB2nXc7Ld";
+    let settings = json!({ "config": { "identities": [
+        { "name": "carol", "headers": { "X-Api-Key": secret } }
+    ] } });
+    h.store
+        .set_kv(domain::AUTHZ_SETTINGS_KEY, &settings.to_string(), 1)?;
+    std::fs::write(h.source.join("notes.txt"), format!("see {secret}\n"))?;
+    let (port, _) = echo_target(None).await?;
+    let verifier = FakeSecretVerifier(secret);
+    let ctx = h.ctx(lab_scope(), Some(&verifier))?;
+    h.allow("send_http")?;
+    let (_, sent) = call(
+        &ctx,
+        "send_http",
+        json!({ "url": format!("http://127.0.0.1:{port}/{secret}") }),
+    )
+    .await;
+    assert!(!sent.to_string().contains(secret), "{sent}");
+
+    let listed = rpc(&ctx, "tools/list", json!({})).await;
+    let tools = listed["result"]["tools"].as_array().ok_or("tools")?;
+    assert!(tools.len() >= 14, "{listed}");
+    let get = json!({ "url": format!("http://127.0.0.1:{port}/") });
+    for tool in tools {
+        let name = tool["name"].as_str().ok_or("name")?;
+        for args in [
+            json!({}),
+            json!({ "path": "notes.txt" }),
+            json!({ "pattern": "see" }),
+            json!({ "traffic_id": sent["traffic_id"] }),
+            json!({ "plugin": secret, "action": secret }),
+            json!({ "url": secret, "kind": secret, "blob_hash": secret }),
+            json!({ "path": secret }),
+            json!({ "attack": get, "control": get }),
+        ] {
+            let resp = rpc(
+                &ctx,
+                "tools/call",
+                json!({ "name": name, "arguments": args }),
+            )
+            .await;
+            assert!(!resp.to_string().contains(secret), "{name} {args}: {resp}");
+        }
+    }
+    Ok(())
+}
+
+struct FakeSecretVerifier(&'static str);
+
+impl PocVerifier for FakeSecretVerifier {
+    fn schema(&self) -> Value {
+        json!({ "type": "object" })
+    }
+
+    fn verify<'a>(&'a self, _: PocSubmission<'a>) -> PocFuture<'a> {
+        Box::pin(async move { Ok(json!({ "verdict": self.0 })) })
+    }
+}
+
+#[tokio::test]
+async fn two_workspaces_mask_one_value_differently() -> TestResult {
+    let (port, _) = echo_target(None).await?;
+    let mut masks = Vec::new();
+    for label in ["mask-a", "mask-b"] {
+        let h = Harness::new(label)?;
+        let ctx = h.ctx(lab_scope(), None)?;
+        let (_, sent) = call(
+            &ctx,
+            "send_http",
+            json!({ "url": format!("http://127.0.0.1:{port}/") }),
+        )
+        .await;
+        masks.push(sent["headers"]["set-cookie"].to_string());
+    }
+    assert!(masks[0].contains("[REDACTED:ID-"), "{masks:?}");
+    assert_ne!(masks[0], masks[1]);
+    Ok(())
+}
+
+const SESSION: &str = "k3Jd8sQw1Zp6Rt9v";
+
+/// A target that answers each request with `answer(request)`, and keeps what it was sent.
+async fn answering(
+    answer: fn(&str) -> (u16, Vec<String>, String),
+) -> Result<(u16, Arc<std::sync::Mutex<Vec<String>>>), Box<dyn Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = [0_u8; 8192];
+            let mut got = Vec::new();
+            loop {
+                let text = String::from_utf8_lossy(&got);
+                if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                    let length = head
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")?
+                                .trim()
+                                .parse::<usize>()
+                                .ok()
+                        })
+                        .unwrap_or(0);
+                    if body.len() >= length {
+                        break;
+                    }
+                }
+                match stream.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => got.extend_from_slice(&buf[..n]),
+                }
+            }
+            let request = String::from_utf8_lossy(&got).into_owned();
+            let (status, headers, body) = answer(&request);
+            if let Ok(mut log) = log.lock() {
+                log.push(request);
+            }
+            let mut response = format!(
+                "HTTP/1.1 {status} X\r\nconnection: close\r\ncontent-length: {}\r\n",
+                body.len()
+            );
+            for header in headers {
+                response.push_str(&header);
+                response.push_str("\r\n");
+            }
+            response.push_str("\r\n");
+            response.push_str(&body);
+            let _ = stream.write_all(response.as_bytes()).await;
+        }
+    });
+    Ok((port, seen))
+}
+
+fn json_type() -> Vec<String> {
+    vec!["content-type: application/json".to_string()]
+}
+
+fn login_and_echo(request: &str) -> (u16, Vec<String>, String) {
+    if request.starts_with("GET /login") {
+        (200, json_type(), format!(r#"{{"sessionId":"{SESSION}"}}"#))
+    } else {
+        (200, Vec::new(), format!("seen before: {SESSION}"))
+    }
+}
+
+/// Record a login whose secret is only in its body, by a server other than the one asked.
+async fn record_login(h: &Harness, port: u16) -> TestResult {
+    let ctx = h.ctx(lab_scope(), None)?;
+    let (err, out) = call(
+        &ctx,
+        "send_http",
+        json!({ "url": format!("http://127.0.0.1:{port}/login") }),
+    )
+    .await;
+    assert!(!err, "{out}");
+    assert!(!out.to_string().contains(SESSION), "{out}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_secret_of_an_earlier_body_stays_masked_after_audited_and_failed_calls() -> TestResult {
+    let h = Harness::new("body-learned")?;
+    let (port, _) = answering(login_and_echo).await?;
+    record_login(&h, port).await?;
+    let echo = json!({ "url": format!("http://127.0.0.1:{port}/echo") });
+
+    // A new server: the audit of its first call reads History before anything is answered.
+    let ctx = h.ctx(lab_scope(), None)?;
+    let (err, out) = call(&ctx, "send_http", echo.clone()).await;
+    assert!(!err && !out.to_string().contains(SESSION), "{out}");
+
+    // A server whose first read fails after History is loses nothing it read.
+    let ctx = h.ctx(lab_scope(), None)?;
+    h.store
+        .set_kv(domain::AUTHZ_SETTINGS_KEY, "not settings", 1)?;
+    let failed = rpc(
+        &ctx,
+        "tools/call",
+        json!({ "name": "list_findings", "arguments": {} }),
+    )
+    .await;
+    assert!(failed["error"].is_object(), "{failed}");
+    h.store.set_kv(domain::AUTHZ_SETTINGS_KEY, "{}", 2)?;
+    let (err, out) = call(&ctx, "send_http", echo).await;
+    assert!(!err && !out.to_string().contains(SESSION), "{out}");
+    Ok(())
+}
+
+fn echo_credentials(request: &str) -> (u16, Vec<String>, String) {
+    if request.starts_with("GET /echo") {
+        (
+            200,
+            Vec::new(),
+            "tenant T9pq2Lm8xW4z session S7ab3Kd9vQ1n pin 4815a1623".to_string(),
+        )
+    } else {
+        (200, Vec::new(), "ok".to_string())
+    }
+}
+
+#[tokio::test]
+async fn every_identity_header_and_credential_named_header_is_masked() -> TestResult {
+    let h = Harness::new("any-name")?;
+    let (port, _) = answering(echo_credentials).await?;
+    let settings = json!({ "config": { "identities": [
+        { "name": "carol", "headers": { "X-Tenant": "T9pq2Lm8xW4z" } },
+        { "name": "dave", "headers": { "X-Pin": "4815a1623" } },
+    ] } });
+    let ctx = h.ctx(lab_scope(), None)?;
+    let (err, out) = call(
+        &ctx,
+        "send_http",
+        json!({ "url": format!("http://127.0.0.1:{port}/"), "headers": { "X-Session": "S7ab3Kd9vQ1n" } }),
+    )
+    .await;
+    assert!(!err, "{out}");
+    h.store
+        .set_kv(domain::AUTHZ_SETTINGS_KEY, &settings.to_string(), 1)?;
+    let ctx = h.ctx(lab_scope(), None)?;
+    let (err, out) = call(
+        &ctx,
+        "send_http",
+        json!({ "url": format!("http://127.0.0.1:{port}/echo") }),
+    )
+    .await;
+    assert!(!err, "{out}");
+    let body = out["body"].as_str().ok_or("body")?;
+    for secret in ["T9pq2Lm8xW4z", "S7ab3Kd9vQ1n", "4815a1623"] {
+        assert!(!body.contains(secret), "{body}");
+    }
+    // A short value is not told apart: a stand-in of it could be guessed at.
+    assert!(body.contains("pin [REDACTED]"), "{body}");
+    assert!(body.contains("tenant [REDACTED:ID-"), "{body}");
+    Ok(())
+}
+
+fn recorded_key_app(_: &str) -> (u16, Vec<String>, String) {
+    (200, Vec::new(), "ok".to_string())
+}
+
+#[tokio::test]
+async fn a_repeat_as_a_role_drops_every_credential_of_the_recorded_request() -> TestResult {
+    let h = Harness::new("strip")?;
+    let (port, seen) = answering(recorded_key_app).await?;
+    let settings = json!({ "config": {
+        "identities": [
+            { "name": "alice", "headers": { "Authorization": ALICE } },
+            { "name": "erin", "headers": { "X-Tenant": "tenant-of-erin-77" } },
+        ],
+        "roleHosts": { "alice": [format!("http://127.0.0.1:{port}")] },
+    }});
+    let ctx = h.ctx(lab_scope(), None)?;
+    let (err, sent) = call(
+        &ctx,
+        "send_http",
+        json!({ "url": format!("http://127.0.0.1:{port}/k"), "headers": {
+            "X-API-Key": "recorded-key-91Qx", "X-Tenant": "tenant-of-caller-3", "Accept": "text/plain"
+        } }),
+    )
+    .await;
+    assert!(!err, "{sent}");
+    h.store
+        .set_kv(domain::AUTHZ_SETTINGS_KEY, &settings.to_string(), 1)?;
+    let ctx = h.ctx(lab_scope(), None)?;
+    for role in ["alice", "anon"] {
+        let (err, out) = call(
+            &ctx,
+            "repeat_request",
+            json!({ "traffic_id": sent["traffic_id"], "role": role }),
+        )
+        .await;
+        assert!(!err, "{out}");
+        assert_eq!(out["role"], role);
+        let log = seen.lock().map_err(|_| "lock")?;
+        let wire = log.last().ok_or("sent")?.to_ascii_lowercase();
+        assert!(!wire.contains("x-api-key"), "{wire}");
+        assert!(!wire.contains("x-tenant"), "{wire}");
+        assert!(wire.contains("accept: text/plain"), "{wire}");
+        assert_eq!(wire.contains("authorization:"), role == "alice", "{wire}");
+    }
+    Ok(())
+}
+
+fn form_app(request: &str) -> (u16, Vec<String>, String) {
+    const TOKEN: &str = "h2Kq8Wm3Zr7Tn5Xc1Vb9";
+    if request.starts_with("GET /form") {
+        (
+            200,
+            vec![
+                "content-type: text/html".to_string(),
+                format!("set-cookie: XSRF-TOKEN={TOKEN}; Path=/"),
+                "set-cookie: theme=midnight-blue; Path=/".to_string(),
+            ],
+            format!(r#"<p>midnight-blue</p><input name="_csrf" value="{TOKEN}">"#),
+        )
+    } else if request.contains(&format!("XSRF-TOKEN={TOKEN}"))
+        && request.contains(&format!("_csrf={TOKEN}"))
+        && request.contains("session=carol-9Xk2Lm7Qp4")
+    {
+        (200, Vec::new(), "saved".to_string())
+    } else {
+        (403, Vec::new(), "forged".to_string())
+    }
+}
+
+/// The token a double-submit form asks back is read and sent; an ordinary word a page sets as
+/// a cookie is not blanked from what the agent reads.
+#[tokio::test]
+async fn a_form_with_an_anti_forgery_token_can_be_tested_as_a_role() -> TestResult {
+    let h = Harness::new("forgery")?;
+    let (port, _) = answering(form_app).await?;
+    let settings = json!({ "config": {
+        "identities": [ { "name": "carol", "headers": { "Cookie": "session=carol-9Xk2Lm7Qp4; XSRF-TOKEN=h2Kq8Wm3Zr7Tn5Xc1Vb9" } } ],
+        "roleHosts": { "carol": [format!("http://127.0.0.1:{port}")] },
+    }});
+    h.store
+        .set_kv(domain::AUTHZ_SETTINGS_KEY, &settings.to_string(), 1)?;
+    let url = format!("http://127.0.0.1:{port}/form");
+    h.allow(&format!("POST {url}"))?;
+    let ctx = h.ctx(lab_scope(), None)?;
+    let (err, form) = call(&ctx, "send_http", json!({ "url": url, "role": "carol" })).await;
+    assert!(!err, "{form}");
+    let body = form["body"].as_str().ok_or("body")?;
+    assert!(body.contains("<p>midnight-blue</p>"), "{body}");
+    let token = body
+        .split_once("value=\"")
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .ok_or("token")?
+        .0
+        .to_string();
+    let cookie = form["headers"]["set-cookie"].as_str().ok_or("cookie")?;
+    assert!(cookie.contains(&format!("XSRF-TOKEN={token}")), "{cookie}");
+    let (err, saved) = call(
+        &ctx,
+        "send_http",
+        json!({ "method": "POST", "url": url, "role": "carol",
+                "headers": { "Cookie": format!("XSRF-TOKEN={token}") },
+                "body": format!("_csrf={token}&name=x") }),
+    )
+    .await;
+    assert!(!err, "{saved}");
+    assert_eq!(saved["status_code"], 200, "{saved}");
+    Ok(())
+}
+
+fn plain_app(_: &str) -> (u16, Vec<String>, String) {
+    (200, Vec::new(), "ok".to_string())
+}
+
+#[tokio::test]
+async fn what_cannot_be_sent_is_said() -> TestResult {
+    let h = Harness::new("refused")?;
+    let (port, seen) = answering(plain_app).await?;
+    let url = format!("http://127.0.0.1:{port}/");
+    h.roles(&["alice"], &[format!("http://127.0.0.1:{port}")])?;
+    let ctx = h.ctx(lab_scope(), None)?;
+    let (err, recorded) = call(
+        &ctx,
+        "send_http",
+        json!({ "url": url, "headers": { "Cookie": "sid=person9Qm2Lx7Zk" } }),
+    )
+    .await;
+    assert!(!err, "{recorded}");
+    let part = json!({ "Range": "bytes=0-7" });
+    for (tool, args, why) in [
+        (
+            "send_http",
+            json!({ "url": url, "headers": { "X-Api-Key": "[REDACTED:ID-0123456789AB]" } }),
+            "stands for a value",
+        ),
+        (
+            "send_http",
+            json!({ "url": url, "headers": { "X-Pin": "[REDACTED]" } }),
+            "stands for a value",
+        ),
+        (
+            "send_http",
+            json!({ "url": url, "headers": { "Authorization": "{{vault:Role/alice_00}}" } }),
+            "cannot be written",
+        ),
+        (
+            "send_http",
+            json!({ "url": url, "role": "alice", "headers": { "X-Api-Key": "another-key-77Qx" } }),
+            "its own credential only",
+        ),
+        (
+            "send_http",
+            json!({ "url": url, "role": "alice", "headers": part }),
+            "part of the answer",
+        ),
+        (
+            "repeat_request",
+            json!({ "traffic_id": recorded["traffic_id"], "edits": { "set_headers": { "If-Range": "\"v1\"" } } }),
+            "part of the answer",
+        ),
+    ] {
+        let (err, out) = call(&ctx, tool, args.clone()).await;
+        assert!(err && reason(&out).contains(why), "{args}: {out}");
+    }
+    assert_eq!(seen.lock().map_err(|_| "lock")?.len(), 1);
+    // Without a credential a part may be asked for.
+    let (err, out) = call(&ctx, "send_http", json!({ "url": url, "headers": part })).await;
+    assert!(!err, "{out}");
+    Ok(())
+}
+
+fn mislabelled_login(request: &str) -> (u16, Vec<String>, String) {
+    if request.starts_with("GET /login") {
+        (
+            200,
+            vec!["content-type: text/html".to_string()],
+            format!(r#"{{"sessionId":"{SESSION}"}}"#),
+        )
+    } else {
+        (200, Vec::new(), format!("seen before: {SESSION}"))
+    }
+}
+
+/// JSON is read as JSON whatever the server calls it.
+#[tokio::test]
+async fn a_login_that_calls_its_json_html_is_still_learned() -> TestResult {
+    let h = Harness::new("mislabelled")?;
+    let (port, _) = answering(mislabelled_login).await?;
+    record_login(&h, port).await?;
+    let ctx = h.ctx(lab_scope(), None)?;
+    let (err, out) = call(
+        &ctx,
+        "send_http",
+        json!({ "url": format!("http://127.0.0.1:{port}/echo") }),
+    )
+    .await;
+    assert!(!err && !out.to_string().contains(SESSION), "{out}");
     Ok(())
 }

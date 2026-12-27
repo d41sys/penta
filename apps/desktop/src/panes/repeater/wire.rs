@@ -120,16 +120,14 @@ fn request_url(request_target: &str, target: &str) -> Result<String, String> {
     if lower.starts_with("http://") || lower.starts_with("https://") {
         return match target_origin(origin_of(request_target)) {
             Some(origin) => Ok(format!("{origin}{}", &request_target[origin.len()..])),
-            None => Err("Use a valid HTTP or HTTPS URL in the request line.".to_string()),
+            None => Err(crate::i18n::text("repeater.target.bad_url")),
         };
     }
     let Some(origin) = target_origin(target) else {
-        return Err("Enter a target origin like https://example.com:8443.".to_string());
+        return Err(crate::i18n::text("repeater.target.need_origin"));
     };
     if !request_target.starts_with('/') {
-        return Err(
-            "Start the request path with /, or include a complete HTTP or HTTPS URL.".to_string(),
-        );
+        return Err(crate::i18n::text("repeater.target.bad_path"));
     }
     Ok(format!("{origin}{request_target}"))
 }

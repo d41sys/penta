@@ -731,7 +731,8 @@ fn demo_data_is_in_memory_and_leaves_the_real_state_as_it_was() {
         "demo data is never written"
     );
     assert!(w.kv(super::store::SCAN_KEY).is_none());
-    w.press("privacy-demo-clear");
+    w.press("privacy-toolbar-more");
+    w.press("privacy-toolbar-more:menu:2");
     assert!(!w.p().demo);
     assert!(w.p().traffic.results.groups.is_empty());
     assert!(w.p().saved.requests.is_empty());
@@ -1020,7 +1021,7 @@ fn a_page_that_refuses_after_the_deletion_shows_as_not_confirmed_with_the_reason
         reason: "answered 401; read it with another account".into(),
     };
     assert_eq!(
-        super::evidence::endpoint_status_line(&surface),
+        super::evidence::endpoint_status_line(w.rt.state(), &surface),
         "https://app.test/me: Not confirmed, answered 401; read it with another account. Before: 200 with the marker. After: 401."
     );
 }

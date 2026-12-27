@@ -17,12 +17,11 @@ press workflows-tabs:2
 tick 100
 settle
 expect workflows-bench-history-empty w > 100
-expect workflows-bench-detail-empty w > 100
-expect workflows-bench-rerun disabled = true
-expect workflows-bench-stop disabled = true
+expect-missing workflows-bench-run
+expect-missing workflows-bench-rerun
 
 # A run of the whole suite adds a history row and its six cases, all passing.
-press workflows-bench-run
+press workflows-bench-start
 tick 100
 settle
 expect-missing workflows-bench-running
@@ -59,7 +58,7 @@ expect workflows-bench-case-BENCH-04 w > 100
 expect workflows-bench-rerun disabled = false
 expect workflows-bench-sum-budget text = No
 expect workflows-bench-sum-f1 text = 1.000
-expect workflows-bench-differs text contains It missed: result, context.
+expect workflows-bench-differs text contains Failed: result, context size.
 expect workflows-bench-notes text contains Context
 expect workflows-bench-notes text contains of 1 B
 expect workflows-bench-row-3 w > 100

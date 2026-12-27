@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use domain::review::{Engine, MAX_SARIF_BYTES, SarifImport, parse_sarif};
 use policy::{SandboxBackend, SandboxProfile, detect_sandbox_backend, run_sandboxed_command};
+use weft::Strings;
 
 /// The longest the tool may run.
 pub(super) const TIMEOUT_SECS: u64 = 300;
@@ -17,9 +18,6 @@ pub(super) const MAX_RULES_BYTES: usize = 256 * 1024;
 
 /// The tools that are looked for, in order.
 pub(super) const TOOLS: [&str; 2] = ["opengrep", "semgrep"];
-
-/// What the pane says when neither tool is installed.
-pub(super) const INSTALL_HINT: &str = "Opengrep is not installed. Install it (see opengrep.dev, for example `brew install opengrep`), or Semgrep (`brew install semgrep`), then run again. The built-in rules need neither.";
 
 /// The tool to run: the first of [`TOOLS`] on the search path.
 pub(super) fn find() -> Option<(String, PathBuf)> {
@@ -62,12 +60,11 @@ pub(super) fn denied_folders(root: &Path, data_dir: Option<&Path>) -> Vec<PathBu
 }
 
 /// An OS sandbox must be in force: without one the tool is not run (no quiet downgrade).
-pub(super) fn require_os_sandbox(backend: SandboxBackend) -> Result<(), String> {
+pub(super) fn require_os_sandbox(backend: SandboxBackend, words: &Strings) -> Result<(), String> {
     match backend {
-        SandboxBackend::RestrictedSubprocess => Err(
-            "This machine has no OS sandbox (Seatbelt or bubblewrap), so Opengrep is not run: it would read every file you can and could use the network."
-                .to_string(),
-        ),
+        SandboxBackend::RestrictedSubprocess => {
+            Err(words.get("code.opengrep.no_sandbox").to_string())
+        }
         _ => Ok(()),
     }
 }
@@ -104,43 +101,51 @@ pub(super) async fn run(
     root: &Path,
     rules_yaml: &str,
     deny_read: &[PathBuf],
+    words: &Strings,
 ) -> Result<SarifImport, String> {
-    require_os_sandbox(detect_sandbox_backend(true))?;
+    require_os_sandbox(detect_sandbox_backend(true), words)?;
     if rules_yaml.trim().is_empty() {
-        return Err("There is no rule to run.".to_string());
+        return Err(words.get("code.opengrep.empty_rule").to_string());
     }
     if rules_yaml.len() > MAX_RULES_BYTES {
-        return Err(format!(
-            "The rule is {} KiB; at most {} KiB are run.",
-            rules_yaml.len() / 1024,
-            MAX_RULES_BYTES / 1024
+        return Err(words.format(
+            "code.opengrep.rule_big",
+            &[
+                ("kib", &(rules_yaml.len() / 1024)),
+                ("max", &(MAX_RULES_BYTES / 1024)),
+            ],
         ));
     }
-    let dir = tempfile::tempdir().map_err(|e| format!("No place for the rule file: {e}"))?;
+    let failed = |key: &str, e: std::io::Error| words.format(key, &[("e", &e)]);
+    let dir = tempfile::tempdir().map_err(|e| failed("code.opengrep.no_rule_dir", e))?;
     let rules = dir.path().join("rules.yaml");
-    std::fs::write(&rules, rules_yaml)
-        .map_err(|e| format!("The rule file was not written: {e}"))?;
+    std::fs::write(&rules, rules_yaml).map_err(|e| failed("code.opengrep.rule_unwritten", e))?;
     let outcome = run_sandboxed_command(
         &program.display().to_string(),
         &args(&rules),
         &profile(root, deny_read),
     )
     .await
-    .map_err(|e| format!("{} did not run: {e}", program.display()))?;
-    require_os_sandbox(outcome.backend)?;
+    .map_err(|e| {
+        words.format(
+            "code.opengrep.did_not_run",
+            &[("program", &program.display()), ("e", &e)],
+        )
+    })?;
+    require_os_sandbox(outcome.backend, words)?;
     if outcome.truncated {
-        return Err(
-            "The report was longer than the limit and was cut, so none of it is used. Narrow the rule or the folder."
-                .to_string(),
-        );
+        return Err(words.get("code.opengrep.cut").to_string());
     }
     // 0 is a clean run, 1 a run that found something under `--error`; anything else failed.
     if !matches!(outcome.exit_code, 0 | 1) {
         let why: String = outcome.stderr.trim().chars().take(400).collect();
-        return Err(format!(
-            "{} stopped with status {}. {why}",
-            program.display(),
-            outcome.exit_code
+        return Err(words.format(
+            "code.opengrep.stopped",
+            &[
+                ("program", &program.display()),
+                ("status", &outcome.exit_code),
+                ("why", &why),
+            ],
         ));
     }
     let mut import = parse_sarif(&outcome.stdout, Some(root)).map_err(|e| e.to_string())?;
@@ -169,8 +174,11 @@ mod tests {
 
     #[test]
     fn no_os_sandbox_means_no_run_and_the_denied_folders_are_the_data_and_the_secrets() {
-        assert!(require_os_sandbox(SandboxBackend::RestrictedSubprocess).is_err());
-        assert!(require_os_sandbox(SandboxBackend::MacOsSeatbelt).is_ok());
+        assert!(
+            require_os_sandbox(SandboxBackend::RestrictedSubprocess, &crate::i18n::words())
+                .is_err()
+        );
+        assert!(require_os_sandbox(SandboxBackend::MacOsSeatbelt, &crate::i18n::words()).is_ok());
         let deny = denied_folders(Path::new("/work/repo"), Some(Path::new("/data/w")));
         assert!(deny.contains(&PathBuf::from("/data/w")));
         // A review of the data folder itself would be blind if it were denied.
@@ -202,7 +210,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let sarif = r#"{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"Opengrep","rules":[]}},"results":[{"ruleId":"demo","level":"error","message":{"text":"demo"},"locations":[{"physicalLocation":{"artifactLocation":{"uri":"app.py"},"region":{"startLine":3,"startColumn":5,"endLine":3,"endColumn":10}}}]}]}]}"#;
         let tool = fake_tool(tmp.path(), &format!("cat <<'EOF'\n{sarif}\nEOF"));
-        let got = run(&tool, tmp.path(), RULE, &[]).await.unwrap();
+        let got = run(&tool, tmp.path(), RULE, &[], &crate::i18n::words())
+            .await
+            .unwrap();
         assert_eq!(got.findings.len(), 1);
         let f = &got.findings[0];
         assert_eq!((f.file.as_str(), f.line, f.col), ("app.py", 3, 5));
@@ -213,13 +223,27 @@ mod tests {
     async fn a_failing_tool_and_an_unreadable_report_are_errors_not_findings() {
         let tmp = tempfile::tempdir().unwrap();
         let failing = fake_tool(tmp.path(), "echo boom >&2\nexit 7");
-        let err = run(&failing, tmp.path(), RULE, &[]).await.unwrap_err();
+        let err = run(&failing, tmp.path(), RULE, &[], &crate::i18n::words())
+            .await
+            .unwrap_err();
         assert!(err.contains("status 7") && err.contains("boom"), "{err}");
         let junk = fake_tool(tmp.path(), "echo not json");
-        assert!(run(&junk, tmp.path(), RULE, &[]).await.is_err());
-        assert!(run(&junk, tmp.path(), "  ", &[]).await.is_err());
+        assert!(
+            run(&junk, tmp.path(), RULE, &[], &crate::i18n::words())
+                .await
+                .is_err()
+        );
+        assert!(
+            run(&junk, tmp.path(), "  ", &[], &crate::i18n::words())
+                .await
+                .is_err()
+        );
         let huge = "x".repeat(MAX_RULES_BYTES + 1);
-        assert!(run(&junk, tmp.path(), &huge, &[]).await.is_err());
+        assert!(
+            run(&junk, tmp.path(), &huge, &[], &crate::i18n::words())
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -230,7 +254,9 @@ mod tests {
 {"version":"2.1.0","runs":[{"tool":{"driver":{"name":"Opengrep"}},"results":[{"ruleId":"args","message":{"text":"$*"},"locations":[{"physicalLocation":{"artifactLocation":{"uri":"a.py"},"region":{"startLine":1}}}]}]}]}
 EOF"#;
         let tool = fake_tool(tmp.path(), echo);
-        let got = run(&tool, tmp.path(), RULE, &[]).await.unwrap();
+        let got = run(&tool, tmp.path(), RULE, &[], &crate::i18n::words())
+            .await
+            .unwrap();
         let said = &got.findings[0].message;
         // Word by word: the rule file's random folder name may itself hold `p/`.
         let words: Vec<&str> = said.split_whitespace().collect();

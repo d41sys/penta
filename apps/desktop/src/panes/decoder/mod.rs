@@ -6,20 +6,19 @@ mod forge;
 mod jwt;
 mod pipeline;
 
+use std::fmt::Display;
+
 use proxy::decoder::is_printable_text;
 use proxy::decoder_crypto::{AesMode, HmacAlgorithm, Sha3Bits};
 use proxy::{DecoderBytes, DecoderPipelineResult, DecoderStep, run_decoder_pipeline, smart_decode};
-use weft::kit::{MenuOption, Tone};
-use weft::{Act, Builtin, Cx, El, col};
+use weft::kit::Tone;
+use weft::{Act, Builtin, Cx, El, Strings, col};
 
 use crate::App;
 use crate::panes::Pane;
 use crate::panes::message::{Message, Part};
-use ui::{self, Item, Kind, Size, Tokens, space};
 
 pub(crate) use jwt::set_jwt_input;
-
-const DEFAULT_INPUT: &str = r#"{"role":"auditor","scope":"lab"}"#;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecoderTab {
@@ -274,7 +273,7 @@ pub struct State {
     input_view: ByteView,
     steps: Vec<DecoderStep>,
     output_view: Option<ByteView>,
-    pipeline_error: Option<String>,
+    pipeline_error: Option<HexError>,
     pipeline_result: DecoderPipelineResult,
     /// The step whose whole output is open under it, if one is.
     expanded: Option<usize>,
@@ -289,15 +288,13 @@ pub struct State {
 
 impl Default for State {
     fn default() -> Self {
-        let input = DEFAULT_INPUT.to_string();
-        let steps = vec![DecoderStep::Base64Encode];
-        let pipeline_result = run_decoder_pipeline(input.as_bytes(), &steps);
+        let pipeline_result = run_decoder_pipeline(b"", &[]);
         Self {
             tab: DecoderTab::Pipeline,
             open: None,
-            input,
+            input: String::new(),
             input_view: ByteView::Text,
-            steps,
+            steps: Vec::new(),
             output_view: None,
             pipeline_error: None,
             pipeline_result,
@@ -311,7 +308,7 @@ impl Default for State {
 }
 
 impl State {
-    fn input_bytes(&self) -> Result<Vec<u8>, String> {
+    fn input_bytes(&self) -> Result<Vec<u8>, HexError> {
         match self.input_view {
             ByteView::Text => Ok(self.input.as_bytes().to_vec()),
             ByteView::Hex => parse_hex_bytes(&self.input),
@@ -335,9 +332,26 @@ impl State {
         self.expanded = self.expanded.filter(|&i| i < self.steps.len());
     }
 
+    /// The first step that failed (the input's size limit counts as step 0) and why.
+    fn failed_step(&self) -> Option<(usize, &str)> {
+        self.pipeline_result
+            .steps
+            .iter()
+            .find_map(|st| Some((st.step_index, st.error.as_deref()?)))
+    }
+
+    /// What the chain put out: nothing when a step failed, never the value before the failure.
+    fn output(&self) -> &[u8] {
+        if self.failed_step().is_some() {
+            &[]
+        } else {
+            &self.pipeline_result.final_output.0
+        }
+    }
+
     fn effective_output_view(&self) -> ByteView {
         self.output_view.unwrap_or_else(|| {
-            if is_printable_text(&self.pipeline_result.final_output.0) {
+            if is_printable_text(self.output()) {
                 ByteView::Text
             } else {
                 ByteView::Hex
@@ -369,7 +383,32 @@ pub fn format_hex_spaced(bytes: &[u8]) -> String {
 
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
-pub fn parse_hex_bytes(text: &str) -> Result<Vec<u8>, String> {
+/// Why a hex input does not stand for bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HexError {
+    Token(String),
+    Odd,
+    Digits,
+    Byte(std::num::ParseIntError),
+}
+
+impl HexError {
+    fn say(&self, format: impl Fn(&str, &[(&str, &dyn Display)]) -> String) -> String {
+        match self {
+            Self::Token(token) => format("decoder.hex.token", &[("token", token)]),
+            Self::Odd => format("decoder.hex.odd", &[]),
+            Self::Digits => format("decoder.hex.digits", &[]),
+            Self::Byte(e) => format("decoder.hex.byte", &[("error", e)]),
+        }
+    }
+}
+
+fn toast_hex_error(app: &mut App, why: &HexError) {
+    let words = why.say(|key, args| app.format(key, args));
+    app.toast(Tone::Danger, words);
+}
+
+pub fn parse_hex_bytes(text: &str) -> Result<Vec<u8>, HexError> {
     let mut nibbles = String::with_capacity(text.len());
     for token in text.split(|c: char| c.is_whitespace() || c == ':' || c == ',') {
         let token = token
@@ -381,18 +420,18 @@ pub fn parse_hex_bytes(text: &str) -> Result<Vec<u8>, String> {
             continue;
         }
         if !token.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(format!("Invalid hex token '{token}'."));
+            return Err(HexError::Token(token.to_string()));
         }
         nibbles.push_str(token);
     }
     if !nibbles.len().is_multiple_of(2) {
-        return Err("Hex input must have an even number of hex digits.".to_string());
+        return Err(HexError::Odd);
     }
     let mut out = Vec::with_capacity(nibbles.len() / 2);
     let raw = nibbles.as_bytes();
     for pair in raw.as_chunks::<2>().0 {
-        let s = std::str::from_utf8(pair).map_err(|_| "Invalid hex digits.".to_string())?;
-        let byte = u8::from_str_radix(s, 16).map_err(|e| format!("Invalid hex byte: {e}"))?;
+        let s = std::str::from_utf8(pair).map_err(|_| HexError::Digits)?;
+        let byte = u8::from_str_radix(s, 16).map_err(HexError::Byte)?;
         out.push(byte);
     }
     Ok(out)
@@ -416,14 +455,14 @@ pub fn preview_text(bytes: &[u8], view: ByteView, max: usize) -> (String, usize)
 }
 
 /// The input's size in bytes: in the hex view, the bytes the digits stand for, not the digits.
-fn input_size_label(d: &State) -> String {
+fn input_size_label(words: &Strings, d: &State) -> String {
     let len = match d.input_view {
         ByteView::Text => Ok(d.input.len()),
         ByteView::Hex => parse_hex_bytes(&d.input).map(|b| b.len()),
     };
     match len {
         Ok(n) => format!("{n} B"),
-        Err(_) => "invalid hex".to_string(),
+        Err(_) => words.get("decoder.invalid_hex").to_string(),
     }
 }
 
@@ -460,14 +499,9 @@ fn switch_input_view(app: &mut App, next: ByteView) {
                 d.recompute_pipeline();
             }
             Ok(_) => {
-                app.toast(
-                    Tone::Warning,
-                    "These bytes are not printable text, so the input stays in hex.",
-                );
+                app.toast(Tone::Warning, app.text("decoder.stays_hex"));
             }
-            Err(err) => {
-                app.toast(Tone::Danger, err);
-            }
+            Err(err) => toast_hex_error(app, &err),
         },
     }
 }
@@ -483,7 +517,16 @@ fn add_step(app: &mut App, op: usize) {
         ..StepFields::default()
     }));
     d.open = None;
+    d.output_view = None;
     d.recompute_pipeline();
+}
+
+/// [`add_step`], with the new step brought into view.
+fn add_step_shown(app: &mut App, act: &mut Act, op: usize) {
+    add_step(app, op);
+    if let Some(last) = app.decoder.steps.len().checked_sub(1) {
+        act.scroll_into_view(format!("decoder-step-block-{last}"));
+    }
 }
 
 fn remove_step(app: &mut App, index: usize) {
@@ -522,6 +565,7 @@ fn set_step_op(d: &mut State, index: usize, op: usize) {
     if let Some(step) = d.steps.get_mut(index) {
         let fields = StepFields::take(step);
         *step = kind.to_step(fields);
+        d.output_view = None;
         d.recompute_pipeline();
     }
 }
@@ -576,29 +620,25 @@ fn run_smart_decode(app: &mut App) {
     let bytes = match app.decoder.input_bytes() {
         Ok(b) => b,
         Err(err) => {
-            app.toast(Tone::Danger, err);
+            toast_hex_error(app, &err);
             return;
         }
     };
     let res = smart_decode(&bytes);
     let found = res.detected.len();
+    if found == 0 {
+        // The chain the user built stays.
+        app.toast(Tone::Neutral, app.text("decoder.smart_none"));
+        return;
+    }
     let d = &mut app.decoder;
     d.steps = res.detected;
     d.pipeline_result = res.pipeline;
     d.pipeline_error = None;
     d.output_view = None;
     d.expanded = None;
-    if found == 0 {
-        app.toast(Tone::Neutral, "No recognised encoding layer was found.");
-    } else {
-        app.toast(
-            Tone::Success,
-            format!(
-                "Smart decode peeled {found} {}.",
-                if found == 1 { "layer" } else { "layers" }
-            ),
-        );
-    }
+    let words = app.plural("decoder.smart_peeled", found as f64, &[("n", &found)]);
+    app.toast(Tone::Success, words);
 }
 
 fn use_bytes_as_input(app: &mut App, bytes: Vec<u8>) {
@@ -618,9 +658,21 @@ fn use_bytes_as_input(app: &mut App, bytes: Vec<u8>) {
 
 // ---- View ---------------------------------------------------------------------------------
 
-fn button_w(tk: &Tokens, label: &str, icon: bool) -> f32 {
-    let glyph = if icon { tk.icon + space::SM } else { 0.0 };
-    ui::text_w(tk.text.body.size, label) + 2.0 * space::MD + glyph
+/// What a check found, said at its place: a title in `tone`'s ink over one sentence.
+fn verdict(t: &weft::Theme, key: &str, tone: Tone, title: &str, words: String) -> El<App> {
+    col()
+        .key(key)
+        .w_full()
+        .gap(ui::space::XXS)
+        .role(weft::Role::Alert)
+        .child(ui::text::body_strong(t, title).color(ui::tool::tone_ink(t, tone)))
+        .child(
+            ui::text::body(t, words)
+                .color(t.colors.text_muted)
+                .w_full()
+                .wrap(true)
+                .break_words(true),
+        )
 }
 
 fn muted_label(t: &weft::Theme, words: impl Into<String>) -> El<App> {
@@ -633,10 +685,28 @@ fn opener(which: Open) -> impl Fn(&mut App, bool) + 'static {
     move |s: &mut App, open: bool| s.decoder.open = open.then_some(which)
 }
 
-/// The island header's actions (`panes::header_actions`): Decoder's actions sit in its
-/// toolbar and its parts beside what they act on.
-pub fn header_actions(_app: &App, _cx: &Cx) -> Vec<El<App>> {
-    Vec::new()
+/// The island header's tools: Clear steps and Smart decode, on the Pipeline.
+pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
+    let d = &app.decoder;
+    let tools = ui::header_tools("decoder-toolbar");
+    if d.tab != DecoderTab::Pipeline {
+        return tools;
+    }
+    tools
+        .tool(
+            "decoder-clear-steps",
+            cx.text("decoder.clear_steps"),
+            Builtin::Trash,
+            d.steps.is_empty(),
+            |s: &mut App, _| clear_steps(s),
+        )
+        .primary(
+            "decoder-smart",
+            cx.text("decoder.smart_decode"),
+            None,
+            d.input.is_empty(),
+            |s: &mut App, _| run_smart_decode(s),
+        )
 }
 
 /// Load one part of `msg` into this tool and show it (`panes::message::send`): the part's text
@@ -657,13 +727,10 @@ pub fn receive(app: &mut App, act: &mut Act, msg: &Message, part: Part) {
 }
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
-    let width = app.pane_width(cx, Pane::Decoder);
-    let size = Size::of(width);
+    let size = app.pane_size(cx, Pane::Decoder);
     let pane = col().key("decoder-pane").w_full().h_full();
     match app.decoder.tab {
-        DecoderTab::Pipeline => pane
-            .child(toolbar(app, width, cx))
-            .child(pipeline::view(app, size, cx)),
+        DecoderTab::Pipeline => pane.child(pipeline::view(app, size, cx)),
         DecoderTab::Jwt => pane.child(jwt::view(app, size, cx)),
     }
 }
@@ -685,31 +752,6 @@ pub fn select_section(app: &mut App, index: usize) {
         DecoderTab::Pipeline
     };
     app.decoder.open = None;
-}
-
-/// The Pipeline's toolbar: the actions on the whole chain.
-fn toolbar(app: &App, width: f32, cx: &Cx) -> El<App> {
-    let tk = Tokens::of(cx.theme());
-    let d = &app.decoder;
-    let smart_btn = ui::button(cx, "decoder-smart", "Smart decode", Kind::Primary)
-        .icon(Builtin::Search)
-        .on_press(|s: &mut App, _| run_smart_decode(s))
-        .build(cx);
-    let clear_btn = ui::button(cx, "decoder-clear-steps", "Clear steps", Kind::Ghost)
-        .disabled(d.steps.is_empty())
-        .on_press(|s: &mut App, _| clear_steps(s))
-        .build(cx);
-    ui::toolbar("decoder-toolbar", width)
-        .start(Item::new(smart_btn, button_w(&tk, "Smart decode", true)))
-        .end(
-            Item::new(clear_btn, button_w(&tk, "Clear steps", false)).fold(
-                1,
-                MenuOption::new("Clear steps")
-                    .disabled(d.steps.is_empty())
-                    .on_press(|s: &mut App, _| clear_steps(s)),
-            ),
-        )
-        .build(app, cx)
 }
 
 /// The text the shown section edits, for find and replace: the Pipeline's input, or the JWT
@@ -794,6 +836,8 @@ mod tests {
 
     #[test]
     fn hex_input_size_counts_bytes_not_digits() {
+        let words = crate::i18n::catalogs().unwrap().strings_for::<&str>(&[]);
+        let input_size_label = |d: &State| super::input_size_label(&words, d);
         let mut d = State {
             input: "48 65 6c".to_string(),
             input_view: ByteView::Hex,

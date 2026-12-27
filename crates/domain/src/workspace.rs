@@ -108,6 +108,13 @@ pub fn init_workspace_with_passive_lock(
     fs::create_dir_all(&layout.plugins_dir)?;
 
     if !layout.config_file.exists() {
+        // In the database as well as the person's record, so that it is still on when the
+        // folder is moved or copied. Before the manifest, so that a failure is tried again.
+        if crate::new_workspaces_local_only() {
+            crate::WorkspaceStore::open(&layout.db_file)
+                .and_then(|store| store.set_local_only(true))
+                .map_err(io::Error::other)?;
+        }
         let allow_loopback_lab = scope_hosts
             .iter()
             .any(|h| h.starts_with("127.0.0.1") || h.starts_with("localhost"));

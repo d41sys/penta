@@ -28,7 +28,12 @@ type {fixtures}/bench/lab.json
 press bench-import-go
 tick 300
 settle
+== import-dialog
+press bench-import-open
+tick 300
+settle
 == case-chosen
+key Escape
 press bench-case-2
 tick 100
 settle

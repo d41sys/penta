@@ -14,7 +14,18 @@ pub(super) fn label(key: &str) -> String {
     if let Some(first) = words.get(..1) {
         words = first.to_uppercase() + &words[1..];
     }
+    // The initialism is written whole, wherever it sits in the name.
     words
+        .split(' ')
+        .map(|w| {
+            if w.eq_ignore_ascii_case("url") {
+                "URL"
+            } else {
+                w
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// The first character of `text` that may not be pasted, by the one rule the Terminal's paste
@@ -40,40 +51,43 @@ pub(super) fn visible(text: &str) -> String {
 
 /// Why `command` may not be put at the prompt, naming the character: the line under the preview.
 pub(super) fn refusal(command: &str) -> Option<String> {
-    unprintable(command).map(|c| {
-        format!(
-            "The command holds an invisible character (U+{:04X}). Remove it first.",
-            u32::from(c)
-        )
-    })
+    unprintable(command)
+        .map(|c| crate::i18n::format("tools.cmd.invisible", &[("code", &code_point(c))]))
+}
+
+/// `U+202E`, as a refusal names a character.
+fn code_point(c: char) -> String {
+    format!("U+{:04X}", u32::from(c))
+}
+
+/// "Fill in target url.", for a required value left blank.
+fn fill_in(key: &str) -> String {
+    say("tools.cmd.fill", &label(key).to_lowercase())
+}
+
+fn say(words: &str, name: &str) -> String {
+    crate::i18n::format(words, &[("name", &name)])
 }
 
 /// One value of a form, checked against what its parameter declares. A value that begins with
 /// `-` is refused for every tool: the tool would read it as an option.
 fn checked(key: &str, spec: &ActionParam, value: &str) -> Result<(), String> {
     if unprintable(value).is_some() {
-        return Err(format!(
-            "{} holds a control or invisible character.",
-            label(key)
-        ));
+        return Err(say("tools.cmd.control", &label(key)));
     }
     if value.starts_with('-') && spec.kind() != ParamKind::Integer {
-        return Err(format!(
-            "{} starts with '-' and would be read as an option.",
-            label(key)
-        ));
+        return Err(say("tools.cmd.dash", &label(key)));
     }
     match spec.kind() {
         ParamKind::Integer if value.parse::<i64>().is_err() => {
-            Err(format!("{} must be a whole number.", label(key)))
+            Err(say("tools.cmd.integer", &label(key)))
         }
-        ParamKind::Enum if !spec.values.iter().any(|v| v == value) => Err(format!(
-            "{} must be one of: {}.",
-            label(key),
-            spec.values.join(", ")
+        ParamKind::Enum if !spec.values.iter().any(|v| v == value) => Err(crate::i18n::format(
+            "tools.cmd.one_of",
+            &[("name", &label(key)), ("values", &spec.values.join(", "))],
         )),
         ParamKind::Url if !(value.starts_with("http://") || value.starts_with("https://")) => {
-            Err(format!("{} must be an http(s) URL.", label(key)))
+            Err(say("tools.cmd.url", &label(key)))
         }
         _ => Ok(()),
     }
@@ -119,7 +133,7 @@ pub(super) fn render(
                     let items = values.get(key).map(|v| list_items(v)).unwrap_or_default();
                     if items.is_empty() {
                         if param.required {
-                            return Err(format!("Fill in {}.", label(key).to_lowercase()));
+                            return Err(fill_in(key));
                         }
                         continue;
                     }
@@ -131,7 +145,7 @@ pub(super) fn render(
                 }
                 _ => match typed(values, key) {
                     None if param.required => {
-                        return Err(format!("Fill in {}.", label(key).to_lowercase()));
+                        return Err(fill_in(key));
                     }
                     None => {}
                     Some(value) => {
@@ -149,8 +163,9 @@ pub(super) fn render(
         let mut dropped = false;
         while let Some(start) = arg.find("{{") {
             let Some(len) = arg[start + 2..].find("}}") else {
-                return Err(format!(
-                    "The template '{template}' has an unclosed placeholder."
+                return Err(crate::i18n::format(
+                    "tools.cmd.unclosed",
+                    &[("template", template)],
                 ));
             };
             let key = arg[start + 2..start + 2 + len].trim().to_string();
@@ -159,7 +174,7 @@ pub(super) fn render(
                 break;
             }
             let Some(param) = spec(&key) else {
-                return Err(format!("The template names no parameter '{key}'."));
+                return Err(crate::i18n::format("tools.cmd.no_param", &[("key", &key)]));
             };
             let value = match typed(values, &key) {
                 Some(value) => {
@@ -167,7 +182,7 @@ pub(super) fn render(
                     value.to_string()
                 }
                 None if param.required => {
-                    return Err(format!("Fill in {}.", label(&key).to_lowercase()));
+                    return Err(fill_in(&key));
                 }
                 None => {
                     dropped = true;
@@ -187,9 +202,9 @@ pub(super) fn render(
         .chain(args.iter().map(String::as_str))
         .find_map(unprintable)
     {
-        return Err(format!(
-            "This tool's command holds an invisible character (U+{:04X}), so it cannot be run as written.",
-            u32::from(c)
+        return Err(crate::i18n::format(
+            "tools.cmd.unrunnable",
+            &[("code", &code_point(c))],
         ));
     }
     Ok(quote_command(program, &args))

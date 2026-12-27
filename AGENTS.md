@@ -22,7 +22,7 @@ It is the gate CI runs (macOS), with `just live` beside it. Toolchain is pinned 
 | `just fmt` | rustfmt over every crate |
 | `just lint` | clippy `-D warnings`, every crate and target |
 | `just test [args]` | every test but the live ones (cargo-nextest, `.config/nextest.toml`), then doctests; `just test -p penta` narrows it |
-| `just live` | real shells, agents and sockets on the wall clock (`live_tests` in the `justfile`) |
+| `just live` | real shells, agents and sockets on the wall clock (`live_tests` in the `justfile`), then the layout lint in Vietnamese |
 | `just spec` | crate layers; plugins, guides and registry agree |
 | `just deny` | dependency licences, sources and bans (`deny.toml`); `just advisories` checks known flaws and needs the network |
 | `just shots [pane]` | a picture of every pane's pages in `target/shots` |

@@ -6,20 +6,21 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use domain::WorkspaceStore;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::autonomous::provider_headers;
 use crate::autonomous::{
     AgentMessage, FinishReason, HttpLlmBackend, LlmBackend, LlmTurnResponse, ToolCall, ToolSchema,
     parse_provider_response, provider_request_body,
 };
 use crate::budget::{self, BudgetLedger, Usage};
+use crate::egress::ModelGate;
 use crate::llm::{
-    LlmError, LlmProviderKind, ModelLimits, ModelProfile, ReasoningEffort, build_llm_http_client,
-    context_overflow_in,
+    LlmError, LlmProviderKind, ModelLimits, ModelProfile, ReasoningEffort, context_overflow_in,
 };
 
 const COOLDOWN_LADDER_MS: &[i64] = &[60_000, 300_000, 1_800_000];
@@ -117,9 +118,11 @@ fn classify_llm_error(err: &LlmError) -> FailureClass {
         },
         LlmError::InvalidResponse(msg) => classify_error_message(msg),
         LlmError::InvalidBaseUrl(_) => FailureClass::AuthOrQuota,
-        LlmError::ContextOverflow(_) | LlmError::Budget(_) | LlmError::Stopped(_) => {
-            FailureClass::Transient
-        }
+        LlmError::ContextOverflow(_)
+        | LlmError::Budget(_)
+        | LlmError::Stopped(_)
+        | LlmError::LocalOnly(_)
+        | LlmError::Unrecorded(_) => FailureClass::Transient,
     }
 }
 
@@ -770,7 +773,7 @@ pub(crate) type UsageRefusals = Arc<Mutex<HashSet<String>>>;
 /// `MAX_SSE_TOTAL_BYTES` and `MAX_SSE_CHUNKS`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn stream_http_completion(
-    client: &reqwest::Client,
+    gate: &ModelGate,
     profile: &ModelProfile,
     provider_label: &str,
     api_key: Option<&str>,
@@ -799,7 +802,7 @@ pub(crate) async fn stream_http_completion(
     let mut sent_effort = effort;
     let mut sent_usage = ask_usage;
     let mut outcome = stream_once(
-        client,
+        gate,
         profile,
         provider_label,
         api_key,
@@ -821,7 +824,7 @@ pub(crate) async fn stream_http_completion(
         sent_effort = effort;
         sent_usage = usage;
         outcome = stream_once(
-            client,
+            gate,
             profile,
             provider_label,
             api_key,
@@ -851,7 +854,7 @@ pub(crate) async fn stream_http_completion(
 /// One billable attempt: its price is held before it is sent and settled with how it ended.
 #[allow(clippy::too_many_arguments)]
 async fn stream_once(
-    client: &reqwest::Client,
+    gate: &ModelGate,
     profile: &ModelProfile,
     provider_label: &str,
     api_key: Option<&str>,
@@ -882,7 +885,7 @@ async fn stream_once(
         error: LlmError::Budget(e),
         emitted_any: false,
     })?;
-    let outcome = send_stream(client, profile, provider_label, api_key, &body, on_chunk).await;
+    let outcome = send_stream(gate, profile, provider_label, api_key, &body, on_chunk).await;
     budget::conclude(held, outcome.as_ref().map_err(|e| &e.error)).map_err(|e| {
         StreamAttemptError {
             error: LlmError::Budget(e),
@@ -893,37 +896,24 @@ async fn stream_once(
 }
 
 async fn send_stream(
-    client: &reqwest::Client,
+    gate: &ModelGate,
     profile: &ModelProfile,
     provider_label: &str,
     api_key: Option<&str>,
     body: &Value,
     on_chunk: Option<&(dyn Fn(AgentStreamChunk) + Send + Sync)>,
 ) -> Result<LlmTurnResponse, StreamAttemptError> {
-    let mut req = client
-        .post(&profile.base_url)
-        .header("accept", "text/event-stream, application/json")
-        .json(body);
-
-    let clean_key = api_key.map(str::trim).filter(|k| !k.is_empty());
-    match profile.provider {
-        LlmProviderKind::Anthropic => {
-            req = req.header("anthropic-version", "2023-06-01");
-            if let Some(key) = clean_key {
-                req = req.header("x-api-key", key);
-            }
-        }
-        LlmProviderKind::OpenAiCompatible | LlmProviderKind::Ollama => {
-            if let Some(key) = clean_key {
-                req = req.bearer_auth(key);
-            }
-        }
-    }
-
-    let resp = req.send().await.map_err(|e| StreamAttemptError {
-        error: LlmError::Http(e),
-        emitted_any: false,
-    })?;
+    let headers = |req: reqwest::RequestBuilder| {
+        let req = req.header("accept", "text/event-stream, application/json");
+        provider_headers(req, profile.provider, api_key)
+    };
+    let resp = gate
+        .post(profile, body, headers)
+        .await
+        .map_err(|error| StreamAttemptError {
+            error,
+            emitted_any: false,
+        })?;
     if resp.status().is_redirection() {
         return Err(StreamAttemptError {
             error: LlmError::InvalidResponse(format!(
@@ -1037,15 +1027,18 @@ pub struct LlmPool {
     budget: Option<Arc<BudgetLedger>>,
     effort_dropped: Arc<std::sync::atomic::AtomicBool>,
     usage_refused: UsageRefusals,
-    client: Result<reqwest::Client, String>,
+    gate: ModelGate,
     last_telemetry: Arc<Mutex<Option<PoolTurnTelemetry>>>,
 }
 
 impl LlmPool {
     #[must_use]
-    pub fn new(mut profiles: Vec<LlmPoolEntry>, breakers: BreakerRegistry) -> Self {
+    pub fn new(
+        mut profiles: Vec<LlmPoolEntry>,
+        breakers: BreakerRegistry,
+        gate: ModelGate,
+    ) -> Self {
         profiles.sort_by_key(|p| p.priority);
-        let client = build_llm_http_client(Duration::from_secs(60)).map_err(|e| e.to_string());
         Self {
             profiles,
             breakers,
@@ -1053,7 +1046,7 @@ impl LlmPool {
             budget: None,
             effort_dropped: Arc::default(),
             usage_refused: UsageRefusals::default(),
-            client,
+            gate,
             last_telemetry: Arc::new(Mutex::new(None)),
         }
     }
@@ -1079,12 +1072,10 @@ impl LlmPool {
         self
     }
 
-    fn configured_client(&self) -> Result<&reqwest::Client, LlmError> {
-        self.client.as_ref().map_err(|err| {
-            LlmError::InvalidResponse(format!(
-                "failed to initialize configured LLM HTTP client: {err}"
-            ))
-        })
+    /// The gate every send of this pool goes through.
+    #[must_use]
+    pub fn gate(&self) -> &ModelGate {
+        &self.gate
     }
 
     #[must_use]
@@ -1107,7 +1098,12 @@ impl LlmPool {
     fn record_failed_attempt(&self, profile_id: &str, err: &LlmError, committed: bool) {
         let err_str = err.to_string();
         // A call the budget held back says nothing about the profile.
-        if committed || matches!(err, LlmError::Budget(_)) || is_content_policy_refusal(&err_str) {
+        // Nothing went to it, so its health says nothing about it.
+        let held_back = matches!(
+            err,
+            LlmError::Budget(_) | LlmError::LocalOnly(_) | LlmError::Unrecorded(_)
+        );
+        if committed || held_back || is_content_policy_refusal(&err_str) {
             return;
         }
         if is_request_scoped_client_error(err) {
@@ -1169,20 +1165,6 @@ impl LlmPool {
         tools: &[ToolSchema],
     ) -> Result<(LlmTurnResponse, PoolTurnTelemetry), LlmError> {
         let started = Instant::now();
-        let client = match self.configured_client() {
-            Ok(client) => client,
-            Err(err) => {
-                self.record_telemetry(PoolTurnTelemetry {
-                    provider: "unconfigured".to_string(),
-                    model: "unconfigured".to_string(),
-                    latency_ms: elapsed_ms(started),
-                    failover_from: None,
-                    attempt_count: 0,
-                    status: "failed".to_string(),
-                });
-                return Err(err);
-            }
-        };
         let candidates = self.enabled_candidates(now_ms());
         if candidates.is_empty() {
             let err =
@@ -1210,7 +1192,7 @@ impl LlmPool {
             last_provider = provider_name.clone();
             last_model = entry.model.clone();
 
-            let mut backend = HttpLlmBackend::with_client(
+            let mut backend = HttpLlmBackend::new(
                 ModelProfile {
                     id: entry.id.clone(),
                     provider: entry.provider,
@@ -1219,7 +1201,7 @@ impl LlmPool {
                     limits_override: entry.limits_override,
                 },
                 entry.api_key.clone(),
-                client.clone(),
+                self.gate.clone(),
             );
             backend.reasoning_effort = self.reasoning_effort;
             backend.budget.clone_from(&self.budget);
@@ -1293,20 +1275,6 @@ impl LlmPool {
         on_chunk: Option<StreamCallback>,
     ) -> Result<(LlmTurnResponse, PoolTurnTelemetry), LlmError> {
         let started = Instant::now();
-        let client = match self.configured_client() {
-            Ok(client) => client,
-            Err(err) => {
-                self.record_telemetry(PoolTurnTelemetry {
-                    provider: "unconfigured".to_string(),
-                    model: "unconfigured".to_string(),
-                    latency_ms: elapsed_ms(started),
-                    failover_from: None,
-                    attempt_count: 0,
-                    status: "failed".to_string(),
-                });
-                return Err(err);
-            }
-        };
         let candidates = self.enabled_candidates(now_ms());
         if candidates.is_empty() {
             let err =
@@ -1343,7 +1311,7 @@ impl LlmPool {
             };
 
             match stream_http_completion(
-                client,
+                &self.gate,
                 &profile,
                 &provider_name,
                 entry.api_key.as_deref(),
@@ -1422,6 +1390,10 @@ impl LlmPool {
 }
 
 impl LlmBackend for LlmPool {
+    fn put_in(&self, refs: domain::SentRefs) {
+        self.gate.put_in(refs);
+    }
+
     fn provider_label(&self) -> String {
         if let Some(tel) = self.last_telemetry() {
             return tel.provider;
@@ -1527,7 +1499,9 @@ fn is_request_scoped_client_error(err: &LlmError) -> bool {
         LlmError::InvalidBaseUrl(_)
         | LlmError::InvalidResponse(_)
         | LlmError::Budget(_)
-        | LlmError::Stopped(_) => false,
+        | LlmError::Stopped(_)
+        | LlmError::LocalOnly(_)
+        | LlmError::Unrecorded(_) => false,
     }
 }
 
@@ -1540,13 +1514,16 @@ fn is_retryable_failover_error(err: &LlmError) -> bool {
             // Transport / DNS / connection reset / timeout error before first token.
             None => true,
         },
+        // A profile on this machine may still take it.
+        LlmError::LocalOnly(_) => true,
         // The same request overflows on every profile of the pool; the loop shrinks it.
         LlmError::InvalidBaseUrl(_)
         | LlmError::InvalidResponse(_)
         | LlmError::ContextOverflow(_)
         // Another provider costs from the same budget.
         | LlmError::Budget(_)
-        | LlmError::Stopped(_) => false,
+        | LlmError::Stopped(_)
+        | LlmError::Unrecorded(_) => false,
     }
 }
 
@@ -1725,6 +1702,7 @@ mod tests {
                 },
             ],
             breakers.clone(),
+            crate::ModelGate::outside_any_workspace("test"),
         );
 
         let messages = vec![AgentMessage::User {
@@ -1835,6 +1813,7 @@ mod tests {
                 },
             ],
             breakers.clone(),
+            crate::ModelGate::outside_any_workspace("test"),
         );
 
         let res = pool
@@ -1900,6 +1879,7 @@ mod tests {
                 limits_override: None,
             }],
             BreakerRegistry::new(),
+            crate::ModelGate::outside_any_workspace("test"),
         );
 
         let err = pool

@@ -176,6 +176,9 @@ tick 100
 settle
 == category-select
 press code-review-hs-view:0
+press code-review-hs-filter
+tick 100
+settle
 press code-review-hs-category
 tick 100
 settle

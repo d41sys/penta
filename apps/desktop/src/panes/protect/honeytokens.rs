@@ -1,10 +1,10 @@
 use super::*;
 
 pub(super) const HONEYTOKEN_KINDS: [(&str, HoneytokenKind); 4] = [
-    ("OAST callback", HoneytokenKind::OastCallbackUrl),
-    ("Generic token", HoneytokenKind::GenericCanary),
-    ("Bearer token", HoneytokenKind::BearerToken),
-    ("AWS-shaped key", HoneytokenKind::AwsStyleKey),
+    ("protect.ht.kind.oast", HoneytokenKind::OastCallbackUrl),
+    ("protect.ht.kind.generic", HoneytokenKind::GenericCanary),
+    ("protect.ht.kind.bearer", HoneytokenKind::BearerToken),
+    ("protect.ht.kind.aws", HoneytokenKind::AwsStyleKey),
 ];
 
 pub(super) fn load_honeytokens(app: &mut App) {
@@ -19,7 +19,10 @@ pub(super) fn load_honeytokens(app: &mut App) {
         },
         |app, _, res| match res {
             Ok(rows) => app.protect.ht_rows = rows,
-            Err(e) => app.toast(Tone::Danger, format!("Failed to load honeytokens: {e}")),
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format("protect.ht.load_failed", &[("error", &e)]),
+            ),
         },
     );
 }
@@ -29,7 +32,7 @@ pub(super) fn mint_and_persist_honeytoken(app: &mut App) {
         return;
     }
     let Some(host) = app.host.clone() else {
-        app.toast(Tone::Danger, "Workspace database unavailable.");
+        app.toast(Tone::Danger, app.text("protect.ht.no_db"));
         return;
     };
     let label = {
@@ -82,9 +85,12 @@ pub(super) fn mint_and_persist_honeytoken(app: &mut App) {
             match res {
                 Ok(rows) => {
                     app.protect.ht_rows = rows;
-                    app.toast(Tone::Success, "Minted and persisted honeytoken canary.");
+                    app.toast(Tone::Success, app.text("protect.canary_created"));
                 }
-                Err(e) => app.toast(Tone::Danger, format!("Failed to mint honeytoken: {e}")),
+                Err(e) => app.toast(
+                    Tone::Danger,
+                    app.format("protect.ht.mint_failed", &[("error", &e)]),
+                ),
             }
         },
     );
@@ -105,42 +111,28 @@ pub(super) fn masked(value: &str) -> String {
 }
 
 /// A stored honeytoken kind (`oast_callback_url`) in words.
-pub(super) fn honeytoken_kind_label(stored: &str) -> String {
+pub(super) fn honeytoken_kind_label(app: &App, stored: &str) -> String {
     HONEYTOKEN_KINDS
         .iter()
         .find(|(_, k)| honeytoken_kind_str(*k) == stored)
-        .map_or_else(|| stored.replace('_', " "), |(l, _)| (*l).to_string())
+        .map_or_else(|| stored.replace('_', " "), |(key, _)| app.text(key))
 }
 
-pub(super) fn view_honeytokens(app: &App, cx: &Cx, size: Size, _pane_w: f32) -> El<App> {
+pub(super) fn view_honeytokens(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let st = &app.protect;
     let ink = grid::Ink::under_strip(t, ui::Surface::Island);
-    let is_oast = HONEYTOKEN_KINDS
-        .get(st.ht_kind_idx)
-        .is_some_and(|(_, k)| *k == HoneytokenKind::OastCallbackUrl);
-
-    let split = ui::split(
-        "protect-ht-split",
-        "Drag to resize",
-        &st.splits.get("protect-ht-split"),
-        crate::shell::pane_body_size(app, cx, Pane::Protect).unwrap_or((0.0, 0.0)),
-    )
-    .axis(ui::Axis::Vertical)
-    .initial(0.3);
-    let table_w = split.layout().first.0;
-
     let act_w = 2.0 * tk.control_h + 3.0 * tk.gap;
     let cols = [
-        Col::fill("Label", 120.0),
-        Col::text("Kind", 140.0).drops(2),
-        Col::text("Placement", 160.0).drops(1),
-        Col::num("Triggers", 80.0),
-        Col::text("Value", 160.0),
+        Col::fill(cx.text("protect.ht.col.label"), 120.0),
+        Col::text(cx.text("ui.kind"), 140.0).drops(2),
+        Col::text(cx.text("protect.ht.col.placement"), 160.0).drops(1),
+        Col::num(cx.text("protect.ht.col.triggers"), 80.0),
+        Col::text(cx.text("ui.value"), 160.0),
         Col::text("", act_w),
     ];
-    let table = grid::Table::new(&ink, &cols).fit(table_w);
+    let table = grid::Table::new(&ink, &cols).fit(app.pane_width(cx, Pane::Protect));
     let rows: Vec<El<App>> = st
         .ht_rows
         .iter()
@@ -153,7 +145,11 @@ pub(super) fn view_honeytokens(app: &App, cx: &Cx, size: Size, _pane_w: f32) -> 
                     ui::icon_button(
                         cx,
                         &format!("protect-ht-reveal-{}", ht.id),
-                        if shown { "Hide value" } else { "Show value" },
+                        cx.text(if shown {
+                            "protect.value.hide"
+                        } else {
+                            "protect.value.show"
+                        }),
                         if shown { Builtin::EyeOff } else { Builtin::Eye },
                     )
                     .on_press(move |s: &mut App, _| {
@@ -167,12 +163,12 @@ pub(super) fn view_honeytokens(app: &App, cx: &Cx, size: Size, _pane_w: f32) -> 
                     ui::icon_button(
                         cx,
                         &format!("protect-ht-copy-{}", ht.id),
-                        "Copy value",
+                        cx.text("protect.value.copy"),
                         Builtin::Copy,
                     )
                     .on_press(move |s: &mut App, act: &mut Act| {
                         act.copy(val_copy.clone());
-                        s.toast(Tone::Success, "Copied the honeytoken value.");
+                        s.toast(Tone::Success, s.text("protect.ht.copied"));
                     })
                     .build(cx),
                 );
@@ -181,10 +177,17 @@ pub(super) fn view_honeytokens(app: &App, cx: &Cx, size: Size, _pane_w: f32) -> 
                     false,
                     [
                         Some(
-                            grid::words(&ink, ht.label.as_str(), ink.strong)
-                                .tooltip(format!("{}\nPlaced in {}", ht.id, ht.placement)),
+                            grid::words(&ink, ht.label.as_str(), ink.strong).tooltip(format!(
+                                "{}\n{}",
+                                ht.id,
+                                cx.format("protect.ht.placed_in", &[("place", &ht.placement)])
+                            )),
                         ),
-                        Some(grid::words(&ink, honeytoken_kind_label(&ht.kind), ink.body)),
+                        Some(grid::words(
+                            &ink,
+                            honeytoken_kind_label(app, &ht.kind),
+                            ink.body,
+                        )),
                         Some(grid::mono(&ink, ht.placement.as_str(), ink.body)),
                         Some(grid::figure(&ink, ht.trigger_count.to_string())),
                         Some(grid::data(
@@ -202,48 +205,77 @@ pub(super) fn view_honeytokens(app: &App, cx: &Cx, size: Size, _pane_w: f32) -> 
                 .key(format!("protect-ht-row-{}", ht.id))
         })
         .collect();
-    let list = if rows.is_empty() {
-        ui::empty_state(
+    if rows.is_empty() {
+        return ui::empty_state(
             cx,
             "protect-ht-empty",
-            "No honeytokens yet",
-            Some("Mint a canary below, plant it, and any use of it proves a leak."),
-            None,
+            cx.text("protect.ht.empty.title"),
+            Some(cx.text("protect.ht.empty.body")),
+            Some(
+                ui::button(
+                    cx,
+                    "protect-ht-new-empty",
+                    cx.text("protect.ht.new"),
+                    Kind::Quiet,
+                )
+                .icon(Builtin::Plus)
+                .on_press(|s: &mut App, _| s.protect.ht_new = true)
+                .build(cx),
+            ),
         )
-    } else {
-        table.body(
-            cx,
-            "protect-ht-table",
-            "protect-ht-scroll",
-            rows,
-            Some(ui::count_label(st.ht_rows.len(), "canary", "canaries")),
-        )
-    };
-    let list_part = ui::part("protect-ht-list")
+        .grow(1.0)
+        .h(0.0);
+    }
+    let list = table.body(
+        cx,
+        "protect-ht-table",
+        "protect-ht-scroll",
+        rows,
+        Some(cx.plural(
+            "protect.count.canary",
+            st.ht_rows.len() as f64,
+            &[("count", &st.ht_rows.len())],
+        )),
+    );
+    ui::part("protect-ht-list")
         .bar(table.strip(t, "protect-ht-list-strip"))
         .body([list])
-        .build(t);
+        .build(t)
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
+}
 
-    let mut form_rows = vec![
-        form::row(
+/// The New canary dialog: what the decoy is called, its shape and where it goes.
+pub(super) fn honeytoken_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
+    let st = &app.protect;
+    if !st.ht_new || st.tab != ProtectTab::Honeytokens {
+        return Vec::new();
+    }
+    let is_oast = HONEYTOKEN_KINDS
+        .get(st.ht_kind_idx)
+        .is_some_and(|(_, k)| *k == HoneytokenKind::OastCallbackUrl);
+    let dialog = ui::dialog("protect-ht-new", cx.text("protect.ht.new"))
+        .field(form::field(
             cx,
             "protect-ht-label-row",
-            size,
-            "Label",
-            "How you will recognise it.",
-            ui::field(cx, "protect-ht-label", "Canary label", st.ht_label.clone())
-                .on_change(|s: &mut App, _, v| s.protect.ht_label = v)
-                .build(cx)
-                .w(240.0),
-        ),
-        form::row(
+            cx.text("protect.ht.col.label"),
+            ui::field(
+                cx,
+                "protect-ht-label",
+                cx.text("protect.ht.label_hint"),
+                st.ht_label.clone(),
+            )
+            .on_change(|s: &mut App, _, v| s.protect.ht_label = v)
+            .build(cx)
+            .w_full(),
+        ))
+        .field(form::field(
             cx,
             "protect-ht-kind-row",
-            size,
-            "Kind",
-            "The shape of the decoy value.",
-            ui::select("protect-ht-kind", "Honeytoken kind")
-                .options(HONEYTOKEN_KINDS.iter().map(|(l, _)| *l))
+            cx.text("ui.kind"),
+            ui::select("protect-ht-kind", cx.text("protect.ht.kind_hint"))
+                .options(HONEYTOKEN_KINDS.iter().map(|(key, _)| cx.text(key)))
                 .selected(Some(st.ht_kind_idx))
                 .open(st.open == Some(OpenMenu::HoneytokenKind))
                 .on_open(|s: &mut App, o| s.protect.open = o.then_some(OpenMenu::HoneytokenKind))
@@ -251,95 +283,51 @@ pub(super) fn view_honeytokens(app: &App, cx: &Cx, size: Size, _pane_w: f32) -> 
                     s.protect.ht_kind_idx = idx;
                     s.protect.open = None;
                 })
-                .build(cx),
-        ),
-        form::row(
+                .build(cx)
+                .w_full(),
+        ))
+        .field(form::field(
             cx,
             "protect-ht-placement-row",
-            size,
-            "Placement",
-            "Where you plant it, for your records.",
+            cx.text("protect.ht.placement_field"),
             ui::field(
                 cx,
                 "protect-ht-placement",
-                "Placement",
+                cx.text("protect.ht.col.placement"),
                 st.ht_placement.clone(),
             )
             .placeholder("staging/.env")
             .on_change(|s: &mut App, _, v| s.protect.ht_placement = v)
             .build(cx)
-            .w(240.0),
-        ),
-    ];
-    if is_oast {
-        form_rows.push(form::row(
+            .w_full(),
+        ));
+    let dialog = if is_oast {
+        dialog.field(form::field(
             cx,
             "protect-ht-oast-row",
-            size,
-            "Callback URL",
-            "The local OAST catcher the decoy calls.",
+            cx.text("protect.ht.oast_url"),
             ui::field(
                 cx,
                 "protect-ht-oast",
-                "Local OAST catcher base URL",
+                cx.text("protect.ht.oast_base"),
                 st.ht_oast_url.clone(),
             )
             .on_change(|s: &mut App, _, v| s.protect.ht_oast_url = v)
             .build(cx)
-            .w(240.0),
-        ));
-    }
-    let mint = row()
-        .key("protect-ht-mint-row")
-        .w_full()
-        .pad_xy(0.0, tk.block)
-        .child(el().grow(1.0))
-        .child(
-            ui::button(
-                cx,
-                "protect-ht-mint-btn",
-                if st.ht_busy {
-                    "Minting…"
-                } else {
-                    "Mint canary"
-                },
-                Kind::Primary,
-            )
-            .disabled(st.ht_busy)
-            .on_press(|s: &mut App, _| mint_and_persist_honeytoken(s))
-            .build(cx),
-        );
-    let editor = col()
-        .key("protect-ht-editor")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .fade_scroll_y(cx, "protect-ht-editor-scroll", ui::Surface::Island)
-        .child(
-            col()
-                .w_full()
-                .pad_xy(tk.inset, tk.block)
-                .child(
-                    ui::text::body(
-                        t,
-                        "Values are masked in the table; show one only to plant it.",
-                    )
-                    .color(t.colors.text_muted)
-                    .w_full(),
-                )
-                .child(form::rows(cx, "protect-ht-new", form_rows))
-                .child(mint),
-        );
-    let new_part = ui::part("protect-ht-new-part")
-        .title("New canary")
-        .body([editor])
-        .build(t);
-
-    split
-        .build(cx, list_part, new_part, |s| {
-            s.protect.splits.at("protect-ht-split")
+            .w_full(),
+        ))
+    } else {
+        dialog
+    };
+    dialog
+        .primary_enabled(!st.ht_busy)
+        .primary(cx.text("protect.ht.mint"), |s: &mut App, _| {
+            s.protect.ht_new = false;
+            mint_and_persist_honeytoken(s);
         })
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
+        .on_dismiss(|s: &mut App, _| {
+            s.protect.ht_new = false;
+            s.protect.open = None;
+        })
+        .build(cx)
 }

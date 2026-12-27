@@ -35,8 +35,8 @@ impl<T> Deref for Held<T> {
 }
 
 /// The element `build` makes of `held` and the theme, under `key`: made again only when the
-/// number of `held`, one of `shows` (what else it is made from: a chosen row, a width) or the
-/// colour scheme changes.
+/// number of `held`, one of `shows` (what else it is made from: a chosen row, a width), the
+/// colour scheme or the window's language changes.
 pub fn memo_block<T: 'static, S: 'static>(
     cx: &Cx,
     key: &str,
@@ -46,7 +46,7 @@ pub fn memo_block<T: 'static, S: 'static>(
 ) -> El<S> {
     let theme = cx.theme().clone();
     let mut h = std::hash::DefaultHasher::new();
-    (held.rev, shows, cx.is_dark()).hash(&mut h);
+    (held.rev, shows, cx.is_dark(), cx.language()).hash(&mut h);
     let held = Rc::clone(held);
     memo(key.to_string(), h.finish(), move || {
         build(&theme, &held.data)

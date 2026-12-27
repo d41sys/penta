@@ -31,10 +31,10 @@ fn tag(log: Log) -> &'static str {
     }
 }
 
-pub(super) fn choose(act: &mut Act, log: Log) {
+pub(super) fn choose(app: &App, act: &mut Act, log: Log) {
     act.open_panel(
         tag(log),
-        weft::OpenOptions::new().title("Import HAR or Burp XML"),
+        weft::OpenOptions::new().title(app.text("history.import.title")),
     );
 }
 
@@ -58,7 +58,10 @@ fn start(app: &mut App, log: Log, path: PathBuf) {
         |n| n.to_string_lossy().into_owned(),
     );
     log.of_mut(app).importing = true;
-    app.toast(Tone::Neutral, format!("Importing {name}…"));
+    app.toast(
+        Tone::Neutral,
+        app.format("history.import.running", &[("name", &name)]),
+    );
     app.spawn(host.import_traffic(path), move |app, _, outcome| {
         log.of_mut(app).importing = false;
         match &outcome {
@@ -67,17 +70,18 @@ fn start(app: &mut App, log: Log, path: PathBuf) {
                     && report.bodies_not_stored == 0
                     && report.notes.is_empty() =>
             {
-                let already = match report.duplicates {
-                    0 => String::new(),
-                    n => format!(" {n} already imported."),
-                };
-                app.toast(
-                    Tone::Success,
-                    format!(
-                        "Imported {} from {name}.{already}",
-                        ui::count_label(report.imported, "exchange", "exchanges")
-                    ),
+                let mut words = app.plural(
+                    "history.import.done",
+                    report.imported as f64,
+                    &[("count", &report.imported), ("name", &name)],
                 );
+                if report.duplicates > 0 {
+                    words.push(' ');
+                    words.push_str(
+                        &app.format("history.import.already", &[("count", &report.duplicates)]),
+                    );
+                }
+                app.toast(Tone::Success, words);
             }
             _ => log.of_mut(app).import_report = Some(Imported { name, outcome }),
         }
@@ -94,27 +98,31 @@ pub(super) fn report_dialog(app: &App, cx: &Cx, log: Log) -> Vec<El<App>> {
         return Vec::new();
     };
     let (title, lines) = match &done.outcome {
-        Err(e) => ("Import failed", vec![e.clone()]),
+        Err(e) => (cx.text("history.import.failed"), vec![e.clone()]),
         Ok(report) => {
             let mut lines = vec![format!("{report}.")];
-            lines.extend(report.notes.iter().map(|note| format!("Note: {note}.")));
             lines.extend(
                 report
-                    .problems
+                    .notes
                     .iter()
-                    .take(SHOWN)
-                    .map(|p| format!("Entry {}: {}", p.entry, p.reason)),
+                    .map(|note| cx.format("history.import.note", &[("note", note)])),
             );
+            lines.extend(report.problems.iter().take(SHOWN).map(|p| {
+                cx.format(
+                    "history.import.entry",
+                    &[("entry", &p.entry), ("reason", &p.reason)],
+                )
+            }));
             let listed = report.problems.len().min(SHOWN);
             let more = (report.failed + report.bodies_not_stored).saturating_sub(listed);
             if more > 0 {
-                lines.push(format!("…and {more} more."));
+                lines.push(cx.format("history.import.more", &[("count", &more)]));
             }
-            let title = if report.is_partial() || report.bodies_not_stored > 0 {
-                "Import finished with problems"
+            let title = cx.text(if report.is_partial() || report.bodies_not_stored > 0 {
+                "history.import.problems"
             } else {
-                "Import finished"
-            };
+                "history.import.finished"
+            });
             (title, lines)
         }
     };
@@ -129,7 +137,7 @@ pub(super) fn report_dialog(app: &App, cx: &Cx, log: Log) -> Vec<El<App>> {
         );
     }
     dialog
-        .close_only("Close")
+        .close_only(cx.text("ui.close"))
         .on_dismiss(move |s: &mut App, _| log.of_mut(s).import_report = None)
         .build(cx)
 }

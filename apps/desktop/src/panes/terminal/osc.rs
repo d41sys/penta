@@ -76,7 +76,7 @@ fn due(last: &mut Option<Instant>, every: Duration, now: Instant) -> bool {
 pub(super) enum Clipboard {
     /// Write this text.
     Write(String),
-    /// Not written; the person is told why.
+    /// Not written; the person is told why, by this catalog key.
     Refused(&'static str),
     /// Not written, and nothing is said.
     Dropped,
@@ -87,10 +87,7 @@ pub(super) enum Clipboard {
 pub(super) fn clipboard(payload_b64: &str, policy: ClipboardWritePolicy) -> Clipboard {
     match policy {
         ClipboardWritePolicy::Deny => Clipboard::Dropped,
-        ClipboardWritePolicy::Ask => Clipboard::Refused(
-            "A program in the terminal asked to write the clipboard. It was not written: \
-             Settings \u{203a} Terminal \u{203a} Clipboard writes is on Ask.",
-        ),
+        ClipboardWritePolicy::Ask => Clipboard::Refused("terminal.clipboard_asked"),
         ClipboardWritePolicy::Allow => {
             if payload_b64.is_empty() {
                 return Clipboard::Dropped;
@@ -101,10 +98,7 @@ pub(super) fn clipboard(payload_b64: &str, policy: ClipboardWritePolicy) -> Clip
                 .and_then(|bytes| String::from_utf8(bytes).ok());
             match text {
                 Some(text) => Clipboard::Write(text),
-                None => Clipboard::Refused(
-                    "A program in the terminal sent the clipboard something that is not text. \
-                     It was not written.",
-                ),
+                None => Clipboard::Refused("terminal.clipboard_not_text"),
             }
         }
     }
@@ -148,7 +142,7 @@ pub(super) fn apply(app: &mut App, act: &mut Act, sid: &str, event: TerminalOscE
                     .tab_by_id_mut(sid)
                     .is_some_and(|tab| tab.quiet.refusal(now));
                 if due {
-                    app.toast(Tone::Warning, why);
+                    app.toast(Tone::Warning, app.text(why));
                 }
             }
             Clipboard::Dropped => {}
@@ -164,7 +158,10 @@ pub(super) fn apply(app: &mut App, act: &mut Act, sid: &str, event: TerminalOscE
                     .tab_by_id_mut(sid)
                     .is_some_and(|tab| tab.quiet.notice(now))
             {
-                app.toast(Tone::Neutral, format!("Terminal: {words}"));
+                app.toast(
+                    Tone::Neutral,
+                    app.format("terminal.notice", &[("words", &words)]),
+                );
             }
         }
         TerminalOscEvent::Osc8Hyperlink { .. } => {}

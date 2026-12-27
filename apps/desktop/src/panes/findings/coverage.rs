@@ -1,19 +1,30 @@
-//! Coverage: what was tested and found clean, a form to record it over the ledger.
+//! Coverage: what was tested and found clean, a grouped form to record it over the ledger.
 
 use agent::CANONICAL_COVERAGE_OUTCOMES;
 use weft::kit::Tone;
-use weft::{Align, Cx, El, col, row};
+use weft::{Cx, El, col, row};
 
 use super::model::validate_coverage_entry;
 use super::{OpenMenu, issues_placeholder, outcome_label, reload};
 use crate::App;
-use crate::panes::Pane;
-use ui::{self, Kind, Size, Tokens, grid, space};
+use ui::{self, Kind, Tokens, grid, space};
 
 pub(super) fn add_coverage(app: &mut App) {
     let Some(host) = app.host.clone() else {
         return;
     };
+    // The same refusals `validate_coverage_entry` makes, said in the window's language.
+    let missing = if app.findings.cov_surface.trim().is_empty() {
+        Some("findings.coverage.need_surface")
+    } else if app.findings.cov_reason.trim().is_empty() {
+        Some("findings.coverage.need_note")
+    } else {
+        None
+    };
+    if let Some(key) = missing {
+        app.toast(Tone::Warning, app.text(key));
+        return;
+    }
     let id = app.findings.next_id("cov");
     let entry = match validate_coverage_entry(
         id,
@@ -37,24 +48,29 @@ pub(super) fn add_coverage(app: &mut App) {
                 app.findings.cov_reason.clear();
                 app.toast(
                     Tone::Success,
-                    format!("Recorded coverage for {}.", saved.surface),
+                    app.format("findings.coverage.recorded", &[("surface", &saved.surface)]),
                 );
                 reload(app);
             }
-            Err(e) => app.toast(Tone::Danger, format!("Coverage save failed: {e}")),
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format("findings.coverage.save_failed", &[("error", &e)]),
+            ),
         },
     );
 }
 
 /// The columns of the ledger: the surface and the note take the room, the note and the risk
 /// area leave a narrow table.
-const COLS: [grid::Col<'static>; 5] = [
-    grid::Col::text("Outcome", 120.0),
-    grid::Col::fill("Surface", 140.0),
-    grid::Col::text("Risk area", 184.0).drops(2),
-    grid::Col::fill("Note", 200.0).drops(1),
-    grid::Col::num("Updated", 136.0),
-];
+fn cols<'c>(cx: &'c Cx) -> [grid::Col<'c>; 5] {
+    [
+        grid::Col::text(cx.text("findings.coverage.outcome"), 120.0),
+        grid::Col::fill(cx.text("findings.coverage.surface"), 140.0),
+        grid::Col::text(cx.text("findings.coverage.risk_area"), 184.0).drops(2),
+        grid::Col::fill(cx.text("ui.note"), 200.0).drops(1),
+        grid::Col::num(cx.text("findings.field.updated"), 136.0),
+    ]
+}
 
 fn coverage_tone(outcome: &str) -> Tone {
     match outcome.trim().to_ascii_lowercase().as_str() {
@@ -65,7 +81,7 @@ fn coverage_tone(outcome: &str) -> Tone {
     }
 }
 
-pub(super) fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
+pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let f = &app.findings;
@@ -76,22 +92,31 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
     let surface = ui::field(
         cx,
         "findings-cov-surface",
-        "Tested surface",
+        cx.text("findings.coverage.tested_surface"),
         f.cov_surface.clone(),
     )
-    .placeholder("Tested surface")
+    .placeholder(cx.text("findings.coverage.surface_hint"))
     .on_change(|app: &mut App, _, v| app.findings.cov_surface = v)
     .build(cx);
-    let risk = ui::field(cx, "findings-cov-risk", "Risk area", f.cov_risk.clone())
-        .placeholder("Risk area")
-        .on_change(|app: &mut App, _, v| app.findings.cov_risk = v)
-        .build(cx);
+    let risk = ui::field(
+        cx,
+        "findings-cov-risk",
+        cx.text("findings.coverage.risk_area"),
+        f.cov_risk.clone(),
+    )
+    .placeholder(cx.text("findings.coverage.risk_hint"))
+    .on_change(|app: &mut App, _, v| app.findings.cov_risk = v)
+    .build(cx);
     let outcome_idx = CANONICAL_COVERAGE_OUTCOMES
         .iter()
         .position(|&o| o == f.cov_outcome.as_str())
         .unwrap_or(1);
-    let outcome = ui::select("findings-cov-outcome", "Outcome")
-        .options(CANONICAL_COVERAGE_OUTCOMES.iter().map(|o| outcome_label(o)))
+    let outcome = ui::select("findings-cov-outcome", cx.text("findings.coverage.outcome"))
+        .options(
+            CANONICAL_COVERAGE_OUTCOMES
+                .iter()
+                .map(|o| outcome_label(cx, o)),
+        )
         .selected(Some(outcome_idx))
         .open(f.open_menu == Some(OpenMenu::CovOutcome))
         .on_open(|app: &mut App, open| {
@@ -103,80 +128,92 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
             }
         })
         .build(cx);
-    let reason = ui::field(cx, "findings-cov-reason", "Note", f.cov_reason.clone())
-        .placeholder("How it was tested")
-        .on_change(|app: &mut App, _, v| app.findings.cov_reason = v)
-        .on_submit(|app: &mut App, _| add_coverage(app))
-        .build(cx);
-    let record = ui::button(cx, "findings-cov-record", "Record", Kind::Primary)
-        .disabled(f.cov_surface.trim().is_empty() || f.cov_reason.trim().is_empty())
-        .on_press(|app: &mut App, _| add_coverage(app))
-        .build(cx);
-
-    let form = if size == Size::Wide {
-        row()
-            .key("findings-cov-form")
-            .w_full()
-            .shrink(0.0)
-            .gap(space::SM)
-            .align(Align::Center)
-            .child(surface.min_w(0.0).grow(2.0))
-            .child(risk.w(184.0).shrink(0.0))
-            .child(outcome)
-            .child(reason.min_w(0.0).grow(1.0))
-            .child(record)
-    } else {
-        col()
-            .key("findings-cov-form")
-            .w_full()
-            .shrink(0.0)
-            .gap(space::SM)
-            .child(
-                row()
-                    .w_full()
-                    .gap(space::SM)
-                    .align(Align::Center)
-                    .child(surface.min_w(0.0).grow(2.0))
-                    .child(risk.min_w(0.0).grow(1.0)),
-            )
-            .child(
-                row()
-                    .w_full()
-                    .gap(space::SM)
-                    .align(Align::Center)
-                    .child(outcome)
-                    .child(reason.min_w(0.0).grow(1.0))
-                    .child(record),
-            )
-    };
-
-    // The form keeps exactly its height: the divider only names the two parts.
-    let lines = if size == Size::Wide { 1.0 } else { 2.0 };
-    let form_h = tk.control_h
-        + 2.0 * space::XS
-        + 2.0 * tk.block
-        + lines * tk.control_h
-        + (lines - 1.0) * space::SM;
-    let body_h = app.below_toolbar(cx, Pane::Findings) + tk.control_h + 2.0 * space::SM;
-    let split = ui::split(
-        "findings-cov-split",
-        "Resize the form and the ledger",
-        &f.cov_split,
-        (width, body_h),
+    let reason = ui::field(
+        cx,
+        "findings-cov-reason",
+        cx.text("ui.note"),
+        f.cov_reason.clone(),
     )
-    .axis(ui::Axis::Vertical)
-    .initial_px(form_h)
-    .min(form_h, 120.0);
-    let form_part = ui::part("findings-cov-form-region")
-        .title("Record coverage")
-        .body([col().w_full().pad_xy(tk.inset, tk.block).child(form)])
-        .build(t);
-    let ledger = ledger(app, cx, width);
+    .placeholder(cx.text("findings.coverage.note_hint"))
+    .on_change(|app: &mut App, _, v| app.findings.cov_reason = v)
+    .on_submit(|app: &mut App, _| add_coverage(app))
+    .build(cx);
+    let record = ui::button(
+        cx,
+        "findings-cov-record",
+        cx.text("findings.coverage.record"),
+        Kind::Primary,
+    )
+    .disabled(f.cov_surface.trim().is_empty() || f.cov_reason.trim().is_empty())
+    .on_press(|app: &mut App, _| add_coverage(app))
+    .build(cx);
+
+    let inner = (width.min(ui::form::COLUMN_W) - 2.0 * tk.inset - 2.0 * space::LG).max(0.0);
+    let grid = ui::form::grid(
+        cx,
+        inner,
+        vec![
+            (
+                ui::form::Width::Medium,
+                ui::form::field(
+                    cx,
+                    "findings-cov-surface-field",
+                    cx.text("findings.coverage.tested_surface"),
+                    surface,
+                ),
+            ),
+            (
+                ui::form::Width::Medium,
+                ui::form::field(
+                    cx,
+                    "findings-cov-risk-field",
+                    cx.text("findings.coverage.risk_area"),
+                    risk,
+                ),
+            ),
+            (
+                ui::form::Width::Medium,
+                ui::form::field(
+                    cx,
+                    "findings-cov-outcome-field",
+                    cx.text("findings.coverage.outcome"),
+                    outcome,
+                ),
+            ),
+            (
+                ui::form::Width::Full,
+                ui::form::field(cx, "findings-cov-reason-field", cx.text("ui.note"), reason),
+            ),
+        ],
+    );
+    let body = col()
+        .w_full()
+        .gap(tk.block)
+        .child(grid)
+        .child(row().w_full().child(weft::el().grow(1.0)).child(record));
+    let form = ui::form::group(
+        cx,
+        "findings-cov-form",
+        cx.text("findings.coverage.form_title"),
+        Some(ui::info(
+            cx,
+            "findings-cov-help",
+            cx.text("findings.coverage.help"),
+        )),
+        [body],
+    );
     col()
         .w_full()
         .grow(1.0)
         .h(0.0)
-        .child(split.build(cx, form_part, ledger, |s| &mut s.findings.cov_split))
+        .child(
+            col()
+                .w_full()
+                .shrink(0.0)
+                .pad_xy(tk.inset, tk.block)
+                .child(ui::form::column("findings-cov-column", form)),
+        )
+        .child(ledger(app, cx, width).w_full().grow(1.0).h(0.0))
 }
 
 /// The ledger part: a row per recorded surface.
@@ -186,8 +223,12 @@ fn ledger(app: &App, cx: &Cx, width: f32) -> El<App> {
     let bar = ui::part::title_strip(
         t,
         "findings-cov-strip",
-        Some("Ledger"),
-        Some(&ui::count_label(f.coverage.len(), "surface", "surfaces")),
+        Some(cx.text("findings.coverage.ledger")),
+        Some(&cx.plural(
+            "findings.count.surfaces",
+            f.coverage.len() as f64,
+            &[("count", &f.coverage.len())],
+        )),
         None,
         [],
     );
@@ -195,15 +236,14 @@ fn ledger(app: &App, cx: &Cx, width: f32) -> El<App> {
         ui::empty_state(
             cx,
             "findings-cov-empty",
-            "Nothing recorded yet",
-            Some(
-                "Record what you tested and found clean, so untested gaps stay visible in the report.",
-            ),
+            cx.text("findings.coverage.empty_title"),
+            Some(cx.text("findings.coverage.empty_help")),
             None,
         )
     } else {
         let ink = grid::Ink::under_strip(t, ui::Surface::Island);
-        let table = grid::Table::new(&ink, &COLS).fit(width);
+        let cols = cols(cx);
+        let table = grid::Table::new(&ink, &cols).fit(width);
         let rows = f
             .coverage
             .iter()
@@ -220,7 +260,7 @@ fn ledger(app: &App, cx: &Cx, width: f32) -> El<App> {
                         [
                             Some(ui::tag(
                                 cx,
-                                outcome_label(&c.outcome),
+                                outcome_label(cx, &c.outcome),
                                 coverage_tone(&c.outcome),
                             )),
                             Some(

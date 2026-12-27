@@ -26,14 +26,14 @@ use crate::App;
 use crate::panes::{Pane, protocols};
 use ui::{self, Size};
 
-const TAB_LABELS: [&str; 7] = [
-    "Sessions",
-    "Results",
-    "Crash triage",
-    "Observer",
-    "Protocols",
-    "Firmware",
-    "Toolchain",
+const TAB_KEYS: [&str; 7] = [
+    "dynamic_re.tab.sessions",
+    "dynamic_re.tab.results",
+    "dynamic_re.tab.crashes",
+    "dynamic_re.tab.observer",
+    "dynamic_re.tab.protocols",
+    "dynamic_re.tab.firmware",
+    "dynamic_re.tab.toolchain",
 ];
 
 /// The least width that keeps a form row's label and a 208-wide control on one line, with the
@@ -114,7 +114,12 @@ pub fn opened(app: &mut App, act: &mut Act) {
 
 /// The header's sub-tabs (`panes::subtabs`).
 pub fn subtabs(app: &App) -> Vec<ui::SubTab> {
-    super::sections("dynamic-re-tabs", TAB_LABELS, app.dynamic_re.tab.index())
+    let labels = TAB_KEYS.map(|key| app.text(key));
+    super::sections(
+        "dynamic-re-tabs",
+        labels.iter().map(String::as_str),
+        app.dynamic_re.tab.index(),
+    )
 }
 
 /// The header's sub-tab at `index` was chosen.
@@ -122,11 +127,14 @@ pub fn select_section(app: &mut App, index: usize) {
     app.dynamic_re.tab = Tab::from_index(index);
 }
 
-/// The island header's actions (`panes::header_actions`).
-pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
+/// The island header's tools (`panes::header_actions`).
+pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
+    let tools = ui::header_tools("dynamic-re-tools");
     match app.dynamic_re.tab {
-        Tab::Protocols => protocols::header_actions(app, cx),
-        _ => Vec::new(),
+        Tab::Results => results::header_tools(app, cx, tools),
+        Tab::Crashes => crash::header_tools(app, cx, tools),
+        Tab::Protocols => protocols::header_tools(app, cx, tools),
+        _ => tools,
     }
 }
 
@@ -135,7 +143,7 @@ pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
 fn place(app: &App, cx: &Cx, key: &'static str, span: (f32, f32)) -> ui::Split {
     ui::split(
         key,
-        "Resize the two sides",
+        cx.text("dynamic_re.resize"),
         &app.dynamic_re.splits.get(key),
         span,
     )
@@ -143,32 +151,15 @@ fn place(app: &App, cx: &Cx, key: &'static str, span: (f32, f32)) -> ui::Split {
 }
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
-    let pane_w = app.pane_width(cx, Pane::DynamicRe);
-    let under_bar = app.body_span(cx, Pane::DynamicRe);
-    // A tab with no toolbar gives its split the toolbar's room too.
-    let tk = ui::Tokens::of(cx.theme());
-    let whole = (
-        under_bar.0,
-        under_bar.1 + tk.control_h + 2.0 * ui::space::SM,
-    );
-    let (bar, body) = match app.dynamic_re.tab {
-        Tab::Sessions => (None, session::view(app, cx, whole)),
-        Tab::Results => (
-            Some(results::toolbar(app, cx, pane_w)),
-            results::view(app, cx, under_bar),
-        ),
-        Tab::Crashes => (
-            Some(crash::toolbar(app, cx, pane_w)),
-            crash::view(app, cx, under_bar),
-        ),
-        Tab::Observer => (None, observer::view(app, cx, whole)),
-        Tab::Protocols => (None, protocols::view(app, cx, pane_w)),
-        Tab::Firmware => (None, firmware::view(app, cx, whole)),
-        Tab::Toolchain => (None, toolchain::view(app, cx, whole)),
+    let span = app.body_box(cx, Pane::DynamicRe);
+    let body = match app.dynamic_re.tab {
+        Tab::Sessions => session::view(app, cx, span),
+        Tab::Results => results::view(app, cx, span),
+        Tab::Crashes => crash::view(app, cx, span),
+        Tab::Observer => observer::view(app, cx, span),
+        Tab::Protocols => protocols::view(app, cx),
+        Tab::Firmware => firmware::view(app, cx, span),
+        Tab::Toolchain => toolchain::view(app, cx, span),
     };
-    let mut root = col().key("dynamic-re-root").w_full().h_full();
-    if let Some(bar) = bar {
-        root = root.child(bar);
-    }
-    root.child(body)
+    col().key("dynamic-re-root").w_full().h_full().child(body)
 }

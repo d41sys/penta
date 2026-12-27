@@ -352,9 +352,10 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
 
     let mut mem_btns = row().gap(space::SM).align(Align::Center).child(ui::tag(
         cx,
-        cx.format(
-            "settings.assistant.file_s",
-            &[("memory_files", &st.memory_files)],
+        cx.plural(
+            "settings.assistant.file_count",
+            st.memory_files as f64,
+            &[("count", &st.memory_files)],
         ),
         Tone::Neutral,
     ));
@@ -551,9 +552,10 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             size,
             &format!("settings-row-assistant-task-{idx}"),
             &task.title,
-            cx.format(
-                "settings.assistant.run_s",
-                &[("describe", &(task.when.describe())), ("runs", &runs)],
+            cx.plural(
+                "settings.assistant.task_runs",
+                runs as f64,
+                &[("describe", &(task.when.describe())), ("count", &runs)],
             ),
             btns,
         ));

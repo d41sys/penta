@@ -11,7 +11,8 @@ use weft::{Act, Builtin, Cx, El, col};
 
 use crate::App;
 use crate::panes::Pane;
-use ui::{self, FadeScroll, Item, Kind, Tokens, form, grid, part};
+use crate::panes::protocols::severity_word;
+use ui::{self, FadeScroll, Kind, Tokens, form, grid, part};
 
 /// The most crashes kept; the oldest leaves when a new one comes.
 const MAX_CRASHES: usize = 200;
@@ -98,12 +99,14 @@ pub(super) fn parse(app: &mut App) {
                     add(st, report);
                     app.toast(
                         Tone::Success,
-                        format!("Parsed crash trace: {class} ({cwe})."),
+                        app.format(
+                            "dynamic_re.crash.parsed",
+                            &[("class", &class), ("cwe", &cwe)],
+                        ),
                     );
                 }
                 Err(why) => {
-                    st.error = Some(why.clone());
-                    app.toast(Tone::Danger, format!("Crash parse error: {why}"));
+                    st.error = Some(why);
                 }
             }
         },
@@ -129,14 +132,11 @@ fn add(st: &mut State, report: CrashTriageReport) {
 
 fn promote(app: &mut App) {
     let Some(report) = app.dynamic_re.crash.chosen().cloned() else {
-        app.toast(Tone::Warning, "Choose a crash to promote.");
+        app.toast(Tone::Warning, app.text("dynamic_re.crash.choose_first"));
         return;
     };
     let Some(host) = app.host.clone() else {
-        app.toast(
-            Tone::Danger,
-            "No active workspace is open to persist findings.",
-        );
+        app.toast(Tone::Danger, app.text("dynamic_re.crash.no_workspace"));
         return;
     };
     let label = app.dynamic_re.crash.target.trim().to_string();
@@ -167,58 +167,50 @@ fn promote(app: &mut App) {
                     st.promoted.insert(fingerprint, rec);
                     app.toast(
                         Tone::Success,
-                        format!("Promoted deduplicated finding {id} ({cwe}) to workspace."),
+                        app.format("dynamic_re.crash.promoted", &[("id", &id), ("cwe", &cwe)]),
                     );
                 }
                 Err(why) => {
-                    st.error = Some(why.clone());
-                    app.toast(Tone::Danger, format!("Promote to finding failed: {why}"));
+                    st.error = Some(why);
                 }
             }
         },
     );
 }
 
-pub(super) fn toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
+pub(super) fn header_tools(
+    app: &App,
+    cx: &Cx,
+    tools: ui::HeaderTools<App>,
+) -> ui::HeaderTools<App> {
     let st = &app.dynamic_re.crash;
-    let example = ui::select("dynamic-re-crash-example", "Load an example trace")
-        .options(EXAMPLE_LABELS)
-        .selected(None)
-        .open(st.example_open)
-        .on_open(|s: &mut App, open| s.dynamic_re.crash.example_open = open)
-        .on_choose(|s, i| {
-            let st = &mut s.dynamic_re.crash;
-            st.example_open = false;
-            if let Some(e) = Example::ALL.get(i) {
-                st.input = sample_crash_trace(*e).to_string();
-                st.error = None;
-            }
-        })
-        .build(cx);
-    let w = ui::control_w(cx.theme(), "Parse", true);
-    let run = ui::button(cx, "dynamic-re-crash-parse", "Parse", Kind::Primary)
-        .icon(Builtin::Play)
-        .disabled(st.working)
-        .on_press(|s: &mut App, _| parse(s))
-        .build(cx);
-    ui::toolbar("dynamic-re-toolbar", pane_w)
-        .start(Item::new(example, 280.0))
-        .end(Item::new(run, w))
-        .build(app, cx)
+    let example = ui::select(
+        "dynamic-re-crash-example",
+        cx.text("dynamic_re.crash.load_example"),
+    )
+    .options(EXAMPLE_LABELS)
+    .selected(None)
+    .open(st.example_open)
+    .on_open(|s: &mut App, open| s.dynamic_re.crash.example_open = open)
+    .on_choose(|s, i| {
+        let st = &mut s.dynamic_re.crash;
+        st.example_open = false;
+        if let Some(e) = Example::ALL.get(i) {
+            st.input = sample_crash_trace(*e).to_string();
+            st.error = None;
+        }
+    })
+    .max_w(240.0)
+    .chrome()
+    .build(cx);
+    tools.control(example, 240.0).primary(
+        "dynamic-re-crash-parse",
+        cx.text("dynamic_re.results.parse"),
+        Some(Builtin::Play),
+        st.working,
+        |s, _| parse(s),
+    )
 }
-
-const LIST_COLS: [grid::Col<'static>; 4] = [
-    grid::Col::text("Severity", 88.0),
-    grid::Col::fill("Crash", 120.0),
-    grid::Col::text("CWE", 80.0).drops(2),
-    grid::Col::text("Where", 160.0).drops(1),
-];
-
-const FRAME_COLS: [grid::Col<'static>; 3] = [
-    grid::Col::num("#", 48.0),
-    grid::Col::fill("Function", 140.0),
-    grid::Col::text("Location", 200.0).drops(1),
-];
 
 fn trace_part(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
@@ -227,12 +219,12 @@ fn trace_part(app: &App, cx: &Cx) -> El<App> {
     let target = form::stacked(
         cx,
         "dynamic-re-crash-target-row",
-        "Target",
-        "The name a promoted finding is filed under.",
+        cx.text("dynamic_re.field.target"),
+        cx.text("dynamic_re.crash.target_help"),
         ui::field(
             cx,
             "dynamic-re-crash-target",
-            "Target label",
+            cx.text("dynamic_re.crash.target_label"),
             st.target.as_str(),
         )
         .placeholder("firmware-parser")
@@ -262,15 +254,27 @@ fn trace_part(app: &App, cx: &Cx) -> El<App> {
         );
     }
     body = body.child(
-        ui::text_area("dynamic-re-crash-input", "Crash trace", st.input.clone())
-            .placeholder("Paste an ASan, UBSan, Frida, GDB or lldb crash trace…")
-            .mono()
-            .fill()
-            .on_change(|s: &mut App, _, v| s.dynamic_re.crash.set_input(v))
-            .build(cx),
+        // Inset, so the editor's edge is seen.
+        col()
+            .w_full()
+            .grow(1.0)
+            .h(0.0)
+            .pad_xy(tk.inset, tk.gap)
+            .child(
+                ui::text_area(
+                    "dynamic-re-crash-input",
+                    cx.text("dynamic_re.crash.trace_label"),
+                    st.input.clone(),
+                )
+                .placeholder(cx.text("dynamic_re.crash.paste_hint"))
+                .mono()
+                .fill()
+                .on_change(|s: &mut App, _, v| s.dynamic_re.crash.set_input(v))
+                .build(cx),
+            ),
     );
     part("dynamic-re-crash-left")
-        .title("Trace")
+        .title(cx.text("dynamic_re.crash.trace"))
         .body([body])
         .build(t)
 }
@@ -279,8 +283,18 @@ fn list_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
     let st = &app.dynamic_re.crash;
     let ink = grid::Ink::under_strip(t, ui::Surface::Island);
-    let count = ui::count_label(st.crashes.len(), "crash", "crashes");
-    let table = grid::Table::new(&ink, &LIST_COLS).fit(width);
+    let count = cx.plural(
+        "dynamic_re.crash.count",
+        st.crashes.len() as f64,
+        &[("count", &st.crashes.len())],
+    );
+    let cols = [
+        grid::Col::text(cx.text("dynamic_re.firmware.severity"), 112.0),
+        grid::Col::fill(cx.text("dynamic_re.crash.crash"), 120.0),
+        grid::Col::text("CWE", 80.0).drops(2),
+        grid::Col::text(cx.text("dynamic_re.crash.where"), 160.0).drops(1),
+    ];
+    let table = grid::Table::new(&ink, &cols).fit(width);
     let bar = table.strip(t, "dynamic-re-crash-list-strip");
     if st.crashes.is_empty() {
         return part("dynamic-re-crash-list")
@@ -288,8 +302,8 @@ fn list_part(app: &App, cx: &Cx, width: f32) -> El<App> {
             .body([ui::empty_state(
                 cx,
                 "dynamic-re-crash-empty",
-                "No crash read yet",
-                Some("Paste a crash trace, then choose Parse. Each distinct crash is listed once."),
+                cx.text("dynamic_re.crash.empty_title"),
+                Some(cx.text("dynamic_re.crash.empty_help")),
                 None,
             )])
             .build(t);
@@ -309,7 +323,7 @@ fn list_part(app: &App, cx: &Cx, width: f32) -> El<App> {
                     vec![
                         Some(ui::tag(
                             cx,
-                            ui::text::capitalize(&c.severity.to_lowercase()),
+                            severity_word(cx, &c.severity),
                             ui::tool::severity_tone(&c.severity),
                         )),
                         Some(grid::words(&ink, c.bug_class.clone(), ink.body)),
@@ -339,12 +353,12 @@ fn detail_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let ink = grid::Ink::of(t);
     let Some(report) = st.chosen() else {
         return part("dynamic-re-crash-right")
-            .title("Crash")
+            .title(cx.text("dynamic_re.crash.crash"))
             .body([ui::empty_state(
                 cx,
                 "dynamic-re-crash-none",
-                "No crash chosen",
-                Some("Choose a crash to read its frames and file it as a finding."),
+                cx.text("dynamic_re.crash.none_title"),
+                Some(cx.text("dynamic_re.crash.none_help")),
                 None,
             )])
             .build(t);
@@ -355,9 +369,9 @@ fn detail_part(app: &App, cx: &Cx, width: f32) -> El<App> {
         cx,
         "dynamic-re-crash-promote",
         if st.promoting {
-            "Promoting…"
+            cx.text("dynamic_re.crash.promoting")
         } else {
-            "Promote to finding"
+            cx.text("dynamic_re.crash.promote")
         },
         Kind::Quiet,
     )
@@ -372,7 +386,7 @@ fn detail_part(app: &App, cx: &Cx, width: f32) -> El<App> {
             vec![
                 ui::tag(
                     cx,
-                    ui::text::capitalize(&report.severity.to_lowercase()),
+                    severity_word(cx, &report.severity),
                     ui::tool::severity_tone(&report.severity),
                 ),
                 ui::text::label(t, format!("{}, {}", report.sanitizer, report.cwe)),
@@ -383,19 +397,28 @@ fn detail_part(app: &App, cx: &Cx, width: f32) -> El<App> {
                     .tooltip(report.fingerprint.clone()),
             ],
             vec![
-                ui::icon_button(cx, "dynamic-re-copy-fp", "Copy fingerprint", Builtin::Copy)
-                    .on_press(move |s: &mut App, act: &mut Act| {
-                        act.copy(fp.clone());
-                        s.toast(Tone::Success, "Copied the crash fingerprint.");
-                    })
-                    .build(cx),
+                ui::icon_button(
+                    cx,
+                    "dynamic-re-copy-fp",
+                    cx.text("dynamic_re.crash.copy_fp"),
+                    Builtin::Copy,
+                )
+                .on_press(move |s: &mut App, act: &mut Act| {
+                    act.copy(fp.clone());
+                    s.toast(Tone::Success, s.text("dynamic_re.crash.copied_fp"));
+                })
+                .build(cx),
             ],
         ))
         .child(ui::text::body(t, report.summary.as_str()));
     if let Some(rec) = promoted {
-        let filed = format!(
-            "Filed as finding {} ({}, {}).",
-            rec.id, rec.vuln_class, rec.severity
+        let filed = cx.format(
+            "dynamic_re.crash.filed",
+            &[
+                ("id", &rec.id),
+                ("class", &rec.vuln_class),
+                ("severity", &severity_word(cx, &rec.severity.to_string())),
+            ],
         );
         strip = strip.child(ui::strip_head(
             cx,
@@ -407,13 +430,23 @@ fn detail_part(app: &App, cx: &Cx, width: f32) -> El<App> {
                     .tooltip(filed),
             ],
             vec![
-                ui::button(cx, "dynamic-re-open-findings", "Open Findings", Kind::Ghost)
-                    .on_press(|s: &mut App, act: &mut Act| s.open_pane(act, Pane::Findings))
-                    .build(cx),
+                ui::button(
+                    cx,
+                    "dynamic-re-open-findings",
+                    cx.text("dynamic_re.crash.open_findings"),
+                    Kind::Ghost,
+                )
+                .on_press(|s: &mut App, act: &mut Act| s.open_pane(act, Pane::Findings))
+                .build(cx),
             ],
         ));
     }
-    let table = grid::Table::new(&ink, &FRAME_COLS).fit(width);
+    let cols = [
+        grid::Col::num("#", 48.0),
+        grid::Col::fill(cx.text("dynamic_re.crash.function"), 140.0),
+        grid::Col::fill(cx.text("dynamic_re.crash.location"), 200.0).drops(1),
+    ];
+    let table = grid::Table::new(&ink, &cols).fit(width);
     let rows = report
         .frames
         .iter()

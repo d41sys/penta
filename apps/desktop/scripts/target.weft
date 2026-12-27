@@ -14,7 +14,7 @@ settle
 
 # The header's sub-tabs are the group's members, Site map open.
 expect sitemap-pane w > 400
-expect shell-island-target-tabs:0 label = Site Map
+expect shell-island-target-tabs:0 label = Site map
 expect shell-island-target-tabs:1 label = Scope
 expect shell-island-target-tabs:2 label = Issues
 expect-a11y shell-island-target-tabs:0 states contains selected

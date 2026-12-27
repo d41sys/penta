@@ -12,8 +12,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use agent::{
     AgentLoopError, AgentMessage, AgentRunEvent, AgentStreamChunk, AutonomousConfig,
     AutonomousContext, AutonomousRunOptions, AutonomousRunSummary, ContextDocument, LlmPool,
-    LlmPoolEntry, LlmProviderKind, PlaybookSkill, ProxyRoute, StopReason, ToolApprover, ToolCall,
-    ToolDecision, list_playbook_skills, run_autonomous_loop_with_options, tool_reaches_target,
+    LlmPoolEntry, LlmProviderKind, ModelGate, PlaybookSkill, ProxyRoute, StopReason, ToolApprover,
+    ToolCall, ToolDecision, list_playbook_skills, run_autonomous_loop_with_options,
+    tool_reaches_target,
 };
 use policy::{NoiseProfile, PolicyDecision};
 use tokio::sync::oneshot;
@@ -177,7 +178,12 @@ pub fn load_saved(app: &mut App) {
             app.agent.autonomous.loading = false;
             app.agent.autonomous.loaded = true;
             if let Err(err) = result {
-                app.toast(Tone::Danger, format!("Saved chats: {err}"));
+                let err = match err.strip_prefix(super::chats::UNREADABLE) {
+                    Some(cause) => app.format("agent.chats.unreadable", &[("error", &cause)]),
+                    None => err,
+                };
+                let words = app.format("agent.chats.load_error", &[("error", &err)]);
+                app.toast(Tone::Danger, words);
             }
             sync(app);
         },
@@ -244,8 +250,8 @@ fn notify_ui(ui: &Option<Proxy<App>>, id: ChatId, what: Refresh) {
                 {
                     app.notify_agent(
                         act,
-                        "Agent needs approval",
-                        "Review the pending tool call in Penta Agent.",
+                        &app.text("agent.notify.approval"),
+                        &app.text("agent.notify.approval_body"),
                         true,
                     );
                 }
@@ -255,8 +261,8 @@ fn notify_ui(ui: &Option<Proxy<App>>, id: ChatId, what: Refresh) {
                 meter::refresh(app);
                 app.notify_agent(
                     act,
-                    "Agent turn finished",
-                    "Penta Agent completed its turn.",
+                    &app.text("agent.notify.done"),
+                    &app.text("agent.notify.done_body"),
                     false,
                 );
             }
@@ -300,10 +306,8 @@ pub fn persist(app: &mut App, id: ChatId) {
         },
         |app, _, result| {
             if let Err(err) = result {
-                app.toast(
-                    Tone::Danger,
-                    format!("The chat was not saved in full: {err}"),
-                );
+                let words = app.format("agent.chats.not_saved", &[("error", &err)]);
+                app.toast(Tone::Danger, words);
             }
         },
     );
@@ -353,7 +357,8 @@ pub fn delete_chat(app: &mut App, id: ChatId) {
         },
         |app, _, result| {
             if let Err(err) = result {
-                app.toast(Tone::Danger, format!("The chat was not deleted: {err}"));
+                let words = app.format("agent.chats.not_deleted", &[("error", &err)]);
+                app.toast(Tone::Danger, words);
             }
         },
     );
@@ -429,7 +434,7 @@ pub fn resolve_tool_call(app: &mut App, id: ChatId, call_id: String, decision: T
         .registry
         .resolve_tool(id, &call_id, decision, redirect)
     {
-        app.toast(Tone::Danger, err);
+        app.toast(Tone::Danger, super::chats::say(app, &err));
     }
     sync(app);
 }
@@ -535,7 +540,7 @@ fn attached_labels(app: &App, setup: &Setup) -> Vec<String> {
                 .iter()
                 .find(|s| &s.id == id)
                 .map_or(id.as_str(), |s| s.name.as_str());
-            format!("/{name}")
+            name.to_string()
         })
         .chain(setup.docs.iter().map(|d| d.label.clone()))
         .collect()
@@ -549,12 +554,12 @@ fn send_turn(app: &mut App, raw: String, show: bool) -> bool {
     if plan.objective.is_empty() {
         return false;
     }
-    if let Some(reason) = plan.setup.acp_mode_refusal() {
-        app.toast(Tone::Danger, reason);
+    if plan.setup.acp_mode_refusal().is_some() {
+        app.toast(Tone::Danger, app.text("agent.acp.act_only_toast"));
         return false;
     }
     let Some(host) = app.host.clone() else {
-        app.toast(Tone::Danger, "Workspace is not open.");
+        app.toast(Tone::Danger, app.text("agent.no_workspace"));
         return false;
     };
     let chat_id = match app.agent.autonomous.selected_id {
@@ -568,7 +573,7 @@ fn send_turn(app: &mut App, raw: String, show: bool) -> bool {
                     id
                 }
                 Err(err) => {
-                    app.toast(Tone::Danger, err);
+                    app.toast(Tone::Danger, super::chats::say(app, &err));
                     return false;
                 }
             }
@@ -579,14 +584,11 @@ fn send_turn(app: &mut App, raw: String, show: bool) -> bool {
     let cancel = {
         let mut guard = registry.lock();
         let Some(task) = guard.get_mut(&chat_id) else {
-            app.toast(Tone::Danger, "This chat no longer exists.");
+            app.toast(Tone::Danger, app.text("agent.chats.gone"));
             return false;
         };
         if task.running {
-            app.toast(
-                Tone::Warning,
-                "Wait for the current turn to finish or stop it first.",
-            );
+            app.toast(Tone::Warning, app.text("agent.chats.busy"));
             return false;
         }
         task.running = true;
@@ -851,12 +853,14 @@ async fn run_autonomous_task(req: RunRequest) {
     let Resolved { entry, name, kind } = resolved;
     let base_url = entry.base_url.clone();
     let entries = settings::llm_pool_entries(&host, entry);
-    let pool = LlmPool::new(entries, host.llm_breakers.clone())
+    let session = format!("agent-task-{chat_id}-{}", now_ms());
+    let gate = ModelGate::for_workspace(&host.store, "agent", session.clone());
+    let pool = LlmPool::new(entries, host.llm_breakers.clone(), gate)
         .with_reasoning_effort(plan.setup.effort.reasoning());
 
     let config = run_config(
         &host,
-        format!("agent-task-{chat_id}-{}", now_ms()),
+        session,
         plan.goal.is_some() && plan.setup.mode.acts(),
     );
 
@@ -1326,8 +1330,10 @@ mod tests {
                         headers,
                         body: Vec::new(),
                     };
+                    // As the tool sends it for a call that named the role.
+                    let vault = host.vault.granting(&[&handle]);
                     let options = proxy::ReplayOptions {
-                        vault_broker: Some(&host.vault),
+                        vault_broker: Some(&vault),
                         ..proxy::ReplayOptions::default()
                     };
                     proxy::replay_with_options(&request, &policy, &host.store, options)
