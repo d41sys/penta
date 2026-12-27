@@ -48,10 +48,10 @@ pub(super) enum RunKind {
 }
 
 impl RunKind {
-    pub(super) fn label(self) -> &'static str {
+    pub(super) fn key(self) -> &'static str {
         match self {
-            Self::All => "All cases",
-            Self::Failed => "Failed only",
+            Self::All => "workflows.bench.all_cases",
+            Self::Failed => "workflows.bench.failed_only",
         }
     }
 }
@@ -141,13 +141,13 @@ impl BudgetDraft {
 /// The rules for budgets, for the dialog and for what the store holds alike.
 fn check_budget(b: &BenchmarkBudget) -> Result<(), String> {
     if b.max_latency_ms < 1 {
-        return Err("Latency cap is a whole number of milliseconds, 1 or more.".to_string());
+        return Err(crate::i18n::text("workflows.bench.bad_latency"));
     }
     if b.max_context_bytes < 1 {
-        return Err("Context cap is a whole number of bytes, 1 or more.".to_string());
+        return Err(crate::i18n::text("workflows.bench.bad_context"));
     }
     if !(0.0..=1.0).contains(&b.min_f1_score) {
-        return Err("Minimum F1 is a number from 0 to 1.".to_string());
+        return Err(crate::i18n::text("workflows.bench.bad_f1"));
     }
     Ok(())
 }
@@ -208,45 +208,77 @@ pub(super) fn expected_actual(
     case: &BenchmarkCheckResult,
     budget: &BenchmarkBudget,
 ) -> (String, String) {
-    let mut expected = vec!["result: pass".to_string()];
-    let mut actual = vec![format!(
-        "result: {}",
-        if case.passed { "pass" } else { "fail" }
+    let said = crate::i18n::text;
+    let line = crate::i18n::format;
+    let mut expected = vec![line(
+        "workflows.line.result",
+        &[("value", &said("workflows.line.pass"))],
+    )];
+    let mut actual = vec![line(
+        "workflows.line.result",
+        &[(
+            "value",
+            &said(if case.passed {
+                "workflows.line.pass"
+            } else {
+                "workflows.line.fail"
+            }),
+        )],
     )];
 
-    expected.push("deterministic: yes".to_string());
-    actual.push(format!(
-        "deterministic: {}",
-        if case.deterministic { "yes" } else { "no" }
+    expected.push(line(
+        "workflows.line.deterministic",
+        &[("value", &said("workflows.line.yes"))],
+    ));
+    actual.push(line(
+        "workflows.line.deterministic",
+        &[(
+            "value",
+            &said(if case.deterministic {
+                "workflows.line.yes"
+            } else {
+                "workflows.line.no"
+            }),
+        )],
     ));
 
-    let held = format!("latency: within {} ms", case.max_latency_ms);
+    let held = line(
+        "workflows.line.latency_held",
+        &[("max", &case.max_latency_ms)],
+    );
     actual.push(if case.within_latency_budget {
         held.clone()
     } else {
-        format!(
-            "latency: {} ms, over {} ms",
-            case.duration_ms, case.max_latency_ms
+        line(
+            "workflows.line.latency_over",
+            &[("ms", &case.duration_ms), ("max", &case.max_latency_ms)],
         )
     });
     expected.push(held);
 
     if let (Some(bytes), Some(cap)) = (case.context_bytes, case.max_context_bytes) {
-        let held = format!("context: within {cap} B");
+        let held = line("workflows.line.context_held", &[("cap", &cap)]);
         actual.push(if bytes <= cap {
             held.clone()
         } else {
-            format!("context: {bytes} B, over {cap} B")
+            line(
+                "workflows.line.context_over",
+                &[("bytes", &bytes), ("cap", &cap)],
+            )
         });
         expected.push(held);
     }
 
     if let Some(m) = &case.metrics {
-        let held = format!("F1: at least {:.3}", budget.min_f1_score);
+        let floor = format!("{:.3}", budget.min_f1_score);
+        let held = line("workflows.line.f1_held", &[("min", &floor)]);
         actual.push(if m.f1_score >= budget.min_f1_score {
             held.clone()
         } else {
-            format!("F1: {:.3}, under {:.3}", m.f1_score, budget.min_f1_score)
+            line(
+                "workflows.line.f1_under",
+                &[("value", &format!("{:.3}", m.f1_score)), ("min", &floor)],
+            )
         });
         expected.push(held);
     }
@@ -258,13 +290,19 @@ pub(super) fn expected_actual(
 pub(super) fn case_notes(case: &BenchmarkCheckResult) -> Vec<String> {
     let mut notes = Vec::new();
     if !case.deterministic {
-        notes.push("Not deterministic".to_string());
+        notes.push(crate::i18n::text("workflows.bench.not_deterministic"));
     }
     if !case.within_latency_budget {
-        notes.push(format!("Over the {} ms budget", case.max_latency_ms));
+        notes.push(crate::i18n::format(
+            "workflows.bench.over_budget",
+            &[("ms", &case.max_latency_ms)],
+        ));
     }
     if let (Some(bytes), Some(cap)) = (case.context_bytes, case.max_context_bytes) {
-        notes.push(format!("Context {bytes} of {cap} B"));
+        notes.push(crate::i18n::format(
+            "workflows.bench.context_used",
+            &[("used", &bytes), ("cap", &cap)],
+        ));
     }
     notes
 }
@@ -446,7 +484,10 @@ fn loaded(app: &mut App, result: Result<Option<Loaded>, String>) {
         Ok(Some(loaded)) => loaded,
         Ok(None) => return,
         Err(e) => {
-            app.toast(Tone::Warning, format!("Earlier bench runs not read: {e}"));
+            app.toast(
+                Tone::Warning,
+                app.format("workflows.bench.not_read", &[("error", &e)]),
+            );
             return;
         }
     };
@@ -462,9 +503,10 @@ fn loaded(app: &mut App, result: Result<Option<Loaded>, String>) {
     if loaded.dropped > 0 {
         app.toast(
             Tone::Warning,
-            format!(
-                "Dropped {} that could not be read.",
-                ui::count_label(loaded.dropped, "saved bench record", "saved bench records")
+            app.plural(
+                "workflows.bench.dropped",
+                loaded.dropped as f64,
+                &[("count", &loaded.dropped)],
             ),
         );
     }
@@ -488,10 +530,16 @@ fn save(app: &mut App) {
     match next_write(&mut app.workflows.regression, &host.store) {
         Ok(write) => app.spawn(write, |app, _, result| {
             if let Err(e) = result {
-                app.toast(Tone::Danger, format!("Bench runs not saved: {e}"));
+                app.toast(
+                    Tone::Danger,
+                    app.format("workflows.bench.not_saved", &[("error", &e)]),
+                );
             }
         }),
-        Err(e) => app.toast(Tone::Danger, format!("Bench runs not saved: {e}")),
+        Err(e) => app.toast(
+            Tone::Danger,
+            app.format("workflows.bench.not_saved", &[("error", &e)]),
+        ),
     }
 }
 
@@ -542,7 +590,7 @@ pub(super) fn start(app: &mut App, kind: RunKind) {
         return;
     }
     if app.host.is_none() || app.ui.is_none() {
-        st.error = Some("The workspace is not open, so the suite cannot run.".to_string());
+        st.error = Some(crate::i18n::text("workflows.bench.no_workspace"));
         return;
     }
     let stop = Arc::new(AtomicBool::new(false));
@@ -579,9 +627,10 @@ fn finish(app: &mut App, kind: RunKind, budget: BenchmarkBudget, result: Result<
             st.error = Some(e);
             return;
         }
-        Ok(out) if out.cases.is_empty() => {
-            (Tone::Warning, "Stopped before a case ran.".to_string())
-        }
+        Ok(out) if out.cases.is_empty() => (
+            Tone::Warning,
+            crate::i18n::text("workflows.bench.stopped_early_toast"),
+        ),
         Ok(out) => {
             st.next_id += 1;
             let run = Run {
@@ -605,10 +654,14 @@ fn finish(app: &mut App, kind: RunKind, budget: BenchmarkBudget, result: Result<
             } else {
                 Tone::Danger
             };
-            let words = if out.stopped { "Stopped" } else { "Finished" };
+            let key = if out.stopped {
+                "workflows.bench.stopped_toast"
+            } else {
+                "workflows.bench.finished_toast"
+            };
             (
                 tone,
-                format!("{words}: {passed} of {total} cases passed in {ms} ms."),
+                crate::i18n::format(key, &[("passed", &passed), ("all", &total), ("ms", &ms)]),
             )
         }
     };

@@ -84,35 +84,64 @@ pub(super) fn view(s: &State, cx: &Cx, doc: &Doc, width: f32) -> El<App> {
     let t = cx.theme();
     let len = doc.bin.file_len();
     if len == 0 {
-        return ui::empty_state(cx, "reverse-hex-none", "The file is empty", None, None);
+        return ui::empty_state(
+            cx,
+            "reverse-hex-none",
+            cx.text("reverse.hex.empty"),
+            None,
+            None,
+        );
     }
     let base = s.hex.base.min(len - 1) & !(HEX_ROW - 1);
     let rows = rows_in_window(len, base);
     let end = (base + HEX_WINDOW).min(len);
-    let go = ui::field(cx, "reverse-hex-goto", "Go to offset", s.hex.goto.clone())
-        .placeholder("Offset, in hex")
-        .on_change(|app: &mut App, _, v| {
-            app.reverse.hex.goto = v;
-            app.reverse.hex.goto_error = None;
-        })
-        .on_submit(|app: &mut App, _| goto_offset(app))
-        .build(cx)
-        .w(ui::control_w(t, "Offset, in hex", true).max(220.0));
+    let hint = cx.text("reverse.hex.offset_hint");
+    let go = ui::field(
+        cx,
+        "reverse-hex-goto",
+        cx.text("reverse.hex.go_to"),
+        s.hex.goto.clone(),
+    )
+    .placeholder(hint)
+    .on_change(|app: &mut App, _, v| {
+        app.reverse.hex.goto = v;
+        app.reverse.hex.goto_error = None;
+    })
+    .on_submit(|app: &mut App, _| goto_offset(app))
+    .build(cx)
+    .w(ui::control_w(t, hint, true).max(220.0));
     let span = text::caption(
         t,
-        format!("{}–{} of {}", hex(base), hex(end - 1), bytes_words(len)),
+        cx.format(
+            "reverse.hex.span",
+            &[
+                ("from", &hex(base)),
+                ("to", &hex(end - 1)),
+                ("size", &bytes_words(len)),
+            ],
+        ),
     )
     .max_lines(1);
-    let earlier = ui::button(cx, "reverse-hex-earlier", "Earlier", Kind::Ghost)
-        .icon(Builtin::ChevronUp)
-        .disabled(base == 0)
-        .on_press(|app: &mut App, _| hex_window(app, -1))
-        .build(cx);
-    let later = ui::button(cx, "reverse-hex-later", "Later", Kind::Ghost)
-        .icon(Builtin::ChevronDown)
-        .disabled(end >= len)
-        .on_press(|app: &mut App, _| hex_window(app, 1))
-        .build(cx);
+    let earlier = ui::button(
+        cx,
+        "reverse-hex-earlier",
+        cx.text("reverse.earlier"),
+        Kind::Ghost,
+    )
+    .icon(Builtin::ChevronUp)
+    .disabled(base == 0)
+    .on_press(|app: &mut App, _| hex_window(app, -1))
+    .build(cx);
+    let later = ui::button(
+        cx,
+        "reverse-hex-later",
+        cx.text("reverse.later"),
+        Kind::Ghost,
+    )
+    .icon(Builtin::ChevronDown)
+    .disabled(end >= len)
+    .on_press(|app: &mut App, _| hex_window(app, 1))
+    .build(cx);
     let strip = ui::strip(cx, "reverse-hex-bar");
     let strip = if width < SPAN_BESIDE_W {
         strip
@@ -128,14 +157,15 @@ pub(super) fn view(s: &State, cx: &Cx, doc: &Doc, width: f32) -> El<App> {
     let ink = grid::Ink::of(t);
     let row_h = ink.row_h;
     let (body, muted) = (ink.body, ink.muted);
+    let offset_word = cx.text("reverse.col.offset").to_string();
+    let text_word = text_col.then(|| format!(" {}", cx.text("reverse.hex.text")));
     let head: Head = Rc::new(move || {
         let digits: String = (0..HEX_ROW)
             .map(|k| format!("{k:02x} {}", if k == 7 { " " } else { "" }))
             .collect();
         let words = format!(
-            "{:<8}  {digits}{}",
-            "Offset",
-            if text_col { " Text" } else { "" }
+            "{offset_word:<8}  {digits}{}",
+            text_word.as_deref().unwrap_or("")
         );
         let label = rich([weft::span(words).color(ink.muted)])
             .family(Family::Mono)
@@ -185,7 +215,7 @@ pub(super) fn view(s: &State, cx: &Cx, doc: &Doc, width: f32) -> El<App> {
         VList {
             key: format!("reverse-hex-{base:x}"),
             row_key: "reverse-hex-row:",
-            label: "Bytes",
+            label: cx.text("reverse.col.bytes"),
             count: rows,
             columns: 1,
             head,

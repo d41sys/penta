@@ -195,7 +195,7 @@ pub(super) fn panel_button<S: 'static>(
     let t = cx.theme();
     let open = panel.is_some();
     let name = if count > 0 {
-        format!("{label}, {count} on")
+        cx.format("ui.label_on", &[("label", &label), ("n", &count)])
     } else {
         label.to_string()
     };
@@ -320,12 +320,12 @@ impl<S: UiState> Toolbar<S> {
             entries.extend(more);
             let more_key = format!("{key}-more");
             let open = app.open_overflow() == Some(more_key.as_str());
-            let trigger = icon_button(cx, &more_key, "More", Builtin::Dots)
+            let trigger = icon_button(cx, &more_key, cx.text("ui.more"), Builtin::Dots)
                 .build(cx)
                 .shrink(0.0);
             let shut = more_key.clone();
             bar = bar.child(
-                super::dropdown(cx, &more_key, "More", trigger, open)
+                super::dropdown(cx, &more_key, cx.text("ui.more"), trigger, open)
                     .items(entries)
                     .placement(Side::Bottom, Cross::End)
                     .on_open(move |s: &mut S, o| {
@@ -586,7 +586,8 @@ fn retry_button<S: 'static>(
     key: &str,
     retry: impl Fn(&mut S, &mut Act) + 'static,
 ) -> El<S> {
-    super::button(cx, &format!("{key}-retry"), "Try again", super::Kind::Quiet)
+    let words = cx.text("ui.try_again");
+    super::button(cx, &format!("{key}-retry"), words, super::Kind::Quiet)
         .on_press(retry)
         .build(cx)
 }

@@ -87,7 +87,7 @@ settle
 hover dashboard-logger-menu:menu:8
 tick 600
 settle
-expect dashboard-logger-menu:menu:8 label = Highlight
+expect dashboard-logger-menu:menu:8 label = {word:message.highlight}
 == logger-body-menu
 key Escape
 tick 100
@@ -100,7 +100,7 @@ settle
 hover dashboard-logger-request-menu:menu:4
 tick 600
 settle
-expect dashboard-logger-request-menu:menu:4 label = Send to
+expect dashboard-logger-request-menu:menu:4 label = {word:message.send_to}
 == logger-filter-panel
 key Escape
 tick 100
@@ -151,7 +151,7 @@ key Space
 tick 100
 settle
 expect dashboard-logger-live checked = false
-expect dashboard-logger-live-label text = Paused
+expect dashboard-logger-live-label text = {word:logger.paused}
 == logger-paused-count
 key k cmd
 tick 100
@@ -184,12 +184,12 @@ press dashboard-tabs:1
 tick 300
 settle
 expect dashboard-logger-live checked = false
-expect dashboard-logger-live-label text = Paused, 1 new
+expect dashboard-logger-live-label text = {word:logger.paused_new count=1}
 == logger-no-match
 press dashboard-logger-live
 tick 100
 expect dashboard-logger-live checked = true
-expect dashboard-logger-live-label text = Live
+expect dashboard-logger-live-label text = {word:logger.live}
 focus dashboard-logger-search:input
 type zzzz-no-such-thing
 tick 100

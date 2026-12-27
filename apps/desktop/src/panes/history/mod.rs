@@ -493,7 +493,10 @@ fn query_failed(app: &mut App, log: Log, e: &str) {
         Some((_, msg)) => h.httpql_error = Some(msg.to_string()),
         // Without rows the grid's place says what failed, beside Retry.
         None if h.rows.is_empty() => h.error = Some(e.to_string()),
-        None => app.toast(Tone::Danger, format!("Traffic query failed: {e}")),
+        None => app.toast(
+            Tone::Danger,
+            app.format("history.query_failed", &[("error", &e)]),
+        ),
     }
 }
 
@@ -1013,7 +1016,7 @@ pub fn view(app: &App, cx: &Cx, log: Log) -> El<App> {
     } else {
         let split = ui::split(
             log.key("split"),
-            "Resize traffic and detail",
+            cx.text("history.split"),
             &h.split_ratio,
             app.body_box(cx, pane),
         )

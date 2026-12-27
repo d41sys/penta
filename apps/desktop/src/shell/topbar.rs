@@ -126,6 +126,20 @@ fn pane_icons(
     out
 }
 
+/// The catalog key of a tab colour's name. [`TabColor::label`] is what is saved.
+fn color_key(color: TabColor) -> &'static str {
+    match color {
+        TabColor::Grey => "shell.topbar.gray",
+        TabColor::Red => "shell.topbar.red",
+        TabColor::Orange => "shell.topbar.orange",
+        TabColor::Yellow => "shell.topbar.yellow",
+        TabColor::Green => "shell.topbar.green",
+        TabColor::Blue => "shell.topbar.blue",
+        TabColor::Purple => "shell.topbar.purple",
+        TabColor::Pink => "shell.topbar.pink",
+    }
+}
+
 /// The tab's context menu: its colour, its group, and closing.
 fn tab_menu(app: &App, at: usize) -> Vec<MenuOption<App>> {
     let Some(tab) = app.shell.tabs.get(at) else {
@@ -136,7 +150,7 @@ fn tab_menu(app: &App, at: usize) -> Vec<MenuOption<App>> {
     let colors = TabColor::ALL
         .into_iter()
         .map(|c| {
-            MenuOption::new(c.name())
+            MenuOption::new(app.text(color_key(c)))
                 .checked(tab.color == c)
                 .on_press(move |s: &mut App, _| {
                     s.shell.set_tab_color(id, c);
@@ -498,14 +512,23 @@ fn group_chip(
             });
     }
     let count = app.shell.group_len(gid);
-    let state = if group.collapsed { "folded" } else { "open" };
+    let spoken = if group.collapsed {
+        "shell.topbar.group_folded"
+    } else {
+        "shell.topbar.group_open"
+    };
     let mut chip = row()
         .key(key.as_str())
         .role(Role::Button)
-        .label(format!(
-            "{}, {state}, {}",
-            group.name,
-            ui::count_label(count, "tab", "tabs")
+        .label(cx.format(
+            spoken,
+            &[
+                ("name", &group.name),
+                (
+                    "tabs",
+                    &cx.plural("shell.palette.tab_count", count as f64, &[]),
+                ),
+            ],
         ))
         .expanded(!group.collapsed)
         .focusable()

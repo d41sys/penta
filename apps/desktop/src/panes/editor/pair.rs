@@ -138,7 +138,7 @@ fn set_wrap(app: &mut App, get: Get, on: bool) {
             if let Err(e) = result {
                 app.toast(
                     weft::kit::Tone::Danger,
-                    format!("Wrap setting not saved: {e}"),
+                    crate::i18n::format("editor.wrap_not_saved", &[("e", &e)]),
                 );
             }
         },
@@ -227,8 +227,8 @@ pub fn failed_words(error: &str) -> String {
         .split_once("DNS resolution failed for '")
         .and_then(|(_, rest)| rest.split_once('\''))
     {
-        Some((host, _)) => format!("Request failed: could not resolve {host}."),
-        None => format!("Request failed: {error}"),
+        Some((host, _)) => crate::i18n::format("editor.failed_resolve", &[("host", &host)]),
+        None => crate::i18n::format("editor.failed", &[("error", &error)]),
     }
 }
 
@@ -516,7 +516,7 @@ impl<'a> Pair<'a> {
                     .max(least);
                 let split = ui::split(
                     format!("{key}-split"),
-                    "Resize the request and the response",
+                    cx.text("editor.resize_pair"),
                     &state.split,
                     (width, height),
                 )
@@ -675,7 +675,10 @@ fn header(
     head.push(
         ui::segmented(
             &format!("{base}-mode"),
-            &format!("{} view", which.title()),
+            cx.text(match which {
+                Which::Request => "editor.request_view",
+                Which::Response => "editor.response_view",
+            }),
             self::labels(render),
         )
         .selected(at)
@@ -710,12 +713,15 @@ fn header(
             ui::icon_button(
                 cx,
                 &format!("{base}-copy"),
-                &format!("Copy {}", id),
+                cx.text(match which {
+                    Which::Request => "editor.copy_request",
+                    Which::Response => "editor.copy_response",
+                }),
                 Builtin::Copy,
             )
             .on_press(move |s: &mut App, act| {
                 act.copy(copy(s));
-                s.toast(weft::kit::Tone::Neutral, "Copied.");
+                s.toast(weft::kit::Tone::Neutral, s.text("editor.copied"));
             })
             .build(cx)
             .shrink(0.0),
@@ -726,7 +732,7 @@ fn header(
             ui::icon_button(
                 cx,
                 &format!("{key}-hide"),
-                "Hide request and response",
+                cx.text("editor.hide_pair"),
                 Builtin::Close,
             )
             .on_press(move |s: &mut App, act| hide(s, act))
@@ -870,7 +876,10 @@ fn edit(
             let on = Arc::clone(&on_text);
             let editor = weft::kit::CodeEditor::new(
                 field.clone(),
-                format!("{} text", which.title()),
+                cx.text(match which {
+                    Which::Request => "editor.request_text",
+                    Which::Response => "editor.response_text",
+                }),
                 shown.head,
             )
             .language(language.unwrap_or("text"))
@@ -884,7 +893,10 @@ fn edit(
             let on = Arc::clone(&on_text);
             ui::bounded_text_area(
                 format!("{base}-edit"),
-                format!("{} text", which.title()),
+                cx.text(match which {
+                    Which::Request => "editor.request_text",
+                    Which::Response => "editor.response_text",
+                }),
                 scope,
                 text,
             )

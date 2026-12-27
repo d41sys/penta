@@ -75,7 +75,7 @@ pub(super) fn tab_strip(app: &App, cx: &Cx) -> El<App> {
     ui::tab_strip(
         cx,
         "repeater-tab-strip",
-        "Repeater tabs",
+        cx.text("repeater.strip.label"),
         strip_h(&tk) - 1.0,
         [row()
             .w_full()
@@ -106,14 +106,28 @@ pub(super) fn strip_h(tk: &Tokens) -> f32 {
 const GROUP_SENDS: [(GroupSendMode, &str); 3] = [
     (
         GroupSendMode::SingleConnection,
-        "In sequence, one connection",
+        "repeater.group.send_one_connection",
     ),
     (
         GroupSendMode::SeparateConnections,
-        "In sequence, separate connections",
+        "repeater.group.send_separate",
     ),
-    (GroupSendMode::Parallel, "In parallel"),
+    (GroupSendMode::Parallel, "repeater.group.send_parallel"),
 ];
+
+/// The words of a highlight colour's name; the workspace's tabs name the same colours.
+fn color_word<'a>(cx: &'a Cx, name: &str) -> &'a str {
+    cx.text(match name {
+        "red" => "shell.topbar.red",
+        "orange" => "shell.topbar.orange",
+        "yellow" => "shell.topbar.yellow",
+        "green" => "shell.topbar.green",
+        "cyan" => "shell.topbar.cyan",
+        "blue" => "shell.topbar.blue",
+        "magenta" => "shell.topbar.magenta",
+        _ => "shell.topbar.gray",
+    })
+}
 
 /// The strip's scroll view.
 const SCROLL: &str = "repeater-tab-scroll";
@@ -197,7 +211,7 @@ fn tab_pill_el(app: &App, at: usize, tab: &Tab, many: bool, cx: &Cx) -> El<App> 
         .map(|(_, name)| name.clone());
     pill = match renaming {
         Some(name) => pill.child(
-            ui::field(cx, "repeater-rename", "Tab name", name)
+            ui::field(cx, "repeater-rename", cx.text("repeater.tab.name"), name)
                 .on_change(|s: &mut App, _, v| {
                     if let Some((_, name)) = s.repeater.renaming.as_mut() {
                         *name = v;
@@ -222,7 +236,7 @@ fn tab_pill_el(app: &App, at: usize, tab: &Tab, many: bool, cx: &Cx) -> El<App> 
             ui::pill_close_button(
                 cx,
                 &format!("{key}-close"),
-                &format!("Close {}", tab.name),
+                &cx.format("repeater.tab.close_named", &[("name", &tab.name)]),
                 close_sz,
                 Builtin::Close,
             )
@@ -232,7 +246,7 @@ fn tab_pill_el(app: &App, at: usize, tab: &Tab, many: bool, cx: &Cx) -> El<App> 
     let rename_id = tab.id.clone();
     let menu_id = tab.id.clone();
     if r.renaming.as_ref().is_none_or(|(id, _)| *id != tab.id) {
-        pill = pill.tooltip("Double-click to rename; right-click for tab actions");
+        pill = pill.tooltip(cx.text("repeater.tab.tip"));
     }
     pill = pill
         .on_press(move |s: &mut App| select_tab(s, at))
@@ -264,34 +278,43 @@ fn tab_pill_el(app: &App, at: usize, tab: &Tab, many: bool, cx: &Cx) -> El<App> 
             })
     };
     let items = vec![
-        MenuOption::new("Rename").on_press(move |s: &mut App, act| {
+        MenuOption::new(cx.text("repeater.tab.rename")).on_press(move |s: &mut App, act| {
             s.repeater.tab_menu.close();
             start_rename(s, act, &rename_id);
         }),
-        item("Duplicate", duplicate_tab),
-        item("Move left", |s, id| move_tab(s, id, -1)).disabled(at == 0),
-        item("Move right", |s, id| move_tab(s, id, 1)).disabled(at == last),
-        MenuOption::new("Add to group").submenu(group_choices(app, tab)),
+        item(cx.text("repeater.tab.duplicate"), duplicate_tab),
+        item(cx.text("repeater.tab.move_left"), |s, id| {
+            move_tab(s, id, -1)
+        })
+        .disabled(at == 0),
+        item(cx.text("repeater.tab.move_right"), |s, id| {
+            move_tab(s, id, 1)
+        })
+        .disabled(at == last),
+        MenuOption::new(cx.text("repeater.tab.add_to_group")).submenu(group_choices(app, cx, tab)),
         MenuOption::separator(),
         send_all(
-            "Send all tabs in sequence",
+            cx.text("repeater.tab.send_all_sequence"),
             GroupSendMode::SeparateConnections,
         ),
-        send_all("Send all tabs in parallel", GroupSendMode::Parallel),
+        send_all(
+            cx.text("repeater.tab.send_all_parallel"),
+            GroupSendMode::Parallel,
+        ),
         MenuOption::separator(),
-        item("Close", close_tab).disabled(!many),
-        item("Close tabs to the left", groups::close_left).disabled(at == 0),
-        item("Close tabs to the right", groups::close_right).disabled(at == last),
-        item("Close others", close_others)
+        item(cx.text("ui.close"), close_tab).disabled(!many),
+        item(cx.text("repeater.tab.close_left"), groups::close_left).disabled(at == 0),
+        item(cx.text("repeater.tab.close_right"), groups::close_right).disabled(at == last),
+        item(cx.text("repeater.tab.close_others"), close_others)
             .disabled(!many)
             .danger(true),
-        MenuOption::new("Close all")
+        MenuOption::new(cx.text("repeater.tab.close_all"))
             .danger(true)
             .on_press(|s: &mut App, _| {
                 s.repeater.tab_menu.close();
                 groups::close_all(s);
             }),
-        MenuOption::new("Reopen closed tab")
+        MenuOption::new(cx.text("repeater.tab.reopen"))
             .disabled(r.closed.is_empty())
             .on_press(|s: &mut App, _| {
                 s.repeater.tab_menu.close();
@@ -305,14 +328,15 @@ fn tab_pill_el(app: &App, at: usize, tab: &Tab, many: bool, cx: &Cx) -> El<App> 
 }
 
 /// Add to group › New group, then each other group, then Remove from group.
-fn group_choices(app: &App, tab: &Tab) -> Vec<MenuOption<App>> {
+fn group_choices(app: &App, cx: &Cx, tab: &Tab) -> Vec<MenuOption<App>> {
     let new_id = tab.id.clone();
-    let mut items = vec![
-        MenuOption::new("New group").on_press(move |s: &mut App, _| {
-            s.repeater.tab_menu.close();
-            groups::new_group(s, &new_id);
-        }),
-    ];
+    let mut items =
+        vec![
+            MenuOption::new(cx.text("repeater.group.new")).on_press(move |s: &mut App, _| {
+                s.repeater.tab_menu.close();
+                groups::new_group(s, &new_id);
+            }),
+        ];
     for g in &app.repeater.groups {
         let (id, gid) = (tab.id.clone(), g.id.clone());
         items.push(
@@ -327,7 +351,7 @@ fn group_choices(app: &App, tab: &Tab) -> Vec<MenuOption<App>> {
     let id = tab.id.clone();
     items.push(MenuOption::separator());
     items.push(
-        MenuOption::new("Remove from group")
+        MenuOption::new(cx.text("repeater.group.remove_from"))
             .disabled(tab.group.is_none())
             .on_press(move |s: &mut App, _| {
                 s.repeater.tab_menu.close();
@@ -350,10 +374,13 @@ fn group_chip(app: &App, g: &TabGroup, cx: &Cx) -> El<App> {
     let mut chip = row()
         .key(key.clone())
         .role(weft::Role::Button)
-        .label(format!(
-            "{} group, {count} tabs, {}",
-            g.name,
-            if g.collapsed { "collapsed" } else { "expanded" }
+        .label(cx.format(
+            if g.collapsed {
+                "repeater.group.label_collapsed"
+            } else {
+                "repeater.group.label_expanded"
+            },
+            &[("name", &g.name), ("count", &count)],
         ))
         .h(tk.control_h)
         .shrink(0.0)
@@ -375,20 +402,25 @@ fn group_chip(app: &App, g: &TabGroup, cx: &Cx) -> El<App> {
         .map(|(_, name)| name.clone());
     chip = match renaming {
         Some(name) => chip.child(
-            ui::field(cx, "repeater-group-rename", "Group name", name)
-                .on_change(|s: &mut App, _, v| {
-                    if let Some((_, name)) = s.repeater.renaming_group.as_mut() {
-                        *name = v;
-                    }
-                })
-                .on_submit(|s: &mut App, _| groups::commit_rename(s))
-                .build(cx)
-                .w(ui::text_w(tk.text.label.size, "Group name here"))
-                .on_focus_change(|s: &mut App, inside| {
-                    if !inside {
-                        groups::commit_rename(s);
-                    }
-                }),
+            ui::field(
+                cx,
+                "repeater-group-rename",
+                cx.text("repeater.group.name"),
+                name,
+            )
+            .on_change(|s: &mut App, _, v| {
+                if let Some((_, name)) = s.repeater.renaming_group.as_mut() {
+                    *name = v;
+                }
+            })
+            .on_submit(|s: &mut App, _| groups::commit_rename(s))
+            .build(cx)
+            .w(ui::text_w(tk.text.label.size, "Group name here"))
+            .on_focus_change(|s: &mut App, inside| {
+                if !inside {
+                    groups::commit_rename(s);
+                }
+            }),
         ),
         None => chip.child(ui::text::label(t, g.name.clone()).color(color)),
     };
@@ -397,7 +429,7 @@ fn group_chip(app: &App, g: &TabGroup, cx: &Cx) -> El<App> {
     }
     let (fold_id, rename_id, menu_id) = (g.id.clone(), g.id.clone(), g.id.clone());
     chip = chip
-        .tooltip("Press to fold or unfold; double-click to rename; right-click for group actions")
+        .tooltip(cx.text("repeater.group.tip"))
         .on_press(move |s: &mut App| groups::toggle_collapsed(s, &fold_id))
         .on_double_click_with(move |s: &mut App, act| groups::start_rename(s, act, &rename_id))
         .on_context_menu(move |s: &mut App, ev: ContextEvent| {
@@ -412,7 +444,7 @@ fn group_chip(app: &App, g: &TabGroup, cx: &Cx) -> El<App> {
         .iter()
         .map(|&(mode, label)| {
             let gid = g.id.clone();
-            MenuOption::new(label)
+            MenuOption::new(cx.text(label))
                 .disabled(busy || (mode == GroupSendMode::Parallel && count > RACE_MAX))
                 .on_press(move |s: &mut App, _| {
                     s.repeater.group_menu.close();
@@ -425,9 +457,7 @@ fn group_chip(app: &App, g: &TabGroup, cx: &Cx) -> El<App> {
         .iter()
         .map(|&name| {
             let gid = g.id.clone();
-            let mut title = name.to_string();
-            title[..1].make_ascii_uppercase();
-            MenuOption::new(title)
+            MenuOption::new(color_word(cx, name))
                 .checked(g.color == name)
                 .on_press(move |s: &mut App, _| {
                     s.repeater.group_menu.close();
@@ -437,21 +467,24 @@ fn group_chip(app: &App, g: &TabGroup, cx: &Cx) -> El<App> {
         .collect();
     let (rename, fold, ungroup) = (g.id.clone(), g.id.clone(), g.id.clone());
     let items = vec![
-        MenuOption::new("Send group").submenu(sends),
+        MenuOption::new(cx.text("repeater.group.send")).submenu(sends),
         MenuOption::separator(),
-        MenuOption::new("Rename").on_press(move |s: &mut App, act| {
+        MenuOption::new(cx.text("repeater.tab.rename")).on_press(move |s: &mut App, act| {
             s.repeater.group_menu.close();
             groups::start_rename(s, act, &rename);
         }),
         MenuOption::new(app.text("shell.topbar.colour")).submenu(colors),
-        MenuOption::new(if g.collapsed { "Expand" } else { "Collapse" }).on_press(
-            move |s: &mut App, _| {
-                s.repeater.group_menu.close();
-                groups::toggle_collapsed(s, &fold);
-            },
-        ),
+        MenuOption::new(cx.text(if g.collapsed {
+            "repeater.group.expand"
+        } else {
+            "repeater.group.collapse"
+        }))
+        .on_press(move |s: &mut App, _| {
+            s.repeater.group_menu.close();
+            groups::toggle_collapsed(s, &fold);
+        }),
         MenuOption::separator(),
-        MenuOption::new("Ungroup").on_press(move |s: &mut App, _| {
+        MenuOption::new(cx.text("repeater.group.ungroup")).on_press(move |s: &mut App, _| {
             s.repeater.group_menu.close();
             groups::ungroup(s, &ungroup);
         }),

@@ -17,7 +17,7 @@ pub(super) fn header_tools(
         tools = tools
             .search(
                 "policy-grc-findings-search",
-                "Filter findings",
+                cx.text("policy.audit.filter_findings"),
                 &st.findings_query,
                 |s: &mut App, v| {
                     s.policy_grc.checks.findings_query = v;
@@ -36,16 +36,16 @@ pub(super) fn header_tools(
     }
     tools
         .more(
-            MenuOption::new("Load demo data, vulnerable")
+            MenuOption::new(cx.text("policy.audit.demo_vulnerable"))
                 .on_press(|s: &mut App, _| load_policy_samples(s, false)),
         )
         .more(
-            MenuOption::new("Load demo data, hardened")
+            MenuOption::new(cx.text("policy.audit.demo_hardened"))
                 .on_press(|s: &mut App, _| load_policy_samples(s, true)),
         )
         .primary(
             "policy-grc-audit-run",
-            "Audit",
+            cx.text("policy.audit.run"),
             Some(Builtin::Play),
             false,
             |s: &mut App, _| run_policy_sspm_action(s, true),
@@ -54,8 +54,8 @@ pub(super) fn header_tools(
 
 fn domain_panel(app: &App, cx: &Cx) -> El<App> {
     let st = &app.policy_grc.checks;
-    let select = ui::select("policy-grc-domain-filter", "Domain")
-        .options(DOMAIN_FILTER_LABELS)
+    let select = ui::select("policy-grc-domain-filter", cx.text("policy.audit.domain"))
+        .options(DOMAIN_FILTER_KEYS.map(|key| cx.text(key)))
         .selected(Some(st.domain_filter.index()))
         .open(st.domain_filter_open)
         .on_open(|s: &mut App, open| s.policy_grc.checks.domain_filter_open = open)
@@ -64,20 +64,24 @@ fn domain_panel(app: &App, cx: &Cx) -> El<App> {
             s.policy_grc.checks.policy_sel = 0;
         })
         .build(cx);
-    ui::popover_panel("policy-grc-domain-panel", "policy-grc-domain", "Filter")
-        .width(300.0)
-        .child(ui::form::field(
-            cx,
-            "policy-grc-domain-field",
-            "Domain",
-            select.w_full(),
-        ))
-        .on_reset(st.domain_filter != DomainFilter::All, |s: &mut App, _| {
-            s.policy_grc.checks.domain_filter = DomainFilter::All;
-            s.policy_grc.checks.policy_sel = 0;
-        })
-        .on_close(|s: &mut App, _| s.policy_grc.filters_open = false)
-        .build(cx)
+    ui::popover_panel(
+        "policy-grc-domain-panel",
+        "policy-grc-domain",
+        cx.text("ui.filter"),
+    )
+    .width(300.0)
+    .child(ui::form::field(
+        cx,
+        "policy-grc-domain-field",
+        cx.text("policy.audit.domain"),
+        select.w_full(),
+    ))
+    .on_reset(st.domain_filter != DomainFilter::All, |s: &mut App, _| {
+        s.policy_grc.checks.domain_filter = DomainFilter::All;
+        s.policy_grc.checks.policy_sel = 0;
+    })
+    .on_close(|s: &mut App, _| s.policy_grc.filters_open = false)
+    .build(cx)
 }
 
 pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
@@ -85,8 +89,8 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
     let st = &app.policy_grc.checks;
 
-    let kind_select = ui::select("policy-grc-input-kind", "Artifact")
-        .options(POLICY_INPUT_LABELS)
+    let kind_select = ui::select("policy-grc-input-kind", cx.text("policy.audit.artifact"))
+        .options(POLICY_INPUT_KEYS.map(|key| cx.text(key)))
         .selected(Some(st.policy_input_kind.index()))
         .open(st.policy_input_open)
         .on_open(|s: &mut App, open| s.policy_grc.checks.policy_input_open = open)
@@ -98,7 +102,7 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
     let bar = ui::part::title_strip(
         t,
         "policy-grc-policy-bar",
-        Some("Input"),
+        Some(cx.text("policy.checks.input")),
         None,
         None,
         [kind_select],
@@ -107,25 +111,25 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
     let (editor_key, editor_label, editor_value, editor_lang) = match st.policy_input_kind {
         PolicyInputKind::OpaRego => (
             "policy-grc-editor-opa",
-            "OPA Rego policy",
+            cx.text("policy.audit.rego_editor"),
             &st.opa_input,
             "rego",
         ),
         PolicyInputKind::KyvernoYaml => (
             "policy-grc-editor-kyverno",
-            "Kyverno admission YAML",
+            cx.text("policy.audit.kyverno_editor"),
             &st.kyverno_input,
             "yaml",
         ),
         PolicyInputKind::TerraformHcl => (
             "policy-grc-editor-terraform",
-            "Terraform HCL and IAM",
+            cx.text("policy.audit.terraform_editor"),
             &st.terraform_input,
             "hcl",
         ),
         PolicyInputKind::SspmJson => (
             "policy-grc-editor-sspm",
-            "SSPM and device-trust snapshots JSON",
+            cx.text("policy.audit.sspm_editor"),
             &st.sspm_input,
             "json",
         ),
@@ -147,7 +151,7 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
             paste_in_note(
                 cx,
                 "policy-grc-policy-paste-note",
-                "Paste-in: audits the text below, not this workspace.",
+                cx.text("policy.audit.paste_note"),
             ),
             ui::code_editor(cx, "policy-grc-policy-editor", editor),
         ],
@@ -158,16 +162,16 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
     let trailing = vec![copy_button(
         cx,
         "policy-grc-copy-receipt",
-        "Copy BLAKE3 receipt",
+        cx.text("policy.checks.copy_receipt"),
         receipt,
-        "Copied the policy and SSPM receipt.",
+        "policy.audit.receipt_copied",
     )];
     let mut scroll = result_scroll(cx, "policy-grc-policy-right-scroll");
     if let Some(err) = &st.policy_error {
         scroll = scroll.child(ui::tool::failed(
             cx,
             "policy-grc-policy-error",
-            err,
+            &err.to_string(),
             |s: &mut App, _| run_policy_sspm_action(s, true),
         ));
     }
@@ -188,15 +192,21 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
                 "policy-grc-policy-metrics",
                 [
                     (
-                        "Posture",
-                        format!("{} of 100", report.posture_score),
+                        cx.text("policy.audit.posture"),
+                        cx.format(
+                            "policy.checks.of",
+                            &[("n", &report.posture_score), ("total", &100)],
+                        ),
                         score_tone,
                     ),
                     (
-                        "Controls passed",
-                        format!(
-                            "{} of {}",
-                            report.controls_passed, report.controls_evaluated
+                        cx.text("policy.audit.controls_passed"),
+                        cx.format(
+                            "policy.checks.of",
+                            &[
+                                ("n", &report.controls_passed),
+                                ("total", &report.controls_evaluated),
+                            ],
                         ),
                         if report.controls_failed == 0 {
                             Tone::Success
@@ -205,7 +215,7 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
                         },
                     ),
                     (
-                        "Critical and high",
+                        cx.text("policy.audit.critical_high"),
                         (crit + high).to_string(),
                         if crit + high > 0 {
                             Tone::Danger
@@ -214,21 +224,21 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
                         },
                     ),
                     (
-                        "Artifacts",
+                        cx.text("policy.audit.artifacts"),
                         report.artifacts_audited.to_string(),
                         Tone::Neutral,
                     ),
                     (
-                        "Tenants",
+                        cx.text("policy.audit.tenants"),
                         report.snapshots_audited.to_string(),
                         Tone::Neutral,
                     ),
                     (
-                        if verified {
-                            "Receipt, verified"
+                        cx.text(if verified {
+                            "policy.audit.receipt_verified"
                         } else {
-                            "Receipt, failed verification"
-                        },
+                            "policy.audit.receipt_bad"
+                        }),
                         report.receipt_blake3.clone(),
                         if verified {
                             Tone::Neutral
@@ -243,10 +253,7 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
                 scroll = scroll.child(note(
                     cx,
                     "policy-grc-policy-clean",
-                    &format!(
-                        "Every policy-as-code, SSPM and device-trust control passed, posture {} of 100.",
-                        report.posture_score
-                    ),
+                    &cx.format("policy.audit.clean", &[("score", &report.posture_score)]),
                     None,
                 ));
             } else {
@@ -256,7 +263,7 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
                     scroll = scroll.child(note(
                         cx,
                         "policy-grc-findings-none",
-                        "No finding matches the domain or the filter.",
+                        cx.text("policy.audit.none_match"),
                         None,
                     ));
                 } else {
@@ -274,11 +281,15 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
                                 vec![
                                     grid::words(
                                         &ink,
-                                        policy_severity_label(f.severity),
+                                        cx.text(policy_severity_key(f.severity)),
                                         tone_ink(t, policy_severity_tone(f.severity)),
                                     ),
                                     grid::mono(&ink, f.control_id.as_str(), ink.body),
-                                    grid::words(&ink, audit_domain_label(f.domain), ink.body),
+                                    grid::words(
+                                        &ink,
+                                        cx.text(audit_domain_key(f.domain)),
+                                        ink.body,
+                                    ),
                                     grid::words(&ink, f.title.replace('`', ""), ink.body),
                                     grid::mono(&ink, loc, ink.body),
                                 ],
@@ -292,11 +303,11 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
                         grid::Table::new(
                             &grid::Ink::of(cx.theme()),
                             &[
-                                grid::Col::text("Severity", 96.0),
-                                grid::Col::text("Control", 120.0).drops(2),
-                                grid::Col::text("Domain", 112.0).drops(1),
-                                grid::Col::fill("Finding", 160.0),
-                                grid::Col::text("Resource", 160.0).drops(3),
+                                grid::Col::text(cx.text("policy.col.severity"), 104.0),
+                                grid::Col::text(cx.text("policy.col.control"), 120.0).drops(2),
+                                grid::Col::text(cx.text("policy.audit.domain"), 112.0).drops(1),
+                                grid::Col::fill(cx.text("policy.col.finding"), 160.0),
+                                grid::Col::text(cx.text("policy.col.resource"), 160.0).drops(3),
                             ],
                         )
                         .fit(rw)
@@ -306,9 +317,7 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
                         scroll = scroll.child(note(
                             cx,
                             "policy-grc-findings-truncated",
-                            &format!(
-                                "The audit stopped listing findings at {MAX_POLICY_FINDINGS}."
-                            ),
+                            &cx.format("policy.audit.truncated", &[("max", &MAX_POLICY_FINDINGS)]),
                             None,
                         ));
                     }
@@ -319,9 +328,12 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
                             "policy-grc-finding-detail",
                             &f.title.replace('`', ""),
                             &[
-                                ("Evidence", &f.evidence.replace('`', "")),
-                                ("Remediation", &f.remediation.replace('`', "")),
-                                ("References", &refs),
+                                (cx.text("policy.tab.evidence"), &f.evidence.replace('`', "")),
+                                (
+                                    cx.text("policy.col.remediation"),
+                                    &f.remediation.replace('`', ""),
+                                ),
+                                (cx.text("policy.col.references"), &refs),
                             ],
                         ));
                     }
@@ -332,20 +344,29 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
             scroll = scroll.child(ui::empty_state(
                 cx,
                 "policy-grc-policy-empty",
-                "No audit yet",
+                cx.text("policy.audit.empty"),
+                Some(cx.text("policy.audit.empty_body")),
                 Some(
-                    "Paste OPA Rego, Kyverno YAML, Terraform or SSPM JSON on the left and press Audit to score the posture. Or try the demo data.",
-                ),
-                Some(
-                    ui::button(cx, "policy-grc-policy-demo", "Load demo data", Kind::Quiet)
-                        .on_press(|s: &mut App, _| load_policy_samples(s, false))
-                        .build(cx),
+                    ui::button(
+                        cx,
+                        "policy-grc-policy-demo",
+                        cx.text("policy.checks.load_demo"),
+                        Kind::Quiet,
+                    )
+                    .on_press(|s: &mut App, _| load_policy_samples(s, false))
+                    .build(cx),
                 ),
             ));
         }
         None => {}
     }
-    let result = result_region(cx, "policy-grc-policy-right", "Findings", trailing, scroll);
+    let result = result_region(
+        cx,
+        "policy-grc-policy-right",
+        cx.text("policy.checks.findings"),
+        trailing,
+        scroll,
+    );
     tool(app, cx, "policy-grc-policy-body", width, input, result)
 }
 

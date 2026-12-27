@@ -25,6 +25,7 @@ mod view;
 use std::time::SystemTime;
 
 use protect::keychain::KdfCost;
+use protect::keychain::KdfUpgrade;
 use protect::{
     AccessBundle, AuditDecision, ProtectionAuditLog, SecretMetadataSummary, SecretVault,
 };
@@ -34,7 +35,7 @@ use zeroize::Zeroizing;
 
 use crate::App;
 use crate::panes::Pane;
-use io::{Mode, Target};
+use io::{Failure, Mode, Target};
 
 pub(super) use view::{dialogs, view};
 
@@ -76,12 +77,12 @@ pub(super) enum IdleLock {
 impl IdleLock {
     pub(super) const ALL: [Self; 4] = [Self::Min5, Self::Min15, Self::Min60, Self::Never];
 
-    pub(super) fn label(self) -> &'static str {
+    pub(super) fn label_key(self) -> &'static str {
         match self {
-            Self::Min5 => "5 minutes",
-            Self::Min15 => "15 minutes",
-            Self::Min60 => "60 minutes",
-            Self::Never => "Never",
+            Self::Min5 => "protect.vault.idle.5",
+            Self::Min15 => "protect.vault.idle.15",
+            Self::Min60 => "protect.vault.idle.60",
+            Self::Never => "protect.vault.idle.never",
         }
     }
 
@@ -184,6 +185,8 @@ pub(super) struct State {
     pub error: Option<String>,
     /// A line said once after something changed on its own, such as a key file upgrade.
     pub notice: Option<String>,
+    /// The vault locked itself after sitting unused.
+    pub idle_locked: bool,
     /// A step is running off the UI thread; another waits for it.
     pub busy: bool,
     pub passphrase: Zeroizing<String>,
@@ -216,6 +219,7 @@ impl Default for State {
             phase: Phase::Checking,
             error: None,
             notice: None,
+            idle_locked: false,
             busy: false,
             passphrase: Zeroizing::default(),
             repeat: Zeroizing::default(),
@@ -308,10 +312,7 @@ impl State {
                 .is_some_and(|limit| self.idle.max(by_wall) >= limit)
             {
                 self.lock_now("the vault was idle");
-                self.notice = Some(
-                    "The vault locked after sitting unused. Anything you were typing was discarded."
-                        .to_string(),
-                );
+                self.idle_locked = true;
                 changed = true;
             }
         }
@@ -332,6 +333,7 @@ impl State {
         self.policy_for = None;
         self.idle = 0.0;
         self.notice = None;
+        self.idle_locked = false;
     }
 
     /// Locks an open vault.
@@ -423,7 +425,7 @@ fn row_of(vault: &SecretVault, m: SecretMetadataSummary) -> SecretRow {
 /// Where the vault's files are, and that no other step is running. Marks the vault busy.
 fn begin(app: &mut App) -> Option<Target> {
     if app.protect.vault.busy {
-        app.protect.vault.notice = Some("A vault step is still running. Wait for it.".to_string());
+        app.protect.vault.notice = Some(app.text("protect.vault.err.busy"));
         return None;
     }
     let host = app.host.as_ref()?;
@@ -437,6 +439,7 @@ fn begin(app: &mut App) -> Option<Target> {
     v.busy = true;
     v.error = None;
     v.notice = None;
+    v.idle_locked = false;
     v.touch();
     Some(target)
 }
@@ -445,20 +448,22 @@ fn begin(app: &mut App) -> Option<Target> {
 /// the screen as it was and says why.
 fn work<T: Send + 'static>(
     app: &mut App,
-    step: impl FnOnce() -> Result<T, String> + Send + 'static,
+    step: impl FnOnce() -> Result<T, Failure> + Send + 'static,
     ok: impl FnOnce(&mut App, T) + Send + 'static,
 ) {
     app.spawn(
         async move {
             tokio::task::spawn_blocking(step)
                 .await
-                .unwrap_or_else(|_| Err("The vault step was interrupted.".to_string()))
+                .unwrap_or_else(|_| Err(Failure::Said("protect.vault.err.interrupted")))
         },
         move |app, _, result| {
             app.protect.vault.busy = false;
             match result {
                 Ok(v) => ok(app, v),
-                Err(e) => app.protect.vault.error = Some(ui::text::sanitize_display(e)),
+                Err(e) => {
+                    app.protect.vault.error = Some(ui::text::sanitize_display(e.say(app)));
+                }
             }
         },
     );
@@ -481,31 +486,32 @@ pub(super) fn check(app: &mut App) {
         async move {
             tokio::task::spawn_blocking(move || io::probe(&target))
                 .await
-                .unwrap_or_else(|_| Err("The vault check was interrupted.".to_string()))
+                .unwrap_or(Err(Failure::Said("protect.vault.err.check_interrupted")))
         },
         |app, _, result| {
+            let result = result.map_err(|e| ui::text::sanitize_display(e.say(app)));
             let v = &mut app.protect.vault;
             v.busy = false;
             match result {
                 Ok(phase) => v.phase = phase,
                 Err(e) => {
                     v.phase = Phase::Unreadable;
-                    v.error = Some(ui::text::sanitize_display(e));
+                    v.error = Some(e);
                 }
             }
         },
     );
 }
 
-/// What a passphrase of this length is worth, in words.
+/// The catalog key that says what a passphrase of this length is worth.
 pub(super) fn strength_hint(passphrase: &str) -> &'static str {
     let n = passphrase.chars().count();
     if n < MIN_PASSPHRASE {
-        "At least 12 characters. A few unrelated words are easy to remember and hard to guess."
+        "protect.vault.hint.short"
     } else if n < 16 {
-        "Long enough. Longer is safer: anyone with a copy of this workspace can try guesses."
+        "protect.vault.hint.ok"
     } else {
-        "Long enough."
+        "protect.vault.hint.good"
     }
 }
 
@@ -516,13 +522,12 @@ pub(super) fn create(app: &mut App) {
         return;
     }
     if v.passphrase.chars().count() < MIN_PASSPHRASE {
-        v.error = Some(format!(
-            "The passphrase needs at least {MIN_PASSPHRASE} characters."
-        ));
+        app.protect.vault.error =
+            Some(app.format("protect.vault.err.short", &[("count", &MIN_PASSPHRASE)]));
         return;
     }
     if *v.passphrase != *v.repeat {
-        v.error = Some("The two passphrases are not the same.".to_string());
+        app.protect.vault.error = Some(app.text("protect.vault.err.mismatch"));
         return;
     }
     open_with_passphrase(app, Mode::Create);
@@ -548,6 +553,13 @@ fn open_with_passphrase(app: &mut App, mode: Mode) {
         app,
         move || io::open(&target, passphrase, mode, audit),
         move |app, opened| {
+            let notice = match &opened.upgrade {
+                KdfUpgrade::NotNeeded => None,
+                KdfUpgrade::Upgraded => Some(app.text("protect.vault.upgraded")),
+                KdfUpgrade::Failed(why) => {
+                    Some(app.format("protect.vault.upgrade_failed", &[("error", why)]))
+                }
+            };
             let v = &mut app.protect.vault;
             v.audit.record(
                 ACTOR,
@@ -567,7 +579,7 @@ fn open_with_passphrase(app: &mut App, mode: Mode) {
             });
             v.phase = Phase::Unlocked;
             v.error = None;
-            v.notice = opened.notice;
+            v.notice = notice;
             v.selected = v.secrets.first().map(|r| r.key.clone());
             v.policy_for = None;
             v.follow_selection();
@@ -635,7 +647,10 @@ pub(super) fn set_idle_lock(app: &mut App, lock: IdleLock) {
         .store
         .set_kv(IDLE_KV, lock.key(), crate::host::now_ms())
     {
-        app.toast(Tone::Danger, format!("Could not save the idle time: {e}"));
+        app.toast(
+            Tone::Danger,
+            app.format("protect.vault.idle_save_failed", &[("error", &e)]),
+        );
     }
 }
 
@@ -681,7 +696,7 @@ pub(super) fn add_secret(app: &mut App) {
         v.add.name.trim().to_string(),
     );
     if name.is_empty() || v.add.value.is_empty() {
-        app.protect.vault.error = Some("A secret needs a name and a value.".to_string());
+        app.protect.vault.error = Some(app.text("protect.vault.err.name_value"));
         return;
     }
     let env = if env.is_empty() {
@@ -691,7 +706,7 @@ pub(super) fn add_secret(app: &mut App) {
     };
     let key = format!("{env}/{folder}/{name}").replace("//", "/");
     let Some(open) = v.open.as_ref() else {
-        app.protect.vault.error = Some("The vault is locked.".to_string());
+        app.protect.vault.error = Some(app.text("protect.vault.err.locked"));
         return;
     };
     // A revoked secret is brought back by choice, never as a side effect of adding.
@@ -718,9 +733,14 @@ pub(super) fn add_secret(app: &mut App) {
                 .get_record(&key)
                 .map_or_else(AccessBundle::deny_all, |r| r.bundle.clone());
             // A new secret starts with no policy: nothing may use it until a policy allows it.
-            let summary = vault
-                .put_secret_with_audit(&env, &folder, &name, &value, bundle, Some((ACTOR, &audit)))
-                .map_err(|e| io::describe(&e))?;
+            let summary = vault.put_secret_with_audit(
+                &env,
+                &folder,
+                &name,
+                &value,
+                bundle,
+                Some((ACTOR, &audit)),
+            )?;
             io::save_record(&target, &vault, &summary.canonical_key, &audit)?;
             Ok(Ok((vault, bad, summary.canonical_key)))
         },
@@ -730,7 +750,7 @@ pub(super) fn add_secret(app: &mut App) {
                 app.protect.vault.dialog = None;
                 app.protect.vault.hide();
                 adopt(app, vault, bad, Some(key));
-                app.toast(Tone::Success, "Secret saved in the vault.");
+                app.toast(Tone::Success, app.text("protect.vault.saved"));
             }
             Err(key) => app.protect.vault.dialog = Some(Dialog::Restore(key)),
         },
@@ -744,8 +764,8 @@ fn unseal(app: &App, key: &str) -> Result<Zeroizing<String>, String> {
         .vault
         .open
         .as_ref()
-        .ok_or("The vault is locked.")?;
-    open.vault.unseal_active(key).map_err(|e| io::describe(&e))
+        .ok_or_else(|| app.text("protect.vault.err.locked"))?;
+    open.vault.unseal_active(key).map_err(|e| io::say(app, &e))
 }
 
 /// Shows the value of `key`, hiding any other, until its time runs out (`State::tick`).
@@ -767,7 +787,10 @@ pub(super) fn reveal(app: &mut App, key: &str) {
                 left: REVEAL_SECS,
             });
         }
-        Err(e) => app.toast(Tone::Danger, format!("Could not read the value: {e}")),
+        Err(e) => app.toast(
+            Tone::Danger,
+            app.format("protect.vault.read_failed", &[("error", &e)]),
+        ),
     }
 }
 
@@ -793,12 +816,13 @@ pub(super) fn copy(app: &mut App, act: &mut Act, key: &str) {
             let name = v
                 .row(key)
                 .map_or_else(|| key.to_string(), |r| r.name.clone());
-            app.toast(
-                Tone::Success,
-                format!("Copied the value of {name}. It stays on the clipboard until you copy something else."),
-            );
+            let words = app.format("protect.vault.copied", &[("name", &name)]);
+            app.toast(Tone::Success, words);
         }
-        Err(e) => app.toast(Tone::Danger, format!("Could not read the value: {e}")),
+        Err(e) => app.toast(
+            Tone::Danger,
+            app.format("protect.vault.read_failed", &[("error", &e)]),
+        ),
     }
 }
 
@@ -819,13 +843,13 @@ pub(super) fn save_policy(app: &mut App) {
         n => match n.parse::<u64>() {
             Ok(n) => Some(n),
             Err(_) => {
-                app.protect.vault.error = Some("Maximum uses must be a whole number.".to_string());
+                app.protect.vault.error = Some(app.text("protect.vault.err.max_uses"));
                 return;
             }
         },
     };
     let Some(open) = app.protect.vault.open.as_ref() else {
-        app.protect.vault.error = Some("The vault is locked.".to_string());
+        app.protect.vault.error = Some(app.text("protect.vault.err.locked"));
         return;
     };
     let master = open.key.clone();
@@ -851,15 +875,13 @@ pub(super) fn save_policy(app: &mut App) {
             bundle.allowed_path_prefixes = paths;
             bundle.allowed_mcp_tools = tools;
             bundle.max_uses = max_uses;
-            vault
-                .update_bundle_with_audit(ACTOR, &key, bundle, Some(&audit))
-                .map_err(|e| io::describe(&e))?;
+            vault.update_bundle_with_audit(ACTOR, &key, bundle, Some(&audit))?;
             io::save_record(&target, &vault, &key, &audit)?;
             Ok((vault, bad, key))
         },
         |app, (vault, bad, key)| {
             adopt(app, vault, bad, Some(key));
-            app.toast(Tone::Success, "Policy saved.");
+            app.toast(Tone::Success, app.text("protect.vault.policy_saved"));
         },
     );
 }
@@ -870,7 +892,7 @@ pub(super) fn delete_secret(app: &mut App, key: &str) {
     app.protect.vault.dialog = None;
     app.protect.vault.hide();
     let Some(open) = app.protect.vault.open.as_ref() else {
-        app.protect.vault.error = Some("The vault is locked.".to_string());
+        app.protect.vault.error = Some(app.text("protect.vault.err.locked"));
         return;
     };
     let master = open.key.clone();
@@ -889,7 +911,7 @@ pub(super) fn delete_secret(app: &mut App, key: &str) {
         },
         |app, (vault, bad)| {
             adopt(app, vault, bad, None);
-            app.toast(Tone::Success, "Secret deleted.");
+            app.toast(Tone::Success, app.text("protect.vault.deleted"));
         },
     );
 }
@@ -909,7 +931,7 @@ pub(super) fn restore_secret(app: &mut App, key: &str) {
         env
     };
     let Some(open) = v.open.as_ref() else {
-        app.protect.vault.error = Some("The vault is locked.".to_string());
+        app.protect.vault.error = Some(app.text("protect.vault.err.locked"));
         return;
     };
     let master = open.key.clone();
@@ -926,16 +948,14 @@ pub(super) fn restore_secret(app: &mut App, key: &str) {
             let bundle = vault
                 .get_record(&key)
                 .map_or_else(AccessBundle::deny_all, |r| r.bundle.clone());
-            let summary = vault
-                .put_secret_reviving_with_audit(
-                    &env,
-                    &folder,
-                    &name,
-                    &value,
-                    bundle,
-                    Some((ACTOR, &audit)),
-                )
-                .map_err(|e| io::describe(&e))?;
+            let summary = vault.put_secret_reviving_with_audit(
+                &env,
+                &folder,
+                &name,
+                &value,
+                bundle,
+                Some((ACTOR, &audit)),
+            )?;
             // The key the vault holds it under, not the one the dialog was given.
             io::save_record(&target, &vault, &summary.canonical_key, &audit)?;
             Ok((vault, bad, summary.canonical_key))
@@ -944,7 +964,7 @@ pub(super) fn restore_secret(app: &mut App, key: &str) {
             app.protect.vault.dialog = None;
             app.protect.vault.add = AddDraft::default();
             adopt(app, vault, bad, Some(key));
-            app.toast(Tone::Success, "Secret restored.");
+            app.toast(Tone::Success, app.text("protect.vault.restored"));
         },
     );
 }

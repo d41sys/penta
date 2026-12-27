@@ -28,7 +28,7 @@ pub(super) fn typed(app: &mut App, sid: &str) {
 pub(super) fn copy_active_output(app: &mut App, act: &mut Act) {
     if let Some(text) = app.terminal.active_tab().map(|t| t.screen.text()) {
         act.copy(text);
-        app.toast(Tone::Neutral, "Copied terminal output.");
+        app.toast(Tone::Neutral, app.text("terminal.copied_terminal"));
     }
 }
 
@@ -96,7 +96,7 @@ pub(super) fn copy_command(app: &mut App, act: &mut Act, sid: &str, id: u64) {
         .and_then(|b| b.command.clone());
     if let Some(command) = command {
         act.copy(command);
-        app.toast(Tone::Neutral, "Copied the command.");
+        app.toast(Tone::Neutral, app.text("terminal.copied_command"));
     }
 }
 
@@ -121,12 +121,9 @@ pub(super) fn copy_output(app: &mut App, act: &mut Act, sid: &str, id: u64) {
     match text {
         Some(text) => {
             act.copy(text);
-            app.toast(Tone::Neutral, "Copied the output.");
+            app.toast(Tone::Neutral, app.text("terminal.copied_output"));
         }
-        None => app.toast(
-            Tone::Warning,
-            "That output has scrolled out of the terminal.",
-        ),
+        None => app.toast(Tone::Warning, app.text("terminal.output_gone")),
     }
 }
 

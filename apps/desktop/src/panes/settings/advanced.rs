@@ -44,7 +44,7 @@ fn folder_row(app: &App, cx: &Cx, key: &str, label: &str, help: &str, path: Path
                 ui::button(
                     cx,
                     &format!("settings-{key}-show"),
-                    os::current_os_capabilities().file_manager_label,
+                    &crate::i18n::file_manager_label(),
                     Kind::Quiet,
                 )
                 .icon(Builtin::Folder)

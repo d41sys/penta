@@ -1021,7 +1021,7 @@ fn a_page_that_refuses_after_the_deletion_shows_as_not_confirmed_with_the_reason
         reason: "answered 401; read it with another account".into(),
     };
     assert_eq!(
-        super::evidence::endpoint_status_line(&surface),
+        super::evidence::endpoint_status_line(w.rt.state(), &surface),
         "https://app.test/me: Not confirmed, answered 401; read it with another account. Before: 200 with the marker. After: 401."
     );
 }

@@ -6,6 +6,8 @@ use serde_json::Value;
 use weft::kit::{ReasoningCard, ReasoningStep};
 use weft::{Align, Builtin, Cx, El, col, el, row, wrap_row};
 
+use policy::{Action, ApprovalScope, FileAccess, MethodClass, ReWriteKind, Resource};
+
 use super::acp::{PendingPermissionView, always_allow_permission, respond_permission};
 use super::autonomous::{ToolCallDecision, resolve_tool_call, retry_last};
 use super::chat;
@@ -16,6 +18,7 @@ use super::model::{
     AgentEntry, AgentTaskState, Backend, ChatId, ChatMode, FinishReason, PlanStep, ToolStatus,
     result_summary, tool_target,
 };
+use super::said::said;
 use crate::App;
 use ui::{self, Kind, Tokens, space, text};
 
@@ -228,7 +231,10 @@ fn turns(app: &App, cx: &Cx, width: f32, view: &ChatView) -> Vec<El<App>> {
                         name,
                         target: tool_target(target, arguments),
                         status: *status,
-                        summary: result.as_deref().map(result_summary).unwrap_or_default(),
+                        summary: result
+                            .as_deref()
+                            .map(|r| result_summary(cx.strings(), r))
+                            .unwrap_or_default(),
                         details: tool_details(app, arguments, result.as_deref()),
                     },
                 ));
@@ -263,6 +269,7 @@ fn turns(app: &App, cx: &Cx, width: f32, view: &ChatView) -> Vec<El<App>> {
                 error,
             } => {
                 let key = format!("agent-notice-{idx}-{at_ms}");
+                let words = &said(cx, words);
                 if *error {
                     out.push(chat::error_turn(
                         cx,
@@ -280,16 +287,17 @@ fn turns(app: &App, cx: &Cx, width: f32, view: &ChatView) -> Vec<El<App>> {
                 detail,
             } => {
                 let key = format!("agent-finished-{idx}-{at_ms}");
+                let detail = said(cx, detail);
                 let words = if detail.is_empty() {
-                    reason.label().to_string()
+                    cx.text(reason.key()).to_string()
                 } else {
-                    format!("{}: {detail}", reason.label())
+                    format!("{}: {detail}", cx.text(reason.key()))
                 };
                 match reason {
                     FinishReason::Error => out.push(chat::error_turn(
                         cx,
                         &key,
-                        if detail.is_empty() { &words } else { detail },
+                        if detail.is_empty() { &words } else { &detail },
                         retry_for(app, cx, idle && idx == last, id),
                     )),
                     FinishReason::Answered => {}
@@ -427,12 +435,79 @@ fn plan_view(app: &App, cx: &Cx, idx: usize, steps: &[PlanStep], running: bool) 
 }
 
 /// What "Always allow" covers, in the words shown under the buttons.
-fn offer_line(cx: &Cx, key: &str, offer: &str) -> El<App> {
+fn offer_line(cx: &Cx, key: &str, offer: &ApprovalScope) -> El<App> {
     text::caption(
         cx.theme(),
-        format!("Always allow in this chat covers {offer}"),
+        cx.format(
+            "agent.gate.always_covers",
+            &[("scope", &scope_words(cx, offer))],
+        ),
     )
     .key(key)
+}
+
+/// What "Always allow" covers, in the window's language. The scope keeps its parts to itself,
+/// so they are read from the form it is saved in; its own English says whatever is not.
+fn scope_words(cx: &Cx, scope: &ApprovalScope) -> String {
+    #[derive(serde::Deserialize)]
+    struct Parts {
+        resource: Resource,
+        action: Action,
+    }
+    let Ok(parts) = serde_json::to_value(scope).and_then(serde_json::from_value::<Parts>) else {
+        return scope.to_string();
+    };
+    match (parts.resource, parts.action) {
+        (
+            Resource::Http(origin),
+            Action::Http {
+                tool,
+                methods,
+                roles,
+            },
+        ) => {
+            let methods = cx.text(match methods {
+                MethodClass::Read => "agent.scope.methods_read",
+                MethodClass::Write => "agent.scope.methods_write",
+                MethodClass::Delete => "agent.scope.methods_delete",
+            });
+            let roles = roles.into_iter().reduce(|first, second| {
+                cx.format("agent.scope.and", &[("first", &first), ("second", &second)])
+            });
+            let args: [(&str, &dyn std::fmt::Display); 3] =
+                [("tool", &tool), ("methods", &methods), ("origin", &origin)];
+            match roles {
+                Some(roles) => cx.format(
+                    "agent.scope.http_as",
+                    &[args[0], args[1], args[2], ("roles", &roles)],
+                ),
+                None => cx.format("agent.scope.http_bare", &args),
+            }
+        }
+        (Resource::File(path), Action::File(access)) => cx.format(
+            match access {
+                FileAccess::Read => "agent.scope.reading",
+                FileAccess::Write => "agent.scope.writing",
+            },
+            &[("path", &path.display())],
+        ),
+        // The command is quoted the way the shell reads it, which its own words already are.
+        (Resource::Shell(_), _) => {
+            let words = scope.to_string();
+            words.strip_prefix("commands starting with: ").map_or_else(
+                || words.clone(),
+                |command| cx.format("agent.scope.commands", &[("command", &command)]),
+            )
+        }
+        (Resource::ReProject(id), Action::ReWrite(kind)) => cx.format(
+            match kind {
+                ReWriteKind::Rename => "agent.scope.renames",
+                ReWriteKind::Comment => "agent.scope.comments",
+            },
+            &[("id", &id)],
+        ),
+        _ => scope.to_string(),
+    }
 }
 
 /// Allow, Allow always (where the call has a scope to save) or Deny for a tool call that waits,
@@ -443,7 +518,7 @@ fn approval_row(
     chat_id: ChatId,
     idx: usize,
     call_id: &str,
-    offer: Option<&String>,
+    offer: Option<&ApprovalScope>,
 ) -> El<App> {
     let tk = Tokens::of(cx.theme());
     let decide = |decision: ToolCallDecision| {
@@ -467,21 +542,21 @@ fn approval_row(
         .unwrap_or_default();
     let mut actions = ui::button_row(&format!("agent-gate-{idx}-actions")).button(
         &format!("agent-reject-{idx}"),
-        "Deny",
+        cx.text("agent.gate.deny"),
         Kind::Danger,
         move |b| b.on_press(reject),
     );
     if offer.is_some() {
         actions = actions.button(
             &format!("agent-always-{idx}"),
-            "Always allow",
+            cx.text("agent.gate.always"),
             Kind::Quiet,
             move |b| b.on_press(always),
         );
     }
     let actions = actions.button(
         &format!("agent-approve-{idx}"),
-        "Allow",
+        cx.text("agent.gate.allow"),
         Kind::Primary,
         move |b| b.on_press(approve),
     );
@@ -495,10 +570,10 @@ fn approval_row(
             ui::field(
                 cx,
                 &format!("agent-redirect-{idx}"),
-                "Note for the agent when denied",
+                cx.text("agent.gate.note"),
                 redirect,
             )
-            .placeholder("Tell the agent what to do instead")
+            .placeholder(cx.text("agent.gate.note_placeholder"))
             .on_change(move |app: &mut App, _, v| {
                 app.agent
                     .autonomous
@@ -525,7 +600,7 @@ fn permission_view(cx: &Cx, perm: &PendingPermissionView) -> El<App> {
         let key = perm.key.clone();
         group = group.button(
             "agent-acp-perm-always",
-            "Always allow",
+            cx.text("agent.gate.always"),
             Kind::Quiet,
             move |b| b.on_press(move |app: &mut App, _| always_allow_permission(app, key.clone())),
         );
@@ -557,11 +632,16 @@ fn permission_view(cx: &Cx, perm: &PendingPermissionView) -> El<App> {
     let cancel_key = perm.key.clone();
     let actions = wrap_row().w_full().gap(tk.gap).align(Align::Center).child(
         group
-            .button("agent-acp-perm-cancel", "Deny", Kind::Ghost, move |b| {
-                b.on_press(move |app: &mut App, _| {
-                    respond_permission(app, cancel_key.clone(), None)
-                })
-            })
+            .button(
+                "agent-acp-perm-cancel",
+                cx.text("agent.gate.deny"),
+                Kind::Ghost,
+                move |b| {
+                    b.on_press(move |app: &mut App, _| {
+                        respond_permission(app, cancel_key.clone(), None)
+                    })
+                },
+            )
             .build(cx),
     );
     let mut block = col()
@@ -591,12 +671,12 @@ fn permission_view(cx: &Cx, perm: &PendingPermissionView) -> El<App> {
                 )
                 .child(el().grow(1.0))
                 .child(
-                    text::caption(t, "Needs approval")
+                    text::caption(t, cx.text("agent.status.pending"))
                         .color(t.colors.warning)
                         .shrink(0.0),
                 ),
         )
-        .child(text::body(t, perm.reason.clone()));
+        .child(text::body(t, super::acp::reason_words(cx, &perm.reason)));
     if let Some(cmd) = &perm.command {
         block = block.child(
             ui::code_view(
@@ -609,13 +689,8 @@ fn permission_view(cx: &Cx, perm: &PendingPermissionView) -> El<App> {
         );
     }
     if perm.command_is_title {
-        block = block.child(
-            text::caption(
-                t,
-                "Penta was sent no command: this is the agent's own title for the call.",
-            )
-            .key("agent-acp-perm-titled"),
-        );
+        block = block
+            .child(text::caption(t, cx.text("agent.gate.titled")).key("agent-acp-perm-titled"));
     }
     if let Some(input) = &perm.input {
         block = block.child(
@@ -630,7 +705,7 @@ fn permission_view(cx: &Cx, perm: &PendingPermissionView) -> El<App> {
     }
     block = block.child(actions);
     match &perm.offer {
-        Some(offer) => block.child(offer_line(cx, "agent-acp-perm-offer", &offer.to_string())),
+        Some(offer) => block.child(offer_line(cx, "agent-acp-perm-offer", offer)),
         None => block,
     }
 }

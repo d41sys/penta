@@ -214,10 +214,15 @@ impl<S: 'static> PopoverPanel<S> {
             .align(Align::Center);
         if let Some((enabled, f)) = self.reset {
             foot = foot.child(
-                button(cx, &format!("{key}-reset"), "Reset", Kind::Ghost)
-                    .disabled(!enabled)
-                    .on_press(move |s: &mut S, a| f(s, a))
-                    .build(cx),
+                button(
+                    cx,
+                    &format!("{key}-reset"),
+                    cx.text("ui.reset"),
+                    Kind::Ghost,
+                )
+                .disabled(!enabled)
+                .on_press(move |s: &mut S, a| f(s, a))
+                .build(cx),
             );
         }
         foot = foot.children(self.foot).child(el().grow(1.0));
@@ -240,9 +245,14 @@ impl<S: 'static> PopoverPanel<S> {
         if let Some(close) = self.close {
             let done = Rc::clone(&close);
             foot = foot.child(
-                button(cx, &format!("{key}-done"), "Done", Kind::Primary)
-                    .on_press(move |s: &mut S, a| done(s, a))
-                    .build(cx),
+                button(
+                    cx,
+                    &format!("{key}-done"),
+                    cx.text("ui.done"),
+                    Kind::Primary,
+                )
+                .on_press(move |s: &mut S, a| done(s, a))
+                .build(cx),
             );
             panel = panel.on_dismiss_with(move |s: &mut S, a| close(s, a));
         }
@@ -292,7 +302,7 @@ pub fn table_settings<S: 'static>(
         .key(key)
         .w_full()
         .gap(space::XS)
-        .child(text::label(t, "Columns"))
+        .child(text::label(t, cx.text("ui.columns")))
         .child(rows)
 }
 
@@ -337,6 +347,7 @@ mod tests {
 
     fn window(dark: bool) -> Runtime<Demo> {
         let mut rt = Runtime::new(Demo::default(), view, SIZE, 1.0, false);
+        crate::testing::english(&mut rt);
         rt.set_fonts(crate::fonts());
         let (light, dark_t) = penta_pair(Look::default());
         rt.set_themes(light, dark_t);

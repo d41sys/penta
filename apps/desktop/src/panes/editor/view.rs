@@ -58,7 +58,10 @@ pub struct SideView {
     pub widest_name: String,
     pub hex: Vec<String>,
     /// "Showing 16384 / 90000 bytes" when the dump stops early.
-    pub hex_note: Option<String>,
+    /// Bytes shown and held, when the hex dump was cut.
+    pub hex_cut: Option<(usize, usize)>,
+    /// The size of a body that is not text.
+    pub binary_len: Option<usize>,
     /// "Binary body, N bytes. Switch to Hex to see it." for a body the text views cannot show.
     pub binary_note: Option<String>,
     /// The longest line of Pretty, Raw and Hex: what the lines' scroller must reach sideways.
@@ -128,7 +131,7 @@ impl SideView {
         bytes.extend_from_slice(head.as_bytes());
         bytes.extend_from_slice(b"\n\n");
         bytes.extend_from_slice(body);
-        let (hex, hex_note) = hex_dump(&bytes);
+        let (hex, hex_cut) = hex_dump(&bytes);
         let raw: Vec<String> = raw_text.lines().map(str::to_string).collect();
         let longest = |lines: &mut dyn Iterator<Item = String>| {
             lines.max_by_key(|l| l.chars().count()).unwrap_or_default()
@@ -156,13 +159,9 @@ impl SideView {
                 .unwrap_or_default(),
             headers,
             hex,
-            hex_note,
-            binary_note: binary.then(|| {
-                format!(
-                    "Binary body, {} bytes. Switch to Hex to see it.",
-                    body.len()
-                )
-            }),
+            hex_cut,
+            binary_note: None,
+            binary_len: binary.then_some(body.len()),
             widest,
         }
     }
@@ -301,7 +300,7 @@ pub fn pretty_json(src: &str) -> Option<Vec<Vec<Run>>> {
 }
 
 /// `formatHexDump`: `offset  8 bytes  8 bytes  |ascii|` lines of at most [`MAX_HEX_BYTES`].
-fn hex_dump(bytes: &[u8]) -> (Vec<String>, Option<String>) {
+fn hex_dump(bytes: &[u8]) -> (Vec<String>, Option<(usize, usize)>) {
     use std::fmt::Write as _;
     let shown = &bytes[..bytes.len().min(MAX_HEX_BYTES)];
     let lines = shown
@@ -335,14 +334,8 @@ fn hex_dump(bytes: &[u8]) -> (Vec<String>, Option<String>) {
             line
         })
         .collect();
-    let note = (bytes.len() > shown.len()).then(|| {
-        format!(
-            "Hex view truncated ({} / {} bytes)",
-            shown.len(),
-            bytes.len()
-        )
-    });
-    (lines, note)
+    let cut = (bytes.len() > shown.len()).then_some((shown.len(), bytes.len()));
+    (lines, cut)
 }
 
 const SYNTAX: [Syntax; 10] = [
@@ -414,11 +407,11 @@ impl Ink {
 fn line(
     t: &Theme,
     side: &SideView,
-    mode: Mode,
-    i: usize,
+    (mode, i): (Mode, usize),
     ink: Ink,
     key: String,
     marks: &[(std::ops::Range<usize>, bool)],
+    start_line: &str,
 ) -> El<App> {
     // A hex dump's columns would not line up broken at a width.
     let ink = Ink {
@@ -487,7 +480,7 @@ fn line(
                 &key,
                 ink.name_w,
                 ink.wrap,
-                ("Start line", &side.start_line),
+                (start_line, &side.start_line),
                 ink.of_syntax(Syntax::Kw),
             ),
             n => match side.headers.get(n - 1) {
@@ -547,7 +540,10 @@ pub fn message(
     });
     let look = headers::Look::of(t);
     let name_w = if mode == Mode::Headers {
-        headers::name_w(&look, ["Start line", side.widest_name.as_str()])
+        headers::name_w(
+            &look,
+            [cx.text("editor.start_line"), side.widest_name.as_str()],
+        )
     } else {
         0.0
     };
@@ -561,8 +557,13 @@ pub fn message(
         ui::data_w(ink.size, widest) + 2.0 * ink.inset
     };
     let note = match mode {
-        Mode::Hex => side.hex_note.clone(),
-        Mode::Pretty | Mode::Raw => side.binary_note.clone(),
+        Mode::Hex => side.hex_cut.map(|(shown, total)| {
+            cx.format("editor.hex_cut", &[("shown", &shown), ("total", &total)])
+        }),
+        Mode::Pretty | Mode::Raw => side
+            .binary_len
+            .map(|bytes| cx.format("editor.binary_body", &[("bytes", &bytes)]))
+            .or_else(|| side.binary_note.clone()),
         Mode::Headers => None,
     };
     let mut out = col().key(keys.well.clone()).w_full().grow(1.0).h(0.0);
@@ -590,6 +591,9 @@ pub fn message(
     } else {
         lines.fade_scroll(cx, &scroll, ui::Surface::Well)
     };
+    let start_line: std::rc::Rc<str> = cx.text("editor.start_line").into();
+    // Part of each line's memo: another language words the start line again.
+    let worded = ui::text_version(&start_line);
     out.child(
         lines.pad_xy(0.0, tk.gap).child(
             list(
@@ -604,16 +608,17 @@ pub fn message(
                         .and_then(|(m, lines)| lines.get(i).map(|r| m.within(r.clone())))
                         .unwrap_or_default();
                     let theme = theme.clone();
+                    let start_line = std::rc::Rc::clone(&start_line);
                     memo(
                         format!("{memo_key}{i}"),
-                        version ^ ui::marks_version(&on),
+                        version ^ worded ^ ui::marks_version(&on),
                         move || {
                             let side = if request {
                                 &view.request
                             } else {
                                 &view.response
                             };
-                            line(&theme, side, mode, i, ink, text_key, &on)
+                            line(&theme, side, (mode, i), ink, text_key, &on, &start_line)
                         },
                     )
                 },

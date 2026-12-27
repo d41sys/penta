@@ -49,19 +49,50 @@ pub(crate) fn speak(language: &str) {
     }
 }
 
+/// The window's words, for work that goes to another thread and words what it says there.
+pub(crate) fn words() -> Strings {
+    WORDS.with(|words| words.borrow().clone())
+}
+
+/// What `key` says in the window's language, for a function with neither `Cx` nor `App`. Words
+/// are the window's on the UI thread only: another thread gets English.
+pub fn text(key: &str) -> String {
+    WORDS.with(|words| words.borrow().get(key).to_string())
+}
+
+/// What `key` says with each `{name}` filled from `args`.
+pub fn format(key: &str, args: &[(&str, &dyn Display)]) -> String {
+    WORDS.with(|words| words.borrow().format(key, args))
+}
+
+/// The form of `key` that `count` takes.
+pub fn plural(key: &str, count: f64, args: &[(&str, &dyn Display)]) -> String {
+    WORDS.with(|words| words.borrow().plural(key, count, args))
+}
+
+/// What this system calls showing a file where it is, in the window's language.
+pub fn file_manager_label() -> String {
+    text(match os::current_os_capabilities().file_manager_label {
+        "Show in Finder" => "shell.file_manager.finder",
+        "Show in Explorer" => "shell.file_manager.explorer",
+        "Show in Files" => "shell.file_manager.files",
+        _ => "shell.file_manager.folder",
+    })
+}
+
 impl App {
-    /// What `key` says in the window's language.
+    /// [`text`], from a handler.
     pub fn text(&self, key: &str) -> String {
-        WORDS.with(|words| words.borrow().get(key).to_string())
+        text(key)
     }
 
-    /// What `key` says with each `{name}` filled from `args`.
+    /// [`format`](self::format), from a handler.
     pub fn format(&self, key: &str, args: &[(&str, &dyn Display)]) -> String {
-        WORDS.with(|words| words.borrow().format(key, args))
+        self::format(key, args)
     }
 
-    /// The form of `key` that `count` takes.
+    /// [`plural`], from a handler.
     pub fn plural(&self, key: &str, count: f64, args: &[(&str, &dyn Display)]) -> String {
-        WORDS.with(|words| words.borrow().plural(key, count, args))
+        plural(key, count, args)
     }
 }

@@ -33,11 +33,11 @@ pub(super) enum Section {
 const TABLE_MARGIN: f32 = 16.0;
 
 const SECTIONS: [(&str, Section); 5] = [
-    ("Overview", Section::Overview),
-    ("Suites", Section::Suites),
-    ("Certificates", Section::Certificates),
-    ("Findings", Section::Findings),
-    ("Grade", Section::Grade),
+    ("blue_crypto.tls.overview", Section::Overview),
+    ("blue_crypto.tls.suites", Section::Suites),
+    ("blue_crypto.tls.certificates", Section::Certificates),
+    ("blue_crypto.tls.findings", Section::Findings),
+    ("blue_crypto.tls.grade", Section::Grade),
 ];
 
 #[derive(Default)]
@@ -87,17 +87,25 @@ impl State {
 
 // ---- Loading and running ------------------------------------------------------------------
 
+fn store_words(app: &App) -> tls_store::Words {
+    tls_store::Words {
+        history: app.text("blue_crypto.tls.history_unreadable"),
+        targets: app.text("blue_crypto.tls.targets_unreadable"),
+    }
+}
+
 /// Reads the saved targets, off the UI thread.
 pub(super) fn load(app: &mut App) {
     let Some(host) = app.host.clone() else {
         return;
     };
     app.blue_crypto.tls.loaded = true;
+    let words = store_words(app);
     app.spawn(
         async move {
             tokio::task::spawn_blocking(move || {
-                let targets = tls_store::targets(&host.store)?;
-                Ok::<_, String>(tls_store::latest(&host.store, &targets))
+                let targets = tls_store::targets(&host.store, &words)?;
+                Ok::<_, String>(tls_store::latest(&host.store, &targets, &words))
             })
             .await
             .map_err(|e| e.to_string())?
@@ -114,17 +122,21 @@ pub(super) fn load(app: &mut App) {
 }
 
 /// The host and port a target field names: `host`, `host:port`, `[v6]:port` or a URL.
-pub(super) fn parse_target(input: &str) -> Result<(String, u16), String> {
+pub(super) fn parse_target(app: &App, input: &str) -> Result<(String, u16), String> {
     let input = input.trim();
     if input.is_empty() {
-        return Err("Enter a host, host:port or an https URL.".to_string());
+        return Err(app.text("blue_crypto.tls.enter_target"));
     }
     let rest = input.split_once("://").map_or(input, |(_, rest)| rest);
-    let url = url::Url::parse(&format!("https://{rest}"))
-        .map_err(|e| format!("{input} is not a host and port: {e}"))?;
+    let url = url::Url::parse(&format!("https://{rest}")).map_err(|e| {
+        app.format(
+            "blue_crypto.tls.not_target",
+            &[("input", &input), ("error", &e)],
+        )
+    })?;
     let host = url
         .host_str()
-        .ok_or_else(|| format!("{input} has no host."))?
+        .ok_or_else(|| app.format("blue_crypto.tls.no_host", &[("input", &input)]))?
         .trim_matches(['[', ']'])
         .to_string();
     Ok((host, url.port().unwrap_or(443)))
@@ -140,7 +152,7 @@ pub(super) fn assess(app: &mut App) {
     if app.blue_crypto.tls.busy {
         return;
     }
-    let (host_name, port) = match parse_target(&app.blue_crypto.tls.target) {
+    let (host_name, port) = match parse_target(app, &app.blue_crypto.tls.target) {
         Ok(v) => v,
         // About the field, not about what is shown: a toast, over an old result too.
         Err(e) => {
@@ -149,9 +161,10 @@ pub(super) fn assess(app: &mut App) {
         }
     };
     let Some(host) = app.host.clone() else {
-        app.blue_crypto.tls.error = Some("Open a workspace first.".to_string());
+        app.blue_crypto.tls.error = Some(app.text("blue_crypto.open_workspace_first"));
         return;
     };
+    let words = store_words(app);
     let tls = &mut app.blue_crypto.tls;
     tls.busy = true;
     tls.error = None;
@@ -166,7 +179,7 @@ pub(super) fn assess(app: &mut App) {
             let store = host.store.clone();
             let saved = assessed.clone();
             let (history, _) = tokio::task::spawn_blocking(move || {
-                tls_store::append(&store, &saved, crate::host::now_ms())
+                tls_store::append(&store, &saved, crate::host::now_ms(), &words)
             })
             .await
             .map_err(|e| e.to_string())??;
@@ -233,10 +246,11 @@ fn choose_target(app: &mut App, at: usize) {
     let Some(host) = app.host.clone() else {
         return;
     };
+    let words = store_words(app);
     app.spawn(
         async move {
             tokio::task::spawn_blocking(move || {
-                tls_store::history(&host.store, &target).map(|h| (target, h))
+                tls_store::history(&host.store, &target, &words).map(|h| (target, h))
             })
             .await
             .map_err(|e| e.to_string())?
@@ -298,13 +312,17 @@ pub(super) fn create_findings(app: &mut App) {
         }
     }
     match failed {
-        Some(e) => app.toast(Tone::Danger, format!("Could not save the findings: {e}")),
-        None if made == 0 => app.toast(Tone::Neutral, "This assessment has no findings to create."),
+        Some(e) => app.toast(
+            Tone::Danger,
+            app.format("blue_crypto.tls.save_findings_failed", &[("error", &e)]),
+        ),
+        None if made == 0 => app.toast(Tone::Neutral, app.text("blue_crypto.tls.no_to_create")),
         None => app.toast(
             Tone::Success,
-            format!(
-                "{} for {target} in Findings.",
-                ui::count_label(made, "finding", "findings")
+            app.plural(
+                "blue_crypto.tls.created",
+                made as f64,
+                &[("count", &made), ("target", &target)],
             ),
         ),
     }
@@ -317,16 +335,6 @@ fn severity_word(s: CryptoAuditSeverity) -> &'static str {
         CryptoAuditSeverity::Medium => "medium",
         CryptoAuditSeverity::Low => "low",
         CryptoAuditSeverity::Info => "info",
-    }
-}
-
-fn severity_label(s: CryptoAuditSeverity) -> &'static str {
-    match s {
-        CryptoAuditSeverity::Critical => "Critical",
-        CryptoAuditSeverity::High => "High",
-        CryptoAuditSeverity::Medium => "Medium",
-        CryptoAuditSeverity::Low => "Low",
-        CryptoAuditSeverity::Info => "Info",
     }
 }
 
@@ -347,12 +355,12 @@ fn grade_tone(letter: &str) -> Tone {
     }
 }
 
-fn probe_words(p: &Probe) -> String {
+fn probe_words(cx: &Cx, p: &Probe) -> String {
     match p {
-        Probe::Accepted => "Accepted".to_string(),
-        Probe::Declined(why) => format!("Declined: {why}"),
-        Probe::Failed(why) => format!("Probe failed: {why}"),
-        Probe::NotTested(why) => format!("Not tested: {why}"),
+        Probe::Accepted => cx.text("blue_crypto.tls.accepted").to_string(),
+        Probe::Declined(why) => cx.format("blue_crypto.tls.declined", &[("why", why)]),
+        Probe::Failed(why) => cx.format("blue_crypto.tls.probe_failed", &[("why", why)]),
+        Probe::NotTested(why) => cx.format("blue_crypto.tls.not_tested_why", &[("why", why)]),
     }
 }
 
@@ -395,7 +403,7 @@ fn targets_part(app: &App, cx: &Cx) -> El<App> {
         .child(ui::rail_list(
             cx,
             "blue-crypto-tls-grid",
-            "Assessed targets",
+            cx.text("blue_crypto.tls.assessed_targets"),
             rows,
         ))
 }
@@ -409,11 +417,11 @@ fn facts(t: &weft::Theme, rows: Vec<(&str, String)>) -> El<App> {
 }
 
 /// A grade as it is read; T and M are not on the A to F scale and say what they mean.
-fn grade_words(letter: &str) -> String {
+fn grade_words(cx: &Cx, letter: &str) -> String {
     match letter {
-        "T" => "Grade T, not trusted".to_string(),
-        "M" => "Grade M, wrong name".to_string(),
-        _ => format!("Grade {letter}"),
+        "T" => cx.text("blue_crypto.tls.grade_untrusted").to_string(),
+        "M" => cx.text("blue_crypto.tls.grade_name").to_string(),
+        _ => cx.format("blue_crypto.tls.grade_letter", &[("letter", &letter)]),
     }
 }
 
@@ -433,67 +441,84 @@ fn overview(cx: &Cx, a: &TlsAssessment, width: f32) -> El<App> {
     let n = &a.negotiated;
     let leaf = a.chain.first();
     let mut rows = vec![
-        ("Target", a.target()),
-        ("Address", a.address.clone()),
-        ("Assessed", ui::utc_stamp(a.assessed_at_ms)),
+        (cx.text("blue_crypto.tls.target"), a.target()),
+        (cx.text("blue_crypto.tls.address"), a.address.clone()),
         (
-            "Grade",
+            cx.text("blue_crypto.tls.assessed"),
+            ui::utc_stamp(a.assessed_at_ms),
+        ),
+        (
+            cx.text("blue_crypto.tls.grade"),
             match g.score {
-                Some(s) => format!("{} ({s} of 100 before caps)", g.letter),
-                None => format!("{} (not graded)", g.letter),
+                Some(s) => cx.format(
+                    "blue_crypto.tls.scored",
+                    &[("letter", &g.letter), ("score", &s)],
+                ),
+                None => cx.format("blue_crypto.tls.not_graded", &[("letter", &g.letter)]),
             },
         ),
-        ("Protocol", n.version.clone()),
+        (cx.text("blue_crypto.inv.kind_protocol"), n.version.clone()),
         ("Suite", n.suite.clone()),
         (
-            "Key exchange",
+            cx.text("blue_crypto.tls.key_exchange"),
             n.group
                 .clone()
-                .unwrap_or_else(|| "not reported".to_string()),
+                .unwrap_or_else(|| cx.text("blue_crypto.tls.not_reported").to_string()),
         ),
         (
             "ALPN",
-            n.alpn_selected
-                .clone()
-                .unwrap_or_else(|| format!("none chosen (offered {})", n.alpn_offered.join(", "))),
+            n.alpn_selected.clone().unwrap_or_else(|| {
+                cx.format(
+                    "blue_crypto.tls.alpn_none",
+                    &[("offered", &n.alpn_offered.join(", "))],
+                )
+            }),
         ),
         (
-            "Names the host",
-            yes_no(a.name_matches, "Yes", "No", "Unknown"),
+            cx.text("blue_crypto.tls.names_host"),
+            yes_no(
+                a.name_matches,
+                cx.text("ui.yes"),
+                cx.text("ui.no"),
+                cx.text("blue_crypto.unknown"),
+            ),
         ),
         (
-            "Trust",
+            cx.text("blue_crypto.tls.trust"),
             if a.trust.trusted {
-                "Chains to a root Penta trusts".to_string()
+                cx.text("blue_crypto.tls.trusted").to_string()
             } else {
-                a.trust
-                    .reason
-                    .as_deref()
-                    .map_or_else(|| "Not trusted".to_string(), ui::text::capitalize)
+                a.trust.reason.as_deref().map_or_else(
+                    || cx.text("blue_crypto.tls.not_trusted").to_string(),
+                    ui::text::capitalize,
+                )
             },
         ),
         (
             "OCSP stapling",
             yes_no(
                 a.ocsp_stapled,
-                "Stapled response present",
-                "No stapled response",
-                "Unknown",
+                cx.text("blue_crypto.tls.stapled"),
+                cx.text("blue_crypto.tls.not_stapled"),
+                cx.text("blue_crypto.unknown"),
             ),
         ),
     ];
     if let Some(l) = leaf {
-        rows.push(("Certificate", shown(&l.subject)));
         rows.push((
-            "Valid",
-            format!(
-                "{} to {}",
-                ui::utc_stamp(l.not_before * 1000),
-                ui::utc_stamp(l.not_after * 1000)
-            ),
+            cx.text("blue_crypto.inv.kind_certificate"),
+            shown(&l.subject),
+        ));
+        rows.push((
+            cx.text("blue_crypto.tls.valid"),
+            valid_span(cx, l.not_before, l.not_after),
         ));
     }
-    let not_tested = Table::new(&ink, &NOT_TESTED_COLS).fit(width).block(
+    let not_tested_cols = [
+        Col::fill(cx.text("blue_crypto.tls.what"), 144.0),
+        Col::fill(cx.text("blue_crypto.tls.why"), 160.0),
+    ];
+    let not_tested = Table::new(&ink, &not_tested_cols).fit(width).block(
         "blue-crypto-tls-not-tested",
         a.not_tested
             .iter()
@@ -516,34 +541,31 @@ fn overview(cx: &Cx, a: &TlsAssessment, width: f32) -> El<App> {
         .child(ui::section_header(
             cx,
             "blue-crypto-tls-not-tested-head",
-            "Not tested",
+            cx.text("blue_crypto.tls.not_tested"),
             std::iter::empty::<El<App>>(),
         ))
         .child(not_tested)
 }
 
-const NOT_TESTED_COLS: [Col<'static>; 2] = [Col::fill("What", 144.0), Col::fill("Why", 160.0)];
-
-const SUITE_COLS: [Col<'static>; 4] = [
-    Col::text("Version", 80.0),
-    Col::fill("Suite", 140.0),
-    Col::text("Forward secrecy", 112.0).drops(1),
-    Col::fill("Result", 96.0),
-];
-
-const PROTOCOL_COLS: [Col<'static>; 2] = [Col::text("Version", 80.0), Col::fill("Result", 140.0)];
-
-const GROUP_COLS: [Col<'static>; 3] = [
-    Col::text("Version", 80.0),
-    Col::fill("Group", 120.0),
-    Col::fill("Result", 112.0),
-];
-
 fn suites(cx: &Cx, a: &TlsAssessment, width: f32) -> El<App> {
     let t = cx.theme();
     let ink = Ink::of(t);
-    let result = |p: &Probe| cells::words(&ink, probe_words(p), tone_ink(t, probe_tone(p)));
-    let protocols = Table::new(&ink, &PROTOCOL_COLS).fit(width).block(
+    let result = |p: &Probe| cells::words(&ink, probe_words(cx, p), tone_ink(t, probe_tone(p)));
+    let version = cx.text("blue_crypto.inv.prop_version");
+    let outcome = cx.text("blue_crypto.tls.result");
+    let protocol_cols = [Col::text(version, 80.0), Col::fill(outcome, 140.0)];
+    let suite_cols = [
+        Col::text(version, 80.0),
+        Col::fill("Suite", 140.0),
+        Col::text(cx.text("blue_crypto.tls.forward_secrecy"), 112.0).drops(1),
+        Col::fill(outcome, 96.0),
+    ];
+    let group_cols = [
+        Col::text(version, 80.0),
+        Col::fill(cx.text("blue_crypto.tls.group"), 120.0),
+        Col::fill(outcome, 112.0),
+    ];
+    let protocols = Table::new(&ink, &protocol_cols).fit(width).block(
         "blue-crypto-tls-protocols",
         a.protocols
             .iter()
@@ -559,7 +581,7 @@ fn suites(cx: &Cx, a: &TlsAssessment, width: f32) -> El<App> {
             })
             .collect(),
     );
-    let suite_rows = Table::new(&ink, &SUITE_COLS).fit(width).block(
+    let suite_rows = Table::new(&ink, &suite_cols).fit(width).block(
         "blue-crypto-tls-suites",
         a.suites
             .iter()
@@ -570,14 +592,19 @@ fn suites(cx: &Cx, a: &TlsAssessment, width: f32) -> El<App> {
                     vec![
                         cells::words(&ink, s.version.as_str(), ink.body),
                         cells::mono(&ink, s.suite.as_str(), ink.body),
-                        cells::words(&ink, if s.forward_secrecy { "Yes" } else { "No" }, ink.body),
+                        cells::words(
+                            &ink,
+                            cx.text(if s.forward_secrecy { "ui.yes" } else { "ui.no" })
+                                .to_string(),
+                            ink.body,
+                        ),
                         result(&s.outcome),
                     ],
                 )
             })
             .collect(),
     );
-    let groups = Table::new(&ink, &GROUP_COLS).fit(width).block(
+    let groups = Table::new(&ink, &group_cols).fit(width).block(
         "blue-crypto-tls-groups",
         a.groups
             .iter()
@@ -599,28 +626,22 @@ fn suites(cx: &Cx, a: &TlsAssessment, width: f32) -> El<App> {
     col()
         .w_full()
         .gap(space::SM)
-        .child(head("blue-crypto-tls-protocols-head", "Protocol versions"))
+        .child(head(
+            "blue-crypto-tls-protocols-head",
+            cx.text("blue_crypto.tls.protocol_versions"),
+        ))
         .child(protocols)
         .child(head(
             "blue-crypto-tls-suites-head",
-            "Cipher suites, each offered alone",
+            cx.text("blue_crypto.tls.cipher_suites"),
         ))
         .child(suite_rows)
         .child(head(
             "blue-crypto-tls-groups-head",
-            "Key exchange groups, each offered alone",
+            cx.text("blue_crypto.tls.groups"),
         ))
         .child(groups)
 }
-
-const CERT_COLS: [Col<'static>; 6] = [
-    Col::text("#", 32.0),
-    Col::fill("Subject", 140.0),
-    Col::fill("Issuer", 140.0).drops(2),
-    Col::text("Not after", 128.0),
-    Col::text("Key", 88.0).drops(1),
-    Col::fill("Signature", 140.0).drops(3),
-];
 
 fn certificates(cx: &Cx, a: &TlsAssessment, width: f32) -> El<App> {
     let t = cx.theme();
@@ -629,7 +650,7 @@ fn certificates(cx: &Cx, a: &TlsAssessment, width: f32) -> El<App> {
         return ui::empty_state(
             cx,
             "blue-crypto-tls-no-chain",
-            "No certificate was presented",
+            cx.text("blue_crypto.tls.no_certificate"),
             None,
             None,
         );
@@ -657,13 +678,21 @@ fn certificates(cx: &Cx, a: &TlsAssessment, width: f32) -> El<App> {
             )
         })
         .collect();
-    let table = Table::new(&ink, &CERT_COLS)
+    let cert_cols = [
+        Col::text("#", 32.0),
+        Col::fill(cx.text("blue_crypto.inv.prop_subject"), 140.0),
+        Col::fill(cx.text("blue_crypto.inv.prop_issuer"), 140.0).drops(2),
+        Col::text(cx.text("blue_crypto.tls.not_after"), 128.0),
+        Col::text(cx.text("blue_crypto.tls.key"), 88.0).drops(1),
+        Col::fill(cx.text("blue_crypto.tls.signature"), 140.0).drops(3),
+    ];
+    let table = Table::new(&ink, &cert_cols)
         .fit(width)
         .block("blue-crypto-tls-chain", lines);
     let mut out = col().w_full().gap(space::SM).child(table);
     if let Some(leaf) = a.chain.first() {
         let names = if leaf.sans.is_empty() {
-            "none".to_string()
+            cx.text("blue_crypto.tls.no_names").to_string()
         } else {
             leaf.sans
                 .iter()
@@ -675,20 +704,17 @@ fn certificates(cx: &Cx, a: &TlsAssessment, width: f32) -> El<App> {
         out = out.child(facts(
             t,
             vec![
-                ("Names", names),
-                ("Serial", leaf.serial_hex.clone()),
+                (cx.text("blue_crypto.tls.names"), names),
+                (cx.text("blue_crypto.tls.serial"), leaf.serial_hex.clone()),
                 ("SHA-256", leaf.sha256.clone()),
                 (
-                    "Self-signed",
-                    if leaf.self_signed { "Yes" } else { "No" }.to_string(),
+                    cx.text("blue_crypto.tls.self_signed"),
+                    cx.text(if leaf.self_signed { "ui.yes" } else { "ui.no" })
+                        .to_string(),
                 ),
                 (
-                    "Valid",
-                    format!(
-                        "{} to {}",
-                        ui::utc_stamp(leaf.not_before * 1000),
-                        ui::utc_stamp(leaf.not_after * 1000)
-                    ),
+                    cx.text("blue_crypto.tls.valid"),
+                    valid_span(cx, leaf.not_before, leaf.not_after),
                 ),
             ],
         ));
@@ -697,18 +723,12 @@ fn certificates(cx: &Cx, a: &TlsAssessment, width: f32) -> El<App> {
         out = out.child(ui::tool::note(
             cx,
             "blue-crypto-tls-chain-cut",
-            "The chain was longer than the probe reads; the rest is not shown.",
+            cx.text("blue_crypto.tls.chain_cut"),
             None,
         ));
     }
     out
 }
-
-const FINDING_COLS: [Col<'static>; 3] = [
-    Col::text("Severity", 88.0),
-    Col::fill("Finding", 150.0),
-    Col::text("CWE", 80.0).drops(1),
-];
 
 fn findings(app: &App, cx: &Cx, a: &TlsAssessment, width: f32) -> El<App> {
     let t = cx.theme();
@@ -717,10 +737,8 @@ fn findings(app: &App, cx: &Cx, a: &TlsAssessment, width: f32) -> El<App> {
         return ui::empty_state(
             cx,
             "blue-crypto-tls-no-findings",
-            "No findings",
-            Some(
-                "Nothing in what was tested breaks a rule. That says nothing about what was not tested.",
-            ),
+            cx.text("blue_crypto.tls.no_findings"),
+            Some(cx.text("blue_crypto.tls.no_findings_help")),
             None,
         );
     }
@@ -735,7 +753,7 @@ fn findings(app: &App, cx: &Cx, a: &TlsAssessment, width: f32) -> El<App> {
                 vec![
                     cells::words(
                         &ink,
-                        severity_label(f.severity),
+                        cx.text(super::crypto_severity_key(f.severity)).to_string(),
                         tone_ink(t, severity_tone(f.severity)),
                     ),
                     cells::words(&ink, f.title.replace('`', ""), ink.body),
@@ -745,7 +763,12 @@ fn findings(app: &App, cx: &Cx, a: &TlsAssessment, width: f32) -> El<App> {
             .chosen(i == sel, move |s: &mut App| s.blue_crypto.tls.finding = i)
         })
         .collect();
-    let table = Table::new(&ink, &FINDING_COLS)
+    let finding_cols = [
+        Col::text(cx.text("blue_crypto.severity.head"), 88.0),
+        Col::fill(cx.text("blue_crypto.finding"), 150.0),
+        Col::text("CWE", 80.0).drops(1),
+    ];
+    let table = Table::new(&ink, &finding_cols)
         .fit(width)
         .block("blue-crypto-tls-findings", lines);
     let f: &TlsFinding = &a.findings[sel];
@@ -755,18 +778,23 @@ fn findings(app: &App, cx: &Cx, a: &TlsAssessment, width: f32) -> El<App> {
         &f.title.replace('`', ""),
         &[
             ("", &f.detail.replace('`', "")),
-            ("Remediation", &f.remediation.replace('`', "")),
+            (
+                cx.text("blue_crypto.tls.remediation"),
+                &f.remediation.replace('`', ""),
+            ),
         ],
     ))
 }
-
-const STEP_COLS: [Col<'static>; 2] = [Col::fill("Rule applied", 150.0), Col::fill("Effect", 110.0)];
 
 fn grade_view(cx: &Cx, a: &TlsAssessment, width: f32) -> El<App> {
     let t = cx.theme();
     let ink = Ink::of(t);
     let g = &a.grade;
-    let table = Table::new(&ink, &STEP_COLS).fit(width).block(
+    let step_cols = [
+        Col::fill(cx.text("blue_crypto.tls.rule_applied"), 150.0),
+        Col::fill(cx.text("blue_crypto.tls.effect"), 110.0),
+    ];
+    let table = Table::new(&ink, &step_cols).fit(width).block(
         "blue-crypto-tls-steps",
         g.steps
             .iter()
@@ -796,21 +824,38 @@ fn grade_view(cx: &Cx, a: &TlsAssessment, width: f32) -> El<App> {
         .child(
             row()
                 .gap(space::SM)
-                .child(ui::tag(cx, grade_words(&g.letter), grade_tone(&g.letter)))
                 .child(ui::tag(
                     cx,
-                    g.score.map_or("No score".to_string(), |s| format!("{s} of 100")),
+                    grade_words(cx, &g.letter),
+                    grade_tone(&g.letter),
+                ))
+                .child(ui::tag(
+                    cx,
+                    g.score.map_or_else(
+                        || cx.text("blue_crypto.tls.no_score").to_string(),
+                        |s| cx.format("blue_crypto.tls.of_100", &[("score", &s)]),
+                    ),
                     Tone::Neutral,
                 )),
         )
-        .child(ui::section_header(cx, "blue-crypto-tls-steps-head", "How this grade came out", std::iter::empty::<El<App>>()))
+        .child(ui::section_header(
+            cx,
+            "blue-crypto-tls-steps-head",
+            cx.text("blue_crypto.tls.how_graded"),
+            std::iter::empty::<El<App>>(),
+        ))
         .child(table)
-        .child(ui::section_header(cx, "blue-crypto-tls-rules-head", "The rules", std::iter::empty::<El<App>>()))
+        .child(ui::section_header(
+            cx,
+            "blue-crypto-tls-rules-head",
+            cx.text("blue_crypto.tls.the_rules"),
+            std::iter::empty::<El<App>>(),
+        ))
         .child(rules)
         .child(ui::tool::note(
             cx,
             "blue-crypto-tls-rules-note",
-            "These rules are modelled on the public SSL Labs rating guide. The grade is Penta's, not SSL Labs'.",
+            cx.text("blue_crypto.tls.rules_note"),
             None,
         ))
 }
@@ -826,19 +871,22 @@ fn run_select(app: &App, cx: &Cx) -> Option<El<App>> {
         .map(|a| format!("{}  {}", ui::utc_stamp(a.assessed_at_ms), a.grade.letter))
         .collect();
     Some(
-        ui::select("blue-crypto-tls-history", "Assessment")
-            .options(labels)
-            .selected(Some(tls.run))
-            .open(tls.run_open)
-            .on_open(|s: &mut App, open| s.blue_crypto.tls.run_open = open)
-            .on_choose(|s, i| {
-                let tls = &mut s.blue_crypto.tls;
-                tls.run = i;
-                tls.run_open = false;
-                tls.finding = 0;
-            })
-            .max_w(240.0)
-            .build(cx),
+        ui::select(
+            "blue-crypto-tls-history",
+            cx.text("blue_crypto.tls.assessment"),
+        )
+        .options(labels)
+        .selected(Some(tls.run))
+        .open(tls.run_open)
+        .on_open(|s: &mut App, open| s.blue_crypto.tls.run_open = open)
+        .on_choose(|s, i| {
+            let tls = &mut s.blue_crypto.tls;
+            tls.run = i;
+            tls.run_open = false;
+            tls.finding = 0;
+        })
+        .max_w(240.0)
+        .build(cx),
     )
 }
 
@@ -850,25 +898,25 @@ fn assessment_part(app: &App, cx: &Cx, width: f32) -> El<App> {
             ui::loading_state(
                 cx,
                 "blue-crypto-tls-loading",
-                "Reading the saved assessments",
+                cx.text("blue_crypto.tls.reading_saved"),
             )
         } else {
             ui::empty_state(
                 cx,
                 "blue-crypto-tls-choose",
-                "Choose a target",
-                Some("Its newest assessment opens here."),
+                cx.text("blue_crypto.tls.choose_target"),
+                Some(cx.text("blue_crypto.tls.choose_help")),
                 None,
             )
         };
         return ui::part("blue-crypto-tls-result")
-            .title("Assessment")
+            .title(cx.text("blue_crypto.tls.assessment"))
             .body([body])
             .build(t);
     };
     let letter = a.grade.letter.clone();
     let title = if tls.demo {
-        format!("{} (demo data)", a.target())
+        cx.format("blue_crypto.tls.demo_title", &[("target", &a.target())])
     } else {
         a.target()
     };
@@ -877,13 +925,13 @@ fn assessment_part(app: &App, cx: &Cx, width: f32) -> El<App> {
         "blue-crypto-tls-result-strip",
         Some(&title),
         None,
-        Some((grade_words(&letter), grade_tone(&letter))),
+        Some((grade_words(cx, &letter), grade_tone(&letter))),
         [],
     );
     let seg = ui::segmented(
         "blue-crypto-tls-section",
-        "Assessment section",
-        SECTIONS.iter().map(|s| s.0),
+        cx.text("blue_crypto.tls.section"),
+        SECTIONS.iter().map(|s| cx.text(s.0)),
     )
     .selected(SECTIONS.iter().position(|s| s.1 == tls.section))
     .on_select(|app: &mut App, _, i| {
@@ -945,10 +993,10 @@ pub(super) fn header_tools(
     let field = ui::field(
         cx,
         "blue-crypto-tls-target",
-        "Target host and port",
+        cx.text("blue_crypto.tls.target_field"),
         tls.target.clone(),
     )
-    .placeholder("Host, host:port or https URL")
+    .placeholder(cx.text("blue_crypto.tls.target_hint"))
     .on_change(|s: &mut App, _, v| s.blue_crypto.tls.target = v)
     .on_submit(|s: &mut App, _| assess(s))
     .build(cx)
@@ -956,12 +1004,18 @@ pub(super) fn header_tools(
     .h(Tokens::of(cx.theme()).chrome_h);
     tools = tools.control(field, 220.0);
     if tls.shown().is_some() && !tls.demo {
-        tools = tools
-            .more(MenuOption::new("Create findings").on_press(|s: &mut App, _| create_findings(s)));
+        tools = tools.more(
+            MenuOption::new(cx.text("blue_crypto.tls.create_findings"))
+                .on_press(|s: &mut App, _| create_findings(s)),
+        );
     }
     tools.primary(
         "blue-crypto-tls-run",
-        if tls.busy { "Assessing" } else { "Assess" },
+        cx.text(if tls.busy {
+            "blue_crypto.tls.assessing"
+        } else {
+            "blue_crypto.tls.assess"
+        }),
         Some(weft::Builtin::Play),
         tls.busy,
         |s, _| assess(s),
@@ -983,13 +1037,13 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
         }
         let (title, words) = if tls.busy {
             (
-                "Assessing the server",
-                "This takes up to a minute: each cipher suite and group is offered alone.",
+                cx.text("blue_crypto.tls.assessing_server"),
+                cx.text("blue_crypto.tls.takes_minute"),
             )
         } else {
             (
-                "No server assessed yet",
-                "Enter a host and port that is in scope. Penta offers each TLS version, cipher suite and key exchange group to it with rustls and reads the certificate chain. SSL 3, TLS 1.0 and 1.1 cannot be offered, so they are listed as not tested.",
+                cx.text("blue_crypto.tls.none_yet"),
+                cx.text("blue_crypto.tls.none_yet_help"),
             )
         };
         return out.child(ui::empty_state(
@@ -998,15 +1052,20 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
             title,
             Some(words),
             (!tls.busy).then(|| {
-                ui::button(cx, "blue-crypto-tls-demo", "Load demo data", Kind::Quiet)
-                    .on_press(|s: &mut App, _| load_demo(s))
-                    .build(cx)
+                ui::button(
+                    cx,
+                    "blue-crypto-tls-demo",
+                    cx.text("blue_crypto.load_demo"),
+                    Kind::Quiet,
+                )
+                .on_press(|s: &mut App, _| load_demo(s))
+                .build(cx)
             }),
         ));
     }
     let split = ui::master_detail(
         "blue-crypto-tls-split",
-        "Resize the targets and the assessment",
+        cx.text("blue_crypto.tls.resize"),
         &tls.split,
         app.body_box(cx, Pane::BlueCrypto),
     );
@@ -1021,6 +1080,16 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
             .w_full()
             .grow(1.0)
             .h(0.0),
+    )
+}
+
+fn valid_span(cx: &Cx, not_before: i64, not_after: i64) -> String {
+    cx.format(
+        "blue_crypto.tls.span",
+        &[
+            ("from", &ui::utc_stamp(not_before * 1000)),
+            ("to", &ui::utc_stamp(not_after * 1000)),
+        ],
     )
 }
 

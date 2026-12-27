@@ -3,6 +3,7 @@
 //! chosen set to a target within workspace scope.
 
 use std::collections::HashSet;
+use std::fmt::Display;
 
 use proxy::active::AuditRequest;
 use proxy::intruder::{AttackContext, AttackControl};
@@ -20,6 +21,8 @@ use crate::http_text::parse_request;
 use ui::{self, Kind, Size, Tokens, form, space};
 
 const MAX_ATTACK_VARIANTS: usize = 64;
+/// What the claims field asks for, shown as its placeholder and in its help.
+const CLAIMS_EXAMPLE: &str = "{\"role\":\"admin\"}";
 /// A single-line field at the end of a form row.
 const FIELD_W: f32 = 260.0;
 
@@ -31,7 +34,7 @@ pub(super) struct Forge {
     secrets: String,
     callback_url: String,
     forged: Option<JwtForgeResult>,
-    error: Option<String>,
+    error: Option<ForgeError>,
     excluded: HashSet<String>,
     origin: String,
     raw: String,
@@ -54,9 +57,30 @@ impl Forge {
     }
 }
 
+/// Why nothing was forged: the claims to change, or the forger's own words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ForgeError {
+    NotObject,
+    NotJson(String),
+    Forger(String),
+}
+
+impl ForgeError {
+    fn say(&self, format: impl Fn(&str, &[(&str, &dyn Display)]) -> String) -> String {
+        match self {
+            Self::NotObject => format(
+                "decoder.forge.claims_not_object",
+                &[("example", &CLAIMS_EXAMPLE)],
+            ),
+            Self::NotJson(e) => format("decoder.forge.claims_not_json", &[("error", e)]),
+            Self::Forger(why) => why.clone(),
+        }
+    }
+}
+
 /// What the forge builds with: the chosen key as a PEM for key confusion when it is one, the
 /// secrets to try, the claims to change, and the callback.
-fn forge_options(key: &str, f: &Forge) -> Result<JwtForgeOptions, String> {
+fn forge_options(key: &str, f: &Forge) -> Result<JwtForgeOptions, ForgeError> {
     let key = key.trim();
     let claims = f.claims.trim();
     let claim_overrides = if claims.is_empty() {
@@ -64,12 +88,8 @@ fn forge_options(key: &str, f: &Forge) -> Result<JwtForgeOptions, String> {
     } else {
         match serde_json::from_str(claims) {
             Ok(serde_json::Value::Object(map)) => map,
-            Ok(_) => {
-                return Err(
-                    "Claims to change must be a JSON object, like {\"role\":\"admin\"}.".into(),
-                );
-            }
-            Err(e) => return Err(format!("Claims to change are not JSON: {e}")),
+            Ok(_) => return Err(ForgeError::NotObject),
+            Err(e) => return Err(ForgeError::NotJson(e.to_string())),
         }
     };
     Ok(JwtForgeOptions {
@@ -106,17 +126,21 @@ fn run_forge(app: &mut App) {
             f.excluded.clear();
             f.report = None;
             if let Some(secret) = cracked {
-                app.toast(
-                    Tone::Warning,
-                    format!("Cracked HMAC secret '{secret}' and forged {count} variants."),
+                let words = app.plural(
+                    "decoder.forge.cracked_toast",
+                    count as f64,
+                    &[("secret", &secret), ("n", &count)],
                 );
+                app.toast(Tone::Warning, words);
             } else {
-                app.toast(Tone::Success, format!("Forged {count} JWT variants."));
+                let words =
+                    app.plural("decoder.forge.forged_toast", count as f64, &[("n", &count)]);
+                app.toast(Tone::Success, words);
             }
         }
         Err(err) => {
-            app.decoder.forge.error = Some(err.clone());
-            app.toast(Tone::Danger, err);
+            app.toast(Tone::Danger, err.clone());
+            app.decoder.forge.error = Some(ForgeError::Forger(err));
         }
     }
 }
@@ -126,18 +150,21 @@ fn run_attack(app: &mut App) {
         return;
     }
     let Some(host) = app.host.clone() else {
-        app.toast(Tone::Danger, "No workspace is open.");
+        app.toast(Tone::Danger, app.text("decoder.forge.no_workspace"));
         return;
     };
     let chosen = app.decoder.forge.chosen_variants();
     if chosen.is_empty() || chosen.len() > MAX_ATTACK_VARIANTS {
-        app.toast(
-            Tone::Danger,
-            format!("Pick 1 to {MAX_ATTACK_VARIANTS} variants to send."),
-        );
+        let words = app.format("decoder.forge.pick", &[("max", &MAX_ATTACK_VARIANTS)]);
+        app.toast(Tone::Danger, words);
         return;
     }
-    let request = match build_audit_request(&app.decoder.forge.origin, &app.decoder.forge.raw) {
+    let need_origin = app.text("decoder.forge.need_origin");
+    let request = match build_audit_request(
+        &app.decoder.forge.origin,
+        &app.decoder.forge.raw,
+        &need_origin,
+    ) {
         Ok(req) => req,
         Err(err) => {
             app.toast(Tone::Danger, err);
@@ -171,13 +198,11 @@ fn run_attack(app: &mut App) {
                 } else {
                     Tone::Neutral
                 };
-                app.toast(
-                    tone,
-                    format!(
-                        "JWT attack finished: {accepted}/{} variants accepted.",
-                        report.results.len()
-                    ),
+                let words = app.format(
+                    "decoder.forge.finished",
+                    &[("accepted", &accepted), ("total", &report.results.len())],
                 );
+                app.toast(tone, words);
             }
             app.decoder.forge.report = Some(report);
         },
@@ -204,35 +229,40 @@ pub(super) fn section(app: &App, size: Size, cx: &Cx) -> El<App> {
             cx,
             "decoder-jwt-forge-row",
             size,
-            "Forge variants",
-            "Builds every attack token from the token above. A PEM key chosen above is used for key confusion.",
-            ui::button(cx, "decoder-jwt-forge", "Forge variants", Kind::Primary)
-                .icon(Builtin::Play)
-                .disabled(strip_bearer(&d.jwt.input).is_empty())
-                .on_press(|s: &mut App, _| run_forge(s))
-                .build(cx),
+            cx.text("decoder.forge.forge"),
+            cx.text("decoder.forge.forge_help"),
+            ui::button(
+                cx,
+                "decoder-jwt-forge",
+                cx.text("decoder.forge.forge"),
+                Kind::Primary,
+            )
+            .icon(Builtin::Play)
+            .disabled(strip_bearer(&d.jwt.input).is_empty())
+            .on_press(|s: &mut App, _| run_forge(s))
+            .build(cx),
         ),
         form::stacked(
             cx,
             "decoder-jwt-claims-row",
-            "Claims to change",
-            "A JSON object set in every variant, such as {\"role\":\"admin\"}. Variants signed with a cracked secret verify with it.",
+            cx.text("decoder.forge.claims"),
+            cx.format("decoder.forge.claims_help", &[("example", &CLAIMS_EXAMPLE)]),
             well(
                 "decoder-jwt-claims",
-                "JWT claims to change in the variants",
+                cx.text("decoder.forge.claims_name"),
                 &f.claims,
-                "{\"role\":\"admin\"}",
+                CLAIMS_EXAMPLE,
                 |f, v| f.claims = v,
             ),
         ),
         form::stacked(
             cx,
             "decoder-jwt-secrets-row",
-            "HMAC secrets to try",
-            "One per line, tried with the built-in list.",
+            cx.text("decoder.forge.secrets"),
+            cx.text("decoder.forge.secrets_help"),
             well(
                 "decoder-jwt-secrets",
-                "JWT extra HMAC secrets",
+                cx.text("decoder.forge.secrets_name"),
                 &f.secrets,
                 "my-secret\nstaging-jwt-key",
                 |f, v| f.secrets = v,
@@ -242,12 +272,12 @@ pub(super) fn section(app: &App, size: Size, cx: &Cx) -> El<App> {
             cx,
             "decoder-jwt-callback-row",
             size,
-            "Callback URL",
-            "Where the jku and x5u variants point.",
+            cx.text("decoder.forge.callback"),
+            cx.text("decoder.forge.callback_help"),
             ui::field(
                 cx,
                 "decoder-jwt-callback",
-                "Callback URL",
+                cx.text("decoder.forge.callback"),
                 f.callback_url.clone(),
             )
             .placeholder("https://…")
@@ -261,8 +291,8 @@ pub(super) fn section(app: &App, size: Size, cx: &Cx) -> El<App> {
             t,
             "decoder-jwt-forge-error",
             Tone::Danger,
-            "Forge error",
-            err.clone(),
+            cx.text("decoder.forge.error"),
+            err.say(|key, args| cx.format(key, args)),
         )));
     }
     if let Some(forged) = &f.forged {
@@ -271,8 +301,8 @@ pub(super) fn section(app: &App, size: Size, cx: &Cx) -> El<App> {
                 t,
                 "decoder-jwt-cracked",
                 Tone::Danger,
-                "Signing secret cracked",
-                format!("The token is signed with HMAC secret \"{secret}\"."),
+                cx.text("decoder.forge.cracked"),
+                cx.format("decoder.forge.signed_with", &[("secret", secret)]),
             )));
         }
         rows.push(variants_list(app, forged, cx));
@@ -280,10 +310,8 @@ pub(super) fn section(app: &App, size: Size, cx: &Cx) -> El<App> {
     form::section(
         cx,
         "decoder-jwt-forge-section",
-        "More variants",
-        Some(
-            "Every attack token the Decoder can build from the token above; pick the ones to send below.",
-        ),
+        cx.text("decoder.forge.more"),
+        Some(cx.text("decoder.forge.more_help")),
         rows,
     )
 }
@@ -300,24 +328,32 @@ fn variants_list(app: &App, forged: &JwtForgeResult, cx: &Cx) -> El<App> {
         .h(tk.control_h + 2.0 * space::XS)
         .gap(tk.gap)
         .align(Align::Center)
-        .child(ui::text::body_strong(t, "Forged variants").shrink(0.0))
+        .child(ui::text::body_strong(t, cx.text("decoder.forge.variants")).shrink(0.0))
         .child(
             muted_label(
                 t,
-                format!("{chosen_count} of {} chosen", forged.variants.len()),
+                cx.format(
+                    "decoder.forge.chosen",
+                    &[("n", &chosen_count), ("total", &forged.variants.len())],
+                ),
             )
             .w(0.0)
             .grow(1.0),
         );
     if !forged.jwks_json.is_empty() {
         head = head.child(
-            ui::button(cx, "decoder-jwt-copy-jwks", "Copy JWKS", Kind::Quiet)
-                .icon(Builtin::Copy)
-                .on_press(move |s: &mut App, act| {
-                    act.copy(jwks_copy.clone());
-                    s.toast(Tone::Neutral, "Copied JWKS JSON.");
-                })
-                .build(cx),
+            ui::button(
+                cx,
+                "decoder-jwt-copy-jwks",
+                cx.text("decoder.forge.copy_jwks"),
+                Kind::Quiet,
+            )
+            .icon(Builtin::Copy)
+            .on_press(move |s: &mut App, act| {
+                act.copy(jwks_copy.clone());
+                s.toast(Tone::Neutral, s.text("decoder.forge.copied_jwks"));
+            })
+            .build(cx),
         );
     }
 
@@ -337,7 +373,7 @@ fn variants_list(app: &App, forged: &JwtForgeResult, cx: &Cx) -> El<App> {
                 .child(
                     ui::checkbox(
                         format!("decoder-jwt-var-check-{i}"),
-                        format!("Send {}", variant.id),
+                        cx.format("decoder.forge.send_variant", &[("id", &variant.id)]),
                     )
                     .state(included)
                     .hide_label()
@@ -372,7 +408,7 @@ fn variants_list(app: &App, forged: &JwtForgeResult, cx: &Cx) -> El<App> {
                     ui::button(
                         cx,
                         &format!("decoder-jwt-var-inspect-{i}"),
-                        "Inspect",
+                        cx.text("decoder.forge.inspect"),
                         Kind::Ghost,
                     )
                     .on_press(move |s: &mut App, _| set_jwt_input(s, &load_tok))
@@ -383,15 +419,15 @@ fn variants_list(app: &App, forged: &JwtForgeResult, cx: &Cx) -> El<App> {
                     ui::icon_button(
                         cx,
                         &format!("decoder-jwt-var-copy-{i}"),
-                        "Copy token",
+                        cx.text("decoder.jwt.copy_token"),
                         Builtin::Copy,
                     )
                     .on_press(move |s: &mut App, act| {
                         act.copy(copy_tok.clone());
-                        s.toast(Tone::Neutral, "Copied forged JWT token.");
+                        s.toast(Tone::Neutral, s.text("decoder.forge.copied_token"));
                     })
                     .build(cx)
-                    .tooltip("Copy token")
+                    .tooltip(cx.text("decoder.jwt.copy_token"))
                     .shrink(0.0),
                 ),
         );
@@ -411,12 +447,12 @@ pub(super) fn attack_section(app: &App, size: Size, cx: &Cx) -> El<App> {
             cx,
             "decoder-jwt-origin-row",
             size,
-            "Target origin",
-            "Used when the request line has only a path.",
+            cx.text("decoder.forge.origin"),
+            cx.text("decoder.forge.origin_help"),
             ui::field(
                 cx,
                 "decoder-jwt-origin",
-                "Target origin",
+                cx.text("decoder.forge.origin"),
                 d.forge.origin.clone(),
             )
             .placeholder("https://app.example")
@@ -428,10 +464,10 @@ pub(super) fn attack_section(app: &App, size: Size, cx: &Cx) -> El<App> {
             cx,
             "decoder-jwt-raw-request-row",
             "Request",
-            "The raw request whose token each variant replaces.",
+            cx.text("decoder.forge.request_help"),
             ui::text_area(
                 "decoder-jwt-raw-request",
-                "JWT target raw request",
+                cx.text("decoder.forge.request_name"),
                 &d.forge.raw,
             )
             .placeholder("GET /api/me HTTP/1.1\nHost: app.example\nAuthorization: Bearer eyJ…")
@@ -447,25 +483,30 @@ pub(super) fn attack_section(app: &App, size: Size, cx: &Cx) -> El<App> {
             .gap(tk.gap)
             .align(Align::Center)
             .child(
-                ui::button(cx, "decoder-jwt-run-attack", "Run attack", Kind::Quiet)
-                    .icon(Builtin::Play)
-                    .loading(d.forge.busy)
-                    .disabled(
-                        d.forge.busy
-                            || chosen_len == 0
-                            || d.forge.raw.trim().is_empty()
-                            || app.host.is_none(),
-                    )
-                    .on_press(|s: &mut App, _| run_attack(s))
-                    .build(cx),
+                ui::button(
+                    cx,
+                    "decoder-jwt-run-attack",
+                    cx.text("decoder.forge.run"),
+                    Kind::Quiet,
+                )
+                .icon(Builtin::Play)
+                .loading(d.forge.busy)
+                .disabled(
+                    d.forge.busy
+                        || chosen_len == 0
+                        || d.forge.raw.trim().is_empty()
+                        || app.host.is_none(),
+                )
+                .on_press(|s: &mut App, _| run_attack(s))
+                .build(cx),
             )
             .child(muted_label(
                 t,
-                if chosen_len == 0 {
-                    "Forge variants first to send them."
+                cx.text(if chosen_len == 0 {
+                    "decoder.forge.forge_first"
                 } else {
-                    "Accepted variants are saved as workspace findings."
-                },
+                    "decoder.forge.saved_note"
+                }),
             )),
     ];
 
@@ -475,26 +516,22 @@ pub(super) fn attack_section(app: &App, size: Size, cx: &Cx) -> El<App> {
                 t,
                 "decoder-jwt-attack-err",
                 Tone::Danger,
-                "Attack error",
+                cx.text("decoder.forge.attack_error"),
                 err.clone(),
             )));
         }
         if report.inconclusive {
-            rows.push(
-                col().w_full().pad_xy(0.0, tk.block).child(
-                    verdict(
-                        t,
-                        "decoder-jwt-attack-inconclusive",
-                        Tone::Warning,
-                        "Inconclusive",
-                        "The endpoint answers the same with a tampered signature; pick a request that needs the token.".to_string(),
-                    ),
-                ),
-            );
+            rows.push(col().w_full().pad_xy(0.0, tk.block).child(verdict(
+                t,
+                "decoder-jwt-attack-inconclusive",
+                Tone::Warning,
+                cx.text("decoder.forge.inconclusive"),
+                cx.text("decoder.forge.inconclusive_help").to_string(),
+            )));
         }
         let probe = |p: Option<&JwtProbeSummary>| {
             p.map_or_else(
-                || "no response".to_string(),
+                || cx.text("decoder.forge.no_response").to_string(),
                 |p| format!("{}, {} B", p.status, p.length),
             )
         };
@@ -503,7 +540,7 @@ pub(super) fn attack_section(app: &App, size: Size, cx: &Cx) -> El<App> {
             cx,
             "decoder-jwt-baseline",
             size,
-            "Valid token",
+            cx.text("decoder.forge.valid_token"),
             "",
             ui::text::data(t, probe(report.baseline.as_ref())),
         ));
@@ -511,7 +548,7 @@ pub(super) fn attack_section(app: &App, size: Size, cx: &Cx) -> El<App> {
             cx,
             "decoder-jwt-control",
             size,
-            "Tampered signature",
+            cx.text("decoder.forge.tampered"),
             "",
             ui::text::data(t, probe(report.control.as_ref())),
         ));
@@ -519,11 +556,18 @@ pub(super) fn attack_section(app: &App, size: Size, cx: &Cx) -> El<App> {
             cx,
             "decoder-jwt-accepted",
             size,
-            "Accepted",
-            format!("{} findings saved.", report.findings.len()),
+            cx.text("decoder.forge.accepted"),
+            cx.plural(
+                "decoder.forge.findings_saved",
+                report.findings.len() as f64,
+                &[("n", &report.findings.len())],
+            ),
             ui::tag(
                 cx,
-                format!("{accepted} of {}", report.results.len()),
+                cx.format(
+                    "decoder.forge.of",
+                    &[("n", &accepted), ("total", &report.results.len())],
+                ),
                 if accepted > 0 {
                     Tone::Danger
                 } else {
@@ -559,7 +603,11 @@ pub(super) fn attack_section(app: &App, size: Size, cx: &Cx) -> El<App> {
                     .child(ui::text::figure(t, len).w(72.0))
                     .child(ui::tag(
                         cx,
-                        if res.accepted { "Accepted" } else { "Rejected" },
+                        cx.text(if res.accepted {
+                            "decoder.forge.accepted"
+                        } else {
+                            "decoder.forge.rejected"
+                        }),
                         if res.accepted {
                             Tone::Danger
                         } else {
@@ -574,25 +622,20 @@ pub(super) fn attack_section(app: &App, size: Size, cx: &Cx) -> El<App> {
     form::section(
         cx,
         "decoder-jwt-attack-section",
-        "Send to a target",
-        Some(
-            "Each chosen variant replaces the token in this request, within workspace scope and pacing.",
-        ),
+        cx.text("decoder.forge.send"),
+        Some(cx.text("decoder.forge.send_help")),
         rows,
     )
 }
 
-fn build_audit_request(origin: &str, raw: &str) -> Result<AuditRequest, String> {
+fn build_audit_request(origin: &str, raw: &str, need_origin: &str) -> Result<AuditRequest, String> {
     let parsed = parse_request(raw)?;
     let url = if parsed.target.starts_with("http://") || parsed.target.starts_with("https://") {
         parsed.target
     } else {
         let origin = origin.trim().trim_end_matches('/');
         if !(origin.starts_with("http://") || origin.starts_with("https://")) {
-            return Err(
-                "Enter a target origin starting with http:// or https://, e.g. https://app.example."
-                    .to_string(),
-            );
+            return Err(need_origin.to_string());
         }
         if parsed.target.starts_with('/') {
             format!("{origin}{}", parsed.target)
@@ -618,7 +661,8 @@ mod tests {
     const CLAIMS: &str = r#"{"sub":"user-101","role":"auditor"}"#;
 
     fn forged(key: &str, forge: &Forge, token: &str) -> Result<JwtForgeResult, String> {
-        forge_jwt_variants(token, &forge_options(key, forge)?)
+        let opts = forge_options(key, forge).map_err(|e| format!("{e:?}"))?;
+        forge_jwt_variants(token, &opts)
     }
 
     #[test]

@@ -3,19 +3,17 @@
 //! the bar of its actions.
 
 use agent::OwaspTop10;
-use domain::triage_label;
 use domain::{FindingLane, SlaPolicy, lookup_living_remediation};
 use weft::kit::Tone;
 use weft::{Align, Builtin, Cx, El, row, wrap_row};
 
 use super::due_words;
 use super::issues::move_items;
-use super::model::{
-    SEVERITIES, extract_request_from_poc, owasp_class_of, severity_bucket, verdict_words,
-};
+use super::model::{extract_request_from_poc, owasp_class_of};
+use super::words::{lane_key, severity_key, triage_key};
 use super::{
     IssueRow, OpenMenu, delete_issues, edit, evidence, lane_tone, now_ms, retest_selected,
-    screenshots, verdict_tone,
+    screenshots, verdict_label, verdict_tone,
 };
 use crate::App;
 use ui::{self, FadeScroll, Kind, Tokens, space, text as role};
@@ -74,8 +72,8 @@ pub(super) fn part(app: &App, cx: &Cx, width: f32) -> El<App> {
         return ui::empty_state(
             cx,
             "findings-detail-empty",
-            "Choose an issue",
-            Some("Its description, evidence, reproduction steps, fix and retests show here."),
+            cx.text("findings.detail.empty_title"),
+            Some(cx.text("findings.detail.empty_help")),
             None,
         );
     };
@@ -83,10 +81,10 @@ pub(super) fn part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let description = section(
         cx,
         "findings-sec-description",
-        "Description",
+        cx.text("findings.field.description"),
         Vec::new(),
         vec![if finding.summary.trim().is_empty() {
-            role::body(t, "No description yet. Edit adds one.").color(t.colors.text_muted)
+            role::body(t, cx.text("findings.detail.no_description")).color(t.colors.text_muted)
         } else {
             role::body(t, finding.summary.clone())
         }],
@@ -127,23 +125,34 @@ fn actions(app: &App, cx: &Cx, issue: &IssueRow) -> El<App> {
     let f = &app.findings;
     let id = issue.finding.id.clone();
     let del = id.clone();
-    let delete = ui::button(cx, "findings-delete", "Delete", Kind::Danger)
+    let delete = ui::button(cx, "findings-delete", cx.text("ui.delete"), Kind::Danger)
         .icon(Builtin::Trash)
         .on_press(move |app: &mut App, _| delete_issues(app, vec![del.clone()]))
         .build(cx);
     let open = f.open_menu == Some(OpenMenu::Mark);
-    let trigger = ui::button(cx, "findings-mark", "Mark", Kind::Quiet)
-        .trailing_icon(Builtin::ChevronDown)
-        .build(cx);
-    let mark = ui::dropdown(cx, "findings-mark", "Mark", trigger, open)
-        .items(if open {
-            move_items(app, &id)
-        } else {
-            Vec::new()
-        })
-        .on_open(|app: &mut App, o| app.findings.open_menu = o.then_some(OpenMenu::Mark))
-        .build(cx);
-    let edit_btn = ui::button(cx, "findings-edit", "Edit", Kind::Quiet)
+    let trigger = ui::button(
+        cx,
+        "findings-mark",
+        cx.text("findings.detail.mark"),
+        Kind::Quiet,
+    )
+    .trailing_icon(Builtin::ChevronDown)
+    .build(cx);
+    let mark = ui::dropdown(
+        cx,
+        "findings-mark",
+        cx.text("findings.detail.mark"),
+        trigger,
+        open,
+    )
+    .items(if open {
+        move_items(app, &id)
+    } else {
+        Vec::new()
+    })
+    .on_open(|app: &mut App, o| app.findings.open_menu = o.then_some(OpenMenu::Mark))
+    .build(cx);
+    let edit_btn = ui::button(cx, "findings-edit", cx.text("ui.edit"), Kind::Quiet)
         .icon(Builtin::Pencil)
         .on_press(|app: &mut App, _| edit::edit_selected(app))
         .build(cx);
@@ -151,9 +160,9 @@ fn actions(app: &App, cx: &Cx, issue: &IssueRow) -> El<App> {
         cx,
         "findings-retest-btn",
         if f.retest_busy {
-            "Retesting…"
+            cx.text("findings.action.retesting")
         } else {
-            "Retest"
+            cx.text("findings.action.retest")
         },
         Kind::Primary,
     )
@@ -190,16 +199,20 @@ pub(super) fn meta(cx: &Cx, issue: &IssueRow, sla: &SlaPolicy) -> El<App> {
                 .align(Align::Center)
                 .child(ui::tag(
                     cx,
-                    SEVERITIES[severity_bucket(&finding.severity)],
+                    cx.text(severity_key(&finding.severity)),
                     ui::tool::severity_tone(&finding.severity),
                 ))
-                .child(ui::tag(cx, issue.lane.label(), lane_tone(issue.lane)))
                 .child(ui::tag(
                     cx,
-                    triage_label(&issue.triage_state),
+                    cx.text(lane_key(issue.lane)),
+                    lane_tone(issue.lane),
+                ))
+                .child(ui::tag(
+                    cx,
+                    cx.text(triage_key(&issue.triage_state)),
                     Tone::Neutral,
                 ))
-                .children(due_words(issue, sla, now).map(|words| {
+                .children(due_words(cx.strings(), issue, sla, now).map(|words| {
                     let stamp = issue.due_ms(sla).map(ui::utc_stamp).unwrap_or_default();
                     role::label(t, words)
                         .key("findings-detail-due")
@@ -218,21 +231,42 @@ pub(super) fn meta(cx: &Cx, issue: &IssueRow, sla: &SlaPolicy) -> El<App> {
 fn location(cx: &Cx, issue: &IssueRow) -> El<App> {
     let t = cx.theme();
     let finding = &issue.finding;
-    let mut body = vec![fact(t, "Location", issue.location_label(), true)];
-    body.push(fact(t, "Class", owasp_words(issue), false));
+    let mut body = vec![fact(
+        t,
+        cx.text("findings.field.location"),
+        issue.location_label(),
+        true,
+    )];
+    body.push(fact(
+        t,
+        cx.text("findings.field.class"),
+        owasp_words(cx, issue),
+        false,
+    ));
     if !finding.vuln_class.trim().is_empty() {
-        body.push(fact(t, "Weakness", finding.vuln_class.clone(), true));
+        body.push(fact(
+            t,
+            cx.text("findings.field.weakness"),
+            finding.vuln_class.clone(),
+            true,
+        ));
     }
     if let Some(score) = issue.cvss_score {
         body.push(fact(t, "CVSS", format!("{score:.1}"), false));
     }
-    section(cx, "findings-sec-where", "Where", Vec::new(), body)
+    section(
+        cx,
+        "findings-sec-where",
+        cx.text("findings.detail.where"),
+        Vec::new(),
+        body,
+    )
 }
 
 /// The class of the OWASP Top 10 a finding falls in, in words.
-pub(super) fn owasp_words(issue: &IssueRow) -> String {
+pub(super) fn owasp_words(cx: &Cx, issue: &IssueRow) -> String {
     owasp_class_of(&issue.finding.vuln_class).map_or_else(
-        || "Other (not in the OWASP Top 10)".to_string(),
+        || cx.text("findings.class.outside_top_10").to_string(),
         |c: OwaspTop10| c.to_string(),
     )
 }
@@ -253,8 +287,7 @@ pub(super) fn poc_section(cx: &Cx, key: &str, title: &str, issue: &IssueRow) -> 
         Some(poc) => ui::code_view("findings-poc", poc.to_string(), ui::text_version(poc))
             .max_height(POC_MAX_H)
             .build(cx),
-        None => role::body(t, "No PoC recorded. Edit adds a curl command or script.")
-            .color(t.colors.text_muted),
+        None => role::body(t, cx.text("findings.detail.no_poc")).color(t.colors.text_muted),
     }];
     section(cx, key, title, copy_poc(cx, issue), body)
 }
@@ -265,23 +298,24 @@ pub(super) fn retests_section(cx: &Cx, key: &str, issue: &IssueRow) -> El<App> {
     let mut body: Vec<El<App>> = Vec::new();
     if issue.retests.is_empty() {
         body.push(
-            role::body(
-                t,
-                "Not retested yet. Retest replays the PoC under the scope policy; a fixed verdict closes the finding.",
-            )
-            .color(t.colors.text_muted),
+            role::body(t, cx.text("findings.detail.not_retested")).color(t.colors.text_muted),
         );
     } else {
         for rt in &issue.retests {
             // The replay's stored request and response, by content hash.
             let evidence = rt.evidence_blob_hash.as_deref().map_or_else(
-                || "No evidence stored".to_string(),
-                |h| format!("Evidence {}", h.chars().take(12).collect::<String>()),
+                || cx.text("findings.detail.no_evidence").to_string(),
+                |h| {
+                    let short: String = h.chars().take(12).collect();
+                    cx.format("findings.detail.evidence_hash", &[("hash", &short)])
+                },
             );
             let evidence_tip = rt
                 .evidence_blob_hash
                 .as_deref()
-                .map_or_else(String::new, |h| format!("Evidence blob {h}"));
+                .map_or_else(String::new, |h| {
+                    cx.format("findings.detail.evidence_blob", &[("hash", &h)])
+                });
             let head = row()
                 .w_full()
                 .gap(space::SM)
@@ -289,15 +323,15 @@ pub(super) fn retests_section(cx: &Cx, key: &str, issue: &IssueRow) -> El<App> {
                 .child(role::data_muted(t, ui::utc_stamp(rt.timestamp_ms)).shrink(0.0))
                 .child(ui::tag(
                     cx,
-                    verdict_words(&rt.verdict).to_string(),
+                    verdict_label(cx.strings(), &rt.verdict).to_string(),
                     verdict_tone(&rt.verdict),
                 ))
                 .children(
                     rt.status_code
                         .map(|c| role::data(t, c.to_string()).shrink(0.0)),
                 )
-                .children(domain::given_by_words(&rt.given_by).map(|by| {
-                    role::label(t, ui::text::capitalize(by))
+                .children(given_by_key(&rt.given_by).map(|by| {
+                    role::label(t, cx.text(by))
                         .color(t.colors.text_muted)
                         .shrink(0.0)
                 }))
@@ -318,7 +352,24 @@ pub(super) fn retests_section(cx: &Cx, key: &str, issue: &IssueRow) -> El<App> {
             );
         }
     }
-    section(cx, key, "Retests", Vec::new(), body)
+    section(
+        cx,
+        key,
+        cx.text("findings.detail.retests"),
+        Vec::new(),
+        body,
+    )
+}
+
+/// Who gave a verdict, for the values `domain::given_by_words` says.
+fn given_by_key(given_by: &str) -> Option<&'static str> {
+    if given_by == domain::VerdictBy::Person.as_str() {
+        Some("findings.detail.given_by_person")
+    } else if given_by == domain::VerdictBy::Run.as_str() {
+        Some("findings.detail.given_by_run")
+    } else {
+        None
+    }
 }
 
 /// The PoC's Copy button, when there is a PoC.
@@ -330,21 +381,31 @@ fn copy_poc(cx: &Cx, issue: &IssueRow) -> Vec<El<App>> {
         .filter(|s| !s.trim().is_empty())
         .map(|poc| {
             let copy = poc.to_string();
-            ui::button(cx, "findings-copy-poc", "Copy PoC", Kind::Ghost)
-                .icon(Builtin::Copy)
-                .on_press(move |app: &mut App, act| {
-                    act.copy(copy.clone());
-                    // The user's own PoC, as written: nothing in it is redacted.
-                    app.toast(Tone::Success, "Copied PoC (not redacted)");
-                })
-                .build(cx)
+            ui::button(
+                cx,
+                "findings-copy-poc",
+                cx.text("findings.action.copy_poc"),
+                Kind::Ghost,
+            )
+            .icon(Builtin::Copy)
+            .on_press(move |app: &mut App, act| {
+                act.copy(copy.clone());
+                // The user's own PoC, as written: nothing in it is redacted.
+                app.toast(Tone::Success, app.text("findings.toast.copied_poc"));
+            })
+            .build(cx)
         })
         .into_iter()
         .collect()
 }
 
 fn reproduction(cx: &Cx, issue: &IssueRow) -> El<App> {
-    poc_section(cx, "findings-sec-reproduction", "Steps to reproduce", issue)
+    poc_section(
+        cx,
+        "findings-sec-reproduction",
+        cx.text("findings.detail.steps"),
+        issue,
+    )
 }
 
 fn remediation(cx: &Cx, issue: &IssueRow) -> El<App> {
@@ -353,8 +414,14 @@ fn remediation(cx: &Cx, issue: &IssueRow) -> El<App> {
     let mut body = vec![role::body(t, rem.remediation)];
     if !rem.verification_step.trim().is_empty() {
         body.push(
-            role::body(t, format!("To verify: {}", rem.verification_step))
-                .color(t.colors.text_muted),
+            role::body(
+                t,
+                cx.format(
+                    "findings.detail.to_verify",
+                    &[("step", &rem.verification_step)],
+                ),
+            )
+            .color(t.colors.text_muted),
         );
     }
     if !rem.standard_refs.is_empty() {
@@ -364,17 +431,29 @@ fn remediation(cx: &Cx, issue: &IssueRow) -> El<App> {
         }
         body.push(refs);
     }
-    section(cx, "findings-sec-remediation", "Fix", Vec::new(), body)
+    section(
+        cx,
+        "findings-sec-remediation",
+        cx.text("findings.detail.fix"),
+        Vec::new(),
+        body,
+    )
 }
 
 fn notes(cx: &Cx, issue: &IssueRow) -> El<App> {
     let t = cx.theme();
     let note = if issue.verification_note.trim().is_empty() {
-        role::body(t, "No verification note.").color(t.colors.text_muted)
+        role::body(t, cx.text("findings.detail.no_note")).color(t.colors.text_muted)
     } else {
         role::body(t, issue.verification_note.clone())
     };
-    section(cx, "findings-sec-notes", "Notes", Vec::new(), vec![note])
+    section(
+        cx,
+        "findings-sec-notes",
+        cx.text("findings.field.notes"),
+        Vec::new(),
+        vec![note],
+    )
 }
 
 /// A labelled value of the details: plain words, or mono when `code` (an id, a hash, a vector).
@@ -398,48 +477,81 @@ fn details(cx: &Cx, issue: &IssueRow, sla: &SlaPolicy) -> El<App> {
     // A due date is in the summary line; here only what it does not say.
     let lifecycle = match (issue.due_ms(sla), issue.closed_at_ms) {
         (Some(_), _) => None,
-        (None, Some(closed)) => Some(fact(t, "Closed", ui::utc_stamp(closed), false)),
+        (None, Some(closed)) => Some(fact(
+            t,
+            cx.text("findings.field.closed"),
+            ui::utc_stamp(closed),
+            false,
+        )),
         (None, None) if issue.lane == FindingLane::Refuted => Some(fact(
             t,
-            "Due",
-            "Not due: not exploitable".to_string(),
+            cx.text("findings.field.due"),
+            cx.text("findings.detail.not_due").to_string(),
             false,
         )),
         (None, None) => Some(fact(
             t,
-            "Closed",
-            "No close time on record".to_string(),
+            cx.text("findings.field.closed"),
+            cx.text("findings.detail.no_close_time").to_string(),
             false,
         )),
     };
     section(
         cx,
         "findings-sec-details",
-        "Details",
+        cx.text("findings.detail.details"),
         Vec::new(),
-        [fact(t, "State", issue.lane.label().to_string(), false)]
-            .into_iter()
-            .chain(lifecycle)
-            .chain(
-                issue
-                    .reopened_at_ms
-                    .map(|at| fact(t, "Reopened", ui::utc_stamp(at), false)),
+        [fact(
+            t,
+            cx.text("findings.field.state"),
+            cx.text(lane_key(issue.lane)).to_string(),
+            false,
+        )]
+        .into_iter()
+        .chain(lifecycle)
+        .chain(issue.reopened_at_ms.map(|at| {
+            fact(
+                t,
+                cx.text("findings.field.reopened"),
+                ui::utc_stamp(at),
+                false,
             )
-            .chain([
-                fact(t, "PoE level", issue.poe_level.clone(), false),
-                fact(t, "Fingerprint", issue.fingerprint.clone(), true),
-                fact(
-                    t,
-                    "CVSS vector",
-                    issue
-                        .cvss_vector
-                        .clone()
-                        .unwrap_or_else(|| "Not scored".to_string()),
-                    true,
-                ),
-                fact(t, "Finding ID", issue.finding.id.clone(), true),
-                fact(t, "Updated", ui::utc_stamp(issue.updated_ms), false),
-            ])
-            .collect(),
+        }))
+        .chain([
+            fact(
+                t,
+                cx.text("findings.field.poe_level"),
+                issue.poe_level.clone(),
+                false,
+            ),
+            fact(
+                t,
+                cx.text("findings.field.fingerprint"),
+                issue.fingerprint.clone(),
+                true,
+            ),
+            fact(
+                t,
+                cx.text("findings.field.cvss_vector"),
+                issue
+                    .cvss_vector
+                    .clone()
+                    .unwrap_or_else(|| cx.text("findings.detail.not_scored").to_string()),
+                true,
+            ),
+            fact(
+                t,
+                cx.text("findings.field.finding_id"),
+                issue.finding.id.clone(),
+                true,
+            ),
+            fact(
+                t,
+                cx.text("findings.field.updated"),
+                ui::utc_stamp(issue.updated_ms),
+                false,
+            ),
+        ])
+        .collect(),
     )
 }

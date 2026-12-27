@@ -44,7 +44,13 @@ fn run_in_terminal_puts_exactly_the_previewed_command_at_the_prompt() {
         &folder,
         "focus dynamic-re-opt-program-input:input\ntype a b;id\ntick 100\nsettle\n",
     );
-    let preview = rt.state().dynamic_re.session.command().unwrap();
+    let words = crate::i18n::catalogs().unwrap().strings_for(&["en"]);
+    let preview = rt
+        .state()
+        .dynamic_re
+        .session
+        .command(&|key, args| words.format(key, args))
+        .unwrap();
     assert_eq!(
         preview,
         "lldb --batch --no-lldbinit -o run -o bt -- 'a b;id'"

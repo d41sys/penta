@@ -29,17 +29,17 @@ mod screenshots;
 mod sla;
 #[cfg(test)]
 mod tests;
+pub mod words;
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use domain::triage_label;
 use domain::{
-    CoverageEntryRecord, EventKind, FindingLane, PassiveAlertRecord, SlaPolicy, TrafficRecord,
-    WorkspaceEvent,
+    CoverageEntryRecord, EventKind, FindingLane, PassiveAlertRecord, RetestVerdict, SlaPolicy,
+    TrafficRecord, WorkspaceEvent,
 };
 use weft::kit::{ContextMenuModel, Tone};
-use weft::{Act, Builtin, Cx, El, col};
+use weft::{Act, Builtin, Cx, El, Strings, col};
 
 use crate::App;
 use crate::host::now_ms;
@@ -581,7 +581,7 @@ pub fn reload(app: &mut App) {
                 if let Some(id) = closed {
                     app.toast(
                         Tone::Warning,
-                        format!("Finding {id} is gone, so its form was closed."),
+                        app.format("findings.toast.form_closed", &[("id", &id)]),
                     );
                 }
             }
@@ -706,7 +706,7 @@ fn apply_reveal(app: &mut App, what: Reveal) {
             } else {
                 app.toast(
                     Tone::Warning,
-                    format!("Finding {id} is not in this workspace."),
+                    app.format("findings.toast.not_here", &[("id", &id)]),
                 );
             }
         }
@@ -717,7 +717,7 @@ fn apply_reveal(app: &mut App, what: Reveal) {
             } else {
                 app.toast(
                     Tone::Warning,
-                    format!("Passive alert #{aid} is not among the latest 500 alerts."),
+                    app.format("findings.toast.alert_not_listed", &[("id", &aid)]),
                 );
             }
         }
@@ -794,17 +794,21 @@ fn set_triage(app: &mut App, ids: Vec<String>, state: &'static str) {
         host.findings_set_triage_state(ids, state.to_string()),
         move |app, _, result| match result {
             Ok(changed) => {
+                let state = app.text(words::triage_key(state));
                 app.toast(
                     Tone::Success,
-                    format!(
-                        "Marked {} {}.",
-                        ui::count_label(changed, "issue", "issues"),
-                        triage_label(state)
+                    app.plural(
+                        "findings.toast.marked",
+                        changed as f64,
+                        &[("count", &changed), ("state", &state)],
                     ),
                 );
                 reload(app);
             }
-            Err(e) => app.toast(Tone::Danger, format!("Triage failed: {e}")),
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format("findings.toast.triage_failed", &[("error", &e)]),
+            ),
         },
     );
 }
@@ -840,13 +844,14 @@ fn set_lane(app: &mut App, ids: Vec<String>, lane: FindingLane) {
         host.findings_set_lane(ids, lane),
         move |app, _, result| match result {
             Ok(changed) => {
+                let key = match lane {
+                    FindingLane::Candidate => "findings.toast.moved_candidate",
+                    FindingLane::Exploited => "findings.toast.moved_exploited",
+                    FindingLane::Refuted => "findings.toast.moved_refuted",
+                };
                 app.toast(
                     Tone::Success,
-                    format!(
-                        "Moved {} to {}.",
-                        ui::count_label(changed, "issue", "issues"),
-                        lane.label().to_ascii_lowercase()
-                    ),
+                    app.plural(key, changed as f64, &[("count", &changed)]),
                 );
                 reload(app);
             }
@@ -863,7 +868,10 @@ fn set_lane(app: &mut App, ids: Vec<String>, lane: FindingLane) {
                 }
                 app.findings.issues_changed();
                 sync_exchange(app);
-                app.toast(Tone::Danger, format!("State not changed: {e}"));
+                app.toast(
+                    Tone::Danger,
+                    app.format("findings.toast.state_failed", &[("error", &e)]),
+                );
             }
         },
     );
@@ -900,11 +908,18 @@ fn delete_issues(app: &mut App, ids: Vec<String>) {
             app.findings.draft = None;
             app.toast(
                 Tone::Success,
-                format!("Deleted {}.", ui::count_label(deleted, "issue", "issues")),
+                app.plural(
+                    "findings.toast.deleted",
+                    deleted as f64,
+                    &[("count", &deleted)],
+                ),
             );
             reload(app);
         }
-        Err(e) => app.toast(Tone::Danger, format!("Delete failed: {e}")),
+        Err(e) => app.toast(
+            Tone::Danger,
+            app.format("findings.toast.delete_failed", &[("error", &e)]),
+        ),
     });
 }
 
@@ -938,11 +953,21 @@ fn retest(app: &mut App, finding_id: String) {
                     "still_vulnerable" => Tone::Danger,
                     _ => Tone::Warning,
                 };
-                let words = model::verdict_words(&rt.verdict);
-                app.toast(tone, format!("Retest: {words}. {}", rt.summary));
+                let verdict = verdict_key(&rt.verdict)
+                    .map_or_else(|| rt.verdict.clone(), |key| app.text(key));
+                app.toast(
+                    tone,
+                    app.format(
+                        "findings.toast.retest",
+                        &[("verdict", &verdict), ("summary", &rt.summary)],
+                    ),
+                );
                 reload(app);
             }
-            Err(e) => app.toast(Tone::Danger, format!("Retest failed: {e}")),
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format("findings.toast.retest_failed", &[("error", &e)]),
+            ),
         }
     });
 }
@@ -958,15 +983,34 @@ fn lane_tone(lane: FindingLane) -> Tone {
 }
 
 /// "Overdue by 3 days" or "Due in 12 days".
-fn due_words(issue: &IssueRow, sla: &SlaPolicy, now: i64) -> Option<String> {
+fn due_words(words: &Strings, issue: &IssueRow, sla: &SlaPolicy, now: i64) -> Option<String> {
     let due = issue.due_ms(sla)?;
     let days = (due - now).abs() / DAY_MS;
-    let span = ui::count_label(usize::try_from(days).unwrap_or(0), "day", "days");
-    Some(if now > due {
-        format!("Overdue by {span}")
+    let key = if now > due {
+        "findings.due.overdue"
     } else {
-        format!("Due in {span}")
-    })
+        "findings.due.in"
+    };
+    Some(words.plural(key, days as f64, &[("count", &days)]))
+}
+
+/// The word for a stored retest verdict, as `RetestVerdict::words` says it in English; `None`
+/// for a value it does not know.
+fn verdict_key(verdict: &str) -> Option<&'static str> {
+    RetestVerdict::parse(verdict)
+        .ok()
+        .map(|verdict| match verdict {
+            RetestVerdict::StillVulnerable => "findings.verdict.still_vulnerable",
+            RetestVerdict::Fixed => "findings.verdict.fixed",
+            RetestVerdict::Inconclusive => "findings.verdict.inconclusive",
+            RetestVerdict::AuthFailed => "findings.verdict.auth_failed",
+            RetestVerdict::ExecutionFailed => "findings.verdict.execution_failed",
+        })
+}
+
+/// [`verdict_key`] in words, or the stored value.
+fn verdict_label<'a>(words: &'a Strings, verdict: &'a str) -> &'a str {
+    verdict_key(verdict).map_or(verdict, |key| words.get(key))
 }
 
 fn verdict_tone(verdict: &str) -> Tone {
@@ -977,9 +1021,18 @@ fn verdict_tone(verdict: &str) -> Tone {
     }
 }
 
-/// A coverage outcome in words: `no_issue_found` reads "No issue found".
-fn outcome_label(outcome: &str) -> String {
-    ui::text::capitalize(&outcome.replace('_', " "))
+/// A coverage outcome in words: `no_issue_found` reads "No issue found". One the ledger does not
+/// define (an imported row) is shown as stored.
+fn outcome_label(cx: &Cx, outcome: &str) -> String {
+    let key = match outcome {
+        "reported" => "findings.outcome.reported",
+        "no_issue_found" => "findings.outcome.no_issue_found",
+        "ruled_out" => "findings.outcome.ruled_out",
+        "not_applicable" => "findings.outcome.not_applicable",
+        "needs_followup" => "findings.outcome.needs_followup",
+        _ => return ui::text::capitalize(&outcome.replace('_', " ")),
+    };
+    cx.text(key).to_string()
 }
 
 /// Loading, error or empty: what stands in a region's place, `None` when it has rows.
@@ -994,7 +1047,7 @@ fn issues_placeholder(app: &App, cx: &Cx) -> Option<El<App>> {
         return Some(ui::loading_state(
             cx,
             "findings-loading",
-            "Loading findings…",
+            cx.text("findings.loading"),
         ));
     }
     None
@@ -1006,7 +1059,10 @@ fn issues_placeholder(app: &App, cx: &Cx) -> Option<El<App>> {
 pub fn subtabs(app: &App) -> Vec<ui::SubTab> {
     super::sections(
         "findings-tabs",
-        FindingsTab::ALL.map(FindingsTab::label),
+        FindingsTab::ALL
+            .map(|tab| app.text(tab.key()))
+            .iter()
+            .map(String::as_str),
         FindingsTab::ALL
             .iter()
             .position(|&x| x == app.findings.tab)
@@ -1032,15 +1088,15 @@ pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     match app.findings.tab {
         FindingsTab::Issues => issues::header_tools(app, cx),
         FindingsTab::Queue => queue::header_tools(app, cx),
-        FindingsTab::PassiveAlerts => passive::header_tools(app),
+        FindingsTab::PassiveAlerts => passive::header_tools(app, cx),
         FindingsTab::Coverage => ui::header_tools("findings-cov-bar").tool(
             "findings-refresh",
-            "Refresh",
+            cx.text("ui.refresh"),
             Builtin::Refresh,
             app.findings.loading,
             |app: &mut App, _| reload(app),
         ),
-        FindingsTab::Export => export::header_tools(app),
+        FindingsTab::Export => export::header_tools(app, cx),
     }
 }
 
@@ -1121,7 +1177,7 @@ impl Master<'_> {
         };
         let outer = ui::split(
             format!("{}-split", self.key),
-            "Resize the list and the detail",
+            cx.text("findings.split.list_detail"),
             self.list.0,
             (self.width, app.below_toolbar(cx, Pane::Findings)),
         )
@@ -1140,7 +1196,7 @@ impl Master<'_> {
             Some(evidence) => ui::part(format!("{}-column", self.key))
                 .body([ui::split(
                     format!("{}-detail-split", self.key),
-                    "Resize the detail and the evidence",
+                    cx.text("findings.split.detail_evidence"),
                     self.detail.0,
                     side,
                 )

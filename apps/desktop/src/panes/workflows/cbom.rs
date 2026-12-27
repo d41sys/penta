@@ -33,7 +33,7 @@ pub(super) fn header_tools(
     let st = &app.workflows;
     let mut tools = tools.tool(
         "workflows-cbom-sample",
-        "Load sample",
+        cx.text("workflows.cbom.sample"),
         Builtin::File,
         false,
         |s: &mut App, _| {
@@ -43,16 +43,16 @@ pub(super) fn header_tools(
         },
     );
     if st.cbom_report.is_some() {
-        let views = ["Summary", "CycloneDX JSON"];
+        let views = [cx.text("workflows.cbom.summary"), "CycloneDX JSON"];
         let views_w = crate::panes::intercept::table::segmented_w(cx.theme(), &views);
-        let segmented = ui::segmented("workflows-cbom-view", "Report view", views)
+        let segmented = ui::segmented("workflows-cbom-view", cx.text("workflows.cbom.view"), views)
             .selected(Some(usize::from(st.cbom_show_json)))
             .on_select(|s: &mut App, _, i| s.workflows.cbom_show_json = i == 1)
             .chrome()
             .build(cx);
         tools = tools.control(segmented, views_w).tool(
             "workflows-cbom-copy-json",
-            "Copy CycloneDX JSON",
+            cx.text("workflows.cbom.copy"),
             Builtin::Copy,
             false,
             copy_cbom_json,
@@ -60,7 +60,7 @@ pub(super) fn header_tools(
     }
     tools.primary(
         "workflows-cbom-run",
-        "Analyze",
+        cx.text("workflows.cbom.analyze"),
         Some(Builtin::Play),
         st.cbom_input.trim().is_empty(),
         |s: &mut App, _| run_cbom_analysis(s),
@@ -76,14 +76,14 @@ pub(super) fn view_cbom(app: &App, cx: &Cx) -> El<App> {
     let location = form::field(
         cx,
         "workflows-cbom-source",
-        "Source name",
+        cx.text("workflows.cbom.source"),
         ui::field(
             cx,
             "workflows-cbom-location",
-            "Source name",
+            cx.text("workflows.cbom.source"),
             st.cbom_location.clone(),
         )
-        .placeholder("For example nginx.conf")
+        .placeholder(cx.text("workflows.cbom.source_hint"))
         .on_change(|s: &mut App, _, v| s.workflows.cbom_location = v)
         .build(cx)
         .w_full(),
@@ -101,10 +101,10 @@ pub(super) fn view_cbom(app: &App, cx: &Cx) -> El<App> {
             col().w_full().grow(1.0).h(0.0).child(
                 ui::text_area(
                     "workflows-cbom-input",
-                    "Configuration or CBOM text",
+                    cx.text("workflows.cbom.text"),
                     st.cbom_input.clone(),
                 )
-                .placeholder("Paste TLS, SSH or certificate configuration…")
+                .placeholder(cx.text("workflows.cbom.text_hint"))
                 .mono()
                 .fill()
                 .on_change(|s: &mut App, _, v| {
@@ -118,7 +118,7 @@ pub(super) fn view_cbom(app: &App, cx: &Cx) -> El<App> {
             ),
         );
     let input = ui::part("workflows-cbom-config")
-        .title("Configuration")
+        .title(cx.text("workflows.cbom.config"))
         .body([source])
         .build(t);
 
@@ -126,8 +126,8 @@ pub(super) fn view_cbom(app: &App, cx: &Cx) -> El<App> {
         None => ui::empty_state(
             cx,
             "workflows-cbom-empty",
-            "No CBOM report yet",
-            Some("Paste configuration and analyze it to rate its post-quantum readiness."),
+            cx.text("workflows.cbom.empty"),
+            Some(cx.text("workflows.cbom.empty_body")),
             None,
         ),
         Some(a) if st.cbom_show_json => ui::code_view(
@@ -139,14 +139,14 @@ pub(super) fn view_cbom(app: &App, cx: &Cx) -> El<App> {
         Some(a) => view_cbom_report(app, cx, &a.report),
     };
     let report = ui::part("workflows-cbom-report-part")
-        .title("Report")
+        .title(cx.text("workflows.cbom.report"))
         .body([report])
         .build(t);
 
     let compact = size == Size::Compact;
     ui::split(
         "workflows-cbom-split",
-        "Drag to resize",
+        cx.text("workflows.drag_resize"),
         &st.splits.get("workflows-cbom-split"),
         app.body_span(cx, Pane::Workflows),
     )
@@ -192,23 +192,23 @@ fn view_cbom_report(app: &App, cx: &Cx, report: &CbomReadinessReport) -> El<App>
                 form::field(
                     cx,
                     "workflows-cbom-score",
-                    "Quantum readiness",
+                    cx.text("workflows.cbom.readiness_score"),
                     ui::text::title(t, format!("{score}%")).color(tone_ink(t, score_tone)),
                 ),
             ),
             figure(
                 "workflows-cbom-pqc",
-                "PQC ready",
+                cx.text("workflows.posture.pqc"),
                 report.pqc_ready_count.to_string(),
             ),
             figure(
                 "workflows-cbom-vulnerable",
-                "Quantum vulnerable",
+                cx.text("workflows.posture.vulnerable"),
                 report.quantum_vulnerable_count.to_string(),
             ),
             figure(
                 "workflows-cbom-weak",
-                "Deprecated or weak",
+                cx.text("workflows.posture.weak"),
                 report.deprecated_weak_count.to_string(),
             ),
         ],
@@ -229,12 +229,13 @@ fn view_cbom_report(app: &App, cx: &Cx, report: &CbomReadinessReport) -> El<App>
         .enumerate()
         .map(|(i, a)| view_cbom_asset(cx, i, a))
         .collect();
-    let found = ui::count_label(assets.len(), "asset", "assets");
+    let found = cx.plural(
+        "workflows.count.assets",
+        assets.len() as f64,
+        &[("count", &assets.len())],
+    );
     let assets = if assets.is_empty() {
-        vec![
-            ui::text::body(t, "No cryptographic primitive was found in the text.")
-                .color(t.colors.text_muted),
-        ]
+        vec![ui::text::body(t, cx.text("workflows.cbom.none_found")).color(t.colors.text_muted)]
     } else {
         assets
     };
@@ -246,14 +247,14 @@ fn view_cbom_report(app: &App, cx: &Cx, report: &CbomReadinessReport) -> El<App>
         .child(form::group(
             cx,
             "workflows-cbom-summary",
-            "Readiness",
+            cx.text("workflows.cbom.readiness"),
             None,
             [summary],
         ))
         .child(form::group(
             cx,
             "workflows-cbom-recs",
-            "Migration",
+            cx.text("workflows.cbom.migration"),
             None,
             recs,
         ))
@@ -278,13 +279,13 @@ pub(super) fn copy_cbom_json(app: &mut App, act: &mut Act) {
         return;
     };
     act.copy(analysis.json.to_string());
-    app.toast(Tone::Success, "Copied CycloneDX 1.6 CBOM JSON.");
+    app.toast(Tone::Success, app.text("workflows.cbom.copied"));
 }
 
 fn view_cbom_asset(cx: &Cx, idx: usize, asset: &CryptoAssetFinding) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let (posture, tone) = posture_label_tone(asset.posture);
+    let (posture, tone) = posture_key_tone(asset.posture);
     col()
         .key(format!("workflows-cbom-asset-{idx}"))
         .w_full()
@@ -301,7 +302,7 @@ fn view_cbom_asset(cx: &Cx, idx: usize, asset: &CryptoAssetFinding) -> El<App> {
                         .tooltip(asset.algorithm.clone()),
                 )
                 .child(
-                    ui::text::label(t, posture)
+                    ui::text::label(t, cx.text(posture))
                         .color(tone_ink(t, tone))
                         .shrink(0.0),
                 ),

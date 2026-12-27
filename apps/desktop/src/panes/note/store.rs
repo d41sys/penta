@@ -37,6 +37,21 @@ impl Attach {
             Attach::Finding(id) => format!("finding {id}"),
         }
     }
+
+    /// [`Attach::words`] in the window's language, for what is shown and not saved.
+    pub(super) fn shown(&self) -> String {
+        match self {
+            Attach::Pane(id) => crate::panes::Pane::from_id(id).map_or_else(
+                || crate::i18n::format("note.pane_id", &[("id", &id)]),
+                |p| {
+                    let title = crate::i18n::text(p.title_key());
+                    crate::i18n::format("note.pane_named", &[("title", &title)])
+                },
+            ),
+            Attach::Request(id) => crate::i18n::format("note.request_id", &[("id", &id)]),
+            Attach::Finding(id) => crate::i18n::format("note.finding_id", &[("id", &id)]),
+        }
+    }
 }
 
 /// One listed note.

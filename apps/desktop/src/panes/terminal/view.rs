@@ -153,7 +153,10 @@ pub(super) fn duration_text(ms: u64) -> String {
     match ms {
         0..=999 => format!("{ms} ms"),
         1_000..=59_999 => format!("{:.1} s", ms as f64 / 1000.0),
-        _ => format!("{} min {} s", ms / 60_000, ms % 60_000 / 1000),
+        _ => crate::i18n::format(
+            "terminal.minutes_seconds",
+            &[("min", &(ms / 60_000)), ("sec", &(ms % 60_000 / 1000))],
+        ),
     }
 }
 
@@ -268,7 +271,7 @@ pub(super) fn build_console(
                 .blocks()
                 .get(id)
                 .and_then(|b| b.refused.as_ref())
-                .map(|r| format!("Not run: {}", r.reason))
+                .map(|r| crate::i18n::format("terminal.not_run", &[("what", &r.reason)]))
                 .unwrap_or_default(),
             _ => String::new(),
         }
@@ -330,8 +333,18 @@ pub(super) fn build_console(
     });
 
     let label = match &tab.proxy_url {
-        Some(proxy) => format!("{} in {}, through {proxy}", tab.title, tab.working_dir),
-        None => format!("{} in {}", tab.title, tab.working_dir),
+        Some(proxy) => cx.format(
+            "terminal.console_through",
+            &[
+                ("title", &tab.title),
+                ("dir", &tab.working_dir),
+                ("proxy", &proxy),
+            ],
+        ),
+        None => cx.format(
+            "terminal.console",
+            &[("title", &tab.title), ("dir", &tab.working_dir)],
+        ),
     };
     col()
         .key(of.key("terminal-console"))
@@ -480,10 +493,16 @@ fn status_chip(cx: &Cx, paint: &Paint, b: &Block, key: &str) -> El<App> {
                         .color(t.colors.danger)
                         .el(),
                 )
-                .child(words(format!("exit {n}"), t.colors.danger));
+                .child(words(
+                    cx.format("shell.footer.exit", &[("n", &n)]),
+                    t.colors.danger,
+                ));
         }
         (false, _) => {
-            chip = chip.child(words("running".into(), t.colors.text_muted));
+            chip = chip.child(words(
+                cx.text("shell.footer.command_running").into(),
+                t.colors.text_muted,
+            ));
         }
     }
     if let Some(ms) = b.duration_ms.filter(|_| b.finished()) {
@@ -516,11 +535,11 @@ fn block_actions(cx: &Cx, of: Of, tab: &TerminalTab, b: &Block) -> El<App> {
     if b.can_fold() || b.folded {
         actions = actions.child(button(
             "fold",
-            if b.folded {
-                "Show the output"
+            cx.text(if b.folded {
+                "terminal.show_output"
             } else {
-                "Fold the output"
-            },
+                "terminal.fold_output"
+            }),
             if b.folded {
                 Builtin::ChevronRight
             } else {
@@ -534,7 +553,7 @@ fn block_actions(cx: &Cx, of: Of, tab: &TerminalTab, b: &Block) -> El<App> {
     if b.finished() || b.running() {
         actions = actions.child(button(
             "copy-command",
-            "Copy the command",
+            cx.text("terminal.copy_command"),
             Builtin::Copy,
             actions::copy_command,
         ));
@@ -544,7 +563,7 @@ fn block_actions(cx: &Cx, of: Of, tab: &TerminalTab, b: &Block) -> El<App> {
     if b.finished() && b.output_rows() > 0 {
         actions = actions.child(button(
             "copy-output",
-            "Copy the output",
+            cx.text("terminal.copy_output"),
             Builtin::Clipboard,
             actions::copy_output,
         ));
@@ -554,7 +573,7 @@ fn block_actions(cx: &Cx, of: Of, tab: &TerminalTab, b: &Block) -> El<App> {
     if b.finished() {
         actions = actions.child(button(
             "rerun",
-            "Run it again",
+            cx.text("terminal.rerun"),
             Builtin::RotateCcw,
             actions::rerun,
         ));
@@ -626,9 +645,8 @@ fn bar_row(
             bar = bar.child(mono(format!("node {node}"), t.colors.text_muted, false));
         }
         if p.jobs > 0 {
-            let noun = if p.jobs == 1 { "job" } else { "jobs" };
             bar = bar.child(mono(
-                format!("{} {noun}", p.jobs),
+                cx.plural("terminal.jobs", p.jobs as f64, &[]),
                 t.colors.text_muted,
                 false,
             ));
@@ -722,7 +740,7 @@ fn foot_row(
     head(
         cx,
         key,
-        "Command result",
+        cx.text("terminal.command_result"),
         top,
         row()
             .gap(tk.gap)
@@ -745,7 +763,6 @@ fn folded_row(cx: &Cx, tab: &TerminalTab, id: u64, key: String) -> El<App> {
     };
     let n = b.output_rows();
     let sid = tab.id.clone();
-    let noun = if n == 1 { "line" } else { "lines" };
     // The list gives the row the key, so the row takes the press; the button inside is what shows.
     let show =
         |sid: String| move |app: &mut App, act: &mut Act| actions::toggle_fold(app, act, &sid, id);
@@ -758,7 +775,7 @@ fn folded_row(cx: &Cx, tab: &TerminalTab, id: u64, key: String) -> El<App> {
             ui::button(
                 cx,
                 &format!("{key}:show"),
-                &format!("{n} {noun} hidden"),
+                &cx.plural("terminal.lines_hidden", n as f64, &[]),
                 ui::Kind::Quiet,
             )
             .icon(Builtin::ChevronRight)
@@ -799,7 +816,10 @@ fn refusal_row(cx: &Cx, of: Of, tab: &TerminalTab, paint: &Paint, id: u64, key: 
     row()
         .key(key)
         .role(Role::Alert)
-        .label(format!("Not run: {}. {reason}", why.command))
+        .label(cx.format(
+            "terminal.not_run_why",
+            &[("command", &why.command), ("reason", &reason)],
+        ))
         .w_full()
         .min_h(BAR_H)
         .gap(tk.gap)
@@ -820,7 +840,7 @@ fn refusal_row(cx: &Cx, of: Of, tab: &TerminalTab, paint: &Paint, id: u64, key: 
                     t.colors.text_body,
                 ))
                 .child(
-                    rich([span("Not run. Penta's check refused this command.")
+                    rich([span(cx.text("terminal.check_refused").to_string())
                         .color(t.colors.danger)
                         .weight(ui::tokens::SEMIBOLD)])
                     .family(Family::Mono)

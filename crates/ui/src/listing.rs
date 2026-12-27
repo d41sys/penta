@@ -120,12 +120,12 @@ pub type HeadFn<S> = Rc<dyn Fn(&S, &Cx) -> El<S>>;
 pub type RowFn<S> = Rc<dyn Fn(&S, &Cx, usize) -> El<S>>;
 
 /// What a grid is made of: its key, its rows and how a row and a key act.
-pub struct Grid<S, R> {
+pub struct Grid<'a, S, R> {
     /// The list's key; the head is `<key>:head`.
     pub key: &'static str,
     /// What a row's key starts with; the finding's id follows.
     pub row_key: &'static str,
-    pub label: &'static str,
+    pub label: &'a str,
     pub listing: Rc<Held<Listing<R>>>,
     pub columns: usize,
     /// The head row, with its select-all box where the table has one.
@@ -141,7 +141,7 @@ pub struct Grid<S, R> {
 }
 
 /// The virtual grid: the head as the list's first (sticky) row, then a row per listed finding.
-pub fn grid<S: 'static, R: Clone + Eq + Hash + 'static>(cx: &Cx, g: Grid<S, R>) -> El<S> {
+pub fn grid<S: 'static, R: Clone + Eq + Hash + 'static>(cx: &Cx, g: Grid<'_, S, R>) -> El<S> {
     let row_h = grid::Ink::of(cx.theme()).row_h;
     grid_on(cx, g, ui::Surface::Island, row_h)
 }
@@ -149,7 +149,7 @@ pub fn grid<S: 'static, R: Clone + Eq + Hash + 'static>(cx: &Cx, g: Grid<S, R>) 
 /// [`grid`] on `surface` with rows about `row_h` high, for a long list that is a rail.
 pub fn grid_on<S: 'static, R: Clone + Eq + Hash + 'static>(
     cx: &Cx,
-    g: Grid<S, R>,
+    g: Grid<'_, S, R>,
     surface: ui::Surface,
     row_h: f32,
 ) -> El<S> {

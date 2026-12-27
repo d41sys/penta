@@ -90,7 +90,7 @@ settle
 secondary-press-at 1000 182
 tick 100
 settle
-expect websockets-frame-menu:menu:6 label = Highlight
+expect websockets-frame-menu:menu:6 label = {word:websockets.menu.highlight}
 == frame-menu-highlight
 hover websockets-frame-menu:menu:6
 tick 600

@@ -21,12 +21,12 @@ pub(super) fn format_words(f: Format) -> &'static str {
     }
 }
 
-pub(super) fn arch_words(a: Arch) -> &'static str {
+pub(super) fn arch_words<'a>(cx: &'a Cx, a: Arch) -> &'a str {
     match a {
         Arch::X86_64 => "x86-64",
         Arch::X86 => "x86",
         Arch::Aarch64 => "AArch64",
-        Arch::Other => "Not disassembled",
+        Arch::Other => cx.text("reverse.summary.not_disassembled"),
     }
 }
 
@@ -43,8 +43,14 @@ pub(super) fn bytes_words(n: u64) -> String {
 fn protection_tag(cx: &Cx, p: &Protection) -> El<App> {
     let (label, tone) = match p.on {
         Some(true) => (p.name.to_string(), Tone::Success),
-        Some(false) => (format!("{} off", p.name), Tone::Warning),
-        None => (format!("{} not checked", p.name), Tone::Neutral),
+        Some(false) => (
+            cx.format("reverse.summary.protection_off", &[("name", &p.name)]),
+            Tone::Warning,
+        ),
+        None => (
+            cx.format("reverse.summary.protection_unchecked", &[("name", &p.name)]),
+            Tone::Neutral,
+        ),
     };
     ui::tag(cx, label, tone).tooltip(p.detail.clone())
 }
@@ -77,7 +83,7 @@ fn entropy_strip(cx: &Cx, doc: &Doc) -> El<App> {
         .radius(ui::Tokens::of(t).radius.control)
         .clip()
         .children(cells)
-        .tooltip("Entropy along the file, first byte to last. Warm blocks are close to random: compressed or encrypted.")
+        .tooltip(cx.text("reverse.summary.entropy_tip"))
 }
 
 /// The summary part: the file's name and facts, the slice picker, the protections.
@@ -93,23 +99,32 @@ pub(super) fn part(cx: &Cx, doc: &Doc) -> El<App> {
         ui::tag(cx, format_words(sum.format), Tone::Neutral),
         ui::tag(
             cx,
-            format!("{} ({})", sum.machine, arch_words(sum.arch)),
+            format!("{} ({})", sum.machine, arch_words(cx, sum.arch)),
             Tone::Neutral,
         ),
-        ui::tag(cx, format!("{}-bit", sum.bits), Tone::Neutral),
         ui::tag(
             cx,
-            if sum.big_endian {
-                "big endian"
+            cx.format("reverse.summary.bits", &[("bits", &sum.bits)]),
+            Tone::Neutral,
+        ),
+        ui::tag(
+            cx,
+            cx.text(if sum.big_endian {
+                "reverse.summary.big_endian"
             } else {
-                "little endian"
-            },
+                "reverse.summary.little_endian"
+            })
+            .to_string(),
             Tone::Neutral,
         ),
         ui::tag(cx, bytes_words(sum.size), Tone::Neutral),
     ];
     if let Some(e) = sum.entry {
-        facts.push(ui::tag(cx, format!("entry {}", hex(e)), Tone::Neutral));
+        facts.push(ui::tag(
+            cx,
+            cx.format("reverse.summary.entry_at", &[("address", &hex(e))]),
+            Tone::Neutral,
+        ));
     }
     let mut body = col()
         .key("reverse-summary-body")
@@ -136,9 +151,9 @@ pub(super) fn part(cx: &Cx, doc: &Doc) -> El<App> {
                 .w_full()
                 .gap(tk.gap)
                 .align(Align::Center)
-                .child(text::label(t, "Universal binary, slice"))
+                .child(text::label(t, cx.text("reverse.summary.universal")))
                 .child(
-                    ui::segmented("reverse-slice", "Slice of the universal binary", names)
+                    ui::segmented("reverse-slice", cx.text("reverse.summary.slice"), names)
                         .selected(sum.selected_slice)
                         .on_select(|app: &mut App, _, i| choose_slice(app, i))
                         .build(cx),
@@ -157,19 +172,18 @@ pub(super) fn part(cx: &Cx, doc: &Doc) -> El<App> {
     body = body.child(entropy_strip(cx, doc)).child(
         text::caption(
             t,
-            format!(
-                "Entropy strip, start to end of the file: mean {:.2} of 8 bits per byte. BLAKE3 {}",
-                mean_entropy(doc),
-                sum.binary_blake3
+            cx.format(
+                "reverse.summary.entropy_line",
+                &[
+                    ("mean", &format!("{:.2}", mean_entropy(doc))),
+                    ("hash", &sum.binary_blake3),
+                ],
             ),
         )
         .max_lines(2),
     );
     if doc.bin.signature().is_some() {
-        body = body.child(text::caption(
-            t,
-            "The code signature is read, not verified. Run codesign --verify to check it.",
-        ));
+        body = body.child(text::caption(t, cx.text("reverse.summary.unverified")));
     }
     for note in &sum.notes {
         body = body.child(
@@ -179,7 +193,7 @@ pub(super) fn part(cx: &Cx, doc: &Doc) -> El<App> {
         );
     }
     ui::part("reverse-summary")
-        .title("File")
+        .title(cx.text("reverse.summary.file"))
         .body([body.grow(1.0).h(0.0).fade_scroll_y(
             cx,
             "reverse-summary-scroll",
@@ -201,32 +215,46 @@ pub(super) fn headers(cx: &Cx, doc: &Doc) -> El<App> {
         .gap(space::LG);
     let mut basics = col().w_full().gap(space::XS);
     for (label, value) in [
-        ("Format", format_words(sum.format).to_string()),
         (
-            "Machine",
-            format!("{} ({})", sum.machine, arch_words(sum.arch)),
+            cx.text("reverse.headers.format"),
+            format_words(sum.format).to_string(),
         ),
-        ("Word size", format!("{}-bit", sum.bits)),
         (
-            "Size",
-            format!("{} ({} bytes)", bytes_words(sum.size), sum.size),
+            cx.text("reverse.headers.machine"),
+            format!("{} ({})", sum.machine, arch_words(cx, sum.arch)),
         ),
-        ("Image base", hex(sum.base)),
-        ("Entry", sum.entry.map_or_else(|| "none".to_string(), hex)),
+        (
+            cx.text("reverse.headers.word_size"),
+            cx.format("reverse.summary.bits", &[("bits", &sum.bits)]),
+        ),
+        (
+            cx.text("reverse.headers.size"),
+            cx.format(
+                "reverse.headers.size_bytes",
+                &[("size", &bytes_words(sum.size)), ("count", &sum.size)],
+            ),
+        ),
+        (cx.text("reverse.headers.base"), hex(sum.base)),
+        (
+            cx.text("reverse.headers.entry"),
+            sum.entry
+                .map_or_else(|| cx.text("reverse.headers.none").to_string(), hex),
+        ),
         ("BLAKE3", sum.binary_blake3.clone()),
     ] {
         basics = basics.child(form::fact(t, label, value));
     }
-    page = page.child(section(cx, "File", basics));
+    page = page.child(section(cx, cx.text("reverse.summary.file"), basics));
     let protections = col()
         .w_full()
         .gap(space::XS)
         .children(sum.protections.iter().map(|p| {
             let state = match p.on {
-                Some(true) => "On",
-                Some(false) => "Off",
-                None => "Not checked",
+                Some(true) => "reverse.headers.on",
+                Some(false) => "reverse.headers.off",
+                None => "reverse.headers.not_checked",
             };
+            let state = cx.text(state);
             row()
                 .w_full()
                 .gap(space::SM)
@@ -234,26 +262,45 @@ pub(super) fn headers(cx: &Cx, doc: &Doc) -> El<App> {
                 .child(text::label(t, p.name.clone()).w(112.0).shrink(0.0))
                 .child(text::body(t, format!("{state}. {}", p.detail)).min_w(0.0))
         }));
-    page = page.child(section(cx, "Protections", protections));
+    page = page.child(section(
+        cx,
+        cx.text("reverse.headers.protections"),
+        protections,
+    ));
     if let Some(sig) = doc.bin.signature() {
         let kind = match sig.kind {
-            SignatureKind::AdHoc => "Ad-hoc (no identity)",
-            SignatureKind::Signed => "Signed with a certificate",
+            SignatureKind::AdHoc => cx.text("reverse.headers.adhoc"),
+            SignatureKind::Signed => cx.text("reverse.headers.signed"),
         };
         let mut c = col().w_full().gap(space::XS);
         for (label, value) in [
-            ("Kind", kind.to_string()),
-            ("Identifier", sig.identifier.clone()),
-            ("Team", sig.team_id.clone().unwrap_or_default()),
-            ("Flags", format!("0x{:x}", sig.flags)),
-            ("Hardened", yes(sig.hardened_runtime).to_string()),
-            ("Library check", yes(sig.library_validation).to_string()),
+            (cx.text("reverse.headers.kind"), kind.to_string()),
+            (
+                cx.text("reverse.headers.identifier"),
+                sig.identifier.clone(),
+            ),
+            (
+                cx.text("reverse.headers.team"),
+                sig.team_id.clone().unwrap_or_default(),
+            ),
+            (
+                cx.text("reverse.headers.flags"),
+                format!("0x{:x}", sig.flags),
+            ),
+            (
+                cx.text("reverse.headers.hardened"),
+                yes(cx, sig.hardened_runtime).to_string(),
+            ),
+            (
+                cx.text("reverse.headers.library_check"),
+                yes(cx, sig.library_validation).to_string(),
+            ),
         ] {
             if !value.is_empty() {
                 c = c.child(form::fact(t, label, value));
             }
         }
-        c = c.child(text::caption(t, "Read from the file, not verified."));
+        c = c.child(text::caption(t, cx.text("reverse.headers.read_only")));
         if let Some(xml) = &sig.entitlements {
             c = c.child(
                 ui::code_view("reverse-entitlements", xml.as_str(), ui::text_version(xml))
@@ -261,10 +308,10 @@ pub(super) fn headers(cx: &Cx, doc: &Doc) -> El<App> {
                     .build(cx),
             );
             if sig.entitlements_cut {
-                c = c.child(text::caption(t, "The entitlements are cut at 64 KiB."));
+                c = c.child(text::caption(t, cx.text("reverse.headers.cut")));
             }
         }
-        page = page.child(section(cx, "Code signature", c));
+        page = page.child(section(cx, cx.text("reverse.headers.signature"), c));
     }
     if !sum.libraries.is_empty() {
         let libs = col().w_full().gap(space::XXS).children(
@@ -272,13 +319,17 @@ pub(super) fn headers(cx: &Cx, doc: &Doc) -> El<App> {
                 .iter()
                 .map(|l| grid::mono(&ink, l.clone(), ink.body).w_full()),
         );
-        page = page.child(section(cx, "Libraries", libs));
+        page = page.child(section(cx, cx.text("reverse.headers.libraries"), libs));
     }
     page
 }
 
-fn yes(on: bool) -> &'static str {
-    if on { "yes" } else { "no" }
+fn yes<'a>(cx: &'a Cx, on: bool) -> &'a str {
+    cx.text(if on {
+        "reverse.headers.yes"
+    } else {
+        "reverse.headers.no"
+    })
 }
 
 /// A titled block of a page.

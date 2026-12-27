@@ -6,11 +6,13 @@ mod forge;
 mod jwt;
 mod pipeline;
 
+use std::fmt::Display;
+
 use proxy::decoder::is_printable_text;
 use proxy::decoder_crypto::{AesMode, HmacAlgorithm, Sha3Bits};
 use proxy::{DecoderBytes, DecoderPipelineResult, DecoderStep, run_decoder_pipeline, smart_decode};
 use weft::kit::Tone;
-use weft::{Act, Builtin, Cx, El, col};
+use weft::{Act, Builtin, Cx, El, Strings, col};
 
 use crate::App;
 use crate::panes::Pane;
@@ -271,7 +273,7 @@ pub struct State {
     input_view: ByteView,
     steps: Vec<DecoderStep>,
     output_view: Option<ByteView>,
-    pipeline_error: Option<String>,
+    pipeline_error: Option<HexError>,
     pipeline_result: DecoderPipelineResult,
     /// The step whose whole output is open under it, if one is.
     expanded: Option<usize>,
@@ -306,7 +308,7 @@ impl Default for State {
 }
 
 impl State {
-    fn input_bytes(&self) -> Result<Vec<u8>, String> {
+    fn input_bytes(&self) -> Result<Vec<u8>, HexError> {
         match self.input_view {
             ByteView::Text => Ok(self.input.as_bytes().to_vec()),
             ByteView::Hex => parse_hex_bytes(&self.input),
@@ -381,7 +383,32 @@ pub fn format_hex_spaced(bytes: &[u8]) -> String {
 
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
-pub fn parse_hex_bytes(text: &str) -> Result<Vec<u8>, String> {
+/// Why a hex input does not stand for bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HexError {
+    Token(String),
+    Odd,
+    Digits,
+    Byte(std::num::ParseIntError),
+}
+
+impl HexError {
+    fn say(&self, format: impl Fn(&str, &[(&str, &dyn Display)]) -> String) -> String {
+        match self {
+            Self::Token(token) => format("decoder.hex.token", &[("token", token)]),
+            Self::Odd => format("decoder.hex.odd", &[]),
+            Self::Digits => format("decoder.hex.digits", &[]),
+            Self::Byte(e) => format("decoder.hex.byte", &[("error", e)]),
+        }
+    }
+}
+
+fn toast_hex_error(app: &mut App, why: &HexError) {
+    let words = why.say(|key, args| app.format(key, args));
+    app.toast(Tone::Danger, words);
+}
+
+pub fn parse_hex_bytes(text: &str) -> Result<Vec<u8>, HexError> {
     let mut nibbles = String::with_capacity(text.len());
     for token in text.split(|c: char| c.is_whitespace() || c == ':' || c == ',') {
         let token = token
@@ -393,18 +420,18 @@ pub fn parse_hex_bytes(text: &str) -> Result<Vec<u8>, String> {
             continue;
         }
         if !token.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(format!("Invalid hex token '{token}'."));
+            return Err(HexError::Token(token.to_string()));
         }
         nibbles.push_str(token);
     }
     if !nibbles.len().is_multiple_of(2) {
-        return Err("Hex input must have an even number of hex digits.".to_string());
+        return Err(HexError::Odd);
     }
     let mut out = Vec::with_capacity(nibbles.len() / 2);
     let raw = nibbles.as_bytes();
     for pair in raw.as_chunks::<2>().0 {
-        let s = std::str::from_utf8(pair).map_err(|_| "Invalid hex digits.".to_string())?;
-        let byte = u8::from_str_radix(s, 16).map_err(|e| format!("Invalid hex byte: {e}"))?;
+        let s = std::str::from_utf8(pair).map_err(|_| HexError::Digits)?;
+        let byte = u8::from_str_radix(s, 16).map_err(HexError::Byte)?;
         out.push(byte);
     }
     Ok(out)
@@ -428,14 +455,14 @@ pub fn preview_text(bytes: &[u8], view: ByteView, max: usize) -> (String, usize)
 }
 
 /// The input's size in bytes: in the hex view, the bytes the digits stand for, not the digits.
-fn input_size_label(d: &State) -> String {
+fn input_size_label(words: &Strings, d: &State) -> String {
     let len = match d.input_view {
         ByteView::Text => Ok(d.input.len()),
         ByteView::Hex => parse_hex_bytes(&d.input).map(|b| b.len()),
     };
     match len {
         Ok(n) => format!("{n} B"),
-        Err(_) => "invalid hex".to_string(),
+        Err(_) => words.get("decoder.invalid_hex").to_string(),
     }
 }
 
@@ -472,14 +499,9 @@ fn switch_input_view(app: &mut App, next: ByteView) {
                 d.recompute_pipeline();
             }
             Ok(_) => {
-                app.toast(
-                    Tone::Warning,
-                    "These bytes are not printable text, so the input stays in hex.",
-                );
+                app.toast(Tone::Warning, app.text("decoder.stays_hex"));
             }
-            Err(err) => {
-                app.toast(Tone::Danger, err);
-            }
+            Err(err) => toast_hex_error(app, &err),
         },
     }
 }
@@ -598,7 +620,7 @@ fn run_smart_decode(app: &mut App) {
     let bytes = match app.decoder.input_bytes() {
         Ok(b) => b,
         Err(err) => {
-            app.toast(Tone::Danger, err);
+            toast_hex_error(app, &err);
             return;
         }
     };
@@ -615,13 +637,8 @@ fn run_smart_decode(app: &mut App) {
     d.pipeline_error = None;
     d.output_view = None;
     d.expanded = None;
-    app.toast(
-        Tone::Success,
-        format!(
-            "Smart decode peeled {found} {}.",
-            if found == 1 { "layer" } else { "layers" }
-        ),
-    );
+    let words = app.plural("decoder.smart_peeled", found as f64, &[("n", &found)]);
+    app.toast(Tone::Success, words);
 }
 
 fn use_bytes_as_input(app: &mut App, bytes: Vec<u8>) {
@@ -669,7 +686,7 @@ fn opener(which: Open) -> impl Fn(&mut App, bool) + 'static {
 }
 
 /// The island header's tools: Clear steps and Smart decode, on the Pipeline.
-pub fn header_tools(app: &App, _cx: &Cx) -> ui::HeaderTools<App> {
+pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     let d = &app.decoder;
     let tools = ui::header_tools("decoder-toolbar");
     if d.tab != DecoderTab::Pipeline {
@@ -678,14 +695,14 @@ pub fn header_tools(app: &App, _cx: &Cx) -> ui::HeaderTools<App> {
     tools
         .tool(
             "decoder-clear-steps",
-            "Clear steps",
+            cx.text("decoder.clear_steps"),
             Builtin::Trash,
             d.steps.is_empty(),
             |s: &mut App, _| clear_steps(s),
         )
         .primary(
             "decoder-smart",
-            "Smart decode",
+            cx.text("decoder.smart_decode"),
             None,
             d.input.is_empty(),
             |s: &mut App, _| run_smart_decode(s),
@@ -819,6 +836,8 @@ mod tests {
 
     #[test]
     fn hex_input_size_counts_bytes_not_digits() {
+        let words = crate::i18n::catalogs().unwrap().strings_for::<&str>(&[]);
+        let input_size_label = |d: &State| super::input_size_label(&words, d);
         let mut d = State {
             input: "48 65 6c".to_string(),
             input_view: ByteView::Hex,

@@ -42,7 +42,12 @@ use ui::{self, Held};
 pub use view::view;
 
 /// The main view's tabs, in the header.
-const TABS: [&str; 4] = ["Listing", "Pseudo-C", "Hex", "Headers"];
+const TABS: [&str; 4] = [
+    "reverse.tab.listing",
+    "reverse.tab.pseudo_c",
+    "reverse.tab.hex",
+    "reverse.tab.headers",
+];
 /// Listing lines drawn at a time; the rest are a page away.
 const LISTING_PAGE: usize = 200;
 /// References listed for one address.
@@ -90,12 +95,13 @@ pub(super) enum Nav {
 impl Nav {
     pub(super) const ALL: [Nav; 4] = [Nav::Functions, Nav::Sections, Nav::Symbols, Nav::Strings];
 
-    pub(super) fn words(self) -> &'static str {
+    /// The catalog key of the list's name.
+    pub(super) fn key(self) -> &'static str {
         match self {
-            Nav::Functions => "Functions",
-            Nav::Sections => "Sections",
-            Nav::Symbols => "Symbols",
-            Nav::Strings => "Strings",
+            Nav::Functions => "reverse.nav.functions",
+            Nav::Sections => "reverse.nav.sections",
+            Nav::Symbols => "reverse.nav.symbols",
+            Nav::Strings => "reverse.nav.strings",
         }
     }
 
@@ -238,7 +244,8 @@ pub fn subtabs(app: &App) -> Vec<ui::SubTab> {
         .iter()
         .position(|t| *t == app.reverse.tab)
         .unwrap_or(0);
-    super::sections("reverse-tabs", TABS, at)
+    let labels = TABS.map(|key| app.text(key));
+    super::sections("reverse-tabs", labels.iter().map(String::as_str), at)
 }
 
 /// The header's sub-tab at `index` was chosen.
@@ -623,7 +630,10 @@ fn go(app: &mut App, addr: u64, push: bool) {
     let Some(start) = doc.bin.function_of(addr) else {
         app.toast(
             Tone::Warning,
-            format!("0x{addr:x} is not inside a function the analysis found."),
+            app.format(
+                "reverse.not_in_function",
+                &[("address", &format!("0x{addr:x}"))],
+            ),
         );
         return;
     };
@@ -873,12 +883,11 @@ fn goto_offset(app: &mut App) {
             s.hex.goto_error = None;
         }
         Ok(_) => {
-            s.hex.goto_error = Some(format!(
-                "The file ends at 0x{:x}.",
-                doc.bin.file_len().saturating_sub(1)
-            ));
+            let end = format!("0x{:x}", doc.bin.file_len().saturating_sub(1));
+            let words = app.format("reverse.hex.ends_at", &[("offset", &end)]);
+            app.reverse.hex.goto_error = Some(words);
         }
-        Err(_) => s.hex.goto_error = Some("Type an offset in hex, like 0x1f40.".to_string()),
+        Err(_) => app.reverse.hex.goto_error = Some(app.text("reverse.hex.type_offset")),
     }
 }
 
@@ -923,6 +932,7 @@ fn save_edit(app: &mut App) {
     let Some(dir) = workspace_dir(app) else {
         return;
     };
+    let unsaved = app.text("reverse.edit.not_saved");
     let s = &mut app.reverse;
     let rename = match s.panel {
         Panel::Rename => true,
@@ -940,12 +950,16 @@ fn save_edit(app: &mut App) {
     app.spawn(
         async move {
             tokio::task::spawn_blocking(move || {
-                save_on_disk(&dir, for_save.blake3(), rename, addr, &text)
+                save_on_disk(&dir, for_save.blake3(), rename, addr, &text, &unsaved)
             })
             .await
-            .unwrap_or_else(|e| Err(format!("The project file could not be saved: {e}")))
+            .map_err(|e| e.to_string())
         },
-        move |app, _, saved| edit_saved(app, &bin, saved),
+        move |app, _, joined| {
+            let saved = joined
+                .unwrap_or_else(|e| Err(app.format("reverse.edit.not_saved", &[("error", &e)])));
+            edit_saved(app, &bin, saved);
+        },
     );
 }
 
@@ -957,14 +971,14 @@ fn save_on_disk(
     rename: bool,
     addr: u64,
     text: &str,
+    unsaved: &str,
 ) -> Result<Project, String> {
     let edit = if rename {
         ReEdit::Rename(addr, text)
     } else {
         ReEdit::Comment(addr, text)
     };
-    let root = WorkspaceRoot::open(dir)
-        .map_err(|e| format!("The project file could not be saved: {e}"))?;
+    let root = WorkspaceRoot::open(dir).map_err(|e| unsaved.replace("{error}", &e.to_string()))?;
     save_re_edit(&root, blake3, edit).map_err(|e| e.to_string())
 }
 
@@ -996,7 +1010,7 @@ pub fn header_tools(app: &App, _cx: &Cx) -> ui::HeaderTools<App> {
     let s = &app.reverse;
     let tools = ui::header_tools("reverse-tools").primary(
         "reverse-open",
-        "Open binary",
+        &app.text("reverse.open_binary"),
         Some(weft::Builtin::Folder),
         app.host.is_none(),
         |app: &mut App, _| {
@@ -1011,14 +1025,14 @@ pub fn header_tools(app: &App, _cx: &Cx) -> ui::HeaderTools<App> {
     tools
         .tool(
             "reverse-back",
-            "Back",
+            &app.text("reverse.back"),
             weft::Builtin::ArrowLeft,
             s.back.is_empty(),
             |app, _| go_back(app),
         )
         .tool(
             "reverse-forward",
-            "Forward",
+            &app.text("reverse.forward"),
             weft::Builtin::ArrowRight,
             s.forward.is_empty(),
             |app, _| go_forward(app),

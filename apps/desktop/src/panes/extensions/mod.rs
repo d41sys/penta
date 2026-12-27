@@ -83,13 +83,13 @@ pub enum ExtensionsTab {
 
 impl ExtensionsTab {
     const LABELS: [&'static str; 7] = [
-        "Installed",
-        "Available",
-        "Scripts",
-        "Checks",
-        "Check runs",
-        "Check bench",
-        "Runs",
+        "extensions.tab.installed",
+        "extensions.tab.available",
+        "extensions.tab.scripts",
+        "extensions.tab.checks",
+        "extensions.tab.check_runs",
+        "extensions.tab.check_bench",
+        "extensions.tab.runs",
     ];
 
     fn index(self) -> usize {
@@ -291,11 +291,25 @@ impl State {
 
 /// The header's sub-tabs (`panes::subtabs`).
 pub fn subtabs(app: &App) -> Vec<ui::SubTab> {
+    let labels = ExtensionsTab::LABELS.map(|key| app.text(key));
     super::sections(
         "extensions-subtab",
-        ExtensionsTab::LABELS,
+        labels.iter().map(String::as_str),
         app.extensions.tab.index(),
     )
+}
+
+/// A check's severity as the screen says it; an unknown one as written.
+fn severity_words(severity: &str) -> String {
+    let key = match severity.to_ascii_lowercase().as_str() {
+        "critical" => "extensions.sev.critical",
+        "high" => "extensions.sev.high",
+        "medium" => "extensions.sev.medium",
+        "low" => "extensions.sev.low",
+        "info" => "extensions.sev.info",
+        _ => return ui::text::capitalize(severity),
+    };
+    crate::i18n::text(key)
 }
 
 /// The header's sub-tab at `index` was chosen.
@@ -345,7 +359,7 @@ pub fn header_tools(app: &App) -> ui::HeaderTools<App> {
     let refresh = |tools: ui::HeaderTools<App>| {
         tools.tool(
             "extensions-refresh",
-            "Reload extensions",
+            &app.text("extensions.reload"),
             Builtin::Refresh,
             false,
             |app: &mut App, _| refresh_workspace_data(app),
@@ -353,9 +367,12 @@ pub fn header_tools(app: &App) -> ui::HeaderTools<App> {
     };
     let count = |shown: usize, total: usize| {
         if shown == total {
-            ui::count_label(total, "extension", "extensions")
+            app.plural("extensions.count", total as f64, &[("count", &total)])
         } else {
-            format!("{shown} of {total}")
+            app.format(
+                "extensions.count.of",
+                &[("shown", &shown), ("total", &total)],
+            )
         }
     };
     match st.tab {
@@ -365,7 +382,7 @@ pub fn header_tools(app: &App) -> ui::HeaderTools<App> {
                 tools = tools
                     .search(
                         "extensions-installed-search",
-                        "Search installed",
+                        &app.text("extensions.search_installed"),
                         &st.catalog.installed_query,
                         |app: &mut App, v| app.extensions.catalog.installed_query = v,
                     )
@@ -374,14 +391,14 @@ pub fn header_tools(app: &App) -> ui::HeaderTools<App> {
             tools = refresh(tools)
                 .tool(
                     "extensions-script-new",
-                    "New script",
+                    &app.text("extensions.script.new"),
                     Builtin::Plus,
                     false,
                     |app: &mut App, _| new_script(app),
                 )
                 .tool(
                     "extensions-tpl-new",
-                    "New check",
+                    &app.text("extensions.check.new"),
                     Builtin::ListChecks,
                     false,
                     |app: &mut App, _| new_check(app),
@@ -393,7 +410,7 @@ pub fn header_tools(app: &App) -> ui::HeaderTools<App> {
                 tools = tools
                     .search(
                         "extensions-available-search",
-                        "Search available",
+                        &app.text("extensions.search_available"),
                         &st.catalog.available_query,
                         |app: &mut App, v| app.extensions.catalog.available_query = v,
                     )
@@ -401,7 +418,7 @@ pub fn header_tools(app: &App) -> ui::HeaderTools<App> {
             }
             tools = refresh(tools).tool(
                 "extensions-available-git",
-                "Add from Git URL",
+                &app.text("extensions.add_git"),
                 Builtin::Plus,
                 app.host.is_none(),
                 |app: &mut App, _| plugins::open_add_git(app),
@@ -410,7 +427,11 @@ pub fn header_tools(app: &App) -> ui::HeaderTools<App> {
         ExtensionsTab::Runs => {
             let jobs = st.plugins.jobs.len();
             if jobs > 0 {
-                tools = tools.count(ui::count_label(jobs, "run", "runs"));
+                tools = tools.count(app.plural(
+                    "extensions.count.runs",
+                    jobs as f64,
+                    &[("count", &jobs)],
+                ));
             }
             tools = refresh(tools);
         }
@@ -419,35 +440,35 @@ pub fn header_tools(app: &App) -> ui::HeaderTools<App> {
             tools = tools
                 .tool(
                     "extensions-script-new",
-                    "New script",
+                    &app.text("extensions.script.new"),
                     Builtin::Plus,
                     false,
                     |app: &mut App, _| new_script(app),
                 )
                 .tool(
                     "extensions-script-save",
-                    "Save script",
+                    &app.text("extensions.script.save"),
                     Builtin::Check,
                     st.script_name.trim().is_empty(),
                     |app: &mut App, _| save_script_action(app, false),
                 )
                 .more(
-                    MenuOption::new("Run on the sample message")
+                    MenuOption::new(app.text("extensions.script.run_sample"))
                         .on_press(|app: &mut App, _| app.extensions.script_history_idx = 0),
                 )
                 .more(
-                    MenuOption::new("Duplicate")
+                    MenuOption::new(app.text("extensions.script.duplicate"))
                         .disabled(!selected)
                         .on_press(|app: &mut App, _| save_script_action(app, true)),
                 )
                 .more(
-                    MenuOption::new("Delete script")
+                    MenuOption::new(app.text("extensions.script.delete"))
                         .disabled(!selected)
                         .on_press(|app: &mut App, _| delete_script_action(app)),
                 )
                 .primary(
                     "extensions-script-run",
-                    "Run script",
+                    &app.text("extensions.script.run"),
                     Some(Builtin::Play),
                     st.script_running,
                     |app: &mut App, _| run_script_action(app),
@@ -455,28 +476,38 @@ pub fn header_tools(app: &App) -> ui::HeaderTools<App> {
         }
         ExtensionsTab::YamlTemplates => {
             if !st.templates.is_empty() {
-                tools = tools.count(ui::count_label(st.templates.len(), "check", "checks"));
+                let count = st.templates.len();
+                tools = tools.count(app.plural(
+                    "extensions.count.checks",
+                    count as f64,
+                    &[("count", &count)],
+                ));
             }
             tools = tools
                 .tool(
                     "extensions-tpl-new",
-                    "New check",
+                    &app.text("extensions.check.new"),
                     Builtin::Plus,
                     false,
                     |app: &mut App, _| new_check(app),
                 )
-                .more(MenuOption::new("Passive sample").on_press(|app: &mut App, _| new_check(app)))
                 .more(
-                    MenuOption::new("Active sample").on_press(|app: &mut App, _| {
-                        app.extensions.selected_template_id = None;
-                        app.extensions.yaml_enabled = true;
-                        app.extensions
-                            .set_yaml_draft(sample_active_template_yaml().to_string());
-                    }),
+                    MenuOption::new(app.text("extensions.check.passive_sample"))
+                        .on_press(|app: &mut App, _| new_check(app)),
+                )
+                .more(
+                    MenuOption::new(app.text("extensions.check.active_sample")).on_press(
+                        |app: &mut App, _| {
+                            app.extensions.selected_template_id = None;
+                            app.extensions.yaml_enabled = true;
+                            app.extensions
+                                .set_yaml_draft(sample_active_template_yaml().to_string());
+                        },
+                    ),
                 )
                 .primary(
                     "extensions-tpl-save",
-                    "Save check",
+                    &app.text("extensions.check.save"),
                     None,
                     st.yaml_validation.is_err(),
                     |app: &mut App, _| save_yaml_template_action(app),
@@ -485,7 +516,7 @@ pub fn header_tools(app: &App) -> ui::HeaderTools<App> {
         ExtensionsTab::CheckRuns => {
             tools = tools.tool(
                 "extensions-runs-clear",
-                "Clear results",
+                &app.text("extensions.runs.clear"),
                 Builtin::Trash,
                 st.check_matches.is_empty(),
                 |app: &mut App, _| clear_check_results_action(app),
@@ -493,7 +524,7 @@ pub fn header_tools(app: &App) -> ui::HeaderTools<App> {
             tools = if st.check_running {
                 tools.primary(
                     "extensions-run-stop",
-                    "Stop run",
+                    &app.text("extensions.runs.stop"),
                     Some(Builtin::Stop),
                     false,
                     |app: &mut App, _| stop_check_run_action(app),
@@ -501,7 +532,7 @@ pub fn header_tools(app: &App) -> ui::HeaderTools<App> {
             } else {
                 tools.primary(
                     "extensions-run-start",
-                    "Run over History",
+                    &app.text("extensions.runs.start"),
                     Some(Builtin::Play),
                     st.chosen_templates.is_empty(),
                     |app: &mut App, _| start_check_run_action(app),
@@ -511,14 +542,16 @@ pub fn header_tools(app: &App) -> ui::HeaderTools<App> {
         ExtensionsTab::ActiveCheckBench => {
             tools = tools
                 .more(
-                    MenuOption::new("Active sample").on_press(|app: &mut App, _| {
-                        app.extensions.bench_yaml = sample_active_template_yaml().to_string();
-                        app.extensions.bench_error = None;
-                    }),
+                    MenuOption::new(app.text("extensions.check.active_sample")).on_press(
+                        |app: &mut App, _| {
+                            app.extensions.bench_yaml = sample_active_template_yaml().to_string();
+                            app.extensions.bench_error = None;
+                        },
+                    ),
                 )
                 .primary(
                     "extensions-bench-run",
-                    "Run bench",
+                    &app.text("extensions.bench.run"),
                     Some(Builtin::Play),
                     st.bench_busy || app.host.is_none(),
                     |app: &mut App, _| run_active_bench_action(app),
@@ -561,5 +594,10 @@ fn note_line(cx: &Cx, key: &str, words: impl Into<String>, color: weft::Color) -
 
 /// A split of this pane filling `span`, the divider kept in the pane's state.
 fn split(app: &App, key: &'static str, span: (f32, f32)) -> ui::Split {
-    ui::split(key, "Drag to resize", &app.extensions.splits.get(key), span)
+    ui::split(
+        key,
+        &app.text("extensions.resize"),
+        &app.extensions.splits.get(key),
+        span,
+    )
 }

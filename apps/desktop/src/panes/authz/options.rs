@@ -4,7 +4,7 @@
 use weft::{Cx, El, col, row};
 
 use super::identities::{problem, save_bar};
-use super::{AuthzForm, FormField, OpenMenu, VAULT_ROLE_NAMES, VAULT_ROLES, store_vault_secret};
+use super::{AuthzForm, FormField, OpenMenu, VAULT_ROLE_KEYS, VAULT_ROLES, store_vault_secret};
 use crate::App;
 use ui::{self, FadeScroll, Kind, Size, Tokens, form, space};
 
@@ -13,7 +13,11 @@ pub(super) fn tab(app: &App, cx: &Cx, size: Size) -> El<App> {
     let tk = Tokens::of(cx.theme());
     let s = &app.authz;
     if !s.loaded {
-        return ui::loading_state(cx, "authz-options-loading", "Loading settings…");
+        return ui::loading_state(
+            cx,
+            "authz-options-loading",
+            cx.text("authz.settings.loading"),
+        );
     }
     let page = ui::form::sections(
         "authz-settings-sections",
@@ -43,18 +47,18 @@ pub(super) fn tab(app: &App, cx: &Cx, size: Size) -> El<App> {
 
 fn vault_section(app: &App, cx: &Cx, size: Size) -> El<App> {
     let s = &app.authz;
-    let mut roles =
-        ui::option_list("authz-vault-roles", "Replay as").two_columns(size == Size::Wide);
-    for (role_name, shown) in VAULT_ROLES.into_iter().zip(VAULT_ROLE_NAMES) {
+    let mut roles = ui::option_list("authz-vault-roles", cx.text("authz.vault.replay_as"))
+        .two_columns(size == Size::Wide);
+    for (role_name, shown) in VAULT_ROLES.into_iter().zip(VAULT_ROLE_KEYS) {
         let stored = s.stored_roles.iter().any(|r| r == role_name);
         roles = roles.option(
             format!("authz-vault-role-{role_name}"),
-            shown,
-            if stored {
-                "A secret is stored."
+            cx.text(shown),
+            cx.text(if stored {
+                "authz.vault.stored"
             } else {
-                "No secret stored yet."
-            },
+                "authz.vault.not_stored_yet"
+            }),
             s.form.vault_roles.iter().any(|r| r == role_name),
         );
     }
@@ -72,8 +76,8 @@ fn vault_section(app: &App, cx: &Cx, size: Size) -> El<App> {
         .build(cx);
 
     let [role, header, secret, button] = [
-        ui::select("authz-vault-store-role", "Vault role")
-            .options(VAULT_ROLE_NAMES)
+        ui::select("authz-vault-store-role", cx.text("authz.vault.role_name"))
+            .options(VAULT_ROLE_KEYS.map(|key| cx.text(key)))
             .selected(Some(s.vault_role_idx))
             .open(s.open_menu == Some(OpenMenu::VaultRole))
             .on_open(|app: &mut App, open| {
@@ -84,46 +88,64 @@ fn vault_section(app: &App, cx: &Cx, size: Size) -> El<App> {
         ui::field(
             cx,
             "authz-vault-header",
-            "Header name",
+            cx.text("authz.vault.header_name"),
             &s.vault_header_name,
         )
         .placeholder("Authorization")
         .on_change(|app: &mut App, _, v: String| app.authz.vault_header_name = v)
         .build(cx),
-        ui::field(cx, "authz-vault-secret", "Secret", &s.vault_secret_value)
-            .placeholder("Bearer <token> or sid=<cookie>")
-            .on_change(|app: &mut App, _, v: String| app.authz.vault_secret_value = v)
-            .build(cx),
-        ui::button(cx, "authz-vault-store-btn", "Store", Kind::Quiet)
-            .disabled(s.vault_busy)
-            .on_press(|app: &mut App, _| store_vault_secret(app))
-            .build(cx),
+        ui::field(
+            cx,
+            "authz-vault-secret",
+            cx.text("authz.vault.secret"),
+            &s.vault_secret_value,
+        )
+        .placeholder(cx.text("authz.vault.secret_placeholder"))
+        .on_change(|app: &mut App, _, v: String| app.authz.vault_secret_value = v)
+        .build(cx),
+        ui::button(
+            cx,
+            "authz-vault-store-btn",
+            cx.text("authz.vault.store"),
+            Kind::Quiet,
+        )
+        .disabled(s.vault_busy)
+        .on_press(|app: &mut App, _| store_vault_secret(app))
+        .build(cx),
     ];
     let tk = Tokens::of(cx.theme());
     let cell = |key: &str, label: &str, control: El<App>| form::field(cx, key, label, control);
     let cells = vec![
         (
             form::Width::Short,
-            cell("authz-vault-role-field", "Role", role.w_full()),
+            cell(
+                "authz-vault-role-field",
+                cx.text("authz.vault.role"),
+                role.w_full(),
+            ),
         ),
         (
             form::Width::Short,
-            cell("authz-vault-header-field", "Header name", header.w_full()),
+            cell(
+                "authz-vault-header-field",
+                cx.text("authz.vault.header_name"),
+                header.w_full(),
+            ),
         ),
         (
             form::Width::Medium,
-            cell("authz-vault-secret-field", "Secret", secret.w_full()),
+            cell(
+                "authz-vault-secret-field",
+                cx.text("authz.vault.secret"),
+                secret.w_full(),
+            ),
         ),
     ];
-    let help = ui::info(
-        cx,
-        "authz-vault-help",
-        "Secrets sealed in the credential vault stay in memory and are added at replay. Store saves the header and value one role sends.",
-    );
+    let help = ui::info(cx, "authz-vault-help", cx.text("authz.vault.help"));
     form::group(
         cx,
         "authz-vault-section",
-        "Vault roles",
+        cx.text("authz.vault.roles"),
         Some(help),
         [
             roles,
@@ -155,11 +177,11 @@ fn detection_section(app: &App, cx: &Cx) -> El<App> {
         ui::form::inline(
             cx,
             "authz-opt-unauth-row",
-            "Unauthenticated check",
-            "Also replay with the session headers removed.",
+            cx.text("authz.opt.unauth"),
+            cx.text("authz.opt.unauth_help"),
             switch(
                 "authz-opt-unauth",
-                "Unauthenticated check",
+                cx.text("authz.opt.unauth"),
                 s.form.test_unauthenticated,
                 |f, v| f.test_unauthenticated = v,
             ),
@@ -167,11 +189,11 @@ fn detection_section(app: &App, cx: &Cx) -> El<App> {
         ui::form::inline(
             cx,
             "authz-opt-live-row",
-            "Check new requests live",
-            "Replay each new in-scope request as it is proxied.",
+            cx.text("authz.live.check_new"),
+            cx.text("authz.opt.live_help"),
             switch(
                 "authz-opt-live",
-                "Check new requests live",
+                cx.text("authz.live.check_new"),
                 s.form.live,
                 |f, v| f.live = v,
             ),
@@ -179,11 +201,11 @@ fn detection_section(app: &App, cx: &Cx) -> El<App> {
         ui::form::inline(
             cx,
             "authz-opt-unsafe-row",
-            "State-changing methods",
-            "Replay POST, PUT, PATCH and DELETE too.",
+            cx.text("authz.opt.unsafe"),
+            cx.text("authz.opt.unsafe_help"),
             switch(
                 "authz-opt-unsafe",
-                "State-changing methods",
+                cx.text("authz.opt.unsafe"),
                 s.form.include_unsafe_methods,
                 |f, v| f.include_unsafe_methods = v,
             ),
@@ -191,15 +213,20 @@ fn detection_section(app: &App, cx: &Cx) -> El<App> {
     ];
     if s.form.include_unsafe_methods {
         rows.push(
-            col().w_full().pad_xy(0.0, tk.block).child(
-                ui::form::warning(cx.theme(), "authz-unsafe-warning", "As other users these requests can create, change or delete data on the target."),
-            ),
+            col()
+                .w_full()
+                .pad_xy(0.0, tk.block)
+                .child(ui::form::warning(
+                    cx.theme(),
+                    "authz-unsafe-warning",
+                    cx.text("authz.opt.unsafe_warning"),
+                )),
         );
     }
     let similarity = ui::field(
         cx,
         "authz-similarity",
-        "Similarity",
+        cx.text("authz.opt.similarity"),
         &s.form.similarity_text,
     )
     .placeholder("0.90")
@@ -219,8 +246,8 @@ fn detection_section(app: &App, cx: &Cx) -> El<App> {
             form::helped(
                 cx,
                 "authz-similarity-field",
-                "Similarity",
-                "From 0 to 1: a replay at least this like the original counts as bypassed.",
+                cx.text("authz.opt.similarity"),
+                cx.text("authz.opt.similarity_help"),
                 similarity,
             ),
         ),
@@ -229,15 +256,20 @@ fn detection_section(app: &App, cx: &Cx) -> El<App> {
             form::helped(
                 cx,
                 "authz-batch-limit-field",
-                "Requests per run",
-                "How many of the newest recorded requests a run replays.",
-                ui::field(cx, "authz-batch-limit", "Requests per run", &s.limit_text)
-                    .placeholder("50")
-                    .on_change(|app: &mut App, _, v: String| {
-                        app.authz.limit_text = v.trim().to_string();
-                    })
-                    .build(cx)
-                    .w_full(),
+                cx.text("authz.opt.limit"),
+                cx.text("authz.opt.limit_help"),
+                ui::field(
+                    cx,
+                    "authz-batch-limit",
+                    cx.text("authz.opt.limit"),
+                    &s.limit_text,
+                )
+                .placeholder("50")
+                .on_change(|app: &mut App, _, v: String| {
+                    app.authz.limit_text = v.trim().to_string();
+                })
+                .build(cx)
+                .w_full(),
             ),
         ),
         (
@@ -245,13 +277,18 @@ fn detection_section(app: &App, cx: &Cx) -> El<App> {
             form::helped(
                 cx,
                 "authz-host-filter-field",
-                "Hosts",
-                "Empty checks every in-scope host. Separate with commas or spaces.",
-                ui::field(cx, "authz-host-filter", "Hosts", &s.form.host_filter)
-                    .placeholder("api.example.test")
-                    .on_change(|app: &mut App, _, v: String| app.authz.form.host_filter = v)
-                    .build(cx)
-                    .w_full(),
+                cx.text("authz.opt.hosts"),
+                cx.text("authz.opt.hosts_help"),
+                ui::field(
+                    cx,
+                    "authz-host-filter",
+                    cx.text("authz.opt.hosts"),
+                    &s.form.host_filter,
+                )
+                .placeholder("api.example.test")
+                .on_change(|app: &mut App, _, v: String| app.authz.form.host_filter = v)
+                .build(cx)
+                .w_full(),
             ),
         ),
         (
@@ -259,11 +296,11 @@ fn detection_section(app: &App, cx: &Cx) -> El<App> {
             form::helped(
                 cx,
                 "authz-session-headers-field",
-                "Session headers",
-                "Removed on replay with every cookie and known credential, one per line. Query parameters of these names go too.",
+                cx.text("authz.opt.session_headers"),
+                cx.text("authz.opt.session_headers_help"),
                 ui::text_area(
                     "authz-session-headers",
-                    "Session headers",
+                    cx.text("authz.opt.session_headers"),
                     &s.form.session_headers_text,
                 )
                 .placeholder("X-Session-Token")
@@ -277,16 +314,26 @@ fn detection_section(app: &App, cx: &Cx) -> El<App> {
             form::helped(
                 cx,
                 "authz-markers-field",
-                "Refusal markers",
-                "Words in the body or Location that mean access was refused, one per line.",
-                ui::text_area("authz-markers", "Refusal markers", &s.form.markers_text)
-                    .placeholder("Access denied\nUnauthorized\n/login")
-                    .mono()
-                    .on_change(|app: &mut App, _, v: String| app.authz.form.markers_text = v)
-                    .build(cx),
+                cx.text("authz.opt.markers"),
+                cx.text("authz.opt.markers_help"),
+                ui::text_area(
+                    "authz-markers",
+                    cx.text("authz.opt.markers"),
+                    &s.form.markers_text,
+                )
+                .placeholder("Access denied\nUnauthorized\n/login")
+                .mono()
+                .on_change(|app: &mut App, _, v: String| app.authz.form.markers_text = v)
+                .build(cx),
             ),
         ),
     ];
     rows.push(form::grid(cx, form_w(app, cx) - 2.0 * tk.inset, cells));
-    form::group(cx, "authz-options-section", "Detection", None, rows)
+    form::group(
+        cx,
+        "authz-options-section",
+        cx.text("authz.opt.detection"),
+        None,
+        rows,
+    )
 }

@@ -17,8 +17,8 @@ use weft::kit::{MenuOption, ProgressBar, Tone};
 use weft::{Act, Align, Builtin, Cursor, Cx, El, col, row};
 
 use super::model::{
-    CATEGORIES, Confidence, Dir, Group, GroupKey, IgnoreRule, MAX_GROUPS, SavedScan, Window, label,
-    place_label,
+    CATEGORIES, Confidence, Dir, Group, GroupKey, IgnoreRule, MAX_GROUPS, SavedScan, Window,
+    label_key, place_key,
 };
 use super::scan::{End, Event, Job};
 use super::store::{SCAN_KEY, Writer};
@@ -259,6 +259,13 @@ fn apply(app: &mut App, event: Event) {
     }
 }
 
+/// What the toast at a scan's end says.
+enum Words {
+    Scanned(u64),
+    Key(&'static str),
+    Failed(String),
+}
+
 fn finish(app: &mut App, run: u64, end: End) {
     let tr = &mut app.privacy.traffic;
     if tr.run != run {
@@ -269,20 +276,19 @@ fn finish(app: &mut App, run: u64, end: End) {
     let (tone, words) = match end {
         End::Finished => {
             tr.results.finished = true;
-            (
-                Tone::Success,
-                format!("Scanned {} exchanges.", tr.results.scanned),
-            )
+            (Tone::Success, Words::Scanned(tr.results.scanned))
         }
-        End::Capped => (
-            Tone::Warning,
-            "Stopped at the limit for one scan; scan again to go on.".to_string(),
-        ),
-        End::Cancelled => (Tone::Neutral, "Scan stopped.".to_string()),
+        End::Capped => (Tone::Warning, Words::Key("privacy.scan.capped")),
+        End::Cancelled => (Tone::Neutral, Words::Key("privacy.scan.stopped")),
         End::Failed(e) => {
             tr.error = Some(e.clone());
-            (Tone::Danger, format!("The scan failed: {e}"))
+            (Tone::Danger, Words::Failed(e))
         }
+    };
+    let words = match words {
+        Words::Scanned(count) => app.format("privacy.scan.done", &[("count", &count)]),
+        Words::Key(key) => app.text(key),
+        Words::Failed(e) => app.format("privacy.scan.failed", &[("e", &e)]),
     };
     app.toast(tone, words);
     save_scan(app);
@@ -374,10 +380,7 @@ fn reveal(app: &mut App) {
         });
     match found {
         Some(value) => app.privacy.traffic.revealed = Some(value),
-        None => app.toast(
-            Tone::Warning,
-            "The value is not in the exchange on screen; it may still be loading.",
-        ),
+        None => app.toast(Tone::Warning, app.text("privacy.traffic.value_missing")),
     }
 }
 
@@ -436,17 +439,37 @@ pub(super) fn marks_for(app: &App, which: Which, g: &Group, at: usize) -> Option
 
 // ---- The table ----------------------------------------------------------------------------
 
-const COLS: [Col<'static>; 9] = [
-    Col::text("Type", 128.0),
-    Col::text("Host", 148.0).drops(5),
-    Col::fill("Path", 140.0),
-    Col::text("Where", 132.0).drops(3),
-    Col::num("Count", 60.0),
-    Col::text("Confidence", 92.0).drops(2),
-    Col::text("First seen", 148.0).drops(4),
-    Col::text("Last seen", 148.0).drops(1),
-    Col::text("Value", 132.0),
-];
+fn cols<'a>(cx: &'a Cx) -> [Col<'a>; 9] {
+    [
+        Col::text(cx.text("ui.type"), 128.0),
+        Col::text(cx.text("ui.host"), 148.0).drops(5),
+        Col::fill(cx.text("ui.path"), 140.0),
+        Col::text(cx.text("privacy.traffic.where"), 132.0).drops(3),
+        Col::num(cx.text("privacy.traffic.count"), 60.0),
+        Col::text(cx.text("privacy.traffic.confidence"), 92.0).drops(2),
+        Col::text(cx.text("privacy.traffic.first_seen"), 148.0).drops(4),
+        Col::text(cx.text("privacy.last_seen"), 148.0).drops(1),
+        Col::text(cx.text("ui.value"), 132.0),
+    ]
+}
+
+/// A rule in words: "Email address on shop.example under /api".
+fn rule_words(cx: &Cx, rule: &IgnoreRule) -> String {
+    let what = cx.text(rule.category.map_or("privacy.traffic.any_type", label_key));
+    let host = if rule.host.is_empty() {
+        cx.text("privacy.traffic.any_host")
+    } else {
+        &rule.host
+    };
+    if rule.path.is_empty() {
+        cx.format("privacy.traffic.rule", &[("what", &what), ("host", &host)])
+    } else {
+        cx.format(
+            "privacy.traffic.rule_under",
+            &[("what", &what), ("host", &host), ("path", &rule.path)],
+        )
+    }
+}
 
 /// The groups shown, best-supported first: high confidence, then the most matches.
 fn listing(app: &App) -> Rc<ui::Held<Listing>> {
@@ -484,18 +507,27 @@ fn row_of(app: &App, cx: &Cx, width: f32, listing: &Listing, row: usize) -> El<A
     let Some(g) = tr.results.groups.get(at) else {
         return col();
     };
-    let table = Table::new(&ink, &COLS).fit(width);
+    let cols = cols(cx);
+    let table = Table::new(&ink, &cols).fit(width);
     let conf = match g.confidence() {
         Confidence::High => ink.body,
         Confidence::Medium => ink.muted,
     };
     let cells = vec![
-        Some(cells::words(&ink, label(g.category), ink.strong)),
+        Some(cells::words(
+            &ink,
+            cx.text(label_key(g.category)),
+            ink.strong,
+        )),
         Some(cells::words(&ink, g.host.clone(), ink.body)),
         Some(cells::mono(&ink, g.path.clone(), ink.body)),
-        Some(cells::words(&ink, place_label(g.dir, g.part), ink.muted)),
+        Some(cells::words(
+            &ink,
+            cx.text(place_key(g.dir, g.part)),
+            ink.muted,
+        )),
         Some(cells::figure(&ink, g.count.to_string())),
-        Some(cells::words(&ink, g.confidence().label(), conf)),
+        Some(cells::words(&ink, cx.text(g.confidence().key()), conf)),
         Some(cells::data(&ink, ui::utc_stamp(g.first_ms), ink.muted)),
         Some(cells::data(&ink, ui::utc_stamp(g.last_ms), ink.muted)),
         Some(cells::mono(&ink, g.sample.clone(), ink.body)),
@@ -510,12 +542,13 @@ fn row_of(app: &App, cx: &Cx, width: f32, listing: &Listing, row: usize) -> El<A
 fn table(app: &App, cx: &Cx, width: f32) -> El<App> {
     let listing = listing(app);
     let shown = listing.len();
+    let columns = cols(cx);
     let body = if shown == 0 {
         ui::empty_state(
             cx,
             "privacy-pii-none",
-            "Everything found is hidden",
-            Some("Turn a type back on or remove an ignore rule in Filter to list it again."),
+            cx.text("privacy.traffic.all_hidden"),
+            Some(cx.text("privacy.traffic.all_hidden_body")),
             None,
         )
     } else {
@@ -525,17 +558,17 @@ fn table(app: &App, cx: &Cx, width: f32) -> El<App> {
             Grid {
                 key: "privacy-pii-grid",
                 row_key: "privacy-pii-row-",
-                label: "Personal data found in traffic",
+                label: cx.text("privacy.traffic.list"),
                 listing,
-                columns: COLS.len(),
+                columns: columns.len(),
                 row: Rc::new(move |a, c, r| row_of(a, c, width, &held, r)),
                 chosen: app.privacy.traffic.chosen,
                 choose,
-                note: ui::count_label(shown, "row", "rows"),
+                note: cx.plural("privacy.rows", shown as f64, &[("count", &shown)]),
             },
         )
     };
-    let strip = Table::new(&Ink::under_strip(cx.theme(), ui::Surface::Island), &COLS)
+    let strip = Table::new(&Ink::under_strip(cx.theme(), ui::Surface::Island), &columns)
         .fit(width)
         .strip(cx.theme(), "privacy-pii-strip");
     ui::part("privacy-pii")
@@ -558,24 +591,25 @@ fn detail(app: &App, cx: &Cx, width: f32, at: usize) -> Option<El<App>> {
         .detail_error
         .as_ref()
         .filter(|(id, _)| tr.want == Some(*id))
-        .map(|(_, e)| format!("The exchange could not be read: {e}"));
+        .map(|(_, e)| cx.format("privacy.traffic.unreadable", &[("e", e)]));
     let half = |which: Which| {
         let reading = match which {
-            Which::Request => "Reading the request…",
-            Which::Response => "Reading the response…",
+            Which::Request => "privacy.traffic.reading_request",
+            Which::Response => "privacy.traffic.reading_response",
         };
         let words = if g.exchange.is_none() {
-            "This is demo data. It has no exchange to open."
+            cx.text("privacy.traffic.demo_exchange")
         } else if let Some(e) = &failed {
             e.as_str()
         } else if shown.is_some() {
-            "This exchange has no response."
+            cx.text("privacy.traffic.no_response")
         } else {
-            reading
+            cx.text(reading)
         };
         match shown {
             Some(d) => Half::read(&d.view, which, tr.detail_rev, words)
                 .status(crate::panes::history::detail::status_of(
+                    cx,
                     &d.detail.record,
                     d.detail.request_body.len(),
                     &crate::panes::history::detail::Timing::default(),
@@ -595,23 +629,33 @@ fn detail(app: &App, cx: &Cx, width: f32, at: usize) -> Option<El<App>> {
 
     let value = tr.revealed.clone().unwrap_or_else(|| g.sample.clone());
     let reveal_button = if tr.revealed.is_some() {
-        ui::button(cx, "privacy-hide", "Hide value", Kind::Quiet)
-            .icon(Builtin::EyeOff)
-            .on_press(|app: &mut App, _| app.privacy.traffic.revealed = None)
-            .build(cx)
+        ui::button(
+            cx,
+            "privacy-hide",
+            cx.text("privacy.traffic.hide_value"),
+            Kind::Quiet,
+        )
+        .icon(Builtin::EyeOff)
+        .on_press(|app: &mut App, _| app.privacy.traffic.revealed = None)
+        .build(cx)
     } else {
-        ui::button(cx, "privacy-reveal", "Reveal value", Kind::Quiet)
-            .icon(Builtin::Eye)
-            .disabled(shown.is_none())
-            .on_press(|app: &mut App, _| reveal(app))
-            .build(cx)
+        ui::button(
+            cx,
+            "privacy-reveal",
+            cx.text("privacy.traffic.reveal_value"),
+            Kind::Quiet,
+        )
+        .icon(Builtin::Eye)
+        .disabled(shown.is_none())
+        .on_press(|app: &mut App, _| reveal(app))
+        .build(cx)
     };
     let ignore_path = |app: &mut App, _: &mut Act| ignore(app, false);
     let ignore_host = |app: &mut App, _: &mut Act| ignore(app, true);
     let ignore_path_btn = ui::button(
         cx,
         "privacy-ignore-path",
-        "Ignore on this path",
+        cx.text("privacy.traffic.ignore_path"),
         Kind::Quiet,
     )
     .on_press(ignore_path)
@@ -619,7 +663,7 @@ fn detail(app: &App, cx: &Cx, width: f32, at: usize) -> Option<El<App>> {
     let ignore_host_btn = ui::button(
         cx,
         "privacy-ignore-host",
-        "Ignore on this host",
+        cx.text("privacy.traffic.ignore_host"),
         Kind::Quiet,
     )
     .on_press(ignore_host)
@@ -629,26 +673,26 @@ fn detail(app: &App, cx: &Cx, width: f32, at: usize) -> Option<El<App>> {
         let bar = ui::toolbar("privacy-detail-bar", width)
             .start(Item::new(
                 reveal_button,
-                ui::control_w(t, "Reveal value", true),
+                ui::control_w(t, cx.text("privacy.traffic.reveal_value"), true),
             ))
             .start(
                 Item::new(
                     ignore_path_btn,
-                    ui::control_w(t, "Ignore on this path", false),
+                    ui::control_w(t, cx.text("privacy.traffic.ignore_path"), false),
                 )
                 .fold(
                     1,
-                    MenuOption::new("Ignore on this path").on_press(ignore_path),
+                    MenuOption::new(cx.text("privacy.traffic.ignore_path")).on_press(ignore_path),
                 ),
             )
             .start(
                 Item::new(
                     ignore_host_btn,
-                    ui::control_w(t, "Ignore on this host", false),
+                    ui::control_w(t, cx.text("privacy.traffic.ignore_host"), false),
                 )
                 .fold(
                     2,
-                    MenuOption::new("Ignore on this host").on_press(ignore_host),
+                    MenuOption::new(cx.text("privacy.traffic.ignore_host")).on_press(ignore_host),
                 ),
             )
             .build(app, cx);
@@ -659,27 +703,32 @@ fn detail(app: &App, cx: &Cx, width: f32, at: usize) -> Option<El<App>> {
     let strip = ui::part::title_strip(
         t,
         "privacy-detail-strip",
-        Some(label(g.category)),
+        Some(cx.text(label_key(g.category))),
         Some(&format!(
             "{} · {}",
-            g.confidence().label(),
-            place_label(g.dir, g.part)
+            cx.text(g.confidence().key()),
+            cx.text(place_key(g.dir, g.part))
         )),
         None,
         actions,
     );
     let facts = ui::strip(cx, "privacy-detail-facts")
-        .child(ui::form::fact(t, "Value", value))
+        .child(ui::form::fact(t, cx.text("ui.value"), value))
         .child(ui::form::fact(
             t,
-            "Seen",
-            format!(
-                "{} on {}{} · {} to {}",
-                ui::count_label(g.count as usize, "time", "times"),
-                g.host,
-                g.path,
-                ui::utc_stamp(g.first_ms),
-                ui::utc_stamp(g.last_ms)
+            cx.text("privacy.seen"),
+            cx.format(
+                "privacy.traffic.seen_fact",
+                &[
+                    (
+                        "times",
+                        &cx.plural("privacy.times", f64::from(g.count), &[("count", &g.count)]),
+                    ),
+                    ("host", &g.host),
+                    ("path", &g.path),
+                    ("first", &ui::utc_stamp(g.first_ms)),
+                    ("last", &ui::utc_stamp(g.last_ms)),
+                ],
             ),
         ));
     Some(
@@ -705,7 +754,10 @@ pub(super) fn header_tools(
         app,
         cx,
         "privacy-traffic-view",
-        ["Matches", "Pre-consent audit"],
+        [
+            cx.text("privacy.matches"),
+            cx.text("privacy.traffic.preconsent"),
+        ],
         tr.view == View::PreConsent,
         |app, second| {
             app.privacy.traffic.view = if second {
@@ -717,7 +769,7 @@ pub(super) fn header_tools(
     );
     let mut tools = tools.control(switch, w);
     if tr.view == View::PreConsent {
-        return lineage::preconsent_tools(app, tools);
+        return lineage::preconsent_tools(app, cx, tools);
     }
     let busy = tr.phase != Phase::Idle;
     let filter = &st.saved.filter;
@@ -725,7 +777,7 @@ pub(super) fn header_tools(
     tools = tools
         .search(
             "privacy-host",
-            "Host contains",
+            cx.text("privacy.traffic.host_contains"),
             &filter.host,
             |app: &mut App, v| {
                 app.privacy.saved.filter.host = v;
@@ -745,32 +797,38 @@ pub(super) fn header_tools(
             (tr.panel == Panel::Filter).then(|| filter_panel(app, cx)),
         )
         .more(
-            MenuOption::new("Scan all traffic again")
+            MenuOption::new(cx.text("privacy.traffic.scan_all"))
                 .disabled(busy)
                 .on_press(|app: &mut App, _| start(app, true)),
         )
         .more(
-            MenuOption::new("Clear results")
+            MenuOption::new(cx.text("privacy.traffic.clear_results"))
                 .icon(Builtin::Trash)
                 .disabled(busy || groups == 0)
                 .on_press(|app: &mut App, _| clear_results(app)),
         );
     if groups > 0 {
-        tools = tools.count(ui::count_label(groups, "match", "matches"));
+        tools = tools.count(cx.plural("privacy.match_count", groups as f64, &[("count", &groups)]));
     }
     // With nothing found yet the empty state holds Scan traffic.
     if busy {
         tools = tools.primary(
             "privacy-scan",
-            "Stop scan",
+            cx.text("privacy.traffic.stop_scan"),
             None,
             tr.phase == Phase::Stopping,
             |app: &mut App, _| stop(app),
         );
     } else if groups > 0 {
-        tools = tools.primary("privacy-scan", scan_label(app), None, false, |app, _| {
-            start(app, false);
-        });
+        tools = tools.primary(
+            "privacy-scan",
+            cx.text(scan_label(app)),
+            None,
+            false,
+            |app, _| {
+                start(app, false);
+            },
+        );
     }
     tools
 }
@@ -782,14 +840,15 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
     }
 }
 
+/// The key of what the scan's primary button says.
 fn scan_label(app: &App) -> &'static str {
     let r = &app.privacy.traffic.results;
     if r.key != scan_key(app) || r.cursor == 0 {
-        "Scan traffic"
+        "privacy.traffic.scan"
     } else if r.finished {
-        "Scan new traffic"
+        "privacy.traffic.scan_new"
     } else {
-        "Resume scan"
+        "privacy.traffic.resume"
     }
 }
 
@@ -820,7 +879,7 @@ fn matches(app: &App, cx: &Cx) -> El<App> {
     let body = match chosen {
         Some(detail) => ui::split(
             "privacy-pii-split",
-            "Resize the table and the exchange",
+            cx.text("privacy.traffic.resize"),
             &tr.split,
             (width, below),
         )
@@ -837,30 +896,43 @@ fn matches(app: &App, cx: &Cx) -> El<App> {
 fn empty(app: &App, cx: &Cx) -> El<App> {
     let has_traffic = app.privacy.traffic.results.scanned > 0;
     let (title, words) = if has_traffic {
-        (
-            "No personal data found",
-            "The scan read the exchanges and found nothing the detectors recognise. Detection covers cards, IBANs, social security numbers, emails, phone numbers, IP addresses, dates of birth and medical or biometric context.",
-        )
+        ("privacy.traffic.none_title", "privacy.traffic.none_body")
     } else {
         (
-            "Nothing scanned yet",
-            "Scan traffic reads the exchanges in this workspace for card numbers, IBANs, emails and other personal data, and lists where each sits. Values are masked.",
+            "privacy.traffic.unscanned_title",
+            "privacy.traffic.unscanned_body",
         )
     };
     let action = col()
         .gap(ui::space::SM)
         .align(Align::Center)
         .child(
-            ui::button(cx, "privacy-scan-empty", "Scan traffic", Kind::Primary)
-                .on_press(|app: &mut App, _| start(app, false))
-                .build(cx),
+            ui::button(
+                cx,
+                "privacy-scan-empty",
+                cx.text("privacy.traffic.scan"),
+                Kind::Primary,
+            )
+            .on_press(|app: &mut App, _| start(app, false))
+            .build(cx),
         )
         .child(
-            ui::button(cx, "privacy-demo-load", "Load demo data", Kind::Ghost)
-                .on_press(|app: &mut App, _| super::load_demo(app))
-                .build(cx),
+            ui::button(
+                cx,
+                "privacy-demo-load",
+                cx.text("privacy.load_demo"),
+                Kind::Ghost,
+            )
+            .on_press(|app: &mut App, _| super::load_demo(app))
+            .build(cx),
         );
-    ui::empty_state(cx, "privacy-pii-empty", title, Some(words), Some(action))
+    ui::empty_state(
+        cx,
+        "privacy-pii-empty",
+        cx.text(title),
+        Some(cx.text(words)),
+        Some(action),
+    )
 }
 
 fn progress(app: &App, cx: &Cx) -> El<App> {
@@ -869,11 +941,14 @@ fn progress(app: &App, cx: &Cx) -> El<App> {
     let tr = &app.privacy.traffic;
     let frac = (tr.total > 0).then(|| (tr.run_scanned as f64 / tr.total as f64).clamp(0.0, 1.0));
     let words = if tr.phase == Phase::Stopping {
-        "Stopping after this exchange…".to_string()
+        cx.text("privacy.scan.stopping").to_string()
     } else if tr.total > 0 {
-        format!("Read {} of {} exchanges", tr.run_scanned, tr.total)
+        cx.format(
+            "privacy.scan.progress",
+            &[("read", &tr.run_scanned), ("total", &tr.total)],
+        )
     } else {
-        "Reading exchanges…".to_string()
+        cx.text("privacy.scan.reading").to_string()
     };
     row()
         .key("privacy-progress")
@@ -884,7 +959,7 @@ fn progress(app: &App, cx: &Cx) -> El<App> {
         .gap(tk.block)
         .align(Align::Center)
         .child(
-            ProgressBar::new("privacy-progress-bar", "Scan progress")
+            ProgressBar::new("privacy-progress-bar", cx.text("privacy.scan.bar"))
                 .value(frac)
                 .value_text(frac.map_or(String::new(), |f| {
                     format!("{}%", (f * 100.0).round() as u32)
@@ -907,7 +982,7 @@ fn status(app: &App, cx: &Cx) -> El<App> {
         return ui::tool::failed(
             cx,
             "privacy-scan-error",
-            &format!("The scan failed: {e}"),
+            &cx.format("privacy.scan.failed", &[("e", e)]),
             |app: &mut App, _| {
                 start(app, false);
             },
@@ -915,20 +990,15 @@ fn status(app: &App, cx: &Cx) -> El<App> {
     }
     let r = &tr.results;
     let mut words = if r.key != scan_key(app) {
-        "The filters changed since this scan. Scan traffic starts over with them.".to_string()
+        cx.text("privacy.scan.filters_changed").to_string()
     } else if r.finished {
-        format!(
-            "Read {} exchanges. Scan new traffic reads only what arrived since.",
-            r.scanned
-        )
+        cx.format("privacy.scan.read_all", &[("count", &r.scanned)])
     } else {
-        format!(
-            "Read {} exchanges so far. Resume scan goes on where it stopped.",
-            r.scanned
-        )
+        cx.format("privacy.scan.read_part", &[("count", &r.scanned)])
     };
     if r.cut {
-        words.push_str(&format!(" Only the first {MAX_GROUPS} rows are kept."));
+        words.push(' ');
+        words.push_str(&cx.format("privacy.scan.cut", &[("count", &MAX_GROUPS)]));
     }
     ui::tool::note(cx, "privacy-scan-note", &words, None)
 }
@@ -938,8 +1008,8 @@ fn status(app: &App, cx: &Cx) -> El<App> {
 fn filter_panel(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let saved = &app.privacy.saved;
-    let windows: Vec<&str> = Window::ALL.iter().map(|w| w.label()).collect();
-    let window = ui::select("privacy-window", "Time")
+    let windows: Vec<&str> = Window::ALL.iter().map(|w| cx.text(w.key())).collect();
+    let window = ui::select("privacy-window", cx.text("ui.time"))
         .options(windows)
         .selected(Window::ALL.iter().position(|&w| w == saved.filter.window))
         .open(app.privacy.traffic.window_open)
@@ -955,7 +1025,7 @@ fn filter_panel(app: &App, cx: &Cx) -> El<App> {
     let scope = ui::chip_toggle(
         cx,
         "privacy-scope",
-        "In scope only",
+        cx.text("privacy.traffic.in_scope"),
         saved.filter.in_scope_only,
     )
     .on_change(|app: &mut App, _, on| {
@@ -967,7 +1037,7 @@ fn filter_panel(app: &App, cx: &Cx) -> El<App> {
         .key("privacy-exchanges")
         .w_full()
         .gap(ui::space::XS)
-        .child(ui::text::body_strong(t, "Exchanges"))
+        .child(ui::text::body_strong(t, cx.text("privacy.exchanges")))
         .child(
             row()
                 .w_full()
@@ -976,18 +1046,18 @@ fn filter_panel(app: &App, cx: &Cx) -> El<App> {
                 .child(window.w(0.0).grow(1.0))
                 .child(scope),
         );
-    let mut types = ui::option_list("privacy-types", "Look for");
+    let mut types = ui::option_list("privacy-types", cx.text("privacy.traffic.look_for"));
     for &c in &CATEGORIES {
         types = types.option(
             format!("privacy-type-{}", super::model::code(c)),
-            label(c),
-            if matches!(c, protect::PiiCategory::Ssn) {
-                "Checked against valid number ranges: high confidence"
+            cx.text(label_key(c)),
+            cx.text(if matches!(c, protect::PiiCategory::Ssn) {
+                "privacy.traffic.by_range"
             } else if super::model::checksummed(c) {
-                "Checked by its checksum: high confidence"
+                "privacy.traffic.by_checksum"
             } else {
-                "Matched by its shape: medium confidence"
-            },
+                "privacy.traffic.by_shape"
+            }),
             saved.enabled(c),
         );
     }
@@ -1008,12 +1078,12 @@ fn filter_panel(app: &App, cx: &Cx) -> El<App> {
         .key("privacy-rules")
         .w_full()
         .gap(ui::space::XS)
-        .child(ui::text::body_strong(t, "Ignore rules"));
+        .child(ui::text::body_strong(
+            t,
+            cx.text("privacy.traffic.ignore_rules"),
+        ));
     if saved.ignores.is_empty() {
-        rules = rules.child(
-            ui::text::label(t, "None. Choose a row and use Ignore on this path or host.")
-                .max_lines(3),
-        );
+        rules = rules.child(ui::text::label(t, cx.text("privacy.traffic.no_rules")).max_lines(3));
     }
     for (i, rule) in saved.ignores.iter().enumerate() {
         rules = rules.child(
@@ -1023,7 +1093,7 @@ fn filter_panel(app: &App, cx: &Cx) -> El<App> {
                 .gap(ui::space::SM)
                 .align(Align::Center)
                 .child(
-                    ui::text::body(t, rule.words())
+                    ui::text::body(t, rule_words(cx, rule))
                         .max_lines(2)
                         .min_w(0.0)
                         .grow(1.0),
@@ -1032,7 +1102,7 @@ fn filter_panel(app: &App, cx: &Cx) -> El<App> {
                     ui::icon_button(
                         cx,
                         &format!("privacy-rule-remove-{i}"),
-                        "Remove rule",
+                        cx.text("privacy.traffic.remove_rule"),
                         Builtin::Trash,
                     )
                     .on_press(move |app: &mut App, _| {
@@ -1045,24 +1115,28 @@ fn filter_panel(app: &App, cx: &Cx) -> El<App> {
                 ),
         );
     }
-    ui::popover_panel("privacy-filter-panel", "privacy-filter", "Filter")
-        .width(360.0)
-        .child(exchanges)
-        .child(types)
-        .child(rules)
-        .on_reset(
-            !saved.types_off.is_empty()
-                || !saved.ignores.is_empty()
-                || saved.filter.window != Window::default()
-                || saved.filter.in_scope_only,
-            |app: &mut App, _| {
-                app.privacy.saved.filter.window = Window::default();
-                app.privacy.saved.filter.in_scope_only = false;
-                app.privacy.saved.types_off.clear();
-                app.privacy.saved.ignores.clear();
-                saved_changed(app);
-            },
-        )
-        .on_close(|app: &mut App, _| app.privacy.traffic.panel = Panel::None)
-        .build(cx)
+    ui::popover_panel(
+        "privacy-filter-panel",
+        "privacy-filter",
+        cx.text("ui.filter"),
+    )
+    .width(360.0)
+    .child(exchanges)
+    .child(types)
+    .child(rules)
+    .on_reset(
+        !saved.types_off.is_empty()
+            || !saved.ignores.is_empty()
+            || saved.filter.window != Window::default()
+            || saved.filter.in_scope_only,
+        |app: &mut App, _| {
+            app.privacy.saved.filter.window = Window::default();
+            app.privacy.saved.filter.in_scope_only = false;
+            app.privacy.saved.types_off.clear();
+            app.privacy.saved.ignores.clear();
+            saved_changed(app);
+        },
+    )
+    .on_close(|app: &mut App, _| app.privacy.traffic.panel = Panel::None)
+    .build(cx)
 }

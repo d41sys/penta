@@ -223,7 +223,7 @@ impl<'a> Builder<'a> {
             "shell.palette.start_proxy"
         };
         let held = self.app.intercept.held > 0;
-        let manager = os::current_os_capabilities().file_manager_label;
+        let manager = crate::i18n::file_manager_label();
         Menu::new(self.text("shell.menubar.tools"))
             .command(self.row(self.text(proxy), Run::Proxy, workspace))
             .command(self.row(

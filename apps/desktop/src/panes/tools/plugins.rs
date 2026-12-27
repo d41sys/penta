@@ -223,14 +223,21 @@ pub(super) fn header_tools(
     }
     let visible = st.filtered_tools().len();
     let count = if visible == st.catalog.len() {
-        format!("{visible} tools")
+        cx.plural(
+            "tools.plugins.count",
+            visible as f64,
+            &[("count", &visible)],
+        )
     } else {
-        format!("{visible} of {}", st.catalog.len())
+        cx.format(
+            "tools.plugins.count_of",
+            &[("visible", &visible), ("total", &st.catalog.len())],
+        )
     };
     tools
         .search(
             "tools-plugin-search",
-            "Search tools",
+            cx.text("tools.plugins.search"),
             &st.plugin_query,
             |app, v| app.tools.plugin_query = v,
         )
@@ -248,12 +255,17 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
         return ui::empty_state(
             cx,
             "tools-plugins-empty",
-            "No tools in the registry",
-            Some("Penta reads registry/registry.json; Refresh reads it again."),
+            cx.text("tools.plugins.none"),
+            Some(cx.text("tools.plugins.none_body")),
             Some(
-                ui::button(cx, "tools-plugins-reload", "Refresh", Kind::Quiet)
-                    .on_press(|app: &mut App, _| super::refresh_all(app))
-                    .build(cx),
+                ui::button(
+                    cx,
+                    "tools-plugins-reload",
+                    cx.text("ui.refresh"),
+                    Kind::Quiet,
+                )
+                .on_press(|app: &mut App, _| super::refresh_all(app))
+                .build(cx),
             ),
         )
         .grow(1.0)
@@ -262,7 +274,7 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
     let body_h = crate::shell::pane_body_size(app, cx, Pane::Tools).map_or(0.0, |(_, h)| h);
     let split = ui::master_detail(
         "tools-plugins-split",
-        "Drag to resize",
+        cx.text("tools.resize"),
         &app.tools.splits.get("tools-plugins-split"),
         (width, body_h),
     );
@@ -286,7 +298,7 @@ fn detail(app: &App, cx: &Cx, width: f32, body_h: f32) -> El<App> {
     };
     let split = ui::split(
         "tools-detail-split",
-        "Drag to resize",
+        cx.text("tools.resize"),
         &app.tools.splits.get("tools-detail-split"),
         (width, body_h),
     )
@@ -321,7 +333,10 @@ fn list_part(app: &App, cx: &Cx) -> El<App> {
         let words = if more == 0 {
             first
         } else {
-            format!("{first} And {more} more.")
+            cx.format(
+                "tools.plugins.notes_more",
+                &[("first", &first), ("count", &more)],
+            )
         };
         role::label(t, words)
             .key("tools-registry-notes")
@@ -334,16 +349,21 @@ fn list_part(app: &App, cx: &Cx) -> El<App> {
         ui::empty_state(
             cx,
             "tools-plugins-empty",
-            "No matching tools",
-            Some("Clear the search and the filter to list every tool."),
+            cx.text("tools.plugins.no_match"),
+            Some(cx.text("tools.plugins.no_match_body")),
             Some(
-                ui::button(cx, "tools-plugins-clear", "Clear filters", Kind::Quiet)
-                    .on_press(|app: &mut App, _| {
-                        app.tools.plugin_query.clear();
-                        app.tools.plugin_filter = PluginFilter::All;
-                        app.tools.category = None;
-                    })
-                    .build(cx),
+                ui::button(
+                    cx,
+                    "tools-plugins-clear",
+                    cx.text("tools.plugins.clear_filters"),
+                    Kind::Quiet,
+                )
+                .on_press(|app: &mut App, _| {
+                    app.tools.plugin_query.clear();
+                    app.tools.plugin_filter = PluginFilter::All;
+                    app.tools.category = None;
+                })
+                .build(cx),
             ),
         )
     } else {
@@ -352,12 +372,12 @@ fn list_part(app: &App, cx: &Cx) -> El<App> {
             let id = p.id.clone();
             let installed = p.installed_on_path;
             let state = if installed {
-                "Installed"
+                "tools.plugins.row_installed"
             } else {
-                "Not installed"
+                "tools.plugins.row_missing"
             };
             ui::rail_row(format!("tools-plugin-row-{}", p.id), p.name.clone())
-                .detail(format!("{}, {state}", tool.category(&st.suites)))
+                .detail(cx.format(state, &[("category", &tool.category(&st.suites))]))
                 .dim(!installed)
                 .selected(shown_id == Some(p.id.as_str()))
                 .on_press(move |app: &mut App, act| {
@@ -374,7 +394,7 @@ fn list_part(app: &App, cx: &Cx) -> El<App> {
             .focusable()
             .focus_ring(t.colors.focus_ring)
             .on_key_with(on_list_key)
-            .child(ui::rail_list(cx, ROWS, "Tools", rows))
+            .child(ui::rail_list(cx, ROWS, cx.text("tools.plugins.list"), rows))
     };
     col()
         .key("tools-plugins-list")
@@ -395,7 +415,7 @@ fn filter_panel(app: &App, cx: &Cx) -> El<App> {
     };
     let mut categories = vec![chip(
         "tools-category-all".to_string(),
-        "All".to_string(),
+        cx.text("ui.all").to_string(),
         st.category.is_none(),
         Box::new(|app| app.tools.category = None),
     )];
@@ -416,17 +436,17 @@ fn filter_panel(app: &App, cx: &Cx) -> El<App> {
     let shows = [
         (
             "tools-filter-all",
-            format!("All {}", st.catalog.len()),
+            cx.format("tools.plugins.all", &[("count", &st.catalog.len())]),
             PluginFilter::All,
         ),
         (
             "tools-filter-path",
-            format!("Installed {installed}"),
+            cx.format("tools.plugins.installed_count", &[("count", &installed)]),
             PluginFilter::Installed,
         ),
         (
             "tools-filter-tier1",
-            "Tier 1".to_string(),
+            cx.text("tools.plugins.tier1").to_string(),
             PluginFilter::Tier1,
         ),
     ]
@@ -440,26 +460,30 @@ fn filter_panel(app: &App, cx: &Cx) -> El<App> {
         )
     });
     let wrap = |chips: Vec<El<App>>| weft::wrap_row().w_full().gap(tk.gap).children(chips);
-    ui::popover_panel("tools-plugin-filter-panel", "tools-plugin-filter", "Filter")
-        .width(360.0)
-        .child(form::field(
-            cx,
-            "tools-plugin-category",
-            "Category",
-            wrap(categories),
-        ))
-        .child(form::field(
-            cx,
-            "tools-plugin-filters",
-            "Show",
-            wrap(shows.collect()),
-        ))
-        .on_reset(st.filters_on() > 0, |app: &mut App, _| {
-            app.tools.plugin_filter = PluginFilter::All;
-            app.tools.category = None;
-        })
-        .on_close(|app: &mut App, _| app.tools.open_menu = None)
-        .build(cx)
+    ui::popover_panel(
+        "tools-plugin-filter-panel",
+        "tools-plugin-filter",
+        cx.text("ui.filter"),
+    )
+    .width(360.0)
+    .child(form::field(
+        cx,
+        "tools-plugin-category",
+        cx.text("tools.plugins.category"),
+        wrap(categories),
+    ))
+    .child(form::field(
+        cx,
+        "tools-plugin-filters",
+        cx.text("tools.plugins.show"),
+        wrap(shows.collect()),
+    ))
+    .on_reset(st.filters_on() > 0, |app: &mut App, _| {
+        app.tools.plugin_filter = PluginFilter::All;
+        app.tools.category = None;
+    })
+    .on_close(|app: &mut App, _| app.tools.open_menu = None)
+    .build(cx)
 }
 
 fn suite_label(s: &DomainSuiteMeta) -> String {
@@ -475,12 +499,12 @@ fn guide_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let st = &app.tools;
     let Some(tool) = st.shown_tool() else {
         return ui::part("tools-guide")
-            .title("Guide")
+            .title(cx.text("tools.guide.title"))
             .body([ui::empty_state(
                 cx,
                 "tools-guide-empty",
-                "No tool chosen",
-                Some("Choose a tool to read its guide and set up a command for Terminal."),
+                cx.text("tools.guide.none"),
+                Some(cx.text("tools.guide.none_body")),
                 None,
             )])
             .build(t);
@@ -494,7 +518,7 @@ fn guide_part(app: &App, cx: &Cx, width: f32) -> El<App> {
             cx,
             "tools-guide-category",
             size,
-            "Category",
+            cx.text("tools.plugins.category"),
             "",
             value(tool.category(&st.suites).to_string()),
         ),
@@ -502,7 +526,7 @@ fn guide_part(app: &App, cx: &Cx, width: f32) -> El<App> {
             cx,
             "tools-guide-version",
             size,
-            "Version",
+            cx.text("tools.guide.version"),
             "",
             ui::text::figure(t, sel.version.clone()),
         ),
@@ -510,7 +534,7 @@ fn guide_part(app: &App, cx: &Cx, width: f32) -> El<App> {
             cx,
             "tools-guide-tier",
             size,
-            "Tier",
+            cx.text("tools.guide.tier"),
             "",
             ui::text::figure(t, sel.tier.to_string()),
         ),
@@ -518,25 +542,25 @@ fn guide_part(app: &App, cx: &Cx, width: f32) -> El<App> {
             cx,
             "tools-guide-risk",
             size,
-            "Risk",
+            cx.text("tools.guide.risk"),
             "",
-            value(ui::text::capitalize(sel.risk_label()))
+            value(cx.text(sel.risk_key()).to_string())
                 .color(ui::tool::tone_ink(t, sel.risk_tone())),
         ),
     ];
     if sel.is_offline_static() || sel.ephemeral_supported {
         let mut traits = Vec::new();
         if sel.is_offline_static() {
-            traits.push("Offline, static only");
+            traits.push(cx.text("tools.guide.offline"));
         }
         if sel.ephemeral_supported {
-            traits.push("Runs ephemeral");
+            traits.push(cx.text("tools.guide.ephemeral"));
         }
         facts.push(form::row(
             cx,
             "tools-guide-traits",
             size,
-            "Runs",
+            cx.text("tools.guide.runs"),
             "",
             value(traits.join(", ")),
         ));
@@ -547,8 +571,8 @@ fn guide_part(app: &App, cx: &Cx, width: f32) -> El<App> {
             cx,
             "tools-guide-license",
             size,
-            "Licence",
-            crate::panes::extensions::license_warning(class).unwrap_or(""),
+            cx.text("tools.guide.licence"),
+            crate::panes::extensions::license_warning(class).unwrap_or_default(),
             ui::controls(
                 cx,
                 [ui::tag(
@@ -564,7 +588,7 @@ fn guide_part(app: &App, cx: &Cx, width: f32) -> El<App> {
             cx,
             "tools-guide-caps",
             size,
-            "Capabilities",
+            cx.text("tools.guide.capabilities"),
             "",
             value(sel.capabilities.join(", ")),
         ));
@@ -579,19 +603,16 @@ fn guide_part(app: &App, cx: &Cx, width: f32) -> El<App> {
             .key("tools-guide-missing")
             .w_full()
             .gap(space::SM)
-            .child(ui::text::title(t, "Guide"))
+            .child(ui::text::title(t, cx.text("tools.guide.title")))
             .child(
-                role::body(t, format!("The guide could not be read: {why}."))
+                role::body(t, cx.format("tools.guide.unreadable", &[("why", why)]))
                     .color(t.colors.warning)
                     .min_w(0.0),
             )
-            .child(
-                role::label(t, "Refresh reads the registry and the bundle again.")
-                    .color(t.colors.text_muted),
-            )
+            .child(role::label(t, cx.text("tools.guide.reread")).color(t.colors.text_muted))
             .child(
                 row().child(
-                    ui::button(cx, "tools-guide-reload", "Refresh", Kind::Quiet)
+                    ui::button(cx, "tools-guide-reload", cx.text("ui.refresh"), Kind::Quiet)
                         .on_press(|app: &mut App, _| super::refresh_all(app))
                         .build(cx),
                 ),
@@ -599,9 +620,9 @@ fn guide_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     };
 
     let state = if sel.installed_on_path {
-        ui::tag(cx, "Installed", Tone::Success)
+        ui::tag(cx, cx.text("tools.plugins.installed"), Tone::Success)
     } else {
-        ui::tag(cx, "Not installed", Tone::Neutral)
+        ui::tag(cx, cx.text("tools.plugins.not_installed"), Tone::Neutral)
     };
     let body = col()
         .w_full()
@@ -612,7 +633,13 @@ fn guide_part(app: &App, cx: &Cx, width: f32) -> El<App> {
         .gap(space::XL)
         .child(role::body(t, sel.summary.as_str()).color(t.colors.text_muted))
         .child(guide)
-        .child(form::section(cx, "tools-guide-about", "About", None, facts));
+        .child(form::section(
+            cx,
+            "tools-guide-about",
+            cx.text("tools.guide.about"),
+            None,
+            facts,
+        ));
     ui::part("tools-guide")
         .title(sel.name.clone())
         .actions([state])
@@ -623,7 +650,7 @@ fn guide_part(app: &App, cx: &Cx, width: f32) -> El<App> {
 // ---- The run form --------------------------------------------------------------------------------
 
 /// The help under an option: what the manifest says of it, and whether it has to be in scope.
-fn help_of(key: &str, spec: &plugins::ActionParam) -> String {
+fn help_of(cx: &Cx, key: &str, spec: &plugins::ActionParam) -> String {
     let mut help = spec.description.clone().unwrap_or_default();
     let mut add = |note: &str| {
         if !help.is_empty() {
@@ -632,13 +659,16 @@ fn help_of(key: &str, spec: &plugins::ActionParam) -> String {
         help.push_str(note);
     };
     if spec.required {
-        add("Required.");
+        add(cx.text("tools.run.required"));
     }
     if spec.scope_checked {
-        add("Must be in scope.");
+        add(cx.text("tools.run.in_scope"));
     }
     if help.is_empty() {
-        help = format!("Fills {{{{{key}}}}} in the command.");
+        help = cx.format(
+            "tools.run.fills",
+            &[("placeholder", &format!("{{{{{key}}}}}"))],
+        );
     }
     help
 }
@@ -655,7 +685,7 @@ fn option_row(
     let row_key = format!("tools-opt-{key}-row");
     let field_key = format!("tools-opt-{key}");
     let label = command::label(key);
-    let help = help_of(key, spec);
+    let help = help_of(cx, key, spec);
     let current = st.run.values.get(key).map_or("", String::as_str);
     let name = key.to_string();
     match spec.kind() {
@@ -704,7 +734,7 @@ fn option_row(
             &label,
             help,
             ui::text_area(&field_key, &label, current.to_string())
-                .placeholder("One per line")
+                .placeholder(cx.text("tools.run.one_per_line"))
                 .mono()
                 .on_change(move |app: &mut App, _, v: String| set_value(app, &name, v))
                 .build(cx),
@@ -736,10 +766,8 @@ fn options_section(cx: &Cx, st: &State, size: Size, tool: &Tool) -> El<App> {
         return form::section(
             cx,
             "tools-options",
-            "Command",
-            Some(
-                "This tool declares no options. The command below is its first example; edit it as you need.",
-            ),
+            cx.text("tools.run.command"),
+            Some(cx.text("tools.run.no_options_body")),
             Vec::<El<App>>::new(),
         );
     };
@@ -753,9 +781,9 @@ fn options_section(cx: &Cx, st: &State, size: Size, tool: &Tool) -> El<App> {
         rows.push(form::stacked(
             cx,
             "tools-action-row",
-            "Action",
+            cx.text("tools.run.action"),
             action.description.as_str(),
-            ui::select("tools-action", "Action")
+            ui::select("tools-action", cx.text("tools.run.action"))
                 .options(names)
                 .selected(Some(st.run.action))
                 .open(st.open_menu == Some(OpenMenu::Action))
@@ -784,12 +812,18 @@ fn options_section(cx: &Cx, st: &State, size: Size, tool: &Tool) -> El<App> {
                 .w_full()
                 .pad_xy(0.0, space::SM)
                 .child(
-                    role::body(cx.theme(), "This action takes no options.")
+                    role::body(cx.theme(), cx.text("tools.run.no_options"))
                         .color(cx.theme().colors.text_muted),
                 ),
         );
     }
-    form::section(cx, "tools-options", "Options", description, rows)
+    form::section(
+        cx,
+        "tools-options",
+        cx.text("tools.run.options"),
+        description,
+        rows,
+    )
 }
 
 fn examples_section(cx: &Cx, tool: &Tool) -> Option<El<App>> {
@@ -816,12 +850,17 @@ fn examples_section(cx: &Cx, tool: &Tool) -> Option<El<App>> {
                         .grow(1.0),
                 )
                 .child(
-                    ui::button(cx, &format!("tools-guide-ex-{idx}"), "Use", Kind::Ghost)
-                        .on_press(move |app: &mut App, _| {
-                            app.tools.run.custom = Some(use_cmd.clone());
-                            edited(app);
-                        })
-                        .build(cx),
+                    ui::button(
+                        cx,
+                        &format!("tools-guide-ex-{idx}"),
+                        cx.text("tools.run.use"),
+                        Kind::Ghost,
+                    )
+                    .on_press(move |app: &mut App, _| {
+                        app.tools.run.custom = Some(use_cmd.clone());
+                        edited(app);
+                    })
+                    .build(cx),
                 )
         })
         .collect();
@@ -829,7 +868,7 @@ fn examples_section(cx: &Cx, tool: &Tool) -> Option<El<App>> {
         form::section(
             cx,
             "tools-guide-examples",
-            "Examples from the guide",
+            cx.text("tools.run.examples"),
             None,
             rows,
         )
@@ -846,27 +885,29 @@ fn install_section(cx: &Cx, size: Size, tool: &Tool) -> El<App> {
             cx,
             "tools-install-row",
             size,
-            "Install",
-            if tool.install.starts_with("docker ") {
-                format!(
-                    "{} is not on PATH. Paste its install command, run it, then Refresh.",
-                    sel.id
-                )
-            } else {
-                format!(
-                    "{} is not on PATH. Penta cannot install it: install it yourself, then Refresh.",
-                    sel.id
-                )
-            },
-            ui::button(cx, "tools-install", "Paste install command", Kind::Quiet)
-                .icon(Builtin::SquareTerminal)
-                .on_press(move |app: &mut App, act| terminal::paste_command(app, act, &cmd))
-                .build(cx),
+            cx.text("tools.run.install"),
+            cx.format(
+                if tool.install.starts_with("docker ") {
+                    "tools.run.missing_paste"
+                } else {
+                    "tools.run.missing_manual"
+                },
+                &[("tool", &sel.id)],
+            ),
+            ui::button(
+                cx,
+                "tools-install",
+                cx.text("tools.run.paste_install"),
+                Kind::Quiet,
+            )
+            .icon(Builtin::SquareTerminal)
+            .on_press(move |app: &mut App, act| terminal::paste_command(app, act, &cmd))
+            .build(cx),
         ),
         form::stacked(
             cx,
             "tools-install-command",
-            "Install command",
+            cx.text("tools.run.install_command"),
             "",
             role::data(t, tool.install.clone())
                 .max_lines(4)
@@ -881,11 +922,11 @@ fn install_section(cx: &Cx, size: Size, tool: &Tool) -> El<App> {
             "tools-guide-run",
             size,
             "Extensions",
-            "Installs into the workspace and runs from Extensions, after you approve its command.",
+            cx.text("tools.run.ext_help"),
             ui::button(
                 cx,
                 "tools-guide-open-ext",
-                "Open in Extensions",
+                cx.text("tools.run.open_ext"),
                 Kind::Quiet,
             )
             .icon(Builtin::Play)
@@ -895,7 +936,13 @@ fn install_section(cx: &Cx, size: Size, tool: &Tool) -> El<App> {
             .build(cx),
         ));
     }
-    form::section(cx, "tools-install-section", "Setup", None, rows)
+    form::section(
+        cx,
+        "tools-install-section",
+        cx.text("tools.run.setup"),
+        None,
+        rows,
+    )
 }
 
 /// The run form of `tool`: the options, then the run bar with the command they make.
@@ -922,7 +969,7 @@ fn run_part(app: &App, cx: &Cx, width: f32, tool: &Tool) -> El<App> {
     }
 
     ui::part("tools-run")
-        .title("Run")
+        .title(cx.text("tools.run.title"))
         .body([form_col, run_bar(cx, st, tool)])
         .build(t)
 }
@@ -945,22 +992,27 @@ fn run_bar(cx: &Cx, st: &State, tool: &Tool) -> El<App> {
     let ready = !cmd.trim().is_empty() && refused.is_none();
     let shown = command::visible(&cmd);
     let gate = st.run.gate.as_ref().filter(|_| ready).map(|d| {
-        let (words, color) = super::gate_words(t, d);
+        let (words, color) = super::gate_words(cx, d);
         role::label(t, words)
             .key("tools-cmd-gate")
             .color(color)
             .shrink(0.0)
     });
-    let preview = ui::field(cx, "tools-cmd-preview", "Command to paste", shown.as_str())
-        .placeholder("Fill in the options")
-        .on_change(|app: &mut App, _, v| {
-            app.tools.run.custom = Some(v);
-            edited(app);
-        })
-        .build(cx)
-        .w(0.0)
-        .grow(1.0)
-        .min_w(0.0);
+    let preview = ui::field(
+        cx,
+        "tools-cmd-preview",
+        cx.text("tools.run.preview"),
+        shown.as_str(),
+    )
+    .placeholder(cx.text("tools.run.fill_options"))
+    .on_change(|app: &mut App, _, v| {
+        app.tools.run.custom = Some(v);
+        edited(app);
+    })
+    .build(cx)
+    .w(0.0)
+    .grow(1.0)
+    .min_w(0.0);
     let (copy_cmd, run_cmd) = (cmd.clone(), cmd);
     let mut bar = col()
         .key("tools-run-bar")
@@ -992,21 +1044,26 @@ fn run_bar(cx: &Cx, st: &State, tool: &Tool) -> El<App> {
             .align(Align::Center)
             .child(weft::el().grow(1.0))
             .child(
-                ui::button(cx, "tools-copy", "Copy", Kind::Ghost)
+                ui::button(cx, "tools-copy", cx.text("ui.copy"), Kind::Ghost)
                     .icon(Builtin::Copy)
                     .disabled(!ready)
                     .on_press(move |app: &mut App, act| {
                         act.copy(copy_cmd.clone());
-                        app.toast(Tone::Neutral, "Copied the command.");
+                        app.toast(Tone::Neutral, app.text("tools.run.copied"));
                     })
                     .build(cx),
             )
             .child(
-                ui::button(cx, "tools-run-terminal", "Run in terminal", Kind::Primary)
-                    .icon(Builtin::SquareTerminal)
-                    .disabled(!ready || missing)
-                    .on_press(move |app: &mut App, act| run_in_terminal(app, act, &run_cmd))
-                    .build(cx),
+                ui::button(
+                    cx,
+                    "tools-run-terminal",
+                    cx.text("tools.run.in_terminal"),
+                    Kind::Primary,
+                )
+                .icon(Builtin::SquareTerminal)
+                .disabled(!ready || missing)
+                .on_press(move |app: &mut App, act| run_in_terminal(app, act, &run_cmd))
+                .build(cx),
             ),
     )
 }
@@ -1038,12 +1095,16 @@ fn run_in_terminal(app: &mut App, act: &mut weft::Act, cmd: &str) {
             Ok((cmd, decision)) => {
                 app.tools.run.gate = Some(decision.clone());
                 if let PolicyDecision::Deny { reason } = decision {
-                    app.toast(Tone::Danger, format!("Command blocked by gate: {reason}"));
+                    let words = app.format("tools.run.gate_blocked", &[("reason", &reason)]);
+                    app.toast(Tone::Danger, words);
                     return;
                 }
                 terminal::paste_command(app, act, &cmd);
             }
-            Err(err) => app.toast(Tone::Danger, format!("The gate did not answer: {err}")),
+            Err(err) => {
+                let words = app.format("tools.run.gate_silent", &[("error", &err)]);
+                app.toast(Tone::Danger, words);
+            }
         },
     );
 }
@@ -1056,7 +1117,7 @@ mod tests {
     use crate::panes::tools::resolve_registry_path;
 
     fn state() -> State {
-        let loaded = load_tools(resolve_registry_path().as_deref());
+        let loaded = load_tools(resolve_registry_path().as_deref(), &crate::i18n::words());
         assert!(!loaded.tools.is_empty(), "the repo's registry loads");
         State {
             suites: loaded.suites,

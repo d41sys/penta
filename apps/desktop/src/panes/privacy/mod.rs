@@ -41,7 +41,12 @@ use crate::host::now_ms;
 use crate::panes::editor;
 use ui::{self};
 
-const TAB_LABELS: [&str; 4] = ["Inventory", "PII in traffic", "Requests", "Exports"];
+const TAB_KEYS: [&str; 4] = [
+    "privacy.tab.inventory",
+    "privacy.tab.traffic",
+    "privacy.tab.requests",
+    "privacy.tab.exports",
+];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Tab {
@@ -161,12 +166,7 @@ fn clear_demo(app: &mut App) {
 
 /// The quiet line that says the pane shows demo data; the way out is in the header's More.
 fn demo_line(cx: &Cx) -> El<App> {
-    ui::tool::note(
-        cx,
-        "privacy-demo",
-        "Demo data. None of it comes from your traffic, and none of it is saved.",
-        None,
-    )
+    ui::tool::note(cx, "privacy-demo", cx.text("privacy.demo_note"), None)
 }
 
 // ---- Loading ------------------------------------------------------------------------------
@@ -194,7 +194,12 @@ fn load(app: &mut App) {
 
 /// The header's sub-tabs (`panes::subtabs`).
 pub fn subtabs(app: &App) -> Vec<ui::SubTab> {
-    let mut tabs = super::sections("privacy-tabs", TAB_LABELS, app.privacy.tab.index());
+    let labels = TAB_KEYS.map(|key| app.text(key));
+    let mut tabs = super::sections(
+        "privacy-tabs",
+        labels.iter().map(String::as_str),
+        app.privacy.tab.index(),
+    );
     let open = app
         .privacy
         .saved
@@ -223,12 +228,12 @@ pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     let mut tools = match st.tab {
         Tab::Inventory => inventory::header_tools(app, cx, tools),
         Tab::Traffic => traffic::header_tools(app, cx, tools),
-        Tab::Requests => requests::header_tools(app, tools),
+        Tab::Requests => requests::header_tools(app, cx, tools),
         Tab::Exports => exports::header_tools(app, cx, tools),
     };
     if st.demo {
         tools = tools.more(
-            MenuOption::new("Clear demo data")
+            MenuOption::new(cx.text("privacy.clear_demo"))
                 .icon(Builtin::Trash)
                 .on_press(|app: &mut App, _| clear_demo(app)),
         );
@@ -259,7 +264,7 @@ fn view_switch(
     } else {
         ui::Size::Regular
     };
-    let seg = ui::segmented(key, "What to show", labels)
+    let seg = ui::segmented(key, cx.text("privacy.what_to_show"), labels)
         .chrome()
         .selected(Some(usize::from(second)))
         .on_select(move |app: &mut App, _, i| {
@@ -295,7 +300,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         },
         Ready::Failed(e) => ui::error_state(cx, "privacy-load", e, |app: &mut App, _| load(app)),
         Ready::No | Ready::Loading => {
-            ui::loading_state(cx, "privacy-loading", "Reading the privacy records…")
+            ui::loading_state(cx, "privacy-loading", cx.text("privacy.reading"))
         }
     };
     col()

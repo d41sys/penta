@@ -13,17 +13,19 @@ pub(super) fn curl_dialog(command: &str, cx: &Cx) -> Vec<El<App>> {
     let command_field = form::field(
         cx,
         "repeater-curl-command-field",
-        "cURL command",
-        ui::text_area("repeater-curl-command", "cURL command", command.to_string())
-            .placeholder(
-                "curl 'https://example.com/api' -H 'Accept: application/json' --data-raw '…'",
-            )
-            .mono()
-            .min_height(tk.control_h * 5.0)
-            .on_change(|s: &mut App, _, v| s.repeater.curl = Some(v))
-            .build(cx),
+        cx.text("repeater.curl.command"),
+        ui::text_area(
+            "repeater-curl-command",
+            cx.text("repeater.curl.command"),
+            command.to_string(),
+        )
+        .placeholder("curl 'https://example.com/api' -H 'Accept: application/json' --data-raw '…'")
+        .mono()
+        .min_height(tk.control_h * 5.0)
+        .on_change(|s: &mut App, _, v| s.repeater.curl = Some(v))
+        .build(cx),
     );
-    let mut dialog = ui::dialog("repeater-curl", "New tab from cURL")
+    let mut dialog = ui::dialog("repeater-curl", cx.text("repeater.curl.title"))
         .field(command_field)
         .focus("repeater-curl-command:area")
         .on_dismiss(|s: &mut App, _| s.repeater.curl = None);
@@ -32,7 +34,7 @@ pub(super) fn curl_dialog(command: &str, cx: &Cx) -> Vec<El<App>> {
         Some(Err(e)) => {
             let mut why: Vec<char> = e.chars().collect();
             if let Some(first) = why.first_mut() {
-                *first = first.to_ascii_uppercase();
+                *first = first.to_uppercase().next().unwrap_or(*first);
             }
             let mut why: String = why.into_iter().collect();
             if !why.ends_with('.') {
@@ -52,12 +54,14 @@ pub(super) fn curl_dialog(command: &str, cx: &Cx) -> Vec<El<App>> {
                 );
             }
             let req = &import.request;
-            let summary = format!(
-                "{} {}, {} headers, {}-byte body",
-                req.method,
-                req.url,
-                req.headers.len(),
-                req.body.len()
+            let summary = cx.format(
+                "repeater.curl.summary",
+                &[
+                    ("method", &req.method),
+                    ("url", &req.url),
+                    ("headers", &req.headers.len()),
+                    ("bytes", &req.body.len()),
+                ],
             );
             dialog = dialog.field(
                 ui::text::data_muted(t, summary.clone())
@@ -71,7 +75,9 @@ pub(super) fn curl_dialog(command: &str, cx: &Cx) -> Vec<El<App>> {
         None => {}
     }
     dialog
-        .primary("Open in Repeater", |s: &mut App, _| import_curl(s))
+        .primary(cx.text("repeater.curl.open"), |s: &mut App, _| {
+            import_curl(s)
+        })
         .primary_enabled(ok)
         .build(cx)
 }

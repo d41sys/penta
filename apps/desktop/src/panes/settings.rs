@@ -52,6 +52,99 @@ use crate::shell::icons;
 use settings_ui::page::{self, Group};
 use ui::{self, FadeScroll, Kind, Size, Tokens, space, text};
 
+/// A word another crate's enum says for one of its choices, in the window's language. A name
+/// that stays English in every language (a tool, a product) is its own.
+pub(super) fn word<'a>(cx: &'a Cx, english: &'a str) -> &'a str {
+    let key = match english {
+        "Right" => "settings.word.right",
+        "Below" => "settings.word.below",
+        "New tab" => "settings.word.new_tab",
+        "Auto" => "settings.word.auto",
+        "Separated" => "settings.word.separated",
+        "Minimal" => "settings.word.minimal",
+        "Flush" => "settings.word.flush",
+        "Workspace folder" => "settings.word.workspace_folder",
+        "Git branch" => "settings.word.git_branch",
+        "Memory usage" => "settings.word.memory_usage",
+        "Proxy state" => "settings.word.proxy_state",
+        "Active host" => "settings.word.active_host",
+        "Session name" => "settings.word.session_name",
+        "Frame stats" => "settings.word.frame_stats",
+        "Log alerts" => "settings.word.log_alerts",
+        "Display" => "settings.word.display",
+        "Errors" => "settings.word.errors",
+        "Warnings" => "settings.word.warnings",
+        "Info" => "settings.word.info",
+        "Block" => "settings.word.block",
+        "Bar" => "settings.word.bar",
+        "Underline" => "settings.word.underline",
+        "None" => "settings.word.none",
+        "Light" => "settings.word.light",
+        "Dark" => "settings.word.dark",
+        "Reduced" => "settings.word.reduced",
+        "Contrast" => "settings.word.contrast",
+        "Switch" => "settings.word.switch",
+        "Move here" => "settings.word.move_here",
+        "Ask" => "settings.word.ask",
+        "Allow" => "settings.word.allow",
+        "Deny" => "settings.word.deny",
+        "Split" => "settings.word.split",
+        "Replace" => "settings.word.replace",
+        "Local" => "settings.word.local",
+        "Remote" => "settings.word.remote",
+        "Disconnected" => "settings.word.disconnected",
+        "Connecting" => "settings.word.connecting",
+        "Connected" => "settings.word.connected",
+        "Reconnecting" => "settings.word.reconnecting",
+        "Failed" => "settings.word.failed",
+        "Default" => "settings.word.default",
+        "Prefix" => "settings.word.prefix",
+        "Off" => "settings.word.off",
+        "Left" => "settings.word.left",
+        "Both" => "settings.word.both",
+        "Passwords" => "settings.word.passwords",
+        "Always" => "settings.word.always",
+        "Global" => "settings.word.global",
+        "Editor" => "settings.word.editor",
+        "Reverse" => "settings.word.reverse",
+        "Find" => "settings.word.find",
+        "Modal" => "settings.word.modal",
+        "Window and palette" => "settings.word.window_and_palette",
+        "Tabs and splits" => "settings.word.tabs_and_splits",
+        "Proxy and web" => "settings.word.proxy_and_web",
+        "Reverse engineering" => "settings.word.reverse_engineering",
+        "Scrollback and find" => "settings.word.scrollback_and_find",
+        "Command palette" => "settings.word.command_palette",
+        "Command palette (outside text)" => "settings.word.command_palette_outside_text",
+        "Settings" => "settings.word.settings",
+        "Switch workspace" => "settings.word.switch_workspace",
+        "Show or hide files" => "settings.word.show_or_hide_files",
+        "Filter files" => "settings.word.filter_files",
+        "Quit Penta" => "settings.word.quit_penta",
+        "Close pane" => "settings.word.close_pane",
+        "Move pane left" => "settings.word.move_pane_left",
+        "Move pane right" => "settings.word.move_pane_right",
+        "Move pane up" => "settings.word.move_pane_up",
+        "Move pane down" => "settings.word.move_pane_down",
+        "Balance splits" => "settings.word.balance_splits",
+        "Forward held request" => "settings.word.forward_held_request",
+        "Drop held request" => "settings.word.drop_held_request",
+        "Findings" => "settings.word.findings",
+        "Attack graph" => "settings.word.attack_graph",
+        "Tools" => "settings.word.tools",
+        "Notes" => "settings.word.notes",
+        "Find and replace" => "settings.word.find_and_replace",
+        "Input" => "settings.word.input",
+        "Animation" => "settings.word.animation",
+        "Tick" => "settings.word.tick",
+        "Wake" => "settings.word.wake",
+        "Other" => "settings.word.other",
+        "OpenAI-compatible" => "settings.word.openai_compatible",
+        _ => return english,
+    };
+    cx.text(key)
+}
+
 /// Whether structured app logs are also appended to the workspace log file.
 pub fn logs_write_to_file(app: &App) -> bool {
     app.scope.logs.prefs.write_to_file
@@ -1569,6 +1662,8 @@ mod tests {
             (s::RECORD_LABEL, s::RECORD_HELP),
             (s::RULES_LABEL, s::RULES_HELP),
         ];
+        let words = crate::i18n::catalogs().unwrap().strings_for(&["en"]);
+        let shared = shared.map(|(label, help)| (words.get(label), words.get(help)));
         let (_dir, mut rt) = window((1512.0, 949.0));
         open_on(&mut rt, Section::Scope);
         let settings = drawn_text(&mut rt);

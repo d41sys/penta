@@ -352,7 +352,10 @@ pub fn send_tabs(app: &mut App, ids: Vec<String>, mode: GroupSendMode) {
             let outcomes = match result {
                 Ok(outcomes) => outcomes,
                 Err(e) => {
-                    app.toast(Tone::Danger, format!("Group send failed: {e}"));
+                    app.toast(
+                        Tone::Danger,
+                        app.format("repeater.group.send_failed", &[("error", &e)]),
+                    );
                     return;
                 }
             };

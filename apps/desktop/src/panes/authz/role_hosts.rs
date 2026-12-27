@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use proxy::authz::roles::parse_binding;
 use weft::{Cx, El, col};
 
-use crate::App;
+use crate::{App, i18n};
 use ui::{self, form, space};
 
 pub(super) fn format(role_hosts: &BTreeMap<String, Vec<String>>) -> String {
@@ -22,11 +22,14 @@ pub(super) fn parse(text: &str) -> Result<BTreeMap<String, Vec<String>>, String>
     let mut out = BTreeMap::new();
     for line in super::parse_lines(text) {
         let Some((role, hosts)) = line.split_once(':') else {
-            return Err(format!("\"{line}\" is not a role: host line."));
+            return Err(i18n::format(
+                "authz.role_hosts.not_a_line",
+                &[("line", &line)],
+            ));
         };
         let role = role.trim();
         if role.is_empty() {
-            return Err(format!("\"{line}\" names no role."));
+            return Err(i18n::format("authz.role_hosts.no_role", &[("line", &line)]));
         }
         let hosts = super::parse_hosts(hosts);
         for host in &hosts {
@@ -42,7 +45,7 @@ pub(super) fn parse(text: &str) -> Result<BTreeMap<String, Vec<String>>, String>
 pub(super) fn section(app: &App, cx: &Cx, problem: Option<&str>) -> El<App> {
     let field = ui::text_area(
         "authz-role-hosts",
-        "Role hosts",
+        cx.text("authz.role_hosts.title"),
         &app.authz.form.role_hosts_text,
     )
     .placeholder("alice: app.example.test, http://127.0.0.1:3000")
@@ -52,10 +55,7 @@ pub(super) fn section(app: &App, cx: &Cx, problem: Option<&str>) -> El<App> {
     let help = ui::info(
         cx,
         "authz-role-hosts-help",
-        "An agent can use a role only on the hosts listed for it. One role per line. A host \
-         without http:// is HTTPS only, and without a port means port 443 (80 for http://): \
-         another port is another service. A role goes only over a certificate that checks out; \
-         write https+insecure://host for a host whose certificate is meant to be wrong.",
+        cx.text("authz.role_hosts.help"),
     );
     let mut rows = col().w_full().gap(space::XS).child(field);
     if let Some(problem) = problem {
@@ -64,8 +64,13 @@ pub(super) fn section(app: &App, cx: &Cx, problem: Option<&str>) -> El<App> {
     form::group(
         cx,
         "authz-role-hosts-section",
-        "Role hosts",
+        cx.text("authz.role_hosts.title"),
         Some(help),
-        [form::field(cx, "authz-role-hosts-row", "Role: hosts", rows)],
+        [form::field(
+            cx,
+            "authz-role-hosts-row",
+            cx.text("authz.role_hosts.row"),
+            rows,
+        )],
     )
 }

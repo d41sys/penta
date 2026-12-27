@@ -13,7 +13,7 @@ use proxy::TlsAssessment;
 use weft::kit::{MenuOption, Tone};
 use weft::{Cx, El, col, row};
 use workflow::crypto_inventory::{
-    AssetSource, Collected, CryptoAsset, build_cbom, collect, validate_cbom,
+    AssetKind, AssetSource, Collected, CryptoAsset, build_cbom, collect, validate_cbom,
 };
 
 use super::table::{Grid, grid};
@@ -143,6 +143,44 @@ fn load_demo(app: &mut App) {
     st.relist();
 }
 
+fn kind_key(kind: AssetKind) -> &'static str {
+    match kind {
+        AssetKind::Protocol => "blue_crypto.inv.kind_protocol",
+        AssetKind::Algorithm => "blue_crypto.inv.kind_algorithm",
+        AssetKind::Certificate => "blue_crypto.inv.kind_certificate",
+        AssetKind::Cookie => "blue_crypto.inv.kind_cookie",
+    }
+}
+
+fn source_word(cx: &Cx, source: &AssetSource) -> String {
+    match source {
+        AssetSource::Tls { target } => format!("TLS {target}"),
+        AssetSource::Traffic { host, traffic_id } => cx.format(
+            "blue_crypto.inv.source_traffic",
+            &[("id", traffic_id), ("host", host)],
+        ),
+        AssetSource::Code { finding_id } => {
+            cx.format("blue_crypto.inv.source_finding", &[("id", finding_id)])
+        }
+    }
+}
+
+/// The name of a fact the CBOM carries, as the detail says it.
+fn prop_name(cx: &Cx, key: &str) -> String {
+    let said = match key {
+        "suites" => "blue_crypto.inv.prop_suites",
+        "subject" => "blue_crypto.inv.prop_subject",
+        "issuer" => "blue_crypto.inv.prop_issuer",
+        "not_before" => "blue_crypto.inv.prop_not_before",
+        "not_after" => "blue_crypto.inv.prop_not_after",
+        "version" => "blue_crypto.inv.prop_version",
+        "signature_algorithm" => "blue_crypto.inv.prop_signature_algorithm",
+        "key_algorithm" => "blue_crypto.inv.prop_key_algorithm",
+        other => return ui::text::capitalize(other),
+    };
+    cx.text(said).to_string()
+}
+
 /// Chooses the row at place `at` of the listing.
 fn choose_at(app: &mut App, at: usize) {
     let place = app
@@ -164,9 +202,13 @@ fn row_of(app: &App, cx: &Cx, at: usize) -> El<App> {
     let Some((a, _)) = st.rows().get(place) else {
         return col();
     };
-    let weak = if a.weak.is_some() { "weak" } else { "not weak" };
+    let weak = cx.text(if a.weak.is_some() {
+        "blue_crypto.inv.weak_word"
+    } else {
+        "blue_crypto.inv.not_weak"
+    });
     ui::rail_row(format!("blue-crypto-inv-row-{at}"), a.name.clone())
-        .detail(format!("{}, {weak}", a.kind.label()))
+        .detail(format!("{}, {weak}", cx.text(kind_key(a.kind))))
         .selected(st.chosen == Some(place))
         .on_press(move |app: &mut App, _| choose_at(app, at))
         .build(cx)
@@ -184,8 +226,8 @@ fn list_part(app: &App, cx: &Cx, built: &Built) -> El<App> {
         ui::empty_state(
             cx,
             "blue-crypto-inv-none",
-            "No weak assets",
-            Some("Show all to see what was found."),
+            cx.text("blue_crypto.inv.no_weak"),
+            Some(cx.text("blue_crypto.inv.show_all")),
             None,
         )
     } else {
@@ -194,7 +236,7 @@ fn list_part(app: &App, cx: &Cx, built: &Built) -> El<App> {
             Grid {
                 key: "blue-crypto-inv-grid",
                 row_key: "blue-crypto-inv-row-",
-                label: "Cryptographic assets",
+                label: cx.text("blue_crypto.inv.assets"),
                 on: ui::Surface::Rail,
                 count,
                 columns: 1,
@@ -206,14 +248,26 @@ fn list_part(app: &App, cx: &Cx, built: &Built) -> El<App> {
         )
     };
     let weak = built.rows.iter().filter(|r| r.0.weak.is_some()).count();
-    let mut words = format!(
-        "{}, {} weak, from {}",
-        ui::count_label(built.rows.len(), "asset", "assets"),
-        weak,
-        ui::count_label(built.exchanges, "exchange", "exchanges"),
+    let assets = cx.plural(
+        "blue_crypto.inv.asset_count",
+        built.rows.len() as f64,
+        &[("count", &built.rows.len())],
+    );
+    let exchanges = cx.plural(
+        "blue_crypto.inv.exchange_count",
+        built.exchanges as f64,
+        &[("count", &built.exchanges)],
+    );
+    let mut words = cx.format(
+        "blue_crypto.inv.summary",
+        &[
+            ("assets", &assets),
+            ("weak", &weak),
+            ("exchanges", &exchanges),
+        ],
     );
     if st.demo {
-        words.push_str(". Demo data is not saved as a CBOM");
+        words.push_str(cx.text("blue_crypto.inv.demo_not_saved"));
     }
     col()
         .key("blue-crypto-inv")
@@ -235,11 +289,11 @@ fn detail_part(app: &App, cx: &Cx, built: &Built) -> El<App> {
     let st = &app.blue_crypto.inventory;
     let Some((a, n)) = st.chosen.and_then(|c| built.rows.get(c)) else {
         return ui::part("blue-crypto-inv-detail")
-            .title("Detail")
+            .title(cx.text("blue_crypto.detail"))
             .body([ui::empty_state(
                 cx,
                 "blue-crypto-inv-detail-empty",
-                "Choose a row",
+                cx.text("blue_crypto.inv.choose_row"),
                 None,
                 None,
             )])
@@ -247,20 +301,25 @@ fn detail_part(app: &App, cx: &Cx, built: &Built) -> El<App> {
     };
     // The asset's name leads, with its kind and whether it is weak; the facts follow it.
     let mut lead = vec![
-        ui::tag(cx, a.kind.label().to_string(), Tone::Neutral),
+        ui::tag(cx, cx.text(kind_key(a.kind)).to_string(), Tone::Neutral),
         ui::text::body_strong(t, a.name.clone())
             .max_lines(1)
             .min_w(0.0)
             .tooltip(a.name.clone()),
     ];
     if a.weak.is_some() {
-        lead.push(ui::tag(cx, "Weak", Tone::Danger));
+        lead.push(ui::tag(cx, cx.text("blue_crypto.inv.weak"), Tone::Danger));
     }
     let actions = match a.source {
         AssetSource::Traffic { traffic_id, .. } => vec![
-            ui::button(cx, "blue-crypto-inv-open", "Open exchange", Kind::Quiet)
-                .on_press(move |app: &mut App, act| open_exchange(app, act, traffic_id))
-                .build(cx),
+            ui::button(
+                cx,
+                "blue-crypto-inv-open",
+                cx.text("blue_crypto.inv.open_exchange"),
+                Kind::Quiet,
+            )
+            .on_press(move |app: &mut App, act| open_exchange(app, act, traffic_id))
+            .build(cx),
         ],
         _ => Vec::new(),
     };
@@ -268,18 +327,30 @@ fn detail_part(app: &App, cx: &Cx, built: &Built) -> El<App> {
         .key("blue-crypto-inv-facts")
         .w_full()
         .gap(space::XS)
-        .child(ui::form::fact(t, "Source", a.source.label()))
-        .child(ui::form::fact(t, "Where", a.detail.clone()))
         .child(ui::form::fact(
             t,
-            "Seen",
-            ui::count_label(*n as usize, "time", "times"),
+            cx.text("blue_crypto.inv.source"),
+            source_word(cx, &a.source),
+        ))
+        .child(ui::form::fact(
+            t,
+            cx.text("blue_crypto.inv.where"),
+            a.detail.clone(),
+        ))
+        .child(ui::form::fact(
+            t,
+            cx.text("blue_crypto.inv.seen"),
+            cx.plural("blue_crypto.inv.times", f64::from(*n), &[("count", n)]),
         ));
     for (k, v) in &a.props {
-        facts = facts.child(ui::form::fact(t, &ui::text::capitalize(k), v.clone()));
+        facts = facts.child(ui::form::fact(t, &prop_name(cx, k), v.clone()));
     }
     if let Some(w) = &a.weak {
-        facts = facts.child(ui::form::fact(t, "Weak", w.clone()));
+        facts = facts.child(ui::form::fact(
+            t,
+            cx.text("blue_crypto.inv.weak"),
+            w.clone(),
+        ));
     }
     let body = col()
         .w_full()
@@ -293,7 +364,7 @@ fn detail_part(app: &App, cx: &Cx, built: &Built) -> El<App> {
                 .child(facts),
         );
     ui::part("blue-crypto-inv-detail")
-        .title("Detail")
+        .title(cx.text("blue_crypto.detail"))
         .body([body])
         .build(t)
 }
@@ -307,18 +378,20 @@ pub(super) fn open_exchange(app: &mut App, act: &mut weft::Act, id: i64) {
 // ---- CBOM ---------------------------------------------------------------------------------
 
 /// The CBOM of every row, as pretty JSON, and whether it passes [`validate_cbom`].
-pub(super) fn cbom_json(rows: &[Row]) -> Result<String, String> {
+/// `invalid` says a CBOM that did not validate; it takes `{error}`.
+pub(super) fn cbom_json(rows: &[Row], invalid: &str) -> Result<String, String> {
     let assets: Vec<CryptoAsset> = rows.iter().map(|r| r.0.clone()).collect();
     let cbom = build_cbom(&assets, crate::host::now_ms() / 1000);
-    validate_cbom(&cbom).map_err(|e| format!("The CBOM did not validate: {}", e.join("; ")))?;
+    validate_cbom(&cbom).map_err(|e| invalid.replace("{error}", &e.join("; ")))?;
     serde_json::to_string_pretty(&cbom).map_err(|e| e.to_string())
 }
 
 fn copy_cbom(app: &mut App, act: &mut weft::Act) {
-    match cbom_json(app.blue_crypto.inventory.rows()) {
+    let invalid = app.text("blue_crypto.inv.invalid");
+    match cbom_json(app.blue_crypto.inventory.rows(), &invalid) {
         Ok(json) => {
             act.copy(json);
-            app.toast(Tone::Success, "Copied the CycloneDX 1.6 CBOM.");
+            app.toast(Tone::Success, app.text("blue_crypto.inv.copied"));
         }
         Err(e) => app.toast(Tone::Danger, e),
     }
@@ -328,7 +401,8 @@ fn save_cbom(app: &mut App) {
     let Some(host) = app.host.clone() else {
         return;
     };
-    let json = match cbom_json(app.blue_crypto.inventory.rows()) {
+    let invalid = app.text("blue_crypto.inv.invalid");
+    let json = match cbom_json(app.blue_crypto.inventory.rows(), &invalid) {
         Ok(j) => j,
         Err(e) => {
             app.toast(Tone::Danger, e);
@@ -339,8 +413,14 @@ fn save_cbom(app: &mut App) {
     app.spawn(
         host.findings_save_report(name, json),
         |app, _, result| match result {
-            Ok(path) => app.toast(Tone::Success, format!("Saved the CBOM to {path}")),
-            Err(e) => app.toast(Tone::Danger, format!("Save failed: {e}")),
+            Ok(path) => app.toast(
+                Tone::Success,
+                app.format("blue_crypto.inv.saved", &[("path", &path)]),
+            ),
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format("blue_crypto.save_failed", &[("error", &e)]),
+            ),
         },
     );
 }
@@ -355,27 +435,39 @@ pub(super) fn header_tools(
 ) -> ui::HeaderTools<App> {
     let t = cx.theme();
     let st = &app.blue_crypto.inventory;
-    tools = tools.more(MenuOption::new("Refresh").on_press(|app: &mut App, _| refresh(app)));
+    tools = tools
+        .more(MenuOption::new(cx.text("ui.refresh")).on_press(|app: &mut App, _| refresh(app)));
     if st.rows().is_empty() {
         return tools;
     }
-    let labels = ["All", "Weak only"];
-    let seg = ui::segmented("blue-crypto-inv-show", "Which assets to list", labels)
-        .selected(Some(usize::from(st.show == Show::Weak)))
-        .on_select(|app: &mut App, _, i| {
-            let st = &mut app.blue_crypto.inventory;
-            st.show = if i == 1 { Show::Weak } else { Show::All };
-            st.relist();
-        })
-        .chrome()
-        .build(cx);
+    let labels = [cx.text("ui.all"), cx.text("blue_crypto.inv.weak_only")];
+    let seg = ui::segmented(
+        "blue-crypto-inv-show",
+        cx.text("blue_crypto.inv.which"),
+        labels,
+    )
+    .selected(Some(usize::from(st.show == Show::Weak)))
+    .on_select(|app: &mut App, _, i| {
+        let st = &mut app.blue_crypto.inventory;
+        st.show = if i == 1 { Show::Weak } else { Show::All };
+        st.relist();
+    })
+    .chrome()
+    .build(cx);
     let seg_w = ui::control_w(t, labels[0], false) + ui::control_w(t, labels[1], false) + 8.0;
     tools
         .control(seg, seg_w)
-        .more(MenuOption::new("Copy CBOM").on_press(|app: &mut App, act| copy_cbom(app, act)))
+        .more(
+            MenuOption::new(cx.text("blue_crypto.inv.copy_cbom"))
+                .on_press(|app: &mut App, act| copy_cbom(app, act)),
+        )
         .primary(
             "blue-crypto-inv-save",
-            if st.busy { "Reading" } else { "Save CBOM" },
+            cx.text(if st.busy {
+                "blue_crypto.inv.reading"
+            } else {
+                "blue_crypto.inv.save_cbom"
+            }),
             None,
             st.busy || st.demo,
             |app, _| save_cbom(app),
@@ -395,25 +487,39 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
     }
     let Some(built) = st.built.clone() else {
         return out.child(if st.busy {
-            ui::loading_state(cx, "blue-crypto-inv-loading", "Reading the workspace")
+            ui::loading_state(
+                cx,
+                "blue-crypto-inv-loading",
+                cx.text("blue_crypto.inv.reading_workspace"),
+            )
         } else {
             ui::empty_state(
                 cx,
                 "blue-crypto-inv-empty",
-                "No cryptography seen yet",
-                Some("The inventory is built from TLS assessments, captured traffic and code review findings. Assess a server in the TLS tab or capture some traffic."),
+                cx.text("blue_crypto.inv.empty_title"),
+                Some(cx.text("blue_crypto.inv.empty_help")),
                 Some(
                     row()
                         .gap(space::SM)
                         .child(
-                            ui::button(cx, "blue-crypto-inv-read", "Read the workspace", Kind::Primary)
-                                .on_press(|app: &mut App, _| refresh(app))
-                                .build(cx),
+                            ui::button(
+                                cx,
+                                "blue-crypto-inv-read",
+                                cx.text("blue_crypto.inv.read"),
+                                Kind::Primary,
+                            )
+                            .on_press(|app: &mut App, _| refresh(app))
+                            .build(cx),
                         )
                         .child(
-                            ui::button(cx, "blue-crypto-inv-demo", "Load demo data", Kind::Quiet)
-                                .on_press(|app: &mut App, _| load_demo(app))
-                                .build(cx),
+                            ui::button(
+                                cx,
+                                "blue-crypto-inv-demo",
+                                cx.text("blue_crypto.load_demo"),
+                                Kind::Quiet,
+                            )
+                            .on_press(|app: &mut App, _| load_demo(app))
+                            .build(cx),
                         ),
                 ),
             )
@@ -423,12 +529,17 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
         return out.child(ui::empty_state(
             cx,
             "blue-crypto-inv-none",
-            "No cryptography seen yet",
-            Some("Nothing in the TLS assessments, the newest captured exchanges or the code review findings names an algorithm, certificate or cookie. Assess a server in the TLS tab, or capture traffic."),
+            cx.text("blue_crypto.inv.empty_title"),
+            Some(cx.text("blue_crypto.inv.nothing_named")),
             Some(
-                ui::button(cx, "blue-crypto-inv-demo", "Load demo data", Kind::Quiet)
-                    .on_press(|app: &mut App, _| load_demo(app))
-                    .build(cx),
+                ui::button(
+                    cx,
+                    "blue-crypto-inv-demo",
+                    cx.text("blue_crypto.load_demo"),
+                    Kind::Quiet,
+                )
+                .on_press(|app: &mut App, _| load_demo(app))
+                .build(cx),
             ),
         ));
     }
@@ -438,7 +549,7 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
 fn inventory_body(app: &App, cx: &Cx, built: &Built) -> El<App> {
     let split = ui::master_detail(
         "blue-crypto-inv-split",
-        "Resize the assets and the detail",
+        cx.text("blue_crypto.inv.resize"),
         &app.blue_crypto.inventory.split,
         app.body_box(cx, Pane::BlueCrypto),
     );

@@ -76,25 +76,26 @@ pub const GROUPS: [(&str, &[Conversion]); 4] = [
 ];
 
 impl Conversion {
-    pub const fn label(self) -> &'static str {
+    /// The catalog key of the conversion's name.
+    pub const fn key(self) -> &'static str {
         match self {
-            Self::UrlDecode => "URL-decode",
-            Self::UrlEncodeKey => "URL-encode key characters",
-            Self::UrlEncodeKeyUnicode => "URL-encode key characters (Unicode)",
-            Self::UrlEncodeAll => "URL-encode all characters",
-            Self::UrlEncodeAllUnicode => "URL-encode all characters (Unicode)",
-            Self::HtmlDecode => "HTML-decode",
-            Self::HtmlEncodeKey => "HTML-encode key characters",
-            Self::HtmlEncodeNumeric => "HTML-encode all characters (numeric)",
-            Self::HtmlEncodeHex => "HTML-encode all characters (hex)",
-            Self::Base64Decode => "Base64-decode",
-            Self::Base64Encode => "Base64-encode",
-            Self::Base64UrlDecode => "Base64URL-decode",
-            Self::Base64UrlEncode => "Base64URL-encode",
-            Self::JavaScript => "String in JavaScript",
-            Self::MsSql => "String in Microsoft SQL Server",
-            Self::Oracle => "String in Oracle",
-            Self::MySql => "String in MySQL",
+            Self::UrlDecode => "editor.convert.url_decode",
+            Self::UrlEncodeKey => "editor.convert.url_encode_key",
+            Self::UrlEncodeKeyUnicode => "editor.convert.url_encode_key_unicode",
+            Self::UrlEncodeAll => "editor.convert.url_encode_all",
+            Self::UrlEncodeAllUnicode => "editor.convert.url_encode_all_unicode",
+            Self::HtmlDecode => "editor.convert.html_decode",
+            Self::HtmlEncodeKey => "editor.convert.html_encode_key",
+            Self::HtmlEncodeNumeric => "editor.convert.html_encode_numeric",
+            Self::HtmlEncodeHex => "editor.convert.html_encode_hex",
+            Self::Base64Decode => "editor.convert.base64_decode",
+            Self::Base64Encode => "editor.convert.base64_encode",
+            Self::Base64UrlDecode => "editor.convert.base64_url_decode",
+            Self::Base64UrlEncode => "editor.convert.base64_url_encode",
+            Self::JavaScript => "editor.convert.java_script",
+            Self::MsSql => "editor.convert.ms_sql",
+            Self::Oracle => "editor.convert.oracle",
+            Self::MySql => "editor.convert.my_sql",
         }
     }
 
@@ -172,7 +173,7 @@ pub fn url_decode(text: &str) -> Result<String, String> {
                     j += 6;
                 }
                 let unit = String::from_utf16(&units)
-                    .map_err(|_| "A %u escape is half of a character.".to_string())?;
+                    .map_err(|_| crate::i18n::text("editor.convert.half_character"))?;
                 bytes.extend(unit.as_bytes());
                 i = j;
                 continue;
@@ -189,7 +190,7 @@ pub fn url_decode(text: &str) -> Result<String, String> {
         bytes.push(b[i]);
         i += 1;
     }
-    String::from_utf8(bytes).map_err(|_| "The decoded bytes are not UTF-8 text.".to_string())
+    String::from_utf8(bytes).map_err(|_| crate::i18n::text("editor.convert.not_utf8"))
 }
 
 fn keeps(c: char, key_only: bool) -> bool {
@@ -296,8 +297,9 @@ fn base64(text: &str, step: DecoderStep) -> Result<String, String> {
     if let Some(err) = done.steps.iter().find_map(|s| s.error.clone()) {
         return Err(err);
     }
-    String::from_utf8(done.final_output.0)
-        .map_err(|e| format!("Decodes to {} bytes that are not text", e.as_bytes().len()))
+    String::from_utf8(done.final_output.0).map_err(|e| {
+        crate::i18n::format("editor.convert.not_text", &[("bytes", &e.as_bytes().len())])
+    })
 }
 
 fn units(text: &str, sep: &str) -> String {

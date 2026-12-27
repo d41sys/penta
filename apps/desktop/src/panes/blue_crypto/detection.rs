@@ -27,6 +27,7 @@ use super::inset;
 use super::table::{Grid, grid};
 use crate::App;
 use crate::panes::Pane;
+use crate::panes::protocols::Say;
 use ui::grid::{Col, Ink, Table};
 use ui::tool::tone_ink;
 use ui::{self, FadeScroll, Held, Kind, grid as cells, space};
@@ -125,7 +126,7 @@ pub(super) fn run(app: &mut App) {
         return;
     }
     let Some(host) = app.host.clone() else {
-        st.error = Some("Open a workspace first.".to_string());
+        app.blue_crypto.detection.error = Some(app.text("blue_crypto.open_workspace_first"));
         return;
     };
     match st.lang.kind() {
@@ -185,6 +186,7 @@ fn run_subset(app: &mut App, kind: DetectionRuleKind) {
     st.error = None;
     st.generation += 1;
     let generation = st.generation;
+    let not_cases = app.text("blue_crypto.det.cases_not_json");
     app.spawn(
         async move {
             tokio::task::spawn_blocking(move || {
@@ -192,7 +194,7 @@ fn run_subset(app: &mut App, kind: DetectionRuleKind) {
                     Vec::new()
                 } else {
                     serde_json::from_str(&fixtures)
-                        .map_err(|e| format!("The test cases are not a JSON array of cases: {e}"))?
+                        .map_err(|e| not_cases.replace("{error}", &e.to_string()))?
                 };
                 run_detection_test_suite(&DetectionRuleInput { kind, source }, &cases)
                     .map_err(|e| e.to_string())
@@ -225,12 +227,13 @@ pub(super) fn load(app: &mut App) {
         return;
     };
     app.blue_crypto.detection.loaded = true;
+    let unreadable = app.text("blue_crypto.det.saved_unreadable");
     app.spawn(
         async move {
             tokio::task::spawn_blocking(move || match host.store.get_kv(SAVED_KEY) {
                 Ok(None) => Ok(Saved::default()),
                 Ok(Some(json)) => serde_json::from_str::<Saved>(&json)
-                    .map_err(|e| format!("The saved rules are not readable: {e}")),
+                    .map_err(|e| unreadable.replace("{error}", &e.to_string())),
                 Err(e) => Err(e.to_string()),
             })
             .await
@@ -272,7 +275,10 @@ fn save(app: &mut App) {
         },
         |app, _, result: Result<(), String>| {
             if let Err(e) = result {
-                app.toast(Tone::Danger, format!("Could not save the rules: {e}"));
+                app.toast(
+                    Tone::Danger,
+                    app.format("blue_crypto.det.save_failed", &[("error", &e)]),
+                );
             }
         },
     );
@@ -283,16 +289,17 @@ fn save(app: &mut App) {
 fn import(app: &mut App) {
     let path = app.blue_crypto.detection.import_path.trim().to_string();
     if path.is_empty() {
-        app.blue_crypto.detection.error = Some("Enter the full path of a rule file.".to_string());
+        app.blue_crypto.detection.error = Some(app.text("blue_crypto.det.enter_path"));
         return;
     }
+    let not_text = app.text("blue_crypto.det.not_utf8");
     app.spawn(
         async move {
             tokio::task::spawn_blocking(move || {
                 let bytes =
                     policy::read_picked_file(std::path::Path::new(&path), MAX_RULE_BYTES as u64)
                         .map_err(|e| e.to_string())?;
-                String::from_utf8(bytes).map_err(|_| "The file is not UTF-8 text.".to_string())
+                String::from_utf8(bytes).map_err(|_| not_text)
             })
             .await
             .map_err(|e| e.to_string())?
@@ -308,7 +315,7 @@ fn import(app: &mut App) {
                         Lang::Yara => st.yara = text,
                         Lang::Falco => st.falco = text,
                     }
-                    app.toast(Tone::Success, "Imported the rule file into the editor.");
+                    app.toast(Tone::Success, app.text("blue_crypto.det.imported"));
                 }
                 Err(e) => st.error = Some(e),
             }
@@ -399,16 +406,19 @@ fn copy_export(app: &mut App, act: &mut Act, kql: bool) {
     }) {
         Ok(pack) => {
             act.copy(if kql { pack.kql_query } else { pack.spl_query });
+            let query = if kql { "Sentinel KQL" } else { "Splunk SPL" };
             app.toast(
                 Tone::Success,
-                format!(
-                    "Copied the {} query for {}.",
-                    if kql { "Sentinel KQL" } else { "Splunk SPL" },
-                    pack.rule_name
+                app.format(
+                    "blue_crypto.det.copied_query",
+                    &[("query", &query), ("rule", &pack.rule_name)],
                 ),
             );
         }
-        Err(e) => app.toast(Tone::Danger, format!("Could not export the rule: {e}")),
+        Err(e) => app.toast(
+            Tone::Danger,
+            app.format("blue_crypto.det.export_failed", &[("error", &e)]),
+        ),
     }
 }
 
@@ -420,13 +430,12 @@ fn add_case(app: &mut App) {
         .and_then(|r| r.rules.get(st.new_rule))
         .map(|r| r.title.clone())
     else {
-        st.error = Some(
-            "Run the rules first: a case belongs to one of the rules that loaded.".to_string(),
-        );
+        app.blue_crypto.detection.error = Some(app.text("blue_crypto.det.run_first"));
         return;
     };
     if st.cases.len() >= MAX_CASES {
-        st.error = Some(format!("A workspace keeps at most {MAX_CASES} cases."));
+        let words = app.format("blue_crypto.det.too_many", &[("count", &MAX_CASES)]);
+        app.blue_crypto.detection.error = Some(words);
         return;
     }
     let exchange = st.new_exchange.trim().trim_start_matches('#');
@@ -434,7 +443,8 @@ fn add_case(app: &mut App) {
         match event_from_json(&st.new_event) {
             Ok(_) => (None, Some(st.new_event.clone())),
             Err(e) => {
-                st.error = Some(format!("The event is not a JSON object of fields: {e}"));
+                let words = app.format("blue_crypto.det.not_object", &[("error", &e)]);
+                app.blue_crypto.detection.error = Some(words);
                 return;
             }
         }
@@ -442,7 +452,7 @@ fn add_case(app: &mut App) {
         match exchange.parse::<i64>() {
             Ok(id) => (Some(id), None),
             Err(_) => {
-                st.error = Some("The exchange is a number: its id in History.".to_string());
+                app.blue_crypto.detection.error = Some(app.text("blue_crypto.det.exchange_number"));
                 return;
             }
         }
@@ -487,7 +497,7 @@ fn lang_switch(cx: &Cx, lang: Lang) -> (El<App>, f32) {
         + 8.0;
     let seg = ui::segmented(
         "blue-crypto-det-lang",
-        "Rule language",
+        cx.text("blue_crypto.det.language"),
         LANGS.iter().map(|l| l.0),
     )
     .chrome()
@@ -507,14 +517,16 @@ fn lang_switch(cx: &Cx, lang: Lang) -> (El<App>, f32) {
     (seg, w)
 }
 
-const MATCH_COLS: [Col<'static>; 6] = [
-    Col::fill("Rule", 110.0),
-    Col::text("Method", 64.0).drops(3),
-    Col::fill("Host", 130.0).drops(2),
-    Col::fill("Path", 120.0),
-    Col::num("Status", 56.0).drops(1),
-    Col::num("Exchange", 80.0),
-];
+fn match_cols<'a>(cx: &'a Cx) -> [Col<'a>; 6] {
+    [
+        Col::fill(cx.text("blue_crypto.det.rule"), 110.0),
+        Col::text(cx.text("blue_crypto.det.method"), 64.0).drops(3),
+        Col::fill("Host", 130.0).drops(2),
+        Col::fill(cx.text("blue_crypto.det.path"), 120.0),
+        Col::num(cx.text("blue_crypto.det.status"), 56.0).drops(1),
+        Col::num(cx.text("blue_crypto.det.exchange"), 80.0),
+    ]
+}
 
 fn match_row(app: &App, cx: &Cx, width: f32, at: usize) -> El<App> {
     let ink = Ink::of(cx.theme());
@@ -528,7 +540,7 @@ fn match_row(app: &App, cx: &Cx, width: f32, at: usize) -> El<App> {
         return col();
     };
     let id = m.traffic_id;
-    Table::new(&ink, &MATCH_COLS)
+    Table::new(&ink, &match_cols(cx))
         .inset_end()
         .fit(width)
         .row(
@@ -553,10 +565,19 @@ fn matches_view(cx: &Cx, width: f32, run: &Rc<Held<Run>>) -> El<App> {
     let t = cx.theme();
     let ink = Ink::of(t);
     let mut top = col().w_full().gap(space::SM);
-    let words = format!(
-        "{} read, {}.",
-        ui::count_label(run.scanned, "exchange", "exchanges"),
-        ui::count_label(run.matches.len(), "match", "matches"),
+    let read = cx.plural(
+        "blue_crypto.inv.exchange_count",
+        run.scanned as f64,
+        &[("count", &run.scanned)],
+    );
+    let matched = cx.plural(
+        "blue_crypto.det.match_count",
+        run.matches.len() as f64,
+        &[("count", &run.matches.len())],
+    );
+    let words = cx.format(
+        "blue_crypto.det.scanned",
+        &[("exchanges", &read), ("matches", &matched)],
     );
     let mut tags = row().w_full().gap(space::SM).child(ui::tag(
         cx,
@@ -568,15 +589,19 @@ fn matches_view(cx: &Cx, width: f32, run: &Rc<Held<Run>>) -> El<App> {
         },
     ));
     if run.capped {
-        tags = tags.child(ui::tag(cx, "Match list cut", Tone::Warning));
+        tags = tags.child(ui::tag(cx, cx.text("blue_crypto.det.cut"), Tone::Warning));
     }
     if run.timed_out {
-        tags = tags.child(ui::tag(cx, "Stopped at the time limit", Tone::Warning));
+        tags = tags.child(ui::tag(
+            cx,
+            cx.text("blue_crypto.det.timed_out"),
+            Tone::Warning,
+        ));
     }
     if run.truncated {
         tags = tags.child(ui::tag(
             cx,
-            "Only the first 200 rules were read",
+            cx.text("blue_crypto.det.truncated"),
             Tone::Warning,
         ));
     }
@@ -599,7 +624,10 @@ fn matches_view(cx: &Cx, width: f32, run: &Rc<Held<Run>>) -> El<App> {
         top = top.child(
             Table::new(
                 &ink,
-                &[Col::num("Document", 80.0), Col::fill("Did not load", 200.0)],
+                &[
+                    Col::num(cx.text("blue_crypto.det.document"), 80.0),
+                    Col::fill(cx.text("blue_crypto.det.did_not_load"), 200.0),
+                ],
             )
             .fit(width)
             .block("blue-crypto-det-rule-errors", lines),
@@ -607,7 +635,7 @@ fn matches_view(cx: &Cx, width: f32, run: &Rc<Held<Run>>) -> El<App> {
     }
     let count = run.matches.len();
     let head = Rc::new(move |_: &App, cx: &Cx| {
-        Table::new(&Ink::of(cx.theme()), &MATCH_COLS)
+        Table::new(&Ink::of(cx.theme()), &match_cols(cx))
             .inset_end()
             .fit(width)
             .head()
@@ -616,10 +644,8 @@ fn matches_view(cx: &Cx, width: f32, run: &Rc<Held<Run>>) -> El<App> {
         ui::empty_state(
             cx,
             "blue-crypto-det-no-matches",
-            "No exchange matched",
-            Some(
-                "Every rule that loaded ran against every exchange read. A rule that names a field the exchange does not have does not match.",
-            ),
+            cx.text("blue_crypto.det.no_match"),
+            Some(cx.text("blue_crypto.det.no_match_help")),
             None,
         )
     } else {
@@ -628,10 +654,10 @@ fn matches_view(cx: &Cx, width: f32, run: &Rc<Held<Run>>) -> El<App> {
             Grid {
                 key: "blue-crypto-det-grid",
                 row_key: "blue-crypto-det-match-",
-                label: "Matches",
+                label: cx.text("blue_crypto.det.matches"),
                 on: ui::Surface::Island,
                 count,
-                columns: MATCH_COLS.len(),
+                columns: match_cols(cx).len(),
                 head: Some(head),
                 row: Rc::new(move |a, c, r| match_row(a, c, width, r)),
                 chosen: None,
@@ -646,13 +672,6 @@ fn matches_view(cx: &Cx, width: f32, run: &Rc<Held<Run>>) -> El<App> {
         .child(top)
         .child(col().w_full().grow(1.0).h(0.0).child(body))
 }
-
-const CASE_COLS: [Col<'static>; 4] = [
-    Col::fill("Rule", 130.0).drops(2),
-    Col::fill("Case", 110.0),
-    Col::text("Should", 90.0),
-    Col::fill("Result", 110.0),
-];
 
 fn cases_view(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
@@ -669,22 +688,26 @@ fn cases_view(app: &App, cx: &Cx, width: f32) -> El<App> {
                 .filter(|(ran, _)| ran == c)
                 .map(|(_, out)| out);
             let (words, tone) = match ran {
-                None => ("Not run".to_string(), Tone::Neutral),
+                None => (
+                    cx.text("blue_crypto.det.not_run").to_string(),
+                    Tone::Neutral,
+                ),
                 Some(Ok(matched)) if *matched == c.expect_match => {
-                    ("Pass".to_string(), Tone::Success)
+                    (cx.text("blue_crypto.audit.pass").to_string(), Tone::Success)
                 }
                 Some(Ok(matched)) => (
-                    format!(
-                        "Fail: {}",
-                        if *matched {
-                            "it matched"
-                        } else {
-                            "it did not match"
-                        }
-                    ),
+                    cx.text(if *matched {
+                        "blue_crypto.det.fail_matched"
+                    } else {
+                        "blue_crypto.det.fail_silent"
+                    })
+                    .to_string(),
                     Tone::Danger,
                 ),
-                Some(Err(e)) => (format!("Error: {e}"), Tone::Warning),
+                Some(Err(e)) => (
+                    cx.format("blue_crypto.det.error", &[("error", e)]),
+                    Tone::Warning,
+                ),
             };
             cells::Line::new(
                 format!("blue-crypto-det-case-{i}"),
@@ -693,7 +716,12 @@ fn cases_view(app: &App, cx: &Cx, width: f32) -> El<App> {
                     cells::words(&ink, c.label.clone(), ink.strong),
                     cells::words(
                         &ink,
-                        if c.expect_match { "Match" } else { "Not match" },
+                        cx.text(if c.expect_match {
+                            "blue_crypto.det.match"
+                        } else {
+                            "blue_crypto.det.not_match"
+                        })
+                        .to_string(),
                         ink.body,
                     ),
                     cells::words(&ink, words, tone_ink(t, tone)),
@@ -708,11 +736,17 @@ fn cases_view(app: &App, cx: &Cx, width: f32) -> El<App> {
         ui::tool::note(
             cx,
             "blue-crypto-det-no-cases",
-            "No test cases yet. A case is an exchange or an event and whether a rule should match it.",
+            cx.text("blue_crypto.det.no_cases"),
             None,
         )
     } else {
-        Table::new(&ink, &CASE_COLS)
+        let cols = [
+            Col::fill(cx.text("blue_crypto.det.rule"), 130.0).drops(2),
+            Col::fill(cx.text("blue_crypto.det.case"), 110.0),
+            Col::text(cx.text("blue_crypto.det.should"), 90.0),
+            Col::fill(cx.text("blue_crypto.tls.result"), 110.0),
+        ];
+        Table::new(&ink, &cols)
             .fit(width)
             .block("blue-crypto-det-cases", lines)
     };
@@ -721,23 +755,29 @@ fn cases_view(app: &App, cx: &Cx, width: f32) -> El<App> {
         .as_ref()
         .map(|r| r.rules.iter().map(|r| r.title.clone()).collect())
         .unwrap_or_default();
-    let rule_select = ui::select("blue-crypto-det-new-rule", "Rule the case belongs to")
-        .options(rules.clone())
-        .selected((!rules.is_empty()).then(|| st.new_rule.min(rules.len() - 1)))
-        .open(st.new_rule_open)
-        .on_open(|s: &mut App, open| s.blue_crypto.detection.new_rule_open = open)
-        .on_choose(|s, i| {
-            let st = &mut s.blue_crypto.detection;
-            st.new_rule = i;
-            st.new_rule_open = false;
-        })
-        .max_w(320.0)
-        .build(cx)
-        .w_full();
+    let rule_select = ui::select(
+        "blue-crypto-det-new-rule",
+        cx.text("blue_crypto.det.case_rule"),
+    )
+    .options(rules.clone())
+    .selected((!rules.is_empty()).then(|| st.new_rule.min(rules.len() - 1)))
+    .open(st.new_rule_open)
+    .on_open(|s: &mut App, open| s.blue_crypto.detection.new_rule_open = open)
+    .on_choose(|s, i| {
+        let st = &mut s.blue_crypto.detection;
+        st.new_rule = i;
+        st.new_rule_open = false;
+    })
+    .max_w(320.0)
+    .build(cx)
+    .w_full();
     let expect = ui::segmented(
         "blue-crypto-det-new-expect",
-        "What the rule should do",
-        ["Should match", "Should not match"],
+        cx.text("blue_crypto.det.what_should"),
+        [
+            cx.text("blue_crypto.det.should_match"),
+            cx.text("blue_crypto.det.should_not_match"),
+        ],
     )
     .selected(Some(usize::from(!st.new_expect)))
     .on_select(|s: &mut App, _, i| s.blue_crypto.detection.new_expect = i == 0)
@@ -745,16 +785,14 @@ fn cases_view(app: &App, cx: &Cx, width: f32) -> El<App> {
     let form = ui::form::section(
         cx,
         "blue-crypto-det-new",
-        "Add a case",
-        Some(
-            "Name a captured exchange by its id, or write an event. Run the rules first so the case can name one of them.",
-        ),
+        cx.text("blue_crypto.det.add_title"),
+        Some(cx.text("blue_crypto.det.add_help")),
         [
             // The rules' titles are long: the select takes its own line, up to 320 px.
             ui::form::stacked(
                 cx,
                 "blue-crypto-det-new-rule-field",
-                "Rule",
+                cx.text("blue_crypto.det.rule"),
                 "",
                 rule_select,
             ),
@@ -762,15 +800,15 @@ fn cases_view(app: &App, cx: &Cx, width: f32) -> El<App> {
                 cx,
                 "blue-crypto-det-new-label-field",
                 ui::Size::of(width),
-                "Name",
+                cx.text("blue_crypto.det.name"),
                 "",
                 ui::field(
                     cx,
                     "blue-crypto-det-new-label",
-                    "Case name",
+                    cx.text("blue_crypto.det.case_name"),
                     st.new_label.clone(),
                 )
-                .placeholder("What this case shows")
+                .placeholder(cx.text("blue_crypto.det.case_hint"))
                 .on_change(|s: &mut App, _, v| s.blue_crypto.detection.new_label = v)
                 .build(cx)
                 .w(280.0),
@@ -779,15 +817,15 @@ fn cases_view(app: &App, cx: &Cx, width: f32) -> El<App> {
                 cx,
                 "blue-crypto-det-new-exchange-field",
                 ui::Size::of(width),
-                "Exchange id",
+                cx.text("blue_crypto.det.exchange_id"),
                 "",
                 ui::field(
                     cx,
                     "blue-crypto-det-new-exchange",
-                    "Exchange id",
+                    cx.text("blue_crypto.det.exchange_id"),
                     st.new_exchange.clone(),
                 )
-                .placeholder("An id from History, or empty")
+                .placeholder(cx.text("blue_crypto.det.exchange_hint"))
                 .on_change(|s: &mut App, _, v| s.blue_crypto.detection.new_exchange = v)
                 .build(cx)
                 .w(280.0),
@@ -795,20 +833,24 @@ fn cases_view(app: &App, cx: &Cx, width: f32) -> El<App> {
             ui::form::stacked(
                 cx,
                 "blue-crypto-det-new-event-field",
-                "Event",
+                cx.text("blue_crypto.det.event"),
                 "",
-                ui::text_area("blue-crypto-det-new-event", "Event as JSON", &st.new_event)
-                    .placeholder(r#"{"cs-uri-stem": "/admin", "cs-user-agent": "sqlmap"}"#)
-                    .mono()
-                    .height(84.0)
-                    .on_change(|s: &mut App, _, v: String| s.blue_crypto.detection.new_event = v)
-                    .build(cx),
+                ui::text_area(
+                    "blue-crypto-det-new-event",
+                    cx.text("blue_crypto.det.event_json"),
+                    &st.new_event,
+                )
+                .placeholder(r#"{"cs-uri-stem": "/admin", "cs-user-agent": "sqlmap"}"#)
+                .mono()
+                .height(84.0)
+                .on_change(|s: &mut App, _, v: String| s.blue_crypto.detection.new_event = v)
+                .build(cx),
             ),
             ui::form::row(
                 cx,
                 "blue-crypto-det-new-expect-field",
                 ui::Size::of(width),
-                "Expect",
+                cx.text("blue_crypto.det.expect"),
                 "",
                 expect,
             ),
@@ -817,15 +859,20 @@ fn cases_view(app: &App, cx: &Cx, width: f32) -> El<App> {
     let actions = row()
         .gap(space::SM)
         .child(
-            ui::button(cx, "blue-crypto-det-add-case", "Add case", Kind::Primary)
-                .on_press(|s: &mut App, _| add_case(s))
-                .build(cx),
+            ui::button(
+                cx,
+                "blue-crypto-det-add-case",
+                cx.text("blue_crypto.det.add_case"),
+                Kind::Primary,
+            )
+            .on_press(|s: &mut App, _| add_case(s))
+            .build(cx),
         )
         .child(
             ui::button(
                 cx,
                 "blue-crypto-det-remove-case",
-                "Remove chosen case",
+                cx.text("blue_crypto.det.remove_case"),
                 Kind::Ghost,
             )
             .disabled(st.case_chosen.is_none())
@@ -861,30 +908,44 @@ fn fields_view(cx: &Cx, width: f32) -> El<App> {
         .child(ui::tool::note(
             cx,
             "blue-crypto-det-fields-note",
-            "Each captured exchange is one event with these fields. The Sigma webserver names (c-uri, cs-method, cs-uri-stem, cs-user-agent, sc-status) are filled too. A rule's logsource must be present but is not matched: every rule runs on every event. Sigma pipelines, field mappings and correlation rules are not supported.",
+            cx.text("blue_crypto.det.fields_note"),
             None,
         ))
         .child(
-            Table::new(&ink, &[Col::fill("Field", 130.0), Col::fill("Holds", 170.0)])
-                .fit(width)
-                .block("blue-crypto-det-fields", lines),
+            Table::new(
+                &ink,
+                &[
+                    Col::fill(cx.text("blue_crypto.det.field"), 130.0),
+                    Col::fill(cx.text("blue_crypto.det.holds"), 170.0),
+                ],
+            )
+            .fit(width)
+            .block("blue-crypto-det-fields", lines),
         )
 }
 
 fn sigma_results(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
     let st = &app.blue_crypto.detection;
-    let labels = ["Matches", "Test cases", "Fields"];
-    let seg = ui::segmented("blue-crypto-det-view", "What to show", labels)
-        .selected(Some(match st.view {
-            View::Matches => 0,
-            View::Cases => 1,
-            View::Fields => 2,
-        }))
-        .on_select(|s: &mut App, _, i| {
-            s.blue_crypto.detection.view = [View::Matches, View::Cases, View::Fields][i.min(2)];
-        })
-        .build(cx);
+    let labels = [
+        cx.text("blue_crypto.det.matches"),
+        cx.text("blue_crypto.det.test_cases"),
+        cx.text("blue_crypto.det.fields"),
+    ];
+    let seg = ui::segmented(
+        "blue-crypto-det-view",
+        cx.text("blue_crypto.det.what_show"),
+        labels,
+    )
+    .selected(Some(match st.view {
+        View::Matches => 0,
+        View::Cases => 1,
+        View::Fields => 2,
+    }))
+    .on_select(|s: &mut App, _, i| {
+        s.blue_crypto.detection.view = [View::Matches, View::Cases, View::Fields][i.min(2)];
+    })
+    .build(cx);
     let body: El<App> = match (st.view, &st.run) {
         (View::Fields, _) => scroll(cx, fields_view(cx, width)),
         (View::Cases, _) => scroll(cx, cases_view(app, cx, width)),
@@ -892,19 +953,22 @@ fn sigma_results(app: &App, cx: &Cx, width: f32) -> El<App> {
         (View::Matches, None) if st.busy => ui::loading_state(
             cx,
             "blue-crypto-det-busy",
-            "Running the rules over the traffic",
+            cx.text("blue_crypto.det.running_rules"),
         ),
         (View::Matches, None) => ui::empty_state(
             cx,
             "blue-crypto-det-empty",
-            "Nothing run yet",
+            cx.text("blue_crypto.det.nothing_run"),
+            Some(cx.text("blue_crypto.det.nothing_run_help")),
             Some(
-                "Write a Sigma rule or import a file, then run it over the traffic captured in this workspace. Matches list here and open their exchange.",
-            ),
-            Some(
-                ui::button(cx, "blue-crypto-det-demo", "Load demo data", Kind::Quiet)
-                    .on_press(|s: &mut App, _| load_demo(s))
-                    .build(cx),
+                ui::button(
+                    cx,
+                    "blue-crypto-det-demo",
+                    cx.text("blue_crypto.load_demo"),
+                    Kind::Quiet,
+                )
+                .on_press(|s: &mut App, _| load_demo(s))
+                .build(cx),
             ),
         ),
     };
@@ -919,7 +983,7 @@ fn sigma_results(app: &App, cx: &Cx, width: f32) -> El<App> {
     }
     inner = inner.child(col().w_full().grow(1.0).h(0.0).child(body));
     ui::part("blue-crypto-det-result")
-        .title("Sigma results")
+        .title(cx.text("blue_crypto.det.sigma_results"))
         .body([inner])
         .build(t)
 }
@@ -932,47 +996,38 @@ fn scroll(cx: &Cx, body: El<App>) -> El<App> {
         .child(body)
 }
 
-const SUBSET_CASE_COLS: [Col<'static>; 5] = [
-    Col::fill("Case", 96.0),
-    Col::text("Expected", 72.0),
-    Col::text("Actual", 72.0),
-    Col::text("Result", 72.0),
-    Col::fill("Indicators", 140.0).drops(1),
-];
-
 fn subset_notes(lang: Lang) -> &'static str {
     match lang {
-        Lang::Yara => {
-            "YARA runs on Penta's own interpreter, a subset. Supported: text and hex strings with nocase, ascii and wide, and conditions made of string names, and, or, not, parentheses and any or all of them. Not supported: regular-expression strings, xor and base64 modifiers, modules such as pe, math and hash, filesize and offset conditions, private and global rules, imports. It tests the rule against fixtures you write, not against traffic."
-        }
-        _ => {
-            "Falco runs on Penta's own interpreter, a subset. Supported: field conditions with =, !=, contains, icontains, startswith, endswith, in (...) and exists, joined by and, or, not. Not supported: macros, exceptions, append, plugins and live syscall capture. It tests the rule against JSON fixtures you write, not against traffic."
-        }
+        Lang::Yara => "blue_crypto.det.yara_subset",
+        _ => "blue_crypto.det.falco_subset",
     }
 }
 
 /// What a run showed, and what to add when it showed nothing.
-pub(super) fn subset_summary(rep: &DetectionTestReport) -> (Tone, String) {
+pub(super) fn subset_summary(rep: &DetectionTestReport, say: &Say) -> (Tone, String) {
     let share =
         |s: Option<f64>| s.map_or_else(|| "—".to_string(), |s| format!("{:.0}%", s * 100.0));
-    let counts = format!(
-        "{}: {} of {} cases, precision {}, recall {}",
-        rep.rule_name,
-        rep.case_results.iter().filter(|c| c.correct).count(),
-        rep.case_results.len(),
-        share(rep.precision),
-        share(rep.recall)
+    let counts = say(
+        "blue_crypto.det.counts",
+        &[
+            ("rule", &rep.rule_name),
+            (
+                "correct",
+                &rep.case_results.iter().filter(|c| c.correct).count(),
+            ),
+            ("total", &rep.case_results.len()),
+            ("precision", &share(rep.precision)),
+            ("recall", &share(rep.recall)),
+        ],
     );
     let add = match rep.outcome {
         RuleOutcome::Passed => return (Tone::Success, counts),
         RuleOutcome::Failed => return (Tone::Danger, counts),
-        RuleOutcome::NotProven(MissingCases::Match) => "a case the rule should match",
-        RuleOutcome::NotProven(MissingCases::Benign) => "a case the rule should not match",
-        RuleOutcome::NotProven(MissingCases::Both) => {
-            "a case the rule should match and one it should not"
-        }
+        RuleOutcome::NotProven(MissingCases::Match) => "blue_crypto.det.add_match",
+        RuleOutcome::NotProven(MissingCases::Benign) => "blue_crypto.det.add_benign",
+        RuleOutcome::NotProven(MissingCases::Both) => "blue_crypto.det.add_both",
     };
-    (Tone::Warning, format!("Not proven: add {add}. {counts}"))
+    (Tone::Warning, say(add, &[("counts", &counts)]))
 }
 
 fn subset_results(app: &App, cx: &Cx, width: f32) -> El<App> {
@@ -982,11 +1037,15 @@ fn subset_results(app: &App, cx: &Cx, width: f32) -> El<App> {
     let mut inner = col()
         .w_full()
         .gap(space::SM)
-        .child(ui::tag(cx, "Subset interpreter", Tone::Warning))
+        .child(ui::tag(
+            cx,
+            cx.text("blue_crypto.det.subset_tag"),
+            Tone::Warning,
+        ))
         .child(ui::tool::note(
             cx,
             "blue-crypto-det-subset-note",
-            subset_notes(st.lang),
+            cx.text(subset_notes(st.lang)),
             None,
         ));
     if let Some(e) = &st.error {
@@ -1010,17 +1069,32 @@ fn subset_results(app: &App, cx: &Cx, width: f32) -> El<App> {
                             cells::mono(&ink, c.case_id.clone(), ink.body),
                             cells::words(
                                 &ink,
-                                if c.expected_match { "Match" } else { "Benign" },
+                                cx.text(if c.expected_match {
+                                    "blue_crypto.det.match"
+                                } else {
+                                    "blue_crypto.det.benign"
+                                })
+                                .to_string(),
                                 ink.body,
                             ),
                             cells::words(
                                 &ink,
-                                if c.actual_match { "Matched" } else { "Silent" },
+                                cx.text(if c.actual_match {
+                                    "blue_crypto.det.matched"
+                                } else {
+                                    "blue_crypto.det.silent"
+                                })
+                                .to_string(),
                                 ink.body,
                             ),
                             cells::words(
                                 &ink,
-                                if c.correct { "Pass" } else { "Fail" },
+                                cx.text(if c.correct {
+                                    "blue_crypto.audit.pass"
+                                } else {
+                                    "blue_crypto.audit.fail"
+                                })
+                                .to_string(),
                                 tone_ink(
                                     t,
                                     if c.correct {
@@ -1035,7 +1109,7 @@ fn subset_results(app: &App, cx: &Cx, width: f32) -> El<App> {
                     )
                 })
                 .collect();
-            let (tone, words) = subset_summary(rep);
+            let (tone, words) = subset_summary(rep, &|key, args| cx.format(key, args));
             inner = inner.child(inset(
                 cx,
                 ui::text::body(t, words)
@@ -1045,9 +1119,18 @@ fn subset_results(app: &App, cx: &Cx, width: f32) -> El<App> {
             ));
             if !rep.case_results.is_empty() {
                 inner = inner.child(
-                    Table::new(&ink, &SUBSET_CASE_COLS)
-                        .fit(width)
-                        .block("blue-crypto-det-subset-cases", lines),
+                    Table::new(
+                        &ink,
+                        &[
+                            Col::fill(cx.text("blue_crypto.det.case"), 96.0),
+                            Col::text(cx.text("blue_crypto.det.expected"), 72.0),
+                            Col::text(cx.text("blue_crypto.det.actual"), 72.0),
+                            Col::text(cx.text("blue_crypto.tls.result"), 72.0),
+                            Col::fill(cx.text("blue_crypto.det.indicators"), 140.0).drops(1),
+                        ],
+                    )
+                    .fit(width)
+                    .block("blue-crypto-det-subset-cases", lines),
                 );
             }
         }
@@ -1055,13 +1138,13 @@ fn subset_results(app: &App, cx: &Cx, width: f32) -> El<App> {
             inner = inner.child(ui::empty_state(
                 cx,
                 "blue-crypto-det-subset-empty",
-                "No tests run yet",
-                Some("Write a rule and fixtures, or load demo data, then run the tests."),
+                cx.text("blue_crypto.det.no_tests"),
+                Some(cx.text("blue_crypto.det.no_tests_help")),
                 Some(
                     ui::button(
                         cx,
                         "blue-crypto-det-subset-demo",
-                        "Load demo data",
+                        cx.text("blue_crypto.load_demo"),
                         Kind::Quiet,
                     )
                     .on_press(|s: &mut App, _| load_demo(s))
@@ -1072,7 +1155,7 @@ fn subset_results(app: &App, cx: &Cx, width: f32) -> El<App> {
         None => {}
     }
     ui::part("blue-crypto-det-result")
-        .title("Test results")
+        .title(cx.text("blue_crypto.det.test_results"))
         .body([scroll(cx, inner)])
         .build(t)
 }
@@ -1082,13 +1165,13 @@ fn editor_part(app: &App, cx: &Cx) -> El<App> {
     let st = &app.blue_crypto.detection;
     let (title, editor): (&str, El<App>) = match st.lang {
         Lang::Sigma => (
-            "Sigma rules",
+            cx.text("blue_crypto.det.sigma_rules"),
             ui::code_editor(
                 cx,
                 "blue-crypto-det-editor",
                 CodeEditor::new(
                     "blue-crypto-det-sigma",
-                    "Sigma rules, one document per rule",
+                    cx.text("blue_crypto.det.sigma_field"),
                     st.sigma.as_str(),
                 )
                 .language("yaml")
@@ -1104,32 +1187,36 @@ fn editor_part(app: &App, cx: &Cx) -> El<App> {
             let (key, label, value, lang) = match (yara, st.subset) {
                 (true, Subset::Rule) => (
                     "blue-crypto-det-yara",
-                    "YARA rule",
+                    cx.text("blue_crypto.det.yara_rule"),
                     st.yara.as_str(),
                     "text",
                 ),
                 (true, Subset::Cases) => (
                     "blue-crypto-det-yara-cases",
-                    "YARA test cases JSON",
+                    cx.text("blue_crypto.det.yara_cases"),
                     st.yara_fixtures.as_str(),
                     "json",
                 ),
                 (false, Subset::Rule) => (
                     "blue-crypto-det-falco",
-                    "Falco rule",
+                    cx.text("blue_crypto.det.falco_rule"),
                     st.falco.as_str(),
                     "yaml",
                 ),
                 (false, Subset::Cases) => (
                     "blue-crypto-det-falco-cases",
-                    "Falco test cases JSON",
+                    cx.text("blue_crypto.det.falco_cases"),
                     st.falco_fixtures.as_str(),
                     "json",
                 ),
             };
             let subset = st.subset;
             (
-                if yara { "YARA rule" } else { "Falco rule" },
+                cx.text(if yara {
+                    "blue_crypto.det.yara_rule"
+                } else {
+                    "blue_crypto.det.falco_rule"
+                }),
                 ui::code_editor(
                     cx,
                     "blue-crypto-det-editor",
@@ -1156,7 +1243,7 @@ fn editor_part(app: &App, cx: &Cx) -> El<App> {
                 ui::field(
                     cx,
                     "blue-crypto-det-import-path",
-                    "Full path of a rule file",
+                    cx.text("blue_crypto.det.path_field"),
                     st.import_path.clone(),
                 )
                 .placeholder(match st.lang {
@@ -1169,10 +1256,15 @@ fn editor_part(app: &App, cx: &Cx) -> El<App> {
             ),
         )
         .child(
-            ui::button(cx, "blue-crypto-det-import", "Import", Kind::Ghost)
-                .on_press(|s: &mut App, _| import(s))
-                .build(cx)
-                .shrink(0.0),
+            ui::button(
+                cx,
+                "blue-crypto-det-import",
+                cx.text("ui.import"),
+                Kind::Ghost,
+            )
+            .on_press(|s: &mut App, _| import(s))
+            .build(cx)
+            .shrink(0.0),
         );
     let mut body = col()
         .w_full()
@@ -1182,8 +1274,11 @@ fn editor_part(app: &App, cx: &Cx) -> El<App> {
     if st.lang != Lang::Sigma {
         let seg = ui::segmented(
             "blue-crypto-det-subset",
-            "Rule or test cases",
-            ["Rule", "Test cases"],
+            cx.text("blue_crypto.det.rule_or_cases"),
+            [
+                cx.text("blue_crypto.det.rule"),
+                cx.text("blue_crypto.det.test_cases"),
+            ],
         )
         .selected(Some(usize::from(st.subset == Subset::Cases)))
         .on_select(|s: &mut App, _, i| {
@@ -1200,7 +1295,13 @@ fn editor_part(app: &App, cx: &Cx) -> El<App> {
         st.run
             .as_ref()
             .filter(|_| st.lang == Lang::Sigma)
-            .map(|r| ui::count_label(r.rules.len(), "rule loaded", "rules loaded"))
+            .map(|r| {
+                cx.plural(
+                    "blue_crypto.det.rules_loaded",
+                    r.rules.len() as f64,
+                    &[("count", &r.rules.len())],
+                )
+            })
             .as_deref(),
         None,
         [],
@@ -1220,27 +1321,27 @@ pub(super) fn header_tools(
     let st = &app.blue_crypto.detection;
     let (seg, seg_w) = lang_switch(cx, st.lang);
     let run_label = match (st.lang, st.busy) {
-        (_, true) => "Running",
-        (Lang::Sigma, false) => "Run on traffic",
-        _ => "Run tests",
+        (_, true) => "blue_crypto.det.running",
+        (Lang::Sigma, false) => "blue_crypto.det.run_traffic",
+        _ => "blue_crypto.det.run_tests",
     };
-    let mut tools = tools
-        .control(seg, seg_w)
-        .more(MenuOption::new("Load demo data").on_press(|s: &mut App, _| load_demo(s)));
+    let mut tools = tools.control(seg, seg_w).more(
+        MenuOption::new(cx.text("blue_crypto.load_demo")).on_press(|s: &mut App, _| load_demo(s)),
+    );
     if st.lang == Lang::Sigma {
         tools = tools
             .more(
-                MenuOption::new("Copy first rule as Sentinel KQL")
+                MenuOption::new(cx.text("blue_crypto.det.copy_kql"))
                     .on_press(|s: &mut App, a| copy_export(s, a, true)),
             )
             .more(
-                MenuOption::new("Copy first rule as Splunk SPL")
+                MenuOption::new(cx.text("blue_crypto.det.copy_spl"))
                     .on_press(|s: &mut App, a| copy_export(s, a, false)),
             );
     }
     tools.primary(
         "blue-crypto-det-run",
-        run_label,
+        cx.text(run_label),
         Some(weft::Builtin::Play),
         st.busy,
         |s, _| run(s),
@@ -1253,7 +1354,7 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
     let span = (width, app.body_box(cx, Pane::BlueCrypto).1);
     let split = ui::split(
         "blue-crypto-det-split",
-        "Resize the rules and the results",
+        cx.text("blue_crypto.det.resize"),
         &st.split,
         span,
     )

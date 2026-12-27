@@ -256,7 +256,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                 label: cx.text("settings.logs.visible_log_level"),
                 help: cx.text("settings.logs.highest_verbosity_level_shown_in"),
             },
-            &AppLogLevel::ALL.map(|l| (l, l.label())),
+            &AppLogLevel::ALL.map(|l| (l, super::word(cx, l.label()))),
             p.max_level,
             |s: &mut App, _, v| s.scope.logs.prefs.max_level = v,
         ),

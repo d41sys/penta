@@ -25,7 +25,8 @@ pub fn start_attack(app: &mut App) {
     let attack = match super::build_attack(&app.intruder) {
         Ok(a) => a,
         Err(e) => {
-            app.toast(Tone::Danger, e);
+            let why = e.say(|key, args| app.format(key, args));
+            app.toast(Tone::Danger, why);
             return;
         }
     };
@@ -77,20 +78,18 @@ pub fn start_attack(app: &mut App) {
                 .filter(|r| r.error.is_some())
                 .count();
             let tone = if failed > 0 { Tone::Warning } else { tone };
-            let failed = if failed > 0 {
-                format!(", {failed} failed")
-            } else {
-                String::new()
-            };
-            let mut words = format!(
-                "Intruder {} ({} sent{failed}).",
-                if result.stopped {
-                    "cancelled"
-                } else {
-                    "finished"
-                },
-                ui::count_label(result.total_sent, "request", "requests"),
+            let requests = app.plural(
+                "intruder.requests",
+                result.total_sent as f64,
+                &[("n", &result.total_sent)],
             );
+            let key = match (result.stopped, failed > 0) {
+                (false, false) => "intruder.toast.finished",
+                (false, true) => "intruder.toast.finished_failed",
+                (true, false) => "intruder.toast.cancelled",
+                (true, true) => "intruder.toast.cancelled_failed",
+            };
+            let mut words = app.format(key, &[("requests", &requests), ("failed", &failed)]);
             let mut tone = tone;
             if let Some(requests) = cut_requests(app, app.intruder.planned_for_run, result.asked) {
                 words.push(' ');
@@ -199,19 +198,28 @@ enum Kind {
 
 /// The table's columns: `#`, Payload and Status always, then the shown ones of
 /// [`super::OPTIONAL_COLUMNS`]; the narrow ones leave a narrow table, Grep match last.
-fn result_cols(shown: [bool; 4]) -> (Vec<grid::Col<'static>>, Vec<Kind>) {
+fn result_cols<'a>(cx: &'a Cx<'a>, shown: [bool; 4]) -> (Vec<grid::Col<'a>>, Vec<Kind>) {
     let mut cols = vec![
         grid::Col::num("#", 56.0),
         grid::Col::fill("Payload", 160.0),
-        grid::Col::num("Status", 72.0),
+        grid::Col::num(cx.text("ui.status"), 72.0),
     ];
     let mut kinds = vec![Kind::Index, Kind::Payload, Kind::Status];
     let optional = [
-        (grid::Col::num("Length", 88.0).drops(3), Kind::Length),
-        (grid::Col::num("Duration", 88.0).drops(2), Kind::Time),
-        (grid::Col::text("Grep match", 120.0).drops(1), Kind::Grep),
         (
-            grid::Col::fill("Error or stop", 160.0).drops(4),
+            grid::Col::num(cx.text("intruder.col.length"), 88.0).drops(3),
+            Kind::Length,
+        ),
+        (
+            grid::Col::num(cx.text("intruder.col.duration"), 88.0).drops(2),
+            Kind::Time,
+        ),
+        (
+            grid::Col::text(cx.text("intruder.col.grep"), 120.0).drops(1),
+            Kind::Grep,
+        ),
+        (
+            grid::Col::fill(cx.text("intruder.col.error"), 160.0).drops(4),
             Kind::Error,
         ),
     ];
@@ -224,7 +232,7 @@ fn result_cols(shown: [bool; 4]) -> (Vec<grid::Col<'static>>, Vec<Kind>) {
     (cols, kinds)
 }
 
-fn grep_summary(row: &IntruderRow, terms: &[String]) -> String {
+fn grep_summary(cx: &Cx, row: &IntruderRow, terms: &[String]) -> String {
     let mut parts = Vec::new();
     for (idx, &matched) in row.matches.iter().enumerate() {
         if matched {
@@ -236,10 +244,10 @@ fn grep_summary(row: &IntruderRow, terms: &[String]) -> String {
         }
     }
     if row.reflected {
-        parts.push("reflected".to_string());
+        parts.push(cx.text("intruder.grep.reflected").to_string());
     }
     if row.anomaly && row.error.is_none() {
-        parts.push("anomaly".to_string());
+        parts.push(cx.text("intruder.grep.anomaly").to_string());
     }
     if parts.is_empty() {
         "—".to_string()
@@ -274,7 +282,7 @@ fn result_row(
             Kind::Index => grid::figure(
                 &ink,
                 if idx == 0 {
-                    "base".to_string()
+                    cx.text("intruder.results.base").to_string()
                 } else {
                     idx.to_string()
                 },
@@ -283,7 +291,7 @@ fn result_row(
             Kind::Payload => grid::mono(
                 &ink,
                 if idx == 0 {
-                    "(baseline)".to_string()
+                    cx.text("intruder.results.baseline").to_string()
                 } else {
                     row_data.payloads.join(", ")
                 },
@@ -306,7 +314,7 @@ fn result_row(
                 };
                 grid::words(
                     &ink,
-                    grep_summary(row_data, &s.result_grep.match_terms),
+                    grep_summary(cx, row_data, &s.result_grep.match_terms),
                     color,
                 )
             }
@@ -354,14 +362,17 @@ fn result_row(
 /// The status line of one half of the chosen result: what the row knows of it. The request
 /// holds the payloads it carried and why a recursive-grep chain ended; the response holds
 /// its code, time, size and what the extract rules took from it.
-fn status_of(s: &super::State, row: &IntruderRow, which: Which) -> Status {
+fn status_of(cx: &Cx, s: &super::State, row: &IntruderRow, which: Which) -> Status {
     match which {
         Which::Request => {
             let mut facts = Vec::new();
             if row.index == 0 {
-                facts.push("baseline, nothing replaced".to_string());
+                facts.push(cx.text("intruder.results.nothing_replaced").to_string());
             } else if !row.payloads.is_empty() {
-                facts.push(format!("payload {}", row.payloads.join(", ")));
+                facts.push(cx.format(
+                    "intruder.results.payload",
+                    &[("payload", &row.payloads.join(", "))],
+                ));
             }
             Status {
                 code: None,
@@ -380,13 +391,16 @@ fn status_of(s: &super::State, row: &IntruderRow, which: Which) -> Status {
                 .enumerate()
                 .filter(|(_, v)| !v.is_empty())
             {
-                let name = s.result_grep.extract.get(idx).map_or("extract", |r| {
-                    if r.name.is_empty() {
-                        r.pattern.as_str()
-                    } else {
-                        r.name.as_str()
-                    }
-                });
+                let name = s.result_grep.extract.get(idx).map_or_else(
+                    || cx.text("intruder.results.extract"),
+                    |r| {
+                        if r.name.is_empty() {
+                            r.pattern.as_str()
+                        } else {
+                            r.name.as_str()
+                        }
+                    },
+                );
                 facts.push(format!("{name}: {value}"));
             }
             Status {
@@ -409,22 +423,24 @@ fn result_pair(app: &App, cx: &Cx, row_idx: usize, width: f32) -> El<App> {
     let failed = s
         .detail_error
         .as_ref()
-        .map(|e| format!("The exchange could not be read: {e}. Choose the row again to retry."));
+        .map(|e| cx.format("intruder.results.unread", &[("error", e)]));
     let unsent = row
         .filter(|r| r.traffic_id.is_none())
         .and_then(|r| r.error.clone())
         .map(|e| failed_words(&e));
-    let sent_nothing = "Not sent.";
+    let sent_nothing = cx.text("intruder.results.not_sent");
     let half = |which: Which| {
-        let reading = match which {
-            Which::Request => "Reading the request…",
-            Which::Response => "Reading the response…",
-        };
+        let reading = cx.text(match which {
+            Which::Request => "intruder.results.reading_request",
+            Which::Response => "intruder.results.reading_response",
+        });
         let words = match (&failed, &unsent, shown) {
             (Some(f), _, _) => f.as_str(),
             (None, Some(_), _) if which == Which::Request => sent_nothing,
             (None, Some(u), _) => u.as_str(),
-            (None, None, Some(_)) if which == Which::Response => "This request got no response.",
+            (None, None, Some(_)) if which == Which::Response => {
+                cx.text("intruder.results.no_response")
+            }
             _ => reading,
         };
         let half = match shown {
@@ -433,7 +449,7 @@ fn result_pair(app: &App, cx: &Cx, row_idx: usize, width: f32) -> El<App> {
         };
         let half = half.failed(failed.is_some() || (unsent.is_some() && which == Which::Response));
         match row {
-            Some(r) => half.status(status_of(s, r, which)),
+            Some(r) => half.status(status_of(cx, s, r, which)),
             None => half,
         }
     };
@@ -449,12 +465,18 @@ fn set_panel(app: &mut App, panel: Panel, open: bool) {
     app.intruder.panel = if open { panel } else { Panel::None };
 }
 
-const SORTS: [(ResultSortKey, &str); 5] = [
-    (ResultSortKey::Index, "#"),
-    (ResultSortKey::Payload, "Payload"),
-    (ResultSortKey::Status, "Status"),
-    (ResultSortKey::Length, "Length"),
-    (ResultSortKey::Duration, "Duration"),
+/// The sort choices: the key, the choice's id and the key of its label (none for `#` and
+/// Payload, which read the same in every language).
+const SORTS: [(ResultSortKey, &str, Option<&str>); 5] = [
+    (ResultSortKey::Index, "#", None),
+    (ResultSortKey::Payload, "payload", None),
+    (ResultSortKey::Status, "status", Some("ui.status")),
+    (ResultSortKey::Length, "length", Some("intruder.col.length")),
+    (
+        ResultSortKey::Duration,
+        "duration",
+        Some("intruder.col.duration"),
+    ),
 ];
 
 fn sort_by(app: &mut App, key: ResultSortKey) {
@@ -472,20 +494,14 @@ const COLUMNS_KEY: &str = "intruder-results-columns";
 
 fn filter_panel(app: &App, cx: &Cx) -> El<App> {
     let s = &app.intruder;
-    ui::popover_panel("intruder-filter-panel", FILTER_KEY, "Filter")
+    ui::popover_panel("intruder-filter-panel", FILTER_KEY, cx.text("ui.filter"))
         .child(
-            ui::checkbox("intruder-flagged-only", "Only flagged results")
+            ui::checkbox("intruder-flagged-only", cx.text("intruder.filter.flagged"))
                 .state(s.flagged_only)
                 .on_change(|app: &mut App, _, c| app.intruder.flagged_only = c.is_on())
                 .build(cx),
         )
-        .child(
-            ui::text::label(
-                cx.theme(),
-                "Flagged: a grep match, a reflected payload, an anomaly or an error.",
-            )
-            .max_lines(3),
-        )
+        .child(ui::text::label(cx.theme(), cx.text("intruder.filter.flagged_help")).max_lines(3))
         .on_reset(s.flagged_only, |app: &mut App, _| {
             app.intruder.flagged_only = false;
         })
@@ -498,60 +514,71 @@ fn columns_panel(app: &App, cx: &Cx) -> El<App> {
     let columns: Vec<ui::Column> = OPTIONAL_COLUMNS
         .iter()
         .zip(s.shown_columns)
-        .map(|(&(id, title), shown)| ui::Column { id, title, shown })
+        .map(|(&(id, title), shown)| ui::Column {
+            id,
+            title: cx.text(title),
+            shown,
+        })
         .collect();
-    let mut sorts = ui::option_list("intruder-sort", "Sort by");
-    for (key, label) in SORTS {
-        sorts = sorts.option(
-            format!("intruder-sort-{}", label.to_ascii_lowercase()),
-            label,
-            "",
-            s.sort_key == key,
+    let mut sorts = ui::option_list("intruder-sort", cx.text("intruder.sort_by"));
+    for (key, id, label) in SORTS {
+        let label = label.map_or(
+            if key == ResultSortKey::Index {
+                "#"
+            } else {
+                "Payload"
+            },
+            |k| cx.text(k),
         );
+        sorts = sorts.option(format!("intruder-sort-{id}"), label, "", s.sort_key == key);
     }
-    ui::popover_panel("intruder-columns-panel", COLUMNS_KEY, "Table settings")
-        .child(ui::table_settings(
-            cx,
-            "intruder-column",
-            &columns,
-            |app: &mut App, _, i| {
-                if let Some(on) = app.intruder.shown_columns.get_mut(i) {
-                    *on = !*on;
+    ui::popover_panel(
+        "intruder-columns-panel",
+        COLUMNS_KEY,
+        cx.text("intruder.table_settings"),
+    )
+    .child(ui::table_settings(
+        cx,
+        "intruder-column",
+        &columns,
+        |app: &mut App, _, i| {
+            if let Some(on) = app.intruder.shown_columns.get_mut(i) {
+                *on = !*on;
+            }
+        },
+    ))
+    .child(
+        sorts
+            .on_toggle(|app: &mut App, _, i, _| {
+                if let Some(&(key, ..)) = SORTS.get(i) {
+                    sort_by(app, key);
                 }
-            },
-        ))
-        .child(
-            sorts
-                .on_toggle(|app: &mut App, _, i, _| {
-                    if let Some(&(key, _)) = SORTS.get(i) {
-                        sort_by(app, key);
-                    }
-                })
-                .build(cx),
-        )
-        .child(
-            ui::checkbox("intruder-sort-desc", "Descending")
-                .state(s.sort_desc)
-                .on_change(|app: &mut App, _, c| app.intruder.sort_desc = c.is_on())
-                .build(cx),
-        )
-        .on_reset(
-            s.shown_columns != [true; 4] || s.sort_key != ResultSortKey::Index || s.sort_desc,
-            |app: &mut App, _| {
-                let s = &mut app.intruder;
-                s.shown_columns = [true; 4];
-                s.sort_key = ResultSortKey::Index;
-                s.sort_desc = false;
-            },
-        )
-        .on_close(|app: &mut App, _| set_panel(app, Panel::None, false))
-        .build(cx)
+            })
+            .build(cx),
+    )
+    .child(
+        ui::checkbox("intruder-sort-desc", cx.text("intruder.descending"))
+            .state(s.sort_desc)
+            .on_change(|app: &mut App, _, c| app.intruder.sort_desc = c.is_on())
+            .build(cx),
+    )
+    .on_reset(
+        s.shown_columns != [true; 4] || s.sort_key != ResultSortKey::Index || s.sort_desc,
+        |app: &mut App, _| {
+            let s = &mut app.intruder;
+            s.shown_columns = [true; 4];
+            s.sort_key = ResultSortKey::Index;
+            s.sort_desc = false;
+        },
+    )
+    .on_close(|app: &mut App, _| set_panel(app, Panel::None, false))
+    .build(cx)
 }
 
 /// `2 of 5`, and after a run Max requests cut short, how much of the attack that was.
 fn shown_count(app: &App, shown: usize) -> String {
     let s = &app.intruder;
-    let count = format!("{shown} of {}", s.rows.len());
+    let count = app.format("intruder.shown", &[("n", &shown), ("total", &s.rows.len())]);
     match s
         .status
         .and_then(|_| cut_requests(app, s.planned_for_run, s.asked_for_run))
@@ -573,7 +600,7 @@ pub(super) fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
         out = out
             .search(
                 "intruder-filter",
-                "Filter results",
+                cx.text("intruder.filter.results"),
                 &s.filter_text,
                 |app: &mut App, v| app.intruder.filter_text = v,
             )
@@ -597,7 +624,7 @@ pub(super) fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
         }
         return out.primary(
             "intruder-start",
-            "Start attack",
+            cx.text("intruder.start"),
             Some(Builtin::Play),
             !super::can_start(s),
             |app: &mut App, _| start_attack(app),
@@ -605,15 +632,18 @@ pub(super) fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     }
     let (sent, planned, _) = run_progress(s);
     let paused = s.status == Some(AttackStatus::Paused);
-    out = out.count(if paused {
-        format!("Paused at {sent} of {planned}")
-    } else {
-        format!("{sent} of {planned} sent")
-    });
+    out = out.count(cx.format(
+        if paused {
+            "intruder.paused_at"
+        } else {
+            "intruder.sent_of"
+        },
+        &[("sent", &sent), ("planned", &planned)],
+    ));
     out = if paused {
         out.tool(
             "intruder-resume",
-            "Resume",
+            cx.text("intruder.resume"),
             Builtin::Play,
             false,
             |app: &mut App, _| control_attack(app, ControlAction::Resume),
@@ -621,7 +651,7 @@ pub(super) fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     } else {
         out.tool(
             "intruder-pause",
-            "Pause",
+            cx.text("intruder.pause"),
             Builtin::Pause,
             false,
             |app: &mut App, _| control_attack(app, ControlAction::Pause),
@@ -629,7 +659,7 @@ pub(super) fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     };
     out.primary(
         "intruder-cancel",
-        "Stop",
+        cx.text("ui.stop"),
         Some(Builtin::CircleX),
         false,
         |app: &mut App, _| control_attack(app, ControlAction::Cancel),
@@ -645,19 +675,24 @@ pub fn view(app: &App, cx: &Cx, (width, height): (f32, f32)) -> El<App> {
     if s.rows.is_empty() {
         let (title, words, action) = if s.is_running() {
             (
-                "Attack running",
-                "The first results appear here as their responses arrive.",
+                cx.text("intruder.results.running"),
+                cx.text("intruder.results.running_help"),
                 None,
             )
         } else {
-            let start = ui::button(cx, "intruder-start", "Start attack", ui::Kind::Primary)
-                .icon(Builtin::Play)
-                .disabled(!super::can_start(s))
-                .on_press(|app: &mut App, _| start_attack(app))
-                .build(cx);
+            let start = ui::button(
+                cx,
+                "intruder-start",
+                cx.text("intruder.start"),
+                ui::Kind::Primary,
+            )
+            .icon(Builtin::Play)
+            .disabled(!super::can_start(s))
+            .on_press(|app: &mut App, _| start_attack(app))
+            .build(cx);
             (
-                "No results yet",
-                "Mark positions and fill their payloads, then start the attack.",
+                cx.text("intruder.results.none"),
+                cx.text("intruder.results.none_help"),
                 Some(start),
             )
         };
@@ -678,7 +713,8 @@ pub fn view(app: &App, cx: &Cx, (width, height): (f32, f32)) -> El<App> {
         .shown(&s.filter_text, s.flagged_only, s.sort_key, s.sort_desc);
 
     let row_h = tk.control_h;
-    let (cols, kinds) = result_cols(s.shown_columns);
+    let shown_columns = s.shown_columns;
+    let (cols, kinds) = result_cols(cx, shown_columns);
     let strip = grid::Table::new(&ink, &cols)
         .fit(width)
         .strip(t, "intruder-results-strip");
@@ -688,12 +724,11 @@ pub fn view(app: &App, cx: &Cx, (width, height): (f32, f32)) -> El<App> {
             cx,
             "intruder-results-none-shown",
             ui::Art::NoResults,
-            "No result matches",
-            Some("Change the filter to see the other results."),
+            cx.text("intruder.results.no_match"),
+            Some(cx.text("intruder.results.no_match_help")),
             None,
         )
     } else {
-        let cols = Rc::new(cols);
         let kinds = Rc::new(kinds);
         col()
             .key("intruder-results-table")
@@ -722,6 +757,7 @@ pub fn view(app: &App, cx: &Cx, (width, height): (f32, f32)) -> El<App> {
                             {
                                 Some(row_item) => {
                                     let ink = grid::Ink::of(c.theme());
+                                    let (cols, _) = result_cols(c, shown_columns);
                                     let table = grid::Table::new(&ink, &cols).fit(width);
                                     result_row(a, c, row_item, &table, &kinds)
                                 }
@@ -742,7 +778,7 @@ pub fn view(app: &App, cx: &Cx, (width, height): (f32, f32)) -> El<App> {
         Some(row_idx) => {
             let split = ui::split(
                 "intruder-results-split",
-                "Resize results and the chosen result",
+                cx.text("intruder.results.resize"),
                 &s.results_split,
                 (width, height),
             )

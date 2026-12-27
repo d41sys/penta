@@ -25,8 +25,8 @@ pub(super) fn header_tools(
     let t = cx.theme();
     let r = &app.code_review.review;
     let busy = r.job;
-    let labels = ["Folder", "Git range"];
-    let source = ui::segmented("code-review-source", "What to review", labels)
+    let labels = [cx.text("code.source.folder"), cx.text("code.source.range")];
+    let source = ui::segmented("code-review-source", cx.text("code.source.label"), labels)
         .chrome()
         .selected(Some(match r.source {
             Source::Folder => 0,
@@ -48,21 +48,21 @@ pub(super) fn header_tools(
         .control(source, source_w)
         .tool(
             "code-review-import",
-            "Import a SARIF report",
+            cx.text("code.head.import"),
             Builtin::Upload,
             busy.is_some(),
             |s: &mut App, _| scan::ask_import(s),
         )
         .tool(
             "code-review-export",
-            "Export findings as SARIF",
+            cx.text("code.head.export"),
             Builtin::Download,
             busy.is_some() || r.items.is_empty(),
             |s: &mut App, _| scan::ask_export(s),
         )
         .primary(
             "code-review-scan",
-            busy.map_or("Scan", Job::label),
+            cx.text(busy.map_or("code.head.scan", Job::key)),
             Some(Builtin::Play),
             busy.is_some(),
             |s: &mut App, _| scan::scan_action(s),
@@ -77,10 +77,10 @@ pub(super) fn source_form(app: &App, cx: &Cx) -> El<App> {
     let path = ui::field(
         cx,
         "code-review-repo-path",
-        "Folder to review",
+        cx.text("code.source.folder_field"),
         st.repo_path.clone(),
     )
-    .placeholder("Folder to review")
+    .placeholder(cx.text("code.source.folder_field"))
     .leading_icon(Builtin::Folder)
     .on_change(|s: &mut App, _, v| {
         s.code_review.repo_path = v;
@@ -95,7 +95,11 @@ pub(super) fn source_form(app: &App, cx: &Cx) -> El<App> {
     let open = ui::button(
         cx,
         "code-review-open-repo",
-        if opening { "Opening…" } else { "Open" },
+        cx.text(if opening {
+            "code.source.opening"
+        } else {
+            "ui.open"
+        }),
         Kind::Quiet,
     )
     .disabled(r.job.is_some())
@@ -119,10 +123,10 @@ pub(super) fn source_form(app: &App, cx: &Cx) -> El<App> {
         let base = ui::field(
             cx,
             "code-review-range-base",
-            "Base ref",
+            cx.text("code.source.base_ref"),
             st.diff_base_ref.clone(),
         )
-        .placeholder("Base")
+        .placeholder(cx.text("code.source.base"))
         .on_change(|s: &mut App, _, v| s.code_review.diff_base_ref = v)
         .on_submit(|s: &mut App, _| open_folder(s))
         .build(cx)
@@ -131,10 +135,10 @@ pub(super) fn source_form(app: &App, cx: &Cx) -> El<App> {
         let head = ui::field(
             cx,
             "code-review-range-head",
-            "Head ref",
+            cx.text("code.source.head_ref"),
             st.diff_head_ref.clone(),
         )
-        .placeholder("Head")
+        .placeholder(cx.text("code.source.head"))
         .on_change(|s: &mut App, _, v| s.code_review.diff_head_ref = v)
         .on_submit(|s: &mut App, _| open_folder(s))
         .build(cx)
@@ -146,7 +150,7 @@ pub(super) fn source_form(app: &App, cx: &Cx) -> El<App> {
                 .gap(tk.gap)
                 .align(Align::Center)
                 .child(base)
-                .child(ui::text::caption(cx.theme(), "to"))
+                .child(ui::text::caption(cx.theme(), cx.text("code.source.to")))
                 .child(head),
         );
     }
@@ -169,7 +173,7 @@ pub(super) fn body(app: &App, cx: &Cx) -> El<App> {
     let r = &app.code_review.review;
     let compact = app.pane_size(cx, Pane::CodeReview) == Size::Compact;
     let split = r.splits.get(SPLIT_FILES);
-    let outer = ui::split(SPLIT_FILES, "Resize the files and the code", &split, span);
+    let outer = ui::split(SPLIT_FILES, cx.text("code.split.files"), &split, span);
     // Stacked, the code and the finding under it need more height than the files.
     // Too narrow for the two side by side (280 + 400 and the split's slack).
     let outer = if compact || span.0 < 728.0 {
@@ -180,7 +184,7 @@ pub(super) fn body(app: &App, cx: &Cx) -> El<App> {
     let room = outer.layout();
     let inner = ui::split(
         SPLIT_CODE,
-        "Resize the code and the finding",
+        cx.text("code.split.code"),
         &r.splits.get(SPLIT_CODE),
         room.second,
     )
@@ -223,30 +227,34 @@ fn close(s: &mut App, _: &mut Act) {
 
 fn dismiss_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
     let r = &app.code_review.review;
-    let reasons = ui::select("code-review-dismiss-reason", "Reason")
-        .options(DismissReason::ALL.map(DismissReason::label))
+    let reasons = ui::select("code-review-dismiss-reason", cx.text("code.dismiss.reason"))
+        .options(DismissReason::ALL.map(|reason| cx.text(dismiss_reason_key(reason))))
         .selected(Some(r.reason))
         .open(r.reason_open)
         .on_open(|s: &mut App, open| s.code_review.review.reason_open = open)
         .on_choose(|s, i| s.code_review.review.reason = i)
         .build(cx);
-    let note = ui::text_area("code-review-dismiss-note", "Note", r.note.clone())
-        .placeholder("Why, for whoever reads this later (optional)")
-        .min_height(88.0)
-        .on_change(|s: &mut App, _, v| s.code_review.review.note = v)
-        .build(cx);
-    let mut d = ui::dialog("code-review-dismiss-dialog", "Dismiss finding")
+    let note = ui::text_area(
+        "code-review-dismiss-note",
+        cx.text("ui.note"),
+        r.note.clone(),
+    )
+    .placeholder(cx.text("code.dismiss.why"))
+    .min_height(88.0)
+    .on_change(|s: &mut App, _, v| s.code_review.review.note = v)
+    .build(cx);
+    let mut d = ui::dialog("code-review-dismiss-dialog", cx.text("code.dismiss.title"))
         .width(480.0)
         .field(ui::form::field(
             cx,
             "code-review-dismiss-reason-field",
-            "Reason",
+            cx.text("code.dismiss.reason"),
             reasons,
         ))
         .field(ui::form::field(
             cx,
             "code-review-dismiss-note-field",
-            "Note",
+            cx.text("ui.note"),
             note,
         ))
         .focus("code-review-dismiss-note:area");
@@ -257,21 +265,19 @@ fn dismiss_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
             &e.clone(),
         ));
     }
-    d.primary("Dismiss", |s: &mut App, _| scan::submit_dismiss(s))
-        .on_dismiss(close)
-        .build(cx)
+    d.primary(cx.text("code.dismiss.submit"), |s: &mut App, _| {
+        scan::submit_dismiss(s)
+    })
+    .on_dismiss(close)
+    .build(cx)
 }
 
 fn link_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
     let r = &app.code_review.review;
     let control = if r.link_choices.is_empty() {
-        ui::text::caption(
-            cx.theme(),
-            "No Penta finding exists yet. Use Create finding to make one from this finding.",
-        )
-        .max_lines(3)
+        ui::text::caption(cx.theme(), cx.text("code.link.none")).max_lines(3)
     } else {
-        ui::select("code-review-link-pick", "Penta finding")
+        ui::select("code-review-link-pick", cx.text("code.link.finding"))
             .options(r.link_choices.iter().map(|c| c.1.clone()))
             .selected(r.link_pick)
             .open(r.link_open)
@@ -279,12 +285,12 @@ fn link_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
             .on_choose(|s, i| s.code_review.review.link_pick = Some(i))
             .build(cx)
     };
-    let mut d = ui::dialog("code-review-link-dialog", "Link to a Penta finding")
+    let mut d = ui::dialog("code-review-link-dialog", cx.text("code.link.title"))
         .width(520.0)
         .field(ui::form::field(
             cx,
             "code-review-link-field",
-            "Penta finding",
+            cx.text("code.link.finding"),
             control,
         ));
     if let Some(e) = &r.note_error {
@@ -294,10 +300,12 @@ fn link_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
             &e.clone(),
         ));
     }
-    d.primary("Link", |s: &mut App, _| scan::submit_link(s))
-        .primary_enabled(r.link_pick.is_some())
-        .on_dismiss(close)
-        .build(cx)
+    d.primary(cx.text("code.link.submit"), |s: &mut App, _| {
+        scan::submit_link(s)
+    })
+    .primary_enabled(r.link_pick.is_some())
+    .on_dismiss(close)
+    .build(cx)
 }
 
 fn sarif_dialog(app: &App, cx: &Cx, import: bool) -> Vec<El<App>> {
@@ -305,7 +313,7 @@ fn sarif_dialog(app: &App, cx: &Cx, import: bool) -> Vec<El<App>> {
     let path = ui::field(
         cx,
         "code-review-sarif-path",
-        "Report path",
+        cx.text("code.sarif.path"),
         r.sarif_path.clone(),
     )
     .placeholder(if import {
@@ -323,24 +331,24 @@ fn sarif_dialog(app: &App, cx: &Cx, import: bool) -> Vec<El<App>> {
     })
     .build(cx)
     .w_full();
-    let help = if import {
-        "A SARIF 2.1.0 file inside the folder under review. Paths in it must stay inside the folder. At most 10 MiB and 25,000 results are read."
+    let help = cx.text(if import {
+        "code.sarif.import_help"
     } else {
-        "Where to write the report, inside the folder under review. Dismissed findings are written as suppressions, confirmed ones as properties."
-    };
+        "code.sarif.export_help"
+    });
     let mut d = ui::dialog(
         "code-review-sarif-dialog",
-        if import {
-            "Import SARIF"
+        cx.text(if import {
+            "code.sarif.import_title"
         } else {
-            "Export SARIF"
-        },
+            "code.sarif.export_title"
+        }),
     )
     .width(520.0)
     .field(ui::form::field(
         cx,
         "code-review-sarif-field",
-        "Report path",
+        cx.text("code.sarif.path"),
         path,
     ))
     .field(ui::text::caption(cx.theme(), help).max_lines(4))
@@ -353,7 +361,7 @@ fn sarif_dialog(app: &App, cx: &Cx, import: bool) -> Vec<El<App>> {
         ));
     }
     d.primary(
-        if import { "Import" } else { "Export" },
+        cx.text(if import { "ui.import" } else { "ui.export" }),
         move |s: &mut App, _| {
             if import {
                 scan::import_action(s);
@@ -371,7 +379,7 @@ fn agent_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let a = &app.code_review.review.agent;
-    let mut d = ui::dialog("code-review-agent-dialog", "Review lines with the agent")
+    let mut d = ui::dialog("code-review-agent-dialog", cx.text("code.agent.title"))
         .width(680.0)
         .on_dismiss(close);
     if let Some(e) = &a.error {
@@ -382,23 +390,25 @@ fn agent_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
         ));
     }
     if a.preparing {
-        d = d.field(ui::text::caption(t, "Preparing the request…"));
+        d = d.field(ui::text::caption(t, cx.text("code.agent.preparing")));
     }
     if let Some(p) = &a.preview {
-        let what = format!(
-            "Sends lines {} to {} of {} to {} ({}). About {} tokens, {} KiB. It has no tools: the model reads only the words below. Files you keep from the agent are never sent.",
-            p.lines.0,
-            p.lines.1,
-            ident(&p.file),
-            p.model,
-            p.provider,
-            p.tokens,
-            p.bytes.div_ceil(1024).max(1)
+        let what = cx.format(
+            "code.agent.sends",
+            &[
+                ("from", &p.lines.0),
+                ("to", &p.lines.1),
+                ("file", &ident(&p.file)),
+                ("model", &p.model),
+                ("provider", &p.provider),
+                ("tokens", &p.tokens),
+                ("kib", &p.bytes.div_ceil(1024).max(1)),
+            ],
         );
         d = d.field(ui::text::caption(t, what).max_lines(5));
         let editor = CodeEditor::new(
             "code-review-agent-request-view",
-            "The request that will be sent",
+            cx.text("code.agent.request"),
             p.shown.clone(),
         )
         .language("text")
@@ -416,7 +426,7 @@ fn agent_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
         );
     }
     if a.running {
-        d = d.field(ui::text::caption(t, "Waiting for the model…"));
+        d = d.field(ui::text::caption(t, cx.text("code.agent.waiting")));
     }
     if let Some(reply) = &a.reply {
         d = d.field(
@@ -424,7 +434,7 @@ fn agent_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                 .key("code-review-agent-reply")
                 .w_full()
                 .gap(space::XS)
-                .child(ui::text::label(t, "Reply"))
+                .child(ui::text::label(t, cx.text("code.agent.reply")))
                 .child(ui::text::body(t, reply.clone()).max_lines(14)),
         );
         for (i, s) in a.suggestions.iter().enumerate() {
@@ -435,16 +445,19 @@ fn agent_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                     .gap(tk.gap)
                     .align(Align::Center)
                     .child(
-                        ui::text::label(t, format!("Line {}: {}", s.line, s.title))
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .max_lines(2),
+                        ui::text::label(
+                            t,
+                            cx.format("code.agent.line", &[("line", &s.line), ("title", &s.title)]),
+                        )
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .max_lines(2),
                     )
                     .child(
                         ui::button(
                             cx,
                             &format!("code-review-agent-add-{i}"),
-                            "Add as finding",
+                            cx.text("code.agent.add"),
                             Kind::Quiet,
                         )
                         .on_press(move |s: &mut App, _| agent::add_suggestion(s, i))
@@ -454,11 +467,11 @@ fn agent_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
         }
     }
     d.primary(
-        if a.reply.is_some() {
-            "Send again"
+        cx.text(if a.reply.is_some() {
+            "code.agent.send_again"
         } else {
-            "Send"
-        },
+            "code.agent.send"
+        }),
         |s: &mut App, _| agent::send(s),
     )
     .primary_enabled(a.preview.is_some() && !a.running && !a.preparing)

@@ -4,7 +4,7 @@
 
 use std::rc::Rc;
 
-use weft::{Act, Align, Cursor, Cx, El, KeyEvent, Role, ScrollState, col, list};
+use weft::{Act, Align, Cursor, Cx, El, KeyEvent, Role, ScrollState, Strings, col, list};
 
 use crate::App;
 use ui::{self, grid};
@@ -17,8 +17,9 @@ pub(super) struct VGrid {
     pub key: &'static str,
     /// What a row's key starts with; its place follows.
     pub row_key: &'static str,
-    pub label: &'static str,
-    pub cols: &'static [grid::Col<'static>],
+    pub label: String,
+    /// The columns, their heads in the window's words.
+    pub cols: fn(&Strings) -> Vec<grid::Col<'_>>,
     /// The width the columns are fitted to.
     pub width: f32,
     pub count: usize,
@@ -60,6 +61,7 @@ fn grid_view(cx: &Cx, g: VGrid, head: bool) -> El<App> {
         inset_end,
     } = g;
     let scroll_key = key.to_string();
+    let columns = cols(cx.strings()).len();
     // Rows start after the head row when there is one.
     let top = usize::from(head);
     let mut view = list(
@@ -74,7 +76,8 @@ fn grid_view(cx: &Cx, g: VGrid, head: bool) -> El<App> {
                 Some(on) => grid::Ink::under_strip(cx.theme(), on),
                 None => grid::Ink::of(cx.theme()),
             };
-            let table = grid::Table::new(&ink, cols).fit(width);
+            let cols = cols(cx.strings());
+            let table = grid::Table::new(&ink, &cols).fit(width);
             let table = if inset_end { table.inset_end() } else { table };
             match i.checked_sub(top) {
                 Some(r) => table
@@ -88,7 +91,7 @@ fn grid_view(cx: &Cx, g: VGrid, head: bool) -> El<App> {
     )
     .role(Role::Grid)
     .label(label)
-    .a11y_grid(count + top, cols.len())
+    .a11y_grid(count + top, columns)
     .estimate(move |_| row_h)
     .w_full()
     .h_full()

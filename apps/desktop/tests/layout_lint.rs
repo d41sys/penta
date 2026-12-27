@@ -147,6 +147,36 @@ static PANES: LazyLock<Vec<String>> = LazyLock::new(|| {
 /// One echo server for every page that sends a request.
 static ECHO: LazyLock<u16> = LazyLock::new(net::echo_server);
 
+/// The words of the window in `language`.
+fn catalog(language: &str) -> Value {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("locales/{language}.json"));
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+/// `steps` with each `{word:key}` as the catalog says it, so that a page expects a label in the
+/// language it runs in. `{word:key name=value}` fills the `{name}` of the message.
+fn say(steps: &str, words: &Value) -> String {
+    let mut out = String::new();
+    let mut rest = steps;
+    while let Some((before, after)) = rest.split_once("{word:") {
+        let (word, tail) = after.split_once('}').expect("a {word:key} is closed");
+        let mut parts = word.split(' ');
+        let key = parts.next().unwrap_or_default();
+        let mut said = words[key]
+            .as_str()
+            .unwrap_or_else(|| panic!("no catalog says {key}"))
+            .to_string();
+        for (name, value) in parts.filter_map(|p| p.split_once('=')) {
+            said = said.replace(&format!("{{{name}}}"), value);
+        }
+        out.push_str(before);
+        out.push_str(&said);
+        rest = tail;
+    }
+    out.push_str(rest);
+    out
+}
+
 // ---- Shots -------------------------------------------------------------------------------
 
 /// How the window tells its parts apart (Settings › Appearance › Parts). Every case runs in
@@ -312,14 +342,16 @@ fn run(
     }
     let (widest_w, widest_h) = SIZES[SIZES.len() - 1];
     // `LAYOUT_LINT_LOCALE=vi` lints the pages in that language.
-    let locale =
-        std::env::var("LAYOUT_LINT_LOCALE").map_or(String::new(), |l| format!("locale {l}\n"));
+    let language = std::env::var("LAYOUT_LINT_LOCALE").ok();
+    let words = catalog(language.as_deref().unwrap_or("en"));
+    let locale = language.map_or(String::new(), |l| format!("locale {l}\n"));
     let mut script =
         format!("size {widest_w} {widest_h}\na11y on\n{locale}settle\n{setup}tick 100\nsettle\n");
     let mut wanted = Vec::new();
     let attach = attachable(&folder).canonicalize().unwrap();
     for (page, steps) in pages {
         let steps = steps.replace("{attach}", &attach.display().to_string());
+        let steps = say(&steps, &words);
         script.push_str(&format!(
             "dark off\nsize {widest_w} {widest_h}\nsettle\n{steps}tick 100\nsettle\n"
         ));

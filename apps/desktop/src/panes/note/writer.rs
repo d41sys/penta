@@ -139,7 +139,7 @@ pub fn flush_pending(app: &mut App) {
         w.seq += 1;
         match write_ordered(&w.gate, &host.workspace_dir, &path, &text, w.seq) {
             Ok(_) => stored(app, &path, text),
-            Err(e) => app.toast(Tone::Danger, format!("Note not saved: {e}")),
+            Err(e) => app.toast(Tone::Danger, app.format("note.not_saved_e", &[("e", &e)])),
         }
     }
 }
@@ -172,7 +172,7 @@ pub(super) fn pump(app: &mut App) {
                 Ok(false) => {}
                 Err(e) => {
                     app.note.writer.failed = true;
-                    app.toast(Tone::Danger, format!("Note not saved: {e}"));
+                    app.toast(Tone::Danger, app.format("note.not_saved_e", &[("e", &e)]));
                 }
             }
             pump(app);
@@ -194,7 +194,10 @@ fn stored(app: &mut App, path: &str, text: String) {
 pub(super) fn save_index(app: &mut App) {
     let Some(host) = app.host.clone() else { return };
     if let Err(e) = store::save_index(&host.workspace_dir, &app.note.index) {
-        app.toast(Tone::Danger, format!("Note list not saved: {e}"));
+        app.toast(
+            Tone::Danger,
+            app.format("note.list_not_saved", &[("e", &e)]),
+        );
     }
 }
 
@@ -202,6 +205,9 @@ pub(super) fn save_index(app: &mut App) {
 pub(super) fn delete_file(app: &mut App, path: String) {
     let Some(host) = app.host.clone() else { return };
     if let Err(e) = delete_confined_workspace_file(&host.workspace_dir, &path) {
-        app.toast(Tone::Danger, format!("Could not remove {path}: {e}"));
+        app.toast(
+            Tone::Danger,
+            app.format("note.not_removed", &[("path", &path), ("e", &e)]),
+        );
     }
 }

@@ -8,7 +8,7 @@ use super::actions::{self, clear_dsl, run_dsl_filter, set_panel};
 use super::canvas::{Canvas, canvas};
 use super::model::{
     ASSET_GROUPS, EXPLORATION_GROUPS, EXPLORATION_STATUSES, GraphTab, asset_group,
-    exploration_group, exploration_status_label,
+    exploration_group, exploration_status_key,
 };
 use super::scene::Scene;
 use super::{Panel, detail, drawn_count, rebuild};
@@ -57,7 +57,7 @@ fn parts_span(app: &App, cx: &Cx) -> (f32, f32) {
 fn side_split(app: &App, size: Size, span: (f32, f32)) -> ui::Split {
     ui::split(
         "graph-canvas-split",
-        "Resize the graph and the node",
+        &app.text("graph.canvas.resize"),
         &app.graph.canvas_split,
         span,
     )
@@ -74,7 +74,7 @@ pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     let refresh = |tools: ui::HeaderTools<App>| {
         tools.tool(
             "graph-refresh",
-            "Refresh",
+            cx.text("ui.refresh"),
             Builtin::Refresh,
             g.loading,
             |app: &mut App, _| super::refresh(app),
@@ -91,17 +91,22 @@ pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
         return refresh(tools);
     }
     if asset {
-        let field = ui::field(cx, "graph-dsl-query", "Asset search", g.dsl_query.clone())
-            .placeholder("Search, e.g. status_code>=200")
-            .on_change(|app: &mut App, _, v| app.graph.dsl_query = v)
-            .on_submit(|app: &mut App, _| run_dsl_filter(app))
-            .build(cx)
-            .w(SEARCH_W)
-            .h(Tokens::of(cx.theme()).chrome_h);
+        let field = ui::field(
+            cx,
+            "graph-dsl-query",
+            cx.text("graph.search.label"),
+            g.dsl_query.clone(),
+        )
+        .placeholder(cx.text("graph.search.hint"))
+        .on_change(|app: &mut App, _, v| app.graph.dsl_query = v)
+        .on_submit(|app: &mut App, _| run_dsl_filter(app))
+        .build(cx)
+        .w(SEARCH_W)
+        .h(Tokens::of(cx.theme()).chrome_h);
         tools = tools.control(field, SEARCH_W);
     }
     if let Some(scene) = g.scene() {
-        tools = tools.count(counts(&scene));
+        tools = tools.count(counts(cx, &scene));
     }
     let filter = (g.panel == Some(Panel::Filter)).then(|| filter_panel(app, cx));
     let list_open = g.list_open;
@@ -114,11 +119,11 @@ pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
         )
         .tool(
             "graph-nodes",
-            if list_open {
-                "Hide node list"
+            cx.text(if list_open {
+                "graph.list.hide"
             } else {
-                "Show node list"
-            },
+                "graph.list.show"
+            }),
             Builtin::List,
             false,
             move |app: &mut App, _| app.graph.list_open = !list_open,
@@ -126,13 +131,13 @@ pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     tools = refresh(tools);
     if asset {
         tools = tools.more(
-            MenuOption::new("Clear search")
+            MenuOption::new(cx.text("graph.search.clear"))
                 .disabled(g.dsl_matches.is_none() && g.dsl_error.is_none())
                 .on_press(|app: &mut App, _| clear_dsl(app)),
         );
     }
     tools.more(
-        MenuOption::new("Fit to view").on_press(move |app: &mut App, _| {
+        MenuOption::new(cx.text("graph.fit")).on_press(move |app: &mut App, _| {
             if asset {
                 app.graph.asset_view.fit();
             } else {
@@ -144,9 +149,9 @@ pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
 
 fn filter_panel(app: &App, cx: &Cx) -> El<App> {
     let g = &app.graph;
-    let panel = ui::popover_panel("graph-filter-panel", "graph-filter", "Filter");
+    let panel = ui::popover_panel("graph-filter-panel", "graph-filter", cx.text("ui.filter"));
     let panel = if g.tab == GraphTab::ExplorationGraph {
-        let mut kinds = ui::option_list("graph-filter-kind", "Kind");
+        let mut kinds = ui::option_list("graph-filter-kind", cx.text("ui.kind"));
         for (i, grp) in EXPLORATION_GROUPS.iter().enumerate() {
             let n = g
                 .exploration
@@ -156,8 +161,8 @@ fn filter_panel(app: &App, cx: &Cx) -> El<App> {
                 .count();
             kinds = kinds.option(
                 format!("graph-filter-kind-{i}"),
-                grp.name,
-                drawn_count(n, n, "node"),
+                cx.text(grp.key),
+                drawn_count(cx.strings(), n, n, "graph.count.nodes"),
                 g.exploration_kinds[i],
             );
         }
@@ -173,11 +178,11 @@ fn filter_panel(app: &App, cx: &Cx) -> El<App> {
                 rebuild(app);
             })
             .build(cx);
-        let mut states = ui::option_list("graph-filter-status", "Status");
+        let mut states = ui::option_list("graph-filter-status", cx.text("ui.status"));
         for (i, st) in EXPLORATION_STATUSES.iter().enumerate() {
             states = states.option(
                 format!("graph-filter-status-{i}"),
-                exploration_status_label(*st),
+                cx.text(exploration_status_key(*st)),
                 "",
                 g.exploration_statuses[i],
             );
@@ -196,7 +201,7 @@ fn filter_panel(app: &App, cx: &Cx) -> El<App> {
             .build(cx);
         panel.child(kinds).child(states)
     } else {
-        let mut kinds = ui::option_list("graph-filter-kind", "Kind");
+        let mut kinds = ui::option_list("graph-filter-kind", cx.text("ui.kind"));
         for (i, grp) in ASSET_GROUPS.iter().enumerate() {
             let n = g
                 .asset
@@ -206,8 +211,8 @@ fn filter_panel(app: &App, cx: &Cx) -> El<App> {
                 .count();
             kinds = kinds.option(
                 format!("graph-filter-kind-{i}"),
-                grp.name,
-                drawn_count(n, n, "node"),
+                cx.text(grp.key),
+                drawn_count(cx.strings(), n, n, "graph.count.nodes"),
                 g.asset_groups[i],
             );
         }
@@ -249,7 +254,7 @@ pub fn graph_placeholder(app: &App, cx: &Cx, what: &str) -> Option<El<App>> {
         return Some(ui::loading_state(
             cx,
             &format!("graph-{what}-loading"),
-            "Loading the graph…",
+            cx.text("graph.loading"),
         ));
     }
     None
@@ -270,12 +275,12 @@ fn scene_stand_in(
         None => Some(ui::loading_state(
             cx,
             &format!("graph-{what}-laying-out"),
-            "Laying out the graph…",
+            cx.text("graph.laying_out"),
         )),
         Some(s) if s.layout.nodes.is_empty() && laying_out => Some(ui::loading_state(
             cx,
             &format!("graph-{what}-laying-out"),
-            "Laying out the graph…",
+            cx.text("graph.laying_out"),
         )),
         Some(s) if s.layout.nodes.is_empty() => Some(filtered()),
         Some(_) => None,
@@ -290,12 +295,17 @@ fn graph_empty(cx: &Cx, key: &str, title: &str, message: &str) -> El<App> {
         title,
         Some(message),
         Some(
-            ui::button(cx, &format!("{key}-ingest"), "Import a scan", Kind::Primary)
-                .on_press(|app: &mut App, _| {
-                    app.graph.tab = GraphTab::Ingest;
-                    app.graph.panel = None;
-                })
-                .build(cx),
+            ui::button(
+                cx,
+                &format!("{key}-ingest"),
+                cx.text("graph.import_scan"),
+                Kind::Primary,
+            )
+            .on_press(|app: &mut App, _| {
+                app.graph.tab = GraphTab::Ingest;
+                app.graph.panel = None;
+            })
+            .build(cx),
         ),
     )
 }
@@ -312,11 +322,22 @@ fn canvas_part(cx: &Cx, content: El<App>, well: bool) -> El<App> {
 
 /// The text of a canvas's count: "12 nodes, 14 edges", or "showing 10000 of 52000 edges" when
 /// the canvas draws fewer than there are.
-fn counts(scene: &Scene) -> String {
+fn counts(cx: &Cx, scene: &Scene) -> String {
+    let words = cx.strings();
     format!(
         "{}, {}",
-        drawn_count(scene.layout.nodes.len(), scene.shown, "node"),
-        drawn_count(scene.layout.edges.len(), scene.layout.edges_total, "edge")
+        drawn_count(
+            words,
+            scene.layout.nodes.len(),
+            scene.shown,
+            "graph.count.nodes"
+        ),
+        drawn_count(
+            words,
+            scene.layout.edges.len(),
+            scene.layout.edges_total,
+            "graph.count.edges"
+        )
     )
 }
 
@@ -366,16 +387,16 @@ pub fn asset_graph_view(app: &App, cx: &Cx, size: Size, view: (f32, f32)) -> El<
         Some(graph_empty(
             cx,
             "graph-asset-empty",
-            "The asset graph is empty",
-            "Captured traffic, host enrichment and ingested scans or API schemas add hosts, endpoints and parameters here.",
+            cx.text("graph.asset_empty.title"),
+            cx.text("graph.asset_empty.body"),
         ))
     } else {
         scene_stand_in(app, cx, "asset", || {
             ui::empty_state(
                 cx,
                 "graph-asset-filtered",
-                "No assets match",
-                Some("Clear the search or turn kinds back on in Filter."),
+                cx.text("graph.asset_filtered.title"),
+                Some(cx.text("graph.asset_filtered.body")),
                 None,
             )
         })
@@ -387,7 +408,7 @@ pub fn asset_graph_view(app: &App, cx: &Cx, size: Size, view: (f32, f32)) -> El<
             .shrink(0.0)
             .pad_xy(tk.inset, space::SM)
             .child(
-                role::label(t, format!("Search not understood: {err}."))
+                role::label(t, cx.format("graph.search.bad", &[("error", err)]))
                     .color(t.colors.danger)
                     .tooltip(err.clone())
                     .min_w(0.0),
@@ -396,7 +417,7 @@ pub fn asset_graph_view(app: &App, cx: &Cx, size: Size, view: (f32, f32)) -> El<
     let body = match (stand_in, g.scene()) {
         (None, Some(scene)) => Body::Canvas(Canvas {
             key: actions::ASSET_CANVAS,
-            label: "Asset graph",
+            label: cx.text("graph.tab.asset"),
             scene,
             groups: &ASSET_GROUPS,
             selected: g.selected_asset_id.as_deref(),
@@ -411,7 +432,7 @@ pub fn asset_graph_view(app: &App, cx: &Cx, size: Size, view: (f32, f32)) -> El<
         (None, None) => Body::StandIn(Box::new(ui::loading_state(
             cx,
             "graph-asset-laying-out",
-            "Laying out the graph…",
+            cx.text("graph.laying_out"),
         ))),
     };
     tab_body(app, cx, size, Tab { body, note })
@@ -425,10 +446,8 @@ pub fn exploration_graph_view(app: &App, cx: &Cx, size: Size, view: (f32, f32)) 
         Some(ui::empty_state(
             cx,
             "graph-exploration-empty",
-            "The exploration graph is empty",
-            Some(
-                "An agent assessment or a scan records its goals, intents, actions, outcomes and findings here.",
-            ),
+            cx.text("graph.exploration_empty.title"),
+            Some(cx.text("graph.exploration_empty.body")),
             None,
         ))
     } else {
@@ -436,8 +455,8 @@ pub fn exploration_graph_view(app: &App, cx: &Cx, size: Size, view: (f32, f32)) 
             ui::empty_state(
                 cx,
                 "graph-exploration-filtered",
-                "No nodes match",
-                Some("Turn kinds or states back on in Filter."),
+                cx.text("graph.exploration_filtered.title"),
+                Some(cx.text("graph.exploration_filtered.body")),
                 None,
             )
         })
@@ -445,7 +464,7 @@ pub fn exploration_graph_view(app: &App, cx: &Cx, size: Size, view: (f32, f32)) 
     let body = match (stand_in, g.scene()) {
         (None, Some(scene)) => Body::Canvas(Canvas {
             key: actions::EXPLORATION_CANVAS,
-            label: "Exploration graph",
+            label: cx.text("graph.tab.exploration"),
             scene,
             groups: &EXPLORATION_GROUPS,
             selected: g.selected_exploration_id.as_deref(),
@@ -460,7 +479,7 @@ pub fn exploration_graph_view(app: &App, cx: &Cx, size: Size, view: (f32, f32)) 
         (None, None) => Body::StandIn(Box::new(ui::loading_state(
             cx,
             "graph-exploration-laying-out",
-            "Laying out the graph…",
+            cx.text("graph.laying_out"),
         ))),
     };
     tab_body(app, cx, size, Tab { body, note: None })

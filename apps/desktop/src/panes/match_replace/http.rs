@@ -10,6 +10,7 @@ use weft::kit::{Dialog, SwitchSize, Tone};
 use weft::{Align, Builtin, Cx, El, Role, col, el, row};
 
 use crate::App;
+use crate::panes::intercept::host::RewriteProblem;
 use crate::panes::intercept::table::{W, cell, head, note};
 use ui::form::Width;
 use ui::{self, FadeScroll, Kind as Button, Tokens, grid, space, text as role};
@@ -28,29 +29,30 @@ pub enum Kind {
     SetStatus,
 }
 
-/// Every action, in the order the editor offers them (`REWRITE_ACTION_KINDS`).
+/// Every action, in the order the editor offers them (`REWRITE_ACTION_KINDS`), with the key of
+/// its words.
 const KINDS: &[(Kind, &str)] = &[
-    (Kind::SetHeader, "Set header"),
-    (Kind::RemoveHeader, "Remove header"),
-    (Kind::ReplaceHeaderRegex, "Replace header line"),
-    (Kind::ReplaceFirstLine, "Replace first line"),
-    (Kind::ReplacePathRegex, "Replace path"),
-    (Kind::ReplaceBodyRegex, "Replace body"),
-    (Kind::SetStatus, "Set status code"),
+    (Kind::SetHeader, "match_replace.kind.set_header"),
+    (Kind::RemoveHeader, "match_replace.kind.remove_header"),
+    (Kind::ReplaceHeaderRegex, "match_replace.kind.header_line"),
+    (Kind::ReplaceFirstLine, "match_replace.kind.first_line"),
+    (Kind::ReplacePathRegex, "match_replace.kind.path"),
+    (Kind::ReplaceBodyRegex, "match_replace.kind.body"),
+    (Kind::SetStatus, "match_replace.kind.set_status"),
 ];
 
 const PHASES: &[(RewritePhase, &str)] = &[
-    (RewritePhase::Request, "Request"),
-    (RewritePhase::Response, "Response"),
-    (RewritePhase::Both, "Both"),
+    (RewritePhase::Request, "match_replace.phase.request"),
+    (RewritePhase::Response, "match_replace.phase.response"),
+    (RewritePhase::Both, "match_replace.phase.both"),
 ];
 
 impl Kind {
-    fn label(self) -> &'static str {
+    fn label_key(self) -> &'static str {
         KINDS
             .iter()
             .find(|(k, _)| *k == self)
-            .map_or("", |(_, l)| l)
+            .map_or("match_replace.kind.set_header", |(_, l)| l)
     }
 
     fn is_pattern(self) -> bool {
@@ -63,18 +65,13 @@ impl Kind {
         )
     }
 
-    fn hint(self) -> &'static str {
+    /// What the pattern runs over; empty for an action without one.
+    fn hint<'a>(self, cx: &'a Cx) -> &'a str {
         match self {
-            Kind::ReplaceHeaderRegex => {
-                "Runs over each header line as 'Name: value', repeats included. An empty result removes the line."
-            }
-            Kind::ReplaceFirstLine => {
-                "Runs over 'METHOD /path HTTP/1.1' for requests and 'HTTP/1.1 200 OK' for responses."
-            }
-            Kind::ReplacePathRegex => "Runs over the path and query of the request.",
-            Kind::ReplaceBodyRegex => {
-                "Runs over text bodies; compressed responses are unpacked first."
-            }
+            Kind::ReplaceHeaderRegex => cx.text("match_replace.hint.header_line"),
+            Kind::ReplaceFirstLine => cx.text("match_replace.hint.first_line"),
+            Kind::ReplacePathRegex => cx.text("match_replace.hint.path"),
+            Kind::ReplaceBodyRegex => cx.text("match_replace.hint.body"),
             Kind::SetHeader | Kind::RemoveHeader | Kind::SetStatus => "",
         }
     }
@@ -265,7 +262,10 @@ pub fn add_preset(app: &mut App, at: usize) {
     let name = rule.name.clone();
     app.match_replace.http.editor = Some(draft_from_rule(&rule));
     upsert(app, vec![rule]);
-    app.toast(Tone::Success, format!("Added \"{name}\"."));
+    app.toast(
+        Tone::Success,
+        app.format("match_replace.added", &[("name", &name)]),
+    );
 }
 
 /// Ask before Restore defaults replaces every HTTP rule.
@@ -292,8 +292,11 @@ fn restore_defaults(app: &mut App) {
         },
         |app, _, result| {
             match result {
-                Ok(()) => app.toast(Tone::Success, "Restored the default rules."),
-                Err(e) => app.toast(Tone::Danger, format!("Could not restore defaults: {e}")),
+                Ok(()) => app.toast(Tone::Success, app.text("match_replace.restored")),
+                Err(e) => app.toast(
+                    Tone::Danger,
+                    app.format("match_replace.restore_failed", &[("error", &e)]),
+                ),
             }
             load(app);
         },
@@ -305,19 +308,27 @@ pub fn restore_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
     if !app.match_replace.http.confirm_restore {
         return Vec::new();
     }
-    ui::dialog("match-replace-restore-confirm", "Restore default rules?")
-        .field(ui::text::body(
-            cx.theme(),
-            format!(
-                "This deletes all {} HTTP rules and adds the {} bundled ones, switched off. It cannot be undone.",
-                app.match_replace.http.rules.len(),
-                PRESETS.len()
-            ),
-        ))
-        .primary("Restore defaults", |s: &mut App, _| restore_defaults(s))
-        .danger(true)
-        .on_dismiss(|s: &mut App, _| s.match_replace.http.confirm_restore = false)
-        .build(cx)
+    ui::dialog(
+        "match-replace-restore-confirm",
+        cx.text("match_replace.restore.title"),
+    )
+    .field(ui::text::body(
+        cx.theme(),
+        cx.format(
+            "match_replace.restore.body",
+            &[
+                ("rules", &app.match_replace.http.rules.len()),
+                ("bundled", &PRESETS.len()),
+            ],
+        ),
+    ))
+    .primary(
+        cx.text("match_replace.restore.confirm"),
+        |s: &mut App, _| restore_defaults(s),
+    )
+    .danger(true)
+    .on_dismiss(|s: &mut App, _| s.match_replace.http.confirm_restore = false)
+    .build(cx)
 }
 
 struct VarRow {
@@ -331,7 +342,7 @@ pub struct State {
     /// Saved rules, in the order the proxy applies them.
     pub rules: Vec<RewriteRule>,
     /// Saved rules the proxy cannot use.
-    problems: Vec<String>,
+    problems: Vec<RewriteProblem>,
     vars: Vec<VarRow>,
     next_var: u64,
     /// The variables changed since they were saved or read.
@@ -363,7 +374,7 @@ pub fn load(app: &mut App) {
         }
         Err(e) => {
             let s = &mut app.match_replace.http;
-            s.problems = vec![e];
+            s.problems = vec![RewriteProblem::Read(e)];
         }
     });
     if !app.match_replace.http.vars_dirty {
@@ -515,31 +526,35 @@ fn parse_status(raw: &str, label: &str) -> Result<Option<u16>, String> {
         .ok()
         .filter(|c| (100..=999).contains(c))
         .map(Some)
-        .ok_or_else(|| format!("{label} must be a number from 100 to 999"))
+        .ok_or_else(|| crate::i18n::format("match_replace.err.status_range", &[("field", &label)]))
 }
 
 fn action_from_draft(d: &Draft) -> Result<RewriteAction, String> {
     let target = d.target.trim();
     let pattern = || {
         if d.target.is_empty() {
-            Err("Enter a pattern to match".to_string())
+            Err(crate::i18n::text("match_replace.err.need_pattern"))
         } else {
             Ok((d.target.clone(), d.value.clone(), d.literal))
         }
     };
+    let need_header = || crate::i18n::text("match_replace.err.need_header");
     Ok(match d.kind {
-        Kind::SetHeader if target.is_empty() => return Err("Enter a header name".to_string()),
+        Kind::SetHeader if target.is_empty() => return Err(need_header()),
         Kind::SetHeader => RewriteAction::SetHeader {
             name: target.to_string(),
             value: d.value.clone(),
         },
-        Kind::RemoveHeader if target.is_empty() => return Err("Enter a header name".to_string()),
+        Kind::RemoveHeader if target.is_empty() => return Err(need_header()),
         Kind::RemoveHeader => RewriteAction::RemoveHeader {
             name: target.to_string(),
         },
         Kind::SetStatus => RewriteAction::SetStatus {
-            code: parse_status(&d.value, "Status code")?
-                .ok_or_else(|| "Enter a status code".to_string())?,
+            code: parse_status(
+                &d.value,
+                &crate::i18n::text("match_replace.field.status_code"),
+            )?
+            .ok_or_else(|| crate::i18n::text("match_replace.err.need_status"))?,
         },
         Kind::ReplaceBodyRegex => {
             let (pattern, replacement, literal) = pattern()?;
@@ -586,7 +601,7 @@ pub fn rule_from_draft(
 ) -> Result<RewriteRule, String> {
     let name = d.name.trim();
     if name.is_empty() {
-        return Err("Enter a rule name".to_string());
+        return Err(crate::i18n::text("match_replace.err.need_name"));
     }
     let existing =
         d.id.as_ref()
@@ -608,7 +623,10 @@ pub fn rule_from_draft(
             host_regex: optional(&d.host_regex),
             method: optional(&d.method).map(|m| m.to_ascii_uppercase()),
             path_regex: optional(&d.path_regex),
-            status_code: parse_status(&d.status_code, "Status matcher")?,
+            status_code: parse_status(
+                &d.status_code,
+                &crate::i18n::text("match_replace.field.status_matcher"),
+            )?,
             in_scope_only: d.in_scope_only,
         },
         actions: std::iter::once(action_from_draft(d)?)
@@ -626,17 +644,29 @@ pub fn rule_from_draft(
 /// One-line summary of an action (`describeRewriteAction`).
 pub fn describe_action(action: &RewriteAction) -> String {
     let pattern = |kind: Kind, pattern: &str, replacement: &str, literal: bool| {
-        let mode = if literal { "text" } else { "regex" };
+        let mode = if literal {
+            crate::i18n::text("match_replace.mode.text")
+        } else {
+            "regex".to_string()
+        };
+        let empty;
         let to = if replacement.is_empty() {
-            "(empty)"
+            empty = crate::i18n::text("match_replace.empty_value");
+            &empty
         } else {
             replacement
         };
-        format!("{} ({mode}) {pattern} → {to}", kind.label())
+        let kind = crate::i18n::text(kind.label_key());
+        format!("{kind} ({mode}) {pattern} → {to}")
     };
     match action {
-        RewriteAction::SetHeader { name, value } => format!("Set {name}: {value}"),
-        RewriteAction::RemoveHeader { name } => format!("Remove {name}"),
+        RewriteAction::SetHeader { name, value } => crate::i18n::format(
+            "match_replace.action.set",
+            &[("name", name), ("value", value)],
+        ),
+        RewriteAction::RemoveHeader { name } => {
+            crate::i18n::format("match_replace.action.remove", &[("name", name)])
+        }
         RewriteAction::SetStatus { code } => format!("Status → {code}"),
         RewriteAction::ReplaceBodyRegex {
             pattern: p,
@@ -677,20 +707,20 @@ pub fn describe_matcher(m: &RewriteMatcher) -> String {
         parts.push(format!("status {s}"));
     }
     if m.in_scope_only {
-        parts.push("in scope".to_string());
+        parts.push(crate::i18n::text("match_replace.match.in_scope"));
     }
     if parts.is_empty() {
-        "any".to_string()
+        crate::i18n::text("match_replace.match.any")
     } else {
         parts.join(", ")
     }
 }
 
-fn phase_word(phase: RewritePhase) -> &'static str {
+fn phase_word<'a>(cx: &'a Cx, phase: RewritePhase) -> &'a str {
     match phase {
         RewritePhase::Request => "request",
         RewritePhase::Response => "response",
-        RewritePhase::Both => "both",
+        RewritePhase::Both => cx.text("match_replace.match.both"),
     }
 }
 
@@ -707,15 +737,22 @@ fn variables(rows: &[VarRow]) -> Result<BTreeMap<String, String>, String> {
                 .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
             && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
         if !valid {
-            return Err(format!(
-                "Variable name '{name}' must be letters, digits and _, starting with a letter or _"
+            return Err(crate::i18n::format(
+                "match_replace.err.variable_name",
+                &[("name", &name)],
             ));
         }
         if BUILTIN_VARIABLES.contains(&name) {
-            return Err(format!("'{name}' is a built-in variable"));
+            return Err(crate::i18n::format(
+                "match_replace.err.variable_builtin",
+                &[("name", &name)],
+            ));
         }
         if out.insert(name.to_string(), row.value.clone()).is_some() {
-            return Err(format!("Variable '{name}' is defined twice"));
+            return Err(crate::i18n::format(
+                "match_replace.err.variable_twice",
+                &[("name", &name)],
+            ));
         }
     }
     Ok(out)
@@ -742,9 +779,10 @@ fn save_variables(app: &mut App) {
                 s.var_names = names;
                 app.toast(
                     Tone::Success,
-                    format!(
-                        "Saved {}.",
-                        ui::count_label(count, "rewrite variable", "rewrite variables")
+                    app.plural(
+                        "match_replace.vars.saved",
+                        count as f64,
+                        &[("count", &count)],
                     ),
                 );
             }
@@ -795,18 +833,12 @@ pub fn variables_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
         .key("intercept-vars")
         .w_full()
         .gap(tk.gap)
-        .child(
-            role::body(
-                t,
-                "Rules put a variable's value where they say {{name}}. The proxy fills {{timestamp}}, {{timestamp_ms}}, {{uuid}} and {{random}} itself.",
-            )
-            .color(t.colors.text_muted),
-        );
+        .child(role::body(t, cx.text("match_replace.vars.help")).color(t.colors.text_muted));
     if s.vars.is_empty() {
         body = body.child(note(
             cx,
             "intercept-vars-empty",
-            "No variables yet.",
+            cx.text("match_replace.vars.none"),
             t.colors.text_muted,
         ));
     } else {
@@ -814,17 +846,18 @@ pub fn variables_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
             "intercept-vars-head",
             &ink,
             &[
-                ("Name", W::Share(1.0)),
-                ("Value", W::Share(1.0)),
+                (cx.text("ui.name"), W::Share(1.0)),
+                (cx.text("ui.value"), W::Share(1.0)),
                 ("", tools),
             ],
+            None,
         ));
         for v in &s.vars {
             let k = v.key;
             let name = ui::field(
                 cx,
                 &format!("intercept-var-{k}-name"),
-                "Variable name",
+                cx.text("match_replace.vars.name"),
                 v.name.clone(),
             )
             .placeholder("api_key")
@@ -840,13 +873,16 @@ pub fn variables_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
             let value = ui::field(
                 cx,
                 &format!("intercept-var-{k}-value"),
-                &format!(
-                    "Value of {}",
-                    if v.name.is_empty() {
-                        "variable"
-                    } else {
-                        &v.name
-                    }
+                &cx.format(
+                    "match_replace.vars.value_of",
+                    &[(
+                        "name",
+                        &if v.name.is_empty() {
+                            cx.text("match_replace.vars.unnamed")
+                        } else {
+                            v.name.as_str()
+                        },
+                    )],
                 ),
                 v.value.clone(),
             )
@@ -862,7 +898,7 @@ pub fn variables_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
             let remove = ui::icon_button(
                 cx,
                 &format!("intercept-var-{k}-remove"),
-                &format!("Remove variable {}", v.name),
+                &cx.format("match_replace.vars.remove", &[("name", &v.name)]),
                 Builtin::Trash,
             )
             .on_press(move |s: &mut App, _| edit_vars(s, |rows| rows.retain(|r| r.key != k)))
@@ -888,22 +924,32 @@ pub fn variables_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
             .gap(tk.gap)
             .align(Align::Center)
             .child(
-                ui::button(cx, "intercept-var-add", "Add variable", Button::Ghost)
-                    .icon(Builtin::Plus)
-                    .on_press(|s: &mut App, _| add_var(s))
-                    .build(cx),
+                ui::button(
+                    cx,
+                    "intercept-var-add",
+                    cx.text("match_replace.vars.add"),
+                    Button::Ghost,
+                )
+                .icon(Builtin::Plus)
+                .on_press(|s: &mut App, _| add_var(s))
+                .build(cx),
             )
             .child(el().grow(1.0))
             .child(
-                ui::button(cx, "intercept-var-save", "Save variables", Button::Primary)
-                    .disabled(!s.vars_dirty)
-                    .on_press(|s: &mut App, _| save_variables(s))
-                    .build(cx),
+                ui::button(
+                    cx,
+                    "intercept-var-save",
+                    cx.text("match_replace.vars.save"),
+                    Button::Primary,
+                )
+                .disabled(!s.vars_dirty)
+                .on_press(|s: &mut App, _| save_variables(s))
+                .build(cx),
             ),
     );
-    Dialog::new("intercept-vars-dialog", "Rewrite variables")
+    Dialog::new("intercept-vars-dialog", cx.text("match_replace.vars.title"))
         .size(VARS_W)
-        .close_label("Close rewrite variables")
+        .close_label(cx.text("match_replace.vars.close"))
         .child(body)
         .on_dismiss(|s: &mut App, _| close_variables(s))
         .build(cx)
@@ -948,7 +994,7 @@ fn rule_row(app: &App, cx: &Cx, index: usize, rule: &RewriteRule) -> ui::RailRow
     let (on_id, pick_id) = (rule.id.clone(), rule.id.clone());
     let on = ui::switch(
         format!("intercept-rewrite-{n}-on"),
-        format!("Enable rule {}", rule.name),
+        cx.format("match_replace.enable_rule", &[("name", &rule.name)]),
     )
     .on(rule.enabled)
     .size(SwitchSize::Small)
@@ -965,7 +1011,7 @@ fn rule_row(app: &App, cx: &Cx, index: usize, rule: &RewriteRule) -> ui::RailRow
     if rule.matcher != RewriteMatcher::default() {
         detail.push(describe_matcher(&rule.matcher));
     }
-    detail.push(phase_word(rule.phase).to_string());
+    detail.push(phase_word(cx, rule.phase).to_string());
     ui::rail_row(format!("intercept-rewrite-{n}"), rule.name.clone())
         .detail(detail.join("; "))
         .lead(on)
@@ -990,9 +1036,27 @@ pub fn rows(app: &App, cx: &Cx, query: &str) -> Vec<ui::RailRow<App>> {
 pub fn problems(app: &App, cx: &Cx) -> Option<El<App>> {
     let s = &app.match_replace.http;
     (!s.problems.is_empty()).then(|| {
+        let list: Vec<String> = s
+            .problems
+            .iter()
+            .map(|p| match p {
+                RewriteProblem::Skipped { name, error } => cx.format(
+                    "match_replace.problem.skipped",
+                    &[("name", name), ("error", error)],
+                ),
+                RewriteProblem::Unreadable { name, error } => cx.format(
+                    "match_replace.problem.unreadable",
+                    &[("name", name), ("error", error)],
+                ),
+                RewriteProblem::Read(error) => error.clone(),
+            })
+            .collect();
         role::body(
             cx.theme(),
-            format!("Not applied: {}", s.problems.join("; ")),
+            cx.format(
+                "match_replace.problem.not_applied",
+                &[("list", &list.join("; "))],
+            ),
         )
         .key("intercept-rewrite-problems")
         .color(cx.theme().colors.danger)
@@ -1037,7 +1101,7 @@ fn save_editor(app: &mut App) {
             upsert(app, vec![rule]);
             app.toast(
                 Tone::Success,
-                format!("Saved match and replace rule \"{name}\"."),
+                app.format("match_replace.saved", &[("name", &name)]),
             );
         }
         Err(e) => r.editor_error = Some(e),
@@ -1195,7 +1259,7 @@ fn draft_select<T: Copy + PartialEq + 'static>(
     set: fn(&mut Draft, T),
 ) -> El<App> {
     let control = ui::select(key, label)
-        .options(options.iter().map(|(_, words)| *words))
+        .options(options.iter().map(|(_, words)| cx.text(words)))
         .selected(options.iter().position(|(v, _)| *v == value))
         .max_w(f32::MAX)
         .open(app.match_replace.http.open == Some(key))
@@ -1210,28 +1274,25 @@ fn draft_select<T: Copy + PartialEq + 'static>(
     labelled(cx, key, label, "", control, None)
 }
 
-/// What "Only in-scope items" means, on the HTTP and WebSocket rule forms.
-pub(super) const IN_SCOPE_HINT: &str =
-    "Only URLs the target scope includes. While nothing is in scope, the rule applies to nothing.";
-
-/// The editor's title: a new rule or the saved one being changed.
-fn editor_title(d: &Draft) -> &'static str {
+/// The key of the editor's title: a new rule or the saved one being changed.
+fn editor_title_key(d: &Draft) -> &'static str {
     if d.id.is_some() {
-        "Edit rule"
+        "match_replace.edit_rule"
     } else {
-        "New rule"
+        "match_replace.new_rule"
     }
 }
 
-/// The field a refused draft is about, by what it takes to be accepted.
-fn faulty_field(d: &Draft, rules: &[RewriteRule], why: &str) -> &'static str {
-    if why.starts_with("Enter a rule name") {
+/// The field a refused draft is about, by what it takes to be accepted, in the order
+/// [`rule_from_draft`] looks.
+fn faulty_field(d: &Draft, rules: &[RewriteRule]) -> &'static str {
+    if d.name.trim().is_empty() {
         return "name";
     }
-    if why.starts_with("Status matcher") {
+    if parse_status(&d.status_code, "").is_err() {
         return "status";
     }
-    if why.contains("tatus code") {
+    if d.kind == Kind::SetStatus && !matches!(parse_status(&d.value, ""), Ok(Some(_))) {
         return "value";
     }
     let accepted = |draft: Draft| rule_from_draft(&draft, rules, String::new()).is_ok();
@@ -1251,7 +1312,11 @@ fn faulty_field(d: &Draft, rules: &[RewriteRule], why: &str) -> &'static str {
     {
         return "path";
     }
-    "target"
+    if d.kind == Kind::SetStatus {
+        "value"
+    } else {
+        "target"
+    }
 }
 
 /// The selected rule's editor: the rule and what it applies to in two groups, then Move up,
@@ -1262,7 +1327,7 @@ pub fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
         let add = ui::button(
             cx,
             "intercept-rewrite-editor-add",
-            "Add rule",
+            cx.text("match_replace.add_rule"),
             Button::Quiet,
         )
         .icon(Builtin::Plus)
@@ -1271,8 +1336,8 @@ pub fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
         return ui::empty_state(
             cx,
             "intercept-rewrite-editor-empty",
-            "No rule selected",
-            Some("Select a rule to edit it, or add one."),
+            cx.text("match_replace.none_selected"),
+            Some(cx.text("match_replace.none_selected_body")),
             Some(add),
         );
     };
@@ -1280,19 +1345,19 @@ pub fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
     let fault = s
         .editor_error
         .as_deref()
-        .map(|why| (faulty_field(d, &s.rules, why), why));
+        .map(|why| (faulty_field(d, &s.rules), why));
     let error = |field: &str| fault.and_then(|(at, why)| (at == field).then_some(why));
     let pattern = d.kind.is_pattern();
-    let target_label = match (pattern, d.literal) {
-        (true, true) => "Match text",
-        (true, false) => "Match regex",
-        (false, _) => "Header name",
-    };
-    let value_label = match (d.kind, pattern) {
-        (Kind::SetStatus, _) => "Status code",
-        (_, true) => "Replace with (empty removes)",
-        _ => "Header value",
-    };
+    let target_label = cx.text(match (pattern, d.literal) {
+        (true, true) => "match_replace.field.match_text",
+        (true, false) => "match_replace.field.match_regex",
+        (false, _) => "match_replace.field.header_name",
+    });
+    let value_label = cx.text(match (d.kind, pattern) {
+        (Kind::SetStatus, _) => "match_replace.field.status_code",
+        (_, true) => "match_replace.field.replace_or_remove",
+        _ => "match_replace.field.header_value",
+    });
     let placeholders: Vec<String> = s
         .var_names
         .iter()
@@ -1300,16 +1365,19 @@ pub fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
         .chain(BUILTIN_VARIABLES)
         .map(|n| format!("{{{{{n}}}}}"))
         .collect();
-    let placeholders = format!("Placeholders: {}.", placeholders.join(" "));
+    let placeholders = cx.format(
+        "match_replace.placeholders",
+        &[("list", &placeholders.join(" "))],
+    );
     let mut rule = vec![
         (
             Width::Medium,
             draft_input(
                 cx,
                 "name",
-                "Name",
+                cx.text("ui.name"),
                 "",
-                (&d.name, "Strip tracking"),
+                (&d.name, cx.text("match_replace.name_example")),
                 |d, v| d.name = v,
                 error("name"),
             ),
@@ -1320,7 +1388,7 @@ pub fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
                 app,
                 cx,
                 "intercept-rewrite-kind",
-                "Action",
+                cx.text("match_replace.field.action"),
                 (KINDS, d.kind),
                 |d, v| d.kind = v,
             ),
@@ -1333,7 +1401,7 @@ pub fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
                 cx,
                 "target",
                 target_label,
-                d.kind.hint(),
+                d.kind.hint(cx),
                 (&d.target, ""),
                 |d, v| d.target = v,
                 error("target"),
@@ -1359,7 +1427,7 @@ pub fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
         rule.push(switch_line(
             cx,
             "intercept-rewrite-literal",
-            "Literal text",
+            cx.text("match_replace.field.literal_text"),
             "",
             d.literal,
             |s, on| with_draft(s, |d| d.literal = on),
@@ -1372,7 +1440,7 @@ pub fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
                 app,
                 cx,
                 "intercept-rewrite-phase",
-                "Scope",
+                cx.text("match_replace.field.scope"),
                 (PHASES, d.phase),
                 |d, v| d.phase = v,
             ),
@@ -1382,9 +1450,9 @@ pub fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
             draft_input(
                 cx,
                 "method",
-                "Method",
+                cx.text("ui.method"),
                 "",
-                (&d.method, "any method"),
+                (&d.method, cx.text("match_replace.any_method")),
                 |d, v| d.method = v,
                 None,
             ),
@@ -1394,9 +1462,9 @@ pub fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
             draft_input(
                 cx,
                 "status",
-                "Response status",
+                cx.text("match_replace.field.response_status"),
                 "",
-                (&d.status_code, "any status"),
+                (&d.status_code, cx.text("match_replace.any_status")),
                 |d, v| d.status_code = v,
                 error("status"),
             ),
@@ -1406,9 +1474,9 @@ pub fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
             draft_input(
                 cx,
                 "host",
-                "Host regex",
+                cx.text("match_replace.field.host_regex"),
                 "",
-                (&d.host_regex, "any host"),
+                (&d.host_regex, cx.text("match_replace.any_host")),
                 |d, v| d.host_regex = v,
                 error("host"),
             ),
@@ -1418,9 +1486,9 @@ pub fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
             draft_input(
                 cx,
                 "path",
-                "Path regex",
+                cx.text("match_replace.field.path_regex"),
                 "",
-                (&d.path_regex, "any path"),
+                (&d.path_regex, cx.text("match_replace.any_path")),
                 |d, v| d.path_regex = v,
                 error("path"),
             ),
@@ -1431,8 +1499,8 @@ pub fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
         switch_line(
             cx,
             "intercept-rewrite-in-scope",
-            "Only in-scope items",
-            IN_SCOPE_HINT,
+            cx.text("match_replace.only_in_scope"),
+            cx.text("match_replace.in_scope_hint"),
             d.in_scope_only,
             |s, on| with_draft(s, |d| d.in_scope_only = on),
         ),
@@ -1445,14 +1513,19 @@ pub fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
     let mut start = Vec::new();
     if saved {
         start.extend([
-            ui::icon_button(cx, "intercept-rewrite-up", "Move rule up", Builtin::ArrowUp)
-                .disabled(at.is_none_or(|i| i == 0))
-                .on_press(|s: &mut App, _| move_selected(s, -1))
-                .build(cx),
+            ui::icon_button(
+                cx,
+                "intercept-rewrite-up",
+                cx.text("match_replace.move_up"),
+                Builtin::ArrowUp,
+            )
+            .disabled(at.is_none_or(|i| i == 0))
+            .on_press(|s: &mut App, _| move_selected(s, -1))
+            .build(cx),
             ui::icon_button(
                 cx,
                 "intercept-rewrite-down",
-                "Move rule down",
+                cx.text("match_replace.move_down"),
                 Builtin::ArrowDown,
             )
             .disabled(at.is_none_or(|i| i == last))
@@ -1461,7 +1534,7 @@ pub fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
             ui::icon_button(
                 cx,
                 "intercept-rewrite-delete",
-                "Delete rule",
+                cx.text("match_replace.delete_rule"),
                 Builtin::Trash,
             )
             .on_press(|s: &mut App, _| delete_selected(s))
@@ -1469,12 +1542,15 @@ pub fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
         ]);
     }
     let actions = ui::button_row("intercept-rewrite-actions")
-        .button("intercept-rewrite-cancel", "Cancel", Button::Ghost, |b| {
-            b.on_press(|s: &mut App, _| close(s))
-        })
+        .button(
+            "intercept-rewrite-cancel",
+            cx.text("ui.cancel"),
+            Button::Ghost,
+            |b| b.on_press(|s: &mut App, _| close(s)),
+        )
         .button(
             "intercept-rewrite-save",
-            "Save rule",
+            cx.text("match_replace.save_rule"),
             Button::Primary,
             |b| b.on_press(|s: &mut App, _| save_editor(s)),
         )
@@ -1483,8 +1559,20 @@ pub fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
         cx,
         "intercept-rewrite-editor",
         vec![
-            ui::form::group(cx, "intercept-rewrite-rule", editor_title(d), None, rule),
-            ui::form::group(cx, "intercept-rewrite-applies", "Applies to", None, applies),
+            ui::form::group(
+                cx,
+                "intercept-rewrite-rule",
+                cx.text(editor_title_key(d)),
+                None,
+                rule,
+            ),
+            ui::form::group(
+                cx,
+                "intercept-rewrite-applies",
+                cx.text("match_replace.applies_to"),
+                None,
+                applies,
+            ),
         ],
         ui::action_bar(cx, "intercept-rewrite-bar", start, [actions]),
     )

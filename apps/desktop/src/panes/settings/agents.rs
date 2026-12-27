@@ -343,7 +343,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                 label: cx.text("settings.agents.new_agent_placement"),
                 help: cx.text("settings.agents.where_newly_opened_agent_pane"),
             },
-            &AgentPlacement::ALL.map(|p| (p, p.label())),
+            &AgentPlacement::ALL.map(|p| (p, super::word(cx, p.label()))),
             c.placement,
             |s: &mut App, _, v| s.scope.agent_wb.settings.chat.placement = v,
         ),

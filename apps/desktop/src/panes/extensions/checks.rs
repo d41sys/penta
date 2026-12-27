@@ -10,7 +10,7 @@ pub(super) fn view_yaml_templates(app: &App, cx: &Cx) -> El<App> {
     let state = st.splits.get("extensions-tpl-split");
     let split_at = ui::master_detail(
         "extensions-tpl-split",
-        "Resize the check list and the editor",
+        cx.text("extensions.check.resize"),
         &state,
         app.body_box(cx, Pane::Extensions),
     );
@@ -25,17 +25,20 @@ pub(super) fn view_yaml_templates(app: &App, cx: &Cx) -> El<App> {
             let delete = ui::icon_button(
                 cx,
                 &format!("extensions-tpl-del-{}", tpl.id),
-                &format!("Delete {}", tpl.name),
+                &cx.format("extensions.check.delete_named", &[("name", &tpl.name)]),
                 Builtin::Trash,
             )
             .on_press(move |app, _| delete_yaml_template_action(app, tpl_del.clone()))
             .build(cx)
-            .tooltip("Delete");
+            .tooltip(cx.text("ui.delete"));
             ui::rail_row(format!("extensions-tpl-row-{}", tpl.id), tpl.name.clone())
-                .detail(format!(
-                    "{}, {}",
-                    if is_active { "Active" } else { "Passive" },
-                    ui::text::capitalize(&tpl.severity)
+                .detail(cx.format(
+                    if is_active {
+                        "extensions.check.row_active"
+                    } else {
+                        "extensions.check.row_passive"
+                    },
+                    &[("severity", &severity_words(&tpl.severity))],
                 ))
                 .trail(delete)
                 .selected(st.selected_template_id.as_deref() == Some(tpl.id.as_str()))
@@ -46,16 +49,26 @@ pub(super) fn view_yaml_templates(app: &App, cx: &Cx) -> El<App> {
         note_line(
             cx,
             "extensions-tpl-empty",
-            "No saved checks. Save the one in the editor to keep it.",
+            cx.text("extensions.check.empty"),
             t.colors.text_muted,
         )
     } else {
-        ui::rail_list(cx, "extensions-tpl-list", "Saved checks", rows)
+        ui::rail_list(
+            cx,
+            "extensions-tpl-list",
+            cx.text("extensions.check.saved_list"),
+            rows,
+        )
     };
     let master = col()
         .w_full()
         .h_full()
-        .child(ui::rail_head(cx, "extensions-tpl-head", "Checks", []))
+        .child(ui::rail_head(
+            cx,
+            "extensions-tpl-head",
+            cx.text("extensions.tab.checks"),
+            [],
+        ))
         .child(list);
 
     let enabled = row()
@@ -64,7 +77,7 @@ pub(super) fn view_yaml_templates(app: &App, cx: &Cx) -> El<App> {
         .shrink(0.0)
         .pad_xy(tk.inset, tk.block)
         .child(
-            ui::switch("extensions-tpl-enabled", "Enabled")
+            ui::switch("extensions-tpl-enabled", cx.text("ui.enabled"))
                 .on(st.yaml_enabled)
                 .on_change(|app: &mut App, _, v| app.extensions.yaml_enabled = v)
                 .build(cx),
@@ -74,20 +87,13 @@ pub(super) fn view_yaml_templates(app: &App, cx: &Cx) -> El<App> {
         Ok(parsed) => note_line(
             cx,
             "extensions-yaml-valid",
-            format!(
-                "Valid. {} check {}, severity {}; {}.",
+            cx.format(
                 if parsed.active.is_some() {
-                    "Active"
+                    "extensions.check.valid_active"
                 } else {
-                    "Passive"
+                    "extensions.check.valid_passive"
                 },
-                parsed.id,
-                parsed.severity,
-                if parsed.active.is_some() {
-                    "it runs in scans and the bench"
-                } else {
-                    "it runs over History without sending anything"
-                }
+                &[("id", &parsed.id), ("severity", &parsed.severity)],
             ),
             t.colors.text_muted,
         ),
@@ -99,7 +105,7 @@ pub(super) fn view_yaml_templates(app: &App, cx: &Cx) -> El<App> {
         "extensions-yaml-ed",
         CodeEditor::new(
             "extensions-yaml-source",
-            "YAML check",
+            cx.text("extensions.check.yaml_editor"),
             st.yaml_draft.as_str(),
         )
         .language("yaml")
@@ -107,7 +113,7 @@ pub(super) fn view_yaml_templates(app: &App, cx: &Cx) -> El<App> {
     );
 
     let detail = ui::part("extensions-tpl-editor")
-        .title("Check")
+        .title(cx.text("extensions.runs.check"))
         .body([
             enabled,
             validation,

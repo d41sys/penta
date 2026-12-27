@@ -149,7 +149,7 @@ pub fn open_wizard(app: &mut App) {
 
 pub fn start_from_wizard(app: &mut App) {
     let Some(host) = app.host.clone() else {
-        app.toast(Tone::Danger, "Workspace is not open.");
+        app.toast(Tone::Danger, app.text("scans.not_open"));
         return;
     };
     let spec = match app.scans.wizard.build_spec() {
@@ -165,7 +165,7 @@ pub fn start_from_wizard(app: &mut App) {
             app.scans.wizard_open = false;
             app.scans.tasks = host.list_scan_tasks();
             select_task(app, id);
-            app.toast(Tone::Success, format!("Started scan #{id}."));
+            app.toast(Tone::Success, app.format("scans.started", &[("id", &id)]));
         }
         Err(err) => app.toast(Tone::Danger, err),
     }
@@ -197,12 +197,10 @@ fn message_spec(msg: &Message, active: bool) -> Result<ScanTaskSpec, String> {
         return Ok(spec);
     }
     if msg.request.is_empty() {
-        return Err("The message has no request to scan.".to_string());
+        return Err(crate::i18n::text("scans.error.no_request"));
     }
     if !active && msg.response.is_none() {
-        return Err(
-            "A passive scan reads the response, and this message has none yet.".to_string(),
-        );
+        return Err(crate::i18n::text("scans.error.no_response"));
     }
     let raw = crate::panes::editor::raw::Raw::parse(&msg.request);
     let skip = ["host", "content-length", "transfer-encoding", "connection"];
@@ -224,7 +222,7 @@ fn message_spec(msg: &Message, active: bool) -> Result<ScanTaskSpec, String> {
 /// Start a passive or an active scan of `msg` and show its task in Scans.
 pub fn scan_message(app: &mut App, act: &mut Act, msg: &Message, active: bool) {
     let Some(host) = app.host.clone() else {
-        app.toast(Tone::Danger, "Workspace is not open.");
+        app.toast(Tone::Danger, app.text("scans.not_open"));
         return;
     };
     let started =
@@ -234,13 +232,12 @@ pub fn scan_message(app: &mut App, act: &mut Act, msg: &Message, active: bool) {
             app.open_pane(act, Pane::Scans);
             app.scans.tasks = host.list_scan_tasks();
             select_task(app, id);
-            app.toast(
-                Tone::Success,
-                format!(
-                    "Started {} scan #{id}.",
-                    if active { "an active" } else { "a passive" }
-                ),
-            );
+            let key = if active {
+                "scans.started_active"
+            } else {
+                "scans.started_passive"
+            };
+            app.toast(Tone::Success, app.format(key, &[("id", &id)]));
         }
         Err(err) => app.toast(Tone::Danger, err),
     }
@@ -288,7 +285,10 @@ pub fn rerun_task(app: &mut App, task_id: u64) {
         Ok(new_id) => {
             app.scans.tasks = host.list_scan_tasks();
             select_task(app, new_id);
-            app.toast(Tone::Success, format!("Started scan #{new_id}."));
+            app.toast(
+                Tone::Success,
+                app.format("scans.started", &[("id", &new_id)]),
+            );
         }
         Err(err) => app.toast(Tone::Danger, err),
     }
@@ -311,25 +311,28 @@ pub fn header_actions(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     if !s.tasks.is_empty() {
         let shown = filter_tasks(&s.tasks, &s.filter_query, s.filter).len();
         let count = if shown == s.tasks.len() {
-            ui::count_label(shown, "scan", "scans")
+            cx.plural("scans.count", shown as f64, &[("count", &shown)])
         } else {
-            format!("{shown} of {}", s.tasks.len())
+            cx.format(
+                "scans.shown_of",
+                &[("shown", &shown), ("total", &s.tasks.len())],
+            )
         };
         let panel = s.filter_open.then(|| {
             let at = TaskFilter::ALL
                 .iter()
                 .position(|&f| f == s.filter)
                 .unwrap_or(0);
-            ui::popover_panel("scans-filter-panel", "scans-filter", "Filter")
+            ui::popover_panel("scans-filter-panel", "scans-filter", cx.text("ui.filter"))
                 .width(280.0)
                 .child(ui::form::field(
                     cx,
                     "scans-filter-state-field",
-                    "Status",
+                    cx.text("ui.status"),
                     ui::segmented(
                         "scans-filter-state",
-                        "Scan status",
-                        TaskFilter::ALL.map(TaskFilter::label),
+                        cx.text("scans.status_label"),
+                        TaskFilter::ALL.map(|f| cx.text(f.key())),
                     )
                     .selected(Some(at))
                     .on_select(|app: &mut App, _, i| {
@@ -349,7 +352,7 @@ pub fn header_actions(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
         bar = bar
             .search(
                 "scans-filter-query",
-                "Search scans",
+                cx.text("scans.search"),
                 &s.filter_query,
                 |app: &mut App, v| app.scans.filter_query = v,
             )
@@ -363,7 +366,7 @@ pub fn header_actions(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     }
     bar = bar.primary(
         "scans-new",
-        "New scan",
+        cx.text("scans.new"),
         Some(Builtin::Plus),
         s.wizard_open,
         |app: &mut App, _| open_wizard(app),
@@ -374,7 +377,7 @@ pub fn header_actions(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     }
     bar.tool(
         "scans-refresh",
-        "Refresh",
+        cx.text("ui.refresh"),
         Builtin::Refresh,
         false,
         |app: &mut App, _| {
@@ -383,19 +386,19 @@ pub fn header_actions(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
         },
     )
     .more(
-        MenuOption::new("Pause all")
+        MenuOption::new(cx.text("scans.pause_all"))
             .icon(Builtin::Pause)
             .disabled(!any_running)
             .on_press(|app, _| control_task(app, None, ScanControlAction::Pause)),
     )
     .more(
-        MenuOption::new("Resume all")
+        MenuOption::new(cx.text("scans.resume_all"))
             .icon(Builtin::Play)
             .disabled(!any_running)
             .on_press(|app, _| control_task(app, None, ScanControlAction::Resume)),
     )
     .more(
-        MenuOption::new("Stop all")
+        MenuOption::new(cx.text("scans.stop_all"))
             .icon(Builtin::CircleX)
             .danger(true)
             .disabled(!any_running)
@@ -414,10 +417,8 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         ui::empty_state(
             cx,
             "scans-list-empty",
-            "No scans yet",
-            Some(
-                "A scan crawls, audits or probes the targets you give it. Its progress and findings appear here.",
-            ),
+            cx.text("scans.empty"),
+            Some(cx.text("scans.empty_hint")),
             None,
         )
     } else {
@@ -425,7 +426,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         let body = if s.selected_id.is_some() {
             let split = ui::split(
                 "scans-split",
-                "Resize the scans list and the scan",
+                cx.text("scans.resize"),
                 &s.split_list,
                 app.body_box(cx, Pane::Scans),
             )
@@ -442,12 +443,13 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
 }
 
 /// What a scan's Status cell says: the state, and how far it got while it runs.
-fn status_text(task: &ScanTaskSummary) -> String {
+fn status_text(cx: &Cx, task: &ScanTaskSummary) -> String {
     let pct = (progress_fraction(task) * 100.0).round() as usize;
+    let state = cx.text(task.state.key());
     match task.state {
-        ScanState::Finished => task.state.label().to_string(),
-        _ if task.items_total == 0 => task.state.label().to_string(),
-        _ => format!("{} {pct}%", task.state.label()),
+        ScanState::Finished => state.to_string(),
+        _ if task.items_total == 0 => state.to_string(),
+        _ => format!("{state} {pct}%"),
     }
 }
 
@@ -456,17 +458,17 @@ fn status_text(task: &ScanTaskSummary) -> String {
 pub(crate) fn results_part(app: &App, cx: &Cx, width: f32, block: bool) -> El<App> {
     let t = cx.theme();
     let s = &app.scans;
-    let part = ui::part("scans-results").title("Scans");
+    let part = ui::part("scans-results").title(cx.text("scans.title"));
     let visible = filter_tasks(&s.tasks, &s.filter_query, s.filter);
     if visible.is_empty() {
         return part
             .body([ui::empty_state(
                 cx,
                 "scans-list-none",
-                "No matching scans",
+                cx.text("scans.no_match"),
                 None,
                 Some(
-                    ui::button(cx, "scans-list-clear", "Clear", ui::Kind::Quiet)
+                    ui::button(cx, "scans-list-clear", cx.text("ui.clear"), ui::Kind::Quiet)
                         .on_press(|app: &mut App, _| {
                             app.scans.filter_query.clear();
                             app.scans.filter = TaskFilter::All;
@@ -478,12 +480,12 @@ pub(crate) fn results_part(app: &App, cx: &Cx, width: f32, block: bool) -> El<Ap
     }
     let ink = grid::Ink::under_strip(t, ui::Surface::Island);
     let cols = [
-        grid::Col::fill("Scan", 160.0),
-        grid::Col::fill("Target", 180.0).drops(3),
-        grid::Col::text("Type", 160.0).drops(1),
-        grid::Col::text("Status", 150.0),
-        grid::Col::num("Issues", 88.0),
-        grid::Col::num("Started", 88.0).drops(2),
+        grid::Col::fill(cx.text("scans.col.scan"), 160.0),
+        grid::Col::fill(cx.text("scans.col.target"), 180.0).drops(3),
+        grid::Col::text(cx.text("ui.type"), 160.0).drops(1),
+        grid::Col::text(cx.text("ui.status"), 150.0),
+        grid::Col::num(cx.text("scans.col.issues"), 88.0),
+        grid::Col::num(cx.text("scans.col.started"), 88.0).drops(2),
     ];
     let table = grid::Table::new(&ink, &cols).fit(width);
     let rows: Vec<El<App>> = visible
@@ -500,8 +502,8 @@ pub(crate) fn results_part(app: &App, cx: &Cx, width: f32, block: bool) -> El<Ap
             let cells = [
                 grid::words(&ink, task.name.clone(), ink.body),
                 grid::mono(&ink, task.target.clone(), ink.body),
-                grid::words(&ink, task.kind.short_label(), ink.body),
-                grid::words(&ink, status_text(task), state_color),
+                grid::words(&ink, cx.text(task.kind.short_key()), ink.body),
+                grid::words(&ink, status_text(cx, task), state_color),
                 grid::figure(&ink, issue_total(task).to_string()),
                 grid::figure(&ink, ui::clock(task.created_at_ms)),
             ];

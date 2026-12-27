@@ -39,6 +39,17 @@ pub struct Target {
     pub effort: Option<ReasoningEffort>,
 }
 
+/// The catalog key of a part's name.
+pub fn part_key(name: &str) -> &'static str {
+    match name {
+        "Instructions" => "agent.meter.instructions",
+        "Tool definitions" => "agent.meter.tools",
+        "Conversation" => "agent.meter.conversation",
+        "Attachments" => "agent.meter.attachments",
+        _ => "agent.meter.overhead",
+    }
+}
+
 /// Counts the request `plan` would send to `target`.
 pub fn count(host: &Host, plan: &RunPlan, target: &Target) -> Meter {
     let goal_mode = plan.goal.is_some() && plan.setup.mode.acts();

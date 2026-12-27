@@ -3,7 +3,7 @@
 
 use std::rc::Rc;
 
-use domain::protocols::fields::{self, Field};
+use domain::protocols::fields::{self, Field, Kind};
 use weft::{Align, Cx, El, Justify, Role, col, el, list, row};
 
 use super::model::{Analysis, edit_schema, message_fields};
@@ -43,20 +43,32 @@ impl View {
 /// Most fields drawn; a message with more shows the first of them and says so.
 const MAX_FIELDS: usize = 500;
 
-const FIELD_COLS: [grid::Col<'static>; 6] = [
-    grid::Col::fill("Field", 120.0),
-    grid::Col::text("Kind", 80.0).drops(2),
-    grid::Col::num("Offset", 60.0),
-    grid::Col::num("Length", 60.0),
-    grid::Col::text("Type", 120.0).drops(1),
-    grid::Col::fill("Value", 140.0),
-];
+fn kind_key(kind: &Kind) -> &'static str {
+    match kind {
+        Kind::Constant => "dynamic_re.protocols.kind_constant",
+        Kind::Counter { .. } => "dynamic_re.protocols.kind_counter",
+        Kind::Length { .. } => "dynamic_re.protocols.kind_length",
+        Kind::Checksum(_) => "dynamic_re.protocols.kind_checksum",
+        Kind::Enum => "dynamic_re.protocols.kind_enum",
+        Kind::Text => "dynamic_re.protocols.kind_text",
+        Kind::Variable => "dynamic_re.protocols.kind_variable",
+        Kind::Known => "dynamic_re.protocols.kind_decoded",
+    }
+}
 
 /// The field tree of the chosen message.
 pub(super) fn fields_part(app: &App, cx: &Cx, view: &Rc<Held<View>>, room: (f32, f32)) -> El<App> {
     let ink = grid::Ink::under_strip(cx.theme(), ui::Surface::Island);
     let st = &app.dynamic_re.protocols;
-    let table = grid::Table::new(&ink, &FIELD_COLS).fit(room.0);
+    let cols = [
+        grid::Col::fill(cx.text("dynamic_re.protocols.field"), 120.0),
+        grid::Col::text(cx.text("ui.kind"), 80.0).drops(2),
+        grid::Col::num(cx.text("dynamic_re.protocols.offset"), 60.0),
+        grid::Col::num(cx.text("dynamic_re.protocols.length"), 60.0),
+        grid::Col::text(cx.text("dynamic_re.protocols.field_type"), 120.0).drops(1),
+        grid::Col::fill(cx.text("ui.value"), 140.0),
+    ];
+    let table = grid::Table::new(&ink, &cols).fit(room.0);
     let rows: Vec<El<App>> = view
         .fields
         .iter()
@@ -65,7 +77,10 @@ pub(super) fn fields_part(app: &App, cx: &Cx, view: &Rc<Held<View>>, room: (f32,
         .map(|(i, f)| {
             let edited = st.run.edit_at(f.offset);
             let value = match edited {
-                Some(e) => format!("{} (edited)", fields::hex(&e.with)),
+                Some(e) => cx.format(
+                    "dynamic_re.protocols.edited",
+                    &[("hex", &fields::hex(&e.with))],
+                ),
                 None => f.value.clone(),
             };
             let name = if f.inferred {
@@ -78,7 +93,11 @@ pub(super) fn fields_part(app: &App, cx: &Cx, view: &Rc<Held<View>>, room: (f32,
                     st.field == Some(i),
                     vec![
                         Some(name),
-                        Some(grid::words(&ink, f.kind.label(), ink.muted)),
+                        Some(grid::words(
+                            &ink,
+                            cx.text(kind_key(&f.kind)).to_string(),
+                            ink.muted,
+                        )),
                         Some(grid::figure(&ink, f.offset.to_string())),
                         Some(grid::figure(&ink, f.len.to_string())),
                         Some(grid::words(&ink, f.type_guess.clone(), ink.muted)),
@@ -89,12 +108,15 @@ pub(super) fn fields_part(app: &App, cx: &Cx, view: &Rc<Held<View>>, room: (f32,
                 .on_press(move |s: &mut App| super::select_field(s, i))
         })
         .collect();
-    let words = provenance(view);
+    let words = provenance(cx, view);
     let note = if view.fields.len() > MAX_FIELDS {
-        format!(
-            "{} of {} fields shown. {words}",
-            MAX_FIELDS,
-            view.fields.len()
+        cx.format(
+            "dynamic_re.protocols.fields_shown",
+            &[
+                ("shown", &MAX_FIELDS),
+                ("total", &view.fields.len()),
+                ("words", &words),
+            ],
         )
     } else {
         words
@@ -116,12 +138,13 @@ pub(super) fn fields_part(app: &App, cx: &Cx, view: &Rc<Held<View>>, room: (f32,
         Some(f) => col().w_full().grow(1.0).h(0.0).child(tree).child(
             ui::strip(cx, "protocols-field-why")
                 .child(
-                    ui::text::body_strong(t, format!("{}: {}", f.name, f.kind.label())).min_w(0.0),
+                    ui::text::body_strong(t, format!("{}: {}", f.name, cx.text(kind_key(&f.kind))))
+                        .min_w(0.0),
                 )
                 .child(ui::text::body(
                     t,
                     if f.why.is_empty() {
-                        "Read from the protocol's own format, not guessed.".to_string()
+                        cx.text("dynamic_re.protocols.not_guessed").to_string()
                     } else {
                         f.why.clone()
                     },
@@ -136,11 +159,15 @@ pub(super) fn fields_part(app: &App, cx: &Cx, view: &Rc<Held<View>>, room: (f32,
 }
 
 /// What the fields' note says about where they came from.
-fn provenance(view: &View) -> String {
+fn provenance(cx: &Cx, view: &View) -> String {
     match view.protocol {
-        Some(name) => format!("{name}, decoded"),
-        None if view.sample >= 2 => format!("Guessed from {} messages", view.sample),
-        None => "Not enough messages to guess fields".to_string(),
+        Some(name) => cx.format("dynamic_re.protocols.decoded_as", &[("name", &name)]),
+        None if view.sample >= 2 => cx.plural(
+            "dynamic_re.protocols.guessed_from",
+            view.sample as f64,
+            &[("count", &view.sample)],
+        ),
+        None => cx.text("dynamic_re.protocols.too_few").to_string(),
     }
 }
 
@@ -242,7 +269,7 @@ pub(super) fn hex_view(app: &App, cx: &Cx, view: &Rc<Held<View>>, room: f32) -> 
         },
     )
     .role(Role::Grid)
-    .label("Bytes")
+    .label(cx.text("dynamic_re.protocols.bytes"))
     .estimate(move |_| row_h)
     .w_full()
     .h_full()

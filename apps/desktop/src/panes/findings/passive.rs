@@ -6,7 +6,8 @@ use domain::PassiveAlertRecord;
 use weft::kit::{ContextMenu, MenuOption, Tone};
 use weft::{Align, Builtin, ContextEvent, Cursor, Cx, El, col, row};
 
-use super::model::{SEVERITIES, filter_passive_alerts, severity_bucket};
+use super::model::filter_passive_alerts;
+use super::words::severity_key;
 use super::{Master, evidence, issues_placeholder, reload, select_alert};
 use crate::App;
 use crate::panes::message::{self, MenuKind, Message};
@@ -23,27 +24,35 @@ pub(super) fn promote_passive(app: &mut App, alert_id: i64) {
                 app.toast(
                     Tone::Success,
                     if created {
-                        format!("Promoted {} to Findings ({}).", rec.title, rec.id)
+                        app.format(
+                            "findings.passive.promoted_toast",
+                            &[("title", &rec.title), ("id", &rec.id)],
+                        )
                     } else {
-                        format!("Linked passive alert to existing finding {}.", rec.id)
+                        app.format("findings.passive.linked_toast", &[("id", &rec.id)])
                     },
                 );
                 reload(app);
             }
-            Err(e) => app.toast(Tone::Danger, format!("Promote failed: {e}")),
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format("findings.passive.promote_failed", &[("error", &e)]),
+            ),
         },
     );
 }
 
 /// The columns: the alert takes the room; its rule and location leave a narrow table, the rule
 /// first.
-const COLS: [grid::Col<'static>; 5] = [
-    grid::Col::text("Severity", 84.0),
-    grid::Col::fill("Alert", 120.0),
-    grid::Col::text("Location", 220.0).drops(1),
-    grid::Col::text("Rule", 168.0).drops(2),
-    grid::Col::text("", 44.0),
-];
+fn cols<'c>(cx: &'c Cx) -> [grid::Col<'c>; 5] {
+    [
+        grid::Col::text(cx.text("findings.field.severity"), 84.0),
+        grid::Col::fill(cx.text("findings.passive.alert"), 120.0),
+        grid::Col::text(cx.text("findings.field.location"), 220.0).drops(1),
+        grid::Col::text(cx.text("findings.passive.rule"), 168.0).drops(2),
+        grid::Col::text("", 44.0),
+    ]
+}
 
 /// The message menu on `msg`, at the pointer.
 fn open_message_menu(app: &mut App, msg: Message, ev: ContextEvent) {
@@ -64,11 +73,11 @@ fn alert_message(alert: &PassiveAlertRecord) -> Option<Message> {
 }
 
 /// The header's tools of Passive alerts: the search and how many it lists.
-pub(super) fn header_tools(app: &App) -> ui::HeaderTools<App> {
+pub(super) fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     let f = &app.findings;
     let tools = ui::header_tools("findings-passive-bar").tool(
         "findings-refresh",
-        "Refresh",
+        cx.text("ui.refresh"),
         Builtin::Refresh,
         f.loading,
         |app: &mut App, _| super::reload(app),
@@ -78,14 +87,21 @@ pub(super) fn header_tools(app: &App) -> ui::HeaderTools<App> {
     }
     let visible = filter_passive_alerts(&f.passive_alerts, &f.passive_search).len();
     let count = if visible == f.passive_alerts.len() {
-        ui::count_label(visible, "alert", "alerts")
+        cx.plural(
+            "findings.count.alerts",
+            visible as f64,
+            &[("count", &visible)],
+        )
     } else {
-        format!("{visible} of {}", f.passive_alerts.len())
+        cx.format(
+            "findings.count.shown_of",
+            &[("shown", &visible), ("total", &f.passive_alerts.len())],
+        )
     };
     tools
         .search(
             "findings-passive-search",
-            "Search passive alerts",
+            cx.text("findings.passive.search"),
             &f.passive_search,
             |app: &mut App, v| {
                 app.findings.passive_search = v;
@@ -107,14 +123,14 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
             cx,
             "findings-passive-empty",
             if f.passive_alerts.is_empty() {
-                "No passive alerts yet"
+                cx.text("findings.passive.empty_title")
             } else {
-                "No alerts match"
+                cx.text("findings.passive.no_match")
             },
             Some(if f.passive_alerts.is_empty() {
-                "Every proxied or replayed exchange is checked for missing security headers, permissive CORS, weak cookies, stack traces and exposed tokens."
+                cx.text("findings.passive.empty_help")
             } else {
-                "Clear the search to see every alert."
+                cx.text("findings.passive.no_match_help")
             }),
             None,
         )
@@ -142,12 +158,12 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
             |w| {
                 selected.map(|_| {
                     ui::part("findings-evidence")
-                        .title("Exchange")
+                        .title(cx.text("findings.passive.exchange"))
                         .body([evidence::exchange_pair(
                             app,
                             cx,
                             w,
-                            "This alert has no exchange recorded.",
+                            cx.text("findings.passive.no_exchange"),
                         )])
                         .build(t)
                 })
@@ -165,7 +181,8 @@ fn table(app: &App, cx: &Cx, visible: &[&PassiveAlertRecord], width: f32) -> El<
     let t = cx.theme();
     let f = &app.findings;
     let ink = grid::Ink::of(t);
-    let table = grid::Table::new(&ink, &COLS).fit(width);
+    let cols = cols(cx);
+    let table = grid::Table::new(&ink, &cols).fit(width);
     let rows: Vec<El<App>> = visible
         .iter()
         .map(|alert| {
@@ -177,16 +194,16 @@ fn table(app: &App, cx: &Cx, visible: &[&PassiveAlertRecord], width: f32) -> El<
                     .size(Tokens::of(t).icon)
                     .color(ink.muted)
                     .el()
-                    .label("Promoted")
-                    .tooltip(format!("Promoted: finding {fid}")),
+                    .label(cx.text("findings.passive.promoted"))
+                    .tooltip(cx.format("findings.passive.promoted_tip", &[("id", &fid)])),
                 None => ui::chrome_button(
                     &format!("findings-promote-{aid}"),
-                    "Promote to a finding",
+                    cx.text("findings.passive.promote_a"),
                     Builtin::ArrowUp,
                 )
                 .on_press(move |app: &mut App, _| promote_passive(app, aid))
                 .build(cx)
-                .tooltip("Promote to a finding"),
+                .tooltip(cx.text("findings.passive.promote_a")),
             };
             let mut line = table
                 .row(
@@ -194,7 +211,7 @@ fn table(app: &App, cx: &Cx, visible: &[&PassiveAlertRecord], width: f32) -> El<
                     [
                         Some(ui::tag(
                             cx,
-                            SEVERITIES[severity_bucket(&alert.severity)],
+                            cx.text(severity_key(&alert.severity)),
                             ui::tool::severity_tone(&alert.severity),
                         )),
                         Some(grid::words(&ink, alert.title.clone(), ink.body)),
@@ -238,7 +255,7 @@ fn table(app: &App, cx: &Cx, visible: &[&PassiveAlertRecord], width: f32) -> El<
                     f.selected_alert
                         .into_iter()
                         .map(|aid| {
-                            MenuOption::new("Promote to finding")
+                            MenuOption::new(cx.text("findings.passive.promote_to"))
                                 .on_press(move |app: &mut App, _| promote_passive(app, aid))
                         })
                         .collect(),
@@ -260,22 +277,28 @@ fn alert(cx: &Cx, alert: Option<&PassiveAlertRecord>) -> El<App> {
     let tk = Tokens::of(t);
     let Some(alert) = alert else {
         return ui::part("findings-alert")
-            .title("Alert")
+            .title(cx.text("findings.passive.alert"))
             .body([ui::empty_state(
                 cx,
                 "findings-alert-empty",
-                "Choose an alert",
-                Some("What the check saw and the exchange it saw it on show here."),
+                cx.text("findings.passive.choose"),
+                Some(cx.text("findings.passive.choose_help")),
                 None,
             )])
             .build(t);
     };
     let aid = alert.id;
     let promote = match &alert.promoted_finding_id {
-        Some(fid) => ui::tag(cx, "Promoted", Tone::Success).tooltip(format!("Finding {fid}")),
-        None => ui::button(cx, "findings-alert-promote", "Promote", Kind::Quiet)
-            .on_press(move |app: &mut App, _| promote_passive(app, aid))
-            .build(cx),
+        Some(fid) => ui::tag(cx, cx.text("findings.passive.promoted"), Tone::Success)
+            .tooltip(cx.format("findings.passive.finding_tip", &[("id", &fid)])),
+        None => ui::button(
+            cx,
+            "findings-alert-promote",
+            cx.text("findings.passive.promote"),
+            Kind::Quiet,
+        )
+        .on_press(move |app: &mut App, _| promote_passive(app, aid))
+        .build(cx),
     };
     let strip = ui::part::title_strip(
         t,
@@ -296,7 +319,7 @@ fn alert(cx: &Cx, alert: Option<&PassiveAlertRecord>) -> El<App> {
                 .align(Align::Center)
                 .child(ui::tag(
                     cx,
-                    SEVERITIES[severity_bucket(&alert.severity)],
+                    cx.text(severity_key(&alert.severity)),
                     ui::tool::severity_tone(&alert.severity),
                 ))
                 .child(role::data_muted(t, alert.rule_id.clone()))

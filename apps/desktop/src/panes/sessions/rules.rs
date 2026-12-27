@@ -15,22 +15,25 @@ pub(super) fn rows(app: &App, cx: &Cx) -> Vec<RailRow<App>> {
         .into_iter()
         .map(|(idx, rule)| {
             let name = if rule.name.trim().is_empty() {
-                "Untitled rule".to_string()
+                cx.text("sessions.untitled").to_string()
             } else {
                 rule.name.clone()
             };
-            let toggle = ui::switch(format!("sessions-rule-{idx}-on"), format!("Enable {name}"))
-                .size(SwitchSize::Small)
-                .hide_label()
-                .on(rule.enabled)
-                .on_change(move |app: &mut App, _, on| set_rule_enabled(app, idx, on))
-                .build(cx);
+            let toggle = ui::switch(
+                format!("sessions-rule-{idx}-on"),
+                cx.format("sessions.enable", &[("name", &name)]),
+            )
+            .size(SwitchSize::Small)
+            .hide_label()
+            .on(rule.enabled)
+            .on_change(move |app: &mut App, _, on| set_rule_enabled(app, idx, on))
+            .build(cx);
             let scope = match rule.url_scope.trim() {
-                "" => "All URLs",
+                "" => cx.text("sessions.all_urls"),
                 scope => scope,
             };
             let tools = if rule.tools.is_empty() {
-                "No tools".to_string()
+                cx.text("sessions.no_tools").to_string()
             } else {
                 rule.tools
                     .iter()

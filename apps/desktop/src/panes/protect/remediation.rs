@@ -87,7 +87,7 @@ pub(super) fn view_remediation(app: &App, cx: &Cx) -> El<App> {
 
     let split = ui::master_detail(
         "protect-rem-split",
-        "Drag to resize",
+        cx.text("protect.drag_resize"),
         &st.splits.get("protect-rem-split"),
         app.body_box(cx, Pane::Protect),
     );
@@ -106,12 +106,12 @@ pub(super) fn view_remediation(app: &App, cx: &Cx) -> El<App> {
         .child(ui::rail_list(
             cx,
             "protect-rem-list",
-            "Weakness classes",
+            cx.text("protect.rem.classes"),
             rows,
         ));
 
     let refs = if rem.standard_refs.is_empty() {
-        "No standard reference".to_string()
+        cx.text("protect.rem.no_ref").to_string()
     } else {
         rem.standard_refs.join(", ")
     };
@@ -133,25 +133,25 @@ pub(super) fn view_remediation(app: &App, cx: &Cx) -> El<App> {
         .child(form::group(
             cx,
             "protect-rem-guidance",
-            "Guidance",
+            cx.text("protect.rem.guidance"),
             None,
             [
                 form::field(
                     cx,
                     "protect-rem-fix",
-                    "Fix pattern",
+                    cx.text("protect.rem.fix"),
                     ui::text::body(t, rem.remediation.replace('`', "")).min_w(0.0),
                 ),
                 form::field(
                     cx,
                     "protect-rem-verify",
-                    "Verification",
+                    cx.text("protect.rem.verification"),
                     ui::text::body(t, rem.verification_step.replace('`', "")).min_w(0.0),
                 ),
                 form::field(
                     cx,
                     "protect-rem-code-row",
-                    &format!("Reference fix, {lang}"),
+                    &cx.format("protect.rem.code", &[("lang", &lang)]),
                     ui::code_view("protect-rem-code", code, ui::text_version(code))
                         .max_height(200.0)
                         .build(cx)

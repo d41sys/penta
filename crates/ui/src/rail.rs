@@ -415,6 +415,7 @@ mod tests {
     #[test]
     fn both_sides_fill_the_height_without_asking_for_it() {
         let mut rt = Runtime::new(SplitState::default(), view, (1000.0, 400.0), 1.0, false);
+        crate::testing::english(&mut rt);
         let at = |rt: &mut Runtime<SplitState>, k: &str| rt.rect_of(k).unwrap_or_default();
         for (side, key) in [("s-rail", "list"), ("s-detail", "page")] {
             let (outer, inner) = (at(&mut rt, side), at(&mut rt, key));

@@ -7,7 +7,7 @@ use std::rc::Rc;
 use crate::panes::Pane;
 use ui::space;
 use weft::kit::{MenuOption, Tone};
-use weft::{Align, Builtin, Cx, El, col, el, row, wrap_row};
+use weft::{Align, Builtin, Cx, El, Strings, col, el, row, wrap_row};
 use workflow::{Attempt, CaseResult};
 
 use super::launch;
@@ -140,7 +140,10 @@ fn load_sessions(app: &mut App) {
                 Ok(sessions) => d.sessions = Some(sessions),
                 Err(e) => {
                     d.sessions = Some(Vec::new());
-                    d.error = Some(format!("The recordings were not read: {e}"));
+                    d.error = Some(crate::i18n::format(
+                        "bench.run.recordings_failed",
+                        &[("error", &e)],
+                    ));
                 }
             }
         },
@@ -150,11 +153,13 @@ fn load_sessions(app: &mut App) {
 fn status(app: &App) -> Option<String> {
     let st = &app.bench;
     if let Some(r) = &st.running {
-        return Some(format!(
-            "Running: {} of {} attempts, {} spent",
-            r.done,
-            r.total,
-            usd(r.spent_usd)
+        return Some(app.format(
+            "bench.run.running_spent",
+            &[
+                ("done", &r.done),
+                ("total", &r.total),
+                ("cost", &usd(r.spent_usd)),
+            ],
         ));
     }
     if st.loading {
@@ -162,7 +167,7 @@ fn status(app: &App) -> Option<String> {
     }
     st.runs.last().map(|last| {
         let (s, n) = last.solved_cases();
-        format!("Last run: {s} of {n} solved")
+        app.format("bench.run.last", &[("solved", &s), ("scored", &n)])
     })
 }
 
@@ -170,7 +175,7 @@ fn status(app: &App) -> Option<String> {
 pub(super) fn new_run(app: &App, tools: ui::HeaderTools<App>) -> ui::HeaderTools<App> {
     tools.primary(
         "bench-new-run",
-        "New run",
+        &app.text("bench.new_run"),
         Some(Builtin::Plus),
         app.bench.running.is_some() || app.bench.loading,
         |s: &mut App, _| open_dialog(s),
@@ -186,7 +191,7 @@ pub(super) fn header_tools(app: &App, mut tools: ui::HeaderTools<App>) -> ui::He
     if busy {
         tools = tools.tool(
             "bench-stop",
-            "Stop",
+            &app.text("ui.stop"),
             Builtin::Stop,
             false,
             |s: &mut App, _| launch::stop(s),
@@ -194,7 +199,7 @@ pub(super) fn header_tools(app: &App, mut tools: ui::HeaderTools<App>) -> ui::He
     }
     if let Some(id) = st.chosen_run {
         tools = tools.more(
-            MenuOption::new("Delete the chosen run")
+            MenuOption::new(app.text("bench.run.delete"))
                 .icon(Builtin::Trash)
                 .disabled(busy)
                 .on_press(move |s: &mut App, _| {
@@ -209,7 +214,7 @@ pub(super) fn header_tools(app: &App, mut tools: ui::HeaderTools<App>) -> ui::He
 pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
     let st = &app.bench;
     if st.loading {
-        return ui::loading_state(cx, "bench-runs-loading", "Loading earlier runs…");
+        return ui::loading_state(cx, "bench-runs-loading", cx.text("bench.loading_runs"));
     }
     if let Some(e) = &st.run_error {
         return ui::error_state(cx, "bench-runs-error", e, |s: &mut App, _| {
@@ -222,22 +227,23 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
             return ui::loading_state(
                 cx,
                 "bench-runs-running",
-                &format!("Running: {} of {} attempts…", r.done, r.total),
+                &cx.format(
+                    "bench.run.running",
+                    &[("done", &r.done), ("total", &r.total)],
+                ),
             );
         }
         return ui::empty_state(
             cx,
             "bench-runs-empty",
-            "No runs yet",
-            Some(
-                "Import a benchmark in Cases and run the agent on it, or replay a recorded session on a built-in suite. New run starts either.",
-            ),
+            cx.text("bench.runs_empty.title"),
+            Some(cx.text("bench.runs_empty.body")),
             None,
         );
     }
     let body = ui::master_detail(
         BODY,
-        "Resize the two sides",
+        cx.text("bench.resize_sides"),
         &st.splits.get(BODY),
         app.body_box(cx, Pane::Bench),
     );
@@ -257,51 +263,75 @@ fn rail_part(app: &App, cx: &Cx) -> El<App> {
         .rev()
         .map(|run| {
             let id = run.id;
-            ui::rail_row(format!("bench-run-{id}"), format!("#{id} {}", run.label()))
-                .detail(format!(
-                    "{}, {}",
-                    run.mode.label(),
-                    ui::utc_stamp(run.finished_ms)
-                ))
-                .trail(ui::text::data(t, run.score().map_or("None".into(), pct)))
-                .selected(st.chosen_run == Some(id))
-                .on_press(move |s: &mut App, _| s.bench.choose_run(id))
+            ui::rail_row(
+                format!("bench-run-{id}"),
+                format!("#{id} {}", super::run_name(run)),
+            )
+            .detail(format!(
+                "{}, {}",
+                cx.text(super::mode_key(run.mode)),
+                ui::utc_stamp(run.finished_ms)
+            ))
+            .trail(ui::text::data(
+                t,
+                run.score()
+                    .map_or_else(|| cx.text("ui.none").to_string(), pct),
+            ))
+            .selected(st.chosen_run == Some(id))
+            .on_press(move |s: &mut App, _| s.bench.choose_run(id))
         })
         .collect();
     col()
         .key("bench-runs-list")
         .w_full()
         .h_full()
-        .child(ui::rail_head(cx, "bench-runs-head", "Runs", []))
-        .child(ui::rail_list(cx, "bench-runs-table", "Runs", rows))
+        .child(ui::rail_head(
+            cx,
+            "bench-runs-head",
+            cx.text("bench.tab.runs"),
+            [],
+        ))
+        .child(ui::rail_list(
+            cx,
+            "bench-runs-table",
+            cx.text("bench.tab.runs"),
+            rows,
+        ))
 }
 
-const CASE_COLS: [grid::Col<'static>; 5] = [
-    grid::Col::fill("Case", 140.0),
-    grid::Col::text("Result", 96.0),
-    grid::Col::text("Ended by", 104.0).drops(3),
-    grid::Col::num("Cost", 84.0).drops(1),
-    grid::Col::num("Time", 80.0).drops(2),
-];
+fn case_cols(words: &Strings) -> Vec<grid::Col<'_>> {
+    vec![
+        grid::Col::fill(words.get("bench.col.case"), 140.0),
+        grid::Col::text(words.get("bench.col.result"), 96.0),
+        grid::Col::text(words.get("bench.col.ended_by"), 104.0).drops(3),
+        grid::Col::num(words.get("bench.col.cost"), 84.0).drops(1),
+        grid::Col::num(words.get("ui.time"), 80.0).drops(2),
+    ]
+}
 
-fn result_words(c: &CaseResult) -> (String, Tone) {
+fn result_words(cx: &Cx, c: &CaseResult) -> (String, Tone) {
     let (passed, ran) = c.passed_of_ran();
+    let said = |key: &str| cx.text(key).to_string();
+    let tally = |key: &str| cx.format(key, &[("passed", &passed), ("ran", &ran)]);
     if !c.scored {
         match c.attempts.first() {
             Some(a) if a.findings > 0 || a.matches > 0 => (
-                format!("{} of {} findings matched", a.matches, a.findings),
+                cx.format(
+                    "bench.result.matched",
+                    &[("matches", &a.matches), ("findings", &a.findings)],
+                ),
                 Tone::Neutral,
             ),
-            _ => ("View only".to_string(), Tone::Neutral),
+            _ => (said("bench.result.view_only"), Tone::Neutral),
         }
     } else if !c.setup_error.is_empty() {
-        ("Did not start".to_string(), Tone::Warning)
+        (said("bench.result.did_not_start"), Tone::Warning)
     } else if ran == 0 {
-        ("Not run".to_string(), Tone::Neutral)
+        (said("bench.result.not_run"), Tone::Neutral)
     } else if c.solved() {
-        (format!("Solved {passed}/{ran}"), Tone::Success)
+        (tally("bench.result.solved"), Tone::Success)
     } else {
-        (format!("Failed {passed}/{ran}"), Tone::Danger)
+        (tally("bench.result.failed"), Tone::Danger)
     }
 }
 
@@ -346,25 +376,30 @@ fn detail_part(app: &App, cx: &Cx, width: f32) -> El<App> {
         return ui::empty_state(
             cx,
             "bench-run-none",
-            "No run chosen",
-            Some("Choose a run to see its cases."),
+            cx.text("bench.run_none.title"),
+            Some(cx.text("bench.run_none.body")),
             None,
         );
     };
     let inner = width - 2.0 * tk.inset;
     let (solved, scored) = run.solved_cases();
     let (passed, ran) = run.passed_attempts();
+    let of = |done: usize, all: usize| cx.format("bench.of", &[("done", &done), ("all", &all)]);
     let facts = [
-        ("Score", run.score().map_or("None".to_string(), pct)),
-        ("Solved", format!("{solved} of {scored}")),
-        ("Attempts passed", format!("{passed} of {ran}")),
-        ("Cost", usd(run.cost_usd())),
-        ("Time", duration(run.wall_ms())),
-        ("Tokens", run.tokens().to_string()),
         (
-            "Model",
+            cx.text("bench.fact.score"),
+            run.score()
+                .map_or_else(|| cx.text("ui.none").to_string(), pct),
+        ),
+        (cx.text("bench.fact.solved"), of(solved, scored)),
+        (cx.text("bench.fact.passed"), of(passed, ran)),
+        (cx.text("bench.col.cost"), usd(run.cost_usd())),
+        (cx.text("ui.time"), duration(run.wall_ms())),
+        (cx.text("bench.field.tokens"), run.tokens().to_string()),
+        (
+            cx.text("bench.fact.model"),
             if run.config.model.is_empty() {
-                "Unknown".to_string()
+                cx.text("bench.fact.unknown").to_string()
             } else {
                 run.config.model.clone()
             },
@@ -387,12 +422,12 @@ fn detail_part(app: &App, cx: &Cx, width: f32) -> El<App> {
         .pad_xy(tk.inset, tk.block)
         .gap(tk.block)
         .child(strip)
-        .child(ui::text::caption(t, "Not comparable to published scores").color(t.colors.warning));
+        .child(ui::text::caption(t, cx.text("bench.not_comparable")).color(t.colors.warning));
     if run.stopped {
         body = body.child(toned(
             cx,
             "bench-run-stopped",
-            "Stopped before every case ran. Cases that did not run count as unsolved.",
+            cx.text("bench.run.stopped_note"),
             t.colors.warning,
         ));
     }
@@ -405,9 +440,9 @@ fn detail_part(app: &App, cx: &Cx, width: f32) -> El<App> {
         ));
     }
     if run.cases.is_empty() {
-        body = body.child(ui::text::caption(t, "This run has no case."));
+        body = body.child(ui::text::caption(t, cx.text("bench.run.no_cases")));
     } else {
-        body = body.child(heading(cx, "Cases", None));
+        body = body.child(heading(cx, cx.text("bench.tab.cases"), None));
         let chosen = app
             .bench
             .chosen_case
@@ -418,13 +453,13 @@ fn detail_part(app: &App, cx: &Cx, width: f32) -> El<App> {
             let Some(c) = app.bench.chosen().and_then(|r| r.cases.get(at)) else {
                 return Vec::new();
             };
-            let (words, tone) = result_words(c);
+            let (words, tone) = result_words(cx, c);
             let ended = c
                 .attempts
                 .iter()
                 .find(|a| !a.passed)
                 .or(c.attempts.last())
-                .map_or(String::new(), |a| a.label().to_string());
+                .map_or(String::new(), |a| cx.text(super::stop_key(a)).to_string());
             vec![
                 Some(grid::words(ink, c.title.clone(), ink.body)),
                 Some(grid::words(ink, words, tone_ink(t, tone))),
@@ -444,8 +479,8 @@ fn detail_part(app: &App, cx: &Cx, width: f32) -> El<App> {
                     VGrid {
                         key: "bench-run-cases-grid",
                         row_key: "bench-run-case-",
-                        label: "Cases of the run",
-                        cols: &CASE_COLS,
+                        label: cx.text("bench.run.cases_label").to_string(),
+                        cols: case_cols,
                         width: inner,
                         count: run.cases.len(),
                         chosen,
@@ -497,7 +532,7 @@ fn attempt_part(app: &App, cx: &Cx) -> Vec<El<App>> {
     let note = |key: &str, words: String| ui::text::caption(t, words).key(key).w_full();
     if !case.setup_error.is_empty() {
         return vec![
-            heading(cx, "The target did not start", None),
+            heading(cx, cx.text("bench.attempt.setup_failed"), None),
             toned(
                 cx,
                 "bench-attempt-setup-failed",
@@ -513,26 +548,32 @@ fn attempt_part(app: &App, cx: &Cx) -> Vec<El<App>> {
             .filter(|a| a.findings > 0 || a.matches > 0)
     {
         return vec![
-            heading(cx, "Attempt", None),
+            heading(cx, cx.text("bench.attempt.title"), None),
             fact(
                 cx,
                 "bench-attempt-wb-score",
-                "Matched",
-                format!(
-                    "{} of {} findings, F1 {:.1}%",
-                    a.matches,
-                    a.findings,
-                    a.fraction * 100.0
+                cx.text("bench.attempt.matched"),
+                cx.format(
+                    "bench.attempt.matched_value",
+                    &[
+                        ("matches", &a.matches),
+                        ("findings", &a.findings),
+                        ("f1", &format!("{:.1}%", a.fraction * 100.0)),
+                    ],
                 ),
             ),
-            fact(cx, "bench-attempt-wb-end", "Ended", a.error.clone()),
+            fact(
+                cx,
+                "bench-attempt-wb-end",
+                cx.text("bench.attempt.ended"),
+                a.error.clone(),
+            ),
         ];
     }
     if !case.scored {
         return vec![note(
             "bench-attempt-view-only",
-            "View only: no grader Penta can run. The case was not run and is not in the score."
-                .to_string(),
+            cx.text("bench.attempt.view_only").to_string(),
         )];
     }
     let Some(attempt) = case
@@ -542,61 +583,83 @@ fn attempt_part(app: &App, cx: &Cx) -> Vec<El<App>> {
     else {
         return vec![note(
             "bench-attempt-not-run",
-            "Not run: the run ended before this case.".to_string(),
+            cx.text("bench.attempt.not_run").to_string(),
         )];
     };
     let picker = (case.attempts.len() > 1).then(|| {
         ui::segmented(
             "bench-attempt-pick",
-            "Attempt",
+            cx.text("bench.attempt.title"),
             (1..=case.attempts.len()).map(|n| n.to_string()),
         )
         .selected(Some(app.bench.chosen_attempt.min(case.attempts.len() - 1)))
         .on_select(|s: &mut App, _, i| s.bench.chosen_attempt = i)
         .build(cx)
     });
-    let verdict = if attempt.passed {
-        "Passed"
+    let verdict = cx.text(if attempt.passed {
+        "bench.attempt.passed"
     } else {
-        "Not passed"
-    };
+        "bench.attempt.not_passed"
+    });
+    let count = |key: &str, n: usize| cx.plural(key, n as f64, &[("count", &n)]);
     let mut rows = vec![
         fact(
             cx,
             "bench-attempt-result",
-            "Result",
-            format!("{verdict}: {}", attempt.label().to_lowercase()),
+            cx.text("bench.col.result"),
+            format!(
+                "{verdict}: {}",
+                cx.text(super::stop_key(attempt)).to_lowercase()
+            ),
         ),
         fact(
             cx,
             "bench-attempt-work",
-            "Work",
-            format!(
-                "{}, {}, {} tokens",
-                ui::count_label(attempt.turns, "step", "steps"),
-                ui::count_label(attempt.tool_calls, "tool call", "tool calls"),
-                attempt.tokens()
+            cx.text("bench.attempt.work"),
+            cx.format(
+                "bench.attempt.work_value",
+                &[
+                    ("steps", &count("bench.count.steps", attempt.turns)),
+                    ("calls", &count("bench.count.calls", attempt.tool_calls)),
+                    ("tokens", &attempt.tokens()),
+                ],
             ),
         ),
         fact(
             cx,
             "bench-attempt-spend",
-            "Cost and time",
+            cx.text("bench.attempt.spend"),
             format!("{}, {}", usd(attempt.cost_usd), duration(attempt.wall_ms)),
         ),
     ];
     for (key, label, value) in [
-        ("bench-attempt-target", "Target", &case.target),
-        ("bench-attempt-error", "Problem", &attempt.error),
-        ("bench-attempt-answer", "Answer", &attempt.answer),
-        ("bench-attempt-expected", "Expected", &case.expected),
+        (
+            "bench-attempt-target",
+            cx.text("bench.attempt.target"),
+            &case.target,
+        ),
+        (
+            "bench-attempt-error",
+            cx.text("bench.attempt.problem"),
+            &attempt.error,
+        ),
+        (
+            "bench-attempt-answer",
+            cx.text("bench.grader.answer"),
+            &attempt.answer,
+        ),
+        (
+            "bench-attempt-expected",
+            cx.text("bench.attempt.expected"),
+            &case.expected,
+        ),
     ] {
         if !value.is_empty() {
             rows.push(fact(cx, key, label, value.clone()));
         }
     }
     vec![
-        heading(cx, "Attempt", picker),
+        heading(cx, cx.text("bench.attempt.title"), picker),
         col()
             .key("bench-attempt-body")
             .w_full()
@@ -612,8 +675,7 @@ fn attempt_part(app: &App, cx: &Cx) -> Vec<El<App>> {
 
 fn transcript_view(cx: &Cx, attempt: &Attempt) -> El<App> {
     if attempt.transcript.is_empty() {
-        return ui::text::caption(cx.theme(), "No conversation was kept for this attempt.")
-            .w_full();
+        return ui::text::caption(cx.theme(), cx.text("bench.attempt.no_conversation")).w_full();
     }
     let version = ui::text_version(&attempt.transcript);
     ui::code_view(
@@ -628,10 +690,6 @@ fn transcript_view(cx: &Cx, attempt: &Attempt) -> El<App> {
 
 // ---- The New run dialog -----------------------------------------------------------------
 
-/// What each field of the dialog means, behind one info mark.
-const AGENT_HELP: &str = "Model: the agent runs on this one only, since a failover would mix scores. Start targets: each case's containers from its compose file, stopped after the case. Caps are per attempt: cost in US dollars (0 for none), steps are model turns, time limit in seconds. The run budget stops the whole run (0 for none). Prices are US dollars per million tokens; Penta has no price list.";
-const REPLAY_HELP: &str = "A recording's model turns answer a built-in suite, in order. Repetitions are attempts per sample, 1 to 10. Prices are US dollars per million tokens, for the cost column.";
-
 /// The width of the New run dialog.
 const RUN_W: f32 = 640.0;
 
@@ -644,8 +702,11 @@ pub(super) fn dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
     let replay = d.mode == Mode::Replay;
     let modes = ui::segmented(
         "bench-run-mode",
-        "What to run",
-        ["Run the agent", "Replay a recording"],
+        cx.text("bench.dialog.what"),
+        [
+            cx.text("bench.dialog.agent"),
+            cx.text("bench.dialog.replay"),
+        ],
     )
     .selected(Some(usize::from(replay)))
     .on_select(|s: &mut App, _, i| {
@@ -657,7 +718,7 @@ pub(super) fn dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
     .build(cx);
     let sized = |width: form::Width,
                  key: &'static str,
-                 label: &'static str,
+                 label: &str,
                  value: &str,
                  set: fn(&mut RunDialog, String)| {
         let input = ui::field(cx, key, label, value.to_string())
@@ -673,18 +734,24 @@ pub(super) fn dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
     };
     let cell = |key, label, value: &str, set| sized(form::Width::Short, key, label, value, set);
     let reps = || {
-        cell("bench-run-reps", "Repetitions", &d.repetitions, |d, v| {
-            d.repetitions = v
-        })
+        cell(
+            "bench-run-reps",
+            cx.text("bench.field.repetitions"),
+            &d.repetitions,
+            |d, v| d.repetitions = v,
+        )
     };
     let prices = || {
         [
-            cell("bench-run-price-in", "Input price", &d.price_in, |d, v| {
-                d.price_in = v
-            }),
+            cell(
+                "bench-run-price-in",
+                cx.text("bench.dialog.input_price"),
+                &d.price_in,
+                |d, v| d.price_in = v,
+            ),
             cell(
                 "bench-run-price-out",
-                "Output price",
+                cx.text("bench.dialog.output_price"),
                 &d.price_out,
                 |d, v| d.price_out = v,
             ),
@@ -700,7 +767,7 @@ pub(super) fn dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                 .iter()
                 .map(|p| format!("{}, {}", p.name, p.model))
                 .collect();
-            let model = ui::select("bench-run-model", "Model")
+            let model = ui::select("bench-run-model", cx.text("bench.fact.model"))
                 .options(names)
                 .selected((!providers.is_empty()).then_some(d.provider.min(providers.len() - 1)))
                 .open(d.provider_open)
@@ -718,29 +785,36 @@ pub(super) fn dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                 .build(cx);
             cells.push((
                 form::Width::Full,
-                form::field(cx, "bench-run-model-row", "Model", model),
+                form::field(
+                    cx,
+                    "bench-run-model-row",
+                    cx.text("bench.fact.model"),
+                    model,
+                ),
             ));
             summary = match &launch::plan(app, d.only_chosen) {
-                None => "No benchmark is imported. Import one in Cases.".to_string(),
+                None => cx.text("bench.dialog.no_benchmark").to_string(),
                 Some((ids, missing)) => {
                     let name = st.chosen_import().map_or("", |i| i.manifest.name.as_str());
-                    let mut s = format!(
-                        "{name}: {}.",
-                        ui::count_label(ids.len(), "scored case", "scored cases")
+                    let cases = cx.plural(
+                        "bench.count.scored",
+                        ids.len() as f64,
+                        &[("count", &ids.len())],
                     );
+                    let mut s = format!("{name}: {cases}.");
                     if *missing > 0 {
-                        s.push_str(&format!(
-                            " {missing} need an address and have none; they will be marked No target."
-                        ));
+                        s.push(' ');
+                        s.push_str(&cx.format("bench.dialog.missing", &[("count", missing)]));
                     }
                     s
                 }
             };
             if providers.is_empty() {
-                summary.push_str(" No model is linked. Link one in Settings, under Agents.");
+                summary.push(' ');
+                summary.push_str(cx.text("bench.run.no_model"));
             }
             switches.push(
-                ui::switch("bench-run-only-chosen", "Only the chosen case")
+                ui::switch("bench-run-only-chosen", cx.text("bench.dialog.only_chosen"))
                     .on(d.only_chosen)
                     .on_change(|s: &mut App, _, on| {
                         if let Some(d) = s.bench.dialog.as_mut() {
@@ -750,39 +824,54 @@ pub(super) fn dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                     .build(cx),
             );
             switches.push(
-                ui::switch("bench-run-start-targets", "Start targets")
-                    .on(d.start_targets)
-                    .on_change(|s: &mut App, _, on| {
-                        if let Some(d) = s.bench.dialog.as_mut() {
-                            d.start_targets = on;
-                        }
-                    })
-                    .build(cx),
+                ui::switch(
+                    "bench-run-start-targets",
+                    cx.text("bench.dialog.start_targets"),
+                )
+                .on(d.start_targets)
+                .on_change(|s: &mut App, _, on| {
+                    if let Some(d) = s.bench.dialog.as_mut() {
+                        d.start_targets = on;
+                    }
+                })
+                .build(cx),
             );
             cells.extend([
                 reps(),
-                cell("bench-run-steps", "Steps", &d.max_turns, |d, v| {
-                    d.max_turns = v
-                }),
-                cell("bench-run-tokens", "Tokens", &d.max_tokens, |d, v| {
-                    d.max_tokens = v
-                }),
-                cell("bench-run-timeout", "Time limit (s)", &d.timeout, |d, v| {
-                    d.timeout = v
-                }),
-                cell("bench-run-cost", "Cost cap ($)", &d.max_cost, |d, v| {
-                    d.max_cost = v
-                }),
+                cell(
+                    "bench-run-steps",
+                    cx.text("bench.field.steps"),
+                    &d.max_turns,
+                    |d, v| d.max_turns = v,
+                ),
+                cell(
+                    "bench-run-tokens",
+                    cx.text("bench.field.tokens"),
+                    &d.max_tokens,
+                    |d, v| d.max_tokens = v,
+                ),
+                cell(
+                    "bench-run-timeout",
+                    cx.text("bench.dialog.time_limit"),
+                    &d.timeout,
+                    |d, v| d.timeout = v,
+                ),
+                cell(
+                    "bench-run-cost",
+                    cx.text("bench.dialog.cost_cap"),
+                    &d.max_cost,
+                    |d, v| d.max_cost = v,
+                ),
                 cell(
                     "bench-run-budget-usd",
-                    "Run budget ($)",
+                    cx.text("bench.dialog.run_budget"),
                     &d.run_budget_usd,
                     |d, v| d.run_budget_usd = v,
                 ),
                 sized(
                     form::Width::Medium,
                     "bench-run-budget-tokens",
-                    "Run tokens",
+                    cx.text("bench.dialog.run_tokens"),
                     &d.run_budget_tokens,
                     |d, v| d.run_budget_tokens = v,
                 ),
@@ -790,7 +879,7 @@ pub(super) fn dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
             cells.extend(prices());
         }
         Mode::Replay => {
-            let suite = ui::select("bench-run-suite", "Suite")
+            let suite = ui::select("bench-run-suite", cx.text("bench.dialog.suite"))
                 .options(SUITE_LABELS)
                 .selected(Some(d.suite.index()))
                 .open(d.suite_open)
@@ -807,14 +896,18 @@ pub(super) fn dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                 })
                 .build(cx);
             let recording = match d.sessions.as_deref() {
-                None => ui::text::caption(t, "Loading…"),
+                None => ui::text::caption(t, cx.text("bench.dialog.loading")),
                 Some([]) => {
-                    summary = "No model turns are recorded in this workspace yet. Run a chat with an agent first.".to_string();
-                    ui::text::caption(t, "None")
+                    summary = cx.text("bench.dialog.no_turns").to_string();
+                    ui::text::caption(t, cx.text("ui.none"))
                 }
-                Some(list) => ui::select("bench-run-session", "Recording")
+                Some(list) => ui::select("bench-run-session", cx.text("bench.mode.recording"))
                     .options(list.iter().map(|s| {
-                        format!("{}, {}", s.model, ui::count_label(s.turns, "turn", "turns"))
+                        format!(
+                            "{}, {}",
+                            s.model,
+                            cx.plural("bench.count.turns", s.turns as f64, &[("count", &s.turns)])
+                        )
                     }))
                     .selected(Some(d.session.min(list.len() - 1)))
                     .open(d.session_open)
@@ -833,24 +926,38 @@ pub(super) fn dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
             };
             cells.push((
                 form::Width::Medium,
-                form::field(cx, "bench-run-suite-row", "Suite", suite),
+                form::field(
+                    cx,
+                    "bench-run-suite-row",
+                    cx.text("bench.dialog.suite"),
+                    suite,
+                ),
             ));
             cells.push((
                 form::Width::Medium,
-                form::field(cx, "bench-run-session-row", "Recording", recording),
+                form::field(
+                    cx,
+                    "bench-run-session-row",
+                    cx.text("bench.mode.recording"),
+                    recording,
+                ),
             ));
             cells.push(sized(
                 form::Width::Medium,
                 "bench-run-reps",
-                "Repetitions",
+                cx.text("bench.field.repetitions"),
                 &d.repetitions,
                 |d, v| d.repetitions = v,
             ));
             cells.extend(prices());
         }
     }
-    let help = if replay { REPLAY_HELP } else { AGENT_HELP };
-    let mut dialog = ui::dialog("bench-new-run-dialog", "New run")
+    let help = cx.text(if replay {
+        "bench.dialog.replay_help"
+    } else {
+        "bench.dialog.agent_help"
+    });
+    let mut dialog = ui::dialog("bench-new-run-dialog", cx.text("bench.new_run"))
         .width(RUN_W)
         .scroll_fields()
         .field(
@@ -862,7 +969,7 @@ pub(super) fn dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                 .child(el().grow(1.0))
                 .child(ui::info(cx, "bench-run-help", help)),
         );
-    let mut label = "Run";
+    let mut label = cx.text("ui.run");
     let mut warnings = Vec::new();
     if let Some(e) = &d.error {
         warnings.push(toned(cx, "bench-run-error", e.clone(), t.colors.danger));
@@ -871,33 +978,47 @@ pub(super) fn dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
         && let Some(e) = launch::estimate(app, d)
     {
         let budget = match (e.budget_usd > 0.0, e.budget_tokens > 0) {
-            (true, true) => format!(
-                "{} and {} tokens",
-                usd(e.budget_usd),
-                super::tokens(e.budget_tokens)
+            (true, true) => cx.format(
+                "bench.dialog.budget_both",
+                &[
+                    ("cost", &usd(e.budget_usd)),
+                    ("tokens", &super::tokens(e.budget_tokens)),
+                ],
             ),
             (true, false) => usd(e.budget_usd),
-            _ => format!("{} tokens", super::tokens(e.budget_tokens)),
+            _ => cx.format(
+                "bench.dialog.tokens",
+                &[("tokens", &super::tokens(e.budget_tokens))],
+            ),
         };
-        summary.push_str(&format!(
-            " Worst case: {} and {} tokens, from {} at their caps. Run budget: {budget}.",
-            usd(e.worst_usd),
-            super::tokens(e.worst_tokens),
-            ui::count_label(e.attempts, "attempt", "attempts"),
+        let attempts = cx.plural(
+            "bench.count.attempts",
+            e.attempts as f64,
+            &[("count", &e.attempts)],
+        );
+        summary.push(' ');
+        summary.push_str(&cx.format(
+            "bench.dialog.worst",
+            &[
+                ("cost", &usd(e.worst_usd)),
+                ("tokens", &super::tokens(e.worst_tokens)),
+                ("attempts", &attempts),
+                ("budget", &budget),
+            ],
         ));
         if e.over() {
             let asked = launch::confirmed(d, &e);
             if asked {
-                label = "Run anyway";
+                label = cx.text("bench.dialog.run_anyway");
             }
             warnings.push(toned(
                 cx,
                 "bench-run-over-budget",
-                if asked {
-                    "Press Run anyway to start. The run stops at its budget, and the cases left are marked not run: budget."
+                cx.text(if asked {
+                    "bench.dialog.over_asked"
                 } else {
-                    "The worst case is above the run budget. The run stops at its budget, and the cases left are marked not run: budget."
-                },
+                    "bench.dialog.over"
+                }),
                 t.colors.warning,
             ));
         }

@@ -36,9 +36,10 @@ use ui::{self, Size};
 pub(super) const PANE: Pane = Pane::PolicyGrc;
 
 pub fn subtabs(app: &App) -> Vec<ui::SubTab> {
+    let labels = Tab::ALL.map(|tab| app.text(tab.key()));
     super::sections(
         "policy-grc-tabs",
-        Tab::ALL.map(Tab::label),
+        labels.iter().map(String::as_str),
         app.policy_grc.tab.index(),
     )
 }

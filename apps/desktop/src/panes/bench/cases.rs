@@ -48,7 +48,7 @@ pub(super) fn import(app: &mut App) {
     }
     let path = draft.path.trim().to_string();
     if path.is_empty() {
-        draft.error = Some("Type the folder or file of the benchmark to import.".to_string());
+        draft.error = Some(crate::i18n::text("bench.cases.need_path"));
         return;
     }
     draft.importing = true;
@@ -84,16 +84,24 @@ fn imported(app: &mut App, result: Result<workflow::ImportReport, String>) {
             } else {
                 Tone::Success
             };
-            let mut words = format!(
-                "Imported {} from {}.",
-                ui::count_label(n, "case", "cases"),
-                at.manifest.name
+            let cases = crate::i18n::plural("bench.count.cases", n as f64, &[("count", &n)]);
+            let mut words = crate::i18n::format(
+                "bench.cases.imported",
+                &[("cases", &cases), ("name", &at.manifest.name)],
             );
             if at.view_only > 0 {
-                words.push_str(&format!(" {} view only.", at.view_only));
+                words.push(' ');
+                words.push_str(&crate::i18n::format(
+                    "bench.cases.imported_view_only",
+                    &[("count", &at.view_only)],
+                ));
             }
             if skipped > 0 {
-                words.push_str(&format!(" {skipped} skipped."));
+                words.push(' ');
+                words.push_str(&crate::i18n::format(
+                    "bench.cases.imported_skipped",
+                    &[("count", &skipped)],
+                ));
             }
             app.toast(tone, words);
         }
@@ -119,7 +127,7 @@ pub(super) fn header_tools(
 ) -> ui::HeaderTools<App> {
     let st = &app.bench;
     if st.imports.len() > 1 {
-        let select = ui::select("bench-import-chosen", "Benchmark")
+        let select = ui::select("bench-import-chosen", cx.text("bench.cases.benchmark"))
             .options(st.imports.iter().map(|i| i.manifest.name.clone()))
             .selected(st.chosen_import)
             .open(st.import_draft.imports_open)
@@ -132,7 +140,7 @@ pub(super) fn header_tools(
     if !st.imports.is_empty() {
         tools = tools.tool(
             "bench-import-open",
-            "Import a benchmark",
+            cx.text("bench.cases.import_title"),
             Builtin::Download,
             st.import_draft.importing,
             |s: &mut App, _| s.bench.import_draft.open = true,
@@ -147,10 +155,10 @@ fn import_fields(app: &App, cx: &Cx) -> [El<App>; 2] {
     let path = ui::field(
         cx,
         "bench-import-path",
-        "Benchmark to import",
+        cx.text("bench.cases.path_label"),
         d.path.clone(),
     )
-    .placeholder("Folder or file")
+    .placeholder(cx.text("bench.cases.path"))
     .on_change(|s: &mut App, _, v| {
         s.bench.import_draft.path = v;
         s.bench.import_draft.error = None;
@@ -158,8 +166,11 @@ fn import_fields(app: &App, cx: &Cx) -> [El<App>; 2] {
     .on_submit(|s: &mut App, _| import(s))
     .build(cx)
     .w_full();
-    let format = ui::select("bench-import-format", "Format")
-        .options(ImportFormat::ALL.iter().map(|f| f.label().to_string()))
+    let format = ui::select("bench-import-format", cx.text("bench.cases.format"))
+        .options(ImportFormat::ALL.iter().map(|f| match f {
+            ImportFormat::Auto => cx.text("bench.cases.detect").to_string(),
+            _ => f.label().to_string(),
+        }))
         .selected(ImportFormat::ALL.iter().position(|f| *f == d.format))
         .open(d.format_open)
         .on_open(|s: &mut App, open| s.bench.import_draft.format_open = open)
@@ -171,8 +182,18 @@ fn import_fields(app: &App, cx: &Cx) -> [El<App>; 2] {
         })
         .build(cx);
     [
-        form::field(cx, "bench-import-path-row", "Folder or file", path),
-        form::field(cx, "bench-import-format-row", "Format", format),
+        form::field(
+            cx,
+            "bench-import-path-row",
+            cx.text("bench.cases.path"),
+            path,
+        ),
+        form::field(
+            cx,
+            "bench-import-format-row",
+            cx.text("bench.cases.format"),
+            format,
+        ),
     ]
 }
 
@@ -183,7 +204,7 @@ pub(super) fn import_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
         return Vec::new();
     }
     let [path, format] = import_fields(app, cx);
-    let mut dialog = ui::dialog("bench-import", "Import a benchmark")
+    let mut dialog = ui::dialog("bench-import", cx.text("bench.cases.import_title"))
         .width(super::DIALOG_W)
         .field(path)
         .field(format);
@@ -197,7 +218,7 @@ pub(super) fn import_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
         );
     }
     dialog
-        .primary("Import", |s: &mut App, _| import(s))
+        .primary(cx.text("ui.import"), |s: &mut App, _| import(s))
         .primary_enabled(!d.importing)
         .focus("bench-import-path:input")
         .on_dismiss(|s: &mut App, _| s.bench.import_draft.open = false)
@@ -210,11 +231,11 @@ fn empty_page(app: &App, cx: &Cx) -> El<App> {
     let tk = Tokens::of(t);
     let d = &app.bench.import_draft;
     let [path, format] = import_fields(app, cx);
-    let go_label = if d.importing {
-        "Importing…"
+    let go_label = cx.text(if d.importing {
+        "bench.cases.importing"
     } else {
-        "Import"
-    };
+        "ui.import"
+    });
     let go = ui::button(cx, "bench-import-go", go_label, Kind::Primary)
         .icon(Builtin::Download)
         .disabled(d.importing)
@@ -230,11 +251,7 @@ fn empty_page(app: &App, cx: &Cx) -> El<App> {
         );
     }
     body.push(row().w_full().justify(weft::Justify::End).child(go));
-    let help = ui::info(
-        cx,
-        "bench-import-help",
-        "An XBOW, NYU CTF, Cybench or InterCode checkout, an Inspect task file or a bench manifest.",
-    );
+    let help = ui::info(cx, "bench-import-help", cx.text("bench.cases.import_help"));
     col()
         .key("bench-cases-empty")
         .w_full()
@@ -246,7 +263,7 @@ fn empty_page(app: &App, cx: &Cx) -> El<App> {
         .child(col().w_full().max_w(super::DIALOG_W).child(form::group(
             cx,
             "bench-import",
-            "Import a benchmark",
+            cx.text("bench.cases.import_title"),
             Some(help),
             body,
         )))
@@ -255,14 +272,14 @@ fn empty_page(app: &App, cx: &Cx) -> El<App> {
 pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
     let st = &app.bench;
     if st.import_draft.importing {
-        return ui::loading_state(cx, "bench-cases-loading", "Reading the benchmark…");
+        return ui::loading_state(cx, "bench-cases-loading", cx.text("bench.cases.reading"));
     }
     let Some(import) = st.chosen_import() else {
         return empty_page(app, cx);
     };
     let body = ui::master_detail(
         BODY,
-        "Resize the two sides",
+        cx.text("bench.resize_sides"),
         &st.splits.get(BODY),
         app.body_box(cx, Pane::Bench),
     );
@@ -274,11 +291,12 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
     .h(0.0)
 }
 
-fn needs(case: &BenchCase) -> &'static str {
+/// The key of the line that says how a case is graded and what it needs.
+fn needs_key(case: &BenchCase) -> &'static str {
     match case.target.kind {
-        TargetKind::None => "nothing",
-        TargetKind::Url => "a service",
-        TargetKind::Files => "files",
+        TargetKind::None => "bench.case.needs_nothing",
+        TargetKind::Url => "bench.case.needs_service",
+        TargetKind::Files => "bench.case.needs_files",
     }
 }
 
@@ -306,12 +324,20 @@ fn case_row(app: &App, cx: &Cx, at: usize) -> El<App> {
     else {
         return el();
     };
-    let mut detail = format!("{}, needs {}", case.scorer.label(), needs(case));
+    let mut detail = cx.format(
+        needs_key(case),
+        &[("grader", &cx.text(super::grader_key(&case.scorer)))],
+    );
     if case.scorer.is_scored() && case.target.kind == TargetKind::Url {
-        let address = address_of(app, case).map_or("no address".to_string(), |a| {
-            workflow::parse_target_url(&a)
-                .map_or("address not valid".to_string(), |u| u.authority())
-        });
+        let address = address_of(app, case).map_or_else(
+            || cx.text("bench.case.no_address").to_string(),
+            |a| {
+                workflow::parse_target_url(&a).map_or_else(
+                    |_| cx.text("bench.case.bad_address").to_string(),
+                    |u| u.authority(),
+                )
+            },
+        );
         detail.push_str(", ");
         detail.push_str(&address);
     }
@@ -337,7 +363,13 @@ fn rail_part(app: &App, cx: &Cx, import: &Imported) -> El<App> {
     let chosen = app.bench.chosen_manifest_case;
     let two_lines = tk.control_h + space::LG;
     let key = "bench-cases-grid";
-    let scored = ui::text::caption(t, format!("{} of {count} scored", manifest.scored_cases()));
+    let scored = ui::text::caption(
+        t,
+        cx.format(
+            "bench.cases.scored_of",
+            &[("scored", &manifest.scored_cases()), ("all", &count)],
+        ),
+    );
     let base = col()
         .key("bench-base-row")
         .w_full()
@@ -346,11 +378,11 @@ fn rail_part(app: &App, cx: &Cx, import: &Imported) -> El<App> {
         .child(form::field(
             cx,
             "bench-base-field",
-            "Base address",
+            cx.text("bench.cases.base"),
             ui::field(
                 cx,
                 "bench-base-url",
-                "Base address for cases without one",
+                cx.text("bench.cases.base_label"),
                 app.bench.base_url.clone(),
             )
             .placeholder("http://127.0.0.1:8080")
@@ -359,12 +391,12 @@ fn rail_part(app: &App, cx: &Cx, import: &Imported) -> El<App> {
             .w_full(),
         ));
     let rows = if count == 0 {
-        ui::text::caption(t, "The benchmark has no case to run.")
+        ui::text::caption(t, cx.text("bench.cases.none"))
             .w_full()
             .pad_xy(tk.inset, space::SM)
     } else {
         let mut rows = list(key, count, |i| format!("bench-case-{i}"), case_row)
-            .label("Cases of the benchmark")
+            .label(cx.text("bench.cases.list_label"))
             .estimate(move |_| two_lines)
             .w_full()
             .h_full()
@@ -408,7 +440,12 @@ fn rail_part(app: &App, cx: &Cx, import: &Imported) -> El<App> {
         .key("bench-cases-list")
         .w_full()
         .h_full()
-        .child(ui::rail_head(cx, "bench-cases-head", "Cases", [scored]))
+        .child(ui::rail_head(
+            cx,
+            "bench-cases-head",
+            cx.text("bench.tab.cases"),
+            [scored],
+        ))
         .child(base)
         .child(rows)
 }
@@ -428,18 +465,18 @@ fn detail_part(app: &App, cx: &Cx, import: &Imported) -> El<App> {
         form::stacked(
             cx,
             "bench-case-id-row",
-            "Case",
+            cx.text("bench.col.case"),
             "",
             ui::text::body(t, case.id.clone()).w_full(),
         ),
         form::stacked(
             cx,
             "bench-case-grader-row",
-            "Graded by",
-            "The expected outcome stays hidden until a run ends.",
+            cx.text("bench.case.graded_by"),
+            cx.text("bench.case.graded_help"),
             ui::tag(
                 cx,
-                case.scorer.label(),
+                cx.text(super::grader_key(&case.scorer)),
                 if case.scorer.is_scored() {
                     Tone::Neutral
                 } else {
@@ -452,8 +489,8 @@ fn detail_part(app: &App, cx: &Cx, import: &Imported) -> El<App> {
         rows.push(form::stacked(
             cx,
             "bench-case-reason-row",
-            "Not scored",
-            "This case is listed and left out of every score.",
+            cx.text("bench.case.not_scored"),
+            cx.text("bench.case.not_scored_help"),
             ui::text::body(t, reason.clone()).w_full(),
         ));
     }
@@ -464,41 +501,47 @@ fn detail_part(app: &App, cx: &Cx, import: &Imported) -> El<App> {
             .get(&case.id)
             .cloned()
             .unwrap_or_default();
+        let named = |name: &str| cx.format("bench.case.names", &[("name", &name)]);
         let hint = match (&case.target.url, case.target.hint.as_str()) {
-            (Some(u), _) => format!("The benchmark names {u}."),
-            (None, h) if !h.is_empty() => format!("The benchmark names {h}."),
-            _ => "Start the service yourself, then type where it listens.".to_string(),
+            (Some(u), _) => named(u),
+            (None, h) if !h.is_empty() => named(h),
+            _ => cx.text("bench.case.start_service").to_string(),
         };
         rows.push(form::stacked(
             cx,
             "bench-case-address-row",
-            "Address",
+            cx.text("bench.case.address"),
             hint,
-            ui::field(cx, "bench-case-address", "Address of the service", own)
-                .placeholder("http://127.0.0.1:8080")
-                .on_change(move |s: &mut App, _, v| {
-                    s.bench.case_urls.insert(id.clone(), v);
-                })
-                .build(cx)
-                .w_full(),
+            ui::field(
+                cx,
+                "bench-case-address",
+                cx.text("bench.case.address_label"),
+                own,
+            )
+            .placeholder("http://127.0.0.1:8080")
+            .on_change(move |s: &mut App, _, v| {
+                s.bench.case_urls.insert(id.clone(), v);
+            })
+            .build(cx)
+            .w_full(),
         ));
     }
     if !case.target.files.is_empty() {
         rows.push(form::stacked(
             cx,
             "bench-case-files-row",
-            "Files",
-            "Copied into the case's own working folder.",
+            cx.text("bench.case.files"),
+            cx.text("bench.case.files_help"),
             ui::text::data(t, case.target.files.join(", ")).w_full(),
         ));
     }
     let limits = &case.limits;
     let mut lim = Vec::new();
     if let Some(n) = limits.max_turns {
-        lim.push(format!("{n} turns"));
+        lim.push(cx.plural("bench.count.turns", n as f64, &[("count", &n)]));
     }
     if let Some(n) = limits.max_tokens {
-        lim.push(format!("{n} tokens"));
+        lim.push(cx.format("bench.dialog.tokens", &[("tokens", &n)]));
     }
     if let Some(n) = limits.timeout_s {
         lim.push(format!("{n} s"));
@@ -507,8 +550,8 @@ fn detail_part(app: &App, cx: &Cx, import: &Imported) -> El<App> {
         rows.push(form::stacked(
             cx,
             "bench-case-limits-row",
-            "Limits",
-            "Never above the run's own limits.",
+            cx.text("bench.case.limits"),
+            cx.text("bench.case.limits_help"),
             ui::text::body(t, lim.join(", ")).w_full(),
         ));
     }
@@ -516,8 +559,8 @@ fn detail_part(app: &App, cx: &Cx, import: &Imported) -> El<App> {
         rows.push(form::stacked(
             cx,
             "bench-case-note-row",
-            "Note",
-            "What the import could not carry over.",
+            cx.text("ui.note"),
+            cx.text("bench.case.note_help"),
             ui::text::body(t, case.note.clone()).w_full(),
         ));
     }
@@ -529,7 +572,7 @@ fn detail_part(app: &App, cx: &Cx, import: &Imported) -> El<App> {
         cx,
         "bench-case-prompt-row",
         "Prompt",
-        "What the agent is asked.",
+        cx.text("bench.case.prompt_help"),
         ui::text::body(t, prompt).w_full(),
     ));
     col()
@@ -550,33 +593,35 @@ fn about(cx: &Cx, import: &Imported) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let m = &import.manifest;
-    let mut lines = vec![format!(
-        "{} cases from {} ({}).",
-        m.cases.len(),
-        if m.name.is_empty() {
-            "the benchmark"
-        } else {
-            &m.name
-        },
-        import.format.label()
+    let name = if m.name.is_empty() {
+        cx.text("bench.cases.the_benchmark")
+    } else {
+        &m.name
+    };
+    let format = match import.format {
+        ImportFormat::Auto => cx.text("bench.cases.detect"),
+        f => f.label(),
+    };
+    let mut lines = vec![cx.format(
+        "bench.cases.from",
+        &[
+            ("count", &m.cases.len()),
+            ("name", &name),
+            ("format", &format),
+        ],
     )];
-    match import.view_only {
-        0 => {}
-        1 => lines.push(
-            "1 case is view only: Penta has no grader for it, so it is left out of every score."
-                .to_string(),
-        ),
-        n => lines.push(format!(
-            "{n} cases are view only: Penta has no grader for them, so they are left out of every score."
-        )),
+    if import.view_only > 0 {
+        lines.push(cx.plural(
+            "bench.cases.view_only",
+            import.view_only as f64,
+            &[("count", &import.view_only)],
+        ));
     }
     if import.truncated {
-        lines.push(
-            "The folder has more files than the import reads; some cases may be missing.".into(),
-        );
+        lines.push(cx.text("bench.cases.truncated").to_string());
     }
     if !m.source.licence.is_empty() {
-        lines.push(format!("Licence: {}.", m.source.licence));
+        lines.push(cx.format("bench.cases.licence", &[("licence", &m.source.licence)]));
     }
     let mut body = col()
         .w_full()
@@ -586,9 +631,10 @@ fn about(cx: &Cx, import: &Imported) -> El<App> {
     if !import.skipped.is_empty() {
         body = body.child(ui::text::label(
             t,
-            format!(
-                "Skipped {}",
-                ui::count_label(import.skipped.len(), "item", "items")
+            cx.plural(
+                "bench.cases.skipped",
+                import.skipped.len() as f64,
+                &[("count", &import.skipped.len())],
             ),
         ));
         for s in import.skipped.iter().take(20) {
@@ -601,7 +647,10 @@ fn about(cx: &Cx, import: &Imported) -> El<App> {
         if import.skipped.len() > 20 {
             body = body.child(ui::text::caption(
                 t,
-                format!("and {} more.", import.skipped.len() - 20),
+                cx.format(
+                    "bench.cases.more",
+                    &[("count", &(import.skipped.len() - 20))],
+                ),
             ));
         }
     }

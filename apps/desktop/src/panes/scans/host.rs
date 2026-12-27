@@ -229,7 +229,10 @@ impl ScanRegistry {
         let mut guard = self.lock();
         while guard.len() >= MAX_TASKS {
             let Some(oldest) = guard.iter().find(|(_, e)| !e.running).map(|(k, _)| *k) else {
-                return Err(format!("{MAX_TASKS} scans are running; stop one first."));
+                return Err(crate::i18n::format(
+                    "scans.error.too_many",
+                    &[("count", &MAX_TASKS)],
+                ));
             };
             guard.remove(&oldest);
         }
@@ -1232,12 +1235,9 @@ impl Host {
         };
         if spec.kind == ScanKind::Api && !has_manual && spec_requests.is_empty() {
             return Err(if skipped.is_empty() {
-                "The API definition has no endpoints.".to_string()
+                crate::i18n::text("scans.error.no_endpoints")
             } else {
-                format!(
-                    "All {} endpoints change data (POST/PUT/PATCH/DELETE); enable unsafe methods to send them.",
-                    skipped.len()
-                )
+                crate::i18n::format("scans.error.all_unsafe", &[("count", &skipped.len())])
             });
         }
 
@@ -1297,7 +1297,7 @@ impl Host {
         let spec = self
             .scan_tasks
             .spec_of(task_id)
-            .ok_or_else(|| "Scan task not found.".to_string())?;
+            .ok_or_else(|| crate::i18n::text("scans.error.not_found"))?;
         self.start_scan_task(spec, ui)
     }
 

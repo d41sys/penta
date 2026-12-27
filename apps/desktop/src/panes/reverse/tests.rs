@@ -89,7 +89,7 @@ fn a_rename_here_keeps_the_names_an_agent_saved_since_the_binary_was_opened() {
     app.reverse.cursor = Some(here_addr);
     app.reverse.panel = Panel::Rename;
     let bin = app.reverse.doc.as_ref().unwrap().bin.clone();
-    let saved = save_on_disk(&dir, &blake3, true, here_addr, "pane_named");
+    let saved = save_on_disk(&dir, &blake3, true, here_addr, "pane_named", "{error}");
     edit_saved(&mut app, &bin, saved);
     assert_eq!(app.reverse.edit_error, None);
     assert_eq!(app.reverse.panel, Panel::None);
@@ -118,7 +118,7 @@ fn a_save_that_finishes_after_another_binary_opened_changes_nothing_shown() {
     app.reverse.doc = Some(into_doc(loaded(&dir, &hello)).0);
     app.reverse.panel = Panel::Rename;
     app.reverse.saving = true;
-    let saved = save_on_disk(&dir, &blake3, true, addr, "late_name");
+    let saved = save_on_disk(&dir, &blake3, true, addr, "late_name", "{error}");
     edit_saved(&mut app, &old_bin, saved);
     assert!(!app.reverse.saving);
     assert_eq!(app.reverse.panel, Panel::Rename);

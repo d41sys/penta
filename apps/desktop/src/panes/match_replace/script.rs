@@ -41,9 +41,20 @@ fn matches(hook: &LuauHookRecord, query: &str) -> bool {
 fn hook_row(app: &App, hook: &LuauHookRecord) -> ui::RailRow<App> {
     let chosen = shown(&app.match_replace.script).is_some_and(|h| h.id == hook.id);
     let id = hook.id.clone();
-    let state = if hook.enabled { "Enabled" } else { "Disabled" };
+    let state = app.text(if hook.enabled {
+        "ui.enabled"
+    } else {
+        "ui.disabled"
+    });
     ui::rail_row(format!("intercept-hook-{}", hook.id), hook.name.clone())
-        .detail(format!("{}, version {}, {state}", hook.phase, hook.version))
+        .detail(app.format(
+            "match_replace.script.detail",
+            &[
+                ("phase", &hook.phase),
+                ("version", &hook.version),
+                ("state", &state),
+            ],
+        ))
         .selected(chosen)
         .dim(!hook.enabled)
         .on_press(move |s: &mut App, _| s.match_replace.script.shown = Some(id.clone()))
@@ -60,9 +71,6 @@ pub fn rows(app: &App, query: &str) -> Vec<ui::RailRow<App>> {
         .collect()
 }
 
-/// Why nothing here can be run or changed.
-pub const NOTE: &str = "Hooks run on_request(req) in a sandboxed Luau VM inside the Penta app. This app shows them read-only, and its proxy does not start while one is enabled.";
-
 pub fn has_hooks(app: &App) -> bool {
     !app.match_replace.script.hooks.is_empty()
 }
@@ -71,7 +79,7 @@ pub fn has_hooks(app: &App) -> bool {
 fn editor_title(app: &App) -> String {
     shown(&app.match_replace.script).map_or_else(
         || "Script".to_string(),
-        |hook| format!("Luau script, {} phase", hook.phase),
+        |hook| app.format("match_replace.script.title", &[("phase", &hook.phase)]),
     )
 }
 
@@ -81,8 +89,8 @@ pub fn editor(app: &App, cx: &Cx) -> El<App> {
         return ui::empty_state(
             cx,
             "intercept-hook-script-empty",
-            "No hook selected",
-            Some("Select a hook to read its script."),
+            cx.text("match_replace.script.none_selected"),
+            Some(cx.text("match_replace.script.none_selected_body")),
             None,
         );
     };
@@ -96,14 +104,18 @@ pub fn editor(app: &App, cx: &Cx) -> El<App> {
             cx,
             "intercept-hooks-head",
             &editor_title(app),
-            [ui::info(cx, "intercept-hooks-note", NOTE)],
+            [ui::info(
+                cx,
+                "intercept-hooks-note",
+                cx.text("match_replace.script.note"),
+            )],
         ))
         .child(ui::code_editor(
             cx,
             "intercept-hook-script",
             CodeEditor::new(
                 "intercept-hook-script",
-                format!("Luau hook {}", hook.name),
+                cx.format("match_replace.script.editor", &[("name", &hook.name)]),
                 &hook.script,
             )
             .language("lua")

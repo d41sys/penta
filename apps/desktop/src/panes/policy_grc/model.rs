@@ -39,13 +39,13 @@ impl Tab {
         Self::Checks,
     ];
 
-    pub const fn label(self) -> &'static str {
+    pub const fn key(self) -> &'static str {
         match self {
-            Self::Controls => "Controls",
-            Self::Evidence => "Evidence",
-            Self::Gaps => "Gaps",
-            Self::Export => "Export",
-            Self::Checks => "Checks",
+            Self::Controls => "policy.tab.controls",
+            Self::Evidence => "policy.tab.evidence",
+            Self::Gaps => "policy.tab.gaps",
+            Self::Export => "policy.tab.export",
+            Self::Checks => "policy.tab.checks",
         }
     }
 
@@ -98,11 +98,11 @@ pub enum Format {
 impl Format {
     pub const ALL: [Format; 3] = [Self::Oscal, Self::Csv, Self::Markdown];
 
-    pub const fn label(self) -> &'static str {
+    pub const fn key(self) -> &'static str {
         match self {
-            Self::Oscal => "OSCAL assessment results",
-            Self::Csv => "CSV",
-            Self::Markdown => "Markdown report",
+            Self::Oscal => "policy.format.oscal",
+            Self::Csv => "policy.format.csv",
+            Self::Markdown => "policy.format.markdown",
         }
     }
 
@@ -180,7 +180,8 @@ pub struct State {
     pub cand_query: String,
     pub cand_selected: Option<String>,
     pub file_path: String,
-    pub file_error: Option<String>,
+    /// The path asked for is not a file of this workspace.
+    pub file_missing: bool,
     pub(super) evidence: Cache<usize>,
 
     // Gaps.
@@ -240,7 +241,7 @@ impl Default for State {
             cand_query: String::new(),
             cand_selected: None,
             file_path: String::new(),
-            file_error: None,
+            file_missing: false,
             evidence: Cache::default(),
             gap_family_open: false,
             gap_kind_open: false,
@@ -396,7 +397,8 @@ pub fn load(app: &mut App) {
             refresh_dangling(app);
         }
         Err(e) => {
-            app.policy_grc.load = Load::Failed(format!("Penta could not read the saved data: {e}"));
+            let e = e.words(app);
+            app.policy_grc.load = Load::Failed(app.format("policy.load_failed", &[("e", &e)]));
         }
     });
 }
@@ -427,7 +429,10 @@ pub fn choose_framework(app: &mut App, id: &str) {
                 changed(app);
                 refresh_dangling(app);
             }
-            Err(e) => app.toast(Tone::Danger, format!("Could not open the framework: {e}")),
+            Err(e) => {
+                let e = e.words(app);
+                app.toast(Tone::Danger, app.format("policy.open_failed", &[("e", &e)]));
+            }
         }
     });
 }
@@ -460,23 +465,22 @@ pub fn import(app: &mut App) {
     draft.busy = true;
     draft.error = None;
     let path = draft.path.clone();
-    app.spawn(host.grc_import(path), |app, _, result| {
-        let st = &mut app.policy_grc;
-        match result {
-            Ok((entries, opened)) => {
-                st.entries = entries;
-                st.open = Some(opened.into());
-                st.import = None;
-                reset_filters(st);
-                changed(app);
-                refresh_dangling(app);
-                app.toast(Tone::Success, "Catalogue imported.");
-            }
-            Err(e) => {
-                if let Some(draft) = st.import.as_mut() {
-                    draft.busy = false;
-                    draft.error = Some(e);
-                }
+    app.spawn(host.grc_import(path), |app, _, result| match result {
+        Ok((entries, opened)) => {
+            let st = &mut app.policy_grc;
+            st.entries = entries;
+            st.open = Some(opened.into());
+            st.import = None;
+            reset_filters(st);
+            changed(app);
+            refresh_dangling(app);
+            app.toast(Tone::Success, app.text("policy.imported"));
+        }
+        Err(e) => {
+            let e = e.words(app);
+            if let Some(draft) = app.policy_grc.import.as_mut() {
+                draft.busy = false;
+                draft.error = Some(e);
             }
         }
     });
@@ -503,10 +507,7 @@ pub fn edit(app: &mut App, id: &str, shown: bool, f: impl FnOnce(&mut ControlSta
         return;
     };
     if !open.posture.edit(id, f) {
-        app.toast(
-            Tone::Warning,
-            "This posture holds as many controls as it can.",
-        );
+        app.toast(Tone::Warning, app.text("policy.posture_full"));
         return;
     }
     if shown {
@@ -524,10 +525,7 @@ pub fn link(app: &mut App, control: &str, evidence: EvidenceRef) {
         return;
     };
     if !open.posture.link(control, evidence) {
-        app.toast(
-            Tone::Warning,
-            "That is already linked to this control, or the control is full.",
-        );
+        app.toast(Tone::Warning, app.text("policy.already_linked"));
         return;
     }
     changed(app);
@@ -568,7 +566,7 @@ fn save(app: &mut App) {
             std::mem::take(&mut st.save_again)
         };
         if let Err(e) = result {
-            app.toast(Tone::Danger, format!("Could not save the posture: {e}"));
+            app.toast(Tone::Danger, app.format("policy.save_failed", &[("e", &e)]));
         }
         if again {
             save(app);
@@ -592,7 +590,7 @@ pub fn refresh_dangling(app: &mut App) {
             Err(e) => {
                 app.toast(
                     Tone::Danger,
-                    format!("Could not check the evidence links: {e}"),
+                    app.format("policy.links_unchecked", &[("e", &e)]),
                 );
                 return;
             }
@@ -643,7 +641,7 @@ pub fn set_source(app: &mut App, source: Source) {
     if app.policy_grc.source != source {
         app.policy_grc.source = source;
         app.policy_grc.cand_query.clear();
-        app.policy_grc.file_error = None;
+        app.policy_grc.file_missing = false;
         load_candidates(app);
     }
 }

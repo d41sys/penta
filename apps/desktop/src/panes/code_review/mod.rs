@@ -67,13 +67,13 @@ const MAX_LEDGER_LIMIT: usize = 500;
 const MAX_HOTSPOT_ROWS: usize = 150;
 const MAX_ROUTE_ROWS: usize = 150;
 
-const TAB_LABELS: [&str; 6] = [
-    "Review",
-    "Diff",
-    "Hotspots",
-    "Rules",
-    "Intake",
-    "Threat model",
+const TAB_KEYS: [&str; 6] = [
+    "code.tab.review",
+    "code.tab.diff",
+    "code.tab.hotspots",
+    "code.tab.rules",
+    "code.tab.intake",
+    "code.tab.threat",
 ];
 
 /// The dialogs' width.
@@ -81,13 +81,13 @@ const DIALOG_W: f32 = 560.0;
 
 const SEVERITY_OPTIONS: [&str; 5] = ["critical", "high", "medium", "low", "info"];
 
-const SINK_KIND_OPTIONS: [&str; 6] = [
-    "SQL Injection (CWE-89)",
-    "Shell Command Injection (CWE-78)",
-    "SSRF Fetch (CWE-918)",
-    "Unsafe Deserialization (CWE-502)",
-    "Missing Auth Middleware (CWE-862)",
-    "Custom Snippet",
+const SINK_KIND_KEYS: [&str; 6] = [
+    "code.sink.sql",
+    "code.sink.shell",
+    "code.sink.ssrf",
+    "code.sink.deser",
+    "code.sink.auth",
+    "code.sink.custom",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -390,7 +390,12 @@ fn open_at_line(app: &mut App, act: &mut Act, path: String, line: u32) {
 }
 
 pub fn subtabs(app: &App) -> Vec<ui::SubTab> {
-    super::sections("code-review-tabs", TAB_LABELS, app.code_review.tab.index())
+    let labels = TAB_KEYS.map(|key| app.text(key));
+    super::sections(
+        "code-review-tabs",
+        labels.iter().map(String::as_str),
+        app.code_review.tab.index(),
+    )
 }
 
 /// The header's sub-tab at `index` was chosen.
@@ -408,7 +413,7 @@ pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
         CodeReviewTab::Hotspots => hotspots::header_tools(app, cx, tools),
         CodeReviewTab::Rules => rules::header_tools(app, cx, tools),
         CodeReviewTab::Intake => intake::header_tools(app, cx, tools),
-        CodeReviewTab::ThreatModel => threat::header_tools(app, tools),
+        CodeReviewTab::ThreatModel => threat::header_tools(app, cx, tools),
     }
 }
 
@@ -461,7 +466,7 @@ fn split_with(
     );
     let outer = ui::split(
         key,
-        "Resize the two sides",
+        cx.text("code.split.sides"),
         &app.code_review.splits.get(key),
         span,
     )
@@ -500,7 +505,7 @@ fn over_detail(
     );
     ui::split(
         key,
-        "Resize the table and the detail",
+        cx.text("code.split.detail"),
         &app.code_review.splits.get(key),
         span,
     )

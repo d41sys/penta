@@ -110,7 +110,7 @@ impl State {
 
     /// The notes: the workspace note, then the listed ones.
     pub fn titles(&self) -> Vec<String> {
-        std::iter::once("Workspace note".to_string())
+        std::iter::once(crate::i18n::text("note.workspace_note"))
             .chain(self.index.iter().map(|m| m.title.clone()))
             .collect()
     }
@@ -238,7 +238,7 @@ fn reveal(app: &mut App, act: &mut Act) {
             app.note.shown_text(),
         )
     {
-        app.toast(Tone::Danger, format!("Note not saved: {e}"));
+        app.toast(Tone::Danger, app.format("note.not_saved_e", &[("e", &e)]));
         return;
     }
     act.reveal_in_file_manager(path);

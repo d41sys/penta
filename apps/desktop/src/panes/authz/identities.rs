@@ -10,6 +10,7 @@ use super::{
 };
 use crate::App;
 use crate::panes::filter_form::{Form, chip, chip_w, chips};
+use crate::panes::message::highlight_key;
 use ui::theme;
 use ui::{self, FadeScroll, Kind, Size, Tokens, form, space};
 
@@ -47,9 +48,9 @@ pub(super) fn save_bar(app: &App, cx: &Cx) -> El<App> {
     let dirty = s.is_dirty();
     let saving = s.saving;
     let status = if dirty {
-        ui::tag(cx, "Unsaved changes", Tone::Warning).key("authz-dirty")
+        ui::tag(cx, cx.text("authz.settings.unsaved"), Tone::Warning).key("authz-dirty")
     } else {
-        ui::text::label(t, "All changes saved")
+        ui::text::label(t, cx.text("authz.settings.all_saved"))
             .color(t.colors.text_muted)
             .key("authz-clean")
     };
@@ -65,15 +66,25 @@ pub(super) fn save_bar(app: &App, cx: &Cx) -> El<App> {
         .child(el().grow(1.0))
         .child(
             ui::button_row("authz-settings-actions")
-                .button("authz-revert-settings", "Revert", Kind::Ghost, move |b| {
-                    b.disabled(!dirty)
-                        .on_press(|app: &mut App, _| revert_settings(app))
-                })
-                .button("authz-save-settings", "Save", Kind::Primary, move |b| {
-                    b.disabled(!dirty || saving)
-                        .loading(saving)
-                        .on_press(|app: &mut App, _| save_settings(app))
-                })
+                .button(
+                    "authz-revert-settings",
+                    cx.text("ui.revert"),
+                    Kind::Ghost,
+                    move |b| {
+                        b.disabled(!dirty)
+                            .on_press(|app: &mut App, _| revert_settings(app))
+                    },
+                )
+                .button(
+                    "authz-save-settings",
+                    cx.text("ui.save"),
+                    Kind::Primary,
+                    move |b| {
+                        b.disabled(!dirty || saving)
+                            .loading(saving)
+                            .on_press(|app: &mut App, _| save_settings(app))
+                    },
+                )
                 .build(cx),
         )
 }
@@ -82,21 +93,28 @@ pub(super) fn save_bar(app: &App, cx: &Cx) -> El<App> {
 pub(super) fn tab(app: &App, cx: &Cx, _size: Size, width: f32) -> El<App> {
     let s = &app.authz;
     if !s.loaded {
-        return ui::loading_state(cx, "authz-settings-loading", "Loading settings…");
+        return ui::loading_state(
+            cx,
+            "authz-settings-loading",
+            cx.text("authz.settings.loading"),
+        );
     }
     let root = col().key("authz-identities-root").w_full().grow(1.0).h(0.0);
     if s.form.identities.is_empty() {
-        let add = ui::button(cx, "authz-add-identity", "Add identity", Kind::Primary)
-            .icon(Builtin::Plus)
-            .on_press(|app: &mut App, _| add_identity(app))
-            .build(cx);
+        let add = ui::button(
+            cx,
+            "authz-add-identity",
+            cx.text("authz.identity.add"),
+            Kind::Primary,
+        )
+        .icon(Builtin::Plus)
+        .on_press(|app: &mut App, _| add_identity(app))
+        .build(cx);
         let root = root.child(ui::empty_state(
             cx,
             "authz-identities-empty",
-            "No identities yet",
-            Some(
-                "An identity is another user's session: its token, cookie and headers replace the recorded ones when a request is replayed.",
-            ),
+            cx.text("authz.identity.none"),
+            Some(cx.text("authz.identity.none_body")),
             Some(add),
         ));
         // A removal not yet saved is saved from here.
@@ -110,7 +128,7 @@ pub(super) fn tab(app: &App, cx: &Cx, _size: Size, width: f32) -> El<App> {
         - (Tokens::of(cx.theme()).control_h + 2.0 * space::SM);
     let split = ui::master_detail(
         "authz-identities-split",
-        "Resize the identities and the editor",
+        cx.text("authz.identity.resize"),
         &s.split_identities,
         (width, height),
     );
@@ -129,12 +147,17 @@ pub(super) fn tab(app: &App, cx: &Cx, _size: Size, width: f32) -> El<App> {
 fn list(app: &App, cx: &Cx) -> El<App> {
     let s = &app.authz;
     let selected = s.selected_identity.filter(|&i| i < s.form.identities.len());
-    let add = ui::icon_button(cx, "authz-add-identity", "Add identity", Builtin::Plus)
-        .on_press(|app: &mut App, _| add_identity(app))
-        .build(cx);
+    let add = ui::icon_button(
+        cx,
+        "authz-add-identity",
+        cx.text("authz.identity.add"),
+        Builtin::Plus,
+    )
+    .on_press(|app: &mut App, _| add_identity(app))
+    .build(cx);
     let rows = s.form.identities.iter().enumerate().map(|(idx, draft)| {
         let name = if draft.name.trim().is_empty() {
-            format!("Identity {}", idx + 1)
+            cx.format("authz.identity.numbered", &[("number", &(idx + 1))])
         } else {
             draft.name.clone()
         };
@@ -151,13 +174,13 @@ fn list(app: &App, cx: &Cx) -> El<App> {
         .child(ui::rail_head(
             cx,
             "authz-identities-head",
-            "Identities",
+            cx.text("authz.tab.identities"),
             [add],
         ))
         .child(ui::rail_list(
             cx,
             "authz-identities-table",
-            "Identities",
+            cx.text("authz.tab.identities"),
             rows,
         ))
 }
@@ -199,12 +222,12 @@ fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
         .and_then(|i| s.form.identities.get(i).map(|d| (i, d)))
     else {
         return ui::part("authz-identity")
-            .title("Identity")
+            .title(cx.text("authz.identity.title"))
             .body([ui::empty_state(
                 cx,
                 "authz-identity-empty",
-                "Choose an identity",
-                Some("Its color, token, cookie and headers show here."),
+                cx.text("authz.identity.choose"),
+                Some(cx.text("authz.identity.choose_body")),
                 None,
             )])
             .build(t);
@@ -213,7 +236,7 @@ fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
     let cell_w = (width.min(form::COLUMN_W) - 2.0 * tk.inset).max(96.0);
     let chips_form = Form::of(cx, cell_w);
     let title = if draft.name.trim().is_empty() {
-        format!("Identity {}", idx + 1)
+        cx.format("authz.identity.numbered", &[("number", &(idx + 1))])
     } else {
         draft.name.clone()
     };
@@ -222,7 +245,7 @@ fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
     let swatches = theme::HIGHLIGHTS
         .iter()
         .map(|&name| {
-            let label = ui::text::capitalize(name);
+            let label = cx.text(highlight_key(name)).to_string();
             let w = chip_w(cx, &label, true);
             (
                 chip(
@@ -248,40 +271,40 @@ fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
         .gap(space::XS)
         .child(
             ui::text_area(
-                        format!("authz-id-{idx}-headers"),
-                        format!("Headers for identity {}", idx + 1),
-                        &draft.headers_text,
-                    )
-                    .placeholder("X-Tenant-Id: 42")
-                    .invalid(headers_problem.is_some())
-                    .mono()
-                    .on_change(move |app: &mut App, _, v: String| {
-                        edit_identity(app, idx, |d| d.headers_text = v);
-                    })
-                    .build(cx),
+                format!("authz-id-{idx}-headers"),
+                cx.format("authz.identity.headers_for", &[("number", &(idx + 1))]),
+                &draft.headers_text,
+            )
+            .placeholder("X-Tenant-Id: 42")
+            .invalid(headers_problem.is_some())
+            .mono()
+            .on_change(move |app: &mut App, _, v: String| {
+                edit_identity(app, idx, |d| d.headers_text = v);
+            })
+            .build(cx),
         )
-                .child(
-                    ui::text::caption(
-                        t,
-                        headers_problem.unwrap_or("One Name: value per line. The token replaces the recorded Authorization header and the cookie the recorded Cookie header."),
-                    )
-                    .color(if headers_problem.is_some() {
-                        t.colors.danger
-                    } else {
-                        t.colors.text_muted
-                    })
-                    .max_lines(3)
-                    .min_w(0.0),
-                );
+        .child(
+            ui::text::caption(
+                t,
+                headers_problem.unwrap_or_else(|| cx.text("authz.identity.headers_help")),
+            )
+            .color(if headers_problem.is_some() {
+                t.colors.danger
+            } else {
+                t.colors.text_muted
+            })
+            .max_lines(3)
+            .min_w(0.0),
+        );
     let cells = vec![
         (
             form::Width::Medium,
             field_cell(
                 cx,
                 &format!("authz-id-{idx}-name"),
-                "Name",
+                cx.text("ui.name"),
                 &draft.name,
-                "Low-privilege user",
+                cx.text("authz.identity.name_placeholder"),
                 name_problem.is_some(),
                 name_problem,
                 move |app, v| edit_identity(app, idx, |d| d.name = v),
@@ -292,7 +315,7 @@ fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
             form::field(
                 cx,
                 &format!("authz-id-{idx}-color-line"),
-                "Color",
+                cx.text("authz.identity.color"),
                 chips(cx, chips_form, swatches),
             ),
         ),
@@ -327,7 +350,7 @@ fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
             form::field(
                 cx,
                 &format!("authz-id-{idx}-headers-line"),
-                "Other headers",
+                cx.text("authz.identity.other_headers"),
                 headers,
             ),
         ),
@@ -342,7 +365,7 @@ fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
         .actions([ui::icon_button(
             cx,
             &format!("authz-id-{idx}-remove"),
-            "Remove identity",
+            cx.text("authz.identity.remove"),
             Builtin::Trash,
         )
         .on_press(move |app: &mut App, _| remove_identity(app, idx))

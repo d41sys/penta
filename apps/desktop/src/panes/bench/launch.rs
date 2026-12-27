@@ -91,12 +91,17 @@ fn number<T>(label: &str, raw: &str, min: T, max: T) -> Result<T, String>
 where
     T: std::str::FromStr + PartialOrd + std::fmt::Display + Copy,
 {
-    let v = raw
-        .trim()
-        .parse::<T>()
-        .map_err(|_| format!("{label} must be a number, such as {min}."))?;
+    let v = raw.trim().parse::<T>().map_err(|_| {
+        crate::i18n::format(
+            "bench.limit.number",
+            &[("label", &label), ("example", &min)],
+        )
+    })?;
     if v < min || v > max {
-        return Err(format!("{label} must be from {min} to {max}."));
+        return Err(crate::i18n::format(
+            "bench.limit.range",
+            &[("label", &label), ("min", &min), ("max", &max)],
+        ));
     }
     Ok(v)
 }
@@ -106,27 +111,38 @@ fn money(label: &str, raw: &str, max: f64) -> Result<f64, String> {
     if raw.is_empty() {
         return Ok(0.0);
     }
-    let v = raw
-        .parse::<f64>()
-        .map_err(|_| format!("{label} must be a number, such as 0.50."))?;
+    let v = raw.parse::<f64>().map_err(|_| {
+        crate::i18n::format(
+            "bench.limit.number",
+            &[("label", &label), ("example", &"0.50")],
+        )
+    })?;
     if !v.is_finite() || !(0.0..=max).contains(&v) {
-        return Err(format!("{label} must be from 0 to {max}."));
+        return Err(crate::i18n::format(
+            "bench.limit.range",
+            &[("label", &label), ("min", &0), ("max", &max)],
+        ));
     }
     Ok(v)
 }
 
 fn parse_limits(d: &RunDialog) -> Result<Limits, String> {
+    let said = crate::i18n::text;
     let l = Limits {
-        max_cost_usd: money("The cost cap", &d.max_cost, 1000.0)?,
-        max_turns: number("Steps", &d.max_turns, 1, 500)?,
-        max_tokens: number("Tokens", &d.max_tokens, 1000, 10_000_000)?,
-        timeout_s: number("Time limit", &d.timeout, 5, 7200)?,
-        repetitions: number("Repetitions", &d.repetitions, 1, 10)?,
-        input_usd: money("The input price", &d.price_in, 10_000.0)?,
-        output_usd: money("The output price", &d.price_out, 10_000.0)?,
-        run_budget_usd: money("The run budget", &d.run_budget_usd, 100_000.0)?,
+        max_cost_usd: money(&said("bench.field.cost_cap"), &d.max_cost, 1000.0)?,
+        max_turns: number(&said("bench.field.steps"), &d.max_turns, 1, 500)?,
+        max_tokens: number(&said("bench.field.tokens"), &d.max_tokens, 1000, 10_000_000)?,
+        timeout_s: number(&said("bench.field.time_limit"), &d.timeout, 5, 7200)?,
+        repetitions: number(&said("bench.field.repetitions"), &d.repetitions, 1, 10)?,
+        input_usd: money(&said("bench.field.input_price"), &d.price_in, 10_000.0)?,
+        output_usd: money(&said("bench.field.output_price"), &d.price_out, 10_000.0)?,
+        run_budget_usd: money(
+            &said("bench.field.run_budget"),
+            &d.run_budget_usd,
+            100_000.0,
+        )?,
         run_budget_tokens: number(
-            "The run's tokens",
+            &said("bench.field.run_tokens"),
             &d.run_budget_tokens,
             1000,
             10_000_000_000,
@@ -136,10 +152,7 @@ fn parse_limits(d: &RunDialog) -> Result<Limits, String> {
     if (l.max_cost_usd > 0.0 || l.run_budget_usd > 0.0)
         && (l.input_usd <= 0.0 || l.output_usd <= 0.0)
     {
-        return Err(
-            "A cost cap or run budget in dollars needs both prices: give the model's input and output price per million tokens (Penta has no price list), or set the dollar limits to 0 and rely on the step and token limits."
-                .to_string(),
-        );
+        return Err(said("bench.limit.prices"));
     }
     Ok(l)
 }
@@ -175,10 +188,7 @@ pub(super) fn start(app: &mut App) {
         return;
     }
     let Some(host) = app.host.clone() else {
-        fail(
-            app,
-            "No workspace is open. Open one from the workspace menu.",
-        );
+        fail(app, app.text("bench.run.no_workspace"));
         return;
     };
     let mode = match app.bench.dialog.as_ref() {
@@ -210,16 +220,13 @@ fn start_agent(app: &mut App, host: Arc<Host>) {
         Err(e) => return fail(app, e),
     };
     let Some(provider) = app.agent.linked.providers.get(d.provider).cloned() else {
-        return fail(
-            app,
-            "No model is linked. Link one in Settings, under Agents.",
-        );
+        return fail(app, app.text("bench.run.no_model"));
     };
     let Some((ids, _)) = plan(app, d.only_chosen) else {
-        return fail(app, "Import a benchmark in Cases first.");
+        return fail(app, app.text("bench.run.import_first"));
     };
     if ids.is_empty() {
-        return fail(app, "There is no scored case to run.");
+        return fail(app, app.text("bench.run.no_case"));
     }
     let Some(import) = app.bench.chosen_import() else {
         return;
@@ -249,6 +256,7 @@ fn start_agent(app: &mut App, host: Arc<Host>) {
         current: String::new(),
     });
 
+    let unlinked = app.text("bench.run.unlinked");
     let ui = app.ui.clone();
     let on_attempt: OnAttempt = Arc::new(move |case_id, attempt| {
         let Some(ui) = &ui else {
@@ -271,7 +279,7 @@ fn start_agent(app: &mut App, host: Arc<Host>) {
                 .await
                 .map_err(|e| e.to_string())??
         }
-        .ok_or("The model is no longer linked. Link it again in Settings, under Agents.")?;
+        .ok_or(unlinked)?;
         // One model only: a failover to another would make the scores a mixture. The backend is
         // not the pool, because each attempt sets how many tokens a reply may ask for.
         let gate = ModelGate::for_workspace(&host.store, "bench", "");
@@ -344,31 +352,37 @@ fn start_replay(app: &mut App, host: Arc<Host>) {
     let Some(d) = app.bench.dialog.as_ref() else {
         return;
     };
-    let reps = match number("Repetitions", &d.repetitions, 1, 10) {
+    let reps = match number(&app.text("bench.field.repetitions"), &d.repetitions, 1, 10) {
         Ok(n) => n,
         Err(e) => return fail(app, e),
     };
     let (input_usd, output_usd) = match (
-        money("The input price", &d.price_in, 10_000.0),
-        money("The output price", &d.price_out, 10_000.0),
+        money(&app.text("bench.field.input_price"), &d.price_in, 10_000.0),
+        money(
+            &app.text("bench.field.output_price"),
+            &d.price_out,
+            10_000.0,
+        ),
     ) {
         (Ok(a), Ok(b)) => (a, b),
         (Err(e), _) | (_, Err(e)) => return fail(app, e),
     };
     let Some(session) = d.sessions.as_ref().and_then(|s| s.get(d.session)).cloned() else {
-        return fail(
-            app,
-            "There is no recording to replay. Run a chat with an agent first.",
-        );
+        return fail(app, app.text("bench.run.no_recording"));
     };
     let mut spec = builtin_suite_template(d.suite);
     let needed = spec.samples.len() * reps;
     if session.turns < needed {
+        let turns = app.plural(
+            "bench.count.turns",
+            session.turns as f64,
+            &[("count", &session.turns)],
+        );
         return fail(
             app,
-            format!(
-                "The recording has {} but the suite needs {needed}. Use fewer repetitions, a shorter suite, or a longer recording.",
-                ui::count_label(session.turns, "turn", "turns")
+            app.format(
+                "bench.run.too_short",
+                &[("turns", &turns), ("needed", &needed)],
             ),
         );
     }
@@ -429,7 +443,10 @@ pub(super) fn stop(app: &mut App) {
 fn ended_in_error(app: &mut App, why: String) {
     app.bench.running = None;
     app.bench.run_error = Some(why.clone());
-    app.toast(Tone::Danger, format!("The run did not start: {why}"));
+    app.toast(
+        Tone::Danger,
+        app.format("bench.run.did_not_start", &[("error", &why)]),
+    );
 }
 
 fn finished(
@@ -443,7 +460,7 @@ fn finished(
 ) {
     app.bench.running = None;
     if outcome.cases.iter().all(|c| c.attempts.is_empty()) && outcome.stopped {
-        app.toast(Tone::Warning, "Stopped before any attempt ran.");
+        app.toast(Tone::Warning, app.text("bench.run.stopped_early"));
         return;
     }
     let run = BenchRun {
@@ -471,20 +488,26 @@ fn add(app: &mut App, run: BenchRun) {
         return;
     };
     let (solved, scored) = run.solved_cases();
-    let words = format!(
-        "Run finished: {solved} of {scored} solved, {} spent in {}.",
-        super::usd(run.cost_usd()),
-        super::duration(run.wall_ms())
-    );
     let tone = if run.stopped {
         Tone::Warning
     } else {
         Tone::Success
     };
     let words = if run.stopped {
-        format!("Run stopped: {solved} of {scored} solved so far.")
+        app.format(
+            "bench.run.stopped",
+            &[("solved", &solved), ("scored", &scored)],
+        )
     } else {
-        words
+        app.format(
+            "bench.run.finished",
+            &[
+                ("solved", &solved),
+                ("scored", &scored),
+                ("cost", &super::usd(run.cost_usd())),
+                ("time", &super::duration(run.wall_ms())),
+            ],
+        )
     };
     app.toast(tone, words);
 }

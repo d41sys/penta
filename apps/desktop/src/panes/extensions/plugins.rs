@@ -24,7 +24,7 @@ use policy::{
     WorkspaceRoot, detect_sandbox_backend, proxy_only_enforced, run_sandboxed_command_streaming,
 };
 use weft::kit::{SwitchSize, Tone};
-use weft::{Align, Builtin, Cx, El, col, el, row, wrap_row};
+use weft::{Align, Builtin, Cx, El, Strings, col, el, row, wrap_row};
 
 use super::permissions::{self, Permission};
 use crate::App;
@@ -168,13 +168,14 @@ pub(super) enum Work {
 }
 
 impl Work {
-    pub fn words(self) -> &'static str {
+    /// The catalog key of what a row says while this goes on.
+    pub fn key(self) -> &'static str {
         match self {
-            Self::Reading => "Reading…",
-            Self::Installing => "Installing…",
-            Self::Updating => "Updating…",
-            Self::Removing => "Removing…",
-            Self::Skill => "Setting up its skill…",
+            Self::Reading => "extensions.work.reading",
+            Self::Installing => "extensions.work.installing",
+            Self::Updating => "extensions.work.updating",
+            Self::Removing => "extensions.work.removing",
+            Self::Skill => "extensions.work.skill",
         }
     }
 }
@@ -451,14 +452,12 @@ fn remove_leftover_containers(app: &mut App) {
         },
         |app, _, removed: Vec<String>| {
             if !removed.is_empty() {
-                app.toast(
-                    Tone::Neutral,
-                    format!(
-                        "Removed {} left by an earlier Penta: {}",
-                        ui::count_label(removed.len(), "container", "containers"),
-                        removed.join(", ")
-                    ),
+                let words = app.plural(
+                    "extensions.containers.removed",
+                    removed.len() as f64,
+                    &[("count", &removed.len()), ("names", &removed.join(", "))],
                 );
+                app.toast(Tone::Neutral, words);
             }
         },
     );
@@ -518,12 +517,8 @@ fn fail(app: &mut App, id: &str, work: Work, message: impl Into<String>) {
 /// when `id` is installed).
 pub(super) fn install_from_store(app: &mut App, id: String, bundle_dir: Option<PathBuf>) {
     let Some(dir) = bundle_dir else {
-        fail(
-            app,
-            &id,
-            Work::Reading,
-            "This entry has no plugin bundle to install.",
-        );
+        let message = app.text("extensions.install.no_bundle");
+        fail(app, &id, Work::Reading, message);
         return;
     };
     let st = &mut app.extensions.plugins;
@@ -548,12 +543,10 @@ pub(super) fn install_from_store(app: &mut App, id: String, bundle_dir: Option<P
                 Ok((manifest, dir, signed)) => {
                     open_install_dialog(app, manifest, InstallFrom::Bundle(dir), false, signed)
                 }
-                Err(e) => fail(
-                    app,
-                    &id,
-                    Work::Reading,
-                    format!("The plugin cannot be installed: {e}"),
-                ),
+                Err(e) => {
+                    let message = app.format("extensions.install.cannot", &[("error", &e)]);
+                    fail(app, &id, Work::Reading, message);
+                }
             }
         },
     );
@@ -569,11 +562,13 @@ fn open_install_dialog(
     let st = &mut app.extensions.plugins;
     let installed = st.find(&manifest.id);
     let replaces = installed.map(|old| {
-        format!(
-            "{} {} from {}",
-            old.manifest.name,
-            old.manifest.version,
-            source_words(&old.manifest)
+        crate::i18n::format(
+            "extensions.source.replaces",
+            &[
+                ("name", &old.manifest.name),
+                ("version", &old.manifest.version),
+                ("source", &source_words(&old.manifest)),
+            ],
         )
     });
     let permissions = permissions::of(&manifest);
@@ -599,12 +594,9 @@ fn open_install_dialog(
 /// link-local and unique-local addresses) unless the workspace scope allows it. A name that
 /// only resolves to such an address is not seen here; the fetch itself is not routed through
 /// the scope.
-fn check_git_host(scope: &policy::ScopePolicy, git: &str) -> Result<(), String> {
+fn check_git_host(words: &Strings, scope: &policy::ScopePolicy, git: &str) -> Result<(), String> {
     if plugins::git_host_is_private(git) && !scope.url_in_scope(git) {
-        return Err(format!(
-            "{git} is on this computer or a private network. Add its host to the workspace \
-             scope to fetch from it."
-        ));
+        return Err(words.format("extensions.git.private", &[("git", &git)]));
     }
     Ok(())
 }
@@ -635,12 +627,13 @@ fn fetch_git(app: &mut App) {
         return;
     }
     app.extensions.plugins.git_error = None;
-    app.extensions.plugins.busy = Some("Fetching the repository…".to_string());
+    app.extensions.plugins.busy = Some(app.text("extensions.git.fetching"));
     let ws = host.workspace_dir.clone();
     let scope = host.scope_snapshot();
+    let words = crate::i18n::words();
     app.spawn(
         async move {
-            check_git_host(&scope.await, &source.git)?;
+            check_git_host(&words, &scope.await, &source.git)?;
             let mut incoming = installer::stage_install(&ws).map_err(|e| e.to_string())?;
             let fetched = async {
                 installer::clone_git_source(&mut incoming, &source)
@@ -678,7 +671,7 @@ fn fetch_git(app: &mut App) {
                 }
                 Err(e) => {
                     app.extensions.plugins.git_error =
-                        Some(format!("The repository was not fetched: {e}"));
+                        Some(app.format("extensions.git.failed", &[("error", &e)]));
                 }
             }
         },
@@ -749,12 +742,12 @@ pub(super) fn confirm_install(app: &mut App) {
         if let InstallFrom::Fetched(incoming) = &pending.from {
             installer::discard_incoming(&host.workspace_dir, incoming);
         }
-        fail(
-            app,
-            &id,
-            work,
-            format!("{name} was not updated: {RUNNING_WORDS}"),
+        let why = app.text("extensions.running_words");
+        let message = app.format(
+            "extensions.install.not_updated",
+            &[("name", &name), ("why", &why)],
         );
+        fail(app, &id, work, message);
         return;
     }
     let st = &mut app.extensions.plugins;
@@ -762,35 +755,38 @@ pub(super) fn confirm_install(app: &mut App) {
     st.work.insert(id.clone(), work);
     let ws = host.workspace_dir.clone();
     let scope = host.scope_snapshot();
+    let words = crate::i18n::words();
     app.spawn(
-        async move { install_plugin(&ws, *pending, replace, &scope.await).await },
+        async move { install_plugin(&ws, &words, *pending, replace, &scope.await).await },
         move |app: &mut App, _, res: Result<String, InstallFail>| match res {
             Ok(id) => {
-                app.toast(
-                    Tone::Success,
-                    format!("{name} {}", if replace { "updated" } else { "installed" }),
+                let words = app.format(
+                    if replace {
+                        "extensions.install.updated_toast"
+                    } else {
+                        "extensions.install.installed_toast"
+                    },
+                    &[("name", &name)],
                 );
+                app.toast(Tone::Success, words);
                 installed(app, &id, replace);
             }
             Err(f) if f.installed => {
                 // The plugin is in place; only its skill folder is not. Say so on its row.
                 installed(app, &f.id, replace);
-                fail(
-                    app,
-                    &f.id,
-                    Work::Skill,
-                    format!(
-                        "{name} is installed, but its skill folder was not set up: {}",
-                        f.message
-                    ),
+                let message = app.format(
+                    "extensions.install.skill_missing",
+                    &[("name", &name), ("error", &f.message)],
                 );
+                fail(app, &f.id, Work::Skill, message);
             }
-            Err(f) => fail(
-                app,
-                &f.id,
-                work,
-                format!("{name} was not installed: {}", f.message),
-            ),
+            Err(f) => {
+                let message = app.format(
+                    "extensions.install.not_installed",
+                    &[("name", &name), ("error", &f.message)],
+                );
+                fail(app, &f.id, work, message);
+            }
         },
     );
 }
@@ -818,6 +814,7 @@ struct InstallFail {
 
 async fn install_plugin(
     ws: &Path,
+    words: &Strings,
     pending: PendingInstall,
     replace: bool,
     scope: &policy::ScopePolicy,
@@ -829,7 +826,7 @@ async fn install_plugin(
         message,
         installed,
     };
-    let (manifest, dir) = install_files(ws, pending, replace, scope)
+    let (manifest, dir) = install_files(ws, words, pending, replace, scope)
         .await
         .map_err(|m| fail_with(m, false))?;
     // The new version is in place: now its skill folder follows (or the old one goes).
@@ -882,21 +879,22 @@ pub(super) fn finish_skill(app: &mut App, id: String) {
         move |app, _, res: Result<(), String>| match res {
             Ok(()) => {
                 app.extensions.plugins.work.remove(&id);
-                app.toast(Tone::Success, format!("{name}'s skill folder is set up"));
+                let words = app.format("extensions.skill.ready", &[("name", &name)]);
+                app.toast(Tone::Success, words);
                 refresh(app);
             }
-            Err(e) => fail(
-                app,
-                &id,
-                Work::Skill,
-                format!("{name}'s skill folder was not set up: {e}"),
-            ),
+            Err(e) => {
+                let message =
+                    app.format("extensions.skill.failed", &[("name", &name), ("error", &e)]);
+                fail(app, &id, Work::Skill, message);
+            }
         },
     );
 }
 
 async fn install_files(
     ws: &Path,
+    words: &Strings,
     pending: PendingInstall,
     replace: bool,
     scope: &policy::ScopePolicy,
@@ -922,16 +920,13 @@ async fn install_files(
         if let InstallFrom::Fetched(incoming) = &from {
             installer::discard_incoming(ws, incoming);
         }
-        return Err(format!(
-            "'{}' is a built-in playbook; an installed skill cannot replace it",
-            manifest.id
-        ));
+        return Err(words.format("extensions.install.builtin_skill", &[("id", &manifest.id)]));
     }
     let mut incoming = match from {
         InstallFrom::Fetched(incoming) => incoming,
         InstallFrom::Bundle(dir) => {
             if let Some(source) = &manifest.source {
-                check_git_host(scope, &source.git)?;
+                check_git_host(words, scope, &source.git)?;
             }
             let mut incoming = installer::stage_install(ws).map_err(|e| e.to_string())?;
             let staged = async {
@@ -974,9 +969,6 @@ pub(super) fn request_remove(app: &mut App, id: String) {
     st.failed.remove(&id);
     st.dialog = Some(PluginDialog::Remove(id));
 }
-
-/// Why a plugin with a run going cannot be updated or removed.
-pub(super) const RUNNING_WORDS: &str = "a run of it is still going; stop it first.";
 
 /// A run of plugin `id` that is going and never ends, for tests of what a run blocks.
 #[cfg(test)]
@@ -1024,12 +1016,12 @@ fn confirm_remove(app: &mut App) {
         .find(&id)
         .map_or_else(|| id.clone(), |p| p.manifest.name.clone());
     if is_running(st, &id) {
-        fail(
-            app,
-            &id,
-            Work::Removing,
-            format!("{name} was not removed: {RUNNING_WORDS}"),
+        let why = app.text("extensions.running_words");
+        let message = app.format(
+            "extensions.remove.not_removed",
+            &[("name", &name), ("why", &why)],
         );
+        fail(app, &id, Work::Removing, message);
         return;
     }
     st.failed.remove(&id);
@@ -1064,16 +1056,20 @@ fn confirm_remove(app: &mut App) {
                         && let Err(e) =
                             save_approvals(&host.store, &app.extensions.plugins.approvals)
                     {
-                        app.toast(Tone::Warning, format!("Approvals were not saved: {e}"));
+                        let words =
+                            app.format("extensions.remove.approvals_unsaved", &[("error", &e)]);
+                        app.toast(Tone::Warning, words);
                     }
-                    app.toast(Tone::Neutral, format!("{name} removed"));
+                    let words = app.format("extensions.remove.done", &[("name", &name)]);
+                    app.toast(Tone::Neutral, words);
                 }
-                Err(e) => fail(
-                    app,
-                    &id,
-                    Work::Removing,
-                    format!("{name} was not fully removed: {e}"),
-                ),
+                Err(e) => {
+                    let message = app.format(
+                        "extensions.remove.partial",
+                        &[("name", &name), ("error", &e)],
+                    );
+                    fail(app, &id, Work::Removing, message);
+                }
             }
             refresh(app);
         },
@@ -1116,12 +1112,16 @@ pub(super) fn request_run(app: &mut App, plugin_id: &str) {
     let ws = host.workspace_dir.clone();
     let scope = host.scope_snapshot();
     let proxy = host.proxy_addr();
-    st.busy = Some(format!("Checking {}…", manifest.name));
+    st.busy = Some(crate::i18n::format(
+        "extensions.run.checking",
+        &[("name", &manifest.name)],
+    ));
+    let words = crate::i18n::words();
     app.spawn(
         async move {
             let scope = scope.await;
             let proxy = proxy.await.map(|a| format!("http://{a}"));
-            plan_run(&ws, manifest, &action, &values, &scope, proxy, seq).await
+            plan_run(&ws, words, manifest, &action, &values, &scope, proxy, seq).await
         },
         move |app, _, res: Result<Pending, String>| {
             app.extensions.plugins.busy = None;
@@ -1137,10 +1137,7 @@ pub(super) fn request_run(app: &mut App, plugin_id: &str) {
                         stored.is_some_and(|s| s.starts_with(&prefix) && !s.starts_with(files));
                     let mut p = p;
                     if files_changed {
-                        p.notes.push(
-                            "Files in its plugin folder changed since you approved this action; check them before you run it again."
-                                .to_string(),
-                        );
+                        p.notes.push(app.text("extensions.run.files_changed"));
                     }
                     if known && ready && p.policy_note.is_none() && p.notes.is_empty() {
                         start_job(app, p);
@@ -1156,8 +1153,10 @@ pub(super) fn request_run(app: &mut App, plugin_id: &str) {
 
 /// Plan a run from the manifest as it is on disk now (not the copy loaded with the list), so
 /// the approval binds to exactly what will run.
+#[allow(clippy::too_many_arguments)]
 async fn plan_run(
     ws: &Path,
+    words: Strings,
     listed: PluginManifest,
     action: &str,
     values: &BTreeMap<String, ParamValue>,
@@ -1168,33 +1167,40 @@ async fn plan_run(
     let plugin_dir = ws.join("plugins").join(&listed.id);
     let skill_dir = ws.join("skills").join(&listed.id);
     let name = listed.name.clone();
+    let said = words.clone();
     let (manifest, tree) = tokio::task::spawn_blocking(move || {
         let manifest = PluginManifest::load_from_dir(&plugin_dir)
-            .map_err(|e| format!("{name} cannot be read: {e}"))?
+            .map_err(|e| {
+                said.format(
+                    "extensions.run.cannot_read",
+                    &[("name", &name), ("error", &e)],
+                )
+            })?
             .0;
         let skill = manifest
             .runtime
             .skill
             .is_some()
             .then_some(skill_dir.as_path());
-        let tree = installer::plugin_tree_digest(&plugin_dir, skill)
-            .map_err(|e| format!("{name} cannot be checked: {e}"))?;
+        let tree = installer::plugin_tree_digest(&plugin_dir, skill).map_err(|e| {
+            said.format(
+                "extensions.run.cannot_check",
+                &[("name", &name), ("error", &e)],
+            )
+        })?;
         Ok::<_, String>((manifest, tree))
     })
     .await
     .map_err(|e| e.to_string())??;
     let mut notes = Vec::new();
     if manifest.digest() != listed.digest() {
-        notes.push(
-            "Its plugin.yaml changed since the list was loaded; check the command again."
-                .to_string(),
-        );
+        notes.push(words.get("extensions.run.yaml_changed").to_string());
     }
     let dirs =
         RunDirs::prepare(ws, &manifest, &run_name(action, seq)).map_err(|e| e.to_string())?;
     let signature = approval_signature(&manifest, action, &tree, values);
     match plan_in(
-        &manifest, action, values, scope, proxy, &dirs, ws, notes, signature,
+        &words, &manifest, action, values, scope, proxy, &dirs, ws, notes, signature,
     )
     .await
     {
@@ -1208,38 +1214,44 @@ async fn plan_run(
 
 /// Words for a sandbox backend: what the tool can read and write under it, as it really is.
 fn sandbox_words(
+    words: &Strings,
     backend: SandboxBackend,
     scope: &str,
     manifest: &PluginManifest,
     action: &str,
 ) -> String {
-    let except = if workspace_readable(manifest, action) {
-        "credential stores (SSH, cloud, browser profiles, shell history) and Penta's settings"
+    let except = words.get(if workspace_readable(manifest, action) {
+        "extensions.sandbox.except"
     } else {
-        "credential stores (SSH, cloud, browser profiles, shell history), Penta's settings and this workspace's data"
-    };
+        "extensions.sandbox.except_data"
+    });
     match backend {
-        SandboxBackend::MacOsSeatbelt => format!(
-            "macOS sandbox: can read files on this machine except {except}; writes only to {scope}. A process it detaches with its input closed (a daemon) can outlive Cancel"
+        SandboxBackend::MacOsSeatbelt => words.format(
+            "extensions.sandbox.macos",
+            &[("except", &except), ("scope", &scope)],
         ),
         SandboxBackend::LinuxBubblewrap => {
             let sockets = if manifest.network_for(action) == "none" {
                 ""
             } else {
-                "; with network on, Linux abstract sockets (X11, D-Bus) stay reachable"
+                words.get("extensions.sandbox.sockets")
             };
-            format!(
-                "bubblewrap: can read files on this machine except {except}; writes only to {scope}{sockets}"
+            words.format(
+                "extensions.sandbox.bwrap",
+                &[
+                    ("except", &except),
+                    ("scope", &scope),
+                    ("sockets", &sockets),
+                ],
             )
         }
-        SandboxBackend::RestrictedSubprocess => {
-            "No OS sandbox on this machine: the tool can write anywhere you can".to_string()
-        }
+        SandboxBackend::RestrictedSubprocess => words.get("extensions.sandbox.none").to_string(),
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn plan_in(
+    words: &Strings,
     manifest: &PluginManifest,
     action: &str,
     values: &BTreeMap<String, ParamValue>,
@@ -1274,17 +1286,17 @@ async fn plan_in(
                 let plan = plan_host_action(manifest, action, values, dirs, scope, approved)?;
                 let command = plan.command_line();
                 let sandbox = if plan.os_sandbox {
-                    sandbox_words(plan.sandbox, "its working folder", manifest, action)
+                    let scope_words = words.get("extensions.sandbox.scope_cwd");
+                    sandbox_words(words, plan.sandbox, scope_words, manifest, action)
                 } else if manifest
                     .requirements()
                     .unwrap_or_default()
                     .iter()
                     .any(|r| r.tool == plugins::RequiredTool::Docker)
                 {
-                    "OS sandbox off: the tool needs Docker, so it can write anywhere you can"
-                        .to_string()
+                    words.get("extensions.sandbox.docker").to_string()
                 } else {
-                    sandbox_words(plan.sandbox, "", manifest, action)
+                    sandbox_words(words, plan.sandbox, "", manifest, action)
                 };
                 let proxy = (plan.network == "proxy_required")
                     .then(|| proxy.clone())
@@ -1314,7 +1326,7 @@ async fn plan_in(
                 Ok((
                     Start::Container { argv, name },
                     command,
-                    container_words(manifest),
+                    container_words(words, manifest),
                 ))
             }
             _ => {
@@ -1325,17 +1337,25 @@ async fn plan_in(
                     .map(|b| b.entrypoint.clone())
                     .unwrap_or_default();
                 let exe = tier1_exe.clone().ok_or_else(|| {
-                    RunnerError::Invalid(format!("{entry} is not on PATH; install it first"))
+                    RunnerError::Invalid(
+                        words.format("extensions.sandbox.not_on_path", &[("program", &entry)]),
+                    )
                 })?;
                 let backend = detect_sandbox_backend(true);
-                let proxy = tier1_proxy(&manifest.runtime.network, proxy.clone(), backend)?;
+                let proxy = tier1_proxy(words, &manifest.runtime.network, proxy.clone(), backend)?;
                 let args =
                     render_tier1_argv(manifest, action, values, proxy.as_deref(), scope, approved)?;
                 let command = quote_command(&exe.display().to_string(), &args);
                 Ok((
                     Start::Binary { exe, args, proxy },
                     command,
-                    sandbox_words(backend, "the run folder", manifest, action),
+                    sandbox_words(
+                        words,
+                        backend,
+                        words.get("extensions.sandbox.scope_run"),
+                        manifest,
+                        action,
+                    ),
                 ))
             }
         }
@@ -1355,30 +1375,22 @@ async fn plan_in(
             Start::Container { .. } => None,
         };
         match enforced {
-            Some(false) => notes.push(
-                "The proxy is set for this tool, but this machine cannot stop it from connecting to the network directly."
-                    .to_string(),
-            ),
+            Some(false) => {
+                notes.push(words.get("extensions.run.proxy_unenforced").to_string());
+            }
             Some(true) => {}
-            None => notes.push(
-                "No network: a container cannot reach the Penta proxy on this machine, so this tool runs with networking off."
-                    .to_string(),
-            ),
+            None => notes.push(words.get("extensions.run.container_offline").to_string()),
         }
     }
     if let Start::Host { plan, .. } = &start {
         if let Some(target) = &plan.program_target {
-            notes.push(format!(
-                "{} is a link; the program that runs is {}.",
-                plan.program,
-                target.display()
+            notes.push(words.format(
+                "extensions.run.link",
+                &[("program", &plan.program), ("target", &target.display())],
             ));
         }
         if plan.cwd.ends_with("src") {
-            notes.push(
-                "It runs in its source folder, which is also its home folder: config files there (such as .curlrc) apply to the programs it starts."
-                    .to_string(),
-            );
+            notes.push(words.get("extensions.run.source_home").to_string());
         }
     }
     if manifest.runtime.tier == 3
@@ -1388,10 +1400,7 @@ async fn plan_in(
             .iter()
             .any(|r| r.tool == plugins::RequiredTool::Docker)
     {
-        notes.push(
-            "Containers this tool starts itself keep running after Cancel; stop them with the tool's own stop action."
-                .to_string(),
-        );
+        notes.push(words.get("extensions.run.own_containers").to_string());
     }
     let requirements = manifest.requirements().unwrap_or_default();
     let checks = probe_requirements(&requirements, &dirs.run_dir).await;
@@ -1433,7 +1442,8 @@ fn approve_and_start(app: &mut App) {
     if let Some(host) = &app.host
         && let Err(e) = save_approvals(&host.store, &app.extensions.plugins.approvals)
     {
-        app.toast(Tone::Warning, format!("The approval was not saved: {e}"));
+        let words = app.format("extensions.run.approval_unsaved", &[("error", &e)]);
+        app.toast(Tone::Warning, words);
     }
     start_job(app, *p);
 }
@@ -1522,6 +1532,7 @@ fn start_job(app: &mut App, p: Pending) {
         max_output_bytes: JOB_OUTPUT_CAP,
     };
     let store = host.store.clone();
+    let words = crate::i18n::words();
     let started = std::time::SystemTime::now();
     let Pending {
         manifest,
@@ -1588,7 +1599,9 @@ fn start_job(app: &mut App, p: Pending) {
                     .await
                     .map_err(|e| match e {
                         policy::SandboxError::TimedOut(s) => RunnerError::TimedOut(s),
-                        other => RunnerError::Invalid(format!("the plugin could not run: {other}")),
+                        other => RunnerError::Invalid(
+                            words.format("extensions.run.could_not", &[("error", &other)]),
+                        ),
                     });
                     (out, dirs.run_dir.clone())
                 }
@@ -1625,7 +1638,10 @@ fn start_job(app: &mut App, p: Pending) {
                 }
                 Err(e) => job.ingest.errors.push(e),
             }
-            let words = format!("{} {} finished", job.plugin_name, job.action);
+            let words = crate::i18n::format(
+                "extensions.run.finished",
+                &[("plugin", &job.plugin_name), ("action", &job.action)],
+            );
             let tone = if job.status == JobStatus::Exited(0) {
                 Tone::Success
             } else {
@@ -1640,6 +1656,7 @@ fn start_job(app: &mut App, p: Pending) {
 /// (refused when it is not running, or listens where the sandbox cannot hold the tool to
 /// it), none otherwise. `network: none` is refused when no OS sandbox can enforce it.
 fn tier1_proxy(
+    words: &Strings,
     network: &str,
     proxy: Option<String>,
     backend: SandboxBackend,
@@ -1647,17 +1664,13 @@ fn tier1_proxy(
     // A downloaded binary always runs confined; containers (tier 2) are the isolated form.
     if backend == SandboxBackend::RestrictedSubprocess {
         return Err(RunnerError::PolicyDenied(
-            "this tool must be confined and this machine has no OS sandbox (sandbox-exec or bwrap)"
-                .to_string(),
+            words.get("extensions.sandbox.required").to_string(),
         ));
     }
     match network {
         "proxy_required" => {
             let proxy = proxy.ok_or_else(|| {
-                RunnerError::PolicyDenied(
-                    "this plugin sends its traffic through the Penta proxy; start the proxy first"
-                        .to_string(),
-                )
+                RunnerError::PolicyDenied(words.get("extensions.sandbox.need_proxy").to_string())
             })?;
             check_proxy_enforceable(&proxy, backend)?;
             Ok(Some(proxy))
@@ -1667,13 +1680,14 @@ fn tier1_proxy(
 }
 
 /// What a tier 2 container can reach, for the approval dialog.
-fn container_words(manifest: &PluginManifest) -> String {
-    if container_mounts_workspace(manifest) {
-        "Container: no capabilities, read-only root; it can read the workspace data, captured traffic included"
-            .to_string()
-    } else {
-        "Container: no capabilities, read-only root; it sees only its run folder".to_string()
-    }
+fn container_words(words: &Strings, manifest: &PluginManifest) -> String {
+    words
+        .get(if container_mounts_workspace(manifest) {
+            "extensions.sandbox.container_reads"
+        } else {
+            "extensions.sandbox.container"
+        })
+        .to_string()
 }
 
 /// The sandbox profile of a tier 1 run: the run folder, the plugin's env, what it may not
@@ -1891,45 +1905,46 @@ pub(crate) fn license_tone(class: LicenseClass) -> Tone {
 }
 
 /// What a licence class asks of the operator, or `None` when it asks nothing.
-pub(crate) fn license_warning(class: LicenseClass) -> Option<&'static str> {
-    match class {
-        LicenseClass::Copyleft => Some(
-            "Copyleft licence: changes you distribute, or run as a network service, must be shared under the same licence.",
-        ),
-        LicenseClass::NonCommercial => {
-            Some("Non-commercial licence: you may not use this tool for paid work.")
-        }
-        LicenseClass::Unknown => {
-            Some("Unknown licence: check the terms in its source before you use it.")
-        }
-        LicenseClass::Permissive => None,
-    }
+pub(crate) fn license_warning(class: LicenseClass) -> Option<String> {
+    let key = match class {
+        LicenseClass::Copyleft => "extensions.licence.copyleft",
+        LicenseClass::NonCommercial => "extensions.licence.noncommercial",
+        LicenseClass::Unknown => "extensions.licence.unknown",
+        LicenseClass::Permissive => return None,
+    };
+    Some(crate::i18n::text(key))
 }
 
-fn tier_words(tier: u8) -> &'static str {
+fn tier_key(tier: u8) -> &'static str {
     match tier {
-        0 => "Tier 0: HTTP probe",
-        1 => "Tier 1: sandboxed binary",
-        2 => "Tier 2: container",
-        _ => "Tier 3: host process",
+        0 => "extensions.tier.probe",
+        1 => "extensions.tier.binary",
+        2 => "extensions.tier.container",
+        _ => "extensions.tier.host",
     }
 }
 
-fn network_words(network: &str) -> &'static str {
+fn network_key(network: &str) -> &'static str {
     match network {
-        "none" => "None",
-        "proxy_required" => "Through the Penta proxy",
-        "direct" => "Direct, not through the proxy",
-        _ => "Unknown",
+        "none" => "extensions.net.none",
+        "proxy_required" => "extensions.net.proxy",
+        "direct" => "extensions.net.direct",
+        _ => "extensions.net.unknown",
     }
 }
 
 fn source_words(m: &PluginManifest) -> String {
     match &m.source {
-        Some(s) => format!("{} at {}", s.git, &s.commit[..12.min(s.commit.len())]),
+        Some(s) => crate::i18n::format(
+            "extensions.source.at",
+            &[
+                ("git", &s.git),
+                ("commit", &&s.commit[..12.min(s.commit.len())]),
+            ],
+        ),
         None => match &m.runtime.host {
             Some(h) => h.command.join(" "),
-            None => "Bundled with Penta".to_string(),
+            None => crate::i18n::text("extensions.source.bundled"),
         },
     }
 }
@@ -1943,13 +1958,7 @@ pub(super) fn view_run(app: &App, cx: &Cx, size: Size, m: &PluginManifest) -> Ve
         parts.push(view_secrets(app, cx, size, m));
     }
     if m.actions.is_empty() {
-        parts.push(
-            role::body(
-                t,
-                "This plugin has no actions to run; it adds a skill only.",
-            )
-            .color(t.colors.text_muted),
-        );
+        parts.push(role::body(t, cx.text("extensions.form.no_actions")).color(t.colors.text_muted));
     } else {
         parts.push(view_action_form(app, cx, size, m));
     }
@@ -1972,9 +1981,9 @@ fn view_secrets(app: &App, cx: &Cx, size: Size, m: &PluginManifest) -> El<App> {
         let field = ui::field(cx, &key, name, draft.clone())
             .password(true)
             .placeholder(if stored {
-                "Stored for this session"
+                cx.text("extensions.secret.stored")
             } else {
-                "Paste the value"
+                cx.text("extensions.secret.paste")
             })
             .on_change(move |app: &mut App, _, v| {
                 app.extensions.plugins.secret_drafts.insert(n1.clone(), v);
@@ -1984,7 +1993,11 @@ fn view_secrets(app: &App, cx: &Cx, size: Size, m: &PluginManifest) -> El<App> {
         let save = ui::button(
             cx,
             &format!("{key}-save"),
-            if stored { "Replace" } else { "Save" },
+            cx.text(if stored {
+                "extensions.secret.replace"
+            } else {
+                "ui.save"
+            }),
             Kind::Quiet,
         )
         .disabled(draft.is_empty())
@@ -1998,7 +2011,11 @@ fn view_secrets(app: &App, cx: &Cx, size: Size, m: &PluginManifest) -> El<App> {
         let help = format!(
             "{}{}",
             var.description.clone().unwrap_or_default(),
-            if var.required { " Required." } else { "" }
+            if var.required {
+                cx.text("extensions.required")
+            } else {
+                ""
+            }
         );
         rows.push(form::row(
             cx,
@@ -2012,11 +2029,11 @@ fn view_secrets(app: &App, cx: &Cx, size: Size, m: &PluginManifest) -> El<App> {
     form::group(
         cx,
         "extensions-plugin-vault",
-        "Vault",
+        cx.text("extensions.secret.title"),
         Some(ui::info(
             cx,
             "extensions-plugin-vault-info",
-            "Kept in memory for this session only, and passed only to this plugin.",
+            cx.text("extensions.secret.info"),
         )),
         rows,
     )
@@ -2036,7 +2053,7 @@ fn view_action_form(app: &App, cx: &Cx, size: Size, m: &PluginManifest) -> El<Ap
     };
     let pid = m.id.clone();
     let choose_key = format!("extensions-plugin-action-{}", m.id);
-    let chooser = ui::select(&choose_key, "Action")
+    let chooser = ui::select(&choose_key, cx.text("extensions.form.action"))
         .options(m.actions.iter().map(|a| a.name.replace('_', " ")))
         .selected(Some(idx))
         .open(st.open_select.as_deref() == Some(choose_key.as_str()))
@@ -2052,7 +2069,7 @@ fn view_action_form(app: &App, cx: &Cx, size: Size, m: &PluginManifest) -> El<Ap
         cx,
         "extensions-plugin-action-row",
         size,
-        "Action",
+        cx.text("extensions.form.action"),
         action.description.as_str(),
         chooser,
     )];
@@ -2064,7 +2081,11 @@ fn view_action_form(app: &App, cx: &Cx, size: Size, m: &PluginManifest) -> El<Ap
         let help = format!(
             "{}{}",
             p.description.clone().unwrap_or_default(),
-            if p.required { " Required." } else { "" }
+            if p.required {
+                cx.text("extensions.required")
+            } else {
+                ""
+            }
         );
         let draft = st.drafts.get(&dkey).cloned();
         let control = match p.kind() {
@@ -2143,11 +2164,16 @@ fn view_action_form(app: &App, cx: &Cx, size: Size, m: &PluginManifest) -> El<Ap
     }
     let pid = m.id.clone();
     let busy = st.busy.is_some();
-    let run = ui::button(cx, "extensions-plugin-run", "Run", Kind::Primary)
-        .icon(Builtin::Play)
-        .disabled(busy || app.host.is_none() || st.work.contains_key(&m.id))
-        .on_press(move |app: &mut App, _| request_run(app, &pid))
-        .build(cx);
+    let run = ui::button(
+        cx,
+        "extensions-plugin-run",
+        cx.text("ui.run"),
+        Kind::Primary,
+    )
+    .icon(Builtin::Play)
+    .disabled(busy || app.host.is_none() || st.work.contains_key(&m.id))
+    .on_press(move |app: &mut App, _| request_run(app, &pid))
+    .build(cx);
     let note = st
         .busy
         .as_ref()
@@ -2159,7 +2185,7 @@ fn view_action_form(app: &App, cx: &Cx, size: Size, m: &PluginManifest) -> El<Ap
         .child(form::group(
             cx,
             "extensions-plugin-run-form",
-            "Run",
+            cx.text("ui.run"),
             None,
             rows,
         ))
@@ -2186,7 +2212,7 @@ fn view_tokens(cx: &Cx, key: &str, label: &str, dkey: &str, draft: Option<&Draft
                     ui::icon_button(
                         cx,
                         &format!("{key}-remove-{i}"),
-                        &format!("Remove {item}"),
+                        &cx.format("extensions.form.remove_item", &[("item", item)]),
                         Builtin::Close,
                     )
                     .on_press(move |app: &mut App, _| {
@@ -2204,7 +2230,7 @@ fn view_tokens(cx: &Cx, key: &str, label: &str, dkey: &str, draft: Option<&Draft
     let k1 = dkey.to_string();
     let k2 = dkey.to_string();
     let field = ui::field(cx, key, label, input)
-        .placeholder("Type a value, then Return")
+        .placeholder(cx.text("extensions.form.type_value"))
         .on_change(move |app: &mut App, _, v| {
             let entry = app
                 .extensions
@@ -2261,8 +2287,8 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                 form::stacked(
                     cx,
                     "extensions-approve-command",
-                    "Command",
-                    "Started exactly like this, without a shell.",
+                    cx.text("extensions.approve.command"),
+                    cx.text("extensions.approve.command_note"),
                     ui::code_view(
                         "extensions-approve-command-text",
                         p.command.clone(),
@@ -2275,15 +2301,15 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                     cx,
                     "extensions-approve-tier",
                     size,
-                    "Tier",
+                    cx.text("extensions.approve.tier"),
                     "",
-                    value(tier_words(p.manifest.runtime.tier).to_string()),
+                    value(cx.text(tier_key(p.manifest.runtime.tier)).to_string()),
                 ),
                 form::row(
                     cx,
                     "extensions-approve-sandbox",
                     size,
-                    "Sandbox",
+                    cx.text("extensions.approve.sandbox"),
                     "",
                     value(p.sandbox.clone()),
                 ),
@@ -2291,16 +2317,19 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                     cx,
                     "extensions-approve-network",
                     size,
-                    "Network",
+                    cx.text("extensions.perm.network"),
                     "",
-                    value(network_words(p.manifest.network_for(&p.action)).to_string()),
+                    value(
+                        cx.text(network_key(p.manifest.network_for(&p.action)))
+                            .to_string(),
+                    ),
                 ),
                 form::row(
                     cx,
                     "extensions-approve-license",
                     size,
-                    "Licence",
-                    license_warning(class).unwrap_or(""),
+                    cx.text("extensions.detail.licence"),
+                    license_warning(class).unwrap_or_default(),
                     ui::controls(
                         cx,
                         [ui::tag(
@@ -2314,7 +2343,7 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                     cx,
                     "extensions-approve-folder",
                     size,
-                    "Run folder",
+                    cx.text("extensions.approve.folder"),
                     "",
                     value(
                         p.dirs
@@ -2330,8 +2359,8 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                     cx,
                     "extensions-approve-env",
                     size,
-                    "Environment",
-                    "Vault values are never shown; fixed values are shown as set.",
+                    cx.text("extensions.approve.env"),
+                    cx.text("extensions.approve.env_note"),
                     value(
                         p.manifest
                             .env_for(&p.action)
@@ -2339,7 +2368,7 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                                 (plugins::EnvSource::Literal, Some(v)) => {
                                     format!("{name}={}", quote_command(v, &[]))
                                 }
-                                _ => format!("{name} (from the vault)"),
+                                _ => cx.format("extensions.approve.from_vault", &[("name", name)]),
                             })
                             .collect::<Vec<_>>()
                             .join("\n"),
@@ -2349,8 +2378,14 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
             for (i, c) in p.checks.iter().enumerate() {
                 let (words, color) = match (&c.problem, &c.found) {
                     (Some(problem), _) => (problem.clone(), t.colors.danger),
-                    (None, Some(v)) => (format!("Found {v}"), t.colors.success),
-                    (None, None) => ("Found".to_string(), t.colors.success),
+                    (None, Some(v)) => (
+                        cx.format("extensions.approve.found_version", &[("version", v)]),
+                        t.colors.success,
+                    ),
+                    (None, None) => (
+                        cx.text("extensions.approve.found").to_string(),
+                        t.colors.success,
+                    ),
                 };
                 rows.push(form::row(
                     cx,
@@ -2361,7 +2396,8 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                     value(words).color(color),
                 ));
             }
-            let mut d = ui::dialog("extensions-approve", "Run this command?").width(DIALOG_W);
+            let mut d = ui::dialog("extensions-approve", cx.text("extensions.approve.title"))
+                .width(DIALOG_W);
             for (i, n) in p.notes.iter().enumerate() {
                 d = d.field(ui::form::warning(
                     cx.theme(),
@@ -2373,11 +2409,13 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                 d = d.field(ui::form::warning(
                     cx.theme(),
                     "extensions-approve-policy",
-                    &format!("Scope needs your approval: {n}"),
+                    &cx.format("extensions.approve.scope", &[("reason", n)]),
                 ));
             }
             d.field(form::rows(cx, "extensions-approve-rows", rows))
-                .primary("Approve and run", |app: &mut App, _| approve_and_start(app))
+                .primary(cx.text("extensions.approve.run"), |app: &mut App, _| {
+                    approve_and_start(app)
+                })
                 .primary_enabled(!blocked)
                 .on_dismiss(dismiss)
                 .build(cx)
@@ -2386,17 +2424,20 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
             let m = &p.manifest;
             let class = m.license_class();
             let update = p.replaces.is_some();
-            let title = if update {
-                format!("Update {} to {}?", m.name, m.version)
-            } else {
-                format!("Install {} {}?", m.name, m.version)
-            };
+            let title = cx.format(
+                if update {
+                    "extensions.install.update_title"
+                } else {
+                    "extensions.install.title"
+                },
+                &[("name", &m.name), ("version", &m.version)],
+            );
             let mut rows = vec![
                 form::row(
                     cx,
                     "extensions-install-source",
                     size,
-                    "Source",
+                    cx.text("extensions.detail.source"),
                     "",
                     value(source_words(m)),
                 ),
@@ -2404,7 +2445,7 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                     cx,
                     "extensions-install-license",
                     size,
-                    "Licence",
+                    cx.text("extensions.detail.licence"),
                     "",
                     ui::controls(
                         cx,
@@ -2422,7 +2463,7 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                     cx,
                     "extensions-install-signer",
                     size,
-                    "Signed by",
+                    cx.text("extensions.install.signer"),
                     "",
                     value(key_id.clone()),
                 ));
@@ -2432,19 +2473,18 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                     cx,
                     "extensions-install-synth",
                     size,
-                    "Manifest",
+                    cx.text("extensions.install.manifest"),
                     "",
-                    value(
-                        "Made from the repository's SKILL.md: installs the skill, with no actions"
-                            .to_string(),
-                    ),
+                    value(cx.text("extensions.install.synthesized").to_string()),
                 ));
             }
             let mut d = ui::dialog("extensions-install", title).width(DIALOG_W);
             if unsigned {
-                d = d.field(
-                    ui::form::error(cx.theme(), "extensions-install-unsigned", "Not signed: Penta cannot tell who made this plugin or whether it was changed. Install it only if you trust where it came from."),
-                );
+                d = d.field(ui::form::error(
+                    cx.theme(),
+                    "extensions-install-unsigned",
+                    cx.text("extensions.install.unsigned"),
+                ));
             }
             if let Some(w) = license_warning(class) {
                 d = d.field((if class == LicenseClass::NonCommercial {
@@ -2452,39 +2492,34 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                 } else {
                     ui::form::warning
                 })(
-                    cx.theme(), "extensions-install-warning", w
+                    cx.theme(), "extensions-install-warning", &w
                 ));
             }
             if p.removes_skill {
                 d = d.field(ui::form::warning(
                     cx.theme(),
                     "extensions-install-skill-removed",
-                    &format!(
-                        "Removes its skill folder skills/{}: this version has no skill.",
-                        m.id
-                    ),
+                    &cx.format("extensions.install.skill_removed", &[("id", &m.id)]),
                 ));
             }
             if let Some(old) = &p.replaces {
-                d = d.field(
-                    ui::form::warning(cx.theme(), "extensions-install-replaces", &format!(
-                            "This replaces the installed {old}. Its folder and earlier approvals no longer apply."
-                        )),
-                );
+                d = d.field(ui::form::warning(
+                    cx.theme(),
+                    "extensions-install-replaces",
+                    &cx.format("extensions.install.replaces", &[("old", old)]),
+                ));
                 d = d.field(if p.added.is_empty() {
-                    role::label(
-                        t,
-                        "This version asks for no permission the installed one did not.",
-                    )
-                    .key("extensions-install-more")
-                    .color(t.colors.text_muted)
+                    role::label(t, cx.text("extensions.install.no_new_permission"))
+                        .key("extensions-install-more")
+                        .color(t.colors.text_muted)
                 } else {
                     ui::form::warning(
                         t,
                         "extensions-install-more",
-                        &format!(
-                            "This version asks for {} the installed one did not (marked New).",
-                            ui::count_label(p.added.len(), "permission", "permissions")
+                        &cx.plural(
+                            "extensions.install.more_permissions",
+                            p.added.len() as f64,
+                            &[("count", &p.added.len())],
                         ),
                     )
                 });
@@ -2492,11 +2527,11 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
             d = d.field(permissions::section(
                 cx,
                 "extensions-install-permissions",
-                if update {
-                    "Permissions"
+                cx.text(if update {
+                    "extensions.detail.permissions"
                 } else {
-                    "It will be allowed to"
-                },
+                    "extensions.install.allowed"
+                }),
                 &p.permissions,
                 if update { &p.added } else { &[] },
             ));
@@ -2511,8 +2546,8 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                 d = d.field(form::stacked(
                     cx,
                     "extensions-install-git",
-                    "Fetches the pinned source with",
-                    "Run in the plugin's folder, without a shell, hooks or symlinks.",
+                    cx.text("extensions.install.fetches"),
+                    cx.text("extensions.install.fetches_note"),
                     // Wrapped, so no command is cut off.
                     ui::text::data_muted(t, steps)
                         .key("extensions-install-git-text")
@@ -2522,22 +2557,26 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
             let unreadable = permissions::unreadable(&p.permissions);
             let running = update && is_running(st, &m.id);
             if unreadable {
-                d = d.field(
-                    ui::form::error(cx.theme(), "extensions-install-unreadable", "A web address in this plugin could not be read, so what it reaches cannot be shown. It cannot be installed."),
-                );
+                d = d.field(ui::form::error(
+                    cx.theme(),
+                    "extensions-install-unreadable",
+                    cx.text("extensions.install.unreadable"),
+                ));
             }
             if running {
-                d = d.field(
-                    ui::form::warning(cx.theme(), "extensions-install-running", "A run of this plugin is still going. Stop it on the Runs page before updating."),
-                );
+                d = d.field(ui::form::warning(
+                    cx.theme(),
+                    "extensions-install-running",
+                    cx.text("extensions.install.running"),
+                ));
             }
             d.primary(
-                match (update, unsigned) {
-                    (true, true) => "Update unsigned",
-                    (true, false) => "Update",
-                    (false, true) => "Install unsigned",
-                    (false, false) => "Install",
-                },
+                cx.text(match (update, unsigned) {
+                    (true, true) => "extensions.install.update_unsigned",
+                    (true, false) => "extensions.install.update",
+                    (false, true) => "extensions.install.install_unsigned",
+                    (false, false) => "extensions.detail.install",
+                }),
                 |app: &mut App, _| confirm_install(app),
             )
             .primary_enabled(!st.work.contains_key(&m.id) && !unreadable && !running)
@@ -2552,30 +2591,36 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                 .find(id)
                 .is_some_and(|p| p.manifest.runtime.skill.is_some());
             let running = is_running(st, id);
-            let mut d = ui::dialog("extensions-remove", format!("Remove {name}?")).width(DIALOG_W);
+            let mut d = ui::dialog(
+                "extensions-remove",
+                cx.format("extensions.remove.title", &[("name", &name)]),
+            )
+            .width(DIALOG_W);
             if running {
                 d = d.field(ui::form::warning(
                     cx.theme(),
                     "extensions-remove-running",
-                    "A run of this plugin is still going. Stop it on the Runs page first.",
+                    cx.text("extensions.remove.running"),
                 ));
             }
             d.field(
                 role::body(
                     t,
-                    format!(
-                        "This deletes plugins/{id}{} from this workspace, with the approvals you gave it. Findings and files from earlier runs stay. You can install it again from Available.",
+                    cx.format(
                         if skill {
-                            format!(" and the skill folder skills/{id}")
+                            "extensions.remove.body_skill"
                         } else {
-                            String::new()
-                        }
+                            "extensions.remove.body"
+                        },
+                        &[("id", id)],
                     ),
                 )
                 .w_full()
                 .min_w(0.0),
             )
-            .primary("Remove", |app: &mut App, _| confirm_remove(app))
+            .primary(cx.text("extensions.remove.button"), |app: &mut App, _| {
+                confirm_remove(app)
+            })
             .primary_enabled(!running)
             .danger(true)
             .on_dismiss(dismiss)
@@ -2587,21 +2632,21 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                 .iter()
                 .filter(|j| j.status == JobStatus::Running)
                 .count();
-            ui::dialog("extensions-switch", "Stop the running jobs?")
+            ui::dialog("extensions-switch", cx.text("extensions.stop.title"))
                 .width(DIALOG_W)
                 .field(
                     role::body(
                         t,
-                        format!(
-                            "{} still running in this workspace. Switching stops {} (the process and everything it started) and keeps the output it wrote so far.",
-                            ui::count_label(running, "job is", "jobs are"),
-                            if running == 1 { "it" } else { "them" }
+                        cx.plural(
+                            "extensions.stop.switch",
+                            running as f64,
+                            &[("count", &running)],
                         ),
                     )
                     .w_full()
                     .min_w(0.0),
                 )
-                .primary("Stop jobs and switch", stop_jobs_and_switch)
+                .primary(cx.text("extensions.stop.and_switch"), stop_jobs_and_switch)
                 .danger(true)
                 .on_dismiss(dismiss)
                 .build(cx)
@@ -2613,27 +2658,29 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                 .iter()
                 .filter(|j| j.status == JobStatus::Running)
                 .count();
-            let (verb, label) = if quit {
-                ("Quitting", "Stop jobs and quit")
+            let (body, label) = if quit {
+                ("extensions.stop.quit", "extensions.stop.and_quit")
             } else {
-                ("Closing", "Stop jobs and close")
+                ("extensions.stop.close", "extensions.stop.and_close")
             };
-            ui::dialog("extensions-exit", "Stop the running jobs?")
+            ui::dialog("extensions-exit", cx.text("extensions.stop.title"))
                 .width(DIALOG_W)
                 .field(
                     role::body(
                         t,
-                        format!(
-                            "{} still running in this workspace. {verb} stops {} (the process and everything it started, waiting up to {} seconds) and keeps the output it wrote so far.",
-                            ui::count_label(running, "job is", "jobs are"),
-                            if running == 1 { "it" } else { "them" },
-                            JOB_TEARDOWN_WAIT.as_secs()
+                        cx.plural(
+                            body,
+                            running as f64,
+                            &[
+                                ("count", &running),
+                                ("seconds", &JOB_TEARDOWN_WAIT.as_secs()),
+                            ],
                         ),
                     )
                     .w_full()
                     .min_w(0.0),
                 )
-                .primary(label, move |app: &mut App, act| {
+                .primary(cx.text(label), move |app: &mut App, act| {
                     stop_jobs_and_exit(app, act, quit);
                 })
                 .danger(true)
@@ -2662,12 +2709,12 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                 form::stacked(
                     cx,
                     "extensions-git-url-row",
-                    "Repository",
-                    "An HTTPS URL.",
+                    cx.text("extensions.git.repository"),
+                    cx.text("extensions.git.https"),
                     ui::field(
                         cx,
                         "extensions-git-url",
-                        "Repository URL",
+                        cx.text("extensions.git.url"),
                         st.git_url.clone(),
                     )
                     .placeholder("https://github.com/owner/repo")
@@ -2680,21 +2727,26 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                 form::stacked(
                     cx,
                     "extensions-git-commit-row",
-                    "Commit",
-                    "The full 40-character commit to pin; branches and tags move.",
-                    ui::field(cx, "extensions-git-commit", "Commit", st.git_commit.clone())
-                        .placeholder("40 hex characters")
-                        .on_change(|app: &mut App, _, v| {
-                            app.extensions.plugins.git_commit = v;
-                            app.extensions.plugins.git_error = None;
-                        })
-                        .build(cx),
+                    cx.text("extensions.git.commit"),
+                    cx.text("extensions.git.commit_note"),
+                    ui::field(
+                        cx,
+                        "extensions-git-commit",
+                        cx.text("extensions.git.commit"),
+                        st.git_commit.clone(),
+                    )
+                    .placeholder(cx.text("extensions.git.hex"))
+                    .on_change(|app: &mut App, _, v| {
+                        app.extensions.plugins.git_commit = v;
+                        app.extensions.plugins.git_error = None;
+                    })
+                    .build(cx),
                 ),
                 form::stacked(
                     cx,
                     "extensions-git-steps",
-                    "Penta runs",
-                    "In a new folder under plugins/, without a shell, hooks or symlinks. You see the licence and every permission before anything is installed.",
+                    cx.text("extensions.git.runs"),
+                    cx.text("extensions.git.runs_note"),
                     ui::code_view(
                         "extensions-git-steps-text",
                         steps.clone(),
@@ -2709,7 +2761,7 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                     .then(|| valid.clone().err())
                     .flatten()
             });
-            let mut d = ui::dialog("extensions-git", "Add from Git URL")
+            let mut d = ui::dialog("extensions-git", cx.text("extensions.add_git"))
                 .width(DIALOG_W)
                 .focus("extensions-git-url:input")
                 .field(form::rows(cx, "extensions-git-rows", rows));
@@ -2719,23 +2771,31 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
             if let Some(b) = &st.busy {
                 d = d.field(role::label(t, b.clone()).color(t.colors.text_muted));
             }
-            d.primary("Fetch", |app: &mut App, _| fetch_git(app))
-                .primary_enabled(valid.is_ok() && st.busy.is_none())
-                .on_dismiss(dismiss)
-                .build(cx)
+            d.primary(cx.text("extensions.git.fetch"), |app: &mut App, _| {
+                fetch_git(app)
+            })
+            .primary_enabled(valid.is_ok() && st.busy.is_none())
+            .on_dismiss(dismiss)
+            .build(cx)
         }
     }
 }
 
-fn status_words(s: &JobStatus) -> (String, Tone) {
-    match s {
-        JobStatus::Running => ("Running".to_string(), Tone::Accent),
-        JobStatus::Exited(0) => ("Done".to_string(), Tone::Success),
-        JobStatus::Exited(code) => (format!("Exit {code}"), Tone::Danger),
-        JobStatus::TimedOut => ("Timed out".to_string(), Tone::Danger),
-        JobStatus::Cancelled => ("Cancelled".to_string(), Tone::Neutral),
-        JobStatus::Failed(_) => ("Failed".to_string(), Tone::Danger),
-    }
+fn status_words(cx: &Cx, s: &JobStatus) -> (String, Tone) {
+    let (key, tone) = match s {
+        JobStatus::Running => ("extensions.job.running", Tone::Accent),
+        JobStatus::Exited(0) => ("extensions.job.done", Tone::Success),
+        JobStatus::Exited(code) => {
+            return (
+                cx.format("extensions.job.exit", &[("code", code)]),
+                Tone::Danger,
+            );
+        }
+        JobStatus::TimedOut => ("extensions.job.timed_out", Tone::Danger),
+        JobStatus::Cancelled => ("extensions.job.cancelled", Tone::Neutral),
+        JobStatus::Failed(_) => ("extensions.state.failed", Tone::Danger),
+    };
+    (cx.text(key).to_string(), tone)
 }
 
 fn duration_words(job: &Job) -> String {
@@ -2750,26 +2810,27 @@ fn duration_words(job: &Job) -> String {
     }
 }
 
-fn ingest_words(job: &Job) -> String {
+fn ingest_words(cx: &Cx, job: &Job) -> String {
     if job.status == JobStatus::Running {
         return "—".to_string();
     }
     let i = &job.ingest;
+    let count = |key: &str, n: usize| cx.plural(key, n as f64, &[("count", &n)]);
     let mut parts = Vec::new();
     if i.findings > 0 || i.deduplicated > 0 {
-        parts.push(ui::count_label(i.findings, "finding", "findings"));
+        parts.push(count("extensions.job.findings", i.findings));
     }
     if i.assets > 0 {
-        parts.push(ui::count_label(i.assets, "asset", "assets"));
+        parts.push(count("extensions.job.assets", i.assets));
     }
     if i.artifacts > 0 {
-        parts.push(ui::count_label(i.artifacts, "file", "files"));
+        parts.push(count("extensions.job.files", i.artifacts));
     }
     if !i.errors.is_empty() {
-        parts.push(ui::count_label(i.errors.len(), "error", "errors"));
+        parts.push(count("extensions.job.errors", i.errors.len()));
     }
     if parts.is_empty() {
-        "No outputs".to_string()
+        cx.text("extensions.job.no_outputs").to_string()
     } else {
         parts.join(", ")
     }
@@ -2790,7 +2851,7 @@ pub(super) fn view_runs(app: &App, cx: &Cx) -> El<App> {
                 ui::button(
                     cx,
                     "extensions-runs-open",
-                    "Open installed plugins",
+                    cx.text("extensions.jobs.open_installed"),
                     Kind::Primary,
                 )
                 .on_press(move |app: &mut App, _| {
@@ -2799,22 +2860,27 @@ pub(super) fn view_runs(app: &App, cx: &Cx) -> El<App> {
                 })
                 .build(cx)
             }
-            None => ui::button(cx, "extensions-runs-store", "Open Available", Kind::Primary)
-                .on_press(|app: &mut App, _| app.extensions.tab = super::ExtensionsTab::Available)
-                .build(cx),
+            None => ui::button(
+                cx,
+                "extensions-runs-store",
+                cx.text("extensions.open_available"),
+                Kind::Primary,
+            )
+            .on_press(|app: &mut App, _| app.extensions.tab = super::ExtensionsTab::Available)
+            .build(cx),
         };
         return tab.child(ui::empty_state(
             cx,
             "extensions-runs-empty",
-            "No runs yet",
-            Some("Run an installed plugin's action; its jobs are listed here while Penta is open."),
+            cx.text("extensions.jobs.none"),
+            Some(cx.text("extensions.jobs.none_hint")),
             Some(action),
         ));
     };
     let state = app.extensions.splits.get("extensions-runs-split");
     let split = ui::master_detail(
         "extensions-runs-split",
-        "Resize the list and the detail",
+        cx.text("extensions.list.resize"),
         &state,
         app.body_box(cx, Pane::Extensions),
     );
@@ -2823,9 +2889,9 @@ pub(super) fn view_runs(app: &App, cx: &Cx) -> El<App> {
         .jobs
         .iter()
         .map(|job| {
-            let (words, tone) = status_words(&job.status);
+            let (words, tone) = status_words(cx, &job.status);
             let id = job.id;
-            let mut outputs = ingest_words(job);
+            let mut outputs = ingest_words(cx, job);
             if !outputs.is_empty() {
                 outputs.insert_str(0, "; ");
             }
@@ -2839,11 +2905,12 @@ pub(super) fn view_runs(app: &App, cx: &Cx) -> El<App> {
             .on_press(move |app: &mut App, _| app.extensions.plugins.job_sel = Some(id))
         })
         .collect::<Vec<_>>();
-    let rail =
-        col()
-            .w_full()
-            .h_full()
-            .child(ui::rail_list(cx, "extensions-runs-list", "Runs", rows));
+    let rail = col().w_full().h_full().child(ui::rail_list(
+        cx,
+        "extensions-runs-list",
+        cx.text("extensions.tab.runs"),
+        rows,
+    ));
     tab.child(
         split
             .build(cx, rail, detail, |s: &mut App| {
@@ -2872,18 +2939,23 @@ fn view_job(cx: &Cx, size: Size, job: &Job) -> El<App> {
     let mut head_actions = Vec::new();
     if job.status == JobStatus::Running {
         head_actions.push(
-            ui::button(cx, "extensions-run-cancel", "Cancel", Kind::Quiet)
-                .icon(Builtin::Stop)
-                .on_press(move |app: &mut App, _| cancel_job(app, id))
-                .build(cx),
+            ui::button(
+                cx,
+                "extensions-run-cancel",
+                cx.text("ui.cancel"),
+                Kind::Quiet,
+            )
+            .icon(Builtin::Stop)
+            .on_press(move |app: &mut App, _| cancel_job(app, id))
+            .build(cx),
         );
     }
-    let (words, tone) = status_words(&job.status);
+    let (words, tone) = status_words(cx, &job.status);
     let mut facts = vec![form::row(
         cx,
         "extensions-run-command",
         size,
-        "Command",
+        cx.text("extensions.approve.command"),
         "",
         ui::form::value(t, job.command.clone()),
     )];
@@ -2891,7 +2963,7 @@ fn view_job(cx: &Cx, size: Size, job: &Job) -> El<App> {
         cx,
         "extensions-run-folder",
         size,
-        "Run folder",
+        cx.text("extensions.approve.folder"),
         "",
         ui::form::value(t, job.run_rel.clone()),
     ));
@@ -2900,7 +2972,7 @@ fn view_job(cx: &Cx, size: Size, job: &Job) -> El<App> {
             cx,
             "extensions-run-error",
             size,
-            "Error",
+            cx.text("extensions.job.error"),
             "",
             role::body(t, e.clone()).color(t.colors.danger),
         ));
@@ -2910,7 +2982,7 @@ fn view_job(cx: &Cx, size: Size, job: &Job) -> El<App> {
             cx,
             &format!("extensions-run-ingest-err-{i}"),
             size,
-            "Not ingested",
+            cx.text("extensions.job.not_ingested"),
             "",
             role::body(t, e.clone()).color(t.colors.warning),
         ));
@@ -2918,14 +2990,14 @@ fn view_job(cx: &Cx, size: Size, job: &Job) -> El<App> {
     for (i, out) in job.outputs.iter().enumerate() {
         let rel = format!("{}/{}", job.run_rel, out.rel_path);
         let routed = match out.ingest_as.as_str() {
-            "sarif" | "finding_candidate" => "Findings",
-            a if a.starts_with("asset_") => "Asset graph",
-            _ => "Artifact",
+            "sarif" | "finding_candidate" => "extensions.job.to_findings",
+            a if a.starts_with("asset_") => "extensions.job.to_assets",
+            _ => "extensions.job.to_artifact",
         };
         let open = ui::button(
             cx,
             &format!("extensions-run-open-{i}"),
-            "Open in Notes",
+            cx.text("extensions.job.open_notes"),
             Kind::Ghost,
         )
         .disabled(!matches!(
@@ -2943,18 +3015,22 @@ fn view_job(cx: &Cx, size: Size, job: &Job) -> El<App> {
             &format!("extensions-run-out-{i}"),
             size,
             &out.rel_path,
-            format!("{routed}, {} B", out.bytes),
+            cx.format(routed, &[("bytes", &out.bytes)]),
             open,
         ));
     }
     let log_text = if lines.is_empty() {
-        if job.status == JobStatus::Running {
-            "Waiting for output…".to_string()
+        cx.text(if job.status == JobStatus::Running {
+            "extensions.job.waiting"
         } else {
-            "The run printed nothing.".to_string()
-        }
+            "extensions.job.silent"
+        })
+        .to_string()
     } else if dropped > 0 {
-        format!("… {dropped} earlier lines not kept\n{lines}")
+        cx.format(
+            "extensions.job.dropped",
+            &[("count", &dropped), ("lines", &lines)],
+        )
     } else {
         lines
     };
@@ -3206,10 +3282,11 @@ printf '# Report\n' > out/report.md
     fn tier1_proxy_required_runs_through_the_proxy_or_not_at_all() {
         let sb = SandboxBackend::MacOsSeatbelt;
         assert!(matches!(
-            tier1_proxy("proxy_required", None, sb),
+            tier1_proxy(&crate::i18n::words(), "proxy_required", None, sb),
             Err(RunnerError::PolicyDenied(_))
         ));
         let proxy = tier1_proxy(
+            &crate::i18n::words(),
             "proxy_required",
             Some("http://127.0.0.1:8788".to_string()),
             sb,
@@ -3217,12 +3294,19 @@ printf '# Report\n' > out/report.md
         .unwrap();
         assert_eq!(proxy.as_deref(), Some("http://127.0.0.1:8788"));
         assert_eq!(
-            tier1_proxy("none", Some("http://127.0.0.1:8788".to_string()), sb).unwrap(),
+            tier1_proxy(
+                &crate::i18n::words(),
+                "none",
+                Some("http://127.0.0.1:8788".to_string()),
+                sb
+            )
+            .unwrap(),
             None
         );
         // A proxy off loopback cannot be enforced by the sandbox: refused, not silently cut off.
         assert!(matches!(
             tier1_proxy(
+                &crate::i18n::words(),
                 "proxy_required",
                 Some("http://0.0.0.0:8788".to_string()),
                 sb
@@ -3287,11 +3371,22 @@ printf '# Report\n' > out/report.md
     #[test]
     fn tier1_network_none_needs_an_os_sandbox() {
         assert!(matches!(
-            tier1_proxy("none", None, SandboxBackend::RestrictedSubprocess),
+            tier1_proxy(
+                &crate::i18n::words(),
+                "none",
+                None,
+                SandboxBackend::RestrictedSubprocess
+            ),
             Err(RunnerError::PolicyDenied(_))
         ));
         assert_eq!(
-            tier1_proxy("none", None, SandboxBackend::LinuxBubblewrap).unwrap(),
+            tier1_proxy(
+                &crate::i18n::words(),
+                "none",
+                None,
+                SandboxBackend::LinuxBubblewrap
+            )
+            .unwrap(),
             None
         );
     }
@@ -3421,9 +3516,15 @@ printf '# Report\n' > out/report.md
         assert!(ws.join("skills/skilly/SKILL.md").is_file());
 
         let new = bundle(root.path(), "v2", "2.0.0", false);
-        block_on(install_plugin(&ws, pending(&new, true), true, &scope))
-            .map_err(|f| f.message)
-            .unwrap();
+        block_on(install_plugin(
+            &ws,
+            &crate::i18n::words(),
+            pending(&new, true),
+            true,
+            &scope,
+        ))
+        .map_err(|f| f.message)
+        .unwrap();
         assert!(
             !ws.join("skills/skilly").exists(),
             "the old skill folder is gone"
@@ -3440,7 +3541,13 @@ printf '# Report\n' > out/report.md
         // The bundle names a skill but has no SKILL.md: copying it fails after the swap.
         let dir = bundle(root.path(), "v1", "1.0.0", true);
         let scope = ScopePolicy::default();
-        let Err(f) = block_on(install_plugin(&ws, pending(&dir, false), false, &scope)) else {
+        let Err(f) = block_on(install_plugin(
+            &ws,
+            &crate::i18n::words(),
+            pending(&dir, false),
+            false,
+            &scope,
+        )) else {
             panic!("the skill step should have failed");
         };
         assert!(f.installed, "the plugin folder is in place: {}", f.message);
@@ -3465,7 +3572,13 @@ printf '# Report\n' > out/report.md
             key_id: "release".to_string(),
         };
         let scope = ScopePolicy::default();
-        let Err(f) = block_on(install_plugin(&ws, shown_signed, false, &scope)) else {
+        let Err(f) = block_on(install_plugin(
+            &ws,
+            &crate::i18n::words(),
+            shown_signed,
+            false,
+            &scope,
+        )) else {
             panic!("an unsigned bundle passed the gate");
         };
         assert!(
@@ -3498,13 +3611,14 @@ printf '# Report\n' > out/report.md
             "https://169.254.169.254/o/r",
             "https://[fd00::1]/o/r",
         ] {
-            let err = check_git_host(&none, url).unwrap_err();
+            let err = check_git_host(&crate::i18n::words(), &none, url).unwrap_err();
             assert!(err.contains("private network"), "{url}: {err}");
         }
-        assert!(check_git_host(&none, "https://github.com/o/r").is_ok());
+        let words = crate::i18n::words();
+        assert!(check_git_host(&words, &none, "https://github.com/o/r").is_ok());
         let lab = ScopePolicy::new(vec!["10.0.0.5".to_string()], vec![], false);
-        assert!(check_git_host(&lab, "https://10.0.0.5/o/r").is_ok());
-        assert!(check_git_host(&lab, "https://10.0.0.6/o/r").is_err());
+        assert!(check_git_host(&words, &lab, "https://10.0.0.5/o/r").is_ok());
+        assert!(check_git_host(&words, &lab, "https://10.0.0.6/o/r").is_err());
     }
 
     #[test]

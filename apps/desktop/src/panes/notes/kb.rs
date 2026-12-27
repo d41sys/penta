@@ -107,23 +107,27 @@ pub(super) fn kb_header(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
         ui::popover_panel(
             "notes-kb-framework-panel",
             "notes-kb-framework",
-            "Framework",
+            &app.text("notes.framework"),
         )
         .width(240.0)
         .child(
-            ui::radio_group("notes-kb-framework-choice", "Framework", choices)
-                .selected(
-                    KB_FRAMEWORKS
-                        .iter()
-                        .position(|(id, _)| *id == st.kb_framework),
-                )
-                .on_select(|s: &mut App, _, i| {
-                    if let Some((id, _)) = KB_FRAMEWORKS.get(i) {
-                        s.notes.kb_framework = (*id).to_string();
-                        recompute_kb(s);
-                    }
-                })
-                .build(cx),
+            ui::radio_group(
+                "notes-kb-framework-choice",
+                cx.text("notes.framework"),
+                choices,
+            )
+            .selected(
+                KB_FRAMEWORKS
+                    .iter()
+                    .position(|(id, _)| *id == st.kb_framework),
+            )
+            .on_select(|s: &mut App, _, i| {
+                if let Some((id, _)) = KB_FRAMEWORKS.get(i) {
+                    s.notes.kb_framework = (*id).to_string();
+                    recompute_kb(s);
+                }
+            })
+            .build(cx),
         )
         .on_close(|s: &mut App, _| s.notes.open = None)
         .build(cx)
@@ -132,14 +136,14 @@ pub(super) fn kb_header(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     ui::header_tools("notes-toolbar")
         .search(
             "notes-kb-search",
-            "Search entries",
+            &app.text("notes.search_entries"),
             &st.kb_query,
             |s: &mut App, v| {
                 s.notes.kb_query = v;
                 recompute_kb(s);
             },
         )
-        .count(ui::count_label(st.kb_entries.len(), "entry", "entries"))
+        .count(app.plural("notes.entries", st.kb_entries.len() as f64, &[]))
         .filter(
             "notes-kb-framework",
             usize::from(narrowed),
@@ -148,13 +152,13 @@ pub(super) fn kb_header(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
         )
         .tool(
             "notes-kb-copy",
-            "Copy entry",
+            &app.text("notes.copy_entry"),
             Builtin::Copy,
             copy_text.is_none(),
             move |s: &mut App, act| {
                 if let Some(text) = &copy_text {
                     act.copy(text.clone());
-                    s.toast(Tone::Success, "Copied knowledge entry.");
+                    s.toast(Tone::Success, s.text("notes.copied_entry"));
                 }
             },
         )
@@ -169,8 +173,8 @@ pub(super) fn view_knowledge_base(app: &App, cx: &Cx) -> El<App> {
             cx,
             "notes-kb-empty",
             ui::Art::NoResults,
-            "No entries match",
-            Some("Try another word, or show all frameworks."),
+            cx.text("notes.no_entries"),
+            Some(cx.text("notes.no_entries_hint")),
             None,
         );
     };
@@ -228,24 +232,24 @@ pub(super) fn view_knowledge_base(app: &App, cx: &Cx) -> El<App> {
         .children((!entry.tags.is_empty()).then_some(tags))
         .child(block(
             "notes-kb-summary",
-            "Summary",
+            cx.text("notes.summary"),
             &entry.summary.replace('`', ""),
         ))
         .child(block(
             "notes-kb-verify",
-            "Verification focus",
+            cx.text("notes.verification_focus"),
             &entry.verification_focus.replace('`', ""),
         ))
         .child(block(
             "notes-kb-remediation",
-            "Remediation",
+            cx.text("notes.remediation"),
             &entry.remediation.replace('`', ""),
         ));
     columns(
         app,
         cx,
         "notes-kb-split",
-        rail(cx, "notes-kb-list", "Entries", rows),
+        rail(cx, "notes-kb-list", cx.text("notes.entries_title"), rows),
         |_| reader,
         |s| s.notes.splits.at("notes-kb-split"),
     )

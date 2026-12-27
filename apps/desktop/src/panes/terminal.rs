@@ -72,8 +72,9 @@ const MAX_WHEEL_REPORTS: f32 = 32.0;
 /// Validate session count against `MAX_PTY_SESSIONS`.
 pub fn validate_session_capacity(current: usize) -> Result<(), String> {
     if current >= MAX_PTY_SESSIONS {
-        return Err(format!(
-            "Maximum concurrent PTY sessions ({MAX_PTY_SESSIONS}) reached; close an existing shell first."
+        return Err(crate::i18n::format(
+            "terminal.max_sessions",
+            &[("max", &MAX_PTY_SESSIONS)],
         ));
     }
     Ok(())
@@ -82,8 +83,9 @@ pub fn validate_session_capacity(current: usize) -> Result<(), String> {
 /// Validate a raw write payload size against `MAX_PTY_WRITE_BYTES`.
 pub fn validate_write_size(len: usize) -> Result<(), String> {
     if len > MAX_PTY_WRITE_BYTES {
-        return Err(format!(
-            "Terminal write ({len} bytes) exceeds maximum allowed size ({MAX_PTY_WRITE_BYTES} bytes)."
+        return Err(crate::i18n::format(
+            "terminal.write_too_big",
+            &[("len", &len), ("max", &MAX_PTY_WRITE_BYTES)],
         ));
     }
     Ok(())
@@ -225,7 +227,10 @@ impl TerminalTab {
             return None;
         }
         if let Some(Integration::Absent { reason }) = &self.integration {
-            return Some((Check::Unchecked, format!("Unchecked: {reason}")));
+            return Some((
+                Check::Unchecked,
+                crate::i18n::format("terminal.unchecked", &[("reason", &reason)]),
+            ));
         }
         Some(check_of(self.checking.as_ref()?))
     }
@@ -377,32 +382,32 @@ pub(crate) enum Check {
 /// The strip for one phase of the engine.
 fn check_of(phase: &Checking) -> (Check, String) {
     match phase {
-        Checking::Starting => (Check::Neutral, "Starting the shell".to_string()),
-        Checking::Checked => (
-            Check::Checked,
-            "Lines you type are checked against the policy before they run".to_string(),
+        Checking::Starting => (Check::Neutral, crate::i18n::text("terminal.starting_shell")),
+        Checking::Checked => (Check::Checked, crate::i18n::text("terminal.checked")),
+        Checking::Running { program: Some(p) } => (
+            Check::Neutral,
+            crate::i18n::format("terminal.running_program", &[("program", &p)]),
         ),
-        Checking::Running { program: Some(p) } => (Check::Neutral, format!("Running {p}")),
-        Checking::Running { program: None } => (Check::Neutral, "Running a command".to_string()),
+        Checking::Running { program: None } => (
+            Check::Neutral,
+            crate::i18n::text("terminal.running_command"),
+        ),
         Checking::Unchecked(u) => (
             Check::Unchecked,
-            format!("Unchecked: {}", unchecked_words(u)),
+            crate::i18n::format("terminal.unchecked", &[("reason", &unchecked_words(u))]),
         ),
     }
 }
 
-/// What the check does not cover, for the strip's tooltip.
-const CHECK_LIMITS: &str = "This catches mistakes and out-of-scope commands. It does not judge what a program you start then does, or nested shells, ssh and REPLs.\nA line written to get round the check can do so; Penta reports it when it notices.";
-
 /// Why a shell is not checked, in a few words for the header.
 fn unchecked_words(u: &Unchecked) -> String {
     match u {
-        Unchecked::NoHook => "this shell has no Penta hook".into(),
-        Unchecked::HookBypassed => "a command skipped the check".into(),
-        Unchecked::NestedShell(n) => format!("a nested shell ({n})"),
-        Unchecked::Remote(n) => format!("{n} runs its own commands"),
-        Unchecked::Repl(n) => format!("{n} runs what you type"),
-        Unchecked::FullScreen(n) => format!("{n} has the keyboard"),
+        Unchecked::NoHook => crate::i18n::text("terminal.no_hook"),
+        Unchecked::HookBypassed => crate::i18n::text("terminal.hook_bypassed"),
+        Unchecked::NestedShell(n) => crate::i18n::format("terminal.nested_shell", &[("name", &n)]),
+        Unchecked::Remote(n) => crate::i18n::format("terminal.remote_runs", &[("name", &n)]),
+        Unchecked::Repl(n) => crate::i18n::format("terminal.repl_runs", &[("name", &n)]),
+        Unchecked::FullScreen(n) => crate::i18n::format("terminal.has_keyboard", &[("name", &n)]),
         Unchecked::HookChanged | Unchecked::SourcedCode => u.to_string(),
     }
 }
@@ -619,17 +624,17 @@ pub fn paste_command(app: &mut App, _act: &mut Act, cmd: &str) {
     let safe_cmd = match validate_command_for_review(cmd) {
         Ok(valid) => valid.trim().to_string(),
         Err(err) => {
-            refuse(app, format!("Refused unsafe command paste: {err}"));
+            refuse(app, app.format("terminal.paste_unsafe", &[("err", &err)]));
             return;
         }
     };
     if safe_cmd.is_empty() {
-        app.toast(Tone::Warning, "Command is empty.");
+        app.toast(Tone::Warning, app.text("terminal.command_empty"));
         return;
     }
 
     let Some(host) = app.host.clone() else {
-        app.toast(Tone::Danger, "No workspace open.");
+        app.toast(Tone::Danger, app.text("terminal.no_workspace_open"));
         return;
     };
 
@@ -658,17 +663,17 @@ fn paste_decided(
     decision: PolicyDecision,
 ) {
     if let PolicyDecision::Deny { reason } = &decision {
-        refuse(app, format!("Blocked by policy: {reason}"));
+        refuse(
+            app,
+            app.format("terminal.blocked_by_policy", &[("reason", &reason)]),
+        );
         return;
     }
 
     app.open_pane(act, Pane::Terminal);
     let sid = ensure_active_tab(app);
     if app.terminal.tab_by_id(&sid).is_some_and(raw_mode) {
-        app.toast(
-            Tone::Warning,
-            "A program is running in the terminal. Close it, then send the command again.",
-        );
+        app.toast(Tone::Warning, app.text("terminal.program_running"));
         return;
     }
     match app.terminal.tab_by_id_mut(&sid) {
@@ -685,11 +690,11 @@ fn paste_decided(
     let needs_approval = matches!(decision, PolicyDecision::RequireApproval { .. });
     app.toast(
         Tone::Neutral,
-        if needs_approval {
-            "The command is at the prompt. Read it, then press Return; Penta will ask you first."
+        app.text(if needs_approval {
+            "terminal.at_prompt_ask"
         } else {
-            "The command is at the prompt. Read it, then press Return to run it."
-        },
+            "terminal.at_prompt_run"
+        }),
     );
     act.focus(Of(app.terminal.current).key(input::INPUT_KEY));
 }
@@ -711,7 +716,7 @@ fn spawn_new_shell(app: &mut App) -> String {
             .unwrap_or_default();
     }
     let (Some(host), Some(ui)) = (app.host.clone(), app.ui.clone()) else {
-        app.toast(Tone::Danger, "Workspace is not open.");
+        app.toast(Tone::Danger, app.text("terminal.workspace_not_open"));
         return String::new();
     };
     // A headless run told to replay recorded sessions opens those instead of a shell.
@@ -787,7 +792,13 @@ fn spawned(app: &mut App, host: &Arc<Host>, sid: &str, res: Result<Started, Stri
         Err(err) => {
             tab.life = Life::Failed(err.clone());
             let title = tab.title.clone();
-            app.toast(Tone::Danger, format!("{title} did not start: {err}"));
+            app.toast(
+                Tone::Danger,
+                app.format(
+                    "terminal.did_not_start",
+                    &[("title", &title), ("err", &err)],
+                ),
+            );
         }
     }
 }
@@ -903,7 +914,9 @@ pub fn subtabs(app: &App, pane: u32) -> Vec<ui::SubTab> {
         .map(|(i, tab)| ui::SubTab {
             key: of.key(&format!("terminal-session:{i}")),
             label: match tab.life {
-                Life::Exited | Life::Failed(_) => format!("{} (exited)", tab.title),
+                Life::Exited | Life::Failed(_) => {
+                    app.format("terminal.tab_exited", &[("title", &tab.title)])
+                }
                 Life::Starting | Life::Running => tab.title.clone(),
             },
             count: None,
@@ -1050,7 +1063,7 @@ pub fn view(app: &App, cx: &Cx, pane: u32) -> El<App> {
                 ui::button(
                     cx,
                     &of.key("terminal-approval-cancel"),
-                    "Do not run",
+                    cx.text("terminal.do_not_run"),
                     Kind::Ghost,
                 )
                 .on_press(move |app: &mut App, _| {
@@ -1061,7 +1074,7 @@ pub fn view(app: &App, cx: &Cx, pane: u32) -> El<App> {
                 ui::button(
                     cx,
                     &of.key("terminal-approval-confirm"),
-                    "Run it",
+                    cx.text("terminal.run_it"),
                     Kind::Primary,
                 )
                 .on_press(move |app: &mut App, _| {
@@ -1084,12 +1097,15 @@ pub fn view(app: &App, cx: &Cx, pane: u32) -> El<App> {
         Life::Starting => root.child(ui::loading_state(
             cx,
             &of.key("terminal-starting"),
-            &format!("Starting {}…", tab.title),
+            &cx.format("terminal.starting", &[("title", &tab.title)]),
         )),
         Life::Failed(err) => root.child(ui::error_state(
             cx,
             &of.key("terminal-error"),
-            &format!("{} did not start: {err}", tab.title),
+            &cx.format(
+                "terminal.did_not_start",
+                &[("title", &tab.title), ("err", &err)],
+            ),
             move |app, _| restart_session(app, pane, &sid),
         )),
         Life::Running => root
@@ -1166,7 +1182,7 @@ fn check_strip(cx: &Cx, of: Of, check: Check, words: String) -> El<App> {
         .key(of.key("terminal-checking"))
         .role(Role::Status)
         .label(words.clone())
-        .tooltip(CHECK_LIMITS)
+        .tooltip(cx.text("terminal.check_limits"))
         .w_full()
         .shrink(0.0)
         .pad_xy(tk.inset, space::XS)
@@ -1203,7 +1219,7 @@ fn question(cx: &Cx, of: Of, reason: &str, command: El<App>, answers: [El<App>; 
     col()
         .key(of.key("terminal-approval"))
         .role(Role::Alert)
-        .label(format!("This command needs your approval. {reason}"))
+        .label(cx.format("terminal.needs_approval_why", &[("reason", &reason)]))
         .w_full()
         .shrink(0.0)
         .child(
@@ -1222,7 +1238,7 @@ fn question(cx: &Cx, of: Of, reason: &str, command: El<App>, answers: [El<App>; 
                                 .color(t.colors.warning)
                                 .el(),
                         )
-                        .child(role::body_strong(t, "This command needs your approval")),
+                        .child(role::body_strong(t, cx.text("terminal.needs_approval"))),
                 )
                 .child(role::caption(t, reason.to_string()))
                 .child(command)
@@ -1248,7 +1264,7 @@ fn exited_strip(cx: &Cx, of: Of, tab: &TerminalTab) -> El<App> {
         .child(
             role::body(
                 t,
-                format!("{} exited. Its last screen stays above.", tab.title),
+                cx.format("terminal.exited_line", &[("title", &tab.title)]),
             )
             .min_w(0.0),
         )
@@ -1256,7 +1272,7 @@ fn exited_strip(cx: &Cx, of: Of, tab: &TerminalTab) -> El<App> {
             ui::button(
                 cx,
                 &of.key(input::RESTART_KEY),
-                "Restart in the same folder",
+                cx.text("terminal.restart_here"),
                 Kind::Quiet,
             )
             .icon(Builtin::RotateCcw)

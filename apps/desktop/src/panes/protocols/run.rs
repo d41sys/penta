@@ -14,6 +14,7 @@ use policy::{ActionRisk, PolicyDecision, ScopePolicy};
 use weft::kit::Tone;
 use weft::{Builtin, Cx, El, col, row};
 
+use super::Say;
 use super::model::{dir_index, edit_schema};
 use super::replay::{self, Case, Egress, MAX_SEQUENCE, Outcome, Target};
 use crate::App;
@@ -84,10 +85,10 @@ impl State {
 }
 
 /// What the value input says for `field`: a quoted string, hex bytes, or a number.
-pub(super) fn parse_value(input: &str, field: &Field) -> Result<Vec<u8>, String> {
+pub(super) fn parse_value(input: &str, field: &Field, say: &Say<'_>) -> Result<Vec<u8>, String> {
     let s = input.trim();
     if s.is_empty() {
-        return Err("Write the new value first.".into());
+        return Err(say("dynamic_re.protocols.value_first", &[]));
     }
     if let Some(quoted) = s.strip_prefix('"').and_then(|r| r.strip_suffix('"')) {
         return Ok(quoted.as_bytes().to_vec());
@@ -95,16 +96,20 @@ pub(super) fn parse_value(input: &str, field: &Field) -> Result<Vec<u8>, String>
     if s.bytes().all(|b| b.is_ascii_digit()) {
         let v: u64 = s
             .parse()
-            .map_err(|_| "That number is too large.".to_string())?;
+            .map_err(|_| say("dynamic_re.protocols.too_large", &[]))?;
         if !matches!(field.len, 1 | 2 | 4 | 8) {
-            return Err(format!(
-                "A {}-byte field takes hex bytes or a quoted string, not a number.",
-                field.len
+            return Err(say(
+                "dynamic_re.protocols.not_number",
+                &[("len", &field.len)],
             ));
         }
         let big = !field.type_guess.contains("little");
-        return write_uint(v, field.len as u8, big)
-            .ok_or_else(|| format!("{v} does not fit in {} byte(s).", field.len));
+        return write_uint(v, field.len as u8, big).ok_or_else(|| {
+            say(
+                "dynamic_re.protocols.does_not_fit",
+                &[("value", &v), ("len", &field.len)],
+            )
+        });
     }
     let hex: String = s
         .split(|c: char| c.is_whitespace() || c == ',')
@@ -112,9 +117,7 @@ pub(super) fn parse_value(input: &str, field: &Field) -> Result<Vec<u8>, String>
         .collect();
     if hex.is_empty() || !hex.len().is_multiple_of(2) || !hex.bytes().all(|b| b.is_ascii_hexdigit())
     {
-        return Err(
-            "Write a number, a quoted string like \"abc\", or hex bytes like 0a ff.".into(),
-        );
+        return Err(say("dynamic_re.protocols.value_forms", &[]));
     }
     (0..hex.len())
         .step_by(2)
@@ -124,15 +127,18 @@ pub(super) fn parse_value(input: &str, field: &Field) -> Result<Vec<u8>, String>
 
 /// Puts the value input into the chosen field as an edit.
 pub(super) fn set_edit(app: &mut App) {
-    let st = &mut app.dynamic_re.protocols;
+    let st = &app.dynamic_re.protocols;
     let Some(field) = st
         .field
         .and_then(|i| st.view.as_ref()?.fields.get(i).cloned())
     else {
-        st.run.value_error = Some("Choose a field first.".into());
+        let why = app.text("dynamic_re.protocols.field_first");
+        app.dynamic_re.protocols.run.value_error = Some(why);
         return;
     };
-    match parse_value(&st.run.value, &field) {
+    let parsed = parse_value(&st.run.value, &field, &|key, args| app.format(key, args));
+    let st = &mut app.dynamic_re.protocols;
+    match parsed {
         Ok(with) => {
             st.run.edits.retain(|e| e.offset != field.offset);
             st.run.edits.push(Edit {
@@ -152,7 +158,7 @@ pub(super) fn set_edit(app: &mut App) {
 pub(super) fn outgoing(app: &App) -> Result<(Vec<u8>, String), String> {
     let st = &app.dynamic_re.protocols;
     let (Some(a), Some(at)) = (&st.analysis, st.selected) else {
-        return Err("Choose a message first.".into());
+        return Err(app.text("dynamic_re.protocols.message_first"));
     };
     let msg = &a.messages[at];
     let schema = edit_schema(a, at);
@@ -169,19 +175,18 @@ pub(super) fn outgoing(app: &App) -> Result<(Vec<u8>, String), String> {
         })
         .map(|_| "length")
         .collect();
+    let (size, edits) = (bytes.len(), st.run.edits.len());
     let note = if st.run.edits.is_empty() {
-        format!("Sends the message as captured: {} bytes.", bytes.len())
+        app.format("dynamic_re.protocols.sends_captured", &[("size", &size)])
     } else if fixed.is_empty() {
-        format!(
-            "Sends {} bytes with your {} edit(s).",
-            bytes.len(),
-            st.run.edits.len()
+        app.format(
+            "dynamic_re.protocols.sends_edited",
+            &[("size", &size), ("edits", &edits)],
         )
     } else {
-        format!(
-            "Sends {} bytes with your {} edit(s); the length field is set to match.",
-            bytes.len(),
-            st.run.edits.len()
+        app.format(
+            "dynamic_re.protocols.sends_fixed",
+            &[("size", &size), ("edits", &edits)],
         )
     };
     Ok((bytes, note))
@@ -191,7 +196,7 @@ fn target(app: &App) -> Result<Target, String> {
     let run = &app.dynamic_re.protocols.run;
     let host = run.host.trim().to_string();
     if host.is_empty() {
-        return Err("Write the host to send to.".into());
+        return Err(app.text("dynamic_re.protocols.host_first"));
     }
     let port = run
         .port
@@ -199,7 +204,7 @@ fn target(app: &App) -> Result<Target, String> {
         .parse::<u16>()
         .ok()
         .filter(|p| *p != 0)
-        .ok_or("The port is a number from 1 to 65535.")?;
+        .ok_or_else(|| app.text("dynamic_re.protocols.port_range"))?;
     Ok(Target { host, port })
 }
 
@@ -249,9 +254,7 @@ pub(super) fn gate(policy: &ScopePolicy, target: &Target) -> Gate {
     ) {
         PolicyDecision::Allow => Gate::Go(FuzzApproval::allowed_outright()),
         PolicyDecision::RequireApproval { reason } => Gate::Ask(reason),
-        PolicyDecision::Deny { reason } => Gate::Refuse(format!(
-            "Fuzzing is an intrusive action and was refused: {reason}"
-        )),
+        PolicyDecision::Deny { reason } => Gate::Refuse(reason),
     }
 }
 
@@ -274,7 +277,8 @@ pub(super) fn go(app: &mut App, mode: Mode) {
         return;
     }
     let Some(host) = app.host.clone() else {
-        app.dynamic_re.protocols.run.error = Some("No workspace is open.".into());
+        let why = app.text("dynamic_re.observer.no_workspace");
+        app.dynamic_re.protocols.run.error = Some(why);
         return;
     };
     let st = &app.dynamic_re.protocols;
@@ -298,7 +302,10 @@ pub(super) fn go(app: &mut App, mode: Mode) {
                     plan,
                 });
             }
-            Gate::Refuse(why) => app.dynamic_re.protocols.run.error = Some(why),
+            Gate::Refuse(reason) => {
+                let why = app.format("dynamic_re.protocols.fuzz_refused", &[("reason", &reason)]);
+                app.dynamic_re.protocols.run.error = Some(why);
+            }
         },
     );
 }
@@ -323,26 +330,39 @@ pub(super) fn confirm_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
     let body = col()
         .w_full()
         .gap(8.0)
-        .child(ui::text::body(t, format!("Target: {}", c.host_port)))
-        .child(ui::text::body(t, format!("Field: {}", c.field)))
         .child(ui::text::body(
             t,
-            format!(
-                "{} to send, after the original message.",
-                ui::count_label(c.plan.2.len(), "case", "cases")
+            cx.format(
+                "dynamic_re.protocols.confirm_target",
+                &[("target", &c.host_port)],
+            ),
+        ))
+        .child(ui::text::body(
+            t,
+            cx.format("dynamic_re.protocols.confirm_field", &[("field", &c.field)]),
+        ))
+        .child(ui::text::body(
+            t,
+            cx.plural(
+                "dynamic_re.protocols.confirm_cases",
+                c.plan.2.len() as f64,
+                &[("count", &c.plan.2.len())],
             ),
         ))
         .child(ui::text::body_strong(
             t,
-            "This sends malformed data to the target.",
+            cx.text("dynamic_re.protocols.confirm_warning"),
         ))
         .child(ui::text::caption(t, c.reason.clone()).max_lines(3));
-    ui::dialog("protocols-fuzz-confirm", "Fuzz this field?")
-        .width(480.0)
-        .field(body)
-        .primary("Fuzz", |s: &mut App, _| confirmed(s))
-        .on_dismiss(|s: &mut App, _| s.dynamic_re.protocols.run.confirm = None)
-        .build(cx)
+    ui::dialog(
+        "protocols-fuzz-confirm",
+        cx.text("dynamic_re.protocols.confirm_title"),
+    )
+    .width(480.0)
+    .field(body)
+    .primary("Fuzz", |s: &mut App, _| confirmed(s))
+    .on_dismiss(|s: &mut App, _| s.dynamic_re.protocols.run.confirm = None)
+    .build(cx)
 }
 
 /// What `start` runs: a replay needs no approval, a fuzz run carries its proof.
@@ -355,9 +375,11 @@ enum Launch {
 fn start(app: &mut App, launch: Launch, plan: Plan) {
     let (target, payloads, cases) = plan;
     let Some(host) = app.host.clone() else {
-        app.dynamic_re.protocols.run.error = Some("No workspace is open.".into());
+        let why = app.text("dynamic_re.observer.no_workspace");
+        app.dynamic_re.protocols.run.error = Some(why);
         return;
     };
+    let words = replay::Words::new(|key| app.text(key));
     let run = &mut app.dynamic_re.protocols.run;
     run.id += 1;
     let id = run.id;
@@ -389,6 +411,7 @@ fn start(app: &mut App, launch: Launch, plan: Plan) {
                 policy: host.scope.lock().await.clone(),
                 pacer: host.pacer.lock().await.clone(),
                 upstream: proxy::Upstream::load(&host.store)?,
+                words,
             };
             match launch {
                 Launch::Fuzz(approval) => {
@@ -430,7 +453,7 @@ fn plan(app: &App, mode: Mode) -> Result<Plan, String> {
     let target = target(app)?;
     let st = &app.dynamic_re.protocols;
     let (Some(a), Some(at)) = (&st.analysis, st.selected) else {
-        return Err("Choose a message first.".into());
+        return Err(app.text("dynamic_re.protocols.message_first"));
     };
     let (first, _) = outgoing(app)?;
     match mode {
@@ -443,7 +466,12 @@ fn plan(app: &App, mode: Mode) -> Result<Plan, String> {
                 .parse()
                 .ok()
                 .filter(|n| (1..=MAX_SEQUENCE).contains(n))
-                .ok_or(format!("The sequence is 1 to {MAX_SEQUENCE} messages."))?;
+                .ok_or_else(|| {
+                    app.format(
+                        "dynamic_re.protocols.sequence_range",
+                        &[("max", &MAX_SEQUENCE)],
+                    )
+                })?;
             let chosen = &a.messages[at];
             let mut payloads = vec![first];
             payloads.extend(
@@ -459,7 +487,7 @@ fn plan(app: &App, mode: Mode) -> Result<Plan, String> {
             let field = st
                 .field
                 .and_then(|i| st.view.as_ref()?.fields.get(i).cloned())
-                .ok_or("Choose the field to fuzz in the field tree.")?;
+                .ok_or_else(|| app.text("dynamic_re.protocols.fuzz_field_first"))?;
             let limit: usize = st
                 .run
                 .cases
@@ -467,7 +495,12 @@ fn plan(app: &App, mode: Mode) -> Result<Plan, String> {
                 .parse()
                 .ok()
                 .filter(|n| (1..=fuzz::MAX_CASES).contains(n))
-                .ok_or(format!("Cases are 1 to {}.", fuzz::MAX_CASES))?;
+                .ok_or_else(|| {
+                    app.format(
+                        "dynamic_re.protocols.cases_range",
+                        &[("max", &fuzz::MAX_CASES)],
+                    )
+                })?;
             let msg = &a.messages[at];
             let schema = edit_schema(a, at);
             let original = msg.data.get(field.range()).unwrap_or(&[]);
@@ -497,7 +530,7 @@ fn plan(app: &App, mode: Mode) -> Result<Plan, String> {
                 .take(limit)
                 .collect();
             if cases.is_empty() {
-                return Err("No value fits this field.".into());
+                return Err(app.text("dynamic_re.protocols.no_value_fits"));
             }
             let _ = dir_index(msg.dir);
             Ok((target, vec![first], cases))
@@ -521,75 +554,105 @@ pub(super) fn form_view(app: &App, cx: &Cx) -> El<App> {
     let run = &st.run;
     let busy = run.busy.is_some();
     let field = st.field.and_then(|i| st.view.as_ref()?.fields.get(i));
-    let host = ui::field(cx, "protocols-host", "Host", run.host.clone())
-        .placeholder("host in scope")
+    let host = ui::field(cx, "protocols-host", cx.text("ui.host"), run.host.clone())
+        .placeholder(cx.text("dynamic_re.protocols.host_hint"))
         .on_change(|s: &mut App, _, v| s.dynamic_re.protocols.run.host = v)
         .build(cx)
         .w_full();
-    let port = ui::field(cx, "protocols-port", "Port", run.port.clone())
+    let port = ui::field(cx, "protocols-port", cx.text("ui.port"), run.port.clone())
         .placeholder("port")
         .on_change(|s: &mut App, _, v| s.dynamic_re.protocols.run.port = v)
         .build(cx)
         .w(96.0);
     let value_label = match field {
-        Some(f) => format!(
-            "New value of {} (byte {}, {} long)",
-            f.name, f.offset, f.len
+        Some(f) => cx.format(
+            "dynamic_re.protocols.new_value",
+            &[("name", &f.name), ("offset", &f.offset), ("len", &f.len)],
         ),
-        None => "New value of the chosen field".to_string(),
+        None => cx.text("dynamic_re.protocols.new_value_chosen").to_string(),
     };
     let value = ui::field(cx, "protocols-value", &value_label, run.value.clone())
-        .placeholder("12, 0a ff or \"text\"")
+        .placeholder(cx.text("dynamic_re.protocols.value_hint"))
         .on_change(|s: &mut App, _, v| s.dynamic_re.protocols.run.value = v)
         .on_submit(|s: &mut App, _| set_edit(s))
         .build(cx)
         .w_full();
-    let set = ui::button(cx, "protocols-set-edit", "Set", Look::Quiet)
-        .disabled(field.is_none() || run.value.trim().is_empty())
-        .on_press(|s: &mut App, _| set_edit(s))
-        .build(cx);
-    let reset = ui::button(cx, "protocols-reset-edits", "Reset edits", Look::Ghost)
-        .disabled(run.edits.is_empty())
-        .on_press(|s: &mut App, _| {
-            let run = &mut s.dynamic_re.protocols.run;
-            run.edits.clear();
-            run.value_error = None;
-        })
-        .build(cx);
+    let set = ui::button(
+        cx,
+        "protocols-set-edit",
+        cx.text("dynamic_re.protocols.set"),
+        Look::Quiet,
+    )
+    .disabled(field.is_none() || run.value.trim().is_empty())
+    .on_press(|s: &mut App, _| set_edit(s))
+    .build(cx);
+    let reset = ui::button(
+        cx,
+        "protocols-reset-edits",
+        cx.text("dynamic_re.protocols.reset_edits"),
+        Look::Ghost,
+    )
+    .disabled(run.edits.is_empty())
+    .on_press(|s: &mut App, _| {
+        let run = &mut s.dynamic_re.protocols.run;
+        run.edits.clear();
+        run.value_error = None;
+    })
+    .build(cx);
     let preview = match outgoing(app) {
         Ok((_, note)) => ui::text::caption(t, note.clone()).tooltip(note),
         Err(e) => ui::text::caption(t, e.clone())
             .color(t.colors.danger)
             .tooltip(e),
     };
-    let send = ui::button(cx, "protocols-send", "Send message", Look::Primary)
-        .icon(Builtin::Send)
-        .disabled(busy)
-        .on_press(|s: &mut App, _| go(s, Mode::One))
-        .build(cx);
+    let send = ui::button(
+        cx,
+        "protocols-send",
+        cx.text("dynamic_re.protocols.send"),
+        Look::Primary,
+    )
+    .icon(Builtin::Send)
+    .disabled(busy)
+    .on_press(|s: &mut App, _| go(s, Mode::One))
+    .build(cx);
     let count = ui::field(
         cx,
         "protocols-count",
-        "Messages in the sequence",
+        cx.text("dynamic_re.protocols.in_sequence"),
         run.count.clone(),
     )
     .on_change(|s: &mut App, _, v| s.dynamic_re.protocols.run.count = v)
     .build(cx)
     .w(96.0);
-    let seq = ui::button(cx, "protocols-send-sequence", "Send sequence", Look::Quiet)
-        .disabled(busy)
-        .on_press(|s: &mut App, _| go(s, Mode::Sequence))
-        .build(cx);
-    let cases = ui::field(cx, "protocols-cases", "Fuzz cases", run.cases.clone())
-        .on_change(|s: &mut App, _, v| s.dynamic_re.protocols.run.cases = v)
-        .build(cx)
-        .w(96.0);
-    let fuzz_button = ui::button(cx, "protocols-fuzz", "Fuzz the chosen field", Look::Quiet)
-        .icon(Builtin::Bug)
-        .disabled(busy || field.is_none())
-        .on_press(|s: &mut App, _| go(s, Mode::Fuzz))
-        .build(cx);
-    let stop_button = ui::button(cx, "protocols-stop", "Stop", Look::Danger)
+    let seq = ui::button(
+        cx,
+        "protocols-send-sequence",
+        cx.text("dynamic_re.protocols.send_sequence"),
+        Look::Quiet,
+    )
+    .disabled(busy)
+    .on_press(|s: &mut App, _| go(s, Mode::Sequence))
+    .build(cx);
+    let cases = ui::field(
+        cx,
+        "protocols-cases",
+        cx.text("dynamic_re.protocols.fuzz_cases"),
+        run.cases.clone(),
+    )
+    .on_change(|s: &mut App, _, v| s.dynamic_re.protocols.run.cases = v)
+    .build(cx)
+    .w(96.0);
+    let fuzz_button = ui::button(
+        cx,
+        "protocols-fuzz",
+        cx.text("dynamic_re.protocols.fuzz_chosen"),
+        Look::Quiet,
+    )
+    .icon(Builtin::Bug)
+    .disabled(busy || field.is_none())
+    .on_press(|s: &mut App, _| go(s, Mode::Fuzz))
+    .build(cx);
+    let stop_button = ui::button(cx, "protocols-stop", cx.text("ui.stop"), Look::Danger)
         .icon(Builtin::Stop)
         .disabled(!busy)
         .on_press(|s: &mut App, _| stop(s))
@@ -603,10 +666,20 @@ pub(super) fn form_view(app: &App, cx: &Cx) -> El<App> {
                 .w_full()
                 .gap(tk.gap)
                 .align(weft::Align::End)
-                .child(form::field(cx, "protocols-host-field", "Host", host).grow(1.0))
-                .child(form::field(cx, "protocols-port-field", "Port", port)),
+                .child(form::field(cx, "protocols-host-field", cx.text("ui.host"), host).grow(1.0))
+                .child(form::field(
+                    cx,
+                    "protocols-port-field",
+                    cx.text("ui.port"),
+                    port,
+                )),
         )
-        .child(form::field(cx, "protocols-count-field", "Messages", count))
+        .child(form::field(
+            cx,
+            "protocols-count-field",
+            cx.text("dynamic_re.protocols.messages"),
+            count,
+        ))
         .child(
             row()
                 .w_full()
@@ -615,7 +688,12 @@ pub(super) fn form_view(app: &App, cx: &Cx) -> El<App> {
                 .child(send)
                 .child(seq),
         )
-        .child(form::field(cx, "protocols-cases-field", "Cases", cases))
+        .child(form::field(
+            cx,
+            "protocols-cases-field",
+            cx.text("dynamic_re.protocols.cases"),
+            cases,
+        ))
         .child(
             row()
                 .w_full()
@@ -645,13 +723,9 @@ pub(super) fn form_view(app: &App, cx: &Cx) -> El<App> {
                 .tooltip(e.clone()),
         );
     }
-    c = c.child(preview).child(
-        ui::text::caption(
-            t,
-            "Sends only to hosts in scope, at the workspace's pace. Every run starts with a press.",
-        )
-        .max_lines(3),
-    );
+    c = c
+        .child(preview)
+        .child(ui::text::caption(t, cx.text("dynamic_re.protocols.send_note")).max_lines(3));
     col()
         .w_full()
         .grow(1.0)
@@ -660,48 +734,63 @@ pub(super) fn form_view(app: &App, cx: &Cx) -> El<App> {
         .child(c)
 }
 
-const RESULT_COLS: [grid::Col<'static>; 7] = [
-    grid::Col::fill("Case", 120.0),
-    grid::Col::num("Sent", 64.0),
-    grid::Col::num("Reply", 64.0),
-    grid::Col::num("Time", 72.0).drops(2),
-    grid::Col::text("Result", 100.0).drops(1),
-    grid::Col::text("Differs", 72.0),
-    grid::Col::num("#", 40.0).drops(3),
-];
+/// A row's case as the window says it; a fuzz case's own name stays as it is.
+fn case_name(cx: &Cx, label: &str) -> String {
+    if label == replay::BASELINE {
+        return cx.text("dynamic_re.protocols.original").to_string();
+    }
+    match label.strip_prefix(replay::MESSAGE) {
+        Some(n) => cx.format("dynamic_re.protocols.message_n", &[("n", &n)]),
+        None => label.to_string(),
+    }
+}
 
 /// What a run sent and what came back, a row each, and the chosen row's reply as bytes.
 pub(super) fn results_view(app: &App, cx: &Cx, span: (f32, f32)) -> El<App> {
     let t = cx.theme();
     let run = &app.dynamic_re.protocols.run;
     if let Some(e) = &run.error {
-        let dismiss = ui::button(cx, "protocols-run-dismiss", "Dismiss", Look::Quiet)
-            .on_press(|s: &mut App, _| s.dynamic_re.protocols.run.error = None)
-            .build(cx);
+        let dismiss = ui::button(
+            cx,
+            "protocols-run-dismiss",
+            cx.text("dynamic_re.protocols.dismiss"),
+            Look::Quiet,
+        )
+        .on_press(|s: &mut App, _| s.dynamic_re.protocols.run.error = None)
+        .build(cx);
         return ui::empty_state(
             cx,
             "protocols-run-error",
-            "Nothing was sent",
+            cx.text("dynamic_re.protocols.nothing_sent"),
             Some(e),
             Some(dismiss),
         );
     }
     if run.rows.is_empty() {
         let words = if run.busy.is_some() {
-            "Waiting for the first reply."
+            cx.text("dynamic_re.protocols.waiting")
         } else {
-            "Send the message, a sequence, or fuzz a field. Each send is a row here."
+            cx.text("dynamic_re.protocols.send_hint")
         };
         return ui::empty_state(
             cx,
             "protocols-run-empty",
-            "Nothing sent yet",
+            cx.text("dynamic_re.protocols.nothing_yet"),
             Some(words),
             None,
         );
     }
     let ink = grid::Ink::of(t);
-    let table = grid::Table::new(&ink, &RESULT_COLS);
+    let cols = [
+        grid::Col::fill(cx.text("dynamic_re.protocols.case"), 120.0),
+        grid::Col::num(cx.text("dynamic_re.protocols.sent"), 64.0),
+        grid::Col::num(cx.text("dynamic_re.protocols.reply"), 64.0),
+        grid::Col::num(cx.text("ui.time"), 72.0).drops(2),
+        grid::Col::text(cx.text("dynamic_re.results.result"), 100.0).drops(1),
+        grid::Col::text(cx.text("dynamic_re.protocols.differs_head"), 72.0),
+        grid::Col::num("#", 40.0).drops(3),
+    ];
+    let table = grid::Table::new(&ink, &cols);
     let rows: Vec<El<App>> = run
         .rows
         .iter()
@@ -716,14 +805,19 @@ pub(super) fn results_view(app: &App, cx: &Cx, span: (f32, f32)) -> El<App> {
                 .row(
                     run.chosen == Some(i),
                     vec![
-                        Some(grid::words(&ink, r.label.clone(), ink.body)),
+                        Some(grid::words(&ink, case_name(cx, &r.label), ink.body)),
                         Some(grid::figure(&ink, r.sent.len().to_string())),
                         Some(grid::figure(&ink, r.reply.len().to_string())),
                         Some(grid::figure(&ink, format!("{} ms", r.ms))),
-                        Some(grid::words(&ink, r.outcome.label(), tone)),
+                        Some(grid::words(&ink, r.outcome.label(cx), tone)),
                         Some(grid::words(
                             &ink,
-                            if r.differs { "differs" } else { "same" },
+                            cx.text(if r.differs {
+                                "dynamic_re.protocols.differs"
+                            } else {
+                                "dynamic_re.protocols.same"
+                            })
+                            .to_string(),
                             tone,
                         )),
                         Some(grid::figure(&ink, (i + 1).to_string())),
@@ -733,10 +827,12 @@ pub(super) fn results_view(app: &App, cx: &Cx, span: (f32, f32)) -> El<App> {
                 .on_press(move |s: &mut App| s.dynamic_re.protocols.run.chosen = Some(i))
         })
         .collect();
-    let note = run
-        .busy
-        .is_some()
-        .then(|| format!("{} sent so far.", run.rows.len()));
+    let note = run.busy.is_some().then(|| {
+        cx.format(
+            "dynamic_re.protocols.sent_so_far",
+            &[("count", &run.rows.len())],
+        )
+    });
     let table = table.list(
         cx,
         "protocols-results",
@@ -747,7 +843,7 @@ pub(super) fn results_view(app: &App, cx: &Cx, span: (f32, f32)) -> El<App> {
     let Some(r) = run.chosen.and_then(|i| run.rows.get(i)) else {
         return table;
     };
-    let dump = hex_dump(&r.reply);
+    let dump = hex_dump(&r.reply, cx.text("dynamic_re.protocols.no_bytes"));
     let version = ui::text_version(&dump);
     let reply = col()
         .w_full()
@@ -755,10 +851,19 @@ pub(super) fn results_view(app: &App, cx: &Cx, span: (f32, f32)) -> El<App> {
         .child(
             ui::strip(cx, "protocols-reply-strip").child(ui::text::body_strong(
                 t,
-                format!(
-                    "Reply to {}: {}",
-                    r.label,
-                    ui::count_label(r.reply.len(), "byte", "bytes")
+                cx.format(
+                    "dynamic_re.protocols.reply_to",
+                    &[
+                        ("case", &case_name(cx, &r.label)),
+                        (
+                            "size",
+                            &cx.plural(
+                                "dynamic_re.protocols.bytes_wide",
+                                r.reply.len() as f64,
+                                &[("count", &r.reply.len())],
+                            ),
+                        ),
+                    ],
                 ),
             )),
         )
@@ -772,7 +877,7 @@ pub(super) fn results_view(app: &App, cx: &Cx, span: (f32, f32)) -> El<App> {
     // The results over the chosen reply, the divider moving the share.
     ui::split(
         "protocols-reply-split",
-        "Resize the results and the reply",
+        cx.text("dynamic_re.protocols.resize_reply"),
         &app.dynamic_re.protocols.splits.get("protocols-reply-split"),
         span,
     )
@@ -785,7 +890,7 @@ pub(super) fn results_view(app: &App, cx: &Cx, span: (f32, f32)) -> El<App> {
 }
 
 /// `bytes` as a dump, 16 to a line: offset, hex, text.
-fn hex_dump(bytes: &[u8]) -> String {
+fn hex_dump(bytes: &[u8], empty: &str) -> String {
     let mut out = String::new();
     for (i, chunk) in bytes.chunks(16).enumerate().take(4096) {
         let text: String = chunk
@@ -805,16 +910,17 @@ fn hex_dump(bytes: &[u8]) -> String {
         ));
     }
     if out.is_empty() {
-        out.push_str("(no bytes)\n");
+        out.push_str(empty);
+        out.push('\n');
     }
     out
 }
 
-pub(super) fn tone_of(app: &App) -> Option<(String, Tone)> {
-    app.dynamic_re
-        .protocols
-        .run
-        .busy
-        .as_ref()
-        .map(|_| ("Sending".to_string(), Tone::Accent))
+pub(super) fn tone_of(cx: &Cx, app: &App) -> Option<(String, Tone)> {
+    app.dynamic_re.protocols.run.busy.as_ref().map(|_| {
+        (
+            cx.text("dynamic_re.protocols.sending").to_string(),
+            Tone::Accent,
+        )
+    })
 }

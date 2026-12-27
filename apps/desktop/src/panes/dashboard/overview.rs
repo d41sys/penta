@@ -9,6 +9,7 @@ use super::model::{RemediationMetrics, format_tokens, format_usd};
 use super::{charts, placeholder};
 use crate::App;
 use crate::panes::Pane;
+use crate::panes::findings::words::severity_key;
 use crate::panes::findings::{DAY_MS, mttr_days};
 use ui::{self, FadeScroll, Kind, Size, Tokens, grid, space, text as role};
 
@@ -33,13 +34,13 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         return ui::empty_state(
             cx,
             "dashboard-overview-empty",
-            "Nothing to analyse yet",
-            Some("Traffic, findings, remediation and model cost show here as the work goes on."),
+            cx.text("dashboard.overview.empty.title"),
+            Some(cx.text("dashboard.overview.empty.body")),
             Some(
                 ui::button(
                     cx,
                     "dashboard-overview-start",
-                    "Open HTTP history",
+                    cx.text("dashboard.overview.empty.open"),
                     Kind::Primary,
                 )
                 .on_press(|app: &mut App, act| app.open_pane(act, Pane::History))
@@ -61,31 +62,60 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         .map(|g| g.total())
         .sum();
 
-    let mut traffic = StatCard::new("Exchanges", a.traffic_count.to_string())
-        .caption(format!("{errors} answered 4xx or 5xx"));
+    let mut traffic = StatCard::new(
+        cx.text("dashboard.kpi.exchanges"),
+        a.traffic_count.to_string(),
+    )
+    .caption(cx.format("dashboard.kpi.errors", &[("count", &errors)]));
     if series.over_time.len() > 1 {
         traffic = traffic.sparkline(
             series.over_time.iter().map(|g| g.total() as f64),
             Tone::Neutral,
         );
     }
-    let mut findings = StatCard::new("Findings", a.findings_total.to_string()).caption(format!(
-        "{} verified, {}",
-        a.findings_verified,
-        ui::count_label(a.passive_alerts_count, "passive alert", "passive alerts")
-    ));
-    if sev.critical > 0 {
-        findings = findings.delta(format!("{} critical", sev.critical), Tone::Danger);
-    }
-    let goals =
-        StatCard::new("Goals proven", format!("{proven}/{}", d.goals.len())).caption(format!(
-            "{} of {} hypotheses open, {} covered",
-            a.hypotheses_open, a.hypotheses_total, a.coverage_count
+    let alerts = cx.plural(
+        "dashboard.kpi.passive_alerts",
+        a.passive_alerts_count as f64,
+        &[("count", &a.passive_alerts_count)],
+    );
+    let mut findings = StatCard::new(cx.text("pane.findings"), a.findings_total.to_string())
+        .caption(cx.format(
+            "dashboard.kpi.verified",
+            &[("count", &a.findings_verified), ("alerts", &alerts)],
         ));
-    let cost = StatCard::new("LLM cost", format_usd(a.llm_estimated_cost_usd)).caption(format!(
-        "{} tokens, {}",
-        format_tokens(a.llm_total_tokens()),
-        ui::count_label(a.llm_turns_total, "turn", "turns")
+    if sev.critical > 0 {
+        findings = findings.delta(
+            cx.format("dashboard.kpi.critical", &[("count", &sev.critical)]),
+            Tone::Danger,
+        );
+    }
+    let goals = StatCard::new(
+        cx.text("dashboard.kpi.goals"),
+        format!("{proven}/{}", d.goals.len()),
+    )
+    .caption(cx.format(
+        "dashboard.kpi.hypotheses",
+        &[
+            ("open", &a.hypotheses_open),
+            ("total", &a.hypotheses_total),
+            ("covered", &a.coverage_count),
+        ],
+    ));
+    let turns = cx.plural(
+        "dashboard.kpi.turns",
+        a.llm_turns_total as f64,
+        &[("count", &a.llm_turns_total)],
+    );
+    let cost = StatCard::new(
+        cx.text("dashboard.kpi.llm_cost"),
+        format_usd(a.llm_estimated_cost_usd),
+    )
+    .caption(cx.format(
+        "dashboard.kpi.tokens",
+        &[
+            ("tokens", &format_tokens(a.llm_total_tokens())),
+            ("turns", &turns),
+        ],
     ));
     let figures: [(&str, El<App>); 4] = [
         ("dashboard-kpi-traffic", traffic.build(cx)),
@@ -194,26 +224,32 @@ fn severity_part(app: &App, cx: &Cx) -> El<App> {
             .child(nothing(
                 cx,
                 "dashboard-severity-empty",
-                "No findings yet. Severity, time to fix and overdue findings show once one is recorded.",
+                cx.text("dashboard.severity.empty"),
             ))
             .child(
-                ui::button(cx, "dashboard-remediation-open", "Open Findings", Kind::Quiet)
-                    .on_press(|app: &mut App, act| app.open_pane(act, Pane::Findings))
-                    .build(cx),
+                ui::button(
+                    cx,
+                    "dashboard-remediation-open",
+                    cx.text("dashboard.severity.open"),
+                    Kind::Quiet,
+                )
+                .on_press(|app: &mut App, act| app.open_pane(act, Pane::Findings))
+                .build(cx),
             )
     } else {
         let levels = [
-            ("Critical", sev.critical, t.colors.danger),
-            ("High", sev.high, t.colors.warning),
-            ("Medium", sev.medium, t.colors.accent),
-            ("Low", sev.low, t.colors.success),
-            ("Info", sev.info, t.colors.text_muted),
+            ("critical", sev.critical, t.colors.danger),
+            ("high", sev.high, t.colors.warning),
+            ("medium", sev.medium, t.colors.accent),
+            ("low", sev.low, t.colors.success),
+            ("info", sev.info, t.colors.text_muted),
         ];
         let list = BreakdownList::new(
             "dashboard-severity:chart",
-            "Findings by severity",
-            levels.map(|(name, n, ink)| {
-                BreakdownItem::new(name, n as f64).prefix(ChartSwatch::new(ink).build(cx))
+            cx.text("dashboard.severity.title"),
+            levels.map(|(level, n, ink)| {
+                BreakdownItem::new(cx.text(severity_key(level)), n as f64)
+                    .prefix(ChartSwatch::new(ink).build(cx))
             }),
         )
         .sort(false)
@@ -223,7 +259,12 @@ fn severity_part(app: &App, cx: &Cx) -> El<App> {
         charts::kit("dashboard-severity", list)
     };
     let place = if empty { card } else { rows_card };
-    place(cx, "dashboard-severity-block", "Findings by severity", body)
+    place(
+        cx,
+        "dashboard-severity-block",
+        cx.text("dashboard.severity.title"),
+        body,
+    )
 }
 
 /// Opened and closed findings per week, with the open and overdue counts in the strip.
@@ -239,14 +280,20 @@ fn trend_part(app: &App, cx: &Cx, m: &RemediationMetrics) -> El<App> {
     };
     let chart = weft::kit::LineChart::new(
         "dashboard-remediation-trend:chart",
-        "Findings opened and closed per week",
+        cx.text("dashboard.trend.spoken"),
         [
-            weft::kit::LineSeries::new("Opened", m.weeks.iter().map(|w| w.opened as f64))
-                .color(t.colors.warning)
-                .bars(true),
-            weft::kit::LineSeries::new("Closed", m.weeks.iter().map(|w| w.closed as f64))
-                .color(t.colors.success)
-                .bars(true),
+            weft::kit::LineSeries::new(
+                cx.text("dashboard.trend.opened"),
+                m.weeks.iter().map(|w| w.opened as f64),
+            )
+            .color(t.colors.warning)
+            .bars(true),
+            weft::kit::LineSeries::new(
+                cx.text("dashboard.trend.closed"),
+                m.weeks.iter().map(|w| w.closed as f64),
+            )
+            .color(t.colors.success)
+            .bars(true),
         ],
     )
     .x_labels(m.weeks.iter().map(|w| week(w.start_ms)))
@@ -257,18 +304,24 @@ fn trend_part(app: &App, cx: &Cx, m: &RemediationMetrics) -> El<App> {
     .on_hover(|app: &mut App, _, i| app.dashboard.hover_weeks = i)
     .framed(false)
     .build(cx);
-    let open = role::label(t, format!("{} open", m.open))
-        .key("dashboard-remediation-open-count")
-        .color(t.colors.text_muted);
-    let overdue = role::label(t, format!("{} overdue", m.overdue))
-        .key("dashboard-remediation-overdue")
-        .color(if m.overdue > 0 {
-            t.colors.danger
-        } else {
-            t.colors.text_muted
-        });
+    let open = role::label(
+        t,
+        cx.format("dashboard.trend.open_count", &[("count", &m.open)]),
+    )
+    .key("dashboard-remediation-open-count")
+    .color(t.colors.text_muted);
+    let overdue = role::label(
+        t,
+        cx.format("dashboard.trend.overdue_count", &[("count", &m.overdue)]),
+    )
+    .key("dashboard-remediation-overdue")
+    .color(if m.overdue > 0 {
+        t.colors.danger
+    } else {
+        t.colors.text_muted
+    });
     ui::part("dashboard-remediation-trend-part")
-        .title(format!("Opened and closed, {} weeks", m.weeks.len()))
+        .title(cx.format("dashboard.trend.title", &[("count", &m.weeks.len())]))
         .actions([open, overdue])
         .body([row()
             .w_full()
@@ -287,10 +340,10 @@ fn mttr_part(cx: &Cx, m: &RemediationMetrics, width: f32) -> El<App> {
     let mut rows = vec![grid_head(
         t,
         [
-            ("Severity", sev_w, false),
+            (cx.text("dashboard.mttr.severity"), sev_w, false),
             ("SLA", sla_w, true),
             ("MTTR", mttr_w, true),
-            ("Fixed", fixed_w, true),
+            (cx.text("dashboard.mttr.fixed"), fixed_w, true),
         ],
     )];
     let slas = [
@@ -300,21 +353,30 @@ fn mttr_part(cx: &Cx, m: &RemediationMetrics, width: f32) -> El<App> {
         m.sla.low_days,
         m.sla.info_days,
     ];
-    for (i, label) in ["Critical", "High", "Medium", "Low", "Info"]
-        .iter()
+    for (i, level) in ["critical", "high", "medium", "low", "info"]
+        .into_iter()
         .enumerate()
     {
         let (mttr, fixed, late) = match m.mttr[i] {
             Some(x) => (
-                mttr_days(x),
+                mttr_days(cx.strings(), x),
                 x.fixed.to_string(),
                 x.mean_ms > i64::from(slas[i]) * DAY_MS,
             ),
-            None => ("None fixed".to_string(), "0".to_string(), false),
+            None => (
+                cx.text("dashboard.mttr.none").to_string(),
+                "0".to_string(),
+                false,
+            ),
         };
         let cells = [
-            role::label(t, *label).color(t.colors.text_body),
-            grid::data(&ink, format!("{} days", slas[i]), ink.muted).text_align(TextAlign::End),
+            role::label(t, cx.text(severity_key(level))).color(t.colors.text_body),
+            grid::data(
+                &ink,
+                cx.format("dashboard.mttr.days", &[("count", &slas[i])]),
+                ink.muted,
+            )
+            .text_align(TextAlign::End),
             grid::data(&ink, mttr, if late { t.colors.danger } else { ink.body })
                 .text_align(TextAlign::End),
             grid::data(&ink, fixed, ink.body).text_align(TextAlign::End),
@@ -331,11 +393,11 @@ fn mttr_part(cx: &Cx, m: &RemediationMetrics, width: f32) -> El<App> {
                     .enumerate()
                     .map(|(d, (inner, w))| grid::cell(&ink, d, w, Some(inner))),
             )
-            .key(format!("dashboard-mttr-{}", label.to_ascii_lowercase())),
+            .key(format!("dashboard-mttr-{level}")),
         );
     }
     ui::part("dashboard-remediation-mttr")
-        .title("Time to remediate")
+        .title(cx.text("dashboard.mttr.title"))
         .body(rows)
         .build(t)
 }
@@ -351,7 +413,7 @@ fn llm_part(app: &App, cx: &Cx, width: f32) -> El<App> {
         body.push(row().w_full().pad_xy(tk.inset, tk.block).child(nothing(
             cx,
             "dashboard-llm-empty",
-            "No LLM turns yet. An agent assessment records its model, tokens and cost here.",
+            cx.text("dashboard.llm.empty"),
         )));
     } else {
         let num_w = 104.0_f32.min((width / 6.0).max(64.0));
@@ -360,11 +422,11 @@ fn llm_part(app: &App, cx: &Cx, width: f32) -> El<App> {
         body.push(grid_head(
             t,
             [
-                ("Model", model_w, false),
-                ("Turns", num_w, true),
-                ("Input tokens", num_w, true),
-                ("Output tokens", num_w, true),
-                ("Cost", num_w, true),
+                (cx.text("dashboard.llm.model"), model_w, false),
+                (cx.text("dashboard.llm.turns"), num_w, true),
+                (cx.text("dashboard.llm.input"), num_w, true),
+                (cx.text("dashboard.llm.output"), num_w, true),
+                (cx.text("dashboard.cost"), num_w, true),
             ],
         ));
         for (idx, u) in a.provider_usage.iter().enumerate() {
@@ -401,17 +463,21 @@ fn llm_part(app: &App, cx: &Cx, width: f32) -> El<App> {
         .align(Align::Center)
         .child(role::label(
             t,
-            ui::count_label(a.command_audits_count, "command audit", "command audits"),
+            cx.plural(
+                "dashboard.llm.audits",
+                a.command_audits_count as f64,
+                &[("count", &a.command_audits_count)],
+            ),
         ))
         .child(ui::info(
             cx,
             "dashboard-audit-info",
-            "Every shell command an agent runs is parsed and risk-scored first. The Logs tab lists them.",
+            cx.text("dashboard.llm.audits_info"),
         ))
         .child(el().grow(1.0));
     body.push(audits);
     ui::part("dashboard-llm-block")
-        .title("LLM usage by model")
+        .title(cx.text("dashboard.llm.title"))
         .body(body)
         .build(t)
 }

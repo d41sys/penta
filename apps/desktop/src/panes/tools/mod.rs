@@ -48,7 +48,12 @@ pub enum ToolsTab {
 }
 
 impl ToolsTab {
-    const LABELS: [&'static str; 4] = ["Plugins", "Custom tools", "Remote MCP", "Practice labs"];
+    const KEYS: [&'static str; 4] = [
+        "tools.tab.plugins",
+        "tools.tab.custom",
+        "tools.tab.mcp",
+        "tools.tab.labs",
+    ];
 
     fn index(self) -> usize {
         match self {
@@ -297,7 +302,8 @@ pub fn opened(app: &mut App, _act: &mut Act) {
 
 fn refresh_all(app: &mut App) {
     let Some(host) = app.host.clone() else {
-        let loaded = registry::load_tools(resolve_registry_path().as_deref());
+        let loaded =
+            registry::load_tools(resolve_registry_path().as_deref(), &crate::i18n::words());
         app.tools.suites = loaded.suites;
         app.tools.catalog = loaded.tools;
         app.tools.registry_notes = loaded.notes;
@@ -307,6 +313,7 @@ fn refresh_all(app: &mut App) {
         return;
     };
 
+    let words = crate::i18n::words();
     app.spawn(
         async move {
             let lab_info = host
@@ -322,7 +329,7 @@ fn refresh_all(app: &mut App) {
                     suites,
                     tools: catalog,
                     notes,
-                } = registry::load_tools(resolve_registry_path().as_deref());
+                } = registry::load_tools(resolve_registry_path().as_deref(), &words);
                 let custom_tools = store.list_custom_tools().map_err(|e| e.to_string());
                 let mcp_servers = load_remote_mcp_servers(&store);
                 (
@@ -346,7 +353,8 @@ fn refresh_all(app: &mut App) {
                 match custom_tools {
                     Ok(list) => app.tools.custom_tools = list,
                     Err(err) => {
-                        app.toast(Tone::Danger, format!("Failed to load custom tools: {err}"));
+                        let words = app.format("tools.load.custom_failed", &[("error", &err)]);
+                        app.toast(Tone::Danger, words);
                     }
                 }
                 match mcp_servers {
@@ -393,7 +401,8 @@ fn refresh_all(app: &mut App) {
                 }
             }
             Err(err) => {
-                app.toast(Tone::Danger, format!("Failed to load Tools data: {err}"));
+                let words = app.format("tools.load.failed", &[("error", &err)]);
+                app.toast(Tone::Danger, words);
             }
         },
     );
@@ -431,7 +440,12 @@ fn refresh_lab_status(app: &mut App) {
 
 /// The header's sub-tabs (`panes::subtabs`).
 pub fn subtabs(app: &App) -> Vec<ui::SubTab> {
-    super::sections("tools-subtab", ToolsTab::LABELS, app.tools.tab.index())
+    let labels = ToolsTab::KEYS.map(|key| app.text(key));
+    super::sections(
+        "tools-subtab",
+        labels.iter().map(String::as_str),
+        app.tools.tab.index(),
+    )
 }
 
 /// The header's sub-tab at `index` was chosen.
@@ -448,7 +462,7 @@ pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     let refresh = |tools: ui::HeaderTools<App>| {
         tools.tool(
             "tools-refresh",
-            "Refresh",
+            cx.text("ui.refresh"),
             Builtin::Refresh,
             false,
             |app, _| refresh_all(app),
@@ -459,32 +473,36 @@ pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
         ToolsTab::CustomTools => tools
             .tool(
                 "tools-ct-new",
-                "New tool",
+                cx.text("tools.custom.new"),
                 Builtin::Plus,
                 false,
                 |app, _| app.tools.reset_custom_tool_editor(),
             )
             .tool(
                 "tools-ct-dryrun",
-                "Dry run",
+                cx.text("tools.custom.dry_run"),
                 Builtin::Eye,
                 false,
                 |app, _| custom::run_custom_tool_dry_run(app),
             )
             .tool(
                 "tools-ct-exec",
-                if st.ct_exec_busy {
-                    "Running…"
+                cx.text(if st.ct_exec_busy {
+                    "tools.custom.running"
                 } else {
-                    "Execute"
-                },
+                    "tools.custom.execute"
+                }),
                 Builtin::Play,
                 st.ct_exec_busy,
                 |app, _| custom::execute_custom_tool_action(app, None),
             )
-            .primary("tools-ct-save", "Save tool", None, false, |app, _| {
-                custom::save_custom_tool(app)
-            }),
+            .primary(
+                "tools-ct-save",
+                cx.text("tools.custom.save"),
+                None,
+                false,
+                |app, _| custom::save_custom_tool(app),
+            ),
         ToolsTab::RemoteMcp => {
             let tools = refresh(tools);
             // The add form carries its own "Add server", so the header offers it only while
@@ -494,7 +512,7 @@ pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
             } else {
                 tools.primary(
                     "tools-mcp-new",
-                    "Add server",
+                    cx.text("tools.mcp.add_server"),
                     Some(Builtin::Plus),
                     false,
                     |app, _| app.tools.mcp_adding = true,
@@ -506,11 +524,11 @@ pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
             if st.lab_running_url.is_some() {
                 tools.primary(
                     "tools-lab-stop",
-                    if st.lab_busy {
-                        "Stopping…"
+                    cx.text(if st.lab_busy {
+                        "tools.lab.stopping"
                     } else {
-                        "Stop lab"
-                    },
+                        "tools.lab.stop"
+                    }),
                     Some(Builtin::Stop),
                     st.lab_busy,
                     |app, _| labs::stop_lab_action(app),
@@ -518,11 +536,11 @@ pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
             } else {
                 tools.primary(
                     "tools-lab-start",
-                    if st.lab_busy {
-                        "Starting…"
+                    cx.text(if st.lab_busy {
+                        "tools.lab.starting"
                     } else {
-                        "Start lab"
-                    },
+                        "tools.lab.start"
+                    }),
                     Some(Builtin::Play),
                     st.lab_busy || app.host.is_none(),
                     |app, _| labs::start_lab_action(app),
@@ -549,10 +567,11 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
 }
 
 /// A policy decision in words and the colour it reads in.
-fn gate_words(t: &weft::Theme, decision: &PolicyDecision) -> (&'static str, weft::Color) {
+fn gate_words<'a>(cx: &'a Cx, decision: &PolicyDecision) -> (&'a str, weft::Color) {
+    let colors = &cx.theme().colors;
     match decision {
-        PolicyDecision::Allow => ("Allowed", t.colors.success),
-        PolicyDecision::RequireApproval { .. } => ("Needs approval", t.colors.warning),
-        PolicyDecision::Deny { .. } => ("Blocked", t.colors.danger),
+        PolicyDecision::Allow => (cx.text("tools.gate.allowed"), colors.success),
+        PolicyDecision::RequireApproval { .. } => (cx.text("tools.gate.ask"), colors.warning),
+        PolicyDecision::Deny { .. } => (cx.text("tools.gate.blocked"), colors.danger),
     }
 }

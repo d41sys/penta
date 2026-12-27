@@ -20,12 +20,19 @@ const TARGET_MIN_W: f32 = 180.0;
 const TARGET_MAX_W: f32 = 320.0;
 
 /// A send in the history select (`formatRepeaterHistoryEntry`).
-fn history_label(n: usize, sent: &Sent) -> String {
+fn history_label(cx: &Cx, n: usize, sent: &Sent) -> String {
     let outcome = match sent.hops.last() {
         Some(hop) => format!("HTTP {}", hop.status),
-        None => "failed".to_string(),
+        None => cx.text("repeater.history.failed").to_string(),
     };
-    format!("#{n} {outcome} at {}", ui::clock(sent.sent_at_ms))
+    cx.format(
+        "repeater.history.entry",
+        &[
+            ("number", &n),
+            ("outcome", &outcome),
+            ("time", &ui::clock(sent.sent_at_ms)),
+        ],
+    )
 }
 
 /// About how wide a select of `options` is.
@@ -54,14 +61,14 @@ pub(super) fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     let new = |bar: ui::HeaderTools<App>| {
         bar.tool(
             "repeater-new",
-            "New tab",
+            cx.text("repeater.new_tab"),
             Builtin::Plus,
             false,
             |s: &mut App, _| new_tab(s),
         )
         .tool(
             "repeater-from-curl",
-            "New tab from a curl command (bash, cmd or Firefox)",
+            cx.text("repeater.from_curl"),
             Builtin::SquareTerminal,
             false,
             |s: &mut App, _| s.repeater.curl = Some(String::new()),
@@ -80,7 +87,7 @@ pub(super) fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
         .sends
         .iter()
         .enumerate()
-        .map(|(i, sent)| history_label(i + 1, sent))
+        .map(|(i, sent)| history_label(cx, i + 1, sent))
         .collect();
 
     // The target is as wide as what it holds, between a floor and a ceiling.
@@ -91,7 +98,7 @@ pub(super) fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     let target = ui::field(
         cx,
         "repeater-target",
-        "Replay target URL",
+        cx.text("repeater.target.label"),
         tab.target.clone(),
     )
     .placeholder("https://example.com:8443")
@@ -100,7 +107,7 @@ pub(super) fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     .build(cx)
     .h(tk.chrome_h)
     .w(target_w)
-    .tooltip("Origin a request line with a path is sent to");
+    .tooltip(cx.text("repeater.target.tip"));
     bar = new(bar.control(target, target_w));
 
     if count > 0 {
@@ -112,14 +119,14 @@ pub(super) fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
         };
         let back = step_button(
             "repeater-back",
-            "Previous send",
+            cx.text("repeater.previous_send"),
             Builtin::ChevronLeft,
             can_back,
             -1,
         );
         let forward = step_button(
             "repeater-forward",
-            "Next send",
+            cx.text("repeater.next_send"),
             Builtin::ChevronRight,
             can_forward,
             1,
@@ -127,7 +134,7 @@ pub(super) fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
         bar = bar.control(back, tk.control_h);
         if !compact {
             let history_w = select_w(&tk, labels.iter().map(String::as_str));
-            let history = ui::select("repeater-history", "No sends yet")
+            let history = ui::select("repeater-history", cx.text("repeater.history.none"))
                 .options(labels.iter().cloned())
                 .selected(tab.cursor)
                 .open(open(Open::History))
@@ -142,18 +149,22 @@ pub(super) fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     }
 
     let settings_open = open(Open::Settings) || open(Open::Redirect);
-    let settings = ui::chrome_button(settings::KEY, "Request settings", Builtin::Settings)
-        .selected(settings_open)
-        .expanded(settings_open)
-        .on_press(move |s: &mut App, _| {
-            s.repeater.open = (!settings_open).then_some(Open::Settings);
-            if !settings_open {
-                refresh_session(s);
-            }
-        })
-        .build(cx)
-        .tooltip("Redirects, connection, Content-Length, race, probe, session cookies and macros")
-        .children(settings_open.then(|| settings::panel(app, tab, cx)));
+    let settings = ui::chrome_button(
+        settings::KEY,
+        cx.text("repeater.settings.title"),
+        Builtin::Settings,
+    )
+    .selected(settings_open)
+    .expanded(settings_open)
+    .on_press(move |s: &mut App, _| {
+        s.repeater.open = (!settings_open).then_some(Open::Settings);
+        if !settings_open {
+            refresh_session(s);
+        }
+    })
+    .build(cx)
+    .tooltip(cx.text("repeater.settings.tip"))
+    .children(settings_open.then(|| settings::panel(app, tab, cx)));
     bar = bar.control(settings, tk.control_h);
 
     if compact && count > 0 {
@@ -166,7 +177,7 @@ pub(super) fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
                     .on_press(move |s: &mut App, _| show_send(s, i))
             })
             .collect();
-        bar = bar.more(MenuOption::new("Sends").submenu(sends));
+        bar = bar.more(MenuOption::new(cx.text("repeater.sends")).submenu(sends));
     }
     let snippet_menu = SNIPPETS
         .iter()
@@ -179,43 +190,40 @@ pub(super) fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
         .collect();
     bar = bar
         .more(
-            MenuOption::new(format!(
-                "Copy as {}",
-                SNIPPETS[r.snippet.min(SNIPPETS.len() - 1)].1
+            MenuOption::new(cx.format(
+                "repeater.copy_as",
+                &[("language", &SNIPPETS[r.snippet.min(SNIPPETS.len() - 1)].1)],
             ))
             .icon(Builtin::Copy)
             .on_press(copy_code),
         )
-        .more(MenuOption::new("Code language").submenu(snippet_menu))
+        .more(MenuOption::new(cx.text("repeater.code_language")).submenu(snippet_menu))
         .more(
-            MenuOption::new(format!("Race {} copies", race_count(&r.race_count)))
-                .icon(Builtin::Play)
-                .disabled(busy)
-                .on_press(|s: &mut App, _| race(s)),
+            MenuOption::new(cx.format(
+                "repeater.race.copies",
+                &[("count", &race_count(&r.race_count))],
+            ))
+            .icon(Builtin::Play)
+            .disabled(busy)
+            .on_press(|s: &mut App, _| race(s)),
         );
     if sending {
-        bar.hint(
-            "repeater-cancel",
-            "Stop waiting for this request; hops already answered stay in History",
-        )
-        .primary(
-            "repeater-cancel",
-            "Cancel",
-            Some(Builtin::Stop),
-            false,
-            |s: &mut App, _| cancel(s),
-        )
+        bar.hint("repeater-cancel", cx.text("repeater.cancel_hint"))
+            .primary(
+                "repeater-cancel",
+                cx.text("ui.cancel"),
+                Some(Builtin::Stop),
+                false,
+                |s: &mut App, _| cancel(s),
+            )
     } else {
-        bar.hint(
-            "repeater-send",
-            "Send the request through the scope policy (⌘↵)",
-        )
-        .primary(
-            "repeater-send",
-            "Send",
-            Some(Builtin::Send),
-            busy || app.host.is_none(),
-            |s: &mut App, _| send(s),
-        )
+        bar.hint("repeater-send", cx.text("repeater.send_hint"))
+            .primary(
+                "repeater-send",
+                cx.text("repeater.send"),
+                Some(Builtin::Send),
+                busy || app.host.is_none(),
+                |s: &mut App, _| send(s),
+            )
     }
 }

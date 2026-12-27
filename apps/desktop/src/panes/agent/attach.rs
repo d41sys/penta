@@ -8,12 +8,12 @@ use domain::{
     BlobStore, FindingRecord, HeaderList, TrafficRecord, WorkspaceStore, is_credential_header,
 };
 use protect::ModelVisibleScrubber;
+use weft::Strings;
 use weft::kit::Tone;
 
 use super::autonomous::update_setup;
 use super::model::{Doc, DocKind, ago};
 use crate::App;
-use crate::host::now_ms;
 use crate::panes::notes::{list_confined_workspace_files, read_confined_workspace_file};
 
 /// The most of a file, a body or a script a document keeps.
@@ -36,7 +36,71 @@ pub enum Load<T> {
 pub struct Item {
     pub source: String,
     pub title: String,
-    pub detail: String,
+    pub detail: Detail,
+}
+
+/// The second line of a picker row, kept as data so it follows the window's language.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Detail {
+    /// Words that are not Penta's to translate: a file size, a playbook's summary.
+    Text(String),
+    /// A request in History; `status` is 0 when no response was recorded.
+    Request {
+        host: String,
+        status: u16,
+        at_ms: i64,
+    },
+    Finding {
+        severity: String,
+        status: String,
+    },
+}
+
+impl Detail {
+    pub fn words(&self, words: &Strings, now: i64) -> String {
+        match self {
+            Self::Text(text) => text.clone(),
+            Self::Request {
+                host,
+                status,
+                at_ms,
+            } => {
+                let ago = ago(words, *at_ms, now);
+                if *status > 0 {
+                    words.format(
+                        "agent.attach.request",
+                        &[("host", host), ("status", status), ("ago", &ago)],
+                    )
+                } else {
+                    words.format(
+                        "agent.attach.request_unanswered",
+                        &[("host", host), ("ago", &ago)],
+                    )
+                }
+            }
+            Self::Finding { severity, status } => {
+                format!("{}, {}", stored(words, severity), stored(words, status))
+            }
+        }
+    }
+}
+
+/// A finding's stored severity or state, which this row shows as it is saved.
+fn stored<'a>(words: &'a Strings, value: &'a str) -> &'a str {
+    let key = match value {
+        "critical" => "agent.finding.critical",
+        "high" => "agent.finding.high",
+        "medium" => "agent.finding.medium",
+        "low" => "agent.finding.low",
+        "info" => "agent.finding.info",
+        "new" => "agent.finding.new",
+        "triaged" => "agent.finding.triaged",
+        "verified" => "agent.finding.verified",
+        "fixed" => "agent.finding.fixed",
+        "rejected" => "agent.finding.rejected",
+        _ => return value,
+    };
+    words.get(key)
 }
 
 /// `text` with its secrets masked, then cut to fit: the other order can leave half a secret.
@@ -71,29 +135,24 @@ pub fn list_files(dir: &std::path::Path) -> Result<Vec<Item>, String> {
         .into_iter()
         .take(MAX_ROWS)
         .map(|f| Item {
-            detail: kib(f.bytes),
+            detail: Detail::Text(kib(f.bytes)),
             title: f.path.clone(),
             source: f.path,
         })
         .collect())
 }
 
-pub fn list_requests(store: &WorkspaceStore, now: i64) -> Result<Vec<Item>, String> {
+pub fn list_requests(store: &WorkspaceStore) -> Result<Vec<Item>, String> {
     Ok(store
         .list_traffic(MAX_ROWS)
         .map_err(|e| e.to_string())?
         .into_iter()
         .map(|r| Item {
             title: format!("{} {}", r.method, r.path),
-            detail: if r.status_code > 0 {
-                format!(
-                    "{}, status {}, {}",
-                    r.host,
-                    r.status_code,
-                    ago(r.timestamp_ms, now)
-                )
-            } else {
-                format!("{}, no response, {}", r.host, ago(r.timestamp_ms, now))
+            detail: Detail::Request {
+                host: r.host,
+                status: r.status_code,
+                at_ms: r.timestamp_ms,
             },
             source: format!("request:{}", r.id),
         })
@@ -108,7 +167,10 @@ pub fn list_findings(store: &WorkspaceStore) -> Result<Vec<Item>, String> {
         .take(MAX_ROWS)
         .map(|f| Item {
             title: f.title,
-            detail: format!("{}, {}", f.severity, f.status),
+            detail: Detail::Finding {
+                severity: f.severity,
+                status: f.status,
+            },
             source: format!("finding:{}", f.id),
         })
         .collect())
@@ -133,7 +195,7 @@ pub fn load(app: &mut App, kind: DocKind) {
         async move {
             tokio::task::spawn_blocking(move || match kind {
                 DocKind::File => list_files(&host.workspace_dir),
-                DocKind::Request => list_requests(&host.store, now_ms()),
+                DocKind::Request => list_requests(&host.store),
                 DocKind::Finding => list_findings(&host.store),
             })
             .await
@@ -320,7 +382,10 @@ pub fn set_attached(app: &mut App, kind: DocKind, source: String, on: bool) {
                     s.docs.push(doc);
                 }
             }),
-            Err(err) => app.toast(Tone::Danger, format!("{name} was not attached: {err}")),
+            Err(err) => {
+                let err = app.format("agent.attach.failed", &[("name", &name), ("error", &err)]);
+                app.toast(Tone::Danger, err);
+            }
         },
     );
 }

@@ -26,14 +26,14 @@ use crate::App;
 use crate::panes::{Pane, protocols};
 use ui::{self, Size};
 
-const TAB_LABELS: [&str; 7] = [
-    "Sessions",
-    "Results",
-    "Crash triage",
-    "Observer",
-    "Protocols",
-    "Firmware",
-    "Toolchain",
+const TAB_KEYS: [&str; 7] = [
+    "dynamic_re.tab.sessions",
+    "dynamic_re.tab.results",
+    "dynamic_re.tab.crashes",
+    "dynamic_re.tab.observer",
+    "dynamic_re.tab.protocols",
+    "dynamic_re.tab.firmware",
+    "dynamic_re.tab.toolchain",
 ];
 
 /// The least width that keeps a form row's label and a 208-wide control on one line, with the
@@ -114,7 +114,12 @@ pub fn opened(app: &mut App, act: &mut Act) {
 
 /// The header's sub-tabs (`panes::subtabs`).
 pub fn subtabs(app: &App) -> Vec<ui::SubTab> {
-    super::sections("dynamic-re-tabs", TAB_LABELS, app.dynamic_re.tab.index())
+    let labels = TAB_KEYS.map(|key| app.text(key));
+    super::sections(
+        "dynamic-re-tabs",
+        labels.iter().map(String::as_str),
+        app.dynamic_re.tab.index(),
+    )
 }
 
 /// The header's sub-tab at `index` was chosen.
@@ -138,7 +143,7 @@ pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
 fn place(app: &App, cx: &Cx, key: &'static str, span: (f32, f32)) -> ui::Split {
     ui::split(
         key,
-        "Resize the two sides",
+        cx.text("dynamic_re.resize"),
         &app.dynamic_re.splits.get(key),
         span,
     )

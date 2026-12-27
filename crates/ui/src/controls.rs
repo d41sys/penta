@@ -177,7 +177,7 @@ pub fn wrap_toggle<S: 'static>(
     on: bool,
     set: impl Fn(&mut S, &mut Act, bool) + 'static,
 ) -> El<S> {
-    icon_button(cx, key, "Wrap lines", wrap_icon())
+    icon_button(cx, key, cx.text("ui.wrap_lines"), wrap_icon())
         .selected(on)
         .on_press(move |s: &mut S, a| set(s, a, !on))
         .build(cx)
@@ -624,9 +624,6 @@ impl<S: 'static> Segmented<S> {
     }
 }
 
-/// The accessible name of a [`ButtonRow`]: a screen reader says it when it enters the group.
-pub const BUTTON_GROUP: &str = "Actions";
-
 /// A button of a [`ButtonRow`]: its kind, key, words, what else to chain on it, its tooltip.
 type Item<S> = (
     Kind,
@@ -713,7 +710,7 @@ impl<S: 'static> ButtonRow<S> {
         let row = row()
             .key(self.key)
             .role(Role::Group)
-            .label(BUTTON_GROUP)
+            .label(cx.text("ui.actions"))
             .gap(Tokens::of(cx.theme()).gap)
             .align(Align::Center);
         if self.end {
@@ -762,6 +759,7 @@ mod tests {
     fn widths(chosen: usize) -> Vec<f32> {
         CHOSEN.set(chosen);
         let mut rt = Runtime::new(Demo::default(), view, (600.0, 200.0), 1.0, false);
+        crate::testing::english(&mut rt);
         rt.set_fonts(crate::fonts());
         let (light, dark) = penta_pair(Look::default());
         rt.set_themes(light, dark);
@@ -790,6 +788,7 @@ mod tests {
     fn the_segmented_track_is_as_wide_as_its_segments_not_as_its_column() {
         CHOSEN.set(0);
         let mut rt = Runtime::new(Demo::default(), view, (600.0, 200.0), 1.0, false);
+        crate::testing::english(&mut rt);
         rt.set_fonts(crate::fonts());
         let (light, dark) = penta_pair(Look::default());
         rt.set_themes(light, dark);

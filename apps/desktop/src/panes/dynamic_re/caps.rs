@@ -3,6 +3,7 @@
 //! The table is fixed text; only the tool's presence is looked up, off the UI thread, through
 //! the finder every pane uses (`tools::find_on_path`).
 
+use weft::Cx;
 use weft::kit::Tone;
 
 use crate::panes::tools;
@@ -16,10 +17,11 @@ pub enum Need {
 }
 
 impl Need {
-    pub const fn label(self) -> &'static str {
+    /// The word for it; "Root" and "SIP" are names and stay as they are.
+    fn label<'a>(self, cx: &'a Cx) -> &'a str {
         match self {
             Self::Root => "Root",
-            Self::Entitlement => "Apple entitlement",
+            Self::Entitlement => cx.text("dynamic_re.need.entitlement"),
             Self::Sip => "SIP",
         }
     }
@@ -27,97 +29,99 @@ impl Need {
 
 pub struct Capability {
     pub id: &'static str,
+    /// The catalog key of its name.
     pub technique: &'static str,
     pub needs: &'static [Need],
     /// The program to find on PATH; `None` for a technique Penta has no command for.
     pub tool: Option<&'static str>,
+    /// The catalog key of what to expect of it.
     pub note: &'static str,
 }
 
 pub const CAPABILITIES: [Capability; 12] = [
     Capability {
         id: "lldb-launch",
-        technique: "lldb: launch a program",
+        technique: "dynamic_re.kind.lldb_launch",
         needs: &[],
         tool: Some("lldb"),
-        note: "Starts a program you name under the debugger. Works without root on your own and non-hardened builds; Apple's own programs refuse it.",
+        note: "dynamic_re.note.lldb_launch",
     },
     Capability {
         id: "lldb-attach",
-        technique: "lldb: attach to a process",
+        technique: "dynamic_re.kind.lldb_attach",
         needs: &[Need::Entitlement, Need::Sip],
         tool: Some("lldb"),
-        note: "The target has to allow it (get-task-allow, or no hardened runtime). A hardened program without it, and every Apple program with SIP on, cannot be attached.",
+        note: "dynamic_re.note.lldb_attach",
     },
     Capability {
         id: "frida-spawn",
-        technique: "frida: start or attach, load a script",
+        technique: "dynamic_re.cap.frida_spawn",
         needs: &[Need::Entitlement, Need::Sip],
         tool: Some("frida"),
-        note: "The same task-port rules as lldb: debuggable and non-hardened programs only.",
+        note: "dynamic_re.note.frida_spawn",
     },
     Capability {
         id: "frida-trace",
-        technique: "frida-trace: trace functions",
+        technique: "dynamic_re.kind.frida_trace",
         needs: &[Need::Entitlement, Need::Sip],
         tool: Some("frida-trace"),
-        note: "Hooks the functions you name in a program you may debug. Same limits as frida.",
+        note: "dynamic_re.note.frida_trace",
     },
     Capability {
         id: "dtruss",
-        technique: "dtruss: trace system calls",
+        technique: "dynamic_re.kind.dtruss",
         needs: &[Need::Root, Need::Sip],
         tool: Some("dtruss"),
-        note: "Runs under sudo. DTrace refuses Apple's protected programs while SIP is on.",
+        note: "dynamic_re.note.dtruss",
     },
     Capability {
         id: "dtrace",
-        technique: "dtrace: one probe",
+        technique: "dynamic_re.kind.dtrace",
         needs: &[Need::Root, Need::Sip],
         tool: Some("dtrace"),
-        note: "Runs under sudo. Same SIP limit as dtruss.",
+        note: "dynamic_re.note.dtrace",
     },
     Capability {
         id: "sample",
-        technique: "sample: profile a process",
+        technique: "dynamic_re.kind.sample",
         needs: &[],
         tool: Some("sample"),
-        note: "Works on your own processes without root. Hardened programs have not been tried.",
+        note: "dynamic_re.note.sample",
     },
     Capability {
         id: "fs-usage",
-        technique: "fs_usage: file system activity",
+        technique: "dynamic_re.kind.fs_usage",
         needs: &[Need::Root],
         tool: Some("fs_usage"),
-        note: "Runs under sudo; macOS refuses it otherwise.",
+        note: "dynamic_re.note.fs_usage",
     },
     Capability {
         id: "log-stream",
-        technique: "log stream: unified log",
+        technique: "dynamic_re.kind.log_stream",
         needs: &[],
         tool: Some("log"),
-        note: "Most entries are visible without root; some options need it.",
+        note: "dynamic_re.note.log_stream",
     },
     Capability {
         id: "dyld-insert",
-        technique: "Inject a library (DYLD_INSERT_LIBRARIES)",
+        technique: "dynamic_re.cap.dyld_insert",
         needs: &[Need::Entitlement, Need::Sip],
         tool: None,
-        note: "Not supported. macOS ignores it for hardened programs without allow-dyld-environment-variables and for Apple programs.",
+        note: "dynamic_re.note.dyld_insert",
     },
     Capability {
         id: "endpoint-security",
-        technique: "Watch every process (Endpoint Security)",
+        technique: "dynamic_re.cap.endpoint_security",
         needs: &[Need::Entitlement, Need::Root],
         tool: None,
-        note: "Not supported. It needs an entitlement only Apple grants and a root system extension.",
+        note: "dynamic_re.note.endpoint_security",
     },
     Capability {
         id: "hook-protected",
-        technique: "Hook Apple or hardened apps",
+        technique: "dynamic_re.cap.hook_protected",
         needs: &[Need::Entitlement, Need::Sip],
         tool: None,
-        note: "Not supported. SIP and the hardened runtime refuse it unless you turn them off, which Penta does not ask for.",
+        note: "dynamic_re.note.hook_protected",
     },
 ];
 
@@ -134,11 +138,11 @@ pub const TOOLS: [&str; 8] = [
 ];
 
 /// How to get a tool that is not on PATH.
-pub fn install_hint(bin: &str) -> &'static str {
+pub fn install_hint<'a>(cx: &'a Cx, bin: &str) -> &'a str {
     match bin {
-        "lldb" => "Install the Xcode command line tools: xcode-select --install",
-        "frida" | "frida-trace" => "Install Frida's tools: pip install frida-tools",
-        _ => "It comes with macOS.",
+        "lldb" => cx.text("dynamic_re.install.xcode"),
+        "frida" | "frida-trace" => cx.text("dynamic_re.install.frida"),
+        _ => cx.text("dynamic_re.install.macos"),
     }
 }
 
@@ -183,14 +187,24 @@ pub fn status(cap: &Capability, installed: &Installed) -> (&'static str, Tone) {
     }
 }
 
+/// The catalog key of the word [`status`] gives.
+pub fn status_key(words: &str) -> &'static str {
+    match words {
+        "Not supported" => "dynamic_re.status.unsupported",
+        "Checking" => "dynamic_re.status.checking",
+        "Installed" => "dynamic_re.status.installed",
+        _ => "dynamic_re.status.missing",
+    }
+}
+
 /// The needs of a row as one line.
-pub fn needs(cap: &Capability) -> String {
+pub fn needs(cx: &Cx, cap: &Capability) -> String {
     if cap.needs.is_empty() {
-        "Nothing extra".to_string()
+        cx.text("dynamic_re.need.none").to_string()
     } else {
         cap.needs
             .iter()
-            .map(|n| n.label())
+            .map(|n| n.label(cx))
             .collect::<Vec<_>>()
             .join(", ")
     }

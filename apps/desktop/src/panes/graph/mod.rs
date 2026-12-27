@@ -28,7 +28,7 @@ use agent::ScanIngestionReport;
 use domain::{AssetNode, ExplorationNode, GraphSnapshot, HypothesisRecord, SearchableAsset};
 use proxy::ImportedApiEndpoint;
 use weft::kit::{ContextMenu, ContextMenuModel};
-use weft::{Act, Cx, El, KeyEvent, Path, col, el};
+use weft::{Act, Cx, El, KeyEvent, Path, Strings, col, el};
 
 use crate::App;
 use crate::host::now_ms;
@@ -528,11 +528,12 @@ fn landed(app: &mut App, tab: GraphTab, key: u64, built: Result<Scene, String>) 
 
 // ---- Helpers -----------------------------------------------------------------------------
 
-/// "12 nodes", or "60 of 75 nodes" when the canvas draws fewer than there are.
-fn drawn_count(drawn: usize, total: usize, noun: &str) -> String {
-    let all = ui::count_label(total, noun, &format!("{noun}s"));
+/// "12 nodes", or "60 of 75 nodes" when the canvas draws fewer than there are. `noun` is the
+/// catalog key of a counted word.
+fn drawn_count(words: &Strings, drawn: usize, total: usize, noun: &str) -> String {
+    let all = words.plural(noun, total as f64, &[("count", &total)]);
     if drawn < total {
-        format!("{drawn} of {all}")
+        words.format("graph.count.of", &[("drawn", &drawn), ("all", &all)])
     } else {
         all
     }
@@ -557,9 +558,10 @@ fn marker(t: &weft::Theme, g: &Group) -> El<App> {
 
 /// The header's sub-tabs (`panes::subtabs`).
 pub fn subtabs(app: &App) -> Vec<ui::SubTab> {
+    let labels = GraphTab::ALL.map(|tab| app.text(tab.key()));
     super::sections(
         "graph-tabs",
-        GraphTab::ALL.map(GraphTab::label),
+        labels.iter().map(String::as_str),
         GraphTab::ALL
             .iter()
             .position(|&x| x == app.graph.tab)
@@ -583,7 +585,7 @@ pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
         GraphTab::AssetGraph | GraphTab::ExplorationGraph => graphs::header_tools(app, cx),
         GraphTab::Hypotheses | GraphTab::Ingest => ui::header_tools("graph-toolbar").tool(
             "graph-refresh",
-            "Refresh",
+            cx.text("ui.refresh"),
             weft::Builtin::Refresh,
             app.graph.loading,
             |app: &mut App, _| refresh(app),

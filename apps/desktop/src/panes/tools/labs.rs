@@ -36,7 +36,7 @@ fn scope_for_lab_start(
 
 pub(super) fn start_lab_action(app: &mut App) {
     let Some(host) = app.host.clone() else {
-        app.toast(Tone::Danger, "Workspace is not open.");
+        app.toast(Tone::Danger, app.text("tools.no_workspace"));
         return;
     };
     if app.tools.lab_busy {
@@ -104,13 +104,12 @@ pub(super) fn start_lab_action(app: &mut App) {
                     app.tools.lab_running_url = Some(base_url.clone());
                     app.tools.lab_scope_host = Some(scope_host);
                     app.tools.lab_vault_seeded = true;
-                    app.toast(
-                        Tone::Success,
-                        format!("Practice Lab running at {base_url}. Scope & vault roles updated."),
-                    );
+                    let words = app.format("tools.lab.started", &[("url", &base_url)]);
+                    app.toast(Tone::Success, words);
                 }
                 Err(err) => {
-                    app.toast(Tone::Danger, format!("Failed to start Practice Lab: {err}"));
+                    let words = app.format("tools.lab.start_failed", &[("error", &err)]);
+                    app.toast(Tone::Danger, words);
                 }
             }
         },
@@ -125,6 +124,7 @@ pub(super) fn stop_lab_action(app: &mut App) {
         return;
     }
     app.tools.lab_busy = true;
+    let words = crate::i18n::words();
     app.spawn(
         async move {
             let prev = host.active_lab.lock().await.take();
@@ -145,7 +145,12 @@ pub(super) fn stop_lab_action(app: &mut App) {
                 )
                 .await
                 .map(|_| ())
-                .map_err(|e| format!("{stopped_host} is still in Scope: {e}"))?;
+                .map_err(|e| {
+                    words.format(
+                        "tools.lab.still_scoped",
+                        &[("host", &stopped_host), ("error", &e)],
+                    )
+                })?;
             }
             Ok::<(), String>(())
         },
@@ -154,11 +159,11 @@ pub(super) fn stop_lab_action(app: &mut App) {
             app.tools.lab_running_url = None;
             app.tools.lab_scope_host = None;
             match res {
-                Ok(()) => app.toast(Tone::Neutral, "Practice Lab stopped."),
-                Err(err) => app.toast(
-                    Tone::Danger,
-                    format!("Practice Lab stopped, but Scope was not updated: {err}"),
-                ),
+                Ok(()) => app.toast(Tone::Neutral, app.text("tools.lab.stopped")),
+                Err(err) => {
+                    let words = app.format("tools.lab.stopped_scope", &[("error", &err)]);
+                    app.toast(Tone::Danger, words);
+                }
             }
         },
     );
@@ -171,7 +176,7 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
     let body_h = crate::shell::pane_body_size(app, cx, Pane::Tools).map_or(0.0, |(_, h)| h);
     let split = ui::master_detail(
         "tools-labs-split",
-        "Drag to resize",
+        cx.text("tools.resize"),
         &st.splits.get("tools-labs-split"),
         (width, body_h),
     );
@@ -191,7 +196,12 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
         .key("tools-labs-list")
         .w_full()
         .h_full()
-        .child(ui::rail_list(cx, "tools-labs-table", "Practice labs", rows));
+        .child(ui::rail_list(
+            cx,
+            "tools-labs-table",
+            cx.text("tools.tab.labs"),
+            rows,
+        ));
     let detail = detail(app, cx, chosen, layout.second.0).grow(1.0).h(0.0);
     split
         .build(cx, rail, detail, |s| s.tools.splits.at("tools-labs-split"))
@@ -218,48 +228,61 @@ fn status_row(app: &App, cx: &Cx) -> El<App> {
             .child(
                 role::body(
                     t,
-                    if st.lab_busy {
-                        "Starting…"
+                    cx.text(if st.lab_busy {
+                        "tools.lab.starting"
                     } else {
-                        "Not running."
-                    },
+                        "tools.lab.not_running"
+                    }),
                 )
                 .color(t.colors.text_muted),
             )
             .child(ui::info(
                 cx,
                 "tools-lab-status-help",
-                "Start binds a vulnerable target to 127.0.0.1, adds it to scope and seeds two vault roles.",
+                cx.text("tools.lab.start_help"),
             ));
     };
     let (url_copy, url_open) = (url.clone(), url.clone());
     let scope = st.lab_scope_host.as_deref().unwrap_or("127.0.0.1");
-    let vault = if st.lab_vault_seeded {
-        " Vault roles user_a (alice) and user_b (bob) are seeded."
-    } else {
-        ""
-    };
+    let running = cx.format(
+        if st.lab_vault_seeded {
+            "tools.lab.running_seeded"
+        } else {
+            "tools.lab.running"
+        },
+        &[("url", url), ("scope", &scope)],
+    );
     line.child(
-        role::body(t, format!("Running at {url}, scope host {scope}.{vault}"))
+        role::body(t, running)
             .color(t.colors.success)
             .min_w(0.0)
             .grow(1.0)
             .tooltip(url.clone()),
     )
     .child(
-        ui::icon_button(cx, "tools-lab-copy-url", "Copy URL", Builtin::Copy)
-            .on_press(move |app: &mut App, act| {
-                act.copy(url_copy.clone());
-                app.toast(Tone::Neutral, "Copied the practice lab URL.");
-            })
-            .build(cx)
-            .tooltip("Copy URL"),
+        ui::icon_button(
+            cx,
+            "tools-lab-copy-url",
+            cx.text("tools.lab.copy_url"),
+            Builtin::Copy,
+        )
+        .on_press(move |app: &mut App, act| {
+            act.copy(url_copy.clone());
+            app.toast(Tone::Neutral, app.text("tools.lab.copied_url"));
+        })
+        .build(cx)
+        .tooltip(cx.text("tools.lab.copy_url")),
     )
     .child(
-        ui::icon_button(cx, "tools-lab-open-url", "Open URL", Builtin::ExternalLink)
-            .on_press(move |_app, act| act.open_url(url_open.clone()))
-            .build(cx)
-            .tooltip("Open in browser"),
+        ui::icon_button(
+            cx,
+            "tools-lab-open-url",
+            cx.text("tools.lab.open_url"),
+            Builtin::ExternalLink,
+        )
+        .on_press(move |_app, act| act.open_url(url_open.clone()))
+        .build(cx)
+        .tooltip(cx.text("tools.lab.open_browser")),
     )
 }
 
@@ -268,7 +291,13 @@ fn detail(app: &App, cx: &Cx, chosen: usize, width: f32) -> El<App> {
     let tk = Tokens::of(t);
     let st = &app.tools;
     let Some(lab) = STARTER_LABS.get(chosen) else {
-        return ui::empty_state(cx, "tools-labs-empty", "No practice labs", None, None);
+        return ui::empty_state(
+            cx,
+            "tools-labs-empty",
+            cx.text("tools.lab.none"),
+            None,
+            None,
+        );
     };
     let inner = (width - 2.0 * tk.inset).min(form::COLUMN_W) - 2.0 * tk.inset;
     let full = st
@@ -296,13 +325,13 @@ fn detail(app: &App, cx: &Cx, chosen: usize, width: f32) -> El<App> {
             ui::button(
                 cx,
                 &format!("tools-lab-copy-{}", lab.id),
-                "Copy URL",
+                cx.text("tools.lab.copy_url"),
                 Kind::Ghost,
             )
             .disabled(full.is_none())
             .on_press(move |app: &mut App, act| {
                 act.copy(copy_ep.clone());
-                app.toast(Tone::Neutral, "Copied the lab endpoint URL.");
+                app.toast(Tone::Neutral, app.text("tools.lab.copied_endpoint"));
             })
             .build(cx),
         )
@@ -310,7 +339,7 @@ fn detail(app: &App, cx: &Cx, chosen: usize, width: f32) -> El<App> {
             ui::button(
                 cx,
                 &format!("tools-lab-open-{}", lab.id),
-                "Open",
+                cx.text("ui.open"),
                 Kind::Ghost,
             )
             .on_press(move |_, act| act.open_url(u.clone()))
@@ -320,7 +349,7 @@ fn detail(app: &App, cx: &Cx, chosen: usize, width: f32) -> El<App> {
             ui::button(
                 cx,
                 &format!("tools-lab-curl-{}", lab.id),
-                "Paste curl",
+                cx.text("tools.lab.paste_curl"),
                 Kind::Quiet,
             )
             .disabled(full.is_none())
@@ -333,7 +362,7 @@ fn detail(app: &App, cx: &Cx, chosen: usize, width: f32) -> El<App> {
             form::field(
                 cx,
                 "tools-lab-class",
-                "Class",
+                cx.text("tools.lab.class"),
                 role::body(t, lab.vuln_class)
                     .max_lines(2)
                     .min_w(0.0)
@@ -345,7 +374,7 @@ fn detail(app: &App, cx: &Cx, chosen: usize, width: f32) -> El<App> {
             form::field(
                 cx,
                 "tools-lab-level",
-                "Level",
+                cx.text("tools.lab.level"),
                 role::body(t, ui::text::capitalize(lab.difficulty)),
             ),
         ),
@@ -354,11 +383,11 @@ fn detail(app: &App, cx: &Cx, chosen: usize, width: f32) -> El<App> {
             form::field(
                 cx,
                 "tools-lab-endpoint",
-                if full.is_some() {
-                    "Endpoint"
+                cx.text(if full.is_some() {
+                    "tools.lab.endpoint"
                 } else {
-                    "Endpoint (start the lab to get its port)"
-                },
+                    "tools.lab.endpoint_no_port"
+                }),
                 role::data(t, shown.clone())
                     .max_lines(2)
                     .min_w(0.0)
@@ -380,7 +409,7 @@ fn detail(app: &App, cx: &Cx, chosen: usize, width: f32) -> El<App> {
         .child(form::group(
             cx,
             "tools-lab-facts",
-            "Lab",
+            cx.text("tools.lab.group"),
             None,
             [
                 role::body(t, lab.goal)
@@ -392,7 +421,7 @@ fn detail(app: &App, cx: &Cx, chosen: usize, width: f32) -> El<App> {
         .child(form::group(
             cx,
             "tools-lab-try",
-            "Try it",
+            cx.text("tools.lab.try"),
             None,
             [
                 ui::code_view("tools-lab-curl-view", curl, version)

@@ -8,6 +8,7 @@ use weft::{Act, Align, Color, Cx, El, KeyEvent, ScrollState, col, el, list, row}
 
 use super::IssueRow;
 use super::model::{SEVERITIES, lane_bucket, severity_bucket};
+use super::words::{lane_key, severity_key};
 use crate::App;
 use ui::listing as table;
 use ui::{self, Held, Tokens, grid, space, text as role};
@@ -23,10 +24,10 @@ pub(super) enum GroupBy {
 impl GroupBy {
     pub(super) const ALL: [GroupBy; 2] = [GroupBy::Severity, GroupBy::State];
 
-    pub(super) fn label(self) -> &'static str {
+    pub(super) fn key(self) -> &'static str {
         match self {
-            GroupBy::Severity => "Severity",
-            GroupBy::State => "State",
+            GroupBy::Severity => "findings.field.severity",
+            GroupBy::State => "findings.field.state",
         }
     }
 
@@ -37,10 +38,10 @@ impl GroupBy {
         }
     }
 
-    fn heading(self, bucket: usize) -> &'static str {
+    fn heading_key(self, bucket: usize) -> &'static str {
         match self {
-            GroupBy::Severity => SEVERITIES[bucket],
-            GroupBy::State => FindingLane::ALL[bucket].label(),
+            GroupBy::Severity => severity_key(SEVERITIES[bucket]),
+            GroupBy::State => lane_key(FindingLane::ALL[bucket]),
         }
     }
 
@@ -100,7 +101,8 @@ pub(super) struct Rail {
     pub key: &'static str,
     /// What a row's key starts with; the finding's id follows.
     pub row_key: &'static str,
-    pub label: &'static str,
+    /// The list's spoken name, in the window's language.
+    pub label: String,
     pub listing: Rc<Held<Listing>>,
     pub row: RowFn,
     pub chosen: Option<String>,
@@ -147,7 +149,7 @@ pub(super) fn view(cx: &Cx, rail: Rail) -> El<App> {
             _ => format!("{key}:{}", held.id(i).unwrap_or_default()),
         },
         move |app: &App, cx: &Cx, i| match rows.rows.get(i) {
-            Some(&Item::Group(by, bucket, n)) => group_head(cx, by.heading(bucket), n),
+            Some(&Item::Group(by, bucket, n)) => group_head(cx, cx.text(by.heading_key(bucket)), n),
             Some(&Item::Issue(at)) => app
                 .findings
                 .issues

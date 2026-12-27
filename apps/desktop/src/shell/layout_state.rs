@@ -38,7 +38,7 @@ impl LayoutRuntime {
     pub fn save_preset(&mut self, mut snapshot: LayoutSnapshot) -> Result<(), String> {
         let trimmed = snapshot.name.trim().to_string();
         if trimmed.is_empty() {
-            return Err("Preset name cannot be empty.".to_string());
+            return Err(crate::i18n::text("shell.layout.preset_name_empty"));
         }
         snapshot.name = trimmed;
         let entry = snapshot;
@@ -51,8 +51,9 @@ impl LayoutRuntime {
             return Ok(());
         }
         if self.presets.len() >= MAX_LAYOUT_PRESETS {
-            return Err(format!(
-                "At most {MAX_LAYOUT_PRESETS} layout presets may be saved."
+            return Err(crate::i18n::format(
+                "shell.layout.too_many_presets",
+                &[("max", &MAX_LAYOUT_PRESETS)],
             ));
         }
         self.presets.push(entry);
