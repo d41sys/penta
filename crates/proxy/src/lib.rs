@@ -74,7 +74,7 @@ pub mod ws_workbench;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, LazyLock, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -95,7 +95,7 @@ use serde_json::json;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::oneshot;
+use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
 
 use relay::{ProxyBody, full};
@@ -401,7 +401,7 @@ impl ProxyStartOptions {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct ProxyState {
     config: ProxyConfig,
     policy: Arc<RwLock<Arc<ScopePolicy>>>,
@@ -409,7 +409,7 @@ struct ProxyState {
     store: WorkspaceStore,
     blobs: BlobStore,
     bus: EventBus,
-    ca: WorkspaceCa,
+    ca: Arc<WorkspaceCa>,
     rewrite: RewriteEngine,
     intercept: InterceptController,
     ws: WsInterceptController,
@@ -420,9 +420,34 @@ struct ProxyState {
     /// The port the listener is bound to, recorded with each exchange.
     listen_port: u16,
     tls_refusals: Arc<tls_refusals::TlsRefusals>,
+    /// Whether the connections come from Penta's own browser crawl: recorded as its traffic and
+    /// never held at Intercept.
+    from_crawler: bool,
+    crawl_ports: CrawlPorts,
 }
 
+/// The loopback ports now open for browser crawls.
+type CrawlPorts = Arc<RwLock<std::collections::BTreeSet<u16>>>;
+
 impl ProxyState {
+    /// Refuses a route into a crawl port: relayed there, any client would pass for the crawler
+    /// and get round Intercept.
+    fn check_not_crawl_port(&self, route: &Route) -> Result<(), String> {
+        let ports = self
+            .crawl_ports
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let own = route.addrs().iter().find(|addr| {
+            let ip = addr.ip().to_canonical();
+            (ip.is_loopback() || ip.is_unspecified()) && ports.contains(&addr.port())
+        });
+        own.map_or(Ok(()), |addr| {
+            Err(format!(
+                "{addr} is a port Penta opened for its browser crawl"
+            ))
+        })
+    }
+
     fn scope_snapshot(&self) -> Arc<ScopePolicy> {
         Arc::clone(
             &self
@@ -466,7 +491,30 @@ pub struct RunningProxy {
     policy: Arc<RwLock<Arc<ScopePolicy>>>,
     upstream: Arc<RwLock<Arc<Upstream>>>,
     tls_refusals: Arc<tls_refusals::TlsRefusals>,
-    shutdown_tx: Option<oneshot::Sender<()>>,
+    state: Arc<ProxyState>,
+    /// Every listener of this proxy stops when it is dropped.
+    running: watch::Sender<()>,
+}
+
+/// A loopback port of a running proxy for Penta's own browser crawl: what arrives there is
+/// recorded as crawler traffic and never held at Intercept. The port tells the crawler apart, so
+/// the proxy needs no mark on its requests, which a server could see. It closes when this is
+/// dropped.
+#[derive(Debug)]
+pub struct CrawlerListener {
+    pub addr: SocketAddr,
+    accepting: tokio::task::JoinHandle<()>,
+    ports: CrawlPorts,
+}
+
+impl Drop for CrawlerListener {
+    fn drop(&mut self) {
+        self.accepting.abort();
+        self.ports
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.addr.port());
+    }
 }
 
 impl RunningProxy {
@@ -529,12 +577,36 @@ impl RunningProxy {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(pipeline);
     }
 
-    pub fn shutdown(mut self) {
+    /// Open a port for one browser crawl. It also closes when this proxy stops.
+    ///
+    /// # Errors
+    /// No loopback port could be opened.
+    pub async fn crawler_listener(&self) -> std::io::Result<CrawlerListener> {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+        let addr = listener.local_addr()?;
+        let ports = Arc::clone(&self.state.crawl_ports);
+        ports
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(addr.port());
+        let state = ProxyState {
+            from_crawler: true,
+            ..(*self.state).clone()
+        };
+        Ok(CrawlerListener {
+            addr,
+            ports,
+            accepting: tokio::spawn(accept_connections(
+                listener,
+                Arc::new(state),
+                self.running.subscribe(),
+            )),
+        })
+    }
+
+    pub fn shutdown(self) {
         self.intercept.set_enabled(false);
         self.ws.disable();
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
-        }
     }
 }
 
@@ -672,7 +744,7 @@ pub async fn start_proxy_with_options(
         store,
         blobs,
         bus,
-        ca,
+        ca: Arc::new(ca),
         rewrite: rewrite.clone(),
         intercept: intercept.clone(),
         ws: ws.clone(),
@@ -682,20 +754,12 @@ pub async fn start_proxy_with_options(
         upstream: Arc::clone(&upstream),
         listen_port: addr.port(),
         tls_refusals: Arc::clone(&tls_refusals),
+        from_crawler: false,
+        crawl_ports: CrawlPorts::default(),
     });
 
-    let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
-    tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = &mut shutdown_rx => break,
-                accepted = listener.accept() => {
-                    let Ok((stream, peer)) = accepted else { continue; };
-                    tokio::spawn(serve_listener_connection(stream, peer, Arc::clone(&state)));
-                }
-            }
-        }
-    });
+    let (running, stopped) = watch::channel(());
+    tokio::spawn(accept_connections(listener, Arc::clone(&state), stopped));
 
     Ok(RunningProxy {
         addr,
@@ -708,8 +772,34 @@ pub async fn start_proxy_with_options(
         policy,
         upstream,
         tls_refusals,
-        shutdown_tx: Some(shutdown_tx),
+        state,
+        running,
     })
+}
+
+pub(crate) const fn traffic_tool(from_crawler: bool) -> TrafficTool {
+    if from_crawler {
+        TrafficTool::Crawler
+    } else {
+        TrafficTool::Proxy
+    }
+}
+
+/// Serve the connections of `listener` until the proxy that holds the sender of `stopped` is gone.
+async fn accept_connections(
+    listener: TcpListener,
+    state: Arc<ProxyState>,
+    mut stopped: watch::Receiver<()>,
+) {
+    loop {
+        tokio::select! {
+            _ = stopped.changed() => break,
+            accepted = listener.accept() => {
+                let Ok((stream, peer)) = accepted else { continue; };
+                tokio::spawn(serve_listener_connection(stream, peer, Arc::clone(&state)));
+            }
+        }
+    }
 }
 
 /// TLS record content type `handshake`: the first byte a TLS client sends.
@@ -955,13 +1045,6 @@ async fn forward_http_exchange(
     let initial_policy = state.scope_snapshot();
     let pipeline = state.pipeline_snapshot();
     let pipeline_judged = Arc::clone(&pipeline);
-    // Taken off the request itself: pass-through and WebSocket send its headers on.
-    let from_crawler = req
-        .headers()
-        .get_all(CRAWLER_TOOL_HEADER)
-        .iter()
-        .any(|v| v == CRAWLER_TOKEN.as_str());
-    req.headers_mut().remove(CRAWLER_TOOL_HEADER);
     let mut req_headers = capture_headers(req.headers());
     asked_host::name_authority(&mut req_headers, req.uri(), &host, port);
     let asked_hosts = |headers: &HeaderList| {
@@ -1028,6 +1111,9 @@ async fn forward_http_exchange(
         Ok(route) => route,
         Err(err) => return denied_response(&err.to_string()),
     };
+    if let Err(reason) = state.check_not_crawl_port(&route) {
+        return denied_response(&reason);
+    }
 
     let is_ws_upgrade = req
         .headers()
@@ -1084,11 +1170,7 @@ async fn forward_http_exchange(
                         headers: &req_headers,
                         body: &[],
                         body_omitted: Some("request body not stored: over the size limit"),
-                        tool: if from_crawler {
-                            TrafficTool::Crawler
-                        } else {
-                            TrafficTool::Proxy
-                        },
+                        tool: traffic_tool(state.from_crawler),
                         http_version: in_flight::version_label(parts.version),
                     },
                 );
@@ -1190,7 +1272,7 @@ async fn forward_http_exchange(
         Ok(asked) => asked,
         Err(refusal) => return refusal,
     };
-    let never_held = from_crawler || passes_through(&asked, &initial_policy);
+    let never_held = state.from_crawler || passes_through(&asked, &initial_policy);
     let rewrite_in_scope = rewrite_in_scope
         && asked.all_urls(scheme_str, &path_and_query, |url| {
             initial_policy.url_in_declared_scope(url)
@@ -1205,11 +1287,6 @@ async fn forward_http_exchange(
     // Host-level scope already let this request through; path/protocol rules decide whether
     // it is recorded when out-of-scope traffic is passed through unrecorded.
     let record_this = !state.passthrough_out_of_scope || url_in_scope;
-    let traffic_tool = if from_crawler {
-        TrafficTool::Crawler
-    } else {
-        TrafficTool::Proxy
-    };
     let client_http_version = in_flight::version_label(parts.version);
     // The body here is already out of its chunks: the row says how it is framed now.
     let reframed = req_headers.contains("transfer-encoding").then(|| {
@@ -1228,7 +1305,7 @@ async fn forward_http_exchange(
                 headers: reframed.as_ref().unwrap_or(&req_headers),
                 body: &req_bytes,
                 body_omitted: None,
-                tool: traffic_tool,
+                tool: traffic_tool(state.from_crawler),
                 http_version: client_http_version,
             },
         )
@@ -1444,6 +1521,10 @@ async fn forward_http_exchange(
         .filter(|a| replay::names_host(a.as_str(), &host, port))
         .map_or_else(|| host_port.clone(), |a| a.as_str().to_string());
     let wire_req_bytes = Bytes::from(wire_req_bytes);
+    // Again: a crawl may have opened its port while this request waited.
+    if let Err(reason) = state.check_not_crawl_port(&route) {
+        return denied_response(&reason);
+    }
     // Everything above ran for this request whether or not a connection is reused.
     let target = pool::Target {
         route: &route,
@@ -1642,7 +1723,7 @@ async fn forward_http_exchange(
             request_headers: req_headers,
             request_body: Bytes::from(req_bytes),
             response_headers: resp_headers,
-            tool: traffic_tool,
+            tool: traffic_tool(state.from_crawler),
             http_version,
             edited,
             remote_ip,
@@ -1835,7 +1916,7 @@ async fn forward_http_exchange(
             request_headers: req_headers,
             request_body: Bytes::from(req_bytes),
             response_headers: resp_headers,
-            tool: traffic_tool,
+            tool: traffic_tool(state.from_crawler),
             http_version,
             edited,
             remote_ip,
@@ -2016,7 +2097,7 @@ async fn forward_http_exchange(
         request_headers: req_headers,
         request_body: Bytes::from(req_bytes),
         response_headers: resp_headers,
-        tool: traffic_tool,
+        tool: traffic_tool(state.from_crawler),
         http_version,
         edited,
         remote_ip,
@@ -2156,7 +2237,7 @@ where
                 headers: &req_headers,
                 body: &[],
                 body_omitted: None,
-                tool: TrafficTool::Proxy,
+                tool: traffic_tool(state.from_crawler),
                 http_version: "HTTP/1.1",
             },
         )
@@ -2241,7 +2322,7 @@ where
             request_headers_json: req_headers.to_json(),
             response_headers_json: resp_headers.to_json(),
             scheme,
-            tool: TrafficTool::Proxy,
+            tool: traffic_tool(state.from_crawler),
             http_version: "HTTP/1.1".to_string(),
             state: TrafficState::Complete,
             state_reason: String::new(),
@@ -2291,6 +2372,7 @@ where
             request_headers_json: req_headers.to_json(),
             record: record_this,
             in_scope,
+            from_crawler: state.from_crawler,
         };
         tokio::spawn(async move {
             let Ok(upgraded) = on_upgrade.await else {
@@ -2501,6 +2583,9 @@ async fn connect_passthrough(
         dial::RouteError::Target(err) => Refusal::Denied(err.to_string()),
         dial::RouteError::Refused(reason) => Refusal::Denied(reason),
     })?;
+    state
+        .check_not_crawl_port(&route)
+        .map_err(Refusal::Denied)?;
     route.connect(true).await.map_err(|err| {
         Refusal::Failed(
             StatusCode::BAD_GATEWAY,
@@ -2635,20 +2720,6 @@ pub fn redact_response_with_vault(
     }
     None
 }
-
-/// Header Penta's browser crawler adds to its requests; the proxy strips it, records the
-/// exchange as crawler traffic and never holds it for interception.
-/// It cannot strip it in a tunnel it does not decrypt, so servers behind one (out-of-scope HTTPS,
-/// hosts set to pass through) do see it.
-pub const CRAWLER_TOOL_HEADER: &str = "x-penta-tool";
-
-/// Per-process secret value of [`CRAWLER_TOOL_HEADER`], so pages cannot claim to be the crawler.
-pub static CRAWLER_TOKEN: LazyLock<String> = LazyLock::new(|| {
-    use std::hash::BuildHasher;
-    let a = std::collections::hash_map::RandomState::new().hash_one(0_u8);
-    let b = std::collections::hash_map::RandomState::new().hash_one(1_u8);
-    format!("crawler-{a:016x}{b:016x}")
-});
 
 fn extract_target(
     uri: &Uri,
