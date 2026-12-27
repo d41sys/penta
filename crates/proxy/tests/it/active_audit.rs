@@ -1,10 +1,11 @@
 //! Active audit engine against an in-process app with deliberately flawed endpoints.
 
 use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use domain::{HeaderList, WorkspaceStore};
-use http_body_util::Full;
+use http_body_util::{BodyExt as _, Full};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response};
@@ -14,7 +15,9 @@ use proxy::active::{
     ActiveAuditConfig, AuditEvent, AuditRequest, CheckId, InsertionKind, run_active_audit,
 };
 use proxy::audit_config::AuditStrategy;
+use proxy::discovery::{DiscoveryConfig, run_content_discovery};
 use proxy::intruder::{AttackContext, AttackControl};
+use proxy::param_miner::{ParamMinerConfig, run_param_miner};
 use proxy::scan_report::{ScanEnding, UntestedReason};
 use tokio::net::TcpListener;
 
@@ -23,6 +26,12 @@ fn query_value(query: &str, key: &str) -> String {
         .find(|(k, _)| k == key)
         .map(|(_, v)| v.into_owned())
         .unwrap_or_default()
+}
+
+/// What a shell prints for the `echo <word>$((7*191))` in `text`, if there is one.
+pub(super) fn shell_echo(text: &str) -> Option<String> {
+    let (word, _) = text.split_once("echo ")?.1.split_once("$((7*191))")?;
+    Some(format!("{word}1337"))
 }
 
 fn html_escape(text: &str) -> String {
@@ -90,12 +99,8 @@ fn respond(path: &str, query: &str) -> (u16, Vec<(&'static str, String)>, String
         }
         "/ping" => {
             let host = query_value(query, "host");
-            let out = if host.contains("echo pnt$((7*191))") {
-                "pnt1337"
-            } else {
-                "1 packet"
-            };
-            (200, vec![("Content-Type", "text/plain".into())], out.into())
+            let out = shell_echo(&host).unwrap_or_else(|| "1 packet".into());
+            (200, vec![("Content-Type", "text/plain".into())], out)
         }
         _ => {
             let name = query_value(query, "name");
@@ -302,5 +307,103 @@ async fn time_delay_is_confirmed_against_a_zero_delay_control()
     let slow_url = format!("http://{addr}/slow?id=7");
     assert_eq!(hits, [(slow_url.as_str(), "id")]);
     assert_eq!(report.issues[0].exchanges.len(), 3);
+    Ok(())
+}
+
+/// An app that keeps every request it gets, body included, as text.
+async fn start_recorder() -> Result<(SocketAddr, Arc<Mutex<Vec<String>>>), std::io::Error> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let log = Arc::clone(&log);
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                    let log = Arc::clone(&log);
+                    async move {
+                        let (parts, body) = req.into_parts();
+                        let body = body.collect().await?.to_bytes();
+                        let text = format!(
+                            "{} {:?} {}",
+                            parts.uri,
+                            parts.headers,
+                            String::from_utf8_lossy(&body)
+                        );
+                        if let Ok(mut log) = log.lock() {
+                            log.push(text);
+                        }
+                        Ok::<_, hyper::Error>(Response::new(Full::new(Bytes::from("<p>hi</p>"))))
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+    Ok((addr, seen))
+}
+
+#[tokio::test]
+async fn no_probe_is_marked_pnt() -> Result<(), Box<dyn std::error::Error>> {
+    let (addr, seen) = start_recorder().await?;
+    let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+    let pacer = EgressPacer::from_profile(NoiseProfile::Off);
+    let store = WorkspaceStore::open_in_memory()?;
+    let ctx = AttackContext {
+        policy: &policy,
+        pacer: &pacer,
+        store: &store,
+        blobs: None,
+        bus: None,
+    };
+    let control = AttackControl::default();
+    let mut xml = get(format!("http://{addr}/xml"));
+    xml.method = "POST".into();
+    xml.headers.set("Content-Type", "application/xml");
+    xml.body = "<a><b>hi</b></a>".into();
+    let requests = [get(format!("http://{addr}/item?id=7")), xml];
+    let audit = ActiveAuditConfig {
+        strategy: AuditStrategy::Thorough,
+        oast_callback_base: Some(format!("http://{addr}/cb")),
+        time_delay_secs: 1,
+        ..ActiveAuditConfig::default()
+    };
+    run_active_audit(&requests, &audit, ctx, &control, |_| {}).await;
+    let audited = seen.lock().map_err(|_| "poisoned")?.len();
+    run_param_miner(
+        &requests,
+        &ParamMinerConfig::default(),
+        ctx,
+        &control,
+        |_| {},
+    )
+    .await;
+    let mined = seen.lock().map_err(|_| "poisoned")?.len();
+    let discovery = DiscoveryConfig {
+        base_url: format!("http://{addr}"),
+        wordlist: vec!["admin".into()],
+        extensions: Vec::new(),
+        max_depth: 0,
+        max_requests: 50,
+        concurrency: 1,
+    };
+    run_content_discovery(&discovery, ctx, &control, |_| {}).await;
+
+    let seen = seen.lock().map_err(|_| "poisoned")?;
+    assert!(0 < audited && audited < mined && mined < seen.len());
+    for probe in ["$((7*191))", "<!ENTITY", "/cb/", ".example"] {
+        assert!(seen.iter().any(|r| r.contains(probe)), "not sent: {probe}");
+    }
+    let marked: Vec<&String> = seen.iter().filter(|r| r.contains("pnt")).collect();
+    assert!(
+        marked.is_empty(),
+        "{} of {}: {:#?}",
+        marked.len(),
+        seen.len(),
+        marked.first()
+    );
     Ok(())
 }

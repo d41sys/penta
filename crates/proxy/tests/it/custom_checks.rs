@@ -39,6 +39,7 @@ async fn start_app() -> Result<SocketAddr, Box<dyn std::error::Error>> {
                         "/.git/config" => {
                             (200, "[core]\n\trepositoryformatversion = 0\n".to_string())
                         }
+                        p if p.starts_with("/backup/x") => (200, "dump".to_string()),
                         // Every page mentions [core], so the request check must not fire here.
                         "/docs" => (200, "<p>see the [core] section</p>".to_string()),
                         _ => (404, "not found".to_string()),
@@ -163,5 +164,39 @@ async fn custom_active_checks_run_in_audits_and_on_the_test_bench() -> TestResul
         classes.contains(&"custom:exposed-git-config".to_string()),
         "{classes:?}"
     );
+    Ok(())
+}
+
+/// The random value differs each time Penta starts: a finding named after it would come back as
+/// a new one, without what the user decided about it.
+#[tokio::test]
+async fn a_finding_is_named_by_the_checks_path_not_by_its_random_value() -> TestResult {
+    let addr = start_app().await?;
+    let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+    let pacer = EgressPacer::from_profile(NoiseProfile::Off);
+    let store = WorkspaceStore::open_in_memory()?;
+    let ctx = AttackContext {
+        policy: &policy,
+        pacer: &pacer,
+        store: &store,
+        blobs: None,
+        bus: None,
+    };
+    let cfg = ActiveAuditConfig {
+        checks: vec![CheckId::Custom],
+        test_headers: Vec::new(),
+        custom_checks: vec![parse_yaml_template(
+            "id: any-backup\nname: Any backup\nseverity: low\nactive:\n  scope: request\n  requests:\n    - path: /backup/{{random}}.bak\nmatchers:\n  - type: word\n    words: [\"dump\"]\n",
+        )?],
+        ..ActiveAuditConfig::default()
+    };
+    let requests = [get(format!("http://{addr}/docs"))];
+    let report = run_active_audit(&requests, &cfg, ctx, &AttackControl::default(), |_| {}).await;
+    let [issue] = report.issues.as_slice() else {
+        return Err(format!("{:?}", report.issues).into());
+    };
+    assert_eq!(issue.insertion_point.name, "/backup/{{random}}.bak");
+    let sent = store.list_traffic(1)?;
+    assert!(sent[0].path.starts_with("/backup/x"), "{}", sent[0].path);
     Ok(())
 }

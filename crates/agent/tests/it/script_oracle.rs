@@ -168,7 +168,7 @@ async fn a_reflected_payload_that_runs_is_verified_and_an_escaped_one_is_not() -
         Some(DismissalReason::OracleFailedOnAttack)
     );
     // The escaped page still shows the payload: a body match alone would have passed.
-    assert!(String::from_utf8_lossy(&report.attack.body).contains("onerror=pnt_"));
+    assert!(String::from_utf8_lossy(&report.attack.body).contains("onerror=x"));
     Ok(())
 }
 
