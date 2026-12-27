@@ -58,7 +58,6 @@ const MAX_TAINTED_LOADS: usize = 10;
 /// so slowly even when the crawl is late to stop it.
 const TAINTED_LATENCY: Duration = Duration::from_millis(100);
 const MAX_CLICKS_PER_PAGE: usize = 15;
-const CANARY_PARAM: &str = "penta_canary";
 
 /// Every page source a canary is planted in: the tag written after the canary, and the name a
 /// hit is reported with. [`DOM_HOOKS_JS`] plants under the same tags.
@@ -1066,7 +1065,7 @@ pub async fn browser_crawl(
         .as_str()
         .ok_or_else(|| BrowserError::Protocol("no session id".into()))?
         .to_string();
-    let canary = format!("pnt{:08x}", nonce() as u32);
+    let canary = new_canary();
     let mut crawl = Crawl {
         cdp,
         session: &session,
@@ -1686,6 +1685,17 @@ fn normalize(url: &str, canary: &str) -> Option<String> {
     Some(parsed.to_string())
 }
 
+/// A marker of its own for each crawl, so that nothing in it names Penta to the servers it reaches.
+fn new_canary() -> String {
+    format!("x{}", &secret()[..15])
+}
+
+/// The query parameter that carries `canary` on a page without one: its first half, as random as
+/// the rest, and not a marker itself.
+fn canary_param(canary: &str) -> &str {
+    &canary[..canary.len() / 2]
+}
+
 /// The canary, the tag of the source it is planted in, and the characters a sink may encode.
 fn planted(canary: &str, tag: char) -> String {
     format!("{canary}{tag}<>\"'")
@@ -1696,7 +1706,7 @@ fn tainted_referrer(url: &str, canary: &str) -> Option<String> {
     let mut referrer = Url::parse(url).ok()?.join("/").ok()?;
     referrer
         .query_pairs_mut()
-        .append_pair(CANARY_PARAM, &planted(canary, 'r'));
+        .append_pair(canary_param(canary), &planted(canary, 'r'));
     Some(referrer.to_string())
 }
 
@@ -1714,7 +1724,7 @@ fn with_canary(url: &str, canary: &str) -> String {
         let mut query = parsed.query_pairs_mut();
         query.clear();
         if pairs.is_empty() {
-            query.append_pair(CANARY_PARAM, &value);
+            query.append_pair(canary_param(canary), &value);
         } else {
             for (k, v) in &pairs {
                 query.append_pair(k, v);
@@ -1753,7 +1763,7 @@ fn strip_canary(url: &str, canary: &str) -> String {
     };
     let pairs: Vec<(String, String)> = parsed
         .query_pairs()
-        .filter(|(k, _)| k != CANARY_PARAM)
+        .filter(|(k, _)| k != canary_param(canary))
         .map(|(k, v)| (k.into_owned(), clean(&v)))
         .collect();
     if pairs.is_empty() {
@@ -1883,8 +1893,9 @@ const DOM_HOOKS_JS: &str = r#"(() => {
   "use strict";
   const binding = window["__BINDING__"];
   delete window["__BINDING__"];
-  if (typeof binding !== "function" || window.__pentaHooked) return;
-  Object.defineProperty(window, "__pentaHooked", { value: true });
+  const hooked = "__BINDING__h";
+  if (typeof binding !== "function" || window[hooked]) return;
+  Object.defineProperty(window, hooked, { value: true });
   const C = "__CANARY__";
   const TAINT = __TAINT__;
   const KEY = "__KEY__";
@@ -2168,7 +2179,7 @@ mod tests {
         assert!(planted.contains("#pnt0000abcdh"), "{planted}");
         assert_eq!(strip_canary(&planted, canary), "https://a.test/p?x=1&y=two");
         let bare = with_canary("https://a.test/", canary);
-        assert!(bare.contains("penta_canary="), "{bare}");
+        assert!(bare.contains("?pnt00=pnt0000abcdq"), "{bare}");
         assert_eq!(strip_canary(&bare, canary), "https://a.test/");
         assert_eq!(
             normalize("https://a.test/p?x=1pnt0000abcdq%3C%3E%22%27#frag", canary).as_deref(),

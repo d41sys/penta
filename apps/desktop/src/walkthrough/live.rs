@@ -278,13 +278,9 @@ fn alive(pid: &str) -> bool {
         .success()
 }
 
-#[test]
-fn an_authorized_engagement_from_scope_to_stop_all() {
-    let lab = Server::start();
-    let dir = tempfile::tempdir().unwrap();
-    let folder: PathBuf = dir.path().join("engagement");
-    let layout = init_workspace(&folder.join(".penta/workspace"), "lab", &[]).unwrap();
-    let store = WorkspaceStore::open(&layout.db_file).unwrap();
+/// The app on the workspace in `folder`, its scope set to `addr` alone with loopback allowed, and
+/// its proxy running.
+fn start_with_scope(folder: &Path, store: &WorkspaceStore, addr: SocketAddr) -> Runtime<App> {
     let port = TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -292,28 +288,17 @@ fn an_authorized_engagement_from_scope_to_stop_all() {
         .port();
     let listener = format!(r#"{{"bind_address":"127.0.0.1","port":{port}}}"#);
     store.set_kv("proxy_listener_json", &listener, 0).unwrap();
-    store
-        .set_kv("weft_terminal_prefs", r#"{"shell":"/bin/sh"}"#, 0)
-        .unwrap();
-    let addr = lab.addr;
-
     let mut rt = Runtime::new(
-        App::new(&folder, true),
+        App::new(folder, true),
         crate::view,
         (1512.0, 949.0),
         1.0,
         false,
     );
     crate::setup(&mut rt, true);
-    assert_eq!(
-        rt.state().shell.profile,
-        settings::profile::WorkspaceProfile::WebApi
-    );
-
-    // Scope: the lab alone, loopback allowed. Then the proxy.
     step(
         &mut rt,
-        &folder,
+        folder,
         &format!(
             "size 1512 949\na11y on\nsettle\nkey , cmd\ntick 100\nsettle\n\
              press settings-nav-scope\ntick 100\nsettle\n\
@@ -327,6 +312,28 @@ fn an_authorized_engagement_from_scope_to_stop_all() {
         ),
     );
     until(&mut rt, "the proxy", |app| app.proxy_addr.is_some());
+    rt
+}
+
+#[test]
+fn an_authorized_engagement_from_scope_to_stop_all() {
+    let lab = Server::start();
+    let dir = tempfile::tempdir().unwrap();
+    let folder: PathBuf = dir.path().join("engagement");
+    let layout = init_workspace(&folder.join(".penta/workspace"), "lab", &[]).unwrap();
+    let store = WorkspaceStore::open(&layout.db_file).unwrap();
+    store
+        .set_kv("weft_terminal_prefs", r#"{"shell":"/bin/sh"}"#, 0)
+        .unwrap();
+    let addr = lab.addr;
+
+    // Scope: the lab alone, loopback allowed. Then the proxy.
+    let mut rt = start_with_scope(&folder, &store, addr);
+    assert_eq!(
+        rt.state().shell.profile,
+        settings::profile::WorkspaceProfile::WebApi
+    );
+
     let proxy: SocketAddr = rt.state().proxy_addr.clone().unwrap().parse().unwrap();
 
     // Capture: Alice reads her invoice through the proxy.
@@ -553,4 +560,111 @@ fn an_authorized_engagement_from_scope_to_stop_all() {
     // Stopped, not run out: a retest the lab's silence ended would have recorded a verdict.
     let after = store.list_finding_retests(Some("F-invoice")).unwrap().len();
     assert_eq!(after, retests);
+}
+
+/// A two-page site; what it was asked, whole request heads, is in the second value.
+fn site() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let heads = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&heads);
+    thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut conn) = conn else { continue };
+            let log = Arc::clone(&log);
+            thread::spawn(move || {
+                let mut head = Vec::new();
+                let mut chunk = [0_u8; 4096];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match conn.read(&mut chunk) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => head.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&head).into_owned();
+                let body = match head.split(' ').nth(1).unwrap_or_default() {
+                    path if path.starts_with("/two") => "<title>Two</title>",
+                    path if path.starts_with("/api") => "{}",
+                    _ => "<a href='/two'>two</a><script>fetch('/api/data')</script>",
+                };
+                log.lock().unwrap().push(head);
+                let _ = write!(
+                    conn,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            });
+        }
+    });
+    (addr, heads)
+}
+
+/// A Browser crawl started from Scans, while Intercept holds what comes to the proxy's own port.
+#[test]
+fn a_browser_crawl_is_the_crawlers_and_is_not_held() {
+    if proxy::browser::find_chromium().is_none() {
+        return;
+    }
+    let (addr, heads) = site();
+    let dir = tempfile::tempdir().unwrap();
+    let folder: PathBuf = dir.path().join("crawl");
+    let layout = init_workspace(&folder.join(".penta/workspace"), "lab", &[]).unwrap();
+    let store = WorkspaceStore::open(&layout.db_file).unwrap();
+    let mut rt = start_with_scope(&folder, &store, addr);
+    let proxy: SocketAddr = rt.state().proxy_addr.clone().unwrap().parse().unwrap();
+
+    step(
+        &mut rt,
+        &folder,
+        "key 2 cmd\ntick 100\nsettle\npress shell-island-proxy-tabs:0\ntick 100\nsettle\n\
+         press intercept-enabled\ntick 200\nsettle\nexpect intercept-enabled checked = true",
+    );
+    let held = get(proxy, addr, "/held", "me");
+    until(&mut rt, "the held request", |app| app.intercept.held == 1);
+
+    step(
+        &mut rt,
+        &folder,
+        &format!(
+            "{}press scans-new\ntick 300\nsettle\n\
+             press scans-wizard-kind\ntick 200\nsettle\n\
+             press scans-wizard-kind:list:6\ntick 200\nsettle\n\
+             focus scans-wizard-seeds:area\ntype http://{addr}/\ntick 200\nsettle\n\
+             press scans-wizard-start\ntick 300\nsettle",
+            open("Scans")
+        ),
+    );
+    let mut most_held = 0;
+    until(&mut rt, "the crawl", |app| {
+        most_held = most_held.max(app.intercept.held);
+        app.scans.tasks.iter().any(|t| t.finished_at_ms.is_some())
+    });
+    let task = &rt.state().scans.tasks[0];
+    assert_eq!((task.pages_crawled, &task.error), (2, &None));
+    assert_eq!(most_held, 1);
+
+    let rows: Vec<TrafficRecord> = (1..200)
+        .filter_map(|id| store.get_traffic_by_id(id).unwrap())
+        .collect();
+    for row in &rows {
+        let own = row.path.starts_with("/held");
+        assert_eq!(row.tool == TrafficTool::Proxy, own, "{}", row.path);
+        assert_eq!(row.tool == TrafficTool::Crawler, !own, "{}", row.path);
+    }
+    for path in ["/two", "/api/data"] {
+        assert!(rows.iter().any(|r| r.path.starts_with(path)), "{path}");
+    }
+    for head in heads.lock().unwrap().iter() {
+        let head = head.to_lowercase();
+        assert!(!head.contains("penta") && !head.contains("pnt"), "{head}");
+    }
+
+    step(
+        &mut rt,
+        &folder,
+        "key 2 cmd\ntick 100\nsettle\npress shell-island-proxy-tabs:0\ntick 100\nsettle\n\
+         press intercept-forward\ntick 100\nsettle",
+    );
+    assert!(held.join().unwrap().starts_with("HTTP/1.1 200"));
 }

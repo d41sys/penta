@@ -1,8 +1,9 @@
 //! The one way out to a target: [`route`] checks and pins where a send goes, [`Route`] connects
 //! it. Both apply the workspace's [`Upstream`].
 
+use std::collections::BTreeSet;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 
 use policy::{ActionRisk, DnsPinError, PinnedResolver, ScopePolicy, is_denied_metadata_hostname};
 use thiserror::Error;
@@ -22,6 +23,46 @@ pub enum RouteError {
     /// An asset rule blocked the destination, or the upstream proxy may not be used.
     #[error("{0}")]
     Refused(String),
+}
+
+/// The loopback ports this process has open for browser crawls.
+static CRAWL_PORTS: RwLock<BTreeSet<u16>> = RwLock::new(BTreeSet::new());
+
+/// A loopback port open for a browser crawl. While this is held no [`Route`] leads there: relayed
+/// to it, any client would pass for the crawler and get round Intercept.
+#[derive(Debug)]
+pub(crate) struct CrawlPort(u16);
+
+impl CrawlPort {
+    pub(crate) fn claim(port: u16) -> Self {
+        CRAWL_PORTS
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(port);
+        Self(port)
+    }
+}
+
+impl Drop for CrawlPort {
+    fn drop(&mut self) {
+        CRAWL_PORTS
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.0);
+    }
+}
+
+fn check_not_crawl_port(addrs: &[SocketAddr]) -> Result<(), String> {
+    let ports = CRAWL_PORTS.read().unwrap_or_else(PoisonError::into_inner);
+    let own = addrs.iter().find(|addr| {
+        let ip = addr.ip().to_canonical();
+        (ip.is_loopback() || ip.is_unspecified()) && ports.contains(&addr.port())
+    });
+    own.map_or(Ok(()), |addr| {
+        Err(format!(
+            "{addr} is a port Penta opened for its browser crawl"
+        ))
+    })
 }
 
 /// What a kept connection must have in common with a [`Route`] for a request to go out on it.
@@ -158,6 +199,7 @@ async fn finish(
     port: u16,
     addrs: Vec<SocketAddr>,
 ) -> Result<Route, RouteError> {
+    check_not_crawl_port(&addrs).map_err(RouteError::Refused)?;
     let via = match way.proxy {
         Some(proxy) => Some(
             pipeline
@@ -254,6 +296,9 @@ impl Route {
     /// # Errors
     /// The connection failed; a proxy failure names the proxy.
     pub async fn connect(&self, tunnel: bool) -> std::io::Result<TcpStream> {
+        // Again: a crawl may have opened its port since this route was made.
+        check_not_crawl_port(&self.addrs)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
         match &self.via {
             Some(via) => via.dial(&self.host, self.port, tunnel).await.map_err(|e| {
                 std::io::Error::new(

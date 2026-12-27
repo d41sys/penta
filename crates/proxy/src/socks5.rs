@@ -299,13 +299,13 @@ async fn handle_socks5_client(
     .await;
     let route = match routed {
         Ok(Ok(route)) => route,
-        Ok(Err(_)) => {
+        Ok(Err(refused)) => {
             // 0x02 Connection not allowed by ruleset
             send_reply(&mut client, 0x02).await;
             bus.publish(
                 Actor::System,
                 EventKind::TrafficExchangeCaptured,
-                format!("SOCKS5 blocked out-of-scope target {host}:{port}"),
+                format!("SOCKS5 blocked {host}:{port}: {refused}"),
             );
             return Ok(());
         }
