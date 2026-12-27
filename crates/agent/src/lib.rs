@@ -10,6 +10,7 @@ pub mod compaction;
 mod coverage_claim;
 pub mod cti_refresh;
 mod effect_gate;
+mod egress;
 pub mod evidence;
 pub mod fingerprint;
 pub mod guardrails;
@@ -66,6 +67,7 @@ pub use cti_refresh::{
     refresh_kev,
 };
 pub use effect_gate::{tool_call_deletes, tool_call_doubt};
+pub use egress::ModelGate;
 pub use evidence::{
     CodeRef, EvidenceClaim, EvidenceError, MAX_BLOB_HASHES, MAX_CODE_REF_LINES, MAX_CODE_REFS,
     MAX_TRAFFIC_IDS, check_evidence, check_traffic_matches_target,
@@ -370,6 +372,7 @@ mod tests {
                 limits_override: None,
             },
             Some("sk-test".to_string()),
+            crate::ModelGate::outside_any_workspace("test"),
         );
         let blob_dir = std::env::temp_dir().join(format!("penta-loop-{}", std::process::id()));
         let blobs = domain::blobs::BlobStore::open(blob_dir.join("live"))?;

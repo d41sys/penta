@@ -223,6 +223,10 @@ pub struct PendingPermissionView {
 }
 
 pub enum AcpUiEvent {
+    /// The workspace's data is to stay local now, so the agent's session is being ended.
+    KeptLocal {
+        generation: u64,
+    },
     Update {
         generation: u64,
         update: Value,
@@ -276,6 +280,9 @@ impl AcpState {
     }
 }
 
+/// How often a live session is checked against "keep this workspace's data local".
+const SWITCH_POLL: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// Runs `change` on the chat `id` of the registry, if it still exists.
 fn with_chat<R>(app: &App, id: ChatId, change: impl FnOnce(&mut TaskRecord) -> R) -> Option<R> {
     app.agent
@@ -320,13 +327,18 @@ fn apply_event(app: &mut App, event: AcpUiEvent) {
     let (generation, chat) = match &event {
         AcpUiEvent::Update { generation, .. }
         | AcpUiEvent::AutoDecision { generation, .. }
-        | AcpUiEvent::Closed { generation, .. } => (*generation, app.agent.acp.chat_id),
+        | AcpUiEvent::Closed { generation, .. }
+        | AcpUiEvent::KeptLocal { generation } => (*generation, app.agent.acp.chat_id),
         AcpUiEvent::Permission(p) => (p.generation, app.agent.acp.chat_id),
     };
     if !app.agent.acp.is_current(generation) {
         return;
     }
     match event {
+        AcpUiEvent::KeptLocal { .. } => {
+            forget_session(app);
+            app.toast(Tone::Warning, app.text("settings.local.agent_stopped"));
+        }
         AcpUiEvent::Update { update, .. } => {
             if let Some(id) = chat {
                 let at_ms = now_ms();
@@ -816,6 +828,9 @@ fn proxy_ca_cert_path(workspace_dir: &Path) -> Option<PathBuf> {
 }
 
 async fn agent_launch(host: &Host, agent: &AcpAgentConfig) -> Result<AcpLaunch, String> {
+    // Its model is its own to choose and cannot be seen from here.
+    ::agent::ModelGate::admit_outside_agent(&host.store, "outside agent", &agent.name)
+        .map_err(|e| e.to_string())?;
     let proxy_url = host
         .proxy
         .lock()
@@ -900,7 +915,23 @@ async fn forward_events(route: Route, mut events: mpsc::UnboundedReceiver<AcpEve
         agent_id,
     } = route;
     let mut next_key = 0_u64;
-    while let Some(event) = events.recv().await {
+    // The switch may be turned on here, by the command line or by nobody who tells the app, so
+    // it is read again while the agent lives.
+    let mut switch = tokio::time::interval(SWITCH_POLL);
+    loop {
+        let event = tokio::select! {
+            event = events.recv() => event,
+            _ = switch.tick() => {
+                if ::agent::ModelGate::outside_agent_refused(&host.store).is_none() {
+                    continue;
+                }
+                lock_permissions(&permissions).clear();
+                emit_acp(&ui, AcpUiEvent::KeptLocal { generation });
+                runtime.retire(generation).await;
+                break;
+            }
+        };
+        let Some(event) = event else { break };
         match event {
             AcpEvent::Update { update, .. } => emit_acp(
                 &ui,
@@ -1354,8 +1385,16 @@ pub fn send_chat_message(app: &mut App, chat_id: ChatId, agent_id: String, words
 fn send_text(app: &mut App, chat_id: ChatId, prompt: String) {
     app.agent.acp.status = BridgeStatus::Running;
     let runtime = Arc::clone(&app.agent.acp.runtime);
+    let host = app.host.clone();
     app.spawn(
         async move {
+            // The switch may have been turned on since the agent was started.
+            if let Some(why) = host
+                .as_ref()
+                .and_then(|h| ::agent::ModelGate::outside_agent_refused(&h.store))
+            {
+                return Err((why, None));
+            }
             let (client, session_id, _, generation) =
                 runtime.active_client().await.map_err(|e| (e, None))?;
             client.prompt(&session_id, &prompt).await.map_err(|e| {
@@ -1555,6 +1594,59 @@ mod tests {
                 created_at_ms: 1,
             })
             .expect("save rule");
+    }
+
+    #[test]
+    fn an_outside_agent_is_not_started_on_data_kept_local() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let folder = dir.path().join("w");
+        domain::init_workspace(&folder.join(".penta/workspace"), "w", &[]).expect("workspace");
+        let host = crate::host::Host::open(&folder).expect("host");
+        host.store.set_local_only(true).expect("switch on");
+        let agent: AcpAgentConfig =
+            serde_json::from_value(json!({ "id": "a", "name": "A", "command": "true" }))
+                .expect("agent");
+        let refused = host.runtime().block_on(agent_launch(&host, &agent));
+        assert!(
+            refused.is_err_and(|why| why.contains("data stays local")),
+            "it was given a launch"
+        );
+    }
+
+    #[test]
+    fn a_running_outside_agent_is_stopped_when_the_data_is_to_stay_local() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let folder = dir.path().join("w");
+        domain::init_workspace(&folder.join(".penta/workspace"), "w", &[]).expect("workspace");
+        let host = Arc::new(crate::host::Host::open(&folder).expect("host"));
+        let agent: AcpAgentConfig =
+            serde_json::from_value(json!({ "id": "a", "name": "A", "command": "sleep 30" }))
+                .expect("agent");
+        host.runtime().block_on(async {
+            let launch = agent_launch(&host, &agent).await.expect("launch");
+            let (tx, rx) = mpsc::unbounded_channel();
+            let client = Arc::new(AcpClient::spawn(launch, tx.clone()).expect("spawn"));
+            let route = Route {
+                host: Arc::clone(&host),
+                runtime: Arc::default(),
+                ui: None,
+                client,
+                permissions: Arc::default(),
+                generation: 0,
+                registry: Arc::default(),
+                chat_id: ChatId::default(),
+                agent_id: "a".into(),
+            };
+            let forwarding = tokio::spawn(forward_events(route, rx));
+            tokio::time::sleep(SWITCH_POLL * 2).await;
+            assert!(!forwarding.is_finished(), "nothing changed yet");
+            host.store.set_local_only(true).expect("switch on");
+            tokio::time::timeout(SWITCH_POLL * 4, forwarding)
+                .await
+                .expect("the session goes on")
+                .expect("no panic");
+            drop(tx);
+        });
     }
 
     fn opt(id: &str, kind: &str) -> AcpPermissionOption {

@@ -365,7 +365,12 @@ mod tests {
                 output_usd_per_million: 15.0,
             },
         );
-        let backend = HttpLlmBackend::new(profile, None).with_budget(ledger);
+        let backend = HttpLlmBackend::new(
+            profile,
+            None,
+            crate::ModelGate::outside_any_workspace("test"),
+        )
+        .with_budget(ledger);
         let turn = |text: &str| AgentMessage::Assistant {
             content: text.to_string(),
             tool_calls: Vec::new(),

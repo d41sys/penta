@@ -100,6 +100,7 @@ The proxy is the crate [`crates/proxy`](crates/proxy/src/lib.rs). It records int
   | Credential files and Penta's data unreadable | yes | yes | no |
   | No network | yes | yes | no |
   | Network to the proxy port only | yes | no | no |
+- **Data kept local.** A per-workspace switch limits Penta's model calls to this computer and the hosts you name, holding the connection to the addresses it checked; outside agents and MCP servers need your yes. Every send Penta makes to a model, attempted or refused, is recorded in an append-only table before it goes ([`crates/policy/src/local_only.rs`](crates/policy/src/local_only.rs), [`crates/agent/src/egress.rs`](crates/agent/src/egress.rs); tests: [`crates/agent/tests/it/local_only.rs`](crates/agent/tests/it/local_only.rs), [`apps/cli/tests/it/local_only_cli.rs`](apps/cli/tests/it/local_only_cli.rs)).
 - **Nonce framing.** Untrusted target and tool output is framed with a per-run random nonce before a model sees it ([`crates/policy/src/nonce.rs`](crates/policy/src/nonce.rs)).
 - **Signing.** Ed25519 signing for plugin registries, evidence receipts and time-windowed scopes ([`crates/policy/src/signing.rs`](crates/policy/src/signing.rs)).
 - **Remote hosts.** SSH host profiles are checked before any connection: no option injection, no cloud metadata addresses, jump hosts evaluated ([`crates/policy/src/host_policy.rs`](crates/policy/src/host_policy.rs)). The transport pins host keys on first use and refuses a mismatch ([`crates/remote/src/lib.rs`](crates/remote/src/lib.rs)).

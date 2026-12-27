@@ -148,8 +148,8 @@ pub use grc::{
     render_retest_attestation_markdown,
 };
 pub use har::{
-    HarWritten, export_traffic_har, export_traffic_har_redacted, redact_har_value,
-    save_traffic_har, write_traffic_har,
+    HarWritten, export_traffic_har, export_traffic_har_redacted, format_epoch_ms_iso8601,
+    redact_har_value, save_traffic_har, write_traffic_har,
 };
 pub use headers::{
     CREDENTIAL_HEADERS, HeaderList, is_credential_header, is_csrf_name, is_ordinary_value,
@@ -255,7 +255,11 @@ pub use store::{
     Cell, Check, Declared, EndpointLedger, Evidence, EvidenceRole, LinkId, NewTry, ParamLocation,
     ParamRef, Role, SubjectKind, SubjectRecord, TryActor, TryId, TryReason, TryRecord, Verdict,
 };
-pub use store::{InactiveGrant, adopt_used_workspaces, trust_problem};
+pub use store::{
+    InactiveGrant, LetThrough, LetThroughEntry, LocalOnly, MODEL_SENDS_KEPT, ModelSend,
+    SendOutcome, SentRefs, adopt_used_workspaces, new_workspaces_local_only,
+    set_new_workspaces_local_only, trust_problem,
+};
 pub use store::{RecordingNotice, RecordingStatus, RecordingWatch};
 pub use triage::{
     EpssScore, Exploitation, ExposureFactor, IntakeSource, MAX_CVE_IDS_PER_ITEM,
@@ -372,6 +376,7 @@ mod tests {
                 "0033_retest_oracle",
                 "0034_ws_frame_compressed_len",
                 "0035_subjects_tries_links",
+                "0036_model_sends",
             ]
         );
 

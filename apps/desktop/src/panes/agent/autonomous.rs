@@ -12,8 +12,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use agent::{
     AgentLoopError, AgentMessage, AgentRunEvent, AgentStreamChunk, AutonomousConfig,
     AutonomousContext, AutonomousRunOptions, AutonomousRunSummary, ContextDocument, LlmPool,
-    LlmPoolEntry, LlmProviderKind, PlaybookSkill, ProxyRoute, StopReason, ToolApprover, ToolCall,
-    ToolDecision, list_playbook_skills, run_autonomous_loop_with_options, tool_reaches_target,
+    LlmPoolEntry, LlmProviderKind, ModelGate, PlaybookSkill, ProxyRoute, StopReason, ToolApprover,
+    ToolCall, ToolDecision, list_playbook_skills, run_autonomous_loop_with_options,
+    tool_reaches_target,
 };
 use policy::{NoiseProfile, PolicyDecision};
 use tokio::sync::oneshot;
@@ -851,12 +852,14 @@ async fn run_autonomous_task(req: RunRequest) {
     let Resolved { entry, name, kind } = resolved;
     let base_url = entry.base_url.clone();
     let entries = settings::llm_pool_entries(&host, entry);
-    let pool = LlmPool::new(entries, host.llm_breakers.clone())
+    let session = format!("agent-task-{chat_id}-{}", now_ms());
+    let gate = ModelGate::for_workspace(&host.store, "agent", session.clone());
+    let pool = LlmPool::new(entries, host.llm_breakers.clone(), gate)
         .with_reasoning_effort(plan.setup.effort.reasoning());
 
     let config = run_config(
         &host,
-        format!("agent-task-{chat_id}-{}", now_ms()),
+        session,
         plan.goal.is_some() && plan.setup.mode.acts(),
     );
 

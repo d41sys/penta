@@ -9,15 +9,6 @@ const MAX_ERROR_PREVIEW_CHARS: usize = 512;
 /// Hard upper bound on non-streaming LLM JSON response payloads (16 MiB).
 pub(crate) const MAX_LLM_JSON_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
-pub(crate) fn build_llm_http_client(
-    timeout: std::time::Duration,
-) -> Result<reqwest::Client, reqwest::Error> {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(timeout)
-        .build()
-}
-
 pub(crate) async fn read_bounded_json_response(
     mut resp: reqwest::Response,
     max_bytes: usize,
@@ -66,6 +57,12 @@ pub enum LlmError {
     /// A Global Stop ended it.
     #[error("{0}")]
     Stopped(#[from] policy::stop::Stopped),
+    /// Not sent: the workspace's data stays local, and this would have left.
+    #[error("{0}")]
+    LocalOnly(String),
+    /// Not sent: it could not be recorded first.
+    #[error("{0}")]
+    Unrecorded(String),
     /// Not sent: the spending limit cannot pay for it.
     #[error("{0}")]
     Budget(#[from] BudgetError),
@@ -289,9 +286,13 @@ mod tests {
         let ask = [AgentMessage::User {
             content: "hello".to_string(),
         }];
-        HttpLlmBackend::new(profile, key.map(str::to_string))
-            .complete(&ask, &[])
-            .await
+        HttpLlmBackend::new(
+            profile,
+            key.map(str::to_string),
+            crate::ModelGate::outside_any_workspace("test"),
+        )
+        .complete(&ask, &[])
+        .await
     }
 
     #[tokio::test]

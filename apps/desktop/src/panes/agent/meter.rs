@@ -25,6 +25,8 @@ pub struct Meter {
     pub limit: u64,
     /// The share of `used` by what holds it; the parts add up to it.
     pub parts: Vec<(&'static str, u64)>,
+    /// The workspace's data stays local, which the composer says.
+    pub local_only: bool,
     generation: u64,
 }
 
@@ -106,6 +108,7 @@ pub fn count(host: &Host, plan: &RunPlan, target: &Target) -> Meter {
             limits.tokens
         },
         parts,
+        local_only: host.store.local_only().on,
         generation: 0,
     }
 }

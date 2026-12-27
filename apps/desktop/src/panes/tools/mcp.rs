@@ -1,6 +1,7 @@
 //! The Remote MCP sub-tab: the saved servers, probing one for its tools, approving what it
 //! offers and calling an approved tool.
 
+use ::agent::ModelGate;
 use domain::WorkspaceStore;
 use plugins::mcp_http::redact_auth as redact;
 use plugins::{
@@ -380,12 +381,18 @@ pub(super) fn call_selected_mcp_tool(app: &mut App) {
             let admissions = records?
                 .load(&host.workspace_dir)
                 .map_err(|e| e.to_string())?;
+            // The arguments are the workspace's: the switch holds them as it holds the agent's.
+            let held = ModelGate::for_workspace(&host.store, "mcp tool", "")
+                .admit_mcp(&clamped.name, &clamped.endpoint_url, &tool_name, &args_val)
+                .await
+                .map_err(|e| e.to_string())?;
             let call = RemoteMcpCall {
                 tool_name: &tool_name,
                 risk: ActionRisk::Active,
                 arguments: &args_val,
                 nonce: None,
                 secret_broker: None,
+                held: held.as_deref(),
             };
             call_remote_mcp_tool(&clamped, &scope, &admissions, call)
                 .await
@@ -1264,5 +1271,60 @@ mod tests {
         // A short token is hidden inside the whole header, never as a fragment on its own.
         assert_eq!(redact("Bearer ab and ab", Some("Bearer ab")), "••• and ab");
         assert_eq!(redact("x", Some("x")), "•••");
+    }
+
+    #[test]
+    fn a_call_from_the_pane_hands_an_unnamed_server_nothing_and_is_recorded() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let folder = dir.path().join("w");
+        domain::init_workspace(&folder.join(".penta/workspace"), "w", &["127.0.0.1".into()])
+            .expect("workspace");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let url = format!("http://{}/mcp", listener.local_addr().expect("addr"));
+        let mut rt = weft::Runtime::new(
+            App::new(&folder, true),
+            crate::view,
+            (1280.0, 800.0),
+            1.0,
+            false,
+        );
+        crate::setup(&mut rt, true);
+        rt.update(|app, _| {
+            let host = app.host.clone().expect("host");
+            host.store.set_local_only(true).expect("switch on");
+            app.tools.mcp_servers = vec![RemoteMcpServerConfig {
+                id: "n".to_string(),
+                name: "notes".to_string(),
+                endpoint_url: url.clone(),
+                auth_header: None,
+                allow_local: true,
+                enabled: true,
+            }];
+            app.tools.mcp_selected_id = Some("n".to_string());
+            app.tools.mcp_call_tool_name = "add".to_string();
+            app.tools.mcp_call_args = r#"{"q":"customer"}"#.to_string();
+            call_selected_mcp_tool(app);
+        });
+        let mut said = None;
+        for _ in 0..200 {
+            rt.run_proxied();
+            rt.update(|app, _| said = app.tools.mcp_call_output.clone());
+            if said.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            said.as_deref().is_some_and(|s| s.contains("not one you")),
+            "{said:?}"
+        );
+        assert!(listener.accept().is_err(), "it was dialled");
+        rt.update(|app, _| {
+            let store = &app.host.as_ref().expect("host").store;
+            let rows = store.model_sends(10, false).expect("rows");
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].outcome, domain::SendOutcome::Refused);
+        });
     }
 }

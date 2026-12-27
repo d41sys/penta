@@ -321,6 +321,12 @@ pub(super) async fn spawn_pty_session_on_host(
     }));
 
     let (session, rx) = PtySession::spawn(&cfg, host.bus.clone()).map_err(|e| e.to_string())?;
+    // A program run here reads the workspace as it likes, whatever the switch says.
+    if host.store.local_only().on {
+        ui.send(|app: &mut App, _| {
+            app.toast(Tone::Warning, app.text("settings.local.terminal_warning"));
+        });
+    }
     let io = session.io().clone();
     {
         let mut sessions = host.pty_sessions.lock().await;

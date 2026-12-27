@@ -23,6 +23,12 @@ use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+mod local_only;
+pub use local_only::{
+    LetThrough, LetThroughEntry, LocalOnly, new_workspaces_local_only,
+    set_new_workspaces_local_only,
+};
+
 use super::{
     ApprovalRuleRecord, AuthMacroRecord, CustomToolRecord, LuauHookRecord, PersistedRewriteRule,
     StoreError, WorkspaceStore,
@@ -82,6 +88,7 @@ const NOT_GRANTING: &[&str] = &[
     "collaborator_comments",
     "collaborator_identifiers",
     "dashboard-logger-*",
+    "data_local_only",
     "desktop_capture",
     "desktop_scope",
     "diagnostic_assistant_prefs_v1",
@@ -505,6 +512,10 @@ fn kv_grants(key: &str, value: &str) -> Vec<Grant> {
 struct TrustFile {
     /// Database path, then grant id, then the digest of the content granted.
     workspaces: BTreeMap<String, BTreeMap<String, String>>,
+    /// Database path, then whether its data stays local and what is let through. Never
+    /// pruned: a restriction must not go away with a file that is missing for a moment.
+    local_only: BTreeMap<String, local_only::Kept>,
+    new_workspaces_local_only: bool,
 }
 
 fn trust_dir() -> Option<PathBuf> {
@@ -517,7 +528,8 @@ fn read_trust(dir: &Path) -> Result<TrustFile, String> {
     let path = dir.join(TRUST_FILE);
     let refused = |why: String| {
         format!(
-            "the permission record {} cannot be used ({why}), so every stored permission is off. \
+            "the permission record {} cannot be used ({why}), so every stored permission is off and \
+             every workspace keeps its data local. \
              Delete that file to start again: everything you had allowed is then off until you \
              allow it again",
             path.display()

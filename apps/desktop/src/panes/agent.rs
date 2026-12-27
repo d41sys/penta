@@ -17,7 +17,7 @@ mod list;
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod live;
 mod mentor;
-mod meter;
+pub(crate) mod meter;
 mod model;
 pub(crate) mod settings;
 #[cfg(test)]

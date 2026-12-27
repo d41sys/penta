@@ -2,7 +2,7 @@
 //! own (kept only while the app runs) and answers from a snapshot of the workspace with no
 //! tools; nothing of it is added to the chat, and the chat's messages are not sent with it.
 
-use agent::{LlmPool, SideQuestionExchange, answer_side_question_with_pool};
+use agent::{LlmPool, ModelGate, SideQuestionExchange, answer_side_question_with_pool};
 use weft::kit::Tone;
 use weft::{Align, Builtin, Cx, El, col, row};
 
@@ -133,7 +133,8 @@ fn ask(app: &mut App, question: String) -> bool {
             .await
             .map_err(|e| e.to_string())??;
             let (entries, name, kind, base_url) = resolved;
-            let pool = LlmPool::new(entries, host.llm_breakers.clone());
+            let gate = ModelGate::for_workspace(&host.store, "side question", "");
+            let pool = LlmPool::new(entries, host.llm_breakers.clone(), gate);
             let answer = answer_side_question_with_pool(
                 &question,
                 &history,

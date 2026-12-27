@@ -1286,6 +1286,7 @@ async fn a_stop_ends_requests_to_a_remote_mcp_server() -> Result<(), Box<dyn Err
             arguments: &arguments,
             nonce: None,
             secret_broker: None,
+            held: None,
         };
         plugins::call_remote_mcp_tool(&server, &policy, &Default::default(), call)
             .await

@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fmt;
 use std::future::Future;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,10 +17,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::effect_gate;
+use crate::egress::ModelGate;
 use domain::{
     Actor, BlobStore, CoverageEntryRecord, EventBus, EventKind, FindingRecord, HeaderList,
-    HiddenTurns, HypothesisRecord, LlmTurnRecord, RunHistoryHit, RunHistoryKind, TrafficSearchHit,
-    WorkspaceStore,
+    HiddenTurns, HypothesisRecord, LlmTurnRecord, RunHistoryHit, RunHistoryKind, SentRefs,
+    TrafficSearchHit, WorkspaceStore,
 };
 use plugins::mcp::{McpError, McpServerIdentity, McpToolDescriptor, compute_mcp_tool_pin};
 use plugins::mcp_http::{McpHttpError, McpHttpSession, RemoteMcpServerConfig};
@@ -51,7 +53,7 @@ use crate::knowledge::search_knowledge;
 use crate::ledger;
 use crate::llm::{
     LlmError, LlmProviderKind, MAX_LLM_JSON_RESPONSE_BYTES, ModelLimits, ModelProfile,
-    ReasoningEffort, build_llm_http_client, read_bounded_json_response,
+    ReasoningEffort, read_bounded_json_response,
 };
 use crate::pool::{
     AgentStreamChunk, PoolTurnTelemetry, StreamCallback, UsageRefusals, stream_http_completion,
@@ -285,6 +287,9 @@ pub trait LlmBackend: Send + Sync {
         ModelLimits::DEFAULT
     }
 
+    /// Say what Penta has put into the conversation, by id, for the record of sends.
+    fn put_in(&self, _refs: SentRefs) {}
+
     /// Whether `complete` may be asked for a compaction summary. A backend that replays
     /// recorded turns cannot: the extra request would take a recorded turn of the run.
     fn supports_summary(&self) -> bool {
@@ -302,7 +307,7 @@ pub struct HttpLlmBackend {
     /// What the calls are paid from, when a limit is set.
     pub(crate) budget: Option<Arc<BudgetLedger>>,
     usage_refused: UsageRefusals,
-    client: Result<reqwest::Client, String>,
+    gate: ModelGate,
 }
 
 impl std::fmt::Debug for HttpLlmBackend {
@@ -317,16 +322,9 @@ impl std::fmt::Debug for HttpLlmBackend {
 }
 
 impl HttpLlmBackend {
-    /// Construct a hardened HTTP LLM backend with redirects disabled and a 60s timeout.
-    pub fn try_new(profile: ModelProfile, api_key: Option<String>) -> Result<Self, LlmError> {
-        let client = build_llm_http_client(std::time::Duration::from_secs(60))?;
-        Ok(Self::with_client(profile, api_key, client))
-    }
-
+    /// A backend whose every send goes through `gate`.
     #[must_use]
-    pub fn new(profile: ModelProfile, api_key: Option<String>) -> Self {
-        let client =
-            build_llm_http_client(std::time::Duration::from_secs(60)).map_err(|e| e.to_string());
+    pub fn new(profile: ModelProfile, api_key: Option<String>, gate: ModelGate) -> Self {
         Self {
             max_tokens: profile.limits().max_output_tokens,
             profile,
@@ -334,25 +332,14 @@ impl HttpLlmBackend {
             reasoning_effort: None,
             budget: None,
             usage_refused: UsageRefusals::default(),
-            client,
+            gate,
         }
     }
 
+    /// The gate every send of this backend goes through.
     #[must_use]
-    pub fn with_client(
-        profile: ModelProfile,
-        api_key: Option<String>,
-        client: reqwest::Client,
-    ) -> Self {
-        Self {
-            max_tokens: profile.limits().max_output_tokens,
-            profile,
-            api_key,
-            reasoning_effort: None,
-            budget: None,
-            usage_refused: UsageRefusals::default(),
-            client: Ok(client),
-        }
+    pub fn gate(&self) -> &ModelGate {
+        &self.gate
     }
 
     /// Every call is paid for from `budget` before it is sent.
@@ -362,14 +349,6 @@ impl HttpLlmBackend {
         self
     }
 
-    fn configured_client(&self) -> Result<&reqwest::Client, LlmError> {
-        self.client.as_ref().map_err(|err| {
-            LlmError::InvalidResponse(format!(
-                "failed to initialize configured LLM HTTP client: {err}"
-            ))
-        })
-    }
-
     /// Stream a live SSE completion from this provider, invoking `on_chunk` as token deltas arrive.
     pub async fn complete_streaming(
         &self,
@@ -377,10 +356,9 @@ impl HttpLlmBackend {
         tools: &[ToolSchema],
         on_chunk: Option<StreamCallback>,
     ) -> Result<LlmTurnResponse, LlmError> {
-        let client = self.configured_client()?;
         let provider_label = self.provider_label();
         stream_http_completion(
-            client,
+            &self.gate,
             &self.profile,
             &provider_label,
             self.api_key.as_deref(),
@@ -413,7 +391,6 @@ impl LlmBackend for HttpLlmBackend {
         tools: &'a [ToolSchema],
     ) -> Pin<Box<dyn Future<Output = Result<LlmTurnResponse, LlmError>> + Send + 'a>> {
         Box::pin(async move {
-            let client = self.configured_client()?;
             let (body, held) =
                 budget::admit(self.budget.as_ref(), self.max_tokens, |max_tokens| {
                     provider_request_body(
@@ -426,7 +403,7 @@ impl LlmBackend for HttpLlmBackend {
                         false,
                     )
                 })?;
-            let outcome = self.send(client, &body).await;
+            let outcome = self.send(&body).await;
             budget::conclude(held, outcome.as_ref())?;
             outcome
         })
@@ -444,35 +421,38 @@ impl LlmBackend for HttpLlmBackend {
     fn limits(&self) -> ModelLimits {
         self.profile.limits()
     }
+
+    fn put_in(&self, refs: SentRefs) {
+        self.gate.put_in(refs);
+    }
+}
+
+/// The headers `provider` takes, with its key.
+pub(crate) fn provider_headers(
+    req: reqwest::RequestBuilder,
+    provider: LlmProviderKind,
+    api_key: Option<&str>,
+) -> reqwest::RequestBuilder {
+    let key = api_key.map(str::trim).filter(|k| !k.is_empty());
+    match provider {
+        LlmProviderKind::Anthropic => {
+            let req = req.header("anthropic-version", "2023-06-01");
+            match key {
+                Some(key) => req.header("x-api-key", key),
+                None => req,
+            }
+        }
+        LlmProviderKind::OpenAiCompatible | LlmProviderKind::Ollama => match key {
+            Some(key) => req.bearer_auth(key),
+            None => req,
+        },
+    }
 }
 
 impl HttpLlmBackend {
-    async fn send(
-        &self,
-        client: &reqwest::Client,
-        body: &Value,
-    ) -> Result<LlmTurnResponse, LlmError> {
-        let mut req = client.post(&self.profile.base_url).json(body);
-        let clean_key = self
-            .api_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|k| !k.is_empty());
-        match self.profile.provider {
-            LlmProviderKind::Anthropic => {
-                req = req.header("anthropic-version", "2023-06-01");
-                if let Some(key) = clean_key {
-                    req = req.header("x-api-key", key);
-                }
-            }
-            LlmProviderKind::OpenAiCompatible | LlmProviderKind::Ollama => {
-                if let Some(key) = clean_key {
-                    req = req.bearer_auth(key);
-                }
-            }
-        }
-
-        let http_resp = req.send().await?;
+    async fn send(&self, body: &Value) -> Result<LlmTurnResponse, LlmError> {
+        let headers = |req| provider_headers(req, self.profile.provider, self.api_key.as_deref());
+        let http_resp = self.gate.post(&self.profile, body, headers).await?;
         let resp = read_bounded_json_response(http_resp, MAX_LLM_JSON_RESPONSE_BYTES).await?;
         parse_provider_response(&resp, self.profile.provider)
     }
@@ -1309,7 +1289,12 @@ fn prepare_request(
     if options.mode == RunMode::Act
         && let Some(remote_mcp) = options.remote_mcp.as_deref()
     {
-        tools.extend(remote_mcp.tool_schemas());
+        let switch = store.local_only();
+        tools.extend(remote_mcp.tool_schemas().into_iter().filter(|tool| {
+            remote_mcp
+                .handed_to(&tool.name)
+                .is_some_and(|(server, ..)| ModelGate::mcp_server_allowed(&switch, server))
+        }));
     }
     let goal = effective_goal(options);
     if goal.is_some() {
@@ -1519,6 +1504,7 @@ pub async fn run_autonomous_loop_with_options(
         .as_deref()
         .or(config.workspace_dir.as_deref());
     let run = RunScope {
+        session_id: &config.session_id,
         workspace_dir,
         own_turns,
         view: &view,
@@ -1891,6 +1877,11 @@ pub async fn run_autonomous_loop_with_options(
                 })
                 .map_err(AgentLoopError::Store)?;
             view.refresh(&mut scrubber);
+            backend.put_in(SentRefs {
+                history_ids: output.shown.iter().copied().collect(),
+                finding_ids: maybe_finding.iter().map(|f| f.id.clone()).collect(),
+                ..SentRefs::default()
+            });
             let mut result_text = output.into_prompt(&scrubber, &run_nonce);
 
             let canonical_args = serde_json::to_string(&call.arguments).unwrap_or_default();
@@ -1989,6 +1980,8 @@ struct ToolOutput {
     framed: Option<(&'static str, String)>,
     /// Built-in reference text that no target data reaches.
     trusted: bool,
+    /// The History exchanges the tool read into this answer, for the record of sends.
+    shown: Vec<i64>,
 }
 
 impl ToolOutput {
@@ -1997,7 +1990,13 @@ impl ToolOutput {
             head,
             framed: None,
             trusted: false,
+            shown: Vec::new(),
         }
+    }
+
+    fn showing(mut self, exchanges: impl IntoIterator<Item = i64>) -> Self {
+        self.shown.extend(exchanges);
+        self
     }
 
     fn trusted(head: String) -> Self {
@@ -2168,6 +2167,7 @@ fn run_history_lines(hits: Vec<RunHistoryHit>, query: &str) -> String {
 
 /// The run a tool call belongs to.
 struct RunScope<'a> {
+    session_id: &'a str,
     workspace_dir: Option<&'a Path>,
     /// This run's own turns, which a search of earlier runs leaves out.
     own_turns: HiddenTurns<'a>,
@@ -2289,6 +2289,9 @@ async fn execute_agent_tool(
                     // Scrub before cutting, so the cut cannot leave half of a secret behind.
                     let snippet: String =
                         scrubber.scrub(&resp.body_utf8).chars().take(4096).collect();
+                    if role.as_ref().is_some_and(|r| r.name == roles::ANONYMOUS) {
+                        vault.note_anonymous(resp.traffic_id);
+                    }
                     let sent_as = role.as_ref().map_or_else(String::new, |role| {
                         let expired = if role.looks_expired(resp.status_code, &resp.headers) {
                             " session looks expired: the person has to store a new one"
@@ -2305,6 +2308,7 @@ async fn execute_agent_tool(
                             ),
                             framed: Some(("http_response", snippet)),
                             trusted: false,
+                            shown: vec![resp.traffic_id],
                         },
                         None,
                     )
@@ -2379,9 +2383,21 @@ async fn execute_agent_tool(
                         }
                     }
                     run.view.refresh(scrubber);
+                    for (role, id) in [
+                        (base_role_str, diff.baseline_traffic_id),
+                        (test_role_str, diff.test_traffic_id),
+                    ] {
+                        if role.trim().eq_ignore_ascii_case(roles::ANONYMOUS) {
+                            vault.note_anonymous(id);
+                        }
+                    }
                     let raw =
                         serde_json::to_string_pretty(&diff).unwrap_or_else(|_| "{}".to_string());
-                    (ToolOutput::framed("diff_auth_roles", raw), None)
+                    let shown = [diff.baseline_traffic_id, diff.test_traffic_id];
+                    (
+                        ToolOutput::framed("diff_auth_roles", raw).showing(shown),
+                        None,
+                    )
                 }
                 Err(e) => (
                     ToolOutput::framed("tool_error", format!("diff_auth_roles error: {e}")),
@@ -2406,12 +2422,13 @@ async fn execute_agent_tool(
                         }
                     }
                     run.view.refresh(scrubber);
+                    let shown: Vec<i64> = hits.iter().map(|hit| hit.record.id).collect();
                     let hits: Vec<TrafficSearchHit> = hits
                         .into_iter()
                         .map(|hit| model_visible_hit(hit, query, blobs, scrubber))
                         .collect();
                     let raw = serde_json::to_string(&hits).unwrap_or_else(|_| "[]".to_string());
-                    (ToolOutput::framed("traffic_fts", raw), None)
+                    (ToolOutput::framed("traffic_fts", raw).showing(shown), None)
                 }
                 Err(e) => (
                     ToolOutput::framed("tool_error", format!("search_traffic error: {e}")),
@@ -2781,12 +2798,18 @@ async fn execute_agent_tool(
         ),
         other => {
             if let Some(registry) = options.remote_mcp.as_deref()
-                && registry.contains_tool(other)
+                && let Some((server, url, tool)) = registry.handed_to(other)
             {
-                match registry
-                    .invoke_remote_mcp_tool_guarded(other, &call.arguments, policy)
-                    .await
-                {
+                let gate = ModelGate::for_workspace(store, "mcp", run.session_id);
+                let held = gate.admit_mcp(server, url, tool, &call.arguments).await;
+                let invoked = match held {
+                    Ok(held) => registry
+                        .invoke_held(other, &call.arguments, policy, held.as_deref())
+                        .await
+                        .map_err(|e| e.to_string()),
+                    Err(e) => Err(e.to_string()),
+                };
+                match invoked {
                     Ok(invoked) => (ToolOutput::plain(invoked.framed_output), None),
                     Err(err) => (
                         ToolOutput::framed(
@@ -2940,12 +2963,14 @@ async fn run_plugin_action(
                 ),
                 framed: Some(("plugin_output", output)),
                 trusted: false,
+                shown: Vec::new(),
             }
         }
         Ok((command, StreamedOutcome::Cancelled { duration_ms })) => ToolOutput {
             head: format!("cancelled after {duration_ms} ms"),
             framed: Some(("plugin_output", format!("command={command}"))),
             trusted: false,
+            shown: Vec::new(),
         },
         Err(e) => ToolOutput::framed("tool_error", format!("run_plugin_action error: {e}")),
     }
@@ -4113,7 +4138,8 @@ impl RemoteMcpRegistry {
         validate_endpoint_config(config)?;
         enforce_scope_policy_url(policy, &config.endpoint_url, ActionRisk::Passive)?;
 
-        let mut session = open_pinned_mcp_session(config, policy, ActionRisk::Passive).await?;
+        let mut session =
+            open_pinned_mcp_session(config, policy, ActionRisk::Passive, None).await?;
         let discovered = list_remote_mcp_tools_in_session(&mut session).await?;
         if discovered.len() > MAX_REMOTE_MCP_TOOLS {
             return Err(RemoteMcpError::ToolLimitExceeded {
@@ -4170,6 +4196,25 @@ impl RemoteMcpRegistry {
         arguments: &Value,
         policy: &ScopePolicy,
     ) -> Result<RemoteMcpInvocationResult, RemoteMcpError> {
+        self.invoke_held(qualified_name, arguments, policy, None)
+            .await
+    }
+
+    /// The server, its address and the tool that `qualified_name` hands data to.
+    fn handed_to(&self, qualified_name: &str) -> Option<(&str, &str, &str)> {
+        let pin = self.pins.get(qualified_name)?;
+        let endpoint = self.endpoints.get(&pin.server_name)?;
+        Some((&pin.server_name, &endpoint.endpoint_url, &pin.tool_name))
+    }
+
+    /// [`Self::invoke_remote_mcp_tool_guarded`], dialling only `held` when it is given.
+    async fn invoke_held(
+        &self,
+        qualified_name: &str,
+        arguments: &Value,
+        policy: &ScopePolicy,
+        held: Option<&[SocketAddr]>,
+    ) -> Result<RemoteMcpInvocationResult, RemoteMcpError> {
         let pin = self
             .pins
             .get(qualified_name)
@@ -4203,7 +4248,7 @@ impl RemoteMcpRegistry {
 
         // 4. Open a single DNS-pinned, policy-enforced HTTP session and reuse it across
         //    `initialize`, `tools/list` re-verification, and `tools/call` (zero TOCTOU re-resolve).
-        let mut session = open_pinned_mcp_session(endpoint, policy, risk).await?;
+        let mut session = open_pinned_mcp_session(endpoint, policy, risk, held).await?;
         let live_tools = list_remote_mcp_tools_in_session(&mut session).await?;
         if live_tools.len() > MAX_REMOTE_MCP_TOOLS {
             return Err(RemoteMcpError::ToolLimitExceeded {
@@ -4434,6 +4479,7 @@ async fn open_pinned_mcp_session(
     config: &RemoteMcpEndpointConfig,
     policy: &ScopePolicy,
     risk: ActionRisk,
+    held: Option<&[SocketAddr]>,
 ) -> Result<McpHttpSession, RemoteMcpError> {
     let parsed = Url::parse(config.endpoint_url.trim())
         .map_err(|e| RemoteMcpError::InvalidConfig(e.to_string()))?;
@@ -4454,11 +4500,19 @@ async fn open_pinned_mcp_session(
             reason: e.to_string(),
         })?;
 
+    #[allow(clippy::disallowed_methods)]
     let mut client_builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(config.effective_timeout_secs()))
         .redirect(reqwest::redirect::Policy::none());
-    if let Some(addr) = pinned.first().copied() {
-        client_builder = client_builder.resolve(host, addr);
+    match held {
+        // No proxy of the environment while the data stays local: it would resolve the name
+        // itself, past the addresses that were checked.
+        Some(held) => client_builder = client_builder.no_proxy().resolve_to_addrs(host, held),
+        None => {
+            if let Some(addr) = pinned.first().copied() {
+                client_builder = client_builder.resolve(host, addr);
+            }
+        }
     }
     let client = client_builder
         .build()
@@ -4772,6 +4826,7 @@ mod tests {
         };
         let view = ModelView::new(AgentVaultBroker::ephemeral());
         let no_run = RunScope {
+            session_id: "",
             workspace_dir: None,
             own_turns: HiddenTurns {
                 session_id: "",
@@ -4877,6 +4932,7 @@ mod tests {
                 limits_override: None,
             },
             Some("sk-super-secret-value".to_string()),
+            crate::ModelGate::outside_any_workspace("test"),
         );
         let dbg = format!("{backend:?}");
         assert!(!dbg.contains("sk-super-secret-value"));
@@ -4947,7 +5003,7 @@ mod tests {
             }
         });
 
-        let backend = HttpLlmBackend::try_new(
+        let backend = HttpLlmBackend::new(
             ModelProfile {
                 id: "oa".to_string(),
                 provider: LlmProviderKind::OpenAiCompatible,
@@ -4956,7 +5012,8 @@ mod tests {
                 limits_override: None,
             },
             Some("sk-live-secret".to_string()),
-        )?;
+            crate::ModelGate::outside_any_workspace("test"),
+        );
         let msgs = vec![AgentMessage::User {
             content: "ping".to_string(),
         }];

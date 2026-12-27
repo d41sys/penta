@@ -375,6 +375,7 @@ const TABLES: &[(&str, Result<&str, &str>)] = &[
     ("events", Err("a log")),
     ("llm_sessions", Err("recorded model turns")),
     ("llm_telemetry", Err("measurements")),
+    ("model_sends", Err("a record of what was sent")),
     ("asset_edges", Err("findings and map data")),
     ("assets", Err("findings and map data")),
     ("exploration_edges", Err("findings and map data")),
