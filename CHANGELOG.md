@@ -47,6 +47,7 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 
 ### Fixed
 
+- Stop all names the terminal command it ended, and waits for it, also while the disk is busy.
 - A row in HTTP History whose request body was too large to keep still says so when Penta quits, or cannot record the rest, while its response arrives.
 - A nuclei import opens a finding again that only the proof gate had dismissed, with the scanner's title and severity. It was counted as a duplicate and dropped. The import says how many it reopened, and a finding a person closed stays closed.
 - A nuclei import no longer overwrites a finding of an earlier one. A result of the same template on the same line of another file replaced it, also when a person had closed it, and the finding then named another address than its asset. Findings already overwritten are not restored; import the earlier file again to add them.

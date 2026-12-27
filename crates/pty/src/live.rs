@@ -1043,6 +1043,33 @@ async fn a_line_that_skips_the_gate_is_reported_and_stops_the_checked_claim() ->
 }
 
 #[tokio::test]
+async fn a_global_stop_names_the_command_it_ended_while_another_hook_is_slow() -> TestResult {
+    for shell in shells() {
+        let slow = policy::stop::on_stop(|| {
+            std::thread::sleep(Duration::from_millis(1500));
+            Vec::new()
+        });
+        let mut t = Term::start(Start::new("global-stop", shell)).await?;
+        t.next_prompt().await?;
+        // Dies of the interrupt itself, long before the slow hook is done.
+        t.send(b"sleep 600\r")?;
+        t.until("the job", |t| {
+            t.io().foreground_process().as_deref() == Some("sleep")
+        })
+        .await?;
+        let report = policy::stop::stop_all(Duration::from_secs(10)).await;
+        assert_eq!(
+            report.stopped.get(&policy::stop::WorkKind::Terminal),
+            Some(&1),
+            "{shell}: {report:?}"
+        );
+        assert!(report.running.is_empty(), "{shell}: {report:?}");
+        drop(slow);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn typeahead_typed_while_a_command_runs_is_dropped_by_the_hook() -> TestResult {
     for shell in shells() {
         let mut t = Term::start(Start::new("typeahead", shell)).await?;
