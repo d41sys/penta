@@ -49,7 +49,6 @@ pub(super) fn load(app: &mut App) {
         },
         |app, _, res| match res {
             Ok(prefs) => {
-                app.shell.rendering_prefs.show_frame_stats_hud = prefs.show_hud_overlay;
                 app.scope.monitoring.prefs = prefs.clone();
                 app.scope.monitoring.saved = Some(prefs);
             }
@@ -67,7 +66,6 @@ fn save(app: &mut App) {
     }
     let prefs = app.scope.monitoring.prefs.clone().normalized();
     app.scope.monitoring.prefs = prefs.clone();
-    app.shell.rendering_prefs.show_frame_stats_hud = prefs.show_hud_overlay;
     let Some(host) = app.host.clone() else {
         app.scope.monitoring.saved = Some(prefs);
         return;
@@ -261,13 +259,13 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             "settings-row-mon-subsystems",
             cx.text("settings.monitoring.process_and_subsystem_counters"),
             cx.format(
-                "settings.monitoring.cpu_rss_mib_active_pty_2",
+                "settings.monitoring.counters",
                 &[
-                    ("cpu_pct", &(format!("{:.1}", metrics.cpu_pct))),
-                    ("rss_mib", &(format!("{:.1}", rss_mib))),
-                    ("active_ptys", &metrics.active_ptys),
-                    ("active_proxy_conns", &metrics.active_proxy_conns),
-                    ("active_agent_runs", &metrics.active_agent_runs),
+                    ("cpu", &(format!("{:.1}", metrics.cpu_pct))),
+                    ("rss", &(format!("{:.1}", rss_mib))),
+                    ("ptys", &metrics.active_ptys),
+                    ("conns", &metrics.active_proxy_conns),
+                    ("runs", &metrics.active_agent_runs),
                 ],
             ),
             ui::button(
@@ -388,7 +386,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             cx.format(
                 "settings.monitoring.wake_layout_ms_paint_ms_2",
                 &[
-                    ("label", &(slow.wake_reason.label())),
+                    ("label", &super::word(cx, slow.wake_reason.label())),
                     ("layout_ms", &(format!("{:.2}", slow.layout_ms))),
                     ("paint_ms", &(format!("{:.2}", slow.paint_ms))),
                     ("gpu_ms", &(format!("{:.2}", slow.gpu_ms))),
@@ -420,14 +418,6 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
         ),
         page::switch(
             cx,
-            "mon-hud",
-            cx.text("settings.monitoring.show_top_right_frame_stats"),
-            cx.text("settings.monitoring.overlay_live_fps_and_ms"),
-            p.show_hud_overlay,
-            |s: &mut App, _, on| s.scope.monitoring.prefs.show_hud_overlay = on,
-        ),
-        page::switch(
-            cx,
             "mon-bg-profile",
             cx.text("settings.monitoring.background_profiling"),
             cx.text("settings.monitoring.continue_sampling_subsystem_counters"),
@@ -443,7 +433,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                 label: cx.text("settings.monitoring.frame_budget_threshold"),
                 help: cx.text("settings.monitoring.frames_exceeding_this_duration_are"),
             },
-            &FrameBudgetPreset::ALL.map(|b| (b, b.label())),
+            &FrameBudgetPreset::ALL.map(|b| (b, super::word(cx, b.label()))),
             p.frame_budget,
             |s: &mut App, _, v| s.scope.monitoring.prefs.frame_budget = v,
         ),

@@ -267,7 +267,7 @@ const CANONICAL_DEFS: &[CanonicalDef] = &[
         suite: SuiteId::FrontierSpecialists,
         mode: WorkflowMode::Hybrid,
         standards: &["OWASP Top 10 for LLM Apps", "MITRE ATLAS", "NIST AI RMF"],
-        summary: "Eval suite load -> approval-gated active GenAI/cyber probes (Promptfoo/Garak/PyRIT/Replay) -> Inspect AI JSONL ingest & BLAKE3 receipt verify -> paired bootstrap/McNemar stats -> ASR & pass-rate CI gate.",
+        summary: "Eval suite load -> approval-gated active GenAI/cyber probes (Promptfoo/Garak/Replay) -> Inspect AI JSONL ingest & BLAKE3 receipt verify -> paired bootstrap/McNemar stats -> ASR & pass-rate CI gate.",
         passive_only_lock: false,
         skills: &["api-surface-review"],
     },
@@ -1247,7 +1247,7 @@ fn build_w20_sota_cyber_genai_eval_nodes(def: &CanonicalDef) -> Vec<WorkflowNode
             next: vec!["inspect-ingest".to_string()],
             params: node_params(&[
                 ("stage", "eval_run"),
-                ("plugins", "promptfoo,garak,pyrit,inspect-ai"),
+                ("plugins", "promptfoo,garak,inspect-ai"),
             ]),
         },
         WorkflowNodeSpec {

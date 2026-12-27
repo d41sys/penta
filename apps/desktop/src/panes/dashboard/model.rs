@@ -13,6 +13,7 @@ use domain::{
     WorkspaceStore,
 };
 
+use crate::App;
 use crate::panes::findings::{
     IssueRow, Mttr, WeekCount, load_issue_rows, mttr_by_severity, weekly_trend,
 };
@@ -38,12 +39,12 @@ impl DashboardTab {
         DashboardTab::Goals,
     ];
 
-    pub const fn label(self) -> &'static str {
+    pub const fn key(self) -> &'static str {
         match self {
-            DashboardTab::Overview => "Overview",
-            DashboardTab::Logger => "Logger",
-            DashboardTab::Logs => "Logs",
-            DashboardTab::Goals => "Goals and lessons",
+            DashboardTab::Overview => "dashboard.tab.overview",
+            DashboardTab::Logger => "dashboard.tab.logger",
+            DashboardTab::Logs => "dashboard.tab.logs",
+            DashboardTab::Goals => "dashboard.tab.goals",
         }
     }
 }
@@ -60,11 +61,11 @@ pub enum LogStream {
 impl LogStream {
     pub const ALL: [LogStream; 3] = [LogStream::Telemetry, LogStream::Audits, LogStream::Events];
 
-    pub const fn label(self) -> &'static str {
+    pub const fn key(self) -> &'static str {
         match self {
-            LogStream::Telemetry => "LLM turns",
-            LogStream::Audits => "Command audits",
-            LogStream::Events => "Events",
+            LogStream::Telemetry => "dashboard.stream.turns",
+            LogStream::Audits => "dashboard.stream.audits",
+            LogStream::Events => "dashboard.stream.events",
         }
     }
 
@@ -88,11 +89,11 @@ pub enum LogLevel {
 impl LogLevel {
     pub const ALL: [LogLevel; 3] = [LogLevel::Info, LogLevel::Warning, LogLevel::Error];
 
-    pub const fn label(self) -> &'static str {
+    pub const fn key(self) -> &'static str {
         match self {
-            LogLevel::Info => "Info",
-            LogLevel::Warning => "Warning",
-            LogLevel::Error => "Error",
+            LogLevel::Info => "dashboard.level.info",
+            LogLevel::Warning => "dashboard.level.warning",
+            LogLevel::Error => "dashboard.level.error",
         }
     }
 
@@ -146,8 +147,9 @@ pub struct LogEntry {
 }
 
 /// The lines of the three streams that hold `query` and whose stream and level are shown,
-/// newest first.
+/// newest first, worded in `app`'s language.
 pub fn log_entries(
+    app: &App,
     turns: &[LlmTurnRecord],
     audits: &[CommandAuditRecord],
     events: &[WorkspaceEvent],
@@ -166,12 +168,14 @@ pub fn log_entries(
                     level: LogLevel::Info,
                     at_ms: t.timestamp_ms,
                     source: format!("{}/{}", t.provider, t.model),
-                    summary: format!(
-                        "Turn {} of {}: {} in, {} out",
-                        t.turn_index + 1,
-                        t.session_id,
-                        format_tokens(t.prompt_tokens),
-                        format_tokens(t.completion_tokens)
+                    summary: app.format(
+                        "dashboard.logs.turn_summary",
+                        &[
+                            ("turn", &(t.turn_index + 1)),
+                            ("session", &t.session_id),
+                            ("input", &format_tokens(t.prompt_tokens)),
+                            ("output", &format_tokens(t.completion_tokens)),
+                        ],
                     ),
                 }),
         );
@@ -192,7 +196,7 @@ pub fn log_entries(
             stream: LogStream::Events,
             level: event_level(e.kind),
             at_ms: i64::try_from(e.timestamp_ms).unwrap_or(i64::MAX),
-            source: actor_label(e.actor).to_string(),
+            source: app.text(actor_key(e.actor)),
             summary: e.summary.clone(),
         }));
     }
@@ -221,11 +225,11 @@ impl LessonMode {
         }
     }
 
-    pub const fn label(self) -> &'static str {
+    pub const fn key(self) -> &'static str {
         match self {
-            LessonMode::Inject => "Inject",
-            LessonMode::Shadow => "Shadow",
-            LessonMode::Off => "Off",
+            LessonMode::Inject => "dashboard.mode.inject",
+            LessonMode::Shadow => "dashboard.mode.shadow",
+            LessonMode::Off => "dashboard.mode.off",
         }
     }
 
@@ -567,7 +571,7 @@ pub fn compute_workspace_analytics(store: &WorkspaceStore) -> Result<WorkspaceAn
         .count();
     let findings_by_severity = SeverityBreakdown::from_findings(&findings);
     let passive = store
-        .list_passive_alerts(500)
+        .all_passive_alerts()
         .map_err(|e| format!("list passive alerts: {e}"))?;
     let coverage = store
         .list_coverage_entries()
@@ -670,12 +674,23 @@ pub fn filter_events<'a>(events: &'a [WorkspaceEvent], query: &str) -> Vec<&'a W
         .collect()
 }
 
+/// The actor as the log search matches it.
 pub const fn actor_label(actor: Actor) -> &'static str {
     match actor {
         Actor::Operator => "Operator",
         Actor::Agent => "Agent",
         Actor::Plugin => "Plugin",
         Actor::System => "System",
+    }
+}
+
+/// The actor's name on screen.
+const fn actor_key(actor: Actor) -> &'static str {
+    match actor {
+        Actor::Operator => "dashboard.actor.operator",
+        Actor::Agent => "dashboard.actor.agent",
+        Actor::Plugin => "dashboard.actor.plugin",
+        Actor::System => "dashboard.actor.system",
     }
 }
 
@@ -746,33 +761,51 @@ pub fn parse_lesson_tags_csv(raw: &str) -> Vec<String> {
         .collect()
 }
 
-/// Format a [`LessonGateError`] into an operator-facing fail-closed status message.
-pub fn format_lesson_gate_error(err: &LessonGateError) -> String {
+/// The form's name for one of the gate's fields.
+fn field_name(app: &App, field: &str) -> String {
+    let key = match field {
+        "title" => "dashboard.gate.title",
+        "body" => "dashboard.gate.guidance",
+        "reviewer" => "dashboard.gate.reviewer",
+        "reason" | "rejection_reason" => "dashboard.gate.reason",
+        "tag" | "tags" => "dashboard.gate.tags",
+        other => return other.to_string(),
+    };
+    app.text(key)
+}
+
+/// What a [`LessonGateError`] says under the form's fields.
+fn format_lesson_gate_error(app: &App, err: &LessonGateError) -> String {
     match err {
-        LessonGateError::SensitiveDataDetected { field, category } => format!(
-            "Blocked (fail-closed): sensitive data ({category}) detected in '{field}'. Remove raw secrets or PII before staging or adjudicating."
+        LessonGateError::SensitiveDataDetected { field, category } => app.format(
+            "dashboard.gate.sensitive",
+            &[("field", &field_name(app, field)), ("category", category)],
         ),
-        LessonGateError::InvalidEvidenceDigest => {
-            "Blocked (fail-closed): evidence digest must be a 64-character lowercase hexadecimal BLAKE3 digest.".to_string()
-        }
-        other => format!("Blocked (fail-closed): {other}"),
+        LessonGateError::InvalidEvidenceDigest => app.text("dashboard.gate.bad_digest"),
+        LessonGateError::EmptyField { field } => app.format(
+            "dashboard.gate.required",
+            &[("field", &field_name(app, field))],
+        ),
+        other => other.to_string(),
     }
 }
 
 /// Stage a candidate lesson into [`LessonStage::Pending`] via the fail-closed lesson gate.
 pub fn stage_lesson_candidate(
+    app: &App,
     id: &str,
     title: &str,
     body: &str,
     tags_csv: &str,
 ) -> Result<StagedLesson, String> {
     let tags = parse_lesson_tags_csv(tags_csv);
-    stage_candidate_lesson(id, title, body, tags).map_err(|err| format_lesson_gate_error(&err))
+    stage_candidate_lesson(id, title, body, tags).map_err(|err| format_lesson_gate_error(app, &err))
 }
 
 /// Promote a [`LessonStage::Pending`] lesson to [`LessonStage::Verified`] under operator sign-off,
 /// then verify the minted BLAKE3 receipt before returning.
 pub fn promote_lesson_with_operator_signoff(
+    app: &App,
     lesson: &StagedLesson,
     evidence_blake3: &str,
     reviewer: &str,
@@ -782,22 +815,20 @@ pub fn promote_lesson_with_operator_signoff(
         reviewer: reviewer.trim().to_string(),
     };
     let promoted = promote_staged_lesson(lesson, digest, verifier)
-        .map_err(|err| format_lesson_gate_error(&err))?;
+        .map_err(|err| format_lesson_gate_error(app, &err))?;
     if !verify_promoted_lesson(&promoted) {
-        return Err(
-            "Blocked (fail-closed): promoted lesson failed BLAKE3 receipt integrity verification."
-                .to_string(),
-        );
+        return Err(app.text("dashboard.gate.bad_receipt"));
     }
     Ok(promoted)
 }
 
 /// Reject a [`LessonStage::Pending`] lesson with a bounded, secret-free rationale.
 pub fn reject_lesson_with_reason(
+    app: &App,
     lesson: &StagedLesson,
     reason: &str,
 ) -> Result<StagedLesson, String> {
-    reject_staged_lesson(lesson, reason).map_err(|err| format_lesson_gate_error(&err))
+    reject_staged_lesson(lesson, reason).map_err(|err| format_lesson_gate_error(app, &err))
 }
 
 /// Return `true` iff `lesson` is promoted and its cryptographic BLAKE3 receipt verifies cleanly.

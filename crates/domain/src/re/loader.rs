@@ -690,6 +690,13 @@ impl Names {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The bytes this thread has searched for the end of a name: what a test of hostile tables
+    /// counts in place of the time.
+    pub(super) static NAME_BYTES_SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A NUL-terminated name inside `table` at `off`, sanitised and capped. The NUL is looked
 /// for in the next [`MAX_RE_NAME_SCAN`] bytes only.
 fn cstr(table: &[u8], off: u64) -> Option<String> {
@@ -697,6 +704,8 @@ fn cstr(table: &[u8], off: u64) -> Option<String> {
     let rest = table.get(start..)?;
     let rest = &rest[..rest.len().min(MAX_RE_NAME_SCAN)];
     let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+    #[cfg(test)]
+    NAME_BYTES_SCANNED.with(|n| n.set(n.get() + end));
     let raw = rest.get(..end)?;
     if raw.is_empty() {
         return None;

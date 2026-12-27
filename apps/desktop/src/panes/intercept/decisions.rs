@@ -11,24 +11,24 @@ use crate::App;
 use crate::panes::Pane;
 use ui::{self, FadeScroll, Size, grid, space, text as role};
 
-fn outcome(o: InterceptOutcome) -> &'static str {
+fn outcome_key(o: InterceptOutcome) -> &'static str {
     match o {
-        InterceptOutcome::Forwarded => "Forwarded",
-        InterceptOutcome::Edited => "Edited",
-        InterceptOutcome::Dropped => "Dropped",
-        InterceptOutcome::ClientGone => "Client gone",
+        InterceptOutcome::Forwarded => "intercept.outcome.forwarded",
+        InterceptOutcome::Edited => "intercept.outcome.edited",
+        InterceptOutcome::Dropped => "intercept.outcome.dropped",
+        InterceptOutcome::ClientGone => "intercept.outcome.client_gone",
     }
 }
 
 /// `REASON_LABEL`; an unknown reason reads as it is.
-fn reason(r: &str) -> &str {
+fn reason<'a>(cx: &'a Cx, r: &'a str) -> &'a str {
     match r {
-        "queue_full" => "queue full",
-        "timeout" => "timed out",
-        "intercept_off" => "intercept switched off",
-        "intercept_disabled" => "phase switched off",
-        "rules_changed" => "rules changed",
-        "client_gone" => "client disconnected",
+        "queue_full" => cx.text("intercept.reason.queue_full"),
+        "timeout" => cx.text("intercept.reason.timeout"),
+        "intercept_off" => cx.text("intercept.reason.off"),
+        "intercept_disabled" => cx.text("intercept.reason.phase_off"),
+        "rules_changed" => cx.text("intercept.reason.rules"),
+        "client_gone" => cx.text("intercept.reason.client_gone"),
         other => other,
     }
 }
@@ -45,18 +45,18 @@ pub fn clear(app: &mut App) {
 
 /// The columns for a pane of `size`: Phase leaves first, then Status. Decision and URL share
 /// what the fixed columns leave, the URL most.
-fn columns(ink: &grid::Ink, size: Size) -> Vec<(&'static str, &'static str, W)> {
+fn columns(ink: &grid::Ink, size: Size, status: &str) -> Vec<(&'static str, &'static str, W)> {
     let mut out = vec![
-        ("time", "Time", fit(ink, 0, "00:00:00")),
-        ("outcome", "Decision", W::Share(0.5)),
+        ("time", "ui.time", fit(ink, 0, "00:00:00")),
+        ("outcome", "intercept.col.decision", W::Share(0.5)),
     ];
     if size == Size::Wide {
-        out.push(("phase", "Phase", fit(ink, 2, "response")));
+        out.push(("phase", "intercept.col.phase", fit(ink, 2, "response")));
     }
-    out.push(("method", "Method", fit(ink, 3, "OPTIONS")));
-    out.push(("url", "URL", W::Share(1.0)));
+    out.push(("method", "ui.method", fit(ink, 3, "OPTIONS")));
+    out.push(("url", "intercept.col.url", W::Share(1.0)));
     if size != Size::Compact {
-        out.push(("status", "Status", fit(ink, 5, "Status")));
+        out.push(("status", "ui.status", fit(ink, 5, status)));
     }
     out
 }
@@ -70,7 +70,7 @@ fn decision_row(app: &App, cx: &Cx, i: usize) -> El<App> {
         return el();
     };
     let key = |col: &str| format!("intercept-decision-{i}-{col}");
-    let cells = columns(&ink, size)
+    let cells = columns(&ink, size, cx.text("ui.status"))
         .into_iter()
         .enumerate()
         .map(|(n, (col, _, w))| {
@@ -89,15 +89,19 @@ fn decision_row(app: &App, cx: &Cx, i: usize) -> El<App> {
                         .gap(space::XS)
                         .align(Align::Center)
                         .child(
-                            role::label(t, outcome(d.outcome))
+                            role::label(t, cx.text(outcome_key(d.outcome)))
                                 .color(c.text_body)
                                 .key(key("outcome"))
                                 .shrink(0.0),
                         );
                     if let Some(r) = &d.automatic_reason {
                         decision = decision.child(
-                            words(&ink, format!("(auto: {})", reason(r)), c.text_muted)
-                                .key(key("reason")),
+                            words(
+                                &ink,
+                                cx.format("intercept.reason.auto", &[("reason", &reason(cx, r))]),
+                                c.text_muted,
+                            )
+                            .key(key("reason")),
                         );
                     }
                     decision
@@ -143,7 +147,7 @@ fn selected(history: &[InterceptDecision], at: Option<(u64, u64)>) -> Option<&In
 
 /// The row menu: a decision keeps only the method, host and path, so it offers what those
 /// support: Copy URL (host and path, no scheme) and the host's scope.
-fn menu_items(app: &App) -> Vec<MenuOption<App>> {
+fn menu_items(app: &App, cx: &Cx) -> Vec<MenuOption<App>> {
     let Some(d) = selected(&app.intercept.history, app.intercept.handled_at) else {
         return Vec::new();
     };
@@ -154,12 +158,14 @@ fn menu_items(app: &App) -> Vec<MenuOption<App>> {
         items.push(scope);
         items.push(MenuOption::separator());
     }
-    items.push(MenuOption::new("Copy URL").icon(Builtin::Copy).on_press(
-        move |s: &mut App, act| {
-            act.copy(url.clone());
-            s.toast(Tone::Neutral, "URL copied");
-        },
-    ));
+    items.push(
+        MenuOption::new(cx.text("intercept.copy_url"))
+            .icon(Builtin::Copy)
+            .on_press(move |s: &mut App, act| {
+                act.copy(url.clone());
+                s.toast(Tone::Neutral, s.text("intercept.url_copied"));
+            }),
+    );
     items
 }
 
@@ -170,15 +176,15 @@ pub fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
     if n == 0 {
         return empty(
             "intercept-history-empty",
-            "No decisions yet",
-            "Forwarded, edited and dropped messages of this proxy session appear here, newest first.",
+            cx.text("intercept.handled_empty.title"),
+            cx.text("intercept.handled_empty.body"),
             cx,
             None,
         );
     }
-    let cols: Vec<(&str, W)> = columns(&ink, size)
+    let cols: Vec<(&str, W)> = columns(&ink, size, cx.text("ui.status"))
         .into_iter()
-        .map(|(_, title, w)| (title, w))
+        .map(|(_, title, w)| (cx.text(title), w))
         .collect();
     let keys: Vec<String> = app
         .intercept
@@ -190,7 +196,7 @@ pub fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
         .key("intercept-history")
         .w_full()
         .h_full()
-        .child(head("intercept-history-head", &ink, &cols))
+        .child(head("intercept-history-head", &ink, &cols, None))
         .child(
             col()
                 .w_full()
@@ -208,9 +214,9 @@ pub fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
                 ),
         );
     ui::part("intercept-handled")
-        .title("Handled")
+        .title(cx.text("intercept.handled"))
         .body([ContextMenu::new("intercept-history-menu", table)
-            .items(menu_items(app))
+            .items(menu_items(app, cx))
             .bind(&app.intercept.handled_menu, |s: &mut App| {
                 &mut s.intercept.handled_menu
             })

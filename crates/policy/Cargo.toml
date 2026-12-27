@@ -7,6 +7,7 @@ repository.workspace = true
 description = "Unified security choke point: fail-closed scope gate, dial-time DNS pin, Bash AST guard, cap-std confinement, and nonce framing."
 
 [dependencies]
+base64.workspace = true
 brush-parser.workspace = true
 cap-std.workspace = true
 cap-primitives.workspace = true
@@ -16,10 +17,13 @@ hickory-resolver.workspace = true
 rand.workspace = true
 regex.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 shell-words.workspace = true
 thiserror.workspace = true
+time = { workspace = true, features = ["parsing"] }
 tokio.workspace = true
 url.workspace = true
+os = { path = "../os" }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1", features = ["fs", "process"] }
@@ -28,5 +32,7 @@ rustix = { version = "1.1", features = ["fs", "process"] }
 workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
 proptest.workspace = true
+tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }
+os = { path = "../os", features = ["test-home"] }

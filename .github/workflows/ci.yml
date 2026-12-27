@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, feat/full-security-workbench]
+    branches: [main, feat/full-security-workbench, "release/**"]
   pull_request:
 
 permissions:
@@ -22,7 +22,7 @@ jobs:
         run: rustup toolchain install
       - uses: taiki-e/install-action@v2
         with:
-          tool: just,cargo-nextest
+          tool: just,cargo-nextest,cargo-deny
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |

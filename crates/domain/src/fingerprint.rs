@@ -114,6 +114,26 @@ pub fn compute_finding_fingerprint(vuln_class: &str, asset: &str, path_or_url: &
     blake3::hash(canonical.as_bytes()).to_hex().to_string()
 }
 
+/// Fingerprint of a finding in a source file. The place is the file and the line exactly as
+/// given: a path in a repository has no ids to fold, and its case matters.
+#[must_use]
+pub fn compute_source_fingerprint(vuln_class: &str, file: &str, line: usize) -> String {
+    let class_norm = normalize_vuln_class(vuln_class);
+    blake3::hash(format!("{class_norm}|source|{file}|{line}").as_bytes())
+        .to_hex()
+        .to_string()
+}
+
+/// Whether `asset` says where on a host it is, by a path or a query. A bare host does not, and
+/// neither does a file, which needs a line.
+pub(crate) fn names_a_place(asset: &str) -> bool {
+    if asset.trim_start().starts_with("file:") {
+        return false;
+    }
+    let (_, path, params) = canonicalize_target(asset, asset);
+    path != "/" || !params.is_empty()
+}
+
 fn canonicalize_target(asset: &str, path_or_url: &str) -> (String, String, String) {
     let raw_asset = strip_asset_prefix(asset.trim());
     let raw_endpoint = strip_asset_prefix(path_or_url.trim());

@@ -6,6 +6,7 @@
 //! masked sample (its last characters), and a request holds a reference chosen by the person,
 //! checked so that it is not itself personal data ([`holds_pii`]).
 
+use protect::SecretScanner;
 use std::collections::{BTreeMap, BTreeSet};
 
 use protect::{PiiCategory, find_pii_matches};
@@ -38,6 +39,22 @@ pub const fn label(c: PiiCategory) -> &'static str {
         PiiCategory::Biometric => "Biometric data",
         PiiCategory::IpAddress => "IP address",
         PiiCategory::CredentialSecret => "Credential",
+    }
+}
+
+/// The key of `c`'s name on screen; [`label`] is the name a file holds.
+pub const fn label_key(c: PiiCategory) -> &'static str {
+    match c {
+        PiiCategory::Email => "privacy.pii.email",
+        PiiCategory::Ssn => "privacy.pii.ssn",
+        PiiCategory::Phone => "privacy.pii.phone",
+        PiiCategory::Dob => "privacy.pii.dob",
+        PiiCategory::Iban => "privacy.pii.iban",
+        PiiCategory::CreditCard => "privacy.pii.card",
+        PiiCategory::MedicalRecord => "privacy.pii.medical",
+        PiiCategory::Biometric => "privacy.pii.biometric",
+        PiiCategory::IpAddress => "privacy.pii.ip",
+        PiiCategory::CredentialSecret => "privacy.pii.credential",
     }
 }
 
@@ -74,10 +91,10 @@ pub enum Confidence {
 }
 
 impl Confidence {
-    pub const fn label(self) -> &'static str {
+    pub const fn key(self) -> &'static str {
         match self {
-            Confidence::High => "High",
-            Confidence::Medium => "Medium",
+            Confidence::High => "privacy.severity.high",
+            Confidence::Medium => "privacy.severity.medium",
         }
     }
 }
@@ -161,9 +178,25 @@ impl Part {
     }
 }
 
-/// "Request body", "Response cookie": where a match sits, as words.
+/// "Request body", "Response cookie": where a match sits, as words a file holds.
 pub fn place_label(dir: Dir, part: Part) -> String {
     format!("{} {}", dir.label(), part.label())
+}
+
+/// The key of where a match sits, on screen.
+pub const fn place_key(dir: Dir, part: Part) -> &'static str {
+    match (dir, part) {
+        (Dir::Request, Part::Path) => "privacy.place.request_path",
+        (Dir::Request, Part::Query) => "privacy.place.request_query",
+        (Dir::Request, Part::Header) => "privacy.place.request_header",
+        (Dir::Request, Part::Cookie) => "privacy.place.request_cookie",
+        (Dir::Request, Part::Body) => "privacy.place.request_body",
+        (Dir::Response, Part::Path) => "privacy.place.response_path",
+        (Dir::Response, Part::Query) => "privacy.place.response_query",
+        (Dir::Response, Part::Header) => "privacy.place.response_header",
+        (Dir::Response, Part::Cookie) => "privacy.place.response_cookie",
+        (Dir::Response, Part::Body) => "privacy.place.response_body",
+    }
 }
 
 // ---- Groups -------------------------------------------------------------------------------
@@ -243,21 +276,6 @@ impl IgnoreRule {
             && g.path.starts_with(&self.path)
             && self.category.is_none_or(|c| c == g.category)
     }
-
-    /// The rule in words: "Email address on shop.example under /api".
-    pub fn words(&self) -> String {
-        let what = self.category.map_or("Any type", label);
-        let host = if self.host.is_empty() {
-            "any host"
-        } else {
-            &self.host
-        };
-        if self.path.is_empty() {
-            format!("{what} on {host}")
-        } else {
-            format!("{what} on {host} under {}", self.path)
-        }
-    }
 }
 
 /// What a scan covers.
@@ -280,13 +298,13 @@ impl Window {
         Window::Month,
     ];
 
-    pub const fn label(self) -> &'static str {
+    pub const fn key(self) -> &'static str {
         match self {
-            Window::Any => "Any time",
-            Window::Hour => "Last hour",
-            Window::Day => "Last 24 hours",
-            Window::Week => "Last 7 days",
-            Window::Month => "Last 30 days",
+            Window::Any => "privacy.window.any",
+            Window::Hour => "privacy.window.hour",
+            Window::Day => "privacy.window.day",
+            Window::Week => "privacy.window.week",
+            Window::Month => "privacy.window.month",
         }
     }
 
@@ -357,6 +375,18 @@ impl Basis {
         Basis::PublicTask,
         Basis::LegitimateInterests,
     ];
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Basis::Unset => "privacy.not_set",
+            Basis::Consent => "privacy.basis.consent",
+            Basis::Contract => "privacy.basis.contract",
+            Basis::LegalObligation => "privacy.basis.legal_obligation",
+            Basis::VitalInterests => "privacy.basis.vital_interests",
+            Basis::PublicTask => "privacy.basis.public_task",
+            Basis::LegitimateInterests => "privacy.basis.legitimate_interests",
+        }
+    }
 
     pub const fn label(self) -> &'static str {
         match self {
@@ -545,6 +575,16 @@ impl Kind {
         Kind::Objection,
     ];
 
+    pub const fn key(self) -> &'static str {
+        match self {
+            Kind::Access => "privacy.kind.access",
+            Kind::Erasure => "privacy.kind.erasure",
+            Kind::Rectification => "privacy.kind.rectification",
+            Kind::Portability => "privacy.kind.portability",
+            Kind::Objection => "privacy.kind.objection",
+        }
+    }
+
     pub const fn label(self) -> &'static str {
         match self {
             Kind::Access => "Access",
@@ -572,15 +612,11 @@ impl Regime {
         }
     }
 
-    /// The rule in words, for the form's help.
-    pub const fn rule(self) -> &'static str {
+    /// The key of the rule in words, for the form's help.
+    pub const fn rule_key(self) -> &'static str {
         match self {
-            Regime::Gdpr => {
-                "One calendar month from receipt, or three when an extension with a reason is recorded inside the first month (Art. 12(3))."
-            }
-            Regime::Ccpa => {
-                "45 days from receipt, or 90 when one 45-day extension with a reason is recorded inside the first 45 days."
-            }
+            Regime::Gdpr => "privacy.regime.gdpr_rule",
+            Regime::Ccpa => "privacy.regime.ccpa_rule",
         }
     }
 
@@ -622,6 +658,17 @@ impl Step {
         Step::Closed,
     ];
 
+    pub const fn key(self) -> &'static str {
+        match self {
+            Step::Received => "privacy.step.received",
+            Step::Verifying => "privacy.step.verifying",
+            Step::Locating => "privacy.step.locating",
+            Step::Acting => "privacy.step.acting",
+            Step::Responded => "privacy.step.responded",
+            Step::Closed => "privacy.step.closed",
+        }
+    }
+
     pub const fn label(self) -> &'static str {
         match self {
             Step::Received => "Received",
@@ -638,6 +685,19 @@ impl Step {
     }
 }
 
+/// Why a change to a request, or the text given for one, is not taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    Closed,
+    Extended,
+    NoReason,
+    PersonalReason,
+    /// The first period ended on this day.
+    PeriodEnded(Date),
+    Unchecked,
+    PersonalReference,
+}
+
 /// A recorded extension of the deadline.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Extension {
@@ -649,7 +709,8 @@ pub struct Extension {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErasureCheck {
     pub on: Date,
-    pub verdict: String,
+    #[serde(with = "super::evidence::saved_verdict")]
+    pub verdict: proxy::DsarVerdict,
     pub receipt: String,
     pub retained: u32,
 }
@@ -723,25 +784,22 @@ impl Request {
 
     /// Records an extension with its reason: refused once closed, with no reason, a second
     /// time, or after the first period has run out.
-    pub fn record_extension(&mut self, today: Date, reason: &str) -> Result<(), String> {
+    pub fn record_extension(&mut self, today: Date, reason: &str) -> Result<(), Refusal> {
         let reason = reason.trim();
         if self.closed_on.is_some() {
-            return Err("The request is closed.".to_string());
+            return Err(Refusal::Closed);
         }
         if self.extension.is_some() {
-            return Err("An extension is already recorded.".to_string());
+            return Err(Refusal::Extended);
         }
         if reason.is_empty() {
-            return Err("Give the reason for the extension.".to_string());
+            return Err(Refusal::NoReason);
         }
         if holds_pii(reason) {
-            return Err("The reason must not hold personal data.".to_string());
+            return Err(Refusal::PersonalReason);
         }
         if today > self.regime.base_due(self.received) {
-            return Err(format!(
-                "The first period ended on {}; an extension can no longer be recorded.",
-                self.regime.base_due(self.received)
-            ));
+            return Err(Refusal::PeriodEnded(self.regime.base_due(self.received)));
         }
         self.extension = Some(Extension {
             recorded_on: today,
@@ -751,12 +809,12 @@ impl Request {
     }
 
     /// Moves to the next step. Responding needs the requester's identity checked first.
-    pub fn advance(&mut self, today: Date) -> Result<(), String> {
+    pub fn advance(&mut self, today: Date) -> Result<(), Refusal> {
         let Some(next) = self.step.next() else {
-            return Err("The request is closed.".to_string());
+            return Err(Refusal::Closed);
         };
         if next >= Step::Responded && !self.identity_verified {
-            return Err("Check the requester's identity before responding.".to_string());
+            return Err(Refusal::Unchecked);
         }
         self.step = next;
         if next == Step::Closed {
@@ -766,12 +824,10 @@ impl Request {
     }
 }
 
-/// What a subject reference or a note may not be: personal data. The reason, or none.
-pub fn check_free_text(text: &str, what: &str) -> Result<(), String> {
+/// What a subject reference may not be: personal data.
+pub fn check_free_text(text: &str) -> Result<(), Refusal> {
     if holds_pii(text) {
-        Err(format!(
-            "{what} looks like personal data. Use a reference such as a ticket number."
-        ))
+        Err(Refusal::PersonalReference)
     } else {
         Ok(())
     }
@@ -842,7 +898,7 @@ fn csv_row<S: AsRef<str>>(fields: impl IntoIterator<Item = S>) -> String {
 }
 
 /// A record of processing: what was observed, what the person added.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RopaRecord {
     pub host: String,
     pub data_category: String,
@@ -857,7 +913,8 @@ pub struct RopaRecord {
 }
 
 pub fn ropa_records(rows: &[InvRow], notes: &BTreeMap<String, Annotation>) -> Vec<RopaRecord> {
-    rows.iter()
+    let records = rows
+        .iter()
         .map(|r| {
             let a = notes.get(&r.note_key()).cloned().unwrap_or_default();
             RopaRecord {
@@ -877,7 +934,17 @@ pub fn ropa_records(rows: &[InvRow], notes: &BTreeMap<String, Annotation>) -> Ve
                 recipient: redact(&a.recipient),
             }
         })
-        .collect()
+        .collect();
+    safe_records(records)
+}
+
+/// The records as they may leave the app: what a person typed and a path carried is masked in
+/// safe mode. Records that cannot be masked are not written at all.
+fn safe_records<T: Serialize + serde::de::DeserializeOwned>(records: Vec<T>) -> Vec<T> {
+    SecretScanner::new()
+        .redact_safe_strings(&records)
+        .map(|(records, _)| records)
+        .unwrap_or_default()
 }
 
 pub fn ropa_csv(records: &[RopaRecord]) -> String {
@@ -921,7 +988,7 @@ pub fn ropa_json(records: &[RopaRecord], generated_ms: i64) -> String {
 }
 
 /// A request as the log lists it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogRecord {
     pub id: String,
     pub kind: String,
@@ -937,7 +1004,7 @@ pub struct LogRecord {
 }
 
 pub fn log_records(requests: &[Request]) -> Vec<LogRecord> {
-    requests
+    let records = requests
         .iter()
         .map(|r| LogRecord {
             id: r.code(),
@@ -957,7 +1024,8 @@ pub fn log_records(requests: &[Request]) -> Vec<LogRecord> {
             closed_on: r.closed_on.map(|d| d.to_string()).unwrap_or_default(),
             notes: redact(&r.notes),
         })
-        .collect()
+        .collect();
+    safe_records(records)
 }
 
 pub fn log_csv(records: &[LogRecord]) -> String {
@@ -1125,9 +1193,39 @@ mod tests {
     }
 
     #[test]
+    fn privacy_exports_go_through_safe_mode() {
+        use crate::panes::privacy::evidence::{ExportPreviewFormat as F, render_privacy_export};
+        use crate::panes::privacy::samples::sample_evidence_pack_json;
+
+        let secret = "Zq7Lm2Xa4Kp9";
+        let header = format!("Set-Cookie: sid={secret}");
+        let mut pack: domain::PrivacyEvidencePackInput =
+            serde_json::from_str(&sample_evidence_pack_json(false)).unwrap();
+        pack.organization = header.clone();
+        pack.ai_governance_notes.push(header.clone());
+        for activity in &mut pack.ropa_activities {
+            activity.activity_name = header.clone();
+        }
+        for format in [
+            F::RopaMarkdown,
+            F::DpiaMarkdown,
+            F::RegulatoryJson,
+            F::SafeHtml,
+        ] {
+            let out = render_privacy_export(&pack, format).unwrap();
+            assert!(!out.content.contains(secret), "{}", out.content);
+            assert!(out.redaction_count > 0);
+        }
+        let mut logged = request(Regime::Gdpr, d(2026, 1, 2));
+        logged.notes = header;
+        let log = log_json(&log_records(&[logged]), 0);
+        assert!(!log.contains(secret), "{log}");
+    }
+
+    #[test]
     fn free_text_with_personal_data_is_refused_and_redacted() {
-        assert!(check_free_text("CASE-2026-17", "The reference").is_ok());
-        assert!(check_free_text("write to ada@corp.test", "The note").is_err());
+        assert!(check_free_text("CASE-2026-17").is_ok());
+        assert!(check_free_text("write to ada@corp.test").is_err());
         let masked = redact("mail ada@corp.test now");
         assert!(!masked.contains("ada@corp"), "{masked}");
         assert!(masked.starts_with("mail *"), "{masked}");
@@ -1201,5 +1299,36 @@ mod tests {
     fn csv_fields_are_quoted_and_cannot_start_a_formula() {
         assert_eq!(csv_row(["a", "b,c", "d\"e"]), "a,\"b,c\",\"d\"\"e\"\n");
         assert_eq!(csv_row(["=1+1", "-2"]), "'=1+1,'-2\n");
+    }
+
+    /// Header text has no token rule, so only safe mode takes it.
+    #[test]
+    fn records_and_the_request_log_mask_header_text() {
+        let header = "Authorization: Bearer opaquecredentialvalue";
+        let row = InvRow {
+            host: "shop.lab.local".into(),
+            category: PiiCategory::Email,
+            places: BTreeSet::new(),
+            count: 1,
+            paths: 1,
+            first_ms: 0,
+            last_ms: 0,
+        };
+        let note = Annotation {
+            purpose: header.into(),
+            basis: Basis::Unset,
+            retention: header.into(),
+            recipient: header.into(),
+        };
+        let notes = BTreeMap::from([(row.note_key(), note)]);
+        let records = ropa_records(&[row], &notes);
+        assert_eq!(records.len(), 1);
+        let mut logged = request(Regime::Gdpr, d(2026, 1, 2));
+        logged.notes = header.into();
+        let log = log_records(&[logged]);
+        assert_eq!(log.len(), 1);
+        for out in [ropa_csv(&records), log_csv(&log)] {
+            assert!(!out.contains("opaquecredential"), "{out}");
+        }
     }
 }

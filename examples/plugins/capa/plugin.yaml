@@ -1,7 +1,7 @@
 apiVersion: penta/v1
 id: capa
 name: capa
-version: 9.1.0
+version: 9.4.0
 summary: Mandiant Capa capability detector mapping PE, ELF, and .NET binaries to MITRE ATT&CK and MBC behaviors.
 suite: dfir-purple
 license: Apache-2.0
@@ -31,13 +31,11 @@ runtime:
     entrypoint: capa
     artifacts:
       darwin-arm64:
-        url: https://github.com/mandiant/capa/releases/download/v9.1.0/capa-v9.1.0-macos.zip
-        # Pin verified upstream SHA-256 before enabling remote download
-        sha256: "0000000000000000000000000000000000000000000000000000000000000010"
+        url: https://github.com/mandiant/capa/releases/download/v9.4.0/capa-v9.4.0-macos-arm64.zip
+        sha256: "119964afc348c80fff93ad8830124a0c55630f179906acb796636c0f8d410672"
       linux-amd64:
-        url: https://github.com/mandiant/capa/releases/download/v9.1.0/capa-v9.1.0-linux.zip
-        # Pin verified upstream SHA-256 before enabling remote download
-        sha256: "0000000000000000000000000000000000000000000000000000000000000011"
+        url: https://github.com/mandiant/capa/releases/download/v9.4.0/capa-v9.4.0-linux.zip
+        sha256: "07800a1d20a21eb18fc98716e2ae81b668e0c9a04defd588c8aa17ea3d3281e4"
 
 actions:
   - name: detect_capabilities

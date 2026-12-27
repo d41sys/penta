@@ -10,13 +10,23 @@ description = "Shared Layer-3 workbench host controller, dynamic BlockRegistry, 
 domain = { path = "../domain" }
 os = { path = "../os" }
 policy = { path = "../policy" }
+protect = { path = "../protect", default-features = false }
 protocol = { path = "../protocol" }
 settings = { path = "../settings" }
+rand.workspace = true
+regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["process"] }
+
+[dev-dependencies]
+os = { path = "../os", features = ["test-home"] }
+tempfile = "3"
 
 [lints]
 workspace = true

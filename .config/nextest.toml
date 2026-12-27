@@ -14,13 +14,6 @@ failure-output = "immediate-final"
 # layout lint); more than a few at once only queue for the GPU and the cores.
 [test-groups]
 desktop-app = { max-threads = 4 }
-# On the CI runner the three apps of `authz_live` running at once stalled about 600 s, idle with
-# a DNS lookup in flight; one at a time they take seconds. The cause is not found yet.
-authz-live = { max-threads = 1 }
-
-[[profile.default.overrides]]
-filter = "package(penta) & binary(authz_live)"
-test-group = "authz-live"
 
 [[profile.default.overrides]]
 filter = "package(penta) & kind(test)"

@@ -6,18 +6,39 @@ use std::rc::Rc;
 
 use weft::{Act, Align, Cx, El, KeyEvent, Role, ScrollState, col, list};
 
-use super::model::Analysis;
+use domain::protocols::capture::Dir;
+
+use super::model::{Analysis, Guess};
 use crate::App;
 use ui::{self, Held, grid};
 
-pub(super) const COLS: [grid::Col<'static>; 6] = [
-    grid::Col::num("#", 56.0),
-    grid::Col::text("Time", 88.0).drops(3),
-    grid::Col::text("Way", 88.0).drops(1),
-    grid::Col::fill("Endpoints", 160.0).drops(2),
-    grid::Col::num("Bytes", 64.0),
-    grid::Col::text("Framing guess", 112.0),
-];
+fn cols<'a>(cx: &'a Cx) -> [grid::Col<'a>; 6] {
+    [
+        grid::Col::num("#", 56.0),
+        grid::Col::text(cx.text("ui.time"), 88.0).drops(3),
+        grid::Col::text(cx.text("dynamic_re.protocols.way"), 88.0).drops(1),
+        grid::Col::fill(cx.text("dynamic_re.protocols.endpoints"), 160.0).drops(2),
+        grid::Col::num(cx.text("dynamic_re.protocols.bytes"), 64.0),
+        grid::Col::text(cx.text("dynamic_re.protocols.framing_guess"), 112.0),
+    ]
+}
+
+fn dir_key(dir: Dir) -> &'static str {
+    match dir {
+        Dir::Forward => "dynamic_re.protocols.to_server",
+        Dir::Reverse => "dynamic_re.protocols.to_client",
+    }
+}
+
+fn guess_word<'a>(cx: &'a Cx, guess: Guess) -> &'a str {
+    match guess {
+        Guess::Known(name) => name,
+        Guess::Segment => cx.text("dynamic_re.protocols.segment"),
+        Guess::LengthPrefix => cx.text("dynamic_re.protocols.length_prefix"),
+        Guess::Delimited => cx.text("dynamic_re.protocols.delimited"),
+        Guess::Fixed => cx.text("dynamic_re.protocols.fixed_size"),
+    }
+}
 
 const KEY: &str = "protocols-messages";
 const ROW_KEY: &str = "protocols-message-";
@@ -39,7 +60,8 @@ pub(super) fn messages(app: &App, cx: &Cx, analysis: &Rc<Held<Analysis>>, width:
         },
         move |s: &App, cx: &Cx, i| {
             let ink = grid::Ink::of(cx.theme());
-            let table = grid::Table::new(&ink, &COLS).fit(table_w);
+            let cols = cols(cx);
+            let table = grid::Table::new(&ink, &cols).fit(table_w);
             let Some(r) = i.checked_sub(1) else {
                 return table.head();
             };
@@ -47,8 +69,8 @@ pub(super) fn messages(app: &App, cx: &Cx, analysis: &Rc<Held<Analysis>>, width:
                 return table.head();
             };
             let tone = match row.dir {
-                domain::protocols::capture::Dir::Forward => ink.body,
-                domain::protocols::capture::Dir::Reverse => ink.muted,
+                Dir::Forward => ink.body,
+                Dir::Reverse => ink.muted,
             };
             table
                 .row(
@@ -56,10 +78,18 @@ pub(super) fn messages(app: &App, cx: &Cx, analysis: &Rc<Held<Analysis>>, width:
                     vec![
                         Some(grid::figure(&ink, (r + 1).to_string())),
                         Some(grid::mono(&ink, row.time.clone(), ink.muted)),
-                        Some(grid::words(&ink, row.dir.label(), tone)),
+                        Some(grid::words(
+                            &ink,
+                            cx.text(dir_key(row.dir)).to_string(),
+                            tone,
+                        )),
                         Some(grid::mono(&ink, row.flow.clone(), ink.body)),
                         Some(grid::figure(&ink, row.len.to_string())),
-                        Some(grid::words(&ink, row.guess.clone(), ink.muted)),
+                        Some(grid::words(
+                            &ink,
+                            guess_word(cx, row.guess).to_string(),
+                            ink.muted,
+                        )),
                     ],
                 )
                 .key(format!("{ROW_KEY}{r}"))
@@ -67,8 +97,8 @@ pub(super) fn messages(app: &App, cx: &Cx, analysis: &Rc<Held<Analysis>>, width:
         },
     )
     .role(Role::Grid)
-    .label("Messages")
-    .a11y_grid(count + 1, COLS.len())
+    .label(cx.text("dynamic_re.protocols.messages"))
+    .a11y_grid(count + 1, 6)
     .estimate(move |_| row_h)
     .sticky_header_rows(1, |_| 0)
     .w_full()

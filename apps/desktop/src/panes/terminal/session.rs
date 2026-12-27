@@ -45,8 +45,8 @@ const QUIET: Duration = Duration::from_millis(100);
 /// How often the reader asks while nothing is printed (a program that took the terminal
 /// without a word).
 const IDLE_LOOK: Duration = Duration::from_millis(500);
-/// Said once per shell without the prompt hook that holds back input for a line-mode program.
-pub(super) const HELD_BACK: &str = "This shell has no Penta prompt hook, so input typed while a line-mode program runs is held back: the shell would run it as a command afterwards without Penta's check. Programs that read keys one by one (vi, less) still get theirs.";
+/// Why input for a shell that lost the foreground is dropped, as the writer thread says it.
+const FOREGROUND_CHANGED: &str = "the foreground changed before the input could be sent";
 /// How long a command waiting for the operator's answer is kept, a little under the engine's
 /// own wait so the banner goes away before the engine has given up.
 const APPROVAL_WAIT: Duration = Duration::from_secs(15);
@@ -321,6 +321,12 @@ pub(super) async fn spawn_pty_session_on_host(
     }));
 
     let (session, rx) = PtySession::spawn(&cfg, host.bus.clone()).map_err(|e| e.to_string())?;
+    // A program run here reads the workspace as it likes, whatever the switch says.
+    if host.store.local_only().on {
+        ui.send(|app: &mut App, _| {
+            app.toast(Tone::Warning, app.text("settings.local.terminal_warning"));
+        });
+    }
     let io = session.io().clone();
     {
         let mut sessions = host.pty_sessions.lock().await;
@@ -361,7 +367,9 @@ pub(super) async fn spawn_pty_session_on_host(
                     let sid = writer_sid.clone();
                     writer_ui.send(move |app: &mut App, _| {
                         if app.terminal.tab_by_id(&sid).is_some() {
-                            app.toast(Tone::Warning, HELD_BACK);
+                            // Said once per shell without the prompt hook that holds back input
+                            // for a line-mode program.
+                            app.toast(Tone::Warning, app.text("terminal.held_back"));
                         }
                     });
                 }
@@ -391,16 +399,21 @@ pub(super) async fn spawn_pty_session_on_host(
                     Err(err) => err,
                 }
             } else {
-                (
-                    "the foreground changed before the input could be sent".into(),
-                    false,
-                )
+                (FOREGROUND_CHANGED.into(), false)
             };
             if kind != Input::Reports && !std::mem::replace(&mut told, true) {
                 let sid = writer_sid.clone();
                 writer_ui.send(move |app: &mut App, _| {
                     if app.terminal.tab_by_id(&sid).is_some() {
-                        app.toast(Tone::Danger, format!("Terminal write failed: {problem}"));
+                        let problem = if problem == FOREGROUND_CHANGED {
+                            app.text("terminal.foreground_changed")
+                        } else {
+                            problem
+                        };
+                        app.toast(
+                            Tone::Danger,
+                            app.format("terminal.write_failed", &[("problem", &problem)]),
+                        );
                     }
                 });
             }
@@ -616,16 +629,14 @@ fn send(app: &mut App, sid: &str, item: Outgoing, kind: Input, interrupts: bool)
                     .as_ref()
                     .is_some_and(|p| p.io.interrupt_foreground()) =>
         {
-            format!(
-                "{} was interrupted; it was not reading its input.",
-                tab.title
-            )
+            crate::i18n::format("terminal.interrupted", &[("title", &tab.title)])
         }
-        Err(TrySendError::Full(_)) => format!(
-            "{}: the program is not reading its input, so these keys were not sent.",
-            tab.title
-        ),
-        Err(TrySendError::Closed(_)) => format!("{} is not running.", tab.title),
+        Err(TrySendError::Full(_)) => {
+            crate::i18n::format("terminal.not_reading", &[("title", &tab.title)])
+        }
+        Err(TrySendError::Closed(_)) => {
+            crate::i18n::format("terminal.not_running", &[("title", &tab.title)])
+        }
     };
     app.toast(Tone::Danger, msg);
 }

@@ -102,17 +102,20 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let r = &app.code_review.review;
     let v = &r.viewer;
-    let title = v.file.as_deref().map_or_else(|| "Code".to_string(), ident);
+    let title = v
+        .file
+        .as_deref()
+        .map_or_else(|| cx.text("code.viewer.title").to_string(), ident);
     let mut actions = Vec::new();
     if let Some(file) = &v.file {
         let excluded = r.is_excluded(file);
         let sensitive = domain::review::is_sensitive_path(file);
         let f = file.clone();
-        let label = if excluded {
-            "Allow the agent to read this file"
+        let label = cx.text(if excluded {
+            "code.viewer.allow"
         } else {
-            "Keep this file from the agent"
-        };
+            "code.viewer.keep"
+        });
         let record = app
             .code_review
             .file_records
@@ -126,15 +129,17 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
             ui::button(
                 cx,
                 "code-review-coverage",
-                status_label(record),
+                cx.text(status_key(record)),
                 Kind::Quiet,
             )
             .on_press(move |s: &mut App, _| cycle_file_coverage_status(s, for_file.clone(), next))
             .build(cx)
-            .tooltip(format!(
-                "Coverage: {}. Press to mark it {}.",
-                status_label(record),
-                status_label(next)
+            .tooltip(cx.format(
+                "code.viewer.coverage",
+                &[
+                    ("now", &cx.text(status_key(record))),
+                    ("next", &cx.text(status_key(next))),
+                ],
             )),
         );
         actions.push(
@@ -144,7 +149,7 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
                 .on_press(move |s: &mut App, _| scan::toggle_excluded(s, &f))
                 .build(cx)
                 .tooltip(if sensitive {
-                    "A file that holds secrets is always kept from the agent"
+                    cx.text("code.viewer.sensitive")
                 } else {
                     label
                 }),
@@ -154,11 +159,11 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
             ui::icon_button(
                 cx,
                 "code-review-agent-open",
-                if can_ask {
-                    "Review the selected lines with the agent"
+                cx.text(if can_ask {
+                    "code.viewer.ask"
                 } else {
-                    "Select lines (press their numbers), then review them with the agent"
-                },
+                    "code.viewer.ask_first"
+                }),
                 Builtin::Bot,
             )
             .disabled(!can_ask)
@@ -170,7 +175,7 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
                 ui::icon_button(
                     cx,
                     "code-review-selection-clear",
-                    "Clear the selected lines",
+                    cx.text("code.viewer.clear_selection"),
                     Builtin::Close,
                 )
                 .on_press(|s: &mut App, _| {
@@ -184,9 +189,9 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
                 ui::text::caption(
                     t,
                     if a == b {
-                        format!("Line {a} selected")
+                        cx.format("code.viewer.line_selected", &[("line", &a)])
                     } else {
-                        format!("Lines {a} to {b} selected")
+                        cx.format("code.viewer.lines_selected", &[("from", &a), ("to", &b)])
                     },
                 ),
             );
@@ -203,15 +208,15 @@ pub(super) fn body(app: &App, cx: &Cx) -> El<App> {
         (None, _) => ui::empty_state(
             cx,
             "code-review-viewer-empty",
-            "No file open",
-            Some(
-                "Choose a file in the tree, or a finding in the list: its code opens here with the line in view.",
-            ),
+            cx.text("code.viewer.none"),
+            Some(cx.text("code.viewer.none_body")),
             None,
         ),
-        (Some(_), Load::Loading) => {
-            ui::loading_state(cx, "code-review-file-loading", "Reading file…")
-        }
+        (Some(_), Load::Loading) => ui::loading_state(
+            cx,
+            "code-review-file-loading",
+            cx.text("code.viewer.reading"),
+        ),
         (Some(file), Load::Failed(e)) => {
             let file = file.clone();
             ui::error_state(cx, "code-review-file-err", e, move |s: &mut App, act| {
@@ -223,7 +228,11 @@ pub(super) fn body(app: &App, cx: &Cx) -> El<App> {
         }
         (Some(_), _) => match &v.doc {
             Some(doc) => lines(app, cx, Arc::clone(doc)),
-            None => ui::loading_state(cx, "code-review-file-loading", "Reading file…"),
+            None => ui::loading_state(
+                cx,
+                "code-review-file-loading",
+                cx.text("code.viewer.reading"),
+            ),
         },
     }
 }
@@ -250,7 +259,7 @@ fn lines(app: &App, cx: &Cx, doc: Arc<Doc>) -> El<App> {
     let cut = doc.cut.then(|| {
         ui::text::caption(
             t,
-            format!("Only the first {} lines are shown.", scan::MAX_VIEW_LINES),
+            cx.format("code.viewer.cut", &[("max", &scan::MAX_VIEW_LINES)]),
         )
     });
     let body = col()
@@ -271,7 +280,9 @@ fn lines(app: &App, cx: &Cx, doc: Arc<Doc>) -> El<App> {
                         None => format!("code-review-vrow-{i}"),
                     }
                 },
-                move |app: &App, _: &Cx, i| {
+                move |app: &App, cx: &Cx, i| {
+                    // A memoized row keeps its words: a change of language rebuilds it.
+                    let spoken = u64::from(cx.language() == "vi") << 16;
                     let r = &app.code_review.review;
                     let v = &r.viewer;
                     let Some(row_kind) = v.rows.get(i).copied() else {
@@ -291,7 +302,8 @@ fn lines(app: &App, cx: &Cx, doc: Arc<Doc>) -> El<App> {
                             let picked = v.selection.is_some_and(|(a, b)| a <= n && n <= b);
                             let version = v.rev
                                 ^ ui::marks_version(&on).rotate_left(7)
-                                ^ u64::from(picked) << 1;
+                                ^ u64::from(picked) << 1
+                                ^ spoken;
                             let (doc, theme) = (Arc::clone(&doc), theme.clone());
                             memo(
                                 format!("code-review-vmemo-{i}"),
@@ -299,7 +311,7 @@ fn lines(app: &App, cx: &Cx, doc: Arc<Doc>) -> El<App> {
                                 move || line_row(&theme, ink, &doc, n, mark, picked, &on),
                             )
                         }
-                        VRow::Finding(idx) => finding_row(app, ink, &theme, idx, v.rev),
+                        VRow::Finding(idx) => finding_row(app, ink, &theme, idx, v.rev ^ spoken),
                     }
                 },
             )
@@ -340,7 +352,10 @@ fn line_row(
     let num = row()
         .key(format!("code-review-vnum-{n}"))
         .role(Role::Cell)
-        .label(format!("Select line {n}"))
+        .label(crate::i18n::format(
+            "code.viewer.select_line",
+            &[("line", &n)],
+        ))
         .w(NUM_W + 8.0)
         .shrink(0.0)
         .h(ink.line_h + 2.0 * ink.lead)
@@ -379,7 +394,7 @@ fn mark_cell(ink: Ink, mark: Mark) -> El<App> {
             StepRole::Step => "·",
             StepRole::Sink => "K",
         };
-        let label = format!("Trace step {}", n + 1);
+        let label = crate::i18n::format("code.viewer.trace_step", &[("n", &(n + 1))]);
         return cell.child(
             ink.mono(text(letter))
                 .color(if current { ink.strong } else { ink.accent })
@@ -479,14 +494,20 @@ fn finding_row(app: &App, ink: Ink, theme: &weft::Theme, idx: usize, rev: u64) -
     let status = r.status_of(item);
     let chosen = r.selected.as_deref() == Some(f.fingerprint.as_str());
     let fp = f.fingerprint.clone();
-    let words = format!("{} · {}", ident(&f.rule_id), f.message);
+    let words = format!("{} · {}", ident(&f.rule_id), f.message.replace('`', ""));
     let state = match status {
         Status::Open => None,
-        Status::Confirmed => Some(("Confirmed", Tone::Success)),
-        Status::Dismissed => Some(("Dismissed", Tone::Neutral)),
-        Status::Fixed => Some(("Fixed", Tone::Neutral)),
+        Status::Confirmed => Some(("code.status.confirmed", Tone::Success)),
+        Status::Dismissed => Some(("code.status.dismissed", Tone::Neutral)),
+        Status::Fixed => Some(("code.status.fixed", Tone::Neutral)),
     };
-    let steps = (!f.trace.is_empty()).then(|| format!("{} steps", f.trace.len()));
+    let steps = (!f.trace.is_empty()).then(|| {
+        crate::i18n::plural(
+            "code.count.steps",
+            f.trace.len() as f64,
+            &[("count", &f.trace.len())],
+        )
+    });
     let version = rev ^ u64::from(chosen) << 5 ^ (status as u64) << 8 ^ u64::from(ink.dark) << 12;
     let theme = theme.clone();
     let (level, words_c) = (f.level, words);
@@ -513,12 +534,11 @@ fn finding_row(app: &App, ink: Ink, theme: &weft::Theme, idx: usize, rev: u64) -
             .child(
                 el().w(3.0)
                     .h(ink.row_h - 12.0)
-                    .radius(1.5)
                     .fill(ink.level(level))
                     .shrink(0.0),
             )
             .child(
-                ui::text::caption(&theme, level_word(level))
+                ui::text::caption(&theme, crate::i18n::text(level_key(level)))
                     .color(ink.level(level))
                     .weight(600),
             );
@@ -529,7 +549,7 @@ fn finding_row(app: &App, ink: Ink, theme: &weft::Theme, idx: usize, rev: u64) -
         }
         if let Some((word, tone)) = state {
             line = line.child(
-                ui::text::caption(&theme, word)
+                ui::text::caption(&theme, crate::i18n::text(word))
                     .color(ui::tool::tone_ink(&theme, tone))
                     .shrink(0.0),
             );
@@ -546,11 +566,11 @@ fn finding_row(app: &App, ink: Ink, theme: &weft::Theme, idx: usize, rev: u64) -
 }
 
 /// A severity as a word.
-pub(super) fn level_word(l: Level) -> &'static str {
+pub(super) fn level_key(l: Level) -> &'static str {
     match l {
-        Level::Error => "Error",
-        Level::Warning => "Warning",
-        Level::Note => "Note",
+        Level::Error => "code.level.error",
+        Level::Warning => "code.level.warning",
+        Level::Note => "code.level.note",
     }
 }
 

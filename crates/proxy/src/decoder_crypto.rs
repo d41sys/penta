@@ -958,9 +958,8 @@ mod tests {
     #[test]
     fn key_list_round_trips_in_the_workspace_and_never_prints_material()
     -> Result<(), Box<dyn std::error::Error>> {
-        let dir = std::env::temp_dir().join(format!("penta-jwt-keys-{}", std::process::id()));
-        std::fs::create_dir_all(&dir)?;
-        let root = WorkspaceRoot::open(&dir)?;
+        let dir = tempfile::tempdir()?;
+        let root = WorkspaceRoot::open(dir.path())?;
         assert!(load_jwt_keys(&root)?.is_empty());
         let keys = vec![JwtKey {
             name: "staging".into(),
@@ -969,10 +968,9 @@ mod tests {
         save_jwt_keys(&root, &keys)?;
         assert_eq!(load_jwt_keys(&root)?, keys);
         assert!(!format!("{keys:?}").contains("top-secret-value"));
-        std::fs::write(dir.join(JWT_KEYS_FILE), "{not json top-secret-value")?;
+        std::fs::write(dir.path().join(JWT_KEYS_FILE), "{not json top-secret-value")?;
         let err = load_jwt_keys(&root).err().unwrap_or_default();
         assert!(!err.is_empty() && !err.contains("top-secret-value"));
-        std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
 }

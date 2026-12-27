@@ -28,12 +28,10 @@ runtime:
     artifacts:
       darwin-arm64:
         url: https://github.com/projectdiscovery/httpx/releases/download/v1.6.10/httpx_1.6.10_macOS_arm64.zip
-        # Pin verified upstream SHA-256 before enabling remote download
-        sha256: "0000000000000000000000000000000000000000000000000000000000000001"
+        sha256: "3dbd7de1134b8aeaf7eca8517585102e7e5343186c468c2b855fc1c56048b1b6"
       linux-amd64:
         url: https://github.com/projectdiscovery/httpx/releases/download/v1.6.10/httpx_1.6.10_linux_amd64.zip
-        # Pin verified upstream SHA-256 before enabling remote download
-        sha256: "0000000000000000000000000000000000000000000000000000000000000002"
+        sha256: "e7eb8473530c2d0eb4eb132c7253c0138745d622970f36413c1f349ddd60edb7"
 
 actions:
   - name: probe_origin
@@ -45,6 +43,9 @@ actions:
       - "-title"
       - "-tech-detect"
       - "-status-code"
+      - "-disable-update-check"
+      - "-no-fallback-scheme"
+      - "-proxy={{proxy_url}}"
       - "-u"
       - "{{target_url}}"
     params:

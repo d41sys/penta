@@ -9,14 +9,16 @@ use ui::grid::{self, Col, Table};
 use ui::theme::status_color;
 use ui::{self, Tokens};
 
-const COLS: [Col<'static>; 6] = [
-    Col::num("#", 48.0),
-    Col::num("Status", 64.0),
-    Col::num("Length", 80.0),
-    Col::num("ms", 64.0),
-    Col::num("Traffic", 80.0),
-    Col::fill("Error", 120.0),
-];
+fn columns<'a>(cx: &'a Cx) -> [Col<'a>; 6] {
+    [
+        Col::num("#", 48.0),
+        Col::num(cx.text("ui.status"), 64.0),
+        Col::num(cx.text("repeater.race.col.length"), 80.0),
+        Col::num("ms", 64.0),
+        Col::num(cx.text("repeater.race.col.traffic"), 80.0),
+        Col::fill(cx.text("repeater.race.col.error"), 120.0),
+    ]
+}
 
 /// `1,234` (`toLocaleString`).
 fn grouped(n: u64) -> String {
@@ -45,14 +47,16 @@ fn summary(report: &LastByteRaceReport) -> String {
         .filter(|o| o.status_code.is_none())
         .count();
     if failed > 0 {
-        counts.push(("error".to_string(), failed));
+        counts.push((crate::i18n::text("repeater.race.errors"), failed));
     }
     let parts: Vec<String> = counts.iter().map(|(c, n)| format!("{c}×{n}")).collect();
-    format!(
-        "{} requests released within {} µs: {}",
-        report.outcomes.len(),
-        grouped(report.release_spread_us),
-        parts.join(", ")
+    crate::i18n::format(
+        "repeater.race.summary",
+        &[
+            ("count", &report.outcomes.len()),
+            ("spread", &grouped(report.release_spread_us)),
+            ("results", &parts.join(", ")),
+        ],
     )
 }
 
@@ -61,7 +65,8 @@ pub(super) fn part(report: &LastByteRaceReport, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let ink = grid::Ink::of(t);
-    let table = Table::new(&ink, &COLS);
+    let cols = columns(cx);
+    let table = Table::new(&ink, &cols);
     let rows = report
         .outcomes
         .iter()
@@ -95,11 +100,11 @@ pub(super) fn part(report: &LastByteRaceReport, cx: &Cx) -> El<App> {
     let words = summary(report);
     let table = table.list(cx, "repeater-race-table", "repeater-race-rows", rows, None);
     ui::part("repeater-race")
-        .title("Race")
+        .title(cx.text("repeater.race.title"))
         .actions([ui::icon_button(
             cx,
             "repeater-race-close",
-            "Close race results",
+            cx.text("repeater.race.close"),
             Builtin::Close,
         )
         .on_press(|s: &mut App, _| close_race(s))

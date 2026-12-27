@@ -1,38 +1,41 @@
 //! Export: the posture as OSCAL assessment results, CSV or a Markdown report, previewed, copied
 //! or saved under the workspace's reports through the Findings report writer.
 
+use protect::SecretScanner;
 use std::collections::HashSet;
 use std::future::Future;
 use std::sync::Arc;
 
 use domain::grc::{export, posture::Posture};
-use weft::kit::{MenuOption, Tone};
+use weft::kit::Tone;
 use weft::{Act, Builtin, Cx, El, col};
 
 use super::model::{self, Format, Preview, Tab};
 use crate::App;
 use crate::host::now_ms;
-use ui::{self, Item, Kind, Tokens, space, text as role, text_w};
-
-fn button_w(t: &weft::Theme, label: &str, icon: bool) -> f32 {
-    let tk = Tokens::of(t);
-    text_w(tk.text.label.size, label)
-        + 2.0 * space::MD
-        + space::XS
-        + if icon { tk.icon + space::XS } else { 0.0 }
-}
+use ui::{self, Kind, text as role};
 
 /// What a format is, in a sentence: why this model for OSCAL.
-const fn about(f: Format) -> &'static str {
+const fn about_key(f: Format) -> &'static str {
     match f {
-        Format::Oscal => {
-            "OSCAL assessment results hold what was assessed and found: a finding per control with its status, and an observation per linked piece of evidence. A component definition would describe what a product implements, which is not what this workspace records."
-        }
-        Format::Csv => {
-            "One row per control: framework, id, family, title, status, owner, review date, evidence and note. Cells that start like a formula are prefixed so a spreadsheet does not run them."
-        }
-        Format::Markdown => {
-            "A readable report: counts by status, the gaps, then each control with a status."
+        Format::Oscal => "policy.export.about_oscal",
+        Format::Csv => "policy.export.about_csv",
+        Format::Markdown => "policy.export.about_markdown",
+    }
+}
+
+/// Why an export could not be built.
+enum ExportError {
+    /// The evidence links could not be checked.
+    Links(String),
+    Other(String),
+}
+
+impl ExportError {
+    fn words(self, app: &App) -> String {
+        match self {
+            Self::Links(e) => app.format("policy.links_unchecked", &[("e", &e)]),
+            Self::Other(e) => e,
         }
     }
 }
@@ -41,7 +44,7 @@ const fn about(f: Format) -> &'static str {
 /// built from that answer, never from an earlier one. `None` when nothing is open.
 fn fresh_export(
     app: &App,
-) -> Option<impl Future<Output = Result<Arc<str>, String>> + Send + 'static> {
+) -> Option<impl Future<Output = Result<Arc<str>, ExportError>> + Send + 'static> {
     let host = app.host.clone()?;
     let st = &app.policy_grc;
     let open = st.open.as_ref()?;
@@ -52,7 +55,7 @@ fn fresh_export(
     Some(async move {
         let dangling: HashSet<_> = check
             .await
-            .map_err(|e| format!("Could not check the evidence links: {e}"))?
+            .map_err(ExportError::Links)?
             .into_iter()
             .collect();
         tokio::task::spawn_blocking(move || {
@@ -68,7 +71,7 @@ fn fresh_export(
             Arc::from(text)
         })
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| ExportError::Other(e.to_string()))
     })
 }
 
@@ -94,7 +97,10 @@ pub(super) fn render(app: &mut App) {
         st.preview_busy = false;
         match text {
             Ok(text) => st.preview = Some(preview(format, text)),
-            Err(e) => st.preview_error = Some(e),
+            Err(e) => {
+                let e = e.words(app);
+                app.policy_grc.preview_error = Some(e);
+            }
         }
     });
 }
@@ -116,6 +122,10 @@ pub(super) fn render_text(
     today: &str,
     dangling: &std::collections::HashSet<domain::grc::posture::EvidenceLink>,
 ) -> String {
+    // Notes and evidence are typed by a person. A posture that cannot be masked is exported empty.
+    let posture = &SecretScanner::new()
+        .redact_safe_strings(posture)
+        .map_or_else(|_| Posture::new(&posture.catalogue_id), |(safe, _)| safe);
     // OSCAL and CSV have no way to mark a reference unresolved, so a link to something gone is
     // left out of them rather than read back as live evidence; the Markdown report lists it.
     let live;
@@ -165,7 +175,7 @@ fn copy(app: &mut App, act: &mut Act) {
         return;
     };
     act.copy(p.text.to_string());
-    let msg = format!("Copied the export ({} bytes).", p.text.len());
+    let msg = app.format("policy.export.copied", &[("bytes", &p.text.len())]);
     app.toast(Tone::Success, msg);
 }
 
@@ -182,9 +192,16 @@ fn save(app: &mut App) {
     let exists = host.findings_report_exists(name.clone());
     let format = app.policy_grc.format;
     app.spawn(
-        async move { Ok::<_, String>((fresh.await?, exists.await?)) },
+        async move {
+            let text = fresh.await?;
+            let exists = exists.await.map_err(ExportError::Other)?;
+            Ok::<_, ExportError>((text, exists))
+        },
         move |app, _, r| match r {
-            Err(e) => app.toast(Tone::Danger, format!("Save failed: {e}")),
+            Err(e) => {
+                let e = e.words(app);
+                save_failed(app, &e);
+            }
             Ok((text, exists)) => {
                 if app.policy_grc.format == format {
                     app.policy_grc.preview = Some(preview(format, Arc::clone(&text)));
@@ -209,10 +226,22 @@ fn write(app: &mut App, name: String) {
     };
     app.spawn(
         async move {
-            host.findings_save_report(name, fresh.await?.to_string())
+            let text = fresh.await?;
+            host.findings_save_report(name, text.to_string())
                 .await
+                .map_err(ExportError::Other)
         },
-        saved,
+        |app, act, r| {
+            let r = r.map_err(|e| e.words(app));
+            saved(app, act, r);
+        },
+    );
+}
+
+fn save_failed(app: &mut App, e: &str) {
+    app.toast(
+        Tone::Danger,
+        app.format("policy.export.save_failed", &[("e", &e)]),
     );
 }
 
@@ -227,30 +256,80 @@ fn saved(app: &mut App, _: &mut Act, r: Result<String, String>) {
     match r {
         Ok(path) => {
             app.policy_grc.last_saved = Some(path.clone());
-            app.toast(Tone::Success, format!("Saved the report to {path}"));
+            app.toast(
+                Tone::Success,
+                app.format("policy.export.saved_report", &[("path", &path)]),
+            );
         }
-        Err(e) => app.toast(Tone::Danger, format!("Save failed: {e}")),
+        Err(e) => save_failed(app, &e),
     }
 }
 
 pub(super) fn overwrite_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
     let t = cx.theme();
     let name = app.policy_grc.overwrite.clone().unwrap_or_default();
-    ui::dialog("policy-grc-overwrite-dialog", "Replace this report?")
-        .field(role::body(
-            t,
-            format!(
-                "A report named {name} is already saved in this workspace. Saving replaces it."
-            ),
-        ))
-        .danger(true)
-        .primary("Replace", |app: &mut App, _| {
-            if let Some(name) = app.policy_grc.overwrite.take() {
-                write(app, name);
+    ui::dialog(
+        "policy-grc-overwrite-dialog",
+        cx.text("policy.export.replace_title"),
+    )
+    .field(role::body(
+        t,
+        cx.format("policy.export.replace_body", &[("name", &name)]),
+    ))
+    .danger(true)
+    .primary(cx.text("policy.export.replace"), |app: &mut App, _| {
+        if let Some(name) = app.policy_grc.overwrite.take() {
+            write(app, name);
+        }
+    })
+    .on_dismiss(|app: &mut App, _| app.policy_grc.overwrite = None)
+    .build(cx)
+}
+
+/// The header's tools: the format, Render and Save to reports.
+pub(super) fn header_tools(
+    app: &App,
+    cx: &Cx,
+    tools: ui::HeaderTools<App>,
+) -> ui::HeaderTools<App> {
+    let st = &app.policy_grc;
+    if st.open.is_none() {
+        return tools;
+    }
+    let labels = Format::ALL.map(|f| cx.text(f.key()));
+    let select = ui::select("policy-grc-export-format", cx.text("policy.export.format"))
+        .options(labels)
+        .selected(Format::ALL.iter().position(|f| *f == st.format))
+        .open(st.format_open)
+        .on_open(|s: &mut App, o| s.policy_grc.format_open = o)
+        .on_choose(|s: &mut App, i| {
+            if let Some(&f) = Format::ALL.get(i) {
+                choose_format(s, f);
             }
-        })
-        .on_dismiss(|app: &mut App, _| app.policy_grc.overwrite = None)
-        .build(cx)
+        });
+    let w = ui::tool::select_w(cx.theme(), &labels, 280.0);
+    let select = select.max_w(w).chrome().build(cx);
+    let busy = st.preview_busy;
+    tools
+        .control(select, w)
+        .tool(
+            "policy-grc-export-render",
+            cx.text(if busy {
+                "policy.export.rendering"
+            } else {
+                "policy.export.render"
+            }),
+            Builtin::Play,
+            busy,
+            |s: &mut App, _| render(s),
+        )
+        .primary(
+            "policy-grc-export-save",
+            cx.text("policy.export.save"),
+            Some(Builtin::Save),
+            st.preview.is_none() || filename(app).trim().is_empty(),
+            |s: &mut App, _| save(s),
+        )
 }
 
 pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
@@ -260,15 +339,13 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
         return ui::empty_state(
             cx,
             "policy-grc-export-none",
-            "No framework chosen",
-            Some(
-                "Choose a framework in Controls and record its controls. Export writes that posture.",
-            ),
+            cx.text("policy.no_framework"),
+            Some(cx.text("policy.export.none_body")),
             Some(
                 ui::button(
                     cx,
                     "policy-grc-export-to-controls",
-                    "Go to Controls",
+                    cx.text("policy.go_to_controls"),
                     Kind::Quiet,
                 )
                 .on_press(|s: &mut App, _| model::select_tab(s, Tab::Controls))
@@ -276,23 +353,10 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
             ),
         );
     }
-    let labels = Format::ALL.map(Format::label);
-    let select = ui::select("policy-grc-export-format", "Export format")
-        .options(labels)
-        .selected(Format::ALL.iter().position(|f| *f == st.format))
-        .open(st.format_open)
-        .on_open(|s: &mut App, o| s.policy_grc.format_open = o)
-        .on_choose(|s: &mut App, i| {
-            if let Some(&f) = Format::ALL.get(i) {
-                choose_format(s, f);
-            }
-        })
-        .build(cx);
-    let select_w = ui::tool::select_w(t, &labels, 280.0);
     let file = ui::field(
         cx,
         "policy-grc-export-filename",
-        "Report file name",
+        cx.text("policy.export.file_name"),
         filename(app),
     )
     .placeholder("posture.json")
@@ -300,81 +364,46 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
         s.policy_grc.filename = v;
         s.policy_grc.filename_edited = true;
     })
-    .build(cx);
-    let busy = st.preview_busy;
+    .build(cx)
+    .w((width * 0.3).clamp(160.0, 280.0));
     let has_preview = st.preview.is_some();
-    let save_off = !has_preview || filename(app).trim().is_empty();
-    let render_label = if busy { "Rendering…" } else { "Render" };
-    let render_btn = ui::button(cx, "policy-grc-export-render", render_label, Kind::Quiet)
-        .disabled(busy)
-        .on_press(|s: &mut App, _| render(s))
-        .build(cx);
-    let copy_btn = ui::button(cx, "policy-grc-export-copy", "Copy", Kind::Quiet)
-        .icon(Builtin::Copy)
-        .disabled(!has_preview)
-        .on_press(copy)
-        .build(cx);
-    let save_btn = ui::button(
+    let busy = st.preview_busy;
+    let copy_btn = ui::icon_button(
         cx,
-        "policy-grc-export-save",
-        "Save to reports",
-        Kind::Primary,
+        "policy-grc-export-copy",
+        cx.text("ui.copy"),
+        Builtin::Copy,
     )
-    .disabled(save_off)
-    .on_press(|s: &mut App, _| save(s))
+    .disabled(!has_preview)
+    .on_press(copy)
     .build(cx);
-    let bar = ui::toolbar("policy-grc-export-bar", width)
-        .start(Item::new(select, select_w))
-        .start(Item::fill(file, 120.0))
-        .end(
-            Item::new(render_btn, button_w(t, "Rendering…", false)).fold(
-                2,
-                MenuOption::new(render_label)
-                    .disabled(busy)
-                    .on_press(|s: &mut App, _| render(s)),
-            ),
-        )
-        .end(
-            Item::new(copy_btn, button_w(t, "Copy", true)).fold(
-                1,
-                MenuOption::new("Copy")
-                    .icon(Builtin::Copy)
-                    .disabled(!has_preview)
-                    .on_press(copy),
-            ),
-        )
-        .end(
-            Item::new(save_btn, button_w(t, "Save to reports", false)).fold(
-                3,
-                MenuOption::new("Save to reports")
-                    .disabled(save_off)
-                    .on_press(|s: &mut App, _| save(s)),
-            ),
-        )
-        .build(app, cx);
     let notice = ui::strip(cx, "policy-grc-export-notice").child(
-        role::label(t, about(st.format))
+        role::label(t, cx.text(about_key(st.format)))
             .color(t.colors.text_muted)
             .w_full()
             .max_lines(3),
     );
 
     let mut actions: Vec<El<App>> = Vec::new();
-    if let Some(path) = &st.last_saved {
+    if let Some(path) = &st.last_saved
+        && width >= 700.0
+    {
         actions.push(
             role::data_muted(t, path.clone())
-                .tooltip(format!("Saved to {path}"))
+                .tooltip(cx.format("policy.export.saved_to", &[("path", path)]))
                 .min_w(0.0),
         );
     }
+    actions.push(file);
+    actions.push(copy_btn);
     let count = st
         .preview
         .as_ref()
-        .map(|p| format!("{} bytes", p.text.len()));
+        .map(|p| cx.format("policy.export.bytes", &[("bytes", &p.text.len())]));
     let strip = ui::part::title_strip(
         t,
         "policy-grc-export-strip",
-        Some("Preview"),
+        Some(cx.text("policy.export.preview")),
         count.as_deref(),
         None,
         actions,
@@ -393,13 +422,13 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
         (None, None) if busy => part.well(ui::loading_state(
             cx,
             "policy-grc-export-rendering",
-            "Rendering the export…",
+            cx.text("policy.export.rendering_export"),
         )),
         (None, None) => part.well(ui::empty_state(
             cx,
             "policy-grc-export-empty",
-            "No preview yet",
-            Some("Render shows the export in the chosen format."),
+            cx.text("policy.export.no_preview"),
+            Some(cx.text("policy.export.no_preview_body")),
             None,
         )),
     }
@@ -407,7 +436,6 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
     let mut root = col()
         .w_full()
         .h_full()
-        .child(bar)
         .child(notice)
         .child(part.w_full().grow(1.0).h(0.0));
     if st.overwrite.is_some() {

@@ -258,7 +258,7 @@ fn collect_zip(bytes: &[u8]) -> Result<Files, String> {
     let mut budget = Budget::default();
     for i in 0..archive.len() {
         let mut file = archive.by_index(i).map_err(|e| e.to_string())?;
-        let name = file.name().to_string();
+        let name = file.name().map_err(|e| e.to_string())?.into_owned();
         if file.is_symlink() {
             return Err(format!("the archive contains a symlink: {name}"));
         }
@@ -468,16 +468,15 @@ const RECORDS_FILE: &str = "skill-package-records.json";
 
 type Records = BTreeMap<String, BTreeMap<String, String>>;
 
-fn records_dir() -> Option<std::path::PathBuf> {
+pub(crate) fn records_dir() -> Option<std::path::PathBuf> {
+    // Tests keep a folder per thread, so that one can break its records.
     #[cfg(test)]
     {
         Some(tests::records_dir())
     }
     #[cfg(not(test))]
     {
-        std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(|h| std::path::PathBuf::from(h).join(".penta"))
+        os::penta_home()
     }
 }
 
@@ -1391,7 +1390,8 @@ mod tests {
         assert_eq!(list_skill_packages(&ws)[0].status, PackageStatus::Changed);
         assert!(ids(&ws).is_empty());
         import_skill_package(&ws, &ws.join("skill-packages/web-kit"))?;
-        assert_eq!(ids(&ws).len(), 2);
+        // Importing trusts the folder, not text that screening blocks.
+        assert_eq!(ids(&ws), ["csrf-check"]);
 
         // A manifest that fails the import checks is listed as invalid, never trusted.
         write_folder(
@@ -1407,7 +1407,7 @@ mod tests {
             .find(|p| p.name == "bad-kit")
             .ok_or("bad-kit listed")?;
         assert!(matches!(&bad.status, PackageStatus::Invalid(m) if m.contains("built-in")));
-        assert_eq!(ids(&ws).len(), 2);
+        assert_eq!(ids(&ws).len(), 1);
 
         // Removing the package drops its record, so a copy put back is not trusted.
         remove_skill_package(&ws, "web-kit")?;

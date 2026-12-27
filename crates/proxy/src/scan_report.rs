@@ -1,0 +1,148 @@
+//! How an audit or a parameter mining run ended, and which inputs it did not test.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::active::{AuditRequest, InsertionKind, InsertionPoint};
+
+/// Entries [`Untested`] lists; [`Untested::count`] covers the rest.
+pub const MAX_LISTED_UNTESTED: usize = 1_000;
+
+/// The one way a run ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ScanEnding {
+    /// Every request was worked through; [`Untested`] says what got no answer.
+    Completed,
+    BudgetSpent,
+    Stopped,
+    /// History could not record a request that was sent.
+    HistoryFailed {
+        reason: String,
+    },
+    /// The policy or the vault refused the run.
+    Refused {
+        reason: String,
+    },
+}
+
+impl ScanEnding {
+    /// What went wrong, when the run failed.
+    #[must_use]
+    pub fn error(&self) -> Option<&str> {
+        match self {
+            Self::HistoryFailed { reason } | Self::Refused { reason } => Some(reason),
+            Self::Completed | Self::BudgetSpent | Self::Stopped => None,
+        }
+    }
+}
+
+/// Why an input was not tested, or not to the end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UntestedReason {
+    /// The server did not answer.
+    NoAnswer,
+    BudgetSpent,
+    /// The run ended first: it was stopped or History failed.
+    Stopped,
+    /// Penta did not send the request: scope, policy, the vault or a session rule refused it.
+    NotSent,
+    /// The request has more inputs than the strategy tests in one.
+    OverRequestLimit,
+    /// The strategy's number of tries for this input on this route was used.
+    Repeated,
+    /// Anti-CSRF tokens, framework state and analytics parameters.
+    RarelyUseful,
+}
+
+impl UntestedReason {
+    pub const ALL: [Self; 7] = [
+        Self::NoAnswer,
+        Self::BudgetSpent,
+        Self::Stopped,
+        Self::NotSent,
+        Self::OverRequestLimit,
+        Self::Repeated,
+        Self::RarelyUseful,
+    ];
+
+    /// The strategy left the input out; the scan is whole without it.
+    #[must_use]
+    pub const fn is_by_strategy(self) -> bool {
+        matches!(
+            self,
+            Self::OverRequestLimit | Self::Repeated | Self::RarelyUseful
+        )
+    }
+}
+
+/// One input that was not tested.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UntestedInput {
+    pub method: String,
+    pub url: String,
+    /// The input's kind and name; `None` stands for the request as a whole.
+    pub input: Option<(InsertionKind, String)>,
+    pub reason: UntestedReason,
+}
+
+/// The inputs a run did not test: the first [`MAX_LISTED_UNTESTED`], and how many for each
+/// reason in all.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Untested {
+    listed: Vec<UntestedInput>,
+    counts: BTreeMap<UntestedReason, usize>,
+}
+
+impl Untested {
+    #[must_use]
+    pub fn listed(&self) -> &[UntestedInput] {
+        &self.listed
+    }
+
+    #[must_use]
+    pub fn count(&self, reason: UntestedReason) -> usize {
+        self.counts.get(&reason).copied().unwrap_or(0)
+    }
+
+    #[must_use]
+    pub fn total(&self) -> usize {
+        self.counts.values().sum()
+    }
+
+    /// Something the run meant to test was not tested.
+    #[must_use]
+    pub fn is_incomplete(&self) -> bool {
+        self.counts.keys().any(|reason| !reason.is_by_strategy())
+    }
+
+    pub(crate) fn add(
+        &mut self,
+        req: &AuditRequest,
+        points: &[InsertionPoint],
+        reason: UntestedReason,
+    ) {
+        for point in points {
+            self.push(req, Some(point), reason);
+        }
+    }
+
+    /// The request as a whole: it has no input of its own, or what failed was not about one.
+    pub fn add_request(&mut self, req: &AuditRequest, reason: UntestedReason) {
+        self.push(req, None, reason);
+    }
+
+    fn push(&mut self, req: &AuditRequest, point: Option<&InsertionPoint>, reason: UntestedReason) {
+        *self.counts.entry(reason).or_default() += 1;
+        if self.listed.len() < MAX_LISTED_UNTESTED {
+            self.listed.push(UntestedInput {
+                method: req.method.clone(),
+                url: req.url.clone(),
+                input: point.map(|p| (p.kind, p.name.clone())),
+                reason,
+            });
+        }
+    }
+}

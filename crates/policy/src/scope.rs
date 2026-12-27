@@ -37,14 +37,7 @@ impl CanonicalPath {
     /// but NOT `"/api/v10/users"`, `"/api/v1_admin"`, or `"/API/v1/users"`.
     #[must_use]
     pub fn matches_prefix(&self, prefix: &Self) -> bool {
-        let mut path_segs = self.segments();
-        for prefix_seg in prefix.segments() {
-            match path_segs.next() {
-                Some(seg) if seg == prefix_seg => {}
-                _ => return false,
-            }
-        }
-        true
+        segments_start_with(self.segments(), prefix)
     }
 
     /// Case-insensitive segment-boundary prefix match with matrix-parameter stripping
@@ -54,17 +47,109 @@ impl CanonicalPath {
     /// and `"/api/v1/admin;v=1/users"`, but does NOT deny `"/api/v1/administrator"`.
     #[must_use]
     pub fn matches_prefix_ignore_ascii_case(&self, prefix: &Self) -> bool {
-        let mut path_segs = self.segments();
-        for prefix_seg in prefix.segments() {
-            match path_segs.next() {
-                Some(seg)
-                    if seg.eq_ignore_ascii_case(prefix_seg)
-                        || strip_segment_matrix_suffix(seg).eq_ignore_ascii_case(prefix_seg) => {}
-                _ => return false,
-            }
-        }
-        true
+        segments_start_with_ignore_ascii_case(self.segments(), prefix)
     }
+}
+
+fn segments_start_with<'a>(
+    mut segments: impl Iterator<Item = &'a str>,
+    prefix: &CanonicalPath,
+) -> bool {
+    prefix
+        .segments()
+        .all(|want| segments.next().is_some_and(|seg| seg == want))
+}
+
+fn segments_start_with_ignore_ascii_case<'a>(
+    mut segments: impl Iterator<Item = &'a str>,
+    prefix: &CanonicalPath,
+) -> bool {
+    prefix.segments().all(|want| {
+        segments.next().is_some_and(|seg| {
+            seg.eq_ignore_ascii_case(want)
+                || strip_segment_matrix_suffix(seg).eq_ignore_ascii_case(want)
+        })
+    })
+}
+
+/// The segments of a decoded path as written: `..` kept, so a rule also holds for a server
+/// that does not resolve it. Empty and `.` segments never lead elsewhere and are left out.
+fn literal_segments(decoded: &str) -> impl Iterator<Item = &str> {
+    decoded
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty() && *s != ".")
+}
+
+/// The readings of one URL path that an advanced rule's path regex judges: as written, as
+/// [`Url`] puts it, and as a server that decodes and resolves it would take it. An include
+/// must match every reading that differs; an exclude matches any of them.
+#[derive(Debug)]
+pub(crate) struct RulePath<'a> {
+    typed: &'a str,
+    url: &'a str,
+    /// Decoded, dot segments and repeated slashes resolved, a trailing slash kept; `None`
+    /// when the path cannot be normalised, which fails every path rule closed.
+    resolved: Option<String>,
+    /// Whether resolving changed more than percent-encoding.
+    differs: bool,
+}
+
+impl<'a> RulePath<'a> {
+    /// A path that reads one way.
+    pub(crate) fn plain(path: &'a str) -> Self {
+        Self {
+            typed: path,
+            url: path,
+            resolved: Some(path.to_string()),
+            differs: false,
+        }
+    }
+
+    /// `typed` is the path of the URL as written, `url` what [`Url`] made of it.
+    fn of(typed: Option<&'a str>, url: &'a str) -> Self {
+        let resolved = typed.and_then(|typed| {
+            let canonical = normalize_url_path(typed).ok()?;
+            let decoded = decode_path(typed, false).ok()?;
+            let mut resolved = canonical.0;
+            if resolved != "/"
+                && ["/", "\\", "/.", "/.."]
+                    .iter()
+                    .any(|e| decoded.ends_with(e))
+            {
+                resolved.push('/');
+            }
+            let differs = resolved != decoded;
+            Some((resolved, differs))
+        });
+        let (resolved, differs) = match resolved {
+            Some((resolved, differs)) => (Some(resolved), differs),
+            None => (None, true),
+        };
+        Self {
+            typed: typed.unwrap_or(url),
+            url,
+            resolved,
+            differs,
+        }
+    }
+
+    fn included_by(&self, re: &Regex) -> bool {
+        re.is_match(self.url)
+            && self.resolved.as_deref().is_some_and(|resolved| {
+                !self.differs || (re.is_match(self.typed) && re.is_match(resolved))
+            })
+    }
+
+    fn excluded_by(&self, re: &Regex) -> bool {
+        re.is_match(self.url)
+            || re.is_match(self.typed)
+            || self.resolved.as_deref().is_none_or(|r| re.is_match(r))
+    }
+}
+
+/// The path part of a written URL, as the rules read it.
+fn typed_path(raw_url: &str) -> Option<&str> {
+    extract_raw_url_path(raw_url.trim_matches(|c: char| c <= ' '))
 }
 
 /// Fail-closed errors returned when normalizing a URL path or scope path rule.
@@ -144,10 +229,8 @@ fn normalize_path_rule(raw_rule: &str) -> Result<CanonicalPath, PathNormalizatio
     canonicalize_path_slice(trimmed, true)
 }
 
-fn canonicalize_path_slice(
-    path_part: &str,
-    reject_dot_and_backslash: bool,
-) -> Result<CanonicalPath, PathNormalizationError> {
+/// Percent-decode `path_part`, failing closed on anything a server might read differently.
+fn decode_path(path_part: &str, reject_backslash: bool) -> Result<String, PathNormalizationError> {
     let bytes = path_part.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut i = 0usize;
@@ -177,7 +260,7 @@ fn canonicalize_path_slice(
             if val < 0x20 || val == 0x7f {
                 return Err(PathNormalizationError::ControlCharacter);
             }
-            if reject_dot_and_backslash && val == b'\\' {
+            if reject_backslash && val == b'\\' {
                 return Err(PathNormalizationError::RuleContainsBackslash);
             }
             decoded.push(val);
@@ -200,9 +283,14 @@ fn canonicalize_path_slice(
         }
     }
 
-    let decoded_str =
-        std::str::from_utf8(&decoded).map_err(|_| PathNormalizationError::InvalidUtf8)?;
+    String::from_utf8(decoded).map_err(|_| PathNormalizationError::InvalidUtf8)
+}
 
+fn canonicalize_path_slice(
+    path_part: &str,
+    reject_dot_and_backslash: bool,
+) -> Result<CanonicalPath, PathNormalizationError> {
+    let decoded_str = decode_path(path_part, reject_dot_and_backslash)?;
     let mut segments: Vec<&str> = Vec::new();
     for seg in decoded_str.split(['/', '\\']) {
         if seg.is_empty() {
@@ -312,7 +400,8 @@ pub struct ScopeRuleSpec {
     #[serde(default)]
     pub protocol: ScopeProtocol,
     /// Exact host (a leading `*.` also matches subdomains), or with `host_regex` a regex that
-    /// must match the whole host, case-insensitively.
+    /// must match the whole host, case-insensitively. An exclude's regex also sees the host
+    /// with its root dot, or an IPv6 address in brackets.
     pub host: String,
     #[serde(default)]
     pub host_regex: bool,
@@ -345,6 +434,37 @@ pub enum ScopeRuleError {
 enum HostMatcher {
     Exact(String),
     Pattern(Regex),
+}
+
+impl std::fmt::Display for ScopeRuleSpec {
+    /// The rule as one line: `include https shop.example port 8443 path /api`, a regex host
+    /// between slashes.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self.kind {
+            ScopeRuleKind::Include => "include ",
+            ScopeRuleKind::Exclude => "exclude ",
+        })?;
+        f.write_str(match self.protocol {
+            ScopeProtocol::Any => "",
+            ScopeProtocol::Http => "http ",
+            ScopeProtocol::Https => "https ",
+        })?;
+        if self.host_regex {
+            write!(f, "/{}/", self.host)?;
+        } else {
+            f.write_str(&self.host)?;
+        }
+        if let Some(port) = self.port {
+            write!(f, " port {port}")?;
+        }
+        if !self.path.is_empty() {
+            write!(f, " path {}", self.path)?;
+        }
+        if !self.enabled {
+            f.write_str(" (off)")?;
+        }
+        Ok(())
+    }
 }
 
 /// A validated [`ScopeRuleSpec`] with its regexes compiled. (De)serializes as the spec.
@@ -403,7 +523,7 @@ impl ScopeRule {
     /// Whether the rule applies to `target`. Unknown URL parts (host-only checks such as a
     /// proxy CONNECT) let an include match, since some URL on that origin may be in scope,
     /// but never let an exclude match, since some URL may not be excluded.
-    fn matches(&self, target: &RuleTarget<'_>) -> bool {
+    pub(crate) fn matches(&self, target: &RuleTarget<'_>) -> bool {
         if !self.spec.enabled {
             return false;
         }
@@ -415,11 +535,22 @@ impl ScopeRule {
         let port_ok = self.spec.port.is_none_or(|want| target.port == Some(want));
         let host_ok = match &self.host {
             HostMatcher::Exact(rule) => host_matches(target.host, rule),
-            HostMatcher::Pattern(re) => re.is_match(target.host),
+            // An exclude covers every spelling of the host: a name with its root dot, an IPv6
+            // address in brackets.
+            HostMatcher::Pattern(re) => {
+                re.is_match(target.host)
+                    || (!include
+                        && re.is_match(&if target.host.contains(':') {
+                            format!("[{}]", target.host)
+                        } else {
+                            format!("{}.", target.host)
+                        }))
+            }
         };
-        let path_ok = match (&self.path, target.path) {
+        let path_ok = match (&self.path, &target.path) {
             (None, _) => true,
-            (Some(re), Some(path)) => re.is_match(path),
+            (Some(re), Some(path)) if include => path.included_by(re),
+            (Some(re), Some(path)) => path.excluded_by(re),
             (Some(_), None) => include,
         };
         protocol_ok && port_ok && host_ok && path_ok
@@ -435,18 +566,18 @@ fn compile_rule_regex(pattern: &str, case_insensitive: bool) -> Result<Regex, St
 }
 
 /// The URL parts an advanced rule inspects; `None` means the caller only knows the host.
-struct RuleTarget<'a> {
-    scheme: Option<&'a str>,
-    host: &'a str,
-    port: Option<u16>,
-    path: Option<&'a str>,
+pub(crate) struct RuleTarget<'a> {
+    pub(crate) scheme: Option<&'a str>,
+    pub(crate) host: &'a str,
+    pub(crate) port: Option<u16>,
+    pub(crate) path: Option<&'a RulePath<'a>>,
 }
 
 /// Scheme, effective port and path of a parsed URL under evaluation.
 struct UrlParts<'a> {
     scheme: &'a str,
     port: Option<u16>,
-    path: &'a str,
+    path: RulePath<'a>,
 }
 
 /// Where a target sits relative to the configured scope, before risk and operator rules.
@@ -491,6 +622,72 @@ pub enum PolicyDecision {
     Deny { reason: String },
 }
 
+impl PolicyDecision {
+    /// The stricter of two decisions: `Deny` over `RequireApproval` over `Allow`; `self` when
+    /// they are as strict as each other.
+    #[must_use]
+    pub fn strictest(self, other: Self) -> Self {
+        let rank = |d: &Self| match d {
+            Self::Allow => 0,
+            Self::RequireApproval { .. } => 1,
+            Self::Deny { .. } => 2,
+        };
+        if rank(&other) > rank(&self) {
+            other
+        } else {
+            self
+        }
+    }
+}
+
+/// The workspace store key of the scope saved in the workspace ([`SavedScope`]).
+pub const SAVED_SCOPE_KEY: &str = "desktop_scope";
+
+/// The scope as the workspace store holds it. In the desktop app its hosts stand in for
+/// `penta.yaml`'s; the advanced rules exist only here.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SavedScope {
+    /// Absent when only rules were saved: `penta.yaml`'s hosts stay in effect.
+    #[serde(flatten)]
+    pub hosts: Option<SavedHosts>,
+    #[serde(default)]
+    pub rules: Vec<ScopeRule>,
+}
+
+/// The host lists and lab switch of a [`SavedScope`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SavedHosts {
+    pub allow: Vec<String>,
+    pub deny: Vec<String>,
+    pub allow_loopback_lab: bool,
+}
+
+impl SavedScope {
+    /// What a save of `policy` stores.
+    #[must_use]
+    pub fn of(policy: &ScopePolicy) -> Self {
+        Self {
+            hosts: Some(SavedHosts {
+                allow: policy.allow_hosts().to_vec(),
+                deny: policy.deny_hosts().to_vec(),
+                allow_loopback_lab: policy.allow_loopback_lab(),
+            }),
+            rules: policy.rules().to_vec(),
+        }
+    }
+
+    /// Append the rules not already there, keeping order. Returns how many were added.
+    pub fn add_rules(&mut self, rules: &[ScopeRule]) -> usize {
+        let before = self.rules.len();
+        for rule in rules {
+            if !self.rules.iter().any(|known| known.spec() == rule.spec()) {
+                self.rules.push(rule.clone());
+            }
+        }
+        self.rules.len() - before
+    }
+}
+
 /// Fail-closed target scope: host allowlist/denylist plus ordered advanced include/exclude rules.
 ///
 /// A target is in scope when it matches the host allowlist or an enabled include rule, and
@@ -519,6 +716,9 @@ pub struct ScopePolicy {
     /// Set by [`Self::for_operator`]; never persisted.
     #[serde(skip)]
     operator: bool,
+    /// Set by [`Self::with_agent_gate`]: these are an agent's sends. Never persisted.
+    #[serde(skip)]
+    pub(crate) agent: Option<std::sync::Arc<crate::effect::AgentGate>>,
 }
 
 impl ScopePolicy {
@@ -543,6 +743,7 @@ impl ScopePolicy {
             deny_paths: Vec::new(),
             rules: Vec::new(),
             operator: false,
+            agent: None,
         }
     }
 
@@ -558,11 +759,15 @@ impl ScopePolicy {
         }
     }
 
-    /// Whether `host` (optionally `host:port`) matches the denylist.
+    /// Whether `host` (optionally `host:port`) matches the denylist. An IPv6 address that
+    /// carries an IPv4 one (mapped, NAT64, 6to4, ...) is that IPv4 address here.
     #[must_use]
     pub fn denies(&self, host: &str) -> bool {
-        let normalized = normalize_host_rule(host);
-        self.deny_hosts.iter().any(|d| host_matches(&normalized, d))
+        self.denylisted(&normalize_host_rule(host))
+    }
+
+    fn denylisted(&self, normalized: &str) -> bool {
+        self.deny_hosts.iter().any(|d| deny_matches(normalized, d))
     }
 
     /// Whether `host` (optionally `host:port`) is inside the workspace scope, ignoring action risk.
@@ -592,7 +797,7 @@ impl ScopePolicy {
         let parts = UrlParts {
             scheme: parsed.scheme(),
             port,
-            path: parsed.path(),
+            path: self.rule_path(raw_url, parsed.path()),
         };
         let with_port = normalize_host_rule(&join_host_port(host, port));
         let mut membership = self.classify(&with_port, Some(&parts));
@@ -652,16 +857,26 @@ impl ScopePolicy {
         }
     }
 
+    /// The readings of a URL's path the advanced rules judge; worked out only when some rule
+    /// names a path.
+    fn rule_path<'a>(&self, raw_url: &'a str, url_path: &'a str) -> RulePath<'a> {
+        if self.rules.iter().any(|r| r.path.is_some()) {
+            RulePath::of(typed_path(raw_url), url_path)
+        } else {
+            RulePath::plain("")
+        }
+    }
+
     /// Classify a normalized `host[:port]`; `url` carries the rest of the URL when known.
     fn classify(&self, normalized: &str, url: Option<&UrlParts<'_>>) -> Membership {
-        if self.deny_hosts.iter().any(|d| host_matches(normalized, d)) {
+        if self.denylisted(normalized) {
             return Membership::Denylisted;
         }
         let target = RuleTarget {
             scheme: url.map(|u| u.scheme),
             host: strip_port(normalized),
             port: url.map_or_else(|| port_of(normalized), |u| u.port),
-            path: url.map(|u| u.path),
+            path: url.map(|u| &u.path),
         };
         let matching = |kind: ScopeRuleKind| {
             self.rules
@@ -759,8 +974,13 @@ impl ScopePolicy {
         if !self.has_path_rules() {
             return PolicyDecision::Allow;
         }
-        let canonical = match normalize_url_path(raw_path) {
-            Ok(p) => p,
+        // Both readings: resolved, and as written with its dot segments kept, since a server
+        // may do either.
+        let path_part = raw_path.split(['?', '#']).next().unwrap_or("");
+        let readings = normalize_url_path(raw_path)
+            .and_then(|canonical| Ok((canonical, decode_path(path_part, false)?)));
+        let (canonical, literal) = match readings {
+            Ok(readings) => readings,
             Err(err) => {
                 return PolicyDecision::Deny {
                     reason: format!("URL path rejected by scope normalizer (fail-closed): {err}"),
@@ -779,7 +999,9 @@ impl ScopePolicy {
                     };
                 }
             };
-            if canonical.matches_prefix_ignore_ascii_case(&deny_rule) {
+            if canonical.matches_prefix_ignore_ascii_case(&deny_rule)
+                || segments_start_with_ignore_ascii_case(literal_segments(&literal), &deny_rule)
+            {
                 return PolicyDecision::Deny {
                     reason: format!(
                         "path '{}' matches workspace path denylist '{}'",
@@ -803,7 +1025,9 @@ impl ScopePolicy {
                         };
                     }
                 };
-                if canonical.matches_prefix(&allow_rule) {
+                if canonical.matches_prefix(&allow_rule)
+                    && segments_start_with(literal_segments(&literal), &allow_rule)
+                {
                     matched = true;
                 }
             }
@@ -940,7 +1164,7 @@ impl ScopePolicy {
         let parts = UrlParts {
             scheme: parsed.scheme(),
             port: effective_port,
-            path: parsed.path(),
+            path: self.rule_path(raw_url, parsed.path()),
         };
         let eval =
             self.evaluate_internal(&join_host_port(host, effective_port), Some(&parts), risk);
@@ -976,6 +1200,13 @@ impl ScopePolicy {
         if self.operator {
             return !ip.is_unspecified();
         }
+        self.is_public_or_lab_ip(ip)
+    }
+
+    /// The IP-class rules alone, which [`Self::for_operator`] does not switch off: private,
+    /// link-local, metadata and reserved ranges are refused, and loopback unless the loopback
+    /// lab is on.
+    pub(crate) fn is_public_or_lab_ip(&self, ip: IpAddr) -> bool {
         match ip {
             IpAddr::V4(v4) => self.is_ipv4_allowed(v4),
             IpAddr::V6(v6) => self.is_ipv6_allowed(v6),
@@ -1009,49 +1240,13 @@ impl ScopePolicy {
         if ip.is_unspecified() {
             return false;
         }
-        if let Some(mapped) = ip.to_ipv4_mapped() {
-            return self.is_ipv4_allowed(mapped);
+        if let Some(embedded) = embedded_ipv4(ip) {
+            return self.is_ipv4_allowed(embedded);
         }
         let segs = ip.segments();
-        // Deprecated IPv4-compatible IPv6 ::a.b.c.d (first 96 bits zero; :: and ::1 handled above)
-        if segs[0..6] == [0, 0, 0, 0, 0, 0] {
-            let embedded = Ipv4Addr::new(
-                (segs[6] >> 8) as u8,
-                (segs[6] & 0xff) as u8,
-                (segs[7] >> 8) as u8,
-                (segs[7] & 0xff) as u8,
-            );
-            return self.is_ipv4_allowed(embedded);
-        }
-        // NAT64 well-known prefix 64:ff9b::/96 -> embedded IPv4 in low 32 bits
-        if segs[0] == 0x0064
-            && segs[1] == 0xff9b
-            && segs[2] == 0
-            && segs[3] == 0
-            && segs[4] == 0
-            && segs[5] == 0
-        {
-            let embedded = Ipv4Addr::new(
-                (segs[6] >> 8) as u8,
-                (segs[6] & 0xff) as u8,
-                (segs[7] >> 8) as u8,
-                (segs[7] & 0xff) as u8,
-            );
-            return self.is_ipv4_allowed(embedded);
-        }
         // NAT64 local-use prefix 64:ff9b:1::/48 -> block completely as private translation range
         if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001 {
             return false;
-        }
-        // 6to4 prefix 2002::/16 -> embedded IPv4 in bits 16..48
-        if segs[0] == 0x2002 {
-            let embedded = Ipv4Addr::new(
-                (segs[1] >> 8) as u8,
-                (segs[1] & 0xff) as u8,
-                (segs[2] >> 8) as u8,
-                (segs[2] & 0xff) as u8,
-            );
-            return self.is_ipv4_allowed(embedded);
         }
         // Teredo 2001:0000::/32
         if segs[0] == 0x2001 && segs[1] == 0x0000 {
@@ -1116,6 +1311,39 @@ fn host_matches(host: &str, rule: &str) -> bool {
         host == rule
     } else {
         strip_port(host) == strip_port(rule)
+    }
+}
+
+/// [`host_matches`], and two IP literals naming the same destination however spelled.
+fn deny_matches(host: &str, rule: &str) -> bool {
+    if host_matches(host, rule) {
+        return true;
+    }
+    let address = |text: &str| strip_port(text).parse().ok().map(unembed_ipv4);
+    address(rule).is_some_and(|denied| address(host) == Some(denied))
+        && (!rule_has_port(rule) || port_of(host) == port_of(rule))
+}
+
+/// The IPv4 address an IPv6 address stands for: IPv4-mapped, IPv4-translated, NAT64
+/// well-known prefix, 6to4 and the deprecated IPv4-compatible form (not `::` or `::1`).
+fn embedded_ipv4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
+    let o = ip.octets();
+    let low = Ipv4Addr::new(o[12], o[13], o[14], o[15]);
+    match ip.segments() {
+        [0x2002, ..] => Some(Ipv4Addr::new(o[2], o[3], o[4], o[5])),
+        [0, 0, 0, 0, 0, 0, ..] => (!ip.is_unspecified() && !ip.is_loopback()).then_some(low),
+        [0, 0, 0, 0, 0, 0xffff, ..]
+        | [0, 0, 0, 0, 0xffff, 0, ..]
+        | [0x64, 0xff9b, 0, 0, 0, 0, ..] => Some(low),
+        _ => None,
+    }
+}
+
+/// `ip`, or the IPv4 address it stands for ([`embedded_ipv4`]).
+pub(crate) fn unembed_ipv4(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => embedded_ipv4(v6).map_or(ip, IpAddr::V4),
+        IpAddr::V4(_) => ip,
     }
 }
 

@@ -1020,6 +1020,8 @@ pub fn record_eval_replay_session(
     validate_eval_identifier("session_id", session_id)?;
     for (idx, turn) in turns.iter().enumerate() {
         let response_json = serde_json::to_string(turn)?;
+        // No request is kept here, so an unreported count is estimated from the reply alone.
+        let tokens = turn.tokens(&[], &[]);
         let record = LlmTurnRecord {
             id: 0,
             session_id: session_id.to_string(),
@@ -1029,8 +1031,8 @@ pub fn record_eval_replay_session(
             model: model.to_string(),
             request_json: "{}".to_string(),
             response_json,
-            prompt_tokens: turn.usage.prompt_tokens,
-            completion_tokens: turn.usage.completion_tokens,
+            prompt_tokens: tokens.prompt_tokens,
+            completion_tokens: tokens.completion_tokens,
         };
         store
             .record_llm_turn(&record)
@@ -1078,12 +1080,13 @@ pub async fn run_eval_suite_with_backend(
                 .fixed_latency_ms
                 .unwrap_or_else(|| u64::try_from(started.elapsed().as_millis()).unwrap_or(0));
 
+            let tokens = resp.tokens(&messages, &[]);
             let graded = grade_sample_attempt(
                 sample,
                 attempt_idx,
                 &resp.content,
-                resp.usage.prompt_tokens,
-                resp.usage.completion_tokens,
+                tokens.prompt_tokens,
+                tokens.completion_tokens,
                 latency_ms,
                 &spec.pricing,
             );

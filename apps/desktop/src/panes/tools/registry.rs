@@ -8,6 +8,7 @@ use plugins::{
     ActionParam, DomainSuiteMeta, PluginAction, PluginManifest, PluginRegistry, quote_command,
 };
 use policy::ActionRisk;
+use weft::Strings;
 use weft::kit::Tone;
 
 const OFFLINE_REVERSING_IDS: &[&str] = &[
@@ -84,11 +85,12 @@ impl LoadedPlugin {
             .unwrap_or_else(|| format!("{} --help", self.id))
     }
 
-    pub(super) fn risk_label(&self) -> &'static str {
+    /// The catalog key of the risk as the guide shows it.
+    pub(super) fn risk_key(&self) -> &'static str {
         match self.risk {
-            ActionRisk::Passive => "passive",
-            ActionRisk::Active => "active",
-            ActionRisk::Intrusive => "intrusive",
+            ActionRisk::Passive => "tools.risk.passive",
+            ActionRisk::Active => "tools.risk.active",
+            ActionRisk::Intrusive => "tools.risk.intrusive",
         }
     }
 
@@ -390,21 +392,19 @@ fn install_command(plugin: &LoadedPlugin, manifest: Option<&PluginManifest>) -> 
 
 /// What a registry entry's id, name and version may hold. They end up in a shell line, in the
 /// list and in file paths: an entry that fails is left out of the list.
-fn check_entry(id: &str, name: &str, version: &str) -> Result<(), String> {
+fn check_entry(words: &Strings, id: &str, name: &str, version: &str) -> Result<(), String> {
     let word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
     if id.is_empty() || id.len() > 64 || id.starts_with(['-', '.']) || !id.chars().all(word) {
-        return Err("its id is not 1 to 64 letters, digits, '.', '_' or '-'".to_string());
+        return Err(words.get("tools.note.id").to_string());
     }
     if name.trim().is_empty()
         || name.chars().count() > 80
         || super::command::unprintable(name).is_some()
     {
-        return Err(
-            "its name is empty, over 80 characters or holds a control character".to_string(),
-        );
+        return Err(words.get("tools.note.name").to_string());
     }
     if version.is_empty() || version.len() > 40 || !version.chars().all(|c| word(c) || c == '+') {
-        return Err("its version is not 1 to 40 letters, digits, '.', '_', '-' or '+'".to_string());
+        return Err(words.get("tools.note.version").to_string());
     }
     Ok(())
 }
@@ -413,7 +413,7 @@ fn check_entry(id: &str, name: &str, version: &str) -> Result<(), String> {
 pub fn load_registry_plugins(
     registry_path: Option<&Path>,
 ) -> (Vec<DomainSuiteMeta>, Vec<LoadedPlugin>) {
-    let loaded = load_tools(registry_path);
+    let loaded = load_tools(registry_path, &Strings::new());
     (
         loaded.suites,
         loaded.tools.into_iter().map(|t| t.plugin).collect(),
@@ -428,7 +428,8 @@ pub(super) struct Loaded {
     pub notes: Vec<String>,
 }
 
-pub(super) fn load_tools(registry_path: Option<&Path>) -> Loaded {
+/// `words` word what is left out and why a guide is missing.
+pub(super) fn load_tools(registry_path: Option<&Path>, words: &Strings) -> Loaded {
     let (reg, root) = match registry_path.and_then(|p| {
         PluginRegistry::load(p)
             .ok()
@@ -441,11 +442,11 @@ pub(super) fn load_tools(registry_path: Option<&Path>) -> Loaded {
     let mut tools = Vec::with_capacity(reg.plugins.len());
     let mut notes = Vec::new();
     for entry in reg.plugins {
-        if let Err(why) = check_entry(&entry.id, &entry.name, &entry.version) {
+        if let Err(why) = check_entry(words, &entry.id, &entry.name, &entry.version) {
             let shown: String = entry.id.chars().take(40).collect();
-            notes.push(format!(
-                "Left out the registry entry \"{}\": {why}.",
-                super::command::visible(&shown)
+            notes.push(words.format(
+                "tools.note.left_out",
+                &[("id", &super::command::visible(&shown)), ("why", &why)],
             ));
             continue;
         }
@@ -463,7 +464,7 @@ pub(super) fn load_tools(registry_path: Option<&Path>) -> Loaded {
             None => (
                 None,
                 None,
-                Some("the registry names no bundle folder".to_string()),
+                Some(words.get("tools.note.no_folder").to_string()),
             ),
         };
         if let Some(image) = manifest
@@ -472,15 +473,12 @@ pub(super) fn load_tools(registry_path: Option<&Path>) -> Loaded {
             .map(|c| c.image.as_str())
             && plugins::runner::validate_oci_image_ref(image).is_err()
         {
-            notes.push(format!(
-                "Left out the registry entry \"{}\": its container image is not a pinned image reference.",
-                entry.id
-            ));
+            notes.push(words.format("tools.note.image", &[("id", &entry.id)]));
             continue;
         }
         let guide_error = guide
             .is_none()
-            .then(|| problem.unwrap_or_else(|| "GUIDE.md is missing".to_string()));
+            .then(|| problem.unwrap_or_else(|| words.get("tools.note.no_guide").to_string()));
         let license = manifest
             .as_ref()
             .map(|m| m.license.clone())
@@ -529,6 +527,10 @@ pub(super) fn load_tools(registry_path: Option<&Path>) -> Loaded {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    fn en() -> Strings {
+        crate::i18n::words()
+    }
 
     #[cfg(unix)]
     #[test]
@@ -607,14 +609,14 @@ mod tests {
 
     #[test]
     fn an_entry_with_an_untrusted_id_name_or_version_is_left_out_with_a_note() {
-        assert!(check_entry("jwt-tool", "jwt_tool", "1.2.3+build").is_ok());
-        assert!(check_entry("x; id", "n", "1").is_err());
-        assert!(check_entry("-rf", "n", "1").is_err());
-        assert!(check_entry(&"a".repeat(65), "n", "1").is_err());
-        assert!(check_entry("a", "n\u{202e}", "1").is_err());
-        assert!(check_entry("a", &"n".repeat(81), "1").is_err());
-        assert!(check_entry("a", "n", "1 2").is_err());
-        assert!(check_entry("a", "n", &"1".repeat(41)).is_err());
+        assert!(check_entry(&en(), "jwt-tool", "jwt_tool", "1.2.3+build").is_ok());
+        assert!(check_entry(&en(), "x; id", "n", "1").is_err());
+        assert!(check_entry(&en(), "-rf", "n", "1").is_err());
+        assert!(check_entry(&en(), &"a".repeat(65), "n", "1").is_err());
+        assert!(check_entry(&en(), "a", "n\u{202e}", "1").is_err());
+        assert!(check_entry(&en(), "a", &"n".repeat(81), "1").is_err());
+        assert!(check_entry(&en(), "a", "n", "1 2").is_err());
+        assert!(check_entry(&en(), "a", "n", &"1".repeat(41)).is_err());
 
         // The repo's registry with two more entries, copies of its first with a bad id and a
         // bad version.
@@ -633,7 +635,7 @@ mod tests {
         std::fs::create_dir(dir.path().join("registry")).unwrap();
         let file = dir.path().join("registry/registry.json");
         std::fs::write(&file, registry.to_string()).unwrap();
-        let loaded = load_tools(Some(&file));
+        let loaded = load_tools(Some(&file), &en());
         assert_eq!(
             loaded.tools.len(),
             before,
@@ -691,7 +693,7 @@ mod tests {
             .unwrap();
             let file = dir.path().join("registry/registry.json");
             std::fs::write(&file, registry.to_string()).unwrap();
-            load_tools(Some(&file))
+            load_tools(Some(&file), &en())
         };
         let digest = "a".repeat(64);
         let good = run(&format!("ghcr.io/x/nmap@sha256:{digest}"));

@@ -175,36 +175,37 @@ pub(super) const SAMPLE_ARCH_WEB_JSON: &str = r#"{
 pub(super) fn run_threat_model_action(app: &mut App) {
     let raw = app.code_review.arch_input.trim().to_string();
     if raw.is_empty() {
-        app.code_review.threat_error =
-            Some("Paste a SystemArchitectureInput JSON document first.".to_string());
+        app.code_review.threat_error = Some(app.text("code.threat.paste_first"));
         return;
     }
     match serde_json::from_str::<SystemArchitectureInput>(&raw) {
-        Ok(arch) => {
-            match generate_threat_model(&arch) {
-                Ok(report) => {
-                    let s_count = report.stride_checklist.len();
-                    let a_count = report.atlas_checklist.len();
-                    app.code_review.selected_threat = None;
-                    app.code_review.threat_report = Some(report);
-                    app.code_review.threat_error = None;
-                    app.toast(
+        Ok(arch) => match generate_threat_model(&arch) {
+            Ok(report) => {
+                let s_count = report.stride_checklist.len();
+                let a_count = report.atlas_checklist.len();
+                app.code_review.selected_threat = None;
+                app.code_review.threat_report = Some(report);
+                app.code_review.threat_error = None;
+                app.toast(
                     Tone::Success,
-                    format!("Threat model generated: {s_count} STRIDE + {a_count} MITRE ATLAS checks."),
+                    app.format(
+                        "code.threat.generated",
+                        &[("stride", &s_count), ("atlas", &a_count)],
+                    ),
                 );
-                }
-                Err(err) => {
-                    app.code_review.threat_error = Some(err.to_string());
-                    app.toast(
-                        Tone::Danger,
-                        format!("Architecture validation error: {err}"),
-                    );
-                }
             }
-        }
+            Err(err) => {
+                app.code_review.threat_error = Some(err.to_string());
+                app.toast(
+                    Tone::Danger,
+                    app.format("code.threat.invalid_arch", &[("e", &err)]),
+                );
+            }
+        },
         Err(err) => {
-            app.code_review.threat_error = Some(format!("Invalid architecture JSON: {err}"));
-            app.toast(Tone::Danger, format!("Invalid architecture JSON: {err}"));
+            let words = app.format("code.threat.invalid_json", &[("e", &err)]);
+            app.code_review.threat_error = Some(words.clone());
+            app.toast(Tone::Danger, words);
         }
     }
 }
@@ -216,68 +217,82 @@ pub(super) fn load_arch_sample(app: &mut App, sample: &str) {
     run_threat_model_action(app);
 }
 
-pub(super) fn threat_toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
+/// The header's tools: the samples and copies, the threat count and Generate.
+pub(super) fn header_tools(
+    app: &App,
+    cx: &Cx,
+    tools: ui::HeaderTools<App>,
+) -> ui::HeaderTools<App> {
     let st = &app.code_review;
-    let mut bar = ui::toolbar("code-review-toolbar", pane_w)
+    let mut tools = tools
         .more(
-            MenuOption::new("Load AI and web sample")
+            MenuOption::new(cx.text("code.threat.sample_ai"))
                 .on_press(|s: &mut App, _| load_arch_sample(s, SAMPLE_ARCH_AI_JSON)),
         )
         .more(
-            MenuOption::new("Load web API sample")
+            MenuOption::new(cx.text("code.threat.sample_web"))
                 .on_press(|s: &mut App, _| load_arch_sample(s, SAMPLE_ARCH_WEB_JSON)),
         );
     if let Some(report) = &st.threat_report {
         let (mermaid, md) = (report.mermaid_dfd.clone(), report.summary_markdown.clone());
-        let summary = format!(
-            "{} STRIDE and {} ATLAS threats",
-            report.stride_checklist.len(),
-            report.atlas_checklist.len()
+        let summary = cx.format(
+            "code.threat.count",
+            &[
+                ("stride", &report.stride_checklist.len()),
+                ("atlas", &report.atlas_checklist.len()),
+            ],
         );
-        let w = ui::text_w(Tokens::of(cx.theme()).text.caption.size, &summary);
-        bar = bar
-            .start(Item::new(ui::text::caption(cx.theme(), summary), w))
+        tools = tools
+            .count(summary)
             .more(MenuOption::separator())
             .more(
-                MenuOption::new("Copy Mermaid diagram")
+                MenuOption::new(cx.text("code.threat.copy_mermaid"))
                     .icon(Builtin::Copy)
                     .on_press(move |s: &mut App, act: &mut Act| {
                         act.copy(mermaid.clone());
-                        s.toast(Tone::Success, "Copied the Mermaid data-flow diagram.");
+                        s.toast(Tone::Success, s.text("code.threat.copied_mermaid"));
                     }),
             )
             .more(
-                MenuOption::new("Copy Markdown report")
+                MenuOption::new(cx.text("code.threat.copy_md"))
                     .icon(Builtin::Copy)
                     .on_press(move |s: &mut App, act: &mut Act| {
                         act.copy(md.clone());
-                        s.toast(Tone::Success, "Copied the STRIDE and ATLAS report.");
+                        s.toast(Tone::Success, s.text("code.threat.copied_md"));
                     }),
             );
     }
-    bar.build(app, cx)
+    tools.primary(
+        "code-review-generate-threat-model",
+        cx.text("code.threat.generate"),
+        Some(Builtin::Shield),
+        false,
+        |s: &mut App, _| run_threat_model_action(s),
+    )
 }
 
-pub(super) const THREAT_COLS: [grid::Col<'static>; 4] = [
-    grid::Col::text("Threat", 120.0),
-    grid::Col::text("Severity", 88.0),
-    grid::Col::text("Target", 120.0),
-    grid::Col::fill("Title", 140.0),
-];
+fn threat_cols<'a>(cx: &'a Cx) -> [grid::Col<'a>; 4] {
+    [
+        grid::Col::text(cx.text("code.col.threat"), 120.0),
+        grid::Col::text(cx.text("code.col.severity"), 104.0),
+        grid::Col::text(cx.text("code.col.target"), 120.0).drops(1),
+        grid::Col::fill(cx.text("code.col.title"), 120.0),
+    ]
+}
 
 pub(super) fn view_threat(app: &App, cx: &Cx, size: Size) -> El<App> {
     let st = &app.code_review;
     let arch = ui::region(
         cx,
         "code-review-arch-input-pane",
-        "Architecture",
+        cx.text("code.threat.architecture"),
         Vec::new(),
         ui::text_area(
             "code-review-arch-json",
-            "Architecture JSON",
+            cx.text("code.threat.arch_json"),
             st.arch_input.clone(),
         )
-        .placeholder("Paste the components, trust zones and flows as JSON…")
+        .placeholder(cx.text("code.threat.placeholder"))
         .mono()
         .fill()
         .on_change(|s: &mut App, _, v| s.code_review.arch_input = v)
@@ -285,8 +300,8 @@ pub(super) fn view_threat(app: &App, cx: &Cx, size: Size) -> El<App> {
     );
     let view_tabs = ui::segmented(
         "code-review-threat-preview-mode",
-        "Threat model view",
-        ["Checklist", "Mermaid", "Markdown"],
+        cx.text("code.threat.view"),
+        [cx.text("code.threat.checklist"), "Mermaid", "Markdown"],
     )
     .selected(Some(match st.threat_preview_mode {
         ThreatPreviewMode::Checklist => 0,
@@ -305,16 +320,16 @@ pub(super) fn view_threat(app: &App, cx: &Cx, size: Size) -> El<App> {
         s.code_review.threat_preview_open = open;
     })
     .build(cx);
-    let title = st
-        .threat_report
-        .as_ref()
-        .map_or("Threats", |r| r.system_name.as_str());
+    let title = st.threat_report.as_ref().map_or_else(
+        || cx.text("code.threat.threats"),
+        |r| r.system_name.as_str(),
+    );
     let (table, strip) = threat_parts(app, cx);
     split_with(
         app,
         cx,
         "code-review-threat-body",
-        (240.0, grid::cols_w(&THREAT_COLS)),
+        (240.0, grid::cols_w(&threat_cols(cx))),
         arch,
         |span| {
             let threats = ui::region(cx, "code-review-threat-pane", title, vec![view_tabs], table);
@@ -324,7 +339,7 @@ pub(super) fn view_threat(app: &App, cx: &Cx, size: Size) -> El<App> {
                 "code-review-threat-split",
                 span,
                 threats,
-                strip.map(|s| ("Threat", s)),
+                strip.map(|s| (cx.text("code.col.threat"), s)),
             )
         },
     )
@@ -347,8 +362,8 @@ pub(super) fn threat_parts(app: &App, cx: &Cx) -> (El<App>, Option<El<App>>) {
             ui::empty_state(
                 cx,
                 "code-review-threat-empty",
-                "No threat model yet",
-                Some("Paste the architecture as JSON, then generate the model from the header."),
+                cx.text("code.threat.empty"),
+                Some(cx.text("code.threat.empty_body")),
                 None,
             ),
             None,
@@ -381,20 +396,21 @@ pub(super) fn threat_parts(app: &App, cx: &Cx) -> (El<App>, Option<El<App>>) {
         }
         ThreatPreviewMode::Checklist => {}
     }
+    let cols = threat_cols(cx);
     let atlas = report
         .atlas_checklist
         .iter()
         .enumerate()
         .map(|(idx, item)| {
             let pick = ThreatRow::Atlas(idx);
-            grid::Table::new(&ink, &THREAT_COLS)
+            grid::Table::new(&ink, &cols)
                 .row(
                     st.selected_threat == Some(pick),
                     vec![
                         Some(grid::mono(&ink, item.technique_id.clone(), ink.body)),
                         Some(ui::tag(
                             cx,
-                            ui::text::capitalize(item.severity.as_str()),
+                            severity_word(item.severity.as_str()),
                             threat_severity_tone(item.severity),
                         )),
                         Some(grid::mono(&ink, item.component_id.clone(), ink.body)),
@@ -410,7 +426,7 @@ pub(super) fn threat_parts(app: &App, cx: &Cx) -> (El<App>, Option<El<App>>) {
         .enumerate()
         .map(|(idx, item)| {
             let pick = ThreatRow::Stride(idx);
-            grid::Table::new(&ink, &THREAT_COLS)
+            grid::Table::new(&ink, &cols)
                 .row(
                     st.selected_threat == Some(pick),
                     vec![
@@ -421,7 +437,7 @@ pub(super) fn threat_parts(app: &App, cx: &Cx) -> (El<App>, Option<El<App>>) {
                         )),
                         Some(ui::tag(
                             cx,
-                            ui::text::capitalize(item.severity.as_str()),
+                            severity_word(item.severity.as_str()),
                             threat_severity_tone(item.severity),
                         )),
                         Some(grid::mono(&ink, item.target_id.clone(), ink.body)),
@@ -431,7 +447,7 @@ pub(super) fn threat_parts(app: &App, cx: &Cx) -> (El<App>, Option<El<App>>) {
                 .key(format!("code-review-stride-{idx}"))
                 .on_press(move |s: &mut App| s.code_review.selected_threat = Some(pick))
         });
-    let table = grid::Table::new(&ink, &THREAT_COLS).list(
+    let table = grid::Table::new(&ink, &cols).list(
         cx,
         "code-review-threats",
         "code-review-threat-results",
@@ -442,16 +458,16 @@ pub(super) fn threat_parts(app: &App, cx: &Cx) -> (El<App>, Option<El<App>>) {
         Some(ThreatRow::Atlas(i)) => report.atlas_checklist.get(i).map(|item| {
             (
                 format!("{}: {}", item.technique_name, item.title),
-                item.rationale.as_str(),
-                item.mitigation.as_str(),
+                item.rationale.clone(),
+                item.mitigation.clone(),
                 false,
             )
         }),
         Some(ThreatRow::Stride(i)) => report.stride_checklist.get(i).map(|item| {
             (
                 item.title.clone(),
-                item.rationale.as_str(),
-                item.mitigation.as_str(),
+                item.rationale.clone(),
+                item.mitigation.clone(),
                 item.crosses_trust_boundary,
             )
         }),
@@ -468,9 +484,9 @@ pub(super) fn threat_parts(app: &App, cx: &Cx) -> (El<App>, Option<El<App>>) {
         )
         .child(ui::text::body(t, rationale));
     if boundary {
-        strip = strip.child(ui::text::caption(t, "Crosses a trust boundary."));
+        strip = strip.child(ui::text::caption(t, cx.text("code.threat.boundary")));
     }
-    let mitigation = format!("Mitigation: {mitigation}");
+    let mitigation = cx.format("code.threat.mitigation", &[("mitigation", &mitigation)]);
     strip = strip.child(
         ui::text::caption(t, mitigation.clone())
             .min_w(0.0)

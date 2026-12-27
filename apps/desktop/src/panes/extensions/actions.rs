@@ -21,15 +21,16 @@ pub(super) fn refresh_workspace_data(app: &mut App) {
             tokio::task::spawn_blocking(move || {
                 // A store read that fails is reported, not drawn as an empty list.
                 let mut errors = Vec::new();
-                let scripts = or_report(&mut errors, "Luau scripts", load_scripts(&store));
+                let scripts =
+                    or_report(&mut errors, "extensions.load.scripts", load_scripts(&store));
                 let templates = or_report(
                     &mut errors,
-                    "YAML templates",
+                    "extensions.load.templates",
                     store.list_audit_templates().map_err(|e| e.to_string()),
                 );
                 let mut hosts = or_report(
                     &mut errors,
-                    "Traffic hosts",
+                    "extensions.load.hosts",
                     store.list_traffic_hosts().map_err(|e| e.to_string()),
                 );
                 hosts.sort();
@@ -50,7 +51,7 @@ pub(super) fn refresh_workspace_data(app: &mut App) {
                             .collect::<Vec<_>>()
                     })
                     .map_err(|e| e.to_string());
-                let history_rows = or_report(&mut errors, "HTTP history", history_rows);
+                let history_rows = or_report(&mut errors, "extensions.load.history", history_rows);
                 let (_, store_plugins) = crate::panes::tools::load_registry_plugins(
                     crate::panes::tools::resolve_registry_path().as_deref(),
                 );
@@ -73,8 +74,13 @@ pub(super) fn refresh_workspace_data(app: &mut App) {
         },
         |app, _, res| match res {
             Ok((scripts, templates, hosts, matches, history_rows, registry, errors)) => {
-                for err in errors {
-                    app.toast(Tone::Danger, format!("Failed to load {err}"));
+                for (what, error) in errors {
+                    let what = app.text(what);
+                    let words = app.format(
+                        "extensions.load.failed",
+                        &[("what", &what), ("error", &error)],
+                    );
+                    app.toast(Tone::Danger, words);
                 }
                 app.extensions.catalog.registry = registry;
                 app.extensions.scripts = scripts;
@@ -99,20 +105,22 @@ pub(super) fn refresh_workspace_data(app: &mut App) {
                 }
             }
             Err(err) => {
-                app.toast(Tone::Danger, format!("Failed to load Extensions: {err}"));
+                let words = app.format("extensions.load.all_failed", &[("error", &err)]);
+                app.toast(Tone::Danger, words);
             }
         },
     );
 }
 
-/// The list a store read returned, or an empty one with the failure recorded in `errors`.
+/// The list a store read returned, or an empty one with the failure recorded in `errors`
+/// under the catalog key of what was read.
 pub(super) fn or_report<T>(
-    errors: &mut Vec<String>,
-    what: &str,
+    errors: &mut Vec<(&'static str, String)>,
+    what: &'static str,
     res: Result<Vec<T>, String>,
 ) -> Vec<T> {
     res.unwrap_or_else(|e| {
-        errors.push(format!("{what}: {e}"));
+        errors.push((what, e));
         Vec::new()
     })
 }
@@ -121,7 +129,7 @@ pub(super) fn or_report<T>(
 
 pub(super) fn save_script_action(app: &mut App, as_copy: bool) {
     let Some(host) = app.host.clone() else {
-        app.toast(Tone::Danger, "Workspace is not open.");
+        app.toast(Tone::Danger, app.text("extensions.workspace_closed"));
         return;
     };
     let id = if as_copy {
@@ -148,15 +156,15 @@ pub(super) fn save_script_action(app: &mut App, as_copy: bool) {
             tokio::task::spawn_blocking(move || {
                 let saved = upsert_script(&store, id, &name, source)?;
                 let all = load_scripts(&store)?;
-                Ok::<(ScriptRecord, Vec<ScriptRecord>), String>((saved, all))
+                Ok::<(ScriptRecord, Vec<ScriptRecord>), ScriptError>((saved, all))
             })
             .await
-            .map_err(|e| e.to_string())?
+            .map_err(|e| ScriptError::Other(e.to_string()))?
         },
         move |app, _, res| match res {
             Ok((saved, all)) => script_saved(app, &sent, saved, all),
             Err(err) => {
-                app.toast(Tone::Danger, err);
+                app.toast(Tone::Danger, err.say());
             }
         },
     );
@@ -169,7 +177,8 @@ fn script_saved(app: &mut App, sent: &SentScript, saved: ScriptRecord, all: Vec<
     if sent.still_open(&app.extensions) {
         app.extensions.select_script(Some(&saved));
     }
-    app.toast(Tone::Success, format!("Saved script \"{}\".", saved.name));
+    let words = app.format("extensions.script.saved", &[("name", &saved.name)]);
+    app.toast(Tone::Success, words);
 }
 
 /// The Luau editor at the moment a save was sent.
@@ -210,10 +219,11 @@ pub(super) fn delete_script_action(app: &mut App) {
             Ok(all) => {
                 app.extensions.scripts = all;
                 app.extensions.select_script(None);
-                app.toast(Tone::Neutral, "Deleted script.");
+                app.toast(Tone::Neutral, app.text("extensions.script.deleted"));
             }
             Err(err) => {
-                app.toast(Tone::Danger, format!("Failed to delete script: {err}"));
+                let words = app.format("extensions.script.delete_failed", &[("error", &err)]);
+                app.toast(Tone::Danger, words);
             }
         },
     );
@@ -235,6 +245,7 @@ pub(super) fn run_script_action(app: &mut App) {
     let message = app.extensions.selected_script_message();
 
     app.extensions.script_running = true;
+    let words = crate::i18n::words();
     app.spawn(
         async move {
             tokio::task::spawn_blocking(move || {
@@ -263,7 +274,7 @@ pub(super) fn run_script_action(app: &mut App) {
             })
             .await
             .unwrap_or_else(|e| ScriptRunOutput {
-                output_pretty: format!("Script runner failed: {e}"),
+                output_pretty: words.format("extensions.script.runner_failed", &[("error", &e)]),
                 duration_ms: 0,
                 failed: true,
             })
@@ -279,7 +290,7 @@ pub(super) fn run_script_action(app: &mut App) {
 
 pub(super) fn save_yaml_template_action(app: &mut App) {
     let Some(host) = app.host.clone() else {
-        app.toast(Tone::Danger, "Workspace is not open.");
+        app.toast(Tone::Danger, app.text("extensions.workspace_closed"));
         return;
     };
     let yaml_text = app.extensions.yaml_draft.clone();
@@ -287,7 +298,8 @@ pub(super) fn save_yaml_template_action(app: &mut App) {
         Ok(tpl) => tpl,
         Err(err) => {
             app.extensions.yaml_validation = Err(err.clone());
-            app.toast(Tone::Danger, format!("Invalid YAML template: {err}"));
+            let words = app.format("extensions.check.invalid_yaml", &[("error", &err)]);
+            app.toast(Tone::Danger, words);
             return;
         }
     };
@@ -318,7 +330,8 @@ pub(super) fn save_yaml_template_action(app: &mut App) {
         move |app, _, res| match res {
             Ok((saved, list)) => template_saved(app, &sent_selected, &sent_text, saved, list),
             Err(err) => {
-                app.toast(Tone::Danger, format!("Failed to save template: {err}"));
+                let words = app.format("extensions.check.save_failed_template", &[("error", &err)]);
+                app.toast(Tone::Danger, words);
             }
         },
     );
@@ -346,7 +359,8 @@ fn template_saved(
     {
         app.extensions.chosen_templates.insert(saved.id.clone());
     }
-    app.toast(Tone::Success, format!("Saved template \"{}\".", saved.name));
+    let words = app.format("extensions.check.saved", &[("name", &saved.name)]);
+    app.toast(Tone::Success, words);
 }
 
 /// Turns a saved check on or off and stores it; Check runs offers only the ones that are on.
@@ -389,7 +403,8 @@ pub(super) fn set_template_enabled_action(app: &mut App, id: &str, enabled: bool
                 }
             }
             Err(err) => {
-                app.toast(Tone::Danger, format!("Failed to save the check: {err}"));
+                let words = app.format("extensions.check.save_failed", &[("error", &err)]);
+                app.toast(Tone::Danger, words);
             }
         },
     );
@@ -419,10 +434,11 @@ pub(super) fn delete_yaml_template_action(app: &mut App, id: String) {
                 if app.extensions.selected_template_id.as_deref() == Some(del_id.as_str()) {
                     app.extensions.selected_template_id = None;
                 }
-                app.toast(Tone::Neutral, "Deleted YAML template.");
+                app.toast(Tone::Neutral, app.text("extensions.check.deleted"));
             }
             Err(err) => {
-                app.toast(Tone::Danger, format!("Failed to delete template: {err}"));
+                let words = app.format("extensions.check.delete_failed", &[("error", &err)]);
+                app.toast(Tone::Danger, words);
             }
         },
     );
@@ -432,7 +448,7 @@ pub(super) fn delete_yaml_template_action(app: &mut App, id: String) {
 
 pub(super) fn start_check_run_action(app: &mut App) {
     let Some(host) = app.host.clone() else {
-        app.toast(Tone::Danger, "Workspace is not open.");
+        app.toast(Tone::Danger, app.text("extensions.workspace_closed"));
         return;
     };
     if app.extensions.check_running {
@@ -440,7 +456,7 @@ pub(super) fn start_check_run_action(app: &mut App) {
     }
     let selected_ids: BTreeSet<String> = app.extensions.chosen_templates.clone();
     if selected_ids.is_empty() {
-        app.toast(Tone::Warning, "Select at least one passive YAML template.");
+        app.toast(Tone::Warning, app.text("extensions.runs.select_one"));
         return;
     }
     let mut parsed_passive = Vec::new();
@@ -450,20 +466,18 @@ pub(super) fn start_check_run_action(app: &mut App) {
                 Ok(parsed) if parsed.active.is_none() => parsed_passive.push(parsed),
                 Ok(_) => {}
                 Err(err) => {
-                    app.toast(
-                        Tone::Danger,
-                        format!("Template '{}' parse error: {err}", tpl_rec.name),
+                    let words = app.format(
+                        "extensions.runs.parse_error",
+                        &[("name", &tpl_rec.name), ("error", &err)],
                     );
+                    app.toast(Tone::Danger, words);
                     return;
                 }
             }
         }
     }
     if parsed_passive.is_empty() {
-        app.toast(
-            Tone::Warning,
-            "Selected templates are active checks; select at least one passive template for offline runs.",
-        );
+        app.toast(Tone::Warning, app.text("extensions.runs.only_active"));
         return;
     }
 
@@ -513,23 +527,20 @@ pub(super) fn start_check_run_action(app: &mut App) {
             app.extensions.check_cancel = None;
             match res {
                 Ok((outcome, all_matches)) => {
+                    let args: [(&str, &dyn std::fmt::Display); 2] =
+                        [("done", &outcome.done), ("matched", &outcome.matched)];
                     let msg = if outcome.stopped {
-                        format!(
-                            "Check run stopped after {} exchanges ({} matches).",
-                            outcome.done, outcome.matched
-                        )
+                        app.format("extensions.runs.stopped_toast", &args)
                     } else {
-                        format!(
-                            "Checked {} exchanges — {} match(es).",
-                            outcome.done, outcome.matched
-                        )
+                        app.format("extensions.runs.done_toast", &args)
                     };
                     app.extensions.last_run_outcome = Some(outcome);
                     app.extensions.check_matches = all_matches;
                     app.toast(Tone::Success, msg);
                 }
                 Err(err) => {
-                    app.toast(Tone::Danger, format!("Check run failed: {err}"));
+                    let words = app.format("extensions.runs.failed", &[("error", &err)]);
+                    app.toast(Tone::Danger, words);
                 }
             }
         },
@@ -557,13 +568,12 @@ pub(super) fn clear_check_results_action(app: &mut App) {
             Ok(removed) => {
                 app.extensions.check_matches.clear();
                 app.extensions.last_run_outcome = None;
-                app.toast(
-                    Tone::Neutral,
-                    format!("Cleared {removed} stored check match(es)."),
-                );
+                let words = app.format("extensions.runs.cleared", &[("count", &removed)]);
+                app.toast(Tone::Neutral, words);
             }
             Err(err) => {
-                app.toast(Tone::Danger, format!("Failed to clear results: {err}"));
+                let words = app.format("extensions.runs.clear_failed", &[("error", &err)]);
+                app.toast(Tone::Danger, words);
             }
         },
     );
@@ -573,7 +583,7 @@ pub(super) fn clear_check_results_action(app: &mut App) {
 
 pub(super) fn run_active_bench_action(app: &mut App) {
     let Some(host) = app.host.clone() else {
-        app.toast(Tone::Danger, "Workspace is not open.");
+        app.toast(Tone::Danger, app.text("extensions.workspace_closed"));
         return;
     };
     if app.extensions.bench_busy {
@@ -582,15 +592,13 @@ pub(super) fn run_active_bench_action(app: &mut App) {
     let tpl = match parse_yaml_template(&app.extensions.bench_yaml) {
         Ok(t) => t,
         Err(err) => {
-            app.extensions.bench_error = Some(format!("Invalid active YAML template: {err}"));
+            app.extensions.bench_error =
+                Some(app.format("extensions.bench.invalid", &[("error", &err)]));
             return;
         }
     };
     if tpl.active.is_none() {
-        app.extensions.bench_error = Some(
-            "Template has no `active:` section. Load an active sample or pick an active template."
-                .to_string(),
-        );
+        app.extensions.bench_error = Some(app.text("extensions.bench.no_active"));
         return;
     }
     let audit_req = match build_audit_request(
@@ -621,17 +629,20 @@ pub(super) fn run_active_bench_action(app: &mut App) {
             app.extensions.bench_busy = false;
             match res {
                 Ok(report) => {
-                    let msg = format!(
-                        "Bench finished: {} request(s), {} issue(s).",
-                        report.requests_sent,
-                        report.issues.len()
+                    let msg = app.format(
+                        "extensions.bench.finished",
+                        &[
+                            ("requests", &report.requests_sent),
+                            ("issues", &report.issues.len()),
+                        ],
                     );
                     app.extensions.bench_report = Some(report);
                     app.toast(Tone::Success, msg);
                 }
                 Err(err) => {
                     app.extensions.bench_error = Some(err.clone());
-                    app.toast(Tone::Danger, format!("Active bench failed: {err}"));
+                    let words = app.format("extensions.bench.failed", &[("error", &err)]);
+                    app.toast(Tone::Danger, words);
                 }
             }
         },
@@ -713,14 +724,14 @@ mod tests {
     fn a_script_save_that_finds_the_editor_unchanged_shows_the_saved_record() {
         let (_ws, mut app) = app();
         app.extensions.selected_script_id = None;
-        app.extensions.script_name = "New Script".into();
+        app.extensions.script_name = "New script".into();
         app.extensions.script_source = "return 1".into();
         let sent = SentScript {
             selected: None,
-            form_name: "New Script".into(),
+            form_name: "New script".into(),
             source: "return 1".into(),
         };
-        let saved = record("n1", "New Script", "return 1");
+        let saved = record("n1", "New script", "return 1");
         script_saved(&mut app, &sent, saved.clone(), vec![saved]);
         assert_eq!(app.extensions.selected_script_id.as_deref(), Some("n1"));
     }

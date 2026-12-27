@@ -23,6 +23,10 @@ const HOST_NETWORK_MODES: &[&str] = &["proxy_required", "none", "direct"];
 /// Placeholders the runner fills itself; a parameter must not take one of these names.
 pub const BUILTIN_PLACEHOLDERS: &[&str] = &["run_dir", "plugin_dir", "source_dir", "skill_dir"];
 
+/// The address of the Penta proxy, filled for a tier 1 plugin with `network: proxy_required`.
+/// For tools that ignore `HTTP_PROXY`, or (Go programs) ignore it for a loopback target.
+pub const PROXY_PLACEHOLDER: &str = "proxy_url";
+
 /// Parameter types a manifest may declare.
 const PARAM_TYPES: &[&str] = &[
     "string", "integer", "url", "host", "path", "bool", "enum", "list",
@@ -104,6 +108,8 @@ const BLOCKED_HOST_PROGRAMS: &[&str] = &[
 
 const MAX_HOST_COMMAND_ARGS: usize = 64;
 const MAX_ENV_VARS: usize = 32;
+/// How many extra files a bundle may ship beside its manifest and guide.
+const MAX_BUNDLE_FILES: usize = 16;
 const MAX_ACTION_OUTPUTS: usize = 16;
 const MAX_ENUM_VALUES: usize = 64;
 const MAX_LITERAL_ENV_BYTES: usize = 4096;
@@ -132,6 +138,10 @@ pub struct SuggestTriggers {
 pub struct BinaryArtifact {
     pub url: String,
     pub sha256: String,
+    /// Who signed the bytes at `url`; an artifact without one is installed only when the
+    /// caller allows unsigned content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<crate::provenance::PluginSignature>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,8 +163,34 @@ pub struct McpRuntime {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContainerRuntime {
     pub image: String,
+    /// Program and fixed leading arguments, run instead of the image's own entrypoint.
     #[serde(default)]
     pub entrypoint: Vec<String>,
+    /// Numeric `uid[:gid]` the container runs as. For an image whose files only one non-root
+    /// user can read: `--cap-drop=ALL` takes root's override away, so root cannot read them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    /// Absolute directory the container starts in (`--workdir`). For a tool that writes into
+    /// its working directory while the root filesystem is read-only: point it at `/tmp`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workdir: Option<String>,
+}
+
+fn is_valid_container_workdir(dir: &str) -> bool {
+    dir.starts_with('/')
+        && dir.len() <= 128
+        && dir
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-'))
+        && !dir.split('/').any(|seg| seg == "..")
+}
+
+fn is_valid_container_user(user: &str) -> bool {
+    let numeric = |s: &str| !s.is_empty() && s.len() <= 10 && s.bytes().all(|b| b.is_ascii_digit());
+    match user.split_once(':') {
+        Some((uid, gid)) => numeric(uid) && numeric(gid),
+        None => numeric(user),
+    }
 }
 
 /// Where a host process starts. Every choice is a directory inside the workspace, and the
@@ -607,6 +643,11 @@ pub struct PluginAction {
     /// Tier 3 only: replaces `runtime.host.command` for this action (a setup step, say).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<Vec<String>>,
+    /// Tier 3 with a `source` only: a step that prepares the tool, such as `pip install`. It
+    /// runs in the source folder and downloads packages directly, because their hosts are not
+    /// in the engagement's scope. So it takes only fixed choices and gets no secret.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub setup: bool,
 }
 
 /// Full declarative plugin manifest (`plugin.yaml`).
@@ -632,7 +673,11 @@ pub struct PluginManifest {
     #[serde(default)]
     pub actions: Vec<PluginAction>,
     pub guide: String,
-    /// Environment variables the plugin receives (tier 3).
+    /// Other files of the bundle an install copies next to the manifest, such as a tool's
+    /// config; `{{plugin_dir}}` or `/workspace/plugins/<id>` is where the plugin finds them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+    /// Environment variables the plugin receives.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, EnvVar>,
     /// The Git repository this plugin is built from, pinned to a commit.
@@ -915,7 +960,10 @@ pub fn validate_git_source(src: &GitSource) -> Result<(), String> {
             .bytes()
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     {
-        return Err("source.commit must be a full 40-character lowercase commit hash".to_string());
+        return Err(
+            "The commit (source.commit) must be the full 40-character hash, in lowercase."
+                .to_string(),
+        );
     }
     Ok(())
 }
@@ -1084,6 +1132,22 @@ fn validate_output_glob(glob: &str) -> Result<(), String> {
 }
 
 impl PluginManifest {
+    /// Where this plugin's skill is inside its installed folder `plugin_dir`, if it has one.
+    #[must_use]
+    pub fn skill_folder(&self, plugin_dir: &Path) -> Option<std::path::PathBuf> {
+        let skill = self.runtime.skill.as_ref()?;
+        let base = if self.source.is_some() {
+            plugin_dir.join("src")
+        } else {
+            plugin_dir.to_path_buf()
+        };
+        Some(if skill.dir == "." {
+            base
+        } else {
+            base.join(&skill.dir)
+        })
+    }
+
     /// SHA-256 (hex) of the whole manifest as parsed, `source` commit included. An approval
     /// is bound to it, so any change to what runs (command, requirements, cwd, env values,
     /// parameters, outputs, risk, source) asks again.
@@ -1100,6 +1164,33 @@ impl PluginManifest {
     #[must_use]
     pub fn license_class(&self) -> LicenseClass {
         classify_license(&self.license)
+    }
+
+    /// The network an action gets: `direct` for a setup step, else the plugin's.
+    #[must_use]
+    pub fn network_for(&self, action_name: &str) -> &str {
+        if self.is_setup(action_name) {
+            "direct"
+        } else {
+            &self.runtime.network
+        }
+    }
+
+    /// The environment variables an action gets. A setup step runs code it downloaded, so it
+    /// gets no vault value.
+    pub fn env_for(&self, action_name: &str) -> impl Iterator<Item = (&String, &EnvVar)> {
+        let setup = self.is_setup(action_name);
+        self.env
+            .iter()
+            .filter(move |(_, var)| var.from == EnvSource::Literal || !setup)
+    }
+
+    /// Whether `action_name` is one of the plugin's setup steps.
+    #[must_use]
+    pub fn is_setup(&self, action_name: &str) -> bool {
+        self.actions
+            .iter()
+            .any(|a| a.name == action_name && a.setup)
     }
 
     /// The host command an action runs (its own `command`, else `runtime.host.command`).
@@ -1123,6 +1214,29 @@ impl PluginManifest {
 
     /// Checks of the tier 3, env, outputs, typed-parameter and source fields.
     fn validate_extensions(&self) -> Result<(), String> {
+        if self.files.len() > MAX_BUNDLE_FILES {
+            return Err(format!("files lists more than {MAX_BUNDLE_FILES} files"));
+        }
+        for file in &self.files {
+            validate_strict_relative_path(file, "files")?;
+            // Names an install writes itself. The macOS disk ignores letter case.
+            let top = file.split('/').next().unwrap_or_default();
+            if top.starts_with('.')
+                || [
+                    "plugin.yaml",
+                    "src",
+                    "program",
+                    crate::provenance::SIGNATURE_FILE,
+                ]
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(top))
+                || file.eq_ignore_ascii_case(&self.guide)
+            {
+                return Err(format!(
+                    "files must not list '{file}', which Penta writes itself"
+                ));
+            }
+        }
         if let Some(src) = &self.source {
             validate_git_source(src)?;
         }
@@ -1167,7 +1281,10 @@ impl PluginManifest {
                     "env name '{name}' must be 1..=64 of A-Z, 0-9 and '_', not starting with a digit"
                 ));
             }
-            if RESERVED_ENV_NAMES.contains(&name.as_str())
+            // A container's read-only root filesystem leaves a tool with no writable home:
+            // tier 2 may point `HOME` at its tmpfs. A host process keeps the real one.
+            let container_home = name == "HOME" && self.runtime.tier == 2;
+            if (RESERVED_ENV_NAMES.contains(&name.as_str()) && !container_home)
                 || policy::sandbox::is_forbidden_env_key(name)
                 || RESERVED_ENV_PREFIXES.iter().any(|p| name.starts_with(p))
             {
@@ -1191,10 +1308,29 @@ impl PluginManifest {
                 (EnvSource::Vault, None) => {}
             }
         }
+        // A run looks its action up by name.
+        let mut names = std::collections::BTreeSet::new();
         for action in &self.actions {
             let ctx = |reason: String| format!("action '{}': {reason}", action.name);
+            if !names.insert(action.name.as_str()) {
+                return Err(ctx("is declared twice".to_string()));
+            }
             if let Some(cmd) = &action.command {
                 validate_host_command(cmd, "command").map_err(ctx)?;
+            }
+            if action.setup {
+                if self.runtime.tier != 3 || self.source.is_none() {
+                    return Err(ctx("setup needs a tier 3 plugin with a source".to_string()));
+                }
+                if action
+                    .params
+                    .values()
+                    .any(|p| !matches!(p.kind(), ParamKind::Enum | ParamKind::Bool))
+                {
+                    return Err(ctx(
+                        "a setup action takes only enum and bool parameters".to_string()
+                    ));
+                }
             }
             if self.runtime.tier == 3 && self.host_command(action).is_none() {
                 return Err(ctx(
@@ -1240,7 +1376,7 @@ impl PluginManifest {
                 if !is_valid_param_name(name) {
                     return Err(pctx("has an invalid name"));
                 }
-                if BUILTIN_PLACEHOLDERS.contains(&name.as_str()) {
+                if BUILTIN_PLACEHOLDERS.contains(&name.as_str()) || name == PROXY_PLACEHOLDER {
                     return Err(pctx("uses a name the runner reserves"));
                 }
                 if !PARAM_TYPES.contains(&param.param_type.as_str()) {
@@ -1397,6 +1533,39 @@ impl PluginManifest {
                                 .to_string(),
                     });
                 }
+                if container
+                    .user
+                    .as_deref()
+                    .is_some_and(|u| !is_valid_container_user(u))
+                {
+                    return Err(ManifestError::Invalid {
+                        id: self.id.clone(),
+                        reason: "runtime.container.user must be a numeric uid or uid:gid"
+                            .to_string(),
+                    });
+                }
+                if container.entrypoint.iter().any(|tok| {
+                    tok.is_empty()
+                        || tok.chars().any(char::is_control)
+                        || tok.split('/').any(|seg| seg == "..")
+                }) {
+                    return Err(ManifestError::Invalid {
+                        id: self.id.clone(),
+                        reason: "runtime.container.entrypoint tokens must be non-empty, free of control characters and of '..' segments"
+                            .to_string(),
+                    });
+                }
+                if container
+                    .workdir
+                    .as_deref()
+                    .is_some_and(|d| !is_valid_container_workdir(d))
+                {
+                    return Err(ManifestError::Invalid {
+                        id: self.id.clone(),
+                        reason: "runtime.container.workdir must be an absolute path of letters, digits, '/', '.', '_' and '-'"
+                            .to_string(),
+                    });
+                }
             }
             3 => {
                 if self.runtime.host.is_none() && self.runtime.skill.is_none() {
@@ -1423,18 +1592,14 @@ impl PluginManifest {
                 });
             }
         }
-        // Tier 2 may declare env: the container gets each name with `-e NAME`, its value only
-        // in the docker client's environment.
         if self.runtime.tier != 3
             && (self.runtime.host.is_some()
                 || self.runtime.skill.is_some()
-                || (!self.env.is_empty() && self.runtime.tier != 2)
                 || self.actions.iter().any(|a| a.command.is_some()))
         {
             return Err(ManifestError::Invalid {
                 id: self.id.clone(),
-                reason: "runtime.host, runtime.skill and actions[].command need tier 3; env needs tier 2 or 3"
-                    .to_string(),
+                reason: "runtime.host, runtime.skill and actions[].command need tier 3".to_string(),
             });
         }
         self.validate_extensions()
@@ -1494,7 +1659,11 @@ impl PluginManifest {
                     }
                 })?;
                 for param in placeholders {
-                    let builtin = self.runtime.tier == 3 && BUILTIN_PLACEHOLDERS.contains(&param);
+                    let builtin = match self.runtime.tier {
+                        3 => BUILTIN_PLACEHOLDERS.contains(&param),
+                        1 => param == PROXY_PLACEHOLDER && self.runtime.network == "proxy_required",
+                        _ => false,
+                    };
                     if !builtin && !action.params.contains_key(param) {
                         return Err(ManifestError::Invalid {
                             id: self.id.clone(),

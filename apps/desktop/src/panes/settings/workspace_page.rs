@@ -2,12 +2,11 @@
 //! (Advanced), the credential vault, noise governor and approval rules (Agents), and the
 //! loopback SOCKS5 proxy and the Assessment identity (Proxy and TLS).
 
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use agent::AuthRole;
 use domain::{ApprovalRuleRecord, export_workspace_archive};
 use policy::{AssessmentIdentity, EgressPacer, NoiseProfile};
+use protect::AuthRole;
 use weft::kit::Tone;
 use weft::{Align, Builtin, Cx, col, row};
 
@@ -47,6 +46,12 @@ pub(super) struct WorkspacePageState {
     pub gc_summary: Option<(Tone, String)>,
     pub archive_summary: Option<(Tone, String)>,
     pub storage_busy: bool,
+
+    // Database backups
+    pub backup: Option<domain::BackupSettings>,
+
+    pub trust: super::trust::State,
+    pub local_only: super::local_only::State,
 
     // Noise Governor
     pub noise_profile: NoiseProfile,
@@ -148,6 +153,8 @@ pub(super) fn load(app: &mut App) {
 fn read(app: &mut App) {
     let Some(host) = app.host.clone() else { return };
     app.scope.workspace_page.loaded = true;
+    super::trust::load(app);
+    super::local_only::load(app);
     app.spawn(
         async move {
             let vault_roles = host.vault_roles.lock().await.clone();
@@ -324,12 +331,9 @@ fn store_vault_secret(app: &mut App) {
     app.scope.workspace_page.vault_busy = true;
     app.spawn(
         async move {
-            {
-                let mut vault = host.vault.lock().await;
-                vault
-                    .store_role_secret(id.clone(), role, header.clone(), &secret)
-                    .map_err(|e| e.to_string())?;
-            }
+            host.vault
+                .set_role_credential(role, &header, &secret)
+                .map_err(|e| e.to_string())?;
             let summary = VaultRoleSummary {
                 id,
                 role: role.as_str().to_string(),
@@ -382,33 +386,52 @@ fn verify_integrity(app: &mut App) {
             match res {
                 Ok(report) => {
                     if report.missing_or_corrupt.is_empty() {
-                        let msg = format!(
-                            "{} referenced BLAKE3 blobs verified; the SQLite quick check and foreign keys are clean.",
-                            report.checked_blobs
+                        let msg = app.format(
+                            "settings.workspace_page.blobs_verified",
+                            &[("count", &report.checked_blobs)],
                         );
                         app.scope.workspace_page.integrity_summary = Some((Tone::Success, msg));
-                        app.toast(Tone::Success, app.text("settings.workspace_page.workspace_integrity_verified"));
+                        app.toast(
+                            Tone::Success,
+                            app.text("settings.workspace_page.workspace_integrity_verified"),
+                        );
                     } else {
-                        let msg = format!(
-                            "{} issue(s) across {} checked blob(s): {}",
-                            report.missing_or_corrupt.len(),
-                            report.checked_blobs,
-                            report
-                                .missing_or_corrupt
-                                .iter()
-                                .take(3)
-                                .cloned()
-                                .collect::<Vec<_>>()
-                                .join(", ")
+                        let named = report
+                            .missing_or_corrupt
+                            .iter()
+                            .take(3)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let msg = app.format(
+                            "settings.workspace_page.blob_issues",
+                            &[
+                                ("issues", &report.missing_or_corrupt.len()),
+                                ("checked", &report.checked_blobs),
+                                ("named", &named),
+                            ],
                         );
                         app.scope.workspace_page.integrity_summary = Some((Tone::Danger, msg));
-                        app.toast(Tone::Danger, app.text("settings.workspace_page.workspace_integrity_check_reported_i"));
+                        app.toast(
+                            Tone::Danger,
+                            app.text(
+                                "settings.workspace_page.workspace_integrity_check_reported_i",
+                            ),
+                        );
                     }
                 }
                 Err(e) => {
-                    app.scope.workspace_page.integrity_summary =
-                        Some((Tone::Danger, app.format("settings.workspace_page.check_failed", &[("e", &e)])));
-                    app.toast(Tone::Danger, app.format("settings.workspace_page.integrity_check_failed", &[("e", &e)]));
+                    app.scope.workspace_page.integrity_summary = Some((
+                        Tone::Danger,
+                        app.format("settings.workspace_page.check_failed", &[("e", &e)]),
+                    ));
+                    app.toast(
+                        Tone::Danger,
+                        app.format(
+                            "settings.workspace_page.integrity_check_failed",
+                            &[("e", &e)],
+                        ),
+                    );
                 }
             }
         },
@@ -433,7 +456,7 @@ fn compact_and_gc(app: &mut App) {
                 let gate = domain::blobs::removal_gate();
                 let referenced = host
                     .store
-                    .referenced_blob_hashes()
+                    .referenced_blob_hashes(&host.blobs)
                     .map_err(|e| e.to_string())?;
                 let gc = host
                     .blobs
@@ -449,17 +472,29 @@ fn compact_and_gc(app: &mut App) {
             app.scope.workspace_page.storage_busy = false;
             match res {
                 Ok(gc) => {
-                    let msg = format!(
-                        "Removed {} unreferenced blob(s) ({} bytes freed, {} retained) and compacted SQLite.",
-                        gc.files_removed, gc.bytes_freed, gc.files_retained
+                    let msg = app.format(
+                        "settings.workspace_page.gc_done",
+                        &[
+                            ("removed", &gc.files_removed),
+                            ("freed", &gc.bytes_freed),
+                            ("retained", &gc.files_retained),
+                        ],
                     );
                     app.scope.workspace_page.gc_summary = Some((Tone::Success, msg));
-                    app.toast(Tone::Success, app.text("settings.workspace_page.storage_compacted_and_unreferenced_b"));
+                    app.toast(
+                        Tone::Success,
+                        app.text("settings.workspace_page.storage_compacted_and_unreferenced_b"),
+                    );
                 }
                 Err(e) => {
-                    app.scope.workspace_page.gc_summary =
-                        Some((Tone::Danger, app.format("settings.workspace_page.gc_failed", &[("e", &e)])));
-                    app.toast(Tone::Danger, app.format("settings.workspace_page.compact_gc_failed", &[("e", &e)]));
+                    app.scope.workspace_page.gc_summary = Some((
+                        Tone::Danger,
+                        app.format("settings.workspace_page.gc_failed", &[("e", &e)]),
+                    ));
+                    app.toast(
+                        Tone::Danger,
+                        app.format("settings.workspace_page.compact_gc_failed", &[("e", &e)]),
+                    );
                 }
             }
         },
@@ -472,6 +507,7 @@ fn export_archive(app: &mut App) {
         return;
     }
     app.scope.workspace_page.storage_busy = true;
+    let words = crate::i18n::words();
     app.spawn(
         async move {
             tokio::task::spawn_blocking(move || {
@@ -480,7 +516,9 @@ fn export_archive(app: &mut App) {
                 if let Ok(meta) = std::fs::symlink_metadata(&exports_dir)
                     && meta.file_type().is_symlink()
                 {
-                    return Err("exports directory cannot be a symlink".to_string());
+                    return Err(words
+                        .get("settings.workspace_page.exports_symlink")
+                        .to_string());
                 }
                 std::fs::create_dir_all(&exports_dir).map_err(|e| e.to_string())?;
                 let archive_path = exports_dir.join(format!("workspace-{ts}.tar.gz"));
@@ -490,7 +528,9 @@ fn export_archive(app: &mut App) {
                 {
                     use std::os::unix::fs::PermissionsExt;
                     std::fs::set_permissions(&archive_path, std::fs::Permissions::from_mode(0o600))
-                        .map_err(|e| format!("harden archive permissions: {e}"))?;
+                        .map_err(|e| {
+                            words.format("settings.workspace_page.harden_failed", &[("e", &e)])
+                        })?;
                 }
                 Ok::<_, String>(summary)
             })
@@ -501,9 +541,13 @@ fn export_archive(app: &mut App) {
             app.scope.workspace_page.storage_busy = false;
             match res {
                 Ok(summary) => {
-                    let msg = format!(
-                        "Exported {} files ({} bytes) to {}",
-                        summary.file_count, summary.total_bytes, summary.archive_path
+                    let msg = app.format(
+                        "settings.workspace_page.exported",
+                        &[
+                            ("files", &summary.file_count),
+                            ("bytes", &summary.total_bytes),
+                            ("path", &summary.archive_path),
+                        ],
                     );
                     app.scope.workspace_page.archive_summary = Some((Tone::Success, msg));
                     app.toast(
@@ -738,45 +782,29 @@ fn toggle_socks5(app: &mut App) {
         return;
     }
     app.scope.workspace_page.socks5_busy = true;
-    app.spawn(
-        async move {
-            let scope = Arc::new(host.scope.lock().await.for_operator());
-            let listen = format!("127.0.0.1:{port}");
-            let running = proxy::start_socks5_proxy(&listen, scope, host.bus.clone())
-                .await
-                .map_err(|e| e.to_string())?;
-            let addr = running.listen_addr.to_string();
-            let mut guard = host.active_socks5.lock().await;
-            if let Some(mut prev) = guard.take() {
-                prev.shutdown();
-            }
-            *guard = Some(running);
-            Ok::<_, String>(addr)
-        },
-        |app, _, res| {
-            app.scope.workspace_page.socks5_busy = false;
-            match res {
-                Ok(addr) => {
-                    app.scope.workspace_page.socks5_addr = Some(addr.clone());
-                    app.scope.workspace_page.socks5_conns = 0;
-                    app.toast(
-                        Tone::Success,
-                        app.format(
-                            "settings.workspace_page.loopback_socks5_listening_on",
-                            &[("addr", &addr)],
-                        ),
-                    );
-                }
-                Err(e) => app.toast(
-                    Tone::Danger,
+    app.spawn(host.start_socks5(port), |app, _, res| {
+        app.scope.workspace_page.socks5_busy = false;
+        match res {
+            Ok(addr) => {
+                app.scope.workspace_page.socks5_addr = Some(addr.clone());
+                app.scope.workspace_page.socks5_conns = 0;
+                app.toast(
+                    Tone::Success,
                     app.format(
-                        "settings.workspace_page.socks5_failed_to_start",
-                        &[("e", &e)],
+                        "settings.workspace_page.loopback_socks5_listening_on",
+                        &[("addr", &addr)],
                     ),
-                ),
+                );
             }
-        },
-    );
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format(
+                    "settings.workspace_page.socks5_failed_to_start",
+                    &[("e", &e)],
+                ),
+            ),
+        }
+    });
 }
 
 // ---- Sections -----------------------------------------------------------------------------
@@ -1169,13 +1197,15 @@ pub(super) fn noise_row(app: &App, cx: &Cx, size: Size) -> Row<App> {
     })
     .build(cx);
 
-    let summary = format!(
-        "{:.1} requests a second, bursts of {:.0}, at most {} at once, {} ms jitter, {} ms back-off after a 429",
-        spec.requests_per_second,
-        spec.burst,
-        spec.max_concurrency,
-        spec.jitter_ms,
-        spec.backoff_on_429_ms
+    let summary = cx.format(
+        "settings.workspace_page.noise_summary",
+        &[
+            ("rate", &format!("{:.1}", spec.requests_per_second)),
+            ("burst", &format!("{:.0}", spec.burst)),
+            ("concurrency", &spec.max_concurrency),
+            ("jitter", &spec.jitter_ms),
+            ("backoff", &spec.backoff_on_429_ms),
+        ],
     );
 
     let body = col().w_full().gap(tk.gap).child(picker).child(
@@ -1327,8 +1357,8 @@ pub(super) fn approval_rules_row(app: &App, cx: &Cx) -> Row<App> {
     )
 }
 
-/// The Assessment User-Agent. This app does not send it: while it is on, the proxy will not
-/// start here (`host::unapplied_settings`), so the switch is what turns that back off.
+/// The Assessment User-Agent. The proxy does not send it: while it is on, the proxy will not
+/// start (`host::unapplied_settings`), so the switch is what turns that back off.
 pub(super) fn identity_row(app: &App, cx: &Cx) -> Row<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
@@ -1482,7 +1512,7 @@ pub(super) fn socks5_row(app: &App, cx: &Cx) -> Row<App> {
     Row::stacked(
         cx,
         "settings-row-workspace-socks5",
-        cx.text("settings.workspace_page.socks5_proxy"),
+        cx.text("settings.workspace_page.socks5_listener"),
         cx.text("settings.workspace_page.socks5_proxy_on_127_0"),
         body,
     )

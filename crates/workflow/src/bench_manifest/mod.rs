@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
 
-pub use drive::{Job, JobOutcome, OnAttempt, RunBudget, TargetLifecycle, resolve_targets, run_job};
+pub use drive::{Job, JobOutcome, OnAttempt, TargetLifecycle, resolve_targets, run_job};
 pub use import::{ImportFormat, ImportReport, SkippedItem, import_benchmark};
 pub use lifecycle::{ComposeRunner, EnvKind, EnvVar, LifecycleError, PolicyComposeRunner};
 pub use records::{

@@ -1,7 +1,5 @@
-use std::fs;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use domain::{BlobStore, EventBus, HeaderList, WorkspaceStore};
 use policy::ScopePolicy;
@@ -11,17 +9,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 const PROXY_BODY_CAP: usize = 32 * 1024 * 1024;
-
-fn unique_temp_dir(label: &str) -> std::path::PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    std::env::temp_dir().join(format!(
-        "penta-proxy-caps-{label}-{}-{nanos}",
-        std::process::id()
-    ))
-}
 
 async fn read_response_allowing_reset(
     reader: &mut (impl tokio::io::AsyncRead + Unpin),
@@ -160,8 +147,8 @@ async fn proxy_caps_oversized_incoming_request_bodies_with_413()
         }
     });
 
-    let dir = unique_temp_dir("request-body");
-    let blobs = BlobStore::open(dir.join("blobs"))?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::open(dir.path().join("blobs"))?;
     let store = WorkspaceStore::open_in_memory()?;
     let bus = EventBus::new();
     let policy = ScopePolicy::new(vec![upstream_addr.to_string()], vec![], true);
@@ -267,7 +254,6 @@ async fn proxy_caps_oversized_incoming_request_bodies_with_413()
 
     running.shutdown();
     server.abort();
-    let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
 

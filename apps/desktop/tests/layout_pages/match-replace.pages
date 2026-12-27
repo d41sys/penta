@@ -3,12 +3,18 @@ press match-replace-toolbar-more
 tick 200
 settle
 == more-presets
-hover match-replace-toolbar-more:menu:1
-tick 600
+key Escape
+tick 100
+press match-replace-presets
+tick 200
 settle
-expect match-replace-toolbar-more:menu:1 label = Add preset
+expect match-replace-presets:menu:0 label = Emulate IE
 == restore-confirm
-press match-replace-toolbar-more:menu:2
+key Escape
+tick 100
+press match-replace-toolbar-more
+tick 200
+press match-replace-toolbar-more:menu:1
 tick 200
 settle
 expect match-replace-restore-confirm x > -1
@@ -70,6 +76,8 @@ press match-replace-mode:1
 tick 300
 settle
 == ws-error
+press match-replace-add
+tick 200
 press websockets-rule-submit
 tick 100
 settle

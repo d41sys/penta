@@ -32,6 +32,21 @@ fn provider() -> (SocketAddr, Bodies) {
 /// With `reject_effort`, a request that names `reasoning_effort` gets a 400, as a model without
 /// reasoning answers it.
 fn provider_with(reject_effort: bool) -> (SocketAddr, Bodies) {
+    provider_answering(move |body| {
+        if reject_effort && body.contains("reasoning_effort") {
+            let msg = r#"{"error":{"message":"Unrecognized request argument: reasoning_effort"}}"#;
+            ("400 Bad Request", msg)
+        } else {
+            ("200 OK", REPLY)
+        }
+    })
+}
+
+/// A server that answers each POST with what `answer` says to its body.
+fn provider_answering(
+    answer: impl Fn(&str) -> (&'static str, &'static str) + Send + Sync + 'static,
+) -> (SocketAddr, Bodies) {
+    let answer = Arc::new(answer);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let seen: Bodies = Arc::default();
@@ -40,6 +55,7 @@ fn provider_with(reject_effort: bool) -> (SocketAddr, Bodies) {
         for conn in listener.incoming() {
             let Ok(mut conn) = conn else { continue };
             let log = Arc::clone(&log);
+            let answer = Arc::clone(&answer);
             thread::spawn(move || {
                 let mut raw = Vec::new();
                 let mut chunk = [0_u8; 8192];
@@ -65,21 +81,12 @@ fn provider_with(reject_effort: bool) -> (SocketAddr, Bodies) {
                     }
                 }
                 let body = String::from_utf8_lossy(&raw[head_end..]).into_owned();
-                let refuse = reject_effort && body.contains("reasoning_effort");
+                let (status, reply) = answer(&body);
                 log.lock().unwrap().push(body);
-                if refuse {
-                    let msg = r#"{"error":{"message":"Unrecognized request argument: reasoning_effort"}}"#;
-                    let _ = write!(
-                        conn,
-                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{msg}",
-                        msg.len()
-                    );
-                    return;
-                }
                 let _ = write!(
                     conn,
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{REPLY}",
-                    REPLY.len()
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
                 );
             });
         }
@@ -441,6 +448,52 @@ fn a_provider_that_is_down_says_what_to_do() {
     );
 }
 
+/// A model that keeps asking for the same list until it is told to do something else.
+const CIRCLES: &str = r#"{"choices":[{"message":{"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"list_assets","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":2}}"#;
+
+#[test]
+fn after_a_loop_abort_the_next_message_continues_the_same_conversation() {
+    let (addr, seen) = provider_answering(|body| {
+        let reply = if body.contains("try the orders") {
+            REPLY
+        } else {
+            CIRCLES
+        };
+        ("200 OK", reply)
+    });
+    let folder = workspace("circles", two_providers(addr));
+    let (mut rt, shots) = open(&folder);
+
+    send(&mut rt, &shots, "look around");
+    until(&mut rt, "the run to be stopped", |a| {
+        a.agent.autonomous.open.as_ref().is_some_and(|c| {
+            c.entries
+                .iter()
+                .any(|e| matches!(e, AgentEntry::Finished { .. }))
+        })
+    });
+    let stopped = seen.lock().unwrap().len();
+    send(&mut rt, &shots, "try the orders");
+    until(&mut rt, "the next request", |_| {
+        seen.lock().unwrap().len() > stopped
+    });
+
+    let next = bodies(&seen)[stopped]["messages"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let said = |m: &Value, words: &str| m["content"].as_str().is_some_and(|c| c.contains(words));
+    assert!(next.iter().any(|m| said(m, "look around")), "{next:?}");
+    // Every call the model made has its result, and the new message comes after them.
+    let calls: usize = next
+        .iter()
+        .filter_map(|m| m["tool_calls"].as_array().map(Vec::len))
+        .sum();
+    let results = next.iter().filter(|m| m["role"] == "tool").count();
+    assert!(calls > 0 && calls == results, "{next:?}");
+    assert!(said(next.last().unwrap(), "try the orders"), "{next:?}");
+}
+
 #[test]
 fn a_provider_that_rejects_the_effort_field_is_asked_again_without_it() {
     let (addr, seen) = provider_with(true);
@@ -549,4 +602,430 @@ fn an_acp_permission_request_in_a_chat_that_is_not_in_act_mode_is_declined() {
         rt.state().agent.acp.permissions.is_empty(),
         "nothing was left to ask the user"
     );
+}
+
+#[test]
+fn a_chats_acp_session_is_loaded_again_after_it_stopped() {
+    let (mut rt, shots, log) = acp_chat("acp-resume");
+    let script = log.with_extension("sh");
+    let source = std::fs::read_to_string(&script)
+        .unwrap()
+        .replace(
+            r#""protocolVersion":1"#,
+            r#""protocolVersion":1,"agentCapabilities":{"loadSession":true}"#,
+        )
+        .replace(
+            "*'\"method\":\"session/new\"'*)\n",
+            "*'\"method\":\"session/load\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{}}\\n' \"$id\" ;;\n    *'\"method\":\"session/new\"'*)\n",
+        );
+    std::fs::write(&script, source).unwrap();
+    rt.update(|app, _| super::acp::stop_session(app));
+    send(&mut rt, &shots, "and again");
+    let sent = |what: &str| {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.contains(what))
+            .count()
+    };
+    until(&mut rt, "the second turn", |a| {
+        sent("session/prompt") == 2 && chat_is_over(a)
+    });
+    assert_eq!(sent("session/load"), 1);
+    assert_eq!(sent("session/new"), 1);
+    let chat = format!("{:?}", rt.state().agent.autonomous.open);
+    assert!(!chat.contains("does not remember"), "{chat}");
+}
+
+#[test]
+fn always_allow_on_an_acp_card_answers_the_same_command_and_no_other() {
+    let (addr, _seen) = provider();
+    let (folder, log) = acp_workspace("acp-always", addr);
+    let script = log.with_extension("sh");
+    let asks = |id: u32, command: &str| {
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": id, "method": "session/request_permission",
+            "params": { "sessionId": "s1", "toolCall": {
+                "toolCallId": format!("c{id}"), "title": command, "kind": "execute",
+                "rawInput": { "command": command },
+            }, "options": [
+                { "optionId": "yes", "name": "Allow once", "kind": "allow_once" },
+                { "optionId": "forever", "name": "Always", "kind": "allow_always" },
+                { "optionId": "no", "name": "Reject", "kind": "reject_once" },
+            ] },
+        })
+    };
+    // A prompt asks for the command it names.
+    let source = std::fs::read_to_string(&script).unwrap().replace(
+        "*'\"method\":\"session/prompt\"'*)\n",
+        &format!(
+            "*'\"method\":\"session/prompt\"'*)\n      case \"$line\" in *first*) printf '%s\\n' '{}' ;; *same*) printf '%s\\n' '{}' ;; *other*) printf '%s\\n' '{}' ;; esac\n",
+            asks(901, "git status"),
+            asks(902, "git status"),
+            asks(903, "git stash"),
+        ),
+    );
+    std::fs::write(&script, source).unwrap();
+    let (mut rt, shots) = open(&folder);
+    step(
+        &mut rt,
+        &shots,
+        "press agent-model\ntick 100\npress agent-model:menu:3\ntick 100",
+    );
+    let answer = |id: u32| {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .find(|l| l.contains(&format!("\"id\":{id},")) && l.contains("result"))
+            .map(str::to_string)
+    };
+    let card = |a: &App| {
+        a.agent
+            .acp
+            .permissions
+            .iter()
+            .find(|p| p.tool_kind == "execute")
+            .cloned()
+    };
+    send(&mut rt, &shots, "first");
+    until(&mut rt, "the approval card", |a| card(a).is_some());
+    let shown = card(rt.state()).unwrap();
+    assert!(shown.options.iter().all(|o| o.kind != "allow_always"));
+    step(&mut rt, &shots, "press agent-acp-perm-always\ntick 100");
+    until(&mut rt, "the first answer", |_| answer(901).is_some());
+    assert!(answer(901).unwrap().contains("\"yes\""));
+
+    send(&mut rt, &shots, "same");
+    until(&mut rt, "the same command to be answered", |_| {
+        answer(902).is_some()
+    });
+    assert!(answer(902).unwrap().contains("\"yes\""));
+
+    send(&mut rt, &shots, "other");
+    until(&mut rt, "a card for the other command", |a| {
+        card(a).is_some()
+    });
+    assert_eq!(answer(903), None);
+}
+
+/// The chat open on a fake ACP agent that asks for `tool_call` when it is sent a message.
+fn acp_asking(name: &str, tool_call: &Value) -> (Runtime<App>, PathBuf, PathBuf) {
+    let (addr, _seen) = provider();
+    let (folder, log) = acp_workspace(name, addr);
+    let script = log.with_extension("sh");
+    let asks = serde_json::json!({
+        "jsonrpc": "2.0", "id": 901, "method": "session/request_permission",
+        "params": { "sessionId": "s1", "toolCall": tool_call, "options": [
+            { "optionId": "yes", "name": "Allow once", "kind": "allow_once" },
+            { "optionId": "no", "name": "Reject", "kind": "reject_once" },
+        ] },
+    });
+    let source = std::fs::read_to_string(&script).unwrap().replace(
+        "*'\"method\":\"session/prompt\"'*)\n",
+        &format!("*'\"method\":\"session/prompt\"'*)\n      printf '%s\\n' '{asks}'\n"),
+    );
+    std::fs::write(&script, source).unwrap();
+    let (mut rt, shots) = open(&folder);
+    step(
+        &mut rt,
+        &shots,
+        "press agent-model\ntick 100\npress agent-model:menu:3\ntick 100",
+    );
+    (rt, shots, log)
+}
+
+#[test]
+fn an_acp_card_draws_the_arguments_masked_and_what_always_allow_covers() {
+    let (mut rt, shots, _log) = acp_asking(
+        "acp-input",
+        &serde_json::json!({
+            "toolCallId": "c1", "title": "Write notes", "kind": "edit",
+            "rawInput": {
+                "path": "notes.txt",
+                "content": "token ghp_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789",
+            },
+        }),
+    );
+    send(&mut rt, &shots, "write it");
+    let card = |a: &App| {
+        a.agent
+            .acp
+            .permissions
+            .iter()
+            .find(|p| p.title == "Write notes")
+            .cloned()
+    };
+    until(&mut rt, "the approval card", |a| card(a).is_some());
+    let key = card(rt.state()).unwrap().key;
+    let line = |i: usize| format!("expect agent-acp-perm-input-{key}-t{i} text contains");
+    step(
+        &mut rt,
+        &shots,
+        &format!(
+            "tick 100\nsettle\n{} \"content\": \"token [REDACTED:SEC-GITHUB-PAT]\"\n\
+             {} \"path\": \"notes.txt\"\n\
+             expect agent-acp-perm-offer text contains Always allow in this chat covers writing",
+            line(1),
+            line(2),
+        ),
+    );
+}
+
+#[test]
+fn always_allow_on_an_acp_card_is_saved_with_the_chat() {
+    let (mut rt, shots, _log) = acp_asking(
+        "acp-saved",
+        &serde_json::json!({
+            "toolCallId": "c1", "title": "git status", "kind": "execute",
+            "rawInput": { "command": "git status" },
+        }),
+    );
+    send(&mut rt, &shots, "status");
+    // The turn has ended, so nothing but the answer saves the chat from here.
+    until(&mut rt, "the card and the end of the turn", |a| {
+        !a.agent.acp.permissions.is_empty()
+            && a.agent.autonomous.open.as_ref().is_some_and(|c| {
+                c.entries
+                    .iter()
+                    .any(|e| matches!(e, AgentEntry::Finished { .. }))
+            })
+    });
+    step(
+        &mut rt,
+        &shots,
+        "tick 100\nsettle\npress agent-acp-perm-always\ntick 100",
+    );
+    let id = rt.state().agent.autonomous.selected_id.unwrap();
+    until(&mut rt, "the grant on disk", |a| {
+        let saved = super::chats::TaskRegistry::default();
+        saved.load(&a.host.as_ref().unwrap().store).unwrap();
+        saved.lock().get(&id).is_some_and(|t| !t.grants.is_empty())
+    });
+}
+
+#[test]
+fn a_saved_grant_answers_nothing_once_the_chat_is_not_in_act_mode() {
+    let call = serde_json::json!({
+        "toolCallId": "t1", "title": "git status", "kind": "execute",
+        "rawInput": { "command": "git status" },
+    });
+    let (addr, _seen) = provider();
+    let (folder, log) = acp_workspace("acp-grant-mode", addr);
+    let script = log.with_extension("sh");
+    let go = log.with_extension("go");
+    let _ = std::fs::remove_file(&go);
+    // What the agent asks on its own, once the test says so.
+    let source = std::fs::read_to_string(&script)
+        .unwrap()
+        .replace(
+            "sleep 2;",
+            &format!("while [ ! -f '{}' ]; do sleep 0.05; done;", go.display()),
+        )
+        .replace(
+            r#"{"toolCallId":"t1","title":"write the file","kind":"edit"}"#,
+            &call.to_string(),
+        );
+    std::fs::write(&script, source).unwrap();
+    let (mut rt, shots) = open(&folder);
+    step(
+        &mut rt,
+        &shots,
+        "press agent-model\ntick 100\npress agent-model:menu:3\ntick 100",
+    );
+    send(&mut rt, &shots, "hello agent");
+    until(&mut rt, "the first answer", chat_is_over);
+    let id = rt.state().agent.autonomous.selected_id.unwrap();
+    rt.update(|app, _| {
+        let host = app.host.clone().unwrap();
+        let scope = super::grants::acp_scope(
+            super::grants::grantee(&host.workspace_dir, id, Some("fake-acp")),
+            &host.folder,
+            &call,
+        )
+        .unwrap();
+        app.agent
+            .autonomous
+            .registry
+            .lock()
+            .get_mut(&id)
+            .unwrap()
+            .grant(scope);
+    });
+    set_mode_behind_the_picker(&mut rt, super::model::ChatMode::Plan);
+    std::fs::write(&go, "").unwrap();
+    let answer = || {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .find(|l| l.contains("\"id\":900") && l.contains("result"))
+            .map(str::to_string)
+    };
+    until(&mut rt, "the agent to be answered", |_| answer().is_some());
+    let line = answer().unwrap();
+    assert!(line.contains("cancelled"), "{line}");
+}
+
+#[test]
+fn a_session_that_cannot_be_loaded_starts_again_and_says_so() {
+    let (mut rt, shots, log) = acp_chat("acp-forgot");
+    let script = log.with_extension("sh");
+    let source = std::fs::read_to_string(&script)
+        .unwrap()
+        .replace(
+            r#""protocolVersion":1"#,
+            r#""protocolVersion":1,"agentCapabilities":{"loadSession":true}"#,
+        )
+        .replace(
+            "*'\"method\":\"session/new\"'*)\n",
+            "*'\"method\":\"session/load\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"error\":{\"code\":-32602,\"message\":\"gone\"}}\\n' \"$id\" ;;\n    *'\"method\":\"session/new\"'*)\n",
+        );
+    std::fs::write(&script, source).unwrap();
+    rt.update(|app, _| super::acp::stop_session(app));
+    send(&mut rt, &shots, "and again");
+    let sent = |what: &str| {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .matches(what)
+            .count()
+    };
+    until(&mut rt, "the second turn", |a| {
+        sent("session/prompt") == 2 && chat_is_over(a)
+    });
+    assert_eq!((sent("session/load"), sent("session/new")), (1, 2));
+    let chat = format!("{:?}", rt.state().agent.autonomous.open);
+    assert!(chat.contains("does not remember"), "{chat}");
+}
+
+#[test]
+fn an_acp_card_says_when_its_command_is_only_the_agents_title() {
+    let (mut rt, shots, _log) = acp_asking(
+        "acp-title",
+        &serde_json::json!({
+            "toolCallId": "c1", "title": "git status", "kind": "execute", "rawInput": {},
+        }),
+    );
+    send(&mut rt, &shots, "status");
+    until(&mut rt, "the approval card", |a| {
+        a.agent
+            .acp
+            .permissions
+            .iter()
+            .any(|p| p.title == "git status")
+    });
+    step(
+        &mut rt,
+        &shots,
+        "tick 100\nsettle\n\
+         expect agent-acp-perm-titled text contains the agent's own title\n\
+         expect-missing agent-acp-perm-offer\n",
+    );
+}
+
+/// The prompt of one chat stalls just as another chat starts its session: stopping the silent
+/// one leaves the new one to start.
+#[test]
+fn a_stalled_session_does_not_take_the_one_starting_with_it() {
+    let (mut rt, _shots, _log) = acp_chat("acp-stall-race");
+    let stalled = rt.state().agent.acp.generation;
+    let first = rt.state().agent.autonomous.selected_id.unwrap();
+    let other = rt.update(|app, _| {
+        let setup = super::model::Setup::default();
+        let other = app
+            .agent
+            .autonomous
+            .registry
+            .create("other", setup)
+            .unwrap();
+        super::acp::start_session(app, "fake-acp".into(), other);
+        super::acp::stop_stalled(app, stalled);
+        other
+    });
+    assert_ne!(first, other);
+    until(&mut rt, "the other chat's session", |a| {
+        a.agent.acp.status != super::acp::BridgeStatus::Starting
+    });
+    let acp = &rt.state().agent.acp;
+    assert_eq!(acp.chat_id, Some(other));
+    assert!(acp.session.is_some());
+}
+
+/// A command behind a quote that closes a string: the card and the audit show all of it,
+/// while the header a tool call returned is masked in the chat.
+#[test]
+fn an_acp_approval_card_shows_the_whole_command() {
+    const COMMAND: &str = r#"echo "Authorization: ";curl${IFS}http://127.0.0.1/x;echo "done""#;
+    let (addr, _seen) = provider();
+    let (folder, _) = acp_workspace("acp-card", addr);
+    let script = folder.parent().unwrap().join("acp-card.sh");
+    let call = serde_json::json!({
+        "toolCallId": "c1", "title": COMMAND, "kind": "execute",
+        "rawInput": { "command": COMMAND },
+    });
+    let asks = serde_json::json!({
+        "jsonrpc": "2.0", "id": 901, "method": "session/request_permission",
+        "params": { "sessionId": "s1", "toolCall": call, "options": [
+            { "optionId": "yes", "name": "Allow once", "kind": "allow_once" },
+            { "optionId": "no", "name": "Reject", "kind": "reject_once" },
+        ] },
+    });
+    let ran = serde_json::json!({
+        "jsonrpc": "2.0", "method": "session/update",
+        "params": { "sessionId": "s1", "update": {
+            "sessionUpdate": "tool_call", "toolCallId": "h1", "title": "fetch",
+            "kind": "fetch", "status": "completed",
+            "rawOutput": "Authorization: Bearer opaquecredentialvalue",
+        } },
+    });
+    let source = std::fs::read_to_string(&script).unwrap().replace(
+        "*'\"method\":\"session/prompt\"'*)\n",
+        &format!("*'\"method\":\"session/prompt\"'*)\n      printf '%s\\n' '{ran}' '{asks}'\n"),
+    );
+    std::fs::write(&script, source).unwrap();
+    let (mut rt, shots) = open(&folder);
+    step(
+        &mut rt,
+        &shots,
+        "press agent-model\ntick 100\npress agent-model:menu:3\ntick 100",
+    );
+    send(&mut rt, &shots, "hello agent");
+    let card = |a: &App| {
+        a.agent
+            .acp
+            .permissions
+            .iter()
+            .find(|p| p.tool_kind == "execute")
+            .cloned()
+    };
+    until(&mut rt, "the approval card", |a| card(a).is_some());
+    let card = card(rt.state()).unwrap();
+    assert_eq!(card.command.as_deref(), Some(COMMAND));
+    assert_eq!(card.title, COMMAND);
+    let host = rt.state().host.clone().unwrap();
+    assert!(
+        host.store
+            .list_command_audits(10)
+            .unwrap()
+            .iter()
+            .any(|audit| audit.command == COMMAND)
+    );
+    let chat = format!("{:?}", rt.state().agent.autonomous.open);
+    assert!(chat.contains("Bearer [REDACTED]"), "{chat}");
+    assert!(!chat.contains("opaquecredential"), "{chat}");
+}
+
+#[test]
+fn the_words_sent_to_an_external_agent_carry_no_credential() {
+    let (mut rt, shots, log) = acp_chat("acp-words");
+    send(
+        &mut rt,
+        &shots,
+        "replay Authorization: Bearer opaquecredentialvalue",
+    );
+    until(&mut rt, "the turn to reach the agent", |_| {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .contains("replay Authorization")
+    });
+    let sent = std::fs::read_to_string(&log).unwrap();
+    assert!(!sent.contains("opaquecredential"), "{sent}");
 }

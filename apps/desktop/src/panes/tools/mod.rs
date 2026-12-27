@@ -25,14 +25,13 @@ use weft::{Act, Builtin, Cx, El, col};
 
 use crate::App;
 use crate::panes::{Pane, notes};
-use ui::{self, Size};
 
 use custom::{CustomToolRunOutput, PendingCustomApproval};
-use mcp::load_remote_mcp_servers;
+pub(crate) use mcp::load_remote_mcp_servers;
 pub use registry::{LoadedPlugin, load_registry_plugins, resolve_penta_cli, resolve_registry_path};
 pub use registry::{find_on_path, is_binary_on_path};
 
-const REMOTE_MCP_KV: &str = "remote_mcp_servers_json";
+pub(crate) const REMOTE_MCP_KV: &str = "remote_mcp_servers_json";
 
 const HTTP_METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
 const CUSTOM_KINDS: [&str; 2] = ["http", "command"];
@@ -49,7 +48,12 @@ pub enum ToolsTab {
 }
 
 impl ToolsTab {
-    const LABELS: [&'static str; 4] = ["Plugins", "Custom tools", "Remote MCP", "Practice labs"];
+    const KEYS: [&'static str; 4] = [
+        "tools.tab.plugins",
+        "tools.tab.custom",
+        "tools.tab.mcp",
+        "tools.tab.labs",
+    ];
 
     fn index(self) -> usize {
         match self {
@@ -139,6 +143,10 @@ pub struct State {
     mcp_auth_header: String,
     mcp_allow_local: bool,
     mcp_probes: HashMap<String, RemoteMcpProbeResult>,
+    /// The workspace's MCP approvals and overrides, as of the last probe or decision.
+    mcp_admissions: ::plugins::Admissions,
+    /// The blocked tool whose override awaits confirmation.
+    mcp_confirm_allow: Option<::plugins::McpToolDescriptor>,
     mcp_probe_busy: bool,
     mcp_call_tool_name: String,
     mcp_call_args: String,
@@ -200,6 +208,8 @@ impl Default for State {
             mcp_auth_header: String::new(),
             mcp_allow_local: false,
             mcp_probes: HashMap::new(),
+            mcp_admissions: ::plugins::Admissions::default(),
+            mcp_confirm_allow: None,
             mcp_probe_busy: false,
             mcp_call_tool_name: String::new(),
             mcp_call_args: "{}".to_string(),
@@ -292,7 +302,8 @@ pub fn opened(app: &mut App, _act: &mut Act) {
 
 fn refresh_all(app: &mut App) {
     let Some(host) = app.host.clone() else {
-        let loaded = registry::load_tools(resolve_registry_path().as_deref());
+        let loaded =
+            registry::load_tools(resolve_registry_path().as_deref(), &crate::i18n::words());
         app.tools.suites = loaded.suites;
         app.tools.catalog = loaded.tools;
         app.tools.registry_notes = loaded.notes;
@@ -302,6 +313,7 @@ fn refresh_all(app: &mut App) {
         return;
     };
 
+    let words = crate::i18n::words();
     app.spawn(
         async move {
             let lab_info = host
@@ -317,7 +329,7 @@ fn refresh_all(app: &mut App) {
                     suites,
                     tools: catalog,
                     notes,
-                } = registry::load_tools(resolve_registry_path().as_deref());
+                } = registry::load_tools(resolve_registry_path().as_deref(), &words);
                 let custom_tools = store.list_custom_tools().map_err(|e| e.to_string());
                 let mcp_servers = load_remote_mcp_servers(&store);
                 (
@@ -341,7 +353,8 @@ fn refresh_all(app: &mut App) {
                 match custom_tools {
                     Ok(list) => app.tools.custom_tools = list,
                     Err(err) => {
-                        app.toast(Tone::Danger, format!("Failed to load custom tools: {err}"));
+                        let words = app.format("tools.load.custom_failed", &[("error", &err)]);
+                        app.toast(Tone::Danger, words);
                     }
                 }
                 match mcp_servers {
@@ -388,7 +401,8 @@ fn refresh_all(app: &mut App) {
                 }
             }
             Err(err) => {
-                app.toast(Tone::Danger, format!("Failed to load Tools data: {err}"));
+                let words = app.format("tools.load.failed", &[("error", &err)]);
+                app.toast(Tone::Danger, words);
             }
         },
     );
@@ -426,7 +440,12 @@ fn refresh_lab_status(app: &mut App) {
 
 /// The header's sub-tabs (`panes::subtabs`).
 pub fn subtabs(app: &App) -> Vec<ui::SubTab> {
-    super::sections("tools-subtab", ToolsTab::LABELS, app.tools.tab.index())
+    let labels = ToolsTab::KEYS.map(|key| app.text(key));
+    super::sections(
+        "tools-subtab",
+        labels.iter().map(String::as_str),
+        app.tools.tab.index(),
+    )
 }
 
 /// The header's sub-tab at `index` was chosen.
@@ -435,88 +454,124 @@ pub fn select_section(app: &mut App, index: usize) {
     app.tools.open_menu = None;
 }
 
-/// The island header's actions (`panes::header_actions`): the section's primary actions.
-pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
+/// The island header's tools (`panes::header_actions`): the list's search and filter, the
+/// section's actions, and its one primary.
+pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     let st = &app.tools;
-    let refresh = || {
-        ui::chrome_button("tools-refresh", "Refresh", Builtin::Refresh)
-            .on_press(|app: &mut App, _| refresh_all(app))
-            .build(cx)
-            .tooltip("Reload the registry, saved tools and servers")
+    let tools = ui::header_tools("tools-tools");
+    let refresh = |tools: ui::HeaderTools<App>| {
+        tools.tool(
+            "tools-refresh",
+            cx.text("ui.refresh"),
+            Builtin::Refresh,
+            false,
+            |app, _| refresh_all(app),
+        )
     };
     match st.tab {
-        ToolsTab::Plugins => vec![refresh()],
-        ToolsTab::CustomTools => vec![
-            ui::chrome_button("tools-ct-new", "New tool", Builtin::Plus)
-                .on_press(|app: &mut App, _| app.tools.reset_custom_tool_editor())
-                .build(cx)
-                .tooltip("New tool"),
-            ui::chrome_button("tools-ct-dryrun", "Dry run", Builtin::Eye)
-                .on_press(|app: &mut App, _| custom::run_custom_tool_dry_run(app))
-                .build(cx)
-                .tooltip("Dry run: render the request and check policy"),
-            ui::chrome_button("tools-ct-exec", "Execute", Builtin::Play)
-                .disabled(st.ct_exec_busy)
-                .on_press(|app: &mut App, _| custom::execute_custom_tool_action(app, false))
-                .build(cx)
-                .tooltip(if st.ct_exec_busy {
-                    "Running…"
+        ToolsTab::Plugins => refresh(plugins::header_tools(app, cx, tools)),
+        ToolsTab::CustomTools => tools
+            .tool(
+                "tools-ct-new",
+                cx.text("tools.custom.new"),
+                Builtin::Plus,
+                false,
+                |app, _| app.tools.reset_custom_tool_editor(),
+            )
+            .tool(
+                "tools-ct-dryrun",
+                cx.text("tools.custom.dry_run"),
+                Builtin::Eye,
+                false,
+                |app, _| custom::run_custom_tool_dry_run(app),
+            )
+            .tool(
+                "tools-ct-exec",
+                cx.text(if st.ct_exec_busy {
+                    "tools.custom.running"
                 } else {
-                    "Execute"
+                    "tools.custom.execute"
                 }),
-        ],
-        ToolsTab::RemoteMcp => vec![
-            refresh(),
-            ui::chrome_button("tools-mcp-new", "Add server", Builtin::Plus)
-                .selected(st.mcp_adding)
-                .on_press(|app: &mut App, _| app.tools.mcp_adding = true)
-                .build(cx)
-                .tooltip("Add server"),
-        ],
-        ToolsTab::PracticeLabs => {
-            let lab = if st.lab_running_url.is_some() {
-                ui::chrome_button("tools-lab-stop", "Stop lab", Builtin::Stop)
-                    .disabled(st.lab_busy)
-                    .on_press(|app: &mut App, _| labs::stop_lab_action(app))
-                    .build(cx)
-                    .tooltip(if st.lab_busy {
-                        "Stopping…"
-                    } else {
-                        "Stop lab"
-                    })
+                Builtin::Play,
+                st.ct_exec_busy,
+                |app, _| custom::execute_custom_tool_action(app, None),
+            )
+            .primary(
+                "tools-ct-save",
+                cx.text("tools.custom.save"),
+                None,
+                false,
+                |app, _| custom::save_custom_tool(app),
+            ),
+        ToolsTab::RemoteMcp => {
+            let tools = refresh(tools);
+            // The add form carries its own "Add server", so the header offers it only while
+            // a server shows.
+            if mcp::adding(st) {
+                tools
             } else {
-                ui::chrome_button("tools-lab-start", "Start lab", Builtin::Play)
-                    .disabled(st.lab_busy || app.host.is_none())
-                    .on_press(|app: &mut App, _| labs::start_lab_action(app))
-                    .build(cx)
-                    .tooltip(if st.lab_busy {
-                        "Starting…"
+                tools.primary(
+                    "tools-mcp-new",
+                    cx.text("tools.mcp.add_server"),
+                    Some(Builtin::Plus),
+                    false,
+                    |app, _| app.tools.mcp_adding = true,
+                )
+            }
+        }
+        ToolsTab::PracticeLabs => {
+            let tools = refresh(tools);
+            if st.lab_running_url.is_some() {
+                tools.primary(
+                    "tools-lab-stop",
+                    cx.text(if st.lab_busy {
+                        "tools.lab.stopping"
                     } else {
-                        "Start the practice lab on 127.0.0.1"
-                    })
-            };
-            vec![refresh(), lab]
+                        "tools.lab.stop"
+                    }),
+                    Some(Builtin::Stop),
+                    st.lab_busy,
+                    |app, _| labs::stop_lab_action(app),
+                )
+            } else {
+                tools.primary(
+                    "tools-lab-start",
+                    cx.text(if st.lab_busy {
+                        "tools.lab.starting"
+                    } else {
+                        "tools.lab.start"
+                    }),
+                    Some(Builtin::Play),
+                    st.lab_busy || app.host.is_none(),
+                    |app, _| labs::start_lab_action(app),
+                )
+            }
         }
     }
 }
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
     let width = app.pane_width(cx, Pane::Tools).max(320.0);
-    let size = Size::of(width);
     let body = match app.tools.tab {
-        ToolsTab::Plugins => plugins::view(app, cx, width, size),
-        ToolsTab::CustomTools => custom::view(app, cx, width, size),
-        ToolsTab::RemoteMcp => mcp::view(app, cx, width, size),
-        ToolsTab::PracticeLabs => labs::view(app, cx, width, size),
+        ToolsTab::Plugins => plugins::view(app, cx, width),
+        ToolsTab::CustomTools => custom::view(app, cx, width),
+        ToolsTab::RemoteMcp => mcp::view(app, cx, width),
+        ToolsTab::PracticeLabs => labs::view(app, cx, width),
     };
-    col().key("tools-root").w_full().h_full().child(body)
+    col()
+        .key("tools-root")
+        .w_full()
+        .h_full()
+        .child(body)
+        .children(mcp::dialogs(app, cx))
 }
 
 /// A policy decision in words and the colour it reads in.
-fn gate_words(t: &weft::Theme, decision: &PolicyDecision) -> (&'static str, weft::Color) {
+fn gate_words<'a>(cx: &'a Cx, decision: &PolicyDecision) -> (&'a str, weft::Color) {
+    let colors = &cx.theme().colors;
     match decision {
-        PolicyDecision::Allow => ("Allowed", t.colors.success),
-        PolicyDecision::RequireApproval { .. } => ("Needs approval", t.colors.warning),
-        PolicyDecision::Deny { .. } => ("Blocked", t.colors.danger),
+        PolicyDecision::Allow => (cx.text("tools.gate.allowed"), colors.success),
+        PolicyDecision::RequireApproval { .. } => (cx.text("tools.gate.ask"), colors.warning),
+        PolicyDecision::Deny { .. } => (cx.text("tools.gate.blocked"), colors.danger),
     }
 }

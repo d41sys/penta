@@ -86,13 +86,19 @@ settle
 press protect-tabs:2
 tick 300
 settle
-== honeytokens-minted
+== honeytokens-new
 press protect-ht-mint
-tick 600
+tick 100
 settle
 == honeytokens-kind-open
 press protect-ht-kind
 tick 100
+settle
+== honeytokens-minted
+key Escape
+tick 100
+press protect-ht-new-primary
+tick 600
 settle
 == remediation
 key Escape
@@ -108,7 +114,11 @@ press protect-tabs:4
 tick 100
 settle
 == posture-na
+press protect-posture-filter
+tick 100
 press protect-posture-na
+tick 100
+key Escape
 tick 100
 settle
 == posture-na-empty
@@ -118,7 +128,7 @@ tick 100
 settle
 expect protect-posture-empty w > 0
 == blue-empty
-press protect-posture-all
+press protect-posture-show-all
 press protect-tabs:5
 tick 300
 settle

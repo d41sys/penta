@@ -11,7 +11,7 @@ use super::Log;
 use super::grid::{format_bytes, format_duration};
 use super::host::HistoryDetail;
 use crate::App;
-use crate::panes::editor::pair::{Half, Pair, Status, Which};
+use crate::panes::editor::pair::{Half, Pair, Status, Which, failed_words};
 
 /// The detail just read becomes the shown one.
 pub fn show(app: &mut App, log: Log, d: HistoryDetail) {
@@ -33,6 +33,7 @@ pub(crate) struct Timing<'a> {
 /// (`request_body` bytes). A note takes the room left when the exchange has no status to show
 /// (pending, failed, dropped). The one status line every pane shows an exchange with.
 pub(crate) fn status_of(
+    cx: &Cx,
     r: &TrafficRecord,
     request_body: usize,
     timing: &Timing,
@@ -62,12 +63,26 @@ pub(crate) fn status_of(
             note: None,
         };
     }
+    let word = |s: TrafficState| {
+        cx.text(match s {
+            TrafficState::Pending => "history.note.pending",
+            TrafficState::Complete => "history.note.complete",
+            TrafficState::Failed => "history.note.failed",
+            TrafficState::Dropped => "history.note.dropped",
+            TrafficState::Interrupted => "history.note.interrupted",
+        })
+    };
     let note = match r.state {
-        TrafficState::Pending => Some("pending: waiting for the response".to_string()),
-        TrafficState::Complete if r.status_code == 0 => Some("no response".to_string()),
-        TrafficState::Complete => None,
-        s if r.state_reason.is_empty() => Some(s.as_db_str().to_string()),
-        s => Some(format!("{}: {}", s.as_db_str(), r.state_reason)),
+        TrafficState::Pending if r.state_reason.is_empty() => {
+            Some(cx.text("history.note.waiting").to_string())
+        }
+        TrafficState::Complete if r.status_code == 0 => {
+            Some(cx.text("history.note.no_response").to_string())
+        }
+        // A complete exchange has a reason when a body was too large to store.
+        TrafficState::Complete => Some(r.state_reason.clone()).filter(|why| !why.is_empty()),
+        s if r.state_reason.is_empty() => Some(word(s).to_string()),
+        s => Some(format!("{}: {}", word(s), r.state_reason)),
     };
     Status {
         code: Some(r.status_code),
@@ -76,7 +91,7 @@ pub(crate) fn status_of(
     }
 }
 
-fn status(app: &App, log: Log, which: Which) -> Status {
+fn status(app: &App, cx: &Cx, log: Log, which: Which) -> Status {
     let h = log.of(app);
     let Some(row) = h.selected_row() else {
         return Status::default();
@@ -87,7 +102,7 @@ fn status(app: &App, log: Log, which: Which) -> Status {
         response_length: row.response_length,
         remote_ip: &row.remote_ip,
     };
-    status_of(&row.record, body, &timing, which)
+    status_of(cx, &row.record, body, &timing, which)
 }
 
 /// Hide: the pair goes and the row is no longer chosen.
@@ -101,28 +116,35 @@ pub fn pair(app: &App, cx: &Cx, width: f32, log: Log) -> El<App> {
     let h = log.of(app);
     let shown = h.detail.as_ref().filter(|_| h.selected().is_some());
     let id = shown.map(|d| d.detail.record.id);
+    // Why the chosen exchange has no response, when it failed.
+    let broke = shown
+        .and(h.selected_row())
+        .filter(|row| row.record.state == TrafficState::Failed)
+        .map(|row| failed_words(&row.record.state_reason));
     let half = |which: Which| {
         let (words, model, get): (_, _, fn(&mut App) -> &mut ContextMenuModel) = match which {
             Which::Request => (
-                "Reading the request…",
+                cx.text("history.detail.reading_request"),
                 &h.request_menu,
                 log.request_menu_get(),
             ),
             Which::Response => (
-                "Reading the response…",
+                cx.text("history.detail.reading_response"),
                 &h.response_menu,
                 log.response_menu_get(),
             ),
         };
-        let words = match (which, shown) {
-            (Which::Response, Some(_)) => "This exchange has no response.",
+        let words = match (which, shown, &broke) {
+            (Which::Response, _, Some(why)) => why.as_str(),
+            (Which::Response, Some(_), None) => cx.text("history.detail.no_response"),
             _ => words,
         };
         let half = match shown {
             Some(d) => Half::read(&d.view, which, h.detail_rev, words),
             None => Half::empty(words),
         }
-        .status(status(app, log, which))
+        .failed(broke.is_some() && which == Which::Response)
+        .status(status(app, cx, log, which))
         .marks(crate::shell::find::marks(
             app,
             log.pane(),

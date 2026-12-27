@@ -14,14 +14,39 @@ use domain::grc::{ComplianceSnapshot, catalogue};
 use policy::{WorkspaceRoot, read_picked_file};
 use serde::{Deserialize, Serialize};
 
+use crate::App;
 use crate::host::{Host, now_ms};
+
+/// Why a catalogue could not be read. The window words it in its own language when it shows it.
+pub enum Failure {
+    /// The workspace holds no catalogue of this id.
+    Missing(String),
+    /// The saved catalogue of this id could not be parsed.
+    Unreadable { id: String, error: String },
+    /// What another part of the program said.
+    Other(String),
+}
+
+impl From<String> for Failure {
+    fn from(error: String) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl Failure {
+    pub(super) fn words(self, app: &App) -> String {
+        match self {
+            Self::Missing(id) => app.format("policy.catalogue_missing", &[("id", &id)]),
+            Self::Unreadable { id, error } => {
+                app.format("policy.catalogue_unreadable", &[("id", &id), ("e", &error)])
+            }
+            Self::Other(error) => error,
+        }
+    }
+}
 
 const KEY_ACTIVE: &str = "grc.active";
 const KEY_IMPORTED: &str = "grc.imported";
-/// Most exchanges offered as evidence (the newest).
-pub(super) const MAX_CANDIDATES: usize = 500;
-/// A candidate list longer than this is cut.
-const MAX_FINDINGS: usize = 2_000;
 
 /// This run's scan session. Task ids restart with the process, so a scan link names the run
 /// that made it and resolves only in that run.
@@ -122,19 +147,22 @@ fn imported_entries(store: &domain::WorkspaceStore) -> Vec<Entry> {
         .unwrap_or_default()
 }
 
-fn load_catalogue(store: &domain::WorkspaceStore, id: &str) -> Result<Catalogue, String> {
+fn load_catalogue(store: &domain::WorkspaceStore, id: &str) -> Result<Catalogue, Failure> {
     if let Some(c) = Catalogue::bundled(id) {
         return Ok(c);
     }
     let text = store
         .get_kv(&key_catalogue(id))
         .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("The catalogue {id} is not in this workspace."))?;
-    let file: CompactFile = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        .ok_or_else(|| Failure::Missing(id.to_string()))?;
+    let file: CompactFile = serde_json::from_str(&text).map_err(|e| Failure::Unreadable {
+        id: id.to_string(),
+        error: e.to_string(),
+    })?;
     Ok(Catalogue::from_compact(file, CatalogueKind::Imported))
 }
 
-fn open(store: &domain::WorkspaceStore, id: &str) -> Result<Opened, String> {
+fn open(store: &domain::WorkspaceStore, id: &str) -> Result<Opened, Failure> {
     let catalogue = load_catalogue(store, id)?;
     let posture = match store.get_kv(&key_posture(id)).map_err(|e| e.to_string())? {
         Some(text) => Posture::from_json(&text)?,
@@ -145,7 +173,7 @@ fn open(store: &domain::WorkspaceStore, id: &str) -> Result<Opened, String> {
 
 impl Host {
     /// The frameworks on offer, and the open one's catalogue and posture.
-    pub fn grc_load(&self) -> impl Future<Output = Result<Loaded, String>> + Send + 'static {
+    pub fn grc_load(&self) -> impl Future<Output = Result<Loaded, Failure>> + Send + 'static {
         let store = self.store.clone();
         async move {
             tokio::task::spawn_blocking(move || {
@@ -167,7 +195,7 @@ impl Host {
     pub fn grc_open(
         &self,
         id: String,
-    ) -> impl Future<Output = Result<Opened, String>> + Send + 'static {
+    ) -> impl Future<Output = Result<Opened, Failure>> + Send + 'static {
         let store = self.store.clone();
         async move {
             tokio::task::spawn_blocking(move || {
@@ -206,7 +234,7 @@ impl Host {
     pub fn grc_import(
         &self,
         path: String,
-    ) -> impl Future<Output = Result<(Vec<Entry>, Opened), String>> + Send + 'static {
+    ) -> impl Future<Output = Result<(Vec<Entry>, Opened), Failure>> + Send + 'static {
         let store = self.store.clone();
         async move {
             tokio::task::spawn_blocking(move || {
@@ -320,7 +348,6 @@ impl Host {
                     .map_err(|e| e.to_string())
                     .map(|rows| {
                         rows.into_iter()
-                            .take(MAX_FINDINGS)
                             .map(|f| Candidate {
                                 label: f.title.clone(),
                                 detail: format!("{}, {}", f.severity, f.status),
@@ -345,18 +372,20 @@ impl Host {
                         link: scan_link(s.id),
                     })
                     .collect()),
-                Source::History => store
-                    .list_traffic(MAX_CANDIDATES)
-                    .map_err(|e| e.to_string())
-                    .map(|rows| {
-                        rows.into_iter()
-                            .map(|r| Candidate {
-                                label: format!("{} {}{}", r.method, r.host, r.path),
-                                detail: r.status_code.to_string(),
-                                link: EvidenceLink::Traffic(r.id),
-                            })
-                            .collect()
-                    }),
+                Source::History => {
+                    store
+                        .list_site_exchanges()
+                        .map_err(|e| e.to_string())
+                        .map(|rows| {
+                            rows.into_iter()
+                                .map(|r| Candidate {
+                                    label: format!("{} {}{}", r.method, r.host, r.path),
+                                    detail: r.status_code.to_string(),
+                                    link: EvidenceLink::Traffic(r.id),
+                                })
+                                .collect()
+                        })
+                }
                 Source::Files => Ok(Vec::new()),
             })
             .await

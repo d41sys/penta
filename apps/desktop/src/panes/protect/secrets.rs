@@ -19,32 +19,102 @@ pub(super) fn scan_for_secrets(app: &mut App) {
     app.protect.scan_hits = hits;
     app.protect.has_scanned = true;
     app.protect.secrets_view = SecretsView::Findings;
-    app.toast(
-        if n == 0 { Tone::Success } else { Tone::Warning },
-        format!("Secret scan complete: {n} hit(s)."),
-    );
+    let words = app.plural("protect.secrets.scan_done", n as f64, &[("count", &n)]);
+    app.toast(if n == 0 { Tone::Success } else { Tone::Warning }, words);
 }
 
 pub(super) fn redact_for_export(app: &mut App) {
-    let (redacted, count) = SecretScanner::new().redact_text_for_export(&app.protect.scan_input);
+    let (redacted, count) = SecretScanner::new().redact_safe(&app.protect.scan_input);
     app.protect.redacted_output = Some(redacted);
     app.protect.secrets_view = SecretsView::Redacted;
     app.protect.redacted_count = count;
-    app.toast(
-        Tone::Success,
-        format!("Redacted {count} secret/PII span(s) for export."),
+    let words = app.plural(
+        "protect.secrets.redacted_done",
+        count as f64,
+        &[("count", &count)],
     );
+    app.toast(Tone::Success, words);
 }
 
-pub(super) fn view_secrets(app: &App, cx: &Cx, size: Size, pane_w: f32) -> El<App> {
+/// Scan and Redact, and which of their results shows.
+pub(super) fn header_tools(
+    app: &App,
+    cx: &Cx,
+    mut tools: ui::HeaderTools<App>,
+) -> ui::HeaderTools<App> {
+    let st = &app.protect;
+    let tk = Tokens::of(cx.theme());
+    let empty_input = st.scan_input.trim().is_empty();
+    if st.has_scanned && st.redacted_output.is_some() {
+        let views = [
+            cx.text("protect.secrets.findings"),
+            cx.text("protect.secrets.redacted"),
+        ];
+        let w: f32 = views
+            .iter()
+            .map(|v| ui::text_w(tk.text.label.size, v) + 2.0 * tk.block)
+            .sum();
+        tools = tools.control(
+            ui::segmented(
+                "protect-secrets-view",
+                cx.text("protect.secrets.result"),
+                views,
+            )
+            .chrome()
+            .selected(Some(usize::from(st.secrets_view == SecretsView::Redacted)))
+            .on_select(|s: &mut App, _, i| {
+                s.protect.secrets_view = if i == 1 {
+                    SecretsView::Redacted
+                } else {
+                    SecretsView::Findings
+                };
+            })
+            .build(cx),
+            w,
+        );
+    }
+    let redacted_shown = st
+        .redacted_output
+        .as_ref()
+        .filter(|_| st.secrets_view == SecretsView::Redacted);
+    if let Some(redacted) = redacted_shown {
+        let redacted = redacted.clone();
+        tools = tools.tool(
+            "protect-copy-redacted",
+            cx.text("protect.secrets.copy_redacted"),
+            Builtin::Copy,
+            false,
+            move |s, act| {
+                act.copy(redacted.clone());
+                s.toast(Tone::Success, s.text("protect.secrets.copied_redacted"));
+            },
+        );
+    }
+    tools
+        .tool(
+            "protect-redact-btn",
+            cx.text("protect.secrets.redact"),
+            Builtin::EyeOff,
+            empty_input,
+            |s, _| redact_for_export(s),
+        )
+        .primary(
+            "protect-scan-btn",
+            cx.text("protect.secrets.scan"),
+            None,
+            empty_input,
+            |s, _| scan_for_secrets(s),
+        )
+}
+
+pub(super) fn view_secrets(app: &App, cx: &Cx, size: Size) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let st = &app.protect;
-    let empty_input = st.scan_input.trim().is_empty();
     let compact = size == Size::Compact;
     let split = ui::split(
         "protect-secrets-split",
-        "Drag to resize",
+        cx.text("protect.drag_resize"),
         &st.splits.get("protect-secrets-split"),
         app.body_span(cx, Pane::Protect),
     )
@@ -52,108 +122,43 @@ pub(super) fn view_secrets(app: &App, cx: &Cx, size: Size, pane_w: f32) -> El<Ap
     .initial(if compact { 0.4 } else { 0.5 });
     let hits_w = split.layout().second.0;
 
-    let loc_w = if size == Size::Compact { 100.0 } else { 220.0 };
-    let (scan_l, redact_l) = ("Scan", "Redact");
-    let mut bar = ui::toolbar("protect-secrets-toolbar", pane_w)
-        .start(Item::fill(
-            ui::field(
-                cx,
-                "protect-scan-loc",
-                "Surface or file name",
-                st.scan_location.clone(),
-            )
-            .placeholder("Surface or file name")
-            .on_change(|s: &mut App, _, v| s.protect.scan_location = v)
-            .build(cx),
-            loc_w,
-        ))
-        .start(Item::new(
-            ui::button(cx, "protect-scan-btn", scan_l, Kind::Primary)
-                .disabled(empty_input)
-                .on_press(|s: &mut App, _| scan_for_secrets(s))
-                .build(cx),
-            ui::control_w(cx.theme(), scan_l, false),
-        ))
-        .start(
-            Item::new(
-                ui::button(cx, "protect-redact-btn", redact_l, Kind::Quiet)
-                    .disabled(empty_input)
-                    .on_press(|s: &mut App, _| redact_for_export(s))
-                    .build(cx),
-                ui::control_w(cx.theme(), redact_l, false),
-            )
-            .fold(
-                1,
-                MenuOption::new("Redact for export")
-                    .on_press(|s: &mut App, _| redact_for_export(s)),
-            ),
-        );
-    let have_both = st.has_scanned && st.redacted_output.is_some();
-    if have_both {
-        let views = ["Findings", "Redacted"];
-        let w: f32 = views
-            .iter()
-            .map(|v| ui::text_w(tk.text.label.size, v) + 2.0 * tk.block)
-            .sum();
-        bar = bar.end(Item::new(
-            ui::segmented("protect-secrets-view", "Result", views)
-                .selected(Some(usize::from(st.secrets_view == SecretsView::Redacted)))
-                .on_select(|s: &mut App, _, i| {
-                    s.protect.secrets_view = if i == 1 {
-                        SecretsView::Redacted
-                    } else {
-                        SecretsView::Findings
-                    };
-                })
-                .build(cx),
-            w,
-        ));
-    }
-    let redacted_shown = st
-        .redacted_output
-        .as_ref()
-        .filter(|_| st.secrets_view == SecretsView::Redacted);
-    if let Some(redacted) = redacted_shown {
-        let copy = |redacted: String| {
-            move |s: &mut App, act: &mut Act| {
-                act.copy(redacted.clone());
-                s.toast(Tone::Success, "Copied the redacted text.");
-            }
-        };
-        bar = bar.end(
-            Item::new(
-                ui::icon_button(
-                    cx,
-                    "protect-copy-redacted",
-                    "Copy redacted text",
-                    Builtin::Copy,
-                )
-                .on_press(copy(redacted.clone()))
-                .build(cx),
-                tk.control_h,
-            )
-            .fold(
-                2,
-                MenuOption::new("Copy redacted text")
-                    .icon(Builtin::Copy)
-                    .on_press(copy(redacted.clone())),
-            ),
-        );
-    }
+    let location = ui::field(
+        cx,
+        "protect-scan-loc",
+        cx.text("protect.secrets.location"),
+        st.scan_location.clone(),
+    )
+    .placeholder(cx.text("protect.secrets.location"))
+    .on_change(|s: &mut App, _, v| s.protect.scan_location = v)
+    .build(cx)
+    .w_full();
 
     let input = ui::part("protect-scan-input-part")
-        .title("Text to scan")
+        .title(cx.text("protect.secrets.input_title"))
         .well(
-            ui::text_area(
-                "protect-scan-input",
-                "Text to scan or redact",
-                st.scan_input.clone(),
-            )
-            .placeholder("Paste a response, a log or a report to scan…")
-            .mono()
-            .fill()
-            .on_change(|s: &mut App, _, v| s.protect.scan_input = v)
-            .build(cx),
+            col()
+                .w_full()
+                .grow(1.0)
+                .h(0.0)
+                .child(
+                    row()
+                        .w_full()
+                        .shrink(0.0)
+                        .pad_xy(tk.inset, tk.gap)
+                        .child(location),
+                )
+                .child(
+                    ui::text_area(
+                        "protect-scan-input",
+                        cx.text("protect.secrets.input_label"),
+                        st.scan_input.clone(),
+                    )
+                    .placeholder(cx.text("protect.secrets.input_placeholder"))
+                    .mono()
+                    .fill()
+                    .on_change(|s: &mut App, _, v| s.protect.scan_input = v)
+                    .build(cx),
+                ),
         )
         .build(t);
 
@@ -162,20 +167,25 @@ pub(super) fn view_secrets(app: &App, cx: &Cx, size: Size, pane_w: f32) -> El<Ap
             let text = ui::text::sanitize_display(st.redacted_output.clone().unwrap_or_default());
             let version = ui::text_version(&text);
             ui::part("protect-scan-result")
-                .title("Redacted copy")
+                .title(cx.text("protect.secrets.redacted_copy"))
                 .well(ui::code_view("protect-redacted-view", text, version).build(cx))
                 .build(t)
         }
         _ => {
             let empty = |body: El<App>| {
-                let count = st
-                    .has_scanned
-                    .then(|| ui::count_label(st.scan_hits.len(), "finding", "findings"));
+                // With none, the scene under the title says so.
+                let count = (st.has_scanned && !st.scan_hits.is_empty()).then(|| {
+                    cx.plural(
+                        "protect.count.finding",
+                        st.scan_hits.len() as f64,
+                        &[("count", &st.scan_hits.len())],
+                    )
+                });
                 ui::part("protect-scan-result")
                     .bar(ui::part::title_strip(
                         t,
                         "protect-scan-result-strip",
-                        Some("Findings"),
+                        Some(cx.text("protect.secrets.findings")),
                         count.as_deref(),
                         None,
                         [],
@@ -187,26 +197,24 @@ pub(super) fn view_secrets(app: &App, cx: &Cx, size: Size, pane_w: f32) -> El<Ap
                 empty(ui::empty_state(
                     cx,
                     "protect-secrets-idle",
-                    "Nothing scanned yet",
-                    Some(
-                        "Scan finds secrets and personal data; Redact writes a copy safe to export.",
-                    ),
+                    cx.text("protect.secrets.idle.title"),
+                    Some(cx.text("protect.secrets.idle.body")),
                     None,
                 ))
             } else if st.scan_hits.is_empty() && st.has_scanned {
                 empty(ui::empty_state(
                     cx,
                     "protect-scan-clean",
-                    "No secrets found",
-                    Some("The scan found no secret or personal data in this text."),
+                    cx.text("protect.secrets.clean.title"),
+                    Some(cx.text("protect.secrets.clean.body")),
                     None,
                 ))
             } else if !st.has_scanned {
                 empty(ui::empty_state(
                     cx,
                     "protect-scan-none",
-                    "Not scanned",
-                    Some("Scan the text to list what it leaks."),
+                    cx.text("protect.secrets.none.title"),
+                    Some(cx.text("protect.secrets.none.body")),
                     None,
                 ))
             } else {
@@ -215,30 +223,23 @@ pub(super) fn view_secrets(app: &App, cx: &Cx, size: Size, pane_w: f32) -> El<Ap
         }
     };
 
-    let split = split
+    split
         .build(cx, input, result, |s| {
             s.protect.splits.at("protect-secrets-split")
         })
         .grow(1.0)
-        .h(0.0);
-
-    col()
-        .w_full()
-        .grow(1.0)
         .h(0.0)
-        .child(bar.build(app, cx))
-        .child(split)
 }
 
 fn view_scan_hits(cx: &Cx, size: Size, hits: &[SecretScanHit], width: f32) -> El<App> {
     let t = cx.theme();
     let ink = grid::Ink::under_strip(t, ui::Surface::Island);
-    let preview_w = if size == Size::Wide { 200.0 } else { 140.0 };
+    let preview_w = if size == Size::Wide { 140.0 } else { 120.0 };
     let cols = [
-        Col::fill("Finding", 120.0),
-        Col::text("Severity", 80.0),
-        Col::num("Line", 64.0).drops(1),
-        Col::text("Masked value", preview_w).drops(2),
+        Col::fill(cx.text("protect.secrets.col.finding"), 120.0),
+        Col::text(cx.text("protect.secrets.col.severity"), 96.0),
+        Col::num(cx.text("protect.secrets.col.line"), 64.0).drops(1),
+        Col::text(cx.text("protect.secrets.col.masked"), preview_w).drops(2),
     ];
     let table = grid::Table::new(&ink, &cols).fit(width);
     let rows = hits
@@ -246,10 +247,15 @@ fn view_scan_hits(cx: &Cx, size: Size, hits: &[SecretScanHit], width: f32) -> El
         .enumerate()
         .map(|(idx, hit)| {
             let fp: String = hit.fingerprint_blake3.chars().take(12).collect();
-            let tip = format!(
-                "{}\n{} at {}:{}\nblake3 {fp}\n{}",
-                hit.title, hit.detector_id, hit.location, hit.line, hit.remediation
+            let at = cx.format(
+                "protect.secrets.at",
+                &[
+                    ("detector", &hit.detector_id),
+                    ("location", &hit.location),
+                    ("line", &hit.line),
+                ],
             );
+            let tip = format!("{}\n{at}\nblake3 {fp}\n{}", hit.title, hit.remediation);
             table
                 .row(
                     false,
@@ -257,7 +263,7 @@ fn view_scan_hits(cx: &Cx, size: Size, hits: &[SecretScanHit], width: f32) -> El
                         Some(grid::words(&ink, hit.title.as_str(), ink.strong).tooltip(tip)),
                         Some(grid::words(
                             &ink,
-                            ui::text::capitalize(&hit.severity.trim().to_lowercase()),
+                            severity_words(cx.strings(), &hit.severity),
                             ui::tool::tone_ink(t, ui::tool::severity_tone(&hit.severity)),
                         )),
                         Some(grid::figure(&ink, hit.line.to_string())),
@@ -274,7 +280,11 @@ fn view_scan_hits(cx: &Cx, size: Size, hits: &[SecretScanHit], width: f32) -> El
             "protect-hits",
             "protect-hits-scroll",
             rows,
-            Some(ui::count_label(hits.len(), "finding", "findings")),
+            Some(cx.plural(
+                "protect.count.finding",
+                hits.len() as f64,
+                &[("count", &hits.len())],
+            )),
         )])
         .build(t)
 }

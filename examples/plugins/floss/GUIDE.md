@@ -6,6 +6,8 @@
 ## What It Does
 `floss` (Mandiant FLARE Obfuscated String Solver, `mandiant/flare-floss`) automatically recovers four classes of strings from compiled binaries and shellcode: **static** (ASCII/UTF-16LE), **stack** (constructed byte-by-byte on the stack), **tight** (decoded in tight register loops), and **decoded** (decrypted by dedicated string-decoding routines). Structured JSON output (`floss --json`) feeds directly into Penta's DFIR artifact ledger.
 
+On Apple Silicon and other platforms without an upstream build, installing this plugin downloads no program: put `floss` on your PATH yourself with `pipx install flare-floss`.
+
 ## When to Use
 - During initial DFIR triage and malware/implant analysis when plain `strings` misses XORed, stack-built, or runtime-decoded C2 URLs, mutexes, registry keys, and command templates.
 - **Combined with `yara-x` and static triage prevalence:** Run `yara-x` for fast family/packer hits, extract obfuscated strings with `floss --json`, and rank rare high-signal indicators against benign baseline string prevalence to surface true IOCs and draft new YARA-X rules.
@@ -35,5 +37,5 @@
 floss --json ./workspace/artifacts/sample.bin > ./workspace/triage/floss.json
 
 # Bounded high-signal run focusing strictly on obfuscated strings
-floss --json --only stack tight decoded -n 6 ./workspace/artifacts/sample.bin
+floss --json -n 6 --only stack tight decoded -- ./workspace/artifacts/sample.bin
 ```

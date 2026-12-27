@@ -1,9 +1,7 @@
 //! Intake section: bug-bounty reports ranked by KEV, EPSS and SLA.
 
 use super::*;
-
-pub(super) const TRIAGE_SOURCE_OPTIONS: [&str; 4] =
-    ["Auto-Detect", "HackerOne", "Bugcrowd", "SARIF 2.1.0"];
+use protect::SecretScanner;
 
 pub(super) const SAMPLE_HACKERONE_JSON: &str = r#"[
   {
@@ -153,14 +151,21 @@ pub(super) fn run_triage_queue_action(app: &mut App) {
             app.code_review.selected_triage = (count > 0).then_some(0);
             app.code_review.triage_queue = queue;
             app.code_review.triage_error = None;
+            let items = app.plural("code.count.items", count as f64, &[("count", &count)]);
             app.toast(
                 Tone::Success,
-                format!("Built triage queue: {count} item(s), {kev_count} CISA KEV."),
+                app.format(
+                    "code.intake.built",
+                    &[("items", &items), ("kev", &kev_count)],
+                ),
             );
         }
         Err(err) => {
             app.code_review.triage_error = Some(err.to_string());
-            app.toast(Tone::Danger, format!("Triage intake error: {err}"));
+            app.toast(
+                Tone::Danger,
+                app.format("code.intake.error", &[("e", &err)]),
+            );
         }
     }
 }
@@ -171,72 +176,107 @@ pub(super) fn load_triage_sample(app: &mut App, sample: &str) {
     run_triage_queue_action(app);
 }
 
-pub(super) fn triage_toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
+/// The queue as it is copied out, as Markdown and as CSV. Reports are imported text, so written
+/// credential headers are masked, before the Markdown cells escape them. A queue that cannot be
+/// masked is copied empty.
+fn queue_copies(queue: &[TriageQueueEntry]) -> (String, String) {
+    let scanner = SecretScanner::new();
+    let queue = scanner
+        .redact_safe_strings(&queue.to_vec())
+        .map_or_else(|_| Vec::new(), |(safe, _)| safe);
+    (
+        export_triage_queue_markdown(&queue),
+        scanner.redact_safe_csv(&export_triage_queue_csv(&queue)).0,
+    )
+}
+
+/// The header's tools: the intake format, the samples and copies, and Build triage queue.
+pub(super) fn header_tools(
+    app: &App,
+    cx: &Cx,
+    tools: ui::HeaderTools<App>,
+) -> ui::HeaderTools<App> {
     let st = &app.code_review;
-    let source = ui::select("code-review-triage-source", "Intake format")
-        .options(TRIAGE_SOURCE_OPTIONS)
+    let options = [
+        cx.text("code.intake.auto"),
+        "HackerOne",
+        "Bugcrowd",
+        "SARIF 2.1.0",
+    ];
+    let width = ui::tool::select_w(cx.theme(), &options, 180.0);
+    let source = ui::select("code-review-triage-source", cx.text("code.intake.format"))
+        .options(options)
         .selected(Some(st.triage_source_idx))
         .open(st.triage_source_open)
         .on_open(|s: &mut App, open| s.code_review.triage_source_open = open)
         .on_choose(|s, idx| s.code_review.triage_source_idx = idx)
+        .max_w(width)
+        .chrome()
         .build(cx);
-    let markdown = export_triage_queue_markdown(&st.triage_queue);
-    let csv = export_triage_queue_csv(&st.triage_queue);
-    ui::toolbar("code-review-toolbar", pane_w)
-        .start(Item::new(source, 160.0))
+    let (markdown, csv) = queue_copies(&st.triage_queue);
+    tools
+        .control(source, width)
         .more(
-            MenuOption::new("Load HackerOne sample")
+            MenuOption::new(cx.text("code.intake.sample_h1"))
                 .on_press(|s: &mut App, _| load_triage_sample(s, SAMPLE_HACKERONE_JSON)),
         )
         .more(
-            MenuOption::new("Load Bugcrowd sample")
+            MenuOption::new(cx.text("code.intake.sample_bc"))
                 .on_press(|s: &mut App, _| load_triage_sample(s, SAMPLE_BUGCROWD_JSON)),
         )
         .more(
-            MenuOption::new("Load SARIF sample")
+            MenuOption::new(cx.text("code.intake.sample_sarif"))
                 .on_press(|s: &mut App, _| load_triage_sample(s, SAMPLE_SARIF_JSON)),
         )
         .more(MenuOption::separator())
         .more(
-            MenuOption::new("Copy queue as Markdown")
+            MenuOption::new(cx.text("code.intake.copy_md"))
                 .icon(Builtin::Copy)
                 .on_press(move |s: &mut App, act: &mut Act| {
                     act.copy(markdown.clone());
-                    s.toast(Tone::Success, "Copied the triage queue as Markdown.");
+                    s.toast(Tone::Success, s.text("code.intake.copied_md"));
                 }),
         )
         .more(
-            MenuOption::new("Copy queue as CSV")
+            MenuOption::new(cx.text("code.intake.copy_csv"))
                 .icon(Builtin::Copy)
                 .on_press(move |s: &mut App, act: &mut Act| {
                     act.copy(csv.clone());
-                    s.toast(Tone::Success, "Copied the triage queue as CSV.");
+                    s.toast(Tone::Success, s.text("code.intake.copied_csv"));
                 }),
         )
-        .build(app, cx)
+        .primary(
+            "code-review-build-triage",
+            cx.text("code.intake.build"),
+            Some(Builtin::Play),
+            false,
+            |s: &mut App, _| run_triage_queue_action(s),
+        )
 }
 
-pub(super) const TRIAGE_COLS: [grid::Col<'static>; 5] = [
-    grid::Col::text("Priority", 88.0),
-    grid::Col::text("Severity", 88.0),
-    grid::Col::text("SLA", 120.0).drops(2),
-    grid::Col::num("EPSS", 64.0).drops(1),
-    grid::Col::fill("Title", 140.0),
-];
+fn triage_cols<'a>(cx: &'a Cx) -> [grid::Col<'a>; 5] {
+    [
+        grid::Col::text(cx.text("code.col.priority"), 88.0),
+        grid::Col::text(cx.text("code.col.severity"), 104.0),
+        grid::Col::text("SLA", 120.0).drops(2),
+        grid::Col::num("EPSS", 64.0).drops(1),
+        grid::Col::fill(cx.text("code.col.title"), 140.0),
+    ]
+}
 
 pub(super) fn view_triage(app: &App, cx: &Cx, size: Size) -> El<App> {
     let st = &app.code_review;
     let intake = ui::region(
         cx,
         "code-review-triage-input-pane",
-        "Intake",
+        cx.text("code.tab.intake"),
         Vec::new(),
         ui::text_area(
             "code-review-triage-json",
-            "Intake JSON",
+            cx.text("code.intake.json"),
             st.triage_input.clone(),
         )
-        .placeholder("Paste HackerOne, Bugcrowd or SARIF 2.1.0 JSON…")
+        .placeholder(cx.text("code.intake.placeholder"))
         .mono()
         .fill()
         .on_change(|s: &mut App, _, v| s.code_review.triage_input = v)
@@ -244,8 +284,8 @@ pub(super) fn view_triage(app: &App, cx: &Cx, size: Size) -> El<App> {
     );
     let view_tabs = ui::segmented(
         "code-review-triage-view",
-        "Queue view",
-        ["Queue", "Markdown", "CSV"],
+        cx.text("code.intake.view"),
+        [cx.text("code.intake.queue"), "Markdown", "CSV"],
     )
     .selected(Some(match st.triage_view {
         TriageView::Queue => 0,
@@ -269,13 +309,13 @@ pub(super) fn view_triage(app: &App, cx: &Cx, size: Size) -> El<App> {
         app,
         cx,
         "code-review-triage-body",
-        (240.0, grid::cols_w(&TRIAGE_COLS)),
+        (240.0, grid::cols_w(&triage_cols(cx))),
         intake,
         |span| {
             let queue = ui::region(
                 cx,
                 "code-review-triage-pane",
-                "Queue",
+                cx.text("code.intake.queue"),
                 vec![view_tabs],
                 table,
             );
@@ -285,7 +325,7 @@ pub(super) fn view_triage(app: &App, cx: &Cx, size: Size) -> El<App> {
                 "code-review-triage-split",
                 span,
                 queue,
-                strip.map(|s| ("Report", s)),
+                strip.map(|s| (cx.text("code.intake.report"), s)),
             )
         },
     )
@@ -308,8 +348,8 @@ pub(super) fn triage_parts(app: &App, cx: &Cx) -> (El<App>, Option<El<App>>) {
             ui::empty_state(
                 cx,
                 "code-review-triage-empty",
-                "No reports queued",
-                Some("Paste reports as JSON, then build the queue from the header."),
+                cx.text("code.intake.empty"),
+                Some(cx.text("code.intake.empty_body")),
                 None,
             ),
             None,
@@ -334,7 +374,8 @@ pub(super) fn triage_parts(app: &App, cx: &Cx) -> (El<App>, Option<El<App>>) {
         }
         TriageView::Queue => {}
     }
-    let table = grid::Table::new(&ink, &TRIAGE_COLS).fit(app.pane_width(cx, Pane::CodeReview));
+    let cols = triage_cols(cx);
+    let table = grid::Table::new(&ink, &cols).fit(app.pane_width(cx, Pane::CodeReview));
     let rows = st
         .triage_queue
         .iter()
@@ -352,7 +393,7 @@ pub(super) fn triage_parts(app: &App, cx: &Cx) -> (El<App>, Option<El<App>>) {
                         )),
                         Some(ui::tag(
                             cx,
-                            ui::text::capitalize(f.severity.as_str()),
+                            severity_word(f.severity.as_str()),
                             triage_severity_tone(f.severity),
                         )),
                         Some(ui::tag(
@@ -409,13 +450,52 @@ pub(super) fn triage_parts(app: &App, cx: &Cx) -> (El<App>, Option<El<App>>) {
     }
     strip = strip.child(ui::text::caption(
         t,
-        format!("Source: {}", f.source.as_str()),
+        cx.format("code.intake.source", &[("source", &f.source.as_str())]),
     ));
     if !f.sanitization_warnings.is_empty() {
-        let warn = format!("Sanitized: {}", f.sanitization_warnings.join("; "));
+        let warn = cx.format(
+            "code.intake.sanitized",
+            &[("warnings", &f.sanitization_warnings.join("; "))],
+        );
         strip = strip.child(ui::text::caption(t, warn.clone()).min_w(0.0).tooltip(warn));
     }
     (table, Some(strip))
 }
 
 // ---- Threat model (W14) -------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    #[test]
+    fn a_copied_queue_masks_a_credential_header_written_in_a_report() {
+        let findings = parse_intake_json(None, SAMPLE_HACKERONE_JSON).unwrap();
+        let mut queue =
+            build_triage_queue(findings, now_ms() / 1000, &SlaPolicy::default()).unwrap();
+        queue[0].finding.title = "Authorization: Bearer opaquecredentialvalue".to_string();
+        let (markdown, csv) = queue_copies(&queue);
+        // Markdown cells escape the brackets.
+        for (copy, masked) in [
+            (markdown, r"Bearer \[REDACTED\]"),
+            (csv, "Bearer [REDACTED]"),
+        ] {
+            assert!(copy.contains(masked), "{copy}");
+            assert!(!copy.contains("opaquecredential"), "{copy}");
+        }
+    }
+
+    #[test]
+    fn a_copied_queue_masks_a_quoted_member_the_cells_would_escape() {
+        let findings = parse_intake_json(None, SAMPLE_HACKERONE_JSON).unwrap();
+        let mut queue =
+            build_triage_queue(findings, now_ms() / 1000, &SlaPolicy::default()).unwrap();
+        queue[0].finding.title = r#"Body {"password": "Zq7Lm2Xa4Kp9"} returned"#.to_string();
+        let (markdown, csv) = queue_copies(&queue);
+        for copy in [markdown, csv] {
+            assert!(!copy.contains("Zq7Lm2Xa4Kp9"), "{copy}");
+        }
+    }
+}

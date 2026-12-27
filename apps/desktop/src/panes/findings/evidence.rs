@@ -59,24 +59,28 @@ pub(super) fn exchange_pair(app: &App, cx: &Cx, width: f32, none: &str) -> El<Ap
         .exchange_error
         .as_ref()
         .filter(|(id, _)| want == Some(*id))
-        .map(|(_, e)| format!("The exchange could not be read: {e}"));
+        .map(|(_, e)| cx.format("findings.evidence.read_failed", &[("error", e)]));
     let msg = shown.map(|d| Message::from_detail(&d.detail, "Findings"));
     let half = |which: Which| {
         let (reading, model, get): (&str, _, fn(&mut App) -> &mut weft::kit::ContextMenuModel) =
             match which {
-                Which::Request => ("Reading the request…", &f.request_menu, |app| {
-                    &mut app.findings.request_menu
-                }),
-                Which::Response => ("Reading the response…", &f.response_menu, |app| {
-                    &mut app.findings.response_menu
-                }),
+                Which::Request => (
+                    cx.text("findings.evidence.reading_request"),
+                    &f.request_menu,
+                    |app| &mut app.findings.request_menu,
+                ),
+                Which::Response => (
+                    cx.text("findings.evidence.reading_response"),
+                    &f.response_menu,
+                    |app| &mut app.findings.response_menu,
+                ),
             };
         let words = if want.is_none() {
             none
         } else if let Some(e) = &failed {
             e.as_str()
         } else if shown.is_some() {
-            "This exchange has no response."
+            cx.text("findings.evidence.no_response")
         } else {
             reading
         };
@@ -89,6 +93,7 @@ pub(super) fn exchange_pair(app: &App, cx: &Cx, width: f32, none: &str) -> El<Ap
                 };
                 Half::read(&d.view, which, f.exchange_rev, words)
                     .status(history::detail::status_of(
+                        cx,
                         &d.detail.record,
                         d.detail.request_body.len(),
                         &history::detail::Timing::default(),
@@ -118,10 +123,15 @@ fn exchange_label(app: &App, ex: &Exchange) -> String {
 
 /// The Bind button of the evidence of an issue, in the issue list.
 fn bind_button(cx: &Cx) -> El<App> {
-    ui::button(cx, "findings-bind", "Bind exchange", ui::Kind::Quiet)
-        .icon(weft::Builtin::Plus)
-        .on_press(|app: &mut App, _| app.findings.panel = Some(Panel::Bind))
-        .build(cx)
+    ui::button(
+        cx,
+        "findings-bind",
+        cx.text("findings.evidence.bind_exchange"),
+        ui::Kind::Quiet,
+    )
+    .icon(weft::Builtin::Plus)
+    .on_press(|app: &mut App, _| app.findings.panel = Some(Panel::Bind))
+    .build(cx)
 }
 
 /// The evidence of `issue` when no exchange is bound: a section of the detail like its others
@@ -133,20 +143,23 @@ pub(super) fn empty(cx: &Cx, issue: &super::IssueRow, bind: bool) -> Option<El<A
     }
     let t = cx.theme();
     let mut actions = vec![
-        role::label(t, ui::count_label(0, "exchange", "exchanges"))
-            .color(t.colors.text_muted)
-            .shrink(0.0),
+        role::label(
+            t,
+            cx.plural("findings.count.exchanges", 0.0, &[("count", &0)]),
+        )
+        .color(t.colors.text_muted)
+        .shrink(0.0),
     ];
     let words = if bind {
         actions.push(bind_button(cx));
-        "Bind one by its History number."
+        cx.text("findings.evidence.bind_by_number")
     } else {
-        "No exchange is bound to this finding."
+        cx.text("findings.evidence.none_bound")
     };
     Some(super::detail::section(
         cx,
         "findings-evidence",
-        "Evidence",
+        cx.text("findings.evidence.title"),
         actions,
         vec![
             role::body(t, words)
@@ -176,7 +189,7 @@ pub(super) fn part(
     let mut actions = Vec::new();
     if all.len() > 1 {
         actions.push(
-            ui::select("findings-evidence-pick", "Exchange shown")
+            ui::select("findings-evidence-pick", cx.text("findings.evidence.shown"))
                 .options(all.iter().map(|e| exchange_label(app, e)))
                 .selected(Some(pick))
                 .open(f.open_menu == Some(OpenMenu::EvidencePick))
@@ -194,11 +207,15 @@ pub(super) fn part(
     if bind {
         actions.push(bind_button(cx));
     }
-    let count = ui::count_label(all.len(), "exchange", "exchanges");
+    let count = cx.plural(
+        "findings.count.exchanges",
+        all.len() as f64,
+        &[("count", &all.len())],
+    );
     let strip = ui::part::title_strip(
         t,
         "findings-evidence-strip",
-        Some("Evidence"),
+        Some(cx.text("findings.evidence.title")),
         Some(&count),
         all.get(pick)
             .and_then(|e| e.poe.as_ref())
@@ -231,11 +248,11 @@ pub(super) fn bind_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
     let poe_at = POE_LEVELS
         .iter()
         .position(|&p| p == f.bind_poe_level.as_str())
-        .unwrap_or(2);
+        .unwrap_or(1);
     let tid = ui::field(
         cx,
         "findings-bind-tid",
-        "Exchange number",
+        cx.text("findings.evidence.number"),
         f.bind_traffic_id.clone(),
     )
     .placeholder("12")
@@ -243,7 +260,7 @@ pub(super) fn bind_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
     .on_submit(|app: &mut App, _| bind_evidence(app))
     .build(cx)
     .w_full();
-    let poe = ui::select("findings-bind-poe", "Evidence PoE level")
+    let poe = ui::select("findings-bind-poe", cx.text("findings.evidence.poe_level"))
         .options(POE_LEVELS.map(|p| format!("PoE {p}")))
         .selected(Some(poe_at))
         .open(f.open_menu == Some(OpenMenu::BindPoe))
@@ -260,30 +277,45 @@ pub(super) fn bind_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
     let note = ui::field(
         cx,
         "findings-bind-note",
-        "Evidence note",
+        cx.text("findings.evidence.note"),
         f.bind_note.clone(),
     )
-    .placeholder("What this exchange proves")
+    .placeholder(cx.text("findings.evidence.note_hint"))
     .on_change(|app: &mut App, _, v| app.findings.bind_note = v)
     .on_submit(|app: &mut App, _| bind_evidence(app))
     .build(cx)
     .w_full();
-    ui::dialog("findings-bind-dialog", "Bind an exchange")
-        .field(form::field(
-            cx,
-            "findings-bind-tid-field",
-            "Exchange number",
-            tid,
-        ))
-        .field(form::field(cx, "findings-bind-poe-field", "PoE level", poe))
-        .field(form::field(cx, "findings-bind-note-field", "Note", note))
-        .focus("findings-bind-tid:input")
-        .primary("Bind", |app: &mut App, _| bind_evidence(app))
-        .on_dismiss(|app: &mut App, _| {
-            app.findings.panel = None;
-            app.findings.open_menu = None;
-        })
-        .build(cx)
+    ui::dialog(
+        "findings-bind-dialog",
+        cx.text("findings.evidence.bind_title"),
+    )
+    .field(form::field(
+        cx,
+        "findings-bind-tid-field",
+        cx.text("findings.evidence.number"),
+        tid,
+    ))
+    .field(form::field(
+        cx,
+        "findings-bind-poe-field",
+        cx.text("findings.field.poe_level"),
+        poe,
+    ))
+    .field(form::field(
+        cx,
+        "findings-bind-note-field",
+        cx.text("ui.note"),
+        note,
+    ))
+    .focus("findings-bind-tid:input")
+    .primary(cx.text("findings.evidence.bind"), |app: &mut App, _| {
+        bind_evidence(app)
+    })
+    .on_dismiss(|app: &mut App, _| {
+        app.findings.panel = None;
+        app.findings.open_menu = None;
+    })
+    .build(cx)
 }
 
 pub(super) fn bind_evidence(app: &mut App) {
@@ -294,11 +326,11 @@ pub(super) fn bind_evidence(app: &mut App) {
         return;
     };
     let Ok(tid) = app.findings.bind_traffic_id.trim().parse::<i64>() else {
-        app.toast(Tone::Warning, "Enter a valid numeric traffic ID.");
+        app.toast(Tone::Warning, app.text("findings.evidence.bad_id"));
         return;
     };
     if tid <= 0 {
-        app.toast(Tone::Warning, "Traffic ID must be a positive integer.");
+        app.toast(Tone::Warning, app.text("findings.evidence.id_positive"));
         return;
     }
     let poe = app.findings.bind_poe_level.clone();
@@ -318,14 +350,17 @@ pub(super) fn bind_evidence(app: &mut App) {
                 app.findings.panel = None;
                 app.toast(
                     Tone::Success,
-                    format!(
-                        "Bound traffic #{} ({}) as evidence.",
-                        rec.traffic_id, rec.poe_level
+                    app.format(
+                        "findings.evidence.bound",
+                        &[("id", &rec.traffic_id), ("level", &rec.poe_level)],
                     ),
                 );
                 reload(app);
             }
-            Err(e) => app.toast(Tone::Danger, format!("Failed to bind evidence: {e}")),
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format("findings.evidence.bind_failed", &[("error", &e)]),
+            ),
         },
     );
 }

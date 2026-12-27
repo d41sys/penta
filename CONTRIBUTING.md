@@ -34,7 +34,7 @@ Keep the Rust workspace strictly modular and UI-agnostic using flat, prefix-free
 just check
 ```
 
-`just check` is the gate CI runs: `fmt`, `lint`, `test` and `spec`; CI also runs `just live`. Run one recipe alone while iterating; `just` lists them.
+It needs `brew install just cargo-nextest cargo-deny`. `just check` is the gate CI runs: `fmt`, `lint`, `test`, `spec` and `deny`; CI also runs `just live`, and `just advisories` daily. Run one recipe alone while iterating; `just` lists them.
 
 ## Design Rules
 

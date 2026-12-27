@@ -14,17 +14,15 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use agent::{
-    AutonomousConfig, CredentialVault, LlmBackend, list_playbook_skills,
-    run_autonomous_loop_with_vault,
-};
+use agent::{AutonomousConfig, LlmBackend, ProxyRoute, list_playbook_skills, run_autonomous_loop};
 use domain::{
     Actor, AssetKind, AssetNode, BlobStore, EventBus, EventKind, ExplorationKind, ExplorationNode,
     ExplorationStatus, WorkflowRunRow, WorkspaceStore,
 };
-use plugins::{PluginRegistry, run_tier0_http_probe};
+use plugins::{PluginRegistry, RunnerError, run_tier0_http_probe};
 use policy::{ActionRisk, PolicyDecision, ScopePolicy, generate_run_nonce};
 use protect::{AgentVaultBroker, ScanSurface, SecretScanner};
+use proxy::Upstream;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -36,6 +34,8 @@ use crate::spec::{WorkflowMode, WorkflowNodeKind, WorkflowSpec, WorkflowSpecErro
 
 #[derive(Debug, Error)]
 pub enum WorkflowEngineError {
+    #[error("{0}")]
+    Stopped(#[from] policy::stop::Stopped),
     #[error("invalid workflow spec: {0}")]
     Spec(#[from] WorkflowSpecError),
     #[error("storage error: {0}")]
@@ -148,9 +148,8 @@ pub struct WorkflowRuntime<'a> {
     pub store: &'a WorkspaceStore,
     pub blobs: Option<&'a BlobStore>,
     pub bus: &'a EventBus,
-    pub vault: &'a CredentialVault,
+    pub vault: &'a AgentVaultBroker,
     pub llm_backend: Option<&'a dyn LlmBackend>,
-    pub vault_broker: Option<&'a AgentVaultBroker>,
     pub registry: Option<&'a PluginRegistry>,
     pub cleanup_hook: Option<WorkflowCleanupHook>,
 }
@@ -161,7 +160,6 @@ impl std::fmt::Debug for WorkflowRuntime<'_> {
             .field("policy", &self.policy)
             .field("has_blobs", &self.blobs.is_some())
             .field("has_llm_backend", &self.llm_backend.is_some())
-            .field("has_vault_broker", &self.vault_broker.is_some())
             .field("has_registry", &self.registry.is_some())
             .field("cleanup_hook", &self.cleanup_hook)
             .finish_non_exhaustive()
@@ -253,7 +251,7 @@ pub async fn run_workflow(
     store: &WorkspaceStore,
     blobs: Option<&BlobStore>,
     bus: &EventBus,
-    vault: &CredentialVault,
+    vault: &AgentVaultBroker,
     registry: Option<&PluginRegistry>,
     prior_state: Option<WorkflowRunState>,
 ) -> Result<WorkflowRunState, WorkflowEngineError> {
@@ -264,7 +262,6 @@ pub async fn run_workflow(
         bus,
         vault,
         llm_backend: None,
-        vault_broker: None,
         registry,
         cleanup_hook: None,
     };
@@ -281,9 +278,8 @@ pub async fn run_workflow_with_runtime(
     store: &WorkspaceStore,
     blobs: Option<&BlobStore>,
     bus: &EventBus,
-    vault: &CredentialVault,
+    vault: &AgentVaultBroker,
     llm_backend: Option<&dyn LlmBackend>,
-    vault_broker: Option<&AgentVaultBroker>,
     registry: Option<&PluginRegistry>,
     prior_state: Option<WorkflowRunState>,
 ) -> Result<WorkflowRunState, WorkflowEngineError> {
@@ -294,7 +290,6 @@ pub async fn run_workflow_with_runtime(
         bus,
         vault,
         llm_backend,
-        vault_broker,
         registry,
         cleanup_hook: None,
     };
@@ -305,6 +300,16 @@ pub async fn run_workflow_with_runtime(
 /// `WorkflowCleanupHook` rollback callback, per-node SQLite checkpointing, safety enforcement,
 /// and RAII Drop-guarded cleanup).
 pub async fn run_workflow_with_hooks(
+    spec: &WorkflowSpec,
+    ctx: &WorkflowRunContext,
+    runtime: &WorkflowRuntime<'_>,
+    prior_state: Option<WorkflowRunState>,
+) -> Result<WorkflowRunState, WorkflowEngineError> {
+    let run = run_nodes(spec, ctx, runtime, prior_state);
+    policy::stop::run(policy::stop::WorkKind::Workflow, run).await?
+}
+
+async fn run_nodes(
     spec: &WorkflowSpec,
     ctx: &WorkflowRunContext,
     runtime: &WorkflowRuntime<'_>,
@@ -606,10 +611,17 @@ pub async fn run_workflow_with_hooks(
             }
             WorkflowNodeKind::Tier0Probe => {
                 if let Some(ref target) = ctx.target_url {
-                    match tokio::time::timeout(
-                        remaining,
-                        run_tier0_http_probe(&effective_policy, target, ctx.proxy_url.as_deref()),
-                    )
+                    match tokio::time::timeout(remaining, async {
+                        let upstream =
+                            Upstream::load(runtime.store).map_err(RunnerError::Invalid)?;
+                        run_tier0_http_probe(
+                            &effective_policy,
+                            &upstream,
+                            target,
+                            ctx.proxy_url.as_deref(),
+                        )
+                        .await
+                    })
                     .await
                     {
                         Ok(Ok(probe)) => {
@@ -685,7 +697,7 @@ pub async fn run_workflow_with_hooks(
                     );
                     match tokio::time::timeout(
                         remaining,
-                        run_autonomous_loop_with_vault(
+                        run_autonomous_loop(
                             backend,
                             &cfg,
                             &objective,
@@ -694,8 +706,7 @@ pub async fn run_workflow_with_hooks(
                             runtime.blobs,
                             runtime.bus,
                             runtime.vault,
-                            runtime.vault_broker,
-                            ctx.proxy_url.as_deref(),
+                            ctx.proxy_url.as_deref().map(ProxyRoute::External),
                         ),
                     )
                     .await
@@ -791,7 +802,7 @@ pub async fn run_workflow_with_hooks(
                         f.summary
                     ));
                 }
-                let (redacted_md, scrubbed) = SecretScanner::new().redact_text_for_export(&md);
+                let (redacted_md, scrubbed) = SecretScanner::new().redact_safe(&md);
                 guard.state.redacted_report_markdown = Some(redacted_md);
                 Ok(format!(
                     "Generated redacted Markdown report ({scrubbed} secret/PII item(s) scrubbed)"
@@ -1119,8 +1130,21 @@ mod tests {
 
         let store = WorkspaceStore::open_in_memory()?;
         let bus = EventBus::new();
-        let vault = CredentialVault::generate_ephemeral();
+        let vault = AgentVaultBroker::ephemeral();
         let policy = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true);
+
+        store.upsert_finding(&domain::FindingRecord {
+            id: "F-1".to_string(),
+            title: "Token accepted".to_string(),
+            severity: "high".to_string(),
+            vuln_class: "CWE-287".to_string(),
+            status: "verified".to_string(),
+            asset_id: None,
+            traffic_id: None,
+            summary: "Sent Authorization: Bearer opaquecredentialvalue".to_string(),
+            poc_script: None,
+            created_at_ms: 1,
+        })?;
 
         // First run pauses at ApprovalGate
         let ctx1 = WorkflowRunContext::default();
@@ -1149,7 +1173,12 @@ mod tests {
         .await?;
         assert_eq!(done.status, WorkflowRunStatus::Completed);
         assert!(done.cleanup_executed);
-        assert!(done.redacted_report_markdown.is_some());
+        // An opaque credential has no token rule; the report leaves the workspace without it.
+        let report = done.redacted_report_markdown.unwrap_or_default();
+        assert!(
+            report.contains("Sent Authorization: Bearer [REDACTED]"),
+            "{report}"
+        );
         Ok(())
     }
 
@@ -1194,7 +1223,7 @@ mod tests {
 
         let store = WorkspaceStore::open_in_memory()?;
         let bus = EventBus::new();
-        let vault = CredentialVault::generate_ephemeral();
+        let vault = AgentVaultBroker::ephemeral();
         let policy = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true);
 
         let state = run_workflow(
@@ -1261,7 +1290,7 @@ mod tests {
 
         let store = WorkspaceStore::open_in_memory()?;
         let bus = EventBus::new();
-        let vault = CredentialVault::generate_ephemeral();
+        let vault = AgentVaultBroker::ephemeral();
         let policy = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true);
 
         let paused = run_workflow(
@@ -1336,7 +1365,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let store = WorkspaceStore::open_in_memory()?;
         let bus = EventBus::new();
-        let vault = CredentialVault::generate_ephemeral();
+        let vault = AgentVaultBroker::ephemeral();
         let policy = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true);
 
         // 1. WorkflowMode::PassiveOnly auto-enforces passive_only_lock even if safety.passive_only_lock == false
@@ -1516,7 +1545,7 @@ mod tests {
 
         let store = WorkspaceStore::open_in_memory()?;
         let bus = EventBus::new();
-        let vault = CredentialVault::generate_ephemeral();
+        let vault = AgentVaultBroker::ephemeral();
         let policy = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true);
         let cleanup_calls = Arc::new(AtomicUsize::new(0));
         let calls_ref = Arc::clone(&cleanup_calls);
@@ -1527,7 +1556,6 @@ mod tests {
             bus: &bus,
             vault: &vault,
             llm_backend: None,
-            vault_broker: None,
             registry: None,
             cleanup_hook: Some(WorkflowCleanupHook::new(move |st| {
                 assert!(st.cleanup_executed);

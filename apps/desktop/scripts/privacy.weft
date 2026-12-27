@@ -48,7 +48,10 @@ expect privacy-type-email w > 10
 key Escape
 tick 100
 settle
-press privacy-demo-clear
+press privacy-toolbar-more
+tick 100
+settle
+press privacy-toolbar-more:menu:2
 tick 100
 settle
 expect-missing privacy-demo

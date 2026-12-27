@@ -5,10 +5,10 @@ use weft::kit::Tone;
 use weft::{Act, ContextEvent};
 
 use super::model::{
-    build_http_request_for_endpoint, extract_asset_repeater_seed, filter_asset_snapshot_dsl,
-    validate_hypothesis,
+    HypothesisError, build_http_request_for_endpoint, extract_asset_repeater_seed,
+    filter_asset_snapshot_dsl, validate_hypothesis,
 };
-use super::{GraphTab, Panel, drawn_count, rebuild, refresh};
+use super::{GraphTab, Panel, rebuild, refresh};
 use crate::App;
 use crate::panes::Pane;
 use crate::panes::message::{self, Message, Part};
@@ -48,7 +48,7 @@ pub fn enrich_host(app: &mut App) {
     }
     let target = app.graph.enrich_target.trim().to_string();
     if target.is_empty() {
-        app.toast(Tone::Warning, "Enter a target URL to enrich.");
+        app.toast(Tone::Warning, app.text("graph.enrich.need_target"));
         return;
     }
     app.graph.enrich_busy = true;
@@ -57,31 +57,35 @@ pub fn enrich_host(app: &mut App) {
         match result {
             Ok(res) => {
                 let ips = if res.resolved_ips.is_empty() {
-                    "no DNS addresses".to_string()
+                    app.text("graph.enrich.no_dns")
                 } else {
                     res.resolved_ips.join(", ")
                 };
-                let missing = if res.missing_security_headers.is_empty() {
-                    String::new()
+                let key = if res.missing_security_headers.is_empty() {
+                    "graph.enrich.done"
                 } else {
-                    format!(
-                        ". Missing headers: {}",
-                        res.missing_security_headers.join(", ")
-                    )
+                    "graph.enrich.done_missing"
                 };
-                app.toast(
-                    Tone::Success,
-                    format!(
-                        "Enriched {} ({ips}), HTTP {}, {} new nodes{missing}",
-                        res.host,
-                        res.status_code
-                            .map_or_else(|| "n/a".to_string(), |s| s.to_string()),
-                        res.nodes_added,
-                    ),
+                let status = res
+                    .status_code
+                    .map_or_else(|| "n/a".to_string(), |s| s.to_string());
+                let message = app.format(
+                    key,
+                    &[
+                        ("host", &res.host),
+                        ("ips", &ips),
+                        ("status", &status),
+                        ("count", &res.nodes_added),
+                        ("headers", &res.missing_security_headers.join(", ")),
+                    ],
                 );
+                app.toast(Tone::Success, message);
                 refresh(app);
             }
-            Err(e) => app.toast(Tone::Danger, format!("Enrichment blocked or failed: {e}")),
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format("graph.enrich.failed", &[("error", &e)]),
+            ),
         }
     });
 }
@@ -105,7 +109,7 @@ pub fn add_hypothesis(app: &mut App) {
     ) {
         Ok(r) => r,
         Err(e) => {
-            app.toast(Tone::Warning, e);
+            app.toast(Tone::Warning, app.text(refusal_key(e)));
             return;
         }
     };
@@ -119,11 +123,22 @@ pub fn add_hypothesis(app: &mut App) {
                 app.graph.hypotheses.insert(0, saved);
                 app.graph.hyp_statement.clear();
                 app.graph.hyp_direction.clear();
-                app.toast(Tone::Success, "Added the hypothesis.");
+                app.toast(Tone::Success, app.text("graph.hyp.added"));
             }
-            Err(e) => app.toast(Tone::Danger, format!("Failed to save hypothesis: {e}")),
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format("graph.hyp.save_failed", &[("error", &e)]),
+            ),
         }
     });
+}
+
+/// What a refused hypothesis says.
+fn refusal_key(error: HypothesisError) -> &'static str {
+    match error {
+        HypothesisError::EmptyStatement => "graph.hyp.need_statement",
+        HypothesisError::NoCloseReason => "graph.hyp.need_reason",
+    }
 }
 
 pub fn toggle_hypothesis(app: &mut App, hyp_id: String) {
@@ -156,10 +171,7 @@ pub fn toggle_hypothesis(app: &mut App, hyp_id: String) {
         ) {
             Ok(r) => r,
             Err(err) => {
-                app.toast(
-                    Tone::Warning,
-                    format!("{err}. Write the close reason first."),
-                );
+                app.toast(Tone::Warning, app.text(refusal_key(err)));
                 return;
             }
         }
@@ -185,7 +197,7 @@ pub fn toggle_hypothesis(app: &mut App, hyp_id: String) {
         ) {
             Ok(r) => r,
             Err(err) => {
-                app.toast(Tone::Warning, err);
+                app.toast(Tone::Warning, app.text(refusal_key(err)));
                 return;
             }
         }
@@ -203,7 +215,10 @@ pub fn toggle_hypothesis(app: &mut App, hyp_id: String) {
                     *slot = saved;
                 }
             }
-            Err(e) => app.toast(Tone::Danger, format!("Failed to update hypothesis: {e}")),
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format("graph.hyp.update_failed", &[("error", &e)]),
+            ),
         }
     });
 }
@@ -217,10 +232,7 @@ pub fn run_ingest(app: &mut App) {
     }
     let payload = app.graph.ingest_payload.clone();
     if payload.trim().is_empty() {
-        app.toast(
-            Tone::Warning,
-            "Paste an API schema or scanner output first.",
-        );
+        app.toast(Tone::Warning, app.text("graph.ingest.need_payload"));
         return;
     }
     app.graph.ingest_busy = true;
@@ -236,17 +248,33 @@ pub fn run_ingest(app: &mut App) {
                             let count = res.endpoints.len();
                             let added = res.nodes_added;
                             let kind = schema_kind_name(&res.schema_kind);
-                            let endpoints = drawn_count(count, count, "endpoint");
-                            let nodes = drawn_count(added, added, "graph node");
+                            let endpoints = app.plural(
+                                "graph.count.endpoints",
+                                count as f64,
+                                &[("count", &count)],
+                            );
+                            let nodes = app.plural(
+                                "graph.count.graph_nodes",
+                                added as f64,
+                                &[("count", &added)],
+                            );
                             app.graph.imported_endpoints = res.endpoints;
                             app.graph.last_ingest_report = None;
-                            app.toast(
-                                Tone::Success,
-                                format!("Imported {kind} schema: {endpoints} (+{nodes})."),
+                            let message = app.format(
+                                "graph.ingest.imported",
+                                &[
+                                    ("kind", &kind),
+                                    ("endpoints", &endpoints),
+                                    ("nodes", &nodes),
+                                ],
                             );
+                            app.toast(Tone::Success, message);
                             refresh(app);
                         }
-                        Err(e) => app.toast(Tone::Danger, format!("API schema import failed: {e}")),
+                        Err(e) => app.toast(
+                            Tone::Danger,
+                            app.format("graph.ingest.schema_failed", &[("error", &e)]),
+                        ),
                     }
                 },
             );
@@ -258,25 +286,46 @@ pub fn run_ingest(app: &mut App) {
                     app.graph.ingest_busy = false;
                     match result {
                         Ok(report) => {
-                            app.toast(
-                                Tone::Success,
-                                format!(
-                                    "Ingested {}: +{} assets, +{} findings ({} deduplicated), +{} coverage.",
-                                    report.format,
-                                    report.assets_added,
-                                    report.findings_added,
-                                    report.findings_deduplicated,
-                                    report.coverage_added
-                                ),
+                            let message = app.format(
+                                "graph.ingest.ingested",
+                                &[
+                                    ("format", &report.format),
+                                    ("assets", &report.assets_added),
+                                    ("findings", &report.findings_added),
+                                    ("known", &known_words(app, &report)),
+                                    ("coverage", &report.coverage_added),
+                                ],
                             );
+                            app.toast(Tone::Success, message);
                             app.graph.last_ingest_report = Some(report);
                             refresh(app);
                         }
-                        Err(e) => app.toast(Tone::Danger, format!("Scan ingestion failed: {e}")),
+                        Err(e) => app.toast(
+                            Tone::Danger,
+                            app.format("graph.ingest.scan_failed", &[("error", &e)]),
+                        ),
                     }
                 },
             );
         }
+    }
+}
+
+/// What an import met that was here before, in brackets after the count of new findings; empty
+/// when there was nothing.
+pub(super) fn known_words(app: &App, report: &agent::ScanIngestionReport) -> String {
+    let words: Vec<String> = [
+        (report.findings_deduplicated, "graph.ingest.known"),
+        (report.findings_reopened, "graph.ingest.reopened"),
+    ]
+    .into_iter()
+    .filter(|(n, _)| *n > 0)
+    .map(|(n, what)| app.format(what, &[("count", &n)]))
+    .collect();
+    if words.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", words.join(", "))
     }
 }
 

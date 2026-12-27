@@ -14,12 +14,16 @@
 | Flag | Meaning |
 |---|---|
 | `-u <url>` | Scoped target URL to scan |
+| `-t <folder>` | Templates to run: a checkout of `projectdiscovery/nuclei-templates`, or one template file |
 | `-tags <list>` | Run only templates matching detected stack tags |
+| `-no-interactsh` | Always on: no callbacks to the public interactsh servers, so templates that need one find nothing |
 | `-severity <list>` | Filter templates by severity (`critical,high,medium`) |
 | `-rl <n>` | Limit requests per second to stay within noise policy |
 | `-jsonl -silent` | Emit clean JSONL for Penta Finding ingestion |
 
 ## Scoped Example
+The download holds no templates, and the sandbox does not let nuclei fetch them. Clone `https://github.com/projectdiscovery/nuclei-templates` yourself and pass its folder as `templates`.
+
 ```bash
-nuclei -u http://127.0.0.1:3000 -tags misconfig,exposure -rl 15 -jsonl -silent
+nuclei -u http://127.0.0.1:3000 -t ./nuclei-templates/http -tags misconfig,exposure -rl 15 -jsonl -silent
 ```

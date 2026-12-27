@@ -1,8 +1,8 @@
 apiVersion: penta/v1
 id: frida
 name: frida
-version: 16.6.6
-summary: Read-only runtime API telemetry and TLS certificate-pinning verification observer in an isolated OCI container.
+version: 14.13.2
+summary: Read-only runtime API telemetry and TLS certificate-pinning verification observer built on frida-tools.
 suite: client-binary
 license: LGPL-2.1-or-later
 
@@ -23,16 +23,33 @@ suggest_when:
 
 risk: active
 
+source:
+  git: https://github.com/frida/frida-tools
+  commit: 8524516df7271b02b4bfe97063ab25aac7ddc06d
+
 runtime:
-  tier: 2
-  ephemeral_supported: true
-  network: none
+  tier: 3
+  ephemeral_supported: false
+  network: proxy_required
   filesystem: workspace_ro
-  container:
-    image: ghcr.io/penta-plugins/frida@sha256:9c11d85659b10b70064a375c62aae5e4abad4454134f7b979d830f2c81cc68fa
-    entrypoint: ["frida-trace"]
+  host:
+    command: ["{{source_dir}}/.venv/bin/frida-trace"]
+    requires: ["python>=3.9"]
+    cwd: run
 
 actions:
+  - name: create_venv
+    description: Create the Python environment frida-trace runs in (once, before installing).
+    risk: passive
+    setup: true
+    command: ["python3", "-m", "venv", ".venv"]
+
+  - name: install_requirements
+    description: Install frida-tools and its dependencies from the release wheels pinned by SHA-256 in requirements.txt.
+    risk: passive
+    setup: true
+    command: ["{{source_dir}}/.venv/bin/python", "-m", "pip", "install", "--require-hashes", "--only-binary=:all:", "-r", "{{plugin_dir}}/requirements.txt"]
+
   - name: observe_api_telemetry
     description: Trace read-only runtime API calls on an authorized binary target using a validated symbol filter.
     risk: active
@@ -40,19 +57,19 @@ actions:
       - "-q"
       - "-i"
       - "{{symbol_filter}}"
+      - "-o"
+      - "{{run_dir}}/frida-trace.log"
       - "-f"
       - "{{binary_path}}"
     params:
       symbol_filter:
         type: string
         required: true
-        scope_checked: false
       binary_path:
         type: string
         required: true
-        scope_checked: false
     output:
-      format: jsonl
+      format: text
       ingest_as: runtime_telemetry
 
   - name: audit_tls_pinning
@@ -62,19 +79,20 @@ actions:
       - "-q"
       - "-i"
       - "{{tls_symbol}}"
+      - "-o"
+      - "{{run_dir}}/frida-tls.log"
       - "-f"
       - "{{binary_path}}"
     params:
       tls_symbol:
         type: string
         required: true
-        scope_checked: false
       binary_path:
         type: string
         required: true
-        scope_checked: false
     output:
-      format: jsonl
+      format: text
       ingest_as: tls_pinning_audit
 
 guide: GUIDE.md
+files: [requirements.txt]

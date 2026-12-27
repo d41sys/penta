@@ -727,7 +727,7 @@ code,
   border-left: var(--rule-hair) solid var(--color-rule);
 }
 
-/* Section 5: Interactive Suites & 36-Plugin Explorer */
+/* Section 5: Interactive Suites & 35-Plugin Explorer */
 .suite-explorer {
   display: flex;
   flex-direction: column;

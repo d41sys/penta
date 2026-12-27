@@ -29,7 +29,8 @@ runtime:
   network: none
   filesystem: workspace_ro
   container:
-    image: ghcr.io/penta-plugins/aflpp@sha256:1948f7a3529750244ddc23ba2c03ff1b62d582def5057e071b310ea45413614a
+    # Official image of the AFL++ project (tag v4.21c); digest is the multi-arch index of that tag.
+    image: docker.io/aflplusplus/aflplusplus@sha256:316f515ded116684a0e7a55cdbb094f6dcdd0b16f040bcf368c193824180b291
     entrypoint: ["afl-fuzz"]
 
 actions:
@@ -40,7 +41,7 @@ actions:
       - "-i"
       - "{{corpus_dir}}"
       - "-o"
-      - "/tmp/afl-out"
+      - "/out/afl-out"
       - "-V"
       - "{{max_time_secs}}"
       - "-m"

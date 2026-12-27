@@ -4,6 +4,8 @@
 //! missing/weak security headers, insecure cookies, permissive/reflected CORS, open redirects,
 //! verbose banners, stack traces, and exposed bearer/JWT tokens without issuing extra traffic.
 
+mod csp;
+
 use std::sync::OnceLock;
 
 use domain::{HeaderList, PassiveAlertRecord, SseEventRecord, WorkspaceStore};
@@ -192,29 +194,24 @@ pub fn analyze_response_with_context(
     };
 
     // 1. Security headers (CSP presence & strength, XCTO, XFO w/ frame-ancestors check, HSTS)
-    let mut csp_has_frame_ancestors = false;
-    if let Some(csp) = headers.get("content-security-policy") {
-        let (has_fa, weaknesses) = inspect_csp(csp);
-        csp_has_frame_ancestors = has_fa;
-        if !weaknesses.is_empty() {
+    let csp = csp::Policies::of(headers);
+    if csp.is_empty() {
+        if is_html {
             push(
                 &mut out,
-                "PASSIVE-HDR-CSP-WEAK",
+                "PASSIVE-HDR-CSP",
                 "medium",
-                "Weak Content-Security-Policy directive",
-                format!(
-                    "CSP at {path} contains weak rules: {}",
-                    weaknesses.join("; ")
-                ),
+                "Missing Content-Security-Policy header",
+                format!("HTML response at {path} has no Content-Security-Policy in force."),
             );
         }
-    } else if is_html {
+    } else if let Some(weakness) = csp.weakness(is_html) {
         push(
             &mut out,
-            "PASSIVE-HDR-CSP",
+            "PASSIVE-HDR-CSP-WEAK",
             "medium",
-            "Missing Content-Security-Policy header",
-            format!("HTML response at {path} omits Content-Security-Policy."),
+            "Weak Content-Security-Policy directive",
+            format!("CSP at {path} {weakness}"),
         );
     }
 
@@ -228,7 +225,7 @@ pub fn analyze_response_with_context(
         );
     }
 
-    if is_html && !headers.contains("x-frame-options") && !csp_has_frame_ancestors {
+    if is_html && !headers.contains("x-frame-options") && !csp.limit_framing() {
         push(
             &mut out,
             "PASSIVE-HDR-XFO",
@@ -570,49 +567,6 @@ fn effective_referrer_policy(raw: &str) -> Option<&'static str> {
         }
     }
     chosen
-}
-
-fn inspect_csp(csp: &str) -> (bool, Vec<String>) {
-    let mut has_frame_ancestors = false;
-    let mut weaknesses = Vec::new();
-
-    for directive in csp.split(';') {
-        let mut tokens = directive.split_whitespace();
-        let Some(name) = tokens.next() else {
-            continue;
-        };
-        let lower_name = name.to_ascii_lowercase();
-        if lower_name == "frame-ancestors" {
-            has_frame_ancestors = true;
-            continue;
-        }
-
-        let is_script_or_default = matches!(
-            lower_name.as_str(),
-            "default-src" | "script-src" | "script-src-elem" | "script-src-attr"
-        );
-        if !is_script_or_default {
-            continue;
-        }
-
-        let mut bad_tokens = Vec::new();
-        for tok in tokens {
-            let lower_tok = tok.to_ascii_lowercase();
-            let stripped = lower_tok.trim_matches('\'');
-            if stripped == "unsafe-inline" {
-                bad_tokens.push("'unsafe-inline'");
-            } else if stripped == "unsafe-eval" {
-                bad_tokens.push("'unsafe-eval'");
-            } else if lower_tok == "*" {
-                bad_tokens.push("*");
-            }
-        }
-        if !bad_tokens.is_empty() {
-            weaknesses.push(format!("{lower_name} allows {}", bad_tokens.join(", ")));
-        }
-    }
-
-    (has_frame_ancestors, weaknesses)
 }
 
 fn normalize_host_only(raw_host: &str) -> String {

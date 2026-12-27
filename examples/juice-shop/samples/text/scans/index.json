@@ -1,0 +1,52 @@
+[
+  {
+    "file": "nmap.xml",
+    "tool": "ingest",
+    "expect": "One open HTTP service on port 3000."
+  },
+  {
+    "file": "nuclei.jsonl",
+    "tool": "ingest",
+    "expect": "Two findings."
+  },
+  {
+    "file": "httpx.jsonl",
+    "tool": "ingest",
+    "expect": "One live web service."
+  },
+  {
+    "file": "ffuf.json",
+    "tool": "ingest",
+    "expect": "Two discovered paths."
+  },
+  {
+    "file": "capa.json",
+    "tool": "ingest",
+    "expect": "Two capabilities."
+  },
+  {
+    "file": "floss.json",
+    "tool": "ingest",
+    "expect": "A prompt-injection string, a URL and a path."
+  },
+  {
+    "file": "trivy.json",
+    "tool": "ingest",
+    "expect": "One vulnerability and one misconfiguration."
+  },
+  {
+    "file": "results.sarif",
+    "tool": "ingest",
+    "expect": "One SQL injection result."
+  },
+  {
+    "file": "burp.xml",
+    "tool": "import-burp",
+    "expect": "Three exchanges."
+  },
+  {
+    "file": "openapi.json",
+    "tool": "api-import",
+    "expect": "Four endpoints under /lab/api."
+  }
+]

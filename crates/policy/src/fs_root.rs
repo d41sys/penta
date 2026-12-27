@@ -1,6 +1,6 @@
 //! Capability-based workspace filesystem confinement via `cap-std` (anti-symlink & anti-traversal).
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Read};
 use std::path::{Component, Path};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,6 +20,59 @@ pub enum FsConfinementError {
     TooLarge { path: String, limit: u64 },
     #[error("filesystem error: {0}")]
     Io(#[from] io::Error),
+}
+
+/// Create the folder `dir` (and its parents) and make it readable by its owner only.
+///
+/// # Errors
+/// The folder cannot be created or its permissions set.
+pub fn create_private_dir(dir: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    restrict_to_owner(dir)
+}
+
+/// Let only the owner use `path`: `0o700` for a folder and `0o600` for a file on Unix. On
+/// Windows the access list is replaced by one full-control entry for the current user, which a
+/// folder passes on to what is created in it.
+///
+/// # Errors
+/// The permissions cannot be set.
+#[cfg(unix)]
+pub fn restrict_to_owner(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = std::fs::metadata(path)?;
+    let mode = if meta.is_dir() { 0o700 } else { 0o600 };
+    if meta.permissions().mode() & 0o7777 == mode {
+        return Ok(());
+    }
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+}
+
+#[cfg(windows)]
+pub fn restrict_to_owner(path: &Path) -> io::Result<()> {
+    let var = |name: &str| std::env::var(name).map_err(io::Error::other);
+    let user = format!("{}\\{}", var("USERDOMAIN")?, var("USERNAME")?);
+    let rights = if std::fs::metadata(path)?.is_dir() {
+        "(OI)(CI)F"
+    } else {
+        "F"
+    };
+    // By full path: a same-named program on PATH or in the working folder is not run.
+    let icacls = Path::new(&var("SystemRoot")?).join("System32\\icacls.exe");
+    let out = std::process::Command::new(icacls)
+        .arg(path)
+        .args(["/inheritance:r", "/grant:r"])
+        .arg(format!("{user}:{rights}"))
+        .output()?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "icacls could not restrict '{}': {}",
+            path.display(),
+            String::from_utf8_lossy(&out.stdout).trim()
+        )))
+    }
 }
 
 /// Why [`read_picked_file`] refused a file the user picked.
@@ -513,14 +566,7 @@ impl WorkspaceRoot {
                 path: rel.display().to_string(),
             });
         };
-        let mut tmp_name = OsString::from(".");
-        tmp_name.push(name);
-        tmp_name.push(format!(
-            ".tmp-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let tmp = rel.with_file_name(tmp_name);
+        let tmp = rel.with_file_name(temp_name(name, SEQ.fetch_add(1, Ordering::Relaxed)));
         if private {
             self.write_new_private(&tmp, data)?;
         } else {
@@ -531,6 +577,18 @@ impl WorkspaceRoot {
             map_escape(rel, e)
         })
     }
+}
+
+/// The hidden name a file is written under before it replaces `name`. A name that already
+/// starts with a dot keeps its own prefix, so whatever recognises the file recognises this too.
+fn temp_name(name: &OsStr, seq: u64) -> OsString {
+    let mut tmp = OsString::new();
+    if !name.as_encoded_bytes().starts_with(b".") {
+        tmp.push(".");
+    }
+    tmp.push(name);
+    tmp.push(format!(".tmp-{}-{seq}", std::process::id()));
+    tmp
 }
 
 /// An exclusive advisory lock on a workspace file, held until dropped
@@ -684,6 +742,17 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn the_temporary_file_of_a_hidden_file_keeps_its_prefix() {
+        let temp = |name: &str| {
+            temp_name(OsStr::new(name), 7)
+                .into_string()
+                .unwrap_or_default()
+        };
+        assert!(temp(".penta-vault-x.json").starts_with(".penta-vault-x.json.tmp-"));
+        assert!(temp("notes.md").starts_with(".notes.md.tmp-"));
+    }
 
     fn unique_tmp(label: &str) -> PathBuf {
         let nanos = SystemTime::now()

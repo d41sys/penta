@@ -1,0 +1,16 @@
+[
+  {
+    "id": "sqli",
+    "description": "Tautology in the search query",
+    "expected_match": true,
+    "payload": "{\"cs-uri-query\": \"q=%27%20OR%201%3D1--\"}",
+    "payload_hex": null
+  },
+  {
+    "id": "search",
+    "description": "Ordinary search",
+    "expected_match": false,
+    "payload": "{\"cs-uri-query\": \"q=lemon\"}",
+    "payload_hex": null
+  }
+]

@@ -14,11 +14,11 @@
 | Flag | Meaning |
 |---|---|
 | `scan <path>` | Scan a local repository directory using semantic rules |
-| `--config <rules>` | Select a local rule pack or custom YAML rule file |
+| `--config <rules>` | Local rule folder or YAML rule file; required, because the sandbox has no network to fetch rules from |
 | `--json` | Emit structured JSON findings for Penta ingestion |
 | `--sarif` | Emit OASIS SARIF 2.1.0 for CI/CD and executive reports |
 
 ## Scoped Example
 ```bash
-opengrep scan --json ./target-repo
+opengrep scan --json --config ./opengrep-rules ./target-repo
 ```

@@ -5,7 +5,7 @@
 //! while strictly enforcing `host.scope.lock().await.for_operator()` and `host.pacer`.
 
 use std::collections::BTreeMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -27,6 +27,7 @@ use proxy::oast::RunningOastCatcher;
 use proxy::oast_dns::RunningDnsCatcher;
 use proxy::param_miner::{DiscoveredParam, ParamMinerEvent, run_param_miner};
 use proxy::replay::ReplayRequest;
+use proxy::scan_report::{ScanEnding, Untested, UntestedReason};
 use proxy::{AuditTemplate, RunningProxy, decode_body_for_text, parse_yaml_template};
 use serde::Deserialize;
 use tokio::sync::Mutex;
@@ -62,6 +63,9 @@ pub(crate) struct TaskEntry {
     pub(crate) endpoint_findings: Vec<EndpointFinding>,
     pub(crate) browser: Option<BrowserCrawlReport>,
     pub(crate) params: Vec<DiscoveredParam>,
+    pub(crate) untested: Untested,
+    /// How the audit or the parameter mining ended, once one did.
+    pub(crate) ending: Option<ScanEnding>,
     pub(crate) running: bool,
     pub(crate) log_seq: u64,
 }
@@ -86,6 +90,39 @@ impl TaskEntry {
             endpoint_findings: self.endpoint_findings.clone(),
             browser: self.browser.clone(),
             params: self.params.clone(),
+            untested: self.untested.clone(),
+        }
+    }
+
+    /// Take over how an audit or a parameter mining run ended and what it left out.
+    fn end(&mut self, ending: ScanEnding, untested: Untested) {
+        if let Some(err) = ending.error() {
+            self.summary.error = Some(err.to_string());
+            self.log("error", err);
+        }
+        self.summary.untested = untested.total();
+        if self.summary.untested > 0 {
+            self.log("info", format!("{} not tested", self.summary.untested));
+        }
+        self.untested = untested;
+        self.ending = Some(ending);
+    }
+
+    /// The state a task that is through its work ends in.
+    fn final_state(&self) -> ScanState {
+        if self.summary.error.is_some() {
+            return ScanState::Failed;
+        }
+        match &self.ending {
+            Some(ScanEnding::HistoryFailed { .. } | ScanEnding::Refused { .. }) => {
+                ScanState::Failed
+            }
+            Some(ScanEnding::BudgetSpent) => ScanState::Incomplete,
+            Some(ScanEnding::Stopped) => ScanState::Stopped,
+            Some(ScanEnding::Completed) if self.untested.is_incomplete() => ScanState::Incomplete,
+            Some(ScanEnding::Completed) => ScanState::Finished,
+            None if self.control.is_stopped() => ScanState::Stopped,
+            None => ScanState::Finished,
         }
     }
 
@@ -186,12 +223,16 @@ impl ScanRegistry {
             requests_sent: 0,
             current_url: None,
             issue_counts: BTreeMap::new(),
+            untested: 0,
             error: None,
         };
         let mut guard = self.lock();
         while guard.len() >= MAX_TASKS {
             let Some(oldest) = guard.iter().find(|(_, e)| !e.running).map(|(k, _)| *k) else {
-                return Err(format!("{MAX_TASKS} scans are running; stop one first."));
+                return Err(crate::i18n::format(
+                    "scans.error.too_many",
+                    &[("count", &MAX_TASKS)],
+                ));
             };
             guard.remove(&oldest);
         }
@@ -208,6 +249,8 @@ impl ScanRegistry {
                 endpoint_findings: Vec::new(),
                 browser: None,
                 params: Vec::new(),
+                untested: Untested::default(),
+                ending: None,
                 running: true,
                 log_seq: 0,
             },
@@ -324,16 +367,7 @@ async fn collaborator_dns_zone(
         .map(|d| d.zone.clone())
 }
 
-fn client_proxy_addr(addr: SocketAddr) -> String {
-    let ip = match addr.ip() {
-        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
-        IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
-        ip => ip,
-    };
-    SocketAddr::new(ip, addr.port()).to_string()
-}
-
-fn proxy_browser_flags(proxy_addr: &str, ca_spki_sha256: &str) -> Vec<String> {
+fn proxy_browser_flags(proxy_addr: SocketAddr, ca_spki_sha256: &str) -> Vec<String> {
     vec![
         format!("--proxy-server=http://{proxy_addr}"),
         format!("--proxy-bypass-list=<-loopback>;{POC_HOST}"),
@@ -442,12 +476,17 @@ async fn run_browser_crawl_task(
 ) -> Result<BrowserCrawlReport, String> {
     let executable =
         find_chromium().ok_or("Browser crawls need Chrome, Chromium, Edge or Brave installed.")?;
-    let (proxy_addr, spki) = {
+    // Kept until the crawl ends: the browser sends through it.
+    let (listener, spki) = {
         let guard = deps.proxy.lock().await;
         let proxy = guard
             .as_ref()
             .ok_or("Start the MITM proxy before launching a browser crawl.")?;
-        (client_proxy_addr(proxy.addr), proxy.ca_spki_sha256.clone())
+        let listener = proxy
+            .crawler_listener()
+            .await
+            .map_err(|e| format!("The proxy could not open a port for the crawl: {e}"))?;
+        (listener, proxy.ca_spki_sha256.clone())
     };
     let profile = deps
         .workspace_dir
@@ -456,11 +495,10 @@ async fn run_browser_crawl_task(
     let browser = Browser::launch(
         &executable,
         &profile,
-        &proxy_browser_flags(&proxy_addr, &spki),
+        &proxy_browser_flags(listener.addr, &spki),
     )
     .await
-    .map_err(|e| e.to_string())?
-    .via_penta_proxy();
+    .map_err(|e| e.to_string())?;
 
     let result = browser_crawl(
         &browser,
@@ -496,8 +534,7 @@ async fn run_browser_crawl_task(
     .await
     .map_err(|e| e.to_string());
 
-    drop(browser);
-    let _ = std::fs::remove_dir_all(&profile);
+    browser.close().await;
     result
 }
 
@@ -691,10 +728,18 @@ pub(crate) async fn run_task_in_registry(
         requests.extend(seed_requests(&spec.seeds));
     }
 
+    // Set once a phase failed: a later one sends nothing.
+    let mut failed = false;
     if matches!(spec.kind, ScanKind::Crawl | ScanKind::CrawlAndAudit) {
         update_and_emit(&registry, &ui, id, |e| {
             e.summary.state = ScanState::Crawling;
-            e.log("info", format!("Crawling {} seed URL(s)", spec.seeds.len()));
+            e.log(
+                "info",
+                format!(
+                    "Crawling {}",
+                    ui::count_label(spec.seeds.len(), "seed URL", "seed URLs")
+                ),
+            );
         });
         let config = CrawlConfig {
             max_depth: spec.crawl.max_depth,
@@ -706,9 +751,15 @@ pub(crate) async fn run_task_in_registry(
         let options = CrawlOptions::default()
             .with_pacer(Arc::new(pacer.clone()))
             .with_control(Arc::clone(&control));
-        match crawl_targets(&spec.seeds, &policy, &config, &options).await {
+        let crawled = match proxy::Upstream::load(&deps.store) {
+            Ok(upstream) => crawl_targets(&spec.seeds, &policy, &upstream, &config, &options)
+                .await
+                .map_err(|e| e.to_string()),
+            Err(e) => Err(e),
+        };
+        match crawled {
             Ok(report) => {
-                if spec.kind == ScanKind::CrawlAndAudit && !control.is_stopped() {
+                if spec.kind == ScanKind::CrawlAndAudit {
                     requests.extend(requests_from_crawl(
                         &report,
                         &spec.seeds,
@@ -737,13 +788,10 @@ pub(crate) async fn run_task_in_registry(
             }
             Err(err) => {
                 update_and_emit(&registry, &ui, id, |e| {
-                    e.summary.state = ScanState::Failed;
-                    e.summary.error = Some(err.to_string());
-                    e.summary.finished_at_ms = Some(now_ms());
-                    e.running = false;
+                    e.summary.error = Some(err.clone());
                     e.log("error", format!("Crawl failed: {err}"));
                 });
-                return;
+                failed = true;
             }
         }
     }
@@ -756,7 +804,10 @@ pub(crate) async fn run_task_in_registry(
             e.summary.state = ScanState::Crawling;
             e.log(
                 "info",
-                format!("Browser crawl of {} seed URL(s)", spec.seeds.len()),
+                format!(
+                    "Browser crawl of {}",
+                    ui::count_label(spec.seeds.len(), "seed URL", "seed URLs")
+                ),
             );
         });
         let ctx = AttackContext {
@@ -768,7 +819,7 @@ pub(crate) async fn run_task_in_registry(
         };
         match run_browser_crawl_task(&registry, &ui, &deps, id, &spec, ctx, &control).await {
             Ok(report) => {
-                if spec.kind == ScanKind::BrowserCrawlAndAudit && !control.is_stopped() {
+                if spec.kind == ScanKind::BrowserCrawlAndAudit {
                     requests.extend(requests_from_browser_crawl(&report, &spec.seeds));
                 }
                 update_and_emit(&registry, &ui, id, |e| {
@@ -793,13 +844,10 @@ pub(crate) async fn run_task_in_registry(
             }
             Err(err) => {
                 update_and_emit(&registry, &ui, id, |e| {
-                    e.summary.state = ScanState::Failed;
                     e.summary.error = Some(err.clone());
-                    e.summary.finished_at_ms = Some(now_ms());
-                    e.running = false;
                     e.log("error", format!("Browser crawl failed: {err}"));
                 });
-                return;
+                failed = true;
             }
         }
     }
@@ -860,11 +908,17 @@ pub(crate) async fn run_task_in_registry(
             update_and_emit(&registry, &ui, id, |e| {
                 e.summary.items_done += 1;
                 e.summary.requests_sent = sent_before;
+                if let Some(warning) = &report.warning {
+                    e.log("warn", format!("{base}: {warning}"));
+                }
                 if let Some(err) = &report.error {
                     e.log("error", format!("{base}: {err}"));
                     e.summary.error = Some(err.clone());
                 }
             });
+            if report.history_failed {
+                break;
+            }
         }
     }
 
@@ -900,9 +954,17 @@ pub(crate) async fn run_task_in_registry(
         })
         .await;
         api_sent = report.requests_sent;
+        failed = report.error.is_some();
         update_and_emit(&registry, &ui, id, |e| {
             e.summary.items_done = report.items_done;
             e.summary.requests_sent = report.requests_sent;
+            if let Some(warning) = &report.warning {
+                e.log("warn", warning.clone());
+            }
+            if let Some(err) = &report.error {
+                e.summary.error = Some(err.clone());
+                e.log("error", err.clone());
+            }
             if report.not_sent > 0 {
                 e.log(
                     "warn",
@@ -963,6 +1025,10 @@ pub(crate) async fn run_task_in_registry(
         update_and_emit(&registry, &ui, id, |e| {
             e.summary.items_done = report.items_done;
             e.summary.requests_sent = report.requests_sent;
+            if let Some(err) = &report.error {
+                e.summary.error = Some(err.clone());
+                e.log("error", err.clone());
+            }
         });
     }
 
@@ -1017,14 +1083,21 @@ pub(crate) async fn run_task_in_registry(
         update_and_emit(&registry, &ui, id, |e| {
             e.summary.items_done = report.items_done;
             e.summary.requests_sent = report.requests_sent;
-            if let Some(error) = &report.error {
-                e.summary.error = Some(error.clone());
-                e.log("error", error.clone());
-            }
+            e.end(report.ending, report.untested);
         });
     }
 
-    if spec.kind.uses_audit(spec.api.active_audit) && !control.is_stopped() {
+    if spec.kind.uses_audit(spec.api.active_audit) && failed {
+        let mut untested = Untested::default();
+        for request in &requests {
+            untested.add_request(request, UntestedReason::Stopped);
+        }
+        update_and_emit(&registry, &ui, id, |e| {
+            e.summary.untested = untested.total();
+            e.untested = untested;
+        });
+    } else if spec.kind.uses_audit(spec.api.active_audit) {
+        // A stopped task still goes through the audit: it sends nothing and lists what was left.
         let mut audit = spec.audit.clone();
         audit.custom_checks = enabled_active_checks(&deps.store);
         if spec.use_oast {
@@ -1035,6 +1108,9 @@ pub(crate) async fn run_task_in_registry(
         update_and_emit(&registry, &ui, id, |e| {
             e.summary.state = ScanState::Auditing;
             e.summary.items_total = requests.len();
+            if control.is_stopped() {
+                return;
+            }
             e.log(
                 "info",
                 format!(
@@ -1076,6 +1152,14 @@ pub(crate) async fn run_task_in_registry(
                     ),
                 );
             }),
+            AuditEvent::EvidenceNotStored { finding_id, reason } => {
+                update_and_emit(&registry, &ui, id, |e| {
+                    e.log(
+                        "warn",
+                        format!("{finding_id}: its requests are not attached: {reason}"),
+                    );
+                });
+            }
             AuditEvent::Progress { requests_sent } => update_and_emit(&registry, &ui, id, |e| {
                 e.summary.requests_sent = api_sent + requests_sent;
             }),
@@ -1098,16 +1182,10 @@ pub(crate) async fn run_task_in_registry(
         update_and_emit(&registry, &ui, id, |e| {
             e.summary.items_done = report.items_done;
             e.summary.requests_sent = api_sent + report.requests_sent;
-            e.summary.error.clone_from(&report.error);
-            if let Some(err) = &report.error {
-                e.log("error", err.clone());
+            if let Some(warning) = &report.warning {
+                e.log("warn", warning.clone());
             }
-            if report.suppressed_issues > 0 {
-                e.log(
-                    "info",
-                    format!("{} repeated issue(s) suppressed", report.suppressed_issues),
-                );
-            }
+            e.end(report.ending, report.untested);
         });
     }
 
@@ -1115,13 +1193,7 @@ pub(crate) async fn run_task_in_registry(
         e.running = false;
         e.summary.current_url = None;
         e.summary.finished_at_ms = Some(now_ms());
-        e.summary.state = if e.summary.error.is_some() {
-            ScanState::Failed
-        } else if control.is_stopped() {
-            ScanState::Stopped
-        } else {
-            ScanState::Finished
-        };
+        e.summary.state = e.final_state();
         let final_state = e.summary.state;
         e.log(
             "info",
@@ -1163,12 +1235,9 @@ impl Host {
         };
         if spec.kind == ScanKind::Api && !has_manual && spec_requests.is_empty() {
             return Err(if skipped.is_empty() {
-                "The API definition has no endpoints.".to_string()
+                crate::i18n::text("scans.error.no_endpoints")
             } else {
-                format!(
-                    "All {} endpoints change data (POST/PUT/PATCH/DELETE); enable unsafe methods to send them.",
-                    skipped.len()
-                )
+                crate::i18n::format("scans.error.all_unsafe", &[("count", &skipped.len())])
             });
         }
 
@@ -1228,7 +1297,7 @@ impl Host {
         let spec = self
             .scan_tasks
             .spec_of(task_id)
-            .ok_or_else(|| "Scan task not found.".to_string())?;
+            .ok_or_else(|| crate::i18n::text("scans.error.not_found"))?;
         self.start_scan_task(spec, ui)
     }
 

@@ -253,12 +253,13 @@ async fn send(
     routing: Option<&ListenerRouting>,
     mode: RedirectMode,
 ) -> Result<RedirectChain, Box<dyn Error>> {
+    let upstream = routing.cloned().map(proxy::Upstream::new);
     Ok(replay_following_redirects(
         input,
         policy,
         store,
         ReplayOptions {
-            routing,
+            upstream: upstream.as_ref(),
             ..ReplayOptions::default()
         },
         mode,

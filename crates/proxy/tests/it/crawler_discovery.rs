@@ -218,7 +218,9 @@ async fn crawls_multi_page_app_with_robots_sitemap_js_fragments_and_blocks_metad
         .with_suite_logger(Arc::clone(&suite_logger));
 
     let root_url = format!("http://{addr}/");
-    let report = crawler.crawl([root_url.as_str()]).await?;
+    let report = crawler
+        .crawl([root_url.as_str()], &proxy::Upstream::direct())
+        .await?;
 
     let _ = shutdown_tx.send(());
 
@@ -407,7 +409,7 @@ async fn slow_host_hits_consecutive_timeout_backoff_without_hanging() -> TestRes
         .collect();
 
     let started = Instant::now();
-    let report = crawler.crawl(&seeds).await?;
+    let report = crawler.crawl(&seeds, &proxy::Upstream::direct()).await?;
     let elapsed = started.elapsed();
 
     let _ = shutdown_tx.send(());
@@ -464,10 +466,13 @@ async fn blocks_metadata_ssrf_even_when_allowlisted_and_caps_redirect_loops() ->
     let crawler = Crawler::new(policy, config);
 
     let report = crawler
-        .crawl([
-            "http://169.254.169.254/latest/meta-data",
-            &format!("http://{addr}/loop-a"),
-        ])
+        .crawl(
+            [
+                "http://169.254.169.254/latest/meta-data",
+                &format!("http://{addr}/loop-a"),
+            ],
+            &proxy::Upstream::direct(),
+        )
         .await?;
 
     let _ = shutdown_tx.send(());
@@ -536,7 +541,7 @@ async fn bfs_vs_dfs_strategy_and_body_and_hidden_link_bounds() -> TestResult {
             ..CrawlConfig::default()
         },
     )
-    .crawl([format!("http://{addr}/")])
+    .crawl([format!("http://{addr}/")], &proxy::Upstream::direct())
     .await?;
     assert_eq!(bfs_report.pages_crawled, 3);
     assert!(bfs_report.truncated);
@@ -567,7 +572,7 @@ async fn bfs_vs_dfs_strategy_and_body_and_hidden_link_bounds() -> TestResult {
             ..CrawlConfig::default()
         },
     )
-    .crawl([format!("http://{addr}/")])
+    .crawl([format!("http://{addr}/")], &proxy::Upstream::direct())
     .await?;
     assert_eq!(dfs_report.pages_crawled, 3);
     assert!(dfs_report.truncated);
@@ -597,7 +602,10 @@ async fn bfs_vs_dfs_strategy_and_body_and_hidden_link_bounds() -> TestResult {
             ..CrawlConfig::default()
         },
     )
-    .crawl([format!("http://{addr}/oversized")])
+    .crawl(
+        [format!("http://{addr}/oversized")],
+        &proxy::Upstream::direct(),
+    )
     .await?;
     assert_eq!(body_cap_report.pages_crawled, 1);
     assert!(body_cap_report.truncated);
@@ -612,7 +620,10 @@ async fn bfs_vs_dfs_strategy_and_body_and_hidden_link_bounds() -> TestResult {
             ..CrawlConfig::default()
         },
     )
-    .crawl([format!("http://{addr}/hidden-flood")])
+    .crawl(
+        [format!("http://{addr}/hidden-flood")],
+        &proxy::Upstream::direct(),
+    )
     .await?;
     assert_eq!(hidden_cap_report.pages_crawled, 4); // /hidden-flood + 3 hidden links
     assert!(hidden_cap_report.truncated);
@@ -709,8 +720,14 @@ async fn stopped_control_halts_the_crawl_before_any_request() -> TestResult {
     let control = Arc::new(proxy::AttackControl::default());
     control.stop();
     let options = proxy::CrawlOptions::default().with_control(control);
-    let report =
-        proxy::crawl_targets(&[format!("http://{addr}/")], &policy, &config, &options).await?;
+    let report = proxy::crawl_targets(
+        &[format!("http://{addr}/")],
+        &policy,
+        &proxy::Upstream::direct(),
+        &config,
+        &options,
+    )
+    .await?;
     assert_eq!(report.pages_crawled, 0);
     assert_eq!(hits.load(Ordering::SeqCst), 0);
     let _ = shutdown.send(());
@@ -751,8 +768,14 @@ async fn stop_during_a_crawl_halts_it_at_the_next_page() -> TestResult {
         ..CrawlConfig::default()
     };
     let options = proxy::CrawlOptions::default().with_control(control);
-    let report =
-        proxy::crawl_targets(&[format!("http://{addr}/p0")], &policy, &config, &options).await?;
+    let report = proxy::crawl_targets(
+        &[format!("http://{addr}/p0")],
+        &policy,
+        &proxy::Upstream::direct(),
+        &config,
+        &options,
+    )
+    .await?;
     assert_eq!(hits.load(Ordering::SeqCst), STOP_AFTER);
     assert!(report.pages_crawled <= STOP_AFTER);
     let _ = shutdown.send(());

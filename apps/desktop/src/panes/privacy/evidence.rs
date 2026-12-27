@@ -8,14 +8,16 @@ use domain::{
 use policy::ActionRisk;
 use protect::{
     ConsentBasis, LinddunCategory as LineageLinddunCategory, PrivacyFinding, PrivacyLineageReport,
-    PrivacySeverity as LineageSeverity,
+    PrivacySeverity as LineageSeverity, SecretScanner,
 };
 use proxy::{
-    DsarSurfaceStatus, DsarVerdict, DsarVerifyConfig, PrivacyFindingCategory,
+    DsarSurfaceResult, DsarSurfaceStatus, DsarVerdict, DsarVerifyConfig, PrivacyFindingCategory,
     PrivacySeverity as AuditSeverity,
 };
 use weft::kit::Tone;
 use workflow::WorkflowNodeKind;
+
+use crate::App;
 
 /// The evidence-pack artifacts the Exports tab renders from a pack's JSON.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -28,12 +30,32 @@ pub enum ExportPreviewFormat {
 }
 
 impl ExportPreviewFormat {
-    pub fn label(self) -> &'static str {
+    pub fn key(self) -> &'static str {
         match self {
-            Self::RopaMarkdown => "ROPA Markdown",
-            Self::DpiaMarkdown => "DPIA Markdown",
-            Self::RegulatoryJson => "Regulatory JSON",
-            Self::SafeHtml => "Safe HTML",
+            Self::RopaMarkdown => "privacy.pack.ropa",
+            Self::DpiaMarkdown => "privacy.pack.dpia",
+            Self::RegulatoryJson => "privacy.pack.regulatory",
+            Self::SafeHtml => "privacy.pack.html",
+        }
+    }
+}
+
+/// Why the erasure check's form does not make a check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormError {
+    Urls,
+    Subject,
+    Canary,
+    ErasureUrl,
+}
+
+impl FormError {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Urls => "privacy.check.no_urls",
+            Self::Subject => "privacy.check.no_subject",
+            Self::Canary => "privacy.check.no_canary",
+            Self::ErasureUrl => "privacy.check.no_url",
         }
     }
 }
@@ -42,7 +64,7 @@ impl ExportPreviewFormat {
 ///
 /// A comma separates two URLs only where the text after it carries a scheme (`://`), so a comma
 /// inside a URL (`?fields=email,phone`) stays part of it.
-pub fn parse_verify_urls(raw: &str) -> Result<Vec<String>, String> {
+pub fn parse_verify_urls(raw: &str) -> Result<Vec<String>, FormError> {
     let mut urls: Vec<String> = Vec::new();
     for token in raw.split_whitespace() {
         let mut current: Option<String> = None;
@@ -61,7 +83,7 @@ pub fn parse_verify_urls(raw: &str) -> Result<Vec<String>, String> {
         urls.extend(current);
     }
     if urls.is_empty() {
-        return Err("Provide at least one scoped verification URL (one per line).".to_string());
+        return Err(FormError::Urls);
     }
     Ok(urls)
 }
@@ -89,18 +111,18 @@ pub struct DsarFormDraft<'a> {
 }
 
 /// Build a validated [`DsarVerifyConfig`] from the pane's DSAR form fields.
-pub fn build_dsar_verify_config(draft: &DsarFormDraft<'_>) -> Result<DsarVerifyConfig, String> {
+pub fn build_dsar_verify_config(draft: &DsarFormDraft<'_>) -> Result<DsarVerifyConfig, FormError> {
     let subject = draft.subject_id.trim();
     if subject.is_empty() {
-        return Err("DSAR subject ID must not be empty.".to_string());
+        return Err(FormError::Subject);
     }
     let canary = draft.canary_marker.trim();
     if canary.is_empty() {
-        return Err("Synthetic canary marker must not be empty.".to_string());
+        return Err(FormError::Canary);
     }
     let url = draft.erasure_url.trim();
     if url.is_empty() {
-        return Err("Scoped erasure URL must not be empty.".to_string());
+        return Err(FormError::ErasureUrl);
     }
     let verify_urls = parse_verify_urls(draft.verify_urls_raw)?;
     Ok(DsarVerifyConfig {
@@ -123,13 +145,21 @@ pub fn render_privacy_export(
     input: &PrivacyEvidencePackInput,
     format: ExportPreviewFormat,
 ) -> Result<RedactedPrivacyExport, String> {
+    // The domain gate knows token formats and personal data; headers, cookies and written
+    // passwords are safe mode's.
+    let (input, masked) = SecretScanner::new()
+        .redact_safe_strings(input)
+        .map_err(|err| err.to_string())?;
+    let input = &input;
     let res = match format {
         ExportPreviewFormat::RopaMarkdown => export_ropa_markdown(input),
         ExportPreviewFormat::DpiaMarkdown => export_dpia_markdown(input),
         ExportPreviewFormat::RegulatoryJson => export_regulatory_evidence_pack_json(input),
         ExportPreviewFormat::SafeHtml => export_privacy_pack_html(input),
     };
-    res.map_err(|err| err.to_string())
+    let mut artifact = res.map_err(|err| err.to_string())?;
+    artifact.redaction_count += masked;
+    Ok(artifact)
 }
 
 /// Filter lineage findings that represent AI training-data governance alerts
@@ -154,12 +184,12 @@ pub(super) fn lineage_severity_tone(sev: LineageSeverity) -> Tone {
     }
 }
 
-pub(super) fn lineage_severity_label(sev: LineageSeverity) -> &'static str {
+pub(super) fn lineage_severity_key(sev: LineageSeverity) -> &'static str {
     match sev {
-        LineageSeverity::Critical => "Critical",
-        LineageSeverity::High => "High",
-        LineageSeverity::Medium => "Medium",
-        LineageSeverity::Low => "Low",
+        LineageSeverity::Critical => "privacy.severity.critical",
+        LineageSeverity::High => "privacy.severity.high",
+        LineageSeverity::Medium => "privacy.severity.medium",
+        LineageSeverity::Low => "privacy.severity.low",
     }
 }
 
@@ -171,37 +201,37 @@ pub(super) fn audit_severity_tone(sev: AuditSeverity) -> Tone {
     }
 }
 
-pub(super) fn audit_severity_label(sev: AuditSeverity) -> &'static str {
+pub(super) fn audit_severity_key(sev: AuditSeverity) -> &'static str {
     match sev {
-        AuditSeverity::Critical => "Critical",
-        AuditSeverity::High => "High",
-        AuditSeverity::Medium => "Medium",
-        AuditSeverity::Low => "Low",
-        AuditSeverity::Info => "Info",
+        AuditSeverity::Critical => "privacy.severity.critical",
+        AuditSeverity::High => "privacy.severity.high",
+        AuditSeverity::Medium => "privacy.severity.medium",
+        AuditSeverity::Low => "privacy.severity.low",
+        AuditSeverity::Info => "privacy.severity.info",
     }
 }
 
-pub(super) fn linddun_label(cat: LineageLinddunCategory) -> &'static str {
+pub(super) fn linddun_key(cat: LineageLinddunCategory) -> &'static str {
     match cat {
-        LineageLinddunCategory::Linkability => "Linkability",
-        LineageLinddunCategory::Identifiability => "Identifiability",
-        LineageLinddunCategory::NonRepudiation => "Non-repudiation",
-        LineageLinddunCategory::Detectability => "Detectability",
-        LineageLinddunCategory::DisclosureOfInformation => "Disclosure of information",
-        LineageLinddunCategory::Unawareness => "Unawareness",
-        LineageLinddunCategory::NonCompliance => "Non-compliance",
+        LineageLinddunCategory::Linkability => "privacy.linddun.linkability",
+        LineageLinddunCategory::Identifiability => "privacy.linddun.identifiability",
+        LineageLinddunCategory::NonRepudiation => "privacy.linddun.non_repudiation",
+        LineageLinddunCategory::Detectability => "privacy.linddun.detectability",
+        LineageLinddunCategory::DisclosureOfInformation => "privacy.linddun.disclosure",
+        LineageLinddunCategory::Unawareness => "privacy.linddun.unawareness",
+        LineageLinddunCategory::NonCompliance => "privacy.linddun.non_compliance",
     }
 }
 
-pub(super) fn consent_basis_label(basis: ConsentBasis) -> &'static str {
+pub(super) fn consent_basis_key(basis: ConsentBasis) -> &'static str {
     match basis {
-        ConsentBasis::Unknown => "Unknown",
-        ConsentBasis::None => "None",
-        ConsentBasis::ExplicitConsent => "Consent",
-        ConsentBasis::Contract => "Contract",
-        ConsentBasis::LegalObligation => "Legal obligation",
-        ConsentBasis::LegitimateInterest => "Legitimate interest",
-        ConsentBasis::Anonymized => "Anonymized",
+        ConsentBasis::Unknown => "privacy.basis.unknown",
+        ConsentBasis::None => "ui.none",
+        ConsentBasis::ExplicitConsent => "privacy.basis.consent",
+        ConsentBasis::Contract => "privacy.basis.contract",
+        ConsentBasis::LegalObligation => "privacy.basis.legal_obligation",
+        ConsentBasis::LegitimateInterest => "privacy.basis.legitimate_interest",
+        ConsentBasis::Anonymized => "privacy.basis.anonymized",
     }
 }
 
@@ -214,14 +244,14 @@ pub(super) fn consent_basis_tone(basis: ConsentBasis) -> Tone {
     }
 }
 
-pub(super) fn audit_category_label(cat: PrivacyFindingCategory) -> &'static str {
+pub(super) fn audit_category_key(cat: PrivacyFindingCategory) -> &'static str {
     match cat {
-        PrivacyFindingCategory::PreConsentTrackerBeacon => "Tracker beacon",
-        PrivacyFindingCategory::PreConsentTrackingCookie => "Tracking cookie",
-        PrivacyFindingCategory::UrlQueryPiiLeak => "PII in URL",
-        PrivacyFindingCategory::RefererPiiLeak => "PII in Referer",
-        PrivacyFindingCategory::FingerprintingTelemetry => "Fingerprinting",
-        PrivacyFindingCategory::QuasiIdentifierReidentification => "Quasi-identifiers",
+        PrivacyFindingCategory::PreConsentTrackerBeacon => "privacy.audit.tracker",
+        PrivacyFindingCategory::PreConsentTrackingCookie => "privacy.audit.cookie",
+        PrivacyFindingCategory::UrlQueryPiiLeak => "privacy.audit.url_pii",
+        PrivacyFindingCategory::RefererPiiLeak => "privacy.audit.referer_pii",
+        PrivacyFindingCategory::FingerprintingTelemetry => "privacy.audit.fingerprinting",
+        PrivacyFindingCategory::QuasiIdentifierReidentification => "privacy.audit.quasi",
     }
 }
 
@@ -231,20 +261,82 @@ pub(super) fn dsar_verdict_label(verdict: DsarVerdict) -> &'static str {
         DsarVerdict::RetainedPii => "Retained PII",
         DsarVerdict::ErasureRequestFailed => "Erasure failed",
         DsarVerdict::PreCheckNotFound => "Canary not found first",
+        DsarVerdict::Unconfirmed => "Not confirmed",
     }
 }
 
-/// One verification URL's pre- and post-erasure result; `-` where a step did not run.
-pub(super) fn endpoint_status_line(ep: &DsarSurfaceStatus) -> String {
-    let status = |s: Option<u16>| s.map_or_else(|| "-".to_string(), |s| s.to_string());
-    let found = ep
-        .pre_erasure_canary_found
-        .map_or_else(|| "-".to_string(), |f| f.to_string());
-    format!(
-        "pre={} (found={found}), post={} (retained={})",
-        status(ep.pre_erasure_status),
-        status(ep.post_erasure_status),
-        ep.post_erasure_canary_found
+pub(super) fn dsar_verdict_key(verdict: DsarVerdict) -> &'static str {
+    match verdict {
+        DsarVerdict::Erased => "privacy.verdict.erased",
+        DsarVerdict::RetainedPii => "privacy.verdict.retained",
+        DsarVerdict::ErasureRequestFailed => "privacy.verdict.failed",
+        DsarVerdict::PreCheckNotFound => "privacy.verdict.not_found",
+        DsarVerdict::Unconfirmed => "privacy.verdict.unconfirmed",
+    }
+}
+
+/// A saved check holds its verdict as the English words for it.
+pub(super) mod saved_verdict {
+    use proxy::DsarVerdict;
+    use serde::{Deserialize, Deserializer, Serializer, de};
+
+    use super::dsar_verdict_label;
+
+    pub fn serialize<S: Serializer>(verdict: &DsarVerdict, out: S) -> Result<S::Ok, S::Error> {
+        out.serialize_str(dsar_verdict_label(*verdict))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<DsarVerdict, D::Error> {
+        let words = String::deserialize(from)?;
+        [
+            DsarVerdict::Erased,
+            DsarVerdict::RetainedPii,
+            DsarVerdict::ErasureRequestFailed,
+            DsarVerdict::PreCheckNotFound,
+            DsarVerdict::Unconfirmed,
+        ]
+        .into_iter()
+        .find(|verdict| dsar_verdict_label(*verdict) == words)
+        .ok_or_else(|| de::Error::custom(format!("unknown verdict '{words}'")))
+    }
+}
+
+/// One checked URL: what it says about the erasure and why, then its two answers.
+pub(super) fn endpoint_status_line(app: &App, ep: &DsarSurfaceStatus) -> String {
+    let status =
+        |s: Option<u16>| s.map_or_else(|| app.text("privacy.check.no_answer"), |s| s.to_string());
+    let before = match ep.pre_erasure_canary_found {
+        None => app.text("privacy.check.not_read"),
+        Some(true) => app.format(
+            "privacy.check.with_marker",
+            &[("status", &status(ep.pre_erasure_status))],
+        ),
+        Some(false) => app.format(
+            "privacy.check.without_marker",
+            &[("status", &status(ep.pre_erasure_status))],
+        ),
+    };
+    let Some(result) = ep.result else {
+        return app.format(
+            "privacy.check.line_before",
+            &[("url", &ep.url), ("before", &before)],
+        );
+    };
+    let label = app.text(match result {
+        DsarSurfaceResult::Kept => "privacy.check.kept",
+        DsarSurfaceResult::Gone => "privacy.check.gone",
+        DsarSurfaceResult::Unconfirmed => "privacy.verdict.unconfirmed",
+        DsarSurfaceResult::Unproven => "privacy.check.unproven",
+    });
+    app.format(
+        "privacy.check.line",
+        &[
+            ("url", &ep.url),
+            ("result", &label),
+            ("reason", &ep.reason),
+            ("before", &before),
+            ("after", &status(ep.post_erasure_status)),
+        ],
     )
 }
 
@@ -252,15 +344,16 @@ pub(super) fn dsar_verdict_tone(verdict: DsarVerdict) -> Tone {
     match verdict {
         DsarVerdict::Erased => Tone::Success,
         DsarVerdict::RetainedPii | DsarVerdict::ErasureRequestFailed => Tone::Danger,
-        DsarVerdict::PreCheckNotFound => Tone::Warning,
+        DsarVerdict::PreCheckNotFound | DsarVerdict::Unconfirmed => Tone::Warning,
     }
 }
 
-pub(super) fn control_status_label(status: &str) -> &str {
+/// The key of a control's status; a status this pane does not know is shown as it is.
+pub(super) fn control_status_key(status: &str) -> Option<&'static str> {
     match status {
-        "evidenced" => "Evidenced",
-        "attention_required" => "Needs attention",
-        other => other,
+        "evidenced" => Some("privacy.control.evidenced"),
+        "attention_required" => Some("privacy.control.attention"),
+        _ => None,
     }
 }
 
@@ -272,16 +365,16 @@ pub(super) fn control_status_tone(status: &str) -> Tone {
     }
 }
 
-pub(super) fn workflow_kind_label(kind: WorkflowNodeKind) -> &'static str {
+pub(super) fn workflow_kind_key(kind: WorkflowNodeKind) -> &'static str {
     match kind {
-        WorkflowNodeKind::PolicyLock => "Policy lock",
-        WorkflowNodeKind::WhiteBoxCorrelate => "Lineage correlation",
-        WorkflowNodeKind::ProtectScan => "Redaction guard",
-        WorkflowNodeKind::BaselineDiff => "Tracker audit",
-        WorkflowNodeKind::ApprovalGate => "Approval gate",
-        WorkflowNodeKind::VerifyPoc => "Erasure check",
-        WorkflowNodeKind::ExportReport => "Export pack",
-        _ => "Stage",
+        WorkflowNodeKind::PolicyLock => "privacy.stage.policy_lock",
+        WorkflowNodeKind::WhiteBoxCorrelate => "privacy.stage.lineage",
+        WorkflowNodeKind::ProtectScan => "privacy.stage.redaction",
+        WorkflowNodeKind::BaselineDiff => "privacy.stage.tracker_audit",
+        WorkflowNodeKind::ApprovalGate => "privacy.stage.approval",
+        WorkflowNodeKind::VerifyPoc => "privacy.erasure_check",
+        WorkflowNodeKind::ExportReport => "privacy.stage.export",
+        _ => "privacy.stage.other",
     }
 }
 
@@ -293,11 +386,11 @@ pub(super) fn workflow_risk_tone(risk: ActionRisk) -> Tone {
     }
 }
 
-pub(super) fn workflow_risk_label(risk: ActionRisk) -> &'static str {
+pub(super) fn workflow_risk_key(risk: ActionRisk) -> &'static str {
     match risk {
-        ActionRisk::Passive => "Passive",
-        ActionRisk::Active => "Active",
-        ActionRisk::Intrusive => "Intrusive",
+        ActionRisk::Passive => "privacy.risk.passive",
+        ActionRisk::Active => "privacy.risk.active",
+        ActionRisk::Intrusive => "privacy.risk.intrusive",
     }
 }
 

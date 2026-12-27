@@ -46,7 +46,7 @@ fn range_of(st: &State) -> Result<Option<(String, String)>, String> {
         st.diff_head_ref.trim().to_string(),
     );
     if b.is_empty() || h.is_empty() {
-        return Err("Enter both ends of the range: a base and a head.".to_string());
+        return Err(crate::i18n::text("code.scan.both_ends"));
     }
     Ok(Some((b, h)))
 }
@@ -110,14 +110,9 @@ pub(super) fn load_blocking(
     if scan {
         let report = engine::scan_files(&repo, &files, cancel);
         let mut found = report.findings;
-        let mut notes = Vec::new();
         if let Some(d) = &diff {
             engine::mark_in_diff(&mut found, &engine::changed_lines(d));
             found.extend(engine::removed_guard_findings(d));
-            notes.push(
-                "The files are scanned as they are in the folder now, not as they were at the head."
-                    .to_string(),
-            );
         }
         if report.cancelled {
             return Err("The scan was cancelled.".to_string());
@@ -135,7 +130,7 @@ pub(super) fn load_blocking(
             truncated: report.truncated,
             fixed,
             changed_files: diff.as_ref().map(|d| d.files.len()),
-            notes,
+            left_out: None,
         });
     }
     let (items, triage, excluded) = match store {
@@ -190,8 +185,7 @@ fn start(app: &mut App, scan: bool) {
         return;
     }
     let Some(root) = root_of(&app.code_review) else {
-        app.code_review.review.error =
-            Some("Enter the folder to review, or open one from Files.".to_string());
+        app.code_review.review.error = Some(app.text("code.scan.no_folder"));
         return;
     };
     let range = match range_of(&app.code_review) {
@@ -236,18 +230,17 @@ fn start(app: &mut App, scan: bool) {
                     );
                     apply(app, loaded);
                     if scan {
-                        app.toast(
-                            Tone::Success,
-                            format!(
-                                "Scan done: {}{}.",
-                                ui::count_label(n, "finding", "findings"),
-                                if fixed > 0 {
-                                    format!(", {fixed} no longer reported")
-                                } else {
-                                    String::new()
-                                }
-                            ),
-                        );
+                        let findings =
+                            app.plural("code.count.findings", n as f64, &[("count", &n)]);
+                        let done = if fixed > 0 {
+                            app.format(
+                                "code.scan.done_fixed",
+                                &[("findings", &findings), ("fixed", &fixed)],
+                            )
+                        } else {
+                            app.format("code.scan.done", &[("findings", &findings)])
+                        };
+                        app.toast(Tone::Success, done);
                     }
                     if let Some((file, line)) = app.code_review.review.pending_file.take() {
                         open_file(app, act, file, line);
@@ -308,9 +301,10 @@ pub(super) fn open_file(app: &mut App, act: &mut Act, file: String, line: Option
     r.rebuild_rows();
     app.code_review.ann_file_path = file.clone();
     let path = file.clone();
+    let words = crate::i18n::words();
     app.spawn(
         async move {
-            tokio::task::spawn_blocking(move || read_doc(&root, &path))
+            tokio::task::spawn_blocking(move || read_doc(&root, &path, &words))
                 .await
                 .map_err(|e| e.to_string())?
         },
@@ -339,19 +333,19 @@ pub(super) fn open_file(app: &mut App, act: &mut Act, file: String, line: Option
 }
 
 /// Reads `file` under `root` for the viewer, coloured. Run off the UI thread.
-pub(super) fn read_doc(root: &Path, file: &str) -> Result<Doc, String> {
+pub(super) fn read_doc(root: &Path, file: &str, words: &weft::Strings) -> Result<Doc, String> {
     let repo = ConfinedRepo::open(root).map_err(|e| e.to_string())?;
     let bytes = repo
         .read_file_bytes_with_limit(file, MAX_VIEW_BYTES)
         .map_err(|e| match e {
-            domain::CodeReviewError::FileTooLarge { .. } => format!(
-                "{file} is larger than {} MiB, which is more than the viewer shows.",
-                MAX_VIEW_BYTES / (1024 * 1024)
+            domain::CodeReviewError::FileTooLarge { .. } => words.format(
+                "code.viewer.too_large",
+                &[("file", &file), ("mib", &(MAX_VIEW_BYTES / (1024 * 1024)))],
             ),
             other => other.to_string(),
         })?;
     let text = String::from_utf8(bytes)
-        .map_err(|_| format!("{file} is not UTF-8 text, so it is not shown."))?;
+        .map_err(|_| words.format("code.viewer.not_utf8", &[("file", &file)]))?;
     let mut text = ui::text::sanitize_display(text);
     let mut cut = false;
     if let Some((at, _)) = text.match_indices('\n').nth(MAX_VIEW_LINES) {
@@ -460,7 +454,8 @@ fn persist(app: &mut App, root: PathBuf, fingerprint: String, triage: Triage) {
         },
         |app, _, res: Result<(), String>| {
             if let Err(e) = res {
-                app.code_review.review.error = Some(format!("The decision was not saved: {e}"));
+                app.code_review.review.error =
+                    Some(app.format("code.scan.decision_lost", &[("e", &e)]));
             }
         },
     );
@@ -505,9 +500,8 @@ pub(super) fn submit_dismiss(app: &mut App) {
         (r.reason(), r.note.clone())
     };
     if note.chars().count() > MAX_NOTE_CHARS {
-        app.code_review.review.note_error = Some(format!(
-            "The note is longer than {MAX_NOTE_CHARS} characters."
-        ));
+        app.code_review.review.note_error =
+            Some(app.format("code.scan.note_long", &[("max", &MAX_NOTE_CHARS)]));
         return;
     }
     set_triage(app, &fp, TriageState::Dismissed, Some(reason), &note);
@@ -576,10 +570,14 @@ pub(super) fn create_penta_finding(app: &mut App, fingerprint: &str) {
         move |app, _, res| match res {
             Ok(id) => {
                 link(app, &fp, &id);
-                app.toast(Tone::Success, format!("Finding {id} is in Findings."));
+                app.toast(
+                    Tone::Success,
+                    app.format("code.scan.finding_made", &[("id", &id)]),
+                );
             }
             Err(e) => {
-                app.code_review.review.error = Some(format!("The finding was not made: {e}"));
+                app.code_review.review.error =
+                    Some(app.format("code.scan.finding_lost", &[("e", &e)]));
             }
         },
     );
@@ -658,7 +656,7 @@ pub(super) fn submit_link(app: &mut App) {
             link(app, &fp, &id);
             app.code_review.review.dialog = None;
         }
-        None => app.code_review.review.note_error = Some("Choose a finding to link.".to_string()),
+        None => app.code_review.review.note_error = Some(app.text("code.scan.pick_link")),
     }
 }
 
@@ -693,7 +691,8 @@ pub(super) fn toggle_excluded(app: &mut App, file: &str) {
         },
         |app, _, res: Result<(), String>| {
             if let Err(e) = res {
-                app.code_review.review.error = Some(format!("The mark was not saved: {e}"));
+                app.code_review.review.error =
+                    Some(app.format("code.scan.mark_lost", &[("e", &e)]));
             }
         },
     );
@@ -722,13 +721,12 @@ pub(super) fn ask_export(app: &mut App) {
 /// Imports the SARIF file named in the dialog (a path inside the folder under review).
 pub(super) fn import_action(app: &mut App) {
     let Some(root) = root_of(&app.code_review) else {
-        app.code_review.review.sarif_error = Some("Open a folder first.".to_string());
+        app.code_review.review.sarif_error = Some(app.text("code.scan.open_first"));
         return;
     };
     let rel = app.code_review.review.sarif_path.trim().to_string();
     if rel.is_empty() {
-        app.code_review.review.sarif_error =
-            Some("Enter the report's path in the folder.".to_string());
+        app.code_review.review.sarif_error = Some(app.text("code.sarif.enter_path"));
         return;
     }
     if app.code_review.review.job.is_some() {
@@ -748,6 +746,7 @@ pub(super) fn import_action(app: &mut App) {
     r.gen_ += 1;
     let gen_ = r.gen_;
     let now = now_ms();
+    let words = crate::i18n::words();
     app.spawn(
         async move {
             tokio::task::spawn_blocking(move || {
@@ -755,8 +754,8 @@ pub(super) fn import_action(app: &mut App) {
                 let bytes = jail
                     .read_bytes(&rel, MAX_SARIF_BYTES as u64)
                     .map_err(|e| format!("{rel}: {e}"))?;
-                let text =
-                    String::from_utf8(bytes).map_err(|_| format!("{rel} is not UTF-8 text."))?;
+                let text = String::from_utf8(bytes)
+                    .map_err(|_| words.format("code.sarif.not_utf8", &[("file", &rel)]))?;
                 let import = engine::parse_sarif(&text, Some(&root)).map_err(|e| e.to_string())?;
                 let loaded = persist_import(
                     &root,
@@ -786,13 +785,11 @@ pub(super) fn import_action(app: &mut App) {
                     if left_out > 0
                         && let Some(sum) = r.summary.as_mut()
                     {
-                        sum.notes.push(format!(
-                            "{left_out} results of {tool} had no usable place and were left out."
-                        ));
+                        sum.left_out = Some((left_out, tool.clone()));
                     }
                     app.toast(
                         Tone::Success,
-                        format!("Imported the report of {tool}: {n} findings in all."),
+                        app.format("code.sarif.imported", &[("tool", &tool), ("count", &n)]),
                     );
                 }
                 Err(e) => app.code_review.review.sarif_error = Some(e),
@@ -835,15 +832,30 @@ fn persist_import(
     load_blocking(root, range, store, false, &AtomicBool::new(false), now)
 }
 
+/// The SARIF report as it is written. A finding's words can quote a request, so they are
+/// masked before the report escapes them; findings that cannot be masked are not written.
+fn sarif_report(findings: &[ReviewFinding], triage: &HashMap<String, Triage>) -> String {
+    let scanner = protect::SecretScanner::new();
+    let findings = scanner
+        .redact_safe_strings(&findings.to_vec())
+        .map_or_else(|_| Vec::new(), |(safe, _)| safe);
+    let triage = scanner
+        .redact_safe_strings(triage)
+        .map_or_else(|_| HashMap::new(), |(safe, _)| safe);
+    scanner
+        .redact_safe(&engine::export_sarif(&findings, &triage))
+        .0
+}
+
 /// Writes the report of the findings that are still reported to the path in the dialog.
 pub(super) fn export_action(app: &mut App) {
     let Some(root) = root_of(&app.code_review) else {
-        app.code_review.review.sarif_error = Some("Open a folder first.".to_string());
+        app.code_review.review.sarif_error = Some(app.text("code.scan.open_first"));
         return;
     };
     let rel = app.code_review.review.sarif_path.trim().to_string();
     if rel.is_empty() {
-        app.code_review.review.sarif_error = Some("Enter where to write the report.".to_string());
+        app.code_review.review.sarif_error = Some(app.text("code.sarif.enter_target"));
         return;
     }
     let r = &mut app.code_review.review;
@@ -861,7 +873,7 @@ pub(super) fn export_action(app: &mut App) {
     app.spawn(
         async move {
             tokio::task::spawn_blocking(move || {
-                let text = engine::export_sarif(&findings, &triage);
+                let text = sarif_report(&findings, &triage);
                 let jail = WorkspaceRoot::open(&root).map_err(|e| e.to_string())?;
                 jail.write_bytes_atomic(&rel, text.as_bytes())
                     .map_err(|e| format!("{rel}: {e}"))?;
@@ -878,11 +890,12 @@ pub(super) fn export_action(app: &mut App) {
             match res {
                 Ok((rel, n)) => {
                     app.code_review.review.dialog = None;
+                    let findings = app.plural("code.count.findings", n as f64, &[("count", &n)]);
                     app.toast(
                         Tone::Success,
-                        format!(
-                            "Wrote {} to {rel}.",
-                            ui::count_label(n, "finding", "findings")
+                        app.format(
+                            "code.sarif.wrote",
+                            &[("findings", &findings), ("file", &rel)],
                         ),
                     );
                 }
@@ -903,12 +916,11 @@ pub(super) fn run_opengrep_action(app: &mut App) {
         .as_ref()
         .map(|r| r.yaml.clone())
     else {
-        app.code_review.variant_error =
-            Some("Generate a rule first: it is the rule the tool runs.".to_string());
+        app.code_review.variant_error = Some(app.text("code.opengrep.no_rule"));
         return;
     };
     let Some(root) = root_of(&app.code_review) else {
-        app.code_review.variant_error = Some("Open a folder first.".to_string());
+        app.code_review.variant_error = Some(app.text("code.scan.open_first"));
         return;
     };
     if app.code_review.review.job.is_some() {
@@ -930,17 +942,18 @@ pub(super) fn run_opengrep_action(app: &mut App) {
     let gen_ = app.code_review.review.gen_;
     let now = now_ms();
     let data_dir = app.host.as_ref().map(|h| h.workspace_dir.clone());
+    let words = crate::i18n::words();
     app.spawn(
         async move {
             let found = tokio::task::spawn_blocking(opengrep::find)
                 .await
                 .map_err(|e| e.to_string())?;
             let Some((name, program)) = found else {
-                return Err(opengrep::INSTALL_HINT.to_string());
+                return Err(words.get("code.opengrep.install").to_string());
             };
             let canon = root.canonicalize().unwrap_or_else(|_| root.clone());
             let deny = opengrep::denied_folders(&canon, data_dir.as_deref());
-            let import = opengrep::run(&program, &canon, &rule, &deny).await?;
+            let import = opengrep::run(&program, &canon, &rule, &deny, &words).await?;
             let n = import.findings.len();
             let loaded = tokio::task::spawn_blocking(move || {
                 persist_import(&canon, range, store.as_ref(), "opengrep", &import, now)
@@ -957,11 +970,12 @@ pub(super) fn run_opengrep_action(app: &mut App) {
             match res {
                 Ok((loaded, name, n)) => {
                     apply(app, loaded);
+                    let findings = app.plural("code.count.findings", n as f64, &[("count", &n)]);
                     app.toast(
                         Tone::Success,
-                        format!(
-                            "{name} reported {}.",
-                            ui::count_label(n, "finding", "findings")
+                        app.format(
+                            "code.opengrep.reported",
+                            &[("name", &name), ("findings", &findings)],
                         ),
                     );
                 }
@@ -1015,6 +1029,33 @@ pub(super) fn save_source(app: &mut App, source_key: &'static str, findings: Vec
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
+
+    #[test]
+    fn the_sarif_report_masks_a_credential_header_quoted_by_a_finding() {
+        let text = sarif("t", "a.js", "r").replace(
+            r#""text":"m""#,
+            r#""text":"sent Authorization: Bearer opaquecredentialvalue""#,
+        );
+        let findings = engine::parse_sarif(&text, None).unwrap().findings;
+        let report = sarif_report(&findings, &HashMap::new());
+        assert!(
+            report.contains("sent Authorization: Bearer [REDACTED]"),
+            "{report}"
+        );
+        assert!(!report.contains("opaquecredential"), "{report}");
+    }
+
+    #[test]
+    fn the_sarif_report_masks_a_quoted_member_the_file_would_escape() {
+        let text = sarif("t", "a.js", "r").replace(
+            r#""text":"m""#,
+            r#""text":"body {\"password\": \"Zq7Lm2Xa4Kp9\"} returned""#,
+        );
+        let findings = engine::parse_sarif(&text, None).unwrap().findings;
+        let report = sarif_report(&findings, &HashMap::new());
+        serde_json::from_str::<serde_json::Value>(&report).unwrap();
+        assert!(!report.contains("Zq7Lm2Xa4Kp9"), "{report}");
+    }
 
     fn sarif(tool: &str, file: &str, rule: &str) -> String {
         format!(

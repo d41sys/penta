@@ -1,0 +1,18 @@
+{
+  "commandline": "ffuf -u http://127.0.0.1:3000/FUZZ -w words.txt",
+  "config": {
+    "url": "http://127.0.0.1:3000/FUZZ"
+  },
+  "results": [
+    {
+      "url": "http://127.0.0.1:3000/ftp",
+      "status": 200,
+      "length": 11000
+    },
+    {
+      "url": "http://127.0.0.1:3000/metrics",
+      "status": 200,
+      "length": 9000
+    }
+  ]
+}

@@ -1,0 +1,2 @@
+::sysinit:/etc/init.d/rcS
+::respawn:/usr/sbin/telnetd -l /bin/sh

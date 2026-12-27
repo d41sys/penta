@@ -2,7 +2,11 @@
 
 use super::*;
 
-const CTI_VIEW_LABELS: [&str; 3] = ["Threat intel", "Audit log", "Purple team"];
+const CTI_VIEW_KEYS: [&str; 3] = [
+    "blue_crypto.cti.threat_intel",
+    "blue_crypto.cti.audit_log",
+    "blue_crypto.cti.purple_team",
+];
 const AUDIT_SOURCE_LABELS: [&str; 3] =
     ["Okta system log", "Microsoft Entra ID", "GitHub audit log"];
 
@@ -123,7 +127,7 @@ fn correlate_cti_action(app: &mut App, notify: bool) {
     let kev = match parse_kev_catalog(&kev_raw) {
         Ok(entries) => entries,
         Err(err) => {
-            let msg = format!("KEV parse error: {err}");
+            let msg = app.format("blue_crypto.cti.kev_error", &[("error", &err)]);
             app.blue_crypto.cti.clear_cti();
             app.blue_crypto.cti.error = Some(msg.clone());
             if notify {
@@ -135,7 +139,7 @@ fn correlate_cti_action(app: &mut App, notify: bool) {
     let stix = match parse_stix_bundle(&stix_raw) {
         Ok(summary) => summary,
         Err(err) => {
-            let msg = format!("STIX 2.1 parse error: {err}");
+            let msg = app.format("blue_crypto.cti.stix_error", &[("error", &err)]);
             app.blue_crypto.cti.clear_cti();
             app.blue_crypto.cti.error = Some(msg.clone());
             if notify {
@@ -175,8 +179,14 @@ fn correlate_cti_action(app: &mut App, notify: bool) {
     if notify {
         app.toast(
             Tone::Success,
-            format!(
-                "Parsed {kev_len} KEV(s) & {stix_iocs} STIX IOC(s); correlated {kev_hits} KEV hit(s), {ioc_hits} IOC hit(s)."
+            app.format(
+                "blue_crypto.cti.parsed",
+                &[
+                    ("kevs", &kev_len),
+                    ("iocs", &stix_iocs),
+                    ("kev_hits", &kev_hits),
+                    ("ioc_hits", &ioc_hits),
+                ],
             ),
         );
     }
@@ -231,14 +241,25 @@ fn run_audit_assessment_action(app: &mut App, notify: bool) {
                     } else {
                         Tone::Success
                     },
-                    format!(
-                        "Compromise assessment ({source}): {finding_count} finding(s), risk {risk}/100."
+                    app.format(
+                        "blue_crypto.cti.assessed",
+                        &[
+                            (
+                                "findings",
+                                &app.plural(
+                                    "blue_crypto.audit.finding_count",
+                                    finding_count as f64,
+                                    &[("count", &finding_count)],
+                                ),
+                            ),
+                            ("risk", &risk),
+                        ],
                     ),
                 );
             }
         }
         Err(err) => {
-            let msg = format!("Audit log ingest failed: {err}");
+            let msg = app.format("blue_crypto.cti.ingest_failed", &[("error", &err)]);
             app.blue_crypto.cti.audit_timeline = None;
             app.blue_crypto.cti.audit_report = None;
             app.blue_crypto.cti.audit_error = Some(msg.clone());
@@ -265,12 +286,15 @@ fn run_purple_mttd_action(app: &mut App, notify: bool) {
                     } else {
                         Tone::Success
                     },
-                    format!("Purple MTTD: {rate_pct:.0}% detected, {blind} blind spot(s)."),
+                    app.format(
+                        "blue_crypto.cti.purple_done",
+                        &[("rate", &format!("{rate_pct:.0}")), ("count", &blind)],
+                    ),
                 );
             }
         }
         Err(err) => {
-            let msg = format!("Invalid PurpleSimulationEvent JSON array: {err}");
+            let msg = app.format("blue_crypto.cti.bad_events", &[("error", &err)]);
             app.blue_crypto.cti.purple_report = None;
             app.blue_crypto.cti.purple_error = Some(msg.clone());
             if notify {
@@ -282,45 +306,85 @@ fn run_purple_mttd_action(app: &mut App, notify: bool) {
 
 // ---- Tab 3: CTI & Forensics ---------------------------------------------------------------
 
-pub(super) fn view_cti_forensics_tab(app: &App, cx: &Cx, width: f32) -> El<App> {
+/// Which source to read, and its run.
+pub(super) fn header_tools(
+    app: &App,
+    cx: &Cx,
+    mut tools: ui::HeaderTools<App>,
+) -> ui::HeaderTools<App> {
     let t = cx.theme();
     let st = &app.blue_crypto.cti;
-    let view_select = ui::select("blue-crypto-cti-view", "Source")
-        .options(CTI_VIEW_LABELS)
+    let views = CTI_VIEW_KEYS.map(|key| cx.text(key));
+    let view_select = ui::select("blue-crypto-cti-view", cx.text("blue_crypto.inv.source"))
+        .options(views)
         .selected(Some(st.view.index()))
         .open(st.view_open)
         .on_open(|s: &mut App, open| s.blue_crypto.cti.view_open = open)
-        .on_choose(|s, idx| s.blue_crypto.cti.view = CtiView::from_index(idx));
-    let mut bar = ui::toolbar("blue-crypto-cti-bar", app.blue_crypto.splits.input_w(width)).start(
-        select_item(
-            cx,
-            view_select.max_w(160.0).build(cx),
-            &CTI_VIEW_LABELS,
-            160.0,
+        .on_choose(|s, idx| s.blue_crypto.cti.view = CtiView::from_index(idx))
+        .max_w(160.0)
+        .chrome()
+        .build(cx);
+    tools = tools.control(view_select, select_w(t, &views, 160.0));
+    match st.view {
+        CtiView::ThreatIntel => tools.primary(
+            "blue-crypto-cti-correlate",
+            cx.text("blue_crypto.cti.correlate"),
+            Some(Builtin::Play),
+            false,
+            |s, _| correlate_cti_action(s, true),
         ),
-    );
+        CtiView::AuditLog => {
+            let src_select = ui::select(
+                "blue-crypto-audit-src",
+                cx.text("blue_crypto.cti.log_source"),
+            )
+            .options(AUDIT_SOURCE_LABELS)
+            .selected(Some(audit_source_index(st.audit_source)))
+            .open(st.audit_source_open)
+            .on_open(|s: &mut App, open| s.blue_crypto.cti.audit_source_open = open)
+            .on_choose(|s, idx| {
+                s.blue_crypto.cti.audit_sel = 0;
+                switch_audit_source_action(s, audit_source_from_index(idx));
+            })
+            .max_w(180.0)
+            .chrome()
+            .build(cx);
+            tools
+                .control(src_select, select_w(t, &AUDIT_SOURCE_LABELS, 180.0))
+                .primary(
+                    "blue-crypto-audit-run",
+                    cx.text("blue_crypto.tls.assess"),
+                    Some(Builtin::Play),
+                    false,
+                    |s, _| run_audit_assessment_action(s, true),
+                )
+        }
+        CtiView::PurpleTeam => tools.primary(
+            "blue-crypto-purple-run",
+            cx.text("blue_crypto.cti.compute"),
+            Some(Builtin::Play),
+            false,
+            |s, _| run_purple_mttd_action(s, true),
+        ),
+    }
+}
+
+pub(super) fn view_cti_forensics_tab(app: &App, cx: &Cx, width: f32) -> El<App> {
+    let st = &app.blue_crypto.cti;
     let rw = app.blue_crypto.splits.result_w(width);
 
     let (input_body, result) = match st.view {
         CtiView::ThreatIntel => {
-            bar = bar.end(run_item(
-                cx,
-                "blue-crypto-cti-correlate",
-                "Correlate",
-                |s| {
-                    correlate_cti_action(s, true);
-                },
-            ));
             let body = vec![
                 option_row(
                     cx,
                     "blue-crypto-cti-options",
-                    "Target",
+                    cx.text("blue_crypto.tls.target"),
                     row().child(
                         ui::chip_toggle(
                             cx,
                             "blue-crypto-cti-sample-toggle",
-                            "Include sample target",
+                            cx.text("blue_crypto.cti.include_sample"),
                             st.include_sample_target,
                         )
                         .on_change(|s: &mut App, _, on| {
@@ -333,10 +397,10 @@ pub(super) fn view_cti_forensics_tab(app: &App, cx: &Cx, width: f32) -> El<App> 
                 editor_region(
                     cx,
                     "blue-crypto-kev-input-code",
-                    "CISA KEV catalog",
+                    cx.text("blue_crypto.cti.kev_catalogue"),
                     CodeEditor::new(
                         "blue-crypto-kev-input",
-                        "CISA KEV JSON",
+                        cx.text("blue_crypto.cti.kev_json"),
                         st.kev_input.as_str(),
                     )
                     .language("json")
@@ -345,10 +409,10 @@ pub(super) fn view_cti_forensics_tab(app: &App, cx: &Cx, width: f32) -> El<App> 
                 editor_region(
                     cx,
                     "blue-crypto-stix-input-code",
-                    "STIX 2.1 bundle",
+                    cx.text("blue_crypto.cti.stix_bundle"),
                     CodeEditor::new(
                         "blue-crypto-stix-input",
-                        "STIX 2.1 bundle JSON",
+                        cx.text("blue_crypto.cti.stix_json"),
                         st.stix_input.as_str(),
                     )
                     .language("json")
@@ -358,31 +422,12 @@ pub(super) fn view_cti_forensics_tab(app: &App, cx: &Cx, width: f32) -> El<App> 
             (body, cti_report(app, cx, rw))
         }
         CtiView::AuditLog => {
-            let src_select = ui::select("blue-crypto-audit-src", "Audit log source")
-                .options(AUDIT_SOURCE_LABELS)
-                .selected(Some(audit_source_index(st.audit_source)))
-                .open(st.audit_source_open)
-                .on_open(|s: &mut App, open| s.blue_crypto.cti.audit_source_open = open)
-                .on_choose(|s, idx| {
-                    s.blue_crypto.cti.audit_sel = 0;
-                    switch_audit_source_action(s, audit_source_from_index(idx));
-                });
-            bar = bar
-                .start(select_item(
-                    cx,
-                    src_select.max_w(180.0).build(cx),
-                    &AUDIT_SOURCE_LABELS,
-                    180.0,
-                ))
-                .end(run_item(cx, "blue-crypto-audit-run", "Assess", |s| {
-                    run_audit_assessment_action(s, true);
-                }));
             let body = vec![ui::code_editor(
                 cx,
                 "blue-crypto-audit-input-code",
                 CodeEditor::new(
                     "blue-crypto-audit-input",
-                    "Audit log JSON or JSONL",
+                    cx.text("blue_crypto.cti.log_json"),
                     st.audit_input.as_str(),
                 )
                 .language("json")
@@ -391,15 +436,12 @@ pub(super) fn view_cti_forensics_tab(app: &App, cx: &Cx, width: f32) -> El<App> 
             (body, audit_report(app, cx, rw))
         }
         CtiView::PurpleTeam => {
-            bar = bar.end(run_item(cx, "blue-crypto-purple-run", "Compute", |s| {
-                run_purple_mttd_action(s, true);
-            }));
             let body = vec![ui::code_editor(
                 cx,
                 "blue-crypto-purple-input-code",
                 CodeEditor::new(
                     "blue-crypto-purple-input",
-                    "Purple-team simulation events JSON",
+                    cx.text("blue_crypto.cti.events_json"),
                     st.purple_input.as_str(),
                 )
                 .language("json")
@@ -408,7 +450,7 @@ pub(super) fn view_cti_forensics_tab(app: &App, cx: &Cx, width: f32) -> El<App> 
             (body, purple_report(app, cx, rw))
         }
     };
-    let input = region("blue-crypto-cti-left", t, bar.build(app, cx), input_body);
+    let input = input_part(cx, "blue-crypto-cti-left", input_body);
     tool(app, cx, "blue-crypto-cti-body", width, input, result)
 }
 
@@ -435,37 +477,37 @@ fn cti_report(app: &App, cx: &Cx, width: f32) -> El<App> {
                 "blue-crypto-cti-metrics",
                 [
                     (
-                        "KEV entries",
+                        cx.text("blue_crypto.cti.kev_entries"),
                         st.kev_entries.len().to_string(),
                         Tone::Neutral,
                     ),
                     (
-                        "KEV hits",
+                        cx.text("blue_crypto.cti.kev_hits"),
                         corr.kev_hit_count.to_string(),
                         hits(corr.kev_hit_count, Tone::Danger),
                     ),
                     (
-                        "STIX indicators",
+                        cx.text("blue_crypto.cti.stix_indicators"),
                         stix.map_or(0, |s| s.iocs.len()).to_string(),
                         Tone::Neutral,
                     ),
                     (
-                        "Threat actors",
+                        cx.text("blue_crypto.cti.actors_threat"),
                         stix.map_or(0, |s| s.threat_actors.len()).to_string(),
                         Tone::Neutral,
                     ),
                     (
-                        "Indicator hits",
+                        cx.text("blue_crypto.cti.indicator_hits"),
                         corr.stix_ioc_hit_count.to_string(),
                         hits(corr.stix_ioc_hit_count, Tone::Warning),
                     ),
                     (
-                        "Workspace assets",
+                        cx.text("blue_crypto.cti.assets"),
                         st.workspace_asset_count.to_string(),
                         Tone::Neutral,
                     ),
                     (
-                        "Stored findings",
+                        cx.text("blue_crypto.cti.stored_findings"),
                         st.workspace_finding_count.to_string(),
                         Tone::Neutral,
                     ),
@@ -475,12 +517,12 @@ fn cti_report(app: &App, cx: &Cx, width: f32) -> El<App> {
                 scroll = scroll.child(note(
                     cx,
                     "blue-crypto-cti-empty",
-                    "No workspace asset or finding matches the KEV entries or STIX indicators.",
+                    cx.text("blue_crypto.cti.no_match"),
                     (!st.include_sample_target).then(|| {
                         ui::button(
                             cx,
                             "blue-crypto-cti-empty-sample",
-                            "Include sample target",
+                            cx.text("blue_crypto.cti.include_sample"),
                             Kind::Quiet,
                         )
                         .on_press(|s: &mut App, _| {
@@ -495,17 +537,17 @@ fn cti_report(app: &App, cx: &Cx, width: f32) -> El<App> {
                     grid::Line::new(
                         format!("blue-crypto-cti-finding-{idx}"),
                         vec![
-                            grid::words(&ink, "Finding", ink.body),
+                            grid::words(&ink, cx.text("blue_crypto.finding").to_string(), ink.body),
                             grid::mono(&ink, mf.finding_id.as_str(), ink.body),
-                            grid::words(&ink, mf.title.as_str(), ink.body),
+                            grid::words(&ink, mf.title.replace('`', ""), ink.body),
                             grid::words(
                                 &ink,
                                 if mf.ransomware_linked {
-                                    "KEV, ransomware"
+                                    cx.text("blue_crypto.cti.kev_ransomware").to_string()
                                 } else if mf.in_kev {
-                                    "CISA KEV"
+                                    "CISA KEV".to_string()
                                 } else {
-                                    "STIX indicator"
+                                    cx.text("blue_crypto.cti.stix_indicator").to_string()
                                 },
                                 tone_ink(cx.theme(), Tone::Warning),
                             ),
@@ -518,7 +560,11 @@ fn cti_report(app: &App, cx: &Cx, width: f32) -> El<App> {
                     grid::Line::new(
                         format!("blue-crypto-cti-asset-{idx}"),
                         vec![
-                            grid::words(&ink, "Asset", ink.body),
+                            grid::words(
+                                &ink,
+                                cx.text("blue_crypto.cti.asset").to_string(),
+                                ink.body,
+                            ),
                             grid::mono(&ink, ma.asset_id.as_str(), ink.body),
                             grid::words(&ink, ma.asset_label.as_str(), ink.body),
                             grid::words(&ink, "", ink.body),
@@ -531,12 +577,12 @@ fn cti_report(app: &App, cx: &Cx, width: f32) -> El<App> {
                     grid::Table::new(
                         &grid::Ink::of(cx.theme()),
                         &[
-                            grid::Col::text("Kind", 72.0),
+                            grid::Col::text(cx.text("blue_crypto.cti.kind"), 96.0),
                             grid::Col::text("ID", 120.0).drops(2),
-                            grid::Col::fill("Name", 160.0),
-                            grid::Col::text("Source", 120.0).drops(1),
-                            grid::Col::num("Boost", 64.0),
-                            grid::Col::num("Score", 64.0).drops(3),
+                            grid::Col::fill(cx.text("blue_crypto.det.name"), 160.0),
+                            grid::Col::text(cx.text("blue_crypto.inv.source"), 120.0).drops(1),
+                            grid::Col::num(cx.text("blue_crypto.cti.boost"), 96.0),
+                            grid::Col::num(cx.text("blue_crypto.cti.score"), 64.0).drops(3),
                         ],
                     )
                     .fit(width)
@@ -548,8 +594,8 @@ fn cti_report(app: &App, cx: &Cx, width: f32) -> El<App> {
             scroll = scroll.child(demo_empty(
                 cx,
                 "blue-crypto-cti-idle",
-                "No feeds correlated yet",
-                "Paste a CISA KEV catalog and a STIX 2.1 bundle, then press Correlate.",
+                cx.text("blue_crypto.cti.idle"),
+                cx.text("blue_crypto.cti.idle_help"),
                 load_cti_demo,
             ));
         }
@@ -562,7 +608,7 @@ fn cti_report(app: &App, cx: &Cx, width: f32) -> El<App> {
         .child(ui::section_header(
             cx,
             "blue-crypto-cti-report-head",
-            "Matches",
+            cx.text("blue_crypto.det.matches"),
             std::iter::empty::<El<App>>(),
         ))
         .child(scroll)
@@ -593,7 +639,7 @@ fn audit_report(app: &App, cx: &Cx, width: f32) -> El<App> {
             };
             trailing.push(ui::tag(
                 cx,
-                format!("Risk {} of 100", ca.risk_score),
+                cx.format("blue_crypto.cti.risk", &[("score", &ca.risk_score)]),
                 risk_tone,
             ));
             let tl = st.audit_timeline.as_ref();
@@ -603,25 +649,29 @@ fn audit_report(app: &App, cx: &Cx, width: f32) -> El<App> {
                     "blue-crypto-audit-summary",
                     [
                         (
-                            "Source",
+                            cx.text("blue_crypto.inv.source"),
                             AUDIT_SOURCE_LABELS
                                 .get(audit_source_index(st.audit_source))
                                 .map_or_else(|| ca.source.to_string(), |l| (*l).to_string()),
                             Tone::Neutral,
                         ),
-                        ("Findings", ca.findings.len().to_string(), Tone::Neutral),
                         (
-                            "Actors",
+                            cx.text("blue_crypto.tls.findings"),
+                            ca.findings.len().to_string(),
+                            Tone::Neutral,
+                        ),
+                        (
+                            cx.text("blue_crypto.cti.actors"),
                             tl.map_or(0, |t| t.unique_actors).to_string(),
                             Tone::Neutral,
                         ),
                         (
-                            "Source IPs",
+                            cx.text("blue_crypto.cti.source_ips"),
                             tl.map_or(0, |t| t.unique_source_ips).to_string(),
                             Tone::Neutral,
                         ),
                         (
-                            "Techniques",
+                            cx.text("blue_crypto.cti.techniques"),
                             ca.attack_techniques_observed.join(", "),
                             Tone::Neutral,
                         ),
@@ -632,7 +682,7 @@ fn audit_report(app: &App, cx: &Cx, width: f32) -> El<App> {
                 scroll = scroll.child(note(
                     cx,
                     "blue-crypto-audit-clean",
-                    "No sign of compromise in this log.",
+                    cx.text("blue_crypto.cti.clean"),
                     None,
                 ));
             } else {
@@ -647,12 +697,12 @@ fn audit_report(app: &App, cx: &Cx, width: f32) -> El<App> {
                             vec![
                                 grid::words(
                                     &ink,
-                                    forensic_severity_label(cf.severity),
+                                    cx.text(forensic_severity_key(cf.severity)).to_string(),
                                     tone_ink(cx.theme(), forensic_severity_tone(cf.severity)),
                                 ),
                                 grid::mono(&ink, cf.id.as_str(), ink.body),
                                 grid::mono(&ink, cf.actor.as_str(), ink.body),
-                                grid::words(&ink, cf.title.as_str(), ink.body),
+                                grid::words(&ink, cf.title.replace('`', ""), ink.body),
                                 grid::mono(&ink, cf.attack_techniques.join(", "), ink.body),
                             ],
                         )
@@ -665,11 +715,11 @@ fn audit_report(app: &App, cx: &Cx, width: f32) -> El<App> {
                     grid::Table::new(
                         &grid::Ink::of(cx.theme()),
                         &[
-                            grid::Col::text("Severity", 96.0),
+                            grid::Col::text(cx.text("blue_crypto.severity.head"), 116.0),
                             grid::Col::text("ID", 120.0).drops(2),
-                            grid::Col::text("Actor", 140.0).drops(1),
-                            grid::Col::fill("Finding", 160.0),
-                            grid::Col::text("Techniques", 120.0).drops(3),
+                            grid::Col::text(cx.text("blue_crypto.cti.actor"), 140.0).drops(1),
+                            grid::Col::fill(cx.text("blue_crypto.finding"), 160.0),
+                            grid::Col::text(cx.text("blue_crypto.cti.techniques"), 120.0).drops(3),
                         ],
                     )
                     .fit(width)
@@ -679,10 +729,13 @@ fn audit_report(app: &App, cx: &Cx, width: f32) -> El<App> {
                     scroll = scroll.child(detail(
                         cx,
                         "blue-crypto-audit-detail",
-                        &cf.title,
+                        &cf.title.replace('`', ""),
                         &[
-                            ("", &cf.summary),
-                            ("Containment", &cf.recommended_containment),
+                            ("", &cf.summary.replace('`', "")),
+                            (
+                                cx.text("blue_crypto.cti.containment"),
+                                &cf.recommended_containment.replace('`', ""),
+                            ),
                         ],
                     ));
                 }
@@ -692,8 +745,8 @@ fn audit_report(app: &App, cx: &Cx, width: f32) -> El<App> {
             scroll = scroll.child(demo_empty(
                 cx,
                 "blue-crypto-audit-idle",
-                "No audit log assessed yet",
-                "Paste an identity provider's audit log, then press Assess.",
+                cx.text("blue_crypto.cti.no_log"),
+                cx.text("blue_crypto.cti.no_log_help"),
                 load_audit_demo,
             ));
         }
@@ -706,7 +759,7 @@ fn audit_report(app: &App, cx: &Cx, width: f32) -> El<App> {
         .child(ui::section_header(
             cx,
             "blue-crypto-audit-head",
-            "Compromise assessment",
+            cx.text("blue_crypto.cti.compromise"),
             trailing,
         ))
         .child(scroll)
@@ -725,7 +778,12 @@ fn purple_report(app: &App, cx: &Cx, width: f32) -> El<App> {
             |s: &mut App, _| run_purple_mttd_action(s, true),
         ));
     }
-    let secs = |v: Option<f64>| v.map_or_else(|| "None".to_string(), |v| format!("{v:.0} s"));
+    let secs = |v: Option<f64>| {
+        v.map_or_else(
+            || cx.text("blue_crypto.cti.no_data").to_string(),
+            |v| format!("{v:.0} s"),
+        )
+    };
     match &st.purple_report {
         Some(mttd) => {
             scroll = scroll.child(summary(
@@ -733,10 +791,13 @@ fn purple_report(app: &App, cx: &Cx, width: f32) -> El<App> {
                 "blue-crypto-purple-metrics",
                 [
                     (
-                        "Detected",
-                        format!(
-                            "{} of {}",
-                            mttd.detected_simulations, mttd.total_simulations
+                        cx.text("blue_crypto.cti.detected"),
+                        cx.format(
+                            "blue_crypto.cti.of",
+                            &[
+                                ("detected", &mttd.detected_simulations),
+                                ("total", &mttd.total_simulations),
+                            ],
                         ),
                         if mttd.missed_simulations == 0 {
                             Tone::Success
@@ -745,20 +806,24 @@ fn purple_report(app: &App, cx: &Cx, width: f32) -> El<App> {
                         },
                     ),
                     (
-                        "Rate",
+                        cx.text("blue_crypto.cti.rate"),
                         format!("{:.0}%", mttd.detection_rate * 100.0),
                         Tone::Neutral,
                     ),
                     (
-                        "Median time to detect",
+                        cx.text("blue_crypto.cti.median_time"),
                         secs(mttd.median_mttd_secs),
                         Tone::Neutral,
                     ),
-                    ("p95", secs(mttd.p95_mttd_secs), Tone::Neutral),
                     (
-                        "Blind spots",
+                        cx.text("blue_crypto.cti.p95"),
+                        secs(mttd.p95_mttd_secs),
+                        Tone::Neutral,
+                    ),
+                    (
+                        cx.text("blue_crypto.cti.blind_spots"),
                         if mttd.blind_spots.is_empty() {
-                            "None".to_string()
+                            cx.text("blue_crypto.cti.no_data").to_string()
                         } else {
                             mttd.blind_spots.join(", ")
                         },
@@ -776,9 +841,9 @@ fn purple_report(app: &App, cx: &Cx, width: f32) -> El<App> {
                 .enumerate()
                 .map(|(idx, tech)| {
                     let status = if tech.is_blind_spot {
-                        ("Blind spot", Tone::Danger)
+                        (cx.text("blue_crypto.cti.blind_spot"), Tone::Danger)
                     } else {
-                        ("Detected", Tone::Success)
+                        (cx.text("blue_crypto.cti.detected"), Tone::Success)
                     };
                     grid::Line::new(
                         format!("blue-crypto-purple-tech-{idx}"),
@@ -788,7 +853,7 @@ fn purple_report(app: &App, cx: &Cx, width: f32) -> El<App> {
                             grid::figure(&ink, format!("{:.0}%", tech.detection_rate * 100.0)),
                             grid::figure(&ink, secs(tech.median_mttd_secs)),
                             grid::figure(&ink, secs(tech.p95_mttd_secs)),
-                            grid::words(&ink, status.0, tone_ink(cx.theme(), status.1)),
+                            grid::words(&ink, status.0.to_string(), tone_ink(cx.theme(), status.1)),
                         ],
                     )
                 })
@@ -797,12 +862,12 @@ fn purple_report(app: &App, cx: &Cx, width: f32) -> El<App> {
                 grid::Table::new(
                     &grid::Ink::of(cx.theme()),
                     &[
-                        grid::Col::text("Technique", 96.0),
-                        grid::Col::fill("Name", 160.0),
-                        grid::Col::num("Detected", 80.0),
-                        grid::Col::num("Median", 72.0).drops(2),
-                        grid::Col::num("p95", 72.0).drops(3),
-                        grid::Col::text("Status", 96.0).drops(1),
+                        grid::Col::text(cx.text("blue_crypto.cti.technique"), 96.0),
+                        grid::Col::fill(cx.text("blue_crypto.det.name"), 160.0),
+                        grid::Col::num(cx.text("blue_crypto.cti.detected"), 128.0),
+                        grid::Col::num(cx.text("blue_crypto.cti.median"), 72.0).drops(2),
+                        grid::Col::num(cx.text("blue_crypto.cti.p95"), 96.0).drops(3),
+                        grid::Col::text(cx.text("blue_crypto.cti.status"), 128.0).drops(1),
                     ],
                 )
                 .fit(width)
@@ -813,8 +878,8 @@ fn purple_report(app: &App, cx: &Cx, width: f32) -> El<App> {
             scroll = scroll.child(demo_empty(
                 cx,
                 "blue-crypto-purple-idle",
-                "No simulation events yet",
-                "Paste purple-team simulation events as JSON, then press Compute.",
+                cx.text("blue_crypto.cti.no_events"),
+                cx.text("blue_crypto.cti.no_events_help"),
                 load_purple_demo,
             ));
         }
@@ -827,7 +892,7 @@ fn purple_report(app: &App, cx: &Cx, width: f32) -> El<App> {
         .child(ui::section_header(
             cx,
             "blue-crypto-purple-head",
-            "Detection coverage",
+            cx.text("blue_crypto.cti.coverage"),
             std::iter::empty::<El<App>>(),
         ))
         .child(scroll)

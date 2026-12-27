@@ -168,7 +168,7 @@ pub fn check_evidence(
     }
 }
 
-fn bare_host(host: &str) -> String {
+pub(crate) fn bare_host(host: &str) -> String {
     let host = host.trim().to_ascii_lowercase();
     match host.rsplit_once(':') {
         Some((h, port)) if port.bytes().all(|b| b.is_ascii_digit()) && !h.contains(':') => {
@@ -282,6 +282,7 @@ mod tests {
 
     fn traffic() -> TrafficRecord {
         TrafficRecord {
+            request_body_missing: false,
             id: 0,
             timestamp_ms: 1,
             method: "GET".to_string(),

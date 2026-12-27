@@ -1,0 +1,27 @@
+{
+  "title": "Lab KEV excerpt",
+  "vulnerabilities": [
+    {
+      "cveID": "CVE-2021-44228",
+      "vendorProject": "Apache",
+      "product": "Log4j2",
+      "vulnerabilityName": "Log4j2 remote code execution",
+      "dateAdded": "2026-01-05",
+      "dueDate": "2026-01-26",
+      "knownRansomwareCampaignUse": "Known",
+      "shortDescription": "Synthetic lab entry.",
+      "requiredAction": "Upgrade."
+    },
+    {
+      "cveID": "CVE-2019-10744",
+      "vendorProject": "Lodash",
+      "product": "lodash",
+      "vulnerabilityName": "Prototype pollution",
+      "dateAdded": "2026-01-05",
+      "dueDate": "2026-01-26",
+      "knownRansomwareCampaignUse": "Unknown",
+      "shortDescription": "Synthetic lab entry.",
+      "requiredAction": "Upgrade."
+    }
+  ]
+}

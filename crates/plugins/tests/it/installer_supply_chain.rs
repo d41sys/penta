@@ -20,6 +20,20 @@ use plugins::{EphemeralPluginDir, sha256_hex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
+/// No trusted keys and unsigned content allowed: these tests are about the archive checks.
+fn unsigned(sha256: &str) -> plugins::ExpectedArtifact<'_> {
+    static NO_KEYS: std::sync::LazyLock<plugins::TrustRoots> =
+        std::sync::LazyLock::new(plugins::TrustRoots::default);
+    plugins::ExpectedArtifact {
+        sha256,
+        signature: None,
+        check: plugins::ProvenanceCheck {
+            trust: &NO_KEYS,
+            unsigned: plugins::Unsigned::Allow,
+        },
+    }
+}
+
 fn build_valid_tar_gz(
     entry_path: &str,
     payload: &[u8],
@@ -123,7 +137,7 @@ async fn production_install_from_url_blocks_loopback_before_connecting()
     let dest = EphemeralPluginDir::create(&std::env::temp_dir(), "inst-prod-loopback")?;
     let res = install_artifact_from_url(
         &format!("http://{addr}/tool.tar.gz"),
-        "0000000000000000000000000000000000000000000000000000000000000000",
+        unsigned("0000000000000000000000000000000000000000000000000000000000000000"),
         dest.path(),
         "tool",
     )
@@ -170,7 +184,7 @@ async fn loopback_redirect_to_imds_or_http_or_private_ip_fails_closed_without_fo
         let dest = EphemeralPluginDir::create(&std::env::temp_dir(), "inst-redir-ssrf")?;
         let res = install_artifact_from_url_with_policy(
             &format!("http://{addr}/start.tar.gz"),
-            "0000000000000000000000000000000000000000000000000000000000000000",
+            unsigned("0000000000000000000000000000000000000000000000000000000000000000"),
             dest.path(),
             "tool",
             ArtifactDownloadPolicy::allowing_loopback(),
@@ -215,7 +229,7 @@ async fn loopback_redirect_chain_exceeding_five_hops_and_self_loop_fail_closed()
     let dest = EphemeralPluginDir::create(&std::env::temp_dir(), "inst-redir-hops")?;
     let res = install_artifact_from_url_with_policy(
         &format!("http://{addr}/hop/0"),
-        "0000000000000000000000000000000000000000000000000000000000000000",
+        unsigned("0000000000000000000000000000000000000000000000000000000000000000"),
         dest.path(),
         "tool",
         ArtifactDownloadPolicy::allowing_loopback(),
@@ -246,7 +260,7 @@ async fn loopback_redirect_chain_exceeding_five_hops_and_self_loop_fail_closed()
     let loop_dest = EphemeralPluginDir::create(&std::env::temp_dir(), "inst-redir-selfloop")?;
     let loop_res = install_artifact_from_url_with_policy(
         &format!("http://{loop_addr}/loop"),
-        "0000000000000000000000000000000000000000000000000000000000000000",
+        unsigned("0000000000000000000000000000000000000000000000000000000000000000"),
         loop_dest.path(),
         "tool",
         ArtifactDownloadPolicy::allowing_loopback(),
@@ -294,7 +308,7 @@ async fn loopback_valid_relative_redirect_downloads_verifies_and_extracts_signed
     let dest = EphemeralPluginDir::create(&std::env::temp_dir(), "inst-redir-valid")?;
     let installed = install_artifact_from_url_with_policy(
         &format!("http://{addr}/latest"),
-        &digest,
+        unsigned(&digest),
         dest.path(),
         "mock-tool",
         ArtifactDownloadPolicy::allowing_loopback(),
@@ -331,7 +345,7 @@ fn install_artifact_bytes_blocks_entrypoint_escape_and_symlinks_across_tar_zip_a
                 install_artifact_bytes(
                     "tool.tar.gz",
                     &tar_bytes,
-                    &tar_sha,
+                    unsigned(&tar_sha),
                     dest_tar.path(),
                     bad_entrypoint
                 ),
@@ -346,7 +360,7 @@ fn install_artifact_bytes_blocks_entrypoint_escape_and_symlinks_across_tar_zip_a
                 install_artifact_bytes(
                     "tool.zip",
                     &zip_bytes,
-                    &zip_sha,
+                    unsigned(&zip_sha),
                     dest_zip.path(),
                     bad_entrypoint
                 ),
@@ -361,7 +375,7 @@ fn install_artifact_bytes_blocks_entrypoint_escape_and_symlinks_across_tar_zip_a
                 install_artifact_bytes(
                     "tool-bin",
                     payload,
-                    &raw_sha,
+                    unsigned(&raw_sha),
                     dest_raw.path(),
                     bad_entrypoint
                 ),
@@ -389,7 +403,7 @@ fn install_artifact_bytes_blocks_entrypoint_escape_and_symlinks_across_tar_zip_a
         install_artifact_bytes(
             "tool.tar.gz",
             &tar_symlink_bytes,
-            &tar_symlink_sha,
+            unsigned(&tar_symlink_sha),
             dest_tar_sym.path(),
             "mock-tool"
         ),
@@ -414,7 +428,7 @@ fn install_artifact_bytes_blocks_entrypoint_escape_and_symlinks_across_tar_zip_a
         install_artifact_bytes(
             "tool.zip",
             &zip_symlink_bytes,
-            &zip_symlink_sha,
+            unsigned(&zip_symlink_sha),
             dest_zip_sym.path(),
             "mock-tool"
         ),
@@ -432,7 +446,7 @@ fn install_artifact_bytes_blocks_entrypoint_escape_and_symlinks_across_tar_zip_a
             install_artifact_bytes(
                 "tool.tar.gz",
                 &other_tar,
-                &other_sha,
+                unsigned(&other_sha),
                 dest_pre_sym.path(),
                 "mock-tool"
             ),
@@ -446,7 +460,7 @@ fn install_artifact_bytes_blocks_entrypoint_escape_and_symlinks_across_tar_zip_a
             install_artifact_bytes(
                 "tool.tar.gz",
                 &other_tar,
-                &other_sha,
+                unsigned(&other_sha),
                 dest_dir_sym.path(),
                 "sh"
             ),
@@ -484,7 +498,8 @@ fn install_artifact_bytes_extracts_archives_with_query_strings_and_fragments()
         ),
     ] {
         let dest = EphemeralPluginDir::create(&std::env::temp_dir(), "inst-query-ext")?;
-        let installed = install_artifact_bytes(source, bytes, sha, dest.path(), "mock-tool")?;
+        let installed =
+            install_artifact_bytes(source, bytes, unsigned(sha), dest.path(), "mock-tool")?;
         let canonical_dest = fs::canonicalize(dest.path())?;
         assert!(
             installed.entrypoint_path.starts_with(&canonical_dest),

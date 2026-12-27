@@ -235,3 +235,297 @@ proptest! {
         );
     }
 }
+
+/// What a person's browser may reach outside the scope through the proxy.
+mod authorized_browsing {
+    use policy::{
+        AssetInterceptAction, AssetInterceptRule, AssetMatchKind, DnsPinError, PinnedResolver,
+        ScopePolicy,
+    };
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn operator(deny: &[&str], lab: bool) -> ScopePolicy {
+        ScopePolicy::new(
+            vec!["in-scope.test".to_string()],
+            deny.iter().map(ToString::to_string).collect(),
+            lab,
+        )
+        .for_operator()
+    }
+
+    #[tokio::test]
+    async fn a_public_address_outside_the_scope_is_allowed() -> TestResult {
+        let pinned = PinnedResolver::from_system()?
+            .resolve_for_authorized_browsing(&operator(&[], false), &[], "93.184.216.34", 443)
+            .await?;
+        assert_eq!(pinned, vec!["93.184.216.34:443".parse()?]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn internal_addresses_are_refused_even_for_the_operator() -> TestResult {
+        let resolver = PinnedResolver::from_system()?;
+        for host in [
+            "127.0.0.1",
+            "localhost",
+            "[::1]",
+            "169.254.169.254",
+            "10.0.0.1",
+            "192.168.1.1",
+            "100.100.100.200",
+            "fd00:ec2::254",
+            "::ffff:127.0.0.1",
+        ] {
+            let got = resolver
+                .resolve_for_authorized_browsing(&operator(&[], false), &[], host, 80)
+                .await;
+            assert!(
+                matches!(got, Err(DnsPinError::ForbiddenIp { .. })),
+                "{host}: {got:?}"
+            );
+        }
+        // The loopback lab opens loopback only.
+        let lab = operator(&[], true);
+        assert!(
+            resolver
+                .resolve_for_authorized_browsing(&lab, &[], "127.0.0.1", 80)
+                .await
+                .is_ok()
+        );
+        assert!(
+            resolver
+                .resolve_for_authorized_browsing(&lab, &[], "169.254.169.254", 80)
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_denylist_and_asset_rules_apply_to_names_and_addresses() -> TestResult {
+        let resolver = PinnedResolver::from_system()?;
+        let rule = |kind, pattern: &str, action| AssetInterceptRule {
+            id: "r".to_string(),
+            name: "no-touch".to_string(),
+            enabled: true,
+            match_kind: kind,
+            pattern: pattern.to_string(),
+            action,
+        };
+        // Denied by name, by resolved address, and as a metadata name that is never resolved.
+        for (policy, host) in [
+            (operator(&["blocked.test"], false), "blocked.test"),
+            (operator(&["93.184.216.34"], false), "93.184.216.34"),
+            (operator(&["127.0.0.1"], true), "localhost"),
+            (operator(&[], false), "metadata.google.internal"),
+        ] {
+            let got = resolver
+                .resolve_for_authorized_browsing(&policy, &[], host, 80)
+                .await;
+            assert!(
+                matches!(got, Err(DnsPinError::ScopeDenied { .. })),
+                "{host}: {got:?}"
+            );
+        }
+        for (rules, host) in [
+            (
+                [rule(
+                    AssetMatchKind::Host,
+                    "blocked.test",
+                    AssetInterceptAction::Block,
+                )],
+                "blocked.test",
+            ),
+            (
+                [rule(
+                    AssetMatchKind::Cidr,
+                    "93.184.216.0/24",
+                    AssetInterceptAction::Ask,
+                )],
+                "93.184.216.34",
+            ),
+        ] {
+            let got = resolver
+                .resolve_for_authorized_browsing(&operator(&[], false), &rules, host, 80)
+                .await;
+            let reason = got.err().ok_or("allowed")?.to_string();
+            assert!(reason.contains("no-touch"), "{host}: {reason}");
+        }
+        Ok(())
+    }
+
+    /// `93.184.216.34` spelled as IPv4-mapped, NAT64, 6to4, IPv4-compatible and
+    /// IPv4-translated IPv6.
+    const EMBEDDED: [&str; 6] = [
+        "[::ffff:93.184.216.34]",
+        "[::ffff:5db8:d822]",
+        "[64:ff9b::5db8:d822]",
+        "[2002:5db8:d822::1]",
+        "[::5db8:d822]",
+        "[::ffff:0:5db8:d822]",
+    ];
+
+    fn assert_denied<T: std::fmt::Debug>(host: &str, got: &Result<T, DnsPinError>) {
+        assert!(
+            matches!(got, Err(DnsPinError::ScopeDenied { .. })),
+            "{host}: {got:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_denied_ipv4_address_is_denied_in_every_ipv6_spelling() -> TestResult {
+        let resolver = PinnedResolver::from_system()?;
+        for rule in [
+            "93.184.216.34",
+            "93.184.216.34:80",
+            "[::ffff:93.184.216.34]",
+        ] {
+            for host in EMBEDDED {
+                let browsing = operator(&[rule], false);
+                assert_denied(
+                    host,
+                    &resolver
+                        .resolve_for_authorized_browsing(&browsing, &[], host, 80)
+                        .await,
+                );
+                assert!(browsing.denies(&format!("{host}:80")), "{rule} {host}");
+                let automation =
+                    ScopePolicy::new(vec![host.to_string()], vec![rule.to_string()], false);
+                assert_denied(
+                    host,
+                    &resolver
+                        .resolve_and_pin(&automation, host, 80, policy::ActionRisk::Passive)
+                        .await,
+                );
+                assert_denied(
+                    host,
+                    &resolver.resolve_and_pin_proxy(&automation, host, 80).await,
+                );
+            }
+        }
+        // A rule for one port leaves the others open.
+        assert!(!operator(&["93.184.216.34:443"], false).denies("[::ffff:93.184.216.34]:80"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_name_resolving_to_a_denied_address_is_refused() -> TestResult {
+        let resolver = PinnedResolver::from_system()?;
+        let policy = ScopePolicy::new(
+            vec!["localhost".to_string()],
+            vec!["127.0.0.1".to_string()],
+            true,
+        );
+        assert_denied(
+            "target",
+            &resolver
+                .resolve_and_pin(&policy, "localhost", 80, policy::ActionRisk::Passive)
+                .await,
+        );
+        assert_denied(
+            "proxy",
+            &resolver
+                .resolve_and_pin_proxy(&policy, "localhost", 80)
+                .await,
+        );
+        assert_denied(
+            "client proxy",
+            &resolver
+                .resolve_and_pin_client_proxy(&policy, "localhost", 80)
+                .await,
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_saved_proxy_may_be_private_or_loopback_but_never_metadata_or_link_local()
+    -> TestResult {
+        let resolver = PinnedResolver::from_system()?;
+        // No loopback lab switch.
+        let policy = ScopePolicy::new(vec!["example.com".to_string()], vec![], false);
+        for host in [
+            "127.0.0.1",
+            "[::1]",
+            "localhost",
+            "10.1.2.3",
+            "192.168.0.8",
+            "172.16.4.4",
+            "100.64.0.9",
+            "[fd12:3456::1]",
+            "[::ffff:10.0.0.1]",
+        ] {
+            let got = resolver.resolve_and_pin_proxy(&policy, host, 3128).await;
+            assert!(got.is_ok(), "{host}: {got:?}");
+        }
+        for host in [
+            "169.254.169.254",
+            "[::ffff:169.254.169.254]",
+            "[64:ff9b::a9fe:a9fe]",
+            "[2002:a9fe:a9fe::1]",
+            "[fe80::1]",
+            "[fd00:ec2::254]",
+            "[fd20:ce::254]",
+            "[fd00:c1::a9fe:a9fe]",
+            "100.100.100.200",
+            "metadata.google.internal",
+            "0.0.0.0",
+            "[::]",
+            "224.0.0.1",
+            "[ff02::1]",
+            "255.255.255.255",
+        ] {
+            let got = resolver.resolve_and_pin_proxy(&policy, host, 3128).await;
+            assert!(
+                matches!(
+                    got,
+                    Err(DnsPinError::ScopeDenied { .. } | DnsPinError::ForbiddenIp { .. })
+                ),
+                "{host}: {got:?}"
+            );
+        }
+        let denying = ScopePolicy::new(vec![], vec!["10.1.2.3".to_string()], false);
+        assert_denied(
+            "denylisted proxy",
+            &resolver
+                .resolve_and_pin_proxy(&denying, "10.1.2.3", 3128)
+                .await,
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn address_asset_rules_apply_to_every_ipv6_spelling() -> TestResult {
+        let resolver = PinnedResolver::from_system()?;
+        for (kind, pattern) in [
+            (AssetMatchKind::Ip, "93.184.216.34"),
+            (AssetMatchKind::Cidr, "93.184.216.0/24"),
+            (AssetMatchKind::Host, "93.184.216.34"),
+            // A rule written for the IPv6 range itself still applies.
+            (AssetMatchKind::Cidr, "64:ff9b::/96"),
+        ] {
+            let rules = [AssetInterceptRule {
+                id: "r".to_string(),
+                name: "no-touch".to_string(),
+                enabled: true,
+                match_kind: kind,
+                pattern: pattern.to_string(),
+                action: AssetInterceptAction::Block,
+            }];
+            let hosts: &[&str] = if pattern.contains("ff9b") {
+                &["[64:ff9b::5db8:d822]"]
+            } else {
+                &EMBEDDED
+            };
+            for host in hosts {
+                assert_denied(
+                    host,
+                    &resolver
+                        .resolve_for_authorized_browsing(&operator(&[], false), &rules, host, 80)
+                        .await,
+                );
+            }
+        }
+        Ok(())
+    }
+}

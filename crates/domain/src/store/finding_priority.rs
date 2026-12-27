@@ -4,6 +4,7 @@
 //! A finding stores only its base vector; score and severity are computed on read. The catalogs
 //! keep the time they were fetched so a reader can tell a stale one from a fresh one.
 
+use super::tries::{TryActor, finding_stand, follow_finding};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
@@ -63,6 +64,8 @@ pub struct ProvenFinding<'a> {
     pub triage: &'a FindingTriageRecord,
     pub evidence: &'a [FindingEvidenceRecord],
     pub replay: Option<&'a PocReplayRecord>,
+    /// The check a retest of this finding runs, saved with it or not at all.
+    pub retest_check: Option<&'a str>,
 }
 
 /// When a catalog was last fetched and whether it is past `max_age_ms`.
@@ -118,6 +121,7 @@ impl WorkspaceStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let before = finding_stand(&tx, &f.id)?;
         tx.execute(
             "INSERT INTO findings
                 (id, title, severity, vuln_class, status, asset_id, traffic_id, summary, poc_script, created_at_ms)
@@ -173,7 +177,15 @@ impl WorkspaceStore {
                 ],
             )?;
         }
+        if let Some(spec) = p.retest_check {
+            super::retest::put_retest_check(&tx, &f.id, spec, p.triage.updated_at_ms)?;
+        }
+        follow_finding(&tx, &f.id, &TryActor::Proof, before)?;
         tx.commit()?;
+        drop(conn);
+        if let Some(spec) = p.retest_check {
+            self.record_retest_check(&f.id, spec)?;
+        }
         Ok(())
     }
 

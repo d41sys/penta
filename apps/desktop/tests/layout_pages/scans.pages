@@ -160,3 +160,24 @@ tick 100
 settle
 scroll-to-end scans-wizard-scroll
 settle
+== incomplete
+press scans-wizard-kind
+tick 100
+settle
+press scans-wizard-kind:list:1
+focus scans-wizard-name:input
+key a cmd
+type Shop audit
+focus scans-wizard-seeds:area
+key a cmd
+type http://127.0.0.1:{free1}/shop/cart?id=1&page=2&sort=price&csrf_token=9f2c&utm_source=mail
+press scans-wizard-start
+tick 3000
+settle
+press scans-refresh
+tick 500
+settle
+tick 8000
+press scans-detail-tabs:0
+tick 200
+settle

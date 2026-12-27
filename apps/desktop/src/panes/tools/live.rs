@@ -134,7 +134,7 @@ fn run_in_terminal_puts_exactly_the_previewed_command_at_the_prompt() {
     };
     assert_eq!(
         preview,
-        "httpx -silent -json -title -tech-detect -status-code -u 'a b;id'"
+        "httpx -silent -json -title -tech-detect -status-code -disable-update-check -no-fallback-scheme -u 'a b;id'"
     );
     step(
         &mut rt,

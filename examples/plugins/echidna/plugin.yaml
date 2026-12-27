@@ -29,8 +29,17 @@ runtime:
   network: none
   filesystem: workspace_ro
   container:
-    image: ghcr.io/penta-plugins/echidna@sha256:1981ff6a158a1f4e0a31fb10a73290fd5bb22167c39d8c250688e5fded8c982a
+    # Official Trail of Bits image (tag v2.2.5, amd64 only); digest is the index of that tag.
+    # Starts in /tmp (HOME=/tmp): Echidna writes crytic-export into its working directory and the root filesystem is read-only.
+    image: ghcr.io/crytic/echidna/echidna@sha256:d9598b5d3f1d61fd78c517a7cf102a16c42d35a63bdd77fadccb94fc13cb42ee
     entrypoint: ["echidna"]
+    workdir: /tmp
+
+env:
+  HOME:
+    from: literal
+    value: /tmp
+    description: solc-select keeps its state under the home directory; the root filesystem is read-only.
 
 actions:
   - name: fuzz_properties
@@ -47,9 +56,15 @@ actions:
       - "/tmp/echidna-corpus"
       - "--format"
       - "json"
+      - "--crytic-args"
+      - "--solc {{solc_path}}"
       - "--"
       - "{{contract_path}}"
     params:
+      solc_path:
+        type: string
+        required: true
+        scope_checked: false
       test_limit:
         type: string
         required: true
@@ -76,9 +91,15 @@ actions:
       - "/tmp/echidna-corpus"
       - "--format"
       - "json"
+      - "--crytic-args"
+      - "--solc {{solc_path}}"
       - "--"
       - "{{contract_path}}"
     params:
+      solc_path:
+        type: string
+        required: true
+        scope_checked: false
       config_path:
         type: string
         required: true

@@ -41,11 +41,7 @@ async fn proxied_http_https_and_replay_keep_their_provenance() -> Result<(), Box
         serve_origin(acceptor.accept(stream).await?).await
     });
 
-    let dir = std::env::temp_dir().join(format!(
-        "penta-traffic-provenance-{}-{}",
-        std::process::id(),
-        https_addr.port()
-    ));
+    let dir = tempfile::tempdir()?;
     let policy = ScopePolicy::new(
         vec![http_addr.to_string(), https_addr.to_string()],
         vec![],
@@ -60,7 +56,7 @@ async fn proxied_http_https_and_replay_keep_their_provenance() -> Result<(), Box
         },
         policy.clone(),
         store.clone(),
-        BlobStore::open(dir.join("blobs"))?,
+        BlobStore::open(dir.path().join("blobs"))?,
         EventBus::new(),
         "traffic-provenance-proxy",
         ProxyStartOptions::default(),
@@ -123,6 +119,5 @@ async fn proxied_http_https_and_replay_keep_their_provenance() -> Result<(), Box
     http_server.await??;
     https_server.await??;
     proxy.shutdown();
-    std::fs::remove_dir_all(dir)?;
     Ok(())
 }

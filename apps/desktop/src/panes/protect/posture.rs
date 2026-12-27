@@ -9,12 +9,12 @@ pub enum PostureStatus {
 }
 
 impl PostureStatus {
-    fn label(self) -> &'static str {
+    fn key(self) -> &'static str {
         match self {
-            Self::Pass => "Pass",
-            Self::Warn => "Warn",
-            Self::Fail => "Fail",
-            Self::NotAssessed => "Not assessed",
+            Self::Pass => "protect.posture.pass",
+            Self::Warn => "protect.posture.warn",
+            Self::Fail => "protect.posture.fail",
+            Self::NotAssessed => "protect.posture.na",
         }
     }
 
@@ -41,9 +41,10 @@ pub enum PostureFilter {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PostureCheck {
     pub id: String,
-    pub area: String,
-    pub control: String,
-    pub guidance: String,
+    /// Catalog keys for the area, the control and what to do about it.
+    pub area: &'static str,
+    pub control: &'static str,
+    pub guidance: &'static str,
     pub status: PostureStatus,
 }
 
@@ -61,72 +62,72 @@ pub fn default_posture_checklist() -> Vec<PostureCheck> {
     vec![
         PostureCheck {
             id: "id-mfa".to_string(),
-            area: "Identity & MFA".to_string(),
-            control: "Phishing-resistant MFA enforced for admin & operator accounts".to_string(),
-            guidance: "Require FIDO2/WebAuthn or hardware MFA on all privileged roles; disallow SMS fallback.".to_string(),
+            area: "protect.posture.area.identity",
+            control: "protect.posture.mfa.control",
+            guidance: "protect.posture.mfa.guidance",
             status: PostureStatus::Pass,
         },
         PostureCheck {
             id: "id-auth-middleware".to_string(),
-            area: "Identity & MFA".to_string(),
-            control: "Centralized fail-closed authentication & object-level authorization".to_string(),
-            guidance: "Verify every API handler enforces principal ownership checks and rejects alg=none JWTs.".to_string(),
+            area: "protect.posture.area.identity",
+            control: "protect.posture.auth.control",
+            guidance: "protect.posture.auth.guidance",
             status: PostureStatus::Warn,
         },
         PostureCheck {
             id: "id-session-ttl".to_string(),
-            area: "Identity & MFA".to_string(),
-            control: "Short-lived access tokens and HttpOnly/Secure/SameSite cookies".to_string(),
-            guidance: "Cap access tokens <= 15m with refresh token rotation and revocation lists.".to_string(),
+            area: "protect.posture.area.identity",
+            control: "protect.posture.session.control",
+            guidance: "protect.posture.session.guidance",
             status: PostureStatus::Pass,
         },
         PostureCheck {
             id: "exp-admin-iso".to_string(),
-            area: "Public Exposure".to_string(),
-            control: "Administrative panels isolated from the public internet".to_string(),
-            guidance: "Place admin consoles, Swagger UI, and metrics endpoints behind zero-trust/VPN.".to_string(),
+            area: "protect.posture.area.exposure",
+            control: "protect.posture.admin.control",
+            guidance: "protect.posture.admin.guidance",
             status: PostureStatus::Fail,
         },
         PostureCheck {
             id: "exp-tls-headers".to_string(),
-            area: "Public Exposure".to_string(),
-            control: "TLS 1.3 + HSTS preload, strict CSP, and CORS allowlists".to_string(),
-            guidance: "Disable TLS 1.0/1.1, avoid wildcard CORS with credentials, and enforce nonce CSP.".to_string(),
+            area: "protect.posture.area.exposure",
+            control: "protect.posture.tls.control",
+            guidance: "protect.posture.tls.guidance",
             status: PostureStatus::Pass,
         },
         PostureCheck {
             id: "exp-api-inventory".to_string(),
-            area: "Public Exposure".to_string(),
-            control: "Complete API inventory with rate limits and shadow-endpoint pruning".to_string(),
-            guidance: "Audit routes against OpenAPI specs and enforce per-principal rate limits.".to_string(),
+            area: "protect.posture.area.exposure",
+            control: "protect.posture.inventory.control",
+            guidance: "protect.posture.inventory.guidance",
             status: PostureStatus::NotAssessed,
         },
         PostureCheck {
             id: "db-tls-priv".to_string(),
-            area: "Database Hardening".to_string(),
-            control: "Database requires TLS (verify-full) and least-privilege app roles".to_string(),
-            guidance: "Disallow superuser/owner credentials in application pools; disable public DB ingress.".to_string(),
+            area: "protect.posture.area.database",
+            control: "protect.posture.dbtls.control",
+            guidance: "protect.posture.dbtls.guidance",
             status: PostureStatus::Pass,
         },
         PostureCheck {
             id: "db-rls-backup".to_string(),
-            area: "Database Hardening".to_string(),
-            control: "Row-Level Security / tenant isolation and encrypted backups".to_string(),
-            guidance: "Enforce tenant isolation policies and verify backup encryption keys are KMS-managed.".to_string(),
+            area: "protect.posture.area.database",
+            control: "protect.posture.rls.control",
+            guidance: "protect.posture.rls.guidance",
             status: PostureStatus::Warn,
         },
         PostureCheck {
             id: "sec-no-hardcoded".to_string(),
-            area: "Secrets Hygiene".to_string(),
-            control: "Zero hardcoded secrets in repositories, CI logs, or container images".to_string(),
-            guidance: "Enforce pre-commit and CI secret scanning with mandatory export redaction gates.".to_string(),
+            area: "protect.posture.area.secrets",
+            control: "protect.posture.hardcoded.control",
+            guidance: "protect.posture.hardcoded.guidance",
             status: PostureStatus::Pass,
         },
         PostureCheck {
             id: "sec-vault-rotation".to_string(),
-            area: "Secrets Hygiene".to_string(),
-            control: "Encrypted vault with dynamic short-lived leases and rotation policy".to_string(),
-            guidance: "Broker agent/service credentials through dynamic leases and rotate static keys <= 90 days.".to_string(),
+            area: "protect.posture.area.secrets",
+            control: "protect.posture.rotation.control",
+            guidance: "protect.posture.rotation.guidance",
             status: PostureStatus::Warn,
         },
     ]
@@ -174,6 +175,7 @@ pub(super) fn posture_keep(filter: PostureFilter, status: PostureStatus) -> bool
 
 /// One choice of a filter: outlined, filled while it is the chosen one (the shape of the
 /// History filter's chips).
+/// A filter's chip inside its header panel.
 pub(super) fn filter_chip(
     cx: &Cx,
     key: &str,
@@ -188,93 +190,82 @@ pub(super) fn filter_chip(
         .build(cx)
 }
 
-/// How wide a [`filter_chip`] with `label` needs to be.
-pub(super) fn filter_chip_w(cx: &Cx, label: &str) -> f32 {
-    let tk = Tokens::of(cx.theme());
-    ui::text_w(tk.text.body.size, label) + 2.0 * tk.block + tk.gap
+/// The score, and the one filter by status.
+pub(super) fn header_tools(
+    app: &App,
+    cx: &Cx,
+    tools: ui::HeaderTools<App>,
+) -> ui::HeaderTools<App> {
+    let st = &app.protect;
+    let summary = compute_posture_score(&st.posture_checks);
+    let score = if summary.assessed == 0 {
+        cx.text("protect.posture.no_score").to_string()
+    } else {
+        cx.format("protect.posture.score", &[("score", &summary.score_pct)])
+    };
+    let panel = (st.open == Some(OpenMenu::PostureFilter)).then(|| {
+        let chips = [
+            (
+                "protect-posture-all",
+                cx.format("protect.posture.all_n", &[("count", &summary.total)]),
+                PostureFilter::All,
+            ),
+            (
+                "protect-posture-pass",
+                cx.format("protect.posture.pass_n", &[("count", &summary.pass)]),
+                PostureFilter::Pass,
+            ),
+            (
+                "protect-posture-warn",
+                cx.format("protect.posture.warn_n", &[("count", &summary.warn)]),
+                PostureFilter::Warn,
+            ),
+            (
+                "protect-posture-fail",
+                cx.format("protect.posture.fail_n", &[("count", &summary.fail)]),
+                PostureFilter::Fail,
+            ),
+            (
+                "protect-posture-na",
+                cx.format(
+                    "protect.posture.na_n",
+                    &[("count", &(summary.total - summary.assessed))],
+                ),
+                PostureFilter::NotAssessed,
+            ),
+        ]
+        .into_iter()
+        .map(|(key, words, filter)| {
+            filter_chip(cx, key, &words, st.posture_filter == filter, move |s| {
+                s.protect.posture_filter = filter
+            })
+        });
+        let tk = Tokens::of(cx.theme());
+        ui::popover_panel(
+            "protect-posture-filter-panel",
+            "protect-posture-filter",
+            cx.text("ui.filter"),
+        )
+        .width(320.0)
+        .child(weft::wrap_row().w_full().gap(tk.gap).children(chips))
+        .on_reset(st.posture_filter != PostureFilter::All, |s: &mut App, _| {
+            s.protect.posture_filter = PostureFilter::All
+        })
+        .on_close(|s: &mut App, _| s.protect.open = None)
+        .build(cx)
+    });
+    tools.count(score).filter(
+        "protect-posture-filter",
+        usize::from(st.posture_filter != PostureFilter::All),
+        |s, open| s.protect.open = open.then_some(OpenMenu::PostureFilter),
+        panel,
+    )
 }
 
-pub(super) fn view_posture(app: &App, cx: &Cx, size: Size, pane_w: f32) -> El<App> {
+pub(super) fn view_posture(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let st = &app.protect;
-    let ink = grid::Ink::under_strip(t, ui::Surface::Island);
-    let summary = compute_posture_score(&st.posture_checks);
-
-    let chip = |key: &str, words: String, filter: PostureFilter, priority: u8| {
-        let w = filter_chip_w(cx, &words);
-        let on = st.posture_filter == filter;
-        let item = Item::new(
-            filter_chip(cx, key, &words, on, move |s| {
-                s.protect.posture_filter = filter
-            }),
-            w,
-        );
-        if on || priority == 0 {
-            item
-        } else {
-            item.fold(
-                priority,
-                MenuOption::new(words)
-                    .on_press(move |s: &mut App, _| s.protect.posture_filter = filter),
-            )
-        }
-    };
-    let score = if summary.assessed == 0 {
-        "No score yet".to_string()
-    } else {
-        format!("Score {}%", summary.score_pct)
-    };
-    let score_w = ui::text_w(tk.text.label.size, &score);
-    let bar = ui::toolbar("protect-posture-toolbar", pane_w)
-        .start(chip(
-            "protect-posture-all",
-            format!("All {}", summary.total),
-            PostureFilter::All,
-            0,
-        ))
-        .start(chip(
-            "protect-posture-pass",
-            format!("Pass {}", summary.pass),
-            PostureFilter::Pass,
-            4,
-        ))
-        .start(chip(
-            "protect-posture-warn",
-            format!("Warn {}", summary.warn),
-            PostureFilter::Warn,
-            3,
-        ))
-        .start(chip(
-            "protect-posture-fail",
-            format!("Fail {}", summary.fail),
-            PostureFilter::Fail,
-            2,
-        ))
-        .start(chip(
-            "protect-posture-na",
-            format!("Not assessed {}", summary.total - summary.assessed),
-            PostureFilter::NotAssessed,
-            1,
-        ))
-        .end(Item::new(ui::text::label(t, score.clone()), score_w).fold_info(5, score))
-        .build(app, cx);
-
-    let split = ui::split(
-        "protect-posture-split",
-        "Drag to resize",
-        &st.splits.get("protect-posture-split"),
-        app.body_span(cx, Pane::Protect),
-    )
-    .axis(ui::Axis::Vertical)
-    .initial(0.6);
-    let table_w = split.layout().first.0;
-    let cols = [
-        Col::text("Area", if size == Size::Compact { 120.0 } else { 180.0 }).drops(1),
-        Col::fill("Control", 160.0),
-        Col::text("Status", 120.0),
-    ];
-    let table = grid::Table::new(&ink, &cols).fit(table_w);
     let chosen = st
         .posture_checks
         .get(st.posture_selected)
@@ -285,123 +276,116 @@ pub(super) fn view_posture(app: &App, cx: &Cx, size: Size, pane_w: f32) -> El<Ap
                 .iter()
                 .position(|c| posture_keep(st.posture_filter, c.status))
         });
+    let Some((idx, chk)) = chosen.and_then(|i| st.posture_checks.get(i).map(|c| (i, c))) else {
+        return ui::empty_state(
+            cx,
+            "protect-posture-empty",
+            cx.text("protect.posture.empty.title"),
+            Some(cx.text("protect.posture.empty.body")),
+            Some(
+                ui::button(
+                    cx,
+                    "protect-posture-show-all",
+                    cx.text("protect.posture.show_all"),
+                    Kind::Quiet,
+                )
+                .on_press(|s: &mut App, _| s.protect.posture_filter = PostureFilter::All)
+                .build(cx),
+            ),
+        )
+        .grow(1.0)
+        .h(0.0);
+    };
 
-    let rows: Vec<El<App>> = st
+    let split = ui::master_detail(
+        "protect-posture-split",
+        cx.text("protect.drag_resize"),
+        &st.splits.get("protect-posture-split"),
+        app.body_box(cx, Pane::Protect),
+    );
+    let rows = st
         .posture_checks
         .iter()
         .enumerate()
-        .filter(|(_, chk)| posture_keep(st.posture_filter, chk.status))
-        .map(|(idx, chk)| {
-            table
-                .row(
-                    chosen == Some(idx),
-                    [
-                        Some(grid::words(&ink, chk.area.as_str(), ink.muted)),
-                        Some(grid::words(&ink, chk.control.as_str(), ink.strong)),
-                        Some(grid::words(
-                            &ink,
-                            chk.status.label(),
-                            ui::tool::tone_ink(t, chk.status.tone()),
-                        )),
-                    ],
+        .filter(|(_, c)| posture_keep(st.posture_filter, c.status))
+        .map(|(i, c)| {
+            ui::rail_row(format!("protect-posture-row-{}", c.id), cx.text(c.control))
+                .detail(cx.text(c.area))
+                .trail(
+                    ui::text::label(t, cx.text(c.status.key()))
+                        .color(ui::tool::tone_ink(t, c.status.tone()))
+                        .shrink(0.0),
                 )
-                .key(format!("protect-posture-row-{}", chk.id))
-                .label(chk.control.clone())
-                .cursor(Cursor::Pointer)
-                .on_press(move |s: &mut App| s.protect.posture_selected = idx)
-        })
-        .collect();
-    let list = if rows.is_empty() {
-        ui::empty_state(
-            cx,
-            "protect-posture-empty",
-            "No checks match this filter",
-            Some("Show all checks to review every control."),
-            Some(
-                ui::button(cx, "protect-posture-show-all", "Show all", Kind::Quiet)
-                    .on_press(|s: &mut App, _| s.protect.posture_filter = PostureFilter::All)
-                    .build(cx),
-            ),
-        )
-    } else {
-        table.body(
+                .selected(i == idx)
+                .on_press(move |s: &mut App, _| s.protect.posture_selected = i)
+        });
+    let list = col()
+        .key("protect-posture-list")
+        .w_full()
+        .h_full()
+        .child(ui::rail_list(
             cx,
             "protect-posture-table",
-            "protect-posture-scroll",
+            cx.text("protect.posture.checks"),
             rows,
+        ));
+
+    let statuses = [
+        PostureStatus::Pass,
+        PostureStatus::Warn,
+        PostureStatus::Fail,
+        PostureStatus::NotAssessed,
+    ];
+    let at = statuses.iter().position(|s| *s == chk.status);
+    let editor = col()
+        .key("protect-posture-editor")
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
+        .fade_scroll_y(cx, "protect-posture-editor-scroll", ui::Surface::Island)
+        .align(weft::Align::Center)
+        .pad_xy(tk.inset, tk.inset)
+        .child(form::group(
+            cx,
+            "protect-posture-status-row",
+            cx.text(chk.area),
             None,
-        )
-    };
-    let list_part = ui::part("protect-posture-list")
-        .bar(table.strip(t, "protect-posture-list-strip"))
-        .body([list])
-        .build(t);
-
-    let editor = chosen
-        .and_then(|i| st.posture_checks.get(i).map(|c| (i, c)))
-        .map(|(idx, chk)| {
-            let statuses = [
-                PostureStatus::Pass,
-                PostureStatus::Warn,
-                PostureStatus::Fail,
-                PostureStatus::NotAssessed,
-            ];
-            let at = statuses.iter().position(|s| *s == chk.status);
-            col()
-                .key("protect-posture-editor")
-                .w_full()
-                .grow(1.0)
-                .h(0.0)
-                .fade_scroll_y(cx, "protect-posture-editor-scroll", ui::Surface::Island)
-                .pad_xy(tk.inset, tk.block)
-                .gap(tk.gap)
-                .child(ui::text::title(t, chk.control.as_str()).tooltip(chk.control.clone()))
-                .child(ui::text::body(t, chk.guidance.as_str()).color(t.colors.text_muted))
-                .child(form::rows(
+            [
+                ui::text::body(t, cx.text(chk.control)).min_w(0.0),
+                ui::text::body(t, cx.text(chk.guidance))
+                    .color(t.colors.text_muted)
+                    .min_w(0.0),
+                form::field(
                     cx,
-                    "protect-posture-editor-rows",
-                    [form::row(
-                        cx,
-                        "protect-posture-status-row",
-                        size,
-                        "Status",
-                        chk.area.as_str(),
-                        ui::segmented(
-                            "protect-posture-status",
-                            "Check status",
-                            statuses.iter().map(|s| s.label()),
-                        )
-                        .selected(at)
-                        .on_select(move |s: &mut App, _, i| {
-                            if let (Some(item), Some(next)) =
-                                (s.protect.posture_checks.get_mut(idx), statuses.get(i))
-                            {
-                                item.status = *next;
-                            }
-                        })
-                        .build(cx),
-                    )],
-                ))
-        });
+                    "protect-posture-status-field",
+                    cx.text("ui.status"),
+                    ui::segmented(
+                        "protect-posture-status",
+                        cx.text("protect.posture.check_status"),
+                        statuses.iter().map(|s| cx.text(s.key())),
+                    )
+                    .selected(at)
+                    .on_select(move |s: &mut App, _, i| {
+                        if let (Some(item), Some(next)) =
+                            (s.protect.posture_checks.get_mut(idx), statuses.get(i))
+                        {
+                            item.status = *next;
+                        }
+                    })
+                    .build(cx),
+                ),
+            ],
+        ));
     let detail = ui::part("protect-posture-detail")
-        .title("Check")
-        .body([editor.unwrap_or_else(|| {
-            ui::empty_state(
-                cx,
-                "protect-posture-none",
-                "No check chosen",
-                Some("Choose a control to set its status."),
-                None,
-            )
-        })])
+        .title(cx.text("protect.posture.check"))
+        .body([editor])
         .build(t);
 
-    col().w_full().grow(1.0).h(0.0).child(bar).child(
-        split
-            .build(cx, list_part, detail, |s| {
-                s.protect.splits.at("protect-posture-split")
-            })
-            .grow(1.0)
-            .h(0.0),
-    )
+    split
+        .build(cx, list, detail.grow(1.0).h(0.0), |s| {
+            s.protect.splits.at("protect-posture-split")
+        })
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
 }

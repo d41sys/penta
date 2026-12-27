@@ -8,6 +8,7 @@ use super::EnrichedFinding;
 use super::pdf::{capitalised, utc_minute};
 use crate::store::{
     CoverageEntryRecord, FindingLane, TestedSystem, finding_is_open, finding_is_resolved,
+    given_by_words,
 };
 
 /// What the attestation report is built from. `findings` must already be redacted.
@@ -146,7 +147,7 @@ pub fn export_attestation_markdown(input: &AttestationInput<'_>) -> String {
     };
     let _ = writeln!(
         out,
-        "- Findings: {} recorded; {} exploited, {} candidate, {} refuted.",
+        "- Findings: {} recorded; {} exploited, {} candidate, {} not exploitable.",
         input.findings.len(),
         lane_count(FindingLane::Exploited),
         lane_count(FindingLane::Candidate),
@@ -164,7 +165,7 @@ pub fn export_attestation_markdown(input: &AttestationInput<'_>) -> String {
         return out;
     }
     out.push_str(
-        "| ID | Title | Severity | Lane | Proof of concept | Fix verification | State |\n\
+        "| ID | Title | Severity | State | Proof of concept | Fix verification | Outcome |\n\
          |---|---|---|---|---|---|---|\n",
     );
     for item in input.findings {
@@ -187,8 +188,10 @@ pub fn export_attestation_markdown(input: &AttestationInput<'_>) -> String {
             .map_or_else(
                 || "Not retested".to_string(),
                 |r| {
+                    let by = given_by_words(&r.given_by)
+                        .map_or_else(String::new, |by| format!(", {by}"));
                     format!(
-                        "{} on {}",
+                        "{} on {}{by}",
                         capitalised(&r.verdict),
                         utc_minute(r.timestamp_ms)
                     )
@@ -203,7 +206,7 @@ pub fn export_attestation_markdown(input: &AttestationInput<'_>) -> String {
         } else if finding_is_resolved(&f.status, triage) {
             "Closed"
         } else {
-            "Refuted"
+            FindingLane::Refuted.label()
         };
         let _ = writeln!(
             out,
@@ -234,6 +237,7 @@ mod tests {
     #[test]
     fn attestation_lists_systems_window_methodology_and_fix_status() {
         let finding = EnrichedFinding {
+            screenshots: Vec::new(),
             finding: FindingRecord {
                 id: "F-1".to_string(),
                 title: "IDOR | invoices".to_string(),
@@ -257,6 +261,7 @@ mod tests {
                 status_code: Some(403),
                 summary: "now 403".to_string(),
                 evidence_blob_hash: None,
+                given_by: String::new(),
             }],
         };
         let systems = [TestedSystem {
@@ -282,7 +287,7 @@ mod tests {
             utc_minute(1_699_999_000_000),
             utc_minute(1_700_000_900_000)
         )));
-        assert!(md.contains("1 exploited, 0 candidate, 0 refuted"));
+        assert!(md.contains("1 exploited, 0 candidate, 0 not exploitable"));
         assert!(md.contains("IDOR \\| invoices"));
         assert!(md.contains("PoC and 1 exchange"));
         assert!(md.contains(&format!("Fixed on {}", utc_minute(1_700_000_900_000))));
@@ -302,7 +307,7 @@ mod tests {
             lanes: &lanes,
             generated_at_ms: 1_700_001_000_000,
         });
-        assert!(md.contains("| Refuted |") && !md.contains("| Open |"));
+        assert!(md.contains("| Not exploitable |") && !md.contains("| Open |"));
     }
 
     #[test]

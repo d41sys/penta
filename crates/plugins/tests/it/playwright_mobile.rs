@@ -170,6 +170,31 @@ fn playwright_plugin_actions_enforce_scope_passive_lock_and_tier2_hardening()
     Ok(())
 }
 
+/// A proxy on loopback cannot be named as a phone's Wi-Fi proxy: the steps do not say so.
+#[test]
+fn mobile_wizard_offers_no_wifi_route_to_a_loopback_proxy() -> Result<(), Box<dyn std::error::Error>>
+{
+    let wizard = generate_mobile_intercept_wizard(&MobileWizardConfig {
+        workspace_name: "local".to_string(),
+        proxy: ProxyEndpoint::loopback(8788)?,
+        ca: WorkspaceCaSummary::from_pem(TEST_EPHEMERAL_CA_PEM)?,
+        playwright_user_data_dir: PathBuf::from("/tmp/penta-pw-local"),
+        playwright_target_url: None,
+        playwright_headless: false,
+    })?;
+    let android = wizard.android.steps.join("\n");
+    assert!(!android.contains("Wi-Fi proxy"), "{android}");
+    assert!(
+        android.contains("adb reverse tcp:8788 tcp:8788"),
+        "{android}"
+    );
+    let ios = wizard.ios.steps.join("\n");
+    assert!(!ios.contains("Configure Proxy -> Manual"), "{ios}");
+    assert!(ios.contains("this computer only"), "{ios}");
+    assert!(ios.contains("Certificate Trust Settings"), "{ios}");
+    Ok(())
+}
+
 #[test]
 fn mobile_wizard_matches_openssl_spki_pin_and_generates_android_ios_and_playwright_configs()
 -> Result<(), Box<dyn std::error::Error>> {

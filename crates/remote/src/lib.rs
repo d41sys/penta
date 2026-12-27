@@ -271,14 +271,17 @@ pub async fn exec_remote_ssh(
     }
 
     let args = build_hardened_ssh_args(&validated, known_hosts_path, remote_argv)?;
-    let mut child = Command::new("ssh")
+    let mut command = Command::new("ssh");
+    command
         .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
+        .stderr(Stdio::piped());
+    policy::stop::own_group(&mut command);
+    let mut child = command
         .spawn()
         .map_err(|e| RemoteError::Transport(e.to_string()))?;
+    let mut watch = policy::stop::watch_group(child.id(), policy::stop::WorkKind::Remote);
 
     let stdout_pipe = child
         .stdout
@@ -306,9 +309,14 @@ pub async fn exec_remote_ssh(
         })
     };
 
-    tokio::time::timeout(DEFAULT_REMOTE_TIMEOUT, run)
+    let output = tokio::time::timeout(DEFAULT_REMOTE_TIMEOUT, run)
         .await
-        .map_err(|_| RemoteError::TimedOut(DEFAULT_REMOTE_TIMEOUT.as_secs()))?
+        .map_err(|_| RemoteError::TimedOut(DEFAULT_REMOTE_TIMEOUT.as_secs()))??;
+    watch.end();
+    if watch.is_stopped() {
+        return Err(RemoteError::Transport(policy::stop::Stopped.to_string()));
+    }
+    Ok(output)
 }
 
 #[cfg(test)]

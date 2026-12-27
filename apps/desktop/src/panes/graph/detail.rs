@@ -9,10 +9,10 @@ use weft::{Align, Builtin, Cursor, Cx, Edges, El, col, memo, row};
 
 use super::actions::{self, send_to_repeater};
 use super::model::{
-    ASSET_GROUPS, EXPLORATION_GROUPS, GraphTab, asset_group, asset_kind_label, exploration_group,
-    exploration_status_label,
+    ASSET_GROUPS, EXPLORATION_GROUPS, GraphTab, asset_group, asset_kind_key, exploration_group,
+    exploration_status_key,
 };
-use super::{asset_message, marker};
+use super::{asset_message, drawn_count, marker};
 use crate::App;
 use ui::{self, FadeScroll, Parts, Surface, Tokens, grid, space, text as role};
 
@@ -41,12 +41,17 @@ pub fn side(app: &App, cx: &Cx) -> El<App> {
 }
 
 fn close_button(cx: &Cx) -> El<App> {
-    ui::icon_button(cx, "graph-detail-close", "Close", Builtin::Close)
-        .on_press(|app: &mut App, act| {
-            actions::close_side(app, act);
-        })
-        .build(cx)
-        .tooltip("Close (Escape)")
+    ui::icon_button(
+        cx,
+        "graph-detail-close",
+        cx.text("ui.close"),
+        Builtin::Close,
+    )
+    .on_press(|app: &mut App, act| {
+        actions::close_side(app, act);
+    })
+    .build(cx)
+    .tooltip(cx.text("graph.detail.close_tip"))
 }
 
 /// A page of the part: a column that scrolls. The head sits on the inset; its sections are
@@ -132,7 +137,7 @@ fn node(app: &App, cx: &Cx, id: &str) -> El<App> {
     }
     .unwrap_or_else(|| {
         (
-            role::body(t, "This node is no longer in the graph.").color(t.colors.text_muted),
+            role::body(t, cx.text("graph.detail.gone")).color(t.colors.text_muted),
             Vec::new(),
             Vec::new(),
         )
@@ -140,7 +145,7 @@ fn node(app: &App, cx: &Cx, id: &str) -> El<App> {
     let mut strip_actions = actions;
     strip_actions.push(close_button(cx));
     ui::part("graph-detail")
-        .title("Node")
+        .title(cx.text("graph.detail.node"))
         .actions(strip_actions)
         .body([page(cx, "graph-detail-scroll", head, sections)])
         .build(t)
@@ -164,18 +169,27 @@ fn asset(app: &App, cx: &Cx, id: &str) -> Option<NodePage> {
                 .w_full()
                 .gap(space::SM)
                 .align(Align::Center)
-                .child(role::label(t, asset_kind_label(node.kind)).shrink(0.0))
-                .child(
-                    role::data_muted(t, node.id.clone())
-                        .tooltip(node.id.clone())
-                        .min_w(0.0),
-                ),
+                .child(role::label(t, cx.text(asset_kind_key(node.kind))).shrink(0.0))
+                .children({
+                    // The id's own kind prefix says nothing the label beside it does not.
+                    let id = node.id.strip_prefix("origin:").unwrap_or(&node.id);
+                    (id != node.label).then(|| {
+                        role::data_muted(t, id.to_string())
+                            .tooltip(node.id.clone())
+                            .min_w(0.0)
+                    })
+                }),
         );
     let actions = asset_message(app, &node.id)
         .map(|m| {
-            ui::icon_button(cx, "graph-send-repeater", "Send to Repeater", Builtin::Send)
-                .on_press(move |app: &mut App, act| send_to_repeater(app, act, &m))
-                .build(cx)
+            ui::icon_button(
+                cx,
+                "graph-send-repeater",
+                cx.text("graph.send_repeater"),
+                Builtin::Send,
+            )
+            .on_press(move |app: &mut App, act| send_to_repeater(app, act, &m))
+            .build(cx)
         })
         .into_iter()
         .collect();
@@ -183,7 +197,7 @@ fn asset(app: &App, cx: &Cx, id: &str) -> Option<NodePage> {
     let metadata = section(
         cx,
         "graph-asset-metadata",
-        "Metadata",
+        cx.text("graph.detail.metadata"),
         None,
         held(
             cx,
@@ -216,29 +230,29 @@ fn exploration(app: &App, cx: &Cx, id: &str) -> Option<NodePage> {
             row()
                 .gap(space::SM)
                 .align(Align::Center)
-                .child(role::label(t, group.name))
+                .child(role::label(t, cx.text(group.key)))
                 .child(ui::tag(
                     cx,
-                    exploration_status_label(node.status),
+                    cx.text(exploration_status_key(node.status)),
                     Tone::Neutral,
                 )),
         );
     let facts = section(
         cx,
         "graph-exp-facts",
-        "Details",
+        cx.text("graph.detail.details"),
         None,
         on_inset(
             cx,
             "graph-exp-facts-rows",
             vec![
-                ui::form::fact(t, "Node ID", node.id.clone()),
+                ui::form::fact(t, cx.text("graph.detail.node_id"), node.id.clone()),
                 ui::form::fact(
                     t,
-                    "Asset",
+                    cx.text("graph.detail.asset"),
                     node.asset_anchor
                         .clone()
-                        .unwrap_or_else(|| "None".to_string()),
+                        .unwrap_or_else(|| cx.text("ui.none").to_string()),
                 ),
             ],
         ),
@@ -311,9 +325,16 @@ fn connections(
                 .hover_fill(ui::color::hover(t))
                 .on_press(move |app: &mut App| actions::choose_node(app, pick.clone()))
                 .child(
-                    role::label(t, if out { "To" } else { "From" })
-                        .w(40.0)
-                        .shrink(0.0),
+                    role::label(
+                        t,
+                        cx.text(if out {
+                            "graph.link.to"
+                        } else {
+                            "graph.link.from"
+                        }),
+                    )
+                    .w(40.0)
+                    .shrink(0.0),
                 )
                 .child(
                     role::data(t, name.clone())
@@ -321,24 +342,45 @@ fn connections(
                         .min_w(0.0)
                         .grow(1.0),
                 )
-                .child(role::data_muted(t, e.relation.clone()).shrink(0.0)),
+                .child(
+                    role::label(
+                        t,
+                        if e.relation.trim().is_empty() {
+                            cx.text("graph.link.linked").to_string()
+                        } else {
+                            super::scene::relation_label(&e.relation)
+                        },
+                    )
+                    .color(t.colors.text_muted)
+                    .shrink(0.0),
+                ),
         );
     }
     let inset = |el: El<App>| el.pad_xy(tk.inset, space::SM);
     if rows.is_empty() {
         rows.push(inset(
-            role::label(t, "No connections.").color(t.colors.text_muted),
+            role::label(t, cx.text("graph.link.none")).color(t.colors.text_muted),
         ));
     } else if total > rows.len() {
         rows.push(inset(
-            role::caption(t, format!("and {} more", total - rows.len())).color(t.colors.text_muted),
+            role::caption(
+                t,
+                cx.format("graph.link.more", &[("count", &(total - rows.len()))]),
+            )
+            .color(t.colors.text_muted),
         ));
     }
-    let count = (total > 0).then(|| ui::count_label(total, "connection", "connections"));
+    let count = (total > 0).then(|| {
+        cx.plural(
+            "graph.count.connections",
+            total as f64,
+            &[("count", &total)],
+        )
+    });
     section(
         cx,
         key,
-        "Connections",
+        cx.text("graph.link.title"),
         count.as_deref(),
         col().w_full().pad_xy(0.0, space::XS).children(rows),
     )
@@ -349,7 +391,9 @@ fn connections(
 fn list(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let Some(scene) = app.graph.scene() else {
-        return ui::part("graph-detail").title("Nodes").build(t);
+        return ui::part("graph-detail")
+            .title(cx.text("graph.list.title"))
+            .build(t);
     };
     let groups: &'static [super::model::Group] = if app.graph.tab == GraphTab::AssetGraph {
         &ASSET_GROUPS
@@ -359,20 +403,23 @@ fn list(app: &App, cx: &Cx) -> El<App> {
     let shown = scene.layout.nodes.len().min(NODE_LIST_MAX);
     let ink = grid::Ink::under_strip(t, ui::Surface::Island);
     let cols = [
-        grid::Col::text("Kind", 124.0),
-        grid::Col::fill("Name", 160.0),
+        grid::Col::text(cx.text("ui.kind"), 124.0),
+        grid::Col::fill(cx.text("ui.name"), 160.0),
     ];
     let table = grid::Table::new(&ink, &cols);
     let mut h = std::hash::DefaultHasher::new();
-    (scene.id, cx.is_dark()).hash(&mut h);
+    (scene.id, cx.is_dark(), cx.language()).hash(&mut h);
     let theme = t.clone();
     let rows = {
         let scene = std::rc::Rc::clone(&scene);
+        let kind_head = cx.text("ui.kind").to_string();
+        let name_head = cx.text("ui.name").to_string();
+        let group_names: Vec<String> = groups.iter().map(|g| cx.text(g.key).to_string()).collect();
         memo("graph-node-rows", h.finish(), move || {
             let ink = grid::Ink::of(&theme);
             let cols = [
-                grid::Col::text("Kind", 124.0),
-                grid::Col::fill("Name", 160.0),
+                grid::Col::text(&kind_head, 124.0),
+                grid::Col::fill(&name_head, 160.0),
             ];
             let table = grid::Table::new(&ink, &cols);
             col().w_full().children(
@@ -383,7 +430,8 @@ fn list(app: &App, cx: &Cx) -> El<App> {
                     .take(NODE_LIST_MAX)
                     .enumerate()
                     .map(|(i, n)| {
-                        let group = groups[n.group.min(groups.len() - 1)];
+                        let at = n.group.min(groups.len() - 1);
+                        let group = groups[at];
                         let id = n.id.clone();
                         let kind = row()
                             .w(0.0)
@@ -391,7 +439,7 @@ fn list(app: &App, cx: &Cx) -> El<App> {
                             .gap(space::SM)
                             .align(Align::Center)
                             .child(marker(&theme, &group))
-                            .child(grid::words(&ink, group.name, ink.muted));
+                            .child(grid::words(&ink, group_names[at].clone(), ink.muted));
                         table
                             .row(
                                 false,
@@ -409,17 +457,14 @@ fn list(app: &App, cx: &Cx) -> El<App> {
             )
         })
     };
-    let note = (scene.layout.nodes.len() > shown).then(|| {
-        format!(
-            "{shown} of {} nodes. Search or filter to narrow the list.",
-            scene.layout.nodes.len()
-        )
-    });
-    let count = ui::count_label(scene.layout.nodes.len(), "node", "nodes");
+    let total = scene.layout.nodes.len();
+    let note = (total > shown)
+        .then(|| cx.format("graph.list.cut", &[("shown", &shown), ("total", &total)]));
+    let count = drawn_count(cx.strings(), total, total, "graph.count.nodes");
     let bar = ui::part::title_strip(
         t,
         "graph-detail-strip",
-        Some("Nodes"),
+        Some(cx.text("graph.list.title")),
         Some(&count),
         None,
         [close_button(cx)],

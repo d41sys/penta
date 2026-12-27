@@ -9,8 +9,8 @@ use weft::{Align, Builtin, Cx, El, col, row};
 
 use crate::App;
 use crate::shell::keymap::{
-    BindingSource, GROUP, KeySequence, KeyTopic, KeybindOverride, KeyboardPrefs, KeymapPreset,
-    OptionAsAlt, ResolvedKeymap, SecureKeyboardMode,
+    BindingSource, GROUP, KeyScope, KeySequence, KeyTopic, KeybindOverride, KeyboardPrefs,
+    KeymapPreset, OptionAsAlt, ResolvedKeymap, SecureKeyboardMode,
 };
 use settings_ui::page::{self, Group, Named, Row, footer, status_text};
 use ui::{self, Kind, Size, Tokens, space, text};
@@ -99,7 +99,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                 label: cx.text("settings.keyboard.keymap_preset"),
                 help: cx.text("settings.keyboard.layer_another_keyboard_convention_ov"),
             },
-            &KeymapPreset::ALL.map(|pr| (pr, pr.label())),
+            &KeymapPreset::ALL.map(|pr| (pr, super::word(cx, pr.label()))),
             p.preset,
             |s: &mut App, _, v| s.scope.keyboard.prefs.preset = v,
         ),
@@ -129,7 +129,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                 label: cx.text("settings.keyboard.option_as_alt"),
                 help: cx.text("settings.keyboard.which_option_keys_send_meta"),
             },
-            &OptionAsAlt::ALL.map(|o| (o, o.label())),
+            &OptionAsAlt::ALL.map(|o| (o, super::word(cx, o.label()))),
             p.option_as_alt,
             |s: &mut App, _, v| s.scope.keyboard.prefs.option_as_alt = v,
         ),
@@ -169,7 +169,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                 label: cx.text("settings.keyboard.secure_keyboard_entry"),
                 help: cx.text("settings.keyboard.prevent_other_apps_from_observing"),
             },
-            &SecureKeyboardMode::ALL.map(|m| (m, m.label())),
+            &SecureKeyboardMode::ALL.map(|m| (m, super::word(cx, m.label()))),
             p.secure_keyboard_entry,
             |s: &mut App, _, v| s.scope.keyboard.prefs.secure_keyboard_entry = v,
         ),
@@ -314,11 +314,11 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                 Row::stacked(
                     cx,
                     &format!("settings-shortcut-{}", cmd_id),
-                    &binding.label,
+                    super::word(cx, &binding.label),
                     cx.format(
                         "settings.keyboard.scope_default_2",
                         &[
-                            ("label", &(binding.scope.label())),
+                            ("label", &super::word(cx, binding.scope.label())),
                             ("default_chord", &binding.default_chord),
                         ],
                     ),
@@ -400,11 +400,15 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                     cx,
                     size,
                     &format!("settings-shortcut-{}", cmd_id),
-                    &binding.label,
-                    cx.format(
-                        "settings.keyboard.scope",
-                        &[("label", &(binding.scope.label()))],
-                    ),
+                    super::word(cx, &binding.label),
+                    // Only a scope that is not the window's own is worth saying.
+                    match binding.scope {
+                        KeyScope::Global => String::new(),
+                        scope => cx.format(
+                            "settings.keyboard.scope",
+                            &[("label", &super::word(cx, scope.label()))],
+                        ),
+                    },
                     trailing,
                 )
                 .also(&chord_text)
@@ -414,11 +418,12 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             rows.push(control);
         }
         if !rows.is_empty() {
-            let mut group = Group::new(topic.label(), rows);
+            let mut group = Group::new(super::word(cx, topic.label()), rows);
             if topic == KeyTopic::WindowAndPalette && !resolved.conflicts.is_empty() {
-                group = group.notes([cx.format(
-                    "settings.keyboard.shortcut_conflict_s_detected_across_2",
-                    &[("len", &(resolved.conflicts.len()))],
+                group = group.notes([cx.plural(
+                    "settings.keyboard.conflicts",
+                    resolved.conflicts.len() as f64,
+                    &[("count", &(resolved.conflicts.len()))],
                 )]);
             }
             out.push(group);

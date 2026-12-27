@@ -950,12 +950,63 @@ fn a_request_outside_the_workspace_is_answered_with_a_refusal_and_noted() {
     assert!(reply.contains("\"optionId\":\"r\""), "{reply}");
     let app = &run.whitebox.unwrap().apps[0];
     assert!(
-        app.stop
-            .contains("1 request(s) outside the folder were denied"),
+        app.stop.contains("1 permission request(s) were denied"),
         "{}",
         app.stop
     );
     assert_eq!(app.score.matches, 1);
+}
+
+#[test]
+fn an_allowed_call_with_no_one_time_allow_is_noted_as_denied() {
+    let dir = tempfile::tempdir().unwrap();
+    fixture_corpus(dir.path());
+    let note = tempfile::tempdir().unwrap();
+    let note_file = note.path().join("session-new.json");
+    let ask = r#"      printf '{"jsonrpc":"2.0","id":900,"method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"kind":"read","rawInput":{"path":"app/x.py"}},"options":[{"optionId":"a","name":"Always","kind":"allow_always"}]}}\n'
+      read -r reply
+      printf '%s\n' "$reply" > "$NOTE_FILE.reply"
+"#;
+    let script = FAKE_ACP_AGENT.replace(
+        "    *'\"method\":\"session/prompt\"'*)\n",
+        &format!("    *'\"method\":\"session/prompt\"'*)\n{ask}"),
+    );
+    assert_ne!(script, FAKE_ACP_AGENT);
+    let agent = AcpWhiteboxAgent {
+        command: policy::ShellLaunch {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), script],
+        },
+        env: [("NOTE_FILE".to_string(), note_file.display().to_string())].into(),
+        search_path: Some("/usr/bin:/bin".into()),
+        model: None,
+        mcp_servers: Vec::new(),
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let run = rt
+        .block_on(run_whitebox(
+            dir.path(),
+            &WhiteboxOptions {
+                apps: vec!["artvault".into()],
+                timeout: Duration::from_secs(20),
+            },
+            &agent,
+            &AtomicBool::new(false),
+            run_config(),
+            &|_| {},
+        ))
+        .unwrap();
+    let reply = std::fs::read_to_string(note.path().join("session-new.json.reply")).unwrap();
+    assert!(reply.contains("cancelled"), "{reply}");
+    let app = &run.whitebox.unwrap().apps[0];
+    assert!(
+        app.stop.contains("1 permission request(s) were denied"),
+        "{}",
+        app.stop
+    );
 }
 
 #[test]

@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 
 use plugins::{DomainSuiteMeta, PluginRegistry, RegistryEntry};
 use policy::ActionRisk;
-use weft::kit::{MenuOption, Tone};
-use weft::{Act, Align, Builtin, Cursor, Cx, El, TextAlign, col, row};
+use weft::kit::Tone;
+use weft::{Act, Align, Builtin, Cx, El, TextAlign, col, el, row, wrap_row};
 use workflow::{
     CbomReadinessReport, CryptoAssetFinding, QuantumPosture, SuiteId, WorkflowMode,
     WorkflowNodeKind, WorkflowSpec, analyze_cbom_text, builtin_workflows,
@@ -22,14 +22,21 @@ use workflow::{
 use crate::App;
 use crate::panes::Pane;
 use ui::tool::tone_ink;
-use ui::{self, FadeScroll, Item, Kind, Size, Tokens, form, grid, space};
+use ui::{self, FadeScroll, Kind, Size, Tokens, form, space};
 
 const DEFAULT_CBOM_INPUT: &str = "ssl_ecdh_curve X25519MLKEM768;\n\
 legacy_cert RSA-2048;\n\
 legacy_hash MD5;\n\
 cipher AES-256-GCM;";
 
-const TAB_LABELS: [&str; 4] = ["Workflows", "Domain suites", "Regression bench", "PQC CBOM"];
+/// The source a report names when none is typed.
+const PASTED: &str = "Pasted text";
+
+/// The registry source named when no registry file is found.
+const BUILTIN_SOURCE: &str = "built-in fallback";
+
+/// The path named for a tool that ships inside Penta.
+const BUILTIN_TOOL: &str = "Built-in (Tier 0)";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WorkflowsTab {
@@ -65,18 +72,96 @@ pub struct DryRunStagePreview {
     pub order: usize,
     pub node_id: String,
     pub title: String,
-    pub kind_label: &'static str,
     pub risk: ActionRisk,
-    pub status_label: &'static str,
-    pub note: String,
+    pub status: StageStatus,
+}
+
+/// What a dry run says about a stage, with what its note needs. Words are made at draw time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StageStatus {
+    Blocked,
+    Approval,
+    ExceedsRisk(ActionRisk),
+    Ready(Vec<String>),
+}
+
+impl StageStatus {
+    fn key(&self) -> &'static str {
+        match self {
+            Self::Blocked => "workflows.stage.blocked",
+            Self::Approval => "workflows.stage.approval",
+            Self::ExceedsRisk(_) => "workflows.stage.exceeds",
+            Self::Ready(_) => "workflows.stage.ready",
+        }
+    }
+
+    fn tone(&self) -> Tone {
+        match self {
+            Self::Ready(_) => Tone::Success,
+            Self::Approval => Tone::Warning,
+            Self::Blocked | Self::ExceedsRisk(_) => Tone::Danger,
+        }
+    }
+
+    fn note(&self) -> String {
+        match self {
+            Self::Blocked => crate::i18n::text("workflows.stage.blocked_note"),
+            Self::Approval => crate::i18n::text("workflows.stage.approval_note"),
+            Self::ExceedsRisk(max) => crate::i18n::format(
+                "workflows.stage.exceeds_note",
+                &[("risk", &format!("{max:?}"))],
+            ),
+            Self::Ready(next) if next.is_empty() => crate::i18n::text("workflows.stage.terminal"),
+            Self::Ready(next) => {
+                crate::i18n::format("workflows.stage.next", &[("list", &next.join(", "))])
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DryRunPreview {
     pub workflow_id: String,
     pub dag_valid: bool,
-    pub summary: String,
+    /// Why the DAG failed validation; empty when it is valid.
+    pub error: String,
+    pub scope_allow_count: usize,
+    pub cleanup_hook: String,
     pub stages: Vec<DryRunStagePreview>,
+}
+
+impl DryRunPreview {
+    /// The preview's first line.
+    fn summary(&self) -> String {
+        if !self.dag_valid {
+            return crate::i18n::format("workflows.dry.invalid", &[("error", &self.error)]);
+        }
+        let scope = if self.scope_allow_count == 0 {
+            crate::i18n::text("workflows.dry.scope_empty")
+        } else {
+            crate::i18n::plural(
+                "workflows.dry.hosts",
+                self.scope_allow_count as f64,
+                &[("count", &self.scope_allow_count)],
+            )
+        };
+        let count = |wanted: fn(&StageStatus) -> bool| {
+            self.stages.iter().filter(|s| wanted(&s.status)).count()
+        };
+        crate::i18n::format(
+            "workflows.dry.valid",
+            &[
+                ("stages", &self.stages.len()),
+                ("scope", &scope),
+                ("gated", &count(|s| *s == StageStatus::Approval)),
+                (
+                    "blocked",
+                    &count(|s| matches!(s, StageStatus::Blocked | StageStatus::ExceedsRisk(_))),
+                ),
+                ("cleanup", &self.cleanup_hook),
+            ],
+        )
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -114,7 +199,7 @@ impl Default for State {
         let registry = build_fallback_registry();
         let selected_suite_id = registry.suites.first().map(|s| s.id.clone());
         let cbom_input = DEFAULT_CBOM_INPUT.to_string();
-        let cbom_location = "editor".to_string();
+        let cbom_location = PASTED.to_string();
         let cbom_report = Some(cbom::Analysis::new(analyze_cbom_text(
             &cbom_input,
             &cbom_location,
@@ -129,7 +214,7 @@ impl Default for State {
             selected_workflow_id,
             dry_run: None,
             registry,
-            registry_source: "built-in fallback".to_string(),
+            registry_source: BUILTIN_SOURCE.to_string(),
             selected_suite_id,
             tool_availability: Vec::new(),
             regression: regression::State::default(),
@@ -214,7 +299,7 @@ pub fn load_registry_with_fallback(
             return (reg, candidate.display().to_string());
         }
     }
-    (build_fallback_registry(), "built-in fallback".to_string())
+    (build_fallback_registry(), BUILTIN_SOURCE.to_string())
 }
 
 /// Compute a deterministic dry-run execution preview for `spec` against optional scope metadata.
@@ -227,44 +312,19 @@ pub fn preview_workflow_dry_run(
     match spec.validate() {
         Ok(order) => {
             let mut stages = Vec::with_capacity(order.len());
-            let mut gated_count = 0usize;
-            let mut blocked_count = 0usize;
             for (idx, node_id) in order.iter().enumerate() {
                 if let Some(node) = spec.nodes.iter().find(|n| &n.id == node_id) {
-                    let (status_label, note) =
-                        if effective_passive_lock && node.risk != ActionRisk::Passive {
-                            blocked_count += 1;
-                            (
-                                "Blocked (Passive Lock)",
-                                "Passive-only lock blocks active/intrusive stage.".to_string(),
-                            )
-                        } else if node.kind == WorkflowNodeKind::ApprovalGate
-                            || node.risk == ActionRisk::Intrusive
-                        {
-                            gated_count += 1;
-                            (
-                                "Approval Required",
-                                "Operator approval gate required before execution.".to_string(),
-                            )
-                        } else if node.risk > spec.safety.max_risk {
-                            blocked_count += 1;
-                            (
-                                "Exceeds Max Risk",
-                                format!(
-                                    "Stage risk exceeds workflow max_risk ({:?}).",
-                                    spec.safety.max_risk
-                                ),
-                            )
-                        } else {
-                            (
-                                "Ready",
-                                if node.next.is_empty() {
-                                    "Terminal stage.".to_string()
-                                } else {
-                                    format!("Next: {}", node.next.join(", "))
-                                },
-                            )
-                        };
+                    let status = if effective_passive_lock && node.risk != ActionRisk::Passive {
+                        StageStatus::Blocked
+                    } else if node.kind == WorkflowNodeKind::ApprovalGate
+                        || node.risk == ActionRisk::Intrusive
+                    {
+                        StageStatus::Approval
+                    } else if node.risk > spec.safety.max_risk {
+                        StageStatus::ExceedsRisk(spec.safety.max_risk)
+                    } else {
+                        StageStatus::Ready(node.next.clone())
+                    };
                     stages.push(DryRunStagePreview {
                         order: idx + 1,
                         node_id: node.id.clone(),
@@ -273,34 +333,26 @@ pub fn preview_workflow_dry_run(
                         } else {
                             node.title.clone()
                         },
-                        kind_label: node_kind_label(node.kind),
                         risk: node.risk,
-                        status_label,
-                        note,
+                        status,
                     });
                 }
             }
-            let scope_note = if scope_allow_count == 0 {
-                "scope allowlist empty (fail-closed for active targets)".to_string()
-            } else {
-                format!("{scope_allow_count} in-scope host pattern(s)")
-            };
-            let summary = format!(
-                "DAG valid ({} stages), {scope_note}, {gated_count} gated, {blocked_count} blocked, cleanup: {}",
-                stages.len(),
-                spec.cleanup_hook
-            );
             DryRunPreview {
                 workflow_id: spec.id.clone(),
                 dag_valid: true,
-                summary,
+                error: String::new(),
+                scope_allow_count,
+                cleanup_hook: spec.cleanup_hook.clone(),
                 stages,
             }
         }
         Err(err) => DryRunPreview {
             workflow_id: spec.id.clone(),
             dag_valid: false,
-            summary: format!("DAG validation failed: {err}"),
+            error: err.to_string(),
+            scope_allow_count,
+            cleanup_hook: spec.cleanup_hook.clone(),
             stages: Vec::new(),
         },
     }
@@ -328,28 +380,24 @@ pub fn compute_quantum_readiness_score(report: &CbomReadinessReport) -> u32 {
 pub fn cbom_migration_recommendations(report: &CbomReadinessReport) -> Vec<String> {
     let mut recs = Vec::new();
     if report.deprecated_weak_count > 0 {
-        recs.push(format!(
-            "Eliminate {} deprecated/weak primitive(s) immediately (MD5/SHA-1/RC4/3DES/RSA-1024) — replace hashes with SHA-256/SHA-384 and ciphers with AES-256-GCM or ChaCha20-Poly1305.",
-            report.deprecated_weak_count
+        recs.push(crate::i18n::plural(
+            "workflows.rec.deprecated",
+            report.deprecated_weak_count as f64,
+            &[("count", &report.deprecated_weak_count)],
         ));
     }
     if report.quantum_vulnerable_count > 0 {
-        recs.push(format!(
-            "Plan hybrid PQC migration for {} quantum-vulnerable asymmetric asset(s): adopt X25519MLKEM768 (NIST FIPS 203) for TLS key exchange and ML-DSA (NIST FIPS 204) for signatures.",
-            report.quantum_vulnerable_count
+        recs.push(crate::i18n::plural(
+            "workflows.rec.vulnerable",
+            report.quantum_vulnerable_count as f64,
+            &[("count", &report.quantum_vulnerable_count)],
         ));
     }
     if report.pqc_ready_count == 0 && report.total_crypto_assets > 0 {
-        recs.push(
-            "No post-quantum algorithms (ML-KEM / ML-DSA / SLH-DSA) detected yet. Pilot hybrid TLS key exchange on external gateways first."
-                .to_string(),
-        );
+        recs.push(crate::i18n::text("workflows.rec.no_pqc"));
     }
     if recs.is_empty() && report.total_crypto_assets > 0 {
-        recs.push(
-            "All detected cryptographic assets are PQC-ready or quantum-resilient symmetric primitives."
-                .to_string(),
-        );
+        recs.push(crate::i18n::text("workflows.rec.all_ready"));
     }
     recs
 }
@@ -360,7 +408,7 @@ fn evaluate_tool_availability(registry: &PluginRegistry) -> Vec<ToolAvailability
         .iter()
         .map(|entry| {
             let resolved = if entry.tier == 0 {
-                Some("Built-in (Tier 0)".to_string())
+                Some(BUILTIN_TOOL.to_string())
             } else {
                 super::tools::find_on_path(&entry.id).map(|p| p.display().to_string())
             };
@@ -451,7 +499,7 @@ fn trigger_dry_run(app: &mut App, workflow_id: String) {
             app.workflows.dry_run = Some(preview);
             app.toast(
                 Tone::Success,
-                format!("Dry-run preview ready for {}.", spec.name),
+                app.format("workflows.dry.ready_toast", &[("name", &spec.name)]),
             );
         });
     } else {
@@ -464,21 +512,18 @@ fn run_cbom_analysis(app: &mut App) {
     let text = app.workflows.cbom_input.trim().to_string();
     if text.is_empty() {
         app.workflows.cbom_report = None;
-        app.toast(
-            Tone::Warning,
-            "Paste TLS or cryptographic configuration text first.",
-        );
+        app.toast(Tone::Warning, app.text("workflows.cbom.paste_first"));
         return;
     }
     let loc = app.workflows.cbom_location.trim();
-    let location = if loc.is_empty() { "editor" } else { loc };
+    let location = if loc.is_empty() { PASTED } else { loc };
     let report = analyze_cbom_text(&text, location);
     let score = compute_quantum_readiness_score(&report);
     app.toast(
         Tone::Success,
-        format!(
-            "CBOM analyzed: {} asset(s), quantum readiness {score}%.",
-            report.total_crypto_assets
+        app.format(
+            "workflows.cbom.analyzed",
+            &[("count", &report.total_crypto_assets), ("score", &score)],
         ),
     );
     app.workflows.cbom_report = Some(cbom::Analysis::new(report));
@@ -506,21 +551,21 @@ const ALL_SUITES: [SuiteId; 6] = [
     SuiteId::DfirPurple,
 ];
 
-fn mode_label(mode: WorkflowMode) -> &'static str {
+fn mode_key(mode: WorkflowMode) -> &'static str {
     match mode {
-        WorkflowMode::Deterministic => "Deterministic",
-        WorkflowMode::Hybrid => "Hybrid",
-        WorkflowMode::Autonomous => "Autonomous",
-        WorkflowMode::PassiveOnly => "Passive only",
-        WorkflowMode::AssumeBreach => "Assume breach",
+        WorkflowMode::Deterministic => "workflows.mode.deterministic",
+        WorkflowMode::Hybrid => "workflows.mode.hybrid",
+        WorkflowMode::Autonomous => "workflows.mode.autonomous",
+        WorkflowMode::PassiveOnly => "workflows.mode.passive_only",
+        WorkflowMode::AssumeBreach => "workflows.mode.assume_breach",
     }
 }
 
-fn risk_label(risk: ActionRisk) -> &'static str {
+fn risk_key(risk: ActionRisk) -> &'static str {
     match risk {
-        ActionRisk::Passive => "Passive",
-        ActionRisk::Active => "Active",
-        ActionRisk::Intrusive => "Intrusive",
+        ActionRisk::Passive => "workflows.risk.passive",
+        ActionRisk::Active => "workflows.risk.active",
+        ActionRisk::Intrusive => "workflows.risk.intrusive",
     }
 }
 
@@ -532,26 +577,28 @@ fn risk_tone(risk: ActionRisk) -> Tone {
     }
 }
 
-fn node_kind_label(kind: WorkflowNodeKind) -> &'static str {
+fn node_kind_key(kind: WorkflowNodeKind) -> &'static str {
     match kind {
-        WorkflowNodeKind::PolicyLock => "Policy lock",
-        WorkflowNodeKind::Tier0Probe => "Tier-0 probe",
-        WorkflowNodeKind::WhiteBoxCorrelate => "White-box correlate",
-        WorkflowNodeKind::BaselineDiff => "Baseline diff",
-        WorkflowNodeKind::ProtectScan => "Protect scan",
-        WorkflowNodeKind::AgentIntent => "Agent intent",
-        WorkflowNodeKind::ApprovalGate => "Approval gate",
-        WorkflowNodeKind::VerifyPoc => "Verify PoC",
-        WorkflowNodeKind::ExportReport => "Export report",
+        WorkflowNodeKind::PolicyLock => "workflows.node.policy_lock",
+        WorkflowNodeKind::Tier0Probe => "workflows.node.tier0",
+        WorkflowNodeKind::WhiteBoxCorrelate => "workflows.node.whitebox",
+        WorkflowNodeKind::BaselineDiff => "workflows.node.baseline",
+        WorkflowNodeKind::ProtectScan => "workflows.node.protect",
+        WorkflowNodeKind::AgentIntent => "workflows.node.intent",
+        WorkflowNodeKind::ApprovalGate => "workflows.node.approval",
+        WorkflowNodeKind::VerifyPoc => "workflows.node.verify",
+        WorkflowNodeKind::ExportReport => "workflows.node.export",
     }
 }
 
-fn posture_label_tone(posture: QuantumPosture) -> (&'static str, Tone) {
+fn posture_key_tone(posture: QuantumPosture) -> (&'static str, Tone) {
     match posture {
-        QuantumPosture::QuantumSafePqc => ("PQC ready", Tone::Success),
-        QuantumPosture::SymmetricStrong => ("Symmetric strong", Tone::Accent),
-        QuantumPosture::QuantumVulnerableAsymmetric => ("Quantum vulnerable", Tone::Warning),
-        QuantumPosture::DeprecatedWeak => ("Deprecated or weak", Tone::Danger),
+        QuantumPosture::QuantumSafePqc => ("workflows.posture.pqc", Tone::Success),
+        QuantumPosture::SymmetricStrong => ("workflows.posture.symmetric", Tone::Accent),
+        QuantumPosture::QuantumVulnerableAsymmetric => {
+            ("workflows.posture.vulnerable", Tone::Warning)
+        }
+        QuantumPosture::DeprecatedWeak => ("workflows.posture.weak", Tone::Danger),
     }
 }
 
@@ -559,7 +606,13 @@ fn posture_label_tone(posture: QuantumPosture) -> (&'static str, Tone) {
 
 /// The header's sub-tabs (`panes::subtabs`).
 pub fn subtabs(app: &App) -> Vec<ui::SubTab> {
-    super::sections("workflows-tabs", TAB_LABELS, app.workflows.tab.index())
+    let suites = app.text("workflows.tab.suites");
+    let bench = app.text("workflows.tab.regression");
+    super::sections(
+        "workflows-tabs",
+        ["Workflows", suites.as_str(), bench.as_str(), "PQC CBOM"],
+        app.workflows.tab.index(),
+    )
 }
 
 /// The header's sub-tab at `index` was chosen.
@@ -567,66 +620,89 @@ pub fn select_section(app: &mut App, index: usize) {
     app.workflows.tab = WorkflowsTab::from_index(index);
 }
 
-/// The island header's actions (`panes::header_actions`): the section's primary actions.
-pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
+/// The island header's row (`panes::header_actions`): each section's search, choices and
+/// main action.
+pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     let st = &app.workflows;
-    let action = |key: &str, label: &str, glyph: Builtin| ui::chrome_button(key, label, glyph);
+    let tools = ui::header_tools("workflows-toolbar");
     match st.tab {
         WorkflowsTab::Canonical => {
+            let mut suites = vec![cx.text("workflows.all_suites")];
+            suites.extend(ALL_SUITES.iter().map(|s| suite_short_name(*s)));
+            let suite_at = st
+                .suite_filter
+                .and_then(|f| ALL_SUITES.iter().position(|s| *s == f))
+                .map_or(0, |i| i + 1);
+            let suite_w = ui::tool::select_w(cx.theme(), &suites, 200.0);
+            let suite_select = ui::select("workflows-suite-filter", cx.text("workflows.suite"))
+                .options(suites)
+                .selected(Some(suite_at))
+                .open(st.suite_open)
+                .on_open(|s: &mut App, o| s.workflows.suite_open = o)
+                .on_choose(|s, i| {
+                    s.workflows.suite_open = false;
+                    canonical::filter_suite(
+                        s,
+                        i.checked_sub(1).and_then(|i| ALL_SUITES.get(i).copied()),
+                    );
+                })
+                .max_w(suite_w)
+                .chrome()
+                .build(cx)
+                .w(suite_w);
             let chosen = selected_workflow(st).map(|w| w.id.clone());
             let cli = chosen
                 .as_deref()
                 .map(|id| build_workflow_cli_command(&workspace_dir(app), id));
-            let dry = chosen.clone();
-            vec![
-                action("workflows-copy-cli", "Copy CLI command", Builtin::Copy)
-                    .disabled(cli.is_none())
-                    .on_press(move |s: &mut App, act: &mut Act| {
+            let none = chosen.is_none();
+            tools
+                .search(
+                    "workflows-search",
+                    cx.text("workflows.search"),
+                    st.query.as_str(),
+                    |s: &mut App, v| s.workflows.query = v,
+                )
+                .control(suite_select, suite_w)
+                .count(cx.format(
+                    "workflows.shown_of",
+                    &[
+                        ("shown", &shown_workflows(st).len()),
+                        ("all", &st.workflows.len()),
+                    ],
+                ))
+                .tool(
+                    "workflows-copy-cli",
+                    cx.text("workflows.copy_cli"),
+                    Builtin::Copy,
+                    none,
+                    move |s: &mut App, act: &mut Act| {
                         if let Some(cmd) = &cli {
                             act.copy(cmd.clone());
-                            s.toast(Tone::Success, "Copied the workflow's CLI command.");
+                            s.toast(Tone::Success, s.text("workflows.copied_cli"));
                         }
-                    })
-                    .build(cx)
-                    .tooltip("Copy CLI command"),
-                action("workflows-dry-run", "Dry run", Builtin::Play)
-                    .disabled(dry.is_none())
-                    .on_press(move |s: &mut App, _| {
-                        if let Some(id) = &dry {
+                    },
+                )
+                .primary(
+                    "workflows-dry-run",
+                    cx.text("workflows.dry.run"),
+                    Some(Builtin::Play),
+                    none,
+                    move |s: &mut App, _| {
+                        if let Some(id) = &chosen {
                             trigger_dry_run(s, id.clone());
                         }
-                    })
-                    .build(cx)
-                    .tooltip("Dry run"),
-            ]
+                    },
+                )
         }
-        WorkflowsTab::Suites => vec![
-            action(
-                "workflows-suites-refresh",
-                "Refresh registry",
-                Builtin::Refresh,
-            )
-            .on_press(|s: &mut App, _| reload_registry(s))
-            .build(cx)
-            .tooltip("Refresh registry"),
-        ],
-        WorkflowsTab::Bench => Vec::new(),
-        WorkflowsTab::Cbom => vec![
-            action(
-                "workflows-cbom-copy-json",
-                "Copy CycloneDX JSON",
-                Builtin::Copy,
-            )
-            .disabled(st.cbom_report.is_none())
-            .on_press(cbom::copy_cbom_json)
-            .build(cx)
-            .tooltip("Copy CycloneDX JSON"),
-            action("workflows-cbom-run", "Analyze", Builtin::Play)
-                .disabled(st.cbom_input.trim().is_empty())
-                .on_press(|s: &mut App, _| run_cbom_analysis(s))
-                .build(cx)
-                .tooltip("Analyze"),
-        ],
+        WorkflowsTab::Suites => tools.tool(
+            "workflows-suites-refresh",
+            cx.text("workflows.refresh_registry"),
+            Builtin::Refresh,
+            false,
+            |s: &mut App, _| reload_registry(s),
+        ),
+        WorkflowsTab::Bench => regression::header_tools(app, tools),
+        WorkflowsTab::Cbom => cbom::header_tools(app, cx, tools),
     }
 }
 
@@ -664,20 +740,18 @@ fn selected_workflow(st: &State) -> Option<&WorkflowSpec> {
 /// What the last run of `wf` says, in words.
 fn last_run_words(st: &State, wf: &WorkflowSpec) -> (&'static str, Tone) {
     match st.dry_run.as_ref().filter(|d| d.workflow_id == wf.id) {
-        Some(d) if d.dag_valid => ("Dry run ready", Tone::Success),
-        Some(_) => ("DAG invalid", Tone::Danger),
-        None => ("Not run", Tone::Neutral),
+        Some(d) if d.dag_valid => ("workflows.dry.ready", Tone::Success),
+        Some(_) => ("workflows.dry.dag_invalid", Tone::Danger),
+        None => ("workflows.dry.not_run", Tone::Neutral),
     }
 }
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
-    let pane_w = app.pane_width(cx, Pane::Workflows);
-    let size = app.pane_size(cx, Pane::Workflows);
     let body = match app.workflows.tab {
-        WorkflowsTab::Canonical => canonical::view_canonical(app, cx, size, pane_w),
-        WorkflowsTab::Suites => suites::view_suites(app, cx, size),
-        WorkflowsTab::Bench => regression::view(app, cx, size, pane_w),
-        WorkflowsTab::Cbom => cbom::view_cbom(app, cx, size, pane_w),
+        WorkflowsTab::Canonical => canonical::view_canonical(app, cx),
+        WorkflowsTab::Suites => suites::view_suites(app, cx),
+        WorkflowsTab::Bench => regression::view(app, cx),
+        WorkflowsTab::Cbom => cbom::view_cbom(app, cx),
     };
     col().key("workflows-root").w_full().h_full().child(body)
 }

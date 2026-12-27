@@ -12,10 +12,10 @@ press privacy-finding-1
 tick 100
 settle
 == lineage-hardened
-press privacy-lineage-bar-more
+press privacy-toolbar-more
 tick 100
 settle
-press privacy-lineage-bar-more:menu:1
+press privacy-toolbar-more:menu:1
 tick 100
 settle
 == traffic-empty
@@ -65,17 +65,23 @@ press privacy-ignore-host
 tick 100
 settle
 == more-open
-press privacy-pii-bar-more
+press privacy-toolbar-more
 tick 100
 settle
 == window-open
 key Escape
 tick 100
+press privacy-filter
+tick 100
+settle
 press privacy-window
 tick 100
 settle
 == window-chosen
 press privacy-window:list:2
+tick 100
+settle
+key Escape
 tick 100
 settle
 == scan-again
@@ -175,6 +181,53 @@ press privacy-check-dialog-primary
 tick 300
 settle
 expect privacy-check-error w > 100
+== erasure-check-kept
+key , cmd
+tick 100
+settle
+press settings-nav-scope
+tick 100
+settle
+focus settings-scope-allow:input
+type 127.0.0.1
+press settings-scope-loopback
+press settings-scope-save
+tick 200
+settle
+key Escape
+tick 300
+settle
+focus privacy-check-url:input
+key a cmd
+type http://127.0.0.1:{echo}/erase
+focus privacy-check-verify:area
+key a cmd
+type http://127.0.0.1:{echo}/profile?mail=made-up-canary-marker
+tick 100
+press privacy-check-run
+tick 100
+settle
+press privacy-check-dialog-primary
+tick 600
+settle
+scroll-to-end privacy-req-detail-scroll
+settle
+expect privacy-check-url-0 w > 100
+== erasure-check-not-confirmed
+press privacy-check-pre
+focus privacy-check-verify:area
+key a cmd
+type http://127.0.0.1:{echo}/profile
+tick 100
+press privacy-check-run
+tick 100
+settle
+press privacy-check-dialog-primary
+tick 600
+settle
+scroll-to-end privacy-req-detail-scroll
+settle
+expect privacy-check-url-0 w > 100
 == delete-asked
 press privacy-req-delete
 tick 100
@@ -275,6 +328,9 @@ press privacy-tabs:2
 tick 100
 settle
 == demo-cleared
-press privacy-demo-clear
+press privacy-toolbar-more
+tick 100
+settle
+press privacy-toolbar-more:menu:0
 tick 100
 settle

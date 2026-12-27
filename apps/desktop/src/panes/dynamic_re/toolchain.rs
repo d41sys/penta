@@ -80,28 +80,14 @@ fn risk_tone(risk: ActionRisk) -> Tone {
     }
 }
 
-fn risk_label(risk: ActionRisk) -> &'static str {
+/// The catalog key of the risk as a tag.
+fn risk_key(risk: ActionRisk) -> &'static str {
     match risk {
-        ActionRisk::Passive => "passive",
-        ActionRisk::Active => "active",
-        ActionRisk::Intrusive => "intrusive",
+        ActionRisk::Passive => "dynamic_re.toolchain.passive",
+        ActionRisk::Active => "dynamic_re.toolchain.active",
+        ActionRisk::Intrusive => "dynamic_re.toolchain.intrusive",
     }
 }
-
-const PLUGIN_COLS: [grid::Col<'static>; 5] = [
-    grid::Col::fill("Plugin", 120.0),
-    grid::Col::text("Version", 72.0).drops(2),
-    grid::Col::num("Tier", 48.0).drops(3),
-    grid::Col::text("Risk", 88.0).drops(1),
-    grid::Col::text("Status", 112.0),
-];
-
-const NODE_COLS: [grid::Col<'static>; 4] = [
-    grid::Col::fill("Step", 120.0),
-    grid::Col::text("Id", 120.0).drops(2),
-    grid::Col::text("Risk", 88.0).drops(1),
-    grid::Col::text("Next", 120.0).drops(3),
-];
 
 fn plugins_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
@@ -109,23 +95,28 @@ fn plugins_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let refresh_btn = ui::icon_button(
         cx,
         "dynamic-re-refresh-plugins",
-        "Refresh plugins",
+        cx.text("dynamic_re.toolchain.refresh"),
         Builtin::Refresh,
     )
     .on_press(|s: &mut App, _| refresh(s))
     .build(cx);
-    let open = ui::icon_button(cx, "dynamic-re-open-tools", "Open Tools", Builtin::Wrench)
-        .on_press(|s: &mut App, act: &mut Act| s.open_pane(act, Pane::Tools))
-        .build(cx);
+    let open = ui::icon_button(
+        cx,
+        "dynamic-re-open-tools",
+        cx.text("dynamic_re.toolchain.open_tools"),
+        Builtin::Wrench,
+    )
+    .on_press(|s: &mut App, act: &mut Act| s.open_pane(act, Pane::Tools))
+    .build(cx);
     let part_ = part("dynamic-re-analysis-left")
-        .title("Plugins in the registry")
+        .title(cx.text("dynamic_re.toolchain.plugins"))
         .actions([refresh_btn, open]);
     let Some(plugins) = &app.dynamic_re.toolchain.plugins else {
         return part_
             .body([ui::loading_state(
                 cx,
                 "dynamic-re-plugins-loading",
-                "Reading the registry",
+                cx.text("dynamic_re.toolchain.reading"),
             )])
             .build(t);
     };
@@ -134,20 +125,27 @@ fn plugins_part(app: &App, cx: &Cx, width: f32) -> El<App> {
             .body([ui::empty_state(
                 cx,
                 "dynamic-re-plugins-empty",
-                "No plugins listed",
-                Some("The registry in this build lists none of the Dynamic RE plugins."),
+                cx.text("dynamic_re.toolchain.no_plugins"),
+                Some(cx.text("dynamic_re.toolchain.no_plugins_help")),
                 None,
             )])
             .build(t);
     }
-    let table = grid::Table::new(&ink, &PLUGIN_COLS).fit(width);
+    let cols = [
+        grid::Col::fill(cx.text("dynamic_re.toolchain.plugin"), 120.0),
+        grid::Col::text(cx.text("dynamic_re.toolchain.version"), 72.0).drops(2),
+        grid::Col::num(cx.text("dynamic_re.toolchain.tier"), 48.0).drops(3),
+        grid::Col::text(cx.text("dynamic_re.toolchain.risk"), 88.0).drops(1),
+        grid::Col::text(cx.text("ui.status"), 112.0),
+    ];
+    let table = grid::Table::new(&ink, &cols).fit(width);
     let rows = plugins
         .iter()
         .map(|p| {
             let (status, tone) = if p.installed {
-                ("On PATH", Tone::Success)
+                (cx.text("dynamic_re.toolchain.on_path"), Tone::Success)
             } else {
-                ("Not installed", Tone::Neutral)
+                (cx.text("dynamic_re.status.missing"), Tone::Neutral)
             };
             table
                 .row(
@@ -156,24 +154,24 @@ fn plugins_part(app: &App, cx: &Cx, width: f32) -> El<App> {
                         Some(grid::words(&ink, p.name.clone(), ink.body)),
                         Some(grid::mono(&ink, p.version.clone(), ink.body)),
                         Some(grid::figure(&ink, p.tier.to_string())),
-                        Some(ui::tag(
-                            cx,
-                            ui::text::capitalize(risk_label(p.risk)),
-                            risk_tone(p.risk),
-                        )),
+                        Some(ui::tag(cx, cx.text(risk_key(p.risk)), risk_tone(p.risk))),
                         Some(ui::tag(cx, status.to_string(), tone)),
                     ],
                 )
                 .key(format!("dynamic-re-plugin-{}", p.id))
-                .tooltip(format!("{} Can: {}.", p.summary, p.capabilities.join(", ")))
+                .tooltip(cx.format(
+                    "dynamic_re.toolchain.can",
+                    &[
+                        ("summary", &p.summary),
+                        ("capabilities", &p.capabilities.join(", ")),
+                    ],
+                ))
         })
         .collect();
     part_
         .body([
-            ui::strip(cx, "dynamic-re-plugins-note").child(ui::text::caption(
-                t,
-                "What the registry says. Nothing here installs or starts a tool; Tools does.",
-            )),
+            ui::strip(cx, "dynamic-re-plugins-note")
+                .child(ui::text::caption(t, cx.text("dynamic_re.toolchain.note"))),
             table.list(
                 cx,
                 "dynamic-re-plugins",
@@ -191,32 +189,38 @@ fn workflow_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let open = ui::icon_button(
         cx,
         "dynamic-re-open-workflows",
-        "Open Workflows",
+        cx.text("dynamic_re.toolchain.open_workflows"),
         Builtin::ListChecks,
     )
     .on_press(|s: &mut App, act: &mut Act| s.open_pane(act, Pane::Workflows))
     .build(cx);
     let Some(wf) = &app.dynamic_re.toolchain.workflow else {
         return part("dynamic-re-analysis-right")
-            .title("Workflow")
+            .title(cx.text("dynamic_re.toolchain.workflow"))
             .actions([open])
             .body([ui::empty_state(
                 cx,
                 "dynamic-re-w15-empty",
-                "No workflow",
-                Some("The Dynamic RE workflow is not in this build's catalog."),
+                cx.text("dynamic_re.toolchain.no_workflow"),
+                Some(cx.text("dynamic_re.toolchain.no_workflow_help")),
                 None,
             )])
             .build(t);
     };
-    let table = grid::Table::new(&ink, &NODE_COLS).fit(width);
+    let cols = [
+        grid::Col::fill(cx.text("dynamic_re.toolchain.step"), 120.0),
+        grid::Col::fill(cx.text("dynamic_re.toolchain.id"), 120.0).drops(2),
+        grid::Col::text(cx.text("dynamic_re.toolchain.risk"), 88.0).drops(1),
+        grid::Col::fill(cx.text("dynamic_re.toolchain.next"), 120.0).drops(3),
+    ];
+    let table = grid::Table::new(&ink, &cols).fit(width);
     let rows = wf
         .nodes
         .iter()
         .enumerate()
         .map(|(idx, node)| {
             let next = if node.next.is_empty() {
-                "End".to_string()
+                cx.text("dynamic_re.toolchain.end").to_string()
             } else {
                 node.next.join(", ")
             };
@@ -228,7 +232,7 @@ fn workflow_part(app: &App, cx: &Cx, width: f32) -> El<App> {
                         Some(grid::mono(&ink, node.id.clone(), ink.body)),
                         Some(ui::tag(
                             cx,
-                            ui::text::capitalize(risk_label(node.risk)),
+                            cx.text(risk_key(node.risk)),
                             risk_tone(node.risk),
                         )),
                         Some(grid::mono(&ink, next, ink.body)),
@@ -237,14 +241,28 @@ fn workflow_part(app: &App, cx: &Cx, width: f32) -> El<App> {
                 .key(format!("dynamic-re-w15-node-{idx}"))
         })
         .collect();
-    let note = format!(
-        "{}. Standards: {}. Highest risk: {}.",
-        wf.summary.trim_end_matches('.'),
-        wf.standards.join(", "),
-        risk_label(wf.safety.max_risk)
+    let note = cx.format(
+        "dynamic_re.toolchain.summary",
+        &[
+            (
+                "summary",
+                &wf.summary.trim_end_matches('.').replace("->", "→"),
+            ),
+            ("standards", &wf.standards.join(", ")),
+            (
+                "risk",
+                &cx.text(risk_key(wf.safety.max_risk)).to_lowercase(),
+            ),
+        ],
     );
     part("dynamic-re-analysis-right")
-        .title(wf.name.clone())
+        // The catalogue's number ("W15 · ") means nothing here.
+        .title(
+            wf.name
+                .split_once(" · ")
+                .map_or(wf.name.as_str(), |(_, name)| name)
+                .to_string(),
+        )
         .actions([open])
         .body([table.list(
             cx,
@@ -286,6 +304,7 @@ mod tests {
                 .iter()
                 .all(|p| PLUGIN_IDS.contains(&p.id.to_lowercase().as_str()))
         );
-        assert!(plugins.iter().all(|p| p.tier == 2));
+        // A plugin with no pullable image runs from a pinned source (tier 3).
+        assert!(plugins.iter().all(|p| matches!(p.tier, 2 | 3)));
     }
 }

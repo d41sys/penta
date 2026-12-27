@@ -511,7 +511,13 @@ async fn live_loopback_tls_handshake_matches_profile_wire_client_hello_and_enfor
         let connector =
             profile.build_pinned_connector(resolver.clone(), std::slice::from_ref(&ca_der))?;
         let mut conn = connector
-            .connect(&lab_policy, "127.0.0.1", port, ActionRisk::Passive)
+            .connect(
+                &lab_policy,
+                &proxy::Upstream::direct(),
+                "127.0.0.1",
+                port,
+                ActionRisk::Passive,
+            )
             .await?;
 
         assert_eq!(conn.profile, profile);
@@ -581,7 +587,13 @@ async fn live_loopback_tls_handshake_matches_profile_wire_client_hello_and_enfor
         let default_roots_connector =
             PinnedTlsConnector::new(BrowserTlsProfile::ChromeLatest, resolver.clone())?;
         let res = default_roots_connector
-            .connect(&lab_policy, "127.0.0.1", port, ActionRisk::Passive)
+            .connect(
+                &lab_policy,
+                &proxy::Upstream::direct(),
+                "127.0.0.1",
+                port,
+                ActionRisk::Passive,
+            )
             .await;
         assert!(
             matches!(res, Err(TlsProfileError::Io(_))),
@@ -608,6 +620,7 @@ async fn live_loopback_tls_handshake_matches_profile_wire_client_hello_and_enfor
         let meta_res = connector
             .connect(
                 &adversarial_policy,
+                &proxy::Upstream::direct(),
                 "169.254.169.254",
                 443,
                 ActionRisk::Passive,
@@ -623,7 +636,13 @@ async fn live_loopback_tls_handshake_matches_profile_wire_client_hello_and_enfor
 
         // RFC 1918 private IP hard-blocked even if allowlisted
         let rfc1918_res = connector
-            .connect(&adversarial_policy, "10.0.0.1", 443, ActionRisk::Passive)
+            .connect(
+                &adversarial_policy,
+                &proxy::Upstream::direct(),
+                "10.0.0.1",
+                443,
+                ActionRisk::Passive,
+            )
             .await;
         assert!(
             matches!(
@@ -635,7 +654,13 @@ async fn live_loopback_tls_handshake_matches_profile_wire_client_hello_and_enfor
 
         // Loopback hard-blocked when allow_loopback_lab = false
         let loopback_res = connector
-            .connect(&adversarial_policy, "127.0.0.1", 8443, ActionRisk::Passive)
+            .connect(
+                &adversarial_policy,
+                &proxy::Upstream::direct(),
+                "127.0.0.1",
+                8443,
+                ActionRisk::Passive,
+            )
             .await;
         assert!(
             matches!(
@@ -649,6 +674,7 @@ async fn live_loopback_tls_handshake_matches_profile_wire_client_hello_and_enfor
         let oos_res = connector
             .connect(
                 &adversarial_policy,
+                &proxy::Upstream::direct(),
                 "out-of-scope.example",
                 443,
                 ActionRisk::Passive,
@@ -663,6 +689,7 @@ async fn live_loopback_tls_handshake_matches_profile_wire_client_hello_and_enfor
         let intrusive_res = connector
             .connect(
                 &adversarial_policy,
+                &proxy::Upstream::direct(),
                 "127.0.0.1",
                 8443,
                 ActionRisk::Intrusive,

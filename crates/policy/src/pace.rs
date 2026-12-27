@@ -4,10 +4,14 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc2822;
+// The runtime's clock, so tests can pause and advance it.
+use tokio::time::Instant;
 
 const MIN_RPS: f64 = 0.1;
 const MAX_RPS: f64 = 1_000.0;
@@ -450,9 +454,38 @@ impl EgressPacer {
         self.governor
     }
 
-    /// Record an HTTP response status for `host`, forwarding `latency_ms = 0` to [`Self::record_outcome`].
-    pub fn record_status(&self, host: &str, status_code: u16) {
+    /// Record an HTTP response from `host`: its status, as [`Self::record_outcome`] with no
+    /// latency, and its `Retry-After` header, as [`Self::honor_retry_after`].
+    pub fn record_status(&self, host: &str, status_code: u16, retry_after: Option<&str>) {
         self.record_outcome(host, status_code, 0);
+        self.honor_retry_after(host, status_code, retry_after);
+    }
+
+    /// Hold `host` back as long as the `Retry-After` of a `429` or `503` asks (delta-seconds or
+    /// HTTP-date), at most [`MAX_BACKOFF_MS`]. Other statuses and unreadable values change
+    /// nothing, and a longer delay already in force stays.
+    pub fn honor_retry_after(&self, host: &str, status_code: u16, retry_after: Option<&str>) {
+        if self.profile == NoiseProfile::Off || !matches!(status_code, 429 | 503) {
+            return;
+        }
+        let Some(delay) =
+            retry_after.and_then(|value| parse_retry_after(value, OffsetDateTime::now_utc()))
+        else {
+            return;
+        };
+        let key = normalize_host_key(host);
+        let now = Instant::now();
+        let mut map = self
+            .buckets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !map.contains_key(&key) {
+            prune_buckets(&mut map, now, self.max_buckets);
+        }
+        let bucket = map
+            .entry(key)
+            .or_insert_with(|| Bucket::new(self.config.burst, now));
+        bucket.backoff_until = bucket.backoff_until.max(now.checked_add(delay));
     }
 
     /// Record an HTTP response status and observed round-trip latency for `host`, updating the
@@ -494,7 +527,6 @@ impl EgressPacer {
                 if !distress && !latency_spike && is_healthy_recovery_status(status_code) {
                     bucket.circuit_state = CircuitState::Closed;
                     bucket.circuit_open_until = None;
-                    bucket.backoff_until = None;
                     bucket.consecutive_trips = 0;
                     bucket.window.clear();
                     bucket.window.push(sample);
@@ -522,7 +554,9 @@ impl EgressPacer {
                 if !tripped && matches!(status_code, 429 | 503) && !self.backoff_on_429.is_zero() {
                     bucket.last_refill = now;
                     bucket.tokens = bucket.tokens.min(1.0);
-                    bucket.backoff_until = now.checked_add(self.backoff_on_429);
+                    bucket.backoff_until = bucket
+                        .backoff_until
+                        .max(now.checked_add(self.backoff_on_429));
                 }
             }
         }
@@ -659,37 +693,20 @@ impl EgressPacer {
 
         advance_circuit_state(bucket, now);
 
-        match bucket.circuit_state {
-            CircuitState::Open => {
-                let retry_after_ms = bucket.circuit_open_until.map_or(1, |until| {
-                    duration_to_retry_ms(until.saturating_duration_since(now))
-                });
-                return AcquireDecision::CircuitOpen {
-                    host: key,
-                    retry_after_ms,
-                    distress_ratio: bucket.window.distress_ratio(),
-                    p95_latency_ms: bucket.window.p95_latency_ms(),
-                };
-            }
-            CircuitState::HalfOpen => {
-                if bucket.half_open_in_flight {
-                    return AcquireDecision::CircuitOpen {
-                        host: key,
-                        retry_after_ms: HALF_OPEN_BUSY_RETRY_MS,
-                        distress_ratio: bucket.window.distress_ratio(),
-                        p95_latency_ms: bucket.window.p95_latency_ms(),
-                    };
-                }
-                bucket.half_open_in_flight = true;
-                bucket.half_open_since = Some(now);
-                bucket.last_refill = now;
-                bucket.tokens = 0.0;
-                bucket.requests_total = bucket.requests_total.saturating_add(1);
-                return AcquireDecision::Granted;
-            }
-            CircuitState::Closed => {}
+        if bucket.circuit_state == CircuitState::Open {
+            let until = bucket.circuit_open_until.max(bucket.backoff_until);
+            let retry_after_ms = until.map_or(1, |until| {
+                duration_to_retry_ms(until.saturating_duration_since(now))
+            });
+            return AcquireDecision::CircuitOpen {
+                host: key,
+                retry_after_ms,
+                distress_ratio: bucket.window.distress_ratio(),
+                p95_latency_ms: bucket.window.p95_latency_ms(),
+            };
         }
 
+        // A delay the server asked for also holds back a `HalfOpen` probe.
         if let Some(until) = bucket.backoff_until {
             if until > now {
                 return AcquireDecision::Wait(until.saturating_duration_since(now));
@@ -697,6 +714,23 @@ impl EgressPacer {
             bucket.backoff_until = None;
             bucket.last_refill = now;
             bucket.tokens = bucket.tokens.min(1.0);
+        }
+
+        if bucket.circuit_state == CircuitState::HalfOpen {
+            if bucket.half_open_in_flight {
+                return AcquireDecision::CircuitOpen {
+                    host: key,
+                    retry_after_ms: HALF_OPEN_BUSY_RETRY_MS,
+                    distress_ratio: bucket.window.distress_ratio(),
+                    p95_latency_ms: bucket.window.p95_latency_ms(),
+                };
+            }
+            bucket.half_open_in_flight = true;
+            bucket.half_open_since = Some(now);
+            bucket.last_refill = now;
+            bucket.tokens = 0.0;
+            bucket.requests_total = bucket.requests_total.saturating_add(1);
+            return AcquireDecision::Granted;
         }
 
         let elapsed = now
@@ -728,6 +762,19 @@ const fn is_distress_status(status_code: u16) -> bool {
 
 const fn is_healthy_recovery_status(status_code: u16) -> bool {
     status_code >= 200 && status_code <= 499 && status_code != 429
+}
+
+/// A `Retry-After` value as the delay from `now`: delta-seconds or an IMF-fixdate HTTP-date,
+/// clamped to [`MAX_BACKOFF_MS`]. A past date and anything else is no delay.
+fn parse_retry_after(value: &str, now: OffsetDateTime) -> Option<Duration> {
+    let value = value.trim();
+    let delay = if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+        // Digits too long for a u64 still mean "very long".
+        Duration::from_secs(value.parse().unwrap_or(u64::MAX))
+    } else {
+        Duration::try_from(OffsetDateTime::parse(value, &Rfc2822).ok()? - now).ok()?
+    };
+    Some(delay.min(Duration::from_millis(MAX_BACKOFF_MS)))
 }
 
 fn compute_backoff_ms(governor: &GovernorConfig, consecutive_trips: u32) -> u64 {
@@ -807,7 +854,7 @@ fn trip_circuit(bucket: &mut Bucket, governor: &GovernorConfig, now: Instant) {
     let backoff = Duration::from_millis(backoff_ms);
     bucket.circuit_state = CircuitState::Open;
     bucket.circuit_open_until = now.checked_add(backoff);
-    bucket.backoff_until = bucket.circuit_open_until;
+    bucket.backoff_until = bucket.backoff_until.max(bucket.circuit_open_until);
     bucket.half_open_in_flight = false;
     bucket.half_open_since = None;
     bucket.last_refill = now;
@@ -920,7 +967,7 @@ mod tests {
         pacer.backoff_on_429 = Duration::from_millis(25);
 
         assert!(pacer.try_acquire("api.lab.local"));
-        pacer.record_status("api.lab.local", 429);
+        pacer.record_status("api.lab.local", 429, None);
         assert!(!pacer.try_acquire("api.lab.local"));
 
         std::thread::sleep(Duration::from_millis(35));
@@ -935,7 +982,7 @@ mod tests {
         for _ in 0..500 {
             assert!(pacer.try_acquire("lab.local"));
         }
-        pacer.record_status("lab.local", 429);
+        pacer.record_status("lab.local", 429, None);
         assert!(pacer.try_acquire("lab.local"));
         let stats = pacer.host_stats();
         assert_eq!(stats.len(), 1);

@@ -5,6 +5,7 @@
 //! API keys and agent environment values are never written there: they live in an owner-only
 //! (`0o600`) `.penta-vault-agent-secrets.json` beside it.
 
+use super::said::unfill;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::io::Write;
@@ -190,9 +191,7 @@ pub(crate) fn config_dir(host: &Host) -> PathBuf {
     if cfg!(test) {
         return host.workspace_dir.clone();
     }
-    home_dir()
-        .map(|h| h.join(".penta"))
-        .unwrap_or_else(|| host.workspace_dir.clone())
+    os::penta_home().unwrap_or_else(|| host.workspace_dir.clone())
 }
 
 /// Resolve an agent command line through `penta-policy`: split without a shell, executable on
@@ -372,6 +371,49 @@ pub(crate) fn get_settings_view(host: &Host) -> Result<AgentSettingsView, String
         secrets_set,
         detected: detect_acp_agents(),
     })
+}
+
+/// The window's words for what saving the settings refused. The save runs off the window's
+/// thread, so it says it in English; the system's own words stay.
+pub(crate) fn said_error(err: &str) -> String {
+    const SHAPES: &[(&str, &str)] = &[
+        (
+            "Provider '{name}' needs a unique id.",
+            "agent.settings.provider_id",
+        ),
+        (
+            "Every provider needs a name and a model.",
+            "agent.settings.provider_fields",
+        ),
+        (
+            "{name}: the endpoint must be an http(s) URL.",
+            "agent.settings.endpoint_url",
+        ),
+        (
+            "Agent '{name}' needs a unique id.",
+            "agent.settings.agent_id",
+        ),
+        (
+            "Every ACP agent needs a name and a command.",
+            "agent.settings.agent_fields",
+        ),
+        (
+            "{agent}: environment variable '{name}' is not allowed.",
+            "agent.settings.env_name",
+        ),
+        ("Agent command is empty.", "agent.settings.command_empty"),
+        ("{path} is unreadable: {error}", "agent.settings.unreadable"),
+    ];
+    for (shape, key) in SHAPES {
+        if let Some(found) = unfill(shape, err) {
+            let args: Vec<(&str, &dyn std::fmt::Display)> = found
+                .iter()
+                .map(|(name, value)| (*name, value as &dyn std::fmt::Display))
+                .collect();
+            return crate::i18n::format(key, &args);
+        }
+    }
+    err.to_string()
 }
 
 /// Validate settings before persisting.

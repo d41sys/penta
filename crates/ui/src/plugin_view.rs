@@ -24,7 +24,7 @@ pub fn render_ui_node<S: ui::UiState>(node: &UiNode, cx: &Cx) -> El<S> {
         return ui::empty_state(
             cx,
             "plugin-ui-bounds-error",
-            "Plugin view rejected",
+            cx.text("ui.plugin_rejected"),
             Some(&err.to_string()),
             None,
         );
@@ -158,16 +158,21 @@ fn render_inner<S: ui::UiState>(node: &UiNode, cx: &Cx) -> El<S> {
                 .as_ref()
                 .map(|a| a.id.clone())
                 .unwrap_or_else(|| label.to_string());
+            let said = cx.format("ui.plugin_action", &[("action", &action_label)]);
             ui::button(cx, key, label, ui::Kind::Quiet)
                 .on_press(move |s: &mut S, _| {
-                    s.toast(Tone::Neutral, format!("Plugin action: {action_label}"));
+                    s.toast(Tone::Neutral, said.clone());
                 })
                 .build(cx)
         }
         UiKind::Empty => ui::empty_state(
             cx,
             node.key.as_deref().unwrap_or("plugin-empty"),
-            if label.is_empty() { "Empty" } else { label },
+            if label.is_empty() {
+                cx.text("ui.empty")
+            } else {
+                label
+            },
             None,
             None,
         ),

@@ -18,7 +18,7 @@ settle
 expect workflows-bench-run-1 w > 100
 expect workflows-bench-case-BENCH-01 w > 100
 expect workflows-bench-case-BENCH-06 w > 100
-expect workflows-bench-differs text contains It missed: result, context.
+expect workflows-bench-differs text contains Failed: result, context size.
 expect workflows-bench-row-3 w > 100
 expect workflows-bench-sum-budget text = No
 expect workflows-bench-rerun disabled = false

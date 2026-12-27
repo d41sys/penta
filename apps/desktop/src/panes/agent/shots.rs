@@ -12,7 +12,7 @@ use weft::Runtime;
 use weft::script::{Options, run};
 
 use super::autonomous::sync;
-use super::model::{AgentEntry, Backend, FinishReason, Setup, ToolStatus};
+use super::model::{AgentEntry, Backend, FinishReason, PlanStep, Setup, ToolStatus};
 use crate::App;
 
 const REPLY: &str = "Two endpoints take an object id the second role can change:\n\n\
@@ -197,6 +197,69 @@ fn the_chat_folds_tool_calls_waits_for_approval_streams_and_retries_failures() {
         "a failed turn offers Retry"
     );
     pictures(&mut rt, "error");
+
+    // A long chat: a plan, reasoning, and calls that are done, failed and running.
+    rt.update(|app, _| {
+        let mut entries = conversation();
+        entries.truncate(2);
+        entries.insert(
+            1,
+            AgentEntry::Plan {
+                at_ms: 2,
+                steps: [
+                    "Read what History saw",
+                    "Replay as bob",
+                    "Record the finding",
+                ]
+                .iter()
+                .enumerate()
+                .map(|(i, s)| PlanStep {
+                    content: (*s).to_string(),
+                    done: i == 0,
+                })
+                .collect(),
+            },
+        );
+        entries.insert(
+            2,
+            AgentEntry::Thought {
+                at_ms: 2,
+                text: "Alice owns invoice 101, so bob reading it would be an IDOR.".into(),
+            },
+        );
+        let call = |name: &str, arguments, status, result: Option<&str>| AgentEntry::Tool {
+            at_ms: 10,
+            call_id: name.into(),
+            name: name.into(),
+            target: String::new(),
+            arguments,
+            status,
+            result: result.map(str::to_string),
+        };
+        entries.push(call(
+            "edit",
+            json!({"path": "poc.py", "old_string": "user = 'alice'", "new_string": "user = 'bob'"}),
+            ToolStatus::Done,
+            None,
+        ));
+        entries.push(call(
+            "http_request",
+            json!({"url": "https://shop.lab/api/invoices/101"}),
+            ToolStatus::Failed,
+            Some("connection refused"),
+        ));
+        entries.push(call(
+            "execute",
+            json!({"command": "curl -sk https://shop.lab/api/invoices/101"}),
+            ToolStatus::Running,
+            None,
+        ));
+        seed_chat(app, "A long look at invoices", entries, true, "");
+        app.agent.expanded.insert("agent-thought-2-2".into());
+        app.agent.expanded.insert("agent-tool-4-10".into());
+    });
+    step(&mut rt, &shots, "tick 300\nsettle\n");
+    pictures(&mut rt, "long");
 
     // An ACP chat: the mode is Act and disabled, and says why.
     rt.update(|app, _| {

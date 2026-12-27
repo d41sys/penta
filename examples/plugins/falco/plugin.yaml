@@ -29,7 +29,8 @@ runtime:
   network: none
   filesystem: workspace_ro
   container:
-    image: ghcr.io/penta-plugins/falco@sha256:e0726610c09333a92fc9c6e789f5e0f292555e91094890c3c2e40f1846a1c736
+    # Official Falco project image without the kernel driver (falco-no-driver 0.39.2); digest is the multi-arch index of that tag.
+    image: docker.io/falcosecurity/falco-no-driver@sha256:ba05dfb209cc1c2e912ce116d230b5f59c4542e7286f05b663c499066d5d6a42
     entrypoint: ["falco"]
 
 actions:

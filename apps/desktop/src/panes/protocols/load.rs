@@ -14,11 +14,13 @@ use ui::Held;
 
 /// What the pasted text is.
 pub(super) const PASTE_FORMATS: [&str; 4] = [
-    "Bytes: pcap, hex or base64",
-    "Modbus TCP: hex ADUs",
-    "CAN: candump text",
-    "BLE GATT: JSON or text",
+    "dynamic_re.protocols.paste_bytes",
+    "dynamic_re.protocols.paste_modbus",
+    "dynamic_re.protocols.paste_can",
+    "dynamic_re.protocols.paste_ble",
 ];
+/// What the capture of pasted text is named; the view says it in the window's language.
+pub(super) const PASTED: &str = "pasted text";
 
 /// Where a load comes from.
 #[derive(Debug, Clone)]
@@ -82,7 +84,7 @@ fn file_format(bytes: &[u8]) -> Option<CaptureFormat> {
 
 /// The input of a pasted text in `format` (an index of [`PASTE_FORMATS`]).
 pub(super) fn paste_input(text: &str, format: usize) -> Result<Input, String> {
-    let name = "pasted text".to_string();
+    let name = PASTED.to_string();
     match format {
         0 | 1 => {
             let bytes = domain::protocols::text_to_bytes(text).map_err(|e| e.to_string())?;
@@ -137,7 +139,7 @@ pub(super) fn start(app: &mut App, source: Source, choice: Choice) {
     let token = st.token;
     let name = match &source {
         Source::File(p) => file_name(p),
-        Source::Paste { .. } => "pasted text".to_string(),
+        Source::Paste { .. } => PASTED.to_string(),
         Source::WebSocket { label, .. } => label.clone(),
         Source::Reframe(_) => again
             .as_ref()
@@ -146,6 +148,8 @@ pub(super) fn start(app: &mut App, source: Source, choice: Choice) {
     st.load = Load::Running { token, name };
     let host = app.host.clone();
     let retry = source.clone();
+    let no_workspace = app.text("dynamic_re.observer.no_workspace");
+    let nothing_loaded = app.text("dynamic_re.protocols.nothing_loaded");
     let work = async move {
         let input: Input = match source {
             Source::File(path) => {
@@ -159,7 +163,7 @@ pub(super) fn start(app: &mut App, source: Source, choice: Choice) {
             }
             Source::Paste { text, format } => paste_input(&text, format)?,
             Source::WebSocket { id, label } => {
-                let host = host.ok_or("No workspace is open.")?;
+                let host = host.ok_or(no_workspace)?;
                 let frames = host.ws_connection_frames(id).await?;
                 let blobs = host.blobs.clone();
                 let name = label.clone();
@@ -188,7 +192,7 @@ pub(super) fn start(app: &mut App, source: Source, choice: Choice) {
                 Input::Capture(capture, name)
             }
             Source::Reframe(_) => {
-                let (capture, report, name) = again.ok_or("Nothing is loaded.")?;
+                let (capture, report, name) = again.ok_or(nothing_loaded)?;
                 return run_analysis(Input::Reframe(capture, name), choice, report).await;
             }
         };

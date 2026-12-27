@@ -64,7 +64,7 @@ impl WorkspaceCatalog {
         }
     }
 
-    fn read(path: &Path) -> io::Result<Self> {
+    pub(crate) fn read(path: &Path) -> io::Result<Self> {
         if !fs::symlink_metadata(path)?.is_file() {
             return Err(io::Error::other("desktop config must be a regular file"));
         }

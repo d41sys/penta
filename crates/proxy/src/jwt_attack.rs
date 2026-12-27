@@ -460,15 +460,17 @@ fn replace_token(req: &AuditRequest, from: &str, to: &str) -> AuditRequest {
     }
 }
 
-/// Tampered copy of `token`: last signature character changed.
+/// Tampered copy of `token`: first signature character changed. The last one may hold only
+/// padding bits, which lenient decoders ignore, so changing it can leave the signature valid.
 fn tampered(token: &str) -> String {
-    let mut t = token.to_string();
-    match t.pop() {
-        Some('A') => t.push('B'),
-        Some(_) => t.push('A'),
-        None => {}
-    }
-    t
+    let (signed, signature) = token.rsplit_once('.').unwrap_or(("", token));
+    let mut rest = signature.chars();
+    let first = match rest.next() {
+        Some('A') => "B",
+        // An unsigned token gets a signature.
+        Some(_) | None => "A",
+    };
+    format!("{signed}.{first}{}", rest.as_str())
 }
 
 /// Send `request` with `token` replaced by each variant. Accepted variants become findings.
@@ -479,6 +481,7 @@ pub async fn run_jwt_attack(
     ctx: AttackContext<'_>,
     control: &AttackControl,
 ) -> JwtAttackReport {
+    let _work = policy::stop::begin(policy::stop::WorkKind::Scan);
     let mut report = JwtAttackReport::default();
     if let PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } = ctx
         .policy
@@ -501,7 +504,7 @@ pub async fn run_jwt_attack(
         scan.send(&replace_token(request, token, &tampered(token)))
             .await,
     ) else {
-        report.error = Some("The baseline request failed or is out of scope".into());
+        report.error = Some(scan.no_baseline());
         return report;
     };
     report.inconclusive = alike(&base, &ctrl);
@@ -514,6 +517,9 @@ pub async fn run_jwt_attack(
         let probe = scan
             .send(&replace_token(request, token, &variant.token))
             .await;
+        if scan.halted.is_some() {
+            break;
+        }
         let accepted = !report.inconclusive
             && probe
                 .as_ref()
@@ -556,6 +562,7 @@ pub async fn run_jwt_attack(
             accepted,
         });
     }
+    report.error = scan.failure();
     report
 }
 
@@ -571,6 +578,31 @@ mod tests {
         );
         let sig = hmac::<Sha256>(64, secret.as_bytes(), input.as_bytes());
         format!("{input}.{}", B64.encode(sig))
+    }
+
+    /// `…A` and `…B` decode to the same 32-byte signature, so the change must not be there.
+    #[test]
+    fn a_tampered_signature_decodes_to_other_bytes() -> Result<(), String> {
+        use base64::engine::{GeneralPurpose, GeneralPurposeConfig};
+        let lenient = GeneralPurpose::new(
+            &base64::alphabet::URL_SAFE,
+            GeneralPurposeConfig::new()
+                .with_decode_allow_trailing_bits(true)
+                .with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent),
+        );
+        let bytes = |token: &str| {
+            let (_, sig) = token.rsplit_once('.').ok_or("no signature")?;
+            lenient.decode(sig).map_err(|e| e.to_string())
+        };
+        for sig in [[0_u8; 32], [0xff; 32]] {
+            let token = format!("aa.bb.{}", B64.encode(sig));
+            let other = tampered(&token);
+            assert!(other.starts_with("aa.bb."), "{other}");
+            assert_eq!(other.len(), token.len());
+            assert_ne!(bytes(&other)?, bytes(&token)?, "{other}");
+        }
+        assert_eq!(tampered("aa.bb."), "aa.bb.A");
+        Ok(())
     }
 
     #[test]

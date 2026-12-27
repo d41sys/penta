@@ -44,9 +44,6 @@ const FILES: &[(&str, &str)] = &[
         "bash/penta-prompt.bash",
         include_str!("../shell/bash/penta-prompt.bash"),
     ),
-    ("fish/penta.fish", include_str!("../shell/fish/penta.fish")),
-    ("nu/penta.nu", include_str!("../shell/nu/penta.nu")),
-    ("pwsh/penta.ps1", include_str!("../shell/pwsh/penta.ps1")),
 ];
 
 /// Installs the scripts under `<app_root>/shell-integration` and returns that folder, which is
@@ -330,27 +327,14 @@ mod tests {
 
         install_shell_integration(&root)?;
         let mut found: Vec<String> = Vec::new();
-        for folder in [
-            dir.clone(),
-            dir.join("zsh"),
-            dir.join("bash"),
-            dir.join("fish"),
-            dir.join("nu"),
-            dir.join("pwsh"),
-        ] {
+        for folder in [dir.clone(), dir.join("zsh"), dir.join("bash")] {
             for entry in std::fs::read_dir(&folder)? {
                 found.push(entry?.path().strip_prefix(&dir)?.display().to_string());
             }
         }
         found.sort();
         let mut want: Vec<String> = FILES.iter().map(|(rel, _)| (*rel).to_string()).collect();
-        want.extend([
-            "zsh".to_string(),
-            "bash".to_string(),
-            "fish".to_string(),
-            "nu".to_string(),
-            "pwsh".to_string(),
-        ]);
+        want.extend(["zsh".to_string(), "bash".to_string()]);
         want.sort();
         assert_eq!(found, want);
         for (rel, content) in FILES {
@@ -386,6 +370,29 @@ mod tests {
         symlink(&outside, &linked)?;
         assert!(install_shell_integration(&linked).is_err());
         assert_eq!(std::fs::read_dir(&outside)?.count(), 0);
+        std::fs::remove_dir_all(&scratch)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_install_takes_the_scripts_of_unsupported_shells_away()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scratch = std::env::temp_dir().join(format!("penta-pty-old-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        let root = scratch.join("app");
+        let old = ["fish/penta.fish", "nu/penta.nu", "pwsh/penta.ps1"];
+        for rel in old {
+            let path = root.join(DIR).join(rel);
+            std::fs::create_dir_all(path.parent().ok_or("no parent")?)?;
+            std::fs::write(path, "from an earlier version")?;
+        }
+        let dir = install_shell_integration(&root)?;
+        let mut left: Vec<String> = std::fs::read_dir(&dir)?
+            .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<_, _>>()?;
+        left.sort();
+        assert_eq!(left, ["bash", "zsh"]);
         std::fs::remove_dir_all(&scratch)?;
         Ok(())
     }

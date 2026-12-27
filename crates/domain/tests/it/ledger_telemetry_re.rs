@@ -1,6 +1,6 @@
 //! Integration tests for GitHub Issue #119:
 //! - Idempotent `MIGRATION_0010` (`llm_telemetry`, `binary_triage_reports`, fingerprint index)
-//! - Atomic `upsert_finding_dedup` and fingerprint-preserving `update_finding_triage_preserving_fingerprint`
+//! - Atomic `upsert_finding_dedup_with_fingerprint` and fingerprint-preserving `update_finding_triage_preserving_fingerprint`
 //! - Hypothesis close/reopen transition invariants in `upsert_hypothesis`
 //! - LLM provider telemetry recording, listing clamp, and aggregation summaries
 //! - Static reverse-engineering binary triage persistence and `sha256` deduplication
@@ -72,6 +72,12 @@ fn migration_0010_is_idempotent_across_reopens() -> Result<(), Box<dyn std::erro
     Ok(())
 }
 
+/// The fingerprint of a finding whose asset is the endpoint it was found on.
+fn fingerprint_of(finding: &FindingRecord) -> String {
+    let endpoint = finding.asset_id.as_deref().unwrap_or_default();
+    compute_finding_fingerprint(&finding.vuln_class, endpoint, endpoint)
+}
+
 #[test]
 fn upsert_finding_dedup_collapses_matching_fingerprints_and_inserts_distinct()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -89,7 +95,7 @@ fn upsert_finding_dedup_collapses_matching_fingerprints_and_inserts_distinct()
         poc_script: None,
         created_at_ms: 1_000,
     };
-    let (id1, dedup1) = store.upsert_finding_dedup(&f1)?;
+    let (id1, dedup1) = store.upsert_finding_dedup_with_fingerprint(&f1, &fingerprint_of(&f1))?;
     assert_eq!(id1, "F-IDOR-1");
     assert!(!dedup1);
 
@@ -117,7 +123,7 @@ fn upsert_finding_dedup_collapses_matching_fingerprints_and_inserts_distinct()
         poc_script: Some("curl -s http://api.lab.local/api/invoices/999".to_string()),
         created_at_ms: 2_000,
     };
-    let (id2, dedup2) = store.upsert_finding_dedup(&f2)?;
+    let (id2, dedup2) = store.upsert_finding_dedup_with_fingerprint(&f2, &fingerprint_of(&f2))?;
     assert_eq!(id2, "F-IDOR-1");
     assert!(dedup2);
 
@@ -158,7 +164,7 @@ fn upsert_finding_dedup_collapses_matching_fingerprints_and_inserts_distinct()
         poc_script: None,
         created_at_ms: 3_000,
     };
-    let (id3, dedup3) = store.upsert_finding_dedup(&f3)?;
+    let (id3, dedup3) = store.upsert_finding_dedup_with_fingerprint(&f3, &fingerprint_of(&f3))?;
     assert_eq!(id3, "F-SQLI-1");
     assert!(!dedup3);
     assert_eq!(store.list_findings()?.len(), 2);
@@ -215,7 +221,8 @@ fn update_finding_triage_preserving_fingerprint_never_wipes_fingerprint()
         poc_script: None,
         created_at_ms: 1_000,
     };
-    let (fid, deduped) = store.upsert_finding_dedup(&finding)?;
+    let (fid, deduped) =
+        store.upsert_finding_dedup_with_fingerprint(&finding, &fingerprint_of(&finding))?;
     assert_eq!(fid, "F-TRIAGE-1");
     assert!(!deduped);
 
@@ -223,7 +230,7 @@ fn update_finding_triage_preserving_fingerprint_never_wipes_fingerprint()
         .list_finding_triages()?
         .into_iter()
         .find(|t| t.finding_id == "F-TRIAGE-1")
-        .ok_or("triage row missing after upsert_finding_dedup")?
+        .ok_or("triage row missing after the upsert")?
         .fingerprint;
     assert!(!original_fp.is_empty());
 

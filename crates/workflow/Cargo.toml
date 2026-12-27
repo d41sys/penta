@@ -33,6 +33,7 @@ x509-parser.workspace = true
 [dev-dependencies]
 base64.workspace = true
 rcgen.workspace = true
+os = { path = "../os", features = ["test-home"] }
 
 [lints]
 workspace = true

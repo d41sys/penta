@@ -280,8 +280,14 @@ fn the_edges_drawn_are_capped_and_the_count_says_how_many_there_are() {
     let layout = build_asset_node_graph(&nodes, &edges);
     assert_eq!(layout.edges.len(), model::MAX_CANVAS_EDGES);
     assert_eq!(layout.edges_total, 22_350);
+    let words = crate::i18n::catalogs().unwrap().strings_for(&["en"]);
     assert_eq!(
-        drawn_count(layout.edges.len(), layout.edges_total, "edge"),
+        drawn_count(
+            &words,
+            layout.edges.len(),
+            layout.edges_total,
+            "graph.count.edges"
+        ),
         "10000 of 22350 edges"
     );
 }

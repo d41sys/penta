@@ -15,6 +15,7 @@ use policy::{EgressPacer, NoiseProfile, ScopePolicy};
 use proxy::active::AuditRequest;
 use proxy::intruder::{AttackContext, AttackControl};
 use proxy::param_miner::{ParamLocation, ParamMinerConfig, run_param_miner};
+use proxy::scan_report::{ScanEnding, UntestedReason};
 use tokio::net::TcpListener;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -130,7 +131,8 @@ async fn hidden_query_header_and_json_names_are_found() -> TestResult {
         |_| {},
     )
     .await;
-    assert!(report.error.is_none(), "{:?}", report.error);
+    assert_eq!(report.ending, ScanEnding::Completed);
+    assert_eq!(report.items_done, requests.len());
     let mut found: Vec<(String, ParamLocation, String, String)> = report
         .discovered
         .iter()
@@ -158,5 +160,54 @@ async fn hidden_query_header_and_json_names_are_found() -> TestResult {
         "{} requests",
         report.requests_sent
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_spent_budget_or_a_silent_server_leaves_mining_unfinished() -> TestResult {
+    let addr = start_app().await?;
+    // A port nothing listens on.
+    let closed = TcpListener::bind("127.0.0.1:0").await?.local_addr()?;
+    let policy = ScopePolicy::new(vec!["127.0.0.1".into()], vec![], true);
+    let pacer = EgressPacer::from_profile(NoiseProfile::Off);
+    let store = WorkspaceStore::open_in_memory()?;
+    let ctx = AttackContext {
+        policy: &policy,
+        pacer: &pacer,
+        store: &store,
+        blobs: None,
+        bus: None,
+    };
+    let get = |addr: SocketAddr, path: &str| AuditRequest {
+        method: "GET".into(),
+        url: format!("http://{addr}{path}"),
+        headers: HeaderList::new(),
+        body: String::new(),
+    };
+    let control = AttackControl::default();
+
+    let cfg = ParamMinerConfig {
+        max_requests: 6,
+        ..ParamMinerConfig::default()
+    };
+    let requests = [get(addr, "/search?q=a"), get(addr, "/echo?a=1")];
+    let report = run_param_miner(&requests, &cfg, ctx, &control, |_| {}).await;
+    assert_eq!(report.ending, ScanEnding::BudgetSpent);
+    assert_eq!(report.items_done, 0);
+    assert_eq!(report.untested.count(UntestedReason::BudgetSpent), 2);
+
+    let requests = [get(closed, "/search?q=a"), get(addr, "/search?q=a")];
+    let report = run_param_miner(
+        &requests,
+        &ParamMinerConfig::default(),
+        ctx,
+        &control,
+        |_| {},
+    )
+    .await;
+    assert_eq!(report.ending, ScanEnding::Completed);
+    assert_eq!(report.items_done, 1);
+    assert_eq!(report.untested.count(UntestedReason::NoAnswer), 1);
+    assert!(report.untested.is_incomplete());
     Ok(())
 }

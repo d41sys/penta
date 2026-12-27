@@ -16,10 +16,12 @@ use serde::{Deserialize, Serialize};
 pub const MAX_SEQUENCER_SAMPLES: usize = 20_000;
 /// Character positions reported in the per-position tables.
 const MAX_REPORTED_POSITIONS: usize = 256;
-/// FIPS 140-2 tests one 20,000-bit block.
+/// FIPS 140-2's bounds are for one 20,000-bit block.
 const FIPS_BLOCK_BITS: usize = 20_000;
-/// Below this many symbol bits the FIPS tests are not run.
-const MIN_FIPS_BITS: usize = 1_000;
+/// Fewest tokens that must have a bit position before it is tested.
+const MIN_TEST_SAMPLES: usize = 100;
+/// A share of ones this many standard deviations from half is no chance result.
+const CERTAIN_BIAS_Z: f64 = 6.0;
 /// Two-sided z for p ≈ 0.001 when flagging a biased bit.
 const BIT_BIAS_Z: f64 = 3.29;
 /// Fewest observations before a bit can be called biased.
@@ -244,8 +246,9 @@ pub fn analyze_token_samples_with(samples: &[String], options: &AnalysisOptions)
     };
     let char_positions = char_position_stats(&clean, max_len, alphabet.len());
     let bit_positions = bit_position_stats(&rows, max_len, &alphabet);
-    let fips = fips_tests(&stream);
-    let stream_tests = stream_tests(&stream);
+    let columns = bit_columns(&rows, max_len, &alphabet);
+    let fips = test_bit_positions(&columns, fips_tests);
+    let stream_tests = test_bit_positions(&columns, stream_tests);
 
     let mut report = EntropyReport {
         sample_count: clean.len(),
@@ -355,7 +358,7 @@ pub fn analyze_token_samples_with(samples: &[String], options: &AnalysisOptions)
     if effective_bits < 64.0 {
         weak = true;
         findings.push(format!(
-            "Low estimated effective entropy ({effective_bits:.1} bits; recommend >= 128 bits for session/reset tokens)."
+            "Low estimated effective entropy ({effective_bits:.1} bits; use at least 128 bits for session or reset tokens)."
         ));
     } else if effective_bits < 112.0 {
         findings.push(format!(
@@ -364,8 +367,9 @@ pub fn analyze_token_samples_with(samples: &[String], options: &AnalysisOptions)
     }
     if freq.len() <= 16 && min_len < 32 {
         findings.push(format!(
-            "Narrow character set ({} distinct chars) paired with short length ({min_len}).",
-            freq.len()
+            "Narrow character set ({} distinct character{}) paired with short length ({min_len}).",
+            freq.len(),
+            if freq.len() == 1 { "" } else { "s" }
         ));
     }
 
@@ -497,28 +501,140 @@ fn symbol_bit_stream(rows: &[Vec<Option<usize>>], alphabet: &Alphabet) -> Vec<u8
     if k == 0 {
         return bits;
     }
-    'outer: for row in rows {
+    for row in rows {
         for &idx in row.iter().flatten() {
             if idx >> k != 0 {
                 continue;
             }
             for shift in (0..k).rev() {
                 bits.push(((idx >> shift) & 1) as u8);
-                if bits.len() == FIPS_BLOCK_BITS {
-                    break 'outer;
-                }
             }
         }
     }
     bits
 }
 
+/// Each bit of each character position as its own sequence over the samples, in token order.
+fn bit_columns(rows: &[Vec<Option<usize>>], max_len: usize, alphabet: &Alphabet) -> Vec<Vec<u8>> {
+    let k = alphabet.stream_bits();
+    let mut columns = Vec::new();
+    for pos in 0..max_len.min(MAX_REPORTED_POSITIONS) {
+        // Symbols past the largest power of two are left out, so chance gives one half.
+        let symbols: Vec<usize> = rows
+            .iter()
+            .filter_map(|row| row.get(pos).copied().flatten())
+            .filter(|&idx| idx >> k == 0)
+            .collect();
+        for shift in (0..k).rev() {
+            columns.push(
+                symbols
+                    .iter()
+                    .map(|&idx| ((idx >> shift) & 1) as u8)
+                    .collect(),
+            );
+        }
+    }
+    columns
+}
+
+/// How many of `tested` random bit positions may fail a test before that is more than chance:
+/// the smallest count passed with a probability under 0.001 when each fails at 0.002.
+fn chance_failures(tested: usize) -> usize {
+    const RATE: f64 = 0.002;
+    let n = tested as f64;
+    let mut term = (1.0 - RATE).powf(n);
+    let mut below = term;
+    let mut allowed = 0;
+    while 1.0 - below >= 0.001 && allowed < tested {
+        term *= (n - allowed as f64) / (allowed as f64 + 1.0) * RATE / (1.0 - RATE);
+        allowed += 1;
+        below += term;
+    }
+    allowed
+}
+
+/// Run `tests` on every bit position across the sample, as Burp Sequencer does, and give one
+/// result per test: it fails when more positions fail it than chance would, or when a
+/// position's bit is all but fixed.
+fn test_bit_positions(
+    columns: &[Vec<u8>],
+    tests: fn(&[u8]) -> Vec<FipsTestResult>,
+) -> Vec<FipsTestResult> {
+    let names = tests(&[]);
+    let tested: Vec<(usize, &Vec<u8>)> = columns
+        .iter()
+        .enumerate()
+        .filter(|(_, bits)| bits.len() >= MIN_TEST_SAMPLES)
+        .collect();
+    if tested.is_empty() {
+        let most = columns.iter().map(Vec::len).max().unwrap_or(0);
+        return names
+            .into_iter()
+            .map(|mut t| {
+                t.detail = format!(
+                    "Needs at least {MIN_TEST_SAMPLES} tokens (have {most}); FIPS 140-2 is stated for 20,000."
+                );
+                t
+            })
+            .collect();
+    }
+    let allowed = chance_failures(tested.len());
+    let mut failed: Vec<Vec<usize>> = vec![Vec::new(); names.len()];
+    let mut fixed = None;
+    for &(position, bits) in &tested {
+        let ones = bits.iter().filter(|&&b| b == 1).count() as f64;
+        let n = bits.len() as f64;
+        if (ones - n / 2.0).abs() > CERTAIN_BIAS_Z * n.sqrt() / 2.0 {
+            fixed.get_or_insert(position);
+        }
+        for (result, failures) in tests(bits).iter().zip(&mut failed) {
+            if result.status == FipsStatus::Fail {
+                failures.push(position);
+            }
+        }
+    }
+    let samples = tested.iter().map(|(_, bits)| bits.len()).min().unwrap_or(0);
+    names
+        .into_iter()
+        .zip(failed)
+        .map(|(named, failures)| {
+            let biased = fixed.filter(|_| named.test == "monobit");
+            let fails = failures.len() > allowed || biased.is_some();
+            let listed = failures
+                .iter()
+                .take(8)
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let mut detail = format!(
+                "{} of {} bit positions fail, each tested across {samples} or more tokens.",
+                failures.len(),
+                tested.len()
+            );
+            if !listed.is_empty() {
+                detail.push_str(&format!(" First failing: {listed}."));
+            }
+            if let Some(position) = biased {
+                detail.push_str(&format!(" Bit position {position} is all but fixed."));
+            }
+            FipsTestResult {
+                test: named.test,
+                status: if fails {
+                    FipsStatus::Fail
+                } else {
+                    FipsStatus::Pass
+                },
+                statistic: failures.len() as f64,
+                bounds: format!("at most {allowed} failing bit positions"),
+                detail,
+            }
+        })
+        .collect()
+}
+
 fn fips_tests(bits: &[u8]) -> Vec<FipsTestResult> {
     let n = bits.len();
-    if n < MIN_FIPS_BITS {
-        let detail = format!(
-            "Needs at least {MIN_FIPS_BITS} bits of token data (have {n}); 20,000 bits gives the standard test."
-        );
+    if n < MIN_TEST_SAMPLES {
         return ["monobit", "poker", "runs", "long_run"]
             .into_iter()
             .map(|test| FipsTestResult {
@@ -526,7 +642,7 @@ fn fips_tests(bits: &[u8]) -> Vec<FipsTestResult> {
                 status: FipsStatus::InsufficientData,
                 statistic: 0.0,
                 bounds: String::new(),
-                detail: detail.clone(),
+                detail: String::new(),
             })
             .collect();
     }
@@ -643,8 +759,7 @@ fn fips_tests(bits: &[u8]) -> Vec<FipsTestResult> {
 /// over the symbol bit stream. Each passes at p ≥ 0.001, as the bit table does.
 fn stream_tests(bits: &[u8]) -> Vec<FipsTestResult> {
     let n = bits.len();
-    if n < MIN_FIPS_BITS {
-        let detail = format!("Needs at least {MIN_FIPS_BITS} bits of token data (have {n}).");
+    if n < MIN_TEST_SAMPLES {
         return ["spectral", "correlation", "compression"]
             .into_iter()
             .map(|test| FipsTestResult {
@@ -652,7 +767,7 @@ fn stream_tests(bits: &[u8]) -> Vec<FipsTestResult> {
                 status: FipsStatus::InsufficientData,
                 statistic: 0.0,
                 bounds: String::new(),
-                detail: detail.clone(),
+                detail: String::new(),
             })
             .collect();
     }
@@ -1075,7 +1190,7 @@ mod tests {
         let mut rng = TestRng(0x9E37_79B9_7F4A_7C15);
         let samples: Vec<String> = (0..200).map(|_| rng.hex_token(32)).collect();
         let report = analyze_token_samples(&samples);
-        assert_eq!(report.bit_stream_len, FIPS_BLOCK_BITS);
+        assert_eq!(report.bit_stream_len, 200 * 32 * 4);
         assert_eq!(report.alphabet, "hex (16 symbols)");
         for test in ["monobit", "poker", "runs", "long_run"] {
             assert_eq!(
@@ -1089,6 +1204,30 @@ mod tests {
         // At p = 0.001 per bit, a couple of chance flags across 128 bits are expected.
         assert!(report.bit_positions.iter().filter(|b| b.biased).count() <= 2);
         assert_eq!(report.char_positions.len(), 32);
+    }
+
+    #[test]
+    fn a_weak_bit_position_past_the_first_twenty_thousand_bits_is_found() {
+        let mut rng = TestRng(7);
+        // 1,000 tokens of 32 hex characters are 128,000 bits. The last character is random in
+        // the first 200 tokens, which fill the first block, and fixed after them.
+        let samples: Vec<String> = (0..1_000)
+            .map(|i| {
+                let token = rng.hex_token(32);
+                if i < 200 {
+                    token
+                } else {
+                    format!("{}a", &token[..31])
+                }
+            })
+            .collect();
+        let report = analyze_token_samples(&samples);
+        assert_eq!(
+            status(&report, "monobit"),
+            Some(FipsStatus::Fail),
+            "{report:?}"
+        );
+        assert_eq!(report.grade, "Weak");
     }
 
     #[test]

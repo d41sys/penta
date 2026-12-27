@@ -8,8 +8,7 @@ pub(super) fn extract_and_correlate_routes_action(app: &mut App) {
         (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
     });
     let Some(root) = root else {
-        app.code_review.routes_error =
-            Some("Open or enter a repository path first to extract routes.".to_string());
+        app.code_review.routes_error = Some(app.text("code.routes.no_path"));
         return;
     };
     let store = app.host.as_ref().map(|h| h.store.clone());
@@ -23,9 +22,23 @@ pub(super) fn extract_and_correlate_routes_action(app: &mut App) {
                 let routes = extract_repo_routes(&repo).map_err(|e| e.to_string())?;
                 let (graph, traffic) = if let Some(store) = store {
                     let graph = store.load_asset_graph().unwrap_or_default();
+                    // All of History: a route is matched however long ago it was called.
                     let traffic = store
-                        .list_traffic(MAX_TRAFFIC_CORRELATE)
-                        .unwrap_or_default();
+                        .list_site_exchanges()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|e| domain::TrafficRecord {
+                            id: e.id,
+                            timestamp_ms: e.timestamp_ms,
+                            method: e.method,
+                            host: e.host,
+                            path: e.path,
+                            status_code: e.status_code,
+                            scheme: e.scheme,
+                            tool: e.tool,
+                            ..domain::TrafficRecord::default()
+                        })
+                        .collect();
                     (graph, traffic)
                 } else {
                     (domain::AssetGraph::default(), Vec::new())
@@ -48,20 +61,28 @@ pub(super) fn extract_and_correlate_routes_action(app: &mut App) {
                         .count();
                     app.code_review.opened_repo_root = Some(root);
                     app.code_review.routes = routes;
-                    app.code_review.selected_route =
-                        (!index.correlations.is_empty()).then_some(0);
+                    app.code_review.selected_route = (!index.correlations.is_empty()).then_some(0);
                     app.code_review.route_index = Some(index);
                     app.code_review.routes_error = None;
+                    let routes = app.plural(
+                        "code.count.routes",
+                        route_count as f64,
+                        &[("count", &route_count)],
+                    );
                     app.toast(
                         Tone::Success,
-                        format!(
-                            "Extracted {route_count} route(s); {matched_count} correlated with workspace traffic/assets."
+                        app.format(
+                            "code.routes.extracted",
+                            &[("routes", &routes), ("matched", &matched_count)],
                         ),
                     );
                 }
                 Err(err) => {
                     app.code_review.routes_error = Some(err.clone());
-                    app.toast(Tone::Danger, format!("Route extraction failed: {err}"));
+                    app.toast(
+                        Tone::Danger,
+                        app.format("code.routes.failed", &[("e", &err)]),
+                    );
                 }
             }
         },
@@ -95,7 +116,7 @@ pub(super) fn generate_opengrep_rule_action(app: &mut App) {
         Ok(rule) => {
             app.toast(
                 Tone::Success,
-                format!("Generated Opengrep rule '{}'.", rule.rule_id),
+                app.format("code.rules.generated_toast", &[("id", &rule.rule_id)]),
             );
             set_generated_rule(&mut app.code_review, rule);
             app.code_review.variant_error = None;
@@ -103,7 +124,10 @@ pub(super) fn generate_opengrep_rule_action(app: &mut App) {
         }
         Err(err) => {
             app.code_review.variant_error = Some(err.to_string());
-            app.toast(Tone::Danger, format!("Rule generation failed: {err}"));
+            app.toast(
+                Tone::Danger,
+                app.format("code.rules.generate_failed", &[("e", &err)]),
+            );
         }
     }
 }
@@ -113,13 +137,15 @@ pub(super) fn set_generated_rule(st: &mut State, rule: OpengrepVariantRule) {
     st.generated_rule = Some(rule);
 }
 
-pub(super) const ROUTE_COLS: [grid::Col<'static>; 5] = [
-    grid::Col::text("Method", 72.0),
-    grid::Col::fill("Path", 120.0),
-    grid::Col::text("Framework", 88.0),
-    grid::Col::num("Traffic", 64.0),
-    grid::Col::num("Assets", 56.0),
-];
+fn route_cols<'a>(cx: &'a Cx) -> [grid::Col<'a>; 5] {
+    [
+        grid::Col::text(cx.text("ui.method"), 72.0),
+        grid::Col::fill(cx.text("ui.path"), 120.0),
+        grid::Col::text("Framework", 88.0),
+        grid::Col::num(cx.text("code.col.traffic"), 64.0),
+        grid::Col::num(cx.text("code.col.assets"), 56.0),
+    ]
+}
 
 /// The routes' body, the strip naming its columns (only when there are rows) and the chosen
 /// route's detail strip.
@@ -129,7 +155,11 @@ pub(super) fn routes_parts(app: &App, cx: &Cx) -> (El<App>, Option<El<App>>, Opt
     let st = &app.code_review;
     if st.routes_busy {
         return (
-            ui::loading_state(cx, "code-review-routes-loading", "Extracting routes…"),
+            ui::loading_state(
+                cx,
+                "code-review-routes-loading",
+                cx.text("code.routes.extracting"),
+            ),
             None,
             None,
         );
@@ -148,15 +178,13 @@ pub(super) fn routes_parts(app: &App, cx: &Cx) -> (El<App>, Option<El<App>>, Opt
             ui::empty_state(
                 cx,
                 "code-review-routes-empty",
-                "No routes yet",
-                Some(
-                    "Extract the repository's routes to match them with captured traffic and assets.",
-                ),
+                cx.text("code.routes.none_yet"),
+                Some(cx.text("code.routes.none_yet_body")),
                 Some(
                     ui::button(
                         cx,
                         "code-review-routes-extract-inline",
-                        "Extract routes",
+                        cx.text("code.routes.extract"),
                         Kind::Quiet,
                     )
                     .icon(Builtin::Refresh)
@@ -173,16 +201,15 @@ pub(super) fn routes_parts(app: &App, cx: &Cx) -> (El<App>, Option<El<App>>, Opt
             ui::empty_state(
                 cx,
                 "code-review-routes-none",
-                "No routes found",
-                Some(
-                    "Supported: Express, Fastify, Next.js, Axum, Actix, Rocket, FastAPI, Flask, Django, Go net/http, Gin, Chi and Spring.",
-                ),
+                cx.text("code.routes.none_found"),
+                Some(cx.text("code.routes.supported")),
                 None,
             ),
             None,
             None,
         );
     }
+    let cols = route_cols(cx);
     let rows = index
         .correlations
         .iter()
@@ -190,7 +217,7 @@ pub(super) fn routes_parts(app: &App, cx: &Cx) -> (El<App>, Option<El<App>>, Opt
         .enumerate()
         .map(|(idx, corr)| {
             let r = &corr.route;
-            grid::Table::new(&ink, &ROUTE_COLS)
+            grid::Table::new(&ink, &cols)
                 .row(
                     st.selected_route == Some(idx),
                     vec![
@@ -210,11 +237,18 @@ pub(super) fn routes_parts(app: &App, cx: &Cx) -> (El<App>, Option<El<App>>, Opt
         })
         .collect();
     let count = if st.routes.len() > MAX_ROUTE_ROWS {
-        format!("{MAX_ROUTE_ROWS} of {} routes", st.routes.len())
+        cx.format(
+            "code.routes.capped",
+            &[("cap", &MAX_ROUTE_ROWS), ("total", &st.routes.len())],
+        )
     } else {
-        ui::count_label(st.routes.len(), "route", "routes")
+        cx.plural(
+            "code.count.routes",
+            st.routes.len() as f64,
+            &[("count", &st.routes.len())],
+        )
     };
-    let columns = grid::Table::new(&ink, &ROUTE_COLS);
+    let columns = grid::Table::new(&ink, &cols);
     let bar = columns.strip(t, "code-review-routes-pane-strip");
     let table = columns.body(
         cx,
@@ -230,14 +264,20 @@ pub(super) fn routes_parts(app: &App, cx: &Cx) -> (El<App>, Option<El<App>>, Opt
     let mut strip = ui::strip(cx, "code-review-route-detail")
         .child(ui::text::data(t, loc.clone()).min_w(0.0).tooltip(loc));
     if corr.matched_traffic.is_empty() {
-        strip = strip.child(
-            ui::text::body(t, "No captured traffic matches this route.").color(t.colors.text_muted),
-        );
+        strip = strip
+            .child(ui::text::body(t, cx.text("code.routes.no_traffic")).color(t.colors.text_muted));
     }
     for tm in corr.matched_traffic.iter().take(3) {
-        let hit = format!(
-            "Request {}: {} {}{}, status {}, {}% confidence",
-            tm.traffic_id, tm.method, tm.host, tm.raw_path, tm.status_code, tm.confidence
+        let hit = cx.format(
+            "code.routes.hit",
+            &[
+                ("id", &tm.traffic_id),
+                ("method", &tm.method),
+                ("host", &tm.host),
+                ("path", &tm.raw_path),
+                ("status", &tm.status_code),
+                ("confidence", &tm.confidence),
+            ],
         );
         strip = strip.child(ui::text::caption(t, hit.clone()).min_w(0.0).tooltip(hit));
     }
@@ -271,7 +311,7 @@ pub(super) fn rule_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
         [
             text_row(
                 "code-review-variant-id",
-                "Finding ID",
+                cx.text("code.variant.finding_id"),
                 "",
                 &st.variant_finding_id,
                 160.0,
@@ -279,7 +319,7 @@ pub(super) fn rule_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
             ),
             text_row(
                 "code-review-variant-title",
-                "Title",
+                cx.text("code.col.title"),
                 "",
                 &st.variant_title,
                 240.0,
@@ -287,15 +327,15 @@ pub(super) fn rule_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
             ),
             text_row(
                 "code-review-variant-file",
-                "File",
-                "Where the finding was confirmed.",
+                cx.text("code.col.file"),
+                cx.text("code.variant.file_help"),
                 &st.variant_file_path,
                 240.0,
                 |s, v| s.variant_file_path = v,
             ),
             text_row(
                 "code-review-variant-line",
-                "Line",
+                cx.text("code.variant.line"),
                 "",
                 &st.variant_line,
                 80.0,
@@ -305,10 +345,10 @@ pub(super) fn rule_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                 cx,
                 "code-review-variant-sev-row",
                 size,
-                "Severity",
+                cx.text("code.col.severity"),
                 "",
-                ui::select("code-review-variant-sev", "Severity")
-                    .options(SEVERITY_OPTIONS.map(ui::text::capitalize))
+                ui::select("code-review-variant-sev", cx.text("code.col.severity"))
+                    .options(SEVERITY_OPTIONS.map(severity_word))
                     .selected(Some(st.variant_severity_idx))
                     .open(st.variant_severity_open)
                     .on_open(|s: &mut App, open| s.code_review.variant_severity_open = open)
@@ -319,24 +359,27 @@ pub(super) fn rule_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                 cx,
                 "code-review-variant-sink-row",
                 size,
-                "Sink family",
-                "The kind of sink the rule looks for.",
-                ui::select("code-review-variant-sink", "Sink family")
-                    .options(SINK_KIND_OPTIONS)
-                    .selected(Some(st.variant_sink_idx))
-                    .open(st.variant_sink_open)
-                    .on_open(|s: &mut App, open| s.code_review.variant_sink_open = open)
-                    .on_choose(|s, idx| s.code_review.variant_sink_idx = idx)
-                    .build(cx),
+                cx.text("code.variant.sink_family"),
+                cx.text("code.variant.sink_help"),
+                ui::select(
+                    "code-review-variant-sink",
+                    cx.text("code.variant.sink_family"),
+                )
+                .options(SINK_KIND_KEYS.map(|key| cx.text(key)))
+                .selected(Some(st.variant_sink_idx))
+                .open(st.variant_sink_open)
+                .on_open(|s: &mut App, open| s.code_review.variant_sink_open = open)
+                .on_choose(|s, idx| s.code_review.variant_sink_idx = idx)
+                .build(cx),
             ),
             ui::form::stacked(
                 cx,
                 "code-review-variant-snippet-row",
-                "Sink snippet",
-                "The vulnerable call as it appears in the code.",
+                cx.text("code.variant.snippet"),
+                cx.text("code.variant.snippet_help"),
                 ui::text_area(
                     "code-review-variant-snippet",
-                    "Sink snippet",
+                    cx.text("code.variant.snippet"),
                     st.variant_snippet.clone(),
                 )
                 .mono()
@@ -352,30 +395,28 @@ pub(super) fn rule_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
         .gap(tk.block)
         .child(rows)
         .children(st.variant_error.as_ref().map(|err| {
-            Banner::callout(
-                "code-review-variant-dialog-error",
-                Tone::Danger,
-                err.clone(),
-            )
-            .build(cx)
+            ui::form::error(cx.theme(), "code-review-variant-dialog-error", &err.clone())
         }))
         .child(
             ui::button_row("code-review-variant-actions")
                 .at_end()
-                .button("code-review-variant-cancel", "Cancel", Kind::Ghost, |b| {
-                    b.on_press(|s: &mut App, _| s.code_review.rule_dialog_open = false)
-                })
+                .button(
+                    "code-review-variant-cancel",
+                    cx.text("ui.cancel"),
+                    Kind::Ghost,
+                    |b| b.on_press(|s: &mut App, _| s.code_review.rule_dialog_open = false),
+                )
                 .button(
                     "code-review-variant-dialog-generate",
-                    "Generate rule",
+                    cx.text("code.variant.generate"),
                     Kind::Primary,
                     |b| b.on_press(|s: &mut App, _| generate_opengrep_rule_action(s)),
                 )
                 .build(cx),
         );
-    Dialog::new("code-review-variant-dialog", "Confirmed finding")
+    Dialog::new("code-review-variant-dialog", cx.text("code.variant.title"))
         .size(DIALOG_W)
-        .close_label("Close")
+        .close_label(cx.text("ui.close"))
         .child(body)
         .initial_focus("code-review-variant-title:input")
         .on_dismiss(|s: &mut App, _| s.code_review.rule_dialog_open = false)
@@ -387,69 +428,86 @@ pub(super) fn rule_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
 
 // ---- The section --------------------------------------------------------------------------
 
-/// The header's actions: what each view of the section runs.
-pub(super) fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
+/// The header's tools: the view switch, then what the view runs.
+pub(super) fn header_tools(
+    app: &App,
+    cx: &Cx,
+    tools: ui::HeaderTools<App>,
+) -> ui::HeaderTools<App> {
+    let t = cx.theme();
     let st = &app.code_review;
+    let labels = [
+        cx.text("code.rules.builtin"),
+        cx.text("code.rules.variant"),
+        cx.text("code.rules.routes"),
+    ];
+    let folded = app.pane_width(cx, Pane::CodeReview) < 1100.0;
+    let view = ui::segmented("code-review-rules-view", cx.text("code.rules.view"), labels)
+        .chrome()
+        .selected(Some(match st.rules_view {
+            RulesView::BuiltIn => 0,
+            RulesView::Variant => 1,
+            RulesView::Routes => 2,
+        }))
+        .on_select(|s: &mut App, _, i| {
+            s.code_review.rules_view = match i {
+                1 => RulesView::Variant,
+                2 => RulesView::Routes,
+                _ => RulesView::BuiltIn,
+            };
+            s.code_review.rules_view_open = false;
+        })
+        .fold(
+            if folded { Size::Compact } else { Size::Wide },
+            st.rules_view_open,
+            |s, open| s.code_review.rules_view_open = open,
+        )
+        .build(cx);
+    let w = if folded {
+        ui::tool::select_w(t, &labels, 200.0)
+    } else {
+        crate::panes::intercept::table::segmented_w(t, &labels)
+    };
+    let tools = tools.control(view, w);
     match st.rules_view {
-        RulesView::BuiltIn => Vec::new(),
-        RulesView::Routes => vec![run_action(
-            cx,
-            "code-review-extract-routes",
-            "Extract routes and correlate traffic",
-            st.routes_busy.then_some("Extracting routes…"),
-            Builtin::Refresh,
-            extract_and_correlate_routes_action,
-        )],
-        RulesView::Variant => vec![
-            run_action(
-                cx,
-                "code-review-variant-generate",
-                "Generate Opengrep rule",
-                None,
-                Builtin::CodeXml,
-                generate_opengrep_rule_action,
-            ),
-            run_action(
-                cx,
-                "code-review-run-opengrep",
-                "Run the rule with Opengrep",
-                (st.review.job == Some(state::Job::Opengrep)).then_some("Running Opengrep…"),
-                Builtin::Play,
-                scan::run_opengrep_action,
-            ),
-        ],
+        RulesView::BuiltIn => tools,
+        RulesView::Routes => {
+            let busy = st.routes_busy;
+            tools.primary(
+                "code-review-extract-routes",
+                cx.text(if busy {
+                    "code.routes.extracting"
+                } else {
+                    "code.routes.extract"
+                }),
+                Some(Builtin::Refresh),
+                busy,
+                |s: &mut App, _| extract_and_correlate_routes_action(s),
+            )
+        }
+        RulesView::Variant => {
+            let running = st.review.job == Some(state::Job::Opengrep);
+            tools
+                .tool(
+                    "code-review-variant-generate",
+                    cx.text("code.rules.generate"),
+                    Builtin::CodeXml,
+                    false,
+                    |s: &mut App, _| generate_opengrep_rule_action(s),
+                )
+                .primary(
+                    "code-review-run-opengrep",
+                    cx.text(if running {
+                        "code.job.opengrep"
+                    } else {
+                        "code.rules.run"
+                    }),
+                    Some(Builtin::Play),
+                    running,
+                    |s: &mut App, _| scan::run_opengrep_action(s),
+                )
+        }
     }
-}
-
-pub(super) fn toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
-    let st = &app.code_review;
-    let size = app.pane_size(cx, Pane::CodeReview);
-    let view = ui::segmented(
-        "code-review-rules-view",
-        "Rules view",
-        ["Built-in rules", "Variant rule", "Routes"],
-    )
-    .selected(Some(match st.rules_view {
-        RulesView::BuiltIn => 0,
-        RulesView::Variant => 1,
-        RulesView::Routes => 2,
-    }))
-    .on_select(|s: &mut App, _, i| {
-        s.code_review.rules_view = match i {
-            1 => RulesView::Variant,
-            2 => RulesView::Routes,
-            _ => RulesView::BuiltIn,
-        };
-        s.code_review.rules_view_open = false;
-    })
-    .fold(size, st.rules_view_open, |s, open| {
-        s.code_review.rules_view_open = open;
-    })
-    .build(cx);
-    let w = if size == Size::Compact { 160.0 } else { 360.0 };
-    ui::toolbar("code-review-toolbar", pane_w)
-        .start(Item::new(view, w))
-        .build(app, cx)
 }
 
 pub(super) fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
@@ -460,14 +518,20 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
             let (table, bar, strip) = routes_parts(app, cx);
             let span = (
                 app.pane_width(cx, Pane::CodeReview),
-                app.below_toolbar(cx, Pane::CodeReview),
+                app.body_box(cx, Pane::CodeReview).1,
             );
             let routes = match bar {
                 Some(bar) => ui::part("code-review-routes-pane")
                     .bar(bar)
                     .body([table])
                     .build(cx.theme()),
-                None => ui::region(cx, "code-review-routes-pane", "Routes", Vec::new(), table),
+                None => ui::region(
+                    cx,
+                    "code-review-routes-pane",
+                    cx.text("code.rules.routes"),
+                    Vec::new(),
+                    table,
+                ),
             };
             over_detail(
                 app,
@@ -475,7 +539,7 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
                 "code-review-route-split",
                 span,
                 routes,
-                strip.map(|s| ("Route", s)),
+                strip.map(|s| (cx.text("code.category.route"), s)),
             )
         }
     }
@@ -484,35 +548,38 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
 /// The widest a rule's explanation runs: a line a person reads in one sweep.
 const RULE_WORDS_W: f32 = 720.0;
 
-const RULE_COLS: [grid::Col<'static>; 4] = [
-    grid::Col::fill("Rule", 140.0),
-    grid::Col::text("Severity", 88.0),
-    grid::Col::text("Kind", 96.0),
-    grid::Col::text("CWE", 80.0),
-];
+fn rule_cols<'a>(cx: &'a Cx) -> [grid::Col<'a>; 4] {
+    [
+        grid::Col::fill(cx.text("code.col.rule"), 140.0),
+        grid::Col::text(cx.text("code.col.severity"), 104.0),
+        grid::Col::text(cx.text("ui.kind"), 96.0),
+        grid::Col::text("CWE", 80.0),
+    ]
+}
 
 /// The rules the scan runs, each with what it covers and its limits.
 fn builtin_view(app: &App, cx: &Cx, _size: Size) -> El<App> {
     let t = cx.theme();
     let ink = grid::Ink::under_strip(t, ui::Surface::Island);
     let st = &app.code_review;
+    let cols = rule_cols(cx);
     let rows = domain::review::RULES
         .iter()
         .enumerate()
         .map(|(i, r)| {
-            let kind = match r.kind {
-                domain::review::RuleKind::Pattern => "Pattern",
-                domain::review::RuleKind::Taint => "Taint",
-                domain::review::RuleKind::Diff => "Diff",
-            };
-            grid::Table::new(&ink, &RULE_COLS)
+            let kind = cx.text(match r.kind {
+                domain::review::RuleKind::Pattern => "code.rules.pattern",
+                domain::review::RuleKind::Taint => "code.rules.taint",
+                domain::review::RuleKind::Diff => "code.tab.diff",
+            });
+            grid::Table::new(&ink, &cols)
                 .row(
                     st.selected_rule == i,
                     vec![
                         Some(grid::words(&ink, r.title.to_string(), ink.body)),
                         Some(ui::tag(
                             cx,
-                            viewer::level_word(r.level),
+                            cx.text(viewer::level_key(r.level)),
                             viewer::level_tone(r.level),
                         )),
                         Some(grid::words(&ink, kind.to_string(), ink.muted)),
@@ -523,7 +590,7 @@ fn builtin_view(app: &App, cx: &Cx, _size: Size) -> El<App> {
                 .on_press(move |s: &mut App| s.code_review.selected_rule = i)
         })
         .collect();
-    let table = grid::Table::new(&ink, &RULE_COLS);
+    let table = grid::Table::new(&ink, &cols);
     let list = ui::part("code-review-rules-pane")
         .bar(table.strip(t, "code-review-rules-pane-strip"))
         .body([table.body(
@@ -531,10 +598,10 @@ fn builtin_view(app: &App, cx: &Cx, _size: Size) -> El<App> {
             "code-review-rules",
             "code-review-rules-scroll",
             rows,
-            Some(ui::count_label(
-                domain::review::RULES.len(),
-                "rule",
-                "rules",
+            Some(cx.plural(
+                "code.count.rules",
+                domain::review::RULES.len() as f64,
+                &[("count", &domain::review::RULES.len())],
             )),
         )])
         .build(t);
@@ -562,7 +629,7 @@ fn builtin_view(app: &App, cx: &Cx, _size: Size) -> El<App> {
                                 ui::text::title(t, r.title.to_string()).min_w(0.0),
                                 ui::tag(
                                     cx,
-                                    viewer::level_word(r.level),
+                                    cx.text(viewer::level_key(r.level)),
                                     viewer::level_tone(r.level),
                                 ),
                             ],
@@ -578,15 +645,15 @@ fn builtin_view(app: &App, cx: &Cx, _size: Size) -> El<App> {
                                 .child(ui::text::label(t, r.languages.to_string())),
                         ),
                 )
-                .child(block("What it finds", r.what))
-                .child(block("What it does not see", r.limits))
+                .child(block(cx.text("code.rules.what"), r.what))
+                .child(block(cx.text("code.rules.limits"), r.limits))
         }
         None => ui::strip(cx, "code-review-rule-detail"),
     };
     let detail = ui::region(
         cx,
         "code-review-rule-pane",
-        "What the rule does",
+        cx.text("code.rules.what_title"),
         Vec::new(),
         col()
             .w_full()
@@ -599,7 +666,7 @@ fn builtin_view(app: &App, cx: &Cx, _size: Size) -> El<App> {
         app,
         cx,
         "code-review-rules-body",
-        (grid::cols_w(&RULE_COLS), 0.0),
+        (grid::cols_w(&rule_cols(cx)), 0.0),
         (list, detail),
     )
 }
@@ -609,13 +676,18 @@ fn variant_view(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let st = &app.code_review;
-    let edit = ui::button(cx, "code-review-variant-edit", "Edit finding", Kind::Quiet)
-        .icon(Builtin::Pencil)
-        .on_press(|s: &mut App, _| {
-            s.code_review.variant_error = None;
-            s.code_review.rule_dialog_open = true;
-        })
-        .build(cx);
+    let edit = ui::button(
+        cx,
+        "code-review-variant-edit",
+        cx.text("code.variant.edit"),
+        Kind::Quiet,
+    )
+    .icon(Builtin::Pencil)
+    .on_press(|s: &mut App, _| {
+        s.code_review.variant_error = None;
+        s.code_review.rule_dialog_open = true;
+    })
+    .build(cx);
     let mut trailing = Vec::new();
     if let Some(rule) = &st.generated_rule {
         trailing.push(ui::text::caption(
@@ -630,12 +702,12 @@ fn variant_view(app: &App, cx: &Cx) -> El<App> {
             ui::icon_button(
                 cx,
                 "code-review-variant-copy-yaml",
-                "Copy YAML",
+                cx.text("code.variant.copy_yaml"),
                 Builtin::Copy,
             )
             .on_press(move |s: &mut App, act: &mut Act| {
                 act.copy(yaml.clone());
-                s.toast(Tone::Success, "Copied Opengrep YAML rule.");
+                s.toast(Tone::Success, s.text("code.variant.copied"));
             })
             .build(cx),
         );
@@ -644,7 +716,7 @@ fn variant_view(app: &App, cx: &Cx) -> El<App> {
         Some(rule) => {
             let editor = CodeEditor::new(
                 "code-review-variant-yaml-view",
-                "Generated Opengrep YAML rule",
+                cx.text("code.variant.yaml_label"),
                 rule.yaml.clone(),
             )
             .language("yaml")
@@ -654,24 +726,24 @@ fn variant_view(app: &App, cx: &Cx) -> El<App> {
         None => ui::empty_state(
             cx,
             "code-review-variant-empty",
-            "No rule yet",
-            Some(
-                "Describe a confirmed finding with Edit finding, then generate its Opengrep rule from the header.",
-            ),
+            cx.text("code.variant.none"),
+            Some(cx.text("code.variant.none_body")),
             None,
         ),
     };
     let rule_title = st
         .generated_rule
         .as_ref()
-        .map_or("Rule", |r| r.rule_id.as_str());
+        .map_or_else(|| cx.text("code.col.rule"), |r| r.rule_id.as_str());
     let rule = ui::region(
         cx,
         "code-review-variant-pane",
         rule_title,
         trailing,
         rule_body,
-    );
+    )
+    .grow(1.0)
+    .h(0.0);
     let run = opengrep_strip(app, cx);
     let mut out = col()
         .key("code-review-variant-body")
@@ -693,28 +765,28 @@ fn opengrep_strip(app: &App, cx: &Cx) -> El<App> {
         .iter()
         .filter(|i| i.f.engine == domain::review::Engine::Opengrep && !i.fixed)
         .count();
-    let mut strip = ui::strip(cx, "code-review-opengrep").child(ui::text::caption(
-        t,
-        "Opengrep or Semgrep runs only when you press Run, in the sandbox, with no network, over the folder under review, with this rule and no other.",
-    ).max_lines(3));
+    let mut strip = ui::strip(cx, "code-review-opengrep")
+        .child(ui::text::caption(t, cx.text("code.opengrep.note")).max_lines(3));
     if st.review.job == Some(state::Job::Opengrep) {
-        strip = strip.child(ui::text::body(t, "Running Opengrep…"));
+        strip = strip.child(ui::text::body(t, cx.text("code.job.opengrep")));
     } else if let Some(err) = &st.variant_error {
-        strip = strip.child(
-            Banner::callout("code-review-opengrep-error", Tone::Danger, err.clone()).build(cx),
-        );
+        strip = strip.child(ui::form::error(
+            cx.theme(),
+            "code-review-opengrep-error",
+            &err.clone(),
+        ));
     } else if st.review.opengrep_hint.is_none() && reported > 0 {
         strip = strip.child(ui::strip_head(
             cx,
             vec![ui::text::body(
                 t,
-                format!("Opengrep's last run left {reported} in the findings."),
+                cx.format("code.opengrep.left", &[("count", &reported)]),
             )],
             vec![
                 ui::button(
                     cx,
                     "code-review-opengrep-show",
-                    "Show in Review",
+                    cx.text("code.opengrep.show"),
                     Kind::Quiet,
                 )
                 .icon(Builtin::Search)

@@ -5,6 +5,7 @@ use std::io::Write as _;
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use crate::in_folder::ProxyInFolder;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use domain::{BlobStore, EventBus, HeaderList, WorkspaceStore};
@@ -112,24 +113,21 @@ async fn upstream(
 async fn proxy_for(
     upstream: SocketAddr,
     store: &WorkspaceStore,
-) -> Result<RunningProxy, Box<dyn std::error::Error>> {
-    let dir = std::env::temp_dir().join(format!(
-        "penta-wire-{}-{}",
-        upstream.port(),
-        std::process::id()
-    ));
-    Ok(start_proxy(
+) -> Result<ProxyInFolder, Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let running = start_proxy(
         ProxyConfig {
             listen_addr: "127.0.0.1:0".to_string(),
             ..ProxyConfig::default()
         },
         ScopePolicy::new(vec![upstream.to_string()], vec![], true),
         store.clone(),
-        BlobStore::open(dir.join("blobs"))?,
+        BlobStore::open(dir.path().join("blobs"))?,
         EventBus::new(),
         "wire",
     )
-    .await?)
+    .await?;
+    Ok(ProxyInFolder::new(running, dir))
 }
 
 async fn send_via_proxy(proxy: SocketAddr, raw: Vec<u8>) -> std::io::Result<Message> {

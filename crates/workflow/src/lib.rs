@@ -39,10 +39,10 @@ pub use bench_manifest::{
     Attempt, AttemptStop, BenchCase, BenchManifest, BenchRun, CaseDelta, CaseLimits, CaseResult,
     CaseScorer, CaseSide, CaseTarget, ComposeRef, ComposeRunner, EnvKind, EnvVar, ImportFormat,
     ImportReport, Job, JobOutcome, LifecycleError, Loaded, MANIFEST_SCHEMA, MAX_RUNS,
-    ManifestError, OnAttempt, PolicyComposeRunner, RUNS_KV, RunBudget, RunComparison, RunConfig,
-    RunMode, Score, SkippedItem, TargetKind, TargetUrl, compare_runs, decode, encode,
-    fit_transcripts, import_benchmark, is_safe_relative, load_runs, parse_manifest,
-    parse_target_url, resolve_targets, run_job, save_runs,
+    ManifestError, OnAttempt, PolicyComposeRunner, RUNS_KV, RunComparison, RunConfig, RunMode,
+    Score, SkippedItem, TargetKind, TargetUrl, compare_runs, decode, encode, fit_transcripts,
+    import_benchmark, is_safe_relative, load_runs, parse_manifest, parse_target_url,
+    resolve_targets, run_job, save_runs,
 };
 pub use catalog::{builtin_workflows, find_builtin_workflow};
 pub use cross_plane::{
@@ -56,7 +56,7 @@ pub use detection_runner::{
     DetectionCaseResult, DetectionError, DetectionRuleInput, DetectionRuleKind, DetectionRulePack,
     DetectionTestCase, DetectionTestReport, MAX_CONDITION_DEPTH, MAX_CONDITION_TOKENS,
     MAX_DETECTION_CASES, MAX_DETECTION_FIXTURE_BYTES, MAX_DETECTION_RULE_BYTES, MAX_YARA_STRINGS,
-    export_detection_rule_pack, run_detection_test_suite,
+    MissingCases, RuleOutcome, export_detection_rule_pack, run_detection_test_suite,
 };
 pub use diff::{
     HostObservation, JsBundleChange, ReconDeltaReport, ReconSnapshot, StatusFlip, TechChange,

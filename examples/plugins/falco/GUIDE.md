@@ -6,6 +6,9 @@
 ## What It Does
 `falco` executes Falco inside an unprivileged, zero-network Tier-2 OCI container (`--network=none`, `--read-only`, `--cap-drop=ALL`) to statically validate runtime security rule packs and replay pre-captured `.scap` syscall traces into structured JSON alerts without loading host kernel modules or attaching live eBPF probes.
 
+## Image Provenance
+The container image is the Falco project's own, `falcosecurity/falco-no-driver` 0.39.2, pinned by the digest of its multi-arch index. The no-driver variant ships no kernel module or eBPF probe, which is all a rule validation or `.scap` replay needs. Review the pin before bumping it.
+
 ## When to Use
 - Auditing custom Falco YAML rule sets for macro resolution, field compatibility, and condition syntax before deployment.
 - Replaying incident `.scap` syscall captures offline to verify detection coverage against ATT&CK runtime behaviors.

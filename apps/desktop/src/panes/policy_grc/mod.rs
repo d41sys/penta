@@ -23,8 +23,7 @@ mod model;
 #[cfg(test)]
 mod tests;
 
-use ui::{Tokens, space};
-use weft::{Act, Builtin, Cx, El, col};
+use weft::{Act, Cx, El, col};
 
 pub use model::State;
 pub(super) use model::today;
@@ -37,9 +36,10 @@ use ui::{self, Size};
 pub(super) const PANE: Pane = Pane::PolicyGrc;
 
 pub fn subtabs(app: &App) -> Vec<ui::SubTab> {
+    let labels = Tab::ALL.map(|tab| app.text(tab.key()));
     super::sections(
         "policy-grc-tabs",
-        Tab::ALL.map(Tab::label),
+        labels.iter().map(String::as_str),
         app.policy_grc.tab.index(),
     )
 }
@@ -51,16 +51,20 @@ pub fn select_section(app: &mut App, index: usize) {
     }
 }
 
-/// The island header's actions.
-pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
-    match app.policy_grc.tab {
-        Tab::Controls => vec![
-            ui::chrome_button("policy-grc-import", "Import catalogue", Builtin::Plus)
-                .on_press(|s: &mut App, _| controls::open_import(s))
-                .build(cx),
-        ],
-        Tab::Checks => checks::header_actions(app, cx),
-        _ => Vec::new(),
+/// The island header's tools: what the chosen section finds, filters and does.
+pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
+    let tools = ui::header_tools("policy-grc-toolbar");
+    let st = &app.policy_grc;
+    // Checks read pasted input, not the workspace.
+    if st.tab != Tab::Checks && st.load != model::Load::Ready {
+        return tools;
+    }
+    match st.tab {
+        Tab::Controls => controls::header_tools(app, cx, tools),
+        Tab::Evidence => evidence::header_tools(app, cx, tools),
+        Tab::Gaps => gaps::header_tools(app, cx, tools),
+        Tab::Export => export::header_tools(app, cx, tools),
+        Tab::Checks => checks::header_tools(app, cx, tools),
     }
 }
 
@@ -78,23 +82,6 @@ pub fn on_file_choice(app: &mut App, _act: &mut Act, choice: &weft::FileChoice) 
             ..model::Import::default()
         });
         model::import(app);
-    }
-}
-
-/// Under this width a toolbar of selects and a search field takes two rows.
-const TWO_ROWS_BELOW: f32 = 800.0;
-
-fn two_rows(width: f32) -> bool {
-    width < TWO_ROWS_BELOW
-}
-
-/// What the second toolbar row takes from the body when [`two_rows`].
-fn extra_bar_h(cx: &Cx, width: f32) -> f32 {
-    if two_rows(width) {
-        let tk = Tokens::of(cx.theme());
-        tk.control_h + 2.0 * space::SM
-    } else {
-        0.0
     }
 }
 

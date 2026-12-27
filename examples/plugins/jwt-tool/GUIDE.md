@@ -1,10 +1,13 @@
 # Plugin Guide: `jwt-tool`
 
-**Tier:** 1 (Lightweight CLI · No Docker needed · App & Web Suite)  
+**Tier:** 3 (Pinned source checkout in a Python venv · No ephemeral mode · App & Web Suite)  
 **Risk:** Active (token decoding is passive; replay and tamper checks are active)
 
 ## What It Does
 `jwt-tool` decodes JSON Web Token headers and claims and tests common token validation flaws such as `alg: "none"`, algorithm confusion (`RS256` to `HS256`), weak HMAC secrets, and missing expiration or audience checks.
+
+## Setup
+Penta checks out `jwt_tool` at a pinned commit (tag v2.3.0). Run `create_venv`, then `install_requirements`, once before the first token check. Python 3.9 or newer is required.
 
 ## When to Use
 - Whenever you spot an `Authorization: Bearer eyJ...` header or JWT session cookie in Penta's Traffic Inspector.

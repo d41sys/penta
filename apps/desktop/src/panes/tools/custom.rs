@@ -15,14 +15,14 @@ use policy::{PolicyDecision, SandboxProfile, parse_shell_commands, run_sandboxed
 use proxy::{ReplayOptions, ReplayRequest, replay_with_options};
 use serde_json::{Value, json};
 use weft::kit::Tone;
-use weft::{Align, Builtin, Cursor, Cx, El, col, el, row};
+use weft::{Align, Builtin, Cx, El, Strings, col, el, row};
 
 use super::{HTTP_METHODS, OpenMenu, State};
 use crate::App;
 use crate::backend::approval_gate;
 use crate::host::{Host, now_ms};
 use crate::panes::Pane;
-use ui::{self, FadeScroll, Kind, Size, Tokens, form, grid, space, text as role};
+use ui::{self, FadeScroll, Kind, Size, Tokens, form, space, text as role};
 
 const CUSTOM_TOOL_TIMEOUT_SECS: u64 = 15;
 const MAX_DISPLAY_OUTPUT_CHARS: usize = 8 * 1024;
@@ -61,6 +61,8 @@ pub(super) struct CustomToolRunOutput {
 pub(super) struct PendingCustomApproval {
     tool_name: String,
     reason: String,
+    /// What the operator was asked about; "Approve and run" runs this and nothing else.
+    runs: String,
 }
 
 /// Strictly parse a JSON parameters string into a JSON object (`{}` when blank).
@@ -69,12 +71,13 @@ pub fn parse_json_params_object(raw: &str) -> Result<(Value, BTreeMap<String, Va
     if trimmed.is_empty() {
         return Ok((json!({}), BTreeMap::new()));
     }
-    let parsed: Value =
-        serde_json::from_str(trimmed).map_err(|e| format!("Invalid JSON parameters: {e}"))?;
+    let parsed: Value = serde_json::from_str(trimmed)
+        .map_err(|e| crate::i18n::format("tools.custom.bad_json", &[("error", &e)]))?;
     let Some(map) = parsed.as_object() else {
-        return Err(
-            "Parameters must be a JSON object (for example, {\"id\":\"101\"}).".to_string(),
-        );
+        return Err(crate::i18n::format(
+            "tools.custom.not_object",
+            &[("example", &"{\"id\":\"101\"}")],
+        ));
     };
     let mut btree = BTreeMap::new();
     for (k, v) in map {
@@ -94,7 +97,7 @@ fn cap_output_utf8(raw: &str, max_bytes: usize) -> (String, bool) {
     (raw[..end].to_string(), true)
 }
 
-fn validate_command_param_value(key: &str, value: &str) -> Result<(), String> {
+fn validate_command_param_value(words: &Strings, key: &str, value: &str) -> Result<(), String> {
     if value.chars().any(|c| {
         c.is_control()
             || matches!(
@@ -102,25 +105,21 @@ fn validate_command_param_value(key: &str, value: &str) -> Result<(), String> {
                 ';' | '|' | '&' | '`' | '$' | '(' | ')' | '<' | '>' | '\n' | '\r'
             )
     }) {
-        return Err(format!(
-            "Parameter '{key}' contains disallowed shell metacharacters or control bytes."
-        ));
+        return Err(words.format("tools.custom.metachar", &[("key", &key)]));
     }
     Ok(())
 }
 
 /// Render a command template into `(program, args, policy_subject)` with strict shell-injection guards.
 pub fn render_validated_custom_command(
+    words: &Strings,
     template_target: &str,
     params: &BTreeMap<String, Value>,
 ) -> Result<(String, Vec<String>, String), String> {
     let cmds = parse_shell_commands(template_target)
-        .map_err(|e| format!("Invalid command template: {e}"))?;
+        .map_err(|e| words.format("tools.custom.bad_template", &[("error", &e)]))?;
     if cmds.len() != 1 {
-        return Err(
-            "Custom command tool must contain a single command (chaining/pipelines are disallowed)."
-                .to_string(),
-        );
+        return Err(words.get("tools.custom.one_command").to_string());
     }
     let cmd = &cmds[0];
     let prog_lower = Path::new(&cmd.program)
@@ -129,13 +128,10 @@ pub fn render_validated_custom_command(
         .unwrap_or(&cmd.program)
         .to_ascii_lowercase();
     if BLOCKED_CUSTOM_SHELLS.contains(&prog_lower.as_str()) {
-        return Err(format!(
-            "Shell interpreter '{}' is not allowed as a custom command tool entrypoint.",
-            cmd.program
-        ));
+        return Err(words.format("tools.custom.shell", &[("program", &cmd.program)]));
     }
     if cmd.program.contains("{{") || cmd.program.contains("}}") {
-        return Err("Command program name cannot contain template placeholders.".to_string());
+        return Err(words.get("tools.custom.program_placeholder").to_string());
     }
 
     let mut rendered_args = Vec::with_capacity(cmd.args.len());
@@ -148,14 +144,12 @@ pub fn render_validated_custom_command(
                     Value::String(text) => text.clone(),
                     other => other.to_string(),
                 };
-                validate_command_param_value(k, &s)?;
+                validate_command_param_value(words, k, &s)?;
                 out = out.replace(&token, &s);
             }
         }
         if out.contains("{{") || out.contains("}}") {
-            return Err(format!(
-                "Unresolved placeholder in command argument '{out}'."
-            ));
+            return Err(words.format("tools.custom.unresolved", &[("argument", &out)]));
         }
         rendered_args.push(out);
     }
@@ -164,16 +158,6 @@ pub fn render_validated_custom_command(
     subject_parts.push(cmd.program.clone());
     subject_parts.extend(rendered_args.iter().cloned());
     Ok((cmd.program.clone(), rendered_args, subject_parts.join(" ")))
-}
-
-fn stricter_decision(a: PolicyDecision, b: PolicyDecision) -> PolicyDecision {
-    match (&a, &b) {
-        (PolicyDecision::Deny { .. }, _) => a,
-        (_, PolicyDecision::Deny { .. }) => b,
-        (PolicyDecision::RequireApproval { .. }, _) => a,
-        (_, PolicyDecision::RequireApproval { .. }) => b,
-        _ => PolicyDecision::Allow,
-    }
 }
 
 fn bound_display_text(text: &str) -> String {
@@ -206,9 +190,9 @@ fn apply_dry_run(st: &mut State, opened: Option<String>, dry_run: CustomToolDryR
     }
 }
 
-fn save_custom_tool(app: &mut App) {
+pub(super) fn save_custom_tool(app: &mut App) {
     let Some(host) = app.host.clone() else {
-        app.toast(Tone::Danger, "Workspace is not open.");
+        app.toast(Tone::Danger, app.text("tools.no_workspace"));
         return;
     };
     if app.tools.ct_saving {
@@ -216,18 +200,19 @@ fn save_custom_tool(app: &mut App) {
     }
     let name = app.tools.ct_name.trim().to_string();
     if name.is_empty() {
-        app.toast(Tone::Warning, "Enter a custom tool name.");
+        app.toast(Tone::Warning, app.text("tools.custom.need_name"));
         return;
     }
     let target = app.tools.ct_target.trim().to_string();
     if target.is_empty() {
-        app.toast(Tone::Warning, "Enter a URL or command template.");
+        app.toast(Tone::Warning, app.text("tools.custom.need_target"));
         return;
     }
     if !app.tools.ct_schema.trim().is_empty()
         && let Err(err) = serde_json::from_str::<Value>(&app.tools.ct_schema)
     {
-        app.toast(Tone::Danger, format!("Invalid JSON Schema: {err}"));
+        let words = app.format("tools.custom.bad_schema", &[("error", &err)]);
+        app.toast(Tone::Danger, words);
         return;
     }
 
@@ -241,7 +226,8 @@ fn save_custom_tool(app: &mut App) {
     let template_json = match serde_json::to_string(&template) {
         Ok(s) => s,
         Err(err) => {
-            app.toast(Tone::Danger, format!("Cannot serialize template: {err}"));
+            let words = app.format("tools.custom.serialize_failed", &[("error", &err)]);
+            app.toast(Tone::Danger, words);
             return;
         }
     };
@@ -278,14 +264,13 @@ fn save_custom_tool(app: &mut App) {
                 if app.tools.ct_selected_id == opened {
                     app.tools.ct_selected_id = Some(saved.id);
                 }
-                app.toast(
-                    Tone::Success,
-                    format!("Saved custom tool \"{}\".", saved.name),
-                );
+                let words = app.format("tools.custom.saved", &[("name", &saved.name)]);
+                app.toast(Tone::Success, words);
             }
             Err(err) => {
                 app.tools.ct_saving = false;
-                app.toast(Tone::Danger, format!("Failed to save custom tool: {err}"));
+                let words = app.format("tools.custom.save_failed", &[("error", &err)]);
+                app.toast(Tone::Danger, words);
             }
         },
     );
@@ -317,11 +302,12 @@ fn delete_custom_tool(app: &mut App, id: String) {
                 if app.tools.ct_selected_id.as_deref() == Some(deleted_id.as_str()) {
                     app.tools.ct_selected_id = None;
                 }
-                app.toast(Tone::Neutral, "Deleted custom tool.");
+                app.toast(Tone::Neutral, app.text("tools.custom.deleted"));
             }
             Err(err) => {
                 app.tools.ct_saving = false;
-                app.toast(Tone::Danger, format!("Failed to delete custom tool: {err}"));
+                let words = app.format("tools.custom.delete_failed", &[("error", &err)]);
+                app.toast(Tone::Danger, words);
             }
         },
     );
@@ -329,7 +315,7 @@ fn delete_custom_tool(app: &mut App, id: String) {
 
 pub(super) fn run_custom_tool_dry_run(app: &mut App) {
     let Some(host) = app.host.clone() else {
-        app.toast(Tone::Danger, "Workspace is not open.");
+        app.toast(Tone::Danger, app.text("tools.no_workspace"));
         return;
     };
     let (params_val, params_map) = match parse_json_params_object(&app.tools.ct_params) {
@@ -340,7 +326,8 @@ pub(super) fn run_custom_tool_dry_run(app: &mut App) {
         }
     };
     if let Err(err) = validate_params_against_schema(&app.tools.ct_schema, &params_val) {
-        app.toast(Tone::Danger, format!("Schema validation failed: {err}"));
+        let words = app.format("tools.custom.schema_failed", &[("error", &err)]);
+        app.toast(Tone::Danger, words);
         return;
     }
     let kind = app.tools.custom_kind().to_string();
@@ -355,9 +342,10 @@ pub(super) fn run_custom_tool_dry_run(app: &mut App) {
     );
 }
 
-pub(super) fn execute_custom_tool_action(app: &mut App, approved: bool) {
+/// Runs the tool in the editor. `approved` is what the operator was shown and allowed, if asked.
+pub(super) fn execute_custom_tool_action(app: &mut App, approved: Option<String>) {
     let Some(host) = app.host.clone() else {
-        app.toast(Tone::Danger, "Workspace is not open.");
+        app.toast(Tone::Danger, app.text("tools.no_workspace"));
         return;
     };
     if app.tools.ct_exec_busy {
@@ -371,7 +359,8 @@ pub(super) fn execute_custom_tool_action(app: &mut App, approved: bool) {
         }
     };
     if let Err(err) = validate_params_against_schema(&app.tools.ct_schema, &params_val) {
-        app.toast(Tone::Danger, format!("Schema validation failed: {err}"));
+        let words = app.format("tools.custom.schema_failed", &[("error", &err)]);
+        app.toast(Tone::Danger, words);
         return;
     }
 
@@ -382,7 +371,7 @@ pub(super) fn execute_custom_tool_action(app: &mut App, approved: bool) {
     let enabled = app.tools.ct_enabled;
 
     if !enabled {
-        app.toast(Tone::Warning, "Custom tool is disabled.");
+        app.toast(Tone::Warning, app.text("tools.custom.disabled"));
         return;
     }
 
@@ -390,21 +379,26 @@ pub(super) fn execute_custom_tool_action(app: &mut App, approved: bool) {
     app.tools.ct_pending_approval = None;
     let opened = app.tools.ct_selected_id.clone();
 
+    let job = policy::stop::run(
+        policy::stop::WorkKind::Command,
+        execute_custom_tool_on_host(
+            host,
+            CustomToolExecArgs {
+                tool_name,
+                description,
+                kind,
+                template,
+                params_val,
+                params_map,
+                approved,
+                words: crate::i18n::words(),
+            },
+        ),
+    );
     app.spawn(
         async move {
-            execute_custom_tool_on_host(
-                host,
-                CustomToolExecArgs {
-                    tool_name,
-                    description,
-                    kind,
-                    template,
-                    params_val,
-                    params_map,
-                    approved,
-                },
-            )
-            .await
+            job.await
+                .unwrap_or_else(|stopped| CustomExecOutcome::Failed(stopped.to_string()))
         },
         move |app, _, outcome| {
             app.tools.ct_exec_busy = false;
@@ -420,11 +414,15 @@ pub(super) fn execute_custom_tool_action(app: &mut App, approved: bool) {
                     dry_run,
                     tool_name,
                     reason,
+                    runs,
                 } => {
                     if still_open {
                         app.tools.ct_dry_run = Some(dry_run);
-                        app.tools.ct_pending_approval =
-                            Some(PendingCustomApproval { tool_name, reason });
+                        app.tools.ct_pending_approval = Some(PendingCustomApproval {
+                            tool_name,
+                            reason,
+                            runs,
+                        });
                     }
                 }
                 CustomExecOutcome::Failed(err) => {
@@ -442,7 +440,8 @@ struct CustomToolExecArgs {
     template: CustomToolTemplate,
     params_val: Value,
     params_map: BTreeMap<String, Value>,
-    approved: bool,
+    approved: Option<String>,
+    words: Strings,
 }
 
 enum CustomExecOutcome {
@@ -454,6 +453,7 @@ enum CustomExecOutcome {
         dry_run: CustomToolDryRunResult,
         tool_name: String,
         reason: String,
+        runs: String,
     },
     Failed(String),
 }
@@ -470,16 +470,14 @@ async fn execute_custom_tool_on_host(
         params_val,
         params_map,
         approved,
+        words,
     } = args;
     let scope = host.scope.lock().await.clone();
     if scope.passive_only_lock() {
         let passive_hint = description.to_ascii_lowercase().contains("passive")
             || description.to_ascii_lowercase().contains("read-only");
         if !passive_hint {
-            return CustomExecOutcome::Failed(
-                "passive_only_lock is active: custom tool must be explicitly marked passive/read-only."
-                    .to_string(),
-            );
+            return CustomExecOutcome::Failed(words.get("tools.custom.passive_mark").to_string());
         }
         if kind == "http"
             && !matches!(
@@ -487,9 +485,9 @@ async fn execute_custom_tool_on_host(
                 "GET" | "HEAD" | "OPTIONS"
             )
         {
-            return CustomExecOutcome::Failed(format!(
-                "passive_only_lock is active: HTTP method '{}' is not read-only.",
-                template.method
+            return CustomExecOutcome::Failed(words.format(
+                "tools.custom.passive_method",
+                &[("method", &template.method)],
             ));
         }
     }
@@ -501,9 +499,12 @@ async fn execute_custom_tool_on_host(
             reason: dry_run.policy_reason.clone(),
         },
         _ => {
-            return CustomExecOutcome::Failed(format!(
-                "Blocked by policy ({}): {}",
-                dry_run.policy_decision, dry_run.policy_reason
+            return CustomExecOutcome::Failed(words.format(
+                "tools.custom.blocked_as",
+                &[
+                    ("decision", &dry_run.policy_decision),
+                    ("reason", &dry_run.policy_reason),
+                ],
             ));
         }
     };
@@ -514,26 +515,39 @@ async fn execute_custom_tool_on_host(
             "method": template.method,
             "arguments": params_val,
         });
-        let rule_decision =
-            approval_gate::gate_tool_call(&host.store, &tool_name, &gate_args, "operator")
-                .unwrap_or(PolicyDecision::Allow);
-        let combined = stricter_decision(dry_decision, rule_decision);
+        let rule_decision = approval_gate::gate_tool_call(
+            &host.store,
+            &host.vault,
+            &tool_name,
+            &gate_args,
+            "operator",
+        )
+        .unwrap_or(PolicyDecision::Allow);
+        let combined = dry_decision.strictest(rule_decision);
+        let runs = format!(
+            "{} {}\n{}",
+            template.method, dry_run.rendered_target, dry_run.rendered_body
+        );
         match combined {
             PolicyDecision::Deny { reason } => {
-                return CustomExecOutcome::Failed(format!("Blocked by policy: {reason}"));
+                return CustomExecOutcome::Failed(
+                    words.format("tools.custom.blocked", &[("reason", &reason)]),
+                );
             }
-            PolicyDecision::RequireApproval { reason } if !approved => {
+            PolicyDecision::RequireApproval { reason } if approved.as_ref() != Some(&runs) => {
                 return CustomExecOutcome::NeedsApproval {
                     dry_run,
                     tool_name,
                     reason,
+                    runs,
                 };
             }
             _ => {}
         }
 
         let pacer = host.pacer.lock().await.clone();
-        if let Some(host_part) = extract_host_from_url(&dry_run.rendered_target) {
+        let paced_host = extract_host_from_url(&dry_run.rendered_target);
+        if let Some(host_part) = paced_host {
             pacer.acquire(host_part).await;
         }
         let started = Instant::now();
@@ -557,6 +571,13 @@ async fn execute_custom_tool_on_host(
         .await
         {
             Ok(resp) => {
+                if let Some(host_part) = paced_host {
+                    pacer.record_status(
+                        host_part,
+                        resp.status_code,
+                        resp.headers.get("retry-after"),
+                    );
+                }
                 let raw_stdout = format!("HTTP {}\n{}", resp.status_code, resp.body_utf8);
                 let (stdout, truncated) =
                     cap_output_utf8(&raw_stdout, MAX_CUSTOM_TOOL_OUTPUT_BYTES);
@@ -575,25 +596,31 @@ async fn execute_custom_tool_on_host(
                     },
                 }
             }
-            Err(err) => CustomExecOutcome::Failed(format!("HTTP execution failed: {err}")),
+            Err(err) => CustomExecOutcome::Failed(
+                words.format("tools.custom.http_failed", &[("error", &err)]),
+            ),
         }
     } else {
         let (program, args, policy_subject) =
-            match render_validated_custom_command(&template.target, &params_map) {
+            match render_validated_custom_command(&words, &template.target, &params_map) {
                 Ok(v) => v,
                 Err(err) => return CustomExecOutcome::Failed(err),
             };
         let gate_decision = approval_gate::gate_command(&host.store, &policy_subject, "operator");
-        let combined = stricter_decision(dry_decision, gate_decision);
+        let combined = dry_decision.strictest(gate_decision);
+        let runs = format!("{program:?} {args:?}");
         match combined {
             PolicyDecision::Deny { reason } => {
-                return CustomExecOutcome::Failed(format!("Blocked by policy: {reason}"));
+                return CustomExecOutcome::Failed(
+                    words.format("tools.custom.blocked", &[("reason", &reason)]),
+                );
             }
-            PolicyDecision::RequireApproval { reason } if !approved => {
+            PolicyDecision::RequireApproval { reason } if approved.as_ref() != Some(&runs) => {
                 return CustomExecOutcome::NeedsApproval {
                     dry_run,
                     tool_name,
                     reason,
+                    runs,
                 };
             }
             _ => {}
@@ -629,7 +656,9 @@ async fn execute_custom_tool_on_host(
                     },
                 }
             }
-            Err(err) => CustomExecOutcome::Failed(format!("Command execution failed: {err}")),
+            Err(err) => CustomExecOutcome::Failed(
+                words.format("tools.custom.command_failed", &[("error", &err)]),
+            ),
         }
     }
 }
@@ -644,21 +673,24 @@ fn extract_host_from_url(url: &str) -> Option<&str> {
 
 // ---- The sub-tab -------------------------------------------------------------------------
 
-pub(super) fn view(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
+pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
+    // With nothing saved there is no list to choose from: the form alone.
+    if app.tools.custom_tools.is_empty() {
+        return editor_part(app, cx, width).w_full().grow(1.0).h(0.0);
+    }
     let body_h = crate::shell::pane_body_size(app, cx, Pane::Tools).map_or(0.0, |(_, h)| h);
-    let split = ui::split(
+    let split = ui::master_detail(
         "tools-ct-split",
         "Drag to resize",
         &app.tools.splits.get("tools-ct-split"),
         (width, body_h),
-    )
-    .master(size);
+    );
     let layout = split.layout();
     split
         .build(
             cx,
-            saved_part(app, cx, layout.first.0),
-            editor_part(app, cx, layout.second.0),
+            saved_part(app, cx),
+            editor_part(app, cx, layout.second.0).grow(1.0).h(0.0),
             |s| s.tools.splits.at("tools-ct-split"),
         )
         .w_full()
@@ -666,243 +698,234 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
         .h(0.0)
 }
 
-/// The saved tools: a row each, Kind, and a Delete.
-fn saved_part(app: &App, cx: &Cx, width: f32) -> El<App> {
-    let t = cx.theme();
+/// The saved tools, two lines each: the name, then its kind and what it calls; and Delete.
+fn saved_part(app: &App, cx: &Cx) -> El<App> {
     let st = &app.tools;
-    let ink = grid::Ink::of(t);
-    let part = ui::part("tools-ct-saved");
-    let cols = [
-        grid::Col::fill("Saved tool", 120.0),
-        grid::Col::text("Kind", 88.0),
-        grid::Col::text("", Tokens::of(t).control_h + 2.0 * Tokens::of(t).gap),
-    ];
-    let table = grid::Table::new(&ink, &cols).fit(width);
-    let part = part.bar(table.strip(t, "tools-ct-saved-strip"));
-    if st.custom_tools.is_empty() {
-        return part
-            .body([ui::empty_state(
-                cx,
-                "tools-ct-empty",
-                "No saved tools",
-                Some("Fill in the form and save it to reuse it here."),
-                Some(
-                    ui::button(cx, "tools-ct-save-empty", "Save this tool", Kind::Quiet)
-                        .on_press(|app: &mut App, _| save_custom_tool(app))
-                        .build(cx),
-                ),
-            )])
-            .build(t);
-    }
-    let rows = st
-        .custom_tools
-        .iter()
-        .map(|rec| {
-            let chosen = st.ct_selected_id.as_deref() == Some(rec.id.as_str());
-            let (rec_click, rec_del) = (rec.clone(), rec.id.clone());
-            let target = serde_json::from_str::<CustomToolTemplate>(&rec.template_json)
-                .map(|tpl| tpl.target)
-                .unwrap_or_default();
-            let kind = if rec.kind.eq_ignore_ascii_case("command") {
-                "Command"
-            } else {
-                "HTTP"
-            };
-            table
-                .row(
-                    chosen,
-                    [
-                        Some(
-                            grid::words(&ink, rec.name.clone(), ink.strong)
-                                .tooltip(format!("{}\n{target}", rec.name)),
-                        ),
-                        Some(grid::words(&ink, kind, ink.body)),
-                        Some(
-                            ui::icon_button(
-                                cx,
-                                &format!("tools-ct-del-{}", rec.id),
-                                &format!("Delete {}", rec.name),
-                                Builtin::Trash,
-                            )
-                            .on_press(move |app: &mut App, _| {
-                                delete_custom_tool(app, rec_del.clone())
-                            })
-                            .build(cx),
-                        ),
-                    ],
+    let rows = st.custom_tools.iter().map(|rec| {
+        let (rec_click, rec_del) = (rec.clone(), rec.id.clone());
+        let target = serde_json::from_str::<CustomToolTemplate>(&rec.template_json)
+            .map(|tpl| tpl.target)
+            .unwrap_or_default();
+        let kind = if rec.kind.eq_ignore_ascii_case("command") {
+            cx.text("tools.custom.command")
+        } else {
+            "HTTP"
+        };
+        ui::rail_row(format!("tools-ct-row-{}", rec.id), rec.name.clone())
+            .detail(format!("{kind}, {target}"))
+            .dim(!rec.enabled)
+            .selected(st.ct_selected_id.as_deref() == Some(rec.id.as_str()))
+            .trail(
+                ui::icon_button(
+                    cx,
+                    &format!("tools-ct-del-{}", rec.id),
+                    &cx.format("tools.custom.delete", &[("name", &rec.name)]),
+                    Builtin::Trash,
                 )
-                .key(format!("tools-ct-row-{}", rec.id))
-                .label(rec.name.clone())
-                .cursor(Cursor::Pointer)
-                .on_press(move |app: &mut App| app.tools.load_custom_tool_into_editor(&rec_click))
-        })
-        .collect();
-    part.body([table.body(cx, "tools-ct-list", "tools-ct-list-scroll", rows, None)])
-        .build(t)
+                .on_press(move |app: &mut App, _| delete_custom_tool(app, rec_del.clone()))
+                .build(cx),
+            )
+            .on_press(move |app: &mut App, _| app.tools.load_custom_tool_into_editor(&rec_click))
+    });
+    col()
+        .key("tools-ct-saved")
+        .w_full()
+        .h_full()
+        .child(ui::rail_list(
+            cx,
+            "tools-ct-list",
+            cx.text("tools.custom.saved_tools"),
+            rows,
+        ))
 }
 
 fn editor_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
-    let size = Size::of(width);
     let tk = Tokens::of(t);
     let st = &app.tools;
     let is_http = st.custom_kind() == "http";
-    // Text boxes sit under their labels, as wide as the form; selects and the switch stay on
-    // their label's line.
-    let mut tool_rows = vec![
-        form::stacked(
-            cx,
-            "tools-ct-name-row",
-            "Name",
-            "",
-            ui::field(cx, "tools-ct-name", "Name", st.ct_name.as_str())
-                .placeholder("Tool name")
-                .on_change(|app: &mut App, _, v| app.tools.ct_name = v)
-                .build(cx),
-        ),
-        form::stacked(
-            cx,
-            "tools-ct-desc-row",
-            "Description",
-            "Say passive to lock it to read-only methods.",
-            ui::field(
+    // The room of a group's fields: the column, less the page's and the group's insets.
+    let inner = (width - 2.0 * tk.inset).min(form::COLUMN_W) - 2.0 * tk.inset;
+
+    let mut tool = vec![
+        (
+            form::Width::Medium,
+            form::field(
                 cx,
-                "tools-ct-desc",
-                "Description",
-                st.ct_description.as_str(),
-            )
-            .placeholder("What it does")
-            .on_change(|app: &mut App, _, v| app.tools.ct_description = v)
-            .build(cx),
+                "tools-ct-name-row",
+                cx.text("ui.name"),
+                ui::field(cx, "tools-ct-name", cx.text("ui.name"), st.ct_name.as_str())
+                    .placeholder(cx.text("tools.custom.name_hint"))
+                    .on_change(|app: &mut App, _, v| app.tools.ct_name = v)
+                    .build(cx)
+                    .w_full(),
+            ),
         ),
-        form::row(
-            cx,
-            "tools-ct-kind-row",
-            size,
-            "Kind",
-            "",
-            ui::select("tools-ct-kind", "Kind")
-                .options(["HTTP", "Command"])
-                .selected(Some(st.ct_kind_idx))
-                .open(st.open_menu == Some(OpenMenu::CustomKind))
-                .on_open(|app: &mut App, open| {
-                    app.tools.open_menu = open.then_some(OpenMenu::CustomKind)
-                })
-                .on_choose(|app, idx| {
-                    app.tools.ct_kind_idx = idx;
-                    app.tools.ct_dry_run = None;
-                    app.tools.open_menu = None;
-                })
-                .max_w(160.0)
-                .build(cx),
+        (
+            form::Width::Medium,
+            form::field(
+                cx,
+                "tools-ct-desc-row",
+                cx.text("tools.custom.description"),
+                ui::field(
+                    cx,
+                    "tools-ct-desc",
+                    cx.text("tools.custom.description"),
+                    st.ct_description.as_str(),
+                )
+                .placeholder(cx.text("tools.custom.description_hint"))
+                .on_change(|app: &mut App, _, v| app.tools.ct_description = v)
+                .build(cx)
+                .w_full(),
+            ),
+        ),
+        (
+            form::Width::Short,
+            form::field(
+                cx,
+                "tools-ct-kind-row",
+                cx.text("ui.kind"),
+                ui::select("tools-ct-kind", cx.text("ui.kind"))
+                    .options(["HTTP", cx.text("tools.custom.command")])
+                    .selected(Some(st.ct_kind_idx))
+                    .open(st.open_menu == Some(OpenMenu::CustomKind))
+                    .on_open(|app: &mut App, open| {
+                        app.tools.open_menu = open.then_some(OpenMenu::CustomKind)
+                    })
+                    .on_choose(|app, idx| {
+                        app.tools.ct_kind_idx = idx;
+                        app.tools.ct_dry_run = None;
+                        app.tools.open_menu = None;
+                    })
+                    .build(cx)
+                    .w_full(),
+            ),
         ),
     ];
     if is_http {
-        tool_rows.push(form::row(
-            cx,
-            "tools-ct-method-row",
-            size,
-            "Method",
-            "",
-            ui::select("tools-ct-method", "Method")
-                .options(HTTP_METHODS)
-                .selected(Some(st.ct_method_idx))
-                .open(st.open_menu == Some(OpenMenu::HttpMethod))
-                .on_open(|app: &mut App, open| {
-                    app.tools.open_menu = open.then_some(OpenMenu::HttpMethod)
-                })
-                .on_choose(|app, idx| {
-                    app.tools.ct_method_idx = idx;
-                    app.tools.open_menu = None;
-                })
-                .max_w(160.0)
-                .build(cx),
+        tool.push((
+            form::Width::Short,
+            form::field(
+                cx,
+                "tools-ct-method-row",
+                cx.text("ui.method"),
+                ui::select("tools-ct-method", cx.text("ui.method"))
+                    .options(HTTP_METHODS)
+                    .selected(Some(st.ct_method_idx))
+                    .open(st.open_menu == Some(OpenMenu::HttpMethod))
+                    .on_open(|app: &mut App, open| {
+                        app.tools.open_menu = open.then_some(OpenMenu::HttpMethod)
+                    })
+                    .on_choose(|app, idx| {
+                        app.tools.ct_method_idx = idx;
+                        app.tools.open_menu = None;
+                    })
+                    .build(cx)
+                    .w_full(),
+            ),
         ));
     }
-    tool_rows.push(form::row(
-        cx,
-        "tools-ct-enabled-row",
-        size,
-        "Enabled",
-        "Agents can call it only while it is on.",
-        ui::switch("tools-ct-enabled", "Enabled")
-            .on(st.ct_enabled)
-            .hide_label()
-            .on_change(|app: &mut App, _, v| app.tools.ct_enabled = v)
-            .build(cx),
+    tool.push((
+        form::Width::Full,
+        form::inline(
+            cx,
+            "tools-ct-enabled-row",
+            cx.text("ui.enabled"),
+            "",
+            ui::switch("tools-ct-enabled", cx.text("ui.enabled"))
+                .on(st.ct_enabled)
+                .hide_label()
+                .on_change(|app: &mut App, _, v| app.tools.ct_enabled = v)
+                .build(cx),
+        ),
     ));
 
-    let mut template_rows = vec![form::stacked(
-        cx,
-        "tools-ct-target-row",
-        if is_http {
-            "URL template"
-        } else {
-            "Command template"
-        },
-        "Write {{name}} where a parameter goes.",
-        ui::field(
+    let mut template = vec![(
+        form::Width::Full,
+        form::field(
             cx,
-            "tools-ct-target",
-            "Target template",
-            st.ct_target.as_str(),
-        )
-        .placeholder(if is_http {
-            "http://127.0.0.1:3000/api/invoices/{{id}}"
-        } else {
-            "curl -sI {{url}}"
-        })
-        .on_change(|app: &mut App, _, v| app.tools.ct_target = v)
-        .build(cx)
-        .w_full(),
+            "tools-ct-target-row",
+            cx.text(if is_http {
+                "tools.custom.url_template"
+            } else {
+                "tools.custom.command_template"
+            }),
+            ui::field(
+                cx,
+                "tools-ct-target",
+                cx.text("tools.custom.target_template"),
+                st.ct_target.as_str(),
+            )
+            .placeholder(if is_http {
+                "http://127.0.0.1:3000/api/invoices/{{id}}"
+            } else {
+                "curl -sI {{url}}"
+            })
+            .on_change(|app: &mut App, _, v| app.tools.ct_target = v)
+            .build(cx)
+            .w_full(),
+        ),
     )];
     if is_http {
-        template_rows.push(form::stacked(
-            cx,
-            "tools-ct-body-row",
-            "Body template",
-            "Optional.",
-            ui::text_area("tools-ct-body", "Body template", st.ct_body.clone())
+        template.push((
+            form::Width::Medium,
+            form::field(
+                cx,
+                "tools-ct-body-row",
+                cx.text("tools.custom.body_optional"),
+                ui::text_area(
+                    "tools-ct-body",
+                    cx.text("tools.custom.body_template"),
+                    st.ct_body.clone(),
+                )
                 .placeholder("{\"id\":\"{{id}}\"}")
                 .mono()
                 .on_change(|app: &mut App, _, v| app.tools.ct_body = v)
-                .build(cx),
+                .build(cx)
+                .w_full(),
+            ),
         ));
     }
     // The schema is part of the tool, saved with it; the parameters are what one run fills in.
-    template_rows.push(form::stacked(
-        cx,
-        "tools-ct-schema-row",
-        "Parameter schema",
-        "Optional JSON Schema the parameters must match.",
-        ui::text_area("tools-ct-schema", "JSON Schema", st.ct_schema.clone())
-            .placeholder("{\"type\":\"object\"}")
-            .mono()
-            .on_change(|app: &mut App, _, v| app.tools.ct_schema = v)
-            .build(cx),
+    template.push((
+        if is_http {
+            form::Width::Medium
+        } else {
+            form::Width::Full
+        },
+        form::field(
+            cx,
+            "tools-ct-schema-row",
+            cx.text("tools.custom.schema_optional"),
+            ui::text_area("tools-ct-schema", "JSON Schema", st.ct_schema.clone())
+                .placeholder("{\"type\":\"object\"}")
+                .mono()
+                .on_change(|app: &mut App, _, v| app.tools.ct_schema = v)
+                .build(cx)
+                .w_full(),
+        ),
     ));
-    let input_rows = [form::stacked(
-        cx,
-        "tools-ct-params-row",
-        "Parameters",
-        "A JSON object; dry run and execute fill the template with it.",
-        ui::text_area("tools-ct-params", "Parameters JSON", st.ct_params.clone())
+    let input = vec![(
+        form::Width::Full,
+        form::field(
+            cx,
+            "tools-ct-params-row",
+            cx.text("tools.custom.params"),
+            ui::text_area(
+                "tools-ct-params",
+                cx.text("tools.custom.params_json"),
+                st.ct_params.clone(),
+            )
             .placeholder("{\"id\":\"101\"}")
             .mono()
             .on_change(|app: &mut App, _, v| app.tools.ct_params = v)
-            .build(cx),
+            .build(cx)
+            .w_full(),
+        ),
     )];
-    let save = form::actions(
-        "tools-ct-save-row",
-        [
-            el().grow(1.0),
-            ui::button(cx, "tools-ct-save", "Save tool", Kind::Primary)
-                .on_press(|app, _| save_custom_tool(app))
-                .build(cx),
-        ],
-    );
 
     let approval = st.ct_pending_approval.as_ref().map(|approval| {
+        let runs = approval.runs.clone();
         col().key("tools-ct-approval").w_full().child(
             row()
                 .w_full()
@@ -912,9 +935,9 @@ fn editor_part(app: &App, cx: &Cx, width: f32) -> El<App> {
                 .child(
                     role::body(
                         t,
-                        format!(
-                            "Running \"{}\" needs approval: {}",
-                            approval.tool_name, approval.reason
+                        cx.format(
+                            "tools.custom.needs_approval",
+                            &[("name", &approval.tool_name), ("reason", &approval.reason)],
                         ),
                     )
                     .color(t.colors.warning)
@@ -923,15 +946,20 @@ fn editor_part(app: &App, cx: &Cx, width: f32) -> El<App> {
                 )
                 .child(
                     ui::button_row("tools-ct-approval-actions")
-                        .button("tools-ct-approval-cancel", "Cancel", Kind::Ghost, |b| {
-                            b.on_press(|app: &mut App, _| app.tools.ct_pending_approval = None)
-                        })
+                        .button(
+                            "tools-ct-approval-cancel",
+                            cx.text("ui.cancel"),
+                            Kind::Ghost,
+                            |b| b.on_press(|app: &mut App, _| app.tools.ct_pending_approval = None),
+                        )
                         .button(
                             "tools-ct-approval-run",
-                            "Approve and run",
+                            cx.text("tools.custom.approve_run"),
                             Kind::Primary,
                             |b| {
-                                b.on_press(|app: &mut App, _| execute_custom_tool_action(app, true))
+                                b.on_press(move |app: &mut App, _| {
+                                    execute_custom_tool_action(app, Some(runs.clone()));
+                                })
                             },
                         )
                         .build(cx),
@@ -939,35 +967,44 @@ fn editor_part(app: &App, cx: &Cx, width: f32) -> El<App> {
         )
     });
 
-    // The tool, what it sends, saving it; then a run's input and what the run gave, in the
-    // order they happen.
+    // The tool and what it sends; then a run's input and what the run gave, in the order
+    // they happen.
+    let help = |key: &str, words: &str| Some(ui::info(cx, key, words));
     let mut body = col()
         .key("tools-ct-editor")
         .w_full()
         .grow(1.0)
         .h(0.0)
         .fade_scroll_y(cx, "tools-ct-tab", ui::Surface::Island)
+        .align(weft::Align::Center)
         .pad_xy(tk.inset, tk.inset)
         .gap(space::XL)
-        .child(form::section(cx, "tools-ct-tool", "Tool", None, tool_rows))
-        .child(
-            col()
-                .w_full()
-                .child(form::section(
-                    cx,
-                    "tools-ct-template",
-                    "Template",
-                    None,
-                    template_rows,
-                ))
-                .child(save),
-        )
-        .child(form::section(
+        .child(form::group(
+            cx,
+            "tools-ct-tool",
+            cx.text("tools.custom.tool"),
+            help("tools-ct-tool-help", cx.text("tools.custom.tool_help")),
+            [form::grid(cx, inner, tool)],
+        ))
+        .child(form::group(
+            cx,
+            "tools-ct-template",
+            cx.text("tools.custom.template"),
+            help(
+                "tools-ct-template-help",
+                &cx.format(
+                    "tools.custom.template_help",
+                    &[("placeholder", &"{{name}}")],
+                ),
+            ),
+            [form::grid(cx, inner, template)],
+        ))
+        .child(form::group(
             cx,
             "tools-ct-input",
-            "Run input",
-            None,
-            input_rows,
+            cx.text("tools.custom.run_input"),
+            help("tools-ct-input-help", cx.text("tools.custom.input_help")),
+            [form::grid(cx, inner, input)],
         ));
 
     if let Some(dry) = &st.ct_dry_run {
@@ -979,28 +1016,28 @@ fn editor_part(app: &App, cx: &Cx, width: f32) -> El<App> {
         body = body.child(form::section(
             cx,
             "tools-ct-dryrun-result",
-            "Dry run",
+            cx.text("tools.custom.dry_run"),
             None,
             [
                 form::row(
                     cx,
                     "tools-ct-dry-policy",
-                    size,
-                    "Policy",
+                    Size::of(width),
+                    cx.text("tools.custom.policy"),
                     "",
-                    role::body(t, ui::text::capitalize(&dry.policy_decision)).color(color),
+                    role::body(t, decision_words(cx, &dry.policy_decision)).color(color),
                 ),
                 form::stacked(
                     cx,
                     "tools-ct-dry-reason",
-                    "Reason",
+                    cx.text("tools.custom.reason"),
                     "",
                     role::body(t, dry.policy_reason.as_str()),
                 ),
                 form::stacked(
                     cx,
                     "tools-ct-dry-rendered",
-                    "Rendered",
+                    cx.text("tools.custom.rendered"),
                     "",
                     role::data(t, dry.rendered_target.as_str())
                         .max_lines(1)
@@ -1022,21 +1059,25 @@ fn editor_part(app: &App, cx: &Cx, width: f32) -> El<App> {
             out_text.push_str(&bound_display_text(&res.stderr));
         }
         if out_text.is_empty() {
-            out_text = "(no output)".to_string();
+            out_text = cx.text("tools.custom.no_output").to_string();
         }
         let status = match res.status_code {
             Some(code) => format!("HTTP {code}"),
-            None => format!("Exit {}", res.exit_code),
+            None => cx.format("tools.custom.exit", &[("code", &res.exit_code)]),
         };
-        let mut facts = format!("{status}, {} ms", res.duration_ms);
-        if res.truncated {
-            facts.push_str(", truncated");
-        }
+        let facts = cx.format(
+            if res.truncated {
+                "tools.custom.facts_truncated"
+            } else {
+                "tools.custom.facts"
+            },
+            &[("status", &status), ("ms", &res.duration_ms)],
+        );
         let version = ui::text_version(&out_text);
         body = body.child(form::section(
             cx,
             "tools-ct-output-section",
-            "Output",
+            cx.text("tools.custom.output"),
             None,
             [
                 row()
@@ -1049,7 +1090,7 @@ fn editor_part(app: &App, cx: &Cx, width: f32) -> El<App> {
                     .child(ui::text::data(t, facts).color(ui::tool::tone_ink(t, run_tone(res))))
                     .child(el().grow(1.0))
                     .child(
-                        ui::button(cx, "tools-ct-clear-out", "Clear", Kind::Ghost)
+                        ui::button(cx, "tools-ct-clear-out", cx.text("ui.clear"), Kind::Ghost)
                             .on_press(|app: &mut App, _| app.tools.ct_exec_result = None)
                             .build(cx),
                     ),
@@ -1060,13 +1101,23 @@ fn editor_part(app: &App, cx: &Cx, width: f32) -> El<App> {
         ));
     }
     let title = match st.ct_name.trim() {
-        "" => "Custom tool".to_string(),
+        "" => cx.text("tools.custom.untitled").to_string(),
         name => name.to_string(),
     };
     ui::part("tools-ct-editor-part")
         .title(title)
         .body(approval.into_iter().chain([body]))
         .build(t)
+}
+
+/// The dry run's policy answer in the window's language.
+fn decision_words(cx: &Cx, decision: &str) -> String {
+    match decision {
+        "allow" => cx.text("tools.custom.allow").to_string(),
+        "ask" => cx.text("tools.custom.ask").to_string(),
+        "deny" => cx.text("tools.custom.deny").to_string(),
+        other => ui::text::capitalize(other),
+    }
 }
 
 /// A run's tone: an HTTP tool by its status code (it always exits 0), a command by its exit code.
@@ -1126,13 +1177,20 @@ mod tests {
         // Rejects shell injection and shell interpreters in custom command tools.
         let mut bad_params = BTreeMap::new();
         bad_params.insert("arg".to_string(), json!("101; id"));
-        assert!(render_validated_custom_command("curl -s {{arg}}", &bad_params).is_err());
-        assert!(render_validated_custom_command("sh -c echo", &BTreeMap::new()).is_err());
+        assert!(
+            render_validated_custom_command(&crate::i18n::words(), "curl -s {{arg}}", &bad_params)
+                .is_err()
+        );
+        assert!(
+            render_validated_custom_command(&crate::i18n::words(), "sh -c echo", &BTreeMap::new())
+                .is_err()
+        );
 
         let mut ok_params = BTreeMap::new();
         ok_params.insert("url".to_string(), json!("http://127.0.0.1:3000/"));
         let (prog, args, subject) =
-            render_validated_custom_command("curl -sI {{url}}", &ok_params).expect("valid cmd");
+            render_validated_custom_command(&crate::i18n::words(), "curl -sI {{url}}", &ok_params)
+                .expect("valid cmd");
         assert_eq!(prog, "curl");
         assert_eq!(args, vec!["-sI", "http://127.0.0.1:3000/"]);
         assert_eq!(subject, "curl -sI http://127.0.0.1:3000/");
@@ -1159,6 +1217,128 @@ mod tests {
         assert!(st.ct_dry_run.is_none(), "ct-2 does not show ct-1's run");
         apply_dry_run(&mut st, Some("ct-2".into()), dry("http://b"));
         assert_eq!(st.ct_dry_run.unwrap().rendered_target, "http://b");
+    }
+
+    #[test]
+    fn an_approval_runs_only_the_command_that_was_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        domain::init_workspace(&dir.path().join(".penta/workspace"), "lab", &[]).unwrap();
+        let folder = dir.path().to_path_buf();
+        // The host outlives the runtime the calls run on: it has one of its own.
+        let host = Arc::new(Host::open(&folder).unwrap());
+        approval_gate::save_rule(
+            &host.store,
+            "ask-echo".into(),
+            "Ask echo".into(),
+            true,
+            "argv_prefix",
+            "echo".into(),
+            "ask",
+        )
+        .unwrap();
+        let run = |word: &str, approved: Option<String>| {
+            let params = BTreeMap::from([("word".to_string(), json!(word))]);
+            execute_custom_tool_on_host(
+                Arc::clone(&host),
+                CustomToolExecArgs {
+                    words: crate::i18n::words(),
+                    tool_name: "say".into(),
+                    description: String::new(),
+                    kind: "command".into(),
+                    template: CustomToolTemplate {
+                        method: "GET".into(),
+                        target: "echo {{word}}".into(),
+                        body: String::new(),
+                    },
+                    params_val: json!({ "word": word }),
+                    params_map: params,
+                    approved,
+                },
+            )
+        };
+        let calls = async {
+            let CustomExecOutcome::NeedsApproval { runs, .. } = run("shown", None).await else {
+                panic!("the rule asks");
+            };
+            assert!(matches!(
+                run("changed", Some(runs.clone())).await,
+                CustomExecOutcome::NeedsApproval { .. }
+            ));
+            assert!(matches!(
+                run("shown", Some(runs)).await,
+                CustomExecOutcome::Finished { .. }
+            ));
+        };
+        tokio::runtime::Runtime::new().unwrap().block_on(calls);
+    }
+
+    #[test]
+    fn an_approval_sends_only_the_request_that_was_shown() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = server.local_addr().unwrap();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for conn in server.incoming() {
+                let Ok(mut conn) = conn else { continue };
+                let _ = conn.read(&mut [0_u8; 4096]);
+                let _ = conn.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let target = format!("{addr}");
+        domain::init_workspace(
+            &dir.path().join(".penta/workspace"),
+            "lab",
+            &["127.0.0.1".to_string()],
+        )
+        .unwrap();
+        let folder = dir.path().to_path_buf();
+        let host = Arc::new(Host::open(&folder).unwrap());
+        approval_gate::save_rule(
+            &host.store,
+            "ask-get".into(),
+            "Ask".into(),
+            true,
+            "string",
+            "127.0.0.1".into(),
+            "ask",
+        )
+        .unwrap();
+        let run = |path: &str, approved: Option<String>| {
+            execute_custom_tool_on_host(
+                Arc::clone(&host),
+                CustomToolExecArgs {
+                    words: crate::i18n::words(),
+                    tool_name: "look".into(),
+                    description: String::new(),
+                    kind: "http".into(),
+                    template: CustomToolTemplate {
+                        method: "GET".into(),
+                        target: format!("http://{target}/{{{{path}}}}"),
+                        body: String::new(),
+                    },
+                    params_val: json!({ "path": path }),
+                    params_map: BTreeMap::from([("path".to_string(), json!(path))]),
+                    approved,
+                },
+            )
+        };
+        let calls = async {
+            let CustomExecOutcome::NeedsApproval { runs, .. } = run("shown", None).await else {
+                panic!("the rule asks");
+            };
+            assert!(matches!(
+                run("changed", Some(runs.clone())).await,
+                CustomExecOutcome::NeedsApproval { .. }
+            ));
+            assert!(matches!(
+                run("shown", Some(runs)).await,
+                CustomExecOutcome::Finished { .. }
+            ));
+        };
+        tokio::runtime::Runtime::new().unwrap().block_on(calls);
     }
 
     #[test]

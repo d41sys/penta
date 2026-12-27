@@ -15,6 +15,9 @@ use std::fmt::{self, Write as _};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::re::analysis::Control;
+use crate::re::loader;
+
 /// Maximum binary payload size accepted by [`triage_binary`] (64 MiB).
 pub const MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum number of sections parsed from any binary format.
@@ -432,6 +435,13 @@ pub fn triage_binary_with_corpus(
         BinaryFormat::Wasm => parse_wasm(bytes, &mut parsed),
         BinaryFormat::Dex => parse_dex(bytes, &mut parsed),
         BinaryFormat::Unknown => {}
+    }
+
+    if matches!(
+        format,
+        BinaryFormat::Elf | BinaryFormat::Pe | BinaryFormat::MachO | BinaryFormat::MachOFat
+    ) {
+        read_native_symbols(bytes, &mut parsed);
     }
 
     let mut strings = extract_strings(bytes, MAX_STRINGS);
@@ -2276,6 +2286,48 @@ fn skip_wasm_limits(payload: &[u8], off: &mut usize) -> Option<()> {
         *off = off.checked_add(c_max)?;
     }
     Some(())
+}
+
+/// Import and export names of a native binary, read by the reverse-engineering loader. A PE
+/// import is `library!name`. The loader refuses a damaged file whole; triage then keeps what
+/// the headers gave and says the names are missing.
+fn read_native_symbols(bytes: &[u8], out: &mut ParsedContainer) {
+    let image = match loader::load(bytes, &Control::default()) {
+        Ok(image) => image,
+        Err(err) => {
+            out.push_truncated(format!("imports and exports not read: {err}"));
+            return;
+        }
+    };
+    for (what, count) in [
+        ("import", image.imports.len()),
+        ("export", image.exports.len()),
+    ] {
+        if count > MAX_IMPORTS {
+            out.push_truncated(format!(
+                "{what} count ({count}) exceeds cap ({MAX_IMPORTS})"
+            ));
+        }
+    }
+    let pe = image.format == loader::Format::Pe;
+    out.imports = image
+        .imports
+        .into_iter()
+        .take(MAX_IMPORTS)
+        .map(|i| match i.library {
+            // An import by ordinal is already named `library#ordinal`.
+            Some(lib) if pe && !i.name.starts_with(&format!("{lib}#")) => {
+                format!("{lib}!{}", i.name)
+            }
+            _ => i.name,
+        })
+        .collect();
+    out.exports = image
+        .exports
+        .into_iter()
+        .take(MAX_IMPORTS)
+        .map(|e| e.name)
+        .collect();
 }
 
 fn parse_wasm_imports(payload: &[u8], imports: &mut Vec<String>, out: &mut ParsedContainer) {

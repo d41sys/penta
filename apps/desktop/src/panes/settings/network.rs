@@ -1,18 +1,23 @@
 //! The Proxy and TLS section: the recording proxy's listener and CA certificate, SOCKS5, the
-//! assessment identity, and the listener fields only the Penta app can change.
+//! assessment identity, and how targets are reached ([`upstream`]).
 
 use weft::kit::Tone;
-use weft::{Act, Align, Cx, El, FileChoice, SaveOptions, col, row};
+use weft::{Act, Align, Cx, El, FileChoice, OpenOptions, SaveOptions, col, row};
 
-use super::workspace_page;
+use super::{upstream, workspace_page};
 use crate::App;
 use crate::shell::host::ProxyPage;
 use crate::shell::icons;
 use settings_ui::page::{self, Group, Row, controls};
 use ui::{self, Kind, Size, Tokens, space, text};
 
+/// The file choice that names the folder for a phone's certificate files.
+const MOBILE_FILES: &str = "settings-export-ca-mobile";
+
+/// Where a device behind the proxy gets the certificate itself (DER).
+const CA_ADDRESS: &str = "http://penta/cert";
+
 const LOOPBACK: &str = "127.0.0.1";
-const ALL_INTERFACES: &str = "0.0.0.0";
 
 pub(super) fn load(app: &mut App) {
     if app.scope.proxy.is_none() {
@@ -26,11 +31,31 @@ pub(super) fn load_proxy(app: &mut App) {
     app.scope.proxy_error = None;
     app.spawn(host.proxy_page(), |app, _, result| match result {
         Ok(page) => {
-            app.scope.bind_input = page.settings.bind_address.clone();
+            // The listener takes loopback only: a saved address that is not is replaced on Save.
+            let saved = &page.settings.bind_address;
+            app.scope.bind_input = match saved.parse::<std::net::IpAddr>() {
+                Ok(ip) if ip.is_loopback() => saved.clone(),
+                _ => LOOPBACK.to_string(),
+            };
             app.scope.port_input = page.settings.port.to_string();
             app.scope.proxy = Some(page);
         }
         Err(e) => app.scope.proxy_error = Some(e.to_string()),
+    });
+}
+
+/// Put proxy settings that cannot be read back to the defaults.
+fn reset_proxy(app: &mut App) {
+    let Some(host) = app.host.clone() else { return };
+    app.spawn(host.reset_listener(), |app, _, result| match result {
+        Ok(()) => {
+            app.toast(
+                Tone::Success,
+                app.text("settings.network.proxy_settings_were_reset"),
+            );
+            load_proxy(app);
+        }
+        Err(e) => app.toast(Tone::Danger, e),
     });
 }
 
@@ -54,6 +79,8 @@ fn save_listener(app: &mut App) {
                 }
                 app.scope.bind_input = addr.ip().to_string();
                 app.scope.port_input = addr.port().to_string();
+                // The phone steps name the listener's port.
+                load_proxy(app);
                 let msg = if app.proxy_addr.is_some() {
                     app.format(
                         "settings.network.listener_saved_restart_proxy_to",
@@ -77,11 +104,33 @@ fn save_listener(app: &mut App) {
 
 /// Advanced › Export CA: the save panel's answer.
 pub fn on_file_choice(app: &mut App, _act: &mut Act, choice: &FileChoice) {
+    if upstream::on_file_choice(app, choice) {
+        return;
+    }
     let Some(path) = choice.paths.first().cloned() else {
         return;
     };
-    let der = choice.tag == "settings-export-ca-der";
     let Some(host) = app.host.clone() else { return };
+    if choice.tag == MOBILE_FILES {
+        app.spawn(host.export_mobile_ca(path), |app, _, result| match result {
+            Ok(files) => app.toast(
+                Tone::Success,
+                app.format(
+                    "settings.network.exported_phone_files_to",
+                    &[(
+                        "dir",
+                        &files.der_path.parent().unwrap_or(&files.der_path).display(),
+                    )],
+                ),
+            ),
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format("settings.network.phone_files_not_exported", &[("e", &e)]),
+            ),
+        });
+        return;
+    }
+    let der = choice.tag == "settings-export-ca-der";
     app.spawn(host.export_ca(path, der), |app, _, result| match result {
         Ok(path) => app.toast(
             Tone::Success,
@@ -99,38 +148,10 @@ pub fn on_file_choice(app: &mut App, _act: &mut Act, choice: &FileChoice) {
 
 fn listener_row(app: &App, cx: &Cx, page: &ProxyPage) -> Row<App> {
     let s = &app.scope;
-    let mut binds = vec![
-        (
-            LOOPBACK.to_string(),
-            cx.text("settings.network.loopback_only_127_0_0")
-                .to_string(),
-        ),
-        (
-            ALL_INTERFACES.to_string(),
-            cx.text("settings.network.all_interfaces_0_0_0").to_string(),
-        ),
-    ];
-    let bind = s.bind_input.trim().to_string();
-    if bind != LOOPBACK && bind != ALL_INTERFACES {
-        binds.push((bind.clone(), bind.clone()));
-    }
-    let values: Vec<String> = binds.iter().map(|(v, _)| v.clone()).collect();
-    let select = ui::select(
-        "settings-bind",
-        cx.text("settings.network.proxy_bind_address"),
-    )
-    .options(binds.into_iter().map(|(_, label)| label))
-    .selected(values.iter().position(|v| *v == bind))
-    .open(s.bind_open)
-    .on_open(|s: &mut App, open| s.scope.bind_open = open)
-    .on_choose(move |s: &mut App, i| {
-        if let Some(v) = values.get(i) {
-            s.scope.bind_input = v.clone();
-        }
-    });
+    let t = cx.theme();
     let running = app.proxy_addr.is_some();
     let mut fields = controls(cx).children([
-        select.build(cx),
+        text::data(t, s.bind_input.clone()).key("settings-bind"),
         ui::field(
             cx,
             "settings-port",
@@ -144,7 +165,11 @@ fn listener_row(app: &App, cx: &Cx, page: &ProxyPage) -> Row<App> {
         .w(space::XXL * 2.0 + space::LG),
         ui::tag(
             cx,
-            if running { "running" } else { "stopped" },
+            cx.text(if running {
+                "settings.network.running"
+            } else {
+                "settings.network.stopped"
+            }),
             if running {
                 Tone::Success
             } else {
@@ -153,9 +178,6 @@ fn listener_row(app: &App, cx: &Cx, page: &ProxyPage) -> Row<App> {
         )
         .key("settings-proxy-state"),
     ]);
-    if bind != LOOPBACK && bind != "::1" {
-        fields = fields.child(ui::tag(cx, "network", Tone::Warning));
-    }
     let restart = running
         && app.proxy_addr.as_deref()
             != Some(&format!(
@@ -179,10 +201,7 @@ fn listener_row(app: &App, cx: &Cx, page: &ProxyPage) -> Row<App> {
         cx,
         "settings-row-listener",
         cx.text("settings.network.listener"),
-        cx.format(
-            "settings.network.keep_it_on_loopback_unless",
-            &[("hint", &hint)],
-        ),
+        cx.format("settings.network.listener_row_help", &[("hint", &hint)]),
         fields,
     )
 }
@@ -221,9 +240,10 @@ fn ca_row(cx: &Cx, page: &ProxyPage) -> Row<App> {
                     Tone::Neutral,
                 ))
                 .child(
-                    text::data(t, page.fingerprint.as_str())
+                    // Wrapped, so the whole of it can be compared by eye.
+                    text::data(t, two_lines(&page.fingerprint))
                         .key("settings-ca-fingerprint")
-                        .tooltip(page.fingerprint.as_str())
+                        .max_lines(2)
                         .selectable()
                         .grow(1.0)
                         .min_w(0.0),
@@ -289,7 +309,149 @@ fn ca_row(cx: &Cx, page: &ProxyPage) -> Row<App> {
     )
 }
 
-pub(super) fn groups(app: &App, cx: &Cx, _size: Size) -> Vec<Group<App>> {
+/// A colon-separated fingerprint on two lines of equal length.
+fn two_lines(print: &str) -> String {
+    let pairs: Vec<&str> = print.split(':').collect();
+    let (first, rest) = pairs.split_at(pairs.len().div_ceil(2));
+    match rest {
+        [] => first.join(":"),
+        _ => format!("{}:\n{}", first.join(":"), rest.join(":")),
+    }
+}
+
+/// Numbered instructions, one under another.
+fn steps(cx: &Cx, key: &str, lines: impl IntoIterator<Item = String>) -> El<App> {
+    let t = cx.theme();
+    col()
+        .key(key)
+        .w_full()
+        .gap(space::XS)
+        .children(lines.into_iter().enumerate().map(|(i, line)| {
+            // The setup guide is written for a document: a window has no code marks.
+            let line = line.replace('`', "").replace("->", "→");
+            text::label(t, format!("{}. {line}", i + 1))
+                .selectable()
+                .max_lines(8)
+                .w_full()
+                .min_w(0.0)
+        }))
+}
+
+/// How to make a browser or a phone trust the CA.
+fn trust_rows(cx: &Cx, page: &ProxyPage) -> Vec<Row<App>> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let say = |key: &str| cx.text(key).to_string();
+    let download = row()
+        .w_full()
+        .gap(tk.gap)
+        .align(Align::Center)
+        .child(
+            text::data(t, CA_ADDRESS)
+                .key("settings-ca-url")
+                .selectable()
+                .min_w(0.0),
+        )
+        .child(
+            ui::icon_button(
+                cx,
+                "settings-ca-url-copy",
+                cx.text("settings.network.copy_address"),
+                icons::copy(),
+            )
+            .on_press(|s: &mut App, a| {
+                a.copy(CA_ADDRESS.to_string());
+                s.toast(Tone::Success, s.text("settings.network.copied_address"));
+            })
+            .build(cx),
+        );
+    let mut rows = vec![
+        Row::stacked(
+            cx,
+            "settings-ca-download",
+            cx.text("settings.network.download_on_the_device"),
+            cx.text("settings.network.with_the_proxy_set_on"),
+            download,
+        ),
+        Row::stacked(
+            cx,
+            "settings-ca-firefox",
+            "Firefox",
+            cx.text("settings.network.firefox_keeps_its_own_store"),
+            steps(
+                cx,
+                "settings-ca-firefox-steps",
+                [
+                    say("settings.network.firefox_export"),
+                    say("settings.network.firefox_open_certificates"),
+                    say("settings.network.firefox_trust"),
+                ],
+            ),
+        ),
+    ];
+    match &page.mobile {
+        Ok(wizard) => {
+            rows.push(Row::stacked(
+                cx,
+                "settings-ca-ios",
+                cx.text("settings.network.iphone_and_ipad"),
+                "",
+                steps(cx, "settings-ca-ios-steps", wizard.ios.steps.clone()),
+            ));
+            rows.push(Row::stacked(
+                cx,
+                "settings-ca-android",
+                "Android",
+                "",
+                steps(
+                    cx,
+                    "settings-ca-android-steps",
+                    wizard.android.steps.clone(),
+                ),
+            ));
+            rows.push(Row::stacked(
+                cx,
+                "settings-ca-phone-files",
+                cx.text("settings.network.phone_files"),
+                cx.text("settings.network.phone_files_hold"),
+                controls(cx).child(
+                    ui::button(
+                        cx,
+                        "settings-ca-export-phone",
+                        cx.text("settings.network.export_phone_files"),
+                        Kind::Ghost,
+                    )
+                    .icon(icons::download())
+                    .on_press(|s: &mut App, act| {
+                        let options = OpenOptions {
+                            title: Some(s.text("settings.network.export_phone_files_to")),
+                            directories: true,
+                            ..OpenOptions::default()
+                        };
+                        act.open_panel(MOBILE_FILES, options);
+                    })
+                    .build(cx),
+                ),
+            ));
+        }
+        Err(e) => rows.push(Row::stacked(
+            cx,
+            "settings-ca-phone-error",
+            cx.text("settings.network.iphone_and_android"),
+            "",
+            text::label(
+                t,
+                cx.format("settings.network.phone_steps_unavailable", &[("e", &e)]),
+            )
+            .color(t.colors.danger)
+            .max_lines(3)
+            .min_w(0.0),
+        )),
+    }
+    rows
+}
+
+pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
     let t = cx.theme();
     let s = &app.scope;
     let listener = match (&s.proxy, &s.proxy_error) {
@@ -326,6 +488,16 @@ pub(super) fn groups(app: &App, cx: &Cx, _size: Size) -> Vec<Group<App>> {
                     )
                     .on_press(|s: &mut App, _| load_proxy(s))
                     .build(cx),
+                )
+                .child(
+                    ui::button(
+                        cx,
+                        "settings-proxy-reset",
+                        cx.text("settings.network.reset_proxy_settings"),
+                        Kind::Quiet,
+                    )
+                    .on_press(|s: &mut App, _| reset_proxy(s))
+                    .build(cx),
                 ),
         )],
         (None, None) => vec![Row::stacked(
@@ -348,86 +520,30 @@ pub(super) fn groups(app: &App, cx: &Cx, _size: Size) -> Vec<Group<App>> {
             vec![workspace_page::identity_row(app, cx)],
         ),
     ];
-    if let Some(page) = s.proxy.as_ref().filter(|p| blocks_start(&p.advanced)) {
-        groups.push(Group::new(
-            cx.text("settings.network.saved_by_penta_app"),
-            penta_app_rows(cx, page),
-        ));
+    if let Some(page) = &s.proxy {
+        groups.insert(
+            1,
+            Group::new(
+                cx.text("settings.network.trust_the_ca_certificate"),
+                trust_rows(cx, page),
+            ),
+        );
     }
+    // After the listener and its certificate, before SOCKS5.
+    let at = groups.len() - 2;
+    groups.splice(at..at, upstream::groups(app, cx, size));
     groups
 }
 
 /// What the listener row says it is for.
 const LISTENER_HELP: &str = "settings.network.listener_help";
 
-/// Whether a saved listener field this app does not apply keeps it from starting the proxy
-/// (`host::unapplied_settings`).
-fn blocks_start(a: &crate::shell::host::Advanced) -> bool {
-    !a.tls_passthrough.is_empty()
-        || a.invisible_tls_port != 443
-        || a.upstream_rules.iter().any(|r| r.starts_with("on"))
-}
-
-/// The listener fields the Penta app saved and this app cannot apply, read-only: while one is
-/// set, start the proxy from the Penta app or change it there.
-fn penta_app_rows(cx: &Cx, page: &ProxyPage) -> Vec<Row<App>> {
-    let t = cx.theme();
-    let a = &page.advanced;
-    let value = |key: &str, words: String| text::data(t, words).key(key).max_lines(8).selectable();
-    let list_of = |items: &[String]| {
-        if items.is_empty() {
-            cx.text("settings.network.none").to_string()
-        } else {
-            items.join("\n")
-        }
-    };
-    let why = cx.text("settings.network.this_app_cannot_apply_it");
-    vec![
-        Row::stacked(
-            cx,
-            "settings-adv-passthrough",
-            cx.text("settings.network.tls_pass_through"),
-            cx.format(
-                "settings.network.hosts_tunneled_without_interception",
-                &[("why", &why)],
-            ),
-            value(
-                "settings-adv-passthrough-value",
-                list_of(&a.tls_passthrough),
-            ),
-        ),
-        Row::stacked(
-            cx,
-            "settings-adv-invisible",
-            cx.text("settings.network.invisible_tls_target_port"),
-            cx.format(
-                "settings.network.where_tls_client_that_connects",
-                &[("why", &why)],
-            ),
-            value(
-                "settings-adv-invisible-value",
-                a.invisible_tls_port.to_string(),
-            ),
-        ),
-        Row::stacked(
-            cx,
-            "settings-adv-upstream",
-            cx.text("settings.network.upstream_proxy_rules"),
-            cx.format(
-                "settings.network.first_enabled_rule_whose_destination",
-                &[("why", &why)],
-            ),
-            value("settings-adv-upstream-value", list_of(&a.upstream_rules)),
-        ),
-    ]
-}
-
 /// One Save for the listener (applies at the next proxy start) and the Assessment identity.
 pub(super) fn actions(app: &App, cx: &Cx) -> Option<El<App>> {
     let s = &app.scope;
     let listener = s.listener_dirty();
     let identity = s.workspace_page.identity_dirty();
-    let dirty = listener || identity;
+    let dirty = listener || identity || upstream::port_dirty(app);
     Some(page::footer(
         cx,
         page::status_text(
@@ -453,6 +569,7 @@ pub(super) fn actions(app: &App, cx: &Cx) -> Option<El<App>> {
                 if s.scope.listener_dirty() {
                     save_listener(s);
                 }
+                upstream::save_port(s);
                 workspace_page::save_identity(s);
             })
             .build(cx),

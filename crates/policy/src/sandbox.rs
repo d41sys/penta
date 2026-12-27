@@ -4,7 +4,7 @@
 //! - Applies OS-native sandboxing where available (macOS Seatbelt `sandbox-exec`, Linux `bwrap`),
 //!   with explicit backend reporting and strict timeout + bounded stdout/stderr caps on all OSes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -15,6 +15,8 @@ use thiserror::Error;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::watch;
+
+use crate::stop::{WorkKind, watch_group};
 
 /// Sensitive host credential directories masked/denied inside OS sandboxes.
 pub const SENSITIVE_CREDENTIAL_SUBDIRS: &[&str] = &[".ssh", ".aws", ".kube", ".gnupg", ".docker"];
@@ -133,6 +135,13 @@ pub enum SandboxError {
     InvalidWorkingDir(PathBuf),
     #[error("forbidden loader/shell-injection environment variable in allowlist: '{0}'")]
     ForbiddenEnvVar(String),
+    #[error(
+        "this command must be confined by an OS sandbox and this machine has none \
+         (sandbox-exec on macOS, bwrap on Linux); run it in a container instead"
+    )]
+    ConfinementUnavailable,
+    #[error("{0}")]
+    Stopped(#[from] crate::stop::Stopped),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,6 +150,42 @@ pub enum SandboxBackend {
     MacOsSeatbelt,
     LinuxBubblewrap,
     RestrictedSubprocess,
+}
+
+/// What an OS sandbox can hold a process to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfinementCapability {
+    /// Writes only inside the working directory and temporary folders.
+    WriteConfinement,
+    /// Credential files and Penta's own data cannot be read.
+    ReadDenial,
+    /// No network at all.
+    NetworkDeny,
+    /// No network but one loopback proxy port.
+    ProxyOnlyNetwork,
+}
+
+impl SandboxBackend {
+    /// The platform confinement matrix:
+    ///
+    /// | capability        | macOS Seatbelt | Linux bwrap | restricted subprocess |
+    /// |-------------------|----------------|-------------|-----------------------|
+    /// | write confinement | yes            | yes         | no                    |
+    /// | read denial       | yes            | yes         | no                    |
+    /// | network deny      | yes            | yes         | no                    |
+    /// | proxy-only        | yes            | no          | no                    |
+    ///
+    /// A restricted subprocess (Windows, or Linux without bwrap) has a cleared environment
+    /// and nothing else, so a command that asks for the OS sandbox is refused there
+    /// ([`SandboxError::ConfinementUnavailable`]). Containers are the isolated alternative.
+    #[must_use]
+    pub const fn enforces(self, capability: ConfinementCapability) -> bool {
+        match self {
+            Self::MacOsSeatbelt => true,
+            Self::LinuxBubblewrap => !matches!(capability, ConfinementCapability::ProxyOnlyNetwork),
+            Self::RestrictedSubprocess => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,16 +208,22 @@ pub struct SandboxProfile {
     /// top of the credential stores always denied. The working folder stays readable.
     #[serde(default)]
     pub deny_read: Vec<PathBuf>,
-    /// Folders inside [`Self::deny_read`] that stay readable (the plugin's own folder).
+    /// Folders that stay readable (the plugin's own folder). Where they nest with
+    /// [`Self::deny_read`], the inner folder's rule holds.
     #[serde(default)]
     pub allow_read: Vec<PathBuf>,
+    /// Let the process use System V semaphores, which Seatbelt denies otherwise: a program
+    /// packed with PyInstaller (capa, opengrep) does not start without them. They are shared
+    /// with every other process of the user, so only a downloaded plugin program gets them.
+    #[serde(default)]
+    pub sysv_semaphores: bool,
 }
 
 /// Whether `backend` can hold a process to the proxy port when [`SandboxProfile::proxy_only`]
 /// is set. Only Seatbelt can; bubblewrap can only cut the network off entirely.
 #[must_use]
 pub fn proxy_only_enforced(backend: SandboxBackend) -> bool {
-    backend == SandboxBackend::MacOsSeatbelt
+    backend.enforces(ConfinementCapability::ProxyOnlyNetwork)
 }
 
 /// The port of a loopback proxy URL (`http://127.0.0.1:8788`, `http://localhost:8788`,
@@ -204,6 +255,7 @@ impl SandboxProfile {
             proxy_only: false,
             deny_read: Vec::new(),
             allow_read: Vec::new(),
+            sysv_semaphores: false,
         }
     }
 
@@ -382,7 +434,7 @@ fn seatbelt_profile(working_dir: &Path, net_rule: &str, home_dir: Option<&Path>)
 fn credential_deny_rules(home_dir: Option<&Path>) -> String {
     let extra = credential_extra_regex();
     let mut deny_rules = format!(
-        "(deny file-read*\n\
+        "(deny file-read* file-read-metadata\n\
          \x20\x20(regex #\"^/Users/[^/]+/\\.(ssh|aws|kube|gnupg|docker)(/|$)\")\n\
          \x20\x20(regex #\"^/home/[^/]+/\\.(ssh|aws|kube|gnupg|docker)(/|$)\")\n\
          \x20\x20(regex #\"^/(private/)?var/root/\\.(ssh|aws|kube|gnupg|docker)(/|$)\")\n\
@@ -406,50 +458,72 @@ fn credential_deny_rules(home_dir: Option<&Path>) -> String {
     deny_rules
 }
 
-/// Seatbelt rules appended after a profile: `deny` folders become unreadable, then `allow`
-/// folders and the working folder are readable again (a later rule wins), and then the
-/// credential stores are denied again, so an allowed folder that holds one (a workspace that
-/// is the home folder) does not make it readable.
+/// Seatbelt rules appended after a profile: `deny` folders become unreadable, `allow` folders
+/// and the working folder stay readable, and where they nest the inner folder's rule holds
+/// (`~/.penta` stays unreadable when the workspace is the home folder). Then the credential
+/// stores are denied again, so an allowed folder that holds one does not make it readable. The
+/// denied folders above an allowed one can be looked at but not listed: `realpath`, which
+/// Python and pip start with, asks for each.
 fn seatbelt_read_rules(
     deny: &[PathBuf],
     allow: &[PathBuf],
     working_dir: &Path,
     home_dir: Option<&Path>,
 ) -> String {
+    fn rules<'a>(matcher: &str, paths: impl IntoIterator<Item = &'a Path>) -> String {
+        paths
+            .into_iter()
+            .map(|p| format!(" ({matcher} \"{}\")", escape_seatbelt_string(p)))
+            .collect()
+    }
     if deny.is_empty() {
         return String::new();
     }
-    let paths = |list: &[PathBuf]| -> String {
+    // Each folder as given and as the kernel names it.
+    let both = |list: &[PathBuf]| -> Vec<PathBuf> {
         list.iter()
             .flat_map(|p| {
-                let mut v = vec![p.clone()];
-                if let Ok(c) = std::fs::canonicalize(p)
-                    && &c != p
-                {
-                    v.push(c);
-                }
-                v
+                let canonical = std::fs::canonicalize(p).ok().filter(|c| c != p);
+                std::iter::once(p.clone()).chain(canonical)
             })
-            .map(|p| format!(" (subpath \"{}\")", escape_seatbelt_string(&p)))
             .collect()
     };
+    let denied = both(deny);
     let mut allowed = allow.to_vec();
     allowed.push(working_dir.to_path_buf());
-    format!(
-        "(deny file-read*{})\n(allow file-read*{})\n{}",
-        paths(deny),
-        paths(&allowed),
-        credential_deny_rules(home_dir)
-    )
+    let allowed = both(&allowed);
+    let above: BTreeSet<&Path> = allowed
+        .iter()
+        .flat_map(|p| p.ancestors().skip(1))
+        .filter(|p| denied.iter().any(|d| p.starts_with(d)))
+        .collect();
+    let above = if above.is_empty() {
+        String::new()
+    } else {
+        format!("(allow file-read-metadata{})\n", rules("literal", above))
+    };
+    // A later rule wins, so outer folders come first; for the same folder, allow wins.
+    let mut ordered: Vec<(&Path, bool)> = (denied.iter().map(|p| (p.as_path(), false)))
+        .chain(allowed.iter().map(|p| (p.as_path(), true)))
+        .collect();
+    ordered.sort_by_key(|(path, readable)| (path.components().count(), *readable));
+    let nested: String = ordered
+        .into_iter()
+        .map(|(path, readable)| {
+            let verb = if readable { "allow" } else { "deny" };
+            format!("({verb} file-read*{})\n", rules("subpath", [path]))
+        })
+        .collect();
+    format!("{nested}{above}{}", credential_deny_rules(home_dir))
 }
 
 /// The owner-only folder holding the run tag files (`~/.penta/run-tags`), which no run can
 /// read: it is denied to every OS-sandboxed run.
 fn run_tag_dir() -> PathBuf {
-    match std::env::var_os("HOME").filter(|h| !h.is_empty()) {
-        Some(home) => PathBuf::from(home).join(".penta").join("run-tags"),
-        None => std::env::temp_dir().join("penta-run-tags"),
-    }
+    os::penta_home().map_or_else(
+        || std::env::temp_dir().join("penta-run-tags"),
+        |dir| dir.join("run-tags"),
+    )
 }
 
 /// Create [`run_tag_dir`] owner-only (0700), tightening it if it already exists.
@@ -475,7 +549,8 @@ pub fn build_linux_bwrap_args(
 }
 
 /// [`build_linux_bwrap_args`] that also hides the `deny_read` folders (an empty tmpfs) and
-/// binds the `allow_read` folders inside them back read-only.
+/// binds the `allow_read` folders back read-only. Where they nest, the inner folder's rule
+/// holds, as in the Seatbelt profile.
 #[must_use]
 pub fn build_linux_bwrap_args_with_reads(
     working_dir: &Path,
@@ -484,7 +559,25 @@ pub fn build_linux_bwrap_args_with_reads(
     deny_read: &[PathBuf],
     allow_read: &[PathBuf],
 ) -> Vec<String> {
-    let wd = working_dir.display().to_string();
+    /// A folder is covered with an empty tmpfs; a file or socket that exists is covered with
+    /// `/dev/null` (a tmpfs cannot be mounted on a non-folder).
+    fn hide(args: &mut Vec<String>, path: &Path) {
+        let shown = path.display().to_string();
+        if path.exists() && !path.is_dir() {
+            args.extend(["--ro-bind".to_string(), "/dev/null".to_string(), shown]);
+        } else {
+            args.extend(["--tmpfs".to_string(), shown]);
+        }
+    }
+    // Paths are compared and mounted by their real names: a home folder behind a symlink would
+    // otherwise sort and match wrongly against the resolved workspace.
+    let real = |list: &[PathBuf]| -> Vec<PathBuf> {
+        list.iter()
+            .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+            .collect()
+    };
+    let masked_dirs = real(masked_dirs);
+    let (deny_read, allow_read) = (real(deny_read), real(allow_read));
     let mut bwrap_args = vec![
         "--die-with-parent".to_string(),
         "--new-session".to_string(),
@@ -498,29 +591,28 @@ pub fn build_linux_bwrap_args_with_reads(
     ];
     // Each run gets its own empty `/tmp` (X11 sockets and other runs' files are not there).
     bwrap_args.extend(["--tmpfs".to_string(), "/tmp".to_string()]);
-    // A folder is covered with an empty tmpfs; a file or socket that exists is covered with
-    // `/dev/null` (a tmpfs cannot be mounted on a non-folder).
-    for path in masked_dirs.iter().chain(deny_read) {
-        // A credential folder holding the working folder is left alone; a denied data
-        // folder holding it is hidden and the working folder is bound back below.
-        if working_dir.starts_with(path) && masked_dirs.contains(path) {
-            continue;
-        }
-        let shown = path.display().to_string();
-        if path.exists() && !path.is_dir() {
-            bwrap_args.extend(["--ro-bind".to_string(), "/dev/null".to_string(), shown]);
-        } else {
-            bwrap_args.extend(["--tmpfs".to_string(), shown]);
+    // A credential folder holding the working folder is left alone.
+    for path in &masked_dirs {
+        if !working_dir.starts_with(path) {
+            hide(&mut bwrap_args, path);
         }
     }
-    for path in allow_read {
-        let shown = path.display().to_string();
-        bwrap_args.extend(["--ro-bind".to_string(), shown.clone(), shown]);
+    // A later mount wins, so outer folders come first; for the same folder, the bind wins.
+    let mut ordered: Vec<(&Path, Option<&str>)> = (deny_read.iter().map(|p| (p.as_path(), None)))
+        .chain(allow_read.iter().map(|p| (p.as_path(), Some("--ro-bind"))))
+        .chain(std::iter::once((working_dir, Some("--bind"))))
+        .collect();
+    ordered.sort_by_key(|(path, bind)| (path.components().count(), bind.is_some()));
+    for (path, bind) in ordered {
+        match bind {
+            Some(flag) => {
+                let shown = path.display().to_string();
+                bwrap_args.extend([flag.to_string(), shown.clone(), shown]);
+            }
+            None => hide(&mut bwrap_args, path),
+        }
     }
     bwrap_args.extend([
-        "--bind".to_string(),
-        wd.clone(),
-        wd,
         "--dev".to_string(),
         "/dev".to_string(),
         "--proc".to_string(),
@@ -528,17 +620,11 @@ pub fn build_linux_bwrap_args_with_reads(
     ]);
     // A credential path inside a folder bound back (a workspace that is the home folder) is
     // hidden again: the later mount wins.
-    for path in masked_dirs {
+    for path in &masked_dirs {
         let rebound = allow_read.iter().any(|a| path.starts_with(a) && path != a)
             || (path.starts_with(working_dir) && path != working_dir);
-        if !rebound {
-            continue;
-        }
-        let shown = path.display().to_string();
-        if path.exists() && !path.is_dir() {
-            bwrap_args.extend(["--ro-bind".to_string(), "/dev/null".to_string(), shown]);
-        } else {
-            bwrap_args.extend(["--tmpfs".to_string(), shown]);
+        if rebound {
+            hide(&mut bwrap_args, path);
         }
     }
     if !allow_network {
@@ -575,10 +661,11 @@ pub async fn run_sandboxed_command(
     args: &[String],
     profile: &SandboxProfile,
 ) -> Result<SandboxOutcome, SandboxError> {
-    let (mut cmd, backend) = build_sandboxed_command(program, args, profile, false)?;
+    let (mut cmd, backend) = build_sandboxed_command(program, args, profile, true)?;
 
     let started = Instant::now();
     let mut child = cmd.spawn()?;
+    let mut watch = watch_group(child.id(), WorkKind::Command);
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     let cap = profile.max_output_bytes;
@@ -597,10 +684,15 @@ pub async fn run_sandboxed_command(
         Ok(Ok(tuple)) => tuple,
         Ok(Err(e)) => return Err(SandboxError::Io(e)),
         Err(_) => {
+            watch.end();
             let _ = child.kill().await;
             return Err(SandboxError::TimedOut(profile.timeout_secs));
         }
     };
+    watch.end();
+    if watch.is_stopped() {
+        return Err(crate::stop::Stopped.into());
+    }
 
     Ok(SandboxOutcome {
         backend,
@@ -658,6 +750,7 @@ pub async fn run_sandboxed_command_streaming(
     let group = GroupKill::new(None, Some(tag_file));
     let mut child = cmd.spawn()?;
     let group = GroupKill::new(child.id(), group.take_tag_file());
+    let mut watch = watch_group(child.id(), WorkKind::Command);
     let cap = profile.max_output_bytes;
     let out_task = tokio::spawn(read_streaming(
         child.stdout.take(),
@@ -686,6 +779,7 @@ pub async fn run_sandboxed_command_streaming(
             // The leader is gone; anything it left in its group is stopped now. A process that
             // escaped the group can still hold the pipes open, so the readers get a short grace
             // period and are then abandoned (their output so far is lost and `truncated` set).
+            watch.end();
             group.kill();
             match tokio::time::timeout(EXIT_GRACE, async {
                 let out = join_reader(out_task).await?;
@@ -712,6 +806,12 @@ pub async fn run_sandboxed_command_streaming(
     };
 
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
+    // A stop ended it, whether or not it has been seen to leave yet.
+    let end = if watch.is_stopped() {
+        End::Cancelled
+    } else {
+        end
+    };
     match end {
         End::Done(Ok((status, (stdout_bytes, out_trunc), (stderr_bytes, err_trunc)))) => {
             Ok(StreamedOutcome::Exited(SandboxOutcome {
@@ -736,6 +836,7 @@ pub async fn run_sandboxed_command_streaming(
             Err(SandboxError::TimedOut(profile.timeout_secs))
         }
         End::Cancelled => {
+            watch.end();
             group.kill();
             let _ = child.kill().await;
             aborts.iter().for_each(tokio::task::AbortHandle::abort);
@@ -972,6 +1073,7 @@ pub fn clean_stream_line(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
+    let mut prev = None;
     while let Some(c) = chars.next() {
         if c == '\u{1b}' && chars.peek() == Some(&'[') {
             chars.next();
@@ -982,26 +1084,67 @@ pub fn clean_stream_line(bytes: &[u8]) -> String {
             }
             continue;
         }
-        if (c.is_control() && c != '\t') || is_invisible_format_char(c) {
+        let hides = is_invisible_format_char(c)
+            && !is_presentation_selector(prev, c, chars.peek().copied());
+        if (c.is_control() && c != '\t') || hides {
             out.push('\u{fffd}');
         } else {
             out.push(c);
         }
+        prev = Some(c);
     }
     out
 }
 
-/// Bidi controls and zero-width characters: not `is_control`, yet they reorder or hide text.
+/// A character that is not drawn, or that reorders what is: every Unicode
+/// `Default_Ignorable_Code_Point` and `Bidi_Control`, and the interlinear annotation controls.
+/// Not `is_control`, yet each can hide text or carry it.
 #[must_use]
-pub fn is_invisible_format_char(c: char) -> bool {
+pub const fn is_invisible_format_char(c: char) -> bool {
     matches!(
         c,
-        '\u{200b}'..='\u{200f}'
+        '\u{ad}'
+            | '\u{34f}'
+            | '\u{61c}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}'
             | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{2069}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
             | '\u{feff}'
-            | '\u{061c}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fffb}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e0fff}'
     )
+}
+
+/// Whether `c`, between `prev` and `next`, is the invisible selector saying how the emoji,
+/// symbol or keycap before it is drawn: the one invisible character ordinary output holds.
+#[must_use]
+pub const fn is_presentation_selector(prev: Option<char>, c: char, next: Option<char>) -> bool {
+    matches!(c, '\u{fe0e}' | '\u{fe0f}')
+        && match prev {
+            Some('0'..='9' | '#' | '*') => matches!(next, Some('\u{20e3}')),
+            Some(p) => matches!(
+                p,
+                '\u{a9}'
+                    | '\u{ae}'
+                    | '\u{203c}'
+                    | '\u{2049}'
+                    | '\u{2100}'..='\u{2bff}'
+                    | '\u{3030}'
+                    | '\u{303d}'
+                    | '\u{3297}'
+                    | '\u{3299}'
+                    | '\u{1f000}'..='\u{1faff}'
+            ),
+            None => false,
+        }
 }
 
 /// The one place a sandboxed process is configured: env cleared, backend wrapper, working dir,
@@ -1013,6 +1156,20 @@ fn build_sandboxed_command(
     profile: &SandboxProfile,
     own_group: bool,
 ) -> Result<(Command, SandboxBackend), SandboxError> {
+    let backend = detect_sandbox_backend(profile.use_os_sandbox);
+    build_command_on(backend, program, args, profile, own_group)
+}
+
+fn build_command_on(
+    backend: SandboxBackend,
+    program: &str,
+    args: &[String],
+    profile: &SandboxProfile,
+    own_group: bool,
+) -> Result<(Command, SandboxBackend), SandboxError> {
+    if profile.use_os_sandbox && backend == SandboxBackend::RestrictedSubprocess {
+        return Err(SandboxError::ConfinementUnavailable);
+    }
     if !profile.working_dir.exists() {
         return Err(SandboxError::InvalidWorkingDir(profile.working_dir.clone()));
     }
@@ -1023,7 +1180,6 @@ fn build_sandboxed_command(
     }
     let canonical_wd =
         std::fs::canonicalize(&profile.working_dir).unwrap_or_else(|_| profile.working_dir.clone());
-    let backend = detect_sandbox_backend(profile.use_os_sandbox);
 
     let mut cmd = match backend {
         SandboxBackend::MacOsSeatbelt => {
@@ -1040,13 +1196,16 @@ fn build_sandboxed_command(
             let home = std::env::var_os("HOME").map(PathBuf::from);
             let mut deny_read = profile.deny_read.clone();
             deny_read.push(run_tag_dir());
-            let sb = sb
+            let mut sb = sb
                 + &seatbelt_read_rules(
                     &deny_read,
                     &profile.allow_read,
                     &canonical_wd,
                     home.as_deref(),
                 );
+            if profile.sysv_semaphores {
+                sb.push_str("(allow ipc-sysv-sem)\n");
+            }
             let mut c = Command::new("/usr/bin/sandbox-exec");
             c.arg("-p").arg(sb).arg(program).args(args);
             c
@@ -1183,6 +1342,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_command_needing_confinement_is_refused_without_an_os_sandbox() {
+        let profile = SandboxProfile::for_workspace(std::env::temp_dir(), None);
+        assert!(profile.use_os_sandbox);
+        let restricted = SandboxBackend::RestrictedSubprocess;
+        assert!(matches!(
+            build_command_on(restricted, "true", &[], &profile, false),
+            Err(SandboxError::ConfinementUnavailable)
+        ));
+        for backend in [
+            SandboxBackend::MacOsSeatbelt,
+            SandboxBackend::LinuxBubblewrap,
+        ] {
+            assert!(build_command_on(backend, "true", &[], &profile, false).is_ok());
+        }
+    }
+
+    #[test]
     fn forbidden_env_keys_blocks_loader_and_shell_injection_vars() {
         for bad in [
             "LD_PRELOAD",
@@ -1232,6 +1408,7 @@ mod tests {
                 proxy_only: false,
                 deny_read: Vec::new(),
                 allow_read: Vec::new(),
+                sysv_semaphores: false,
             }
         }
 
@@ -1254,11 +1431,16 @@ mod tests {
         async fn a_background_child_holding_the_pipes_does_not_keep_the_run_open()
         -> Result<(), Box<dyn std::error::Error>> {
             let dir = temp_dir("daemon")?;
-            let marker = dir.join("still-running");
+            let pid_file = dir.join("child");
             let (lines, cb) = sink();
-            let script = format!("(sleep 3; touch '{}') & echo started", marker.display());
+            // The child holds both pipes for a minute, longer than the run's own limit, so a
+            // run that waited for them would end as timed out, however busy the machine is.
+            let script = format!(
+                "(i=0; while [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done) & \
+                 echo $! > '{}'; echo started",
+                pid_file.display()
+            );
             let (_tx, rx) = watch::channel(false);
-            let started = Instant::now();
             let res = run_sandboxed_command_streaming(
                 "/bin/sh",
                 &sh(&script),
@@ -1272,24 +1454,58 @@ mod tests {
                 "{res:?}"
             );
             assert!(
-                started.elapsed() < Duration::from_secs(3),
-                "{:?}",
-                started.elapsed()
-            );
-            assert!(
                 lines
                     .lock()
                     .map_err(|e| e.to_string())?
                     .iter()
                     .any(|(_, l)| l == "started")
             );
-            tokio::time::sleep(Duration::from_millis(3500)).await;
-            assert!(
-                !marker.exists(),
-                "the background child kept running after the run ended"
-            );
+            let pid = std::fs::read_to_string(&pid_file)?;
+            let alive = || {
+                std::process::Command::new("kill")
+                    .args(["-0", pid.trim()])
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .map(|status| status.success())
+            };
+            // The kill is delivered at once, the dead child reaped a moment later.
+            let started = Instant::now();
+            while alive()? {
+                assert!(
+                    started.elapsed() < Duration::from_secs(20),
+                    "the background child kept running after the run ended"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
             let _ = std::fs::remove_dir_all(&dir);
             Ok(())
+        }
+
+        #[test]
+        fn the_invisible_set_is_unicodes_default_ignorables_and_bidi_controls()
+        -> Result<(), regex::Error> {
+            let unicode = regex::Regex::new(r"[\p{Default_Ignorable_Code_Point}\p{Bidi_Control}]")?;
+            let mut buf = [0; 4];
+            for c in (0..=u32::from(char::MAX)).filter_map(char::from_u32) {
+                let expected = unicode.is_match(c.encode_utf8(&mut buf))
+                    // Interlinear annotation controls: not drawn either.
+                    || ('\u{fff9}'..='\u{fffb}').contains(&c);
+                assert_eq!(
+                    is_invisible_format_char(c),
+                    expected,
+                    "U+{:04X}",
+                    u32::from(c)
+                );
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn output_keeps_emoji_presentation_and_nothing_else_invisible() {
+            let kept = "\u{26a0}\u{fe0f} 1\u{fe0f}\u{20e3}";
+            assert_eq!(clean_stream_line(kept.as_bytes()), kept);
+            let line = clean_stream_line("a\u{fe0f}b\u{e0101}\u{26a0}\u{fe0f}\u{fe0f}".as_bytes());
+            assert_eq!(line, "a\u{fffd}b\u{fffd}\u{26a0}\u{fe0f}\u{fffd}");
         }
 
         #[test]
@@ -1311,7 +1527,9 @@ mod tests {
             let args = build_linux_bwrap_args(Path::new("/w"), true, &masked);
             assert!(args.contains(&"--unshare-ipc".to_string()), "{args:?}");
             for path in ["/run/user/1000", "/var/run/docker.sock", "/run/docker.sock"] {
-                let pos = args.iter().position(|a| a == path);
+                // `/var/run` is a link to `/run` on Linux.
+                let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.into());
+                let pos = args.iter().position(|a| Path::new(a) == real);
                 assert!(
                     pos.is_some_and(
                         |i| i >= 1 && (args[i - 1] == "--tmpfs" || args[i - 1] == "/dev/null")
@@ -1326,14 +1544,14 @@ mod tests {
         /// back (a later mount wins). Argument list only: not run on Linux here.
         #[test]
         fn bubblewrap_gives_a_private_tmp_and_hides_denied_reads() {
-            let home = Path::new("/home/u");
+            let home = Path::new("/data/u");
             let masked = sensitive_credential_paths(home);
             assert!(masked.contains(&home.join(".Xauthority")), "{masked:?}");
             let args = build_linux_bwrap_args_with_reads(
                 Path::new("/data/ws/runs/r"),
                 true,
                 &masked,
-                &[PathBuf::from("/data/ws"), PathBuf::from("/home/u/.penta")],
+                &[PathBuf::from("/data/ws"), PathBuf::from("/data/u/.penta")],
                 &[PathBuf::from("/data/ws/plugins/p")],
             );
             let at = |flag: &str, path: &str| {
@@ -1343,7 +1561,7 @@ mod tests {
             };
             let tmp = at("--tmpfs", "/tmp");
             let ws = at("--tmpfs", "/data/ws");
-            at("--tmpfs", "/home/u/.penta");
+            at("--tmpfs", "/data/u/.penta");
             let plugin = at("--ro-bind", "/data/ws/plugins/p");
             let wd = at("--bind", "/data/ws/runs/r");
             assert!(tmp < wd && ws < plugin && plugin < wd, "{args:?}");
@@ -1358,16 +1576,33 @@ mod tests {
             );
             let home_bind = args
                 .windows(2)
-                .position(|w| w[0] == "--ro-bind" && w[1] == "/home/u")
+                .position(|w| w[0] == "--ro-bind" && w[1] == "/data/u")
                 .unwrap_or_else(|| panic!("home not bound: {args:?}"));
             let ssh_last = args
                 .windows(2)
-                .rposition(|w| w[0] == "--tmpfs" && w[1] == "/home/u/.ssh")
+                .rposition(|w| w[0] == "--tmpfs" && w[1] == "/data/u/.ssh")
                 .unwrap_or_else(|| panic!(".ssh not hidden: {args:?}"));
             assert!(
                 ssh_last > home_bind,
                 ".ssh must be hidden after the bind: {args:?}"
             );
+            // So is Penta's own folder, while the workspace kept inside it is bound back.
+            let args = build_linux_bwrap_args_with_reads(
+                Path::new("/data/u/runs/r"),
+                true,
+                &masked,
+                &[home.join(".penta")],
+                &[home.join(".penta/workspace"), home.to_path_buf()],
+            );
+            let last = |path: &str| {
+                args.iter()
+                    .rposition(|a| a == path)
+                    .unwrap_or_else(|| panic!("missing {path}: {args:?}"))
+            };
+            let hidden = last("/data/u/.penta");
+            assert_eq!(args[hidden - 1], "--tmpfs", "{args:?}");
+            assert!(last("/data/u") < hidden, "{args:?}");
+            assert!(hidden < last("/data/u/.penta/workspace"), "{args:?}");
         }
 
         /// Live on macOS (SecExec3 M2): a run cannot write the shared `/tmp`, cannot read a
@@ -1416,6 +1651,17 @@ mod tests {
                 0,
                 "working folder"
             );
+            // Python and pip resolve their own path first, folder by folder.
+            assert_eq!(
+                run("/bin/realpath", shown(plugin.join("tool.py"))).await,
+                0,
+                "path of a readable file"
+            );
+            assert_ne!(
+                run("/bin/ls", shown(ws.clone())).await,
+                0,
+                "workspace listed"
+            );
             let shared = format!("/tmp/penta-shared-{}", std::process::id());
             assert_ne!(
                 run("/usr/bin/touch", shared.clone()).await,
@@ -1429,6 +1675,92 @@ mod tests {
                 "working folder write"
             );
             let _ = std::fs::remove_dir_all(&ws);
+            Ok(())
+        }
+
+        /// A home folder behind a symlink: the denied and the masked paths come through the
+        /// link and the workspace by its real name, and they still nest as they do on disk.
+        #[test]
+        fn bubblewrap_nests_reads_by_their_real_paths() -> Result<(), Box<dyn std::error::Error>> {
+            let root = std::fs::canonicalize(temp_dir("bwrap-link")?)?;
+            let home = root.join("home");
+            let data = home.join(".penta/workspace");
+            let wd = home.join("runs/r");
+            for dir in [&data, &wd, &home.join(".ssh")] {
+                std::fs::create_dir_all(dir)?;
+            }
+            let deep = root.join("a/b/c/d");
+            std::fs::create_dir_all(&deep)?;
+            for link in [root.join("link"), deep.join("link")] {
+                std::os::unix::fs::symlink(&home, &link)?;
+                let args = build_linux_bwrap_args_with_reads(
+                    &wd,
+                    true,
+                    &[link.join(".ssh")],
+                    &[link.join(".penta")],
+                    &[data.clone(), home.clone()],
+                );
+                let last = |path: PathBuf| {
+                    args.iter()
+                        .rposition(|a| Path::new(a) == path)
+                        .unwrap_or_else(|| panic!("missing {}: {args:?}", path.display()))
+                };
+                let hidden = last(home.join(".penta"));
+                assert_eq!(args[hidden - 1], "--tmpfs", "{args:?}");
+                assert!(last(home.clone()) < hidden, "{args:?}");
+                assert!(hidden < last(data.clone()), "{args:?}");
+                assert!(last(home.clone()) < last(home.join(".ssh")), "{args:?}");
+            }
+            std::fs::remove_dir_all(&root)?;
+            Ok(())
+        }
+
+        /// Live on macOS: with the home folder as the workspace, `~/.penta` stays unreadable
+        /// and the workspace data kept inside it stays readable.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn seatbelt_keeps_a_denied_folder_inside_an_allowed_one_unreadable()
+        -> Result<(), Box<dyn std::error::Error>> {
+            if detect_sandbox_backend(true) != SandboxBackend::MacOsSeatbelt {
+                return Ok(());
+            }
+            let home = temp_dir("nested-reads")?;
+            let penta = home.join(".penta");
+            let data = penta.join("workspace");
+            let wd = home.join("runs/r");
+            std::fs::create_dir_all(&data)?;
+            std::fs::create_dir_all(&wd)?;
+            for file in [
+                home.join("notes.txt"),
+                penta.join("settings.json"),
+                data.join("store.db"),
+                wd.join("input.txt"),
+            ] {
+                std::fs::write(file, "x")?;
+            }
+            // The working folder inside the home folder, and the home folder itself.
+            for working in [&wd, &home] {
+                let mut prof = profile(working, 20, 4096);
+                prof.use_os_sandbox = true;
+                prof.deny_read = vec![penta.clone()];
+                prof.allow_read = vec![data.clone(), home.clone()];
+                for (path, readable) in [
+                    (home.join("notes.txt"), true),
+                    (penta.join("settings.json"), false),
+                    (data.join("store.db"), true),
+                    (wd.join("input.txt"), true),
+                ] {
+                    let (_, cb) = sink();
+                    let (_tx, rx) = watch::channel(false);
+                    let args = [path.display().to_string()];
+                    match run_sandboxed_command_streaming("/bin/cat", &args, &prof, cb, rx).await? {
+                        StreamedOutcome::Exited(o) => {
+                            assert_eq!(o.exit_code == 0, readable, "{}", path.display());
+                        }
+                        StreamedOutcome::Cancelled { .. } => panic!("cancelled"),
+                    }
+                }
+            }
+            let _ = std::fs::remove_dir_all(&home);
             Ok(())
         }
 
@@ -1904,6 +2236,35 @@ mod tests {
             Ok(())
         }
 
+        /// Live on macOS: System V semaphores work only for a profile that asks for them.
+        #[cfg(target_os = "macos")]
+        #[tokio::test]
+        async fn seatbelt_allows_sysv_semaphores_only_when_asked()
+        -> Result<(), Box<dyn std::error::Error>> {
+            if detect_sandbox_backend(true) != SandboxBackend::MacOsSeatbelt {
+                return Ok(());
+            }
+            let dir = temp_dir("sysv-sem")?;
+            let mut prof = profile(&dir, 30, 4096);
+            prof.use_os_sandbox = true;
+            // Create a private semaphore set, then remove it (`IPC_RMID` is 0).
+            let script = "import ctypes; c = ctypes.CDLL(None); i = c.semget(0, 1, 0o600); raise SystemExit(i < 0 or c.semctl(i, 0, 0) != 0)";
+            let command = format!("python3 -c '{script}'");
+            for allowed in [false, true] {
+                prof.sysv_semaphores = allowed;
+                let (_, cb) = sink();
+                let (_tx, rx) = watch::channel(false);
+                let out = run_sandboxed_command_streaming("/bin/sh", &sh(&command), &prof, cb, rx)
+                    .await?;
+                assert!(
+                    matches!(&out, StreamedOutcome::Exited(o) if (o.exit_code == 0) == allowed),
+                    "allowed={allowed}: {out:?}"
+                );
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+            Ok(())
+        }
+
         fn alive(pid: &str) -> bool {
             std::process::Command::new("/bin/kill")
                 .args(["-0", pid])
@@ -2049,7 +2410,7 @@ mod tests {
     #[test]
     fn linux_bwrap_args_mask_sensitive_credential_dirs_with_tmpfs() {
         let wd = PathBuf::from("/tmp/penta-ws");
-        let home = PathBuf::from("/home/alice");
+        let home = PathBuf::from("/data/alice");
         let masked = sensitive_credential_paths(&home);
         let args = build_linux_bwrap_args(&wd, false, &masked);
         assert!(args.contains(&"--unshare-net".to_string()));

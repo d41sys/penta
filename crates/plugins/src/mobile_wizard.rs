@@ -525,19 +525,25 @@ pub fn generate_mobile_intercept_wizard(
         config.ca.spki_sha256_base64(),
     );
 
+    // A loopback proxy answers this computer only, so no device reaches it over Wi-Fi.
+    let loopback = config.proxy.is_loopback();
+    let route = if loopback {
+        format!(
+            "Connect the device by USB (or start the emulator), run `{adb_reverse_command}` and set the device's proxy to 127.0.0.1:{port}."
+        )
+    } else {
+        format!(
+            "Reach the proxy over Wi-Fi (Settings -> Network & internet -> Wi-Fi -> Proxy -> Manual, host '{host}', port '{port}') or over USB (`{adb_reverse_command}`, proxy 127.0.0.1:{port})."
+        )
+    };
     let android_steps = vec![
         format!(
             "Export the public workspace CA certificate ({DER_CERT_FILENAME}) and verify its SHA-256 fingerprint: {}.",
             config.ca.cert_sha256_colon()
         ),
+        route,
         format!(
-            "Option A (Wi-Fi proxy): On Android open Settings -> Network & internet -> Wi-Fi -> Proxy -> Manual, set host '{host}' and port '{port}'."
-        ),
-        format!(
-            "Option B (USB cable / emulator without Wi-Fi exposure): Run `{adb_reverse_command}` and point the device proxy to 127.0.0.1:{port}."
-        ),
-        format!(
-            "Install user CA: Copy {DER_CERT_FILENAME} to the device, then open Settings -> Security -> Encryption & credentials -> Install a certificate -> CA certificate."
+            "Install user CA: Copy {DER_CERT_FILENAME} to the device, then in Settings open Security -> Encryption & credentials (Android 14 and later: Security & privacy -> More security & privacy -> Encryption & credentials) -> Install a certificate -> CA certificate."
         ),
         format!(
             "For Android 7+ apps targeting API 24+: Include the generated {ANDROID_NSC_FILENAME} in debug builds (res/xml/{ANDROID_NSC_FILENAME}), or on rooted/emulator test devices compute the system CA filename via `{system_ca_hash_command}` and install as <hash>.0 under /system/etc/security/cacerts/."
@@ -546,6 +552,15 @@ pub fn generate_mobile_intercept_wizard(
 
     let mobileconfig_xml = build_ios_mobileconfig(&workspace_name, &config.ca);
 
+    let ios_route = if loopback {
+        format!(
+            "The proxy at {host}:{port} accepts connections from this computer only: an iOS Simulator reaches it, a phone needs a tunnel to this port."
+        )
+    } else {
+        format!(
+            "Configure HTTP proxy: Open Settings -> Wi-Fi -> (i) next to your network -> Configure Proxy -> Manual, set Server '{host}' and Port '{port}'."
+        )
+    };
     let ios_steps = vec![
         format!(
             "Transfer {IOS_MOBILECONFIG_FILENAME} (or {DER_CERT_FILENAME}) offline to the iOS device via AirDrop, Finder/Files, or local USB."
@@ -555,9 +570,7 @@ pub fn generate_mobile_intercept_wizard(
             config.ca.cert_sha256_colon()
         ),
         "Enable full TLS trust: Open Settings -> General -> About -> Certificate Trust Settings and toggle ON full trust for the Penta Workspace CA.".to_string(),
-        format!(
-            "Configure HTTP proxy: Open Settings -> Wi-Fi -> (i) next to your network -> Configure Proxy -> Manual, set Server '{host}' and Port '{port}'."
-        ),
+        ios_route,
         "After testing, remove the profile from VPN & Device Management and reset Wi-Fi HTTP Proxy back to Off.".to_string(),
     ];
 

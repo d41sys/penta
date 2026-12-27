@@ -1,0 +1,42 @@
+[
+  {
+    "file": "consent.har",
+    "tool": "privacy-audit",
+    "expect": "Tracker beacons, tracking cookie, PII in URL and Referer, fingerprinting and quasi-identifiers."
+  },
+  {
+    "file": "exchanges.json",
+    "tool": "privacy-audit",
+    "expect": "The same capture in the pre-consent audit's input format."
+  },
+  {
+    "file": "safe.har",
+    "tool": "privacy-audit",
+    "expect": "No findings."
+  },
+  {
+    "file": "safe.exchanges.json",
+    "tool": "privacy-audit",
+    "expect": "No findings."
+  },
+  {
+    "file": "lineage.json",
+    "tool": "privacy-lineage",
+    "expect": "Unmasked PII, AI training without consent and PII in an LLM prompt."
+  },
+  {
+    "file": "safe.lineage.json",
+    "tool": "privacy-lineage",
+    "expect": "No findings."
+  },
+  {
+    "file": "sspm.json",
+    "tool": "sspm",
+    "expect": "Weak posture on Okta, GitHub and Entra ID."
+  },
+  {
+    "file": "safe.sspm.json",
+    "tool": "sspm",
+    "expect": "All controls pass."
+  }
+]

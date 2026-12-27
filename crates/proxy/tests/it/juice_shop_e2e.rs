@@ -8,8 +8,7 @@
 
 use std::io::Read;
 use std::net::SocketAddr;
-use std::path::PathBuf;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use domain::{BlobStore, EventBus, HeaderList, TrafficRecord, TrafficState, WorkspaceStore};
 use policy::{EgressPacer, PaceConfig, ScopePolicy};
@@ -26,13 +25,13 @@ use proxy::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
+pub(super) type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 const ADMIN: (&str, &str) = ("admin@juice-sh.op", "admin123");
 const JIM: (&str, &str) = ("jim@juice-sh.op", "ncc-1701");
 
 /// Base URL of the Juice Shop under test, or `None` to skip.
-fn juice() -> Option<String> {
+pub(super) fn juice() -> Option<String> {
     std::env::var("PENTA_JUICE")
         .ok()
         .map(|v| v.trim().trim_end_matches('/').to_string())
@@ -40,7 +39,7 @@ fn juice() -> Option<String> {
 }
 
 /// `host:port` of the Juice Shop base URL.
-fn authority(base: &str) -> String {
+pub(super) fn authority(base: &str) -> String {
     base.split_once("://")
         .map_or(base, |(_, rest)| rest)
         .split('/')
@@ -49,47 +48,39 @@ fn authority(base: &str) -> String {
         .to_string()
 }
 
-fn temp_dir(label: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    std::env::temp_dir().join(format!("penta-juice-{label}-{nanos}"))
-}
-
 /// One workspace: store, blobs, the operator scope for Juice Shop and a fast pacer.
-struct Workspace {
+pub(super) struct Workspace {
     base: String,
-    store: WorkspaceStore,
-    blobs: BlobStore,
-    bus: EventBus,
-    policy: ScopePolicy,
-    pacer: EgressPacer,
-    dir: PathBuf,
+    pub(super) store: WorkspaceStore,
+    pub(super) blobs: BlobStore,
+    pub(super) bus: EventBus,
+    pub(super) policy: ScopePolicy,
+    pub(super) pacer: EgressPacer,
+    _dir: tempfile::TempDir,
 }
 
 impl Workspace {
-    fn new(base: &str, label: &str) -> Result<Self, Box<dyn std::error::Error>> {
-        let dir = temp_dir(label);
+    pub(super) fn new(base: &str, label: &str) -> Result<Self, Box<dyn std::error::Error>> {
+        let dir = tempfile::Builder::new().prefix(label).tempdir()?;
         Ok(Self {
             base: base.to_string(),
             store: WorkspaceStore::open_in_memory()?,
-            blobs: BlobStore::open(dir.join("blobs"))?,
+            blobs: BlobStore::open(dir.path().join("blobs"))?,
             bus: EventBus::new(),
             policy: ScopePolicy::new(vec![authority(base)], vec![], true),
             pacer: EgressPacer::new(PaceConfig {
                 requests_per_second: 200.0,
                 burst: 200.0,
             }),
-            dir,
+            _dir: dir,
         })
     }
 
-    fn url(&self, path: &str) -> String {
+    pub(super) fn url(&self, path: &str) -> String {
         format!("{}{path}", self.base)
     }
 
-    fn ctx(&self) -> AttackContext<'_> {
+    pub(super) fn ctx(&self) -> AttackContext<'_> {
         AttackContext {
             policy: &self.policy,
             pacer: &self.pacer,
@@ -108,7 +99,7 @@ impl Workspace {
         }
     }
 
-    async fn send(
+    pub(super) async fn send(
         &self,
         req: &ReplayRequest,
     ) -> Result<ReplayResponse, Box<dyn std::error::Error>> {
@@ -136,7 +127,7 @@ impl Workspace {
             .to_string())
     }
 
-    async fn start_proxy(&self) -> Result<RunningProxy, Box<dyn std::error::Error>> {
+    pub(super) async fn start_proxy(&self) -> Result<RunningProxy, Box<dyn std::error::Error>> {
         Ok(start_proxy_with_options(
             ProxyConfig {
                 listen_addr: "127.0.0.1:0".to_string(),
@@ -157,13 +148,7 @@ impl Workspace {
     }
 }
 
-impl Drop for Workspace {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
-fn headers(pairs: &[(&str, &str)]) -> HeaderList {
+pub(super) fn headers(pairs: &[(&str, &str)]) -> HeaderList {
     let mut list = HeaderList::new();
     for (name, value) in pairs {
         list.push(*name, *value);
@@ -171,7 +156,7 @@ fn headers(pairs: &[(&str, &str)]) -> HeaderList {
     list
 }
 
-fn get(url: String, pairs: &[(&str, &str)]) -> ReplayRequest {
+pub(super) fn get(url: String, pairs: &[(&str, &str)]) -> ReplayRequest {
     ReplayRequest {
         method: "GET".to_string(),
         url,
@@ -192,7 +177,10 @@ fn login_request(base: &str, email: &str, password: &str) -> ReplayRequest {
 }
 
 /// Send `raw` through the proxy at `proxy` and read the whole answer (the request must close).
-async fn via_proxy(proxy: SocketAddr, raw: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+pub(super) async fn via_proxy(
+    proxy: SocketAddr,
+    raw: &str,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let mut client = TcpStream::connect(proxy).await?;
     client.write_all(raw.as_bytes()).await?;
     let mut buf = Vec::new();
@@ -200,7 +188,7 @@ async fn via_proxy(proxy: SocketAddr, raw: &str) -> Result<Vec<u8>, Box<dyn std:
     Ok(buf)
 }
 
-fn proxy_get(base: &str, path: &str, extra: &str) -> String {
+pub(super) fn proxy_get(base: &str, path: &str, extra: &str) -> String {
     let host = authority(base);
     format!("GET {base}{path} HTTP/1.1\r\nHost: {host}\r\n{extra}Connection: close\r\n\r\n")
 }
@@ -243,7 +231,10 @@ fn dechunk(mut data: &[u8]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     }
 }
 
-async fn wait_for<T>(mut probe: impl FnMut() -> Option<T>, what: &str) -> Result<T, String> {
+pub(super) async fn wait_for<T>(
+    mut probe: impl FnMut() -> Option<T>,
+    what: &str,
+) -> Result<T, String> {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         if let Some(v) = probe() {
@@ -877,10 +868,11 @@ async fn audit_search(ws: &Workspace) -> proxy::active::AuditReport {
 #[tokio::test]
 #[ignore = "needs a live Juice Shop (PENTA_JUICE)"]
 async fn active_scan_confirms_search_sql_injection() -> TestResult {
+    use proxy::scan_report::ScanEnding;
     let base = juice_or_skip!();
     let ws = Workspace::new(&base, "active")?;
     let report = audit_search(&ws).await;
-    assert_eq!(report.error, None);
+    assert_eq!(report.ending, ScanEnding::Completed);
     for issue in &report.issues {
         eprintln!(
             "active: {:?} {} [{}] {} payload={:?}",
@@ -901,7 +893,7 @@ async fn active_scan_confirms_search_sql_injection() -> TestResult {
     assert!(sqli.iter().all(|i| i.insertion_point.name == "q"));
     assert!(
         sqli.iter()
-            .all(|i| !i.traffic_ids.is_empty() && i.finding_id.is_some())
+            .all(|i| !i.exchanges.is_empty() && i.finding_id.is_some())
     );
     Ok(())
 }
@@ -960,7 +952,14 @@ async fn crawler_finds_the_api_endpoints() -> TestResult {
         ..CrawlConfig::default()
     };
     let options = CrawlOptions::default().with_pacer(Arc::new(ws.pacer.clone()));
-    let report = crawl_targets(&[ws.url("/")], &ws.policy, &config, &options).await?;
+    let report = crawl_targets(
+        &[ws.url("/")],
+        &ws.policy,
+        &proxy::Upstream::direct(),
+        &config,
+        &options,
+    )
+    .await?;
     eprintln!(
         "crawl: pages={} urls={} js_endpoints={:?} routes={}",
         report.pages_crawled,
@@ -1093,6 +1092,7 @@ async fn api_scan_flags_sequential_user_ids_only() -> TestResult {
 #[ignore = "needs a live Juice Shop (PENTA_JUICE)"]
 async fn param_discovery_finds_search_query_parameter() -> TestResult {
     use proxy::param_miner::{ParamMinerConfig, run_param_miner};
+    use proxy::scan_report::ScanEnding;
     let base = juice_or_skip!();
     let ws = Workspace::new(&base, "params")?;
     let req = AuditRequest {
@@ -1115,7 +1115,7 @@ async fn param_discovery_finds_search_query_parameter() -> TestResult {
             p.location, p.name, p.reason, p.detail
         );
     }
-    assert_eq!(report.error, None);
+    assert_eq!(report.ending, ScanEnding::Completed);
     assert!(report.requests_sent > 1);
     assert!(
         report.discovered.iter().any(|p| p.name == "q"),
@@ -1169,7 +1169,7 @@ async fn desync_scan_reports_no_false_positives() -> TestResult {
 #[ignore = "needs a live Juice Shop (PENTA_JUICE)"]
 async fn authz_compares_admin_jim_and_anonymous() -> TestResult {
     use proxy::authz::{
-        AuthzConfig, AuthzIdentity, AuthzOriginal, AuthzVerdict, check_authorization,
+        AuthzConfig, AuthzIdentity, AuthzOriginal, AuthzSessions, AuthzVerdict, check_authorization,
     };
     use std::collections::BTreeMap;
     let base = juice_or_skip!();
@@ -1212,11 +1212,13 @@ async fn authz_compares_admin_jim_and_anonymous() -> TestResult {
             traffic_id: Some(original.traffic_id),
         },
         &identities,
+        None,
+        &AuthzSessions::default(),
         &config,
         ws.ctx(),
         &AttackControl::default(),
     )
-    .await
+    .await?
     .ok_or("no authz result")?;
     eprintln!("authz /api/Users: {:?}", result.variants);
     let v = verdicts(&result);
@@ -1238,11 +1240,13 @@ async fn authz_compares_admin_jim_and_anonymous() -> TestResult {
             traffic_id: Some(original.traffic_id),
         },
         &identities,
+        None,
+        &AuthzSessions::default(),
         &config,
         ws.ctx(),
         &AttackControl::default(),
     )
-    .await
+    .await?
     .ok_or("no authz result")?;
     eprintln!("authz whoami: {:?}", result.variants);
     let v = verdicts(&result);
@@ -1416,7 +1420,7 @@ async fn organizer_stashes_a_repeater_exchange() -> TestResult {
 #[tokio::test]
 #[ignore = "needs a live Juice Shop (PENTA_JUICE)"]
 async fn har_export_round_trips_through_import() -> TestResult {
-    use domain::{export_traffic_har, import_traffic_har};
+    use domain::{ImportLimits, export_traffic_har, import_traffic_har};
     let base = juice_or_skip!();
     let ws = Workspace::new(&base, "har")?;
     ws.send(&get(ws.url("/rest/products/search?q=apple"), &[]))
@@ -1428,10 +1432,13 @@ async fn har_export_round_trips_through_import() -> TestResult {
     let json = serde_json::to_string(&har)?;
 
     let target = Workspace::new(&base, "har-import")?;
-    assert_eq!(
-        import_traffic_har(&json, &target.store, Some(&target.blobs))?,
-        2
-    );
+    let report = import_traffic_har(
+        json.as_bytes(),
+        &target.store,
+        &target.blobs,
+        &ImportLimits::default(),
+    )?;
+    assert_eq!(report.imported, 2, "{report:?}");
     let imported = target.traffic()?;
     assert_eq!(imported.len(), 2);
     for orig in &records {

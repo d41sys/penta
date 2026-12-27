@@ -36,7 +36,7 @@ use proxy::abuse_control::{
 };
 use serde::{Deserialize, Serialize};
 use weft::kit::{CodeEditor, MenuOption, Tone};
-use weft::{Act, Builtin, Cx, El, col, row};
+use weft::{Act, Builtin, Cx, El, col};
 use workflow::policy_sspm::{
     AuditDomain, DeviceTrustPosture, MAX_POLICY_FINDINGS, PolicyArtifact, PolicyArtifactKind,
     PolicySeverity, PolicySspmFinding, PolicySspmReport, SspmProvider, SspmSnapshot,
@@ -49,42 +49,49 @@ use self::labels::*;
 use self::samples::*;
 use crate::App;
 use crate::panes::Pane;
-use ui::tool::{
-    detail, note, option_row, preview, region, result_scroll, select_w, summary, tone_ink,
-};
-use ui::{self, FadeScroll, Item, Kind, Size, Tokens, grid, space};
+use ui::tool::{detail, note, preview, region, result_scroll, summary, tone_ink};
+use ui::{self, FadeScroll, Kind, Size, Tokens, grid, space};
 
-pub(super) const TOOL_LABELS: [&str; 4] = [
-    "Policy and SSPM",
-    "Abuse control",
-    "Drift, vendors and maturity",
-    "Attestation and board report",
+const TOOL_KEYS: [&str; 4] = [
+    "policy.tool.policy_sspm",
+    "policy.tool.abuse",
+    "policy.tool.compliance",
+    "policy.tool.attestation",
 ];
 
-const POLICY_INPUT_LABELS: [&str; 4] = [
-    "OPA Rego",
-    "Kyverno YAML",
-    "Terraform HCL",
-    "SSPM snapshots",
+const POLICY_INPUT_KEYS: [&str; 4] = [
+    "policy.kind.rego",
+    "policy.kind.kyverno",
+    "policy.kind.terraform",
+    "policy.kind.sspm",
 ];
 
-const DOMAIN_FILTER_LABELS: [&str; 4] = ["All domains", "Policy as code", "SSPM", "Device trust"];
+const DOMAIN_FILTER_KEYS: [&str; 4] = [
+    "policy.domain.all",
+    "policy.domain.code",
+    "policy.domain.sspm",
+    "policy.domain.device",
+];
 
-const ACE_SCENARIO_LABELS: [&str; 4] = [
-    "Rate limiting",
-    "Anti-scraping",
-    "Credential lockout",
-    "Business-logic replay",
+const ACE_SCENARIO_KEYS: [&str; 4] = [
+    "policy.ace.rate",
+    "policy.ace.scraping",
+    "policy.ace.lockout",
+    "policy.ace.replay",
 ];
 
 const ACE_METHODS: [&str; 5] = ["GET", "POST", "PUT", "PATCH", "DELETE"];
 
-const GRC_EDITOR_LABELS: [&str; 3] = ["Drift snapshots", "Vendor questionnaire", "SAMM and CSF"];
+const GRC_EDITOR_KEYS: [&str; 3] = [
+    "policy.cm.drift_snapshots",
+    "policy.cm.questionnaire",
+    "policy.cm.samm_csf",
+];
 
-const EXPORT_FORMAT_LABELS: [&str; 3] = [
-    "Attestation Markdown",
-    "Attestation HTML",
-    "Board report HTML",
+const EXPORT_FORMAT_KEYS: [&str; 3] = [
+    "policy.attest.fmt_md",
+    "policy.attest.fmt_html",
+    "policy.attest.fmt_board",
 ];
 
 const W19_WORKFLOW_ID: &str = "cloud-policy-sspm-grc";
@@ -238,11 +245,11 @@ impl ExportFormat {
         }
     }
 
-    fn title(self) -> &'static str {
+    fn title_key(self) -> &'static str {
         match self {
-            Self::AttestationMarkdown => "retest attestation letter, Markdown",
-            Self::AttestationHtml => "retest attestation letter, HTML",
-            Self::BoardReportHtml => "board security and GRC report, HTML",
+            Self::AttestationMarkdown => "policy.attest.title_md",
+            Self::AttestationHtml => "policy.attest.title_html",
+            Self::BoardReportHtml => "policy.attest.title_board",
         }
     }
 }
@@ -297,7 +304,7 @@ pub struct Checks {
     domain_filter_open: bool,
     findings_query: String,
     policy_report: Option<PolicySspmReport>,
-    policy_error: Option<String>,
+    policy_error: Option<Said>,
 
     // Tab 2: Abuse Control (ACE)
     ace_scenario_idx: usize,
@@ -313,7 +320,7 @@ pub struct Checks {
     ace_stop_on_first_block: bool,
     ace_running: bool,
     ace_report: Option<AceReport>,
-    ace_error: Option<String>,
+    ace_error: Option<Said>,
 
     // Tab 3: Compliance & Maturity
     grc_input_section: GrcInputSection,
@@ -321,24 +328,24 @@ pub struct Checks {
     drift_input: String,
     drift_report: Option<ControlDriftReport>,
     drift_current_snapshot: Option<ComplianceSnapshot>,
-    drift_error: Option<String>,
+    drift_error: Option<Said>,
 
     tprm_input: String,
     tprm_report: Option<TprmQuestionnaireReport>,
-    tprm_error: Option<String>,
+    tprm_error: Option<Said>,
 
     maturity_input: String,
     maturity_scorecard: Option<MaturityScorecard>,
-    maturity_error: Option<String>,
+    maturity_error: Option<Said>,
 
     // Tab 4: Attestation & Board Export
     attestation_input: String,
     attestation: Option<RetestAttestation>,
-    attestation_error: Option<String>,
+    attestation_error: Option<Said>,
     export_format: ExportFormat,
     export_format_open: bool,
     export_preview: Option<String>,
-    export_error: Option<String>,
+    export_error: Option<Said>,
     w19_workflow: Option<WorkflowSpec>,
 }
 
@@ -430,38 +437,19 @@ fn export_board_report_action(s: &mut App) {
     render_active_export(s, true);
 }
 
-/// The island header's actions: the compliance tool's evaluate, demo data and board report.
-pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
-    if app.policy_grc.checks.tool != CheckTool::ComplianceMaturity {
-        return Vec::new();
-    }
-    vec![
-        ui::chrome_button("policy-grc-cm-run", "Evaluate", Builtin::Play)
-            .on_press(|s: &mut App, _| run_compliance_maturity_action(s, true))
-            .build(cx)
-            .tooltip("Evaluate the drift, questionnaire and maturity inputs"),
-        ui::chrome_button(
-            "policy-grc-cm-export",
-            "Export board report",
-            Builtin::Download,
-        )
-        .on_press(|s: &mut App, _| export_board_report_action(s))
-        .build(cx)
-        .tooltip("Show the board report as HTML in the attestation tool"),
-    ]
-}
-
-/// The Checks tab: a strip to pick the tool, then the tool.
-pub fn view(app: &App, cx: &Cx) -> El<App> {
-    let width = app.pane_width(cx, Pane::PolicyGrc);
+/// The header's tools: which check, then what it runs, loads and filters.
+pub fn header_tools(app: &App, cx: &Cx, tools: ui::HeaderTools<App>) -> ui::HeaderTools<App> {
     let st = &app.policy_grc.checks;
     let t = cx.theme();
-    let tk = Tokens::of(t);
-    let full_w = crate::panes::intercept::table::segmented_w(t, &TOOL_LABELS);
-    let folded = Size::of(width) != Size::Wide;
-    let picker = ui::segmented("policy-grc-check-tool", "Check", TOOL_LABELS)
+    let folded = app.pane_width(cx, Pane::PolicyGrc) < VIEWS_FOLD_UNDER;
+    let labels = TOOL_KEYS.map(|key| cx.text(key));
+    let picker = ui::segmented("policy-grc-check-tool", cx.text("policy.check"), labels)
+        .chrome()
         .selected(Some(st.tool.index()))
-        .on_select(|s: &mut App, _, i| s.policy_grc.checks.tool = CheckTool::from_index(i))
+        .on_select(|s: &mut App, _, i| {
+            s.policy_grc.checks.tool = CheckTool::from_index(i);
+            s.policy_grc.filters_open = false;
+        })
         .fold(
             if folded { Size::Compact } else { Size::Wide },
             st.tool_open,
@@ -469,31 +457,81 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         )
         .build(cx);
     let picker_w = if folded {
-        TOOL_LABELS
-            .iter()
-            .map(|l| ui::text_w(tk.text.label.size, l))
-            .fold(0.0, f32::max)
-            + 2.0 * space::MD
-            + tk.icon
-            + 2.0 * space::XS
+        ui::tool::select_w(t, &labels, 220.0)
     } else {
-        full_w
+        crate::panes::intercept::table::segmented_w(t, &labels)
     };
-    let bar = ui::toolbar("policy-grc-check-bar", width)
-        .start(Item::new(picker, picker_w))
-        .build(app, cx);
-    let body = match st.tool {
+    let tools = tools.control(picker, picker_w);
+    match st.tool {
+        CheckTool::PolicySspm => policy::header_tools(app, cx, tools),
+        CheckTool::AbuseControl => tools.primary(
+            "policy-grc-ace-run",
+            cx.text(if st.ace_running {
+                "policy.ace.probing"
+            } else {
+                "policy.ace.probe"
+            }),
+            Some(Builtin::Play),
+            st.ace_running,
+            |s: &mut App, _| run_ace_test_action(s),
+        ),
+        CheckTool::ComplianceMaturity => tools
+            .more(
+                MenuOption::new(cx.text("policy.cm.fill"))
+                    .on_press(|s: &mut App, _| fill_drift_from_workspace(s)),
+            )
+            .tool(
+                "policy-grc-cm-export",
+                cx.text("policy.cm.export_board"),
+                Builtin::Download,
+                false,
+                |s: &mut App, _| export_board_report_action(s),
+            )
+            .primary(
+                "policy-grc-cm-run",
+                cx.text("policy.cm.evaluate"),
+                Some(Builtin::Play),
+                false,
+                |s: &mut App, _| run_compliance_maturity_action(s, true),
+            ),
+        CheckTool::AttestationExport => tools
+            .more(
+                MenuOption::new(cx.text("policy.attest.load_secrets")).on_press(
+                    |s: &mut App, _| {
+                        s.policy_grc.checks.attestation_input = sample_attestation_input_json(true);
+                        run_attestation_export_action(s, true);
+                    },
+                ),
+            )
+            .more(
+                MenuOption::new(cx.text("policy.attest.load_clean")).on_press(|s: &mut App, _| {
+                    s.policy_grc.checks.attestation_input = sample_attestation_input_json(false);
+                    run_attestation_export_action(s, true);
+                }),
+            )
+            .primary(
+                "policy-grc-attest-run",
+                cx.text("policy.attest.generate"),
+                Some(Builtin::Play),
+                false,
+                |s: &mut App, _| run_attestation_export_action(s, true),
+            ),
+    }
+}
+
+/// Under this pane width the four checks are a menu in the header.
+const VIEWS_FOLD_UNDER: f32 = 1450.0;
+
+/// The Checks tab: the chosen check.
+pub fn view(app: &App, cx: &Cx) -> El<App> {
+    let width = app.pane_width(cx, Pane::PolicyGrc);
+    let body = match app.policy_grc.checks.tool {
         CheckTool::PolicySspm => policy::view(app, cx, width),
         CheckTool::AbuseControl => ace::view(app, cx, width),
         CheckTool::ComplianceMaturity => compliance::view(app, cx, width),
         CheckTool::AttestationExport => attestation::view(app, cx, width),
     };
-    col()
-        .key("policy-grc-checks")
-        .w_full()
-        .h_full()
-        .child(bar)
-        .child(body)
+    col().key("policy-grc-checks").w_full().h_full().child(body)
 }
 
 /// Says what a tool reads, in a note above its input.
@@ -522,43 +560,13 @@ pub(super) fn tool(
     input: El<App>,
     result: El<App>,
 ) -> El<App> {
-    // The tool picker's bar is above the tool.
-    let tk = Tokens::of(cx.theme());
-    let h = (app.below_toolbar(cx, Pane::PolicyGrc) - tk.control_h - 2.0 * space::SM).max(0.0);
+    let h = app.body_box(cx, Pane::PolicyGrc).1;
     app.policy_grc
         .checks
         .splits
         .build(cx, key, (width, h), input, result, |s| {
             &mut s.policy_grc.checks.splits
         })
-}
-
-/// The primary action on a tool's input bar, as a toolbar item.
-pub(super) fn run_item(
-    cx: &Cx,
-    key: &str,
-    label: &str,
-    disabled: bool,
-    f: impl Fn(&mut App) + 'static,
-) -> Item<App> {
-    let t = cx.theme();
-    Item::new(
-        ui::button(cx, key, label, Kind::Primary)
-            .icon(Builtin::Play)
-            .disabled(disabled)
-            .on_press(move |s: &mut App, _| f(s))
-            .build(cx),
-        ui::control_w(t, label, true),
-    )
-}
-
-/// The name of what a tool's input holds, at the start of its bar.
-pub(super) fn bar_title(cx: &Cx, words: &str) -> Item<App> {
-    let t = cx.theme();
-    Item::new(
-        ui::text::body_strong(t, words),
-        ui::text_w(Tokens::of(t).text.body.size, words) + space::XXS,
-    )
 }
 
 /// A result region: a part with its title and trailing controls, then its scroll.
@@ -591,12 +599,13 @@ pub(super) fn copy_button(
     text: Option<String>,
     done: &'static str,
 ) -> El<App> {
+    // `done` is the key of the toast.
     ui::icon_button(cx, key, label, Builtin::Copy)
         .disabled(text.is_none())
         .on_press(move |s: &mut App, act: &mut Act| {
             if let Some(text) = &text {
                 act.copy(text.clone());
-                s.toast(Tone::Success, done);
+                s.toast(Tone::Success, s.text(done));
             }
         })
         .build(cx)
@@ -609,10 +618,7 @@ pub(super) fn fill_drift_from_workspace(app: &mut App) {
         return;
     };
     let Some(open) = app.policy_grc.open.as_ref() else {
-        app.toast(
-            Tone::Warning,
-            "Choose a framework in Controls and save a baseline first.",
-        );
+        app.toast(Tone::Warning, app.text("policy.cm.choose_first"));
         return;
     };
     let date = crate::panes::policy_grc::today();
@@ -620,20 +626,23 @@ pub(super) fn fill_drift_from_workspace(app: &mut App) {
         .posture
         .snapshot(&open.cat, &format!("current-{date}"), &date);
     let id = open.cat.id.clone();
-    app.spawn(host.grc_snapshot(id), move |app, _, baseline| match baseline {
-        Some(baseline) => {
-            let pair = DriftPairInput { baseline, current };
-            match serde_json::to_string_pretty(&pair) {
-                Ok(json) => {
-                    app.policy_grc.checks.drift_input = json;
-                    run_compliance_maturity_action(app, true);
+    app.spawn(
+        host.grc_snapshot(id),
+        move |app, _, baseline| match baseline {
+            Some(baseline) => {
+                let pair = DriftPairInput { baseline, current };
+                match serde_json::to_string_pretty(&pair) {
+                    Ok(json) => {
+                        app.policy_grc.checks.drift_input = json;
+                        run_compliance_maturity_action(app, true);
+                    }
+                    Err(e) => app.toast(
+                        Tone::Danger,
+                        app.format("policy.cm.pair_failed", &[("e", &e)]),
+                    ),
                 }
-                Err(e) => app.toast(Tone::Danger, format!("Could not build the pair: {e}")),
             }
-        }
-        None => app.toast(
-            Tone::Warning,
-            "No baseline is saved for this framework. In Controls, choose More, Save as drift baseline.",
-        ),
-    });
+            None => app.toast(Tone::Warning, app.text("policy.cm.no_baseline")),
+        },
+    );
 }

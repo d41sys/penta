@@ -10,14 +10,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use agent::{
-    AgentLoopError, AgentMessage, AgentRunEvent, AuthRole, AutonomousConfig, AutonomousContext,
-    AutonomousRunOptions, BreakerRegistry, CredentialVault, FinishReason, HttpLlmBackend,
-    LlmBackend, LlmError, LlmPool, LlmPoolEntry, LlmProviderKind, LlmTurnResponse, ModelLimits,
-    ModelProfile, StopReason, TokenUsage, ToolCall, ToolSchema, request_body,
-    run_autonomous_loop_with_options,
+    AgentLoopError, AgentMessage, AgentRunEvent, AutonomousConfig, AutonomousContext,
+    AutonomousRunOptions, BreakerRegistry, FinishReason, HttpLlmBackend, LlmBackend, LlmError,
+    LlmPool, LlmPoolEntry, LlmProviderKind, LlmTurnResponse, ModelLimits, ModelProfile, RunMode,
+    StopReason, ToolCall, ToolSchema, Usage, request_body, run_autonomous_loop_with_options,
 };
 use domain::{EventBus, EventKind, WorkspaceStore};
 use policy::ScopePolicy;
+use protect::{AgentVaultBroker, AuthRole};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -31,6 +31,8 @@ struct Scripted {
     script: Box<Script>,
     calls: Mutex<usize>,
     requests: Mutex<Vec<(Vec<AgentMessage>, usize)>>,
+    /// What the loop said it put into the conversation, for the record of sends.
+    put: Mutex<Vec<i64>>,
     limits: ModelLimits,
 }
 
@@ -42,6 +44,7 @@ impl Scripted {
             script: Box::new(script),
             calls: Mutex::new(0),
             requests: Mutex::new(Vec::new()),
+            put: Mutex::new(Vec::new()),
             limits: ModelLimits::DEFAULT,
         }
     }
@@ -71,6 +74,12 @@ impl LlmBackend for Scripted {
         self.limits
     }
 
+    fn put_in(&self, refs: domain::SentRefs) {
+        if let Ok(mut put) = self.put.lock() {
+            put.extend(refs.history_ids);
+        }
+    }
+
     fn complete<'a>(
         &'a self,
         messages: &'a [AgentMessage],
@@ -97,7 +106,7 @@ fn reply(content: &str, calls: Vec<ToolCall>) -> Reply {
     Ok(LlmTurnResponse {
         content: content.into(),
         tool_calls: calls,
-        usage: TokenUsage::default(),
+        usage: Usage::Known(Default::default()),
         finish: FinishReason::Stop,
     })
 }
@@ -201,7 +210,7 @@ struct Env {
     policy: ScopePolicy,
     store: WorkspaceStore,
     bus: EventBus,
-    vault: CredentialVault,
+    vault: AgentVaultBroker,
 }
 
 impl Env {
@@ -214,7 +223,7 @@ impl Env {
             policy: ScopePolicy::new(vec![scope.to_string()], vec![], true),
             store,
             bus: EventBus::new(),
-            vault: CredentialVault::generate_ephemeral(),
+            vault: AgentVaultBroker::ephemeral(),
         })
     }
 
@@ -225,8 +234,7 @@ impl Env {
             blobs: None,
             bus: &self.bus,
             vault: &self.vault,
-            vault_broker: None,
-            proxy_url: None,
+            proxy: None,
         }
     }
 }
@@ -240,9 +248,10 @@ fn traffic_id_of(result: &str) -> Option<String> {
 async fn long_run_compacts_and_still_cites_the_earliest_traffic_id() -> TestResult {
     const SECRET: &str = "Bearer sekret-token-xyz-123";
     let addr = echo_target().await?;
-    let mut env = Env::new(&addr.to_string())?;
+    let env = Env::new(&addr.to_string())?;
+    super::bind_vault_roles(&env.store, &addr.to_string())?;
     env.vault
-        .store_role_secret("alice", AuthRole::UserA, "Authorization", SECRET)?;
+        .set_role_credential(AuthRole::UserA, "Authorization", SECRET)?;
 
     let first_id: Arc<Mutex<Option<String>>> = Arc::default();
     let first_result_had_secret = Arc::new(AtomicBool::new(false));
@@ -281,7 +290,7 @@ async fn long_run_compacts_and_still_cites_the_earliest_traffic_id() -> TestResu
                 vec![call(
                     &format!("t{n}"),
                     "knowledge_lookup",
-                    json!({ "query": "injection", "limit": 20 }),
+                    json!({ "query": format!("injection {n}"), "limit": 20 }),
                 )],
             ),
             _ => reply("done", vec![]),
@@ -316,8 +325,8 @@ async fn long_run_compacts_and_still_cites_the_earliest_traffic_id() -> TestResu
         .ok_or("no traffic id in the first result")?;
     assert!(!id.is_empty());
     assert!(
-        first_result_had_secret.load(Ordering::Relaxed),
-        "the target must echo the credential or the redaction check proves nothing"
+        !first_result_had_secret.load(Ordering::Relaxed),
+        "the echoed credential must never reach the model"
     );
 
     let compactions: Vec<_> = events
@@ -490,7 +499,7 @@ async fn a_failed_tool_write_ends_the_run() -> TestResult {
             vec![call(
                 "c1",
                 "record_coverage",
-                json!({ "surface": "/login", "risk_area": "auth", "outcome": "no_issue_found" }),
+                json!({ "surface": "/login", "risk_area": "auth", "outcome": "needs_followup" }),
             )],
         )
     });
@@ -570,7 +579,7 @@ async fn a_reply_cut_at_the_cap_is_not_an_answer() -> TestResult {
         Ok(LlmTurnResponse {
             content: "The report begins".into(),
             tool_calls: vec![],
-            usage: TokenUsage::default(),
+            usage: Usage::Known(Default::default()),
             finish: FinishReason::Length,
         })
     });
@@ -599,7 +608,7 @@ async fn a_tool_call_cut_at_the_cap_does_not_run() -> TestResult {
                     "record_coverage",
                     json!({ "surface": "/login", "risk_area": "auth", "outcome": "reported" }),
                 )],
-                usage: TokenUsage::default(),
+                usage: Usage::Known(Default::default()),
                 finish: FinishReason::Length,
             })
         } else {
@@ -669,7 +678,11 @@ fn reply_cap_is_at_least_8192_and_a_profile_can_raise_it() {
         model: "some-unlisted-model".into(),
         limits_override,
     };
-    let default = HttpLlmBackend::new(profile(None), None);
+    let default = HttpLlmBackend::new(
+        profile(None),
+        None,
+        agent::ModelGate::outside_any_workspace("test"),
+    );
     assert!(default.max_tokens >= 8192);
     let raised = HttpLlmBackend::new(
         profile(Some(ModelLimits {
@@ -677,6 +690,7 @@ fn reply_cap_is_at_least_8192_and_a_profile_can_raise_it() {
             max_output_tokens: 20_000,
         })),
         None,
+        agent::ModelGate::outside_any_workspace("test"),
     );
     assert_eq!(raised.max_tokens, 20_000);
     assert_eq!(raised.limits().context_tokens, 400_000);
@@ -755,6 +769,7 @@ async fn pool_reports_context_overflow_without_failing_over() -> TestResult {
     let pool = LlmPool::new(
         vec![pool_entry("a", first, 1), pool_entry("b", second, 2)],
         BreakerRegistry::new(),
+        agent::ModelGate::outside_any_workspace("test"),
     );
     let outcome = pool
         .complete(
@@ -787,6 +802,7 @@ async fn a_rate_limit_that_mentions_tokens_is_not_an_overflow() -> TestResult {
             limits_override: None,
         },
         None,
+        agent::ModelGate::outside_any_workspace("test"),
     );
     let outcome = backend
         .complete(
@@ -821,7 +837,7 @@ fn lookup_turns(turns: usize) -> impl Fn(usize, &[AgentMessage], &[ToolSchema]) 
                 vec![call(
                     &format!("t{n}"),
                     "knowledge_lookup",
-                    json!({ "query": "injection", "limit": 20 }),
+                    json!({ "query": format!("injection {n}"), "limit": 20 }),
                 )],
             )
         } else {
@@ -892,7 +908,7 @@ async fn replay_of_a_long_session_stays_in_sync_with_the_recording() -> TestResu
                 vec![call(
                     &format!("t{n}"),
                     "knowledge_lookup",
-                    json!({ "query": "injection", "limit": 20 }),
+                    json!({ "query": format!("injection {n}"), "limit": 20 }),
                 )],
             )
         } else {
@@ -981,6 +997,7 @@ fn an_override_below_the_default_floor_is_sent_as_given() {
             limits_override: Some(limits),
         },
         None,
+        agent::ModelGate::outside_any_workspace("test"),
     );
     assert_eq!(backend.max_tokens, 2048);
     let body = request_body(
@@ -1007,7 +1024,12 @@ fn an_override_below_the_default_floor_is_sent_as_given() {
     };
     assert_eq!(entry.limits(), limits);
     assert_eq!(
-        LlmPool::new(vec![entry], BreakerRegistry::new()).limits(),
+        LlmPool::new(
+            vec![entry],
+            BreakerRegistry::new(),
+            agent::ModelGate::outside_any_workspace("test"),
+        )
+        .limits(),
         limits
     );
 }
@@ -1027,7 +1049,7 @@ async fn a_summarizing_backend_reaches_the_summary_with_the_default_config() -> 
                 vec![call(
                     &format!("t{n}"),
                     "knowledge_lookup",
-                    json!({ "query": "injection", "limit": 20 }),
+                    json!({ "query": format!("injection {n}"), "limit": 20 }),
                 )],
             )
         } else {
@@ -1072,5 +1094,145 @@ async fn a_summarizing_backend_reaches_the_summary_with_the_default_config() -> 
             .iter()
             .all(|(m, _)| m.len() <= default.max_history_messages * 4 + 2)
     );
+    Ok(())
+}
+
+/// Runs a model that answers every request with `script`, and says how the run ended.
+async fn run_looping(
+    backend: &Scripted,
+    mode: RunMode,
+    max_turns: usize,
+) -> Result<Result<StopReason, AgentLoopError>, Box<dyn std::error::Error>> {
+    let env = Env::new("127.0.0.1:9")?;
+    let mut config = AutonomousConfig::new("loop-breaker");
+    config.max_turns = max_turns;
+    let options = AutonomousRunOptions {
+        mode,
+        ..AutonomousRunOptions::default()
+    };
+    Ok(
+        run_autonomous_loop_with_options(backend, &config, "Look around", &env.ctx(), &options)
+            .await
+            .map(|summary| summary.stop_reason),
+    )
+}
+
+#[tokio::test]
+async fn the_third_identical_poll_aborts_the_run() -> TestResult {
+    let backend =
+        Scripted::new(|n, _, _| reply("", vec![call(&format!("c{n}"), "list_assets", json!({}))]));
+    let ended = run_looping(&backend, RunMode::Act, 12).await?;
+    assert!(
+        matches!(ended, Err(AgentLoopError::LoopAborted { .. })),
+        "{ended:?}"
+    );
+    assert_eq!(backend.requests().len(), 3);
+    Ok(())
+}
+
+/// One lookup a turn going round `distinct` queries, recording nothing.
+fn lookups(distinct: usize) -> Scripted {
+    Scripted::new(move |n, _, _| {
+        reply(
+            "",
+            vec![call(
+                &format!("c{n}"),
+                "knowledge_lookup",
+                json!({ "query": format!("CWE-{}", n % distinct), "limit": 1 }),
+            )],
+        )
+    })
+}
+
+#[tokio::test]
+async fn a_second_stretch_without_progress_or_anything_new_aborts_an_act_run() -> TestResult {
+    // A cycle of four is too long for the repeat detector.
+    let backend = lookups(4);
+    let ended = run_looping(&backend, RunMode::Act, 20).await?;
+    assert!(
+        matches!(ended, Err(AgentLoopError::LoopAborted { .. })),
+        "{ended:?}"
+    );
+    assert_eq!(backend.requests().len(), 8);
+
+    // A mode that cannot record anything cannot show progress, so it is not judged by it.
+    let backend = lookups(4);
+    let ended = run_looping(&backend, RunMode::Ask, 12).await?;
+    assert!(matches!(ended, Ok(StopReason::TurnLimit)), "{ended:?}");
+
+    // Reading new things records nothing and is not a loop.
+    let backend = lookups(usize::MAX);
+    let ended = run_looping(&backend, RunMode::Act, 12).await?;
+    assert!(matches!(ended, Ok(StopReason::TurnLimit)), "{ended:?}");
+    Ok(())
+}
+
+/// A provider that reports no usage is still held to the run's token limit.
+#[tokio::test]
+async fn a_reply_without_usage_counts_against_the_token_limit() -> TestResult {
+    let backend = Scripted::new(|_, _, _| {
+        Ok(LlmTurnResponse {
+            content: "done".into(),
+            tool_calls: Vec::new(),
+            usage: Usage::Unknown,
+            finish: FinishReason::Stop,
+        })
+    });
+    let env = Env::new("127.0.0.1:9")?;
+    let mut config = AutonomousConfig::new("unknown-usage");
+    config.max_total_tokens = 100;
+    let ended = run_autonomous_loop_with_options(
+        &backend,
+        &config,
+        "Look around",
+        &env.ctx(),
+        &AutonomousRunOptions::default(),
+    )
+    .await;
+    assert!(
+        matches!(ended, Err(AgentLoopError::TokenBudgetExceeded { .. })),
+        "{ended:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_record_of_sends_is_told_the_exchanges_a_tool_showed() -> TestResult {
+    let env = Env::new("127.0.0.1:9")?;
+    let shown = env.store.record_traffic(&domain::TrafficRecord {
+        request_body_missing: false,
+        id: 0,
+        timestamp_ms: 1,
+        method: "GET".into(),
+        host: "127.0.0.1:9".into(),
+        path: "/invoices".into(),
+        status_code: 200,
+        request_blob_hash: None,
+        response_blob_hash: None,
+        request_headers_json: "{}".into(),
+        response_headers_json: "{}".into(),
+        scheme: domain::TrafficScheme::Http,
+        tool: domain::TrafficTool::Proxy,
+        http_version: String::new(),
+        state: domain::TrafficState::Complete,
+        state_reason: String::new(),
+    })?;
+    let backend = Scripted::new(|index, _, _| match index {
+        0 => reply(
+            "",
+            vec![call("c1", "search_traffic", json!({ "query": "invoices" }))],
+        ),
+        _ => reply("done", Vec::new()),
+    });
+    run_autonomous_loop_with_options(
+        &backend,
+        &AutonomousConfig::new("refs"),
+        "Look",
+        &env.ctx(),
+        &AutonomousRunOptions::default(),
+    )
+    .await?;
+    let put = backend.put.lock().map_err(|_| "poisoned")?.clone();
+    assert_eq!(put, [shown]);
     Ok(())
 }

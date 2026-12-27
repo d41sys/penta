@@ -3,8 +3,8 @@
 //! Every connection goes through the same two gates as the scanners: the workspace scope
 //! (`PinnedResolver::resolve_and_pin` checks the host against the scope and every address it
 //! resolves to against the egress rules before anything is dialled) and the egress pacer
-//! (a token before every connect and every write). Nothing here reads a file or runs a
-//! program.
+//! (a token before every connect and every write). A connection goes through the workspace's
+//! saved upstream proxy. Nothing here reads a file or runs a program.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,8 +12,10 @@ use std::time::{Duration, Instant};
 
 use super::run::FuzzApproval;
 use policy::{ActionRisk, EgressPacer, PinnedResolver, ScopePolicy};
+use proxy::Upstream;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use weft::Cx;
 
 /// How long a connect may take.
 const CONNECT_WAIT: Duration = Duration::from_secs(3);
@@ -24,11 +26,34 @@ pub const MAX_REPLY: usize = 64 * 1024;
 /// How many messages one sequence may send.
 pub const MAX_SEQUENCE: usize = 64;
 
-/// Where bytes go, and the two gates in the way.
+/// Why a send was refused or failed, in the window's words: the templates are read before the
+/// run leaves the UI thread.
+#[derive(Clone)]
+pub struct Words {
+    connect: String,
+    connect_timeout: String,
+    sequence_limit: String,
+    fuzz_refused: String,
+}
+
+impl Words {
+    pub fn new(text: impl Fn(&str) -> String) -> Self {
+        Self {
+            connect: text("dynamic_re.protocols.cannot_connect"),
+            connect_timeout: text("dynamic_re.protocols.connect_timeout"),
+            sequence_limit: text("dynamic_re.protocols.sequence_limit"),
+            fuzz_refused: text("dynamic_re.protocols.fuzz_refused"),
+        }
+    }
+}
+
+/// Where bytes go, the two gates in the way, and the saved way there.
 #[derive(Clone)]
 pub struct Egress {
     pub policy: ScopePolicy,
     pub pacer: EgressPacer,
+    pub upstream: Upstream,
+    pub words: Words,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,18 +76,26 @@ pub enum Outcome {
     Silent,
     /// The peer closed the connection (after any reply bytes).
     Closed,
+    /// The write did not finish in time.
+    TimedOut,
     Failed(String),
 }
 
 impl Outcome {
     #[must_use]
-    pub fn label(&self) -> String {
+    pub fn label(&self, cx: &Cx) -> String {
         match self {
-            Outcome::Replied => "replied".into(),
-            Outcome::Silent => "no reply".into(),
-            Outcome::Closed => "closed".into(),
-            Outcome::Failed(why) => format!("failed: {why}"),
+            Outcome::Replied => cx.text("dynamic_re.protocols.replied").to_string(),
+            Outcome::Silent => cx.text("dynamic_re.protocols.no_reply").to_string(),
+            Outcome::Closed => cx.text("dynamic_re.protocols.closed").to_string(),
+            Outcome::TimedOut => cx.text("dynamic_re.protocols.write_timeout").to_string(),
+            Outcome::Failed(why) => cx.format("dynamic_re.protocols.failed", &[("error", why)]),
         }
+    }
+
+    /// Whether the send itself did not go through.
+    pub fn failed(&self) -> bool {
+        matches!(self, Outcome::TimedOut | Outcome::Failed(_))
     }
 }
 
@@ -83,27 +116,38 @@ pub struct Row {
 /// dial.
 async fn connect(egress: &Egress, target: &Target, risk: ActionRisk) -> Result<TcpStream, String> {
     let resolver = PinnedResolver::from_system().map_err(|e| e.to_string())?;
-    let addrs = resolver
-        .resolve_and_pin(&egress.policy, &target.host, target.port, risk)
-        .await
-        .map_err(|e| e.to_string())?;
+    let route = proxy::route(
+        &egress.policy,
+        &resolver,
+        None,
+        &egress.upstream,
+        &target.host,
+        target.port,
+        risk,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
     egress
         .pacer
         .acquire_checked(&target.host_port())
         .await
         .map_err(|e| e.to_string())?;
-    let addr = addrs
-        .first()
-        .ok_or_else(|| format!("{} has no address", target.host))?;
-    match tokio::time::timeout(CONNECT_WAIT, TcpStream::connect(addr)).await {
+    match tokio::time::timeout(CONNECT_WAIT, route.connect(true)).await {
         Ok(Ok(stream)) => Ok(stream),
         Ok(Err(e)) => {
             egress.pacer.record_outcome(&target.host_port(), 503, 0);
-            Err(format!("cannot connect to {}: {e}", target.host_port()))
+            Err(egress
+                .words
+                .connect
+                .replace("{target}", &target.host_port())
+                .replace("{error}", &e.to_string()))
         }
         Err(_) => {
             egress.pacer.record_outcome(&target.host_port(), 503, 0);
-            Err(format!("connecting to {} timed out", target.host_port()))
+            Err(egress
+                .words
+                .connect_timeout
+                .replace("{target}", &target.host_port()))
         }
     }
 }
@@ -130,11 +174,7 @@ async fn exchange(
         Ok(Ok(())) => {}
         Ok(Err(e)) => return (Vec::new(), Outcome::Failed(e.to_string()), ms(started)),
         Err(_) => {
-            return (
-                Vec::new(),
-                Outcome::Failed("the write timed out".into()),
-                ms(started),
-            );
+            return (Vec::new(), Outcome::TimedOut, ms(started));
         }
     }
     let mut reply = Vec::new();
@@ -188,7 +228,10 @@ pub async fn replay(
     mut on_row: impl FnMut(Row),
 ) -> Result<(), String> {
     if payloads.len() > MAX_SEQUENCE {
-        return Err(format!("A sequence is at most {MAX_SEQUENCE} messages."));
+        return Err(egress
+            .words
+            .sequence_limit
+            .replace("{max}", &MAX_SEQUENCE.to_string()));
     }
     let mut stream = connect(egress, target, ActionRisk::Active).await?;
     for (i, payload) in payloads.iter().enumerate() {
@@ -204,15 +247,11 @@ pub async fn replay(
         }
         let (reply, outcome, ms) =
             exchange(&mut stream, payload, wait, EXCHANGE_DEADLINE, cancel).await;
-        let status = if matches!(outcome, Outcome::Failed(_)) {
-            503
-        } else {
-            200
-        };
+        let status = if outcome.failed() { 503 } else { 200 };
         egress.pacer.record_outcome(&target.host_port(), status, ms);
-        let stop = matches!(outcome, Outcome::Closed | Outcome::Failed(_));
+        let stop = outcome == Outcome::Closed || outcome.failed();
         on_row(Row {
-            label: format!("message {}", i + 1),
+            label: format!("{MESSAGE}{}", i + 1),
             sent: payload.clone(),
             reply,
             ms,
@@ -233,11 +272,16 @@ pub struct Case {
     pub payload: Vec<u8>,
 }
 
+/// The label of a fuzz run's first row, and the start of a replayed message's: the view says
+/// both in the window's language.
+pub const BASELINE: &str = "original";
+pub const MESSAGE: &str = "message ";
+
 /// The cases of a fuzz run: the unchanged `baseline` first, then each of `cases`.
 #[must_use]
 pub fn series(baseline: Vec<u8>, cases: Vec<Case>) -> Vec<Case> {
     std::iter::once(Case {
-        label: "original".to_string(),
+        label: BASELINE.to_string(),
         payload: baseline,
     })
     .chain(cases)
@@ -266,19 +310,13 @@ pub async fn fuzz(
             Ok(mut stream) => {
                 let (reply, outcome, ms) =
                     exchange(&mut stream, &case.payload, wait, EXCHANGE_DEADLINE, &cancel).await;
-                let status = if matches!(outcome, Outcome::Failed(_)) {
-                    503
-                } else {
-                    200
-                };
+                let status = if outcome.failed() { 503 } else { 200 };
                 egress.pacer.record_outcome(&target.host_port(), status, ms);
                 (reply, outcome, ms)
             }
             // The first connect is the gate: a refusal there is the run's answer.
             Err(e) if base.is_none() => {
-                return Err(format!(
-                    "Fuzzing is an intrusive action and was refused: {e}"
-                ));
+                return Err(egress.words.fuzz_refused.replace("{reason}", &e));
             }
             Err(e) => (Vec::new(), Outcome::Failed(e), 0),
         };
@@ -350,6 +388,14 @@ mod tests {
                 true,
             ),
             pacer: EgressPacer::new(pace),
+            upstream: Upstream::direct(),
+            words: Words::new(|key| {
+                crate::i18n::catalogs()
+                    .expect("the catalogs read")
+                    .strings_for(&["en"])
+                    .get(key)
+                    .to_string()
+            }),
         }
     }
 
@@ -365,6 +411,59 @@ mod tests {
             host: "127.0.0.1".into(),
             port,
         }
+    }
+
+    #[tokio::test]
+    async fn a_replay_goes_through_the_upstream_proxy_and_never_dials_the_target() {
+        let (port, seen) = echo().await;
+        let hop = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hop_port = hop.local_addr().unwrap().port();
+        let asked = tokio::spawn(async move {
+            let (mut stream, _) = hop.accept().await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(stream.read_u8().await.unwrap());
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\nfrom the proxy")
+                .await
+                .unwrap();
+            String::from_utf8(head).unwrap()
+        });
+        let mut e = egress(&["127.0.0.1"], fast());
+        e.upstream = Upstream::new(proxy::ListenerRouting {
+            upstream_rules: vec![proxy::UpstreamRule {
+                destination: proxy::HostPattern::parse("*").unwrap(),
+                hop: proxy::UpstreamHop::Proxy(
+                    proxy::UpstreamProxy::new(
+                        proxy::UpstreamProxyKind::Http,
+                        "127.0.0.1",
+                        hop_port,
+                    )
+                    .unwrap(),
+                ),
+            }],
+            ..Default::default()
+        });
+        let mut rows = Vec::new();
+        replay(
+            &e,
+            &target(port),
+            &[b"ping".to_vec()],
+            Duration::from_secs(2),
+            &AtomicBool::new(false),
+            |row| rows.push(row),
+        )
+        .await
+        .unwrap();
+        assert!(
+            asked
+                .await
+                .unwrap()
+                .starts_with(&format!("CONNECT 127.0.0.1:{port} "))
+        );
+        assert_eq!(rows[0].reply, b"from the proxy");
+        assert!(seen.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

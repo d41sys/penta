@@ -62,6 +62,8 @@ fn workspace(server: SocketAddr, name: &str) -> PathBuf {
     }
     let layout = init_workspace(&folder.join(".penta/workspace"), "lab", &[]).unwrap();
     let store = WorkspaceStore::open(&layout.db_file).unwrap();
+    // Every member of the Proxy group: these tests visit WebSockets, which WebApi hides.
+    store.set_kv("weft_profile", "all", 0).unwrap();
     let port = TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -491,6 +493,7 @@ fn seed_captures(folder: &Path) {
                 payload_blob_hash: None,
                 connection_id: None,
                 payload_len: Some(payload.len() as i64),
+                compressed_len: None,
                 edited: false,
             })
             .unwrap();
@@ -564,9 +567,7 @@ fn match_and_replace_applies_through_the_proxy_and_the_capture_views_read_the_st
          focus intercept-rewrite-target:input\ntype ^/before\n\
          focus intercept-rewrite-value:input\ntype /after-{{token}}\ntick 50\nsettle\n\
          press intercept-rewrite-save\ntick 100\nsettle\n\
-         expect intercept-rewrite-1-name text = Rename path\n\
-         expect intercept-rewrite-1-match text = any\n\
-         expect intercept-rewrite-1-action text = Replace path (regex) ^/before → /after-{{token}}",
+         expect intercept-rewrite-1 label = Rename path",
     );
     until(&mut rt, "the rule stored", |app| {
         app.match_replace.http.rules.len() == 1
@@ -596,11 +597,10 @@ fn match_and_replace_applies_through_the_proxy_and_the_capture_views_read_the_st
         &shots,
         &format!(
             "tick 100\nsettle\n\
-             expect intercept-rewrite-2-name text = Tag\n\
+             expect intercept-rewrite-2 label = Tag\n\
              press intercept-rewrite-up\ntick 100\nsettle\n\
-             expect intercept-rewrite-1-name text = Tag\n\
-             expect intercept-rewrite-1-action text = Set X-Tag: penta\n\
-             expect intercept-rewrite-2-name text = Rename path\n\
+             expect intercept-rewrite-1 label = Tag\n\
+             expect intercept-rewrite-2 label = Rename path\n\
              {}\n\
              press intercept-rewrite-2\ntick 100\nsettle\n\
              expect intercept-rewrite-target:input value = ^/before\n\
@@ -611,7 +611,7 @@ fn match_and_replace_applies_through_the_proxy_and_the_capture_views_read_the_st
              press intercept-rewrite-1\ntick 100\nsettle\n\
              press intercept-rewrite-delete\ntick 100\nsettle\n\
              expect-missing intercept-rewrite-2\n\
-             expect intercept-rewrite-1-name text = Rename path\n\
+             expect intercept-rewrite-1 label = Rename path\n\
              press match-replace-toolbar-more\ntick 100\nsettle\n\
              press match-replace-toolbar-more:menu:0\ntick 100\nsettle\n\
              {}\n\

@@ -564,20 +564,38 @@ fn elf_with_unterminated_names(count: usize) -> Vec<u8> {
 fn re_unterminated_symbol_names_are_read_in_bounded_time_and_memory() -> TestResult {
     // 150k symbols on one unterminated 1 MiB name: before the NUL search was bounded each
     // read the whole table (150 GiB of reads); the capped names still add up past the
-    // per-image name budget, which refuses the binary instead of holding them all.
+    // per-image name budget, which refuses the binary instead of holding them all. The work
+    // is counted, not timed: a symbol may search a few times the longest name kept, no more.
+    let scanned = || loader::NAME_BYTES_SCANNED.with(std::cell::Cell::get);
+    let bound = |symbols: usize| symbols * 8 * loader::MAX_RE_NAME_BYTES;
+    // A few symbols first: a search of the whole table per name fails here in a moment, where
+    // the counts below would take longer than the test runner allows.
+    let elf = elf_with_unterminated_names(64);
+    let before = scanned();
+    loader::load(&elf, &Control::default())?;
+    assert!(
+        scanned() - before <= bound(64),
+        "{} bytes searched for 64 names",
+        scanned() - before
+    );
     let elf = elf_with_unterminated_names(150_000);
-    let res = within(BUDGET, move || {
-        loader::load(&elf, &Control::default()).map(|i| i.symbols.len())
-    })
-    .ok_or("loading should finish within the budget")?;
+    let before = scanned();
+    let res = loader::load(&elf, &Control::default()).map(|i| i.symbols.len());
     assert!(
         matches!(&res, Err(ReError::Limit(m)) if m.contains("names")),
         "{res:?}"
     );
+    assert!(
+        scanned() - before <= bound(150_000),
+        "{}",
+        scanned() - before
+    );
     // Fewer of them fit the budget and load, each name cut at the cap.
     let elf = elf_with_unterminated_names(20_000);
-    let image = within(BUDGET, move || loader::load(&elf, &Control::default()))
-        .ok_or("loading should finish within the budget")??;
+    let before = scanned();
+    let image = loader::load(&elf, &Control::default())?;
+    let read = scanned() - before;
+    assert!(read > 0 && read <= bound(20_000), "{read}");
     assert_eq!(image.symbols.len(), 20_000);
     assert!(
         image

@@ -82,6 +82,36 @@ pub struct HistoryChoice {
     pub message_json: Value,
 }
 
+/// Why a script was not saved. It is raised off the UI thread and said on it.
+#[derive(Debug)]
+pub enum ScriptError {
+    NoName,
+    TooLarge,
+    Full,
+    Other(String),
+}
+
+impl ScriptError {
+    /// The failure in the window's language; call it on the UI thread.
+    pub fn say(self) -> String {
+        match self {
+            Self::NoName => crate::i18n::text("extensions.script.no_name"),
+            Self::TooLarge => crate::i18n::format(
+                "extensions.script.too_large",
+                &[("limit", &(MAX_SCRIPT_BYTES / 1024))],
+            ),
+            Self::Full => crate::i18n::format("extensions.script.full", &[("limit", &MAX_SCRIPTS)]),
+            Self::Other(e) => e,
+        }
+    }
+}
+
+impl From<String> for ScriptError {
+    fn from(e: String) -> Self {
+        Self::Other(e)
+    }
+}
+
 // ---- Pure storage & domain logic ---------------------------------------------------------
 
 pub fn load_scripts(store: &WorkspaceStore) -> Result<Vec<ScriptRecord>, String> {
@@ -107,16 +137,13 @@ pub fn upsert_script(
     id: Option<String>,
     name: &str,
     source: String,
-) -> Result<ScriptRecord, String> {
+) -> Result<ScriptRecord, ScriptError> {
     let name = name.trim();
     if name.is_empty() {
-        return Err("Enter a script name.".to_string());
+        return Err(ScriptError::NoName);
     }
     if source.len() > MAX_SCRIPT_BYTES {
-        return Err(format!(
-            "Scripts are limited to {} KiB.",
-            MAX_SCRIPT_BYTES / 1024
-        ));
+        return Err(ScriptError::TooLarge);
     }
     let _guard = kv_lock();
     let mut scripts = load_scripts(store)?;
@@ -130,7 +157,7 @@ pub fn upsert_script(
         }
         None => {
             if scripts.len() >= MAX_SCRIPTS {
-                return Err(format!("The library holds at most {MAX_SCRIPTS} scripts."));
+                return Err(ScriptError::Full);
             }
             let mut seq = now;
             while scripts.iter().any(|s| s.id == format!("script-{seq}")) {
@@ -296,9 +323,7 @@ pub fn build_audit_request(raw: &str, target_origin: &str) -> Result<AuditReques
                 .get("host")
                 .map(str::trim)
                 .filter(|h| !h.is_empty())
-                .ok_or_else(|| {
-                    "Enter a Target origin or include a Host header in the raw request.".to_string()
-                })?;
+                .ok_or_else(|| crate::i18n::text("extensions.bench.no_origin"))?;
             let scheme = if host.ends_with(":443") {
                 "https"
             } else {
@@ -488,6 +513,7 @@ mod tests {
         let blobs = BlobStore::open(dir.path().join("blobs")).expect("blobs");
 
         let mk = |path: &str, body: &str| TrafficRecord {
+            request_body_missing: false,
             id: 0,
             timestamp_ms: 1,
             method: "GET".to_string(),

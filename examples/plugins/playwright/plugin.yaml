@@ -30,9 +30,11 @@ runtime:
   network: proxy_required
   filesystem: workspace_ro
   container:
-    # Pin verified OCI image digest before enabling remote pull
-    image: ghcr.io/penta-plugins/playwright@sha256:0000000000000000000000000000000000000000000000000000000000000006
-    entrypoint: ["playwright-chromium"]
+    image: mcr.microsoft.com/playwright@sha256:ac7053180325ef75d31774c458d0bb9b55ac153ae1be3d104b80c6c1bb6a067c
+    # The image has no ENTRYPOINT and no `playwright-chromium` command; its Chromium sits under
+    # /ms-playwright (build 1155 of this digest). --no-sandbox: Chromium's own sandbox needs
+    # capabilities the container drops, and the container is the boundary.
+    entrypoint: ["/ms-playwright/chromium-1155/chrome-linux/chrome", "--no-sandbox"]
 
 actions:
   - name: launch_proxied

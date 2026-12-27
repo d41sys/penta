@@ -8,13 +8,17 @@
 //! and   := unary (("and" | "&&") unary)*
 //! unary := ("not" | "!") unary | "(" expr ")" | field op value | field:value | field | text
 //! op    := = ~ == != < <= > >= contains startswith endswith matches
+//! caido := field "." (eq|ne|cont|ncont|like|nlike|regex|nregex|gt|gte|lt|lte) ":" value
 //! value := "string" | 'string' | bare-word | number | true | false | /regex/flags
 //! ```
 //! `=`, `~` and `field:value` mean "contains" for text and "equals" for numbers and booleans;
 //! `==`/`!=` compare whole values. A regex literal follows `matches`, `==` or `!=`. A bare
 //! field is true when it is non-empty (text), non-zero (number) or true; a bare word that is not
-//! a field searches method, host, path, note and tags. String comparisons are case-insensitive.
-//! Body and header fields read the indexed text, which is capped per exchange.
+//! a field, and a quoted string, searches the request and response (and the note and tags).
+//! String comparisons are case-insensitive. Caido's `req.method.eq:"GET"` form is read too
+//! (`req.raw` and `resp.raw` are the whole messages; `like` takes `%` and `_`).
+//! A body that could not be read whole answers only what its readable part proves; an exchange
+//! the expression cannot be decided for is left out.
 
 use regex::{Regex, RegexBuilder};
 
@@ -29,6 +33,7 @@ pub(crate) enum Field {
     Host,
     Path,
     Url,
+    Query,
     Tls,
     Status,
     Length,
@@ -77,10 +82,24 @@ impl Field {
             "resp.headers" | "resp.header" => Self::RespHeaders,
             "req.body" => Self::ReqBody,
             "resp.body" => Self::RespBody,
-            "req" | "request" => Self::Req,
-            "resp" | "response" => Self::Resp,
+            "req" | "request" | "req.raw" => Self::Req,
+            "resp" | "response" | "resp.raw" => Self::Resp,
+            "req.query" => Self::Query,
+            "req.ext" => Self::Ext,
+            "req.tls" => Self::Tls,
+            "resp.len" => Self::Length,
+            "resp.roundtrip" => Self::Duration,
+            "row.id" => Self::Id,
             _ => return None,
         })
+    }
+
+    /// Whether the field reads the request body, or the response body.
+    const fn bodies(self) -> (bool, bool) {
+        (
+            matches!(self, Self::ReqBody | Self::Req),
+            matches!(self, Self::RespBody | Self::Resp),
+        )
     }
 
     /// Fields read from the full-text index rather than the exchange row.
@@ -142,7 +161,7 @@ enum Node {
     Not(Box<Node>),
     Truthy(Field),
     Compare(Field, Op, Value),
-    /// Bare word: lowercase text searched in method, host, path, note and tags.
+    /// Bare word or string: lowercase text searched in the exchange, note and tags.
     Text(String),
 }
 
@@ -178,6 +197,9 @@ pub(crate) struct ExchangeView<'a> {
     pub resp_headers: &'a str,
     pub req_body: &'a str,
     pub resp_body: &'a str,
+    /// The body given is only the readable start of the real one.
+    pub req_partial: bool,
+    pub resp_partial: bool,
 }
 
 enum FieldValue<'a> {
@@ -204,6 +226,9 @@ impl ExchangeView<'_> {
             Field::Method => FieldValue::Text(Borrowed(self.method)),
             Field::Host => FieldValue::Text(Borrowed(self.host)),
             Field::Path => FieldValue::Text(Borrowed(self.path)),
+            Field::Query => FieldValue::Text(Borrowed(
+                self.path.split_once('?').map_or("", |(_, query)| query),
+            )),
             Field::Url => FieldValue::Text(Owned(format!(
                 "{}://{}{}",
                 self.scheme, self.host, self.path
@@ -259,7 +284,8 @@ impl FilterExpr {
         self.needs_text
     }
 
-    pub(crate) fn matches(&self, view: &ExchangeView<'_>) -> bool {
+    /// Whether the exchange matches; `None` when a body that could not be read whole decides.
+    pub(crate) fn matches(&self, view: &ExchangeView<'_>) -> Option<bool> {
         eval(&self.root, view)
     }
 }
@@ -272,24 +298,70 @@ fn visit(node: &Node, f: &mut impl FnMut(Field)) {
         }
         Node::Not(a) => visit(a, f),
         Node::Truthy(field) | Node::Compare(field, _, _) => f(*field),
-        Node::Text(_) => {}
+        Node::Text(_) => {
+            f(Field::Req);
+            f(Field::Resp);
+        }
     }
 }
 
-fn eval(node: &Node, view: &ExchangeView<'_>) -> bool {
+fn eval(node: &Node, view: &ExchangeView<'_>) -> Option<bool> {
+    let partial = |field: Field| {
+        let (req, resp) = field.bodies();
+        req && view.req_partial || resp && view.resp_partial
+    };
     match node {
-        Node::And(a, b) => eval(a, view) && eval(b, view),
-        Node::Or(a, b) => eval(a, view) || eval(b, view),
-        Node::Not(a) => !eval(a, view),
-        Node::Truthy(field) => match view.get(*field) {
-            FieldValue::Text(t) => !t.is_empty(),
-            FieldValue::Number(n) => n != 0.0,
-            FieldValue::Bool(b) => b,
+        Node::And(a, b) => match (eval(a, view), eval(b, view)) {
+            (Some(false), _) | (_, Some(false)) => Some(false),
+            (Some(true), Some(true)) => Some(true),
+            _ => None,
         },
-        Node::Compare(field, op, value) => compare(&view.get(*field), *op, value),
-        Node::Text(q) => [view.method, view.host, view.path, view.note, view.tags]
+        Node::Or(a, b) => match (eval(a, view), eval(b, view)) {
+            (Some(true), _) | (_, Some(true)) => Some(true),
+            (Some(false), Some(false)) => Some(false),
+            _ => None,
+        },
+        Node::Not(a) => eval(a, view).map(|hit| !hit),
+        Node::Truthy(field) => {
+            let hit = match view.get(*field) {
+                FieldValue::Text(t) => !t.is_empty(),
+                FieldValue::Number(n) => n != 0.0,
+                FieldValue::Bool(b) => b,
+            };
+            (hit || !partial(*field)).then_some(hit)
+        }
+        Node::Compare(field, op, value) => {
+            let hit = compare(&view.get(*field), *op, value);
+            if !partial(*field) {
+                return Some(hit);
+            }
+            // What the readable start contains, the whole body contains.
+            match (op, value) {
+                (Op::Contains | Op::Like | Op::Matches, _) | (Op::Eq, Value::Regex(_)) => {
+                    hit.then_some(true)
+                }
+                (Op::Ne, Value::Regex(_)) => (!hit).then_some(false),
+                _ => None,
+            }
+        }
+        Node::Text(q) => {
+            let found = |text: &str| text.to_lowercase().contains(q.as_str());
+            let hit = [
+                view.method,
+                view.host,
+                view.path,
+                view.note,
+                view.tags,
+                view.req_headers,
+                view.req_body,
+                view.resp_headers,
+                view.resp_body,
+            ]
             .iter()
-            .any(|t| t.to_lowercase().contains(q.as_str())),
+            .any(|t| found(t))
+                || found(&format!("{}{}", view.host, view.path));
+            (hit || !(view.req_partial || view.resp_partial)).then_some(hit)
+        }
     }
 }
 
@@ -366,6 +438,24 @@ impl Token {
             Self::RParen => "')'".into(),
         }
     }
+}
+
+const CAIDO_OPS: [&str; 12] = [
+    "eq", "ne", "cont", "ncont", "like", "nlike", "regex", "nregex", "gt", "gte", "lt", "lte",
+];
+
+/// SQL `LIKE`, as Caido's `like` takes it: `%` any run, `_` one character, the whole value.
+fn like_pattern(like: &str) -> String {
+    let mut pattern = String::from("(?is)^");
+    for c in like.chars() {
+        match c {
+            '%' => pattern.push_str(".*"),
+            '_' => pattern.push('.'),
+            other => pattern.push_str(&regex::escape(&other.to_string())),
+        }
+    }
+    pattern.push('$');
+    pattern
 }
 
 fn tokenize(src: &str) -> Result<Vec<(Token, usize)>, String> {
@@ -527,12 +617,22 @@ fn tokenize(src: &str) -> Result<Vec<(Token, usize)>, String> {
                 i += 1;
             }
             let word: String = chars[start..i].iter().collect();
-            // `field:value` shorthand.
-            let shorthand = chars.get(i) == Some(&':') && Field::parse(&word).is_some();
-            out.push((Token::Ident(word), col));
-            if shorthand {
+            // `field:value` shorthand, and Caido's `field.op:value`.
+            let colon = chars.get(i) == Some(&':');
+            if colon && Field::parse(&word).is_some() {
+                out.push((Token::Ident(word), col));
                 out.push((Token::Op("="), i + 1));
                 i += 1;
+            } else if colon
+                && let Some((field, op)) = word.rsplit_once('.')
+                && Field::parse(field).is_some()
+                && let Some(op) = CAIDO_OPS.iter().find(|o| op.eq_ignore_ascii_case(o))
+            {
+                out.push((Token::Ident(field.to_string()), col));
+                out.push((Token::Op(op), i + 1));
+                i += 1;
+            } else {
+                out.push((Token::Ident(word), col));
             }
             continue;
         }
@@ -624,11 +724,24 @@ impl Parser {
                     }
                     return Ok(Node::Text(name.to_lowercase()));
                 };
+                let negated = matches!(self.peek(), Some(Token::Op("ncont" | "nlike" | "nregex")));
+                let like = matches!(self.peek(), Some(Token::Op("like" | "nlike")));
                 let Some(op) = self.op() else {
                     return Ok(Node::Truthy(field));
                 };
+                if like
+                    && let Some((Token::Str(text) | Token::Num(_, text), _)) =
+                        self.tokens.get_mut(self.at)
+                {
+                    *text = like_pattern(text);
+                }
                 let value = self.value(field, op)?;
-                Ok(Node::Compare(field, op, value))
+                let node = Node::Compare(field, op, value);
+                Ok(if negated {
+                    Node::Not(Box::new(node))
+                } else {
+                    node
+                })
             }
             Some((tok, _)) => Err(format!(
                 "expected a field at column {col}, found {}",
@@ -641,12 +754,14 @@ impl Parser {
     fn op(&mut self) -> Option<Op> {
         let op = match self.peek()? {
             Token::Op("=") => Op::Like,
-            Token::Op("==") => Op::Eq,
-            Token::Op("!=") => Op::Ne,
-            Token::Op("<") => Op::Lt,
-            Token::Op("<=") => Op::Le,
-            Token::Op(">") => Op::Gt,
-            Token::Op(">=") => Op::Ge,
+            Token::Op("==" | "eq") => Op::Eq,
+            Token::Op("!=" | "ne") => Op::Ne,
+            Token::Op("<" | "lt") => Op::Lt,
+            Token::Op("<=" | "lte") => Op::Le,
+            Token::Op(">" | "gt") => Op::Gt,
+            Token::Op(">=" | "gte") => Op::Ge,
+            Token::Op("cont" | "ncont") => Op::Contains,
+            Token::Op("like" | "nlike" | "regex" | "nregex") => Op::Matches,
             Token::Ident(w) => match w.to_ascii_lowercase().as_str() {
                 "contains" => Op::Contains,
                 "startswith" => Op::StartsWith,
@@ -749,7 +864,7 @@ mod tests {
     }
 
     fn eval_src(src: &str) -> Result<bool, String> {
-        Ok(FilterExpr::parse(src)?.matches(&view()))
+        Ok(FilterExpr::parse(src)?.matches(&view()) == Some(true))
     }
 
     #[test]
@@ -811,10 +926,16 @@ mod tests {
             note: "id 007",
             ..ExchangeView::default()
         };
-        assert!(!FilterExpr::parse("path contains 1.10")?.matches(&lib));
-        assert!(FilterExpr::parse("path contains 1.1")?.matches(&lib));
-        assert!(FilterExpr::parse("note = 007")?.matches(&lib));
-        assert!(!FilterExpr::parse("note = 7.0")?.matches(&lib));
+        assert_eq!(
+            FilterExpr::parse("path contains 1.10")?.matches(&lib),
+            Some(false)
+        );
+        assert_eq!(
+            FilterExpr::parse("path contains 1.1")?.matches(&lib),
+            Some(true)
+        );
+        assert_eq!(FilterExpr::parse("note = 007")?.matches(&lib), Some(true));
+        assert_eq!(FilterExpr::parse("note = 7.0")?.matches(&lib), Some(false));
         Ok(())
     }
 

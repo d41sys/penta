@@ -4,18 +4,18 @@
 size 1512 949
 a11y on
 settle
-expect history-count text = 48 exchanges
+expect history-search-row-count text = 48 exchanges
 expect history-r48-id text = #48
 expect history-r48-method text = PATCH
 expect history-r48-url text = http://api.example:8080/rest/basket/41
-expect history-r47-status text = interrupted
-expect history-r40-status text = failed
-expect history-r44-length text = 1.1K
+expect history-r47-status text = Interrupted
+expect history-r40-status text = Failed
+expect history-r44-length text = 1.1 KB
 expect history-r45-duration text = 25.02 s
 expect history-r46-title text = Page 39
 expect history-r45-tool text = Repeater
 expect history-r46-version text = HTTP/2
-expect history-grid:r48 y = 162
+expect history-grid:r48 y = 114
 # No frame budget here: this runs as a debug build, where a frame that lays out new text
 # (a sort, a filter, a detail that lands: 40 lines a side) takes 10-30 ms. A key that moves
 # the selection builds only the two rows whose choice changed; the optimised build was
@@ -25,11 +25,11 @@ expect history-grid:r48 y = 162
 press history-grid:h:host
 tick 100
 settle
-expect history-grid:r10 y = 162
+expect history-grid:r10 y = 114
 press history-grid:h:id
 tick 100
 settle
-expect history-grid:r48 y = 162
+expect history-grid:r48 y = 114
 
 # More rows lie below, none above: the bottom edge fades (22 px over the grid's last pixels,
 # from y 905, the grid having the whole body while no row is chosen; the fade is a box of no
@@ -40,7 +40,7 @@ expect history-grid:r48 y = 162
 expect history-grid-fade-bottom y > 904.9
 expect history-grid-fade-bottom y < 905.1
 expect-missing history-grid-fade-top
-press-at 600 914
+press-at 600 866
 tick 100
 settle
 expect-a11y history-grid:r25 states contains selected
@@ -50,12 +50,12 @@ focus history-search:input
 type SQLITE_ERROR
 tick 100
 settle
-expect history-count text = 1 exchange
+expect history-search-row-count text = 1 exchange
 expect history-r5-url text = https://shop.example:443/api/basket/7
 key Escape
 tick 100
 settle
-expect history-count text = 48 exchanges
+expect history-search-row-count text = 48 exchanges
 
 # In the Filter panel, 5xx keeps the 500 and 502 rows.
 press history-chip-filter
@@ -64,11 +64,11 @@ settle
 press history-f-5xx
 tick 100
 settle
-expect history-count text = 7 exchanges
+expect history-search-row-count text = 7 exchanges
 press history-f-5xx
 tick 100
 settle
-expect history-count text = 48 exchanges
+expect history-search-row-count text = 48 exchanges
 
 # HTTPQL, in the Filter panel, applies on Enter; a bad one says why and keeps the rows.
 focus history-httpql:input
@@ -76,28 +76,28 @@ type method == "DELETE"
 key Enter
 tick 100
 settle
-expect history-count text = 8 exchanges
+expect history-search-row-count text = 8 exchanges
 press history-httpql-clear
 tick 100
 settle
-expect history-count text = 48 exchanges
+expect history-search-row-count text = 48 exchanges
 focus history-httpql:input
 type stauts >= 500
 key Enter
 tick 100
 settle
 expect history-httpql-error text = unknown field 'stauts' at column 1; try method, host, path, url, status, length, mime, title, ext, tool, duration, params, tls, color, note, tag, bookmarked, has_note, req.headers, req.body, resp.headers, resp.body, req, resp
-expect history-count text = 48 exchanges
+expect history-search-row-count text = 48 exchanges
 # A chip reloads with the expression in force; the typo still in the field keeps its reason.
 press history-f-5xx
 tick 100
 settle
-expect history-count text = 7 exchanges
+expect history-search-row-count text = 7 exchanges
 expect history-httpql-error text = unknown field 'stauts' at column 1; try method, host, path, url, status, length, mime, title, ext, tool, duration, params, tls, color, note, tag, bookmarked, has_note, req.headers, req.body, resp.headers, resp.body, req, resp
 press history-f-5xx
 tick 100
 settle
-expect history-count text = 48 exchanges
+expect history-search-row-count text = 48 exchanges
 press history-httpql-clear
 tick 100
 settle
@@ -177,8 +177,8 @@ settle
 
 # A row's menu acts on that row (#43, the sixth row): one scope item that flips once the
 # host is added, Copy › URL, Highlight, Annotate › a note, Copy › Python.
-expect history-grid:r43 y = 322
-secondary-press-at 600 339
+expect history-grid:r43 y = 274
+secondary-press-at 600 291
 tick 100
 settle
 expect-a11y history-grid:r43 states contains selected
@@ -186,14 +186,14 @@ expect history-menu:menu:2 label = Add host to scope
 press history-menu:menu:2
 tick 200
 settle
-secondary-press-at 600 339
+secondary-press-at 600 291
 tick 100
 settle
 expect history-menu:menu:2 label = Remove host from scope
 press history-menu:menu:2
 tick 200
 settle
-secondary-press-at 600 339
+secondary-press-at 600 291
 tick 100
 settle
 expect history-menu:menu:2 label = Add host to scope
@@ -204,7 +204,7 @@ press history-menu:menu:9:sub:0
 tick 100
 settle
 expect-clipboard https://shop.example:443/rest/basket/36
-secondary-press-at 600 339
+secondary-press-at 600 291
 tick 100
 settle
 hover history-menu:menu:8
@@ -212,7 +212,7 @@ tick 600
 press history-menu:menu:8:sub:3
 tick 100
 settle
-secondary-press-at 600 339
+secondary-press-at 600 291
 tick 100
 settle
 hover history-menu:menu:7
@@ -225,7 +225,7 @@ key Enter
 tick 100
 settle
 expect history-r43-note text = csrf token
-secondary-press-at 600 339
+secondary-press-at 600 291
 tick 100
 settle
 hover history-menu:menu:9
@@ -253,11 +253,11 @@ expect history-filter-panel h > 80
 press history-f-params
 tick 100
 settle
-expect history-count text = 32 exchanges
+expect history-search-row-count text = 32 exchanges
 press history-f-params
 tick 100
 settle
-expect history-count text = 48 exchanges
+expect history-search-row-count text = 48 exchanges
 press history-chip-filter
 tick 100
 settle
@@ -270,8 +270,8 @@ settle
 press history-col-color
 tick 100
 settle
-expect history-grid:r43 y = 322
-expect history-r43-color y = 332
+expect history-grid:r43 y = 274
+expect history-r43-color y = 284
 
 # More, Purge all asks first; Cancel keeps everything. Purge host drops one host's rows.
 press history-chip-columns
@@ -280,17 +280,17 @@ settle
 press history-search-row-more
 tick 100
 settle
-press history-search-row-more:menu:3
+press history-search-row-more:menu:4
 tick 100
 settle
 press history-purge-confirm-dismiss
 tick 100
 settle
-expect history-count text = 48 exchanges
+expect history-search-row-count text = 48 exchanges
 press history-search-row-more
 tick 100
 settle
-press history-search-row-more:menu:2
+press history-search-row-more:menu:3
 tick 100
 settle
 focus history-purge-host:input
@@ -298,7 +298,7 @@ type cdn.example:443
 press history-purge-one
 tick 100
 settle
-expect history-count text = 37 exchanges
+expect history-search-row-count text = 37 exchanges
 
 # A chosen exchange at the narrow sizes the lint does not drive with a selection: alone at
 # 900 x 600 (columns leave, the sides stay side by side with their views in a menu), then
@@ -316,7 +316,7 @@ settle
 press history-grid:h:id
 tick 100
 settle
-press-at 300 179
+press-at 300 131
 tick 100
 settle
 size 900 600
@@ -332,10 +332,10 @@ size 1280 800
 settle
 size 900 600
 settle
-# The compact pane has one row above the grid: Export HAR and the purges are in "More", the
-# filters in the Filter panel. The grid and the detail share the
+# The compact pane keeps its tools in the island header: Send to Repeater, HAR export, import and
+# the purges are in "More", the filters in the Filter panel. The grid and the detail share the
 # room, each well over its least (160 and 140).
-expect history-toolbar h = 48
+expect history-search-row-more w = 28
 expect history-grid h > 180
 expect history-pair h > 220
 press history-chip-filter
@@ -346,25 +346,38 @@ type status >= 500
 key Enter
 tick 100
 settle
-expect history-count text = 4 exchanges
+# The count shows where the header has room for it.
+size 2400 949
+settle
+expect history-search-row-count text = 4 exchanges
+size 900 600
+settle
 press history-httpql-clear
 tick 100
 settle
-expect history-count text = 37 exchanges
+size 2400 949
+settle
+expect history-search-row-count text = 37 exchanges
+size 900 600
+settle
 press history-chip-filter
 tick 100
 settle
 press history-search-row-more
 tick 100
 settle
-# Export HAR, a separator, then the purges.
-press history-search-row-more:menu:3
+# Send to Repeater, Export HAR, Import, a separator, then the purges.
+press history-search-row-more:menu:5
 tick 100
 settle
 press history-purge-confirm-dismiss
 tick 100
 settle
-expect history-count text = 37 exchanges
+size 2400 949
+settle
+expect history-search-row-count text = 37 exchanges
+size 900 600
+settle
 
 # Engagement tools › Generate CSRF PoC reveals the PoC tool with the row's request loaded.
 key Escape
@@ -372,7 +385,7 @@ tick 100
 settle
 # History is the left island (x 8-446, grid rows y 163-318) now that Repeater sits beside
 # it; y 275 is row #5.
-secondary-press-at 300 275
+secondary-press-at 300 227
 tick 100
 settle
 hover history-menu:menu:5

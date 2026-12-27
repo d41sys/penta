@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use domain::HeaderList;
-use proxy::active::{ActiveAuditConfig, AuditIssue, AuditRequest, CheckId};
+use proxy::active::{ActiveAuditConfig, AuditIssue, AuditRequest, CheckId, InsertionKind};
 use proxy::api_audit::ApiAuditSeverity;
 use proxy::api_scan::{EndpointFinding, requests_from_spec};
 use proxy::audit_config::AuditStrategy;
@@ -12,6 +12,7 @@ use proxy::crawler::{CrawlConfig, CrawlReport};
 use proxy::desync::DesyncOptions;
 use proxy::discovery::DiscoveredPath;
 use proxy::param_miner::{DiscoveredParam, ParamLocation, ParamMinerConfig};
+use proxy::scan_report::{Untested, UntestedReason};
 use serde::{Deserialize, Serialize};
 use weft::kit::Tone;
 
@@ -48,63 +49,61 @@ impl ScanKind {
     pub const fn label(self) -> &'static str {
         match self {
             ScanKind::Crawl => "Crawl",
-            ScanKind::CrawlAndAudit => "Crawl + Audit",
-            ScanKind::Audit => "Active Audit",
-            ScanKind::Discovery => "Content Discovery",
-            ScanKind::Api => "API Schema Scan",
-            ScanKind::Desync => "HTTP Desync",
-            ScanKind::BrowserCrawl => "Browser Crawl",
-            ScanKind::BrowserCrawlAndAudit => "Browser Crawl + Audit",
-            ScanKind::ParamDiscovery => "Param Discovery",
+            ScanKind::CrawlAndAudit => "Crawl and audit",
+            ScanKind::Audit => "Active audit",
+            ScanKind::Discovery => "Content discovery",
+            ScanKind::Api => "API schema scan",
+            ScanKind::Desync => "HTTP desync",
+            ScanKind::BrowserCrawl => "Browser crawl",
+            ScanKind::BrowserCrawlAndAudit => "Browser crawl and audit",
+            ScanKind::ParamDiscovery => "Parameter discovery",
             ScanKind::Passive => "Passive scan",
         }
     }
 
-    pub const fn short_label(self) -> &'static str {
+    /// The word for this kind, as [`ScanKind::label`] says it in English.
+    pub const fn key(self) -> &'static str {
         match self {
-            ScanKind::Crawl => "Crawl",
-            ScanKind::CrawlAndAudit => "Crawl + Audit",
-            ScanKind::Audit => "Audit",
-            ScanKind::Discovery => "Discovery",
-            ScanKind::Api => "API",
-            ScanKind::Desync => "Desync",
-            ScanKind::BrowserCrawl => "Browser",
-            ScanKind::BrowserCrawlAndAudit => "Browser + Audit",
-            ScanKind::ParamDiscovery => "Params",
-            ScanKind::Passive => "Passive",
+            ScanKind::Crawl => "scans.kind.crawl",
+            ScanKind::CrawlAndAudit => "scans.kind.crawl_audit",
+            ScanKind::Audit => "scans.kind.audit",
+            ScanKind::Discovery => "scans.kind.discovery",
+            ScanKind::Api => "scans.kind.api",
+            ScanKind::Desync => "scans.kind.desync",
+            ScanKind::BrowserCrawl => "scans.kind.browser",
+            ScanKind::BrowserCrawlAndAudit => "scans.kind.browser_audit",
+            ScanKind::ParamDiscovery => "scans.kind.params",
+            ScanKind::Passive => "scans.kind.passive",
         }
     }
 
-    pub const fn description(self) -> &'static str {
+    pub const fn short_key(self) -> &'static str {
         match self {
-            ScanKind::Crawl => "Follows in-scope links, robots.txt, sitemaps, and HTML forms.",
-            ScanKind::CrawlAndAudit => {
-                "Crawls seed URLs, then runs active vulnerability checks on discovered endpoints."
-            }
-            ScanKind::Audit => {
-                "Runs built-in active checks and enabled YAML templates on target requests."
-            }
-            ScanKind::Discovery => {
-                "Guesses hidden files and directories under seed URLs with soft-404 filtering."
-            }
-            ScanKind::Api => {
-                "Imports OpenAPI/Swagger/GraphQL definitions, checks OWASP API Top 10, CORS, and GraphQL."
-            }
-            ScanKind::Desync => {
-                "Sends CL.TE, TE.CL, and CL.0 HTTP request smuggling probes against target endpoints."
-            }
-            ScanKind::BrowserCrawl => {
-                "Drives headless Chromium through Penta's proxy to capture XHR/fetch calls and DOM XSS sinks."
-            }
-            ScanKind::BrowserCrawlAndAudit => {
-                "Runs a headless browser crawl, then actively audits discovered pages, forms, and XHR/fetch calls."
-            }
-            ScanKind::ParamDiscovery => {
-                "Mines hidden query, header, and body parameter names by response diffing."
-            }
-            ScanKind::Passive => {
-                "Runs the passive rules over responses already received, without sending anything."
-            }
+            ScanKind::Crawl => "scans.short.crawl",
+            ScanKind::CrawlAndAudit => "scans.short.crawl_audit",
+            ScanKind::Audit => "scans.short.audit",
+            ScanKind::Discovery => "scans.short.discovery",
+            ScanKind::Api => "scans.short.api",
+            ScanKind::Desync => "scans.short.desync",
+            ScanKind::BrowserCrawl => "scans.short.browser",
+            ScanKind::BrowserCrawlAndAudit => "scans.short.browser_audit",
+            ScanKind::ParamDiscovery => "scans.short.params",
+            ScanKind::Passive => "scans.short.passive",
+        }
+    }
+
+    pub const fn description_key(self) -> &'static str {
+        match self {
+            ScanKind::Crawl => "scans.about.crawl",
+            ScanKind::CrawlAndAudit => "scans.about.crawl_audit",
+            ScanKind::Audit => "scans.about.audit",
+            ScanKind::Discovery => "scans.about.discovery",
+            ScanKind::Api => "scans.about.api",
+            ScanKind::Desync => "scans.about.desync",
+            ScanKind::BrowserCrawl => "scans.about.browser",
+            ScanKind::BrowserCrawlAndAudit => "scans.about.browser_audit",
+            ScanKind::ParamDiscovery => "scans.about.params",
+            ScanKind::Passive => "scans.about.passive",
         }
     }
 
@@ -271,6 +270,8 @@ pub enum ScanState {
     Auditing,
     Paused,
     Finished,
+    /// It ran out of budget, or an input it meant to test was not sent or got no answer.
+    Incomplete,
     Stopped,
     Failed,
 }
@@ -283,8 +284,23 @@ impl ScanState {
             ScanState::Auditing => "Auditing",
             ScanState::Paused => "Paused",
             ScanState::Finished => "Finished",
+            ScanState::Incomplete => "Incomplete",
             ScanState::Stopped => "Stopped",
             ScanState::Failed => "Failed",
+        }
+    }
+
+    /// The word for this state, as [`ScanState::label`] says it in English.
+    pub const fn key(self) -> &'static str {
+        match self {
+            ScanState::Crawling => "scans.state.crawling",
+            ScanState::Discovering => "scans.state.discovering",
+            ScanState::Auditing => "scans.state.auditing",
+            ScanState::Paused => "scans.state.paused",
+            ScanState::Finished => "scans.state.finished",
+            ScanState::Incomplete => "scans.state.incomplete",
+            ScanState::Stopped => "scans.state.stopped",
+            ScanState::Failed => "scans.state.failed",
         }
     }
 
@@ -323,6 +339,9 @@ pub struct ScanTaskSummary {
     pub requests_sent: usize,
     pub current_url: Option<String>,
     pub issue_counts: BTreeMap<String, usize>,
+    /// Inputs (requests, for parameter mining) that were not tested, whatever the reason.
+    #[serde(default)]
+    pub untested: usize,
     pub error: Option<String>,
 }
 
@@ -347,6 +366,7 @@ pub struct ScanTaskDetail {
     pub endpoint_findings: Vec<EndpointFinding>,
     pub browser: Option<BrowserCrawlReport>,
     pub params: Vec<DiscoveredParam>,
+    pub untested: Untested,
 }
 
 /// Live events pushed from the scan orchestrator to the UI via `Proxy<App>`.
@@ -367,11 +387,11 @@ pub enum TaskFilter {
 impl TaskFilter {
     pub const ALL: [TaskFilter; 3] = [TaskFilter::All, TaskFilter::Running, TaskFilter::Done];
 
-    pub const fn label(self) -> &'static str {
+    pub const fn key(self) -> &'static str {
         match self {
-            TaskFilter::All => "All",
-            TaskFilter::Running => "Running",
-            TaskFilter::Done => "Done",
+            TaskFilter::All => "scans.filter.all",
+            TaskFilter::Running => "scans.filter.running",
+            TaskFilter::Done => "scans.filter.done",
         }
     }
 }
@@ -404,7 +424,7 @@ pub fn now_ms() -> i64 {
 pub fn state_tone(state: ScanState) -> Tone {
     match state {
         ScanState::Crawling | ScanState::Discovering | ScanState::Auditing => Tone::Neutral,
-        ScanState::Paused => Tone::Warning,
+        ScanState::Paused | ScanState::Incomplete => Tone::Warning,
         ScanState::Finished => Tone::Success,
         ScanState::Stopped => Tone::Neutral,
         ScanState::Failed => Tone::Danger,
@@ -418,47 +438,48 @@ pub fn severity_name_from_api(severity: ApiAuditSeverity) -> String {
         .unwrap_or_else(|| "info".to_string())
 }
 
-pub fn check_label(id: CheckId) -> &'static str {
+pub fn check_key(id: CheckId) -> &'static str {
     match id {
-        CheckId::SqlError => "SQL injection: database errors",
-        CheckId::SqlBoolean => "SQL injection: boolean conditions",
-        CheckId::SqlTime => "SQL injection: time delays",
-        CheckId::XssReflected => "Reflected XSS",
-        CheckId::PathTraversal => "Path traversal / file read",
-        CheckId::CommandInjection => "OS command injection",
-        CheckId::TemplateInjection => "Server-side template injection",
-        CheckId::OpenRedirect => "Open redirection",
-        CheckId::HeaderInjection => "Response header injection",
-        CheckId::XxeFile => "XML external entities",
-        CheckId::OutOfBand => "Out-of-band callbacks (OAST)",
-        CheckId::CachePoisoning => "Web cache poisoning",
-        CheckId::Custom => "Custom check",
+        CheckId::SqlError => "scans.check.sql_error",
+        CheckId::SqlBoolean => "scans.check.sql_boolean",
+        CheckId::SqlTime => "scans.check.sql_time",
+        CheckId::XssReflected => "scans.check.xss",
+        CheckId::PathTraversal => "scans.check.path_traversal",
+        CheckId::CommandInjection => "scans.check.command",
+        CheckId::TemplateInjection => "scans.check.template",
+        CheckId::OpenRedirect => "scans.check.open_redirect",
+        CheckId::HeaderInjection => "scans.check.header",
+        CheckId::XxeFile => "scans.check.xxe",
+        CheckId::OutOfBand => "scans.check.oast",
+        CheckId::CachePoisoning => "scans.check.cache",
+        CheckId::Custom => "scans.check.custom",
     }
 }
 
 /// What a check looks for, in one line under its name.
-pub fn check_description(id: CheckId) -> &'static str {
+pub fn check_about_key(id: CheckId) -> &'static str {
     match id {
-        CheckId::SqlError => "Quotes and syntax breaks that surface database error messages.",
-        CheckId::SqlBoolean => "True and false conditions that change the response.",
-        CheckId::SqlTime => "Sleep payloads that delay the response.",
-        CheckId::XssReflected => "Markup that comes back unescaped in the page.",
-        CheckId::PathTraversal => "Dot-dot paths that read files outside the web root.",
-        CheckId::CommandInjection => "Shell separators that run a command on the server.",
-        CheckId::TemplateInjection => "Template expressions the server evaluates.",
-        CheckId::OpenRedirect => "URLs that send the browser to another site.",
-        CheckId::HeaderInjection => "Line breaks that add response headers.",
-        CheckId::XxeFile => "XML entities that read local files.",
-        CheckId::OutOfBand => "Payloads that call the Collaborator catchers.",
-        CheckId::CachePoisoning => "Unkeyed headers that change a cached response.",
-        CheckId::Custom => "A check from the workspace's YAML templates.",
+        CheckId::SqlError => "scans.check_about.sql_error",
+        CheckId::SqlBoolean => "scans.check_about.sql_boolean",
+        CheckId::SqlTime => "scans.check_about.sql_time",
+        CheckId::XssReflected => "scans.check_about.xss",
+        CheckId::PathTraversal => "scans.check_about.path_traversal",
+        CheckId::CommandInjection => "scans.check_about.command",
+        CheckId::TemplateInjection => "scans.check_about.template",
+        CheckId::OpenRedirect => "scans.check_about.open_redirect",
+        CheckId::HeaderInjection => "scans.check_about.header",
+        CheckId::XxeFile => "scans.check_about.xxe",
+        CheckId::OutOfBand => "scans.check_about.oast",
+        CheckId::CachePoisoning => "scans.check_about.cache",
+        CheckId::Custom => "scans.check_about.custom",
     }
 }
 
 /// The groups the check list shows, each with its checks in order.
-pub const CHECK_GROUPS: [(&str, &[CheckId]); 4] = [
+pub const CHECK_GROUPS: [(&str, &str, &[CheckId]); 4] = [
     (
-        "Injection",
+        "injection",
+        "scans.group.injection",
         &[
             CheckId::SqlError,
             CheckId::SqlBoolean,
@@ -469,7 +490,8 @@ pub const CHECK_GROUPS: [(&str, &[CheckId]); 4] = [
         ],
     ),
     (
-        "Client side",
+        "client-side",
+        "scans.group.client",
         &[
             CheckId::XssReflected,
             CheckId::OpenRedirect,
@@ -477,10 +499,11 @@ pub const CHECK_GROUPS: [(&str, &[CheckId]); 4] = [
         ],
     ),
     (
-        "Files and caching",
+        "files-and-caching",
+        "scans.group.files",
         &[CheckId::PathTraversal, CheckId::CachePoisoning],
     ),
-    ("Out of band", &[CheckId::OutOfBand]),
+    ("out-of-band", "scans.group.oob", &[CheckId::OutOfBand]),
 ];
 
 /// The checks the Light preset runs: quick ones that neither wait on time delays nor call out.
@@ -527,16 +550,16 @@ pub fn target_label(spec: &ScanTaskSpec) -> String {
 }
 
 pub const STRATEGIES: [(AuditStrategy, &str); 3] = [
-    (AuditStrategy::Fast, "Fast"),
-    (AuditStrategy::Balanced, "Balanced"),
-    (AuditStrategy::Thorough, "Thorough"),
+    (AuditStrategy::Fast, "scans.strategy.fast"),
+    (AuditStrategy::Balanced, "scans.strategy.balanced"),
+    (AuditStrategy::Thorough, "scans.strategy.thorough"),
 ];
 
-pub fn strategy_help(strategy: AuditStrategy) -> &'static str {
+pub fn strategy_help_key(strategy: AuditStrategy) -> &'static str {
     match strategy {
-        AuditStrategy::Fast => "Fewest probes per input, skips time-delay checks.",
-        AuditStrategy::Balanced => "Default coverage including time-delay checks.",
-        AuditStrategy::Thorough => "Every input, every crawled URL, and deeper probe payloads.",
+        AuditStrategy::Fast => "scans.strategy_help.fast",
+        AuditStrategy::Balanced => "scans.strategy_help.balanced",
+        AuditStrategy::Thorough => "scans.strategy_help.thorough",
     }
 }
 
@@ -547,6 +570,52 @@ pub fn format_param_location(loc: ParamLocation) -> &'static str {
         ParamLocation::Form => "form",
         ParamLocation::Json => "json",
     }
+}
+
+pub const fn untested_key(reason: UntestedReason) -> &'static str {
+    match reason {
+        UntestedReason::NoAnswer => "scans.untested.no_answer",
+        UntestedReason::BudgetSpent => "scans.untested.budget",
+        UntestedReason::Stopped => "scans.untested.stopped",
+        UntestedReason::NotSent => "scans.untested.not_sent",
+        UntestedReason::OverRequestLimit => "scans.untested.over_limit",
+        UntestedReason::Repeated => "scans.untested.repeated",
+        UntestedReason::RarelyUseful => "scans.untested.rarely",
+    }
+}
+
+pub const fn insertion_kind_label(kind: InsertionKind) -> &'static str {
+    match kind {
+        InsertionKind::Query => "Query",
+        InsertionKind::Form => "Form",
+        InsertionKind::Json => "JSON",
+        InsertionKind::Xml => "XML",
+        InsertionKind::Cookie => "Cookie",
+        InsertionKind::Header => "Header",
+        InsertionKind::PathSegment => "Path",
+    }
+}
+
+/// What a scan that just ended tells in a toast: how much it did not test.
+pub fn ending_toast(task: &ScanTaskSummary) -> Option<(Tone, String)> {
+    let n = task.untested;
+    if n == 0 {
+        return None;
+    }
+    let params = task.kind == ScanKind::ParamDiscovery;
+    let (tone, key) = match task.state {
+        ScanState::Incomplete if params => (Tone::Warning, "scans.ending.incomplete_requests"),
+        ScanState::Incomplete => (Tone::Warning, "scans.ending.incomplete_inputs"),
+        ScanState::Finished if params => (Tone::Success, "scans.ending.finished_requests"),
+        ScanState::Finished => (Tone::Success, "scans.ending.finished_inputs"),
+        ScanState::Crawling
+        | ScanState::Discovering
+        | ScanState::Auditing
+        | ScanState::Paused
+        | ScanState::Stopped
+        | ScanState::Failed => return None,
+    };
+    Some((tone, crate::i18n::plural(key, n as f64, &[("count", &n)])))
 }
 
 /// How far the work got: full only once it finished; a stopped or failed task keeps the share
@@ -694,11 +763,17 @@ pub fn parse_header_lines(text: &str) -> Result<HeaderList, String> {
             continue;
         }
         let Some((name, value)) = line.split_once(':') else {
-            return Err(format!("Line {}: expected 'Name: value'.", idx + 1));
+            return Err(crate::i18n::format(
+                "scans.error.header_line",
+                &[("line", &(idx + 1))],
+            ));
         };
         let name = name.trim();
         if name.is_empty() || name.chars().any(char::is_whitespace) {
-            return Err(format!("Line {}: invalid header name '{name}'.", idx + 1));
+            return Err(crate::i18n::format(
+                "scans.error.header_name",
+                &[("line", &(idx + 1)), ("name", &name)],
+            ));
         }
         list.push(name, value.trim());
     }
@@ -795,60 +870,52 @@ pub fn validate_spec(spec: &ScanTaskSpec) -> Result<(), String> {
         | ScanKind::BrowserCrawl
         | ScanKind::BrowserCrawlAndAudit => {
             if spec.seeds.is_empty() {
-                return Err("Enter at least one http(s) seed URL.".to_string());
+                return Err(crate::i18n::text("scans.error.seed"));
             }
         }
         ScanKind::Audit => {
             if !has_requests {
-                return Err("Enter at least one target URL or traffic ID to audit.".to_string());
+                return Err(crate::i18n::text("scans.error.audit_target"));
             }
         }
         ScanKind::Passive => {
             let unrecorded = spec.response.is_some() && !spec.requests.is_empty();
             if spec.traffic_ids.is_empty() && !unrecorded {
-                return Err("A passive scan needs a History exchange or a response.".to_string());
+                return Err(crate::i18n::text("scans.error.passive_source"));
             }
         }
         ScanKind::Api => {
             let base = spec.api.base_url.trim();
             if !base.is_empty() && normalize_http_url(base).is_none() {
-                return Err("API base URL must start with http:// or https://.".to_string());
+                return Err(crate::i18n::text("scans.error.base_url"));
             }
             if !has_requests && spec.api.spec.trim().is_empty() {
-                return Err(
-                    "Paste an OpenAPI/Swagger/GraphQL definition or add target URLs / traffic IDs."
-                        .to_string(),
-                );
+                return Err(crate::i18n::text("scans.error.definition"));
             }
         }
         ScanKind::Desync => {
             if !has_requests {
-                return Err("Enter at least one target URL or traffic ID to probe.".to_string());
+                return Err(crate::i18n::text("scans.error.probe_target"));
             }
             if spec.desync.timeout_ms < 1_000 {
-                return Err("Desync timeout must be at least 1000 ms.".to_string());
+                return Err(crate::i18n::text("scans.error.desync_timeout"));
             }
             if !(spec.desync.probe_cl_te || spec.desync.probe_te_cl || spec.desync.probe_cl_0) {
-                return Err("Select at least one smuggling probe (CL.TE, TE.CL, or CL.0).".into());
+                return Err(crate::i18n::text("scans.error.probe_kind"));
             }
         }
         ScanKind::ParamDiscovery => {
             if !has_requests {
-                return Err(
-                    "Enter at least one target URL or traffic ID for parameter discovery."
-                        .to_string(),
-                );
+                return Err(crate::i18n::text("scans.error.param_target"));
             }
             if !(spec.params.query || spec.params.headers || spec.params.body) {
-                return Err(
-                    "Select at least one parameter location (Query, Headers, or Body).".to_string(),
-                );
+                return Err(crate::i18n::text("scans.error.param_location"));
             }
             if !(1..=128).contains(&spec.params.batch_size) {
-                return Err("Parameter batch size must be between 1 and 128.".to_string());
+                return Err(crate::i18n::text("scans.error.batch"));
             }
             if !(1..=20_000).contains(&spec.params.max_requests) {
-                return Err("Parameter max requests must be between 1 and 20000.".to_string());
+                return Err(crate::i18n::text("scans.error.max_requests"));
             }
         }
     }

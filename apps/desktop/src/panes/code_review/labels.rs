@@ -22,18 +22,52 @@ pub(super) fn truncate_chars(s: &str, max_chars: usize) -> String {
 /// "N shown", or "CAP of N shown" when a list draws only its first `cap` rows.
 pub(super) fn shown_caption(total: usize, cap: usize) -> String {
     if total > cap {
-        format!("{cap} of {total} shown")
+        crate::i18n::format("code.shown.capped", &[("cap", &cap), ("total", &total)])
     } else {
-        format!("{total} shown")
+        crate::i18n::format("code.shown.all", &[("total", &total)])
     }
 }
 
-pub(super) fn status_label(status: CodeReviewStatus) -> &'static str {
+pub(super) fn status_key(status: CodeReviewStatus) -> &'static str {
     match status {
-        CodeReviewStatus::Unreviewed => "Unreviewed",
-        CodeReviewStatus::InReview => "In review",
-        CodeReviewStatus::Clean => "Clean",
-        CodeReviewStatus::Flagged => "Flagged",
+        CodeReviewStatus::Unreviewed => "code.coverage.unreviewed",
+        CodeReviewStatus::InReview => "code.coverage.in_review",
+        CodeReviewStatus::Clean => "code.coverage.clean",
+        CodeReviewStatus::Flagged => "code.coverage.flagged",
+    }
+}
+
+/// A severity as it is kept (`"high"`), as a word.
+pub(super) fn severity_word(severity: &str) -> String {
+    let lower = severity.to_lowercase();
+    let key = match lower.as_str() {
+        "critical" => "findings.severity.critical",
+        "high" => "findings.severity.high",
+        "medium" => "findings.severity.medium",
+        "low" => "findings.severity.low",
+        "info" => "findings.severity.info",
+        _ => return ui::text::capitalize(&lower),
+    };
+    crate::i18n::text(key)
+}
+
+pub(super) fn engine_key(engine: domain::review::Engine) -> &'static str {
+    use domain::review::Engine;
+    match engine {
+        Engine::Builtin => "code.engine.builtin",
+        Engine::Opengrep => "code.engine.opengrep",
+        Engine::Sarif => "code.engine.sarif",
+        Engine::Agent => "code.engine.agent",
+    }
+}
+
+pub(super) fn dismiss_reason_key(reason: domain::review::DismissReason) -> &'static str {
+    use domain::review::DismissReason;
+    match reason {
+        DismissReason::FalsePositive => "code.reason.false_positive",
+        DismissReason::UsedInTests => "code.reason.used_in_tests",
+        DismissReason::WontFix => "code.reason.wont_fix",
+        DismissReason::AcceptedRisk => "code.reason.accepted_risk",
     }
 }
 
@@ -99,11 +133,18 @@ pub(super) fn priority_tier_tone(tier: PriorityTier) -> Tone {
 
 /// An SLA status in words, sentence case and short enough for its tag.
 pub(super) fn sla_words(status: SlaStatus) -> String {
+    use crate::i18n::{format, text};
     match status {
-        SlaStatus::OnTrack => "On track".to_string(),
-        SlaStatus::DueSoon { days_remaining } => format!("Due in {days_remaining}d"),
-        SlaStatus::Breached { overdue_days } => format!("{overdue_days}d overdue"),
-        SlaStatus::Stale { days_since_update } => format!("Stale {days_since_update}d"),
+        SlaStatus::OnTrack => text("code.sla.on_track"),
+        SlaStatus::DueSoon { days_remaining } => {
+            format("code.sla.due_in", &[("days", &days_remaining)])
+        }
+        SlaStatus::Breached { overdue_days } => {
+            format("code.sla.overdue", &[("days", &overdue_days)])
+        }
+        SlaStatus::Stale { days_since_update } => {
+            format("code.sla.stale", &[("days", &days_since_update)])
+        }
     }
 }
 
@@ -124,17 +165,17 @@ pub(super) fn threat_severity_tone(sev: ThreatSeverity) -> Tone {
     }
 }
 
-pub(super) fn category_label(cat: HotspotCategory) -> &'static str {
+pub(super) fn category_key(cat: HotspotCategory) -> &'static str {
     match cat {
-        HotspotCategory::AuthRbac => "Auth/RBAC",
-        HotspotCategory::RouteHandler => "Route",
-        HotspotCategory::Crypto => "Crypto",
-        HotspotCategory::SqlSink => "SQL Sink",
-        HotspotCategory::ShellSink => "Shell Sink",
-        HotspotCategory::Deserialization => "Deser",
-        HotspotCategory::IaC => "IaC",
-        HotspotCategory::Dependency => "Deps",
-        HotspotCategory::SecretPattern => "Secret",
+        HotspotCategory::AuthRbac => "code.category.auth",
+        HotspotCategory::RouteHandler => "code.category.route",
+        HotspotCategory::Crypto => "code.category.crypto",
+        HotspotCategory::SqlSink => "code.category.sql",
+        HotspotCategory::ShellSink => "code.category.shell",
+        HotspotCategory::Deserialization => "code.category.deser",
+        HotspotCategory::IaC => "code.category.iac",
+        HotspotCategory::Dependency => "code.category.deps",
+        HotspotCategory::SecretPattern => "code.category.secret",
     }
 }
 
@@ -161,12 +202,12 @@ pub(super) fn sink_kind_from_index(idx: usize) -> VariantSinkKind {
     }
 }
 
-pub(super) fn file_change_label(kind: FileChangeKind) -> (&'static str, Tone) {
+pub(super) fn file_change_key(kind: FileChangeKind) -> (&'static str, Tone) {
     match kind {
-        FileChangeKind::Added => ("Added", Tone::Success),
-        FileChangeKind::Modified => ("Modified", Tone::Neutral),
-        FileChangeKind::Deleted => ("Deleted", Tone::Danger),
-        FileChangeKind::Renamed => ("Renamed", Tone::Warning),
+        FileChangeKind::Added => ("code.change.added", Tone::Success),
+        FileChangeKind::Modified => ("code.change.modified", Tone::Neutral),
+        FileChangeKind::Deleted => ("code.change.deleted", Tone::Danger),
+        FileChangeKind::Renamed => ("code.change.renamed", Tone::Warning),
     }
 }
 

@@ -6,6 +6,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::in_folder::ProxyInFolder;
 use bytes::Bytes;
 use domain::{BlobStore, EventBus, TrafficRecord, WorkspaceStore};
 use http_body_util::{BodyExt, Full};
@@ -33,21 +34,27 @@ async fn start(
     store: &WorkspaceStore,
     bus: &EventBus,
     routing: ListenerRouting,
-) -> Result<RunningProxy, Box<dyn Error>> {
-    let dir = std::env::temp_dir().join(format!("penta-{tag}-{}", std::process::id()));
-    Ok(start_proxy_with_options(
+) -> Result<ProxyInFolder, Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let running = start_proxy_with_options(
         ProxyConfig {
             listen_addr: "127.0.0.1:0".to_string(),
             ..ProxyConfig::default()
         },
-        ScopePolicy::new(vec!["localhost".to_string()], vec![], true).for_operator(),
+        ScopePolicy::new(
+            vec!["localhost".to_string(), "other.example".to_string()],
+            vec!["denied.example".to_string()],
+            true,
+        )
+        .for_operator(),
         store.clone(),
-        BlobStore::open(dir.join("blobs"))?,
+        BlobStore::open(dir.path().join("blobs"))?,
         bus.clone(),
         tag,
-        ProxyStartOptions::default().with_routing(routing),
+        ProxyStartOptions::default().with_upstream(proxy::Upstream::new(routing)),
     )
-    .await?)
+    .await?;
+    Ok(ProxyInFolder::new(running, dir))
 }
 
 fn origin_tls(alpn: &[&[u8]]) -> Result<tokio_rustls::TlsAcceptor, Box<dyn Error>> {
@@ -236,6 +243,72 @@ async fn h2_and_h1_clients_share_the_listener_and_history_records_the_version() 
     assert_eq!(body, format!("HTTP/2.0 POST /h1 body=3 host={authority}"));
     assert_eq!(recorded(&store, "/h1")?.http_version, "HTTP/2");
 
+    proxy.shutdown();
+    Ok(())
+}
+
+/// An HTTP/2 client can ask a server for another site; its row must not read as this one's.
+#[tokio::test]
+async fn history_names_the_other_host_an_h2_client_asked_for() -> TestResult {
+    let origin = spawn_origin(H2_AND_H1).await?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let proxy = start(
+        "h2-foreign",
+        &store,
+        &EventBus::new(),
+        ListenerRouting::default(),
+    )
+    .await?;
+    let own = format!("localhost:{}", origin.port());
+    for (path, authority, host_line) in [
+        ("/own", own.as_str(), None),
+        ("/foreign", "other.example", Some("other.example")),
+    ] {
+        let tls = connect_mitm(&proxy, origin.port(), &[b"h2"]).await?;
+        let req = Request::get(format!("https://{authority}{path}")).body(Full::default())?;
+        let (_, body) = send(tls, true, req).await?;
+        assert_eq!(body, format!("HTTP/2.0 GET {path} body=0 host={authority}"));
+        let record = recorded(&store, path)?;
+        assert_eq!(record.host, own);
+        let headers = domain::HeaderList::from_json(&record.request_headers_json)?;
+        assert_eq!(headers.get("host"), host_line, "{path}");
+        assert_eq!(
+            proxy::asks_for_host(&headers, "localhost", origin.port()),
+            host_line.is_none()
+        );
+    }
+    let tls = connect_mitm(&proxy, origin.port(), &[b"h2"]).await?;
+    let req = Request::get("https://denied.example/denied").body(Full::default())?;
+    let (_, body) = send(tls, true, req).await?;
+    assert!(body.contains("denylist"), "{body}");
+    assert!(recorded(&store, "/denied").is_err());
+
+    // The same over HTTP/1.1 in the tunnel.
+    let tls = connect_mitm(&proxy, origin.port(), H1_ONLY).await?;
+    let req = Request::get("/denied")
+        .header(hyper::header::HOST, "denied.example")
+        .body(Full::default())?;
+    let (status, body) = send_status(tls, req).await?;
+    assert_eq!(status, 403, "{body}");
+
+    // A target that names another host is not used once a rule took the `Host` line away.
+    proxy.rewrite.upsert_rule(proxy::RewriteRule {
+        id: "r".to_string(),
+        name: "no host".to_string(),
+        enabled: true,
+        priority: 1,
+        phase: proxy::RewritePhase::Request,
+        matcher: proxy::RewriteMatcher::default(),
+        actions: vec![proxy::RewriteAction::RemoveHeader {
+            name: "Host".to_string(),
+        }],
+    })?;
+    let tls = connect_mitm(&proxy, origin.port(), H1_ONLY).await?;
+    let req = Request::get("https://denied.example/bare")
+        .header(hyper::header::HOST, &own)
+        .body(Full::default())?;
+    let (_, body) = send_status(tls, req).await?;
+    assert_eq!(body, format!("HTTP/2.0 GET /bare body=0 host={own}"));
     proxy.shutdown();
     Ok(())
 }

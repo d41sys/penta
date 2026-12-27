@@ -1,0 +1,13 @@
+title: Netcat spawning a shell
+id: 0b9a5a2e-7d44-4f0e-8e3a-5c9d2f1b7a31
+status: experimental
+description: Netcat started with an exec flag that hands a shell to the peer.
+logsource:
+  category: process_creation
+  product: linux
+detection:
+  selection:
+    Image|endswith: /nc
+    CommandLine|contains: " -e /bin/sh"
+  condition: selection
+level: high

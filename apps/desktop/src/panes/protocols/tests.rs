@@ -235,7 +235,9 @@ fn a_pcap_of_two_conversations_loads_with_its_framing_and_fields_found() {
         }
         other => panic!("the framing was inferred as {other:?}"),
     }
-    assert!(a.framing_note.contains("length"), "{}", a.framing_note);
+    let words = crate::i18n::catalogs().unwrap().strings_for(&["en"]);
+    let note = a.framing_note(&|key, args| words.format(key, args));
+    assert!(note.contains("length"), "{note}");
     // The first message is chosen; its fields include the length and the counter.
     assert_eq!(w.p().selected, Some(0));
     let view = w.p().view.as_ref().unwrap();

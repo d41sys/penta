@@ -665,3 +665,340 @@ fn oversized_and_malformed_inputs_fail_closed_or_degrade_without_panics()
 
     Ok(())
 }
+
+/// The ledger's rows, by surface.
+fn ledger(
+    store: &WorkspaceStore,
+) -> Result<Vec<domain::CoverageEntryRecord>, Box<dyn std::error::Error>> {
+    let mut rows = store.list_coverage_entries()?;
+    rows.sort_by(|a, b| a.surface.cmp(&b.surface));
+    Ok(rows)
+}
+
+fn ffuf(host: &str, count: usize) -> String {
+    let results: Vec<_> = (0..count)
+        .map(|i| serde_json::json!({ "url": format!("http://{host}/p{i}"), "status": 200, "length": 1 }))
+        .collect();
+    serde_json::json!({ "config": { "url": format!("http://{host}/FUZZ") }, "results": results })
+        .to_string()
+}
+
+#[test]
+fn ffuf_results_of_one_address_are_kept_apart_by_host_and_input()
+-> Result<(), Box<dyn std::error::Error>> {
+    let store = WorkspaceStore::open_in_memory()?;
+    // ffuf gives every result a hash of its own run.
+    for run in ["aa", "bb"] {
+        let found = |host: &str, word: &str, n: usize| {
+            serde_json::json!({ "url": "http://a.test/", "status": 200, "length": 1, "host": host,
+                "input": { "FFUFHASH": format!("{run}{n}"), "FUZZ": word } })
+        };
+        let file = serde_json::json!({ "results": [
+            found("dev.a.test", "dev", 1), found("old.a.test", "old", 2),
+            found("a.test", "id=1", 3), found("a.test", "id=2", 4),
+        ] });
+        let report = ingest_scan_output(ScanFormat::FfufJson, &file.to_string(), &store)?;
+        assert_eq!(report.coverage_added, 4);
+    }
+    let rows = ledger(&store)?;
+    assert_eq!(rows.len(), 4);
+    assert!(
+        rows.iter().any(|r| r.evidence.contains("dev.a.test")),
+        "{rows:?}"
+    );
+    assert!(rows.iter().any(|r| r.evidence.contains("id=2")), "{rows:?}");
+    Ok(())
+}
+
+/// A SARIF file with one run of `scanner`, with `extra` beside its tool.
+fn sarif(extra: serde_json::Value) -> String {
+    let mut run = serde_json::json!({ "tool": { "driver": { "name": "scanner" } } });
+    if let (Some(run), Some(extra)) = (run.as_object_mut(), extra.as_object()) {
+        run.extend(extra.clone());
+    }
+    serde_json::json!({ "version": "2.1.0", "runs": [run] }).to_string()
+}
+
+fn repository(url: &str) -> serde_json::Value {
+    serde_json::json!([{ "repositoryUri": url }])
+}
+
+fn results(count: usize) -> serde_json::Value {
+    (0..count)
+        .map(|i| {
+            serde_json::json!({
+                "ruleId": "r", "message": { "text": "m" },
+                "locations": [{ "physicalLocation": {
+                    "artifactLocation": { "uri": "a.rs" }, "region": { "startLine": i + 1 }
+                } }]
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn ffuf_rows_of_every_host_are_kept_and_a_repeat_adds_none()
+-> Result<(), Box<dyn std::error::Error>> {
+    let store = WorkspaceStore::open_in_memory()?;
+    for host in ["a.test", "b.test", "a.test"] {
+        ingest_scan_output(ScanFormat::FfufJson, &ffuf(host, 2), &store)?;
+    }
+    let surfaces: Vec<_> = ledger(&store)?.into_iter().map(|r| r.surface).collect();
+    assert_eq!(
+        surfaces,
+        [
+            "http://a.test/p0",
+            "http://a.test/p1",
+            "http://b.test/p0",
+            "http://b.test/p1"
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_sarif_run_is_recorded_as_what_it_says_happened() -> Result<(), Box<dyn std::error::Error>> {
+    let failed = serde_json::json!([{
+        "executionSuccessful": false,
+        "toolExecutionNotifications": [{ "level": "error", "message": { "text": "out of memory" } }]
+    }]);
+    let logged = serde_json::json!([{
+        "executionSuccessful": true,
+        "toolExecutionNotifications": [{ "level": "error", "message": { "text": "cannot parse a.rs" } }]
+    }]);
+    let fine = serde_json::json!([{ "executionSuccessful": true }]);
+    let not_said = "the file does not say the scan ran";
+    for (extra, outcome, reason) in [
+        (
+            serde_json::json!({ "results": results(1), "invocations": fine }),
+            "reported",
+            "",
+        ),
+        (
+            serde_json::json!({ "results": results(1), "invocations": failed }),
+            "reported",
+            "partial: the run failed",
+        ),
+        (
+            serde_json::json!({ "results": [], "invocations": failed }),
+            "needs_followup",
+            "the run failed: out of memory",
+        ),
+        (
+            serde_json::json!({ "results": [], "invocations": [{ "executionSuccessful": false }] }),
+            "needs_followup",
+            "the run failed",
+        ),
+        (
+            serde_json::json!({ "results": [], "invocations": logged }),
+            "needs_followup",
+            "the run logged an error: cannot parse a.rs",
+        ),
+        (serde_json::json!({}), "needs_followup", not_said),
+        (
+            serde_json::json!({ "results": null }),
+            "needs_followup",
+            not_said,
+        ),
+        (serde_json::json!({ "results": [] }), "no_issue_found", ""),
+    ] {
+        let store = WorkspaceStore::open_in_memory()?;
+        ingest_scan_output(ScanFormat::Sarif, &sarif(extra.clone()), &store)?;
+        let rows = ledger(&store)?;
+        assert_eq!(rows.len(), 1, "{extra}");
+        assert_eq!(
+            (rows[0].outcome.as_str(), rows[0].reason.as_str()),
+            (outcome, reason),
+            "{extra}"
+        );
+        assert_eq!(rows[0].surface, "scanner: scope not stated");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_sarif_row_belongs_to_the_tool_and_the_scanned_scope() -> Result<(), Box<dyn std::error::Error>>
+{
+    let store = WorkspaceStore::open_in_memory()?;
+    let import = |extra: serde_json::Value| {
+        ingest_scan_output(ScanFormat::Sarif, &sarif(extra), &store).map(|r| r.coverage_added)
+    };
+    // Two repositories, the first with a login in its address, and the same workflow in both.
+    for repo in ["https://me:hunter2@git.test/a", "https://git.test/b"] {
+        for _ in 0..2 {
+            import(
+                serde_json::json!({ "results": [], "versionControlProvenance": repository(repo) }),
+            )?;
+        }
+        import(serde_json::json!({
+            "results": [], "versionControlProvenance": repository(repo),
+            "automationDetails": { "id": "ci/analyze/" }
+        }))?;
+    }
+    import(
+        serde_json::json!({ "results": [], "originalUriBaseIds": { "%SRCROOT%": { "uri": "file:///work/c/" } } }),
+    )?;
+    let surfaces: Vec<_> = ledger(&store)?.into_iter().map(|r| r.surface).collect();
+    assert_eq!(
+        surfaces,
+        [
+            "scanner: ci/analyze/ (https://git.test/a)",
+            "scanner: ci/analyze/ (https://git.test/b)",
+            "scanner: file:///work/c/",
+            "scanner: https://git.test/a",
+            "scanner: https://git.test/b",
+        ]
+    );
+
+    // A newer scan of the first repository updates its row.
+    import(
+        serde_json::json!({ "results": results(1), "versionControlProvenance": repository("https://git.test/a") }),
+    )?;
+    let rows = ledger(&store)?;
+    assert_eq!(rows.len(), 5);
+    assert_eq!(rows[3].outcome, "reported");
+    Ok(())
+}
+
+#[test]
+fn sarif_files_without_a_scope_have_a_row_each() -> Result<(), Box<dyn std::error::Error>> {
+    let store = WorkspaceStore::open_in_memory()?;
+    let one = sarif(serde_json::json!({ "results": results(1) }));
+    let two = sarif(serde_json::json!({ "results": results(2) }));
+    for file in [&one, &two, &one] {
+        ingest_scan_output(ScanFormat::Sarif, file, &store)?;
+    }
+    assert_eq!(ledger(&store)?.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn runs_of_one_tool_over_one_scope_share_a_row_that_hides_neither()
+-> Result<(), Box<dyn std::error::Error>> {
+    let run = |results: serde_json::Value| {
+        serde_json::json!({
+            "tool": { "driver": { "name": "scanner" } }, "results": results,
+            "versionControlProvenance": repository("https://git.test/a")
+        })
+    };
+    let store = WorkspaceStore::open_in_memory()?;
+    let file = serde_json::json!({ "runs": [run(results(1)), run(serde_json::json!([]))] });
+    let report = ingest_scan_output(ScanFormat::Sarif, &file.to_string(), &store)?;
+    let rows = ledger(&store)?;
+    assert_eq!((rows.len(), report.coverage_added), (1, 1));
+    assert_eq!(rows[0].outcome, "reported");
+    Ok(())
+}
+
+#[test]
+fn an_import_that_hit_the_record_limit_says_so() -> Result<(), Box<dyn std::error::Error>> {
+    let over = MAX_INGEST_RECORDS + 1;
+    let limit = "Penta reads only the first 2000 records of a file";
+    let partial = format!("partial: {limit}");
+    let unread = format!("not read: {limit}");
+
+    // SARIF: the cut run is partial, a run behind it was never read.
+    let store = WorkspaceStore::open_in_memory()?;
+    let run = |repo: &str, count: usize| {
+        serde_json::json!({
+            "tool": { "driver": { "name": "scanner" } }, "results": results(count),
+            "versionControlProvenance": repository(repo)
+        })
+    };
+    let runs = [
+        run("https://git.test/a", 1),
+        run("https://git.test/b", over),
+        run("https://git.test/c", 1),
+    ];
+    let file = serde_json::json!({ "runs": runs }).to_string();
+    ingest_scan_output(ScanFormat::Sarif, &file, &store)?;
+    let rows: Vec<_> = ledger(&store)?
+        .into_iter()
+        .map(|r| (r.outcome, r.reason))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("reported".to_string(), String::new()),
+            ("reported".to_string(), partial.clone()),
+            ("needs_followup".to_string(), unread.clone()),
+        ]
+    );
+
+    // Trivy: the same, by target.
+    let store = WorkspaceStore::open_in_memory()?;
+    let target = |name: &str, count: usize| {
+        let vulns: Vec<_> = (0..count)
+            .map(|i| serde_json::json!({ "VulnerabilityID": "CVE-1", "PkgName": format!("p{i}"), "Severity": "LOW" }))
+            .collect();
+        serde_json::json!({ "Target": name, "Class": "lang-pkgs", "Vulnerabilities": vulns })
+    };
+    let file =
+        serde_json::json!({ "Results": [target("a", over), target("b", 1), target("c", 0)] });
+    ingest_scan_output(ScanFormat::TrivyJson, &file.to_string(), &store)?;
+    let rows: Vec<_> = ledger(&store)?
+        .into_iter()
+        .map(|r| (r.outcome, r.reason))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("reported".to_string(), partial.clone()),
+            ("needs_followup".to_string(), unread),
+            ("no_issue_found".to_string(), String::new()),
+        ]
+    );
+
+    // A row per record: every row of the file says so, and a file at the limit says nothing.
+    let httpx = |count: usize| -> String {
+        (0..count)
+            .map(|i| format!("{{\"url\":\"http://h{i}.test\",\"host\":\"h{i}.test\"}}\n"))
+            .collect()
+    };
+    let nmap = |count: usize| -> String {
+        (0..count)
+            .map(|i| {
+                format!(
+                    "<host><address addr=\"10.0.{}.{}\"/><ports><port protocol=\"tcp\" portid=\"80\"><state state=\"open\"/></port></ports></host>",
+                    i / 256,
+                    i % 256
+                )
+            })
+            .collect()
+    };
+    let file_of = |format: ScanFormat, count: usize| match format {
+        ScanFormat::FfufJson => ffuf("a.test", count),
+        ScanFormat::HttpxJson => httpx(count),
+        _ => nmap(count),
+    };
+    for format in [
+        ScanFormat::FfufJson,
+        ScanFormat::HttpxJson,
+        ScanFormat::NmapXml,
+    ] {
+        for (count, reason) in [(over, partial.as_str()), (MAX_INGEST_RECORDS, "")] {
+            let store = WorkspaceStore::open_in_memory()?;
+            ingest_scan_output(format, &file_of(format, count), &store)?;
+            let rows = ledger(&store)?;
+            assert_eq!(rows.len(), MAX_INGEST_RECORDS, "{format:?}");
+            assert!(
+                rows.iter().all(|r| r.reason == reason),
+                "{format:?} {count}"
+            );
+        }
+    }
+
+    // A host whose open port sits behind the limit is not clean.
+    let store = WorkspaceStore::open_in_memory()?;
+    let closed: String = (1..=over)
+        .map(|p| format!("<port protocol=\"tcp\" portid=\"{p}\"><state state=\"closed\"/></port>"))
+        .collect();
+    let host = format!("<host><address addr=\"10.0.0.1\"/><ports>{closed}</ports></host>");
+    ingest_scan_output(ScanFormat::NmapXml, &host, &store)?;
+    let rows = ledger(&store)?;
+    assert_eq!(
+        (rows[0].outcome.as_str(), rows[0].reason.as_str()),
+        ("needs_followup", partial.as_str())
+    );
+    Ok(())
+}

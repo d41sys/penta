@@ -25,6 +25,7 @@ struct Package {
 struct Dependency {
     name: String,
     kind: Option<String>,
+    features: Vec<String>,
 }
 
 /// Layer-1 pure-data crates must never depend on runtime, domain, CLI, UI, async, or DB crates.
@@ -47,6 +48,49 @@ const FORBIDDEN_IN_UI: &[&str] = &[
     "tokio", "rusqlite", "reqwest", "hyper", "domain", "policy", "protect", "proxy", "pty", "re",
     "remote", "plugins", "agent", "workflow", "lab", "host", "cli", "daemon", "penta",
 ];
+
+/// The workspace crates each of these may link in production; dev-dependencies are free.
+const ALLOWED_INTERNAL: &[(&str, &[&str])] = &[
+    ("policy", &["os"]),
+    ("domain", &["os"]),
+    ("protect", &["domain", "policy"]),
+    ("proxy", &["domain", "policy", "protect"]),
+    (
+        "plugins",
+        &["domain", "os", "policy", "proxy", "protocol", "settings"],
+    ),
+];
+
+/// Whether the package is one of `apps/*`.
+fn is_app(pkg: &Package) -> bool {
+    Path::new(&pkg.manifest_path)
+        .parent()
+        .and_then(Path::parent)
+        .is_some_and(|dir| dir.ends_with("apps"))
+}
+
+/// Crates that resolve Penta's own folder, or keep what a person allowed in it.
+const REACH_PENTA_HOME: &[&str] = &["os", "domain", "policy"];
+
+/// A crate that can reach Penta's folder builds its tests with `os/test-home`, so no test uses
+/// the folder of the person running it, whatever their shell has set.
+fn check_test_home(pkg: &Package, errors: &mut Vec<String>) {
+    let dev = |dep: &Dependency| dep.kind.as_deref() == Some("dev");
+    let reaches = pkg
+        .dependencies
+        .iter()
+        .any(|dep| dep.kind.is_none() && REACH_PENTA_HOME.contains(&dep.name.as_str()));
+    let guarded = pkg
+        .dependencies
+        .iter()
+        .any(|dep| dev(dep) && dep.name == "os" && dep.features.iter().any(|f| f == "test-home"));
+    if reaches && !guarded {
+        errors.push(format!(
+            "crate `{}` can reach Penta's folder: add `os = {{ path = \"…/os\", features = [\"test-home\"] }}` to its [dev-dependencies]",
+            pkg.name
+        ));
+    }
+}
 
 /// Each `tests/*.rs` is a binary of its own, linked against the whole crate and its dependencies.
 /// A crate keeps all its integration tests in one binary, `tests/it/main.rs`, with one module per
@@ -101,12 +145,19 @@ fn check_layers() -> Result<(), String> {
         .map_err(|e| format!("failed to parse `cargo metadata`: {e}"))?;
     let members: BTreeSet<&str> = meta.workspace_members.iter().map(String::as_str).collect();
     let mut errors: Vec<String> = Vec::new();
-
-    for pkg in meta
+    let packages: Vec<&Package> = meta
         .packages
         .iter()
         .filter(|p| members.contains(p.id.as_str()))
-    {
+        .collect();
+    let names: BTreeSet<&str> = packages.iter().map(|p| p.name.as_str()).collect();
+    let apps: BTreeSet<&str> = packages
+        .iter()
+        .filter(|p| is_app(p))
+        .map(|p| p.name.as_str())
+        .collect();
+
+    for &pkg in &packages {
         if pkg.name.starts_with("penta-") {
             errors.push(format!(
                 "workspace package `{}` must not use a redundant `penta-` prefix",
@@ -114,14 +165,32 @@ fn check_layers() -> Result<(), String> {
             ));
         }
         check_test_binaries(pkg, &mut errors);
+        check_test_home(pkg, &mut errors);
         for dep in &pkg.dependencies {
             if dep.kind.as_deref() == Some("dev") {
                 continue;
             }
-            if dep.name == "penta" && pkg.name != "penta" {
+            let internal = names.contains(dep.name.as_str());
+            if apps.contains(dep.name.as_str()) && (!is_app(pkg) || dep.name == "penta") {
                 errors.push(format!(
-                    "workspace crate `{}` must not depend on `apps/desktop` (`penta`)",
-                    pkg.name
+                    "workspace crate `{}` must not depend on the app `{}`",
+                    pkg.name, dep.name
+                ));
+            }
+            if internal
+                && ALLOWED_INTERNAL.iter().any(|(name, allowed)| {
+                    *name == pkg.name && !allowed.contains(&dep.name.as_str())
+                })
+            {
+                errors.push(format!(
+                    "crate `{}` must not depend on `{}` (see ALLOWED_INTERNAL in xtask)",
+                    pkg.name, dep.name
+                ));
+            }
+            if pkg.name == "agent" && dep.name == "workflow" {
+                errors.push(format!(
+                    "crate `{}` must not depend on `{}`: workflow drives the agent",
+                    pkg.name, dep.name
                 ));
             }
             if PURE_DATA_CRATES.contains(&pkg.name.as_str())

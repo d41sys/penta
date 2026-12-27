@@ -1,7 +1,7 @@
 apiVersion: penta/v1
 id: qemu
 name: qemu
-version: 9.2.0
+version: 7.2.0
 summary: QEMU user-mode isolated cross-architecture binary emulator for ARM, MIPS, and RISC-V security QA.
 suite: client-binary
 license: GPL-2.0-only
@@ -29,7 +29,8 @@ runtime:
   network: none
   filesystem: workspace_ro
   container:
-    image: ghcr.io/penta-plugins/qemu@sha256:dc7ad8f26fe03ea52f4c5434a3219035fb796925b4d6e0cb2e9de694118244fc
+    # Third-party image (multiarch/qemu-user-static 7.2.0-1, amd64 only); digest is the manifest of the latest tag.
+    image: docker.io/multiarch/qemu-user-static@sha256:fe60359c92e86a43cc87b3d906006245f77bfc0565676b80004cc666e4feb9f0
     entrypoint: ["qemu-aarch64-static"]
 
 actions:

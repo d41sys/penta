@@ -9,8 +9,33 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::scope::PolicyDecision;
+use crate::scope::{PolicyDecision, unembed_ipv4};
 use crate::shell_ast::{evaluate_shell_command, parse_shell_commands};
+
+/// Scores from which a command is `medium`, `high` and `critical` risk. From [`HIGH_RISK_SCORE`]
+/// the operator is asked, whatever a saved rule or grant says.
+const MEDIUM_RISK_SCORE: u8 = 25;
+const HIGH_RISK_SCORE: u8 = 55;
+const CRITICAL_RISK_SCORE: u8 = 80;
+
+/// What the risk of `command` alone calls for: a saved `Allow` never weighs less than this.
+#[must_use]
+pub fn command_risk_decision(command: &str) -> PolicyDecision {
+    let risk = score_command_risk(command);
+    let reason = || {
+        format!(
+            "{} risk ({}/100): {}",
+            risk.tier,
+            risk.score,
+            risk.reasons.join("; ")
+        )
+    };
+    match risk.recommended_decision.as_str() {
+        "allow" => PolicyDecision::Allow,
+        "deny" => PolicyDecision::Deny { reason: reason() },
+        _ => PolicyDecision::RequireApproval { reason: reason() },
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RiskAssessment {
@@ -82,11 +107,11 @@ pub fn score_command_risk(command: &str) -> RiskAssessment {
     }
 
     let final_score = u8::try_from(score.min(100)).unwrap_or(100);
-    let tier = if final_score >= 80 {
+    let tier = if final_score >= CRITICAL_RISK_SCORE {
         "critical"
-    } else if final_score >= 55 {
+    } else if final_score >= HIGH_RISK_SCORE {
         "high"
-    } else if final_score >= 25 {
+    } else if final_score >= MEDIUM_RISK_SCORE {
         "medium"
     } else {
         "low"
@@ -96,7 +121,7 @@ pub fn score_command_risk(command: &str) -> RiskAssessment {
     let recommended_decision = match ast_decision {
         PolicyDecision::Deny { .. } => "deny",
         PolicyDecision::RequireApproval { .. } => "ask",
-        PolicyDecision::Allow if final_score >= 55 => "ask",
+        PolicyDecision::Allow if final_score >= HIGH_RISK_SCORE => "ask",
         PolicyDecision::Allow => "allow",
     }
     .to_string();
@@ -198,9 +223,13 @@ pub fn evaluate_asset_intercept_rules(
     resolved_ip: Option<IpAddr>,
 ) -> Option<(AssetInterceptAction, String)> {
     let norm_host = normalize_host_or_ip(host);
-    let parsed_host_ip = resolved_ip
+    // Address rules apply to the address as spelled and to the IPv4 one it stands for.
+    let target_ips = resolved_ip
         .or_else(|| norm_host.parse::<IpAddr>().ok())
-        .map(canonicalize_ip);
+        .map(|ip| [ip, unembed_ipv4(ip)]);
+    let is_target = |rule_ip: IpAddr| {
+        target_ips.is_some_and(|ips| ips.map(unembed_ipv4).contains(&unembed_ipv4(rule_ip)))
+    };
 
     let mut matched: Option<(AssetInterceptAction, String)> = None;
     for rule in rules {
@@ -218,12 +247,8 @@ pub fn evaluate_asset_intercept_rules(
                     false
                 } else if norm_host == norm_pat {
                     true
-                } else if let (Some(target_ip), Ok(rule_ip)) =
-                    (parsed_host_ip, norm_pat.parse::<IpAddr>())
-                {
-                    target_ip == canonicalize_ip(rule_ip)
                 } else {
-                    false
+                    norm_pat.parse().is_ok_and(is_target)
                 }
             }
             AssetMatchKind::DomainSuffix => {
@@ -236,12 +261,11 @@ pub fn evaluate_asset_intercept_rules(
             }
             AssetMatchKind::Ip => {
                 let ip_pat = pat.trim_start_matches('[').trim_end_matches(']');
-                match (parsed_host_ip, ip_pat.parse::<IpAddr>()) {
-                    (Some(target_ip), Ok(rule_ip)) => target_ip == canonicalize_ip(rule_ip),
-                    _ => false,
-                }
+                ip_pat.parse().is_ok_and(is_target)
             }
-            AssetMatchKind::Cidr => parsed_host_ip.is_some_and(|ip| ip_in_cidr(ip, &pat)),
+            AssetMatchKind::Cidr => {
+                target_ips.is_some_and(|ips| ips.iter().any(|&ip| ip_in_cidr(ip, &pat)))
+            }
         };
         if is_match {
             let rank = action_rank(rule.action);
@@ -251,6 +275,26 @@ pub fn evaluate_asset_intercept_rules(
         }
     }
     matched
+}
+
+/// [`evaluate_asset_intercept_rules`] as an egress gate: `Block` and `Ask` both refuse.
+///
+/// # Errors
+/// The reason, naming the rule that refused.
+pub fn check_asset_intercept_rules(
+    rules: &[AssetInterceptRule],
+    host: &str,
+    resolved_ip: Option<IpAddr>,
+) -> Result<(), String> {
+    match evaluate_asset_intercept_rules(rules, host, resolved_ip) {
+        Some((AssetInterceptAction::Block, name)) => {
+            Err(format!("blocked by asset intercept rule '{name}'"))
+        }
+        Some((AssetInterceptAction::Ask, name)) => Err(format!(
+            "approval required by asset intercept rule '{name}' (fail-closed)"
+        )),
+        Some((AssetInterceptAction::Allow, _)) | None => Ok(()),
+    }
 }
 
 /// Strip optional `:port` (safely handling bracketed `[::1]:8080` and bare IPv6 `fd00::1`),
@@ -271,13 +315,6 @@ fn normalize_host_or_ip(raw: &str) -> String {
         trimmed
     };
     without_port.trim_end_matches('.').to_ascii_lowercase()
-}
-
-fn canonicalize_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
-        IpAddr::V4(v4) => IpAddr::V4(v4),
-    }
 }
 
 fn action_rank(a: AssetInterceptAction) -> u8 {

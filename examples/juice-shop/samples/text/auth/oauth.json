@@ -1,0 +1,23 @@
+{
+  "response_type": "code",
+  "redirect_uri": "http://callback.citruscart.example/cb",
+  "registered_redirect_uris": [
+    "https://*.citruscart.example/cb"
+  ],
+  "code_challenge": "lab-challenge",
+  "code_challenge_method": "plain",
+  "state": "state-1",
+  "prior_states": [
+    "state-1"
+  ],
+  "nonce": null,
+  "prior_nonces": [],
+  "scopes": [
+    "openid",
+    "profile"
+  ],
+  "jwt_alg": "none",
+  "jwt_token": null,
+  "jwt_hmac_key_bytes": null,
+  "jwt_key_hint": null
+}

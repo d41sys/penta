@@ -343,7 +343,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                 label: cx.text("settings.agents.new_agent_placement"),
                 help: cx.text("settings.agents.where_newly_opened_agent_pane"),
             },
-            &AgentPlacement::ALL.map(|p| (p, p.label())),
+            &AgentPlacement::ALL.map(|p| (p, super::word(cx, p.label()))),
             c.placement,
             |s: &mut App, _, v| s.scope.agent_wb.settings.chat.placement = v,
         ),
@@ -687,16 +687,21 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
         Group::new(cx.text("settings.agents.custom_agents"), custom_rows),
         Group::new(cx.text("settings.agents.mcp_servers"), mcp_rows),
         Group::new(
+            cx.text("settings.local.title"),
+            super::local_only::rows(app, cx),
+        ),
+        Group::new(
             cx.text("settings.agents.credentials"),
             vec![workspace_page::vault_row(app, cx)],
         ),
-        Group::new(
-            cx.text("settings.agents.safety"),
-            vec![
+        Group::new(cx.text("settings.agents.safety"), {
+            let mut rows = vec![
                 workspace_page::noise_row(app, cx, size),
                 workspace_page::approval_rules_row(app, cx),
-            ],
-        ),
+            ];
+            rows.extend(super::trust::rows(app, cx));
+            rows
+        }),
     ]
 }
 

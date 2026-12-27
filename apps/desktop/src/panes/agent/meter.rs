@@ -25,6 +25,8 @@ pub struct Meter {
     pub limit: u64,
     /// The share of `used` by what holds it; the parts add up to it.
     pub parts: Vec<(&'static str, u64)>,
+    /// The workspace's data stays local, which the composer says.
+    pub local_only: bool,
     generation: u64,
 }
 
@@ -37,13 +39,29 @@ pub struct Target {
     pub effort: Option<ReasoningEffort>,
 }
 
+/// The catalog key of a part's name.
+pub fn part_key(name: &str) -> &'static str {
+    match name {
+        "Instructions" => "agent.meter.instructions",
+        "Tool definitions" => "agent.meter.tools",
+        "Conversation" => "agent.meter.conversation",
+        "Attachments" => "agent.meter.attachments",
+        _ => "agent.meter.overhead",
+    }
+}
+
 /// Counts the request `plan` would send to `target`.
 pub fn count(host: &Host, plan: &RunPlan, target: &Target) -> Meter {
     let goal_mode = plan.goal.is_some() && plan.setup.mode.acts();
     let config = run_config(host, "meter".to_string(), goal_mode);
     let options = plan.options(&host.workspace_dir);
-    let RequestPreview { messages, tools } =
-        preview_request(&config, &plan.objective, &host.store, &options);
+    let RequestPreview { messages, tools } = preview_request(
+        &config,
+        &plan.objective,
+        &host.store,
+        &options,
+        Some(&host.vault),
+    );
     let weigh = |messages: &[AgentMessage], tools: &[agent::ToolSchema]| {
         estimate_request_tokens(&request_body(
             target.kind,
@@ -101,6 +119,7 @@ pub fn count(host: &Host, plan: &RunPlan, target: &Target) -> Meter {
             limits.tokens
         },
         parts,
+        local_only: host.store.local_only().on,
         generation: 0,
     }
 }

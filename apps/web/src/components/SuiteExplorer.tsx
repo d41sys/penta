@@ -98,7 +98,7 @@ const SUITES: SuiteData[] = [
   {
     id: "frontier",
     label: "AI Red Teaming",
-    count: "4 integrated tools",
+    count: "3 integrated tools",
     summary:
       "Probe LLM prompts, multi-turn agent loops, and MCP tool integrations while keeping evaluation runs reproducible and documented.",
     standards: "OWASP LLM Top 10, Agentic Top 10, ATLAS",
@@ -106,7 +106,6 @@ const SUITES: SuiteData[] = [
     command: "penta mcp --workspace ./audit",
     items: [
       { name: "garak", detail: "Test LLM jailbreaks and leaks" },
-      { name: "pyrit", detail: "Run multi-turn AI red-team probes" },
       { name: "promptfoo", detail: "Benchmark prompt security regressions" },
       { name: "inspect-ai", detail: "Review structured model eval runs" },
     ],

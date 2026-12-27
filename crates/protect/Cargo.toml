@@ -12,6 +12,7 @@ os-keychain = ["dep:keyring"]
 
 [dependencies]
 aes-gcm.workspace = true
+aho-corasick.workspace = true
 base64.workspace = true
 blake3.workspace = true
 ed25519-dalek.workspace = true
@@ -19,6 +20,9 @@ hex.workspace = true
 keyring = { workspace = true, optional = true }
 domain = { path = "../domain" }
 policy = { path = "../policy" }
+png.workspace = true
+zune-core.workspace = true
+zune-jpeg.workspace = true
 rand.workspace = true
 scrypt = { version = "0.12", default-features = false }
 rcgen.workspace = true
@@ -36,8 +40,13 @@ zeroize.workspace = true
 libc = "0.2"
 
 [dev-dependencies]
+rusqlite.workspace = true
+flate2.workspace = true
+pdf-extract.workspace = true
+proptest.workspace = true
 tokio.workspace = true
 x509-parser.workspace = true
+os = { path = "../os", features = ["test-home"] }
 
 [lints]
 workspace = true

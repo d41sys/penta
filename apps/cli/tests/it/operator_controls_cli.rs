@@ -12,7 +12,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -38,7 +38,7 @@ fn unique_temp_dir(label: &str) -> PathBuf {
 }
 
 fn run_penta(args: &[&str], envs: &[(&str, &str)]) -> Result<Output, Box<dyn std::error::Error>> {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cli"));
+    let mut cmd = crate::cli();
     cmd.args(args);
     for (k, v) in envs {
         cmd.env(k, v);
@@ -62,7 +62,7 @@ async fn run_penta_async(
     args: &[&str],
     envs: &[(&str, &str)],
 ) -> Result<Output, Box<dyn std::error::Error>> {
-    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_cli"));
+    let mut cmd = tokio::process::Command::from(crate::cli());
     cmd.args(args);
     for (k, v) in envs {
         cmd.env(k, v);

@@ -9,5 +9,5 @@ pub mod paths;
 pub mod platform;
 
 pub use ipc::{IpcEndpoint, MAX_UNIX_SUN_PATH_BYTES, daemon_endpoint, sanitize_pipe_segment};
-pub use paths::AppDirs;
+pub use paths::{AppDirs, penta_home};
 pub use platform::{HostOs, OsCapabilities, current_os, current_os_capabilities};

@@ -1,0 +1,117 @@
+[
+  {
+    "uuid": "okta-1",
+    "published": "2026-03-02T08:00:00Z",
+    "eventType": "user.session.start",
+    "displayMessage": "User login",
+    "actor": {
+      "alternateId": "mira@citruscart.example"
+    },
+    "client": {
+      "ipAddress": "192.0.2.10",
+      "geographicalContext": {
+        "country": "NL"
+      }
+    },
+    "outcome": {
+      "result": "SUCCESS"
+    },
+    "target": [
+      {
+        "alternateId": "mira@citruscart.example"
+      }
+    ]
+  },
+  {
+    "uuid": "okta-2",
+    "published": "2026-03-02T08:40:00Z",
+    "eventType": "user.session.start",
+    "displayMessage": "Invalid password",
+    "actor": {
+      "alternateId": "mira@citruscart.example"
+    },
+    "client": {
+      "ipAddress": "198.51.100.23",
+      "geographicalContext": {
+        "country": "BR"
+      }
+    },
+    "outcome": {
+      "result": "FAILURE"
+    },
+    "target": [
+      {
+        "alternateId": "mira@citruscart.example"
+      }
+    ]
+  },
+  {
+    "uuid": "okta-3",
+    "published": "2026-03-02T08:42:00Z",
+    "eventType": "user.mfa.factor.deactivate",
+    "displayMessage": "Factor removed",
+    "actor": {
+      "alternateId": "mira@citruscart.example"
+    },
+    "client": {
+      "ipAddress": "198.51.100.23",
+      "geographicalContext": {
+        "country": "BR"
+      }
+    },
+    "outcome": {
+      "result": "SUCCESS"
+    },
+    "target": [
+      {
+        "alternateId": "mira@citruscart.example"
+      }
+    ]
+  },
+  {
+    "uuid": "okta-4",
+    "published": "2026-03-02T08:44:00Z",
+    "eventType": "user.session.start",
+    "displayMessage": "User login",
+    "actor": {
+      "alternateId": "mira@citruscart.example"
+    },
+    "client": {
+      "ipAddress": "198.51.100.23",
+      "geographicalContext": {
+        "country": "BR"
+      }
+    },
+    "outcome": {
+      "result": "SUCCESS"
+    },
+    "target": [
+      {
+        "alternateId": "mira@citruscart.example"
+      }
+    ]
+  },
+  {
+    "uuid": "okta-5",
+    "published": "2026-03-02T08:46:00Z",
+    "eventType": "system.api_token.create",
+    "displayMessage": "API token created",
+    "actor": {
+      "alternateId": "mira@citruscart.example"
+    },
+    "client": {
+      "ipAddress": "198.51.100.23",
+      "geographicalContext": {
+        "country": "BR"
+      }
+    },
+    "outcome": {
+      "result": "SUCCESS"
+    },
+    "target": [
+      {
+        "alternateId": "mira@citruscart.example"
+      }
+    ]
+  }
+]

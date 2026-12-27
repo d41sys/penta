@@ -126,6 +126,20 @@ fn pane_icons(
     out
 }
 
+/// The catalog key of a tab colour's name. [`TabColor::label`] is what is saved.
+fn color_key(color: TabColor) -> &'static str {
+    match color {
+        TabColor::Grey => "shell.topbar.gray",
+        TabColor::Red => "shell.topbar.red",
+        TabColor::Orange => "shell.topbar.orange",
+        TabColor::Yellow => "shell.topbar.yellow",
+        TabColor::Green => "shell.topbar.green",
+        TabColor::Blue => "shell.topbar.blue",
+        TabColor::Purple => "shell.topbar.purple",
+        TabColor::Pink => "shell.topbar.pink",
+    }
+}
+
 /// The tab's context menu: its colour, its group, and closing.
 fn tab_menu(app: &App, at: usize) -> Vec<MenuOption<App>> {
     let Some(tab) = app.shell.tabs.get(at) else {
@@ -136,7 +150,7 @@ fn tab_menu(app: &App, at: usize) -> Vec<MenuOption<App>> {
     let colors = TabColor::ALL
         .into_iter()
         .map(|c| {
-            MenuOption::new(c.label())
+            MenuOption::new(app.text(color_key(c)))
                 .checked(tab.color == c)
                 .on_press(move |s: &mut App, _| {
                     s.shell.set_tab_color(id, c);
@@ -384,8 +398,7 @@ fn group_box(
     let line = el()
         .key(format!("{key}:line"))
         .absolute()
-        .fill(group.color.ink(t))
-        .radius(1.0);
+        .fill(group.color.ink(t));
     let (b, line) = if side {
         (
             col().w_full().gap(space::XXS),
@@ -499,14 +512,23 @@ fn group_chip(
             });
     }
     let count = app.shell.group_len(gid);
-    let state = if group.collapsed { "folded" } else { "open" };
+    let spoken = if group.collapsed {
+        "shell.topbar.group_folded"
+    } else {
+        "shell.topbar.group_open"
+    };
     let mut chip = row()
         .key(key.as_str())
         .role(Role::Button)
-        .label(format!(
-            "{}, {state}, {}",
-            group.name,
-            ui::count_label(count, "tab", "tabs")
+        .label(cx.format(
+            spoken,
+            &[
+                ("name", &group.name),
+                (
+                    "tabs",
+                    &cx.plural("shell.palette.tab_count", count as f64, &[]),
+                ),
+            ],
         ))
         .expanded(!group.collapsed)
         .focusable()
@@ -560,7 +582,7 @@ fn group_chip(
                 .min_w(GROUP_BADGE_H)
                 .shrink(0.0)
                 .pad_xy(space::XS, 0.0)
-                .radius(GROUP_BADGE_H / 2.0)
+                .radius(tk.radius.tag)
                 .fill(ui::color::well(t))
                 .align(Align::Center)
                 .justify(Justify::Center)
@@ -824,6 +846,9 @@ fn proxy_items(app: &App) -> Vec<MenuOption<App>> {
     ]
 }
 
+/// The narrowest window the list of tabs is offered in.
+const TAB_LIST_W: f32 = 600.0;
+
 /// The tab strip with its group chips, and + right after the last tab.
 fn tab_strip(app: &App, cx: &Cx) -> El<App> {
     let _t = cx.theme();
@@ -869,6 +894,9 @@ fn tab_strip(app: &App, cx: &Cx) -> El<App> {
             None,
         ),
     );
+    let (view, content) = app.shell.tab_strip;
+    // Under the smallest width the top bar has no room for one more button.
+    let list = (content > view + 0.5 && cx.size().0 >= TAB_LIST_W).then(|| tab_list(app, cx));
     row()
         .key("shell-strip")
         .min_w(0.0)
@@ -877,7 +905,41 @@ fn tab_strip(app: &App, cx: &Cx) -> El<App> {
         .gap(space::XXS)
         .align(Align::Center)
         .child(scroller)
+        .children(list)
         .child(add)
+}
+
+/// Every tab by name, for when some are scrolled out of the strip.
+fn tab_list(app: &App, cx: &Cx) -> El<App> {
+    let label = cx.text("shell.topbar.all_tabs");
+    let items = app
+        .shell
+        .tabs
+        .iter()
+        .enumerate()
+        .map(|(at, tab)| {
+            MenuOption::new(tab.title_in(app))
+                .checked(at == app.shell.active)
+                .on_press(move |s: &mut App, act| s.select_tab(act, at))
+        })
+        .collect();
+    ui::dropdown(
+        cx,
+        "shell-tab-list",
+        label,
+        tool(
+            cx,
+            "shell-tab-list",
+            label,
+            weft::Builtin::ChevronDown.icon(),
+            None,
+        ),
+        app.shell.tab_list.is_open(),
+    )
+    .items(items)
+    .bind(&app.shell.tab_list, |s: &mut App| &mut s.shell.tab_list)
+    .placement(Side::Bottom, Cross::End)
+    .build(cx)
 }
 
 fn tools(app: &App, cx: &Cx) -> El<App> {
@@ -1003,6 +1065,7 @@ pub fn top_bar(app: &App, cx: &Cx) -> El<App> {
     let tk = Tokens::of(t);
     let inset = cx.titlebar_inset().leading.max(80.0);
     let (lights_x, lights_y) = (LIGHTS_X, lights_top());
+    app.shell.chrome.dark.set(cx.is_dark());
     let mut left = row()
         .key("shell-left")
         .h_full()

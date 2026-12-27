@@ -6,9 +6,10 @@ use std::collections::BTreeMap;
 
 use domain::{StoreError, WorkspaceStore, normalize_cve_id, parse_epss_feed, parse_kev_catalog};
 use policy::ScopePolicy;
+use proxy::Upstream;
 use thiserror::Error;
 
-use crate::verifier::{PocRequest, VerifyError, send_limited};
+use crate::verifier::{PocRequest, SendVia, VerifyError, send_limited};
 
 /// CISA's Known Exploited Vulnerabilities catalog.
 pub const KEV_FEED_URL: &str =
@@ -44,11 +45,7 @@ pub struct RefreshReport {
     pub entries: usize,
 }
 
-async fn fetch(
-    policy: &ScopePolicy,
-    url: &str,
-    proxy_url: Option<&str>,
-) -> Result<String, RefreshError> {
+async fn fetch(policy: &ScopePolicy, url: &str, via: SendVia<'_>) -> Result<String, RefreshError> {
     let obs = send_limited(
         policy,
         &PocRequest {
@@ -57,7 +54,7 @@ async fn fetch(
             headers: BTreeMap::new(),
             body: None,
         },
-        proxy_url,
+        via,
         MAX_FEED_BYTES,
     )
     .await?;
@@ -75,7 +72,9 @@ pub async fn refresh_kev(
     proxy_url: Option<&str>,
     now_ms: i64,
 ) -> Result<RefreshReport, RefreshError> {
-    let body = fetch(policy, feed_url, proxy_url).await?;
+    let upstream = Upstream::load(store).map_err(VerifyError::PolicyDenied)?;
+    let via = proxy_url.map_or(SendVia::Direct(&upstream), SendVia::Proxy);
+    let body = fetch(policy, feed_url, via).await?;
     let entries = parse_kev_catalog(&body).map_err(|e| RefreshError::Parse(e.to_string()))?;
     if entries.is_empty() {
         return Err(RefreshError::EmptyKev);
@@ -99,10 +98,12 @@ pub async fn refresh_epss(
         .iter()
         .map(|id| normalize_cve_id(id).map_err(|_| RefreshError::BadCveId(id.clone())))
         .collect::<Result<Vec<_>, _>>()?;
+    let upstream = Upstream::load(store).map_err(VerifyError::PolicyDenied)?;
+    let via = proxy_url.map_or(SendVia::Direct(&upstream), SendVia::Proxy);
     let mut all = Vec::new();
     for batch in ids.chunks(EPSS_BATCH) {
         let url = format!("{feed_url}?cve={}", batch.join(","));
-        let body = fetch(policy, &url, proxy_url).await?;
+        let body = fetch(policy, &url, via).await?;
         all.extend(parse_epss_feed(&body).map_err(|e| RefreshError::Parse(e.to_string()))?);
     }
     store.upsert_epss_scores(&all, now_ms)?;

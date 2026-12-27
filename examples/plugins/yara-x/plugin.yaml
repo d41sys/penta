@@ -30,13 +30,11 @@ runtime:
     entrypoint: yr
     artifacts:
       darwin-arm64:
-        url: https://github.com/VirusTotal/yara-x/releases/download/v0.12.0/yara-x-v0.12.0-aarch64-apple-darwin.tar.gz
-        # Pin verified upstream SHA-256 before enabling remote download
-        sha256: "000000000000000000000000000000000000000000000000000000000000000a"
+        url: https://github.com/VirusTotal/yara-x/releases/download/v0.12.0/yara-x-v0.12.0-aarch64-apple-darwin.gzip
+        sha256: "9b849c6e9d2a26f5d9672b7c9ac08b7edf637eb04afdabacddf449bd9628fbce"
       linux-amd64:
-        url: https://github.com/VirusTotal/yara-x/releases/download/v0.12.0/yara-x-v0.12.0-x86_64-unknown-linux-gnu.tar.gz
-        # Pin verified upstream SHA-256 before enabling remote download
-        sha256: "000000000000000000000000000000000000000000000000000000000000000b"
+        url: https://github.com/VirusTotal/yara-x/releases/download/v0.12.0/yara-x-v0.12.0-x86_64-unknown-linux-gnu.gzip
+        sha256: "4bd1231913b15877b50980e825917c5b736ace85c0c3d5087a0c8d7bd5f4e6cb"
 
 actions:
   - name: scan_artifact

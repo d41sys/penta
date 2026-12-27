@@ -89,12 +89,11 @@ const EXCHANGES: [Exchange; 6] = [
 /// A fresh folder named `acme-shop` (the workspace name the title bar shows) under the test's
 /// temp dir, holding [`EXCHANGES`] the way the proxy records them.
 pub fn seed(test: &str) -> PathBuf {
-    let folder = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("penta-weft-{test}"))
-        .join("acme-shop");
-    if folder.exists() {
-        std::fs::remove_dir_all(&folder).unwrap();
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("penta-weft-{test}"));
+    if root.exists() {
+        std::fs::remove_dir_all(&root).unwrap();
     }
+    let folder = root.join("acme-shop");
     let data = folder.join(".penta").join("workspace");
     let layout = init_workspace(&data, "acme-shop", &[]).unwrap();
     // A small arm64 Mach-O for Reverse Engineering to open from the workspace folder.
@@ -106,6 +105,8 @@ pub fn seed(test: &str) -> PathBuf {
     .unwrap();
     let store = WorkspaceStore::open(&layout.db_file).unwrap();
     let blobs = BlobStore::open(&layout.blobs_dir).unwrap();
+    // The scripts and the lint walk every pane, so none is left out of the lists.
+    store.set_kv("weft_profile", "all", T0).unwrap();
     for (i, ex) in EXCHANGES.iter().enumerate() {
         let mut request_headers = HeaderList::new();
         request_headers.push("Host", ex.host.trim_end_matches(":443"));
@@ -154,9 +155,40 @@ pub fn seed(test: &str) -> PathBuf {
 pub fn app(folder: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_penta"));
     cmd.env("PENTA_WEFT_WORKSPACE", folder);
+    // The app keeps settings, shell hooks, history and the proxy CA under `HOME` and `PENTA_HOME`:
+    // give each test its own home beside its workspace, so none touches the developer's.
+    let home = folder.parent().unwrap().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    share_trust(&home.join(".penta"));
+    cmd.env("PENTA_HOME", home.join(".penta"));
+    cmd.env("HOME", home);
     // Which tools the Tools pane lists as installed: a fixed table, not this machine's PATH.
     cmd.env("PENTA_TOOLS_ON_PATH", "httpx,nmap,lldb,sample,log");
     cmd
+}
+
+/// What the test saved in the workspace was recorded under the test process's own home: give
+/// the app's home the same record, or it opens the fixture as one from another machine.
+fn share_trust(home: &Path) {
+    let own = os::penta_home();
+    let Some(seeded) = own.and_then(|dir| read_json(&dir.join("trust.json"))) else {
+        return;
+    };
+    let target = home.join("trust.json");
+    let mut merged = read_json(&target).unwrap_or_else(|| serde_json::json!({}));
+    if let Some(added) = seeded["workspaces"].as_object() {
+        for (db, grants) in added {
+            for (id, digest) in grants.as_object().into_iter().flatten() {
+                merged["workspaces"][db][id] = digest.clone();
+            }
+        }
+    }
+    std::fs::create_dir_all(home).unwrap();
+    std::fs::write(target, merged.to_string()).unwrap();
+}
+
+fn read_json(path: &Path) -> Option<serde_json::Value> {
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
 /// [`seed`] plus 42 exchanges (#7-#48) with every look History has: each method, the status

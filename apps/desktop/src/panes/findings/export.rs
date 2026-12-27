@@ -1,19 +1,16 @@
 //! Export: the report in the chosen format with its secrets redacted, rendered into a preview
 //! to copy or save under the workspace's reports.
 
-use weft::kit::{CodeEditor, MenuOption, Tone};
+use weft::kit::{CodeEditor, Tone};
 use weft::{Act, Builtin, Cx, El, col};
 
-use super::model::{ExportFormat, FindingsTab};
+use super::host::asset_dir;
+use super::model::{ExportFormat, FindingsTab, ReportContent};
 use super::{OpenMenu, Panel};
 use crate::App;
 use crate::host::now_ms;
-use ui::{self, Item, Kind, Size, Tokens, space, text as role, text_w};
-
-fn button_w(t: &weft::Theme, label: &str) -> f32 {
-    let tk = Tokens::of(t);
-    text_w(tk.text.label.size, label) + 2.0 * space::MD + space::XS
-}
+use domain::ReportFormat;
+use ui::{self, Tokens, space, text as role};
 
 fn generate_export(app: &mut App, format: ExportFormat) {
     let Some(host) = app.host.clone() else {
@@ -25,7 +22,10 @@ fn generate_export(app: &mut App, format: ExportFormat) {
         move |app, _, result| {
             let result = result.map_err(|e| e.to_string());
             if let Err(e) = app.findings.finish_export(seq, result) {
-                app.toast(Tone::Danger, format!("Export failed: {e}"));
+                app.toast(
+                    Tone::Danger,
+                    app.format("findings.export.failed", &[("error", &e)]),
+                );
             }
         },
     );
@@ -43,8 +43,22 @@ fn copy_export(app: &mut App, act: &mut Act) {
     let Some(preview) = app.findings.current_export() else {
         return;
     };
-    act.copy(preview.content.clone());
-    let msg = format!("Copied redacted export ({} bytes).", preview.content.len());
+    let (copied, pictures) = match &preview.content {
+        ReportContent::Linked(report) if report.format() == ReportFormat::Html => {
+            (report.inline(), 0)
+        }
+        ReportContent::Linked(report) => {
+            let name = std::path::Path::new(app.findings.export_filename.trim());
+            (report.linked(&asset_dir(name)), report.screenshot_count())
+        }
+        ReportContent::Text(_) | ReportContent::Pdf(_) => (preview.content.readable(), 0),
+    };
+    let msg = if pictures > 0 {
+        app.text("findings.export.copied_linked")
+    } else {
+        app.format("findings.export.copied", &[("bytes", &copied.len())])
+    };
+    act.copy(copied);
     app.toast(Tone::Success, msg);
 }
 
@@ -54,7 +68,7 @@ fn save_export_file(app: &mut App) {
         return;
     };
     if app.findings.current_export().is_none() {
-        app.toast(Tone::Warning, "Generate an export preview first.");
+        app.toast(Tone::Warning, app.text("findings.export.preview_first"));
         return;
     }
     let file_name = app.findings.export_filename.trim().to_string();
@@ -66,7 +80,10 @@ fn save_export_file(app: &mut App) {
                 app.findings.overwrite = Some(file_name);
                 app.findings.panel = Some(Panel::Overwrite);
             }
-            Err(e) => app.toast(Tone::Danger, format!("Save report failed: {e}")),
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format("findings.export.save_failed", &[("error", &e)]),
+            ),
         },
     );
 }
@@ -77,7 +94,7 @@ fn write_report(app: &mut App, file_name: String) {
         return;
     };
     let Some(preview) = app.findings.current_export() else {
-        app.toast(Tone::Warning, "Generate an export preview first.");
+        app.toast(Tone::Warning, app.text("findings.export.preview_first"));
         return;
     };
     let content = preview.content.clone();
@@ -86,9 +103,15 @@ fn write_report(app: &mut App, file_name: String) {
         |app, _, result| match result {
             Ok(path) => {
                 app.findings.last_saved_path = Some(path.clone());
-                app.toast(Tone::Success, format!("Saved redacted report to {path}"));
+                app.toast(
+                    Tone::Success,
+                    app.format("findings.export.saved", &[("path", &path)]),
+                );
             }
-            Err(e) => app.toast(Tone::Danger, format!("Save report failed: {e}")),
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format("findings.export.save_failed", &[("error", &e)]),
+            ),
         },
     );
 }
@@ -102,25 +125,60 @@ fn close_overwrite(app: &mut App) {
 pub(super) fn overwrite_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
     let t = cx.theme();
     let name = app.findings.overwrite.clone().unwrap_or_default();
-    ui::dialog("findings-overwrite-dialog", "Replace this report?")
-        .field(role::body(
-            t,
-            format!(
-                "A report named {name} is already saved in this workspace. Saving replaces it."
-            ),
-        ))
-        .danger(true)
-        .primary("Replace", |app: &mut App, _| {
-            if let Some(name) = app.findings.overwrite.take() {
-                write_report(app, name);
-            }
-            close_overwrite(app);
-        })
-        .on_dismiss(|app: &mut App, _| close_overwrite(app))
-        .build(cx)
+    ui::dialog(
+        "findings-overwrite-dialog",
+        cx.text("findings.export.replace_title"),
+    )
+    .field(role::body(
+        t,
+        cx.format("findings.export.replace_help", &[("name", &name)]),
+    ))
+    .danger(true)
+    .primary(cx.text("findings.export.replace"), |app: &mut App, _| {
+        if let Some(name) = app.findings.overwrite.take() {
+            write_report(app, name);
+        }
+        close_overwrite(app);
+    })
+    .on_dismiss(|app: &mut App, _| close_overwrite(app))
+    .build(cx)
 }
 
-pub(super) fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
+/// The header's tools of Export: Render, Copy and Save to reports.
+pub(super) fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
+    let f = &app.findings;
+    ui::header_tools("findings-export-bar")
+        .tool(
+            "findings-export-render",
+            if f.export_busy {
+                cx.text("findings.export.rendering_short")
+            } else {
+                cx.text("findings.export.render")
+            },
+            Builtin::Refresh,
+            f.export_busy,
+            |app: &mut App, _| {
+                let fmt = app.findings.export_format;
+                generate_export(app, fmt);
+            },
+        )
+        .tool(
+            "findings-export-copy",
+            cx.text("ui.copy"),
+            Builtin::Copy,
+            f.current_export().is_none(),
+            copy_export,
+        )
+        .primary(
+            "findings-export-save",
+            cx.text("findings.export.save_to_reports"),
+            None,
+            f.current_export().is_none() || f.export_filename.trim().is_empty(),
+            |app: &mut App, _| save_export_file(app),
+        )
+}
+
+pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let f = &app.findings;
@@ -129,117 +187,105 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         .iter()
         .position(|&x| x == f.export_format)
         .unwrap_or(0);
-    let fmt_select = ui::select("findings-export-format", "Export format")
-        .options(ExportFormat::ALL.map(ExportFormat::label))
-        .selected(Some(fmt_idx))
-        .open(f.open_menu == Some(OpenMenu::ExportFormat))
-        .on_open(|app: &mut App, open| {
-            app.findings.open_menu = open.then_some(OpenMenu::ExportFormat);
-        })
-        .on_choose(|app: &mut App, i| {
-            if let Some(&fmt) = ExportFormat::ALL.get(i) {
-                generate_export(app, fmt);
-            }
-        })
-        .build(cx);
-    let fmt_w = ExportFormat::ALL
-        .iter()
-        .map(|f| text_w(tk.text.label.size, f.label()))
-        .fold(0.0, f32::max)
-        + 2.0 * space::MD
-        + tk.icon
-        + space::SM;
-    let file_w: f32 = match size {
-        Size::Compact => 184.0,
-        Size::Regular => 240.0,
-        Size::Wide => 320.0,
-    };
-    let file_w = file_w
-        .min(
-            width
-                - 2.0 * tk.inset
-                - fmt_w
-                - button_w(t, "Save to reports")
-                - tk.control_h
-                - 4.0 * tk.gap,
-        )
-        .max(96.0);
+    let fmt_select = ui::select(
+        "findings-export-format",
+        cx.text("findings.export.format_label"),
+    )
+    .options(ExportFormat::ALL.map(|format| format.title(cx.strings())))
+    .selected(Some(fmt_idx))
+    .open(f.open_menu == Some(OpenMenu::ExportFormat))
+    .on_open(|app: &mut App, open| {
+        app.findings.open_menu = open.then_some(OpenMenu::ExportFormat);
+    })
+    .on_choose(|app: &mut App, i| {
+        if let Some(&fmt) = ExportFormat::ALL.get(i) {
+            generate_export(app, fmt);
+        }
+    })
+    .build(cx);
     let file_field = ui::field(
         cx,
         "findings-export-filename",
-        "Report file name",
+        cx.text("findings.export.name_label"),
         f.export_filename.clone(),
     )
     .placeholder("penta-findings.html")
     .on_change(|app: &mut App, _, v| app.findings.export_filename = v)
     .build(cx)
-    .w(file_w);
-    let render = |app: &mut App| {
-        let fmt = app.findings.export_format;
-        generate_export(app, fmt);
-    };
-    let render_btn = ui::button(
+    .w_full();
+    let inner = (width.min(ui::form::COLUMN_W) - 2.0 * tk.inset - 2.0 * space::LG).max(0.0);
+    let grid = ui::form::grid(
         cx,
-        "findings-export-render",
-        if f.export_busy {
-            "Rendering…"
-        } else {
-            "Render"
-        },
-        Kind::Quiet,
-    )
-    .disabled(f.export_busy)
-    .on_press(move |app: &mut App, _| render(app))
-    .build(cx);
-    let copy_btn = ui::button(cx, "findings-export-copy", "Copy", Kind::Quiet)
-        .icon(Builtin::Copy)
-        .disabled(f.current_export().is_none())
-        .on_press(copy_export)
-        .build(cx);
-    let save_btn = ui::button(cx, "findings-export-save", "Save to reports", Kind::Primary)
-        .disabled(f.current_export().is_none() || f.export_filename.trim().is_empty())
-        .on_press(|app: &mut App, _| save_export_file(app))
-        .build(cx);
-    let controls_bar = ui::toolbar("findings-export-bar", width)
-        .start(Item::new(fmt_select, fmt_w))
-        .start(Item::new(file_field, file_w))
-        .end(
-            Item::new(render_btn, button_w(t, "Rendering…")).fold(
-                2,
-                MenuOption::new("Render")
-                    .disabled(f.export_busy)
-                    .on_press(move |app: &mut App, _| render(app)),
+        inner,
+        vec![
+            (
+                ui::form::Width::Medium,
+                ui::form::field(
+                    cx,
+                    "findings-export-format-field",
+                    cx.text("findings.export.format"),
+                    fmt_select,
+                ),
             ),
-        )
-        .end(
-            Item::new(copy_btn, button_w(t, "Copy") + tk.icon + space::XS).fold(
-                1,
-                MenuOption::new("Copy")
-                    .disabled(f.current_export().is_none())
-                    .on_press(copy_export),
+            (
+                ui::form::Width::Medium,
+                ui::form::field(
+                    cx,
+                    "findings-export-name-field",
+                    cx.text("findings.export.file_name"),
+                    file_field,
+                ),
             ),
-        )
-        .end(Item::new(save_btn, button_w(t, "Save to reports")))
-        .build(app, cx);
+        ],
+    );
+    let form = ui::form::group(
+        cx,
+        "findings-export-form",
+        cx.text("findings.export.report"),
+        Some(ui::info(
+            cx,
+            "findings-export-notice",
+            cx.text("findings.export.notice"),
+        )),
+        [grid],
+    );
 
     let mut actions: Vec<El<App>> = Vec::new();
     if let Some(path) = &f.last_saved_path {
+        let name = std::path::Path::new(path)
+            .file_name()
+            .map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
         actions.push(
-            role::data_muted(t, path.clone())
-                .tooltip(format!("Saved to {path}"))
+            role::data_muted(t, name)
+                .key("findings-export-saved")
+                .tooltip(cx.format("findings.export.saved_to", &[("path", path)]))
                 .min_w(0.0),
         );
     }
+    let count_of = |key: &str, n: usize| cx.plural(key, n as f64, &[("count", &n)]);
     let (count, status) = match f.current_export() {
         Some(p) => (
-            Some(format!(
-                "{}, {} bytes",
-                ui::count_label(p.findings_count, "finding", "findings"),
-                p.content.len()
-            )),
+            Some(match &p.content {
+                ReportContent::Linked(report) if report.screenshot_count() > 0 => format!(
+                    "{}, {}",
+                    count_of("findings.count.findings", p.findings_count),
+                    count_of("findings.count.screenshots", report.screenshot_count()),
+                ),
+                ReportContent::Linked(_) | ReportContent::Text(_) | ReportContent::Pdf(_) => cx
+                    .format(
+                        "findings.export.count_and_bytes",
+                        &[
+                            (
+                                "findings",
+                                &count_of("findings.count.findings", p.findings_count),
+                            ),
+                            ("bytes", &p.content.len()),
+                        ],
+                    ),
+            }),
             (p.secrets_redacted > 0).then(|| {
                 (
-                    ui::count_label(p.secrets_redacted, "secret redacted", "secrets redacted"),
+                    count_of("findings.count.secrets", p.secrets_redacted),
                     Tone::Warning,
                 )
             }),
@@ -249,23 +295,19 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
     let strip = ui::part::title_strip(
         t,
         "findings-export-strip",
-        Some("Redacted preview"),
+        Some(cx.text("findings.export.preview")),
         count.as_deref(),
         status,
         actions,
     );
 
-    let notice = ui::strip(cx, "findings-export-notice").child(
-        role::label(t, "Secrets are redacted before anything is shown or saved")
-            .color(t.colors.text_muted),
-    );
     let part = ui::part("findings-export-preview-part").bar(strip);
     let part = match f.current_export() {
         Some(preview) => {
             let editor = CodeEditor::new(
                 "findings-export-preview",
-                "Redacted export preview",
-                preview.content.clone(),
+                cx.text("findings.export.preview_label"),
+                preview.content.readable(),
             )
             .language(preview.format.code_language())
             .read_only(true);
@@ -274,13 +316,13 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         None if f.export_busy => part.well(ui::loading_state(
             cx,
             "findings-export-rendering",
-            "Rendering the report…",
+            cx.text("findings.export.rendering"),
         )),
         None => part.well(ui::empty_state(
             cx,
             "findings-export-empty",
-            "No preview yet",
-            Some("Render shows the secret-redacted report in the chosen format."),
+            cx.text("findings.export.no_preview"),
+            Some(cx.text("findings.export.no_preview_help")),
             None,
         )),
     }
@@ -289,7 +331,12 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         .w_full()
         .grow(1.0)
         .h(0.0)
-        .child(controls_bar)
-        .child(notice)
+        .child(
+            col()
+                .w_full()
+                .shrink(0.0)
+                .pad_xy(tk.inset, tk.block)
+                .child(ui::form::column("findings-export-column", form)),
+        )
         .child(part.w_full().grow(1.0).h(0.0))
 }

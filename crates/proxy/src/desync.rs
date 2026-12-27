@@ -21,12 +21,14 @@ use url::Url;
 
 use crate::api_audit::ApiAuditSeverity;
 use crate::api_scan::{EndpointFinding, persist_endpoint_finding};
+use crate::group_send::{NO_VAULT, holds_handle};
 use crate::intruder::{AttackContext, AttackControl};
 use crate::raw_http::{
     RawConn, RawReadError, RawResponse, RawTarget, host_header, record_exchange,
 };
 use crate::replay::{ReplayError, ReplayRequest};
 use crate::suite::ToolSource;
+use crate::upstream::Upstream;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -105,6 +107,8 @@ pub struct DesyncReport {
     pub requests_sent: usize,
     pub findings: usize,
     pub skipped: usize,
+    /// Why the scan ended early: a request was sent that History could not record.
+    pub error: Option<String>,
 }
 
 /// Probe every distinct origin+path in `requests` for request smuggling. Each probe is an
@@ -116,6 +120,7 @@ pub async fn run_desync_scan(
     control: &AttackControl,
     mut on_event: impl FnMut(DesyncEvent),
 ) -> DesyncReport {
+    let _work = policy::stop::begin(policy::stop::WorkKind::Scan);
     let mut seen = std::collections::BTreeSet::new();
     let items: Vec<&ReplayRequest> = requests
         .iter()
@@ -131,6 +136,13 @@ pub async fn run_desync_scan(
         })
         .collect();
     let mut report = DesyncReport::default();
+    let upstream = match Upstream::load(ctx.store) {
+        Ok(upstream) => upstream,
+        Err(e) => {
+            report.error = Some(ReplayError::Upstream(e).to_string());
+            return report;
+        }
+    };
     let total = items.len();
     for (index, base) in items.into_iter().enumerate() {
         if !control.proceed().await {
@@ -143,10 +155,13 @@ pub async fn run_desync_scan(
         });
         let mut prober = Prober {
             ctx,
+            upstream: &upstream,
+            control,
             base,
             timeout: Duration::from_millis(options.timeout_ms.max(1_000)),
             sent: 0,
             traffic_ids: Vec::new(),
+            halted: None,
         };
         match prober.probe_all(options, control).await {
             Ok(found) => {
@@ -158,6 +173,7 @@ pub async fn run_desync_scan(
                     });
                 }
             }
+            Err(_) if prober.halted.is_some() => {}
             Err(reason) => {
                 report.skipped += 1;
                 on_event(DesyncEvent::Skipped {
@@ -171,16 +187,24 @@ pub async fn run_desync_scan(
         on_event(DesyncEvent::Progress {
             requests_sent: report.requests_sent,
         });
+        if prober.halted.is_some() {
+            report.error = prober.halted;
+            break;
+        }
     }
     report
 }
 
 struct Prober<'a, 'b> {
     ctx: AttackContext<'a>,
+    upstream: &'b Upstream,
+    control: &'b AttackControl,
     base: &'b ReplayRequest,
     timeout: Duration,
     sent: usize,
     traffic_ids: Vec<i64>,
+    /// Why an exchange that was sent is missing from History; nothing more is sent after it.
+    halted: Option<String>,
 }
 
 /// How one raw exchange ended.
@@ -196,9 +220,19 @@ impl Prober<'_, '_> {
         options: DesyncOptions,
         control: &AttackControl,
     ) -> Result<Vec<(DesyncKind, String)>, String> {
-        let target = RawTarget::resolve(&self.base.url, self.ctx.policy, ActionRisk::Active)
-            .await
-            .map_err(|e| e.to_string())?;
+        // Probes are written from these headers, and nothing here fills a handle in.
+        if holds_handle(&self.base.url, &self.base.headers, &self.base.body) {
+            return Err(ReplayError::Vault(NO_VAULT.to_string()).to_string());
+        }
+        let target = RawTarget::resolve(
+            &self.base.url,
+            self.ctx.policy,
+            self.upstream,
+            None,
+            ActionRisk::Active,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
         let baseline = self.baseline(&target).await?;
         let mut found = Vec::new();
         if options.probe_cl_te
@@ -296,15 +330,28 @@ impl Prober<'_, '_> {
         );
         attack.extend_from_slice(&normal);
         for _ in 0..2 {
-            self.ctx.pacer.acquire(&target.host).await;
+            if self.halted.is_some() {
+                return None;
+            }
+            if !self.control.paced(self.ctx.pacer, &target.host).await {
+                return None;
+            }
             let Ok(mut conn) = target.connect().await else {
                 return None;
             };
             self.sent += 2;
             conn.write(&attack).await.ok()?;
-            let first = conn.read_response(self.timeout, false).await.ok()?;
+            let first = self
+                .control
+                .unless_halted(conn.read_response(self.timeout, false))
+                .await?
+                .ok()?;
             self.record(target, "POST", &path, &smuggled, &first, 0);
-            let second = conn.read_response(self.timeout, false).await.ok()?;
+            let second = self
+                .control
+                .unless_halted(conn.read_response(self.timeout, false))
+                .await?
+                .ok()?;
             self.record(target, "GET", &path, "", &second, 0);
             if second.status != canary_resp.status || second.status == normal_resp.status {
                 return None;
@@ -365,7 +412,12 @@ impl Prober<'_, '_> {
 
     /// Send `raw` on a fresh connection and wait for one response.
     async fn exchange(&mut self, target: &RawTarget, raw: &[u8], body_text: &str) -> Probe {
-        self.ctx.pacer.acquire(&target.host).await;
+        if self.halted.is_some() {
+            return Probe::Closed;
+        }
+        if !self.control.paced(self.ctx.pacer, &target.host).await {
+            return Probe::Closed;
+        }
         let Ok(mut conn): Result<RawConn, ReplayError> = target.connect().await else {
             return Probe::Closed;
         };
@@ -375,7 +427,14 @@ impl Prober<'_, '_> {
             return Probe::Closed;
         }
         let (method, path) = request_line(raw);
-        match conn.read_response(self.timeout, false).await {
+        let Some(answer) = self
+            .control
+            .unless_halted(conn.read_response(self.timeout, false))
+            .await
+        else {
+            return Probe::Closed;
+        };
+        match answer {
             Ok(resp) => {
                 let took = started.elapsed();
                 self.record(
@@ -402,6 +461,9 @@ impl Prober<'_, '_> {
         resp: &RawResponse,
         duration_ms: u64,
     ) {
+        self.ctx
+            .pacer
+            .record_status(&target.host, resp.status, resp.headers.get("retry-after"));
         let scheme = if target.https { "https" } else { "http" };
         let req = ReplayRequest {
             method: method.into(),
@@ -409,7 +471,7 @@ impl Prober<'_, '_> {
             headers: HeaderList::new(),
             body: body.as_bytes().to_vec(),
         };
-        if let Ok(id) = record_exchange(
+        let recorded = record_exchange(
             self.ctx.store,
             self.ctx.blobs,
             self.ctx.bus,
@@ -418,8 +480,14 @@ impl Prober<'_, '_> {
             &req,
             resp,
             duration_ms,
-        ) {
-            self.traffic_ids.push(id);
+            String::new(),
+        );
+        match recorded {
+            Ok(id) => self.traffic_ids.push(id),
+            Err(err) => {
+                self.traffic_ids.extend(err.traffic_id());
+                self.halted = Some(err.to_string());
+            }
         }
     }
 

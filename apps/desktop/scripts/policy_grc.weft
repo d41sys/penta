@@ -23,7 +23,7 @@ tick 500
 settle
 expect policy-grc-controls-grid w > 200
 expect policy-grc-control-AC-2 w > 100
-expect policy-grc-count text contains 1014
+expect policy-grc-toolbar-count text contains 1014
 
 # A control's detail: its requirement and its form.
 press policy-grc-control-AC-2
@@ -104,6 +104,9 @@ settle
 expect policy-grc-gaps-grid w > 200
 expect policy-grc-gap-AC-1 w > 100
 expect-missing policy-grc-gap-AC-2
+press policy-grc-gap-filter
+tick 100
+settle
 press policy-grc-gap-kind
 tick 100
 settle
@@ -116,6 +119,9 @@ tick 100
 settle
 press policy-grc-gap-kind:list:0
 tick 300
+settle
+key Escape
+tick 100
 settle
 expect policy-grc-gaps-grid w > 200
 
@@ -151,14 +157,23 @@ press policy-grc-policy-demo
 tick 400
 settle
 expect policy-grc-finding-1 w > 100
-press policy-grc-check-tool:1
+press policy-grc-check-tool
+tick 100
+settle
+press policy-grc-check-tool:menu:1
 tick 200
 settle
 expect policy-grc-ace-demo w > 50
-press policy-grc-check-tool:2
+press policy-grc-check-tool
+tick 100
+settle
+press policy-grc-check-tool:menu:2
 tick 200
 settle
-press policy-grc-check-tool:3
+press policy-grc-check-tool
+tick 100
+settle
+press policy-grc-check-tool:menu:3
 tick 200
 settle
 

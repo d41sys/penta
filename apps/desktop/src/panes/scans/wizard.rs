@@ -7,13 +7,13 @@ use proxy::audit_config::AuditStrategy;
 use proxy::browser::BrowserCrawlConfig;
 use proxy::desync::DesyncOptions;
 use proxy::param_miner::ParamMinerConfig;
-use weft::kit::{Banner, Tone};
+use weft::kit::Tone;
 use weft::{Align, Cx, El, col, row};
 
 use super::model::{
     ApiOptions, CHECK_GROUPS, CrawlLimits, DiscoveryOptions, LIGHT_CHECKS, STRATEGIES, ScanKind,
-    ScanTaskSpec, check_description, check_label, parse_csv_list, parse_extensions,
-    parse_header_lines, parse_lines, parse_seeds, parse_traffic_ids, strategy_help, validate_spec,
+    ScanTaskSpec, check_about_key, check_key, parse_csv_list, parse_extensions, parse_header_lines,
+    parse_lines, parse_seeds, parse_traffic_ids, strategy_help_key, validate_spec,
 };
 use crate::App;
 use ui::{self, FadeScroll, Kind, Size, Tokens, form, space, text as role};
@@ -223,7 +223,7 @@ impl WizardState {
         };
 
         if self.kind.uses_audit(self.api_active_audit) && self.audit_checks.is_empty() {
-            return Err("Select at least one built-in active audit check.".to_string());
+            return Err(crate::i18n::text("scans.error.check"));
         }
         // Empty `checks` in `ActiveAuditConfig` means "run all built-in checks".
         let checks = if self.audit_checks.len() == CheckId::ALL.len() {
@@ -347,19 +347,19 @@ pub enum Preset {
 }
 
 impl Preset {
-    pub const fn label(self) -> &'static str {
+    pub const fn key(self) -> &'static str {
         match self {
-            Preset::Passive => "Passive only",
-            Preset::Light => "Light",
-            Preset::Full => "Full",
+            Preset::Passive => "scans.preset.passive",
+            Preset::Light => "scans.preset.light",
+            Preset::Full => "scans.preset.full",
         }
     }
 
-    const fn help(self) -> &'static str {
+    const fn help_key(self) -> &'static str {
         match self {
-            Preset::Passive => "Crawls and records what it finds. Sends no attack payloads.",
-            Preset::Light => "Quick checks that neither wait on time delays nor call out.",
-            Preset::Full => "Every check at the thorough intensity. Slow and noisy.",
+            Preset::Passive => "scans.preset.passive_help",
+            Preset::Light => "scans.preset.light_help",
+            Preset::Full => "scans.preset.full_help",
         }
     }
 }
@@ -381,6 +381,16 @@ const fn active_kind(kind: ScanKind) -> ScanKind {
         ScanKind::BrowserCrawl => ScanKind::BrowserCrawlAndAudit,
         other => other,
     }
+}
+
+/// What to know before a choice that can do harm.
+fn caution(cx: &Cx, key: &str, words: &str) -> El<App> {
+    let t = cx.theme();
+    role::label(t, words)
+        .key(key)
+        .color(t.colors.warning)
+        .w_full()
+        .max_lines(3)
 }
 
 /// A number field of the Limits section.
@@ -419,10 +429,7 @@ pub fn fill_from_scope(app: &mut App) {
     let Some(host) = app.host.clone() else { return };
     app.spawn(host.scope_seed_urls(), |app, _, urls| {
         if urls.is_empty() {
-            app.toast(
-                Tone::Warning,
-                "Workspace scope has no allowed hosts yet. Add hosts in Settings -> Target.",
-            );
+            app.toast(Tone::Warning, app.text("scans.wizard.no_scope_hosts"));
             return;
         }
         app.scans.wizard.seeds_text = urls.join("\n");
@@ -434,7 +441,11 @@ pub fn fill_from_scope(app: &mut App) {
         }
         app.toast(
             Tone::Success,
-            format!("Loaded {} seed URL(s) from scope.", urls.len()),
+            app.plural(
+                "scans.wizard.loaded_seeds",
+                urls.len() as f64,
+                &[("count", &urls.len())],
+            ),
         );
     });
 }
@@ -445,10 +456,7 @@ fn load_recent_history(app: &mut App) {
         host.recent_in_scope_traffic_ids(10),
         |app, _, result| match result {
             Ok(ids) if ids.is_empty() => {
-                app.toast(
-                    Tone::Warning,
-                    "No in-scope exchanges recorded in History yet.",
-                );
+                app.toast(Tone::Warning, app.text("scans.wizard.no_history"));
             }
             Ok(ids) => {
                 let count = ids.len();
@@ -459,10 +467,13 @@ fn load_recent_history(app: &mut App) {
                     .join(", ");
                 app.toast(
                     Tone::Success,
-                    format!("Selected {count} recent in-scope History exchange(s)."),
+                    app.format("scans.wizard.selected_history", &[("count", &count)]),
                 );
             }
-            Err(err) => app.toast(Tone::Danger, format!("Could not read History: {err}")),
+            Err(err) => app.toast(
+                Tone::Danger,
+                app.format("scans.wizard.history_failed", &[("error", &err)]),
+            ),
         },
     );
 }
@@ -521,13 +532,14 @@ pub fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
                 .pad_xy(tk.inset, 0.0)
                 .child(form::column(
                     "scans-wizard-footer-column",
-                    run_bar(cx, problem.is_some()),
+                    run_bar(cx, problem.as_deref()),
                 )),
         )
 }
 
-/// The run bar: Cancel and Start scan at the end of the column.
-fn run_bar(cx: &Cx, blocked: bool) -> El<App> {
+/// The run bar: why the scan cannot start, then Cancel and Start scan at the end of the column.
+fn run_bar(cx: &Cx, problem: Option<&str>) -> El<App> {
+    let blocked = problem.is_some();
     let tk = Tokens::of(cx.theme());
     row()
         .key("scans-wizard-footer")
@@ -535,15 +547,27 @@ fn run_bar(cx: &Cx, blocked: bool) -> El<App> {
         .h(tk.control_h + 2.0 * space::SM)
         .gap(tk.gap)
         .align(Align::Center)
-        .child(weft::el().grow(1.0))
+        .child(match problem {
+            Some(why) => role::label(cx.theme(), why)
+                .key("scans-wizard-blocked")
+                .color(cx.theme().colors.text_muted)
+                .max_lines(2)
+                .tooltip(why)
+                .w(0.0)
+                .grow(1.0),
+            None => weft::el().grow(1.0),
+        })
         .child(
             ui::button_row("scans-wizard-actions")
-                .button("scans-wizard-cancel", "Cancel", Kind::Ghost, |b| {
-                    b.on_press(|app: &mut App, _| app.scans.wizard_open = false)
-                })
+                .button(
+                    "scans-wizard-cancel",
+                    cx.text("ui.cancel"),
+                    Kind::Ghost,
+                    |b| b.on_press(|app: &mut App, _| app.scans.wizard_open = false),
+                )
                 .button(
                     "scans-wizard-start",
-                    "Start scan",
+                    cx.text("scans.wizard.start"),
                     Kind::Primary,
                     move |b| {
                         b.disabled(blocked)
@@ -562,10 +586,10 @@ fn target_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
         form::inline(
             cx,
             "scans-wizard-kind-row",
-            "Scan type",
-            w.kind.description(),
-            ui::select("scans-wizard-kind", "Scan type")
-                .options(ScanKind::ALL.iter().map(|k| k.label()))
+            cx.text("scans.wizard.scan_type"),
+            cx.text(w.kind.description_key()),
+            ui::select("scans-wizard-kind", cx.text("scans.wizard.scan_type"))
+                .options(ScanKind::ALL.iter().map(|k| cx.text(k.key())))
                 .selected(Some(kind_idx))
                 .open(w.kind_open)
                 .on_open(|app: &mut App, open| app.scans.wizard.kind_open = open)
@@ -580,37 +604,37 @@ fn target_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
             cx,
             "scans-wizard-name-row",
             size,
-            "Name",
-            "Optional. Without one the scan is named by its number.",
-            ui::field(cx, "scans-wizard-name", "Scan name", &w.name)
-                .placeholder("Shop crawl")
-                .on_change(|app: &mut App, _, v| app.scans.wizard.name = v)
-                .build(cx)
-                .w(WIDE_W),
+            cx.text("ui.name"),
+            cx.text("scans.wizard.name_help"),
+            ui::field(
+                cx,
+                "scans-wizard-name",
+                cx.text("scans.wizard.name"),
+                &w.name,
+            )
+            .placeholder(cx.text("scans.wizard.name_hint"))
+            .on_change(|app: &mut App, _, v| app.scans.wizard.name = v)
+            .build(cx)
+            .w(WIDE_W),
         ),
     ];
 
     let (parsed, rejected) = parse_seeds(&w.seeds_text);
-    let mut seed_help = match w.kind {
-        ScanKind::Discovery => "The directories to search, one URL per line.".to_string(),
+    let help = cx.text(match w.kind {
+        ScanKind::Discovery => "scans.wizard.seeds.discovery",
         ScanKind::Audit | ScanKind::Desync | ScanKind::ParamDiscovery => {
-            "One URL per line, or History exchanges below.".to_string()
+            "scans.wizard.seeds.requests"
         }
-        ScanKind::Api => "Optional URLs to add to the definition's endpoints.".to_string(),
-        _ => "Where the crawl starts, one URL per line.".to_string(),
-    };
-    seed_help.push_str(&format!(
-        " {} parsed. Only in-scope hosts are requested.",
-        parsed.len()
-    ));
-    if !rejected.is_empty() {
-        seed_help.push_str(&format!(" Skipped: {}.", rejected.join(", ")));
-    }
+        ScanKind::Api => "scans.wizard.seeds.api",
+        _ => "scans.wizard.seeds.crawl",
+    });
+    let parsed_help = cx.format("scans.wizard.seeds.parsed", &[("count", &parsed.len())]);
+    let seed_help = format!("{help} {parsed_help}");
     rows.push(form::stacked(
         cx,
         "scans-wizard-seeds-row",
         if w.kind == ScanKind::Api {
-            "Extra URLs"
+            cx.text("scans.wizard.extra_urls")
         } else {
             "URLs"
         },
@@ -619,18 +643,32 @@ fn target_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
             .w_full()
             .gap(tk.gap)
             .child(
-                ui::text_area("scans-wizard-seeds", "Target URLs", &w.seeds_text)
-                    .placeholder("https://app.example.test/")
-                    .mono()
-                    .min_height(SEEDS_H)
-                    .on_change(|app: &mut App, _, v| app.scans.wizard.seeds_text = v)
-                    .build(cx),
+                ui::text_area(
+                    "scans-wizard-seeds",
+                    cx.text("scans.wizard.target_urls"),
+                    &w.seeds_text,
+                )
+                .placeholder("https://app.example.test/")
+                .mono()
+                .min_height(SEEDS_H)
+                .on_change(|app: &mut App, _, v| app.scans.wizard.seeds_text = v)
+                .build(cx),
             )
+            .children((!rejected.is_empty()).then(|| {
+                let skipped: Vec<String> = rejected.iter().map(|r| format!("\"{r}\"")).collect();
+                let why = cx.format("scans.wizard.skipped", &[("entries", &skipped.join(", "))]);
+                form::error(t, "scans-wizard-seeds-skipped", &why).w_full()
+            }))
             .child(
                 row().child(
-                    ui::button(cx, "scans-fill-scope", "Fill from scope", Kind::Quiet)
-                        .on_press(|app: &mut App, _| fill_from_scope(app))
-                        .build(cx),
+                    ui::button(
+                        cx,
+                        "scans-fill-scope",
+                        cx.text("scans.wizard.fill_scope"),
+                        Kind::Quiet,
+                    )
+                    .on_press(|app: &mut App, _| fill_from_scope(app))
+                    .build(cx),
                 ),
             ),
     ));
@@ -641,24 +679,29 @@ fn target_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
             cx,
             "scans-wizard-traffic-row",
             size,
-            "History exchanges",
-            format!("Exchange numbers from History to audit. {n} chosen."),
+            cx.text("scans.wizard.history"),
+            cx.format("scans.wizard.history_help", &[("count", &n)]),
             ui::controls(
                 cx,
                 [
                     ui::field(
                         cx,
                         "scans-wizard-traffic-ids",
-                        "History exchange numbers",
+                        cx.text("scans.wizard.history_numbers"),
                         &w.traffic_ids_text,
                     )
                     .placeholder("12, 15, 24")
                     .on_change(|app: &mut App, _, v| app.scans.wizard.traffic_ids_text = v)
                     .build(cx)
                     .w(NUM_W * 1.5),
-                    ui::button(cx, "scans-load-history", "Latest 10", Kind::Quiet)
-                        .on_press(|app: &mut App, _| load_recent_history(app))
-                        .build(cx),
+                    ui::button(
+                        cx,
+                        "scans-load-history",
+                        cx.text("scans.wizard.latest"),
+                        Kind::Quiet,
+                    )
+                    .on_press(|app: &mut App, _| load_recent_history(app))
+                    .build(cx),
                 ],
             ),
         ));
@@ -668,30 +711,39 @@ fn target_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
         rows.push(form::stacked(
             cx,
             "scans-api-spec-row",
-            "API definition",
-            "OpenAPI or Swagger, JSON or YAML, or a GraphQL schema.",
-            ui::text_area("scans-api-spec", "API definition", &w.api_spec_text)
-                .placeholder("openapi: 3.0.0\ninfo:\n  title: API\n  version: '1.0'\npaths: {}")
-                .mono()
-                .min_height(SEEDS_H * 2.0)
-                .on_change(|app: &mut App, _, v| app.scans.wizard.api_spec_text = v)
-                .build(cx),
+            cx.text("scans.wizard.api_definition"),
+            cx.text("scans.wizard.api_definition_help"),
+            ui::text_area(
+                "scans-api-spec",
+                cx.text("scans.wizard.api_definition"),
+                &w.api_spec_text,
+            )
+            .placeholder("openapi: 3.0.0\ninfo:\n  title: API\n  version: '1.0'\npaths: {}")
+            .mono()
+            .min_height(SEEDS_H * 2.0)
+            .on_change(|app: &mut App, _, v| app.scans.wizard.api_spec_text = v)
+            .build(cx),
         ));
         rows.push(form::row(
             cx,
             "scans-api-base-row",
             size,
-            "Base URL",
-            "Empty uses the definition's servers.",
-            ui::field(cx, "scans-api-base", "API base URL", &w.api_base_url)
-                .placeholder("https://api.example.test")
-                .on_change(|app: &mut App, _, v| app.scans.wizard.api_base_url = v)
-                .build(cx)
-                .w(WIDE_W),
+            cx.text("scans.wizard.base_url"),
+            cx.text("scans.wizard.base_url_help"),
+            ui::field(
+                cx,
+                "scans-api-base",
+                cx.text("scans.wizard.api_base_url"),
+                &w.api_base_url,
+            )
+            .placeholder("https://api.example.test")
+            .on_change(|app: &mut App, _, v| app.scans.wizard.api_base_url = v)
+            .build(cx)
+            .w(WIDE_W),
         ));
         let headers = ui::text_area(
             "scans-api-headers",
-            "Extra API headers",
+            cx.text("scans.wizard.api_headers"),
             &w.api_headers_text,
         )
         .placeholder("Authorization: Bearer …")
@@ -704,13 +756,13 @@ fn target_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
                 .w_full()
                 .gap(tk.gap)
                 .child(headers)
-                .child(Banner::callout("scans-api-hdr-err", Tone::Danger, err).build(cx)),
+                .child(form::error(cx.theme(), "scans-api-hdr-err", &err).w_full()),
         };
         rows.push(form::stacked(
             cx,
             "scans-api-headers-row",
-            "Extra headers",
-            "Sent with every request, one Name: value per line.",
+            cx.text("scans.wizard.extra_headers"),
+            cx.text("scans.wizard.extra_headers_help"),
             control,
         ));
     }
@@ -719,7 +771,7 @@ fn target_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
         .key("scans-wizard-target")
         .w_full()
         .gap(tk.gap)
-        .child(ui::text::title(cx.theme(), "Target"))
+        .child(ui::text::title(cx.theme(), cx.text("scans.wizard.target")))
         .children(rows)
 }
 
@@ -732,17 +784,17 @@ fn checks_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
     let presets = w.presets();
     if !presets.is_empty() {
         let chosen = w.preset();
-        let help = chosen.map_or("Your own choice of checks.", Preset::help);
+        let help = cx.text(chosen.map_or("scans.preset.custom_help", Preset::help_key));
         rows.push(form::row(
             cx,
             "scans-wizard-preset-row",
             size,
-            "Profile",
+            cx.text("scans.wizard.profile"),
             help,
             ui::segmented(
                 "scans-wizard-preset",
-                "Scan profile",
-                presets.iter().map(|p| p.label()),
+                cx.text("scans.wizard.scan_profile"),
+                presets.iter().map(|p| cx.text(p.key())),
             )
             .selected(chosen.and_then(|c| presets.iter().position(|p| *p == c)))
             .on_select(|app: &mut App, _, i| {
@@ -758,12 +810,12 @@ fn checks_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
         rows.push(form::inline(
             cx,
             "scans-crawl-robots-row",
-            "Respect robots.txt",
-            "Skip the paths the site asks crawlers to leave alone.",
+            cx.text("scans.wizard.robots"),
+            cx.text("scans.wizard.robots_help"),
             check(
                 cx,
                 "scans-crawl-robots",
-                "Respect robots.txt",
+                cx.text("scans.wizard.robots"),
                 w.crawl_respect_robots,
                 |app, on| app.scans.wizard.crawl_respect_robots = on,
             ),
@@ -774,12 +826,12 @@ fn checks_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
         rows.push(form::inline(
             cx,
             "scans-browser-click-row",
-            "Click elements",
-            "Press buttons and script links, skipping ones labelled as destructive. The browser runs headless through Penta's proxy.",
+            cx.text("scans.wizard.click"),
+            cx.text("scans.wizard.click_help"),
             check(
                 cx,
                 "scans-browser-click",
-                "Click elements",
+                cx.text("scans.wizard.click"),
                 w.browser_click_elements,
                 |app, on| app.scans.wizard.browser_click_elements = on,
             ),
@@ -788,7 +840,7 @@ fn checks_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
             cx,
             "scans-browser-dom-row",
             "DOM XSS",
-            "Report page sources that reach a DOM sink.",
+            cx.text("scans.wizard.dom_help"),
             check(
                 cx,
                 "scans-browser-dom",
@@ -800,31 +852,31 @@ fn checks_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
     }
 
     if w.kind == ScanKind::Api {
-        let mut probes = ui::option_list("scans-api-probes", "API probes")
+        let mut probes = ui::option_list("scans-api-probes", cx.text("scans.wizard.api_probes"))
             .two_columns(two)
             .option(
                 "scans-api-cors",
                 "CORS",
-                "Send a foreign Origin and read what is allowed.",
+                cx.text("scans.wizard.cors_help"),
                 w.api_probe_cors,
             )
             .option(
                 "scans-api-gql",
                 "GraphQL introspection",
-                "Ask the endpoint to describe its schema.",
+                cx.text("scans.wizard.gql_help"),
                 w.api_probe_graphql,
             )
             .option(
                 "scans-api-unsafe",
-                "State-changing methods",
-                "Also send POST, PUT, PATCH and DELETE with sample bodies.",
+                cx.text("scans.wizard.unsafe"),
+                cx.text("scans.wizard.unsafe_help"),
                 w.api_include_unsafe,
             );
         if w.kind.uses_audit(true) {
             probes = probes.option(
                 "scans-api-audit",
-                "Active checks",
-                "Run the checks below on every endpoint.",
+                cx.text("scans.wizard.active_checks"),
+                cx.text("scans.wizard.active_checks_help"),
                 w.api_active_audit,
             );
         }
@@ -842,14 +894,11 @@ fn checks_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
                 .build(cx),
         );
         if w.api_include_unsafe {
-            block = block.child(
-                Banner::callout(
-                    "scans-api-unsafe-warn",
-                    Tone::Warning,
-                    "State-changing endpoints get sample bodies and can change live data.",
-                )
-                .build(cx),
-            );
+            block = block.child(caution(
+                cx,
+                "scans-api-unsafe-warn",
+                cx.text("scans.wizard.unsafe_warning"),
+            ));
         }
         rows.push(block.pad_xy(0.0, tk.block));
     }
@@ -861,23 +910,23 @@ fn checks_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
                 .pad_xy(0.0, tk.block)
                 .gap(tk.gap)
                 .child(
-                    ui::option_list("scans-desync-probes", "Smuggling probes")
+                    ui::option_list("scans-desync-probes", cx.text("scans.wizard.smuggling"))
                         .option(
                             "scans-desync-clte",
                             "CL.TE",
-                            "Front end reads Content-Length, back end Transfer-Encoding.",
+                            cx.text("scans.wizard.clte"),
                             w.desync_cl_te,
                         )
                         .option(
                             "scans-desync-tecl",
                             "TE.CL",
-                            "Front end reads Transfer-Encoding, back end Content-Length.",
+                            cx.text("scans.wizard.tecl"),
                             w.desync_te_cl,
                         )
                         .option(
                             "scans-desync-cl0",
                             "CL.0",
-                            "Back end ignores Content-Length on the body.",
+                            cx.text("scans.wizard.cl0"),
                             w.desync_cl_0,
                         )
                         .on_toggle(|app: &mut App, _, i, on| {
@@ -890,37 +939,34 @@ fn checks_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
                         })
                         .build(cx),
                 )
-                .child(
-                    Banner::callout(
-                        "scans-desync-warn",
-                        Tone::Warning,
-                        "Sends malformed HTTP/1.1 framing. Run it only against systems you may test.",
-                    )
-                    .build(cx),
-                ),
+                .child(caution(
+                    cx,
+                    "scans-desync-warn",
+                    cx.text("scans.wizard.desync_warning"),
+                )),
         );
     }
 
     if w.kind == ScanKind::ParamDiscovery {
         rows.push(
             col().w_full().pad_xy(0.0, tk.block).child(
-                ui::option_list("scans-param-where", "Where to look")
+                ui::option_list("scans-param-where", cx.text("scans.wizard.where"))
                     .option(
                         "scans-param-query",
                         "Query string",
-                        "Names added to the URL.",
+                        cx.text("scans.wizard.query_help"),
                         w.param_query,
                     )
                     .option(
                         "scans-param-headers",
                         "Headers",
-                        "Request headers the server may read.",
+                        cx.text("scans.wizard.headers_help"),
                         w.param_headers,
                     )
                     .option(
                         "scans-param-body",
                         "Body",
-                        "Form and JSON fields.",
+                        cx.text("scans.wizard.body_help"),
                         w.param_body,
                     )
                     .on_toggle(|app: &mut App, _, i, on| {
@@ -937,11 +983,11 @@ fn checks_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
         rows.push(form::stacked(
             cx,
             "scans-param-words-row",
-            "Extra names",
-            "Added to the built-in list, one per line.",
+            cx.text("scans.wizard.extra_names"),
+            cx.text("scans.wizard.extra_names_help"),
             ui::text_area(
                 "scans-param-words",
-                "Extra parameter names",
+                cx.text("scans.wizard.extra_params"),
                 &w.param_extra_words_text,
             )
             .placeholder("debug\nadmin\nredirect_uri")
@@ -955,11 +1001,11 @@ fn checks_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
         rows.push(form::stacked(
             cx,
             "scans-discovery-wordlist-row",
-            "Wordlist",
-            "One name per line. Empty uses Penta's built-in list.",
+            cx.text("scans.wizard.wordlist"),
+            cx.text("scans.wizard.wordlist_help"),
             ui::text_area(
                 "scans-discovery-wordlist",
-                "Discovery wordlist",
+                cx.text("scans.wizard.discovery_wordlist"),
                 &w.discovery_wordlist_text,
             )
             .placeholder("admin\n.env\nbackup.zip")
@@ -972,12 +1018,12 @@ fn checks_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
             cx,
             "scans-discovery-ext-row",
             size,
-            "Extensions",
-            "Tried on every name, separated by commas.",
+            cx.text("scans.wizard.extensions"),
+            cx.text("scans.wizard.extensions_help"),
             ui::field(
                 cx,
                 "scans-discovery-ext",
-                "Extensions",
+                cx.text("scans.wizard.extensions"),
                 &w.discovery_extensions_text,
             )
             .placeholder("php, bak, old, json")
@@ -996,12 +1042,12 @@ fn checks_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
             cx,
             "scans-audit-strategy-row",
             size,
-            "Intensity",
-            strategy_help(w.audit_strategy),
+            cx.text("scans.wizard.intensity"),
+            cx.text(strategy_help_key(w.audit_strategy)),
             ui::segmented(
                 "scans-audit-strategy",
-                "Audit intensity",
-                STRATEGIES.iter().map(|(_, l)| *l),
+                cx.text("scans.wizard.audit_intensity"),
+                STRATEGIES.iter().map(|(_, l)| cx.text(l)),
             )
             .selected(Some(at))
             .on_select(|app: &mut App, _, i| {
@@ -1012,15 +1058,14 @@ fn checks_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
             .build(cx),
         ));
         let mut groups = col().w_full().pad_xy(0.0, tk.block).gap(tk.block);
-        for (title, ids) in CHECK_GROUPS {
-            let slug = title.to_ascii_lowercase().replace(' ', "-");
-            let mut list = ui::option_list(&format!("scans-checks-{slug}"), title)
+        for (slug, title, ids) in CHECK_GROUPS {
+            let mut list = ui::option_list(&format!("scans-checks-{slug}"), cx.text(title))
                 .two_columns(two && ids.len() > 2);
             for id in ids {
                 list = list.option(
                     format!("scans-check-{}", id.slug()),
-                    check_label(*id),
-                    check_description(*id),
+                    cx.text(check_key(*id)),
+                    cx.text(check_about_key(*id)),
                     w.audit_checks.contains(id),
                 );
             }
@@ -1048,23 +1093,21 @@ fn checks_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
         rows.push(groups);
         let oast_help = match (&w.oast_http_base, &w.oast_dns_zone) {
             (Some(http), Some(dns)) => {
-                format!("Collaborator is listening on {http} and answering for {dns}.")
+                cx.format("scans.wizard.oast.both", &[("http", http), ("dns", dns)])
             }
-            (Some(http), None) => format!("Collaborator is listening on {http}."),
-            (None, Some(dns)) => format!("Collaborator is answering for {dns}."),
-            (None, None) => {
-                "Collaborator is stopped. Start it in the Collaborator pane first.".to_string()
-            }
+            (Some(http), None) => cx.format("scans.wizard.oast.http", &[("http", http)]),
+            (None, Some(dns)) => cx.format("scans.wizard.oast.dns", &[("dns", dns)]),
+            (None, None) => cx.text("scans.wizard.oast.off").to_string(),
         };
         rows.push(form::inline(
             cx,
             "scans-wizard-oast-row",
-            "Out-of-band probes",
+            cx.text("scans.wizard.oob"),
             oast_help,
             check(
                 cx,
                 "scans-wizard-oast",
-                "Out-of-band probes",
+                cx.text("scans.wizard.oob"),
                 w.use_oast,
                 |app, on| app.scans.wizard.use_oast = on,
             ),
@@ -1072,17 +1115,20 @@ fn checks_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
     }
 
     if rows.is_empty() {
-        rows.push(row().w_full().pad_xy(0.0, tk.block).child(
-            role::body(t, "This scan type has nothing to choose.").color(t.colors.text_muted),
-        ));
+        rows.push(
+            row()
+                .w_full()
+                .pad_xy(0.0, tk.block)
+                .child(role::body(t, cx.text("scans.wizard.nothing")).color(t.colors.text_muted)),
+        );
     }
     form::section(
         cx,
         "scans-wizard-checks",
-        "What to check",
+        cx.text("scans.wizard.what"),
         w.kind
             .uses_audit(w.api_active_audit)
-            .then_some("Enabled YAML templates in the workspace run alongside these checks."),
+            .then(|| cx.text("scans.wizard.yaml_note")),
         rows,
     )
 }
@@ -1105,22 +1151,22 @@ fn limits_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
     if w.kind.uses_crawl() {
         num(
             "scans-crawl-depth",
-            "Crawl depth",
-            "Links followed from a seed, up to 20.",
+            cx.text("scans.wizard.crawl_depth"),
+            cx.text("scans.wizard.crawl_depth_help"),
             &w.crawl_max_depth,
             |w, v| w.crawl_max_depth = v,
         );
         num(
             "scans-crawl-pages",
-            "Pages",
-            "Pages fetched at most, up to 5,000.",
+            cx.text("scans.wizard.pages"),
+            cx.text("scans.wizard.pages_help"),
             &w.crawl_max_pages,
             |w, v| w.crawl_max_pages = v,
         );
         num(
             "scans-crawl-timeout",
-            "Request timeout",
-            "Milliseconds a page may take.",
+            cx.text("scans.wizard.request_timeout"),
+            cx.text("scans.wizard.request_timeout_help"),
             &w.crawl_timeout_ms,
             |w, v| w.crawl_timeout_ms = v,
         );
@@ -1128,22 +1174,22 @@ fn limits_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
     if w.kind.uses_browser() {
         num(
             "scans-browser-pages",
-            "Pages",
-            "Pages visited at most, up to 1,000.",
+            cx.text("scans.wizard.pages"),
+            cx.text("scans.wizard.browser_pages_help"),
             &w.browser_max_pages,
             |w, v| w.browser_max_pages = v,
         );
         num(
             "scans-browser-depth",
-            "Crawl depth",
-            "Links followed from a seed, up to 10.",
+            cx.text("scans.wizard.crawl_depth"),
+            cx.text("scans.wizard.browser_depth_help"),
             &w.browser_max_depth,
             |w, v| w.browser_max_depth = v,
         );
         num(
             "scans-browser-timeout",
-            "Page timeout",
-            "Milliseconds a page may take to settle.",
+            cx.text("scans.wizard.page_timeout"),
+            cx.text("scans.wizard.page_timeout_help"),
             &w.browser_page_timeout_ms,
             |w, v| w.browser_page_timeout_ms = v,
         );
@@ -1151,22 +1197,22 @@ fn limits_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
     if w.kind == ScanKind::Discovery {
         num(
             "scans-discovery-depth",
-            "Depth",
-            "Directory levels searched below each URL, up to 5.",
+            cx.text("scans.wizard.depth"),
+            cx.text("scans.wizard.depth_help"),
             &w.discovery_max_depth,
             |w, v| w.discovery_max_depth = v,
         );
         num(
             "scans-discovery-maxreq",
-            "Requests",
-            "Requests sent at most.",
+            cx.text("scans.wizard.requests"),
+            cx.text("scans.wizard.requests_help"),
             &w.discovery_max_requests,
             |w, v| w.discovery_max_requests = v,
         );
         num(
             "scans-discovery-conc",
-            "Concurrency",
-            "Requests in flight at once, up to 32.",
+            cx.text("scans.wizard.concurrency"),
+            cx.text("scans.wizard.concurrency_help"),
             &w.discovery_concurrency,
             |w, v| w.discovery_concurrency = v,
         );
@@ -1174,8 +1220,8 @@ fn limits_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
     if w.kind == ScanKind::Desync {
         num(
             "scans-desync-timeout",
-            "Probe timeout",
-            "Milliseconds a probe waits, at least 1,000.",
+            cx.text("scans.wizard.probe_timeout"),
+            cx.text("scans.wizard.probe_timeout_help"),
             &w.desync_timeout_ms,
             |w, v| w.desync_timeout_ms = v,
         );
@@ -1183,15 +1229,15 @@ fn limits_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
     if w.kind == ScanKind::ParamDiscovery {
         num(
             "scans-param-batch",
-            "Batch size",
-            "Names guessed in one request, 1 to 128.",
+            cx.text("scans.wizard.batch"),
+            cx.text("scans.wizard.batch_help"),
             &w.param_batch_size,
             |w, v| w.param_batch_size = v,
         );
         num(
             "scans-param-maxreq",
-            "Requests",
-            "Requests sent at most.",
+            cx.text("scans.wizard.requests"),
+            cx.text("scans.wizard.requests_help"),
             &w.param_max_requests,
             |w, v| w.param_max_requests = v,
         );
@@ -1199,15 +1245,15 @@ fn limits_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
     if w.kind.uses_audit(w.api_active_audit) {
         num(
             "scans-audit-maxreq",
-            "Audit requests",
-            "Attack requests sent at most, up to 50,000.",
+            cx.text("scans.wizard.audit_requests"),
+            cx.text("scans.wizard.audit_requests_help"),
             &w.audit_max_requests,
             |w, v| w.audit_max_requests = v,
         );
         num(
             "scans-audit-delay",
-            "Time delay",
-            "Seconds a time-based payload sleeps, 2 to 20.",
+            cx.text("scans.wizard.time_delay"),
+            cx.text("scans.wizard.time_delay_help"),
             &w.audit_time_delay_secs,
             |w, v| w.audit_time_delay_secs = v,
         );
@@ -1215,12 +1261,12 @@ fn limits_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
             cx,
             "scans-audit-headers-row",
             size,
-            "Headers to test",
-            "Request headers that get payloads too, separated by commas.",
+            cx.text("scans.wizard.test_headers"),
+            cx.text("scans.wizard.test_headers_help"),
             ui::field(
                 cx,
                 "scans-audit-headers",
-                "Headers to test",
+                cx.text("scans.wizard.test_headers"),
                 &w.audit_headers_text,
             )
             .placeholder("User-Agent, Referer")
@@ -1232,8 +1278,8 @@ fn limits_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
     form::section(
         cx,
         "scans-wizard-limits",
-        "Limits",
-        Some("The workspace's noise profile paces every request on top of these."),
+        cx.text("scans.wizard.limits"),
+        Some(cx.text("scans.wizard.limits_note")),
         rows,
     )
 }
@@ -1247,21 +1293,24 @@ fn review_section(cx: &Cx, w: &WizardState, size: Size, problem: Option<&str>) -
             cx,
             "scans-review-kind",
             size,
-            "Scan type",
+            cx.text("scans.wizard.scan_type"),
             "",
-            role::body(t, w.kind.label()),
+            role::body(t, cx.text(w.kind.key())),
         ),
         form::row(
             cx,
             "scans-review-targets",
             size,
-            "Targets",
+            cx.text("scans.wizard.targets"),
             "",
             role::body(
                 t,
                 match parse_traffic_ids(&w.traffic_ids_text).len() {
-                    0 => format!("{} URLs", seeds.len()),
-                    n => format!("{} URLs and {n} History exchanges", seeds.len()),
+                    0 => cx.format("scans.wizard.review.urls", &[("urls", &seeds.len())]),
+                    n => cx.format(
+                        "scans.wizard.review.urls_history",
+                        &[("urls", &seeds.len()), ("exchanges", &n)],
+                    ),
                 },
             ),
         ),
@@ -1271,29 +1320,44 @@ fn review_section(cx: &Cx, w: &WizardState, size: Size, problem: Option<&str>) -
             cx,
             "scans-review-checks",
             size,
-            "Checks",
+            cx.text("scans.wizard.checks"),
             "",
             role::body(
                 t,
-                format!(
-                    "{} of {} at {}",
-                    w.audit_checks.len(),
-                    CheckId::ALL.len(),
-                    STRATEGIES
-                        .iter()
-                        .find(|(s, _)| *s == w.audit_strategy)
-                        .map_or("Balanced", |(_, l)| *l)
-                        .to_ascii_lowercase()
+                cx.format(
+                    "scans.wizard.review.checks",
+                    &[
+                        ("chosen", &w.audit_checks.len()),
+                        ("total", &CheckId::ALL.len()),
+                        (
+                            "strategy",
+                            &cx.text(
+                                STRATEGIES
+                                    .iter()
+                                    .find(|(s, _)| *s == w.audit_strategy)
+                                    .map_or("scans.strategy.balanced", |(_, l)| *l),
+                            ),
+                        ),
+                    ],
                 ),
             ),
         ));
     }
     if let Some(err) = problem {
-        rows.push(col().w_full().pad_xy(0.0, tk.block).child(
-            Banner::callout("scans-wizard-problem", Tone::Warning, err.to_string()).build(cx),
-        ));
+        rows.push(
+            col()
+                .w_full()
+                .pad_xy(0.0, tk.block)
+                .child(form::error(cx.theme(), "scans-wizard-problem", err).w_full()),
+        );
     }
-    form::section(cx, "scans-wizard-review", "Review", None, rows)
+    form::section(
+        cx,
+        "scans-wizard-review",
+        cx.text("scans.wizard.review"),
+        None,
+        rows,
+    )
 }
 
 /// The width of a field that takes a sentence (a name, a URL, a list).

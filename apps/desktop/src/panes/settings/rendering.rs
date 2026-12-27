@@ -304,7 +304,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                 label: cx.text("settings.rendering.frame_rate_limit"),
                 help: cx.text("settings.rendering.cap_rendered_frames_per_second"),
             },
-            &FrameRateCap::ALL.map(|c| (c, c.label())),
+            &FrameRateCap::ALL.map(|c| (c, super::word(cx, c.label()))),
             p.frame_rate_cap,
             |s: &mut App, _, v| s.scope.rendering.prefs.frame_rate_cap = v,
         ),
@@ -415,7 +415,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                 label: cx.text("settings.rendering.cursor_shape"),
                 help: cx.text("settings.rendering.default_cursor_geometry_in_terminal"),
             },
-            &CursorShape::ALL.map(|c| (c, c.label())),
+            &CursorShape::ALL.map(|c| (c, super::word(cx, c.label()))),
             p.cursor_shape,
             |s: &mut App, _, v| s.scope.rendering.prefs.cursor_shape = v,
         ),
@@ -479,7 +479,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                 label: cx.text("settings.rendering.emulate_media_feature"),
                 help: cx.text("settings.rendering.override_color_scheme_or_reduced"),
             },
-            &MediaEmulation::ALL.map(|m| (m, m.label())),
+            &MediaEmulation::ALL.map(|m| (m, super::word(cx, m.label()))),
             p.emulate_media,
             |s: &mut App, _, v| s.scope.rendering.prefs.emulate_media = v,
         ),
@@ -512,14 +512,15 @@ pub(super) fn dirty(app: &App) -> bool {
 }
 
 /// Puts the draft back at the defaults; Save keeps them.
-pub(super) fn reset_button(app: &App, cx: &Cx) -> El<App> {
-    ui::button(
-        cx,
-        "settings-rendering-reset",
-        cx.text("settings.rendering.reset_rendering"),
-        Kind::Quiet,
-    )
-    .disabled(app.scope.rendering.prefs == RenderingPrefs::default())
-    .on_press(|s: &mut App, _| s.scope.rendering.prefs = RenderingPrefs::default())
-    .build(cx)
+pub(super) fn reset_button(app: &App, cx: &Cx) -> Option<El<App>> {
+    (app.scope.rendering.prefs != RenderingPrefs::default()).then(|| {
+        ui::button(
+            cx,
+            "settings-rendering-reset",
+            cx.text("settings.rendering.reset_rendering"),
+            Kind::Quiet,
+        )
+        .on_press(|s: &mut App, _| s.scope.rendering.prefs = RenderingPrefs::default())
+        .build(cx)
+    })
 }

@@ -7,7 +7,10 @@ pub mod block;
 pub mod capability;
 pub mod ui;
 
-pub use block::{BlockCategory, BlockDescriptor, HostCommand, HostEvent, LensFrame, RequestOrigin};
+pub use block::{
+    BlockCategory, BlockDescriptor, HostCommand, HostEvent, LensFrame, RequestOrigin,
+    StoppedProcess,
+};
 pub use capability::{PluginCapability, capability_diff};
 pub use ui::{
     DEFAULT_FRAME_CREDITS, MAX_UI_DEPTH, MAX_UI_NODES, MAX_UI_STATE_BYTES, UiAction, UiEvent,

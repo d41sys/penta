@@ -6,6 +6,9 @@
 ## What It Does
 `terraform-sec` runs static Terraform HCL auditing inside an isolated, zero-network Tier-2 OCI container (`--network=none`, `--read-only`, `--cap-drop=ALL`) to detect over-privileged cloud IAM policies, public storage buckets, unencrypted data stores, permissive security groups, and missing audit logs across AWS, Azure, and GCP modules. Emits OASIS SARIF 2.1.0 and structured JSON for Penta Findings ingestion. Mapped to **CIS Cloud Foundations Benchmarks**, **NIST SP 800-207 (ZTA)**, and **SOC 2**.
 
+## Image Provenance
+The container image is Aqua Security's own, `aquasec/tfsec` tag `v1.28.1`, pinned by the digest of its multi-arch index. Aqua has folded tfsec into Trivy; the image still pulls and runs. Review the pin before bumping it.
+
 ## When to Use
 - Reviewing Terraform infrastructure repositories during `cloud-k8s-iac` assessments before provisioning cloud resources.
 - Generating offline SARIF 2.1.0 evidence for continuous control-drift snapshots and compliance scorecards.

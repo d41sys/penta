@@ -13,7 +13,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
@@ -37,9 +37,7 @@ fn unique_temp_dir(label: &str) -> PathBuf {
 }
 
 fn run_penta(args: &[&str]) -> Result<Output, Box<dyn std::error::Error>> {
-    let out = Command::new(env!("CARGO_BIN_EXE_cli"))
-        .args(args)
-        .output()?;
+    let out = crate::cli().args(args).output()?;
     Ok(out)
 }
 
@@ -47,10 +45,7 @@ fn run_penta_with_path(
     args: &[&str],
     path_env: &OsStr,
 ) -> Result<Output, Box<dyn std::error::Error>> {
-    let out = Command::new(env!("CARGO_BIN_EXE_cli"))
-        .args(args)
-        .env("PATH", path_env)
-        .output()?;
+    let out = crate::cli().args(args).env("PATH", path_env).output()?;
     Ok(out)
 }
 

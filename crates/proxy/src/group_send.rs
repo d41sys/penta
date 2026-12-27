@@ -11,15 +11,18 @@ use policy::{ActionRisk, PolicyDecision, ScopePolicy};
 use serde::{Deserialize, Serialize};
 use url::{Origin, Url};
 
-use crate::egress::{HookHttpRequest, validate_request_target_path};
+use crate::egress::{
+    HookHttpRequest, evaluate_typed_url, typed_request_target, validate_request_target_path,
+};
 use crate::race::run_last_byte_race;
-use crate::raw_http::{RawConn, RawReadError, RawTarget, record_exchange, serialize_request};
+use crate::raw_http::{RawConn, RawTarget, record_exchange, serialize_request};
 use crate::replay::{
     FollowRules, HttpVersion, MAX_REDIRECT_HOPS, NextHop, RedirectChain, RedirectMode,
-    RedirectStop, ReplayInput, ReplayOptions, ReplayRequest, ReplayResponse, asks_to_close,
-    follow_redirects_from, is_redirect_status, next_hop, replay_following_redirects,
-    replay_with_options,
+    RedirectStop, ReplayError, ReplayInput, ReplayOptions, ReplayRequest, ReplayResponse,
+    asks_to_close, follow_redirects_from, is_redirect_status, next_hop, replay_following_redirects,
+    replay_with_options, vault_refusal,
 };
+use crate::upstream::Upstream;
 
 /// How a group's requests go out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,21 +135,20 @@ impl GroupSendOutcome {
 /// How long one response of a group may take.
 const GROUP_RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Why a handle is not sent when there is nothing to fill it in with.
+pub(crate) const NO_VAULT: &str =
+    "this request holds a {{vault:…}} handle and this send has no vault to fill it in";
+
 /// Whether `text` holds a `{{vault:…}}` placeholder.
-#[must_use]
-pub fn text_has_vault_placeholders(text: &str) -> bool {
+fn text_has_vault_placeholders(text: &str) -> bool {
     !protect::extract_vault_handles(text).is_empty()
 }
 
-/// Whether the request's URL, headers or body hold a `{{vault:…}}` placeholder.
-#[must_use]
-pub fn has_vault_placeholders(req: &ReplayRequest) -> bool {
-    text_has_vault_placeholders(&req.url)
-        || req
-            .headers
-            .iter()
-            .any(|(_, v)| text_has_vault_placeholders(v))
-        || text_has_vault_placeholders(&String::from_utf8_lossy(&req.body))
+/// Whether a URL, headers or body hold a `{{vault:…}}` placeholder.
+pub(crate) fn holds_handle(url: &str, headers: &HeaderList, body: &[u8]) -> bool {
+    text_has_vault_placeholders(url)
+        || headers.iter().any(|(_, v)| text_has_vault_placeholders(v))
+        || text_has_vault_placeholders(&String::from_utf8_lossy(body))
 }
 
 fn risk_of(req: &ReplayRequest) -> ActionRisk {
@@ -168,9 +170,16 @@ pub async fn send_group(
     store: &WorkspaceStore,
     options: ReplayOptions<'_>,
 ) -> Vec<GroupSendOutcome> {
+    // A group is Repeater tabs: each goes out as typed, on any of the three ways.
+    let options = ReplayOptions {
+        typed_target: true,
+        ..options
+    };
     if mode != GroupSendMode::SingleConnection
         && options.vault_broker.is_some()
-        && requests.iter().any(|r| has_vault_placeholders(&r.request))
+        && requests
+            .iter()
+            .any(|r| holds_handle(&r.request.url, &r.request.headers, &r.request.body))
     {
         // Each of these sends is redacted with its own secrets only, so a secret echoed in
         // another request's response would be recorded.
@@ -224,7 +233,7 @@ pub async fn send_group(
                 store,
                 options.blobs,
                 options.bus,
-                options.routing,
+                options.upstream,
                 GROUP_RESPONSE_TIMEOUT,
             )
             .await
@@ -240,8 +249,8 @@ pub async fn send_group(
             raced.sort_by_key(|o| o.index);
             let mut out = Vec::with_capacity(raced.len());
             for o in raced {
-                let (Some(req), Some(status_code), Some(traffic_id)) =
-                    (requests.get(o.index), o.status_code, o.traffic_id)
+                let (Some(req), Some(status_code), Some(traffic_id), None) =
+                    (requests.get(o.index), o.status_code, o.traffic_id, &o.error)
                 else {
                     out.push(GroupSendOutcome::failed(
                         o.index,
@@ -258,6 +267,7 @@ pub async fn send_group(
                     duration_ms: o.response_ms,
                     http_version: HttpVersion::Http11,
                     connection_reused: false,
+                    withheld: None,
                 };
                 out.push(
                     follow_raced(o.index, req, first, policy, store, &options)
@@ -341,23 +351,23 @@ async fn exchange(
         .await
     {
         Ok(resp) => resp,
-        Err(e) => {
-            let why = match e {
-                RawReadError::Timeout => "the response timed out".to_string(),
-                RawReadError::Closed => {
-                    "the server closed the connection before a complete response".to_string()
-                }
-                RawReadError::Invalid(why) => format!("invalid response: {why}"),
-            };
-            return (Err(why), ConnAfter::Closed { sent: true });
-        }
+        Err(e) => return (Err(e.to_string()), ConnAfter::Closed { sent: true }),
     };
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let mut withheld = String::new();
     for redactor in redactors {
-        crate::redact_response_with_vault(redactor, &mut resp.headers, &mut resp.body);
+        if let Some(reason) =
+            crate::redact_response_with_vault(redactor, &mut resp.headers, &mut resp.body)
+        {
+            withheld = reason;
+        }
     }
     if let Some(pipeline) = options.pipeline {
-        pipeline.record_egress_status(&target.host_port, resp.status);
+        pipeline.record_egress_status(
+            &target.host_port,
+            resp.status,
+            resp.headers.get("retry-after"),
+        );
     }
     // A body cut at the cap leaves its rest in the stream: anything read after it, a
     // response or a redirect's `Location`, would be made of those bytes.
@@ -375,6 +385,7 @@ async fn exchange(
         &p.record,
         &resp,
         duration_ms,
+        withheld,
     )
     .map(|traffic_id| {
         (
@@ -438,16 +449,15 @@ async fn single_connection(
     } else {
         ActionRisk::Passive
     };
-    let target = match RawTarget::resolve(&first.url, policy, risk).await {
-        Ok(t) => t.routed(options.routing),
-        Err(e) => return all_failed(e.to_string()),
+    let upstream = match Upstream::given_or_saved(options.upstream, store) {
+        Ok(upstream) => upstream,
+        Err(e) => return all_failed(ReplayError::Upstream(e).to_string()),
     };
-    if let Some(pipeline) = options.pipeline
-        && let Err(reason) =
-            pipeline.check_asset_intercept(&target.host_port, Some(target.addr.ip()))
-    {
-        return all_failed(reason);
-    }
+    let target =
+        match RawTarget::resolve(&first.url, policy, &upstream, options.pipeline, risk).await {
+            Ok(target) => target,
+            Err(e) => return all_failed(e.to_string()),
+        };
     // One lease for the connection's life, as a single send holds one for its request.
     let _lease = match options.pipeline {
         Some(pipeline) => match pipeline.acquire_lease(&target.host_port, options.actor_label) {
@@ -625,10 +635,7 @@ fn prepare(
 ) -> Result<Prepared, String> {
     let url = Url::parse(&req.url).map_err(|e| format!("'{}' is not a URL: {e}", req.url))?;
     let origin = url.origin();
-    let path = match url.query() {
-        Some(q) => format!("{}?{q}", url.path()),
-        None => url.path().to_string(),
-    };
+    let path = typed_request_target(&req.url);
     let mut out = req.clone();
     out.headers.remove("connection");
     if let Some(pipeline) = options.pipeline {
@@ -657,11 +664,14 @@ fn prepare(
         validate_request_target_path(&path)?;
     }
     if let PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } =
-        policy.evaluate_url(&out.url, risk_of(&out))
+        evaluate_typed_url(policy, &out.url, risk_of(&out))
     {
         return Err(reason);
     }
     let Some(broker) = options.vault_broker else {
+        if holds_handle(&out.url, &out.headers, &out.body) {
+            return Err(ReplayError::Vault(NO_VAULT.into()).to_string());
+        }
         return Ok(Prepared {
             wire: out.clone(),
             record: out,
@@ -678,7 +688,10 @@ fn prepare(
             policy,
             options.bus,
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| match vault_refusal(e) {
+            ReplayError::PolicyDenied(reason) => reason,
+            other => other.to_string(),
+        })?;
     let wire_origin = Url::parse(&injected.url).ok().map(|u| u.origin());
     if wire_origin.as_ref() != Some(&origin) {
         return Err(

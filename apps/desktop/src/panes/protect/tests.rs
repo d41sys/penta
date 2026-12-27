@@ -1,6 +1,11 @@
 use super::*;
 use domain::WorkspaceStore;
 
+#[allow(clippy::expect_used)]
+fn app() -> App {
+    App::new(tempfile::tempdir().expect("dir").path(), true)
+}
+
 #[test]
 fn honeytoken_values_are_masked_and_kinds_read_as_words() {
     let value = "AKIAEXAMPLE1234567890";
@@ -8,11 +13,12 @@ fn honeytoken_values_are_masked_and_kinds_read_as_words() {
     assert!(!shown.contains('A') && !shown.contains('1'));
     assert_eq!(shown.chars().count(), 16);
     assert_eq!(masked("ab").chars().count(), 8);
+    let app = app();
     assert_eq!(
-        honeytoken_kind_label(honeytoken_kind_str(HoneytokenKind::AwsStyleKey)),
+        honeytoken_kind_label(&app, honeytoken_kind_str(HoneytokenKind::AwsStyleKey)),
         "AWS-shaped key"
     );
-    assert_eq!(honeytoken_kind_label("custom_kind"), "custom kind");
+    assert_eq!(honeytoken_kind_label(&app, "custom_kind"), "custom kind");
 }
 
 #[test]
@@ -73,8 +79,9 @@ fn yara_rule_names_stay_within_sixty_characters() {
 
 #[test]
 fn capped_lists_say_how_many_they_leave_out() {
-    assert_eq!(shown_count(300, MAX_RE_STRINGS), "120 of 300 shown");
-    assert_eq!(shown_count(8, MAX_RE_STRINGS), "8 shown");
+    let app = app();
+    assert_eq!(shown_count(&app, 300, MAX_RE_STRINGS), "120 of 300 shown");
+    assert_eq!(shown_count(&app, 8, MAX_RE_STRINGS), "8 shown");
 }
 
 #[test]
@@ -93,7 +100,7 @@ fn scans_and_redacts_secrets_and_pii_cleanly() {
     );
     assert!(hits.iter().all(|h| !h.fingerprint_blake3.is_empty()));
 
-    let (redacted, count) = scanner.redact_text_for_export(DEFAULT_SCAN_INPUT);
+    let (redacted, count) = scanner.redact_safe(DEFAULT_SCAN_INPUT);
     assert!(count >= 1);
     assert!(!redacted.contains("Sup3rS3cretPass!"));
 }
@@ -199,4 +206,16 @@ fn triages_sample_elf_generates_yara_and_persists_to_store()
     assert_eq!(list[0].sha256, report.sha256);
     assert_eq!(list[0].parse_report()?.format, BinaryFormat::Elf);
     Ok(())
+}
+
+#[test]
+#[allow(clippy::expect_used)]
+fn redacting_pasted_text_masks_an_opaque_credential_header() {
+    let mut app = App::new(tempfile::tempdir().expect("dir").path(), true);
+    app.protect.scan_input = "Authorization: Bearer opaquecredentialvalue".to_string();
+    secrets::redact_for_export(&mut app);
+    assert_eq!(
+        app.protect.redacted_output.as_deref(),
+        Some("Authorization: Bearer [REDACTED]")
+    );
 }

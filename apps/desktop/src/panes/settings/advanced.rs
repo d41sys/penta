@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use weft::kit::Tone;
 use weft::{Act, Align, Builtin, Cx, row};
 
-use super::workspace_page;
+use super::{backups, workspace_page};
 use crate::App;
 use crate::host::now_ms;
 use crate::panes::agent::limits::RunLimits;
@@ -16,6 +16,7 @@ use ui::{self, Kind, Size, Tokens, text};
 
 pub(super) fn load(app: &mut App) {
     workspace_page::load(app);
+    backups::load(app);
 }
 
 /// A folder's row: where it is, and a button that shows it in the file manager.
@@ -43,7 +44,7 @@ fn folder_row(app: &App, cx: &Cx, key: &str, label: &str, help: &str, path: Path
                 ui::button(
                     cx,
                     &format!("settings-{key}-show"),
-                    os::current_os_capabilities().file_manager_label,
+                    &crate::i18n::file_manager_label(),
                     Kind::Quiet,
                 )
                 .icon(Builtin::Folder)
@@ -119,7 +120,10 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
         ),
         Group::new(
             cx.text("settings.advanced.storage"),
-            vec![workspace_page::storage_row(app, cx)],
+            vec![
+                workspace_page::storage_row(app, cx),
+                backups::row(app, cx, size),
+            ],
         ),
     ];
     if !folders.is_empty() {

@@ -1,0 +1,68 @@
+//! A PoC replayed through a proxy pins the proxy and the target before anything is sent.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use agent::{PocRequest, SendVia, VerifyError, send_once};
+use policy::ScopePolicy;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+fn get(url: &str) -> PocRequest {
+    PocRequest {
+        method: "GET".to_string(),
+        url: url.to_string(),
+        headers: BTreeMap::new(),
+        body: None,
+    }
+}
+
+#[tokio::test]
+async fn a_forbidden_proxy_or_target_is_refused_before_a_dial()
+-> Result<(), Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let proxy = format!("http://{}", listener.local_addr()?);
+    let hits = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&hits);
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            seen.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0_u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await;
+        }
+    });
+    let policy = ScopePolicy::new(
+        vec!["93.184.216.34".to_string(), "10.0.0.1".to_string()],
+        vec![],
+        false,
+    );
+    for (url, proxy) in [
+        // A private proxy address.
+        ("http://93.184.216.34/", "http://10.255.255.1:3128"),
+        // A private target, which the proxy would otherwise be asked to reach.
+        ("http://10.0.0.1/", proxy.as_str()),
+    ] {
+        let sent = send_once(&policy, &get(url), SendVia::Proxy(proxy)).await;
+        assert!(
+            matches!(sent, Err(VerifyError::PolicyDenied(_))),
+            "{url} via {proxy}: {:?}",
+            sent.map(|o| o.status)
+        );
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    // Penta's own loopback listener is still used, with the loopback lab off.
+    let seen = send_once(
+        &policy,
+        &get("http://93.184.216.34/"),
+        SendVia::Proxy(&proxy),
+    )
+    .await?;
+    assert_eq!(seen.body, b"ok");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    Ok(())
+}

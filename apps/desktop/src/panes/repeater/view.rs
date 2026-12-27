@@ -13,18 +13,15 @@ use weft::{Act, Align, Cx, El, Shortcuts, col, el, wrap_row};
 
 use super::wire::content_length_mismatch;
 use super::{
-    Busy, Hop, Restored, SAVE_DELAY, Sent, Tab, dialog, flush, race, send, set_text, show_hop,
-    strip, toolbar,
+    Hop, Restored, SAVE_DELAY, Sent, Tab, dialog, flush, race, send, set_text, show_hop, strip,
 };
 use crate::App;
 use crate::http_text::response_text;
 use crate::panes::Pane;
-use crate::panes::editor::pair::{Half, Pair, Status, Which};
+use crate::panes::editor::pair::{Half, Pair, Status, Which, failed_words};
 use crate::panes::editor::view::{DetailView, Mode, SideView};
 use crate::panes::message::{self, MenuKind, Message};
 use ui::{self, Kind, Tokens, space};
-
-const EMPTY_TEXT: &str = "Press Send (⌘↵) to see the response here.";
 
 fn version_text(v: Option<HttpVersion>) -> &'static str {
     match v {
@@ -36,18 +33,23 @@ fn version_text(v: Option<HttpVersion>) -> &'static str {
 /// The note in the response's status line about where the chain stopped.
 fn chain_note(sent: &Sent) -> Option<String> {
     match sent.stop {
-        RedirectStop::Failed if !sent.hops.is_empty() => Some(format!(
-            "Next redirect failed: {}",
-            sent.error.as_deref().unwrap_or("unknown error")
+        RedirectStop::Failed if !sent.hops.is_empty() => Some(crate::i18n::format(
+            "repeater.chain.failed",
+            &[("error", &error_words(sent))],
         )),
-        RedirectStop::CrossHost => Some("Stopped: the next redirect leaves this host".into()),
-        RedirectStop::OutOfScope => Some("Stopped: the next redirect is out of scope".into()),
-        RedirectStop::HopLimit => Some("Stopped: redirect limit reached".into()),
-        RedirectStop::InvalidLocation => {
-            Some("Stopped: the Location header is not an HTTP URL".into())
-        }
+        RedirectStop::CrossHost => Some(crate::i18n::text("repeater.chain.cross_host")),
+        RedirectStop::OutOfScope => Some(crate::i18n::text("repeater.chain.out_of_scope")),
+        RedirectStop::HopLimit => Some(crate::i18n::text("repeater.chain.limit")),
+        RedirectStop::InvalidLocation => Some(crate::i18n::text("repeater.chain.bad_location")),
         _ => None,
     }
+}
+
+/// The send's error as it was stored.
+fn error_words(sent: &Sent) -> String {
+    sent.error
+        .clone()
+        .unwrap_or_else(|| crate::i18n::text("repeater.unknown_error"))
 }
 
 /// `host/path?query` of a hop's URL (`hopPath`).
@@ -70,7 +72,7 @@ fn bytes(n: usize) -> String {
 
 /// What the response half shows.
 enum Shown {
-    Empty(&'static str),
+    Empty,
     /// A send still being read back from History.
     Reading,
     /// The send failed before any response: its error.
@@ -82,10 +84,10 @@ enum Shown {
 
 fn shown_response(tab: &Tab) -> Shown {
     let Some(sent) = tab.shown() else {
-        return Shown::Empty(EMPTY_TEXT);
+        return Shown::Empty;
     };
     let Some(hop) = tab.shown_hop() else {
-        return Shown::Failed(sent.error.clone().unwrap_or_else(|| "unknown error".into()));
+        return Shown::Failed(error_words(sent));
     };
     match hop.restored {
         Restored::Pending => Shown::Reading,
@@ -148,19 +150,19 @@ fn response_status(tab: &Tab, shown: &Shown) -> Status {
                 bytes(hop.body_len),
             ];
             if let Some(reused) = hop.reused {
-                facts.push(
-                    if reused {
-                        "Reused connection"
-                    } else {
-                        "New connection"
-                    }
-                    .to_string(),
-                );
+                facts.push(crate::i18n::text(if reused {
+                    "repeater.response.reused"
+                } else {
+                    "repeater.response.new_connection"
+                }));
             }
             let sent = tab.shown();
             if let Some(sent) = sent.filter(|s| s.hops.len() > 1) {
                 let total: u64 = sent.hops.iter().map(|h| h.duration_ms).sum();
-                facts.push(format!("chain {total} ms"));
+                facts.push(crate::i18n::format(
+                    "repeater.response.chain_time",
+                    &[("ms", &total)],
+                ));
             }
             Status {
                 code: Some(hop.status),
@@ -171,14 +173,14 @@ fn response_status(tab: &Tab, shown: &Shown) -> Status {
         Shown::Missing(status, _) => Status {
             code: Some(*status),
             facts: Vec::new(),
-            note: Some("no longer in History".into()),
+            note: Some(crate::i18n::text("repeater.response.gone_note")),
         },
         Shown::Failed(_) => Status {
             code: None,
             facts: Vec::new(),
-            note: Some("request failed".into()),
+            note: Some(crate::i18n::text("repeater.response.failed_note")),
         },
-        Shown::Reading | Shown::Empty(_) => Status::default(),
+        Shown::Reading | Shown::Empty => Status::default(),
     }
 }
 
@@ -187,7 +189,10 @@ fn request_half<'a>(tab: &'a Tab) -> Half<'a> {
         .then(|| content_length_mismatch(&tab.text, tab.held.as_ref()))
         .flatten()
         .map(|(declared, actual)| {
-            format!("Content-Length {declared} does not match the body, {actual} B")
+            crate::i18n::format(
+                "repeater.length_mismatch",
+                &[("declared", &declared), ("actual", &actual)],
+            )
         });
     Half::edit(
         &tab.text,
@@ -210,13 +215,12 @@ fn request_half<'a>(tab: &'a Tab) -> Half<'a> {
 /// What the response well says while there is no message to show.
 fn words(shown: &Shown) -> String {
     match shown {
-        Shown::Empty(words) => (*words).to_string(),
-        Shown::Reading => "Reading this response back from History…".into(),
-        Shown::Failed(error) => format!("Request failed: {error}"),
+        Shown::Empty | Shown::Live(_) => crate::i18n::text("repeater.response.empty"),
+        Shown::Reading => crate::i18n::text("repeater.response.reading"),
+        Shown::Failed(error) => failed_words(error),
         Shown::Missing(status, id) => {
-            format!("HTTP {status}: this response is no longer in History (item #{id}).")
+            crate::i18n::format("repeater.response.gone", &[("status", status), ("id", id)])
         }
-        Shown::Live(_) => EMPTY_TEXT.into(),
     }
 }
 
@@ -261,7 +265,8 @@ fn response_half<'a>(
         }
         _ => Half::empty(words),
     };
-    half.status(status)
+    half.failed(matches!(shown, Shown::Failed(_)))
+        .status(status)
 }
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
@@ -282,13 +287,8 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
             .shown()
             .filter(|s| s.hops.len() > 1)
             .map(|s| hop_row(tab, s, cx));
-        // `below_toolbar` leaves the toolbar's row out; the tab strip and the chain are ours.
+        // The tab strip and the redirect chain come out of the split's height.
         let used = strip::strip_h(&tk)
-            + if toolbar::two_rows(&tk, width, r.busy == Some(Busy::Send)) {
-                toolbar::row_h(&tk)
-            } else {
-                0.0
-            }
             + if hops.is_some() {
                 tk.control_h + 2.0 * space::SM
             } else {
@@ -302,9 +302,9 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         let body = match &tab.race {
             Some(report) => ui::split(
                 "repeater-race-split",
-                "Resize race results and messages",
+                cx.text("repeater.race.split"),
                 &r.race_split,
-                (width, app.below_toolbar(cx, Pane::Repeater) - used),
+                (width, app.body_box(cx, Pane::Repeater).1 - used),
             )
             .axis(ui::Axis::Vertical)
             .bounds(0.15, 0.8)
@@ -313,10 +313,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
             }),
             None => pair,
         };
-        pane = pane
-            .child(toolbar::action_bar(app, tab, width, cx))
-            .children(hops)
-            .child(body.w_full().grow(1.0).h(0.0));
+        pane = pane.children(hops).child(body.w_full().grow(1.0).h(0.0));
     }
     if let Some(command) = &r.curl {
         pane = pane.children(dialog::curl_dialog(command, cx));
@@ -487,7 +484,9 @@ mod tests {
             "{underline:?} sits on {rule:?}"
         );
         // The row below keeps its own room: it starts under the rule.
-        let below = rt.rect_of("repeater-send").expect("the toolbar");
+        let below = rt
+            .rect_of("repeater-request-edit:area")
+            .expect("the request");
         assert!(below.y > rule.y + rule.h, "{below:?} under {rule:?}");
     }
 }

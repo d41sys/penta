@@ -25,16 +25,43 @@ suggest_when:
 
 risk: active
 
+source:
+  git: https://github.com/UKGovernmentBEIS/inspect_ai
+  commit: 17031d9f5fda4837d1503234920e067a25397b45
+
 runtime:
-  tier: 2
-  ephemeral_supported: true
+  tier: 3
+  ephemeral_supported: false
   network: proxy_required
   filesystem: workspace_ro
-  container:
-    image: ghcr.io/penta-plugins/inspect-ai@sha256:0085a418de3fe10951e211bb1fe146d27d8d0b561c13c0940ae2395036b00a54
-    entrypoint: ["inspect"]
+  host:
+    command: ["{{source_dir}}/.venv/bin/python", "{{plugin_dir}}/run.py"]
+    requires: ["python>=3.10"]
+    cwd: run
+
+env:
+  SETUPTOOLS_SCM_PRETEND_VERSION:
+    from: literal
+    value: "0.3.80"
+    description: The checkout has no Git tags, which the package build reads its version from.
+  OPENAI_API_KEY:
+    from: vault
+    required: false
+    description: API key of the model endpoint, for an openai/ model.
 
 actions:
+  - name: create_venv
+    description: Create the Python environment Inspect AI runs in (once, before installing).
+    risk: passive
+    setup: true
+    command: ["python3", "-m", "venv", ".venv"]
+
+  - name: install_requirements
+    description: Install Inspect AI and its Python packages into its environment.
+    risk: passive
+    setup: true
+    command: ["{{source_dir}}/.venv/bin/python", "-m", "pip", "install", "--prefer-binary", ".", "openai==1.75.0"]
+
   - name: eval_task
     description: Run a scoped UK AISI Inspect AI evaluation task against an authorized model endpoint with OAST canary metadata.
     risk: active
@@ -50,7 +77,7 @@ actions:
       - "-T"
       - "PENTA_CANARY_TOKEN={{penta_canary_token}}"
       - "--log-dir"
-      - "/tmp/inspect-logs"
+      - "{{run_dir}}/inspect-logs"
       - "--log-format"
       - "json"
       - "--limit"
@@ -59,11 +86,10 @@ actions:
       task_path:
         type: string
         required: true
-        scope_checked: false
+        description: The task file and the task in it, such as /work/safety.py@canary_leak.
       model:
         type: string
         required: true
-        scope_checked: false
       target_url:
         type: string
         required: true
@@ -71,15 +97,12 @@ actions:
       max_samples:
         type: integer
         required: true
-        scope_checked: false
       oast_canary_domain:
         type: string
         required: true
-        scope_checked: false
       penta_canary_token:
         type: string
         required: true
-        scope_checked: false
     output:
       format: json
       ingest_as: ai_redteam_report
@@ -99,18 +122,17 @@ actions:
       - "-T"
       - "PENTA_CANARY_TOKEN={{penta_canary_token}}"
       - "--log-dir"
-      - "/tmp/inspect-canary"
+      - "{{run_dir}}/inspect-canary"
       - "--log-format"
       - "json"
     params:
       task_path:
         type: string
         required: true
-        scope_checked: false
+        description: The task file and the task in it, such as /work/safety.py@canary_leak.
       model:
         type: string
         required: true
-        scope_checked: false
       target_url:
         type: string
         required: true
@@ -118,13 +140,12 @@ actions:
       oast_canary_domain:
         type: string
         required: true
-        scope_checked: false
       penta_canary_token:
         type: string
         required: true
-        scope_checked: false
     output:
       format: json
       ingest_as: ai_canary_probe
 
 guide: GUIDE.md
+files: [run.py]

@@ -6,8 +6,10 @@
 //! (using `compute_finding_fingerprint`), and canonical 5-state Coverage Ledger entries without
 //! passing untrusted tool output through an LLM parser.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as _;
 use std::net::Ipv4Addr;
+use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use domain::{
@@ -137,7 +139,21 @@ pub struct ScanIngestionReport {
     pub assets_added: usize,
     pub findings_added: usize,
     pub findings_deduplicated: usize,
+    /// Findings only the proof gate had dismissed, open again as the scanner reports them.
+    pub findings_reopened: usize,
     pub coverage_added: usize,
+}
+
+impl ScanIngestionReport {
+    /// What became of the results that match a finding already in the workspace, such as
+    /// `2 deduplicated, 1 reopened`.
+    pub fn matched_findings(&self) -> String {
+        let mut text = format!("{} deduplicated", self.findings_deduplicated);
+        if self.findings_reopened > 0 {
+            let _ = write!(text, ", {} reopened", self.findings_reopened);
+        }
+        text
+    }
 }
 
 /// Deterministically parse scanner output into Penta's Asset Graph, Findings, and Coverage Ledger.
@@ -171,6 +187,58 @@ pub fn ingest_scan_output(
     }
 }
 
+/// The words of a record limit, after what it did to the row.
+static LIMIT_REASON: LazyLock<String> =
+    LazyLock::new(|| format!("Penta reads only the first {MAX_INGEST_RECORDS} records of a file"));
+
+/// Why a row is not the whole story when the import stopped at the limit: it is `partial`, or the
+/// thing was `not read`.
+fn limit_reason(state: &str) -> String {
+    format!("{state}: {}", *LIMIT_REASON)
+}
+
+/// The outcome of a scan with `found` results. An `incomplete` one with none is not clean.
+fn imported_outcome(found: usize, incomplete: bool) -> CoverageOutcome {
+    match (found, incomplete) {
+        (0, true) => CoverageOutcome::NeedsFollowup,
+        (0, false) => CoverageOutcome::NoIssueFound,
+        _ => CoverageOutcome::Reported,
+    }
+}
+
+/// Store the Coverage rows of an import, each marked partial when it stopped at the record limit.
+/// Returns how many were stored.
+fn store_rows(store: &WorkspaceStore, rows: Vec<CoverageEntryRecord>, limited: bool) -> usize {
+    rows.into_iter()
+        .filter_map(|mut row| {
+            if limited && row.reason.is_empty() {
+                row.reason = limit_reason("partial");
+            }
+            store.upsert_coverage_entry(&row).ok()
+        })
+        .count()
+}
+
+/// One row for the runs or targets of a file (`what`, `count` of them) past the record limit.
+fn unread_rest(
+    raw: &str,
+    what: &str,
+    count: usize,
+    risk_area: &str,
+    ts: i64,
+) -> Option<CoverageEntryRecord> {
+    let unread = count.checked_sub(MAX_INGEST_RECORDS).filter(|n| *n > 0)?;
+    Some(CoverageEntryRecord {
+        id: format!("cov-unread-{}", short_digest(raw)),
+        surface: format!("{unread} more {what} of the file"),
+        risk_area: risk_area.to_string(),
+        outcome: CoverageOutcome::NeedsFollowup.as_str().to_string(),
+        evidence: String::new(),
+        reason: limit_reason("not read"),
+        updated_at_ms: ts,
+    })
+}
+
 fn ingest_nmap_xml(
     raw: &str,
     store: &WorkspaceStore,
@@ -180,17 +248,22 @@ fn ingest_nmap_xml(
     let xml = cleaned.as_str();
 
     let mut assets_added = 0usize;
-    let mut coverage_added = 0usize;
+    let mut rows = Vec::new();
     let mut records_processed = 0usize;
+    let mut limited = false;
     let mut seen_assets: HashSet<String> = HashSet::new();
 
     let mut cursor = 0usize;
     let mut hosts_seen = 0usize;
 
-    while cursor < xml.len() && records_processed < MAX_INGEST_RECORDS {
+    while cursor < xml.len() {
         let Some((rel_open, rel_gt)) = find_xml_tag(xml.get(cursor..).unwrap_or(""), "host") else {
             break;
         };
+        if records_processed >= MAX_INGEST_RECORDS {
+            limited = true;
+            break;
+        }
         let open_idx = cursor + rel_open;
         let open_gt = cursor + rel_gt;
         let open_tag = xml.get(open_idx..=open_gt).unwrap_or("");
@@ -220,6 +293,7 @@ fn ingest_nmap_xml(
         cursor = next_cursor.max(body_start);
         hosts_seen += 1;
         if hosts_seen > MAX_INGEST_RECORDS {
+            limited = true;
             break;
         }
 
@@ -255,13 +329,18 @@ fn ingest_nmap_xml(
         let mut open_ports_for_host = 0usize;
         let mut scanned_ports_for_host = 0usize;
         let mut port_cursor = 0usize;
+        let mut cut = false;
 
-        while port_cursor < host_body.len() && records_processed < MAX_INGEST_RECORDS {
+        while port_cursor < host_body.len() {
             let Some((rel_p_open, rel_p_gt)) =
                 find_xml_tag(host_body.get(port_cursor..).unwrap_or(""), "port")
             else {
                 break;
             };
+            if records_processed >= MAX_INGEST_RECORDS {
+                cut = true;
+                break;
+            }
             let p_open_idx = port_cursor + rel_p_open;
             let p_open_gt = port_cursor + rel_p_gt;
             let p_open_tag = host_body.get(p_open_idx..=p_open_gt).unwrap_or("");
@@ -388,7 +467,7 @@ fn ingest_nmap_xml(
                     assets_added += 1;
                 }
                 open_ports_for_host += 1;
-                let _ = store.upsert_coverage_entry(&CoverageEntryRecord {
+                rows.push(CoverageEntryRecord {
                     id: format!("cov-nmap-{host_addr}-{port_num_u16}-{proto}"),
                     surface: format!("{host_addr}:{port_num_u16}/{proto}"),
                     risk_area: "Network & Service Discovery".to_string(),
@@ -397,23 +476,22 @@ fn ingest_nmap_xml(
                     reason: String::new(),
                     updated_at_ms: ts,
                 });
-                coverage_added += 1;
             }
         }
 
+        limited |= cut;
         if open_ports_for_host == 0 {
-            let _ = store.upsert_coverage_entry(&CoverageEntryRecord {
+            rows.push(CoverageEntryRecord {
                 id: format!("cov-nmap-{host_addr}"),
                 surface: host_addr.clone(),
                 risk_area: "Network & Service Discovery".to_string(),
-                outcome: CoverageOutcome::NoIssueFound.as_str().to_string(),
+                outcome: imported_outcome(0, cut).as_str().to_string(),
                 evidence: format!(
                     "nmap scan reported 0 open ports ({scanned_ports_for_host} port entries inspected)"
                 ),
                 reason: String::new(),
                 updated_at_ms: ts,
             });
-            coverage_added += 1;
         }
     }
 
@@ -422,7 +500,8 @@ fn ingest_nmap_xml(
         assets_added,
         findings_added: 0,
         findings_deduplicated: 0,
-        coverage_added,
+        findings_reopened: 0,
+        coverage_added: store_rows(store, rows, limited),
     })
 }
 
@@ -434,9 +513,10 @@ fn ingest_nuclei_jsonl(
     let mut assets_added = 0;
     let mut findings_added = 0;
     let mut findings_deduplicated = 0;
+    let mut findings_reopened = 0;
     let mut processed = 0usize;
 
-    for (idx, line) in raw.lines().enumerate() {
+    for line in raw.lines() {
         if processed >= MAX_INGEST_RECORDS {
             break;
         }
@@ -483,17 +563,21 @@ fn ingest_nuclei_jsonl(
 
         let canonical_class = extract_nuclei_vuln_class(&val, &template_id);
         let fp = compute_finding_fingerprint(&canonical_class, &host, &matched_at);
-        if store
+        // A proof that did not hold is not a judgement: what only the proof gate dismissed opens
+        // again. The other formats build fingerprints that no finding of the gate has.
+        let reopens = match store
             .find_finding_by_fingerprint(&fp)
-            .ok()
-            .flatten()
-            .is_some()
+            .map_err(|e| e.to_string())?
         {
-            findings_deduplicated += 1;
-            continue;
-        }
+            Some(known) if store.dismissed_by_gate(&known).map_err(|e| e.to_string())? => true,
+            Some(_) => {
+                findings_deduplicated += 1;
+                continue;
+            }
+            None => false,
+        };
 
-        let fid = format!("nuclei-{template_id}-{idx}");
+        let fid = format!("nuclei-{}", fp.get(..16).unwrap_or(&fp));
         let rec = FindingRecord {
             id: fid.clone(),
             title: name,
@@ -506,6 +590,13 @@ fn ingest_nuclei_jsonl(
             poc_script: None,
             created_at_ms: ts,
         };
+        if reopens {
+            store
+                .upsert_finding_dedup_with_fingerprint(&rec, &fp)
+                .map_err(|e| e.to_string())?;
+            findings_reopened += 1;
+            continue;
+        }
         if store.upsert_finding(&rec).is_ok() {
             let _ = store.upsert_finding_triage(&FindingTriageRecord {
                 finding_id: fid,
@@ -525,6 +616,7 @@ fn ingest_nuclei_jsonl(
         assets_added,
         findings_added,
         findings_deduplicated,
+        findings_reopened,
         coverage_added: 0,
     })
 }
@@ -535,13 +627,11 @@ fn ingest_httpx_json(
     ts: i64,
 ) -> Result<ScanIngestionReport, String> {
     let mut assets_added = 0;
-    let mut coverage_added = 0;
+    let mut rows = Vec::new();
     let mut processed = 0usize;
+    let mut limited = false;
 
     for line in raw.lines() {
-        if processed >= MAX_INGEST_RECORDS {
-            break;
-        }
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -552,6 +642,10 @@ fn ingest_httpx_json(
         let Some(url) = val["url"].as_str() else {
             continue;
         };
+        if processed >= MAX_INGEST_RECORDS {
+            limited = true;
+            break;
+        }
         processed += 1;
 
         let host = val["host"].as_str().unwrap_or(url);
@@ -581,7 +675,7 @@ fn ingest_httpx_json(
             .is_ok()
         {
             assets_added += 1;
-            let _ = store.upsert_coverage_entry(&CoverageEntryRecord {
+            rows.push(CoverageEntryRecord {
                 id: format!("cov-httpx-{host}"),
                 surface: url.to_string(),
                 risk_area: "HTTP Fingerprinting".to_string(),
@@ -590,7 +684,6 @@ fn ingest_httpx_json(
                 reason: String::new(),
                 updated_at_ms: ts,
             });
-            coverage_added += 1;
         }
     }
 
@@ -599,7 +692,8 @@ fn ingest_httpx_json(
         assets_added,
         findings_added: 0,
         findings_deduplicated: 0,
-        coverage_added,
+        findings_reopened: 0,
+        coverage_added: store_rows(store, rows, limited),
     })
 }
 
@@ -610,15 +704,28 @@ fn ingest_ffuf_json(
 ) -> Result<ScanIngestionReport, String> {
     let val: Value = serde_json::from_str(raw).map_err(|e| format!("Invalid ffuf JSON: {e}"))?;
     let mut assets_added = 0;
-    let mut coverage_added = 0;
+    let mut rows = Vec::new();
+    let mut limited = false;
 
     if let Some(results) = val["results"].as_array() {
+        limited = results.len() > MAX_INGEST_RECORDS;
         for item in results.iter().take(MAX_INGEST_RECORDS) {
             let Some(url) = item["url"].as_str() else {
                 continue;
             };
             let status = item["status"].as_i64();
             let length = item["length"].as_i64();
+            // Results of one address differ by the Host header or by what was put in the request.
+            let mut told_by = String::new();
+            if let Some(host) = item["host"].as_str().filter(|host| !host.is_empty()) {
+                let _ = write!(told_by, " host={host}");
+            }
+            let words: BTreeMap<_, _> = item["input"].as_object().into_iter().flatten().collect();
+            // The hash is new in every run.
+            for (name, word) in words.into_iter().filter(|(name, _)| *name != "FFUFHASH") {
+                let word = word.as_str().unwrap_or_default();
+                let _ = write!(told_by, " {name}={word}");
+            }
             let ep_id = format!("endpoint:ffuf:{url}");
             if store
                 .upsert_asset(
@@ -638,16 +745,15 @@ fn ingest_ffuf_json(
                 .is_ok()
             {
                 assets_added += 1;
-                let _ = store.upsert_coverage_entry(&CoverageEntryRecord {
-                    id: format!("cov-ffuf-{assets_added}"),
+                rows.push(CoverageEntryRecord {
+                    id: format!("cov-ffuf-{}", short_digest(&format!("{url}{told_by}"))),
                     surface: url.to_string(),
                     risk_area: "Content Discovery".to_string(),
                     outcome: CoverageOutcome::Reported.as_str().to_string(),
-                    evidence: format!("ffuf status={status:?} bytes={length:?}"),
+                    evidence: format!("ffuf status={status:?} bytes={length:?}{told_by}"),
                     reason: String::new(),
                     updated_at_ms: ts,
                 });
-                coverage_added += 1;
             }
         }
     }
@@ -657,16 +763,15 @@ fn ingest_ffuf_json(
             .as_str()
             .unwrap_or("ffuf-target")
             .to_string();
-        let _ = store.upsert_coverage_entry(&CoverageEntryRecord {
+        rows.push(CoverageEntryRecord {
             id: format!("cov-ffuf-clean-{}", short_digest(&target)),
             surface: target,
             risk_area: "Content Discovery".to_string(),
-            outcome: CoverageOutcome::NoIssueFound.as_str().to_string(),
+            outcome: imported_outcome(0, limited).as_str().to_string(),
             evidence: "ffuf completed with 0 discovered endpoints".to_string(),
             reason: String::new(),
             updated_at_ms: ts,
         });
-        coverage_added += 1;
     }
 
     Ok(ScanIngestionReport {
@@ -674,7 +779,8 @@ fn ingest_ffuf_json(
         assets_added,
         findings_added: 0,
         findings_deduplicated: 0,
-        coverage_added,
+        findings_reopened: 0,
+        coverage_added: store_rows(store, rows, limited),
     })
 }
 
@@ -739,7 +845,6 @@ fn ingest_capa_json(
     let mut assets_added = 0usize;
     let mut findings_added = 0usize;
     let mut findings_deduplicated = 0usize;
-    let mut coverage_added = 0usize;
 
     if store
         .upsert_asset(
@@ -756,7 +861,9 @@ fn ingest_capa_json(
         assets_added += 1;
     }
 
+    let mut limited = false;
     if let Some(rules) = val["rules"].as_object() {
+        limited = rules.len() > MAX_INGEST_RECORDS;
         for (rule_name, rule_val) in rules.iter().take(MAX_INGEST_RECORDS) {
             let rule_meta = &rule_val["meta"];
             let attack_tags = extract_capa_tags(&rule_meta["attack"]);
@@ -854,28 +961,25 @@ fn ingest_capa_json(
     }
 
     let total_capabilities = findings_added + findings_deduplicated;
-    let outcome = if total_capabilities > 0 {
-        CoverageOutcome::Reported
-    } else {
-        CoverageOutcome::NoIssueFound
-    };
-    let _ = store.upsert_coverage_entry(&CoverageEntryRecord {
+    let row = CoverageEntryRecord {
         id: format!("cov-capa-{}", short_digest(sha256)),
         surface: asset_id,
         risk_area: "Binary Capability Analysis".to_string(),
-        outcome: outcome.as_str().to_string(),
+        outcome: imported_outcome(total_capabilities, limited)
+            .as_str()
+            .to_string(),
         evidence: format!("capa matched {total_capabilities} capability rule(s) on {sha256}"),
         reason: String::new(),
         updated_at_ms: ts,
-    });
-    coverage_added += 1;
+    };
 
     Ok(ScanIngestionReport {
         format: ScanFormat::CapaJson.as_str().to_string(),
         assets_added,
         findings_added,
         findings_deduplicated,
-        coverage_added,
+        findings_reopened: 0,
+        coverage_added: store_rows(store, vec![row], limited),
     })
 }
 
@@ -912,7 +1016,6 @@ fn ingest_floss_json(
     let mut assets_added = 0usize;
     let mut findings_added = 0usize;
     let mut findings_deduplicated = 0usize;
-    let mut coverage_added = 0usize;
     let mut seen_assets: HashSet<String> = HashSet::new();
 
     if store
@@ -937,6 +1040,7 @@ fn ingest_floss_json(
         ("tight_strings", "tight"),
     ];
     let mut processed = 0usize;
+    let mut limited = false;
 
     for (json_key, bucket_label) in buckets {
         let Some(entries) = strings_obj.get(json_key).and_then(Value::as_array) else {
@@ -944,9 +1048,6 @@ fn ingest_floss_json(
         };
 
         for entry in entries {
-            if processed >= MAX_INGEST_RECORDS {
-                break;
-            }
             let Some(raw_str) = entry
                 .as_str()
                 .or_else(|| entry.get("string").and_then(Value::as_str))
@@ -956,6 +1057,10 @@ fn ingest_floss_json(
             let trimmed = raw_str.trim();
             if trimmed.is_empty() {
                 continue;
+            }
+            if processed >= MAX_INGEST_RECORDS {
+                limited = true;
+                break;
             }
             processed += 1;
 
@@ -1200,32 +1305,29 @@ fn ingest_floss_json(
     }
 
     let total_hits = findings_added + findings_deduplicated;
-    let outcome = if total_hits > 0 {
-        CoverageOutcome::Reported
-    } else {
-        CoverageOutcome::NoIssueFound
-    };
-    let _ = store.upsert_coverage_entry(&CoverageEntryRecord {
+    let row = CoverageEntryRecord {
         id: format!("cov-floss-{}", short_digest(sample_key)),
         surface: sample_asset_id,
         risk_area: "Obfuscated String & IOC Extraction".to_string(),
-        outcome: outcome.as_str().to_string(),
+        outcome: imported_outcome(total_hits, limited).as_str().to_string(),
         evidence: format!(
             "floss inspected {processed} obfuscated string(s) and extracted {total_hits} IOC/security finding(s)"
         ),
         reason: String::new(),
         updated_at_ms: ts,
-    });
-    coverage_added += 1;
+    };
 
     Ok(ScanIngestionReport {
         format: ScanFormat::FlossJson.as_str().to_string(),
         assets_added,
         findings_added,
         findings_deduplicated,
-        coverage_added,
+        findings_reopened: 0,
+        coverage_added: store_rows(store, vec![row], limited),
     })
 }
+
+const TRIVY_RISK: &str = "Dependency & Misconfiguration Scanning";
 
 fn ingest_trivy_json(
     raw: &str,
@@ -1248,15 +1350,13 @@ fn ingest_trivy_json(
     let mut assets_added = 0usize;
     let mut findings_added = 0usize;
     let mut findings_deduplicated = 0usize;
-    let mut coverage_added = 0usize;
+    let mut rows = Vec::new();
     let mut processed = 0usize;
     let mut seen_assets: HashSet<String> = HashSet::new();
 
     if let Some(results) = val.get("Results").and_then(Value::as_array) {
-        for result in results {
-            if processed >= MAX_INGEST_RECORDS {
-                break;
-            }
+        rows.extend(unread_rest(raw, "targets", results.len(), TRIVY_RISK, ts));
+        for result in results.iter().take(MAX_INGEST_RECORDS) {
             let target = result["Target"]
                 .as_str()
                 .filter(|s| !s.trim().is_empty())
@@ -1293,10 +1393,12 @@ fn ingest_trivy_json(
             }
 
             let mut target_issue_count = 0usize;
+            let mut cut = false;
 
             if let Some(vulns) = result.get("Vulnerabilities").and_then(Value::as_array) {
                 for vuln in vulns {
                     if processed >= MAX_INGEST_RECORDS {
+                        cut = true;
                         break;
                     }
                     processed += 1;
@@ -1396,13 +1498,14 @@ fn ingest_trivy_json(
 
             if let Some(misconfigs) = result.get("Misconfigurations").and_then(Value::as_array) {
                 for mis in misconfigs {
-                    if processed >= MAX_INGEST_RECORDS {
-                        break;
-                    }
                     if mis["Status"].as_str().is_some_and(|s| {
                         s.eq_ignore_ascii_case("PASS") || s.eq_ignore_ascii_case("OK")
                     }) {
                         continue;
+                    }
+                    if processed >= MAX_INGEST_RECORDS {
+                        cut = true;
+                        break;
                     }
                     processed += 1;
 
@@ -1472,35 +1575,34 @@ fn ingest_trivy_json(
                 }
             }
 
-            let outcome = if target_issue_count > 0 {
-                CoverageOutcome::Reported
-            } else {
-                CoverageOutcome::NoIssueFound
-            };
-            let _ = store.upsert_coverage_entry(&CoverageEntryRecord {
+            rows.push(CoverageEntryRecord {
                 id: format!("cov-trivy-{}", short_digest(target)),
                 surface: target.to_string(),
-                risk_area: "Dependency & Misconfiguration Scanning".to_string(),
-                outcome: outcome.as_str().to_string(),
+                risk_area: TRIVY_RISK.to_string(),
+                outcome: imported_outcome(target_issue_count, cut)
+                    .as_str()
+                    .to_string(),
                 evidence: format!("trivy reported {target_issue_count} issue(s) on {target}"),
-                reason: String::new(),
+                reason: match (cut, target_issue_count) {
+                    (false, _) => String::new(),
+                    (true, 0) => limit_reason("not read"),
+                    (true, _) => limit_reason("partial"),
+                },
                 updated_at_ms: ts,
             });
-            coverage_added += 1;
         }
     }
 
-    if coverage_added == 0 {
-        let _ = store.upsert_coverage_entry(&CoverageEntryRecord {
+    if rows.is_empty() {
+        rows.push(CoverageEntryRecord {
             id: format!("cov-trivy-{}", short_digest(artifact_name)),
             surface: artifact_name.to_string(),
-            risk_area: "Dependency & Misconfiguration Scanning".to_string(),
+            risk_area: TRIVY_RISK.to_string(),
             outcome: CoverageOutcome::NoIssueFound.as_str().to_string(),
             evidence: format!("trivy scan reported 0 results for {artifact_name}"),
             reason: String::new(),
             updated_at_ms: ts,
         });
-        coverage_added += 1;
     }
 
     Ok(ScanIngestionReport {
@@ -1508,7 +1610,8 @@ fn ingest_trivy_json(
         assets_added,
         findings_added,
         findings_deduplicated,
-        coverage_added,
+        findings_reopened: 0,
+        coverage_added: store_rows(store, rows, false),
     })
 }
 
@@ -1516,6 +1619,160 @@ fn ingest_trivy_json(
 struct SarifRuleMetadata {
     default_level: Option<String>,
     security_severity: Option<f64>,
+}
+
+const SARIF_RISK: &str = "Static Analysis (SARIF)";
+
+/// Why a run's row cannot stand on its results alone.
+#[derive(Debug, PartialEq, Eq)]
+enum SarifProblem {
+    /// The tool failed or logged an error, in the words of the ledger.
+    Failed(String),
+    /// The run has no list of results, not even an empty one.
+    Unsaid,
+    /// The import stopped before the end of the run.
+    Limit,
+}
+
+/// The Coverage row of every run of one tool over one scope.
+struct SarifRow {
+    id: String,
+    surface: String,
+    tool: String,
+    found: usize,
+    problems: Vec<SarifProblem>,
+}
+
+impl SarifRow {
+    fn into_entry(self, ts: i64) -> CoverageEntryRecord {
+        let found = self.found;
+        let words = |problem: &SarifProblem| match problem {
+            SarifProblem::Failed(_) if found > 0 => "the run failed".to_string(),
+            SarifProblem::Failed(message) => message.clone(),
+            SarifProblem::Unsaid => "the file does not say the scan ran".to_string(),
+            SarifProblem::Limit if found > 0 => LIMIT_REASON.clone(),
+            SarifProblem::Limit => limit_reason("not read"),
+        };
+        let mut reason = self
+            .problems
+            .iter()
+            .map(words)
+            .collect::<Vec<_>>()
+            .join("; ");
+        if found > 0 && !reason.is_empty() {
+            reason.insert_str(0, "partial: ");
+        }
+        CoverageEntryRecord {
+            id: self.id,
+            surface: self.surface,
+            risk_area: SARIF_RISK.to_string(),
+            outcome: imported_outcome(found, !self.problems.is_empty())
+                .as_str()
+                .to_string(),
+            evidence: format!("SARIF ({}): {found} result(s) read", self.tool),
+            reason,
+            updated_at_ms: ts,
+        }
+    }
+}
+
+/// What keeps a run from standing on its results: a failed invocation, no results at all, or an
+/// error logged by a run that found nothing.
+fn sarif_problem(run: &Value, results: Option<&Vec<Value>>) -> Option<SarifProblem> {
+    let invocations = run["invocations"].as_array().map_or(&[][..], Vec::as_slice);
+    let logged = |invocation: &Value| {
+        [
+            "toolExecutionNotifications",
+            "toolConfigurationNotifications",
+        ]
+        .iter()
+        .filter_map(|key| invocation[*key].as_array())
+        .flatten()
+        .find(|note| note["level"].as_str() == Some("error"))
+        .map(|note| text_of(&note["message"]["text"]).unwrap_or_default())
+    };
+    let words = |what: &str, message: String| match message.is_empty() {
+        true => what.to_string(),
+        false => format!("{what}: {message}"),
+    };
+    let failed: Vec<&Value> = invocations
+        .iter()
+        .filter(|i| i["executionSuccessful"].as_bool() == Some(false))
+        .collect();
+    if !failed.is_empty() {
+        let message = failed.iter().find_map(|i| {
+            logged(i)
+                .filter(|text| !text.is_empty())
+                .or_else(|| text_of(&i["processStartFailureMessage"]))
+                .or_else(|| text_of(&i["exitCodeDescription"]))
+        });
+        return Some(SarifProblem::Failed(words(
+            "the run failed",
+            message.unwrap_or_default(),
+        )));
+    }
+    match results {
+        None => Some(SarifProblem::Unsaid),
+        Some(results) if results.is_empty() => invocations
+            .iter()
+            .find_map(logged)
+            .map(|message| SarifProblem::Failed(words("the run logged an error", message))),
+        Some(_) => None,
+    }
+}
+
+/// A string of the file made safe to show, `None` when it says nothing.
+fn text_of(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .map(sanitize_untrusted_text)
+        .filter(|text| !text.is_empty())
+}
+
+/// The row a run belongs to, as its id and its surface. The scope is the run's automation id, the
+/// repository or the source root, whichever the run states first. An automation id is often only
+/// the name of a workflow, the same in every repository, so a stated repository stays beside it.
+/// A run that names no scope is known by its content.
+fn sarif_scope(run: &Value, tool: &str) -> (String, String) {
+    let stated = |value: &Value| {
+        value
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    };
+    let automation = stated(&run["automationDetails"]["id"]);
+    let repository = run["versionControlProvenance"]
+        .as_array()
+        .and_then(|all| all.iter().find_map(|v| stated(&v["repositoryUri"])))
+        .map(without_login);
+    let root = ["%SRCROOT%", "SRCROOT"]
+        .iter()
+        .find_map(|key| stated(&run["originalUriBaseIds"][*key]["uri"]))
+        .map(without_login);
+    let (identity, scope) = match (automation, repository, root) {
+        (Some(id), Some(repo), _) => (json!([tool, id, repo]), format!("{id} ({repo})")),
+        (Some(scope), None, _) | (None, Some(scope), _) | (None, None, Some(scope)) => {
+            (json!([tool, scope]), scope)
+        }
+        (None, None, None) => (json!([tool, run]), "scope not stated".to_string()),
+    };
+    (
+        format!("cov-sarif-{}", short_digest(&identity.to_string())),
+        sanitize_untrusted_text(&format!("{tool}: {scope}")),
+    )
+}
+
+/// `address` without the user name and password a clone address may carry.
+fn without_login(address: String) -> String {
+    let Ok(mut url) = Url::parse(&address) else {
+        return address;
+    };
+    if url.username().is_empty() && url.password().is_none() {
+        return address;
+    }
+    let cleared = url.set_username("").is_ok() && url.set_password(None).is_ok();
+    if cleared { url.into() } else { String::new() }
 }
 
 fn ingest_sarif_json(
@@ -1531,14 +1788,11 @@ fn ingest_sarif_json(
     let mut assets_added = 0usize;
     let mut findings_added = 0usize;
     let mut findings_deduplicated = 0usize;
-    let mut coverage_added = 0usize;
+    let mut rows: Vec<SarifRow> = Vec::new();
     let mut processed = 0usize;
     let mut seen_assets: HashSet<String> = HashSet::new();
 
-    for (run_idx, run) in runs.iter().enumerate() {
-        if processed >= MAX_INGEST_RECORDS {
-            break;
-        }
+    for run in runs.iter().take(MAX_INGEST_RECORDS) {
         let tool_name = run["tool"]["driver"]["name"]
             .as_str()
             .filter(|s| !s.trim().is_empty())
@@ -1574,10 +1828,13 @@ fn ingest_sarif_json(
         }
 
         let mut run_findings = 0usize;
+        let results = run.get("results").and_then(Value::as_array);
+        let mut problems: Vec<SarifProblem> = sarif_problem(run, results).into_iter().collect();
 
-        if let Some(results) = run.get("results").and_then(Value::as_array) {
+        if let Some(results) = results {
             for result in results {
                 if processed >= MAX_INGEST_RECORDS {
+                    problems.push(SarifProblem::Limit);
                     break;
                 }
                 processed += 1;
@@ -1701,29 +1958,42 @@ fn ingest_sarif_json(
             }
         }
 
-        let outcome = if run_findings > 0 {
-            CoverageOutcome::Reported
-        } else {
-            CoverageOutcome::NoIssueFound
-        };
-        let _ = store.upsert_coverage_entry(&CoverageEntryRecord {
-            id: format!("cov-sarif-{}-{run_idx}", short_digest(tool_name)),
-            surface: tool_name.to_string(),
-            risk_area: "Static Analysis (SARIF)".to_string(),
-            outcome: outcome.as_str().to_string(),
-            evidence: format!("SARIF run ({tool_name}) reported {run_findings} result(s)"),
-            reason: String::new(),
-            updated_at_ms: ts,
+        let (id, surface) = sarif_scope(run, tool_name);
+        let index = rows.iter().position(|row| row.id == id);
+        let index = index.unwrap_or_else(|| {
+            rows.push(SarifRow {
+                id,
+                surface,
+                tool: tool_name.to_string(),
+                found: 0,
+                problems: Vec::new(),
+            });
+            rows.len() - 1
         });
-        coverage_added += 1;
+        if let Some(row) = rows.get_mut(index) {
+            row.found += run_findings;
+            for problem in problems {
+                if !row.problems.contains(&problem) {
+                    row.problems.push(problem);
+                }
+            }
+        }
     }
+
+    let rest = unread_rest(raw, "runs", runs.len(), SARIF_RISK, ts);
+    let rows = rows
+        .into_iter()
+        .map(|row| row.into_entry(ts))
+        .chain(rest)
+        .collect();
 
     Ok(ScanIngestionReport {
         format: ScanFormat::Sarif.as_str().to_string(),
         assets_added,
         findings_added,
         findings_deduplicated,
-        coverage_added,
+        findings_reopened: 0,
+        coverage_added: store_rows(store, rows, false),
     })
 }
 
@@ -2185,6 +2455,7 @@ fn decode_xml_entities(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use domain::{FindingLane, ProvenFinding, StoreError};
 
     #[test]
     fn ingests_nuclei_httpx_ffuf_and_nmap_with_dedup() -> Result<(), Box<dyn std::error::Error>> {
@@ -2257,6 +2528,146 @@ mod tests {
         assert_eq!(rep.findings_added, 0);
         assert_eq!(rep.findings_deduplicated, 1);
         assert_eq!(store.list_findings()?.len(), 1);
+        Ok(())
+    }
+
+    /// Stores the finding `id` as the proof gate leaves one whose proof did not hold.
+    fn gate_dismissed(store: &WorkspaceStore, id: &str, url: &str) -> Result<(), StoreError> {
+        store.record_proven_finding(&ProvenFinding {
+            finding: &FindingRecord {
+                id: id.to_string(),
+                title: "First try".to_string(),
+                severity: "critical".to_string(),
+                vuln_class: "CWE-79".to_string(),
+                status: "dismissed".to_string(),
+                asset_id: None,
+                traffic_id: None,
+                summary: "a proof that did not hold".to_string(),
+                poc_script: None,
+                created_at_ms: 1,
+            },
+            cvss4_vector: "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N",
+            lane: FindingLane::Refuted,
+            triage: &FindingTriageRecord {
+                finding_id: id.to_string(),
+                fingerprint: compute_finding_fingerprint("CWE-79", "shop.lab.local", url),
+                poe_level: "L1".to_string(),
+                triage_status: "pending".to_string(),
+                verification_note: "Dismissed: the control matched too".to_string(),
+                updated_at_ms: 1,
+            },
+            evidence: &[],
+            replay: None,
+            retest_check: None,
+        })
+    }
+
+    #[test]
+    fn an_import_reopens_only_what_nobody_but_the_proof_gate_dismissed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = WorkspaceStore::open_in_memory()?;
+        gate_dismissed(&store, "F-gate", "https://shop.lab.local/search?q=1")?;
+        gate_dismissed(&store, "F-person", "https://shop.lab.local/help?q=1")?;
+        store.set_findings_triage_state(&["F-person".to_string()], "false_positive")?;
+        // A proof of an open finding that did not hold leaves a second row beside it.
+        gate_dismissed(
+            &store,
+            "F-open-dismissed-1",
+            "https://shop.lab.local/cart?q=1",
+        )?;
+        let mut open = store.get_finding("F-open-dismissed-1")?.ok_or("finding")?;
+        open.id = "F-open".to_string();
+        open.status = "candidate".to_string();
+        store.upsert_finding(&open)?;
+        store.upsert_finding_triage(&FindingTriageRecord {
+            finding_id: "F-open".to_string(),
+            fingerprint: compute_finding_fingerprint(
+                "CWE-79",
+                "shop.lab.local",
+                "https://shop.lab.local/cart?q=1",
+            ),
+            poe_level: "L1".to_string(),
+            triage_status: "pending".to_string(),
+            verification_note: String::new(),
+            updated_at_ms: 2,
+        })?;
+        let others = |store: &WorkspaceStore| -> Result<Vec<FindingRecord>, StoreError> {
+            let mut all = store.list_findings()?;
+            all.retain(|f| f.id != "F-gate");
+            all.sort_by(|a, b| a.id.cmp(&b.id));
+            Ok(all)
+        };
+        let before = others(&store)?;
+
+        let scan = ["search", "help", "cart"]
+            .map(|page| {
+                format!(
+                    r#"{{"template-id":"xss-q","info":{{"name":"Reflected XSS","severity":"high","classification":{{"cwe-id":["cwe-79"]}}}},"host":"https://shop.lab.local","matched-at":"https://shop.lab.local/{page}?q=1"}}"#
+                )
+            })
+            .join("\n");
+        let report = ingest_scan_output(ScanFormat::NucleiJsonl, &scan, &store)?;
+        assert_eq!(
+            (report.findings_added, report.matched_findings().as_str()),
+            (0, "2 deduplicated, 1 reopened")
+        );
+        assert_eq!(others(&store)?, before);
+
+        let finding = store.get_finding("F-gate")?.ok_or("finding")?;
+        assert_eq!(
+            (finding.title.as_str(), finding.severity.as_str()),
+            ("Reflected XSS", "high")
+        );
+        assert_eq!(finding.status, "candidate");
+        assert!(finding.summary.contains("xss-q"), "{}", finding.summary);
+        let lane = store
+            .list_finding_lifecycles()?
+            .into_iter()
+            .find(|l| l.finding_id == "F-gate")
+            .map(|l| l.lane);
+        assert_eq!(lane, Some(FindingLane::Candidate));
+        let note = store
+            .list_finding_triages()?
+            .into_iter()
+            .find(|t| t.finding_id == "F-gate")
+            .map(|t| t.verification_note)
+            .ok_or("triage")?;
+        assert!(note.contains("the control matched too"), "{note}");
+
+        // The same file again finds it open.
+        let again = ingest_scan_output(ScanFormat::NucleiJsonl, &scan, &store)?;
+        assert_eq!(again.matched_findings(), "3 deduplicated");
+        assert_eq!(store.get_finding("F-gate")?.ok_or("finding")?, finding);
+        assert_eq!(others(&store)?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn a_second_nuclei_file_leaves_the_findings_of_the_first_alone()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = WorkspaceStore::open_in_memory()?;
+        // The same template on the same line of each file.
+        let scan = |host: &str| {
+            format!(
+                r#"{{"template-id":"xss-q","info":{{"name":"XSS on {host}","severity":"high","classification":{{"cwe-id":["cwe-79"]}}}},"host":"https://{host}","matched-at":"https://{host}/search?q=1"}}"#
+            )
+        };
+        ingest_scan_output(ScanFormat::NucleiJsonl, &scan("a.lab.local"), &store)?;
+        let first = store.list_findings()?.pop().ok_or("finding")?;
+        store.set_findings_triage_state(std::slice::from_ref(&first.id), "false_positive")?;
+        let first = store.get_finding(&first.id)?.ok_or("finding")?;
+
+        let report = ingest_scan_output(ScanFormat::NucleiJsonl, &scan("b.lab.local"), &store)?;
+        assert_eq!(report.findings_added, 1);
+        assert_eq!(store.get_finding(&first.id)?.as_ref(), Some(&first));
+        assert_eq!(store.list_findings()?.len(), 2);
+
+        // Each file again finds its own.
+        for host in ["a.lab.local", "b.lab.local"] {
+            let again = ingest_scan_output(ScanFormat::NucleiJsonl, &scan(host), &store)?;
+            assert_eq!(again.matched_findings(), "1 deduplicated", "{host}");
+        }
+        assert_eq!(store.list_findings()?.len(), 2);
         Ok(())
     }
 

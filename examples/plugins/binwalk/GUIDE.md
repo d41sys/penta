@@ -4,7 +4,10 @@
 **Risk:** Passive (read-only static embedded image inspection and confined extraction; `passive_only_lock` safe)
 
 ## What It Does
-`binwalk` (Binwalk v3, pure Rust) runs inside an offline, rootless Tier-2 OCI container (`--network=none`, `--cap-drop=ALL`, `--read-only`) to scan embedded images for partition headers, U-Boot metadata, compressed kernels, and SquashFS/CramFS root filesystems, and extract them into an ephemeral `/tmp` scratch directory for defensive hardening audits.
+`binwalk` (Binwalk 2.3.3) runs inside an offline, rootless Tier-2 OCI container (`--network=none`, `--cap-drop=ALL`, `--read-only`) to scan embedded images for partition headers, U-Boot metadata, compressed kernels, and SquashFS/CramFS root filesystems, and extract them into the run directory for defensive hardening audits.
+
+## Image Provenance
+The container image is third-party, not published by ReFirmLabs: `cincan/binwalk` (Binwalk 2.3.3, amd64 only), pinned by the digest of its `latest-stable` manifest. The tag is mutable, the digest is not. Binwalk 3 has no pullable image; its `--log` and `--extract` flags behave as in this version, but the log is a text table, not JSON. Review the pin before bumping it.
 
 ## When to Use
 - Auditing embedded and IoT images against Penta's `default_firmware_hardening_checklist()` (`penta_plugins::dynamic_re`): SquashFS/CramFS integrity, hardcoded credential sweeps, SUID/capability minimization, and read-only rootfs checks.
@@ -14,9 +17,9 @@
 ## Common Flags
 | Flag | Meaning |
 |---|---|
-| `--log <path>` | Write structured JSON signature and extraction logs into `/tmp` |
+| `--log <path>` | Write the signature and extraction table as text into the run directory (`/out`) |
 | `--extract` | Extract recognized filesystems and compressed sections into the specified output directory |
-| `--directory <dir>` | Confine extracted output strictly inside `/tmp/binwalk-extracted` |
+| `--directory <dir>` | Confine extracted output inside `/out/binwalk-extracted` |
 | `--entropy` | Compute block entropy profiles to identify compressed or encrypted regions |
 | `--matryoshka` | Recursively inspect nested archives within bounded container limits |
 
@@ -26,9 +29,9 @@
 
 ## Scoped Example
 ```bash
-# Inspect image signatures and partition layout with JSON logging
-binwalk --log /tmp/binwalk-signatures.json /workspace/artifacts/device-image.bin
+# Inspect image signatures and partition layout
+binwalk --log /out/binwalk-signatures.log /workspace/artifacts/device-image.bin
 
-# Confined extraction into ephemeral /tmp for hardening checklist verification
-binwalk --extract --directory /tmp/binwalk-extracted --log /tmp/binwalk-extract.json /workspace/artifacts/device-image.bin
+# Confined extraction into the run directory for hardening checklist verification
+binwalk --extract --directory /out/binwalk-extracted --log /out/binwalk-extract.log /workspace/artifacts/device-image.bin
 ```

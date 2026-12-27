@@ -1624,7 +1624,7 @@ fn check_penta_config(workspace: &Path, checks: &mut Vec<DoctorCheck>) {
     // manifest.name so plaintext secrets placed in `name:` can never leak into stdout/JSON.
     match parse_manifest_from_bounded_str(&raw) {
         Ok(manifest) => {
-            let (redacted_name, name_redactions) = scanner.redact_text_for_export(&manifest.name);
+            let (redacted_name, name_redactions) = scanner.redact_safe(&manifest.name);
             let safe_name = if !secret_hits.is_empty() || name_redactions > 0 {
                 "<redacted>"
             } else {
@@ -1663,7 +1663,7 @@ fn check_penta_config(workspace: &Path, checks: &mut Vec<DoctorCheck>) {
         }
         Err(err) => {
             let summary = if secret_hits.is_empty() {
-                let (redacted_err, _) = scanner.redact_text_for_export(&err);
+                let (redacted_err, _) = scanner.redact_safe(&err);
                 format!("Failed to parse penta.yaml: {redacted_err}")
             } else {
                 "Failed to parse penta.yaml (parser details omitted because plaintext secrets were detected)"
@@ -2018,6 +2018,25 @@ mod tests {
             SeverityThreshold::Critical
         );
         assert!("severe".parse::<SeverityThreshold>().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_manifest_parse_error_masks_a_credential_header_it_quotes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_dir("manifest-header");
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(
+            dir.join("penta.yaml"),
+            "apiVersion: penta/v1\nname: lab\nmode: manual_copilot\n\
+             scope: \"Authorization: Bearer opaquecredentialvalue\"\n",
+        )?;
+        let mut checks = Vec::new();
+        check_penta_config(&dir, &mut checks);
+        let shown = format!("{checks:?}");
+        assert!(shown.contains("Bearer [REDACTED]"), "{shown}");
+        assert!(!shown.contains("opaquecredential"), "{shown}");
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 

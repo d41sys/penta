@@ -2,7 +2,17 @@
 
 [advisories]
 version = 2
-ignore = []
+ignore = [
+    # The wrong arithmetic is in the AVX-512 backend only, which 4.x builds on a nightly
+    # compiler alone; the toolchain is pinned to stable. Goes when ed25519-dalek moves to
+    # curve25519-dalek 5.1 or later.
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend is not built on stable Rust" },
+    # Unmaintained, no known flaw, no patched release. Read by the PDF report (bundled fonts)
+    # and, through Weft's text layout (rustybuzz; the machine's own fonts on Linux and
+    # Windows) and its Linux window frame (ab_glyph), by the desktop app. Goes when both the
+    # report and Weft use a maintained font reader, or the crate is maintained again.
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser is unmaintained; no flaw is known" },
+]
 
 [licenses]
 version = 2
@@ -16,11 +26,16 @@ allow = [
     "Zlib",
     "Unlicense",
     "CC0-1.0",
-    "MPL-2.0",
     "Unicode-3.0",
-    "Unicode-DFS-2016",
     "CDLA-Permissive-2.0",
-    "OpenSSL",
+]
+# Permissive licences taken for these crates only.
+exceptions = [
+    { crate = "clipboard-win", allow = ["BSL-1.0"] },
+    { crate = "error-code", allow = ["BSL-1.0"] },
+    { crate = "xxhash-rust", allow = ["BSL-1.0"] },
+    { crate = "yaxpeax-arch", allow = ["0BSD"] },
+    { crate = "yaxpeax-arm", allow = ["0BSD"] },
 ]
 
 [bans]

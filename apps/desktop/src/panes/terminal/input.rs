@@ -37,7 +37,7 @@ pub(super) fn input_field(cx: &Cx, of: Of, tab: &TerminalTab, size: f32) -> El<A
     let sid_paste = tab.id.clone();
     text_field(of.key(INPUT_KEY))
         .plain()
-        .label("Terminal input")
+        .label(cx.text("terminal.input"))
         .value("")
         .family(Family::Mono)
         .font_size(size)
@@ -69,9 +69,9 @@ pub(super) fn input_field(cx: &Cx, of: Of, tab: &TerminalTab, size: f32) -> El<A
                 pty::PasteVerdict::Confirm { reason, sanitized } => {
                     app.toast(
                         weft::kit::Tone::Warning,
-                        format!(
-                            "Paste held by terminal guard: {reason} ({} chars sanitized)",
-                            sanitized.len()
+                        app.format(
+                            "terminal.paste_held",
+                            &[("reason", &reason), ("count", &sanitized.len())],
                         ),
                     );
                 }
@@ -92,6 +92,13 @@ pub(super) fn input_field(cx: &Cx, of: Of, tab: &TerminalTab, size: f32) -> El<A
                     _ => return false,
                 }
                 return true;
+            }
+            // The refused command's reason has been read: the next command or Escape ends it.
+            if ["enter", "escape"]
+                .iter()
+                .any(|k| ev.key.eq_ignore_ascii_case(k))
+            {
+                app.terminal.paste_blocked = None;
             }
             let Some(tab) = app.terminal.tab_by_id(&sid_keys) else {
                 return false;

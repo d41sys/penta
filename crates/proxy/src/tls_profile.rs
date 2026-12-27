@@ -15,6 +15,7 @@ use policy::{ActionRisk, DnsPinError, PinnedResolver, PolicyDecision, ScopePolic
 use rustls::crypto::CryptoProvider;
 use rustls::crypto::aws_lc_rs::{cipher_suite as provider_cs, kx_group as provider_kx};
 use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::sign::{CertifiedKey, SingleCertAndKey};
 use rustls::{ClientConfig, ProtocolVersion, RootCertStore, SupportedCipherSuite};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -22,6 +23,9 @@ use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::net::TcpStream;
 use tokio_rustls::{TlsConnector, client::TlsStream};
+
+use crate::dial::{self, RouteError};
+use crate::upstream::Upstream;
 
 /// Hard upper bound on a captured TLS ClientHello record buffer (64 KiB).
 pub const MAX_CLIENT_HELLO_BYTES: usize = 64 * 1024;
@@ -621,7 +625,8 @@ impl TlsProfileSpec {
 #[derive(Debug)]
 pub struct PinnedTlsConnection {
     pub stream: TlsStream<TcpStream>,
-    pub pinned_addr: SocketAddr,
+    /// The target address connected to; `None` when only an upstream proxy knows it.
+    pub pinned_addr: Option<SocketAddr>,
     pub profile: BrowserTlsProfile,
     pub negotiated_version: Option<TlsProtocolVersion>,
     pub negotiated_cipher: Option<String>,
@@ -681,11 +686,12 @@ impl PinnedTlsConnector {
         self.spec.profile
     }
 
-    /// Enforce `ScopePolicy` + `PinnedResolver` dial-time SSRF pinning, open a pinned TCP
-    /// connection, and complete a verified TLS handshake with the configured browser profile.
+    /// Enforce `ScopePolicy` + `PinnedResolver` dial-time SSRF pinning, open a connection the way
+    /// `upstream` says, and complete a verified TLS handshake with the configured browser profile.
     pub async fn connect(
         &self,
         policy: &ScopePolicy,
+        upstream: &Upstream,
         host: &str,
         port: u16,
         risk: ActionRisk,
@@ -709,38 +715,41 @@ impl PinnedTlsConnector {
             }
         }
 
-        let pinned_addrs = self
-            .resolver
-            .resolve_and_pin(policy, clean_host, port, risk)
-            .await?;
-
-        let mut connected: Option<(TcpStream, SocketAddr)> = None;
-        let mut last_err: Option<std::io::Error> = None;
-        for addr in pinned_addrs {
-            match TcpStream::connect(addr).await {
-                Ok(stream) => {
-                    connected = Some((stream, addr));
-                    break;
-                }
-                Err(err) => {
-                    last_err = Some(err);
-                }
-            }
-        }
-
-        let (tcp, pinned_addr) = match connected {
-            Some(pair) => pair,
-            None => {
-                return Err(TlsProfileError::Io(last_err.unwrap_or_else(|| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::AddrNotAvailable,
-                        "no reachable pinned address",
-                    )
-                })));
-            }
+        let route = dial::route(
+            policy,
+            &self.resolver,
+            None,
+            upstream,
+            clean_host,
+            port,
+            risk,
+        )
+        .await
+        .map_err(|err| match err {
+            RouteError::Target(err) => TlsProfileError::from(err),
+            RouteError::Refused(reason) => TlsProfileError::PolicyDenied {
+                host: host_port.clone(),
+                reason,
+            },
+        })?;
+        let tcp = route.connect(true).await?;
+        let pinned_addr = match route.proxy() {
+            Some(_) => route.addr(),
+            None => tcp.peer_addr().ok(),
         };
 
-        let tls_stream = self.connect_over_stream(tcp, clean_host).await?;
+        let mut config = Arc::clone(&self.tls_config);
+        if let Some(identity) = route.identity() {
+            let certified = CertifiedKey::from_der(
+                identity.cert_chain().to_vec(),
+                identity.to_private_key_der(),
+                &rustls::crypto::aws_lc_rs::default_provider(),
+            )
+            .map_err(std::io::Error::other)?;
+            Arc::make_mut(&mut config).client_auth_cert_resolver =
+                Arc::new(SingleCertAndKey::from(certified));
+        }
+        let tls_stream = handshake(config, tcp, clean_host).await?;
         let (_, conn) = tls_stream.get_ref();
         let negotiated_version = conn
             .protocol_version()
@@ -768,12 +777,19 @@ impl PinnedTlsConnector {
         tcp: TcpStream,
         host: &str,
     ) -> Result<TlsStream<TcpStream>, TlsProfileError> {
-        let bare = host.trim().trim_matches(['[', ']']);
-        let server_name = ServerName::try_from(bare.to_string())
-            .map_err(|e| TlsProfileError::InvalidServerName(host.to_string(), e.to_string()))?;
-        let connector = TlsConnector::from(Arc::clone(&self.tls_config));
-        Ok(connector.connect(server_name, tcp).await?)
+        handshake(Arc::clone(&self.tls_config), tcp, host).await
     }
+}
+
+async fn handshake(
+    config: Arc<ClientConfig>,
+    tcp: TcpStream,
+    host: &str,
+) -> Result<TlsStream<TcpStream>, TlsProfileError> {
+    let bare = host.trim().trim_matches(['[', ']']);
+    let server_name = ServerName::try_from(bare.to_string())
+        .map_err(|e| TlsProfileError::InvalidServerName(host.to_string(), e.to_string()))?;
+    Ok(TlsConnector::from(config).connect(server_name, tcp).await?)
 }
 
 /// Structured representation of a parsed TLS ClientHello message captured from the wire.

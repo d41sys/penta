@@ -2,9 +2,8 @@
 //!
 //! Like Burp, Penta talks to targets whose certificates fail verification (self-signed,
 //! internal CA, wrong name, expired) and records why the certificate was not trusted. Strict
-//! checking against the Mozilla roots is opt-in through [`set_verify_upstream_tls`].
+//! checking against the Mozilla roots is opt-in: the workspace's "verify upstream TLS" setting.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use domain::{Actor, EventBus, EventKind, TrafficAnnotationRecord, WorkspaceStore};
@@ -16,24 +15,10 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
-use crate::ca::UpstreamTlsConfig;
+use crate::ca::ClientIdentity;
 
 /// Tag put on History items whose upstream certificate failed verification.
 pub const TLS_UNVERIFIED_TAG: &str = "tls-unverified";
-
-static VERIFY_UPSTREAM_TLS: AtomicBool = AtomicBool::new(false);
-
-/// Refuse upstream certificates that fail verification (`true`) or accept them and record the
-/// error (`false`, the default). Applies to every later upstream TLS connection in the process.
-pub fn set_verify_upstream_tls(strict: bool) {
-    VERIFY_UPSTREAM_TLS.store(strict, Ordering::Relaxed);
-}
-
-/// Whether upstream certificates are verified strictly; see [`set_verify_upstream_tls`].
-#[must_use]
-pub fn verify_upstream_tls() -> bool {
-    VERIFY_UPSTREAM_TLS.load(Ordering::Relaxed)
-}
 
 /// An upstream TLS connection and, when it was accepted anyway, why its certificate failed.
 #[derive(Debug)]
@@ -42,20 +27,15 @@ pub struct UpstreamTls {
     pub cert_error: Option<String>,
 }
 
-/// TLS to `host` over `tcp` without ALPN; see [`connect_upstream_tls_alpn`].
-pub async fn connect_upstream_tls(
-    tcp: TcpStream,
-    host: &str,
-) -> Result<UpstreamTls, std::io::Error> {
-    connect_upstream_tls_alpn(tcp, host, &[]).await
-}
-
-/// TLS to `host` over `tcp` offering `alpn` protocols (e.g. `h2`, `http/1.1`). The certificate
-/// is checked against the Mozilla roots; a failure is fatal only when strict verification is on.
-pub async fn connect_upstream_tls_alpn(
+/// TLS to `host` over `tcp` offering `alpn` protocols (e.g. `h2`, `http/1.1`), presenting
+/// `identity` when the server asks for a client certificate. The server's certificate is checked
+/// against the Mozilla roots; a failure is fatal only when `strict`.
+pub(crate) async fn connect_upstream_tls(
     tcp: TcpStream,
     host: &str,
     alpn: &[&[u8]],
+    identity: Option<&ClientIdentity>,
+    strict: bool,
 ) -> Result<UpstreamTls, std::io::Error> {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut roots = rustls::RootCertStore::empty();
@@ -68,8 +48,8 @@ pub async fn connect_upstream_tls_alpn(
         .with_safe_default_protocol_versions()
         .map_err(std::io::Error::other)?;
     let cert_error = Arc::new(OnceLock::new());
-    let mut config = if verify_upstream_tls() {
-        builder.with_webpki_verifier(webpki).with_no_client_auth()
+    let builder = if strict {
+        builder.with_webpki_verifier(webpki)
     } else {
         builder
             .dangerous()
@@ -77,10 +57,18 @@ pub async fn connect_upstream_tls_alpn(
                 inner: webpki,
                 error: Arc::clone(&cert_error),
             }))
-            .with_no_client_auth()
+    };
+    let mut config = match identity {
+        Some(identity) => builder
+            .with_client_auth_cert(
+                identity.cert_chain().to_vec(),
+                identity.to_private_key_der(),
+            )
+            .map_err(std::io::Error::other)?,
+        None => builder.with_no_client_auth(),
     };
     config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
-    let server_name = ServerName::try_from(host.to_string())
+    let server_name = ServerName::try_from(host.trim_matches(['[', ']']).to_string())
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
     let stream = TlsConnector::from(Arc::new(config))
         .connect(server_name, tcp)
@@ -88,39 +76,6 @@ pub async fn connect_upstream_tls_alpn(
     Ok(UpstreamTls {
         stream,
         cert_error: cert_error.get().cloned(),
-    })
-}
-
-/// Establish a rustls TLS client stream with optional mTLS client certificate and extra trusted CAs.
-pub async fn connect_upstream_tls_with_config(
-    tcp: TcpStream,
-    host: &str,
-    tls_config: &UpstreamTlsConfig,
-) -> Result<UpstreamTls, std::io::Error> {
-    connect_upstream_tls_with_config_alpn(tcp, host, &[], tls_config).await
-}
-
-/// Establish a rustls TLS client stream with optional mTLS client certificate, extra trusted CAs,
-/// and ALPN protocols.
-pub async fn connect_upstream_tls_with_config_alpn(
-    tcp: TcpStream,
-    host: &str,
-    alpn: &[&[u8]],
-    tls_config: &UpstreamTlsConfig,
-) -> Result<UpstreamTls, std::io::Error> {
-    let config = tls_config
-        .build_rustls_client_config_alpn(alpn)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
-    let clean_host = host
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host);
-    let server_name = ServerName::try_from(clean_host.to_string())
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
-    let stream = TlsConnector::from(config).connect(server_name, tcp).await?;
-    Ok(UpstreamTls {
-        stream,
-        cert_error: None,
     })
 }
 

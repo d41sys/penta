@@ -4,7 +4,7 @@
 **Risk:** Intrusive — **Always requires explicit operator approval before running.**
 
 ## What It Does
-`sqlmap` tests HTTP parameters (query strings, form fields, headers, JSON bodies) for SQL injection vulnerabilities using boolean-based, error-based, and time-based payloads inside a rootless, proxy-only container.
+`sqlmap` tests HTTP parameters (query strings, form fields, headers, JSON bodies) for SQL injection vulnerabilities using boolean-based, error-based, and time-based payloads by running the pinned source release (tag 1.8.12) with the host's Python.
 
 ## When to Use
 - **Only after** you observe a concrete SQL injection signal (e.g., a database syntax error on `'`, or a reproducible response delta between `1 OR 1=1` and `1 AND 1=2`).

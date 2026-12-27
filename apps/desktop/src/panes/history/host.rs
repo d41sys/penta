@@ -1,18 +1,15 @@
 //! The calls History makes besides the shared ones in `crate::host`, each the Rust behind a
-//! Tauri command React's History uses: `purge_traffic_cmd`, `export_traffic_har_json` and the
-//! exchange detail with its exact body bytes for the Hex view.
+//! Tauri command React's History uses: `purge_traffic_cmd` and the exchange detail with its
+//! exact body bytes for the Hex view.
 
 use domain::store::DeletedTraffic;
-use domain::{BlobStore, HeaderList, TrafficRecord, WorkspaceStore, export_traffic_har};
+use domain::{BlobStore, ExportRedactor, HeaderList, TrafficRecord, WorkspaceStore};
 
 use crate::host::{Detail, Host};
 use crate::panes::editor::view::DetailView;
 
 /// The workspace folder exports and saved items are written to.
 pub const EXPORT_DIR: &str = "exports";
-
-/// Most exchanges a HAR export holds, as React's HAR button asks (`limit: 500`).
-const HAR_LIMIT: usize = 500;
 
 /// A read exchange with the views of both sides made ready off the UI thread.
 #[derive(Clone)]
@@ -63,39 +60,6 @@ impl Host {
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())
-        }
-    }
-
-    /// HAR 1.2 JSON with secrets redacted, as the Tauri host's `export_traffic_har_json`: the
-    /// newest [`HAR_LIMIT`] exchanges, or exactly `ids` when given.
-    pub fn export_har(
-        &self,
-        ids: Option<Vec<i64>>,
-    ) -> impl Future<Output = Result<String, String>> + Send + 'static {
-        let store = self.store.clone();
-        let blobs = self.blobs.clone();
-        async move {
-            tokio::task::spawn_blocking(move || {
-                let records = match ids {
-                    Some(ids) => {
-                        let mut out = Vec::with_capacity(ids.len());
-                        for id in ids {
-                            if let Some(r) =
-                                store.get_traffic_by_id(id).map_err(|e| e.to_string())?
-                            {
-                                out.push(r);
-                            }
-                        }
-                        out
-                    }
-                    None => store.list_traffic(HAR_LIMIT).map_err(|e| e.to_string())?,
-                };
-                let har = export_traffic_har(&records, Some(&blobs));
-                let raw = serde_json::to_string_pretty(&har).map_err(|e| e.to_string())?;
-                Ok(protect::SecretScanner::new().redact_text_for_export(&raw).0)
-            })
-            .await
-            .map_err(|e| e.to_string())?
         }
     }
 
@@ -170,7 +134,7 @@ impl Host {
                 let root = policy::WorkspaceRoot::open(&workspace_dir)
                     .map_err(|e| format!("open workspace folder: {e}"))?;
                 let rel = std::path::Path::new(EXPORT_DIR).join(&file_name);
-                let (safe, _) = protect::SecretScanner::new().redact_text_for_export(&content);
+                let (safe, _) = protect::SecretScanner::new().redact_safe_file(&rel, &content);
                 root.write_bytes(&rel, safe.as_bytes())
                     .map_err(|e| format!("write {}: {e}", rel.display()))?;
                 Ok(workspace_dir.join(rel).display().to_string())
@@ -232,6 +196,9 @@ fn raw_item(store: &WorkspaceStore, blobs: &BlobStore, id: i64) -> Result<Vec<u8
             &r.response_headers_json,
             &body(r.response_blob_hash.as_deref())?,
         ));
+        if r.response_body_cut() {
+            out.extend(format!("\n\n[{}]", r.state_reason).bytes());
+        }
     }
     Ok(out)
 }
@@ -245,21 +212,138 @@ fn version(r: &TrafficRecord) -> &str {
 }
 
 /// `first`, the header lines, a blank line and `body`, CRLF-separated as on the wire, with
-/// secrets redacted (the head always, the body when it is text).
+/// secrets redacted (in a body that is not text, in the text it holds). A compressed body is written
+/// unpacked, so that it can be searched; one that cannot be unpacked is left out.
 fn raw_message(first: &str, headers_json: &str, body: &[u8]) -> Vec<u8> {
     let scanner = protect::SecretScanner::new();
     let mut head = format!("{first}\r\n");
-    for (name, value) in HeaderList::from_json(headers_json)
-        .unwrap_or_default()
+    let mut headers = HeaderList::from_json(headers_json).unwrap_or_default();
+    let mut body = body.to_vec();
+    if let Some(encoding) = headers.get_joined("content-encoding")
+        && !body.is_empty()
+    {
+        if let Some(unpacked) = proxy::unpack_for_export(&encoding, &body) {
+            body = unpacked;
+            headers.remove("content-encoding");
+            headers.remove("transfer-encoding");
+            headers.set("content-length", body.len().to_string());
+        } else if std::str::from_utf8(&body).is_err() {
+            body = b"[Body left out: Penta cannot unpack it to check it for secrets.]".to_vec();
+        }
+    }
+    // Credential headers go by name, whatever their value looks like.
+    for (name, value) in protect::ModelVisibleScrubber::new(None)
+        .scrub_headers(&headers)
         .iter()
     {
         head.push_str(&format!("{name}: {value}\r\n"));
     }
     head.push_str("\r\n");
-    let mut out = scanner.redact_text_for_export(&head).0.into_bytes();
-    match std::str::from_utf8(body) {
-        Ok(text) => out.extend(scanner.redact_text_for_export(text).0.into_bytes()),
-        Err(_) => out.extend_from_slice(body),
-    }
+    let mut out = scanner.redact_safe(&head).0.into_bytes();
+    let redact = |text: &str| scanner.redact_safe(text).0;
+    out.extend(redact.redact_bytes(&body).0);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::super::HarRows;
+    use super::*;
+
+    #[test]
+    fn a_saved_item_holds_a_compressed_body_unpacked_or_not_at_all() {
+        // A stored deflate block: its text stands in the bytes, after a non-UTF-8 header.
+        let text = format!("key=AKIA{}&page=1", "Z9Q2M8K7P4W1X6R3");
+        let len = u8::try_from(text.len()).unwrap_or(0);
+        let mut packed = vec![1, len, 0, !len, 0xff];
+        packed.extend_from_slice(text.as_bytes());
+        let item = |encoding: &str| {
+            let headers = format!(r#"{{"Content-Encoding":"{encoding}"}}"#);
+            String::from_utf8_lossy(&raw_message("HTTP/1.1 200", &headers, &packed)).into_owned()
+        };
+        let unpacked = item("deflate");
+        assert!(unpacked.contains("page=1"), "{unpacked}");
+        assert!(!unpacked.contains("AKIA"), "{unpacked}");
+        assert!(!unpacked.to_ascii_lowercase().contains("content-encoding"));
+        // Text that is not UTF-8 is searched all the same.
+        let latin = format!("caf\u{e9} AKIA{}", "Z9Q2M8K7P4W1X6R3");
+        let latin: Vec<u8> = latin.chars().filter_map(|c| u8::try_from(c).ok()).collect();
+        let saved = raw_message("HTTP/1.1 200", "{}", &latin);
+        assert!(!String::from_utf8_lossy(&saved).contains("AKIA"));
+        let left_out = item("zstd");
+        assert!(left_out.contains("[Body left out"), "{left_out}");
+        assert!(!left_out.contains("page=1"), "{left_out}");
+    }
+
+    #[test]
+    fn a_saved_item_masks_every_credential_header_whatever_its_value_looks_like() {
+        let headers: HeaderList = [
+            ("Api-Key", "opaqueopaqueopaque"),
+            ("x-auth-token", "abcdefghijklmnop"),
+            ("Cookie", "sid=onlyletterscookie"),
+            ("Accept", "text/plain"),
+        ]
+        .into_iter()
+        .collect();
+        let raw = raw_message("GET / HTTP/1.1", &headers.to_json(), b"");
+        assert_eq!(
+            String::from_utf8_lossy(&raw),
+            "GET / HTTP/1.1\r\nApi-Key: [REDACTED]\r\nx-auth-token: [REDACTED]\r\n\
+             Cookie: sid=[REDACTED]\r\nAccept: text/plain\r\n\r\n"
+        );
+    }
+
+    #[test]
+    fn every_history_export_masks_an_opaque_credential_header_written_in_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Host::open(dir.path()).unwrap();
+        let text = "Authorization: Bearer opaquecredentialvalue\r\n";
+        let hash = host
+            .blobs
+            .put(text.as_bytes(), &domain::blobs::pin())
+            .unwrap();
+        let id = host
+            .store
+            .record_traffic(&TrafficRecord {
+                request_body_missing: false,
+                id: 0,
+                timestamp_ms: 1,
+                method: "GET".to_string(),
+                host: "127.0.0.1".to_string(),
+                path: "/".to_string(),
+                status_code: 200,
+                request_blob_hash: None,
+                response_blob_hash: Some(hash),
+                request_headers_json: "[]".to_string(),
+                response_headers_json: "[]".to_string(),
+                scheme: Default::default(),
+                tool: Default::default(),
+                http_version: String::new(),
+                state: Default::default(),
+                state_reason: String::new(),
+            })
+            .unwrap();
+        let (har, saved, export) = host.runtime().block_on(async {
+            let har = host.export_har(HarRows::Chosen(vec![id])).await.unwrap();
+            let har = std::fs::read_to_string(har.path).unwrap();
+            let item = host.save_traffic_items(vec![id]).await.unwrap();
+            let export = host
+                .save_export("notes.txt".to_string(), text.to_string())
+                .await
+                .unwrap();
+            (
+                har,
+                std::fs::read_to_string(item).unwrap(),
+                std::fs::read_to_string(export).unwrap(),
+            )
+        });
+        let head = raw_message(&format!("GET / HTTP/1.1\r\n{text}"), "[]", b"");
+        let head = String::from_utf8_lossy(&head).into_owned();
+        for copy in [har, saved, export, head] {
+            assert!(copy.contains("Bearer [REDACTED]"), "{copy}");
+            assert!(!copy.contains("opaquecredential"), "{copy}");
+        }
+    }
 }
