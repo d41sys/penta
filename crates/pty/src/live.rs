@@ -813,6 +813,9 @@ async fn eval_and_continuation_lines_are_refused_by_the_default_gate() -> TestRe
             t.send(b"echo 'unterminated\r")?;
             t.until("the continuation prompt", |t| t.screen.ends_with("> "))
                 .await?;
+            // macOS's bash 3.2 hangs, without Penta too, when Ctrl-C comes within a fraction
+            // of a millisecond of this prompt; nobody types that fast.
+            tokio::time::sleep(Duration::from_millis(300)).await;
             t.send(b"\x03")?;
             t.until("the prompt", |t| t.prompts() > seen).await?;
             1
