@@ -17,26 +17,26 @@ impl PocVerifier for ProofGateVerifier {
 
     fn verify<'a>(&'a self, submission: PocSubmission<'a>) -> PocFuture<'a> {
         Box::pin(async move {
-            let parsed = parse_submission(submission.arguments).map_err(|e| e.to_string())?;
-            // Credential roles live in the agent's vault, which an MCP host does not have.
-            if parsed.attack_role.is_some() || parsed.control_role.is_some() {
-                return Err(
-                    "'role' is not available over MCP; send the credential in 'headers'"
-                        .to_string(),
-                );
-            }
+            let mut parsed = parse_submission(submission.arguments).map_err(|e| e.to_string())?;
+            let applied = parsed.apply_roles(submission.store, &submission.view.vault)?;
             let ctx = GateContext {
                 policy: submission.policy,
                 store: submission.store,
                 blobs: submission.blobs,
                 repo_root: submission.repo_root,
                 proxy: submission.proxy_url.map(ProxyRoute::External),
-                vault: None,
+                vault: Some(&applied.vault),
                 now_ms: now_ms(),
             };
             submit_finding(&ctx, &parsed.draft, &parsed.proof, &parsed.evidence)
                 .await
-                .map(|outcome| outcome.to_json())
+                .map(|outcome| {
+                    let mut verdict = outcome.to_json();
+                    if !applied.note.is_empty() {
+                        verdict["roles"] = Value::String(applied.note.clone());
+                    }
+                    verdict
+                })
                 .map_err(|e: GateError| e.to_string())
         })
     }

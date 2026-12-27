@@ -17,7 +17,11 @@ pub(super) fn tab(app: &App, cx: &Cx, size: Size) -> El<App> {
     }
     let page = ui::form::sections(
         "authz-settings-sections",
-        [vault_section(app, cx, size), detection_section(app, cx)],
+        [
+            vault_section(app, cx, size),
+            super::role_hosts::section(app, cx, problem(&s.form_errors(), FormField::RoleHosts)),
+            detection_section(app, cx),
+        ],
     );
     col()
         .key("authz-options-root")

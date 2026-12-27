@@ -424,3 +424,35 @@ async fn a_websocket_to_a_site_outside_scope_is_neither_held_nor_recorded() -> T
     proxy.shutdown();
     Ok(())
 }
+
+/// Nobody answers for a page Penta crawls, so its frames are never held.
+#[tokio::test]
+async fn a_websocket_of_the_crawl_is_the_crawlers_and_never_held() -> TestResult {
+    let (echo_addr, mut seen) = spawn_echo_server().await?;
+    let blob_dir = tempfile::tempdir()?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let proxy = start_proxy(
+        ProxyConfig {
+            listen_addr: "127.0.0.1:0".to_string(),
+            ..ProxyConfig::default()
+        },
+        ScopePolicy::new(vec![echo_addr.to_string()], vec![], true),
+        store.clone(),
+        BlobStore::open(blob_dir.path())?,
+        EventBus::new(),
+        "ws-crawl",
+    )
+    .await?;
+    proxy.ws.set_intercept(WsDirection::ClientToServer, true);
+    proxy.ws.set_intercept(WsDirection::ServerToClient, true);
+    let listener = proxy.crawler_listener().await?;
+
+    let mut client = WsClient::connect_via_proxy(listener.addr, echo_addr).await?;
+    client.send(0x1, b"hello").await?;
+    assert_eq!(next_seen(&mut seen).await?, b"hello");
+    assert_eq!(client.recv().await?, b"hello");
+    assert_eq!(store.list_traffic(10)?[0].tool, TrafficTool::Crawler);
+    assert_eq!(store.list_ws_connections(10)?[0].tool, TrafficTool::Crawler);
+    proxy.shutdown();
+    Ok(())
+}
