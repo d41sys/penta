@@ -423,31 +423,9 @@ struct ProxyState {
     /// Whether the connections come from Penta's own browser crawl: recorded as its traffic and
     /// never held at Intercept.
     from_crawler: bool,
-    crawl_ports: CrawlPorts,
 }
 
-/// The loopback ports now open for browser crawls.
-type CrawlPorts = Arc<RwLock<std::collections::BTreeSet<u16>>>;
-
 impl ProxyState {
-    /// Refuses a route into a crawl port: relayed there, any client would pass for the crawler
-    /// and get round Intercept.
-    fn check_not_crawl_port(&self, route: &Route) -> Result<(), String> {
-        let ports = self
-            .crawl_ports
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let own = route.addrs().iter().find(|addr| {
-            let ip = addr.ip().to_canonical();
-            (ip.is_loopback() || ip.is_unspecified()) && ports.contains(&addr.port())
-        });
-        own.map_or(Ok(()), |addr| {
-            Err(format!(
-                "{addr} is a port Penta opened for its browser crawl"
-            ))
-        })
-    }
-
     fn scope_snapshot(&self) -> Arc<ScopePolicy> {
         Arc::clone(
             &self
@@ -504,16 +482,11 @@ pub struct RunningProxy {
 pub struct CrawlerListener {
     pub addr: SocketAddr,
     accepting: tokio::task::JoinHandle<()>,
-    ports: CrawlPorts,
 }
 
 impl Drop for CrawlerListener {
     fn drop(&mut self) {
         self.accepting.abort();
-        self.ports
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.addr.port());
     }
 }
 
@@ -584,23 +557,19 @@ impl RunningProxy {
     pub async fn crawler_listener(&self) -> std::io::Result<CrawlerListener> {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
         let addr = listener.local_addr()?;
-        let ports = Arc::clone(&self.state.crawl_ports);
-        ports
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(addr.port());
-        let state = ProxyState {
+        let port = dial::CrawlPort::claim(addr.port());
+        let state = Arc::new(ProxyState {
             from_crawler: true,
             ..(*self.state).clone()
-        };
+        });
+        let running = self.running.subscribe();
         Ok(CrawlerListener {
             addr,
-            ports,
-            accepting: tokio::spawn(accept_connections(
-                listener,
-                Arc::new(state),
-                self.running.subscribe(),
-            )),
+            accepting: tokio::spawn(async move {
+                // Outlives the listener, however this ends.
+                let _port = port;
+                accept_connections(listener, state, running).await;
+            }),
         })
     }
 
@@ -755,7 +724,6 @@ pub async fn start_proxy_with_options(
         listen_port: addr.port(),
         tls_refusals: Arc::clone(&tls_refusals),
         from_crawler: false,
-        crawl_ports: CrawlPorts::default(),
     });
 
     let (running, stopped) = watch::channel(());
@@ -1111,9 +1079,6 @@ async fn forward_http_exchange(
         Ok(route) => route,
         Err(err) => return denied_response(&err.to_string()),
     };
-    if let Err(reason) = state.check_not_crawl_port(&route) {
-        return denied_response(&reason);
-    }
 
     let is_ws_upgrade = req
         .headers()
@@ -1521,10 +1486,6 @@ async fn forward_http_exchange(
         .filter(|a| replay::names_host(a.as_str(), &host, port))
         .map_or_else(|| host_port.clone(), |a| a.as_str().to_string());
     let wire_req_bytes = Bytes::from(wire_req_bytes);
-    // Again: a crawl may have opened its port while this request waited.
-    if let Err(reason) = state.check_not_crawl_port(&route) {
-        return denied_response(&reason);
-    }
     // Everything above ran for this request whether or not a connection is reused.
     let target = pool::Target {
         route: &route,
@@ -2583,9 +2544,6 @@ async fn connect_passthrough(
         dial::RouteError::Target(err) => Refusal::Denied(err.to_string()),
         dial::RouteError::Refused(reason) => Refusal::Denied(reason),
     })?;
-    state
-        .check_not_crawl_port(&route)
-        .map_err(Refusal::Denied)?;
     route.connect(true).await.map_err(|err| {
         Refusal::Failed(
             StatusCode::BAD_GATEWAY,

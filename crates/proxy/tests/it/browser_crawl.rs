@@ -404,6 +404,52 @@ async fn get_via(via: SocketAddr, url: &str) -> std::io::Result<String> {
     send_via(via, &format!("GET {url} HTTP/1.1\r\nHost: {host}\r\n")).await
 }
 
+/// What Penta's own SOCKS5 listener answers to a CONNECT for `target`.
+async fn socks5_reply(socks: SocketAddr, target: SocketAddr) -> std::io::Result<u8> {
+    let mut stream = tokio::net::TcpStream::connect(socks).await?;
+    stream.write_all(&[5, 1, 0]).await?;
+    stream.read_exact(&mut [0; 2]).await?;
+    let [hi, lo] = target.port().to_be_bytes();
+    stream
+        .write_all(&[5, 1, 0, 1, 127, 0, 0, 1, hi, lo])
+        .await?;
+    let mut reply = [0; 10];
+    stream.read_exact(&mut reply).await?;
+    Ok(reply[1])
+}
+
+/// The proxy may reach the SOCKS5 listener, so that must not lead to the crawl port either.
+#[tokio::test]
+async fn socks5_does_not_relay_to_a_crawl_port() -> TestResult {
+    let app = start_app().await?;
+    let scope = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true).for_operator();
+    let blobs = tempfile::tempdir()?;
+    let proxy = start_proxy(
+        ProxyConfig {
+            listen_addr: "127.0.0.1:0".into(),
+            ..ProxyConfig::default()
+        },
+        scope.clone(),
+        WorkspaceStore::open_in_memory()?,
+        BlobStore::open(blobs.path())?,
+        EventBus::new(),
+        "crawl-socks",
+    )
+    .await?;
+    let socks = proxy::start_socks5_proxy(
+        "127.0.0.1:0",
+        std::sync::Arc::new(scope),
+        proxy::Upstream::direct(),
+        EventBus::new(),
+    )
+    .await?;
+    let listener = proxy.crawler_listener().await?;
+    assert_eq!(socks5_reply(socks.listen_addr, app).await?, 0);
+    assert_eq!(socks5_reply(socks.listen_addr, listener.addr).await?, 2);
+    proxy.shutdown();
+    Ok(())
+}
+
 /// A confined command may use the proxy's port only, so that must not lead to the crawl port.
 #[tokio::test]
 async fn the_proxy_does_not_relay_to_a_crawl_port() -> TestResult {
@@ -599,7 +645,9 @@ async fn a_crawl_that_drops_events_says_so() -> TestResult {
 fn source_page(path: &str) -> &'static str {
     match path {
         "/seed" => {
-            "<script>localStorage.setItem('banner', 'hello'); localStorage.theme = 'dark';
+            "<script>if (Object.getOwnPropertyNames(window).some((n) => /penta/i.test(n)))
+               fetch('/penta-in-window');
+             localStorage.setItem('banner', 'hello'); localStorage.theme = 'dark';
              localStorage.setItem('unread', 'kept'); sessionStorage.setItem('tab', 'one');
              document.cookie = 'pref=blue'; document.cookie = 'other=1';</script>"
         }
@@ -608,7 +656,7 @@ fn source_page(path: &str) -> &'static str {
         }
         "/attribution" => {
             "<script>localStorage.from = JSON.stringify({ token: 't1', from: document.referrer });
-             if (localStorage.from.includes('pnt')) fetch('/reads-its-own');
+             if (localStorage.from.includes('r%3C')) fetch('/reads-its-own');
              document.cookie = 'from=' + document.referrer;</script>"
         }
         "/local" => {
@@ -666,7 +714,7 @@ fn source_page(path: &str) -> &'static str {
         }
         "/forge" => {
             "<div id=o></div><script>
-             const mark = new URLSearchParams(location.search).get('penta_canary');
+             const [mark] = new URLSearchParams(location.search).values();
              const fake = JSON.stringify({ sink: 'forged', source: 'q', url: location.href,
                value: mark, unencoded: '<', stack: '' });
              const names = (w) => Object.getOwnPropertyNames(w)
@@ -892,8 +940,18 @@ async fn every_page_source_is_tainted_and_storage_and_cookies_are_left_as_they_w
     // A page that reads neither storage nor cookies is not visited again.
     assert_eq!((visits("/seed"), visits("/ref")), (1, 1));
     assert_eq!((visits("/local"), visits("/cookie")), (2, 2));
+    let first = &asked.first().ok_or("no request")?.0;
+    let first = url::Url::parse(&format!("http://a{first}"))?;
+    let (param, value) = first.query_pairs().next().ok_or("no canary")?;
+    let canary = value.strip_suffix("q<>\"'").ok_or("not a canary")?;
+    // Nothing the server is sent names Penta.
+    let names = |s: &str| s.contains("penta") || s.contains("pnt");
+    assert!(
+        !asked.iter().any(|(uri, c)| names(uri) || names(c)),
+        "{asked:?}"
+    );
     // No canary ever reaches the server in a cookie.
-    assert!(asked.iter().all(|(_, c)| !c.contains("pnt")), "{asked:?}");
+    assert!(asked.iter().all(|(_, c)| !c.contains(canary)), "{asked:?}");
     let saves = asked
         .iter()
         .filter(|(uri, _)| uri.starts_with("/save?"))
@@ -909,7 +967,7 @@ async fn every_page_source_is_tainted_and_storage_and_cookies_are_left_as_they_w
     let saved = saves.last().ok_or("the state was not read back")?;
     assert!(saved["cookie"].contains("pref=blue") && saved["cookie"].contains("other=1"));
     // What a page stores is kept without the canary.
-    let referrer = format!("http://{addr}/?penta_canary=");
+    let referrer = format!("http://{addr}/?{param}=");
     assert_eq!(
         saved["from"],
         format!(r#"{{"token":"t1","from":"{referrer}"}}"#)
@@ -984,7 +1042,10 @@ async fn navigations_to_a_tainted_address_are_reported_and_the_crawl_goes_on() -
         "{asked:?}"
     );
     assert!(
-        !asked.iter().any(|(uri, _)| uri.starts_with("/awaypnt")),
+        asked
+            .iter()
+            .filter_map(|(uri, _)| uri.split('?').next())
+            .all(|path| !path.starts_with("/away") || path == "/away"),
         "{asked:?}"
     );
     assert_eq!(report.skipped_out_of_scope, 1, "{:?}", report.pages);
