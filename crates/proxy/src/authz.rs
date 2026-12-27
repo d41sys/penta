@@ -16,6 +16,7 @@
 //! whose credential is missing or no longer valid is reported as **expired**, never replayed
 //! with another's ([`AuthzSessions`]).
 
+use domain::{is_csrf_name, is_ordinary_value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -26,10 +27,11 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 use zeroize::Zeroizing;
 
+pub mod roles;
+
 use crate::audit_config::action_risk_for_method;
 use crate::credential_names::{
-    is_credential_name, is_csrf_name, is_ordinary_value, is_password_field, is_secret_field,
-    normalized_name,
+    is_credential_name, is_password_field, is_secret_field, normalized_name,
 };
 use crate::intruder::{AttackContext, AttackControl};
 use crate::is_withheld_body;
@@ -61,6 +63,9 @@ pub struct AuthzIdentity {
 #[serde(rename_all = "camelCase", default)]
 pub struct AuthzConfig {
     pub identities: Vec<AuthzIdentity>,
+    /// The hosts each role's credential may go to, by role name ([`roles::parse_binding`]). A
+    /// role without an entry is not an agent's to use, and is sent by Authz as before.
+    pub role_hosts: BTreeMap<String, Vec<String>>,
     /// Also replay with every session header removed.
     pub test_unauthenticated: bool,
     /// Headers that carry the session besides the credential headers
@@ -76,6 +81,7 @@ pub struct AuthzConfig {
 impl Default for AuthzConfig {
     fn default() -> Self {
         Self {
+            role_hosts: BTreeMap::new(),
             identities: Vec::new(),
             test_unauthenticated: true,
             session_headers: Vec::new(),
@@ -962,6 +968,17 @@ pub async fn check_authorization(
         });
         if let Some(why) = why {
             variants.push(not_sent(name, AuthzVerdict::Uncertain, why));
+            continue;
+        }
+        if let Some(identity) = identity
+            && let Some(hosts) = roles::hosts_of(&config.role_hosts, &identity.name)
+            && !Url::parse(&stripped.url).is_ok_and(|url| roles::fits(hosts, &url).is_some())
+        {
+            variants.push(not_sent(
+                name,
+                AuthzVerdict::Uncertain,
+                "left out: this role is not bound to this host",
+            ));
             continue;
         }
         let mut req = stripped.clone();

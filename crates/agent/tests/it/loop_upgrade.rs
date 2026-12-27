@@ -240,6 +240,7 @@ async fn long_run_compacts_and_still_cites_the_earliest_traffic_id() -> TestResu
     const SECRET: &str = "Bearer sekret-token-xyz-123";
     let addr = echo_target().await?;
     let env = Env::new(&addr.to_string())?;
+    super::bind_vault_roles(&env.store, &addr.to_string())?;
     env.vault
         .set_role_credential(AuthRole::UserA, "Authorization", SECRET)?;
 

@@ -3,6 +3,8 @@
 //! One rule for every position, by meaning rather than by a list of exact names, so that
 //! `api_token`, `apiToken` and `Api-Token` are the same name.
 
+use domain::is_ordinary_value;
+
 /// Words that make a name a credential wherever they stand in it.
 const MEANINGS: &[&str] = &[
     "session",
@@ -104,19 +106,6 @@ pub fn is_secret_in_url(name: &str, value: &str) -> bool {
     !is_ordinary_value(value) && SECRET_FIELDS.contains(&normalized_name(name).as_str())
 }
 
-/// Whether `value` is a number, a flag or a short word rather than something generated.
-#[must_use]
-pub fn is_ordinary_value(value: &str) -> bool {
-    let value = value.trim();
-    value.len() < 8
-        || value.parse::<f64>().is_ok()
-        || matches!(value, "true" | "false")
-        || (value.len() <= 16
-            && value
-                .chars()
-                .all(|c| c.is_alphabetic() || matches!(c, '-' | '_')))
-}
-
 /// Whether `name` holds a secret and nothing else, such as `token` or `client_secret`. Of
 /// `user[token]` it is the field in the brackets that is asked about.
 #[must_use]
@@ -195,24 +184,6 @@ pub fn is_credential_name(name: &str) -> bool {
         || name
             .split(['-', '_', '.'])
             .any(|part| part.eq_ignore_ascii_case("sid") || part.eq_ignore_ascii_case("pwd"))
-}
-
-/// Whether `name` is that of an anti-forgery token, which belongs to a session.
-#[must_use]
-pub fn is_csrf_name(name: &str) -> bool {
-    let whole = normalized_name(name);
-    [
-        "csrf",
-        "xsrf",
-        "antiforgery",
-        "requestverificationtoken",
-        "authenticitytoken",
-        "wpnonce",
-    ]
-        .iter()
-        .any(|word| whole.contains(word))
-        // Laravel's form field.
-        || name == "_token"
 }
 
 #[cfg(test)]

@@ -28,8 +28,10 @@ use policy::{
     ActionRisk, AgentGrants, EgressPacer, NoiseProfile, PinnedResolver, PolicyDecision,
     ScopePolicy, StreamedOutcome, frame_untrusted_output, generate_run_nonce,
 };
-use protect::{AgentVaultBroker, AuthRole, ModelVisibleScrubber};
+use protect::{AgentVaultBroker, ModelVisibleScrubber};
 use proxy::api_map::{API_MAP_DESCRIPTION, API_MAP_TOOL};
+use proxy::authz::roles;
+use proxy::model_view::ModelView;
 use proxy::{
     ReplayOptions, ReplayRequest, ToolSource, decode_body_for_text, diff_role_replay,
     replay_with_options,
@@ -670,6 +672,7 @@ const READ_ONLY_TOOLS: &[&str] = &[
     SEARCH_RUN_HISTORY_TOOL,
     API_MAP_TOOL,
     "list_assets",
+    "list_roles",
     "knowledge_lookup",
     LIST_PLUGINS_TOOL,
     DESCRIBE_PLUGIN_TOOL,
@@ -773,6 +776,7 @@ const WORKSPACE_ONLY_TOOLS: &[&str] = &[
     SEARCH_RUN_HISTORY_TOOL,
     API_MAP_TOOL,
     "list_assets",
+    "list_roles",
     "knowledge_lookup",
     "upsert_hypothesis",
     "record_coverage",
@@ -1043,7 +1047,7 @@ pub fn verify_poc_input_schema(send_tool: &str) -> Value {
                     "url": { "type": "string" },
                     "headers": { "type": "object", "additionalProperties": { "type": "string" } },
                     "body": { "type": "string" },
-                    "role": { "type": "string", "enum": ["anon", "user_a", "user_b", "admin"] }
+                    "role": { "type": "string", "description": ROLE_DESCRIPTION }
                 },
                 "required": ["method", "url"]
             }
@@ -1051,6 +1055,9 @@ pub fn verify_poc_input_schema(send_tool: &str) -> Value {
         "required": ["finding_id", "title", "cwe", "cvss_metrics", "attack", "control", "oracle", "evidence", "counterevidence"]
     })
 }
+
+const ROLE_DESCRIPTION: &str = "A logged-in role by name (list_roles names them); 'anon' sends \
+                                no credential. Do not also set the headers the role sends.";
 
 /// Built-in scoped security tool definitions advertised to the autonomous LLM.
 #[must_use]
@@ -1066,10 +1073,15 @@ pub fn agent_tool_schemas() -> Vec<ToolSchema> {
                     "url": { "type": "string" },
                     "headers": { "type": "object" },
                     "body": { "type": "string" },
-                    "role": { "type": "string", "enum": ["anon", "user_a", "user_b", "admin"] }
+                    "role": { "type": "string", "description": ROLE_DESCRIPTION }
                 },
                 "required": ["url"]
             }),
+        },
+        ToolSchema {
+            name: "list_roles".to_string(),
+            description: "List the logged-in roles that `role` can name: their hosts and which headers they send, never a value. A role with `unusable` is refused until the person fixes what it says.".to_string(),
+            parameters: json!({ "type": "object", "properties": {} }),
         },
         ToolSchema {
             name: "diff_auth_roles".to_string(),
@@ -1079,8 +1091,8 @@ pub fn agent_tool_schemas() -> Vec<ToolSchema> {
                 "properties": {
                     "method": { "type": "string", "default": "GET" },
                     "url": { "type": "string" },
-                    "baseline_role": { "type": "string", "enum": ["anon", "user_a", "user_b", "admin"] },
-                    "test_role": { "type": "string", "enum": ["anon", "user_a", "user_b", "admin"] }
+                    "baseline_role": { "type": "string", "description": ROLE_DESCRIPTION },
+                    "test_role": { "type": "string", "description": ROLE_DESCRIPTION }
                 },
                 "required": ["url", "baseline_role", "test_role"]
             }),
@@ -1481,8 +1493,12 @@ pub async fn run_autonomous_loop_with_options(
             i64::MIN
         },
     };
-    // Everything that enters a prompt from here on passes through this.
-    let mut scrubber = ModelVisibleScrubber::new(Some(ctx.vault));
+    // Everything that enters a prompt from here on passes through this: what the agent reads of
+    // the workspace is masked as `penta mcp serve` masks it.
+    let view = ModelView::new(ctx.vault.clone());
+    let mut scrubber = view
+        .masker(ctx.store, ctx.blobs)
+        .map_err(AgentLoopError::Store)?;
     let pacer = options
         .pacer
         .clone()
@@ -1504,6 +1520,7 @@ pub async fn run_autonomous_loop_with_options(
     let run = RunScope {
         workspace_dir,
         own_turns,
+        view: &view,
     };
     let goal = effective_goal(options);
     // A Global Stop cancels the run the same way the person cancelling it does.
@@ -1865,6 +1882,14 @@ pub async fn run_autonomous_loop_with_options(
                 continue;
             };
 
+            // What the call recorded is learned before its answer is read.
+            view.learn(ctx.store, ctx.blobs)
+                .and_then(|()| match &output.framed {
+                    Some((_, text)) => view.learn_quoted(ctx.store, ctx.blobs, text),
+                    None => Ok(()),
+                })
+                .map_err(AgentLoopError::Store)?;
+            view.refresh(&mut scrubber);
             let mut result_text = output.into_prompt(&scrubber, &run_nonce);
 
             let canonical_args = serde_json::to_string(&call.arguments).unwrap_or_default();
@@ -2145,6 +2170,8 @@ struct RunScope<'a> {
     workspace_dir: Option<&'a Path>,
     /// This run's own turns, which a search of earlier runs leaves out.
     own_turns: HiddenTurns<'a>,
+    /// The workspace's secrets, for what a tool is about to quote.
+    view: &'a ModelView,
 }
 
 async fn execute_agent_tool(
@@ -2163,7 +2190,20 @@ async fn execute_agent_tool(
     let vault = ctx.vault;
     let proxy = ctx.proxy;
     let workspace_dir = run.workspace_dir;
+    if let Some(why) = roles::unsendable(&call.name, &call.arguments) {
+        return (ToolOutput::plain(format!("error: {why}")), None);
+    }
     match call.name.as_str() {
+        "list_roles" => (
+            match roles::list(store, vault) {
+                Ok(roles) => ToolOutput::framed(
+                    "roles",
+                    serde_json::to_string(&roles).unwrap_or_else(|_| "[]".to_string()),
+                ),
+                Err(e) => ToolOutput::framed("tool_error", format!("list_roles error: {e}")),
+            },
+            None,
+        ),
         "http_request" => {
             let method = call.arguments["method"]
                 .as_str()
@@ -2186,12 +2226,22 @@ async fn execute_agent_tool(
                 .get("headers")
                 .and_then(|h| serde_json::from_value::<HeaderList>(h.clone()).ok())
                 .unwrap_or_default();
-            if let Some(role_str) = call.arguments["role"].as_str()
-                && let Some(role) = parse_role(role_str)
-                && let Some((hk, hv)) = vault.role_header(role)
-            {
-                headers.set(&hk, hv);
-            }
+            let role = match call.arguments["role"].as_str() {
+                Some(name) => roles::apply(store, vault, name, url).and_then(|role| {
+                    role.put(&mut headers)?;
+                    Ok(Some(role))
+                }),
+                None => Ok(None),
+            };
+            let role = match role {
+                Ok(role) => role,
+                Err(e) => {
+                    return (
+                        ToolOutput::framed("tool_error", format!("http_request error: {e}")),
+                        None,
+                    );
+                }
+            };
             let body = call.arguments["body"]
                 .as_str()
                 .unwrap_or("")
@@ -2210,7 +2260,7 @@ async fn execute_agent_tool(
                 ReplayOptions {
                     blobs,
                     bus: Some(bus),
-                    vault_broker: Some(vault),
+                    vault_broker: Some(role.as_ref().map_or(vault, |role| &role.vault)),
                     actor_label: "autonomous-agent",
                     tool_source: ToolSource::Agent,
                     ..ReplayOptions::default()
@@ -2228,13 +2278,28 @@ async fn execute_agent_tool(
                     }
                     scrubber.learn_headers(&req.headers);
                     scrubber.learn_headers(&resp.headers);
+                    if let Err(why) = run.view.learn_shown(store, blobs, resp.traffic_id) {
+                        return (
+                            ToolOutput::plain(store_failed(store_fault, "History", &why)),
+                            None,
+                        );
+                    }
+                    run.view.refresh(scrubber);
                     // Scrub before cutting, so the cut cannot leave half of a secret behind.
                     let snippet: String =
                         scrubber.scrub(&resp.body_utf8).chars().take(4096).collect();
+                    let sent_as = role.as_ref().map_or_else(String::new, |role| {
+                        let expired = if role.looks_expired(resp.status_code, &resp.headers) {
+                            " session looks expired: the person has to store a new one"
+                        } else {
+                            ""
+                        };
+                        format!(" role={}{expired}", role.name)
+                    });
                     (
                         ToolOutput {
                             head: format!(
-                                "traffic_id={} status={} duration_ms={}",
+                                "traffic_id={} status={} duration_ms={}{sent_as}",
                                 resp.traffic_id, resp.status_code, resp.duration_ms
                             ),
                             framed: Some(("http_response", snippet)),
@@ -2259,8 +2324,24 @@ async fn execute_agent_tool(
             };
             let base_role_str = call.arguments["baseline_role"].as_str().unwrap_or("user_b");
             let test_role_str = call.arguments["test_role"].as_str().unwrap_or("user_a");
-            let base_hdr = parse_role(base_role_str).and_then(|r| vault.role_header(r));
-            let test_hdr = parse_role(test_role_str).and_then(|r| vault.role_header(r));
+            let applied = roles::apply(store, vault, base_role_str, url)
+                .and_then(|base| Ok((base, roles::apply(store, vault, test_role_str, url)?)));
+            let (base, test) = match applied {
+                Ok(applied) => applied,
+                Err(e) => {
+                    return (
+                        ToolOutput::framed("tool_error", format!("diff_auth_roles error: {e}")),
+                        None,
+                    );
+                }
+            };
+            let (base_headers, test_headers) = (base.headers, test.headers);
+            let handles: Vec<&str> = base_headers
+                .iter()
+                .chain(&test_headers)
+                .map(|(_, handle)| handle.as_str())
+                .collect();
+            let both = vault.granting(&handles);
 
             let req = ReplayRequest {
                 method,
@@ -2271,15 +2352,15 @@ async fn execute_agent_tool(
             match diff_role_replay(
                 &req,
                 base_role_str,
-                base_hdr.as_ref().map(|(k, v)| (k.as_str(), v.as_str())),
+                &base_headers,
                 test_role_str,
-                test_hdr.as_ref().map(|(k, v)| (k.as_str(), v.as_str())),
+                &test_headers,
                 policy,
                 store,
                 ReplayOptions {
                     blobs,
                     bus: Some(bus),
-                    vault_broker: Some(vault),
+                    vault_broker: Some(&both),
                     actor_label: "autonomous-agent",
                     tool_source: ToolSource::Agent,
                     ..ReplayOptions::default()
@@ -2288,6 +2369,15 @@ async fn execute_agent_tool(
             .await
             {
                 Ok(diff) => {
+                    for id in [diff.baseline_traffic_id, diff.test_traffic_id] {
+                        if let Err(why) = run.view.learn_shown(store, blobs, id) {
+                            return (
+                                ToolOutput::plain(store_failed(store_fault, "History", &why)),
+                                None,
+                            );
+                        }
+                    }
+                    run.view.refresh(scrubber);
                     let raw =
                         serde_json::to_string_pretty(&diff).unwrap_or_else(|_| "{}".to_string());
                     (ToolOutput::framed("diff_auth_roles", raw), None)
@@ -2306,6 +2396,15 @@ async fn execute_agent_tool(
                 .unwrap_or(10);
             match store.search_traffic_fts(query, limit) {
                 Ok(hits) => {
+                    for hit in &hits {
+                        if let Err(why) = run.view.learn_shown(store, blobs, hit.record.id) {
+                            return (
+                                ToolOutput::plain(store_failed(store_fault, "History", &why)),
+                                None,
+                            );
+                        }
+                    }
+                    run.view.refresh(scrubber);
                     let hits: Vec<TrafficSearchHit> = hits
                         .into_iter()
                         .map(|hit| model_visible_hit(hit, query, blobs, scrubber))
@@ -2377,40 +2476,27 @@ async fn execute_agent_tool(
                     );
                 }
             };
-            for (req, role) in [
-                (&mut parsed.proof.attack, parsed.attack_role.as_deref()),
-                (&mut parsed.proof.control, parsed.control_role.as_deref()),
-            ] {
-                if let Some(role_str) = role {
-                    let Some(role) = parse_role(role_str) else {
-                        return (
-                            ToolOutput::plain(format!(
-                                "verify_poc error: unknown role '{role_str}'"
-                            )),
-                            None,
-                        );
-                    };
-                    let Some((hk, hv)) = vault.role_header(role) else {
-                        return (
-                            ToolOutput::plain(format!(
-                                "verify_poc error: no credential is stored for role '{role_str}'"
-                            )),
-                            None,
-                        );
-                    };
-                    req.headers.insert(hk, hv);
+            let applied = match parsed.apply_roles(store, vault) {
+                Ok(applied) => applied,
+                Err(e) => {
+                    return (
+                        ToolOutput::framed("tool_error", format!("verify_poc error: {e}")),
+                        None,
+                    );
                 }
-            }
+            };
             let ctx = GateContext {
                 policy,
                 store,
                 blobs,
                 repo_root: options.repo_root.as_deref(),
                 proxy,
-                vault: Some(vault),
+                vault: Some(&applied.vault),
                 now_ms: now_ms(),
             };
-            match submit_finding(&ctx, &parsed.draft, &parsed.proof, &parsed.evidence).await {
+            let mut out = match submit_finding(&ctx, &parsed.draft, &parsed.proof, &parsed.evidence)
+                .await
+            {
                 Ok(GateOutcome::Verified { finding, report }) => {
                     bus.publish(Actor::Agent, EventKind::FindingVerified, &finding.title);
                     (
@@ -2445,7 +2531,12 @@ async fn execute_agent_tool(
                     ToolOutput::framed("tool_error", format!("verify_poc error: {e}")),
                     None,
                 ),
+            };
+            // History names each role by its handle; the answer says it too.
+            if !applied.note.is_empty() {
+                out.0.head = format!("{} ({})", out.0.head, applied.note);
             }
+            out
         }
         "knowledge_lookup" => {
             let query = call.arguments["query"].as_str().unwrap_or("");
@@ -3184,16 +3275,6 @@ fn compact_history(messages: &mut Vec<AgentMessage>, max_messages: usize) {
         } else {
             idx += 1;
         }
-    }
-}
-
-fn parse_role(raw: &str) -> Option<AuthRole> {
-    match raw.to_ascii_lowercase().as_str() {
-        "anon" => Some(AuthRole::Anon),
-        "user_a" | "usera" => Some(AuthRole::UserA),
-        "user_b" | "userb" => Some(AuthRole::UserB),
-        "admin" => Some(AuthRole::Admin),
-        _ => None,
     }
 }
 
@@ -4421,6 +4502,7 @@ mod tests {
     use super::*;
     use domain::{AssetKind, AssetNode};
     use lab::start_practice_lab;
+    use protect::AuthRole;
 
     #[test]
     fn a_search_excerpt_is_cut_after_its_bodies_are_scrubbed()
@@ -4633,6 +4715,13 @@ mod tests {
         let store = WorkspaceStore::open_in_memory()?;
         let bus = EventBus::new();
         let vault = AgentVaultBroker::ephemeral();
+        let hosts = [format!("http://{}", lab.addr)];
+        store.set_kv(
+            domain::AUTHZ_SETTINGS_KEY,
+            &serde_json::json!({ "config": { "roleHosts": { "user_a": hosts, "user_b": hosts } } })
+                .to_string(),
+            1,
+        )?;
         vault.set_role_credential(AuthRole::UserA, "Authorization", "Bearer demo-token-alice")?;
         vault.set_role_credential(AuthRole::UserB, "Authorization", "Bearer demo-token-bob")?;
 
@@ -4666,12 +4755,14 @@ mod tests {
                 "test_role": "user_a",
             }),
         };
+        let view = ModelView::new(AgentVaultBroker::ephemeral());
         let no_run = RunScope {
             workspace_dir: None,
             own_turns: HiddenTurns {
                 session_id: "",
                 from_ms: 0,
             },
+            view: &view,
         };
         let (diff_out, _) = execute_agent_tool(
             &diff_call,

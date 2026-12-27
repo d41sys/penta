@@ -195,6 +195,8 @@ impl Host {
         let noise = load_noise_profile(&store);
         let authz = Arc::new(LiveAuthz::new(crate::panes::authz::saved_live(&store)));
         let stop = pause_live_authz_at_stop(store.clone(), Arc::clone(&authz));
+        // Stand-ins of masked values read the same all session and differ between workspaces.
+        let mask_key = plugins::mask_key(&data_dir);
         let host = Host {
             _stop: stop,
             runtime,
@@ -207,7 +209,7 @@ impl Host {
             bus: EventBus::new(),
             scope: Arc::new(Mutex::new(scope)),
             pacer: Arc::new(Mutex::new(EgressPacer::from_profile(noise))),
-            vault: AgentVaultBroker::ephemeral(),
+            vault: AgentVaultBroker::ephemeral().with_mask_key(mask_key),
             vault_roles: Arc::new(Mutex::new(Vec::new())),
             mentor: Arc::new(Mutex::new(MentorLens::new())),
             llm_breakers,
