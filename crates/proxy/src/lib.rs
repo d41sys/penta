@@ -566,7 +566,7 @@ impl RunningProxy {
         Ok(CrawlerListener {
             addr,
             accepting: tokio::spawn(async move {
-                // Outlives the listener, however this ends.
+                // Held until the listener has closed.
                 let _port = port;
                 accept_connections(listener, state, running).await;
             }),
