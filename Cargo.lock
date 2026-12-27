@@ -4756,6 +4756,7 @@ dependencies = [
  "protect",
  "protocol",
  "proxy",
+ "rand 0.9.5",
  "regex",
  "reqwest",
  "serde",

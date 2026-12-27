@@ -379,10 +379,19 @@ impl InFlight {
     }
 
     /// Fail the row. One that already shows part of a response keeps what it says about it: that
-    /// text is what marks the part as cut.
+    /// text is what marks the part as cut. Showing the part replaced why the request body is
+    /// missing, so that is said again.
     fn fail_row(&self, reason: &str) {
         let reason = match self.state.store.get_traffic_by_id(self.traffic_id) {
-            Ok(Some(row)) if row.status_code != 0 => format!("{}; {reason}", row.state_reason),
+            Ok(Some(row)) if row.status_code != 0 => {
+                let said = if row.request_body_missing && !row.state_reason.contains(&self.unstored)
+                {
+                    format!("{}; {}", row.state_reason, self.unstored)
+                } else {
+                    row.state_reason
+                };
+                format!("{said}; {reason}")
+            }
             _ => self.reason_with_unstored(reason),
         };
         let Ok(Some(row)) = self.finish_row(TrafficState::Failed, &reason) else {

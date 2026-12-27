@@ -7,6 +7,7 @@ use domain::{
     Check, EndpointKey, EvidenceRole, HeaderList, NewTry, ParamRef, Role, StoreError,
     TrafficRecord, TryActor, TryReason, Verdict, WorkspaceStore,
 };
+use protect::AgentVaultBroker;
 use proxy::encoding::unpack_body;
 use proxy::traffic_schema::{
     MAX_BODY_BYTES, RequestSubject, baseline_refusal, record_url, request_subjects,
@@ -52,8 +53,36 @@ fn refusal_of(exchange: &TrafficRecord) -> Option<TryReason> {
     )
 }
 
+/// As whom a claim or a proof was tried.
+pub(crate) enum TriedAs<'a> {
+    /// The role the call named.
+    Stated(&'a Role),
+    /// Whatever role's handle the cited exchanges carry, which this vault can name.
+    Carried(&'a AgentVaultBroker),
+}
+
+impl TriedAs<'_> {
+    /// The role of `sent`: the one every one of them was sent as, unknown otherwise.
+    fn role(&self, sent: &[&TrafficRecord]) -> Role {
+        let vault = match self {
+            Self::Stated(role) => return (*role).clone(),
+            Self::Carried(vault) => vault,
+        };
+        let named = |exchange: &&TrafficRecord| {
+            let headers = HeaderList::from_json(&exchange.request_headers_json).ok()?;
+            headers.iter().find_map(|(_, value)| vault.role_of(value))
+        };
+        let mut roles = sent.iter().map(named);
+        match roles.next().flatten() {
+            Some(role) if roles.all(|other| other.as_deref() == Some(&role)) => Role::Named(role),
+            _ => Role::Unknown,
+        }
+    }
+}
+
 /// What a claim or a proof came to.
 pub(crate) struct Claimed<'a> {
+    pub role: TriedAs<'a>,
     pub check: &'a str,
     pub actor: TryActor,
     pub verdict: Verdict,
@@ -95,13 +124,24 @@ pub(crate) fn record_on(
         {
             verdict = Verdict::Unclear(refusal);
         }
+        let same_server: Vec<&TrafficRecord> = attacks
+            .iter()
+            .filter(|e| record_url_server(e) == subject.key.server().map(ToString::to_string))
+            .collect();
+        // What was attacked with says who tried; a claim that cites only the request as it
+        // was sent was tried as that request.
+        let role = claimed.role.role(if same_server.is_empty() {
+            &cited
+        } else {
+            &same_server
+        });
         let tried = NewTry {
             param: ParamRef::Whole,
             check: Some(Check {
                 name: claimed.check.to_string(),
                 version: env!("CARGO_PKG_VERSION").to_string(),
             }),
-            role: Role::Unknown,
+            role,
             actor: claimed.actor.clone(),
             verdict,
             supersedes: None,
@@ -111,14 +151,7 @@ pub(crate) fn record_on(
             exchanges: cited
                 .iter()
                 .map(|e| (EvidenceRole::Base, e.id))
-                .chain(
-                    attacks
-                        .iter()
-                        .filter(|e| {
-                            record_url_server(e) == subject.key.server().map(ToString::to_string)
-                        })
-                        .map(|e| (EvidenceRole::Attack, e.id)),
-                )
+                .chain(same_server.iter().map(|e| (EvidenceRole::Attack, e.id)))
                 .collect(),
         };
         store.record_tries(&subject.key, subject.label.as_deref(), &[tried])?;
@@ -152,6 +185,7 @@ pub(crate) fn record_proof(
     blobs: Option<&BlobStore>,
     draft: &FindingDraft,
     outcome: &Result<GateOutcome, GateError>,
+    tried_as: &Role,
 ) -> Result<(), StoreError> {
     let finding = match outcome {
         Ok(GateOutcome::Verified { finding, .. }) => Some(finding.id.as_str()),
@@ -169,6 +203,7 @@ pub(crate) fn record_proof(
         std::slice::from_ref(&control),
         &[],
         &Claimed {
+            role: TriedAs::Stated(tried_as),
             check: &draft.cwe,
             actor: TryActor::Proof,
             verdict,
@@ -215,6 +250,7 @@ mod tests {
                 cited.extend(answered(path, status, location)?);
             }
             let claimed = Claimed {
+                role: TriedAs::Stated(&Role::Unknown),
                 check: "IDOR",
                 actor: TryActor::Agent,
                 verdict: Verdict::NoIssue,

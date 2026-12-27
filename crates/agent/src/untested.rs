@@ -247,6 +247,7 @@ mod tests {
         let tried = |id, verdict: Verdict| -> Result<(), domain::StoreError> {
             let exchange = store.get_traffic_by_id(id)?;
             let claimed = Claimed {
+                role: crate::ledger::TriedAs::Stated(&domain::Role::Unknown),
                 check: "IDOR",
                 actor: TryActor::Agent,
                 verdict,

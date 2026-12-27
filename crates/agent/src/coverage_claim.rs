@@ -9,6 +9,7 @@ use domain::{
     CoverageEntryRecord, FindingLane, FindingRecord, StoreError, TrafficRecord, TrafficState,
     TrafficTool, TryActor, TryReason, Verdict, WorkspaceStore,
 };
+use protect::AgentVaultBroker;
 
 use crate::autonomous::CoverageOutcome;
 use crate::evidence::{EvidenceClaim, bare_host, check_evidence};
@@ -199,6 +200,7 @@ pub(crate) fn record_claim(
     blobs: Option<&BlobStore>,
     claim: &CoverageClaim<'_>,
     risk_area: &str,
+    vault: &AgentVaultBroker,
 ) -> Result<Option<&'static str>, StoreError> {
     let surfaces = targets(claim.surface);
     if !surfaces.iter().any(|s| s.has_path) {
@@ -251,6 +253,7 @@ pub(crate) fn record_claim(
         &bases,
         &attacks,
         &ledger::Claimed {
+            role: ledger::TriedAs::Carried(vault),
             check: risk_area,
             actor: TryActor::Agent,
             verdict: verdict(claim.outcome, proven),
@@ -621,6 +624,42 @@ mod tests {
         Ok(())
     }
 
+    fn record(
+        store: &WorkspaceStore,
+        claim: &CoverageClaim<'_>,
+        risk_area: &str,
+    ) -> Result<Option<&'static str>, StoreError> {
+        record_claim(
+            store,
+            None,
+            claim,
+            risk_area,
+            &AgentVaultBroker::ephemeral(),
+        )
+    }
+
+    #[test]
+    fn a_claim_on_requests_sent_as_a_role_is_a_try_as_that_role() -> TestResult {
+        let store = WorkspaceStore::open_in_memory()?;
+        let vault = AgentVaultBroker::ephemeral();
+        let handle = vault.seal_role(
+            "alice",
+            "Authorization",
+            "Bearer alice-token",
+            std::sync::Arc::new(|_| None),
+        )?;
+        let id = store.record_traffic(&TrafficRecord {
+            request_headers_json: serde_json::to_string(&[("authorization", handle)])?,
+            tool: TrafficTool::Agent,
+            ..exchange("GET", "a.example", "/api", TrafficState::Complete)
+        })?;
+        let surface = claim("/api", CoverageOutcome::NoIssueFound, vec![id]);
+        record_claim(&store, None, &surface, "XSS", &vault)?;
+        let tried = store.tries()?.pop().ok_or("no try")?;
+        assert_eq!(tried.role, domain::Role::Named("alice".into()));
+        Ok(())
+    }
+
     #[test]
     fn each_outcome_of_a_claim_is_an_outcome_of_a_try() -> TestResult {
         let store = WorkspaceStore::open_in_memory()?;
@@ -635,16 +674,15 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            record_claim(&store, None, &claim("/api", outcome, vec![id]), "XSS")?;
+            record(&store, &claim("/api", outcome, vec![id]), "XSS")?;
             let tries = store.tries()?;
             assert_eq!(tries.len(), at + 1, "{outcome:?}");
             assert_eq!(tries[at].verdict.outcome(), expected, "{outcome:?}");
         }
         assert_eq!(verdict(CoverageOutcome::Reported, true).outcome(), "issue");
         // What is not with the surface the claim names is not tried by it.
-        record_claim(
+        record(
             &store,
-            None,
             &claim("/other", CoverageOutcome::NoIssueFound, vec![id]),
             "XSS",
         )?;
@@ -700,14 +738,14 @@ mod tests {
         let ids = ids.into_iter().collect::<Result<Vec<_>, _>>()?;
         let clean = CoverageOutcome::NoIssueFound;
         for surface in ["the order form", "a.example", "/nothing"] {
-            let why = record_claim(&store, None, &claim(surface, clean, ids.clone()), "SQLi")?;
+            let why = record(&store, &claim(surface, clean, ids.clone()), "SQLi")?;
             // A surface without a path is told apart from one no exchange is at.
             let pathless = why.is_some_and(|why| why.contains("names no path"));
             assert_eq!(pathless, surface != "/nothing", "{surface}");
         }
         assert!(on_ledger(&store)?.is_empty());
         let surface = claim("/orders/{id}", clean, ids);
-        record_claim(&store, None, &surface, "SQLi")?;
+        record(&store, &surface, "SQLi")?;
         assert_eq!(on_ledger(&store)?, ["GET /orders/{id} no_issue - 3"]);
         Ok(())
     }
@@ -718,11 +756,11 @@ mod tests {
         let query = "/graphql?query=%7Bsecrets%7D";
         let by_agent = sent(&store, query, TrafficTool::Agent)?;
         let cited = |id| claim("/graphql", CoverageOutcome::NoIssueFound, vec![id]);
-        record_claim(&store, None, &cited(by_agent), "IDOR")?;
+        record(&store, &cited(by_agent), "IDOR")?;
         assert!(on_ledger(&store)?.is_empty());
         let captured = sent(&store, query, TrafficTool::Proxy)?;
-        record_claim(&store, None, &cited(captured), "IDOR")?;
-        record_claim(&store, None, &cited(by_agent), "IDOR")?;
+        record(&store, &cited(captured), "IDOR")?;
+        record(&store, &cited(by_agent), "IDOR")?;
         assert_eq!(store.tries()?.len(), 2);
         Ok(())
     }
@@ -735,13 +773,10 @@ mod tests {
             ..exchange("DELETE", "a.example", "/orders/7", TrafficState::Complete)
         })?;
         let cited = |surface| claim(surface, CoverageOutcome::NoIssueFound, vec![delete]);
-        assert!(record_claim(&store, None, &cited("/orders/{id}"), "IDOR")?.is_some());
+        assert!(record(&store, &cited("/orders/{id}"), "IDOR")?.is_some());
         assert!(on_ledger(&store)?.is_empty());
         // A method the claim names is what it says was tested.
-        assert_eq!(
-            record_claim(&store, None, &cited("DELETE /orders/{id}"), "IDOR")?,
-            None
-        );
+        assert_eq!(record(&store, &cited("DELETE /orders/{id}"), "IDOR")?, None);
         assert_eq!(on_ledger(&store)?, ["DELETE /orders/{id} no_issue - 0"]);
         Ok(())
     }
@@ -766,10 +801,10 @@ mod tests {
             finding_id: "F-1",
             ..claim("/search", CoverageOutcome::Reported, Vec::new())
         };
-        record_claim(&store, None, &reported, "XSS")?;
+        record(&store, &reported, "XSS")?;
         assert_eq!(on_ledger(&store)?, ["GET /search unclear lead_only 0"]);
         store.set_findings_lane(&["F-1".to_string()], FindingLane::Exploited)?;
-        record_claim(&store, None, &reported, "XSS")?;
+        record(&store, &reported, "XSS")?;
         assert_eq!(on_ledger(&store)?, ["GET /search issue - 0"]);
         store.set_findings_triage_state(&["F-1".to_string()], "fixed")?;
         assert_eq!(on_ledger(&store)?, ["GET /search no_issue - 0"]);
