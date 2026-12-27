@@ -4,7 +4,6 @@
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -19,9 +18,11 @@ use proxy::browser::{
     Browser, BrowserCrawlConfig, BrowserCrawlEvent, browser_crawl, find_chromium,
 };
 use proxy::intruder::{AttackContext, AttackControl};
-use proxy::{ProxyConfig, start_proxy};
+use proxy::{ProxyConfig, ProxyStartOptions, start_proxy, start_proxy_with_options};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+
+use crate::mitm_client;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -41,38 +42,24 @@ const PAGE2: &str = r#"<!doctype html><title>Two</title>
 <form action="/login" method="post"><input name="user"><input name="pass" type="password"></form>"#;
 
 async fn start_app() -> Result<SocketAddr, Box<dyn std::error::Error>> {
-    Ok(start_app_watching_tag().await?.0)
-}
-
-/// The app, plus a flag set when any request reaches it carrying the crawler tag header.
-async fn start_app_watching_tag()
--> Result<(SocketAddr, Arc<AtomicBool>), Box<dyn std::error::Error>> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
-    let tag_seen = Arc::new(AtomicBool::new(false));
-    let seen = Arc::clone(&tag_seen);
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
-            let seen = Arc::clone(&seen);
             tokio::spawn(async move {
-                let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
-                    if req.headers().contains_key("x-penta-tool") {
-                        seen.store(true, Ordering::SeqCst);
-                    }
-                    async move {
-                        let (ctype, body) = match req.uri().path() {
-                            "/" => ("text/html", HOME),
-                            "/page2" => ("text/html", PAGE2),
-                            "/api/data" => ("application/json", r#"{"ok":true}"#),
-                            _ => ("text/plain", "missing"),
-                        };
-                        Ok::<_, Infallible>(
-                            Response::builder()
-                                .header("content-type", ctype)
-                                .body(Full::new(Bytes::from(body)))
-                                .unwrap_or_default(),
-                        )
-                    }
+                let svc = service_fn(move |req: Request<hyper::body::Incoming>| async move {
+                    let (ctype, body) = match req.uri().path() {
+                        "/" => ("text/html", HOME),
+                        "/page2" => ("text/html", PAGE2),
+                        "/api/data" => ("application/json", r#"{"ok":true}"#),
+                        _ => ("text/plain", "missing"),
+                    };
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .header("content-type", ctype)
+                            .body(Full::new(Bytes::from(body)))
+                            .unwrap_or_default(),
+                    )
                 });
                 let _ = http1::Builder::new()
                     .serve_connection(TokioIo::new(stream), svc)
@@ -80,7 +67,7 @@ async fn start_app_watching_tag()
             });
         }
     });
-    Ok((addr, tag_seen))
+    Ok(addr)
 }
 
 #[tokio::test]
@@ -227,7 +214,7 @@ async fn crawl_through_the_proxy_is_recorded_as_crawler_and_never_intercepted() 
         eprintln!("no Chromium-family browser installed; skipping");
         return Ok(());
     };
-    let (addr, tag_seen) = start_app_watching_tag().await?;
+    let addr = start_app().await?;
     let store = WorkspaceStore::open_in_memory()?;
     let blobs_dir = tempfile::tempdir()?;
     let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
@@ -244,15 +231,14 @@ async fn crawl_through_the_proxy_is_recorded_as_crawler_and_never_intercepted() 
     )
     .await?;
     proxy.intercept.set_enabled(true);
+    let listener = proxy.crawler_listener().await?;
 
     let profile = tempfile::tempdir()?;
     let flags = [
-        format!("--proxy-server=http://{}", proxy.addr),
+        format!("--proxy-server=http://{}", listener.addr),
         "--proxy-bypass-list=<-loopback>".to_string(),
     ];
-    let browser = Browser::launch(&chrome, profile.path(), &flags)
-        .await?
-        .via_penta_proxy();
+    let browser = Browser::launch(&chrome, profile.path(), &flags).await?;
     let pacer = EgressPacer::from_profile(NoiseProfile::Off);
     let crawl_store = WorkspaceStore::open_in_memory()?;
     let ctx = AttackContext {
@@ -283,10 +269,241 @@ async fn crawl_through_the_proxy_is_recorded_as_crawler_and_never_intercepted() 
         "{traffic:?}"
     );
     assert!(traffic.iter().all(|t| t.tool == TrafficTool::Crawler));
-    assert!(
-        !tag_seen.load(Ordering::SeqCst),
-        "the tag header must not reach the target"
+    Ok(())
+}
+
+/// A page may load from an HTTPS server the proxy does not decrypt, so whatever Penta added to
+/// the browser's requests would be seen there.
+#[tokio::test]
+async fn what_a_crawled_page_loads_is_requested_without_a_mark_of_penta() -> TestResult {
+    let Some(chrome) = find_chromium() else {
+        eprintln!("no Chromium-family browser installed; skipping");
+        return Ok(());
+    };
+    let (heads_tx, mut heads) = tokio::sync::mpsc::unbounded_channel();
+    let origin = |name: &'static str| {
+        let heads = heads_tx.clone();
+        mitm_client::origin(b"http/1.1", move |mut stream, _| {
+            let heads = heads.clone();
+            async move {
+                while let Some(head) = mitm_client::read_request(&mut stream).await {
+                    let _ = heads.send((name, head));
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                }
+            }
+        })
+    };
+    let (inside, _) = origin("inside").await?;
+    let (outside, _) = origin("outside").await?;
+    let app = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = app.local_addr()?;
+    let page = format!(
+        "<img src='https://localhost:{}/in.png'><img src='https://localhost:{}/out.png'>",
+        inside.port(),
+        outside.port()
     );
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = app.accept().await {
+            let mut head = [0_u8; 4096];
+            let _ = stream.read(&mut head).await;
+            let _ = stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\
+                         Connection: close\r\n\r\n{page}",
+                        page.len()
+                    )
+                    .as_bytes(),
+                )
+                .await;
+        }
+    });
+
+    let policy = ScopePolicy::new(
+        vec![addr.to_string(), format!("localhost:{}", inside.port())],
+        vec![],
+        true,
+    );
+    let store = WorkspaceStore::open_in_memory()?;
+    let blobs = tempfile::tempdir()?;
+    let proxy = start_proxy_with_options(
+        ProxyConfig {
+            listen_addr: "127.0.0.1:0".into(),
+            ..ProxyConfig::default()
+        },
+        policy.clone().for_operator(),
+        store.clone(),
+        BlobStore::open(blobs.path())?,
+        EventBus::new(),
+        "crawl-unseen",
+        ProxyStartOptions::default().with_passthrough_out_of_scope(true),
+    )
+    .await?;
+    proxy.intercept.set_enabled(true);
+    let listener = proxy.crawler_listener().await?;
+    let profile = tempfile::tempdir()?;
+    let flags = [
+        format!("--proxy-server=http://{}", listener.addr),
+        "--proxy-bypass-list=<-loopback>".to_string(),
+        "--ignore-certificate-errors".to_string(),
+    ];
+    let browser = Browser::launch(&chrome, profile.path(), &flags).await?;
+    let pacer = EgressPacer::from_profile(NoiseProfile::Off);
+    let crawl_store = WorkspaceStore::open_in_memory()?;
+    let ctx = AttackContext {
+        policy: &policy,
+        pacer: &pacer,
+        store: &crawl_store,
+        blobs: None,
+        bus: None,
+    };
+    browser_crawl(
+        &browser,
+        &[format!("http://{addr}/")],
+        &BrowserCrawlConfig::default(),
+        ctx,
+        &AttackControl::default(),
+        |_| {},
+    )
+    .await?;
+    browser.close().await;
+    proxy.shutdown();
+
+    let mut reached = std::collections::BTreeSet::new();
+    while let Ok((name, head)) = heads.try_recv() {
+        reached.insert(name);
+        assert!(!head.to_lowercase().contains("penta"), "{name}: {head}");
+    }
+    assert_eq!(
+        reached.into_iter().collect::<Vec<_>>(),
+        ["inside", "outside"]
+    );
+    // Read through its TLS, still known as the crawler's; what passed through has no row.
+    let traffic = store.list_traffic(50)?;
+    assert!(traffic.iter().any(|t| t.path == "/in.png"), "{traffic:?}");
+    assert!(!traffic.iter().any(|t| t.path == "/out.png"), "{traffic:?}");
+    assert!(traffic.iter().all(|t| t.tool == TrafficTool::Crawler));
+    Ok(())
+}
+
+/// The answer of the proxy listening at `via` to a request with these lines.
+async fn send_via(via: SocketAddr, lines: &str) -> std::io::Result<String> {
+    let mut stream = tokio::net::TcpStream::connect(via).await?;
+    stream
+        .write_all(format!("{lines}Connection: close\r\n\r\n").as_bytes())
+        .await?;
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).await?;
+    Ok(answer)
+}
+
+async fn get_via(via: SocketAddr, url: &str) -> std::io::Result<String> {
+    let host = url.trim_start_matches("http://").trim_end_matches('/');
+    send_via(via, &format!("GET {url} HTTP/1.1\r\nHost: {host}\r\n")).await
+}
+
+/// A confined command may use the proxy's port only, so that must not lead to the crawl port.
+#[tokio::test]
+async fn the_proxy_does_not_relay_to_a_crawl_port() -> TestResult {
+    for in_scope in [false, true] {
+        let app = start_app().await?;
+        let mut allow = vec![app.to_string()];
+        if in_scope {
+            allow.extend(["127.0.0.1".to_string(), "localhost".to_string()]);
+        }
+        let store = WorkspaceStore::open_in_memory()?;
+        let blobs = tempfile::tempdir()?;
+        let proxy = start_proxy_with_options(
+            ProxyConfig {
+                listen_addr: "127.0.0.1:0".into(),
+                ..ProxyConfig::default()
+            },
+            ScopePolicy::new(allow, vec![], true).for_operator(),
+            store.clone(),
+            BlobStore::open(blobs.path())?,
+            EventBus::new(),
+            "crawl-relay",
+            ProxyStartOptions::default().with_passthrough_out_of_scope(true),
+        )
+        .await?;
+        let listener = proxy.crawler_listener().await?;
+        let port = listener.addr.port();
+        for host in ["127.0.0.1", "localhost"] {
+            for request in [
+                format!("GET http://{host}:{port}/ HTTP/1.1\r\nHost: {app}\r\n"),
+                format!("GET http://{host}:{port}/ HTTP/1.1\r\nHost: {host}:{port}\r\n"),
+                format!(
+                    "GET http://{host}:{port}/ HTTP/1.1\r\nHost: {host}:{port}\r\n\
+                     Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                ),
+            ] {
+                let answer = send_via(proxy.addr, &request).await?;
+                assert!(answer.contains("browser crawl"), "{request}: {answer}");
+            }
+            if !in_scope {
+                let request = format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n");
+                let answer = send_via(proxy.addr, &request).await?;
+                assert!(answer.contains("browser crawl"), "{request}: {answer}");
+            }
+        }
+        assert!(
+            store
+                .list_traffic(50)?
+                .iter()
+                .all(|t| t.tool != TrafficTool::Crawler)
+        );
+        proxy.shutdown();
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_the_crawl_port_is_the_crawlers_and_it_follows_scope_and_closes() -> TestResult {
+    let addr = start_app().await?;
+    let url = format!("http://{addr}/");
+    let store = WorkspaceStore::open_in_memory()?;
+    let blobs = tempfile::tempdir()?;
+    let proxy = start_proxy(
+        ProxyConfig {
+            listen_addr: "127.0.0.1:0".into(),
+            ..ProxyConfig::default()
+        },
+        ScopePolicy::new(vec![addr.to_string()], vec![], true).for_operator(),
+        store.clone(),
+        BlobStore::open(blobs.path())?,
+        EventBus::new(),
+        "crawl-port",
+    )
+    .await?;
+    let listener = proxy.crawler_listener().await?;
+    let tool = || store.list_traffic(1).map(|rows| rows[0].tool);
+    assert!(get_via(proxy.addr, &url).await?.contains("200 OK"));
+    assert_eq!(tool()?, TrafficTool::Proxy);
+    assert!(get_via(listener.addr, &url).await?.contains("200 OK"));
+    assert_eq!(tool()?, TrafficTool::Crawler);
+
+    // Scope changed on the running proxy counts here too.
+    proxy.update_scope(ScopePolicy::new(vec![], vec![addr.to_string()], true).for_operator());
+    let refused = get_via(listener.addr, &url).await?;
+    assert!(refused.contains("403 Forbidden"), "{refused}");
+
+    let closed = |at: SocketAddr| async move {
+        for _ in 0..100 {
+            if tokio::net::TcpStream::connect(at).await.is_err() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        false
+    };
+    let first = listener.addr;
+    drop(listener);
+    assert!(closed(first).await, "open after the crawl");
+    let second = proxy.crawler_listener().await?;
+    proxy.shutdown();
+    assert!(closed(second.addr).await, "open after the proxy stopped");
     Ok(())
 }
 
