@@ -136,24 +136,31 @@ fn explain_verdict(row: &MatrixRow) -> String {
     let alike = (row.similarity * 100.0).round() as u32;
     let status = row.replay_status;
     let said = |key: &str| crate::i18n::format(key, &[("status", &status), ("alike", &alike)]);
+    let why = |key: &str| {
+        row.error_detail
+            .as_ref()
+            .map(|why| crate::i18n::format(key, &[("why", why)]))
+    };
     match row.verdict {
         MatrixVerdict::Bypass => {
-            let same = said("authz.explain.bypass");
-            match &row.error_detail {
-                Some(note) => crate::i18n::format(
-                    "authz.explain.before_report",
-                    &[("explanation", &same), ("note", note)],
-                ),
-                None => same,
-            }
+            why("authz.explain.bypass_why").unwrap_or_else(|| said("authz.explain.bypass"))
         }
-        MatrixVerdict::Enforced => match row.replay_status {
-            401 | 403 => said("authz.explain.refused"),
-            // The run keeps the verdict, not what decided it: a redirect and a refusal marker
-            // in the response both end here, so the words name both.
-            300..=399 => said("authz.explain.redirect"),
-            _ => said("authz.explain.marker"),
-        },
+        MatrixVerdict::Public => {
+            why("authz.explain.public_why").unwrap_or_else(|| said("authz.explain.public"))
+        }
+        MatrixVerdict::NoAnswer => {
+            why("authz.explain.no_answer_why").unwrap_or_else(|| said("authz.explain.no_reply"))
+        }
+        // A result saved by an earlier version keeps no reason.
+        MatrixVerdict::Enforced => why("authz.explain.held_why").unwrap_or_else(|| {
+            match row.replay_status {
+                401 | 403 => said("authz.explain.refused"),
+                // The run kept the verdict, not what decided it: a redirect and a refusal
+                // marker in the response both end here, so the words name both.
+                300..=399 => said("authz.explain.redirect"),
+                _ => said("authz.explain.marker"),
+            }
+        }),
         MatrixVerdict::Inconclusive => match (&row.error_detail, row.replay_traffic_id) {
             (Some(why), None) => crate::i18n::format("authz.explain.not_checked", &[("why", why)]),
             (Some(why), Some(_)) => crate::i18n::format(
@@ -187,7 +194,10 @@ fn verdict_tone(v: MatrixVerdict) -> Tone {
     match v {
         MatrixVerdict::Bypass | MatrixVerdict::Error => Tone::Danger,
         MatrixVerdict::Enforced => Tone::Success,
-        MatrixVerdict::Inconclusive | MatrixVerdict::Expired => Tone::Warning,
+        MatrixVerdict::Inconclusive | MatrixVerdict::Expired | MatrixVerdict::NoAnswer => {
+            Tone::Warning
+        }
+        MatrixVerdict::Public => Tone::Neutral,
     }
 }
 
@@ -273,6 +283,11 @@ fn filter_panel(app: &App, cx: &Cx, counts: VerdictCounts) -> El<App> {
                 VerdictFilter::Bypass,
             ),
             item(
+                "authz-filter-public",
+                counted("authz.filter.public", counts.public),
+                VerdictFilter::Public,
+            ),
+            item(
                 "authz-filter-enforced",
                 counted("authz.filter.enforced", counts.enforced),
                 VerdictFilter::Enforced,
@@ -286,6 +301,11 @@ fn filter_panel(app: &App, cx: &Cx, counts: VerdictCounts) -> El<App> {
                 "authz-filter-expired",
                 counted("authz.filter.expired", counts.expired),
                 VerdictFilter::Expired,
+            ),
+            item(
+                "authz-filter-no-answer",
+                counted("authz.filter.no_answer", counts.no_answer),
+                VerdictFilter::NoAnswer,
             ),
             item(
                 "authz-filter-error",
@@ -528,23 +548,33 @@ fn results_part(
         grid::Col::text(cx.text("authz.results.owner"), 120.0).drops(1),
     ];
     let names: Vec<String> = columns.iter().map(|name| identity_words(name)).collect();
-    let identity_cols: Vec<grid::Col> = names
+    let natural: Vec<f32> = names
         .iter()
         .map(|name| {
             // Wide enough for the identity's name, up to a point.
             let words = ui::text_w(Tokens::of(cx.theme()).text.body.size, name);
-            grid::Col::text(name, (words + 64.0).clamp(140.0, 260.0))
+            (words + 64.0).clamp(140.0, 260.0)
         })
         .collect();
-    let identities = grid::Table::new(&ink, &identity_cols);
+    let needs: f32 = natural.iter().sum();
     // The request takes what the identity columns leave while they all fit beside at least a
     // readable URL; with more, the request keeps 40% and the identities scroll.
-    let room = width - identities.min_w();
+    let room = width - needs;
     let left_w = if room >= 360.0 {
         room
     } else {
         (width * 0.4).clamp(220.0, 460.0)
     };
+    // In a narrow window the names give way first, so that a few identities show whole columns.
+    let share = ((width - left_w) / names.len().max(1) as f32)
+        .floor()
+        .max(112.0);
+    let identity_cols: Vec<grid::Col> = names
+        .iter()
+        .zip(natural)
+        .map(|(name, wide)| grid::Col::text(name, wide.min(share)))
+        .collect();
+    let identities = grid::Table::new(&ink, &identity_cols);
     let request = grid::Table::new(&ink, &request_cols).fit(left_w);
 
     let mut left_rows = Vec::new();
@@ -637,8 +667,8 @@ fn results_part(
                 t,
                 "authz-matrix-names-strip",
                 identities.min_w(),
-                names.iter().enumerate().map(|(ci, name)| {
-                    grid::header_cell(&ink, ci, 140.0, name, false).key(format!("authz-head-{ci}"))
+                identity_cols.iter().enumerate().map(|(ci, c)| {
+                    grid::header_cell(&ink, ci, c.w, c.title, false).key(format!("authz-head-{ci}"))
                 }),
             )
             .translate(-x, 0.0);
@@ -729,7 +759,11 @@ fn chosen_strip(app: &App, cx: &Cx, row: &MatrixRow) -> El<App> {
     let s = &app.authz;
     let lead = vec![
         ui::tag(cx, cx.text(row.verdict.key()), verdict_tone(row.verdict)),
-        ui::text::body_strong(t, identity_words(&row.identity)).shrink(0.0),
+        ui::text::body_strong(t, identity_words(&row.identity))
+            .max_lines(1)
+            .min_w(0.0)
+            .shrink(1.0)
+            .tooltip(identity_words(&row.identity)),
         ui::text::data_muted(t, format!("{} {}", row.method, row.url))
             .max_lines(1)
             .min_w(0.0)

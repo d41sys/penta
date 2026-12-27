@@ -4,6 +4,7 @@
 pub mod acp;
 pub mod acp_client;
 pub mod attack_chain;
+mod auth_diff;
 pub mod autonomous;
 pub mod budget;
 pub mod compaction;

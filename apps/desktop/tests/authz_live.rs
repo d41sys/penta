@@ -394,3 +394,39 @@ fn with_one_identity_the_url_column_takes_the_free_width() {
     );
     drop(runtime);
 }
+
+/// A column widened for a long identity name keeps its cells under that name, and the next
+/// column's under theirs.
+#[test]
+fn cells_stay_under_a_long_identity_name() {
+    let (runtime, _lab, _port, folder) = prepare("authz_long_name");
+    let dir = folder.display();
+    let script = format!(
+        "size 1280 800\na11y on\nsettle\nkey k cmd\ntick 100\nsettle\ntype Authorization\ntick 100\nkey Enter\ntick 200\nsettle\n\
+        press authz-add-identity\nfocus authz-id-0-name:input\ntype Support agent of the second tenant\nfocus authz-id-0-token:input\ntype Bearer demo-token-bob\n\
+        press authz-add-identity\nfocus authz-id-1-name:input\ntype Eve\nfocus authz-id-1-token:input\ntype Bearer demo-token-eve\n\
+        tick 100\npress authz-save-settings\ntick 200\nsettle\npress authz-run-batch\ntick 1000\nsettle\npress authz-tab:0\ntick 200\nsettle\n\
+        tree {dir}/long.json\n"
+    );
+    let file = folder.join("long.weft");
+    std::fs::write(&file, script).unwrap();
+    let out = app(&folder)
+        .args(["--script"])
+        .arg(&file)
+        .output()
+        .expect("the app starts");
+    assert!(
+        out.status.success(),
+        "long.weft failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for column in 0..2 {
+        let head = bounds(&folder, "long.json", &format!("authz-head-{column}"));
+        let cell = bounds(&folder, "long.json", &format!("authz-cell-0-{column}"));
+        assert!(
+            cell.0 >= head.0 - 0.5 && cell.0 + cell.2 <= head.0 + head.2 + 0.5,
+            "column {column}: {cell:?} under {head:?}"
+        );
+    }
+    drop(runtime);
+}

@@ -34,10 +34,7 @@ pub fn tool_scope(who: Grantee, tool: &str, arguments: &Value) -> Option<Approva
     let text = |key: &str| arguments.get(key).and_then(Value::as_str);
     let roles: Vec<&str> = match tool {
         "http_request" => text("role").into_iter().collect(),
-        "diff_auth_roles" => vec![
-            text("baseline_role").unwrap_or("user_b"),
-            text("test_role").unwrap_or("user_a"),
-        ],
+        "diff_auth_roles" => vec![text("baseline_role")?, text("test_role")?],
         _ => return None,
     };
     // Every role named counts, `anon` included: it can hold a stored credential too.

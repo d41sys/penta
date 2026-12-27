@@ -17,11 +17,11 @@ use domain::store::{TrafficPage, TrafficQueryFilter, TrafficSort};
 use domain::{BlobStore, HeaderList, TrafficRecord, TrafficTool, WorkspaceStore};
 use protect::{AgentVaultBroker, AuthRole};
 use proxy::authz::{
-    AuthzConfig, AuthzIdentity, AuthzOriginal, AuthzResult, AuthzVariant, AuthzVerdict,
-    DEFAULT_SIMILARITY_THRESHOLD, SENT_WITHOUT, check_authorization,
+    AuthzAccount, AuthzConfig, AuthzIdentity, AuthzOriginal, AuthzResult, AuthzVariant,
+    AuthzVerdict, DEFAULT_SIMILARITY_THRESHOLD, check_authorization,
 };
 use proxy::intruder::{AttackContext, AttackControl};
-use proxy::{ReplayError, ReplayRequest, decode_body_for_text};
+use proxy::{DEFAULT_MAX_DECODED_BYTES, ReplayError, ReplayRequest, decode_http_body};
 use serde::{Deserialize, Serialize};
 use weft::kit::{ContextMenuModel, Tone};
 use weft::{Act, Builtin, Color, ContextEvent, Cx, El, Proxy, Theme, col};
@@ -164,6 +164,8 @@ impl Default for AuthzSettings {
                 similarity_threshold: DEFAULT_SIMILARITY_THRESHOLD,
                 include_unsafe_methods: false,
                 role_hosts: BTreeMap::new(),
+                accounts: BTreeMap::new(),
+                original_values: Vec::new(),
             },
             vault_roles: Vec::new(),
             live: false,
@@ -215,9 +217,11 @@ pub enum VerdictFilter {
     #[default]
     All,
     Bypass,
+    Public,
     Enforced,
     Inconclusive,
     Expired,
+    NoAnswer,
     Error,
 }
 
@@ -232,10 +236,15 @@ pub enum AuthzSort {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MatrixVerdict {
     Bypass,
+    /// Anyone gets the answer without a login.
+    Public,
     Enforced,
     Inconclusive,
     /// The identity has no credential that is still good.
     Expired,
+    /// The server gave no answer.
+    NoAnswer,
+    /// The run could not check the request.
     Error,
 }
 
@@ -244,6 +253,8 @@ impl MatrixVerdict {
     fn key(self) -> &'static str {
         match self {
             MatrixVerdict::Bypass => "authz.verdict.bypass",
+            MatrixVerdict::Public => "authz.verdict.public",
+            MatrixVerdict::NoAnswer => "authz.verdict.no_answer",
             MatrixVerdict::Enforced => "authz.verdict.enforced",
             MatrixVerdict::Inconclusive => "authz.verdict.unknown",
             MatrixVerdict::Expired => "authz.verdict.expired",
@@ -255,16 +266,21 @@ impl MatrixVerdict {
         match self {
             MatrixVerdict::Bypass | MatrixVerdict::Error => t.colors.danger,
             MatrixVerdict::Enforced => t.colors.success,
-            MatrixVerdict::Inconclusive | MatrixVerdict::Expired => t.colors.warning,
+            MatrixVerdict::Inconclusive | MatrixVerdict::Expired | MatrixVerdict::NoAnswer => {
+                t.colors.warning
+            }
+            MatrixVerdict::Public => t.colors.text_muted,
         }
     }
 
     fn rank(self) -> u8 {
         match self {
-            MatrixVerdict::Bypass => 4,
-            MatrixVerdict::Error => 3,
-            MatrixVerdict::Inconclusive => 2,
-            MatrixVerdict::Expired => 1,
+            MatrixVerdict::Bypass => 6,
+            MatrixVerdict::Error => 5,
+            MatrixVerdict::Inconclusive => 4,
+            MatrixVerdict::NoAnswer => 3,
+            MatrixVerdict::Expired => 2,
+            MatrixVerdict::Public => 1,
             MatrixVerdict::Enforced => 0,
         }
     }
@@ -273,6 +289,8 @@ impl MatrixVerdict {
         match filter {
             VerdictFilter::All => true,
             VerdictFilter::Bypass => self == MatrixVerdict::Bypass,
+            VerdictFilter::Public => self == MatrixVerdict::Public,
+            VerdictFilter::NoAnswer => self == MatrixVerdict::NoAnswer,
             VerdictFilter::Enforced => self == MatrixVerdict::Enforced,
             VerdictFilter::Inconclusive => self == MatrixVerdict::Inconclusive,
             VerdictFilter::Expired => self == MatrixVerdict::Expired,
@@ -300,20 +318,13 @@ pub struct MatrixRow {
 }
 
 fn classify_variant(v: &AuthzVariant) -> MatrixVerdict {
-    if v.verdict == AuthzVerdict::Expired {
-        MatrixVerdict::Expired
-    } else if v.traffic_id.is_none() {
-        // Not sent, and the note says why.
-        MatrixVerdict::Inconclusive
-    } else if v.status == 0 || v.status >= 500 {
-        MatrixVerdict::Error
-    } else {
-        match v.verdict {
-            AuthzVerdict::Bypassed => MatrixVerdict::Bypass,
-            AuthzVerdict::Enforced => MatrixVerdict::Enforced,
-            AuthzVerdict::Uncertain => MatrixVerdict::Inconclusive,
-            AuthzVerdict::Expired => MatrixVerdict::Expired,
-        }
+    match v.verdict {
+        AuthzVerdict::Bypassed => MatrixVerdict::Bypass,
+        AuthzVerdict::Public => MatrixVerdict::Public,
+        AuthzVerdict::Enforced => MatrixVerdict::Enforced,
+        AuthzVerdict::Uncertain => MatrixVerdict::Inconclusive,
+        AuthzVerdict::Expired => MatrixVerdict::Expired,
+        AuthzVerdict::NoAnswer => MatrixVerdict::NoAnswer,
     }
 }
 
@@ -366,7 +377,7 @@ pub fn build_matrix_rows(results: &[AuthzResult], session_errors: &[MatrixRow]) 
                 similarity: v.similarity,
                 verdict,
                 checked_at_ms: res.checked_at_ms,
-                error_detail: variant_detail(verdict, v),
+                error_detail: v.note.clone(),
             });
         }
     }
@@ -374,22 +385,12 @@ pub fn build_matrix_rows(results: &[AuthzResult], session_errors: &[MatrixRow]) 
     rows
 }
 
-/// The note of a variant. An error says its status too, unless the note gives a reason.
-fn variant_detail(verdict: MatrixVerdict, v: &AuthzVariant) -> Option<String> {
-    let failed = || crate::i18n::format("authz.run.returned_status", &[("status", &v.status)]);
-    match &v.note {
-        Some(note) if verdict == MatrixVerdict::Error && note.starts_with(SENT_WITHOUT) => {
-            Some(format!("{}; {note}", failed()))
-        }
-        Some(note) => Some(note.clone()),
-        None => (verdict == MatrixVerdict::Error).then(failed),
-    }
-}
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct VerdictCounts {
     pub all: usize,
     pub bypass: usize,
+    pub public: usize,
+    pub no_answer: usize,
     pub enforced: usize,
     pub inconclusive: usize,
     pub expired: usize,
@@ -404,6 +405,8 @@ pub fn count_verdicts(rows: &[MatrixRow]) -> VerdictCounts {
     for row in rows {
         match row.verdict {
             MatrixVerdict::Bypass => counts.bypass += 1,
+            MatrixVerdict::Public => counts.public += 1,
+            MatrixVerdict::NoAnswer => counts.no_answer += 1,
             MatrixVerdict::Enforced => counts.enforced += 1,
             MatrixVerdict::Inconclusive => counts.inconclusive += 1,
             MatrixVerdict::Expired => counts.expired += 1,
@@ -463,6 +466,10 @@ pub struct IdentityDraft {
     pub cookies_text: String,
     /// The value of the Authorization header (`Bearer eyJ…`).
     pub token_text: String,
+    /// Text only this account's data holds, one per line.
+    pub values_text: String,
+    /// A page that shows whether the login still works.
+    pub check_page: String,
     /// A highlight name; none until one is chosen (the list then shows the palette's by place).
     pub color: Option<String>,
 }
@@ -500,6 +507,28 @@ impl IdentityDraft {
             parts.join(", ")
         }
     }
+}
+
+/// What is typed about the account of a Vault role.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AccountDraft {
+    pub values_text: String,
+    pub check_page: String,
+}
+
+/// The account those two fields say: `None` when both are empty.
+fn account(values_text: &str, check_page: &str) -> Option<AuthzAccount> {
+    let account = AuthzAccount {
+        values: parse_lines(values_text),
+        check_url: Some(check_page.trim().to_string()).filter(|page| !page.is_empty()),
+    };
+    (account != AuthzAccount::default()).then_some(account)
+}
+
+/// Whether `page` is empty, or an address a check can ask.
+fn is_check_page(page: &str) -> bool {
+    page.trim().is_empty()
+        || url::Url::parse(page.trim()).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
 }
 
 /// The colours an identity gets from the palette until one is chosen for it.
@@ -542,6 +571,9 @@ pub enum FormField {
     /// An identity with no token, cookie or header to authenticate with.
     IdentityAuth(usize),
     IdentityHeaders(usize),
+    IdentityCheckPage(usize),
+    /// The check page of the Vault role at this place in [`VAULT_ROLES`].
+    RoleCheckPage(usize),
     Similarity,
     RoleHosts,
 }
@@ -572,6 +604,10 @@ pub struct AuthzForm {
     pub host_filter: String,
     /// The hosts of each role, one `name: host, host` line per role.
     pub role_hosts_text: String,
+    /// Text only the captured account's data holds, one per line.
+    pub original_values_text: String,
+    /// The accounts of the names that are no typed identity: the Vault roles.
+    pub role_accounts: BTreeMap<String, AccountDraft>,
 }
 
 impl Default for AuthzForm {
@@ -642,6 +678,18 @@ impl AuthzForm {
                     cookies_text: cookies,
                     token_text: tokens.last().map(|t| (*t).to_string()).unwrap_or_default(),
                     color: settings.colors.get(&id.name.to_ascii_lowercase()).cloned(),
+                    values_text: settings
+                        .config
+                        .accounts
+                        .get(&id.name)
+                        .map(|a| a.values.join("\n"))
+                        .unwrap_or_default(),
+                    check_page: settings
+                        .config
+                        .accounts
+                        .get(&id.name)
+                        .and_then(|a| a.check_url.clone())
+                        .unwrap_or_default(),
                 }
             })
             .collect();
@@ -656,6 +704,20 @@ impl AuthzForm {
             live: settings.live,
             host_filter: settings.host_filter.clone(),
             role_hosts_text: role_hosts::format(&settings.config.role_hosts),
+            original_values_text: settings.config.original_values.join("\n"),
+            role_accounts: settings
+                .config
+                .accounts
+                .iter()
+                .filter(|(name, _)| !settings.config.identities.iter().any(|i| i.name == **name))
+                .map(|(name, account)| {
+                    let draft = AccountDraft {
+                        values_text: account.values.join("\n"),
+                        check_page: account.check_url.clone().unwrap_or_default(),
+                    };
+                    (name.clone(), draft)
+                })
+                .collect(),
         }
     }
 
@@ -664,6 +726,23 @@ impl AuthzForm {
         let mut seen = HashSet::new();
         let mut identities = Vec::with_capacity(self.identities.len());
         let mut colors = BTreeMap::new();
+        let mut accounts = BTreeMap::new();
+        for (name, draft) in &self.role_accounts {
+            if !is_check_page(&draft.check_page) {
+                let place = VAULT_ROLES
+                    .iter()
+                    .position(|role| role == name)
+                    .unwrap_or_default();
+                let shown = crate::i18n::text(VAULT_ROLE_KEYS[place]);
+                errors.push(FormError::new(
+                    FormField::RoleCheckPage(place),
+                    crate::i18n::format("authz.form.bad_check_page", &[("identity", &shown)]),
+                ));
+            }
+            if let Some(account) = account(&draft.values_text, &draft.check_page) {
+                accounts.insert(name.clone(), account);
+            }
+        }
 
         for (index, draft) in self.identities.iter().enumerate() {
             let trimmed_name = draft.name.trim();
@@ -749,6 +828,15 @@ impl AuthzForm {
             {
                 colors.insert(trimmed_name.to_ascii_lowercase(), color.to_string());
             }
+            if !is_check_page(&draft.check_page) {
+                errors.push(FormError::new(
+                    FormField::IdentityCheckPage(index),
+                    said("authz.form.bad_check_page"),
+                ));
+            }
+            if let Some(account) = account(&draft.values_text, &draft.check_page) {
+                accounts.insert(trimmed_name.to_string(), account);
+            }
             identities.push(AuthzIdentity {
                 name: trimmed_name.to_string(),
                 headers,
@@ -784,6 +872,8 @@ impl AuthzForm {
                 similarity_threshold: threshold,
                 include_unsafe_methods: self.include_unsafe_methods,
                 role_hosts,
+                accounts,
+                original_values: parse_lines(&self.original_values_text),
             },
             vault_roles: self.vault_roles.clone(),
             live: self.live,
@@ -886,11 +976,13 @@ fn build_original(blobs: &BlobStore, record: TrafficRecord) -> (ReplayRequest, u
         .as_deref()
         .and_then(|h| blobs.get(h).ok())
         .unwrap_or_default();
-    let response_body = decode_body_for_text(
+    // The bytes, not their text: an answer that is no text is compared byte for byte.
+    let response_body = decode_http_body(
         resp_headers.get_joined("content-encoding").as_deref(),
         &response_raw,
+        DEFAULT_MAX_DECODED_BYTES,
     )
-    .into_bytes();
+    .map_or(response_raw.clone(), |decoded| decoded.bytes);
     let headers = req_headers
         .into_iter()
         .filter(|(k, _)| {
@@ -1116,8 +1208,9 @@ impl Host {
         async move {
             let settings = load_settings(&store);
             let identities = resolve_identities(&vault, &settings)?;
-            // A run the operator asks for tries every identity again.
-            authz.sessions.forget();
+            // A run the operator asks for tries every identity again. What a live check that
+            // is running knows of the logins that work stays.
+            authz.sessions.retry_refused();
             if identities.is_empty() && !settings.config.test_unauthenticated {
                 return Err(NOTHING_TO_RUN.to_string());
             }
@@ -1507,8 +1600,9 @@ fn save_settings(app: &mut App) {
             if let Some(idx) = errs.iter().find_map(|e| match e.field {
                 FormField::IdentityName(i)
                 | FormField::IdentityAuth(i)
-                | FormField::IdentityHeaders(i) => Some(i),
-                FormField::Similarity | FormField::RoleHosts => None,
+                | FormField::IdentityHeaders(i)
+                | FormField::IdentityCheckPage(i) => Some(i),
+                FormField::Similarity | FormField::RoleHosts | FormField::RoleCheckPage(_) => None,
             }) {
                 app.authz.selected_identity = Some(idx);
             }
@@ -2033,8 +2127,8 @@ mod tests {
         assert_eq!(counts.all, 4);
         assert_eq!(counts.bypass, 1);
         assert_eq!(counts.enforced, 1);
-        assert_eq!(counts.inconclusive, 1);
-        assert_eq!(counts.error, 1);
+        assert_eq!(counts.inconclusive, 2);
+        assert_eq!(counts.error, 0);
 
         assert_eq!(
             filter_and_sort_rows(&rows, VerdictFilter::Bypass, "", AuthzSort::Newest).len(),
@@ -2046,16 +2140,12 @@ mod tests {
         );
         assert_eq!(
             filter_and_sort_rows(&rows, VerdictFilter::Inconclusive, "", AuthzSort::Newest).len(),
-            1
-        );
-        assert_eq!(
-            filter_and_sort_rows(&rows, VerdictFilter::Error, "", AuthzSort::Newest).len(),
-            1
+            2
         );
 
         let by_verdict = filter_and_sort_rows(&rows, VerdictFilter::All, "", AuthzSort::Verdict);
         assert_eq!(by_verdict[0].verdict, MatrixVerdict::Bypass);
-        assert_eq!(by_verdict[1].verdict, MatrixVerdict::Error);
+        assert_eq!(by_verdict[1].verdict, MatrixVerdict::Inconclusive);
         assert_eq!(by_verdict[2].verdict, MatrixVerdict::Inconclusive);
         assert_eq!(by_verdict[3].verdict, MatrixVerdict::Enforced);
 
@@ -2534,12 +2624,20 @@ mod tests {
             while let Ok((mut sock, _)) = listener.accept().await {
                 let mut buf = vec![0_u8; 8192];
                 let n = sock.read(&mut buf).await.unwrap_or(0);
-                let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
-                let _ = sock
-                    .write_all(
-                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                // Any login gets the owner's page; a request without one is refused.
+                let response = if request.contains("Bearer ") {
+                    let body = r#"{"owner":"ann.lee"}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
                     )
-                    .await;
+                } else {
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                };
+                let _ = tx.send(request);
+                let _ = sock.write_all(response.as_bytes()).await;
             }
         });
         (addr, wire)
@@ -2628,6 +2726,8 @@ mod tests {
         let proxy = proxied(&host, addr).await;
         browse(&proxy, addr, "/orders/1").await;
         assert!(next(&mut wire).await.contains("Bearer owner"));
+        // The read is asked once without a login, then as bob.
+        assert!(!next(&mut wire).await.contains("Bearer "));
         assert!(next(&mut wire).await.contains("Bearer resumedBob7Qm2"));
         let LiveNote::Checked(result) = notes.recv().await.unwrap() else {
             panic!("the exchange is checked");
@@ -2822,11 +2922,12 @@ mod tests {
         let (addr, mut wire) = held_upstream().await;
         let (dir, host, settings) = checking("retry", addr, &["bob"], false).await;
         let id = exchange(&host, addr, "/orders/1", TrafficTool::Proxy);
-        assert_eq!(live_check(&host, id, &mut wire, REFUSES_TOKEN).await, 1);
-        assert_eq!(live_check(&host, id, &mut wire, OK).await, 0);
+        // Each check asks once as a visitor; the second request of the first is bob's.
+        assert_eq!(live_check(&host, id, &mut wire, REFUSES_TOKEN).await, 2);
+        assert_eq!(live_check(&host, id, &mut wire, OK).await, 1);
         host.save_authz_settings(settings).await.unwrap();
-        assert_eq!(live_check(&host, id, &mut wire, REFUSES_TOKEN).await, 1);
-        assert_eq!(live_check(&host, id, &mut wire, OK).await, 0);
+        assert_eq!(live_check(&host, id, &mut wire, REFUSES_TOKEN).await, 2);
+        assert_eq!(live_check(&host, id, &mut wire, OK).await, 1);
 
         let run = tokio::spawn(host.run_authz_batch(
             AuthzRunSpec {
@@ -2836,7 +2937,11 @@ mod tests {
             Arc::new(AttackControl::default()),
             None,
         ));
-        let (_, reply) = held(&mut wire).await;
+        let (visitor, reply) = held(&mut wire).await;
+        assert!(!visitor.contains("bob-token"), "{visitor}");
+        reply.send(OK).unwrap();
+        let (bob, reply) = held(&mut wire).await;
+        assert!(bob.contains("bob-token"), "{bob}");
         reply.send(OK).unwrap();
         assert_eq!(run.await.unwrap().unwrap().tested, 1);
         close(host).await;
@@ -2853,6 +2958,8 @@ mod tests {
             &host,
             exchange(&host, addr, "/orders/1", TrafficTool::Proxy),
         );
+        let (_, visitor) = held(&mut wire).await;
+        visitor.send(OK).unwrap();
         let (first, reply) = held(&mut wire).await;
         assert!(first.contains("bob-token"), "{first}");
         let off = host.set_authz_live(false);
@@ -2889,10 +2996,14 @@ mod tests {
         );
         // Let the follower take in all of it while the first check still waits.
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        // Each check asks as a visitor, then as bob.
         first.send(OK).unwrap();
-        let (next, reply) = held(&mut wire).await;
-        assert!(next.contains("/orders/4"), "{next}");
-        reply.send(OK).unwrap();
+        held(&mut wire).await.1.send(OK).unwrap();
+        for _ in 0..2 {
+            let (next, reply) = held(&mut wire).await;
+            assert!(next.contains("/orders/4"), "{next}");
+            reply.send(OK).unwrap();
+        }
         for _ in 0..2 {
             let note = tokio::time::timeout(std::time::Duration::from_secs(10), notes.recv())
                 .await
@@ -3266,6 +3377,123 @@ mod tests {
             live: true,
             ..AuthzSettings::default()
         }
+    }
+
+    #[test]
+    fn a_public_answer_and_no_answer_have_their_own_verdict() {
+        let variant = |identity: &str, status, verdict| AuthzVariant {
+            identity: identity.to_string(),
+            status,
+            length: 0,
+            similarity: 0.0,
+            verdict,
+            traffic_id: Some(2),
+            note: Some("anyone gets it".to_string()),
+        };
+        let results = [AuthzResult {
+            original_traffic_id: Some(1),
+            method: "GET".to_string(),
+            url: "https://a.test/".to_string(),
+            original_status: 200,
+            original_length: 1,
+            checked_at_ms: 1,
+            unrecorded: None,
+            variants: vec![
+                variant("bob", 200, AuthzVerdict::Public),
+                variant("carol", 0, AuthzVerdict::NoAnswer),
+            ],
+        }];
+        let rows = build_matrix_rows(&results, &[]);
+        let counts = count_verdicts(&rows);
+        assert_eq!((counts.public, counts.no_answer, counts.error), (1, 1, 0));
+        assert_eq!(rows[0].error_detail.as_deref(), Some("anyone gets it"));
+        assert_eq!(
+            filter_and_sort_rows(&rows, VerdictFilter::NoAnswer, "", AuthzSort::Newest)[0].identity,
+            "carol"
+        );
+    }
+
+    /// Settings and results written before accounts and the new verdicts existed.
+    #[test]
+    fn settings_and_results_of_an_earlier_version_load() {
+        let store = WorkspaceStore::open_in_memory().unwrap();
+        let settings = r#"{"config":{"identities":[{"name":"bob","headers":{"Cookie":"sid=b"}}],
+            "testUnauthenticated":true,"sessionHeaders":[],"enforcedMarkers":[],
+            "similarityThreshold":0.9,"includeUnsafeMethods":false,"roleHosts":{}},
+            "vaultRoles":["user_b"],"live":true}"#;
+        store
+            .set_kv(domain::AUTHZ_SETTINGS_KEY, settings, 1)
+            .unwrap();
+        let results = r#"[{"originalTrafficId":1,"method":"GET","url":"https://a.test/",
+            "originalStatus":200,"originalLength":1,"checkedAtMs":1,"variants":[
+            {"identity":"bob","status":403,"length":1,"similarity":0.1,"verdict":"enforced",
+            "trafficId":2}]}]"#;
+        store.set_kv(RESULTS_KV, results, 1).unwrap();
+
+        let loaded = load_settings(&store);
+        assert_eq!(loaded.config.identities[0].name, "bob");
+        assert!(loaded.live && loaded.config.accounts.is_empty());
+        let rows = build_matrix_rows(&load_results(&store), &[]);
+        assert_eq!(rows.len(), 1, "the stored result was not read");
+        assert_eq!(rows[0].verdict, MatrixVerdict::Enforced);
+    }
+
+    #[test]
+    fn what_is_typed_about_an_account_is_saved_under_its_name() {
+        let mut form = AuthzForm::default();
+        form.identities.push(IdentityDraft {
+            name: "bob".to_string(),
+            token_text: "Bearer b".to_string(),
+            values_text: "bob@acme.test\n\n INV-7 ".to_string(),
+            check_page: " https://a.test/me ".to_string(),
+            ..IdentityDraft::default()
+        });
+        form.original_values_text = "ann@acme.test".to_string();
+        form.role_accounts.insert(
+            "user_a".to_string(),
+            AccountDraft {
+                values_text: "INV-1".to_string(),
+                check_page: String::new(),
+            },
+        );
+        let settings = form.to_settings().unwrap();
+        assert_eq!(
+            settings.config.accounts["bob"].values,
+            ["bob@acme.test", "INV-7"]
+        );
+        assert_eq!(
+            settings.config.accounts["bob"].check_url.as_deref(),
+            Some("https://a.test/me")
+        );
+        assert_eq!(settings.config.accounts["user_a"].values, ["INV-1"]);
+        assert_eq!(settings.config.original_values, ["ann@acme.test"]);
+        assert_eq!(
+            AuthzForm::from_settings(&settings).to_settings().unwrap(),
+            settings
+        );
+
+        form.identities[0].check_page = "/me".to_string();
+        let errors = form.to_settings().unwrap_err();
+        assert_eq!(errors[0].field, FormField::IdentityCheckPage(0));
+    }
+
+    #[test]
+    fn what_is_typed_about_an_account_follows_a_rename_and_goes_with_it() {
+        let mut form = AuthzForm::default();
+        form.identities.push(IdentityDraft {
+            name: "bob".to_string(),
+            token_text: "Bearer b".to_string(),
+            values_text: "INV-7".to_string(),
+            ..IdentityDraft::default()
+        });
+        form = AuthzForm::from_settings(&form.to_settings().unwrap());
+        form.identities[0].name = "carol".to_string();
+        let accounts = form.to_settings().unwrap().config.accounts;
+        assert_eq!(accounts.keys().collect::<Vec<_>>(), ["carol"]);
+        assert_eq!(accounts["carol"].values, ["INV-7"]);
+
+        form.identities.clear();
+        assert!(form.to_settings().unwrap().config.accounts.is_empty());
     }
 
     #[test]

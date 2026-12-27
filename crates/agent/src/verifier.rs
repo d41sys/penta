@@ -37,6 +37,7 @@ mod fill;
 mod retest;
 mod scripts;
 pub use fill::Filled;
+pub(crate) use retest::has_password_field;
 pub use retest::{RecordedControl, RetestCheck, RetestReport, run_retest};
 use scripts::PageScriptSource;
 pub use scripts::{PageScripts, ScriptHistory, ServedScript};

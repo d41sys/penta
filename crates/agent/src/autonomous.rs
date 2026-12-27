@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::auth_diff;
 use crate::effect_gate;
 use crate::egress::ModelGate;
 use domain::{
@@ -32,12 +33,9 @@ use policy::{
 };
 use protect::{AgentVaultBroker, ModelVisibleScrubber};
 use proxy::api_map::{API_MAP_DESCRIPTION, API_MAP_TOOL};
-use proxy::authz::roles;
+use proxy::authz::{AuthzSessions, roles};
 use proxy::model_view::ModelView;
-use proxy::{
-    ReplayOptions, ReplayRequest, ToolSource, decode_body_for_text, diff_role_replay,
-    replay_with_options,
-};
+use proxy::{ReplayOptions, ReplayRequest, ToolSource, decode_body_for_text, replay_with_options};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -632,6 +630,8 @@ pub struct AutonomousRunOptions {
     pub on_event: Option<AgentEventCallback>,
     /// What the run may do; only `Act` runs tools that reach the target.
     pub mode: RunMode,
+    /// What `diff_auth_roles` has seen of the roles' logins.
+    pub authz_sessions: Arc<AuthzSessions>,
 }
 
 /// What a run may do. `Act` is the autonomous agent. `Ask` answers a question and `Plan` writes a
@@ -1066,7 +1066,7 @@ pub fn agent_tool_schemas() -> Vec<ToolSchema> {
         },
         ToolSchema {
             name: "diff_auth_roles".to_string(),
-            description: "Replay a target URL under two authorization roles (e.g. user_b vs user_a) to test for IDOR/BOLA or broken access control.".to_string(),
+            description: auth_diff::DESCRIPTION.to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -2227,12 +2227,17 @@ async fn execute_agent_tool(
                 .get("headers")
                 .and_then(|h| serde_json::from_value::<HeaderList>(h.clone()).ok())
                 .unwrap_or_default();
-            let role = match call.arguments["role"].as_str() {
-                Some(name) => roles::apply(store, vault, name, url).and_then(|role| {
-                    role.put(&mut headers)?;
-                    Ok(Some(role))
-                }),
-                None => Ok(None),
+            // A role that is not a name is refused: without it the request would be sent
+            // with no login, which answers another question.
+            let role = match call.arguments.get("role") {
+                None | Some(serde_json::Value::Null) => Ok(None),
+                Some(named) => match named.as_str() {
+                    Some(name) => roles::apply(store, vault, name, url).and_then(|role| {
+                        role.put(&mut headers)?;
+                        Ok(Some(role))
+                    }),
+                    None => Err("'role' has to be a role's name; nothing was sent".to_string()),
+                },
             };
             let role = match role {
                 Ok(role) => role,
@@ -2320,61 +2325,18 @@ async fn execute_agent_tool(
             }
         }
         "diff_auth_roles" => {
-            let method = call.arguments["method"]
-                .as_str()
-                .unwrap_or("GET")
-                .to_string();
-            let Some(url) = call.arguments["url"].as_str() else {
-                return (ToolOutput::plain("error: missing 'url'".to_string()), None);
-            };
-            let base_role_str = call.arguments["baseline_role"].as_str().unwrap_or("user_b");
-            let test_role_str = call.arguments["test_role"].as_str().unwrap_or("user_a");
-            let applied = roles::apply(store, vault, base_role_str, url)
-                .and_then(|base| Ok((base, roles::apply(store, vault, test_role_str, url)?)));
-            let (base, test) = match applied {
-                Ok(applied) => applied,
-                Err(e) => {
-                    return (
-                        ToolOutput::framed("tool_error", format!("diff_auth_roles error: {e}")),
-                        None,
-                    );
-                }
-            };
-            let (base_headers, test_headers) = (base.headers, test.headers);
-            let handles: Vec<&str> = base_headers
-                .iter()
-                .chain(&test_headers)
-                .map(|(_, handle)| handle.as_str())
-                .collect();
-            let both = vault.granting(&handles);
-
-            let req = ReplayRequest {
-                method,
-                url: url.to_string(),
-                headers: HeaderList::new(),
-                body: Vec::new(),
-            };
-            match diff_role_replay(
-                &req,
-                base_role_str,
-                &base_headers,
-                test_role_str,
-                &test_headers,
+            let services = auth_diff::Services {
                 policy,
+                pacer,
                 store,
-                ReplayOptions {
-                    blobs,
-                    bus: Some(bus),
-                    vault_broker: Some(&both),
-                    actor_label: "autonomous-agent",
-                    tool_source: ToolSource::Agent,
-                    ..ReplayOptions::default()
-                },
-            )
-            .await
-            {
-                Ok(diff) => {
-                    for id in [diff.baseline_traffic_id, diff.test_traffic_id] {
+                blobs,
+                bus,
+                vault,
+                sessions: &options.authz_sessions,
+            };
+            match auth_diff::diff_auth_roles(&call.arguments, services).await {
+                Ok(compared) => {
+                    for &id in &compared.shown {
                         if let Err(why) = run.view.learn_shown(store, blobs, id) {
                             return (
                                 ToolOutput::plain(store_failed(store_fault, "History", &why)),
@@ -2383,19 +2345,10 @@ async fn execute_agent_tool(
                         }
                     }
                     run.view.refresh(scrubber);
-                    for (role, id) in [
-                        (base_role_str, diff.baseline_traffic_id),
-                        (test_role_str, diff.test_traffic_id),
-                    ] {
-                        if role.trim().eq_ignore_ascii_case(roles::ANONYMOUS) {
-                            vault.note_anonymous(id);
-                        }
-                    }
-                    let raw =
-                        serde_json::to_string_pretty(&diff).unwrap_or_else(|_| "{}".to_string());
-                    let shown = [diff.baseline_traffic_id, diff.test_traffic_id];
+                    let raw = serde_json::to_string_pretty(&compared.answer)
+                        .unwrap_or_else(|_| "{}".to_string());
                     (
-                        ToolOutput::framed("diff_auth_roles", raw).showing(shown),
+                        ToolOutput::framed("diff_auth_roles", raw).showing(compared.shown),
                         None,
                     )
                 }
@@ -4772,6 +4725,69 @@ mod tests {
         assert_eq!(blocks[0]["tool_use_id"], "c1");
         assert_eq!(blocks[1]["type"], "tool_result");
         assert_eq!(blocks[1]["tool_use_id"], "c2");
+        Ok(())
+    }
+
+    /// A request asked for as a role goes out with its login or not at all.
+    #[tokio::test]
+    async fn http_request_with_a_role_that_has_no_login_is_never_sent_anonymously()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+        let pacer = EgressPacer::from_profile(NoiseProfile::Balanced);
+        let store = WorkspaceStore::open_in_memory()?;
+        let hosts = [format!("http://{addr}")];
+        store.set_kv(
+            domain::AUTHZ_SETTINGS_KEY,
+            &serde_json::json!({ "config": { "roleHosts": { "admin": hosts } } }).to_string(),
+            1,
+        )?;
+        let bus = EventBus::new();
+        let vault = AgentVaultBroker::ephemeral();
+        let ctx = AutonomousContext {
+            policy: &policy,
+            store: &store,
+            blobs: None,
+            bus: &bus,
+            vault: &vault,
+            proxy: None,
+        };
+        let view = ModelView::new(AgentVaultBroker::ephemeral());
+        let run = RunScope {
+            session_id: "",
+            workspace_dir: None,
+            own_turns: HiddenTurns {
+                session_id: "",
+                from_ms: 0,
+            },
+            view: &view,
+        };
+        for role in [json!("admin"), json!("nobody"), json!(""), json!(5)] {
+            let call = ToolCall {
+                id: "c".to_string(),
+                name: "http_request".to_string(),
+                arguments: json!({ "url": format!("http://{addr}/"), "role": role }),
+            };
+            let (out, _) = execute_agent_tool(
+                &call,
+                &pacer,
+                &ctx,
+                &AutonomousRunOptions::default(),
+                &run,
+                &mut None,
+                &mut ModelVisibleScrubber::new(Some(&vault)),
+            )
+            .await;
+            let out = out.into_prompt(&ModelVisibleScrubber::new(Some(&vault)), "n");
+            assert!(out.contains("http_request error"), "{role}: {out}");
+        }
+        // Nothing connected.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
         Ok(())
     }
 
