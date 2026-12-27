@@ -33,6 +33,7 @@ zip.workspace = true
 os = { path = "../os" }
 
 [dev-dependencies]
+tempfile = "3"
 lab = { path = "../lab" }
 rusqlite.workspace = true
 os = { path = "../os", features = ["test-home"] }

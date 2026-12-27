@@ -486,7 +486,7 @@ pub(super) fn check(app: &mut App) {
         async move {
             tokio::task::spawn_blocking(move || io::probe(&target))
                 .await
-                .unwrap_or_else(|_| Err(Failure::Said("protect.vault.err.check_interrupted")))
+                .unwrap_or(Err(Failure::Said("protect.vault.err.check_interrupted")))
         },
         |app, _, result| {
             let result = result.map_err(|e| ui::text::sanitize_display(e.say(app)));

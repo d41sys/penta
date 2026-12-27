@@ -18,6 +18,7 @@ mod attestation;
 mod linked;
 mod pdf;
 mod report;
+mod untried;
 
 pub use attestation::{AttestationInput, export_attestation_markdown};
 pub use linked::{LinkedReport, ReportFormat, is_screenshot_asset};

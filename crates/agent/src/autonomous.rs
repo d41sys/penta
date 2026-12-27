@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fmt;
 use std::future::Future;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,10 +17,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::effect_gate;
+use crate::egress::ModelGate;
 use domain::{
     Actor, BlobStore, CoverageEntryRecord, EventBus, EventKind, FindingRecord, HeaderList,
-    HiddenTurns, HypothesisRecord, LlmTurnRecord, RunHistoryHit, RunHistoryKind, TrafficSearchHit,
-    WorkspaceStore,
+    HiddenTurns, HypothesisRecord, LlmTurnRecord, RunHistoryHit, RunHistoryKind, SentRefs,
+    TrafficSearchHit, WorkspaceStore,
 };
 use plugins::mcp::{McpError, McpServerIdentity, McpToolDescriptor, compute_mcp_tool_pin};
 use plugins::mcp_http::{McpHttpError, McpHttpSession, RemoteMcpServerConfig};
@@ -28,8 +30,10 @@ use policy::{
     ActionRisk, AgentGrants, EgressPacer, NoiseProfile, PinnedResolver, PolicyDecision,
     ScopePolicy, StreamedOutcome, frame_untrusted_output, generate_run_nonce,
 };
-use protect::{AgentVaultBroker, AuthRole, ModelVisibleScrubber};
+use protect::{AgentVaultBroker, ModelVisibleScrubber};
 use proxy::api_map::{API_MAP_DESCRIPTION, API_MAP_TOOL};
+use proxy::authz::roles;
+use proxy::model_view::ModelView;
 use proxy::{
     ReplayOptions, ReplayRequest, ToolSource, decode_body_for_text, diff_role_replay,
     replay_with_options,
@@ -41,14 +45,15 @@ use url::Url;
 
 use crate::budget::{self, BudgetLedger, Usage};
 use crate::compaction::{self, CompactionError, CompactionJob, CompactionReport};
-use crate::coverage_claim::{AGENT_ENTRY, CoverageClaim, check_coverage};
+use crate::coverage_claim::{AGENT_ENTRY, CoverageClaim, check_coverage, record_claim};
 use crate::guardrails::{
     AntiPollDetector, DEFAULT_STAGNATION_THRESHOLD, ProgressSnapshot, StagnationDetector, Verdict,
 };
 use crate::knowledge::search_knowledge;
+use crate::ledger;
 use crate::llm::{
     LlmError, LlmProviderKind, MAX_LLM_JSON_RESPONSE_BYTES, ModelLimits, ModelProfile,
-    ReasoningEffort, build_llm_http_client, read_bounded_json_response,
+    ReasoningEffort, read_bounded_json_response,
 };
 use crate::pool::{
     AgentStreamChunk, PoolTurnTelemetry, StreamCallback, UsageRefusals, stream_http_completion,
@@ -282,6 +287,9 @@ pub trait LlmBackend: Send + Sync {
         ModelLimits::DEFAULT
     }
 
+    /// Say what Penta has put into the conversation, by id, for the record of sends.
+    fn put_in(&self, _refs: SentRefs) {}
+
     /// Whether `complete` may be asked for a compaction summary. A backend that replays
     /// recorded turns cannot: the extra request would take a recorded turn of the run.
     fn supports_summary(&self) -> bool {
@@ -299,7 +307,7 @@ pub struct HttpLlmBackend {
     /// What the calls are paid from, when a limit is set.
     pub(crate) budget: Option<Arc<BudgetLedger>>,
     usage_refused: UsageRefusals,
-    client: Result<reqwest::Client, String>,
+    gate: ModelGate,
 }
 
 impl std::fmt::Debug for HttpLlmBackend {
@@ -314,16 +322,9 @@ impl std::fmt::Debug for HttpLlmBackend {
 }
 
 impl HttpLlmBackend {
-    /// Construct a hardened HTTP LLM backend with redirects disabled and a 60s timeout.
-    pub fn try_new(profile: ModelProfile, api_key: Option<String>) -> Result<Self, LlmError> {
-        let client = build_llm_http_client(std::time::Duration::from_secs(60))?;
-        Ok(Self::with_client(profile, api_key, client))
-    }
-
+    /// A backend whose every send goes through `gate`.
     #[must_use]
-    pub fn new(profile: ModelProfile, api_key: Option<String>) -> Self {
-        let client =
-            build_llm_http_client(std::time::Duration::from_secs(60)).map_err(|e| e.to_string());
+    pub fn new(profile: ModelProfile, api_key: Option<String>, gate: ModelGate) -> Self {
         Self {
             max_tokens: profile.limits().max_output_tokens,
             profile,
@@ -331,25 +332,14 @@ impl HttpLlmBackend {
             reasoning_effort: None,
             budget: None,
             usage_refused: UsageRefusals::default(),
-            client,
+            gate,
         }
     }
 
+    /// The gate every send of this backend goes through.
     #[must_use]
-    pub fn with_client(
-        profile: ModelProfile,
-        api_key: Option<String>,
-        client: reqwest::Client,
-    ) -> Self {
-        Self {
-            max_tokens: profile.limits().max_output_tokens,
-            profile,
-            api_key,
-            reasoning_effort: None,
-            budget: None,
-            usage_refused: UsageRefusals::default(),
-            client: Ok(client),
-        }
+    pub fn gate(&self) -> &ModelGate {
+        &self.gate
     }
 
     /// Every call is paid for from `budget` before it is sent.
@@ -359,14 +349,6 @@ impl HttpLlmBackend {
         self
     }
 
-    fn configured_client(&self) -> Result<&reqwest::Client, LlmError> {
-        self.client.as_ref().map_err(|err| {
-            LlmError::InvalidResponse(format!(
-                "failed to initialize configured LLM HTTP client: {err}"
-            ))
-        })
-    }
-
     /// Stream a live SSE completion from this provider, invoking `on_chunk` as token deltas arrive.
     pub async fn complete_streaming(
         &self,
@@ -374,10 +356,9 @@ impl HttpLlmBackend {
         tools: &[ToolSchema],
         on_chunk: Option<StreamCallback>,
     ) -> Result<LlmTurnResponse, LlmError> {
-        let client = self.configured_client()?;
         let provider_label = self.provider_label();
         stream_http_completion(
-            client,
+            &self.gate,
             &self.profile,
             &provider_label,
             self.api_key.as_deref(),
@@ -410,7 +391,6 @@ impl LlmBackend for HttpLlmBackend {
         tools: &'a [ToolSchema],
     ) -> Pin<Box<dyn Future<Output = Result<LlmTurnResponse, LlmError>> + Send + 'a>> {
         Box::pin(async move {
-            let client = self.configured_client()?;
             let (body, held) =
                 budget::admit(self.budget.as_ref(), self.max_tokens, |max_tokens| {
                     provider_request_body(
@@ -423,7 +403,7 @@ impl LlmBackend for HttpLlmBackend {
                         false,
                     )
                 })?;
-            let outcome = self.send(client, &body).await;
+            let outcome = self.send(&body).await;
             budget::conclude(held, outcome.as_ref())?;
             outcome
         })
@@ -441,35 +421,38 @@ impl LlmBackend for HttpLlmBackend {
     fn limits(&self) -> ModelLimits {
         self.profile.limits()
     }
+
+    fn put_in(&self, refs: SentRefs) {
+        self.gate.put_in(refs);
+    }
+}
+
+/// The headers `provider` takes, with its key.
+pub(crate) fn provider_headers(
+    req: reqwest::RequestBuilder,
+    provider: LlmProviderKind,
+    api_key: Option<&str>,
+) -> reqwest::RequestBuilder {
+    let key = api_key.map(str::trim).filter(|k| !k.is_empty());
+    match provider {
+        LlmProviderKind::Anthropic => {
+            let req = req.header("anthropic-version", "2023-06-01");
+            match key {
+                Some(key) => req.header("x-api-key", key),
+                None => req,
+            }
+        }
+        LlmProviderKind::OpenAiCompatible | LlmProviderKind::Ollama => match key {
+            Some(key) => req.bearer_auth(key),
+            None => req,
+        },
+    }
 }
 
 impl HttpLlmBackend {
-    async fn send(
-        &self,
-        client: &reqwest::Client,
-        body: &Value,
-    ) -> Result<LlmTurnResponse, LlmError> {
-        let mut req = client.post(&self.profile.base_url).json(body);
-        let clean_key = self
-            .api_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|k| !k.is_empty());
-        match self.profile.provider {
-            LlmProviderKind::Anthropic => {
-                req = req.header("anthropic-version", "2023-06-01");
-                if let Some(key) = clean_key {
-                    req = req.header("x-api-key", key);
-                }
-            }
-            LlmProviderKind::OpenAiCompatible | LlmProviderKind::Ollama => {
-                if let Some(key) = clean_key {
-                    req = req.bearer_auth(key);
-                }
-            }
-        }
-
-        let http_resp = req.send().await?;
+    async fn send(&self, body: &Value) -> Result<LlmTurnResponse, LlmError> {
+        let headers = |req| provider_headers(req, self.profile.provider, self.api_key.as_deref());
+        let http_resp = self.gate.post(&self.profile, body, headers).await?;
         let resp = read_bounded_json_response(http_resp, MAX_LLM_JSON_RESPONSE_BYTES).await?;
         parse_provider_response(&resp, self.profile.provider)
     }
@@ -670,6 +653,7 @@ const READ_ONLY_TOOLS: &[&str] = &[
     SEARCH_RUN_HISTORY_TOOL,
     API_MAP_TOOL,
     "list_assets",
+    "list_roles",
     "knowledge_lookup",
     LIST_PLUGINS_TOOL,
     DESCRIBE_PLUGIN_TOOL,
@@ -773,6 +757,7 @@ const WORKSPACE_ONLY_TOOLS: &[&str] = &[
     SEARCH_RUN_HISTORY_TOOL,
     API_MAP_TOOL,
     "list_assets",
+    "list_roles",
     "knowledge_lookup",
     "upsert_hypothesis",
     "record_coverage",
@@ -1043,7 +1028,7 @@ pub fn verify_poc_input_schema(send_tool: &str) -> Value {
                     "url": { "type": "string" },
                     "headers": { "type": "object", "additionalProperties": { "type": "string" } },
                     "body": { "type": "string" },
-                    "role": { "type": "string", "enum": ["anon", "user_a", "user_b", "admin"] }
+                    "role": { "type": "string", "description": ROLE_DESCRIPTION }
                 },
                 "required": ["method", "url"]
             }
@@ -1051,6 +1036,9 @@ pub fn verify_poc_input_schema(send_tool: &str) -> Value {
         "required": ["finding_id", "title", "cwe", "cvss_metrics", "attack", "control", "oracle", "evidence", "counterevidence"]
     })
 }
+
+const ROLE_DESCRIPTION: &str = "A logged-in role by name (list_roles names them); 'anon' sends \
+                                no credential. Do not also set the headers the role sends.";
 
 /// Built-in scoped security tool definitions advertised to the autonomous LLM.
 #[must_use]
@@ -1066,10 +1054,15 @@ pub fn agent_tool_schemas() -> Vec<ToolSchema> {
                     "url": { "type": "string" },
                     "headers": { "type": "object" },
                     "body": { "type": "string" },
-                    "role": { "type": "string", "enum": ["anon", "user_a", "user_b", "admin"] }
+                    "role": { "type": "string", "description": ROLE_DESCRIPTION }
                 },
                 "required": ["url"]
             }),
+        },
+        ToolSchema {
+            name: "list_roles".to_string(),
+            description: "List the logged-in roles that `role` can name: their hosts and which headers they send, never a value. A role with `unusable` is refused until the person fixes what it says.".to_string(),
+            parameters: json!({ "type": "object", "properties": {} }),
         },
         ToolSchema {
             name: "diff_auth_roles".to_string(),
@@ -1079,8 +1072,8 @@ pub fn agent_tool_schemas() -> Vec<ToolSchema> {
                 "properties": {
                     "method": { "type": "string", "default": "GET" },
                     "url": { "type": "string" },
-                    "baseline_role": { "type": "string", "enum": ["anon", "user_a", "user_b", "admin"] },
-                    "test_role": { "type": "string", "enum": ["anon", "user_a", "user_b", "admin"] }
+                    "baseline_role": { "type": "string", "description": ROLE_DESCRIPTION },
+                    "test_role": { "type": "string", "description": ROLE_DESCRIPTION }
                 },
                 "required": ["url", "baseline_role", "test_role"]
             }),
@@ -1296,7 +1289,12 @@ fn prepare_request(
     if options.mode == RunMode::Act
         && let Some(remote_mcp) = options.remote_mcp.as_deref()
     {
-        tools.extend(remote_mcp.tool_schemas());
+        let switch = store.local_only();
+        tools.extend(remote_mcp.tool_schemas().into_iter().filter(|tool| {
+            remote_mcp
+                .handed_to(&tool.name)
+                .is_some_and(|(server, ..)| ModelGate::mcp_server_allowed(&switch, server))
+        }));
     }
     let goal = effective_goal(options);
     if goal.is_some() {
@@ -1481,8 +1479,12 @@ pub async fn run_autonomous_loop_with_options(
             i64::MIN
         },
     };
-    // Everything that enters a prompt from here on passes through this.
-    let mut scrubber = ModelVisibleScrubber::new(Some(ctx.vault));
+    // Everything that enters a prompt from here on passes through this: what the agent reads of
+    // the workspace is masked as `penta mcp serve` masks it.
+    let view = ModelView::new(ctx.vault.clone());
+    let mut scrubber = view
+        .masker(ctx.store, ctx.blobs)
+        .map_err(AgentLoopError::Store)?;
     let pacer = options
         .pacer
         .clone()
@@ -1502,8 +1504,10 @@ pub async fn run_autonomous_loop_with_options(
         .as_deref()
         .or(config.workspace_dir.as_deref());
     let run = RunScope {
+        session_id: &config.session_id,
         workspace_dir,
         own_turns,
+        view: &view,
     };
     let goal = effective_goal(options);
     // A Global Stop cancels the run the same way the person cancelling it does.
@@ -1865,6 +1869,19 @@ pub async fn run_autonomous_loop_with_options(
                 continue;
             };
 
+            // What the call recorded is learned before its answer is read.
+            view.learn(ctx.store, ctx.blobs)
+                .and_then(|()| match &output.framed {
+                    Some((_, text)) => view.learn_quoted(ctx.store, ctx.blobs, text),
+                    None => Ok(()),
+                })
+                .map_err(AgentLoopError::Store)?;
+            view.refresh(&mut scrubber);
+            backend.put_in(SentRefs {
+                history_ids: output.shown.iter().copied().collect(),
+                finding_ids: maybe_finding.iter().map(|f| f.id.clone()).collect(),
+                ..SentRefs::default()
+            });
             let mut result_text = output.into_prompt(&scrubber, &run_nonce);
 
             let canonical_args = serde_json::to_string(&call.arguments).unwrap_or_default();
@@ -1963,6 +1980,8 @@ struct ToolOutput {
     framed: Option<(&'static str, String)>,
     /// Built-in reference text that no target data reaches.
     trusted: bool,
+    /// The History exchanges the tool read into this answer, for the record of sends.
+    shown: Vec<i64>,
 }
 
 impl ToolOutput {
@@ -1971,7 +1990,13 @@ impl ToolOutput {
             head,
             framed: None,
             trusted: false,
+            shown: Vec::new(),
         }
+    }
+
+    fn showing(mut self, exchanges: impl IntoIterator<Item = i64>) -> Self {
+        self.shown.extend(exchanges);
+        self
     }
 
     fn trusted(head: String) -> Self {
@@ -2142,9 +2167,12 @@ fn run_history_lines(hits: Vec<RunHistoryHit>, query: &str) -> String {
 
 /// The run a tool call belongs to.
 struct RunScope<'a> {
+    session_id: &'a str,
     workspace_dir: Option<&'a Path>,
     /// This run's own turns, which a search of earlier runs leaves out.
     own_turns: HiddenTurns<'a>,
+    /// The workspace's secrets, for what a tool is about to quote.
+    view: &'a ModelView,
 }
 
 async fn execute_agent_tool(
@@ -2163,7 +2191,20 @@ async fn execute_agent_tool(
     let vault = ctx.vault;
     let proxy = ctx.proxy;
     let workspace_dir = run.workspace_dir;
+    if let Some(why) = roles::unsendable(&call.name, &call.arguments) {
+        return (ToolOutput::plain(format!("error: {why}")), None);
+    }
     match call.name.as_str() {
+        "list_roles" => (
+            match roles::list(store, vault) {
+                Ok(roles) => ToolOutput::framed(
+                    "roles",
+                    serde_json::to_string(&roles).unwrap_or_else(|_| "[]".to_string()),
+                ),
+                Err(e) => ToolOutput::framed("tool_error", format!("list_roles error: {e}")),
+            },
+            None,
+        ),
         "http_request" => {
             let method = call.arguments["method"]
                 .as_str()
@@ -2186,12 +2227,22 @@ async fn execute_agent_tool(
                 .get("headers")
                 .and_then(|h| serde_json::from_value::<HeaderList>(h.clone()).ok())
                 .unwrap_or_default();
-            if let Some(role_str) = call.arguments["role"].as_str()
-                && let Some(role) = parse_role(role_str)
-                && let Some((hk, hv)) = vault.role_header(role)
-            {
-                headers.set(&hk, hv);
-            }
+            let role = match call.arguments["role"].as_str() {
+                Some(name) => roles::apply(store, vault, name, url).and_then(|role| {
+                    role.put(&mut headers)?;
+                    Ok(Some(role))
+                }),
+                None => Ok(None),
+            };
+            let role = match role {
+                Ok(role) => role,
+                Err(e) => {
+                    return (
+                        ToolOutput::framed("tool_error", format!("http_request error: {e}")),
+                        None,
+                    );
+                }
+            };
             let body = call.arguments["body"]
                 .as_str()
                 .unwrap_or("")
@@ -2210,7 +2261,7 @@ async fn execute_agent_tool(
                 ReplayOptions {
                     blobs,
                     bus: Some(bus),
-                    vault_broker: Some(vault),
+                    vault_broker: Some(role.as_ref().map_or(vault, |role| &role.vault)),
                     actor_label: "autonomous-agent",
                     tool_source: ToolSource::Agent,
                     ..ReplayOptions::default()
@@ -2228,17 +2279,36 @@ async fn execute_agent_tool(
                     }
                     scrubber.learn_headers(&req.headers);
                     scrubber.learn_headers(&resp.headers);
+                    if let Err(why) = run.view.learn_shown(store, blobs, resp.traffic_id) {
+                        return (
+                            ToolOutput::plain(store_failed(store_fault, "History", &why)),
+                            None,
+                        );
+                    }
+                    run.view.refresh(scrubber);
                     // Scrub before cutting, so the cut cannot leave half of a secret behind.
                     let snippet: String =
                         scrubber.scrub(&resp.body_utf8).chars().take(4096).collect();
+                    if role.as_ref().is_some_and(|r| r.name == roles::ANONYMOUS) {
+                        vault.note_anonymous(resp.traffic_id);
+                    }
+                    let sent_as = role.as_ref().map_or_else(String::new, |role| {
+                        let expired = if role.looks_expired(resp.status_code, &resp.headers) {
+                            " session looks expired: the person has to store a new one"
+                        } else {
+                            ""
+                        };
+                        format!(" role={}{expired}", role.name)
+                    });
                     (
                         ToolOutput {
                             head: format!(
-                                "traffic_id={} status={} duration_ms={}",
+                                "traffic_id={} status={} duration_ms={}{sent_as}",
                                 resp.traffic_id, resp.status_code, resp.duration_ms
                             ),
                             framed: Some(("http_response", snippet)),
                             trusted: false,
+                            shown: vec![resp.traffic_id],
                         },
                         None,
                     )
@@ -2259,8 +2329,24 @@ async fn execute_agent_tool(
             };
             let base_role_str = call.arguments["baseline_role"].as_str().unwrap_or("user_b");
             let test_role_str = call.arguments["test_role"].as_str().unwrap_or("user_a");
-            let base_hdr = parse_role(base_role_str).and_then(|r| vault.role_header(r));
-            let test_hdr = parse_role(test_role_str).and_then(|r| vault.role_header(r));
+            let applied = roles::apply(store, vault, base_role_str, url)
+                .and_then(|base| Ok((base, roles::apply(store, vault, test_role_str, url)?)));
+            let (base, test) = match applied {
+                Ok(applied) => applied,
+                Err(e) => {
+                    return (
+                        ToolOutput::framed("tool_error", format!("diff_auth_roles error: {e}")),
+                        None,
+                    );
+                }
+            };
+            let (base_headers, test_headers) = (base.headers, test.headers);
+            let handles: Vec<&str> = base_headers
+                .iter()
+                .chain(&test_headers)
+                .map(|(_, handle)| handle.as_str())
+                .collect();
+            let both = vault.granting(&handles);
 
             let req = ReplayRequest {
                 method,
@@ -2271,15 +2357,15 @@ async fn execute_agent_tool(
             match diff_role_replay(
                 &req,
                 base_role_str,
-                base_hdr.as_ref().map(|(k, v)| (k.as_str(), v.as_str())),
+                &base_headers,
                 test_role_str,
-                test_hdr.as_ref().map(|(k, v)| (k.as_str(), v.as_str())),
+                &test_headers,
                 policy,
                 store,
                 ReplayOptions {
                     blobs,
                     bus: Some(bus),
-                    vault_broker: Some(vault),
+                    vault_broker: Some(&both),
                     actor_label: "autonomous-agent",
                     tool_source: ToolSource::Agent,
                     ..ReplayOptions::default()
@@ -2288,9 +2374,30 @@ async fn execute_agent_tool(
             .await
             {
                 Ok(diff) => {
+                    for id in [diff.baseline_traffic_id, diff.test_traffic_id] {
+                        if let Err(why) = run.view.learn_shown(store, blobs, id) {
+                            return (
+                                ToolOutput::plain(store_failed(store_fault, "History", &why)),
+                                None,
+                            );
+                        }
+                    }
+                    run.view.refresh(scrubber);
+                    for (role, id) in [
+                        (base_role_str, diff.baseline_traffic_id),
+                        (test_role_str, diff.test_traffic_id),
+                    ] {
+                        if role.trim().eq_ignore_ascii_case(roles::ANONYMOUS) {
+                            vault.note_anonymous(id);
+                        }
+                    }
                     let raw =
                         serde_json::to_string_pretty(&diff).unwrap_or_else(|_| "{}".to_string());
-                    (ToolOutput::framed("diff_auth_roles", raw), None)
+                    let shown = [diff.baseline_traffic_id, diff.test_traffic_id];
+                    (
+                        ToolOutput::framed("diff_auth_roles", raw).showing(shown),
+                        None,
+                    )
                 }
                 Err(e) => (
                     ToolOutput::framed("tool_error", format!("diff_auth_roles error: {e}")),
@@ -2306,12 +2413,22 @@ async fn execute_agent_tool(
                 .unwrap_or(10);
             match store.search_traffic_fts(query, limit) {
                 Ok(hits) => {
+                    for hit in &hits {
+                        if let Err(why) = run.view.learn_shown(store, blobs, hit.record.id) {
+                            return (
+                                ToolOutput::plain(store_failed(store_fault, "History", &why)),
+                                None,
+                            );
+                        }
+                    }
+                    run.view.refresh(scrubber);
+                    let shown: Vec<i64> = hits.iter().map(|hit| hit.record.id).collect();
                     let hits: Vec<TrafficSearchHit> = hits
                         .into_iter()
                         .map(|hit| model_visible_hit(hit, query, blobs, scrubber))
                         .collect();
                     let raw = serde_json::to_string(&hits).unwrap_or_else(|_| "[]".to_string());
-                    (ToolOutput::framed("traffic_fts", raw), None)
+                    (ToolOutput::framed("traffic_fts", raw).showing(shown), None)
                 }
                 Err(e) => (
                     ToolOutput::framed("tool_error", format!("search_traffic error: {e}")),
@@ -2377,40 +2494,31 @@ async fn execute_agent_tool(
                     );
                 }
             };
-            for (req, role) in [
-                (&mut parsed.proof.attack, parsed.attack_role.as_deref()),
-                (&mut parsed.proof.control, parsed.control_role.as_deref()),
-            ] {
-                if let Some(role_str) = role {
-                    let Some(role) = parse_role(role_str) else {
-                        return (
-                            ToolOutput::plain(format!(
-                                "verify_poc error: unknown role '{role_str}'"
-                            )),
-                            None,
-                        );
-                    };
-                    let Some((hk, hv)) = vault.role_header(role) else {
-                        return (
-                            ToolOutput::plain(format!(
-                                "verify_poc error: no credential is stored for role '{role_str}'"
-                            )),
-                            None,
-                        );
-                    };
-                    req.headers.insert(hk, hv);
+            let applied = match parsed.apply_roles(store, vault) {
+                Ok(applied) => applied,
+                Err(e) => {
+                    return (
+                        ToolOutput::framed("tool_error", format!("verify_poc error: {e}")),
+                        None,
+                    );
                 }
-            }
+            };
             let ctx = GateContext {
                 policy,
                 store,
                 blobs,
                 repo_root: options.repo_root.as_deref(),
                 proxy,
-                vault: Some(vault),
+                vault: Some(&applied.vault),
                 now_ms: now_ms(),
             };
-            match submit_finding(&ctx, &parsed.draft, &parsed.proof, &parsed.evidence).await {
+            let outcome =
+                submit_finding(&ctx, &parsed.draft, &parsed.proof, &parsed.evidence).await;
+            // The verdict of the gate stands whether or not the ledger takes it.
+            let unrecorded =
+                ledger::record_proof(store, blobs, &parsed.draft, &outcome, &applied.tried_as)
+                    .err();
+            let (mut output, finding) = match outcome {
                 Ok(GateOutcome::Verified { finding, report }) => {
                     bus.publish(Actor::Agent, EventKind::FindingVerified, &finding.title);
                     (
@@ -2445,7 +2553,15 @@ async fn execute_agent_tool(
                     ToolOutput::framed("tool_error", format!("verify_poc error: {e}")),
                     None,
                 ),
+            };
+            // History names each role by its handle; the answer says it too.
+            if !applied.note.is_empty() {
+                output.head = format!("{} ({})", output.head, applied.note);
             }
+            if let Some(why) = unrecorded {
+                output.head.push_str(&ledger::not_recorded(&why));
+            }
+            (output, finding)
         }
         "knowledge_lookup" => {
             let query = call.arguments["query"].as_str().unwrap_or("");
@@ -2636,7 +2752,7 @@ async fn execute_agent_tool(
             );
             let rec = CoverageEntryRecord {
                 id: id.clone(),
-                surface,
+                surface: surface.clone(),
                 risk_area,
                 outcome: canonical_outcome.as_str().to_string(),
                 evidence,
@@ -2644,13 +2760,20 @@ async fn execute_agent_tool(
                 updated_at_ms: now_ms(),
             };
             match store.upsert_coverage_entry(&rec) {
-                Ok(()) => (
-                    ToolOutput::plain(format!(
+                Ok(()) => {
+                    let mut said = format!(
                         "Recorded coverage '{id}' with outcome '{}'",
                         canonical_outcome.as_str()
-                    )),
-                    None,
-                ),
+                    );
+                    match record_claim(store, blobs, &claim, &rec.risk_area, vault) {
+                        Ok(None) => {}
+                        Ok(Some(why)) => said.push_str(&format!(
+                            ". Nothing was added to the endpoint's record of tries: {why}"
+                        )),
+                        Err(why) => said.push_str(&ledger::not_recorded(&why)),
+                    }
+                    (ToolOutput::plain(said), None)
+                }
                 Err(e) => (
                     ToolOutput::plain(store_failed(store_fault, "the coverage entry", &e)),
                     None,
@@ -2675,12 +2798,18 @@ async fn execute_agent_tool(
         ),
         other => {
             if let Some(registry) = options.remote_mcp.as_deref()
-                && registry.contains_tool(other)
+                && let Some((server, url, tool)) = registry.handed_to(other)
             {
-                match registry
-                    .invoke_remote_mcp_tool_guarded(other, &call.arguments, policy)
-                    .await
-                {
+                let gate = ModelGate::for_workspace(store, "mcp", run.session_id);
+                let held = gate.admit_mcp(server, url, tool, &call.arguments).await;
+                let invoked = match held {
+                    Ok(held) => registry
+                        .invoke_held(other, &call.arguments, policy, held.as_deref())
+                        .await
+                        .map_err(|e| e.to_string()),
+                    Err(e) => Err(e.to_string()),
+                };
+                match invoked {
                     Ok(invoked) => (ToolOutput::plain(invoked.framed_output), None),
                     Err(err) => (
                         ToolOutput::framed(
@@ -2834,12 +2963,14 @@ async fn run_plugin_action(
                 ),
                 framed: Some(("plugin_output", output)),
                 trusted: false,
+                shown: Vec::new(),
             }
         }
         Ok((command, StreamedOutcome::Cancelled { duration_ms })) => ToolOutput {
             head: format!("cancelled after {duration_ms} ms"),
             framed: Some(("plugin_output", format!("command={command}"))),
             trusted: false,
+            shown: Vec::new(),
         },
         Err(e) => ToolOutput::framed("tool_error", format!("run_plugin_action error: {e}")),
     }
@@ -3184,16 +3315,6 @@ fn compact_history(messages: &mut Vec<AgentMessage>, max_messages: usize) {
         } else {
             idx += 1;
         }
-    }
-}
-
-fn parse_role(raw: &str) -> Option<AuthRole> {
-    match raw.to_ascii_lowercase().as_str() {
-        "anon" => Some(AuthRole::Anon),
-        "user_a" | "usera" => Some(AuthRole::UserA),
-        "user_b" | "userb" => Some(AuthRole::UserB),
-        "admin" => Some(AuthRole::Admin),
-        _ => None,
     }
 }
 
@@ -4017,7 +4138,8 @@ impl RemoteMcpRegistry {
         validate_endpoint_config(config)?;
         enforce_scope_policy_url(policy, &config.endpoint_url, ActionRisk::Passive)?;
 
-        let mut session = open_pinned_mcp_session(config, policy, ActionRisk::Passive).await?;
+        let mut session =
+            open_pinned_mcp_session(config, policy, ActionRisk::Passive, None).await?;
         let discovered = list_remote_mcp_tools_in_session(&mut session).await?;
         if discovered.len() > MAX_REMOTE_MCP_TOOLS {
             return Err(RemoteMcpError::ToolLimitExceeded {
@@ -4074,6 +4196,25 @@ impl RemoteMcpRegistry {
         arguments: &Value,
         policy: &ScopePolicy,
     ) -> Result<RemoteMcpInvocationResult, RemoteMcpError> {
+        self.invoke_held(qualified_name, arguments, policy, None)
+            .await
+    }
+
+    /// The server, its address and the tool that `qualified_name` hands data to.
+    fn handed_to(&self, qualified_name: &str) -> Option<(&str, &str, &str)> {
+        let pin = self.pins.get(qualified_name)?;
+        let endpoint = self.endpoints.get(&pin.server_name)?;
+        Some((&pin.server_name, &endpoint.endpoint_url, &pin.tool_name))
+    }
+
+    /// [`Self::invoke_remote_mcp_tool_guarded`], dialling only `held` when it is given.
+    async fn invoke_held(
+        &self,
+        qualified_name: &str,
+        arguments: &Value,
+        policy: &ScopePolicy,
+        held: Option<&[SocketAddr]>,
+    ) -> Result<RemoteMcpInvocationResult, RemoteMcpError> {
         let pin = self
             .pins
             .get(qualified_name)
@@ -4107,7 +4248,7 @@ impl RemoteMcpRegistry {
 
         // 4. Open a single DNS-pinned, policy-enforced HTTP session and reuse it across
         //    `initialize`, `tools/list` re-verification, and `tools/call` (zero TOCTOU re-resolve).
-        let mut session = open_pinned_mcp_session(endpoint, policy, risk).await?;
+        let mut session = open_pinned_mcp_session(endpoint, policy, risk, held).await?;
         let live_tools = list_remote_mcp_tools_in_session(&mut session).await?;
         if live_tools.len() > MAX_REMOTE_MCP_TOOLS {
             return Err(RemoteMcpError::ToolLimitExceeded {
@@ -4338,6 +4479,7 @@ async fn open_pinned_mcp_session(
     config: &RemoteMcpEndpointConfig,
     policy: &ScopePolicy,
     risk: ActionRisk,
+    held: Option<&[SocketAddr]>,
 ) -> Result<McpHttpSession, RemoteMcpError> {
     let parsed = Url::parse(config.endpoint_url.trim())
         .map_err(|e| RemoteMcpError::InvalidConfig(e.to_string()))?;
@@ -4358,11 +4500,19 @@ async fn open_pinned_mcp_session(
             reason: e.to_string(),
         })?;
 
+    #[allow(clippy::disallowed_methods)]
     let mut client_builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(config.effective_timeout_secs()))
         .redirect(reqwest::redirect::Policy::none());
-    if let Some(addr) = pinned.first().copied() {
-        client_builder = client_builder.resolve(host, addr);
+    match held {
+        // No proxy of the environment while the data stays local: it would resolve the name
+        // itself, past the addresses that were checked.
+        Some(held) => client_builder = client_builder.no_proxy().resolve_to_addrs(host, held),
+        None => {
+            if let Some(addr) = pinned.first().copied() {
+                client_builder = client_builder.resolve(host, addr);
+            }
+        }
     }
     let client = client_builder
         .build()
@@ -4421,6 +4571,7 @@ mod tests {
     use super::*;
     use domain::{AssetKind, AssetNode};
     use lab::start_practice_lab;
+    use protect::AuthRole;
 
     #[test]
     fn a_search_excerpt_is_cut_after_its_bodies_are_scrubbed()
@@ -4633,6 +4784,13 @@ mod tests {
         let store = WorkspaceStore::open_in_memory()?;
         let bus = EventBus::new();
         let vault = AgentVaultBroker::ephemeral();
+        let hosts = [format!("http://{}", lab.addr)];
+        store.set_kv(
+            domain::AUTHZ_SETTINGS_KEY,
+            &serde_json::json!({ "config": { "roleHosts": { "user_a": hosts, "user_b": hosts } } })
+                .to_string(),
+            1,
+        )?;
         vault.set_role_credential(AuthRole::UserA, "Authorization", "Bearer demo-token-alice")?;
         vault.set_role_credential(AuthRole::UserB, "Authorization", "Bearer demo-token-bob")?;
 
@@ -4666,12 +4824,15 @@ mod tests {
                 "test_role": "user_a",
             }),
         };
+        let view = ModelView::new(AgentVaultBroker::ephemeral());
         let no_run = RunScope {
+            session_id: "",
             workspace_dir: None,
             own_turns: HiddenTurns {
                 session_id: "",
                 from_ms: 0,
             },
+            view: &view,
         };
         let (diff_out, _) = execute_agent_tool(
             &diff_call,
@@ -4771,6 +4932,7 @@ mod tests {
                 limits_override: None,
             },
             Some("sk-super-secret-value".to_string()),
+            crate::ModelGate::outside_any_workspace("test"),
         );
         let dbg = format!("{backend:?}");
         assert!(!dbg.contains("sk-super-secret-value"));
@@ -4841,7 +5003,7 @@ mod tests {
             }
         });
 
-        let backend = HttpLlmBackend::try_new(
+        let backend = HttpLlmBackend::new(
             ModelProfile {
                 id: "oa".to_string(),
                 provider: LlmProviderKind::OpenAiCompatible,
@@ -4850,7 +5012,8 @@ mod tests {
                 limits_override: None,
             },
             Some("sk-live-secret".to_string()),
-        )?;
+            crate::ModelGate::outside_any_workspace("test"),
+        );
         let msgs = vec![AgentMessage::User {
             content: "ping".to_string(),
         }];

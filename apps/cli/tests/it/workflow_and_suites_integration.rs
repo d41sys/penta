@@ -348,6 +348,7 @@ async fn nist_sp_800_82_ot_ics_passive_only_lock_fails_closed_across_all_surface
                 arguments: &json!({}),
                 nonce: None,
                 secret_broker: None,
+                held: None,
             },
         )
         .await,

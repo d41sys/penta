@@ -7,10 +7,12 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use domain::{AssetKind, AssetNode, WorkspaceStore};
+use domain::{AssetKind, AssetNode, EndpointKey, RouteSource, Server, SourceKind, WorkspaceStore};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use url::Url;
+
+use crate::traffic_schema::request_subjects;
 
 const MAX_SCHEMA_BYTES: usize = 4 * 1024 * 1024;
 const MAX_IMPORTED_ENDPOINTS: usize = 2000;
@@ -120,6 +122,8 @@ pub fn import_api_schema(
                 nodes_added += 1;
             }
         }
+        let routes = declared_routes(raw_spec, &val, &parsed_base, &endpoints);
+        st.declare_routes(&routes).map_err(|e| e.to_string())?;
     }
 
     Ok(ApiImportResult {
@@ -128,6 +132,57 @@ pub fn import_api_schema(
         endpoints,
         nodes_added,
     })
+}
+
+/// The routes the document declares. Its server is the one it names; a base that was filled in
+/// for it, or a schema that names none, gives a route no server.
+fn declared_routes(
+    raw_spec: &str,
+    val: &Value,
+    base: &Url,
+    endpoints: &[ImportedApiEndpoint],
+) -> Vec<EndpointKey> {
+    let graphql = val.get("paths").is_none();
+    let named = !graphql
+        && (val["servers"][0]["url"]
+            .as_str()
+            .is_some_and(|url| Url::parse(url.trim()).is_ok())
+            || val["host"].as_str().is_some_and(|h| !h.trim().is_empty()));
+    let server = if named {
+        Server::of(base.as_str())
+    } else {
+        None
+    };
+    let source = RouteSource {
+        kind: if graphql {
+            SourceKind::GraphqlSchema
+        } else {
+            SourceKind::OpenApi
+        },
+        document: blake3::hash(raw_spec.as_bytes()).to_hex().to_string(),
+    };
+    endpoints
+        .iter()
+        .flat_map(|ep| {
+            if graphql {
+                return request_subjects("POST", &ep.url, ep.sample_body.as_bytes())
+                    .into_iter()
+                    .filter_map(|subject| {
+                        let path = Url::parse(&ep.url).ok()?.path().to_string();
+                        let route = EndpointKey::declared("POST", None, &path, source.clone());
+                        Some(route.with_operation(subject.key.operation().cloned()))
+                    })
+                    .collect::<Vec<_>>();
+            }
+            let path = format!("{}{}", base.path().trim_end_matches('/'), ep.path);
+            vec![EndpointKey::declared(
+                &ep.method,
+                server.clone(),
+                &path,
+                source.clone(),
+            )]
+        })
+        .collect()
 }
 
 /// Build up to `MAX_REPEATER_SEEDS` (256) ready-to-send Repeater seed requests from an
@@ -1173,6 +1228,27 @@ mod tests {
         // Oversized schema rejected
         let huge = " ".repeat(MAX_SCHEMA_BYTES + 1);
         assert!(import_api_schema(&huge, "https://api.lab.local", None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn declared_routes_name_a_server_only_when_the_document_does()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let templates = |spec: &str| -> Result<Vec<(String, bool)>, Box<dyn std::error::Error>> {
+            let store = WorkspaceStore::open_in_memory()?;
+            import_api_schema(spec, "http://127.0.0.1:3000", Some(&store))?;
+            Ok(store
+                .subjects(None)?
+                .into_iter()
+                .filter_map(|s| s.endpoint)
+                .map(|e| (e.template().to_string(), e.server().is_some()))
+                .collect())
+        };
+        let named = r#"{"openapi":"3.0.0","servers":[{"url":"https://a.test/v2"}],
+            "paths":{"/users/{id}":{"get":{}}}}"#;
+        assert_eq!(templates(named)?, [("/v2/users/{id}".to_string(), true)]);
+        let unnamed = r#"{"openapi":"3.0.0","paths":{"/users/{id}":{"get":{}}}}"#;
+        assert_eq!(templates(unnamed)?, [("/users/{id}".to_string(), false)]);
         Ok(())
     }
 }

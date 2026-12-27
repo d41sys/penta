@@ -296,7 +296,7 @@ mod tests {
             row(5, NOON - 9 * DAY, false),
         ];
         let en = crate::i18n::catalogs()
-            .expect("catalogs")
+            .unwrap_or_else(|e| panic!("{e}"))
             .strings_for::<&str>(&[]);
         let heads: Vec<(String, Vec<ChatId>)> = groups(&en, &rows, None, NOON)
             .into_iter()

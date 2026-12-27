@@ -503,10 +503,10 @@ mod tests {
                 .unwrap();
         }
         drop(store);
-        // Damage pages the tab row is not on: a full check sees them, one lookup does not.
-        let len = std::fs::metadata(&db).unwrap().len();
+        // Damage the end of the file, where the filler is, however large the schema before it
+        // grows: a full check sees it, one lookup of the tab row does not.
         let mut file = std::fs::OpenOptions::new().write(true).open(&db).unwrap();
-        file.seek(SeekFrom::Start(len / 2)).unwrap();
+        file.seek(SeekFrom::End(-32 * 1024)).unwrap();
         file.write_all(&vec![0x5a; 16 * 1024]).unwrap();
         drop(file);
         assert!(

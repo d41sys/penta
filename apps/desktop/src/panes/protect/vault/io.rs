@@ -212,7 +212,7 @@ pub(super) fn save_record(
             "vault_save_failed",
             key,
             protect::AuditDecision::Blocked,
-            &describe(&e),
+            describe(&e),
         );
         Failure::Vault(e)
     })

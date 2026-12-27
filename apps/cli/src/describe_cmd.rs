@@ -566,6 +566,13 @@ pub fn build_capability_manifest() -> CapabilityManifest {
             false,
         ),
         cmd(
+            "tries",
+            "List what was tried on each endpoint seen, what came of it and why something could not be tried.",
+            true,
+            false,
+            false,
+        ),
+        cmd(
             "storage",
             "Purge captured traffic, garbage-collect unreferenced blobs, back up, restore and salvage the database.",
             true,

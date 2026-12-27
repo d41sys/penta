@@ -407,8 +407,7 @@ impl Ink {
 fn line(
     t: &Theme,
     side: &SideView,
-    mode: Mode,
-    i: usize,
+    (mode, i): (Mode, usize),
     ink: Ink,
     key: String,
     marks: &[(std::ops::Range<usize>, bool)],
@@ -619,7 +618,7 @@ pub fn message(
                             } else {
                                 &view.response
                             };
-                            line(&theme, side, mode, i, ink, text_key, &on, &start_line)
+                            line(&theme, side, (mode, i), ink, text_key, &on, &start_line)
                         },
                     )
                 },

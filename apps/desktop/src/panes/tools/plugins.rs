@@ -572,7 +572,7 @@ fn guide_part(app: &App, cx: &Cx, width: f32) -> El<App> {
             "tools-guide-license",
             size,
             cx.text("tools.guide.licence"),
-            &crate::panes::extensions::license_warning(class).unwrap_or_default(),
+            crate::panes::extensions::license_warning(class).unwrap_or_default(),
             ui::controls(
                 cx,
                 [ui::tag(

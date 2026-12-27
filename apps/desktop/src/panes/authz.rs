@@ -7,6 +7,7 @@ mod identities;
 mod live;
 mod matrix;
 mod options;
+mod role_hosts;
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -162,6 +163,7 @@ impl Default for AuthzSettings {
                 enforced_markers: Vec::new(),
                 similarity_threshold: DEFAULT_SIMILARITY_THRESHOLD,
                 include_unsafe_methods: false,
+                role_hosts: BTreeMap::new(),
             },
             vault_roles: Vec::new(),
             live: false,
@@ -541,6 +543,7 @@ pub enum FormField {
     IdentityAuth(usize),
     IdentityHeaders(usize),
     Similarity,
+    RoleHosts,
 }
 
 /// One problem with the settings form: where it is and what is wrong.
@@ -567,6 +570,8 @@ pub struct AuthzForm {
     pub include_unsafe_methods: bool,
     pub live: bool,
     pub host_filter: String,
+    /// The hosts of each role, one `name: host, host` line per role.
+    pub role_hosts_text: String,
 }
 
 impl Default for AuthzForm {
@@ -650,6 +655,7 @@ impl AuthzForm {
             include_unsafe_methods: settings.config.include_unsafe_methods,
             live: settings.live,
             host_filter: settings.host_filter.clone(),
+            role_hosts_text: role_hosts::format(&settings.config.role_hosts),
         }
     }
 
@@ -760,6 +766,11 @@ impl AuthzForm {
             }
         };
 
+        let role_hosts = role_hosts::parse(&self.role_hosts_text).unwrap_or_else(|why| {
+            errors.push(FormError::new(FormField::RoleHosts, why));
+            BTreeMap::new()
+        });
+
         if !errors.is_empty() {
             return Err(errors);
         }
@@ -772,6 +783,7 @@ impl AuthzForm {
                 enforced_markers: parse_lines(&self.markers_text),
                 similarity_threshold: threshold,
                 include_unsafe_methods: self.include_unsafe_methods,
+                role_hosts,
             },
             vault_roles: self.vault_roles.clone(),
             live: self.live,
@@ -1199,6 +1211,9 @@ impl Host {
                         if let Some(ref proxy) = ui {
                             let snap = summary.clone();
                             proxy.send(move |app: &mut App, _| {
+                                if let Some(why) = &result.unrecorded {
+                                    app.toast(Tone::Danger, why.clone());
+                                }
                                 app.authz.upsert_result(result);
                                 app.authz.latest_run = Some(snap);
                             });
@@ -1493,7 +1508,7 @@ fn save_settings(app: &mut App) {
                 FormField::IdentityName(i)
                 | FormField::IdentityAuth(i)
                 | FormField::IdentityHeaders(i) => Some(i),
-                FormField::Similarity => None,
+                FormField::Similarity | FormField::RoleHosts => None,
             }) {
                 app.authz.selected_identity = Some(idx);
             }
@@ -1960,6 +1975,7 @@ mod tests {
                 original_status: 200,
                 original_length: 100,
                 checked_at_ms: 2_000,
+                unrecorded: None,
                 variants: vec![
                     AuthzVariant {
                         identity: "user_b".to_string(),
@@ -1988,6 +2004,7 @@ mod tests {
                 original_status: 200,
                 original_length: 80,
                 checked_at_ms: 3_000,
+                unrecorded: None,
                 variants: vec![
                     AuthzVariant {
                         identity: "user_b".to_string(),
@@ -3260,6 +3277,7 @@ mod tests {
             original_status: 200,
             original_length: 1,
             checked_at_ms: 1,
+            unrecorded: None,
             variants: vec![AuthzVariant {
                 identity: "bob".to_string(),
                 status: 0,
@@ -3296,6 +3314,7 @@ mod tests {
             original_status: 200,
             original_length: 1,
             checked_at_ms: 1,
+            unrecorded: None,
             variants: vec![variant],
         }];
         let rows = build_matrix_rows(&results, &[]);

@@ -151,7 +151,7 @@ pub fn list_requests(store: &WorkspaceStore) -> Result<Vec<Item>, String> {
             title: format!("{} {}", r.method, r.path),
             detail: Detail::Request {
                 host: r.host,
-                status: u16::try_from(r.status_code).unwrap_or(0),
+                status: r.status_code,
                 at_ms: r.timestamp_ms,
             },
             source: format!("request:{}", r.id),

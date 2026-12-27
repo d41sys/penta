@@ -12,6 +12,7 @@ pub mod cve_patch_check;
 pub mod cvss4;
 pub mod disk;
 pub mod dsl;
+pub mod endpoint;
 pub mod events;
 pub mod export;
 pub mod fingerprint;
@@ -26,6 +27,7 @@ pub mod import;
 pub mod js_deobf;
 pub mod monitor;
 pub mod notify;
+pub mod path_fold;
 pub mod privacy_export;
 mod private_key;
 pub mod project_search;
@@ -37,6 +39,7 @@ pub mod screenshot;
 pub mod session;
 pub mod static_re;
 pub mod store;
+mod text_enum;
 pub mod triage;
 pub mod wasm_re;
 pub mod workspace;
@@ -99,6 +102,10 @@ pub use cvss4::{
 pub use dsl::{
     DslError, SearchableAsset, SiteMapEndpoint, SiteMapHost, build_site_map, filter_assets_dsl,
 };
+pub use endpoint::{
+    EndpointKey, KEY_VERSION, Operation, RouteRule, RouteSource, Scheme, Server, SourceKind,
+    SubjectId,
+};
 pub use events::{Actor, EventBus, EventKind, OperatingMode, WorkspaceEvent};
 pub use export::{
     AttestationInput, Exported, LinkedReport, PdfBlock, PdfError, PdfReport, ReportError,
@@ -141,10 +148,12 @@ pub use grc::{
     render_retest_attestation_markdown,
 };
 pub use har::{
-    HarWritten, export_traffic_har, export_traffic_har_redacted, redact_har_value,
-    save_traffic_har, write_traffic_har,
+    HarWritten, export_traffic_har, export_traffic_har_redacted, format_epoch_ms_iso8601,
+    redact_har_value, save_traffic_har, write_traffic_har,
 };
-pub use headers::{CREDENTIAL_HEADERS, HeaderList, is_credential_header};
+pub use headers::{
+    CREDENTIAL_HEADERS, HeaderList, is_credential_header, is_csrf_name, is_ordinary_value,
+};
 pub use hosts::{
     DiscoveredSshHost, HOST_ROUTING_PREFS_KV, HostConnectionState, HostError, HostKeyVerification,
     HostRegistry, HostRoutingPrefs, HostSource, LocalhostRouting, MAX_REMOTE_HOSTS,
@@ -168,6 +177,7 @@ pub use notify::{
     AlertChannelConfig, AlertChannelKind, AlertSnapshot, mask_alert_endpoint, render_alert_payload,
     severity_rank, should_dispatch_alert,
 };
+pub use path_fold::{FoldedPath, FoldedPathParam, fold_path_template};
 pub use privacy_export::{
     DpiaRiskItem, DsarSummary, LinddunCategory, MAX_AI_GOVERNANCE_NOTES, MAX_FIELD_LEN,
     MAX_LIST_ITEMS_PER_FIELD, MAX_PRIVACY_ACTIVITIES, MAX_PRIVACY_RISKS,
@@ -241,7 +251,15 @@ pub use store::{
     PurgedBackups, SalvageReport, back_up, back_up_if_due, list_backups, newest_good_backup,
     restore_backup, salvage_workspace, workspace_database,
 };
-pub use store::{InactiveGrant, adopt_used_workspaces, trust_problem};
+pub use store::{
+    Cell, Check, Declared, EndpointLedger, Evidence, EvidenceRole, LinkId, NewTry, ParamLocation,
+    ParamRef, Role, SubjectKind, SubjectRecord, TryActor, TryId, TryReason, TryRecord, Verdict,
+};
+pub use store::{
+    InactiveGrant, LetThrough, LetThroughEntry, LocalOnly, MODEL_SENDS_KEPT, ModelSend,
+    SendOutcome, SentRefs, adopt_used_workspaces, new_workspaces_local_only,
+    set_new_workspaces_local_only, trust_problem,
+};
 pub use store::{RecordingNotice, RecordingStatus, RecordingWatch};
 pub use triage::{
     EpssScore, Exploitation, ExposureFactor, IntakeSource, MAX_CVE_IDS_PER_ITEM,
@@ -357,6 +375,8 @@ mod tests {
                 "0032_finding_attachments",
                 "0033_retest_oracle",
                 "0034_ws_frame_compressed_len",
+                "0035_subjects_tries_links",
+                "0036_model_sends",
             ]
         );
 

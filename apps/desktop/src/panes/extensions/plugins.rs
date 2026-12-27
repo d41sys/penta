@@ -2329,7 +2329,7 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                     "extensions-approve-license",
                     size,
                     cx.text("extensions.detail.licence"),
-                    &license_warning(class).unwrap_or_default(),
+                    license_warning(class).unwrap_or_default(),
                     ui::controls(
                         cx,
                         [ui::tag(
@@ -3015,7 +3015,7 @@ fn view_job(cx: &Cx, size: Size, job: &Job) -> El<App> {
             &format!("extensions-run-out-{i}"),
             size,
             &out.rel_path,
-            &cx.format(routed, &[("bytes", &out.bytes)]),
+            cx.format(routed, &[("bytes", &out.bytes)]),
             open,
         ));
     }

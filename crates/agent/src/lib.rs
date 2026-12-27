@@ -10,11 +10,13 @@ pub mod compaction;
 mod coverage_claim;
 pub mod cti_refresh;
 mod effect_gate;
+mod egress;
 pub mod evidence;
 pub mod fingerprint;
 pub mod guardrails;
 pub mod ingest;
 pub mod knowledge;
+mod ledger;
 pub mod lesson_gate;
 pub mod llm;
 pub mod mentor;
@@ -65,6 +67,7 @@ pub use cti_refresh::{
     refresh_kev,
 };
 pub use effect_gate::{tool_call_deletes, tool_call_doubt};
+pub use egress::ModelGate;
 pub use evidence::{
     CodeRef, EvidenceClaim, EvidenceError, MAX_BLOB_HASHES, MAX_CODE_REF_LINES, MAX_CODE_REFS,
     MAX_TRAFFIC_IDS, check_evidence, check_traffic_matches_target,
@@ -350,6 +353,13 @@ mod tests {
         assert_eq!(seed_traffic(&store, &lab.addr.to_string())?, 2);
         let bus = EventBus::new();
         let vault = AgentVaultBroker::ephemeral();
+        let hosts = [format!("http://{}", lab.addr)];
+        store.set_kv(
+            domain::AUTHZ_SETTINGS_KEY,
+            &serde_json::json!({ "config": { "roleHosts": { "user_a": hosts, "user_b": hosts } } })
+                .to_string(),
+            1,
+        )?;
         vault.set_role_credential(AuthRole::UserA, "Authorization", "Bearer demo-token-alice")?;
         vault.set_role_credential(AuthRole::UserB, "Authorization", "Bearer demo-token-bob")?;
 
@@ -362,6 +372,7 @@ mod tests {
                 limits_override: None,
             },
             Some("sk-test".to_string()),
+            crate::ModelGate::outside_any_workspace("test"),
         );
         let blob_dir = std::env::temp_dir().join(format!("penta-loop-{}", std::process::id()));
         let blobs = domain::blobs::BlobStore::open(blob_dir.join("live"))?;
@@ -401,6 +412,12 @@ mod tests {
         let replay_backend = ReplayLlmBackend::from_store(&store, "sess-idor-live")?;
         let replay_store = WorkspaceStore::open_in_memory()?;
         assert_eq!(seed_traffic(&replay_store, &lab.addr.to_string())?, 2);
+        replay_store.set_kv(
+            domain::AUTHZ_SETTINGS_KEY,
+            &serde_json::json!({ "config": { "roleHosts": { "user_a": hosts, "user_b": hosts } } })
+                .to_string(),
+            1,
+        )?;
         let mut replay_cfg = AutonomousConfig::new("sess-idor-replay");
         replay_cfg.record_turns = false;
         let replayed = run_autonomous_loop(
