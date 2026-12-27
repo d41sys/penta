@@ -34,22 +34,20 @@ fn px(w: W) -> f32 {
     }
 }
 
-/// The column titles whose figures compare row to row: their heads and cells ([`num`]) align
-/// at the end.
-const NUMERIC: [&str; 5] = ["#", "Length", "Sent", "Received", "Version"];
-
-/// A table's head: label cells on the grid's metrics, the hairline under it; a [`NUMERIC`]
-/// title aligns with its figures.
-pub fn head(key: &str, ink: &grid::Ink, cols: &[(&str, W)]) -> El<App> {
-    grid::head_row(ink, 0.0, head_cells(ink, cols)).key(key.to_string())
+/// A table's head: label cells on the grid's metrics, the hairline under it. The title of the
+/// `numeric` column, whose figures compare row to row ([`num`]), aligns with them at the end.
+pub fn head(key: &str, ink: &grid::Ink, cols: &[(&str, W)], numeric: Option<usize>) -> El<App> {
+    grid::head_row(ink, 0.0, head_cells(ink, cols, numeric)).key(key.to_string())
 }
 
-fn head_cells(ink: &grid::Ink, cols: &[(&str, W)]) -> Vec<El<App>> {
+fn head_cells(ink: &grid::Ink, cols: &[(&str, W)], numeric: Option<usize>) -> Vec<El<App>> {
     cols.iter()
         .enumerate()
         .map(|(i, (label, w))| {
-            let numeric = NUMERIC.contains(label);
-            sized(grid::header_cell(ink, i, px(*w), label, numeric), *w)
+            sized(
+                grid::header_cell(ink, i, px(*w), label, numeric == Some(i)),
+                *w,
+            )
         })
         .collect()
 }
@@ -83,7 +81,7 @@ pub fn data(ink: &grid::Ink, s: impl Into<String>, color: weft::Color) -> El<App
     grid::data(ink, s.clone(), color).tooltip(s)
 }
 
-/// A figure in a [`NUMERIC`] column: mono, aligned at the end.
+/// A figure in a numeric column: mono, aligned at the end.
 pub fn num(ink: &grid::Ink, s: impl Into<String>, color: weft::Color) -> El<App> {
     data(ink, s, color).text_align(TextAlign::End)
 }

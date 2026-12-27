@@ -42,15 +42,17 @@ pub fn load(app: &mut App) {
     });
 }
 
+/// The columns for a pane of `size`: each is the key of its title (`Id` is the same everywhere)
+/// and its width.
 fn cols(ink: &grid::Ink, size: Size) -> Vec<(&'static str, W)> {
     let mut out = Vec::new();
     if size != Size::Compact {
-        out.push(("Time", fit(ink, 0, "00:00:00.000")));
+        out.push(("ui.time", fit(ink, 0, "00:00:00.000")));
     }
     let n = out.len();
-    out.push(("Event", fit(ink, n, "message-type")));
+    out.push(("websockets.sse.event", fit(ink, n, "message-type")));
     out.push(("Id", fit(ink, n + 1, "event-id-00")));
-    out.push(("Data", W::Share(1.0)));
+    out.push(("websockets.sse.data", W::Share(1.0)));
     out
 }
 
@@ -82,8 +84,10 @@ fn sse_row(app: &App, cx: &Cx, i: usize, size: Size) -> El<App> {
         .enumerate()
         .map(|(at, (title, w))| {
             let inner = match title {
-                "Time" => data(&ink, format_clock(ev.timestamp_ms), ink.muted),
-                "Event" => data(&ink, ev.event_type.clone(), ink.body).key(key("type")),
+                "ui.time" => data(&ink, format_clock(ev.timestamp_ms), ink.muted),
+                "websockets.sse.event" => {
+                    data(&ink, ev.event_type.clone(), ink.body).key(key("type"))
+                }
                 "Id" => data(&ink, ev.event_id.clone(), ink.body).key(key("id")),
                 _ => data(&ink, ev.data_preview.clone(), ink.body).key(key("data")),
             };
@@ -100,16 +104,16 @@ pub fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
         if s.reading && !s.read {
             return empty(
                 "intercept-sse-loading",
-                "Loading events",
-                "Reading the server-sent events the proxy recorded.",
+                cx.text("websockets.sse.loading"),
+                cx.text("websockets.sse.loading_body"),
                 cx,
                 None,
             );
         }
         return empty(
             "intercept-sse-empty",
-            "No server-sent events yet",
-            "Responses of type text/event-stream through the proxy are recorded here, event by event.",
+            cx.text("websockets.sse.none"),
+            cx.text("websockets.sse.none_body"),
             cx,
             None,
         );
@@ -118,8 +122,8 @@ pub fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
     if rows.is_empty() {
         return empty(
             "intercept-sse-none",
-            "No event matches the search",
-            "Clear the search to see every event.",
+            cx.text("websockets.sse.no_match"),
+            cx.text("websockets.sse.no_match_body"),
             cx,
             None,
         );
@@ -128,11 +132,23 @@ pub fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
         .iter()
         .filter_map(|&i| s.events.get(i).map(|e| e.id))
         .collect();
+    let titles: Vec<(&str, W)> = cols(&ink, size)
+        .into_iter()
+        .map(|(title, w)| {
+            let words = match title {
+                "ui.time" => cx.text("ui.time"),
+                "websockets.sse.event" => cx.text("websockets.sse.event"),
+                "websockets.sse.data" => cx.text("websockets.sse.data"),
+                other => other,
+            };
+            (words, w)
+        })
+        .collect();
     col()
         .key("intercept-sse")
         .w_full()
         .h_full()
-        .child(head("intercept-sse-head", &ink, &cols(&ink, size)))
+        .child(head("intercept-sse-head", &ink, &titles, None))
         .child(
             col()
                 .w_full()

@@ -10,6 +10,7 @@
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use weft::Strings;
 
 const PREFS_FILE: &str = "testing-browser.json";
 /// PoC pages are served by Penta itself, never through the proxy (`poc_cmds::POC_HOST`).
@@ -410,15 +411,16 @@ pub fn load_prefs(workspace_dir: &Path) -> BrowserPrefs {
 
 /// Save `prefs` (`save_testing_browser_prefs`): the personal profile needs a browser that has
 /// one. The file is the operator's alone, as the Tauri host writes it.
-pub fn save_prefs(workspace_dir: &Path, prefs: &BrowserPrefs) -> Result<BrowserView, String> {
+pub fn save_prefs(
+    workspace_dir: &Path,
+    prefs: &BrowserPrefs,
+    words: &Strings,
+) -> Result<BrowserView, String> {
     let browsers = installed_browsers(home().as_deref());
     if prefs.profile_mode == ProfileMode::Personal {
-        let chosen = pick(&browsers, &prefs.browser)?;
+        let chosen = pick(&browsers, &prefs.browser, words)?;
         if chosen.user_data_dir.is_none() {
-            return Err(format!(
-                "{} has no browser profile of its own; use the isolated testing profile.",
-                chosen.name
-            ));
+            return Err(words.format("shell.browser.no_own_profile", &[("name", &chosen.name)]));
         }
     }
     let path = prefs_path(workspace_dir);
@@ -455,22 +457,21 @@ fn write_owner_only(path: &Path, bytes: &[u8]) -> Result<(), String> {
 pub fn pick<'a>(
     browsers: &'a [InstalledBrowser],
     id: &str,
+    words: &Strings,
 ) -> Result<&'a InstalledBrowser, String> {
     if id.is_empty() {
-        return browsers.first().ok_or_else(|| {
-            "No Chrome, Chromium, Edge or Brave installation found. Install one, or point another browser at the proxy and import the CA certificate.".to_string()
-        });
+        return browsers
+            .first()
+            .ok_or_else(|| words.get("shell.browser.none_found").to_string());
     }
     browsers
         .iter()
         .find(|b| b.id == id)
-        .ok_or_else(|| format!("The browser chosen in Settings ({id}) is no longer installed."))
+        .ok_or_else(|| words.format("shell.browser.not_installed", &[("id", &id)]))
 }
 
-pub fn already_running(name: &str) -> String {
-    format!(
-        "{name} is already running. Quit it completely (⌘Q) and open the testing browser again: a running {name} ignores the proxy settings."
-    )
+pub fn already_running(name: &str, words: &Strings) -> String {
+    words.format("shell.browser.already_running", &[("name", &name)])
 }
 
 /// Chromium arguments for a launch through the proxy at `proxy_addr`

@@ -386,7 +386,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             cx.format(
                 "settings.monitoring.wake_layout_ms_paint_ms_2",
                 &[
-                    ("label", &(slow.wake_reason.label())),
+                    ("label", &super::word(cx, slow.wake_reason.label())),
                     ("layout_ms", &(format!("{:.2}", slow.layout_ms))),
                     ("paint_ms", &(format!("{:.2}", slow.paint_ms))),
                     ("gpu_ms", &(format!("{:.2}", slow.gpu_ms))),
@@ -433,7 +433,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                 label: cx.text("settings.monitoring.frame_budget_threshold"),
                 help: cx.text("settings.monitoring.frames_exceeding_this_duration_are"),
             },
-            &FrameBudgetPreset::ALL.map(|b| (b, b.label())),
+            &FrameBudgetPreset::ALL.map(|b| (b, super::word(cx, b.label()))),
             p.frame_budget,
             |s: &mut App, _, v| s.scope.monitoring.prefs.frame_budget = v,
         ),

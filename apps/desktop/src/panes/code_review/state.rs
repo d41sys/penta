@@ -49,13 +49,13 @@ impl StateFilter {
         StateFilter::Fixed,
     ];
 
-    pub(super) fn label(self) -> &'static str {
+    pub(super) fn key(self) -> &'static str {
         match self {
-            Self::Active => "Active",
-            Self::Open => "Open",
-            Self::Confirmed => "Confirmed",
-            Self::Dismissed => "Dismissed",
-            Self::Fixed => "Fixed",
+            Self::Active => "code.filter.active",
+            Self::Open => "code.filter.open",
+            Self::Confirmed => "code.status.confirmed",
+            Self::Dismissed => "code.status.dismissed",
+            Self::Fixed => "code.status.fixed",
         }
     }
 }
@@ -141,13 +141,13 @@ pub(super) enum Job {
 }
 
 impl Job {
-    pub(super) fn label(self) -> &'static str {
+    pub(super) fn key(self) -> &'static str {
         match self {
-            Self::Load => "Reading the saved findings…",
-            Self::Scan => "Scanning…",
-            Self::Opengrep => "Running Opengrep…",
-            Self::Import => "Importing SARIF…",
-            Self::Export => "Exporting SARIF…",
+            Self::Load => "code.job.load",
+            Self::Scan => "code.job.scan",
+            Self::Opengrep => "code.job.opengrep",
+            Self::Import => "code.job.import",
+            Self::Export => "code.job.export",
         }
     }
 }
@@ -162,8 +162,8 @@ pub(super) struct Summary {
     pub(super) fixed: usize,
     /// In a range, how many files it changed.
     pub(super) changed_files: Option<usize>,
-    /// What else the user should know (a tool's note, results left out).
-    pub(super) notes: Vec<String>,
+    /// How many results of an imported report had no usable place, and whose they were.
+    pub(super) left_out: Option<(usize, String)>,
 }
 
 /// The dialogs the section opens.

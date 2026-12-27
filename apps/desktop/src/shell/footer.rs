@@ -482,7 +482,11 @@ pub fn footer(app: &App, cx: &Cx) -> Option<El<App>> {
         }
         if let Some(cmd) = info.last_command {
             let (glyph, ink, state) = match (info.running, info.last_status) {
-                (true, _) => (Builtin::Play, t.colors.text_muted, "running".to_string()),
+                (true, _) => (
+                    Builtin::Play,
+                    t.colors.text_muted,
+                    cx.text("shell.footer.command_running").to_string(),
+                ),
                 (false, Some(0)) => (
                     Builtin::CircleCheck,
                     t.colors.success,

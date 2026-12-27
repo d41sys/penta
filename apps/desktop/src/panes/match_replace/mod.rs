@@ -82,21 +82,24 @@ pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     };
     let http_mode = s.mode == Mode::Http;
     let mut tools = ui::header_tools("match-replace-toolbar")
-        .more(MenuOption::new("Variables…").on_press(|s: &mut App, _| http::open_variables(s)))
         .more(
-            MenuOption::new("Restore defaults…")
+            MenuOption::new(cx.text("match_replace.menu.variables"))
+                .on_press(|s: &mut App, _| http::open_variables(s)),
+        )
+        .more(
+            MenuOption::new(cx.text("match_replace.menu.restore"))
                 .disabled(!http_mode)
                 .on_press(|s: &mut App, _| http::ask_restore(s)),
         )
         .more(
-            MenuOption::new("Reload rules")
+            MenuOption::new(cx.text("match_replace.menu.reload"))
                 .icon(Builtin::Refresh)
                 .on_press(|s: &mut App, _| load(s)),
         );
     if http_mode && any {
         tools = tools
             .more(MenuOption::separator())
-            .more(MenuOption::heading("Add preset"));
+            .more(MenuOption::heading(cx.text("match_replace.add_preset")));
         for preset in presets() {
             tools = tools.more(preset);
         }
@@ -105,7 +108,7 @@ pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     if any {
         tools = tools.search(
             "match-replace-search",
-            "Search rules",
+            cx.text("match_replace.search"),
             &s.search,
             |s: &mut App, v| s.match_replace.search = v,
         );
@@ -117,7 +120,7 @@ pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     if !script && any {
         tools = tools.primary(
             "match-replace-add",
-            "Add rule",
+            cx.text("match_replace.add_rule"),
             Some(Builtin::Plus),
             false,
             add_rule,
@@ -134,10 +137,14 @@ fn mode_bar(app: &App, cx: &Cx) -> El<App> {
         .pad_xy(space::LG, space::SM)
         .align(Align::Center)
         .child(
-            ui::segmented("match-replace-mode", "Rule kind", MODES)
-                .selected(Some(app.match_replace.mode as usize))
-                .on_select(|s: &mut App, _, i| set_mode(s, i))
-                .build(cx),
+            ui::segmented(
+                "match-replace-mode",
+                cx.text("match_replace.rule_kind"),
+                MODES,
+            )
+            .selected(Some(app.match_replace.mode as usize))
+            .on_select(|s: &mut App, _, i| set_mode(s, i))
+            .build(cx),
         )
 }
 
@@ -155,14 +162,19 @@ fn presets() -> Vec<MenuOption<App>> {
 /// HTTP a ready-made rule beside it. The header has no primary of its own then.
 fn nothing(app: &App, cx: &Cx) -> El<App> {
     let add = || {
-        ui::button(cx, "match-replace-add", "Add rule", Kind::Primary)
-            .icon(Builtin::Plus)
-            .on_press(add_rule)
-            .build(cx)
+        ui::button(
+            cx,
+            "match-replace-add",
+            cx.text("match_replace.add_rule"),
+            Kind::Primary,
+        )
+        .icon(Builtin::Plus)
+        .on_press(add_rule)
+        .build(cx)
     };
     let with_presets = || {
         row().gap(space::SM).child(add()).child(
-            Dropdown::new("match-replace-presets", "Add preset")
+            Dropdown::new("match-replace-presets", cx.text("match_replace.add_preset"))
                 .items(presets())
                 .size(ButtonSize::Small)
                 .open(app.match_replace.presets_open)
@@ -174,22 +186,22 @@ fn nothing(app: &App, cx: &Cx) -> El<App> {
         Mode::Http => ui::empty_state(
             cx,
             "intercept-rewrite-empty",
-            "No match and replace rules",
-            Some("Add a rule to rewrite headers, the first line, the path or the body in flight."),
+            cx.text("match_replace.empty.http"),
+            Some(cx.text("match_replace.empty.http_body")),
             Some(with_presets()),
         ),
         Mode::WebSocket => ui::empty_state(
             cx,
             "websockets-rules-empty",
-            "No WebSocket rules yet",
-            Some("Add a rule to rewrite WebSocket payloads live through the proxy."),
+            cx.text("match_replace.empty.ws"),
+            Some(cx.text("match_replace.empty.ws_body")),
             Some(add()),
         ),
         Mode::Script => ui::empty_state(
             cx,
             "intercept-hooks-empty",
-            "No saved Luau hooks",
-            Some("Hooks saved in the Penta app are listed here."),
+            cx.text("match_replace.empty.script"),
+            Some(cx.text("match_replace.empty.script_body")),
             None,
         ),
     }
@@ -200,7 +212,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
     let q = s.search.trim();
     let split = ui::master_detail(
         "match-replace-split",
-        "Resize rules and editor",
+        cx.text("match_replace.split"),
         &s.split,
         app.body_box(cx, Pane::MatchReplace),
     );
@@ -233,12 +245,12 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
                 cx,
                 "match-replace-none",
                 ui::Art::NoResults,
-                "No rule matches the search",
+                cx.text("match_replace.no_match"),
                 None,
                 None,
             )
         } else {
-            ui::rail_list(cx, list_key, "Rules", rows)
+            ui::rail_list(cx, list_key, cx.text("match_replace.rules"), rows)
         };
         let rail = col()
             .key("match-replace-rules")

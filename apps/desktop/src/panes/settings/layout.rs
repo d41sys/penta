@@ -219,7 +219,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                 label: cx.text("settings.layout.new_pane_placement"),
                 help: cx.text("settings.layout.where_pane_opened_beside_focused"),
             },
-            &NewPanePlacement::ALL.map(|m| (m, m.label())),
+            &NewPanePlacement::ALL.map(|m| (m, super::word(cx, m.label()))),
             p.new_pane_placement,
             |s: &mut App, _, v| s.scope.layout.prefs.new_pane_placement = v,
         ),
@@ -340,7 +340,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             label: cx.text("settings.layout.status_bar_style"),
             help: cx.text("settings.layout.how_widgets_along_bottom_status"),
         },
-        &StatusBarStyle::ALL.map(|st| (st, st.label())),
+        &StatusBarStyle::ALL.map(|st| (st, super::word(cx, st.label()))),
         p.status_bar_style,
         |s: &mut App, _, v| s.scope.layout.prefs.status_bar_style = v,
     )];
@@ -379,15 +379,18 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
         let proxy = seg.kind == StatusSegmentKind::ProxyState;
         if !proxy {
             controls = controls.child(
-                ui::switch(format!("settings-seg-on-{kind_id}"), seg.kind.label())
-                    .hide_label()
-                    .on(seg.enabled)
-                    .on_change(move |s: &mut App, _, on| {
-                        if let Some(item) = s.scope.layout.prefs.status_segments.get_mut(idx) {
-                            item.enabled = on;
-                        }
-                    })
-                    .build(cx),
+                ui::switch(
+                    format!("settings-seg-on-{kind_id}"),
+                    super::word(cx, seg.kind.label()),
+                )
+                .hide_label()
+                .on(seg.enabled)
+                .on_change(move |s: &mut App, _, on| {
+                    if let Some(item) = s.scope.layout.prefs.status_segments.get_mut(idx) {
+                        item.enabled = on;
+                    }
+                })
+                .build(cx),
             );
         }
         status_rows.push(Row::inline(
@@ -396,7 +399,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             if proxy {
                 cx.text("settings.layout.proxy_state_order")
             } else {
-                seg.kind.label()
+                super::word(cx, seg.kind.label())
             },
             cx.format(
                 "settings.layout.position_in_status_bar",
@@ -567,7 +570,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
         preset_rows.push(Row::inline(
             cx,
             &format!("settings-row-parked-{idx}"),
-            pane.title(),
+            cx.text(pane.title_key()),
             cx.text("settings.layout.parked_pane_state_kept_running"),
             ui::button(
                 cx,

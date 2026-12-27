@@ -25,8 +25,7 @@ diff --git a/src/api/invoices.rs b/src/api/invoices.rs
 pub(super) fn parse_diff_action(app: &mut App) {
     let raw = app.code_review.diff_input.clone();
     if raw.trim().is_empty() {
-        app.code_review.diff_error =
-            Some("Paste a unified diff or run Git Diff first.".to_string());
+        app.code_review.diff_error = Some(app.text("code.diff.paste_first"));
         app.code_review.parsed_diff = None;
         app.code_review.diff_hotspots.clear();
         return;
@@ -45,12 +44,21 @@ pub(super) fn parse_diff_action(app: &mut App) {
             app.code_review.diff_hotspots = hotspots;
             app.code_review.diff_error = None;
             app.code_review.diff_paste_open = false;
+            let files = app.plural(
+                "code.count.files",
+                file_count as f64,
+                &[("count", &file_count)],
+            );
+            let hotspots = app.plural(
+                "code.count.security_hotspots",
+                hotspot_count as f64,
+                &[("count", &hotspot_count)],
+            );
             app.toast(
                 Tone::Success,
-                format!(
-                    "Parsed diff: {}, {}.",
-                    ui::count_label(file_count, "file", "files"),
-                    ui::count_label(hotspot_count, "security hotspot", "security hotspots")
+                app.format(
+                    "code.diff.parsed",
+                    &[("files", &files), ("hotspots", &hotspots)],
                 ),
             );
         }
@@ -58,15 +66,17 @@ pub(super) fn parse_diff_action(app: &mut App) {
             app.code_review.diff_error = Some(err.to_string());
             app.code_review.parsed_diff = None;
             app.code_review.diff_hotspots.clear();
-            app.toast(Tone::Danger, format!("Diff parse error: {err}"));
+            app.toast(
+                Tone::Danger,
+                app.format("code.diff.parse_error", &[("e", &err)]),
+            );
         }
     }
 }
 
 pub(super) fn run_git_diff_action(app: &mut App) {
     let Some(root) = app.code_review.opened_repo_root.clone() else {
-        app.code_review.diff_error =
-            Some("Open a local Git repository first before running git diff.".to_string());
+        app.code_review.diff_error = Some(app.text("code.diff.no_repo"));
         return;
     };
     let base = app.code_review.diff_base_ref.trim().to_string();
@@ -94,18 +104,30 @@ pub(super) fn run_git_diff_action(app: &mut App) {
                     app.code_review.parsed_diff = Some(diff);
                     app.code_review.diff_hotspots = hotspots;
                     app.code_review.diff_error = None;
+                    let files = app.plural(
+                        "code.count.files",
+                        file_count as f64,
+                        &[("count", &file_count)],
+                    );
+                    let hotspots = app.plural(
+                        "code.count.hotspots",
+                        hotspot_count as f64,
+                        &[("count", &hotspot_count)],
+                    );
                     app.toast(
                         Tone::Success,
-                        format!(
-                            "Git diff loaded: {}, {}.",
-                            ui::count_label(file_count, "file", "files"),
-                            ui::count_label(hotspot_count, "hotspot", "hotspots")
+                        app.format(
+                            "code.diff.loaded",
+                            &[("files", &files), ("hotspots", &hotspots)],
                         ),
                     );
                 }
                 Err(err) => {
                     app.code_review.diff_error = Some(err.clone());
-                    app.toast(Tone::Warning, format!("Git diff failed: {err}"));
+                    app.toast(
+                        Tone::Warning,
+                        app.format("code.diff.git_failed", &[("e", &err)]),
+                    );
                 }
             }
         },
@@ -141,14 +163,14 @@ pub(super) fn header_tools(
         .align(Align::Center)
         .child(field(
             "code-review-diff-base",
-            "Base ref",
+            cx.text("code.source.base_ref"),
             &st.diff_base_ref,
             |s, v| s.code_review.diff_base_ref = v,
         ))
-        .child(ui::text::caption(cx.theme(), "to"))
+        .child(ui::text::caption(cx.theme(), cx.text("code.source.to")))
         .child(field(
             "code-review-diff-head-ref",
-            "Head ref",
+            cx.text("code.source.head_ref"),
             &st.diff_head_ref,
             |s, v| s.code_review.diff_head_ref = v,
         ));
@@ -156,36 +178,38 @@ pub(super) fn header_tools(
     tools
         .control(refs, 2.0 * ref_w + 2.0 * tk.gap + 16.0)
         .more(
-            MenuOption::new("Paste a diff…")
+            MenuOption::new(cx.text("code.diff.paste"))
                 .icon(Builtin::Clipboard)
                 .on_press(|s: &mut App, _| s.code_review.diff_paste_open = true),
         )
         .more(
-            MenuOption::new("Load sample diff").on_press(|s: &mut App, _| {
+            MenuOption::new(cx.text("code.diff.sample")).on_press(|s: &mut App, _| {
                 s.code_review.diff_input = SAMPLE_UNIFIED_DIFF.to_string();
                 parse_diff_action(s);
             }),
         )
         .primary(
             "code-review-git-diff",
-            if busy {
-                "Running git diff…"
+            cx.text(if busy {
+                "code.diff.running"
             } else {
-                "Run git diff"
-            },
+                "code.diff.run"
+            }),
             Some(Builtin::GitFork),
             busy,
             |s: &mut App, _| run_git_diff_action(s),
         )
 }
 
-pub(super) const DIFF_COLS: [grid::Col<'static>; 5] = [
-    grid::Col::fill("Path", 120.0),
-    grid::Col::text("Change", 96.0),
-    grid::Col::num("Added", 56.0),
-    grid::Col::num("Removed", 76.0),
-    grid::Col::num("Hotspot", 64.0),
-];
+fn diff_cols<'a>(cx: &'a Cx) -> [grid::Col<'a>; 5] {
+    [
+        grid::Col::fill(cx.text("ui.path"), 120.0),
+        grid::Col::text(cx.text("code.col.change"), 96.0),
+        grid::Col::num(cx.text("code.change.added"), 56.0),
+        grid::Col::num(cx.text("code.change.removed"), 76.0),
+        grid::Col::num(cx.text("code.col.hotspot"), 64.0),
+    ]
+}
 
 pub(super) fn view_diff(app: &App, cx: &Cx) -> El<App> {
     let ink = grid::Ink::under_strip(cx.theme(), ui::Surface::Island);
@@ -195,17 +219,24 @@ pub(super) fn view_diff(app: &App, cx: &Cx) -> El<App> {
         .parsed_diff
         .as_ref()
         .map(|d| {
-            format!(
-                "{}, {} added, {} removed",
-                ui::count_label(d.files.len(), "file", "files"),
-                d.total_additions,
-                d.total_deletions
+            let files = cx.plural(
+                "code.count.files",
+                d.files.len() as f64,
+                &[("count", &d.files.len())],
+            );
+            cx.format(
+                "code.diff.caption",
+                &[
+                    ("files", &files),
+                    ("added", &d.total_additions),
+                    ("removed", &d.total_deletions),
+                ],
             )
         })
         .unwrap_or_default();
     let mut files_bar = None;
     let files_body = if st.diff_busy {
-        ui::loading_state(cx, "code-review-diff-loading", "Running git diff…")
+        ui::loading_state(cx, "code-review-diff-loading", cx.text("code.diff.running"))
     } else if let Some(err) = &st.diff_error {
         ui::error_state(cx, "code-review-diff-error", err, |s: &mut App, _| {
             if s.code_review.opened_repo_root.is_some() {
@@ -215,24 +246,25 @@ pub(super) fn view_diff(app: &App, cx: &Cx) -> El<App> {
             }
         })
     } else if let Some(diff) = st.parsed_diff.as_ref().filter(|d| !d.files.is_empty()) {
+        let cols = diff_cols(cx);
         let rows = diff
             .files
             .iter()
             .enumerate()
             .map(|(idx, file)| {
-                let (chg_label, chg_tone) = file_change_label(file.change_kind);
+                let (change, chg_tone) = file_change_key(file.change_kind);
                 let score = st
                     .diff_hotspots
                     .iter()
                     .find(|h| h.file_path == file.path)
                     .filter(|h| h.score > 0)
                     .map(|h| grid::figure(&ink, h.score.to_string()));
-                grid::Table::new(&ink, &DIFF_COLS)
+                grid::Table::new(&ink, &cols)
                     .row(
                         st.selected_diff_file == Some(idx),
                         vec![
                             Some(grid::mono(&ink, file.path.clone(), ink.body)),
-                            Some(ui::tag(cx, chg_label.to_string(), chg_tone)),
+                            Some(ui::tag(cx, cx.text(change).to_string(), chg_tone)),
                             Some(grid::figure(&ink, file.additions.to_string())),
                             Some(grid::figure(&ink, file.deletions.to_string())),
                             score,
@@ -242,7 +274,7 @@ pub(super) fn view_diff(app: &App, cx: &Cx) -> El<App> {
                     .on_press(move |s: &mut App| s.code_review.selected_diff_file = Some(idx))
             })
             .collect();
-        let table = grid::Table::new(&ink, &DIFF_COLS);
+        let table = grid::Table::new(&ink, &cols);
         files_bar = Some(table.strip(t, "code-review-diff-pane-strip"));
         table.body(
             cx,
@@ -255,8 +287,8 @@ pub(super) fn view_diff(app: &App, cx: &Cx) -> El<App> {
         ui::empty_state(
             cx,
             "code-review-diff-empty",
-            "No diff yet",
-            Some("Run git diff from the header, or paste a diff from More."),
+            cx.text("code.diff.empty"),
+            Some(cx.text("code.diff.empty_body")),
             None,
         )
     };
@@ -268,7 +300,7 @@ pub(super) fn view_diff(app: &App, cx: &Cx) -> El<App> {
         None => ui::region(
             cx,
             "code-review-diff-pane",
-            "Changed files",
+            cx.text("code.diff.changed_files"),
             Vec::new(),
             files_body,
         ),
@@ -289,12 +321,12 @@ pub(super) fn view_diff(app: &App, cx: &Cx) -> El<App> {
             )
         }
         None => (
-            "Hunks",
+            cx.text("code.diff.hunks"),
             ui::empty_state(
                 cx,
                 "code-review-diff-hunks-empty",
-                "No file chosen",
-                Some("Pick a changed file to read its hunks."),
+                cx.text("code.diff.no_file"),
+                Some(cx.text("code.diff.no_file_body")),
                 None,
             ),
         ),
@@ -310,7 +342,7 @@ pub(super) fn view_diff(app: &App, cx: &Cx) -> El<App> {
         app,
         cx,
         "code-review-diff-body",
-        (grid::cols_w(&DIFF_COLS), 0.0),
+        (grid::cols_w(&diff_cols(cx)), 0.0),
         (files, hunks),
     )
 }
@@ -354,10 +386,10 @@ pub(super) fn diff_paste_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
             .child(
                 ui::text_area(
                     "code-review-diff-input",
-                    "Unified diff",
+                    cx.text("code.diff.unified"),
                     st.diff_input.clone(),
                 )
-                .placeholder("Paste a unified diff…")
+                .placeholder(cx.text("code.diff.placeholder"))
                 .mono()
                 .height(280.0)
                 .on_change(|s: &mut App, _, v| s.code_review.diff_input = v)
@@ -369,17 +401,23 @@ pub(super) fn diff_paste_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
             .child(
                 ui::button_row("code-review-diff-actions")
                     .at_end()
-                    .button("code-review-diff-cancel", "Cancel", Kind::Ghost, |b| {
-                        b.on_press(|s: &mut App, _| s.code_review.diff_paste_open = false)
-                    })
-                    .button("code-review-diff-parse", "Parse diff", Kind::Primary, |b| {
-                        b.on_press(|s: &mut App, _| parse_diff_action(s))
-                    })
+                    .button(
+                        "code-review-diff-cancel",
+                        cx.text("ui.cancel"),
+                        Kind::Ghost,
+                        |b| b.on_press(|s: &mut App, _| s.code_review.diff_paste_open = false),
+                    )
+                    .button(
+                        "code-review-diff-parse",
+                        cx.text("code.diff.parse"),
+                        Kind::Primary,
+                        |b| b.on_press(|s: &mut App, _| parse_diff_action(s)),
+                    )
                     .build(cx),
             );
-    Dialog::new("code-review-diff-paste", "Paste a diff")
+    Dialog::new("code-review-diff-paste", cx.text("code.diff.paste_title"))
         .size(DIALOG_W)
-        .close_label("Close")
+        .close_label(cx.text("ui.close"))
         .child(body)
         .initial_focus("code-review-diff-input:area")
         .on_dismiss(|s: &mut App, _| s.code_review.diff_paste_open = false)

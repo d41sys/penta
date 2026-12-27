@@ -1,12 +1,12 @@
 //! The finding form: a new finding or an edit, as a part with Cancel and Save in its strip.
 
 use domain::FindingRecord;
-use domain::triage_label;
 use weft::kit::Tone;
 use weft::{Cx, El, col, row};
 
 use super::host::SaveOutcome;
 use super::model::{POE_LEVELS, SEVERITIES, TRIAGE_STATES, severity_bucket, triage_bucket};
+use super::words::{severity_key, triage_key};
 use super::{FindingsTab, IssueRow, OpenMenu, reload};
 use crate::App;
 use crate::host::now_ms;
@@ -148,18 +148,21 @@ pub(super) fn part(app: &App, cx: &Cx, width: f32, draft: &Draft) -> El<App> {
     };
     let severity = pick(
         "findings-edit-severity",
-        "Severity",
-        SEVERITIES.iter().map(|s| s.to_string()).collect(),
+        cx.text("findings.field.severity"),
+        SEVERITIES
+            .iter()
+            .map(|s| cx.text(severity_key(s)).to_string())
+            .collect(),
         draft.severity,
         OpenMenu::EditSeverity,
         |d, i| d.severity = i,
     );
     let status = pick(
         "findings-edit-status",
-        "Status",
+        cx.text("findings.field.status"),
         TRIAGE_STATES
             .iter()
-            .map(|s| triage_label(s).to_string())
+            .map(|s| cx.text(triage_key(s)).to_string())
             .collect(),
         draft.status,
         OpenMenu::EditStatus,
@@ -167,7 +170,7 @@ pub(super) fn part(app: &App, cx: &Cx, width: f32, draft: &Draft) -> El<App> {
     );
     let poe = pick(
         "findings-edit-poe",
-        "PoE level",
+        cx.text("findings.field.poe_level"),
         POE_LEVELS.iter().map(|p| format!("PoE {p}")).collect(),
         draft.poe,
         OpenMenu::EditPoe,
@@ -203,16 +206,21 @@ pub(super) fn part(app: &App, cx: &Cx, width: f32, draft: &Draft) -> El<App> {
         form::field(cx, &format!("{key}-field"), label, area.build(cx)).w_full()
     };
 
-    let save = ui::button(cx, "findings-edit-save", "Save", Kind::Primary)
+    let save = ui::button(cx, "findings-edit-save", cx.text("ui.save"), Kind::Primary)
         .disabled(f.save_busy || draft.title.trim().is_empty())
         .on_press(|app: &mut App, _| save_draft(app))
         .build(cx);
-    let cancel = ui::button(cx, "findings-edit-cancel", "Cancel", Kind::Ghost)
-        .on_press(|app: &mut App, _| {
-            app.findings.draft = None;
-            app.findings.open_menu = None;
-        })
-        .build(cx);
+    let cancel = ui::button(
+        cx,
+        "findings-edit-cancel",
+        cx.text("ui.cancel"),
+        Kind::Ghost,
+    )
+    .on_press(|app: &mut App, _| {
+        app.findings.draft = None;
+        app.findings.open_menu = None;
+    })
+    .build(cx);
     let inner = (width - 2.0 * tk.inset).max(0.0);
     let fields = form::grid(
         cx,
@@ -231,7 +239,7 @@ pub(super) fn part(app: &App, cx: &Cx, width: f32, draft: &Draft) -> El<App> {
                 form::Width::Full,
                 line(
                     "findings-edit-host",
-                    "Host or asset",
+                    cx.text("findings.edit.host"),
                     &draft.host,
                     "origin:shop.example",
                     |d, v| d.host = v,
@@ -249,11 +257,11 @@ pub(super) fn part(app: &App, cx: &Cx, width: f32, draft: &Draft) -> El<App> {
             draft
                 .traffic_id
                 .filter(|_| creating)
-                .map(|id| role::label(t, format!("Evidence: exchange #{id}"))),
+                .map(|id| role::label(t, cx.format("findings.edit.evidence", &[("id", &id)]))),
         )
         .child(line(
             "findings-edit-title",
-            "Title",
+            cx.text("findings.edit.title"),
             &draft.title,
             "IDOR on /api/invoices/{id}",
             |d, v| d.title = v,
@@ -261,15 +269,15 @@ pub(super) fn part(app: &App, cx: &Cx, width: f32, draft: &Draft) -> El<App> {
         .child(fields)
         .child(well(
             "findings-edit-summary",
-            "Description",
+            cx.text("findings.field.description"),
             &draft.summary,
-            "What is wrong, where, and what it lets an attacker do",
+            cx.text("findings.edit.description_hint"),
             false,
             |d, v| d.summary = v,
         ))
         .child(well(
             "findings-edit-poc",
-            "Reproduction",
+            cx.text("findings.edit.reproduction"),
             &draft.poc,
             "curl -i https://shop.example/api/invoices/102",
             true,
@@ -277,9 +285,9 @@ pub(super) fn part(app: &App, cx: &Cx, width: f32, draft: &Draft) -> El<App> {
         ))
         .child(well(
             "findings-edit-note",
-            "Notes",
+            cx.text("findings.field.notes"),
             &draft.note,
-            "How it was verified",
+            cx.text("findings.edit.notes_hint"),
             false,
             |d, v| d.note = v,
         ));
@@ -298,9 +306,9 @@ pub(super) fn part(app: &App, cx: &Cx, width: f32, draft: &Draft) -> El<App> {
         .child(role::title(
             t,
             if creating {
-                "New finding"
+                cx.text("findings.action.new")
             } else {
-                "Edit finding"
+                cx.text("findings.edit.heading")
             },
         ));
     col()
@@ -344,7 +352,7 @@ pub(super) fn save_draft(app: &mut App) {
         return;
     };
     if draft.title.trim().is_empty() {
-        app.toast(Tone::Warning, "Give the finding a title.");
+        app.toast(Tone::Warning, app.text("findings.edit.need_title"));
         return;
     }
     let base = match draft.id.as_deref() {
@@ -355,7 +363,7 @@ pub(super) fn save_draft(app: &mut App) {
                 // Saving would make a second, new finding out of one that is gone.
                 app.toast(
                     Tone::Warning,
-                    format!("Finding {id} is no longer in this workspace, so it was not saved."),
+                    app.format("findings.edit.gone", &[("id", &id)]),
                 );
                 return;
             }
@@ -379,8 +387,8 @@ pub(super) fn save_draft(app: &mut App) {
                 .draft
                 .as_ref()
                 .is_some_and(|d| d.serial == serial);
-            let (draft, selected, tone, words) =
-                settle_save(open.then(|| app.findings.draft.take()).flatten(), result);
+            let was = open.then(|| app.findings.draft.take()).flatten();
+            let (draft, selected, tone, words) = settle_save(app, was, result);
             if open {
                 app.findings.draft = draft;
                 if selected.is_some() {
@@ -399,6 +407,7 @@ pub(super) fn save_draft(app: &mut App) {
 /// when only its triage failed, so saving again updates it instead of adding a copy), the issue
 /// to select, and the toast.
 pub(super) fn settle_save(
+    app: &App,
     draft: Option<Draft>,
     result: Result<SaveOutcome, String>,
 ) -> (Option<Draft>, Option<String>, Tone, String) {
@@ -407,23 +416,24 @@ pub(super) fn settle_save(
             None,
             Some(rec.id),
             Tone::Success,
-            format!("Saved {}.", rec.title),
+            app.format("findings.edit.saved", &[("title", &rec.title)]),
         ),
         Ok(SaveOutcome::TriageNotSaved(rec, e)) => {
             let draft = draft.map(|d| Draft {
                 id: Some(rec.id.clone()),
                 ..d
             });
-            (
-                draft,
-                Some(rec.id),
-                Tone::Warning,
-                format!(
-                    "Saved {}, but not its status, PoE level or note: {e}",
-                    rec.title
-                ),
-            )
+            let words = app.format(
+                "findings.edit.saved_partly",
+                &[("title", &rec.title), ("error", &e)],
+            );
+            (draft, Some(rec.id), Tone::Warning, words)
         }
-        Err(e) => (draft, None, Tone::Danger, format!("Finding not saved: {e}")),
+        Err(e) => (
+            draft,
+            None,
+            Tone::Danger,
+            app.format("findings.edit.not_saved", &[("error", &e)]),
+        ),
     }
 }

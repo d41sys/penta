@@ -43,7 +43,56 @@ const PAGE: usize = 200;
 
 const VAULT_ROLES: [&str; 4] = ["user_a", "user_b", "admin", "anon"];
 /// The words a person reads for [`VAULT_ROLES`].
-const VAULT_ROLE_NAMES: [&str; 4] = ["User A", "User B", "Admin", "Anonymous"];
+const VAULT_ROLE_KEYS: [&str; 4] = [
+    "authz.role.user_a",
+    "authz.role.user_b",
+    "authz.role.admin",
+    "authz.role.anon",
+];
+
+/// The window's words for what a run or a live check refused with. Both run off the window's
+/// thread, so they say it in English; anything else is the store's or the network's own words.
+pub(super) fn say(err: &str) -> String {
+    let key = match err {
+        UNSCOPED => "authz.live.unscoped",
+        CANNOT_KEEP_UP => "authz.live.cannot_keep_up",
+        HEADER_NEEDED => "authz.vault.need_header",
+        SECRET_NEEDED => "authz.vault.need_secret",
+        NOTHING_TO_RUN => "authz.run.nothing_to_run",
+        NO_HISTORY_MATCH => "authz.run.no_history",
+        REPLAY_SKIPPED => "authz.run.replay_skipped",
+        _ => {
+            return err.strip_prefix(IDENTITY_UNUSABLE).map_or_else(
+                || err.to_string(),
+                |why| crate::i18n::format("authz.identity_unusable", &[("error", &why)]),
+            );
+        }
+    };
+    crate::i18n::text(key)
+}
+
+const UNSCOPED: &str = "Live authorization checks need a target scope. Add the hosts to test.";
+const CANNOT_KEEP_UP: &str =
+    "Live authorization checks cannot keep up: some requests are not checked.";
+const HEADER_NEEDED: &str = "Enter a header name (for example Authorization or Cookie).";
+const SECRET_NEEDED: &str = "Enter a secret value to seal in the Vault.";
+const NOTHING_TO_RUN: &str = "Add an identity, select a Vault role with a stored secret, or enable unauthenticated checks first.";
+const NO_HISTORY_MATCH: &str = "No matching in-scope 2xx proxied requests in history.";
+const REPLAY_SKIPPED: &str = "The replay failed or was skipped.";
+const IDENTITY_UNUSABLE: &str = "A saved identity cannot be used: ";
+/// The identity a request that could not be replayed is filed under.
+const REPLAY_FAILED: &str = "Replay failed";
+/// The identity the replay with the session removed goes under.
+const UNAUTHENTICATED: &str = "Unauthenticated";
+
+/// An identity as the matrix shows it: the two names the runs give are worded.
+pub(super) fn identity_words(name: &str) -> String {
+    match name {
+        REPLAY_FAILED => crate::i18n::text("authz.identity.replay_failed"),
+        UNAUTHENTICATED => crate::i18n::text("authz.identity.unauthenticated"),
+        other => other.to_string(),
+    }
+}
 
 const STATIC_EXTENSIONS: &[&str] = &[
     "js", "css", "png", "jpg", "jpeg", "gif", "svg", "ico", "woff", "woff2", "ttf", "map", "webp",
@@ -190,13 +239,13 @@ pub enum MatrixVerdict {
 
 impl MatrixVerdict {
     /// The words the Result column says: the state reads without its colour.
-    fn label(self) -> &'static str {
+    fn key(self) -> &'static str {
         match self {
-            MatrixVerdict::Bypass => "Bypassed",
-            MatrixVerdict::Enforced => "Enforced",
-            MatrixVerdict::Inconclusive => "Unknown",
-            MatrixVerdict::Expired => "Expired",
-            MatrixVerdict::Error => "Error",
+            MatrixVerdict::Bypass => "authz.verdict.bypass",
+            MatrixVerdict::Enforced => "authz.verdict.enforced",
+            MatrixVerdict::Inconclusive => "authz.verdict.unknown",
+            MatrixVerdict::Expired => "authz.verdict.expired",
+            MatrixVerdict::Error => "authz.verdict.error",
         }
     }
 
@@ -289,7 +338,7 @@ pub fn build_matrix_rows(results: &[AuthzResult], session_errors: &[MatrixRow]) 
                 similarity: 0.0,
                 verdict: MatrixVerdict::Error,
                 checked_at_ms: res.checked_at_ms,
-                error_detail: Some("No variants completed for this exchange.".to_string()),
+                error_detail: Some(crate::i18n::text("authz.run.no_variants")),
             });
             continue;
         }
@@ -325,7 +374,7 @@ pub fn build_matrix_rows(results: &[AuthzResult], session_errors: &[MatrixRow]) 
 
 /// The note of a variant. An error says its status too, unless the note gives a reason.
 fn variant_detail(verdict: MatrixVerdict, v: &AuthzVariant) -> Option<String> {
-    let failed = || format!("Replay returned status {}", v.status);
+    let failed = || crate::i18n::format("authz.run.returned_status", &[("status", &v.status)]);
     match &v.note {
         Some(note) if verdict == MatrixVerdict::Error && note.starts_with(SENT_WITHOUT) => {
             Some(format!("{}; {note}", failed()))
@@ -437,10 +486,14 @@ impl IdentityDraft {
             parts.push("Cookie".to_string());
         }
         if others > 0 {
-            parts.push(ui::count_label(others, "header", "headers"));
+            parts.push(crate::i18n::plural(
+                "authz.identity.header_count",
+                others as f64,
+                &[("count", &others)],
+            ));
         }
         if parts.is_empty() {
-            "Nothing yet".to_string()
+            crate::i18n::text("authz.identity.nothing_yet")
         } else {
             parts.join(", ")
         }
@@ -609,21 +662,22 @@ impl AuthzForm {
         for (index, draft) in self.identities.iter().enumerate() {
             let trimmed_name = draft.name.trim();
             let label = if trimmed_name.is_empty() {
-                format!("Identity {}", index + 1)
+                crate::i18n::format("authz.identity.numbered", &[("number", &(index + 1))])
             } else {
                 trimmed_name.to_string()
             };
+            let said = |key: &str| crate::i18n::format(key, &[("identity", &label)]);
             if trimmed_name.is_empty() {
                 errors.push(FormError::new(
                     FormField::IdentityName(index),
-                    format!("{label} needs a name."),
+                    said("authz.form.needs_name"),
                 ));
             } else {
                 let key = trimmed_name.to_ascii_lowercase();
                 if !seen.insert(key) {
                     errors.push(FormError::new(
                         FormField::IdentityName(index),
-                        format!("{label} is listed twice."),
+                        said("authz.form.listed_twice"),
                     ));
                 }
             }
@@ -669,13 +723,16 @@ impl AuthzForm {
             if headers.is_empty() {
                 errors.push(FormError::new(
                     FormField::IdentityAuth(index),
-                    format!("{label} needs at least one header or cookie."),
+                    said("authz.form.needs_auth"),
                 ));
             }
             for bad in rejected {
                 errors.push(FormError::new(
                     FormField::IdentityHeaders(index),
-                    format!("{label}: \"{bad}\" is not a Name: value header."),
+                    crate::i18n::format(
+                        "authz.form.bad_header",
+                        &[("identity", &label), ("line", &bad)],
+                    ),
                 ));
             }
             if let Some(color) = draft
@@ -697,7 +754,7 @@ impl AuthzForm {
             _ => {
                 errors.push(FormError::new(
                     FormField::Similarity,
-                    "Similarity must be a number from 0 to 1.".to_string(),
+                    crate::i18n::text("authz.form.bad_similarity"),
                 ));
                 DEFAULT_SIMILARITY_THRESHOLD
             }
@@ -909,7 +966,7 @@ fn resolve_identities(
         .collect();
     let handles = vault
         .seal_identities(&credentials)
-        .map_err(|e| format!("A saved identity cannot be used: {e}"))?;
+        .map_err(|e| format!("{IDENTITY_UNUSABLE}{e}"))?;
     for ((_, value), handle) in typed.into_iter().zip(handles) {
         *value = handle;
     }
@@ -1005,12 +1062,10 @@ impl Host {
             let header = header_name.trim().to_string();
             let secret = secret_value.trim().to_string();
             if header.is_empty() {
-                return Err(
-                    "Enter a header name (for example Authorization or Cookie).".to_string()
-                );
+                return Err(HEADER_NEEDED.to_string());
             }
             if secret.is_empty() {
-                return Err("Enter a secret value to seal in the Vault.".to_string());
+                return Err(SECRET_NEEDED.to_string());
             }
             vault
                 .set_role_credential(role, &header, &secret)
@@ -1052,10 +1107,7 @@ impl Host {
             // A run the operator asks for tries every identity again.
             authz.sessions.forget();
             if identities.is_empty() && !settings.config.test_unauthenticated {
-                return Err(
-                    "Add an identity, select a Vault role with a stored secret, or enable unauthenticated checks first."
-                        .to_string(),
-                );
+                return Err(NOTHING_TO_RUN.to_string());
             }
             let policy = scope.lock().await.for_operator();
             let raw_records = run_records(&store, &spec, &settings.config)?;
@@ -1066,7 +1118,7 @@ impl Host {
                 .filter(|r| !r.response_body_cut())
                 .collect();
             if records.is_empty() {
-                return Err("No matching in-scope 2xx proxied requests in history.".to_string());
+                return Err(NO_HISTORY_MATCH.to_string());
             }
 
             let run_id = NEXT_RUN_ID.fetch_add(1, Ordering::Relaxed);
@@ -1124,7 +1176,7 @@ impl Host {
                 let failed = match &outcome {
                     Ok(Some(_)) => None,
                     Ok(None) if control.is_stopped() => None,
-                    Ok(None) => Some("The replay failed or was skipped.".to_string()),
+                    Ok(None) => Some(REPLAY_SKIPPED.to_string()),
                     Err(err) => {
                         // Only a sent but unrecorded exchange ends the run; a handle that
                         // names nothing fails its own request.
@@ -1161,7 +1213,7 @@ impl Host {
                             original_traffic_id: Some(rec_id),
                             original_status: rec_status,
                             original_length: orig_len,
-                            identity: "Replay failed".to_string(),
+                            identity: REPLAY_FAILED.to_string(),
                             replay_traffic_id: None,
                             replay_status: 0,
                             replay_length: 0,
@@ -1383,7 +1435,7 @@ pub fn opened(app: &mut App, _act: &mut Act) {
 /// does.
 pub fn announce_live(app: &mut App) {
     if !app.shell.appearance.status_bar && app.host.as_ref().is_some_and(|h| h.authz.is_on()) {
-        app.toast(Tone::Neutral, "Live authorization checks are running.");
+        app.toast(Tone::Neutral, app.text("authz.live.running"));
     }
 }
 
@@ -1410,14 +1462,17 @@ fn toggle_live(app: &mut App, live: bool) {
             app.authz.form.live = settings.live;
             app.toast(
                 Tone::Neutral,
-                if settings.live {
-                    "Live authorization auto-check enabled."
+                app.text(if settings.live {
+                    "authz.live.enabled"
                 } else {
-                    "Live authorization auto-check paused."
-                },
+                    "authz.live.paused"
+                }),
             );
         }
-        Err(e) => app.toast(Tone::Danger, format!("Could not update live mode: {e}")),
+        Err(e) => {
+            let words = app.format("authz.live.update_failed", &[("error", &e)]);
+            app.toast(Tone::Danger, words);
+        }
     });
 }
 
@@ -1445,7 +1500,7 @@ fn save_settings(app: &mut App) {
             let more = errs.len() - 1;
             let mut words = errs[0].message.clone();
             if more > 0 {
-                words.push_str(&format!(" (+{more} more)"));
+                words = app.format("authz.form.more", &[("message", &words), ("count", &more)]);
             }
             app.toast(Tone::Danger, words);
             return;
@@ -1463,10 +1518,11 @@ fn save_settings(app: &mut App) {
                     app.authz.show_errors = false;
                 }
                 app.authz.saved = stored;
-                app.toast(Tone::Success, "Authorization settings saved.");
+                app.toast(Tone::Success, app.text("authz.settings.saved"));
             }
             Err(e) => {
-                app.toast(Tone::Danger, format!("Settings not saved: {e}"));
+                let words = app.format("authz.settings.not_saved", &[("error", &say(&e))]);
+                app.toast(Tone::Danger, words);
             }
         }
     });
@@ -1496,12 +1552,13 @@ fn store_vault_secret(app: &mut App) {
                     if !app.authz.form.vault_roles.contains(&role_str) {
                         app.authz.form.vault_roles.push(role_str.clone());
                     }
-                    app.toast(
-                        Tone::Success,
-                        format!("Sealed secret for Vault role '{role_str}'."),
-                    );
+                    let words = app.format("authz.vault.sealed", &[("role", &role_str)]);
+                    app.toast(Tone::Success, words);
                 }
-                Err(e) => app.toast(Tone::Danger, format!("Vault secret not stored: {e}")),
+                Err(e) => {
+                    let words = app.format("authz.vault.not_stored", &[("error", &say(&e))]);
+                    app.toast(Tone::Danger, words);
+                }
             }
         },
     );
@@ -1539,14 +1596,17 @@ fn start_batch_check(app: &mut App) {
                 let expired = summary.expired > 0;
                 app.authz.latest_run = Some(summary);
                 if let Some(err) = failure {
-                    app.toast(Tone::Danger, err);
+                    app.toast(Tone::Danger, say(&err));
                     return;
                 }
-                let msg = if stopped {
-                    format!("Authorization batch stopped ({tested}/{total} replayed).")
-                } else {
-                    format!("Authorization batch finished ({tested}/{total} replayed).")
-                };
+                let msg = app.format(
+                    if stopped {
+                        "authz.run.batch_stopped"
+                    } else {
+                        "authz.run.batch_finished"
+                    },
+                    &[("tested", &tested), ("total", &total)],
+                );
                 let tone = if stopped || expired || tested < total {
                     Tone::Warning
                 } else {
@@ -1554,7 +1614,10 @@ fn start_batch_check(app: &mut App) {
                 };
                 app.toast(tone, msg);
             }
-            Err(e) => app.toast(Tone::Danger, format!("Batch check did not run: {e}")),
+            Err(e) => {
+                let words = app.format("authz.run.did_not_run", &[("error", &say(&e))]);
+                app.toast(Tone::Danger, words);
+            }
         }
     });
 }
@@ -1562,7 +1625,7 @@ fn start_batch_check(app: &mut App) {
 fn stop_batch_check(app: &mut App) {
     if let Some(control) = &app.authz.active_control {
         control.stop();
-        app.toast(Tone::Neutral, "Stopping authorization batch…");
+        app.toast(Tone::Neutral, app.text("authz.run.stopping"));
     }
 }
 
@@ -1573,9 +1636,12 @@ fn clear_results(app: &mut App) {
             app.authz.results.clear();
             app.authz.session_errors.clear();
             hide_detail(app);
-            app.toast(Tone::Neutral, "Cleared authorization results.");
+            app.toast(Tone::Neutral, app.text("authz.results.cleared"));
         }
-        Err(e) => app.toast(Tone::Danger, format!("Could not clear results: {e}")),
+        Err(e) => {
+            let words = app.format("authz.results.clear_failed", &[("error", &e)]);
+            app.toast(Tone::Danger, words);
+        }
     });
 }
 
@@ -1680,9 +1746,15 @@ fn remove_identity(app: &mut App, idx: usize) {
 
 /// The header's sub-tabs (`panes::subtabs`).
 pub fn subtabs(app: &App) -> Vec<ui::SubTab> {
+    let labels = [
+        "authz.tab.results",
+        "authz.tab.identities",
+        "authz.tab.options",
+    ]
+    .map(|key| app.text(key));
     super::sections(
         "authz-tab",
-        ["Results", "Identities", "Options"],
+        labels.iter().map(String::as_str),
         match app.authz.tab {
             SubTab::Matrix => 0,
             SubTab::Identities => 1,
@@ -1713,7 +1785,7 @@ pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     if s.active_control.is_some() {
         return tools.tool(
             "authz-stop-batch",
-            "Stop the run",
+            cx.text("authz.run.stop_the_run"),
             Builtin::Stop,
             false,
             |app: &mut App, _| stop_batch_check(app),
@@ -1721,7 +1793,7 @@ pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     }
     tools.primary(
         "authz-run-batch",
-        "Run",
+        cx.text("ui.run"),
         Some(Builtin::Play),
         !s.configured(),
         |app: &mut App, _| start_batch_check(app),

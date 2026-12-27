@@ -2,6 +2,7 @@
 //! means in words that say what to do.
 
 use agent::LlmProviderKind;
+use weft::Strings;
 
 use super::model::Backend;
 use super::settings::{AcpAgentConfig, AgentSettingsView, DetectedAgent, LlmKind};
@@ -77,18 +78,21 @@ impl Linked {
     }
 
     /// What the picker shows for `backend`: the model, and who serves it.
-    pub fn label(&self, backend: Option<&Backend>) -> String {
+    pub fn label(&self, words: &Strings, backend: Option<&Backend>) -> String {
         match backend {
-            Some(Backend::Acp(id)) => self
-                .acp_agent(id)
-                .map_or_else(|| format!("{id} (not set up)"), |a| a.name.clone()),
+            Some(Backend::Acp(id)) => self.acp_agent(id).map_or_else(
+                || words.format("agent.models.not_set_up", &[("id", id)]),
+                |a| a.name.clone(),
+            ),
             other => self.provider_for(other).map_or_else(
                 || {
-                    if self.loaded {
-                        "No model linked".to_string()
-                    } else {
-                        "Loading models".to_string()
-                    }
+                    words
+                        .get(if self.loaded {
+                            "agent.models.none_linked"
+                        } else {
+                            "agent.models.loading"
+                        })
+                        .to_string()
                 },
                 |p| p.model.clone(),
             ),

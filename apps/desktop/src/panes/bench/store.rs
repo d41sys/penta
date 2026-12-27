@@ -80,7 +80,10 @@ fn loaded(app: &mut App, result: Result<Option<Loaded>, String>) {
         Ok(Some(loaded)) => loaded,
         Ok(None) => return,
         Err(e) => {
-            app.toast(Tone::Warning, format!("Earlier bench runs not read: {e}"));
+            app.toast(
+                Tone::Warning,
+                app.format("bench.store.not_read", &[("error", &e)]),
+            );
             return;
         }
     };
@@ -99,9 +102,10 @@ fn loaded(app: &mut App, result: Result<Option<Loaded>, String>) {
     if loaded.dropped > 0 {
         app.toast(
             Tone::Warning,
-            format!(
-                "Dropped {} that could not be read.",
-                ui::count_label(loaded.dropped, "saved bench run", "saved bench runs")
+            app.plural(
+                "bench.store.dropped",
+                loaded.dropped as f64,
+                &[("count", &loaded.dropped)],
             ),
         );
     }
@@ -116,9 +120,15 @@ pub(super) fn save(app: &mut App) {
     match st.saving.next_write(&host.store, &st.runs) {
         Ok(write) => app.spawn(write, |app, _, result| {
             if let Err(e) = result {
-                app.toast(Tone::Danger, format!("Bench runs not saved: {e}"));
+                app.toast(
+                    Tone::Danger,
+                    app.format("bench.store.not_saved", &[("error", &e)]),
+                );
             }
         }),
-        Err(e) => app.toast(Tone::Danger, format!("Bench runs not saved: {e}")),
+        Err(e) => app.toast(
+            Tone::Danger,
+            app.format("bench.store.not_saved", &[("error", &e)]),
+        ),
     }
 }

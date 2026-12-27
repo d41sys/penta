@@ -26,14 +26,11 @@ pub(super) fn auto_mark(app: &mut App) {
     let marked = auto_markers(&app.intruder.raw);
     let found = marked.matches('§').count() / 2;
     if found == 0 {
-        app.toast(
-            Tone::Neutral,
-            "No query, cookie or body values to mark. Use Add § for a path segment.",
-        );
+        app.toast(Tone::Neutral, app.text("intruder.toast.nothing_to_mark"));
         return;
     }
     app.intruder.raw = marked;
-    app.intruder.marker_note = Some(ui::count_label(found, "value marked", "values marked"));
+    app.intruder.marker_note = Some(app.plural("intruder.marked", found as f64, &[("n", &found)]));
     recompute_preview(app);
 }
 
@@ -46,13 +43,13 @@ fn clear(app: &mut App) {
 pub fn view(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let s = &app.intruder;
-    let marker_button = |key: &str, label: &str, tip: &'static str, press: fn(&mut App)| {
+    let marker_button = |key: &str, label: &str, tip: &str, press: fn(&mut App)| {
         ui::button(cx, key, label, Kind::Ghost)
             .on_press(move |app: &mut App, _| press(app))
             .build(cx)
             .tooltip(tip)
     };
-    let marker_hint = "Wrap payload positions in §markers§; Content-Length follows each payload";
+    let marker_hint = cx.text("intruder.marker.hint");
     // What the template needs to say sits in its strip, so the editor never moves.
     let status = s
         .marker_note
@@ -65,17 +62,22 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         None,
         status,
         [
-            marker_button("intruder-add-marker", "Add §", marker_hint, add_marker),
+            marker_button(
+                "intruder-add-marker",
+                cx.text("intruder.marker.add"),
+                marker_hint,
+                add_marker,
+            ),
             marker_button(
                 "intruder-auto-marker",
-                "Auto §",
-                "Mark every query, cookie and body value",
+                cx.text("intruder.marker.auto"),
+                cx.text("intruder.marker.auto_tip"),
                 auto_mark,
             ),
             marker_button(
                 "intruder-clear-marker",
-                "Clear §",
-                "Remove every § from the template",
+                cx.text("intruder.marker.clear"),
+                cx.text("intruder.marker.clear_tip"),
                 clear,
             ),
         ],
@@ -83,7 +85,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
     // The request panel every tool shows: one strip over plain monospace text (`editor::pair`).
     let editor = ui::bounded_text_area(
         "intruder-template-code".to_string(),
-        "HTTP request template".to_string(),
+        cx.text("intruder.template").to_string(),
         "intruder",
         &s.raw,
     )

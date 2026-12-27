@@ -47,15 +47,88 @@ const DEFAULT_SCAN_INPUT: &str = "DATABASE_URL=\"postgres://app:Sup3rS3cretPass!
 API_KEY=YOUR_API_KEY_PLACEHOLDER_1234\n\
 GITHUB_TOKEN=ghp_1234567890abcdef1234567890abcdef1234";
 
-const TAB_LABELS: [&str; 7] = [
-    "Vault",
-    "Scanner",
-    "Honeytokens",
-    "Remediation",
-    "Posture",
-    "Incidents",
-    "Static RE",
+const TAB_KEYS: [&str; 7] = [
+    "protect.tab.vault",
+    "protect.tab.scanner",
+    "protect.tab.honeytokens",
+    "protect.tab.remediation",
+    "protect.tab.posture",
+    "protect.tab.incidents",
+    "protect.tab.static_re",
 ];
+
+/// Why a file the operator picked was not taken. Said on the UI thread by [`FileError::say`];
+/// the file is read off it.
+#[derive(Debug)]
+pub enum FileError {
+    /// A catalog key that says it all.
+    Said(&'static str),
+    Row(usize),
+    HexByte(String),
+    Open {
+        path: String,
+        why: String,
+    },
+    Read {
+        path: String,
+        why: String,
+    },
+    TooLarge {
+        path: String,
+        limit: u64,
+    },
+    Other(String),
+}
+
+impl std::fmt::Display for FileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self, f)
+    }
+}
+
+impl std::error::Error for FileError {}
+
+impl FileError {
+    fn say(&self, app: &App) -> String {
+        match self {
+            Self::Said(key) => app.text(key),
+            Self::Row(row) => app.format("protect.file.bad_row", &[("row", row)]),
+            Self::HexByte(byte) => app.format("protect.re.err.byte", &[("byte", byte)]),
+            Self::Open { path, why } => app.format(
+                "protect.file.open_failed",
+                &[("path", path), ("error", why)],
+            ),
+            Self::Read { path, why } => app.format(
+                "protect.file.read_failed",
+                &[("path", path), ("error", why)],
+            ),
+            Self::TooLarge { path, limit } => app.format(
+                "protect.file.over_limit",
+                &[("path", path), ("limit", limit)],
+            ),
+            Self::Other(why) => why.clone(),
+        }
+    }
+}
+
+/// Why the saved incidents could not be read.
+#[derive(Debug, PartialEq, Eq)]
+enum LoadError {
+    /// The store's own error.
+    Read(String),
+    /// The saved list is not the JSON it should be.
+    Invalid(String),
+}
+
+impl LoadError {
+    /// The reason in words; `invalid` says that the saved list is not valid.
+    fn say(&self, invalid: impl FnOnce(&String) -> String) -> String {
+        match self {
+            Self::Read(why) => why.clone(),
+            Self::Invalid(why) => invalid(why),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ProtectTab {
@@ -143,7 +216,7 @@ pub struct State {
     // Blue Incidents
     incidents: Vec<BlueIncident>,
     /// Why the saved incidents could not be read; while set, nothing is written over them.
-    incidents_error: Option<String>,
+    incidents_error: Option<LoadError>,
     /// The operator pressed "Discard saved list…" and has not yet confirmed or cancelled.
     incidents_discard_confirm: bool,
     /// The incident the operator pressed Delete on and has not yet confirmed.
@@ -244,11 +317,11 @@ impl State {
     /// Takes what the store holds under [`BLUE_INCIDENTS_KV`]: the list replaces the one
     /// shown and saving resumes; a read or parse error blocks saving so nothing is written
     /// over a list that could not be read.
-    fn take_loaded_incidents(&mut self, res: Result<Option<String>, String>) -> Result<(), String> {
-        let parsed = res.and_then(|raw| {
+    fn take_loaded_incidents(&mut self, res: Result<Option<String>, String>) -> Result<(), ()> {
+        let parsed = res.map_err(LoadError::Read).and_then(|raw| {
             raw.map_or(Ok(Vec::new()), |raw| {
                 serde_json::from_str::<Vec<BlueIncident>>(&raw)
-                    .map_err(|e| format!("the saved list is not valid: {e}"))
+                    .map_err(|e| LoadError::Invalid(e.to_string()))
             })
         });
         match parsed {
@@ -266,15 +339,15 @@ impl State {
                 Ok(())
             }
             Err(e) => {
-                self.incidents_error = Some(e.clone());
-                Err(e)
+                self.incidents_error = Some(e);
+                Err(())
             }
         }
     }
 
     /// Why incidents may not be saved now, if they may not.
-    fn incidents_save_blocked(&self) -> Option<&str> {
-        self.incidents_error.as_deref()
+    fn incidents_save_blocked(&self) -> Option<&LoadError> {
+        self.incidents_error.as_ref()
     }
 
     /// The operator confirmed giving up the list that could not be read: the next save
@@ -323,7 +396,8 @@ pub fn on_file_choice(app: &mut App, _act: &mut Act, choice: &FileChoice) {
             async move {
                 tokio::task::spawn_blocking(move || {
                     let bytes = read_file_bounded(&path, MAX_FILE_BYTES as u64)?;
-                    let report = triage_binary(&bytes).map_err(|e| e.to_string())?;
+                    let report =
+                        triage_binary(&bytes).map_err(|e| FileError::Other(e.to_string()))?;
                     let yara = build_auto_yara_rule(&rule_name, &report).ok();
                     let saved = store.map(|store| {
                         store
@@ -331,37 +405,41 @@ pub fn on_file_choice(app: &mut App, _act: &mut Act, choice: &FileChoice) {
                             .and_then(|_| store.list_binary_triage_reports(MAX_RE_REPORT_LIST))
                             .map_err(|e| e.to_string())
                     });
-                    Ok::<_, String>((file_name, report, yara, saved))
+                    Ok::<_, FileError>((file_name, report, yara, saved))
                 })
                 .await
-                .map_err(|e| e.to_string())?
+                .map_err(|e| FileError::Other(e.to_string()))?
             },
             |app, _, result| {
                 app.protect.re_busy = false;
                 match result {
                     Ok((file_name, report, yara, saved)) => {
-                        app.toast(
-                            Tone::Success,
-                            format!(
-                                "Triaged {file_name}: {}, entropy {:.2}.",
-                                format_display_name(report.format),
-                                report.overall_entropy
-                            ),
+                        let words = app.format(
+                            "protect.re.triaged_file",
+                            &[
+                                ("name", &file_name),
+                                ("format", &format_name(app, report.format)),
+                                ("entropy", &format!("{:.2}", report.overall_entropy)),
+                            ],
                         );
+                        app.toast(Tone::Success, words);
                         app.protect.re_sample_name = file_name;
                         app.protect.re_report = Some(report);
                         app.protect.re_yara_rule = yara;
                         match saved {
                             Some(Ok(rows)) => app.protect.re_saved_reports = rows,
                             Some(Err(e)) => {
-                                app.toast(Tone::Danger, format!("Failed to save the report: {e}"));
+                                let words = app.format("protect.re.save_failed", &[("error", &e)]);
+                                app.toast(Tone::Danger, words);
                             }
                             None => {}
                         }
                     }
                     Err(err) => {
-                        app.protect.re_error = Some(err.clone());
-                        app.toast(Tone::Danger, format!("Static RE triage failed: {err}"));
+                        let err = err.say(app);
+                        let words = app.format("protect.re.failed", &[("error", &err)]);
+                        app.protect.re_error = Some(err);
+                        app.toast(Tone::Danger, words);
                     }
                 }
             },
@@ -373,12 +451,12 @@ pub fn on_file_choice(app: &mut App, _act: &mut Act, choice: &FileChoice) {
                     let bytes = read_file_bounded(&path, MAX_BLUE_INCIDENT_BYTES)?;
                     let text = ui::text::sanitize_display(
                         String::from_utf8(bytes)
-                            .map_err(|_| "Incident file is not valid UTF-8.".to_string())?,
+                            .map_err(|_| FileError::Said("protect.blue.not_utf8"))?,
                     );
                     parse_blue_incidents_json(&text)
                 })
                 .await
-                .map_err(|e| e.to_string())?
+                .map_err(|e| FileError::Other(e.to_string()))?
             },
             |app, _, result| match result {
                 Ok(imported) => {
@@ -394,15 +472,15 @@ pub fn on_file_choice(app: &mut App, _act: &mut Act, choice: &FileChoice) {
                             app.protect.incidents.first().map(|i| i.id.clone());
                     }
                     persist_blue_incidents(app);
-                    app.toast(
-                        Tone::Success,
-                        format!(
-                            "Imported {} (metadata only).",
-                            ui::count_label(count, "Blue incident", "Blue incidents")
-                        ),
-                    );
+                    let words =
+                        app.plural("protect.blue.imported", count as f64, &[("count", &count)]);
+                    app.toast(Tone::Success, words);
                 }
-                Err(err) => app.toast(Tone::Danger, format!("Incident import failed: {err}")),
+                Err(err) => {
+                    let err = err.say(app);
+                    let words = app.format("protect.blue.import_failed", &[("error", &err)]);
+                    app.toast(Tone::Danger, words);
+                }
             },
         );
     }
@@ -410,7 +488,12 @@ pub fn on_file_choice(app: &mut App, _act: &mut Act, choice: &FileChoice) {
 
 /// The header's sub-tabs (`panes::subtabs`).
 pub fn subtabs(app: &App) -> Vec<ui::SubTab> {
-    super::sections("protect-tabs", TAB_LABELS, app.protect.tab.index())
+    let labels = TAB_KEYS.map(|key| app.text(key));
+    super::sections(
+        "protect-tabs",
+        labels.iter().map(String::as_str),
+        app.protect.tab.index(),
+    )
 }
 
 /// The header's sub-tab at `index` was chosen.
@@ -432,7 +515,7 @@ pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     let tools =
         if st.tab == ProtectTab::Vault && st.vault.busy && st.vault.phase != vault::Phase::Checking
         {
-            tools.count("Working")
+            tools.count(cx.text("protect.working"))
         } else {
             tools
         };
@@ -441,14 +524,14 @@ pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
             vault::Phase::Unlocked => tools
                 .tool(
                     "protect-vault-lock",
-                    "Lock",
+                    cx.text("protect.lock"),
                     Builtin::Lock,
                     false,
                     |s, _| vault::lock(s),
                 )
                 .primary(
                     "protect-vault-add",
-                    "Add secret",
+                    cx.text("protect.add_secret"),
                     Some(Builtin::Plus),
                     false,
                     |s, _| s.protect.vault.dialog = Some(vault::Dialog::Add),
@@ -459,7 +542,7 @@ pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
         ProtectTab::Honeytokens => {
             let tools = tools.tool(
                 "protect-ht-refresh",
-                "Refresh honeytokens",
+                cx.text("protect.ht.refresh"),
                 Builtin::Refresh,
                 false,
                 |s, _| load_honeytokens(s),
@@ -467,11 +550,15 @@ pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
             let tools = if st.ht_rows.is_empty() {
                 tools
             } else {
-                tools.count(ui::count_label(st.ht_rows.len(), "canary", "canaries"))
+                tools.count(cx.plural(
+                    "protect.count.canary",
+                    st.ht_rows.len() as f64,
+                    &[("count", &st.ht_rows.len())],
+                ))
             };
             tools.primary(
                 "protect-ht-mint",
-                "New canary",
+                cx.text("protect.ht.new"),
                 Some(Builtin::Plus),
                 false,
                 |s, _| s.protect.ht_new = true,
@@ -482,7 +569,7 @@ pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
             tools
                 .search(
                     "protect-rem-query",
-                    "Class or CWE",
+                    cx.text("protect.rem.class_or_cwe"),
                     &st.rem_query,
                     |s: &mut App, v| {
                         s.protect.rem_result = lookup_living_remediation(&v);
@@ -491,12 +578,12 @@ pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
                 )
                 .tool(
                     "protect-rem-copy",
-                    "Copy guidance",
+                    cx.text("protect.rem.copy"),
                     Builtin::Copy,
                     false,
                     move |s, act| {
                         act.copy(bundle.clone());
-                        s.toast(Tone::Success, "Copied the remediation guidance.");
+                        s.toast(Tone::Success, s.text("protect.rem.copied"));
                     },
                 )
         }
@@ -505,20 +592,20 @@ pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
         ProtectTab::StaticRe => tools
             .tool(
                 "protect-re-load-elf",
-                "Load sample ELF",
+                cx.text("protect.re.load_elf"),
                 Builtin::File,
                 st.re_busy,
                 |s, _| load_sample_elf(s),
             )
             .primary(
                 "protect-re-pick",
-                "Open binary",
+                cx.text("protect.re.open_binary"),
                 Some(Builtin::Folder),
                 st.re_busy,
-                |_s, act| {
+                |s, act| {
                     act.open_panel(
                         "protect-re-binary",
-                        OpenOptions::new().title("Select binary for static triage"),
+                        OpenOptions::new().title(s.text("protect.re.pick_title")),
                     );
                 },
             ),

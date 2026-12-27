@@ -7,7 +7,7 @@ use domain::grc::posture::{Counts, GapKind, ImplStatus};
 use weft::kit::Tone;
 use weft::{Act, Builtin, Cx, El, col, el};
 
-use super::controls::status_tone;
+use super::controls::{status_key, status_tone};
 use super::model::{self, Tab};
 use crate::App;
 use ui::listing::{self, Grid};
@@ -16,19 +16,47 @@ use ui::{self, Kind, form, grid, text as role};
 
 const GRID_KEY: &str = "policy-grc-gaps-grid";
 
-const COLS: [grid::Col<'static>; 4] = [
-    grid::Col::text("ID", 100.0),
-    grid::Col::fill("Title", 160.0),
-    grid::Col::text("Gap", 220.0).drops(1),
-    grid::Col::text("Status", 124.0).drops(2),
-];
+const COL_COUNT: usize = 4;
 
-fn counts_words(c: &Counts) -> String {
+fn cols<'a>(cx: &'a Cx) -> [grid::Col<'a>; COL_COUNT] {
+    [
+        grid::Col::text("ID", 100.0),
+        grid::Col::fill(cx.text("policy.gaps.title"), 160.0),
+        grid::Col::text(cx.text("policy.gaps.gap"), 220.0).drops(1),
+        grid::Col::text(cx.text("ui.status"), 124.0).drops(2),
+    ]
+}
+
+/// The key of "{count} <status>" in the summary line.
+const fn counted_key(s: ImplStatus) -> &'static str {
+    match s {
+        ImplStatus::NotAssessed => "policy.gaps.n_not_assessed",
+        ImplStatus::Implemented => "policy.gaps.n_implemented",
+        ImplStatus::Partial => "policy.gaps.n_partial",
+        ImplStatus::NotImplemented => "policy.gaps.n_not_implemented",
+        ImplStatus::NotApplicable => "policy.gaps.n_not_applicable",
+    }
+}
+
+const fn gap_key(g: GapKind) -> &'static str {
+    match g {
+        GapKind::NotAssessed => "policy.status.not_assessed",
+        GapKind::NotImplemented => "policy.status.not_implemented",
+        GapKind::Partial => "policy.status.partial",
+        GapKind::MissingEvidence => "policy.gaps.no_evidence",
+        GapKind::ReviewOverdue => "policy.gaps.review_overdue",
+    }
+}
+
+fn counts_words(cx: &Cx, c: &Counts) -> String {
     let parts: Vec<String> = ImplStatus::ALL
         .iter()
-        .map(|s| format!("{} {}", c.of_status(*s), s.label().to_lowercase()))
+        .map(|s| cx.format(counted_key(*s), &[("count", &c.of_status(*s))]))
         .collect();
-    format!("{} controls: {}", c.total, parts.join(", "))
+    cx.format(
+        "policy.gaps.summary",
+        &[("total", &c.total), ("parts", &parts.join(", "))],
+    )
 }
 
 /// The header's tools: the gap filter, the search, the count and Open in Controls.
@@ -53,10 +81,14 @@ pub(super) fn header_tools(
                 .any(|g| open.cat.controls[g.index].id == *id)
         });
     tools
-        .count(ui::count_label(listing.len(), "gap", "gaps"))
+        .count(cx.plural(
+            "policy.gaps.count",
+            listing.len() as f64,
+            &[("count", &listing.len())],
+        ))
         .search(
             "policy-grc-gap-search",
-            "Search gaps",
+            cx.text("policy.gaps.search"),
             &st.gap_query,
             |s: &mut App, v| s.policy_grc.gap_query = v,
         )
@@ -68,7 +100,7 @@ pub(super) fn header_tools(
         )
         .tool(
             "policy-grc-gap-open",
-            "Open in Controls",
+            cx.text("policy.gaps.open_in_controls"),
             Builtin::ChevronRight,
             !listed,
             |s: &mut App, _| model::select_tab(s, Tab::Controls),
@@ -84,20 +116,20 @@ fn set_filters_open(app: &mut App, on: bool) {
 
 fn filter_panel(app: &App, cx: &Cx) -> El<App> {
     let st = &app.policy_grc;
-    let mut family_labels = vec!["All families"];
+    let mut family_labels = vec![cx.text("policy.all_families")];
     if let Some(open) = &st.open {
         family_labels.extend(open.cat.families.iter().map(String::as_str));
     }
-    let family = ui::select("policy-grc-gap-family", "Family")
+    let family = ui::select("policy-grc-gap-family", cx.text("policy.family"))
         .options(family_labels.iter().copied())
         .selected(Some(st.gap_family.map_or(0, |f| f + 1)))
         .open(st.gap_family_open)
         .on_open(|s: &mut App, o| s.policy_grc.gap_family_open = o)
         .on_choose(|s: &mut App, i| s.policy_grc.gap_family = i.checked_sub(1))
         .build(cx);
-    let mut kind_labels = vec!["All gaps"];
-    kind_labels.extend(GapKind::ALL.map(GapKind::label));
-    let kind = ui::select("policy-grc-gap-kind", "Gap")
+    let mut kind_labels = vec![cx.text("policy.gaps.all")];
+    kind_labels.extend(GapKind::ALL.map(|g| cx.text(gap_key(g))));
+    let kind = ui::select("policy-grc-gap-kind", cx.text("policy.gaps.gap"))
         .options(kind_labels.iter().copied())
         .selected(Some(
             st.gap_kind
@@ -113,19 +145,19 @@ fn filter_panel(app: &App, cx: &Cx) -> El<App> {
     ui::popover_panel(
         "policy-grc-gap-filter-panel",
         "policy-grc-gap-filter",
-        "Filter",
+        cx.text("ui.filter"),
     )
     .width(320.0)
     .child(form::field(
         cx,
         "policy-grc-gap-family-field",
-        "Family",
+        cx.text("policy.family"),
         family.w_full(),
     ))
     .child(form::field(
         cx,
         "policy-grc-gap-kind-field",
-        "Gap",
+        cx.text("policy.gaps.gap"),
         kind.w_full(),
     ))
     .on_reset(
@@ -146,15 +178,13 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
         return ui::empty_state(
             cx,
             "policy-grc-gaps-none",
-            "No framework chosen",
-            Some(
-                "Choose a framework in Controls and record what is in place. What falls short lists here.",
-            ),
+            cx.text("policy.no_framework"),
+            Some(cx.text("policy.gaps.none_body")),
             Some(
                 ui::button(
                     cx,
                     "policy-grc-gaps-to-controls",
-                    "Go to Controls",
+                    cx.text("policy.go_to_controls"),
                     Kind::Quiet,
                 )
                 .on_press(|s: &mut App, _| model::select_tab(s, Tab::Controls))
@@ -162,7 +192,7 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
             ),
         );
     };
-    let counts = counts_words(&Counts::of(&open.cat, &open.posture));
+    let counts = counts_words(cx, &Counts::of(&open.cat, &open.posture));
     let summary = ui::strip(cx, "policy-grc-gaps-summary").child(
         role::label(t, counts.clone())
             .color(t.colors.text_muted)
@@ -171,25 +201,23 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
     );
 
     let head: listing::HeadFn<App> = Rc::new(move |_: &App, cx: &Cx| {
-        grid::Table::new(&grid::Ink::of(cx.theme()), &COLS)
+        grid::Table::new(&grid::Ink::of(cx.theme()), &cols(cx))
             .fit(width)
             .head()
     });
     let body = if listing.is_empty() {
-        let (title, words) = if st.gap_family.is_some()
-            || st.gap_kind.is_some()
-            || !st.gap_query.is_empty()
-        {
-            (
-                "No gaps match",
-                "Clear the search, or set the family and gap back to all.",
-            )
-        } else {
-            (
-                "No gaps",
-                "Every applicable control is implemented, with evidence that still exists and a review not overdue.",
-            )
-        };
+        let (title, words) =
+            if st.gap_family.is_some() || st.gap_kind.is_some() || !st.gap_query.is_empty() {
+                (
+                    cx.text("policy.gaps.no_match"),
+                    cx.text("policy.gaps.no_match_body"),
+                )
+            } else {
+                (
+                    cx.text("policy.gaps.empty"),
+                    cx.text("policy.gaps.empty_body"),
+                )
+            };
         col()
             .w_full()
             .h_full()
@@ -219,7 +247,7 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
                 let kinds = gap
                     .kinds
                     .iter()
-                    .map(|g| g.label())
+                    .map(|g| cx.text(gap_key(*g)))
                     .collect::<Vec<_>>()
                     .join(", ");
                 let chosen = app.policy_grc.selected.as_deref() == Some(c.id.as_str());
@@ -229,12 +257,12 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
                     Some(grid::words(&ink, kinds, tone_ink(t, Tone::Warning))),
                     Some(grid::words(
                         &ink,
-                        status.label(),
+                        cx.text(status_key(status)),
                         tone_ink(t, status_tone(status)),
                     )),
                 ];
                 let id = c.id.clone();
-                grid::Table::new(&ink, &COLS)
+                grid::Table::new(&ink, &cols(cx))
                     .fit(width)
                     .row(chosen, cells)
                     .cursor(weft::Cursor::Pointer)
@@ -249,9 +277,9 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
             Grid {
                 key: GRID_KEY,
                 row_key: "policy-grc-gap-",
-                label: "Gaps",
+                label: cx.text("policy.tab.gaps"),
                 listing: Rc::clone(&listing),
-                columns: COLS.len(),
+                columns: COL_COUNT,
                 head,
                 row,
                 chosen: st.selected.clone(),

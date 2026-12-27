@@ -24,8 +24,12 @@ pub(in crate::panes::protect) fn view(app: &App, cx: &Cx) -> El<App> {
 /// What the last step said: the notice, and its error when no dialog shows it.
 fn said(cx: &Cx, st: &State) -> Vec<El<App>> {
     let t = cx.theme();
-    let notice = st.notice.as_ref().map(|note| {
-        ui::text::label(t, note.as_str())
+    let note = st
+        .notice
+        .as_deref()
+        .or_else(|| st.idle_locked.then(|| cx.text("protect.vault.idle_locked")));
+    let notice = note.map(|note| {
+        ui::text::label(t, note)
             .key("protect-vault-notice")
             .color(t.colors.text_muted)
             .w_full()
@@ -51,19 +55,22 @@ fn closed(app: &App, cx: &Cx) -> El<App> {
     let tk = Tokens::of(t);
     let st = &app.protect.vault;
     let (title, words) = match st.phase {
-        Phase::Checking => ("Vault", "Checking the vault…"),
+        Phase::Checking => (
+            cx.text("protect.vault.title"),
+            cx.text("protect.vault.checking"),
+        ),
         Phase::Missing => (
-            "Create a vault",
-            "The key that seals your secrets is stored in a file sealed with the passphrase. Anyone with a copy of this workspace can try guesses at it, so a long one matters.",
+            cx.text("protect.vault.create.title"),
+            cx.text("protect.vault.create.body"),
         ),
         Phase::Locked => (
-            "Vault locked",
-            "Enter the passphrase to see and use the secrets.",
+            cx.text("protect.vault.locked.title"),
+            cx.text("protect.vault.locked.body"),
         ),
-        Phase::Unlocked => ("Vault", ""),
+        Phase::Unlocked => (cx.text("protect.vault.title"), ""),
         Phase::Unreadable => (
-            "Vault unreadable",
-            "The vault cannot be read, so nothing in it can be shown or changed.",
+            cx.text("protect.vault.unreadable.title"),
+            cx.text("protect.vault.unreadable.body"),
         ),
     };
     let mut body = vec![
@@ -77,19 +84,19 @@ fn closed(app: &App, cx: &Cx) -> El<App> {
             body.push(passphrase_field(
                 cx,
                 "protect-vault-passphrase",
-                "New passphrase",
+                cx.text("protect.vault.new_passphrase"),
                 &st.passphrase,
                 |s: &mut App, v| s.protect.vault.passphrase = Zeroizing::new(v),
             ));
             body.push(passphrase_field(
                 cx,
                 "protect-vault-repeat",
-                "Repeat passphrase",
+                cx.text("protect.vault.repeat_passphrase"),
                 &st.repeat,
                 |s: &mut App, v| s.protect.vault.repeat = Zeroizing::new(v),
             ));
             body.push(
-                ui::text::label(t, super::strength_hint(&st.passphrase))
+                ui::text::label(t, cx.text(super::strength_hint(&st.passphrase)))
                     .key("protect-vault-hint")
                     .color(t.colors.text_muted)
                     .w_full()
@@ -97,34 +104,49 @@ fn closed(app: &App, cx: &Cx) -> El<App> {
                     .wrap(true),
             );
             Some(
-                ui::button(cx, "protect-vault-create", "Create vault", Kind::Primary)
-                    .icon(Builtin::KeyRound)
-                    .disabled(st.busy || st.passphrase.chars().count() < MIN_PASSPHRASE)
-                    .on_press(|s: &mut App, _| super::create(s))
-                    .build(cx),
+                ui::button(
+                    cx,
+                    "protect-vault-create",
+                    cx.text("protect.vault.create_button"),
+                    Kind::Primary,
+                )
+                .icon(Builtin::KeyRound)
+                .disabled(st.busy || st.passphrase.chars().count() < MIN_PASSPHRASE)
+                .on_press(|s: &mut App, _| super::create(s))
+                .build(cx),
             )
         }
         Phase::Locked => {
             body.push(passphrase_field(
                 cx,
                 "protect-vault-passphrase",
-                "Passphrase",
+                cx.text("protect.vault.passphrase"),
                 &st.passphrase,
                 |s: &mut App, v| s.protect.vault.passphrase = Zeroizing::new(v),
             ));
             Some(
-                ui::button(cx, "protect-vault-unlock", "Unlock", Kind::Primary)
-                    .icon(Builtin::Unlock)
-                    .disabled(st.busy || st.passphrase.is_empty())
-                    .on_press(|s: &mut App, _| super::unlock(s))
-                    .build(cx),
+                ui::button(
+                    cx,
+                    "protect-vault-unlock",
+                    cx.text("protect.vault.unlock"),
+                    Kind::Primary,
+                )
+                .icon(Builtin::Unlock)
+                .disabled(st.busy || st.passphrase.is_empty())
+                .on_press(|s: &mut App, _| super::unlock(s))
+                .build(cx),
             )
         }
         Phase::Unreadable => Some(
-            ui::button(cx, "protect-vault-retry", "Try again", Kind::Primary)
-                .icon(Builtin::Refresh)
-                .on_press(|s: &mut App, _| super::check(s))
-                .build(cx),
+            ui::button(
+                cx,
+                "protect-vault-retry",
+                cx.text("protect.vault.try_again"),
+                Kind::Primary,
+            )
+            .icon(Builtin::Refresh)
+            .on_press(|s: &mut App, _| super::check(s))
+            .build(cx),
         ),
         Phase::Unlocked | Phase::Checking => None,
     };
@@ -177,15 +199,18 @@ fn unlocked(app: &App, cx: &Cx) -> El<App> {
         let scene = ui::empty_state(
             cx,
             "protect-vault-empty",
-            "No secrets yet",
+            cx.text("protect.vault.empty.title"),
+            Some(cx.text("protect.vault.empty.body")),
             Some(
-                "Add secret seals a value in the vault. A new secret has no policy, so nothing may use it until you allow it.",
-            ),
-            Some(
-                ui::button(cx, "protect-vault-add-empty", "Add secret", Kind::Quiet)
-                    .icon(Builtin::Plus)
-                    .on_press(|s: &mut App, _| s.protect.vault.dialog = Some(Dialog::Add))
-                    .build(cx),
+                ui::button(
+                    cx,
+                    "protect-vault-add-empty",
+                    cx.text("protect.add_secret"),
+                    Kind::Quiet,
+                )
+                .icon(Builtin::Plus)
+                .on_press(|s: &mut App, _| s.protect.vault.dialog = Some(Dialog::Add))
+                .build(cx),
             ),
         );
         return col()
@@ -206,14 +231,14 @@ fn unlocked(app: &App, cx: &Cx) -> El<App> {
     }
     let split = ui::master_detail(
         "protect-vault-body-split",
-        "Resize secrets and policy",
+        cx.text("protect.vault.resize"),
         &app.protect.splits.get("protect-vault-body-split"),
         app.body_box(cx, Pane::Protect),
     );
     let detail_w = split.layout().second.0;
     let rows = st.secrets.iter().map(|r| {
         let key = r.key.clone();
-        let uses = ui::count_label(r.uses as usize, "use", "uses");
+        let uses = cx.plural("protect.count.use", r.uses as f64, &[("count", &r.uses)]);
         let row = ui::rail_row(format!("protect-vault-row-{}", r.key), r.name.clone())
             .detail(format!("{}, {uses}", r.env))
             .dim(r.revoked || r.unreadable)
@@ -223,9 +248,13 @@ fn unlocked(app: &App, cx: &Cx) -> El<App> {
                 s.protect.vault.follow_selection();
             });
         if r.unreadable {
-            row.trail(ui::tag(cx, "Cannot be read", Tone::Danger))
+            row.trail(ui::tag(
+                cx,
+                cx.text("protect.vault.cannot_read"),
+                Tone::Danger,
+            ))
         } else if r.revoked {
-            row.trail(ui::tag(cx, "Revoked", Tone::Neutral))
+            row.trail(ui::tag(cx, cx.text("protect.vault.revoked"), Tone::Neutral))
         } else {
             row
         }
@@ -234,7 +263,12 @@ fn unlocked(app: &App, cx: &Cx) -> El<App> {
         .key("protect-vault-secrets")
         .w_full()
         .h_full()
-        .child(ui::rail_list(cx, "protect-vault-table", "Secrets", rows));
+        .child(ui::rail_list(
+            cx,
+            "protect-vault-table",
+            cx.text("protect.vault.secrets"),
+            rows,
+        ));
     split
         .build(
             cx,
@@ -252,7 +286,7 @@ fn delete_button(cx: &Cx, key: &str) -> El<App> {
     ui::icon_button(
         cx,
         &format!("protect-vault-delete-{key}"),
-        "Delete secret",
+        cx.text("protect.vault.delete_secret"),
         Builtin::Trash,
     )
     .on_press(move |s: &mut App, _| {
@@ -271,10 +305,10 @@ fn idle_row(app: &App, cx: &Cx) -> El<App> {
         [form::stacked(
             cx,
             "protect-vault-idle-row",
-            "Lock when idle",
-            "The vault locks itself after this long unused, and shown values are hidden.",
-            ui::select("protect-vault-idle", "Lock when idle")
-                .options(IdleLock::ALL.iter().map(|l| l.label()))
+            cx.text("protect.vault.idle"),
+            cx.text("protect.vault.idle_help"),
+            ui::select("protect-vault-idle", cx.text("protect.vault.idle"))
+                .options(IdleLock::ALL.iter().map(|l| cx.text(l.label_key())))
                 .selected(selected)
                 .open(st.open_menu)
                 .on_open(|s: &mut App, o| s.protect.vault.open_menu = o)
@@ -297,13 +331,13 @@ fn secret_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let st = &app.protect.vault;
     let Some(chosen) = st.chosen() else {
         return ui::part("protect-vault-policy")
-            .title("Secret")
+            .title(cx.text("protect.vault.secret"))
             .body([
                 col().w_full().grow(1.0).h(0.0).child(ui::empty_state(
                     cx,
                     "protect-vault-policy-empty",
-                    "No secret chosen",
-                    Some("Choose a secret to set which hosts, methods and tools may use it."),
+                    cx.text("protect.vault.none.title"),
+                    Some(cx.text("protect.vault.none.body")),
                     None,
                 )),
                 col()
@@ -320,8 +354,8 @@ fn secret_part(app: &App, cx: &Cx, width: f32) -> El<App> {
             .body([ui::empty_state(
                 cx,
                 "protect-vault-policy-unreadable",
-                "This row cannot be read",
-                Some("It fails verification under this vault's key: it was changed, or sealed with another key. It cannot be shown or edited. You can delete it."),
+                cx.text("protect.vault.row_unreadable.title"),
+                Some(cx.text("protect.vault.row_unreadable.body")),
                 None,
             )])
             .build(t);
@@ -331,7 +365,7 @@ fn secret_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let (k_show, k_copy) = (chosen.key.clone(), chosen.key.clone());
     let value = match st.shown_value(&chosen.key) {
         Some(v) => ui::text::data(t, v),
-        None if chosen.revoked => ui::text::data_muted(t, "Revoked"),
+        None if chosen.revoked => ui::text::data_muted(t, cx.text("protect.vault.revoked")),
         None => ui::text::data_muted(t, HIDDEN),
     };
     let value = row()
@@ -343,7 +377,11 @@ fn secret_part(app: &App, cx: &Cx, width: f32) -> El<App> {
             ui::icon_button(
                 cx,
                 &format!("protect-vault-reveal-{}", chosen.key),
-                if shown { "Hide value" } else { "Show value" },
+                cx.text(if shown {
+                    "protect.value.hide"
+                } else {
+                    "protect.value.show"
+                }),
                 if shown { Builtin::EyeOff } else { Builtin::Eye },
             )
             .disabled(chosen.revoked)
@@ -360,7 +398,7 @@ fn secret_part(app: &App, cx: &Cx, width: f32) -> El<App> {
             ui::icon_button(
                 cx,
                 &format!("protect-vault-copy-{}", chosen.key),
-                "Copy value",
+                cx.text("protect.value.copy"),
                 Builtin::Copy,
             )
             .disabled(chosen.revoked)
@@ -375,16 +413,24 @@ fn secret_part(app: &App, cx: &Cx, width: f32) -> El<App> {
         )
     };
     let facts = vec![
-        fact("protect-vault-fact-env", "Environment", chosen.env.clone()),
+        fact(
+            "protect-vault-fact-env",
+            cx.text("protect.vault.environment"),
+            chosen.env.clone(),
+        ),
         fact(
             "protect-vault-fact-changed",
-            "Changed",
+            cx.text("protect.vault.changed"),
             ui::utc_stamp(chosen.changed_ms),
         ),
-        fact("protect-vault-fact-uses", "Uses", chosen.uses.to_string()),
+        fact(
+            "protect-vault-fact-uses",
+            cx.text("protect.vault.uses"),
+            chosen.uses.to_string(),
+        ),
         (
             form::Width::Full,
-            form::field(cx, "protect-vault-fact-value", "Value", value),
+            form::field(cx, "protect-vault-fact-value", cx.text("ui.value"), value),
         ),
     ];
 
@@ -415,7 +461,7 @@ fn secret_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let fields = vec![
         line(
             "hosts",
-            "Hosts",
+            cx.text("protect.vault.hosts"),
             "api.example.com, *.example.com",
             form::Width::Medium,
             &d.hosts,
@@ -423,7 +469,7 @@ fn secret_part(app: &App, cx: &Cx, width: f32) -> El<App> {
         ),
         line(
             "methods",
-            "Methods",
+            cx.text("protect.vault.methods"),
             "GET, POST",
             form::Width::Medium,
             &d.methods,
@@ -431,7 +477,7 @@ fn secret_part(app: &App, cx: &Cx, width: f32) -> El<App> {
         ),
         line(
             "paths",
-            "Paths",
+            cx.text("protect.vault.paths"),
             "/api/v1/",
             form::Width::Medium,
             &d.paths,
@@ -439,7 +485,7 @@ fn secret_part(app: &App, cx: &Cx, width: f32) -> El<App> {
         ),
         line(
             "tools",
-            "MCP tools",
+            cx.text("protect.vault.tools"),
             "server.tool",
             form::Width::Medium,
             &d.tools,
@@ -447,8 +493,8 @@ fn secret_part(app: &App, cx: &Cx, width: f32) -> El<App> {
         ),
         line(
             "uses",
-            "Maximum uses",
-            "No limit",
+            cx.text("protect.vault.max_uses"),
+            cx.text("protect.vault.no_limit"),
             form::Width::Short,
             &d.max_uses,
             |p, v| p.max_uses = Zeroizing::new(v),
@@ -463,7 +509,7 @@ fn secret_part(app: &App, cx: &Cx, width: f32) -> El<App> {
             ui::button(
                 cx,
                 "protect-vault-policy-save",
-                "Save policy",
+                cx.text("protect.vault.save_policy"),
                 Kind::Primary,
             )
             .disabled(!dirty || st.busy)
@@ -471,7 +517,7 @@ fn secret_part(app: &App, cx: &Cx, width: f32) -> El<App> {
             .build(cx),
         );
     let note = st.shown.is_some().then(|| {
-        ui::text::label(t, "A shown value hides again by itself").color(t.colors.text_muted)
+        ui::text::label(t, cx.text("protect.vault.shown_note")).color(t.colors.text_muted)
     });
     let body = col()
         .key("protect-vault-policy-scroll-body")
@@ -486,25 +532,25 @@ fn secret_part(app: &App, cx: &Cx, width: f32) -> El<App> {
         .child(form::group(
             cx,
             "protect-vault-secret",
-            "Secret",
+            cx.text("protect.vault.secret"),
             None,
             std::iter::once(form::grid(cx, inner, facts)).chain(note),
         ))
         .child(form::group(
             cx,
             "protect-vault-policy-form",
-            "Policy",
+            cx.text("protect.vault.policy"),
             Some(ui::info(
                 cx,
                 "protect-vault-policy-help",
-                "A new secret has no policy: until you allow something, nothing may use it. An empty Hosts, Methods or MCP tools allows none; empty Paths allows any path on an allowed host. It locks itself after the maximum uses.",
+                cx.text("protect.vault.policy_help"),
             )),
             [form::grid(cx, inner, fields), save],
         ))
         .child(form::group(
             cx,
             "protect-vault-idle-part",
-            "Vault",
+            cx.text("protect.vault.title"),
             None,
             [idle_row(app, cx)],
         ));
@@ -552,36 +598,36 @@ pub(in crate::panes::protect) fn dialogs(app: &App, cx: &Cx) -> Vec<El<App>> {
                         .build(cx),
                 )
             };
-            ui::dialog("protect-vault-add", "Add secret")
+            ui::dialog("protect-vault-add", cx.text("protect.add_secret"))
                 .field(field(
                     "protect-vault-add-env",
-                    "Environment",
+                    cx.text("protect.vault.environment"),
                     &st.add.env,
-                    "e.g. engagement",
+                    cx.text("protect.vault.eg_env"),
                     |s, v| s.protect.vault.add.env = v,
                     false,
                 ))
                 .field(field(
                     "protect-vault-add-folder",
-                    "Folder",
+                    cx.text("protect.vault.folder"),
                     &st.add.folder,
-                    "e.g. api",
+                    cx.text("protect.vault.eg_folder"),
                     |s, v| s.protect.vault.add.folder = v,
                     false,
                 ))
                 .field(field(
                     "protect-vault-add-name",
-                    "Name",
+                    cx.text("ui.name"),
                     &st.add.name,
-                    "e.g. user_a_token",
+                    cx.text("protect.vault.eg_name"),
                     |s, v| s.protect.vault.add.name = v,
                     false,
                 ))
                 .field(field(
                     "protect-vault-add-value",
-                    "Value",
+                    cx.text("ui.value"),
                     &st.add.value,
-                    "The secret to seal",
+                    cx.text("protect.vault.value_placeholder"),
                     |s, v| s.protect.vault.add.value = Zeroizing::new(v),
                     true,
                 ))
@@ -590,7 +636,9 @@ pub(in crate::panes::protect) fn dialogs(app: &App, cx: &Cx) -> Vec<El<App>> {
                 .primary_enabled(
                     !st.busy && !st.add.name.trim().is_empty() && !st.add.value.is_empty(),
                 )
-                .primary("Seal secret", |s: &mut App, _| super::add_secret(s))
+                .primary(cx.text("protect.vault.seal"), |s: &mut App, _| {
+                    super::add_secret(s)
+                })
                 .on_dismiss(|s: &mut App, _| {
                     s.protect.vault.dialog = None;
                     s.protect.vault.add = super::AddDraft::default();
@@ -605,26 +653,28 @@ pub(in crate::panes::protect) fn dialogs(app: &App, cx: &Cx) -> Vec<El<App>> {
                 .find(|r| &r.key == key)
                 .map_or_else(|| key.clone(), |r| r.name.clone());
             let key = key.clone();
-            ui::dialog("protect-vault-restore", "Restore revoked secret?")
-                .field(
-                    ui::text::body(
-                        cx.theme(),
-                        format!(
-                            "{name} was revoked, so adding a value under that name does not bring it back. Restore seals the value you typed as its new version and makes the secret usable again, under the policy it had."
-                        ),
-                    )
-                    .w_full(),
+            ui::dialog(
+                "protect-vault-restore",
+                cx.text("protect.vault.restore.title"),
+            )
+            .field(
+                ui::text::body(
+                    cx.theme(),
+                    cx.format("protect.vault.restore.body", &[("name", &name)]),
                 )
-                .field(dialog_error(cx, st))
-                .primary_enabled(!st.busy)
-                .primary("Restore", move |s: &mut App, _| {
-                    super::restore_secret(s, &key)
-                })
-                .on_dismiss(|s: &mut App, _| {
-                    s.protect.vault.dialog = None;
-                    s.protect.vault.add = super::AddDraft::default();
-                })
-                .build(cx)
+                .w_full(),
+            )
+            .field(dialog_error(cx, st))
+            .primary_enabled(!st.busy)
+            .primary(
+                cx.text("protect.vault.restore.ok"),
+                move |s: &mut App, _| super::restore_secret(s, &key),
+            )
+            .on_dismiss(|s: &mut App, _| {
+                s.protect.vault.dialog = None;
+                s.protect.vault.add = super::AddDraft::default();
+            })
+            .build(cx)
         }
         Some(Dialog::Delete(key)) => {
             let name = st
@@ -633,24 +683,30 @@ pub(in crate::panes::protect) fn dialogs(app: &App, cx: &Cx) -> Vec<El<App>> {
                 .find(|r| &r.key == key)
                 .map_or_else(|| key.clone(), |r| r.name.clone());
             let key = key.clone();
-            ui::dialog("protect-vault-delete", "Delete secret?")
-                .field(
-                    ui::text::body(
-                        cx.theme(),
-                        format!(
-                            "{name} and every earlier version of it are removed from the vault. This cannot be undone. {}",
-                            cx.text("settings.backups.keep_note")
-                        ),
-                    )
-                    .w_full(),
+            ui::dialog(
+                "protect-vault-delete",
+                cx.text("protect.vault.delete.title"),
+            )
+            .field(
+                ui::text::body(
+                    cx.theme(),
+                    cx.format(
+                        "protect.vault.delete.body",
+                        &[
+                            ("name", &name),
+                            ("note", &cx.text("settings.backups.keep_note")),
+                        ],
+                    ),
                 )
-                .danger(true)
-                .primary_enabled(!st.busy)
-                .primary("Delete", move |s: &mut App, _| {
-                    super::delete_secret(s, &key)
-                })
-                .on_dismiss(|s: &mut App, _| s.protect.vault.dialog = None)
-                .build(cx)
+                .w_full(),
+            )
+            .danger(true)
+            .primary_enabled(!st.busy)
+            .primary(cx.text("ui.delete"), move |s: &mut App, _| {
+                super::delete_secret(s, &key)
+            })
+            .on_dismiss(|s: &mut App, _| s.protect.vault.dialog = None)
+            .build(cx)
         }
     }
 }

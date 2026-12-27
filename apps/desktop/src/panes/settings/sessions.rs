@@ -468,7 +468,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                 label: cx.text("settings.sessions.clicking_another_sessions_tab"),
                 help: cx.text("settings.sessions.what_happens_when_activating_tab"),
             },
-            &CrossSessionClick::ALL.map(|c| (c, c.label())),
+            &CrossSessionClick::ALL.map(|c| (c, super::word(cx, c.label()))),
             p.cross_session_tab_click,
             |s: &mut App, _, v| s.scope.sessions.prefs.cross_session_tab_click = v,
         ),

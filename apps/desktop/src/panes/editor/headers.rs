@@ -209,8 +209,8 @@ pub fn cell<'a>(
     }
 }
 
-impl Cell<'_> {
-    pub fn placeholder(mut self, words: &'static str) -> Self {
+impl<'a> Cell<'a> {
+    pub fn placeholder(mut self, words: &'a str) -> Self {
         self.placeholder = Some(words);
         self
     }

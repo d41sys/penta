@@ -40,33 +40,39 @@ fn severity_label(sev: HardeningSeverity) -> &'static str {
     }
 }
 
-fn category_label(cat: HardeningCategory) -> &'static str {
-    match cat {
-        HardeningCategory::FilesystemIntegrity => "filesystem-integrity",
-        HardeningCategory::CredentialHygiene => "credential-hygiene",
-        HardeningCategory::PrivilegeMinimization => "privilege-minimization",
-        HardeningCategory::SyscallConfinement => "syscall-confinement",
-        HardeningCategory::RootfsImmutability => "rootfs-immutability",
+/// The catalog key of the severity's word on screen; [`severity_label`] is what is copied.
+fn severity_key(sev: HardeningSeverity) -> &'static str {
+    match sev {
+        HardeningSeverity::Critical => "dynamic_re.severity.critical",
+        HardeningSeverity::High => "dynamic_re.severity.high",
+        HardeningSeverity::Medium => "dynamic_re.severity.medium",
     }
 }
 
-const CHECK_COLS: [grid::Col<'static>; 4] = [
-    grid::Col::text("Severity", 88.0),
-    grid::Col::text("Category", 160.0).drops(2),
-    grid::Col::fill("Check", 140.0),
-    grid::Col::text("Standard", 200.0).drops(1),
-];
+fn category_key(cat: HardeningCategory) -> &'static str {
+    match cat {
+        HardeningCategory::FilesystemIntegrity => "dynamic_re.firmware.filesystem_integrity",
+        HardeningCategory::CredentialHygiene => "dynamic_re.firmware.credential_hygiene",
+        HardeningCategory::PrivilegeMinimization => "dynamic_re.firmware.privilege_minimization",
+        HardeningCategory::SyscallConfinement => "dynamic_re.firmware.syscall_confinement",
+        HardeningCategory::RootfsImmutability => "dynamic_re.firmware.rootfs_immutability",
+    }
+}
 
 fn list_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
     let ink = grid::Ink::of(t);
     let st = &app.dynamic_re.firmware;
     let items = &st.checklist.items;
-    let count = ui::count_label(items.len(), "check", "checks");
+    let count = cx.plural(
+        "dynamic_re.firmware.checks",
+        items.len() as f64,
+        &[("count", &items.len())],
+    );
     let copy = ui::icon_button(
         cx,
         "dynamic-re-firmware-copy",
-        "Copy checklist",
+        cx.text("dynamic_re.firmware.copy"),
         Builtin::Copy,
     )
     .on_press(|s: &mut App, act: &mut Act| {
@@ -88,18 +94,24 @@ fn list_part(app: &App, cx: &Cx, width: f32) -> El<App> {
             .collect::<Vec<_>>()
             .join("\n");
         act.copy(text);
-        s.toast(Tone::Success, "Copied the hardening checklist.");
+        s.toast(Tone::Success, s.text("dynamic_re.firmware.copied"));
     })
     .build(cx);
     let bar = ui::part::title_strip(
         t,
         "dynamic-re-firmware-left-strip",
-        Some("Hardening checklist"),
+        Some(cx.text("dynamic_re.firmware.title")),
         Some(&count),
         None,
         [copy],
     );
-    let table = grid::Table::new(&ink, &CHECK_COLS).fit(width);
+    let cols = [
+        grid::Col::text(cx.text("dynamic_re.firmware.severity"), 112.0),
+        grid::Col::text(cx.text("dynamic_re.firmware.category"), 208.0).drops(2),
+        grid::Col::fill(cx.text("dynamic_re.firmware.check"), 140.0),
+        grid::Col::text(cx.text("dynamic_re.firmware.standard"), 200.0).drops(1),
+    ];
+    let table = grid::Table::new(&ink, &cols).fit(width);
     let rows = items
         .iter()
         .enumerate()
@@ -110,12 +122,12 @@ fn list_part(app: &App, cx: &Cx, width: f32) -> El<App> {
                     vec![
                         Some(ui::tag(
                             cx,
-                            ui::text::capitalize(severity_label(item.severity)),
+                            cx.text(severity_key(item.severity)),
                             severity_tone(item.severity),
                         )),
                         Some(grid::words(
                             &ink,
-                            ui::text::capitalize(&category_label(item.category).replace('-', " ")),
+                            cx.text(category_key(item.category)).to_string(),
                             ink.body,
                         )),
                         Some(grid::words(&ink, item.title.clone(), ink.body)),
@@ -129,10 +141,8 @@ fn list_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     part("dynamic-re-firmware-left")
         .bar(bar)
         .body([
-            ui::strip(cx, "dynamic-re-firmware-note").child(ui::text::caption(
-                t,
-                "A list to work through by hand. Penta does not test a firmware image.",
-            )),
+            ui::strip(cx, "dynamic-re-firmware-note")
+                .child(ui::text::caption(t, cx.text("dynamic_re.firmware.note"))),
             table.list(
                 cx,
                 "dynamic-re-firmware",
@@ -149,12 +159,12 @@ fn detail_part(app: &App, cx: &Cx) -> El<App> {
     let st = &app.dynamic_re.firmware;
     let Some(item) = st.selected.and_then(|i| st.checklist.items.get(i)) else {
         return part("dynamic-re-firmware-right")
-            .title("Check")
+            .title(cx.text("dynamic_re.firmware.check"))
             .body([ui::empty_state(
                 cx,
                 "dynamic-re-firmware-none",
-                "No check chosen",
-                Some("Pick a check to read how to verify it."),
+                cx.text("dynamic_re.firmware.none_title"),
+                Some(cx.text("dynamic_re.firmware.none_help")),
                 None,
             )])
             .build(t);

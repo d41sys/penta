@@ -7,16 +7,14 @@
 
 use std::rc::Rc;
 
-use domain::triage_label;
 use weft::kit::MenuOption;
 use weft::{Align, Builtin, Cx, El, col};
 
 use super::detail::{can_retest, fact, owasp_words, poc_section, retests_section, section};
 use super::issues::group_control;
-use super::model::{
-    QueueMove, SEVERITIES, class_cell, class_choices, queue_moves, severity_bucket,
-};
+use super::model::{OTHER_CLASS, QueueMove, class_cell, class_choices, class_slot, queue_moves};
 use super::rail::{self, GroupBy};
+use super::words::{lane_key, severity_key, triage_key};
 use super::{
     IssueRow, OpenMenu, Panel, evidence, issues_placeholder, lane_tone, move_queue_item, retest,
     select_queue_item, set_panel, set_queue_class, set_queue_lane, show_issue, sla,
@@ -27,7 +25,12 @@ use crate::panes::message::{self, Message, Part};
 use ui::{self, FadeScroll, Kind, Tokens, space, text as role};
 
 /// What the queue's state filter offers, in [`super::QUEUE_LANES`] order.
-const LANE_CHOICES: [&str; 4] = ["All states", "Candidate", "Exploited", "Not exploitable"];
+const LANE_CHOICES: [&str; 4] = [
+    "findings.queue.all_states",
+    "findings.lane.candidate",
+    "findings.lane.exploited",
+    "findings.lane.refuted",
+];
 
 const GRID_KEY: &str = "findings-queue-grid";
 
@@ -39,7 +42,7 @@ pub(super) fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     let f = &app.findings;
     let tools = ui::header_tools("findings-issues-bar").tool(
         "findings-refresh",
-        "Refresh",
+        cx.text("ui.refresh"),
         Builtin::Refresh,
         f.loading,
         |app: &mut App, _| super::reload(app),
@@ -49,9 +52,12 @@ pub(super) fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     }
     let shown = f.queue_listing().len();
     let count = if shown == f.queue_total {
-        ui::count_label(shown, "item", "items")
+        cx.plural("findings.count.items", shown as f64, &[("count", &shown)])
     } else {
-        format!("{shown} of {}", f.queue_total)
+        cx.format(
+            "findings.count.shown_of",
+            &[("shown", &shown), ("total", &f.queue_total)],
+        )
     };
     let active = usize::from(f.queue_lane != 0) + usize::from(f.queue_class != 0);
     let panel = (f.panel == Some(Panel::Filter)).then(|| filter_panel(app, cx));
@@ -63,13 +69,13 @@ pub(super) fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
             |app: &mut App, on| set_panel(app, Panel::Filter, on),
             panel,
         )
-        .more(sla::menu_entry())
+        .more(sla::menu_entry(cx))
 }
 
 fn filter_panel(app: &App, cx: &Cx) -> El<App> {
     let f = &app.findings;
-    let lanes = ui::select("findings-queue-lane", "Show state")
-        .options(LANE_CHOICES)
+    let lanes = ui::select("findings-queue-lane", cx.text("findings.queue.show_state"))
+        .options(LANE_CHOICES.map(|key| cx.text(key)))
         .selected(Some(f.queue_lane))
         .open(f.open_menu == Some(OpenMenu::QueueLane))
         .on_open(|app: &mut App, open| {
@@ -80,8 +86,16 @@ fn filter_panel(app: &App, cx: &Cx) -> El<App> {
             set_queue_lane(app, i);
         })
         .build(cx);
-    let classes = ui::select("findings-queue-class", "Show class")
-        .options(class_choices())
+    // The first and last choices are words; the classes between are OWASP's names.
+    let mut choices = class_choices();
+    if let Some(first) = choices.first_mut() {
+        *first = cx.text("findings.queue.all_classes").to_string();
+    }
+    if let Some(last) = choices.last_mut() {
+        *last = cx.text("findings.queue.not_top_10").to_string();
+    }
+    let classes = ui::select("findings-queue-class", cx.text("findings.queue.show_class"))
+        .options(choices)
         .selected(Some(f.queue_class))
         .open(f.open_menu == Some(OpenMenu::QueueClass))
         .on_open(|app: &mut App, open| {
@@ -95,18 +109,18 @@ fn filter_panel(app: &App, cx: &Cx) -> El<App> {
     ui::popover_panel(
         "findings-queue-filter-panel",
         "findings-queue-filter",
-        "Filter",
+        cx.text("ui.filter"),
     )
     .child(ui::form::field(
         cx,
         "findings-queue-lane-field",
-        "State",
+        cx.text("findings.field.state"),
         lanes,
     ))
     .child(ui::form::field(
         cx,
         "findings-queue-class-field",
-        "Class",
+        cx.text("findings.field.class"),
         classes,
     ))
     .on_reset(
@@ -129,15 +143,13 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
         return ui::empty_state(
             cx,
             "findings-queue-empty",
-            "No candidates to exploit",
-            Some(
-                "Open candidate findings show here by OWASP Top 10 class. Passive checks, imports and new findings start as candidates.",
-            ),
+            cx.text("findings.queue.empty_title"),
+            Some(cx.text("findings.queue.empty_help")),
             Some(
                 ui::button(
                     cx,
                     "findings-queue-open-issues",
-                    "Open issues",
+                    cx.text("findings.queue.open_issues"),
                     Kind::Primary,
                 )
                 .on_press(|app: &mut App, _| {
@@ -149,7 +161,7 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
     }
     let split = ui::master_detail(
         "findings-queue",
-        "Resize the list and the detail",
+        cx.text("findings.split.list_detail"),
         &f.queue_split,
         app.body_box(cx, Pane::Findings),
     );
@@ -180,22 +192,27 @@ fn rail_column(app: &App, cx: &Cx, chosen: Option<&IssueRow>) -> El<App> {
         .pad_xy(space::LG, 0.0)
         .gap(space::SM)
         .align(Align::Center)
-        .child(role::label(t, "Group by").color(t.colors.text_muted))
+        .child(role::label(t, cx.text("findings.rail.group_by")).color(t.colors.text_muted))
         .child(weft::el().grow(1.0))
         .child(group_control(app, cx));
     let listing = f.queue_rail();
     let body = if listing.is_empty() {
-        let show_all = ui::button(cx, "findings-queue-show-all", "Show all", Kind::Quiet)
-            .on_press(|app: &mut App, _| {
-                set_queue_lane(app, 0);
-                set_queue_class(app, 0);
-            })
-            .build(cx);
+        let show_all = ui::button(
+            cx,
+            "findings-queue-show-all",
+            cx.text("findings.queue.show_all"),
+            Kind::Quiet,
+        )
+        .on_press(|app: &mut App, _| {
+            set_queue_lane(app, 0);
+            set_queue_class(app, 0);
+        })
+        .build(cx);
         ui::empty_state(
             cx,
             "findings-queue-filtered-empty",
-            "Nothing matches",
-            Some("Choose another state or class to see the rest of the queue."),
+            cx.text("findings.queue.no_match"),
+            Some(cx.text("findings.queue.no_match_help")),
             Some(show_all),
         )
     } else {
@@ -204,7 +221,7 @@ fn rail_column(app: &App, cx: &Cx, chosen: Option<&IssueRow>) -> El<App> {
             rail::Rail {
                 key: GRID_KEY,
                 row_key: "findings-queue-row-",
-                label: "Exploitation queue",
+                label: cx.text("findings.tab.queue").to_string(),
                 listing,
                 row: Rc::new(queue_row),
                 chosen: chosen.map(|c| c.finding.id.clone()),
@@ -220,18 +237,19 @@ fn queue_row(app: &App, cx: &Cx, issue: &IssueRow) -> El<App> {
     let f = &app.findings;
     let id = issue.finding.id.clone();
     let chosen = f.queue_chosen().map(|c| c.finding.id.as_str()) == Some(id.as_str());
-    let words = format!(
-        "{}, {}",
-        class_cell(&issue.finding.vuln_class),
-        issue.location_label()
-    );
+    let class = if class_slot(&issue.finding.vuln_class) == OTHER_CLASS {
+        cx.text("findings.class.other").to_string()
+    } else {
+        class_cell(&issue.finding.vuln_class)
+    };
+    let words = format!("{class}, {}", issue.location_label());
     let tag = match f.group_by {
-        GroupBy::Severity => ui::tag(cx, issue.lane.label(), lane_tone(issue.lane))
+        GroupBy::Severity => ui::tag(cx, cx.text(lane_key(issue.lane)), lane_tone(issue.lane))
             .key(format!("findings-queue-state-{id}"))
-            .label(issue.lane.label()),
+            .label(cx.text(lane_key(issue.lane))),
         GroupBy::State => ui::tag(
             cx,
-            SEVERITIES[severity_bucket(&issue.finding.severity)],
+            cx.text(severity_key(&issue.finding.severity)),
             ui::tool::severity_tone(&issue.finding.severity),
         ),
     };
@@ -260,8 +278,8 @@ fn plan(app: &App, cx: &Cx, width: f32, chosen: Option<&IssueRow>) -> El<App> {
         return ui::empty_state(
             cx,
             "findings-plan-empty",
-            "No item to plan",
-            Some("Choose an item in the list to see its plan."),
+            cx.text("findings.queue.no_item"),
+            Some(cx.text("findings.queue.no_item_help")),
             None,
         );
     };
@@ -276,7 +294,11 @@ fn plan(app: &App, cx: &Cx, width: f32, chosen: Option<&IssueRow>) -> El<App> {
             weft::row()
                 .gap(space::SM)
                 .align(Align::Center)
-                .child(ui::tag(cx, issue.lane.label(), lane_tone(issue.lane))),
+                .child(ui::tag(
+                    cx,
+                    cx.text(lane_key(issue.lane)),
+                    lane_tone(issue.lane),
+                )),
         );
     let bound = evidence::part(app, cx, width, issue, false).map(|part| {
         col()
@@ -295,7 +317,7 @@ fn plan(app: &App, cx: &Cx, width: f32, chosen: Option<&IssueRow>) -> El<App> {
         .child(poc_section(
             cx,
             "findings-plan-poc",
-            "Proof of concept",
+            cx.text("findings.queue.poc"),
             issue,
         ))
         .child(retests_section(cx, "findings-plan-retests", issue))
@@ -314,22 +336,26 @@ fn plan(app: &App, cx: &Cx, width: f32, chosen: Option<&IssueRow>) -> El<App> {
 fn target(cx: &Cx, issue: &IssueRow) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let sev = SEVERITIES[severity_bucket(&issue.finding.severity)];
+    let sev = cx.text(severity_key(&issue.finding.severity));
     col()
         .key("findings-plan-target")
         .w_full()
         .shrink(0.0)
         .pad_xy(tk.inset, tk.block)
         .gap(space::SM)
-        .child(ui::form::fact(t, "Target", issue.location_label()))
         .child(ui::form::fact(
             t,
-            "Class",
-            format!("{}, {}", owasp_words(issue), issue.finding.vuln_class),
+            cx.text("findings.queue.target"),
+            issue.location_label(),
+        ))
+        .child(ui::form::fact(
+            t,
+            cx.text("findings.field.class"),
+            format!("{}, {}", owasp_words(cx, issue), issue.finding.vuln_class),
         ))
         .child(fact(
             t,
-            "Severity",
+            cx.text("findings.field.severity"),
             issue
                 .cvss_score
                 .map_or_else(|| sev.to_string(), |s| format!("{sev}, CVSS {s:.1}")),
@@ -337,8 +363,8 @@ fn target(cx: &Cx, issue: &IssueRow) -> El<App> {
         ))
         .child(fact(
             t,
-            "Status",
-            triage_label(&issue.triage_state).to_string(),
+            cx.text("findings.field.status"),
+            cx.text(triage_key(&issue.triage_state)).to_string(),
             false,
         ))
 }
@@ -348,15 +374,14 @@ fn verify(cx: &Cx, issue: &IssueRow) -> El<App> {
     let t = cx.theme();
     let rem = domain::lookup_living_remediation(&issue.finding.vuln_class).plain();
     let words = if rem.verification_step.trim().is_empty() {
-        role::body(t, "No verification step is on record for this class.")
-            .color(t.colors.text_muted)
+        role::body(t, cx.text("findings.queue.no_verify_step")).color(t.colors.text_muted)
     } else {
         role::body(t, rem.verification_step.clone())
     };
     section(
         cx,
         "findings-plan-verify",
-        "How to verify",
+        cx.text("findings.queue.how_to_verify"),
         Vec::new(),
         vec![words],
     )
@@ -381,9 +406,9 @@ fn run_bar(app: &App, cx: &Cx, width: f32, issue: &IssueRow) -> El<App> {
                 cx,
                 "findings-queue-retest",
                 if f.retest_busy {
-                    "Retesting…"
+                    cx.text("findings.action.retesting")
                 } else {
-                    "Retest"
+                    cx.text("findings.action.retest")
                 },
                 Kind::Quiet,
             )
@@ -401,7 +426,7 @@ fn run_bar(app: &App, cx: &Cx, width: f32, issue: &IssueRow) -> El<App> {
             ui::button(
                 cx,
                 &format!("findings-queue-move-{}", mv.slug()),
-                mv.label(),
+                cx.text(mv.key()),
                 if mv == QueueMove::MarkExploited {
                     Kind::Primary
                 } else {
@@ -431,46 +456,58 @@ fn run_bar(app: &App, cx: &Cx, width: f32, issue: &IssueRow) -> El<App> {
     };
     let start = if narrow {
         let is_open = f.open_menu == Some(OpenMenu::Mark);
-        let trigger = ui::icon_button(cx, "findings-queue-more", "More", Builtin::Dots).build(cx);
+        let trigger =
+            ui::icon_button(cx, "findings-queue-more", cx.text("ui.more"), Builtin::Dots).build(cx);
         let items = if is_open {
             vec![
-                MenuOption::new("Retest")
+                MenuOption::new(cx.text("findings.action.retest"))
                     .icon(Builtin::Refresh)
                     .disabled(!can)
                     .on_press(move |app: &mut App, _| retest(app, again.clone())),
-                MenuOption::new("Send to Repeater")
+                MenuOption::new(cx.text("findings.queue.send_to_repeater"))
                     .icon(Builtin::Send)
                     .disabled(!has_exchange)
                     .on_press(send),
-                MenuOption::new("Open finding")
+                MenuOption::new(cx.text("findings.queue.open_finding"))
                     .on_press(move |app: &mut App, _| show_issue(app, open.clone())),
             ]
         } else {
             Vec::new()
         };
         vec![
-            ui::dropdown(cx, "findings-queue-more", "More", trigger, is_open)
-                .items(items)
-                .on_open(|app: &mut App, o| {
-                    app.findings.open_menu = o.then_some(OpenMenu::Mark);
-                })
-                .build(cx),
+            ui::dropdown(
+                cx,
+                "findings-queue-more",
+                cx.text("ui.more"),
+                trigger,
+                is_open,
+            )
+            .items(items)
+            .on_open(|app: &mut App, o| {
+                app.findings.open_menu = o.then_some(OpenMenu::Mark);
+            })
+            .build(cx),
         ]
     } else {
         vec![
             ui::button(
                 cx,
                 "findings-queue-repeater",
-                "Send to Repeater",
+                cx.text("findings.queue.send_to_repeater"),
                 Kind::Ghost,
             )
             .icon(Builtin::Send)
             .disabled(!has_exchange)
             .on_press(send)
             .build(cx),
-            ui::button(cx, "findings-queue-open", "Open finding", Kind::Ghost)
-                .on_press(move |app: &mut App, _| show_issue(app, open.clone()))
-                .build(cx),
+            ui::button(
+                cx,
+                "findings-queue-open",
+                cx.text("findings.queue.open_finding"),
+                Kind::Ghost,
+            )
+            .on_press(move |app: &mut App, _| show_issue(app, open.clone()))
+            .build(cx),
         ]
     };
     ui::action_bar(cx, "findings-plan-run", start, end)

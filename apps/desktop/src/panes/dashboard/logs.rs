@@ -33,6 +33,7 @@ fn total(app: &App) -> usize {
 fn entries(app: &App) -> Vec<LogEntry> {
     let d = &app.dashboard;
     log_entries(
+        app,
         &d.telemetry,
         &d.audits,
         &d.events,
@@ -60,14 +61,17 @@ pub(super) fn header_tools(
     tools = tools
         .search(
             "dashboard-logs-search",
-            "Search logs",
+            cx.text("dashboard.logs.search"),
             &d.logs_search,
             |app: &mut App, v| app.dashboard.logs_search = v,
         )
         .count(if shown == total {
-            ui::count_label(total, "line", "lines")
+            line_count(cx, total)
         } else {
-            format!("{shown} of {total}")
+            cx.format(
+                "dashboard.logs.shown_of",
+                &[("shown", &shown), ("total", &total)],
+            )
         })
         .filter(
             "dashboard-logs-filter",
@@ -78,15 +82,22 @@ pub(super) fn header_tools(
     tools
 }
 
+fn line_count(cx: &Cx, n: usize) -> String {
+    cx.plural("dashboard.logs.lines", n as f64, &[("count", &n)])
+}
+
 fn filter_panel(app: &App, cx: &Cx) -> El<App> {
     let d = &app.dashboard;
-    let mut streams = ui::option_list("dashboard-logs-filter-stream", "Stream");
+    let mut streams = ui::option_list(
+        "dashboard-logs-filter-stream",
+        cx.text("dashboard.logs.stream"),
+    );
     let counts = [d.telemetry.len(), d.audits.len(), d.events.len()];
     for (i, s) in LogStream::ALL.iter().enumerate() {
         streams = streams.option(
             format!("dashboard-logs-filter-stream-{i}"),
-            s.label(),
-            ui::count_label(counts[i], "line", "lines"),
+            cx.text(s.key()),
+            line_count(cx, counts[i]),
             d.log_streams[i],
         );
     }
@@ -98,11 +109,14 @@ fn filter_panel(app: &App, cx: &Cx) -> El<App> {
         })
         .on_all(|app: &mut App, _, on| app.dashboard.log_streams = [on; 3])
         .build(cx);
-    let mut levels = ui::option_list("dashboard-logs-filter-level", "Level");
+    let mut levels = ui::option_list(
+        "dashboard-logs-filter-level",
+        cx.text("dashboard.logs.level"),
+    );
     for (i, l) in LogLevel::ALL.iter().enumerate() {
         levels = levels.option(
             format!("dashboard-logs-filter-level-{i}"),
-            l.label(),
+            cx.text(l.key()),
             "",
             d.log_levels[i],
         );
@@ -119,7 +133,7 @@ fn filter_panel(app: &App, cx: &Cx) -> El<App> {
     ui::popover_panel(
         "dashboard-logs-filter-panel",
         "dashboard-logs-filter",
-        "Filter",
+        cx.text("ui.filter"),
     )
     .child(streams)
     .child(levels)
@@ -139,10 +153,8 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         ui::empty_state(
             cx,
             "dashboard-logs-empty",
-            "Nothing logged yet",
-            Some(
-                "LLM turns, shell commands and workspace events from the proxy, scanner, terminal and agents show here.",
-            ),
+            cx.text("dashboard.logs.empty.title"),
+            Some(cx.text("dashboard.logs.empty.body")),
             None,
         )
     } else {
@@ -152,8 +164,8 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
                 cx,
                 "dashboard-logs-filtered",
                 Art::NoResults,
-                "No lines match",
-                Some("Clear the search or turn streams and levels back on in Filter."),
+                cx.text("dashboard.logs.no_match.title"),
+                Some(cx.text("dashboard.logs.no_match.body")),
                 None,
             )
         } else {
@@ -182,14 +194,14 @@ fn table(
     let summary_w =
         (width - TIME_W - LEVEL_W - STREAM_W - if show_source { SOURCE_W } else { 0.0 }).max(96.0);
     let mut heads = vec![
-        ("Time", TIME_W, false),
-        ("Level", LEVEL_W, false),
-        ("Stream", STREAM_W, false),
+        (cx.text("ui.time"), TIME_W, false),
+        (cx.text("dashboard.logs.level"), LEVEL_W, false),
+        (cx.text("dashboard.logs.stream"), STREAM_W, false),
     ];
     if show_source {
-        heads.push(("Source", SOURCE_W, false));
+        heads.push((cx.text("dashboard.logs.source"), SOURCE_W, false));
     }
-    heads.push(("Summary", summary_w, false));
+    heads.push((cx.text("dashboard.logs.summary"), summary_w, false));
     let head = grid_head(t, heads.iter().copied());
     let mut rows = col().w_full().grow(1.0).h(0.0).fade_scroll_y(
         cx,
@@ -199,8 +211,8 @@ fn table(
     for e in entries.iter().take(500) {
         let mut cells = vec![
             grid::data(&ink, ui::utc_stamp(e.at_ms), ink.muted),
-            ui::tag(cx, e.level.label(), level_tone(e.level)),
-            role::label(t, e.stream.label()).color(t.colors.text_body),
+            ui::tag(cx, cx.text(e.level.key()), level_tone(e.level)),
+            role::label(t, cx.text(e.stream.key())).color(t.colors.text_body),
         ];
         if show_source {
             cells.push(grid::data(&ink, e.source.clone(), ink.body).tooltip(e.source.clone()));
@@ -247,7 +259,7 @@ fn table(
         Some(entry) => col().w_full().grow(1.0).h(0.0).child(
             ui::split(
                 "dashboard-logs-split",
-                "Resize the log table and the entry",
+                cx.text("dashboard.logs.resize"),
                 &d.log_split,
                 (width, app.body_box(cx, Pane::Dashboard).1),
             )
@@ -267,25 +279,43 @@ fn detail(app: &App, cx: &Cx, entry: &LogEntry) -> El<App> {
     let tk = Tokens::of(t);
     let d = &app.dashboard;
     let mut facts = vec![
-        form::fact(t, "Time", ui::utc_stamp(entry.at_ms)),
-        form::fact(t, "Stream", entry.stream.label().to_string()),
-        form::fact(t, "Level", entry.level.label().to_string()),
-        form::fact(t, "Source", entry.source.clone()),
+        form::fact(t, cx.text("ui.time"), ui::utc_stamp(entry.at_ms)),
+        form::fact(
+            t,
+            cx.text("dashboard.logs.stream"),
+            cx.text(entry.stream.key()).to_string(),
+        ),
+        form::fact(
+            t,
+            cx.text("dashboard.logs.level"),
+            cx.text(entry.level.key()).to_string(),
+        ),
+        form::fact(t, cx.text("dashboard.logs.source"), entry.source.clone()),
     ];
     let mut body: Option<String> = None;
     let raw_id = entry.id.split_once('-').map_or("", |(_, id)| id);
     match entry.stream {
         LogStream::Telemetry => {
             if let Some(turn) = d.telemetry.iter().find(|x| x.id.to_string() == raw_id) {
-                facts.push(form::fact(t, "Session", turn.session_id.clone()));
                 facts.push(form::fact(
                     t,
-                    "Tokens",
-                    format!("{} in, {} out", turn.prompt_tokens, turn.completion_tokens),
+                    cx.text("dashboard.logs.session"),
+                    turn.session_id.clone(),
                 ));
                 facts.push(form::fact(
                     t,
-                    "Cost",
+                    cx.text("dashboard.logs.tokens"),
+                    cx.format(
+                        "dashboard.logs.token_split",
+                        &[
+                            ("input", &turn.prompt_tokens),
+                            ("output", &turn.completion_tokens),
+                        ],
+                    ),
+                ));
+                facts.push(form::fact(
+                    t,
+                    cx.text("dashboard.cost"),
                     format_usd(estimate_turn_cost_usd(turn)),
                 ));
                 body = Some(format!(
@@ -296,8 +326,16 @@ fn detail(app: &App, cx: &Cx, entry: &LogEntry) -> El<App> {
         }
         LogStream::Audits => {
             if let Some(a) = d.audits.iter().find(|x| x.id.to_string() == raw_id) {
-                facts.push(form::fact(t, "Risk", format!("{}/100", a.risk_score)));
-                facts.push(form::fact(t, "Decision", a.decision.clone()));
+                facts.push(form::fact(
+                    t,
+                    cx.text("dashboard.logs.risk"),
+                    format!("{}/100", a.risk_score),
+                ));
+                facts.push(form::fact(
+                    t,
+                    cx.text("dashboard.logs.decision"),
+                    a.decision.clone(),
+                ));
                 let mut text = a.command.clone();
                 if !a.risk_reasons.is_empty() {
                     text.push_str("\n\n");
@@ -308,7 +346,11 @@ fn detail(app: &App, cx: &Cx, entry: &LogEntry) -> El<App> {
         }
         LogStream::Events => {
             if let Some(ev) = d.events.iter().find(|x| x.id.to_string() == raw_id) {
-                facts.push(form::fact(t, "Kind", event_kind_label(ev.kind).to_string()));
+                facts.push(form::fact(
+                    t,
+                    cx.text("ui.kind"),
+                    event_kind_label(ev.kind).to_string(),
+                ));
                 body = serde_json::to_string_pretty(&ev.payload).ok();
             }
         }

@@ -40,6 +40,16 @@ pub fn mime_label(m: MimeClass) -> &'static str {
     }
 }
 
+/// A MIME class as the Filter panel shows it; the format names stay as they are.
+pub fn mime_text<'a>(cx: &'a weft::Cx, m: MimeClass) -> &'a str {
+    match m {
+        MimeClass::Image => cx.text("history.filter.mime_images"),
+        MimeClass::Text => cx.text("history.filter.mime_text"),
+        MimeClass::Other => cx.text("history.filter.mime_binary"),
+        _ => mime_label(m),
+    }
+}
+
 pub const FILTER_TOOLS: [TrafficTool; 10] = [
     TrafficTool::Proxy,
     TrafficTool::Repeater,

@@ -255,7 +255,7 @@ fn save_goal(app: &mut App) {
     };
     let title = app.dashboard.goal_title.trim().to_string();
     if title.is_empty() {
-        app.toast(Tone::Warning, "Enter a goal title first.");
+        app.toast(Tone::Warning, app.text("dashboard.goal.need_title"));
         return;
     }
     let constraint = {
@@ -309,14 +309,17 @@ fn save_goal(app: &mut App) {
                 d.editing_goal_id = None;
                 app.toast(
                     Tone::Success,
-                    if was_editing {
-                        "Updated task goal."
+                    app.text(if was_editing {
+                        "dashboard.goal.updated"
                     } else {
-                        "Saved task goal."
-                    },
+                        "dashboard.goal.saved"
+                    }),
                 );
             }
-            Err(e) => app.toast(Tone::Danger, format!("Failed to save task goal: {e}")),
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format("dashboard.goal.save_failed", &[("error", &e)]),
+            ),
         },
     );
 }
@@ -359,7 +362,10 @@ fn toggle_goal_proven(app: &mut App, goal_id: String) {
                     *slot = saved;
                 }
             }
-            Err(e) => app.toast(Tone::Danger, format!("Failed to update goal: {e}")),
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format("dashboard.goal.update_failed", &[("error", &e)]),
+            ),
         },
     );
 }
@@ -371,7 +377,7 @@ fn save_lesson(app: &mut App) {
     let title = app.dashboard.lesson_title.trim().to_string();
     let lesson = app.dashboard.lesson_body.trim().to_string();
     if title.is_empty() || lesson.is_empty() {
-        app.toast(Tone::Warning, "Enter both a lesson title and guidance.");
+        app.toast(Tone::Warning, app.text("dashboard.lesson.need_fields"));
         return;
     }
     let category = {
@@ -421,14 +427,17 @@ fn save_lesson(app: &mut App) {
                 d.editing_lesson_id = None;
                 app.toast(
                     Tone::Success,
-                    if was_editing {
-                        "Updated RSI lesson."
+                    app.text(if was_editing {
+                        "dashboard.lesson.updated"
                     } else {
-                        "Saved RSI lesson."
-                    },
+                        "dashboard.lesson.saved"
+                    }),
                 );
             }
-            Err(e) => app.toast(Tone::Danger, format!("Failed to save RSI lesson: {e}")),
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format("dashboard.lesson.save_failed", &[("error", &e)]),
+            ),
         },
     );
 }
@@ -460,7 +469,10 @@ fn cycle_lesson_mode(app: &mut App, lesson_id: String) {
                     *slot = saved;
                 }
             }
-            Err(e) => app.toast(Tone::Danger, format!("Failed to change lesson mode: {e}")),
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format("dashboard.lesson.mode_failed", &[("error", &e)]),
+            ),
         },
     );
 }
@@ -491,17 +503,20 @@ fn toggle_lesson_withdrawn(app: &mut App, lesson_id: String) {
                     *slot = saved;
                 }
             }
-            Err(e) => app.toast(Tone::Danger, format!("Failed to update lesson: {e}")),
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format("dashboard.lesson.update_failed", &[("error", &e)]),
+            ),
         },
     );
 }
 
-fn persist_staged_lessons(app: &mut App, next: Vec<StagedLesson>, success_msg: &'static str) {
+fn persist_staged_lessons(app: &mut App, next: Vec<StagedLesson>, success_key: &'static str) {
     app.dashboard.staged_lessons = next.clone();
     app.dashboard.staged_gate_error = None;
     app.dashboard.review_error = None;
     let Some(host) = app.host.clone() else {
-        app.toast(Tone::Success, success_msg);
+        app.toast(Tone::Success, app.text(success_key));
         return;
     };
     app.spawn(
@@ -509,11 +524,11 @@ fn persist_staged_lessons(app: &mut App, next: Vec<StagedLesson>, success_msg: &
         move |app, _, result| match result {
             Ok(saved) => {
                 app.dashboard.staged_lessons = saved;
-                app.toast(Tone::Success, success_msg);
+                app.toast(Tone::Success, app.text(success_key));
             }
             Err(e) => app.toast(
                 Tone::Danger,
-                format!("Failed to persist staged lessons: {e}"),
+                app.format("dashboard.staged.persist_failed", &[("error", &e)]),
             ),
         },
     );
@@ -525,14 +540,14 @@ fn stage_candidate_action(app: &mut App) {
     let body = app.dashboard.staged_body.clone();
     let tags = app.dashboard.staged_tags.clone();
 
-    match stage_lesson_candidate(&id, &title, &body, &tags) {
+    match stage_lesson_candidate(app, &id, &title, &body, &tags) {
         Ok(staged) => {
             app.dashboard.staged_title.clear();
             app.dashboard.staged_body.clear();
             app.dashboard.staged_tags.clear();
             let mut next = app.dashboard.staged_lessons.clone();
             next.insert(0, staged);
-            persist_staged_lessons(app, next, "Staged candidate lesson (Pending).");
+            persist_staged_lessons(app, next, "dashboard.staged.staged");
         }
         Err(err) => app.dashboard.staged_gate_error = Some(err),
     }
@@ -557,17 +572,13 @@ fn promote_staged_action(app: &mut App, lesson_id: String) {
             raw.to_string()
         }
     };
-    match promote_lesson_with_operator_signoff(&existing, &evidence, &reviewer) {
+    match promote_lesson_with_operator_signoff(app, &existing, &evidence, &reviewer) {
         Ok(promoted) => {
             let mut next = app.dashboard.staged_lessons.clone();
             if let Some(slot) = next.iter_mut().find(|l| l.id == promoted.id) {
                 *slot = promoted;
             }
-            persist_staged_lessons(
-                app,
-                next,
-                "Promoted staged lesson with verified BLAKE3 receipt.",
-            );
+            persist_staged_lessons(app, next, "dashboard.staged.promoted");
         }
         Err(err) => app.dashboard.review_error = Some(err),
     }
@@ -584,14 +595,14 @@ fn reject_staged_action(app: &mut App, lesson_id: String) {
         return;
     };
     let reason = app.dashboard.staged_reject_reason.clone();
-    match reject_lesson_with_reason(&existing, &reason) {
+    match reject_lesson_with_reason(app, &existing, &reason) {
         Ok(rejected) => {
             app.dashboard.staged_reject_reason.clear();
             let mut next = app.dashboard.staged_lessons.clone();
             if let Some(slot) = next.iter_mut().find(|l| l.id == rejected.id) {
                 *slot = rejected;
             }
-            persist_staged_lessons(app, next, "Rejected staged lesson.");
+            persist_staged_lessons(app, next, "dashboard.staged.rejected");
         }
         Err(err) => app.dashboard.review_error = Some(err),
     }
@@ -601,9 +612,10 @@ fn reject_staged_action(app: &mut App, lesson_id: String) {
 
 /// The header's sub-tabs (`panes::subtabs`).
 pub fn subtabs(app: &App) -> Vec<ui::SubTab> {
+    let labels = DashboardTab::ALL.map(|tab| app.text(tab.key()));
     super::sections(
         "dashboard-tabs",
-        DashboardTab::ALL.map(DashboardTab::label),
+        labels.iter().map(String::as_str),
         DashboardTab::ALL
             .iter()
             .position(|&x| x == app.dashboard.tab)
@@ -655,7 +667,7 @@ pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     }
     let mut tools = ui::header_tools("dashboard-toolbar").tool(
         "dashboard-refresh",
-        "Refresh",
+        cx.text("ui.refresh"),
         Builtin::Refresh,
         app.dashboard.loading,
         |app: &mut App, _| refresh(app),
@@ -685,7 +697,7 @@ fn placeholder(app: &App, cx: &Cx, what: &str) -> Option<El<App>> {
         return Some(ui::error_state(
             cx,
             "dashboard-load-error",
-            &format!("The dashboard did not load: {err}"),
+            &cx.format("dashboard.load_failed", &[("error", err)]),
             |app: &mut App, _| refresh(app),
         ));
     }
@@ -693,7 +705,7 @@ fn placeholder(app: &App, cx: &Cx, what: &str) -> Option<El<App>> {
         return Some(ui::loading_state(
             cx,
             &format!("dashboard-{what}-loading"),
-            "Loading…",
+            cx.text("dashboard.loading"),
         ));
     }
     None
@@ -1018,10 +1030,18 @@ mod tests {
         assert_eq!(filter_events(&events, "finding_verified").len(), 1);
     }
 
+    fn app() -> (tempfile::TempDir, App) {
+        let dir = tempfile::tempdir().unwrap();
+        let app = App::new(dir.path(), true);
+        (dir, app)
+    }
+
     #[test]
     fn staged_lesson_stage_to_promote_produces_verified_blake3_receipt() {
         let evidence_hex = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        let (_dir, app) = app();
         let staged = stage_lesson_candidate(
+            &app,
             "lesson-authz-01",
             "Re-verify object ownership on invoice endpoints",
             "Always replay /api/invoices/{id} with a secondary low-privilege session before closing IDOR checks.",
@@ -1035,13 +1055,14 @@ mod tests {
         assert!(!is_lesson_receipt_verified(&staged));
 
         // Malformed digest must fail closed.
-        let bad_digest = promote_lesson_with_operator_signoff(&staged, "not-a-digest", "lead-ops");
+        let bad_digest =
+            promote_lesson_with_operator_signoff(&app, &staged, "not-a-digest", "lead-ops");
         assert!(bad_digest.is_err());
         assert!(bad_digest.unwrap_err().contains("64 lowercase hex"));
 
         // Valid 64-char hex BLAKE3 digest + OperatorSignOff produces a verified receipt.
         let promoted =
-            promote_lesson_with_operator_signoff(&staged, evidence_hex, "lead-ops").unwrap();
+            promote_lesson_with_operator_signoff(&app, &staged, evidence_hex, "lead-ops").unwrap();
         assert_eq!(promoted.stage, LessonStage::Verified);
         assert!(is_lesson_receipt_verified(&promoted));
 
@@ -1071,7 +1092,9 @@ mod tests {
 
     #[test]
     fn staged_lesson_stage_to_reject_records_reason_and_blocks_promotion() {
+        let (_dir, app) = app();
         let staged = stage_lesson_candidate(
+            &app,
             "lesson-flaky-02",
             "Heuristic timeout retry",
             "Observed transient 502 without deterministic reproduction across replay attempts.",
@@ -1080,10 +1103,10 @@ mod tests {
         .unwrap();
 
         // Empty rejection reason fails closed.
-        assert!(reject_lesson_with_reason(&staged, "   ").is_err());
+        assert!(reject_lesson_with_reason(&app, &staged, "   ").is_err());
 
         let rejected =
-            reject_lesson_with_reason(&staged, "Not reproducible across clean replay runs")
+            reject_lesson_with_reason(&app, &staged, "Not reproducible across clean replay runs")
                 .unwrap();
         assert_eq!(rejected.stage, LessonStage::Rejected);
         assert_eq!(
@@ -1095,13 +1118,18 @@ mod tests {
 
         // Rejected -> Verified must fail closed.
         let evidence_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        assert!(promote_lesson_with_operator_signoff(&rejected, evidence_hex, "lead-ops").is_err());
+        assert!(
+            promote_lesson_with_operator_signoff(&app, &rejected, evidence_hex, "lead-ops")
+                .is_err()
+        );
     }
 
     #[test]
     fn staged_lesson_fail_closed_rejects_synthetic_secrets_and_pii() {
         let synthetic_pat = format!("{}{}{}", "ghp", "_", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8");
+        let (_dir, app) = app();
         let secret_err = stage_lesson_candidate(
+            &app,
             "lesson-secret-03",
             "Check debug headers",
             &format!("Captured token {synthetic_pat} in trace output"),
@@ -1113,6 +1141,7 @@ mod tests {
 
         let synthetic_email = format!("{}@{}.{}", "analyst", "corp-internal", "example");
         let pii_err = stage_lesson_candidate(
+            &app,
             "lesson-pii-04",
             "Check account recovery",
             &format!("Reset flow exposed {synthetic_email} in response body"),
@@ -1123,6 +1152,7 @@ mod tests {
 
         // Rejection reason containing a synthetic secret must also fail closed.
         let clean = stage_lesson_candidate(
+            &app,
             "lesson-clean-05",
             "Verify cache headers",
             "Ensure private user responses send Cache-Control: no-store.",
@@ -1131,6 +1161,7 @@ mod tests {
         .unwrap();
         let synthetic_api_key = format!("{}{}{}", "sk", "-", "projA1b2C3d4E5f6G7h8I9j0K1l2M3n4");
         let reject_err = reject_lesson_with_reason(
+            &app,
             &clean,
             &format!("Duplicate of key {synthetic_api_key} finding"),
         );
@@ -1167,7 +1198,16 @@ mod tests {
         ];
         let all = [true; 3];
 
-        let lines = log_entries(std::slice::from_ref(&turn), &audits, &[], "", &all, &all);
+        let (_dir, app) = app();
+        let lines = log_entries(
+            &app,
+            std::slice::from_ref(&turn),
+            &audits,
+            &[],
+            "",
+            &all,
+            &all,
+        );
         let ids: Vec<&str> = lines.iter().map(|e| e.id.as_str()).collect();
         assert_eq!(ids, ["audit-7", "audit-8", "turn-1"]);
         assert_eq!(lines[0].level, LogLevel::Error);
@@ -1175,6 +1215,7 @@ mod tests {
 
         // Errors only.
         let errors = log_entries(
+            &app,
             std::slice::from_ref(&turn),
             &audits,
             &[],
@@ -1187,6 +1228,7 @@ mod tests {
 
         // LLM turns only, then a search that only the turn's model holds.
         let turns_only = log_entries(
+            &app,
             std::slice::from_ref(&turn),
             &audits,
             &[],
@@ -1196,7 +1238,7 @@ mod tests {
         );
         assert_eq!(turns_only.len(), 1);
         assert_eq!(turns_only[0].stream, LogStream::Telemetry);
-        let found = log_entries(&[turn], &audits, &[], "gpt", &all, &all);
+        let found = log_entries(&app, &[turn], &audits, &[], "gpt", &all, &all);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].id, "turn-1");
     }

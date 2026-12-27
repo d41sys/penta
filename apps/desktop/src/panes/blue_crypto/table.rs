@@ -17,12 +17,12 @@ pub(super) type HeadFn = Rc<dyn Fn(&App, &Cx) -> El<App>>;
 pub(super) type RowFn = Rc<dyn Fn(&App, &Cx, usize) -> El<App>>;
 
 /// What a grid is made of: its key, its rows and how a key acts.
-pub(super) struct Grid {
+pub(super) struct Grid<'a> {
     /// The list's key; the head is `<key>:head`.
     pub(super) key: &'static str,
     /// What a row's key starts with; the place follows.
     pub(super) row_key: &'static str,
-    pub(super) label: &'static str,
+    pub(super) label: &'a str,
     /// The surface it lies on, which its edge fades take.
     pub(super) on: ui::Surface,
     pub(super) count: usize,

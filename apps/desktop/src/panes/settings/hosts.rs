@@ -403,18 +403,22 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
         let detail = format!(
             "{}@{}:{} ({})",
             if host.username.is_empty() {
-                "default"
+                cx.text("settings.word.default_user")
             } else {
                 &host.username
             },
             host.hostname,
             host.port,
-            host.state.label()
+            super::word(cx, host.state.label())
         );
         let controls = row()
             .gap(space::XS)
             .align(Align::Center)
-            .child(ui::tag(cx, host.state.label(), Tone::Neutral))
+            .child(ui::tag(
+                cx,
+                super::word(cx, host.state.label()),
+                Tone::Neutral,
+            ))
             .child(
                 ui::icon_button(
                     cx,
@@ -591,7 +595,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                 label: cx.text("settings.hosts.localhost_routing"),
                 help: cx.text("settings.hosts.which_machine_answers_localhost_when"),
             },
-            &LocalhostRouting::ALL.map(|r| (r, r.label())),
+            &LocalhostRouting::ALL.map(|r| (r, super::word(cx, r.label()))),
             p.localhost_routing,
             |s: &mut App, _, v| s.scope.hosts.prefs.localhost_routing = v,
         ),

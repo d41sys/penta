@@ -26,7 +26,7 @@ pub fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
         .iter()
         .position(|&k| k == g.ingest_kind)
         .unwrap_or(0);
-    let kind_select = ui::select("graph-ingest-kind", "Format")
+    let kind_select = ui::select("graph-ingest-kind", cx.text("graph.ingest.format"))
         .options(IngestKind::ALL.map(IngestKind::label))
         .selected(Some(kind_idx))
         .open(g.open_menu == Some(OpenMenu::IngestKind))
@@ -43,13 +43,18 @@ pub fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
         .min_w(0.0);
     let mut cells = vec![(
         form::Width::Medium,
-        form::field(cx, "graph-ingest-kind-row", "Format", kind_select),
+        form::field(
+            cx,
+            "graph-ingest-kind-row",
+            cx.text("graph.ingest.format"),
+            kind_select,
+        ),
     )];
     if g.ingest_kind == IngestKind::ApiSchema {
         let base = ui::field(
             cx,
             "graph-ingest-base-url",
-            "Base URL, used when the schema names no server",
+            cx.text("graph.ingest.base_spoken"),
             g.ingest_base_url.clone(),
         )
         .placeholder("http://127.0.0.1:3000")
@@ -58,11 +63,16 @@ pub fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
         .w_full();
         cells.push((
             form::Width::Medium,
-            form::field(cx, "graph-ingest-base-row", "Base URL", base),
+            form::field(
+                cx,
+                "graph-ingest-base-row",
+                cx.text("graph.ingest.base"),
+                base,
+            ),
         ));
     }
     let payload = ui::text_area("graph-ingest-payload", "Payload", g.ingest_payload.clone())
-        .placeholder("Paste the schema or the tool's output as it wrote it")
+        .placeholder(cx.text("graph.ingest.payload_hint"))
         .mono()
         .min_height(160.0)
         .on_change(|app: &mut App, _, v: String| app.graph.ingest_payload = v)
@@ -77,23 +87,28 @@ pub fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
         .gap(space::SM)
         .align(Align::Center)
         .child(
-            ui::button(cx, "graph-ingest-sample", "Load sample", Kind::Quiet)
-                .on_press(|app: &mut App, _| {
-                    let sample = app.graph.ingest_kind.sample_payload();
-                    app.graph.ingest_payload = sample.to_string();
-                })
-                .build(cx),
+            ui::button(
+                cx,
+                "graph-ingest-sample",
+                cx.text("graph.ingest.sample"),
+                Kind::Quiet,
+            )
+            .on_press(|app: &mut App, _| {
+                let sample = app.graph.ingest_kind.sample_payload();
+                app.graph.ingest_payload = sample.to_string();
+            })
+            .build(cx),
         )
         .child(el().grow(1.0))
         .child(
             ui::button(
                 cx,
                 "graph-ingest-run",
-                if g.ingest_busy {
-                    "Importing…"
+                cx.text(if g.ingest_busy {
+                    "graph.ingest.busy"
                 } else {
-                    "Import"
-                },
+                    "ui.import"
+                }),
                 Kind::Primary,
             )
             .disabled(g.ingest_busy || g.ingest_payload.trim().is_empty())
@@ -103,11 +118,11 @@ pub fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
     let mut parts = vec![form::group(
         cx,
         "graph-ingest-import",
-        "Import a scan",
+        cx.text("graph.import_scan"),
         Some(ui::info(
             cx,
             "graph-ingest-help",
-            "An API schema adds endpoints; scanner output adds assets, findings and coverage. The same input always adds the same nodes.",
+            cx.text("graph.ingest.help"),
         )),
         [form::grid(cx, inner, cells), actions],
     )];
@@ -116,18 +131,26 @@ pub fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
         let findings = format!(
             "+{}{}",
             rep.findings_added,
-            super::actions::known_words(rep)
+            super::actions::known_words(app, rep)
         );
         parts.push(form::group(
             cx,
             "graph-ingest-report",
-            "Last import",
+            cx.text("graph.ingest.last"),
             None,
             [
-                form::fact(t, "Format", format_words(&rep.format)),
-                form::fact(t, "Assets", format!("+{}", rep.assets_added)),
-                form::fact(t, "Findings", findings),
-                form::fact(t, "Coverage", format!("+{}", rep.coverage_added)),
+                form::fact(t, cx.text("graph.ingest.format"), format_words(&rep.format)),
+                form::fact(
+                    t,
+                    cx.text("graph.ingest.assets"),
+                    format!("+{}", rep.assets_added),
+                ),
+                form::fact(t, cx.text("pane.findings"), findings),
+                form::fact(
+                    t,
+                    cx.text("graph.ingest.coverage"),
+                    format!("+{}", rep.coverage_added),
+                ),
             ],
         ));
     }
@@ -158,7 +181,7 @@ pub fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
                         ui::button(
                             cx,
                             &format!("graph-ep-repeater-{idx}"),
-                            "Send to Repeater",
+                            cx.text("graph.send_repeater"),
                             Kind::Ghost,
                         )
                         .icon(Builtin::Send)
@@ -171,7 +194,7 @@ pub fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
         parts.push(form::group(
             cx,
             "graph-ingest-endpoints",
-            "Imported endpoints",
+            cx.text("graph.ingest.endpoints"),
             None,
             rows,
         ));
@@ -180,7 +203,7 @@ pub fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
     let target = ui::field(
         cx,
         "graph-enrich-target",
-        "Target URL",
+        cx.text("graph.enrich.target"),
         g.enrich_target.clone(),
     )
     .placeholder("http://127.0.0.1:3000")
@@ -191,11 +214,11 @@ pub fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
     let enrich = ui::button(
         cx,
         "graph-enrich-btn",
-        if g.enrich_busy {
-            "Enriching…"
+        cx.text(if g.enrich_busy {
+            "graph.enrich.busy"
         } else {
-            "Enrich"
-        },
+            "graph.enrich.run"
+        }),
         Kind::Quiet,
     )
     .disabled(g.enrich_busy || g.enrich_target.trim().is_empty())
@@ -204,14 +227,19 @@ pub fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
     parts.push(form::group(
         cx,
         "graph-ingest-enrich",
-        "Enrich a host",
+        cx.text("graph.enrich.title"),
         Some(ui::info(
             cx,
             "graph-enrich-help",
-            "Resolves DNS and reads the host's headers, inside the scope policy.",
+            cx.text("graph.enrich.help"),
         )),
         [
-            form::field(cx, "graph-enrich-row", "Target URL", target),
+            form::field(
+                cx,
+                "graph-enrich-row",
+                cx.text("graph.enrich.target"),
+                target,
+            ),
             row().w_full().child(el().grow(1.0)).child(enrich),
         ],
     ));

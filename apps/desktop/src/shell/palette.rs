@@ -688,7 +688,7 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
             "reveal-ca",
             cx.format(
                 "shell.palette.ca_certificate",
-                &[("manager", &os::current_os_capabilities().file_manager_label)],
+                &[("manager", &crate::i18n::file_manager_label())],
             ),
             icons::folder_2(),
             Run::RevealCa,

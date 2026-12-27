@@ -473,9 +473,7 @@ pub fn opened(app: &mut App, _act: &mut Act) {
                     r.load = Load::Failed;
                     app.toast(
                         Tone::Danger,
-                        format!(
-                            "Could not load this workspace's Repeater tabs; edits here are not saved: {e}"
-                        ),
+                        app.format("repeater.tabs.load_failed", &[("error", &e)]),
                     );
                 }
             }
@@ -630,7 +628,10 @@ fn saved(app: &mut App, result: Result<(), String>) {
         app.repeater.saved = None;
         app.repeater.pending_save = true;
         app.repeater.edit_rev += 1;
-        app.toast(Tone::Danger, format!("Could not save Repeater tabs: {e}"));
+        app.toast(
+            Tone::Danger,
+            app.format("repeater.tabs.save_failed", &[("error", &e)]),
+        );
     }
 }
 
@@ -1013,7 +1014,10 @@ fn race(app: &mut App) {
                     tab.race = Some(Arc::new(report));
                 }
             }
-            Err(e) => app.toast(Tone::Danger, format!("Race failed: {e}")),
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format("repeater.race.failed", &[("error", &e)]),
+            ),
         }
     });
 }
@@ -1037,21 +1041,32 @@ fn probe(app: &mut App) {
         app.repeater.busy = None;
         match result {
             Ok(res) => {
-                let title = res.title.as_deref().unwrap_or("no title");
+                let title = res
+                    .title
+                    .clone()
+                    .unwrap_or_else(|| app.text("repeater.probe.no_title"));
                 let tech = if res.detected_tech.is_empty() {
-                    "none".to_string()
+                    app.text("repeater.probe.no_tech")
                 } else {
                     res.detected_tech.join(", ")
                 };
                 app.toast(
                     Tone::Neutral,
-                    format!(
-                        "Probe {}: HTTP {} ({title}), tech: {tech}",
-                        res.url, res.status_code
+                    app.format(
+                        "repeater.probe.result",
+                        &[
+                            ("url", &res.url),
+                            ("status", &res.status_code),
+                            ("title", &title),
+                            ("tech", &tech),
+                        ],
                     ),
                 );
             }
-            Err(e) => app.toast(Tone::Danger, format!("Probe blocked: {e}")),
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format("repeater.probe.blocked", &[("error", &e)]),
+            ),
         }
     });
 }
@@ -1065,7 +1080,7 @@ fn copy_code(app: &mut App, act: &mut Act) {
     act.copy(snippet);
     app.toast(
         Tone::Success,
-        format!("Copied {label} snippet from Repeater (auth headers redacted)."),
+        app.format("repeater.snippet_copied", &[("language", &label)]),
     );
 }
 
@@ -1129,7 +1144,10 @@ fn add_cookie(app: &mut App) {
             app.repeater.session.cookie_value.clear();
             refresh_session(app);
         }
-        Err(e) => app.toast(Tone::Danger, format!("Failed to save session cookie: {e}")),
+        Err(e) => app.toast(
+            Tone::Danger,
+            app.format("repeater.cookie.save_failed", &[("error", &e)]),
+        ),
     });
 }
 
@@ -1152,7 +1170,10 @@ fn save_macro(app: &mut App) {
     };
     app.spawn(host.upsert_auth_macro(rec), |app, _, result| match result {
         Ok(_) => refresh_session(app),
-        Err(e) => app.toast(Tone::Danger, format!("Failed to save auth macro: {e}")),
+        Err(e) => app.toast(
+            Tone::Danger,
+            app.format("repeater.macro.save_failed", &[("error", &e)]),
+        ),
     });
 }
 
@@ -1166,7 +1187,10 @@ fn run_macro(app: &mut App, id: String) {
         let outcome = match result {
             Ok(outcome) => outcome,
             Err(e) => {
-                app.toast(Tone::Danger, format!("Auth macro failed: {e}"));
+                app.toast(
+                    Tone::Danger,
+                    app.format("repeater.macro.run_failed", &[("error", &e)]),
+                );
                 return;
             }
         };
@@ -1183,7 +1207,10 @@ fn run_macro(app: &mut App, id: String) {
                 tab.text = text;
                 app.toast(
                     Tone::Success,
-                    format!("Macro refreshed {} header.", outcome.inject_header),
+                    app.format(
+                        "repeater.macro.refreshed",
+                        &[("header", &outcome.inject_header)],
+                    ),
                 );
                 changed(app);
             }

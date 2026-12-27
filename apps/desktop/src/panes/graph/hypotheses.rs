@@ -13,16 +13,17 @@ use ui::{self, FadeScroll, Kind, Surface, form, space, text as role};
 
 /// The latest word on a hypothesis: why it closed, why it reopened, or its new evidence;
 /// empty when nothing was said.
-pub fn note(h: &HypothesisRecord) -> String {
-    if !h.status.eq_ignore_ascii_case("open") {
-        format!("Closed: {}", h.close_reason)
+fn note(cx: &Cx, h: &HypothesisRecord) -> String {
+    let (key, said) = if !h.status.eq_ignore_ascii_case("open") {
+        ("graph.hyp.note_closed", &h.close_reason)
     } else if !h.reopen_reason.is_empty() {
-        format!("Reopened: {}", h.reopen_reason)
+        ("graph.hyp.note_reopened", &h.reopen_reason)
     } else if !h.new_evidence.is_empty() {
-        format!("Evidence: {}", h.new_evidence)
+        ("graph.hyp.note_evidence", &h.new_evidence)
     } else {
-        String::new()
-    }
+        return String::new();
+    };
+    cx.format(key, &[("note", said)])
 }
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
@@ -31,7 +32,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
     }
     let split = ui::master_detail(
         "graph-hyp",
-        "Resize the hypotheses and the form",
+        cx.text("graph.hyp.resize"),
         &app.graph.hyp_split,
         app.body_box(cx, Pane::Graph),
     );
@@ -47,23 +48,25 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
 /// The rail of hypotheses.
 fn list(app: &App, cx: &Cx) -> El<App> {
     let g = &app.graph;
-    let count = ui::count_label(g.hypotheses.len(), "hypothesis", "hypotheses");
+    let count = cx.plural(
+        "graph.count.hypotheses",
+        g.hypotheses.len() as f64,
+        &[("count", &g.hypotheses.len())],
+    );
     let head = ui::rail_head(cx, "graph-hyp-list-strip", &count, []);
     let body = if g.hypotheses.is_empty() {
         ui::empty_state(
             cx,
             "graph-hyp-empty",
-            "No hypotheses yet",
-            Some(
-                "Write what you suspect in the form. Closing one asks for a reason; reopening asks for new evidence.",
-            ),
+            cx.text("graph.hyp.empty.title"),
+            Some(cx.text("graph.hyp.empty.body")),
             None,
         )
     } else {
         let rows = g.hypotheses.iter().map(|h| {
             let open = h.status.eq_ignore_ascii_case("open");
             let id = h.id.clone();
-            let said = note(h);
+            let said = note(cx, h);
             ui::rail_row(format!("graph-hyp-row-{}", h.id), h.hypothesis.clone())
                 .detail(if said.is_empty() {
                     h.direction.clone()
@@ -72,7 +75,11 @@ fn list(app: &App, cx: &Cx) -> El<App> {
                 })
                 .trail(ui::tag(
                     cx,
-                    if open { "Open" } else { "Closed" },
+                    cx.text(if open {
+                        "graph.hyp.open"
+                    } else {
+                        "graph.hyp.closed"
+                    }),
                     if open { Tone::Accent } else { Tone::Neutral },
                 ))
                 .selected(g.selected_hypothesis.as_deref() == Some(h.id.as_str()))
@@ -81,7 +88,7 @@ fn list(app: &App, cx: &Cx) -> El<App> {
                     app.graph.hyp_transition_note.clear();
                 })
         });
-        ui::rail_list(cx, "graph-hyp-list", "Hypotheses", rows)
+        ui::rail_list(cx, "graph-hyp-list", cx.text("graph.tab.hypotheses"), rows)
     };
     col().w_full().h_full().child(head).child(body)
 }
@@ -92,10 +99,10 @@ fn editor(app: &App, cx: &Cx) -> El<App> {
     let statement = ui::field(
         cx,
         "graph-hyp-statement",
-        "Hypothesis",
+        cx.text("graph.hyp.statement"),
         g.hyp_statement.clone(),
     )
-    .placeholder("Invoice download lacks a tenant check")
+    .placeholder(cx.text("graph.hyp.statement_hint"))
     .on_change(|app: &mut App, _, v| app.graph.hyp_statement = v)
     .on_submit(|app: &mut App, _| add_hypothesis(app))
     .build(cx)
@@ -103,15 +110,15 @@ fn editor(app: &App, cx: &Cx) -> El<App> {
     let direction = ui::field(
         cx,
         "graph-hyp-direction",
-        "Direction",
+        cx.text("graph.hyp.direction"),
         g.hyp_direction.clone(),
     )
-    .placeholder("IDOR, authorization")
+    .placeholder(cx.text("graph.hyp.direction_hint"))
     .on_change(|app: &mut App, _, v| app.graph.hyp_direction = v)
     .on_submit(|app: &mut App, _| add_hypothesis(app))
     .build(cx)
     .w_full();
-    let add = ui::button(cx, "graph-hyp-add", "Add", Kind::Primary)
+    let add = ui::button(cx, "graph-hyp-add", cx.text("ui.add"), Kind::Primary)
         .icon(Builtin::Plus)
         .disabled(g.hyp_statement.trim().is_empty() || g.hyp_busy)
         .on_press(|app: &mut App, _| add_hypothesis(app))
@@ -119,11 +126,21 @@ fn editor(app: &App, cx: &Cx) -> El<App> {
     let new = form::group(
         cx,
         "graph-hyp-new",
-        "New hypothesis",
+        cx.text("graph.hyp.new"),
         None,
         [
-            form::field(cx, "graph-hyp-statement-field", "Hypothesis", statement),
-            form::field(cx, "graph-hyp-direction-field", "Direction", direction),
+            form::field(
+                cx,
+                "graph-hyp-statement-field",
+                cx.text("graph.hyp.statement"),
+                statement,
+            ),
+            form::field(
+                cx,
+                "graph-hyp-direction-field",
+                cx.text("graph.hyp.direction"),
+                direction,
+            ),
             row().w_full().child(el().grow(1.0)).child(add),
         ],
     );
@@ -153,34 +170,34 @@ fn chosen(cx: &Cx, h: &HypothesisRecord, typed: &str, busy: bool) -> El<App> {
     let t = cx.theme();
     let open = h.status.eq_ignore_ascii_case("open");
     let hid = h.id.clone();
-    let reason = ui::field(
-        cx,
-        "graph-hyp-note",
-        if open { "Close reason" } else { "New evidence" },
-        typed.to_string(),
-    )
-    .placeholder(if open {
-        "Why it does not hold, e.g. 403 across tenants"
+    let note_label = cx.text(if open {
+        "graph.hyp.close_reason"
     } else {
-        "What changed, e.g. a new response signal"
-    })
-    .on_change(|app: &mut App, _, v| app.graph.hyp_transition_note = v)
-    .build(cx)
-    .w_full();
+        "graph.hyp.new_evidence"
+    });
+    let reason = ui::field(cx, "graph-hyp-note", note_label, typed.to_string())
+        .placeholder(cx.text(if open {
+            "graph.hyp.close_hint"
+        } else {
+            "graph.hyp.evidence_hint"
+        }))
+        .on_change(|app: &mut App, _, v| app.graph.hyp_transition_note = v)
+        .build(cx)
+        .w_full();
     let toggle = ui::button(
         cx,
         "graph-hyp-toggle",
-        if open {
-            "Close hypothesis"
+        cx.text(if open {
+            "graph.hyp.close"
         } else {
-            "Reopen hypothesis"
-        },
+            "graph.hyp.reopen"
+        }),
         Kind::Quiet,
     )
     .disabled(busy)
     .on_press(move |app: &mut App, _| toggle_hypothesis(app, hid.clone()))
     .build(cx);
-    let said = note(h);
+    let said = note(cx, h);
     let mut body = vec![
         role::title(t, h.hypothesis.clone()).min_w(0.0),
         role::label(t, h.direction.clone()).color(t.colors.text_muted),
@@ -193,12 +210,7 @@ fn chosen(cx: &Cx, h: &HypothesisRecord, typed: &str, busy: bool) -> El<App> {
                 .tooltip(said),
         );
     }
-    body.push(form::field(
-        cx,
-        "graph-hyp-note-field",
-        if open { "Close reason" } else { "New evidence" },
-        reason,
-    ));
+    body.push(form::field(cx, "graph-hyp-note-field", note_label, reason));
     body.push(row().w_full().child(el().grow(1.0)).child(toggle));
     form::group(cx, "graph-hyp-detail", "", None, body)
 }

@@ -8,6 +8,7 @@ mod dialogs;
 mod notes;
 
 use std::cmp::Ordering;
+use std::fmt::Display;
 use std::rc::Rc;
 
 use domain::store::{
@@ -31,26 +32,73 @@ use ui::{self, FadeScroll, Kind, Tokens, form, grid, space};
 /// Most items one listing returns (`organizer_cmds.rs`).
 const ORGANIZER_LIST_LIMIT: usize = 5_000;
 const MANUAL_PANEL_W: f32 = 520.0;
+/// The narrowest detail whose heading holds the item's line and its controls side by side;
+/// under it the controls take a row of their own.
+const HEADING_ONE_ROW_W: f32 = 480.0;
 const TOOLBAR: &str = "organizer-toolbar";
 const NEW_BTN: &str = "organizer-new-collection-btn";
 const EDIT_BTN: &str = "organizer-edit-collection-btn";
 
-pub const ALL_STATUSES: [(OrganizerStatus, &str); 5] = [
-    (OrganizerStatus::New, "New"),
-    (OrganizerStatus::InProgress, "In progress"),
-    (OrganizerStatus::Postponed, "Postponed"),
-    (OrganizerStatus::Done, "Done"),
-    (OrganizerStatus::Ignored, "Ignored"),
+pub const ALL_STATUSES: [OrganizerStatus; 5] = [
+    OrganizerStatus::New,
+    OrganizerStatus::InProgress,
+    OrganizerStatus::Postponed,
+    OrganizerStatus::Done,
+    OrganizerStatus::Ignored,
 ];
 
-pub fn status_label(status: OrganizerStatus) -> &'static str {
+/// The key of what `status` is called.
+pub fn status_key(status: OrganizerStatus) -> &'static str {
     match status {
-        OrganizerStatus::New => "New",
-        OrganizerStatus::InProgress => "In progress",
-        OrganizerStatus::Postponed => "Postponed",
-        OrganizerStatus::Done => "Done",
-        OrganizerStatus::Ignored => "Ignored",
+        OrganizerStatus::New => "organizer.status.new",
+        OrganizerStatus::InProgress => "organizer.status.in_progress",
+        OrganizerStatus::Postponed => "organizer.status.postponed",
+        OrganizerStatus::Done => "organizer.status.done",
+        OrganizerStatus::Ignored => "organizer.status.ignored",
     }
+}
+
+/// The part of an element's key that names `status`.
+fn status_slug(status: OrganizerStatus) -> &'static str {
+    match status {
+        OrganizerStatus::New => "new",
+        OrganizerStatus::InProgress => "in-progress",
+        OrganizerStatus::Postponed => "postponed",
+        OrganizerStatus::Done => "done",
+        OrganizerStatus::Ignored => "ignored",
+    }
+}
+
+/// Why an item could not be read, changed or made: the pane's own reasons, or the store's
+/// words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ItemError {
+    Gone(i64),
+    NoTraffic,
+    Other(String),
+}
+
+impl From<String> for ItemError {
+    fn from(why: String) -> Self {
+        Self::Other(why)
+    }
+}
+
+impl ItemError {
+    fn say(&self, format: impl Fn(&str, &[(&str, &dyn Display)]) -> String) -> String {
+        match self {
+            Self::Gone(id) => format("organizer.error.gone", &[("id", id)]),
+            Self::NoTraffic => format("organizer.error.no_traffic", &[]),
+            Self::Other(why) => why.clone(),
+        }
+    }
+}
+
+/// Which listing of the pane failed, with the store's words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ListError {
+    Collections(String),
+    Items(String),
 }
 
 fn status_tone(status: OrganizerStatus) -> Tone {
@@ -308,11 +356,11 @@ pub fn load_item_detail(
     store: &WorkspaceStore,
     blobs: &BlobStore,
     id: i64,
-) -> Result<OrganizerItemDetail, String> {
+) -> Result<OrganizerItemDetail, ItemError> {
     let item = store
         .organizer_item(id)
         .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("Organizer item #{id} no longer exists."))?;
+        .ok_or(ItemError::Gone(id))?;
     let read_blob = |hash: &str| {
         blobs
             .get(hash)
@@ -422,7 +470,7 @@ impl Host {
     pub fn organizer_get_item(
         &self,
         id: i64,
-    ) -> impl Future<Output = Result<OrganizerItemDetail, String>> + Send + 'static {
+    ) -> impl Future<Output = Result<OrganizerItemDetail, ItemError>> + Send + 'static {
         let store = self.store.clone();
         let blobs = self.blobs.clone();
         async move {
@@ -449,14 +497,14 @@ impl Host {
     pub fn organizer_stash_latest_traffic(
         &self,
         collection_id: i64,
-    ) -> impl Future<Output = Result<OrganizerItem, String>> + Send + 'static {
+    ) -> impl Future<Output = Result<OrganizerItem, ItemError>> + Send + 'static {
         let store = self.store.clone();
         let blobs = self.blobs.clone();
         async move {
             tokio::task::spawn_blocking(move || {
                 let list = store.list_traffic(1).map_err(|e| e.to_string())?;
                 let Some(rec) = list.into_iter().next() else {
-                    return Err("No recorded traffic yet to stash.".to_string());
+                    return Err(ItemError::NoTraffic);
                 };
                 let id = rec.id;
                 let tool = tool_db_str(rec.tool).to_string();
@@ -529,6 +577,7 @@ impl Host {
                         source_traffic_id: Some(id),
                     },
                 )
+                .map_err(ItemError::Other)
             })
             .await
             .map_err(|e| e.to_string())?
@@ -540,14 +589,14 @@ impl Host {
         id: i64,
         status: Option<OrganizerStatus>,
         notes: Option<String>,
-    ) -> impl Future<Output = Result<OrganizerItem, String>> + Send + 'static {
+    ) -> impl Future<Output = Result<OrganizerItem, ItemError>> + Send + 'static {
         let store = self.store.clone();
         async move {
             tokio::task::spawn_blocking(move || {
                 store
                     .update_organizer_item(id, status, notes.as_deref())
                     .map_err(|e| e.to_string())?
-                    .ok_or_else(|| format!("Organizer item #{id} no longer exists."))
+                    .ok_or(ItemError::Gone(id))
             })
             .await
             .map_err(|e| e.to_string())?
@@ -675,9 +724,9 @@ pub struct State {
     /// The note area and its writes.
     notes: notes::Notes,
     /// The last listing of the shown collection failed: what the table says instead of rows.
-    list_error: Option<String>,
+    list_error: Option<ListError>,
     /// Item `id` could not be read.
-    detail_error: Option<(i64, String)>,
+    detail_error: Option<(i64, ItemError)>,
     new_collection_name: String,
     renaming: Option<String>,
     confirming: Option<ConfirmAction>,
@@ -797,9 +846,7 @@ fn reload_collections(app: &mut App) {
                 }
                 app.organizer.collections = cols;
             }
-            Err(e) => {
-                app.organizer.list_error = Some(format!("The collections could not be read: {e}"))
-            }
+            Err(e) => app.organizer.list_error = Some(ListError::Collections(e)),
         }
     });
 }
@@ -829,7 +876,7 @@ fn reload_items(app: &mut App) {
                     }
                 }
             }
-            Err(e) => app.organizer.list_error = Some(format!("The items could not be read: {e}")),
+            Err(e) => app.organizer.list_error = Some(ListError::Items(e)),
         }
     });
 }
@@ -933,7 +980,7 @@ fn paste_url_as_request(app: &mut App) {
             app.organizer.paste_scheme = url.split_once("://").map(|(s, _)| s.to_string());
             app.organizer.paste_url = None;
         }
-        None => app.toast(Tone::Warning, "Enter an http(s) URL or a host name."),
+        None => app.toast(Tone::Warning, app.text("organizer.toast.bad_url")),
     }
 }
 
@@ -943,7 +990,10 @@ fn set_highlight(app: &mut App, id: i64, color: &'static str) {
         host.organizer_set_highlight(vec![id], color),
         |app, _, result| match result {
             Ok(_) => reload_items(app),
-            Err(e) => app.toast(Tone::Danger, format!("Highlight not saved: {e}")),
+            Err(e) => {
+                let words = app.format("organizer.toast.highlight_failed", &[("error", &e)]);
+                app.toast(Tone::Danger, words);
+            }
         },
     );
 }
@@ -980,16 +1030,17 @@ fn create_collection(app: &mut App) {
             Ok(created) => {
                 app.organizer.new_collection_name.clear();
                 app.organizer.panel = None;
-                app.toast(
-                    Tone::Success,
-                    format!("Created collection \"{}\".", created.name),
-                );
+                let words = app.format("organizer.toast.created", &[("name", &created.name)]);
+                app.toast(Tone::Success, words);
                 app.organizer.collection_id = created.id;
                 app.organizer.selected_id = None;
                 app.organizer.detail = None;
                 reload_all(app);
             }
-            Err(e) => app.toast(Tone::Danger, format!("Could not create collection: {e}")),
+            Err(e) => {
+                let words = app.format("organizer.toast.create_failed", &[("error", &e)]);
+                app.toast(Tone::Danger, words);
+            }
         },
     );
 }
@@ -1010,10 +1061,13 @@ fn save_rename(app: &mut App) {
         host.organizer_rename_collection(id, name),
         |app, _, result| match result {
             Ok(_) => {
-                app.toast(Tone::Success, "Collection renamed.");
+                app.toast(Tone::Success, app.text("organizer.toast.renamed"));
                 reload_collections(app);
             }
-            Err(e) => app.toast(Tone::Danger, format!("Rename failed: {e}")),
+            Err(e) => {
+                let words = app.format("organizer.toast.rename_failed", &[("error", &e)]);
+                app.toast(Tone::Danger, words);
+            }
         },
     );
 }
@@ -1024,7 +1078,7 @@ fn clear_collection(app: &mut App) {
         .organizer
         .current_collection()
         .map(|c| c.name.clone())
-        .unwrap_or_else(|| "collection".to_string());
+        .unwrap_or_else(|| app.text("organizer.collection_fallback"));
     let Some(host) = app.host.clone() else { return };
     app.organizer.confirming = None;
     app.organizer.panel = None;
@@ -1036,16 +1090,18 @@ fn clear_collection(app: &mut App) {
         move |app, _, result| match result {
             Ok(n) => {
                 let note = app.text("settings.backups.keep_note");
-                app.toast(
-                    Tone::Neutral,
-                    format!(
-                        "Cleared {} from {name}. {note}",
-                        ui::count_label(n, "item", "items")
-                    ),
+                let words = app.plural(
+                    "organizer.toast.cleared",
+                    n as f64,
+                    &[("n", &n), ("name", &name), ("note", &note)],
                 );
+                app.toast(Tone::Neutral, words);
                 reload_all(app);
             }
-            Err(e) => app.toast(Tone::Danger, format!("Clear failed: {e}")),
+            Err(e) => {
+                let words = app.format("organizer.toast.clear_failed", &[("error", &e)]);
+                app.toast(Tone::Danger, words);
+            }
         },
     );
 }
@@ -1059,7 +1115,7 @@ fn delete_collection(app: &mut App) {
         .organizer
         .current_collection()
         .map(|c| c.name.clone())
-        .unwrap_or_else(|| "collection".to_string());
+        .unwrap_or_else(|| app.text("organizer.collection_fallback"));
     notes::flush(app);
     let Some(host) = app.host.clone() else { return };
     app.organizer.confirming = None;
@@ -1071,16 +1127,18 @@ fn delete_collection(app: &mut App) {
         host.organizer_delete_collection(id),
         move |app, _, result| match result {
             Ok(moved) => {
-                app.toast(
-                    Tone::Neutral,
-                    format!(
-                        "Deleted {name}; moved {} to Default.",
-                        ui::count_label(moved, "item", "items")
-                    ),
+                let words = app.plural(
+                    "organizer.toast.deleted",
+                    moved as f64,
+                    &[("n", &moved), ("name", &name)],
                 );
+                app.toast(Tone::Neutral, words);
                 reload_all(app);
             }
-            Err(e) => app.toast(Tone::Danger, format!("Delete failed: {e}")),
+            Err(e) => {
+                let words = app.format("organizer.toast.delete_failed", &[("error", &e)]);
+                app.toast(Tone::Danger, words);
+            }
         },
     );
 }
@@ -1092,14 +1150,22 @@ fn stash_latest_traffic(app: &mut App) {
         host.organizer_stash_latest_traffic(col_id),
         |app, _, result| match result {
             Ok(item) => {
-                app.toast(
-                    Tone::Success,
-                    format!("Stashed {} {} (#{})", item.method, item.url, item.id),
+                let words = app.format(
+                    "organizer.toast.stashed_latest",
+                    &[
+                        ("method", &item.method),
+                        ("url", &item.url),
+                        ("id", &item.id),
+                    ],
                 );
+                app.toast(Tone::Success, words);
                 app.organizer.selected_id = Some(item.id);
                 reload_all(app);
             }
-            Err(e) => app.toast(Tone::Warning, e),
+            Err(e) => {
+                let words = e.say(|key, args| app.format(key, args));
+                app.toast(Tone::Warning, words);
+            }
         },
     );
 }
@@ -1110,7 +1176,7 @@ fn submit_manual_stash(app: &mut App) {
     let url = o.manual_url.trim().to_string();
     let req = o.manual_request.clone();
     if url.is_empty() || req.trim().is_empty() {
-        app.toast(Tone::Warning, "Enter a URL and raw HTTP request to stash.");
+        app.toast(Tone::Warning, app.text("organizer.toast.need_url"));
         return;
     }
     let method = if o.manual_method.trim().is_empty() {
@@ -1132,10 +1198,14 @@ fn submit_manual_stash(app: &mut App) {
         Ok(item) => {
             app.organizer.panel = None;
             app.organizer.selected_id = Some(item.id);
-            app.toast(Tone::Success, format!("Stashed manual item #{}.", item.id));
+            let words = app.format("organizer.toast.stashed_manual", &[("id", &item.id)]);
+            app.toast(Tone::Success, words);
             reload_all(app);
         }
-        Err(e) => app.toast(Tone::Danger, format!("Stash failed: {e}")),
+        Err(e) => {
+            let words = app.format("organizer.toast.stash_failed", &[("error", &e)]);
+            app.toast(Tone::Danger, words);
+        }
     });
 }
 
@@ -1145,7 +1215,11 @@ fn update_item_status(app: &mut App, id: i64, status: OrganizerStatus) {
         host.organizer_update_item(id, Some(status), None),
         |app, _, result| match result {
             Ok(_) => reload_items(app),
-            Err(e) => app.toast(Tone::Danger, format!("Status update failed: {e}")),
+            Err(e) => {
+                let why = e.say(|key, args| app.format(key, args));
+                let words = app.format("organizer.toast.status_failed", &[("error", &why)]);
+                app.toast(Tone::Danger, words);
+            }
         },
     );
 }
@@ -1158,15 +1232,19 @@ fn move_item(app: &mut App, id: i64, target_col_id: i64) {
         .iter()
         .find(|c| c.id == target_col_id)
         .map(|c| c.name.clone())
-        .unwrap_or_else(|| "collection".to_string());
+        .unwrap_or_else(|| app.text("organizer.collection_fallback"));
     app.spawn(
         host.organizer_move_items(vec![id], target_col_id),
         move |app, _, result| match result {
             Ok(_) => {
-                app.toast(Tone::Success, format!("Moved item to {target_name}."));
+                let words = app.format("organizer.toast.moved", &[("name", &target_name)]);
+                app.toast(Tone::Success, words);
                 reload_all(app);
             }
-            Err(e) => app.toast(Tone::Danger, format!("Move failed: {e}")),
+            Err(e) => {
+                let words = app.format("organizer.toast.move_failed", &[("error", &e)]);
+                app.toast(Tone::Danger, words);
+            }
         },
     );
 }
@@ -1181,10 +1259,14 @@ fn delete_item(app: &mut App, id: i64) {
         |app, _, result| match result {
             Ok(_) => {
                 let note = app.text("settings.backups.keep_note");
-                app.toast(Tone::Neutral, format!("Item deleted. {note}"));
+                let words = app.format("organizer.toast.item_deleted", &[("note", &note)]);
+                app.toast(Tone::Neutral, words);
                 reload_all(app);
             }
-            Err(e) => app.toast(Tone::Danger, format!("Delete failed: {e}")),
+            Err(e) => {
+                let words = app.format("organizer.toast.delete_failed", &[("error", &e)]);
+                app.toast(Tone::Danger, words);
+            }
         },
     );
 }
@@ -1226,14 +1308,18 @@ pub fn receive(app: &mut App, act: &mut Act, msg: &Message) {
     let input = stash_input(app.organizer.collection_id, msg);
     app.spawn(host.organizer_stash(input), |app, _, result| match result {
         Ok(item) => {
-            app.toast(
-                Tone::Success,
-                format!("Stashed {} {} in Organizer.", item.method, item.url),
+            let words = app.format(
+                "organizer.toast.received",
+                &[("method", &item.method), ("url", &item.url)],
             );
+            app.toast(Tone::Success, words);
             app.organizer.selected_id = Some(item.id);
             reload_all(app);
         }
-        Err(e) => app.toast(Tone::Danger, format!("Stash failed: {e}")),
+        Err(e) => {
+            let words = app.format("organizer.toast.stash_failed", &[("error", &e)]);
+            app.toast(Tone::Danger, words);
+        }
     });
 }
 
@@ -1306,11 +1392,11 @@ fn message_menu(app: &App, cx: &Cx) -> Vec<MenuOption<App>> {
             set_highlight(s, id, color)
         })
         .note(
-            if has_notes {
-                "Edit note…"
+            cx.text(if has_notes {
+                "organizer.menu.edit_note"
             } else {
-                "Add note…"
-            },
+                "organizer.menu.add_note"
+            }),
             move |s: &mut App, act| {
                 if s.organizer.selected_id != Some(id) {
                     select_item(s, id);
@@ -1318,7 +1404,9 @@ fn message_menu(app: &App, cx: &Cx) -> Vec<MenuOption<App>> {
                 act.focus("organizer-notes-input:area");
             },
         )
-        .delete("Delete item", move |s: &mut App, _| delete_item(s, id));
+        .delete(cx.text("organizer.delete_item"), move |s: &mut App, _| {
+            delete_item(s, id)
+        });
     message::menu(app, cx, &msg, kind)
 }
 
@@ -1340,18 +1428,28 @@ fn collections_rail(app: &App, cx: &Cx) -> El<App> {
     let tk = Tokens::of(t);
     let o = &app.organizer;
 
-    let new_btn = ui::icon_button(cx, NEW_BTN, "New collection", Builtin::Plus)
-        .on_press(|s: &mut App, _| set_panel(s, Panel::NewCollection, true))
-        .build(cx);
-    let edit_btn = ui::icon_button(cx, EDIT_BTN, "Edit collection", Builtin::Sliders)
-        .disabled(o.current_collection().is_none())
-        .on_press(|s: &mut App, _| set_panel(s, Panel::EditCollection, true))
-        .build(cx);
+    let new_btn = ui::icon_button(
+        cx,
+        NEW_BTN,
+        cx.text("organizer.new_collection"),
+        Builtin::Plus,
+    )
+    .on_press(|s: &mut App, _| set_panel(s, Panel::NewCollection, true))
+    .build(cx);
+    let edit_btn = ui::icon_button(
+        cx,
+        EDIT_BTN,
+        cx.text("organizer.edit_collection"),
+        Builtin::Sliders,
+    )
+    .disabled(o.current_collection().is_none())
+    .on_press(|s: &mut App, _| set_panel(s, Panel::EditCollection, true))
+    .build(cx);
 
     let note = if !o.loaded && app.host.is_some() {
-        Some(("Loading collections…", t.colors.text_muted))
+        Some((cx.text("organizer.rail.loading"), t.colors.text_muted))
     } else if o.collections.is_empty() && o.list_error.is_some() {
-        Some(("Collections could not be read.", t.colors.danger))
+        Some((cx.text("organizer.rail.failed"), t.colors.danger))
     } else {
         None
     };
@@ -1374,7 +1472,7 @@ fn collections_rail(app: &App, cx: &Cx) -> El<App> {
         .child(ui::rail_head(
             cx,
             "organizer-collections-head",
-            "Collections",
+            cx.text("organizer.collections"),
             [new_btn, edit_btn],
         ))
         .children(note.map(|(words, color)| {
@@ -1385,7 +1483,7 @@ fn collections_rail(app: &App, cx: &Cx) -> El<App> {
         .child(ui::rail_list(
             cx,
             "organizer-collections",
-            "Collections",
+            cx.text("organizer.collections"),
             rows,
         ))
 }
@@ -1402,55 +1500,56 @@ fn filtering(o: &State) -> bool {
 pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     let o = &app.organizer;
     let filter = (o.panel == Some(Panel::Filter)).then(|| {
-        let mut opts = ui::option_list("organizer-status", "Item status");
-        for (st, label) in ALL_STATUSES {
+        let mut opts = ui::option_list("organizer-status", cx.text("organizer.item_status"));
+        for st in ALL_STATUSES {
             opts = opts.option(
-                format!(
-                    "organizer-status-{}",
-                    label.to_ascii_lowercase().replace(' ', "-")
-                ),
-                label,
+                format!("organizer-status-{}", status_slug(st)),
+                cx.text(status_key(st)),
                 "",
                 o.statuses.contains(&st),
             );
         }
-        ui::popover_panel("organizer-filter-panel", "organizer-filter", "Filter")
-            .child(
-                opts.on_toggle(|s: &mut App, _, i, _| {
-                    if let Some(&(st, _)) = ALL_STATUSES.get(i) {
-                        toggle_status(s, st);
-                    }
-                })
-                .on_all(|s: &mut App, _, all| {
-                    s.organizer.statuses = if all {
-                        ALL_STATUSES.iter().map(|(st, _)| *st).collect()
-                    } else {
-                        Vec::new()
-                    };
-                    reload_items(s);
-                })
-                .build(cx),
-            )
-            .on_reset(!o.statuses.is_empty(), |s: &mut App, _| {
-                s.organizer.statuses.clear();
+        ui::popover_panel(
+            "organizer-filter-panel",
+            "organizer-filter",
+            cx.text("ui.filter"),
+        )
+        .child(
+            opts.on_toggle(|s: &mut App, _, i, _| {
+                if let Some(&st) = ALL_STATUSES.get(i) {
+                    toggle_status(s, st);
+                }
+            })
+            .on_all(|s: &mut App, _, all| {
+                s.organizer.statuses = if all {
+                    ALL_STATUSES.to_vec()
+                } else {
+                    Vec::new()
+                };
                 reload_items(s);
             })
-            .on_close(|s: &mut App, _| s.organizer.panel = None)
-            .build(cx)
+            .build(cx),
+        )
+        .on_reset(!o.statuses.is_empty(), |s: &mut App, _| {
+            s.organizer.statuses.clear();
+            reload_items(s);
+        })
+        .on_close(|s: &mut App, _| s.organizer.panel = None)
+        .build(cx)
     });
     let columns = (o.panel == Some(Panel::Columns)).then(|| {
         let cols: Vec<ui::Column<'_>> = ORG_COLS
             .iter()
             .map(|c| ui::Column {
                 id: c.id,
-                title: c.title,
+                title: cx.text(c.title),
                 shown: !o.hidden_cols.contains(&c.id),
             })
             .collect();
         ui::popover_panel(
             "organizer-columns-panel",
             "organizer-columns",
-            "Table settings",
+            cx.text("ui.table_settings"),
         )
         .child(ui::table_settings(
             cx,
@@ -1478,25 +1577,25 @@ pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     let mut tools = ui::header_tools(TOOLBAR)
         .tool(
             "organizer-send-repeater",
-            "Send to Repeater",
+            cx.text("organizer.send_repeater"),
             Builtin::Send,
             selected.is_none(),
             send_to_repeater,
         )
         .tool(
             "organizer-refresh",
-            "Reload Organizer",
+            cx.text("organizer.reload"),
             Builtin::Refresh,
             false,
             |s, _| reload_all(s),
         )
         .more(
-            MenuOption::new("Manual stash…")
+            MenuOption::new(cx.text("organizer.manual_more"))
                 .icon(Builtin::Plus)
                 .on_press(|s: &mut App, _| set_panel(s, Panel::Manual, true)),
         )
         .more(
-            MenuOption::new("Delete item")
+            MenuOption::new(cx.text("organizer.delete_item"))
                 .icon(Builtin::Trash)
                 .disabled(selected.is_none())
                 .on_press(move |s: &mut App, _| {
@@ -1510,7 +1609,7 @@ pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     if !o.items.is_empty() || filtering(o) {
         tools = tools.primary(
             "organizer-stash-latest",
-            "Stash latest exchange",
+            cx.text("organizer.stash_latest"),
             Some(Builtin::Download),
             false,
             |s, _| stash_latest_traffic(s),
@@ -1518,7 +1617,7 @@ pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
         tools = tools
             .search(
                 "organizer-search",
-                "Search items",
+                cx.text("organizer.search"),
                 &o.search,
                 |app: &mut App, v| {
                     app.organizer.search = v;
@@ -1537,7 +1636,11 @@ pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
                 columns,
             );
         if !o.items.is_empty() {
-            tools = tools.count(ui::count_label(o.items.len(), "item", "items"));
+            tools = tools.count(cx.plural(
+                "organizer.items",
+                o.items.len() as f64,
+                &[("n", &o.items.len())],
+            ));
         }
     }
     tools
@@ -1546,87 +1649,97 @@ pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
 fn manual_stash_panel(app: &App, cx: &Cx, anchor: &str) -> El<App> {
     let tk = Tokens::of(cx.theme());
     let o = &app.organizer;
-    ui::popover_panel("organizer-manual-panel", anchor, "Manual stash")
-        .width(MANUAL_PANEL_W)
-        .child(
-            row()
-                .w_full()
-                .gap(tk.gap)
-                .child(form::field(
+    ui::popover_panel(
+        "organizer-manual-panel",
+        anchor,
+        cx.text("organizer.manual.title"),
+    )
+    .width(MANUAL_PANEL_W)
+    .child(
+        row()
+            .w_full()
+            .gap(tk.gap)
+            .child(form::field(
+                cx,
+                "organizer-manual-method-field",
+                cx.text("ui.method"),
+                ui::field(
                     cx,
-                    "organizer-manual-method-field",
-                    "Method",
-                    ui::field(
-                        cx,
-                        "organizer-manual-method",
-                        "Method",
-                        o.manual_method.clone(),
-                    )
-                    .placeholder("GET")
-                    .on_change(|app: &mut App, _, v| app.organizer.manual_method = v)
-                    .build(cx)
-                    .w(form::Width::Short.min()),
-                ))
-                .child(
-                    form::field(
-                        cx,
-                        "organizer-manual-url-field",
-                        "URL",
-                        ui::field(cx, "organizer-manual-url", "URL", o.manual_url.clone())
-                            .placeholder("https://example.com/api")
-                            .on_change(|app: &mut App, _, v| app.organizer.manual_url = v)
-                            .build(cx)
-                            .w_full(),
-                    )
-                    .w(0.0)
-                    .grow(1.0),
-                ),
-        )
-        .child(form::field(
-            cx,
-            "organizer-manual-req-field",
-            "Request",
-            ui::text_area(
-                "organizer-manual-req",
-                "Raw HTTP request",
-                o.manual_request.clone(),
-            )
-            .placeholder("GET / HTTP/1.1\nHost: example.com\n\n")
-            .mono()
-            .height(112.0)
-            .on_change(|app: &mut App, _, v| app.organizer.manual_request = v)
-            .build(cx),
-        ))
-        .child(form::field(
-            cx,
-            "organizer-manual-res-field",
-            "Response (optional)",
-            ui::text_area(
-                "organizer-manual-res",
-                "Raw HTTP response (optional)",
-                o.manual_response.clone(),
-            )
-            .placeholder("HTTP/1.1 200 OK\n\n")
-            .mono()
-            .height(112.0)
-            .on_change(|app: &mut App, _, v| app.organizer.manual_response = v)
-            .build(cx),
-        ))
-        .child(
-            row().w_full().child(el().grow(1.0)).child(
-                ui::button(cx, "organizer-manual-save", "Stash", Kind::Primary)
-                    .on_press(|app: &mut App, _| submit_manual_stash(app))
-                    .build(cx),
+                    "organizer-manual-method",
+                    cx.text("ui.method"),
+                    o.manual_method.clone(),
+                )
+                .placeholder("GET")
+                .on_change(|app: &mut App, _, v| app.organizer.manual_method = v)
+                .build(cx)
+                .w(form::Width::Short.min()),
+            ))
+            .child(
+                form::field(
+                    cx,
+                    "organizer-manual-url-field",
+                    "URL",
+                    ui::field(cx, "organizer-manual-url", "URL", o.manual_url.clone())
+                        .placeholder("https://example.com/api")
+                        .on_change(|app: &mut App, _, v| app.organizer.manual_url = v)
+                        .build(cx)
+                        .w_full(),
+                )
+                .w(0.0)
+                .grow(1.0),
             ),
+    )
+    .child(form::field(
+        cx,
+        "organizer-manual-req-field",
+        "Request",
+        ui::text_area(
+            "organizer-manual-req",
+            cx.text("organizer.manual.request"),
+            o.manual_request.clone(),
         )
-        .on_close(|s: &mut App, _| s.organizer.panel = None)
-        .build(cx)
+        .placeholder("GET / HTTP/1.1\nHost: example.com\n\n")
+        .mono()
+        .height(112.0)
+        .on_change(|app: &mut App, _, v| app.organizer.manual_request = v)
+        .build(cx),
+    ))
+    .child(form::field(
+        cx,
+        "organizer-manual-res-field",
+        cx.text("organizer.manual.response"),
+        ui::text_area(
+            "organizer-manual-res",
+            cx.text("organizer.manual.response_name"),
+            o.manual_response.clone(),
+        )
+        .placeholder("HTTP/1.1 200 OK\n\n")
+        .mono()
+        .height(112.0)
+        .on_change(|app: &mut App, _, v| app.organizer.manual_response = v)
+        .build(cx),
+    ))
+    .child(
+        row().w_full().child(el().grow(1.0)).child(
+            ui::button(
+                cx,
+                "organizer-manual-save",
+                cx.text("organizer.manual.stash"),
+                Kind::Primary,
+            )
+            .on_press(|app: &mut App, _| submit_manual_stash(app))
+            .build(cx),
+        ),
+    )
+    .on_close(|s: &mut App, _| s.organizer.panel = None)
+    .build(cx)
 }
 
 // ---- Items table -------------------------------------------------------------------------
 
 struct OrgCol {
     id: &'static str,
+    /// The key of the column's title.
     title: &'static str,
     width: f32,
     sort: SortColumn,
@@ -1637,7 +1750,7 @@ struct OrgCol {
 const ORG_COLS: [OrgCol; 9] = [
     OrgCol {
         id: "time",
-        title: "Time",
+        title: "organizer.col.time",
         width: 84.0,
         sort: SortColumn::Time,
         numeric: false,
@@ -1645,7 +1758,7 @@ const ORG_COLS: [OrgCol; 9] = [
     },
     OrgCol {
         id: "tool",
-        title: "Tool",
+        title: "organizer.col.tool",
         width: 76.0,
         sort: SortColumn::Tool,
         numeric: false,
@@ -1653,7 +1766,7 @@ const ORG_COLS: [OrgCol; 9] = [
     },
     OrgCol {
         id: "method",
-        title: "Method",
+        title: "ui.method",
         width: 72.0,
         sort: SortColumn::Method,
         numeric: false,
@@ -1661,7 +1774,7 @@ const ORG_COLS: [OrgCol; 9] = [
     },
     OrgCol {
         id: "host",
-        title: "Host",
+        title: "ui.host",
         width: 140.0,
         sort: SortColumn::Host,
         numeric: false,
@@ -1669,7 +1782,7 @@ const ORG_COLS: [OrgCol; 9] = [
     },
     OrgCol {
         id: "path",
-        title: "Path",
+        title: "ui.path",
         width: 180.0,
         sort: SortColumn::Path,
         numeric: false,
@@ -1677,7 +1790,7 @@ const ORG_COLS: [OrgCol; 9] = [
     },
     OrgCol {
         id: "status_code",
-        title: "Status",
+        title: "organizer.col.status",
         width: 68.0,
         sort: SortColumn::StatusCode,
         numeric: true,
@@ -1685,7 +1798,7 @@ const ORG_COLS: [OrgCol; 9] = [
     },
     OrgCol {
         id: "length",
-        title: "Length",
+        title: "organizer.col.length",
         width: 68.0,
         sort: SortColumn::Length,
         numeric: true,
@@ -1693,7 +1806,7 @@ const ORG_COLS: [OrgCol; 9] = [
     },
     OrgCol {
         id: "status",
-        title: "Item status",
+        title: "organizer.item_status",
         width: 104.0,
         sort: SortColumn::Status,
         numeric: false,
@@ -1701,7 +1814,7 @@ const ORG_COLS: [OrgCol; 9] = [
     },
     OrgCol {
         id: "notes",
-        title: "Notes",
+        title: "organizer.notes.title",
         width: 140.0,
         sort: SortColumn::Notes,
         numeric: false,
@@ -1750,44 +1863,53 @@ fn items_table(app: &App, cx: &Cx, width: f32) -> El<App> {
             .body([ui::empty_state(
                 cx,
                 "organizer-items-loading",
-                "Loading items…",
+                cx.text("organizer.table.loading"),
                 None,
                 None,
             )])
             .build(t);
     }
-    if let Some(message) = &o.list_error {
+    if let Some(failed) = &o.list_error {
+        let message = match failed {
+            ListError::Collections(e) => cx.format("organizer.error.collections", &[("error", e)]),
+            ListError::Items(e) => cx.format("organizer.error.items", &[("error", e)]),
+        };
         return ui::part("organizer-table-region")
             .body([ui::error_state(
                 cx,
                 "organizer-items-error",
-                message,
+                &message,
                 |s: &mut App, _| reload_all(s),
             )])
             .build(t);
     }
     if sorted.is_empty() {
         let empty = if filtering(o) {
-            let clear = ui::button(cx, "organizer-items-clear", "Clear", Kind::Quiet)
-                .on_press(|s: &mut App, _| {
-                    s.organizer.search.clear();
-                    s.organizer.statuses.clear();
-                    reload_items(s);
-                })
-                .build(cx);
+            let clear = ui::button(
+                cx,
+                "organizer-items-clear",
+                cx.text("ui.clear"),
+                Kind::Quiet,
+            )
+            .on_press(|s: &mut App, _| {
+                s.organizer.search.clear();
+                s.organizer.statuses.clear();
+                reload_items(s);
+            })
+            .build(cx);
             ui::empty_scene(
                 cx,
                 "organizer-items-empty",
                 ui::Art::NoResults,
-                "No matching items",
-                Some("Clear the search, or the status filter."),
+                cx.text("organizer.table.no_match"),
+                Some(cx.text("organizer.table.no_match_help")),
                 Some(clear),
             )
         } else {
             let stash = ui::button(
                 cx,
                 "organizer-stash-latest",
-                "Stash latest exchange",
+                cx.text("organizer.stash_latest"),
                 Kind::Primary,
             )
             .on_press(|s: &mut App, _| stash_latest_traffic(s))
@@ -1795,10 +1917,8 @@ fn items_table(app: &App, cx: &Cx, width: f32) -> El<App> {
             ui::empty_state(
                 cx,
                 "organizer-items-empty",
-                "No items in this collection",
-                Some(
-                    "In History or Repeater, open a message's menu and choose Send to, then Organizer.",
-                ),
+                cx.text("organizer.table.empty"),
+                Some(cx.text("organizer.table.empty_help")),
                 Some(stash),
             )
         };
@@ -1815,7 +1935,7 @@ fn items_table(app: &App, cx: &Cx, width: f32) -> El<App> {
         let c = &ORG_COLS[ci];
         let active = o.sort.column == c.sort;
         let sort_col = c.sort;
-        let mut cell = grid::header_cell(&ink, d, w, c.title, c.numeric)
+        let mut cell = grid::header_cell(&ink, d, w, cx.text(c.title), c.numeric)
             .key(format!("organizer-grid:h:{}", c.id))
             .gap(space::XS)
             .hover_fill(ink.hover)
@@ -1890,7 +2010,7 @@ fn items_table(app: &App, cx: &Cx, width: f32) -> El<App> {
                     ),
                     "status" => Some(ui::tag(
                         cx,
-                        status_label(item.status),
+                        cx.text(status_key(item.status)),
                         status_tone(item.status),
                     )),
                     "notes" => (!item.notes.is_empty()).then(|| {
@@ -1943,38 +2063,47 @@ fn request_half<'a>(app: &App, cx: &Cx, text: &'a str, scope: &'a str) -> editor
         s.organizer.paste_url = Some(String::new());
     });
     let revert = edited.then(|| {
-        ui::button(cx, "organizer-req-revert", "Revert", Kind::Ghost)
-            .on_press(|s: &mut App, _| {
-                s.organizer.request_draft = None;
-                s.organizer.paste_scheme = None;
-                s.organizer.paste_url = None;
-            })
-            .build(cx)
-            .tooltip("Back to the stashed request")
+        ui::button(
+            cx,
+            "organizer-req-revert",
+            cx.text("ui.revert"),
+            Kind::Ghost,
+        )
+        .on_press(|s: &mut App, _| {
+            s.organizer.request_draft = None;
+            s.organizer.paste_scheme = None;
+            s.organizer.paste_url = None;
+        })
+        .build(cx)
+        .tooltip(cx.text("organizer.detail.revert_tip"))
     });
     let paste = o.paste_url.as_ref().map(|typed| {
-        ui::popover_panel("organizer-paste-url", REQ_MENU, "Paste URL as request")
-            .width(320.0)
-            .child(
-                ui::field(cx, "organizer-paste-url-input", "URL", typed.clone())
-                    .placeholder("https://host/path?query")
-                    .on_change(|s: &mut App, _, v| s.organizer.paste_url = Some(v))
-                    .on_submit(|s: &mut App, _| paste_url_as_request(s))
-                    .build(cx),
-            )
-            .child(
-                ui::button(
-                    cx,
-                    "organizer-paste-url-use",
-                    "Use as request",
-                    Kind::Primary,
-                )
-                .disabled(typed.trim().is_empty())
-                .on_press(|s: &mut App, _| paste_url_as_request(s))
+        ui::popover_panel(
+            "organizer-paste-url",
+            REQ_MENU,
+            cx.text("organizer.detail.paste_url"),
+        )
+        .width(320.0)
+        .child(
+            ui::field(cx, "organizer-paste-url-input", "URL", typed.clone())
+                .placeholder("https://host/path?query")
+                .on_change(|s: &mut App, _, v| s.organizer.paste_url = Some(v))
+                .on_submit(|s: &mut App, _| paste_url_as_request(s))
                 .build(cx),
+        )
+        .child(
+            ui::button(
+                cx,
+                "organizer-paste-url-use",
+                cx.text("organizer.detail.use_request"),
+                Kind::Primary,
             )
-            .on_close(|s: &mut App, _| s.organizer.paste_url = None)
-            .build(cx)
+            .disabled(typed.trim().is_empty())
+            .on_press(|s: &mut App, _| paste_url_as_request(s))
+            .build(cx),
+        )
+        .on_close(|s: &mut App, _| s.organizer.paste_url = None)
+        .build(cx)
     });
     editor::pair::Half::edit(
         text,
@@ -1986,7 +2115,11 @@ fn request_half<'a>(app: &App, cx: &Cx, text: &'a str, scope: &'a str) -> editor
                 .to_string()
         },
     )
-    .title(if edited { "Request, edited" } else { "Request" })
+    .title(if edited {
+        cx.text("organizer.detail.request_edited")
+    } else {
+        "Request"
+    })
     .actions(
         revert
             .into_iter()
@@ -1999,11 +2132,11 @@ fn request_half<'a>(app: &App, cx: &Cx, text: &'a str, scope: &'a str) -> editor
 /// (a picture, an HTML outline) as the fifth segment.
 fn response_half<'a>(
     app: &App,
-    cx: &Cx,
+    cx: &'a Cx,
     detail: &'a OrganizerItemDetail,
 ) -> editor::pair::Half<'a> {
     let Some(resp) = detail.response_raw.as_deref().filter(|r| !r.is_empty()) else {
-        return editor::pair::Half::empty("No response was stashed with this item.");
+        return editor::pair::Half::empty(cx.text("organizer.detail.no_response"));
     };
     let id = detail.item.id;
     let half = editor::pair::Half::text(resp, move |app: &App| {
@@ -2017,7 +2150,11 @@ fn response_half<'a>(
     let o = &app.organizer;
     half.render(match o.rendered.as_ref().filter(|(rid, _)| *rid == id) {
         Some((_, rendered)) => editor::render_view(cx, "organizer-res-render", rendered),
-        None => ui::loading_state(cx, "organizer-res-render", "Reading the response"),
+        None => ui::loading_state(
+            cx,
+            "organizer-res-render",
+            cx.text("organizer.detail.reading"),
+        ),
     })
 }
 
@@ -2031,13 +2168,17 @@ fn detail_region(app: &App, cx: &Cx, width: f32) -> El<App> {
         .filter(|d| Some(d.item.id) == o.selected_id)
     else {
         let body = match (o.selected_id, &o.detail_error) {
-            (Some(id), Some((failed, message))) if id == *failed => ui::error_state(
+            (Some(id), Some((failed, why))) if id == *failed => ui::error_state(
                 cx,
                 "organizer-detail-error",
-                message,
+                &why.say(|key, args| cx.format(key, args)),
                 move |s: &mut App, _| load_detail(s, id),
             ),
-            _ => ui::loading_state(cx, "organizer-detail-loading", "Loading item…"),
+            _ => ui::loading_state(
+                cx,
+                "organizer-detail-loading",
+                cx.text("organizer.detail.loading"),
+            ),
         };
         return ui::part("organizer-detail").body([body]).build(t);
     };
@@ -2045,16 +2186,16 @@ fn detail_region(app: &App, cx: &Cx, width: f32) -> El<App> {
     let item = &detail.item;
     let id = item.id;
 
-    let status_idx = ALL_STATUSES.iter().position(|(s, _)| *s == item.status);
-    let status_sel = ui::select("organizer-detail-status", "Item status")
-        .options(ALL_STATUSES.iter().map(|(_, l)| *l))
+    let status_idx = ALL_STATUSES.iter().position(|s| *s == item.status);
+    let status_sel = ui::select("organizer-detail-status", cx.text("organizer.item_status"))
+        .options(ALL_STATUSES.iter().map(|s| cx.text(status_key(*s))))
         .selected(status_idx)
         .open(o.open_select == Some(OpenSelect::ItemStatus))
         .on_open(|app: &mut App, open| {
             app.organizer.open_select = open.then_some(OpenSelect::ItemStatus);
         })
         .on_choose(move |app: &mut App, idx| {
-            if let Some(&(st, _)) = ALL_STATUSES.get(idx) {
+            if let Some(&st) = ALL_STATUSES.get(idx) {
                 update_item_status(app, id, st);
             }
         })
@@ -2066,7 +2207,7 @@ fn detail_region(app: &App, cx: &Cx, width: f32) -> El<App> {
         .iter()
         .position(|c| c.id == item.collection_id);
     let col_ids: Vec<i64> = o.collections.iter().map(|c| c.id).collect();
-    let move_sel = ui::select("organizer-detail-move", "Collection")
+    let move_sel = ui::select("organizer-detail-move", cx.text("organizer.collection"))
         .options(o.collections.iter().map(|c| c.name.clone()))
         .selected(col_idx)
         .open(o.open_select == Some(OpenSelect::MoveCollection))
@@ -2099,12 +2240,24 @@ fn detail_region(app: &App, cx: &Cx, width: f32) -> El<App> {
 
     // The item's own line is a heading on the island, not a strip: the request and the
     // response under it have the strips.
-    let heading = ui::heading_bar(
-        t,
-        "organizer-detail-strip",
-        &title,
-        [notes::toggle(app, cx, item), status_sel, move_sel],
-    );
+    let controls = [notes::toggle(app, cx, item), status_sel, move_sel];
+    let heading = if width < HEADING_ONE_ROW_W {
+        let tk = Tokens::of(t);
+        col()
+            .w_full()
+            .shrink(0.0)
+            .child(ui::heading_bar(t, "organizer-detail-strip", &title, []))
+            .child(
+                row()
+                    .key("organizer-detail-controls")
+                    .w_full()
+                    .gap(tk.gap)
+                    .pad_xy(tk.inset, space::XS)
+                    .children(controls),
+            )
+    } else {
+        ui::heading_bar(t, "organizer-detail-strip", &title, controls)
+    };
     ui::part("organizer-detail")
         .bar(heading)
         .body(if o.notes.open {
@@ -2129,7 +2282,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
     let o = &app.organizer;
     let split = ui::master_detail(
         "organizer-master",
-        "Resize collections and items",
+        cx.text("organizer.split.rail"),
         &o.rail,
         app.body_box(cx, Pane::Organizer),
     );
@@ -2141,7 +2294,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
     } else {
         ui::split(
             "organizer-split",
-            "Resize items and detail",
+            cx.text("organizer.split.detail"),
             &o.split_ratio,
             (main_w, main_h),
         )

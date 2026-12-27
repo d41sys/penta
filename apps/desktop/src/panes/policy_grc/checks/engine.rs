@@ -3,6 +3,41 @@
 use super::*;
 use protect::SecretScanner;
 
+/// What a check says went wrong. It is kept as keys and worded when shown: `to_string` answers
+/// in the window's language on the UI thread.
+#[derive(Debug, Clone)]
+pub(super) enum Said {
+    Key(&'static str, Vec<(&'static str, String)>),
+    /// The input of this name (a key) is longer than a tool reads.
+    TooLong(&'static str),
+    /// What another part of the program said.
+    Other(String),
+}
+
+impl std::fmt::Display for Said {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Key(key, args) => {
+                let args: Vec<(&str, &dyn std::fmt::Display)> = args
+                    .iter()
+                    .map(|(name, value)| (*name, value as &dyn std::fmt::Display))
+                    .collect();
+                f.write_str(&crate::i18n::format(key, &args))
+            }
+            Self::TooLong(name) => f.write_str(&crate::i18n::format(
+                "policy.err.too_long",
+                &[
+                    ("name", &crate::i18n::text(name)),
+                    ("kib", &(MAX_INPUT_BYTES / 1024)),
+                ],
+            )),
+            Self::Other(words) => f.write_str(words),
+        }
+    }
+}
+
+impl std::error::Error for Said {}
+
 pub struct AceFormDraft<'a> {
     pub scenario: AceScenarioKind,
     pub target_url: &'a str,
@@ -16,19 +51,23 @@ pub struct AceFormDraft<'a> {
 }
 
 /// Parse comma/whitespace-separated HTTP status codes for ACE block detection.
-pub(super) fn parse_ace_block_statuses(raw: &str) -> Result<Vec<u16>, String> {
+pub(super) fn parse_ace_block_statuses(raw: &str) -> Result<Vec<u16>, Said> {
     let mut out = Vec::new();
     for tok in raw.split([',', ';', ' ', '\n', '\t']) {
         let trimmed = tok.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let code = trimmed
-            .parse::<u16>()
-            .map_err(|_| format!("Invalid HTTP status code '{trimmed}'."))?;
+        let code = trimmed.parse::<u16>().map_err(|_| {
+            Said::Key(
+                "policy.err.status_invalid",
+                vec![("code", trimmed.to_string())],
+            )
+        })?;
         if !(100..=599).contains(&code) {
-            return Err(format!(
-                "HTTP status code '{code}' must be within 100..=599."
+            return Err(Said::Key(
+                "policy.err.status_range",
+                vec![("code", code.to_string())],
             ));
         }
         if !out.contains(&code) {
@@ -52,42 +91,45 @@ pub(super) fn parse_ace_block_markers(raw: &str) -> Vec<String> {
 ///
 /// Caps `max_requests` strictly at `1..=MAX_ACE_REQUESTS` and `min_delay_ms` at
 /// `0..=MAX_ACE_DELAY_MS` before invoking [`run_abuse_control_test_with_pacer`].
-pub(super) fn build_ace_config(draft: &AceFormDraft<'_>) -> Result<AceConfig, String> {
+pub(super) fn build_ace_config(draft: &AceFormDraft<'_>) -> Result<AceConfig, Said> {
     let target_url = draft.target_url.trim();
     if target_url.is_empty() {
-        return Err("Target URL must not be empty.".to_string());
+        return Err(Said::Key("policy.err.no_target", Vec::new()));
     }
     let method = draft.method.trim().to_ascii_uppercase();
     if method.is_empty() || !method.bytes().all(|b| b.is_ascii_alphabetic()) {
-        return Err("HTTP method must be a valid ASCII token (e.g. GET, POST).".to_string());
+        return Err(Said::Key("policy.err.bad_method", Vec::new()));
     }
+    let requests_cap = || vec![("max", MAX_ACE_REQUESTS.to_string())];
     let max_requests = draft
         .max_requests_raw
         .trim()
         .parse::<usize>()
-        .map_err(|_| format!("Max requests must be an integer in 1..={MAX_ACE_REQUESTS}."))?;
+        .map_err(|_| Said::Key("policy.err.requests_integer", requests_cap()))?;
     if max_requests == 0 || max_requests > MAX_ACE_REQUESTS {
-        return Err(format!(
-            "Max requests must be within 1..={MAX_ACE_REQUESTS} (got {max_requests})."
-        ));
+        let mut args = requests_cap();
+        args.push(("got", max_requests.to_string()));
+        return Err(Said::Key("policy.err.requests_range", args));
     }
-    let min_delay_ms =
-        if draft.min_delay_ms_raw.trim().is_empty() {
-            0
-        } else {
-            draft.min_delay_ms_raw.trim().parse::<u64>().map_err(|_| {
-                format!("Min delay must be an integer in 0..={MAX_ACE_DELAY_MS} ms.")
-            })?
-        };
+    let delay_cap = || vec![("max", MAX_ACE_DELAY_MS.to_string())];
+    let min_delay_ms = if draft.min_delay_ms_raw.trim().is_empty() {
+        0
+    } else {
+        draft
+            .min_delay_ms_raw
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| Said::Key("policy.err.delay_integer", delay_cap()))?
+    };
     if min_delay_ms > MAX_ACE_DELAY_MS {
-        return Err(format!(
-            "Min delay must be <= {MAX_ACE_DELAY_MS} ms (got {min_delay_ms} ms)."
-        ));
+        let mut args = delay_cap();
+        args.push(("got", min_delay_ms.to_string()));
+        return Err(Said::Key("policy.err.delay_range", args));
     }
     let block_statuses = parse_ace_block_statuses(draft.block_statuses_raw)?;
     let block_body_markers = parse_ace_block_markers(draft.block_markers_raw);
     if block_statuses.is_empty() && block_body_markers.is_empty() {
-        return Err("Provide at least one block status code or block body marker.".to_string());
+        return Err(Said::Key("policy.err.no_block_sign", Vec::new()));
     }
     let body_template = if draft.body_template.trim().is_empty() {
         None
@@ -146,12 +188,12 @@ pub(super) fn run_policy_sspm_from_inputs(
     kyverno_yaml: &str,
     terraform_hcl: &str,
     sspm_json: &str,
-) -> Result<PolicySspmReport, String> {
+) -> Result<PolicySspmReport, Said> {
     for (name, text) in [
-        ("Rego", opa_rego),
-        ("Kyverno", kyverno_yaml),
-        ("Terraform", terraform_hcl),
-        ("SSPM", sspm_json),
+        ("policy.input.rego", opa_rego),
+        ("policy.input.kyverno", kyverno_yaml),
+        ("policy.input.terraform", terraform_hcl),
+        ("policy.input.sspm", sspm_json),
     ] {
         input_checked(text, name)?;
     }
@@ -159,7 +201,7 @@ pub(super) fn run_policy_sspm_from_inputs(
         Vec::new()
     } else {
         serde_json::from_str(sspm_json)
-            .map_err(|err| format!("Invalid SSPM snapshot JSON array: {err}"))?
+            .map_err(|err| Said::Key("policy.err.sspm_json", vec![("e", err.to_string())]))?
     };
     let mut artifacts = Vec::new();
     if !opa_rego.trim().is_empty() {
@@ -183,7 +225,7 @@ pub(super) fn run_policy_sspm_from_inputs(
             content: terraform_hcl.to_string(),
         });
     }
-    audit_policy_and_sspm(&artifacts, &snapshots).map_err(|err| err.to_string())
+    audit_policy_and_sspm(&artifacts, &snapshots).map_err(|err| Said::Other(err.to_string()))
 }
 
 // ---- Pane State ---------------------------------------------------------------------------
@@ -211,37 +253,47 @@ pub(super) fn run_policy_sspm_action(app: &mut App, notify: bool) {
                 return;
             }
             match result.and_then(|r| r) {
-            Ok(report) => {
-                let score = report.posture_score;
-                let count = report.findings.len();
-                let passed = report.controls_passed;
-                let total = report.controls_evaluated;
-                app.policy_grc.checks.policy_report = Some(report);
-                app.policy_grc.checks.policy_error = None;
-                if notify {
-                    let tone = if score >= 90 {
-                        Tone::Success
-                    } else if score >= 60 {
-                        Tone::Warning
-                    } else {
-                        Tone::Danger
-                    };
-                    app.toast(
-                        tone,
-                        format!(
-                            "Policy & SSPM audit complete: posture {score}/100 ({passed}/{total} controls passed, {}).",
-                            ui::count_label(count, "finding", "findings")
-                        ),
-                    );
+                Ok(report) => {
+                    let score = report.posture_score;
+                    let count = report.findings.len();
+                    let passed = report.controls_passed;
+                    let total = report.controls_evaluated;
+                    app.policy_grc.checks.policy_report = Some(report);
+                    app.policy_grc.checks.policy_error = None;
+                    if notify {
+                        let tone = if score >= 90 {
+                            Tone::Success
+                        } else if score >= 60 {
+                            Tone::Warning
+                        } else {
+                            Tone::Danger
+                        };
+                        let findings =
+                            app.plural("policy.audit.findings", count as f64, &[("count", &count)]);
+                        app.toast(
+                            tone,
+                            app.format(
+                                "policy.audit.complete",
+                                &[
+                                    ("score", &score),
+                                    ("passed", &passed),
+                                    ("total", &total),
+                                    ("findings", &findings),
+                                ],
+                            ),
+                        );
+                    }
                 }
-            }
-            Err(msg) => {
-                app.policy_grc.checks.policy_report = None;
-                app.policy_grc.checks.policy_error = Some(msg.clone());
-                if notify {
-                    app.toast(Tone::Danger, format!("Policy & SSPM audit failed: {msg}"));
+                Err(msg) => {
+                    app.policy_grc.checks.policy_report = None;
+                    app.policy_grc.checks.policy_error = Some(msg.clone());
+                    if notify {
+                        app.toast(
+                            Tone::Danger,
+                            app.format("policy.audit.failed", &[("e", &msg)]),
+                        );
+                    }
                 }
-            }
             }
         },
     );
@@ -306,16 +358,16 @@ pub(super) fn run_ace_test_action(app: &mut App) {
     }) {
         Ok(cfg) => cfg,
         Err(msg) => {
-            app.policy_grc.checks.ace_error = Some(msg.clone());
-            app.toast(Tone::Danger, msg);
+            app.toast(Tone::Danger, msg.to_string());
+            app.policy_grc.checks.ace_error = Some(msg);
             return;
         }
     };
 
     let Some(host) = app.host.clone() else {
-        let msg = "Open a workspace before running live scoped ACE verification.".to_string();
-        app.policy_grc.checks.ace_error = Some(msg.clone());
-        app.toast(Tone::Warning, msg);
+        let msg = Said::Key("policy.err.ace_no_workspace", Vec::new());
+        app.toast(Tone::Warning, msg.to_string());
+        app.policy_grc.checks.ace_error = Some(msg);
         return;
     };
 
@@ -341,7 +393,7 @@ pub(super) fn run_ace_test_action(app: &mut App) {
                 Some(&bus),
             )
             .await
-            .map_err(|err| err.to_string())
+            .map_err(|err| Said::Other(err.to_string()))
         },
         |app, _, outcome| {
             app.policy_grc.checks.ace_running = false;
@@ -352,28 +404,30 @@ pub(super) fn run_ace_test_action(app: &mut App) {
                     let blocked = report.blocked_count;
                     app.policy_grc.checks.ace_report = Some(report);
                     app.policy_grc.checks.ace_error = None;
-                    app.toast(
-                        if effective {
-                            Tone::Success
-                        } else {
-                            Tone::Warning
-                        },
-                        if effective {
-                            format!(
-                                "ACE control verified effective ({blocked} of {} blocked).",
-                                ui::count_label(sent, "probe", "probes")
-                            )
-                        } else {
-                            format!(
-                                "ACE control not observed ({} completed without block).",
-                                ui::count_label(sent, "probe", "probes")
-                            )
-                        },
-                    );
+                    let probes =
+                        app.plural("policy.ace.probe_count", sent as f64, &[("count", &sent)]);
+                    let (tone, words) = if effective {
+                        (
+                            Tone::Success,
+                            app.format(
+                                "policy.ace.effective",
+                                &[("blocked", &blocked), ("probes", &probes)],
+                            ),
+                        )
+                    } else {
+                        (
+                            Tone::Warning,
+                            app.format("policy.ace.not_observed", &[("probes", &probes)]),
+                        )
+                    };
+                    app.toast(tone, words);
                 }
                 Err(err) => {
-                    app.policy_grc.checks.ace_error = Some(err.clone());
-                    app.toast(Tone::Danger, format!("ACE verification blocked: {err}"));
+                    app.toast(
+                        Tone::Danger,
+                        app.format("policy.ace.blocked_toast", &[("e", &err)]),
+                    );
+                    app.policy_grc.checks.ace_error = Some(err);
                 }
             }
         },
@@ -383,31 +437,32 @@ pub(super) fn run_ace_test_action(app: &mut App) {
 /// Runs `work` on a blocking thread: the engines are CPU work the UI thread must not wait for.
 pub(super) async fn off_thread<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
-) -> Result<T, String> {
+) -> Result<T, Said> {
     tokio::task::spawn_blocking(work)
         .await
-        .map_err(|e| format!("The check stopped: {e}"))
+        .map_err(|e| Said::Key("policy.err.check_stopped", vec![("e", e.to_string())]))
 }
 
 /// What the drift diff, the TPRM drafter and the maturity scorecard made of their inputs. A
 /// tool whose input is empty has no entry: no result and no error.
 pub(super) struct ComplianceRun {
-    drift: Option<Result<(ControlDriftReport, ComplianceSnapshot), String>>,
-    tprm: Option<Result<TprmQuestionnaireReport, String>>,
-    maturity: Option<Result<MaturityScorecard, String>>,
+    drift: Option<Result<(ControlDriftReport, ComplianceSnapshot), Said>>,
+    tprm: Option<Result<TprmQuestionnaireReport, Said>>,
+    maturity: Option<Result<MaturityScorecard, Said>>,
 }
 
 /// An input as the engines and the reports built from them may hold it: parsed, then masked in
-/// safe mode. `invalid` begins the message for text that does not parse.
+/// safe mode. `invalid` is the key of the message for text that does not parse, `{e}` its cause.
 pub(super) fn safe_input<T: serde::Serialize + serde::de::DeserializeOwned>(
     text: &str,
-    invalid: &str,
-) -> Result<T, String> {
-    let parsed: T = serde_json::from_str(text).map_err(|err| format!("{invalid}: {err}"))?;
+    invalid: &'static str,
+) -> Result<T, Said> {
+    let said = |e: String| Said::Key(invalid, vec![("e", e)]);
+    let parsed: T = serde_json::from_str(text).map_err(|err| said(err.to_string()))?;
     SecretScanner::new()
         .redact_safe_strings(&parsed)
         .map(|(safe, _)| safe)
-        .map_err(|err| format!("{invalid}: {err}"))
+        .map_err(|err| said(err.to_string()))
 }
 
 /// Runs the three compliance engines on their inputs.
@@ -415,24 +470,24 @@ pub(super) fn compute_compliance(drift: &str, tprm: &str, maturity: &str) -> Com
     let read = |text: &str| (!text.trim().is_empty()).then_some(());
     ComplianceRun {
         drift: read(drift).map(|()| {
-            input_checked(drift, "Snapshot pair").and_then(|text| {
-                let pair: DriftPairInput = safe_input(text, "Invalid snapshot pair JSON")?;
+            input_checked(drift, "policy.input.pair").and_then(|text| {
+                let pair: DriftPairInput = safe_input(text, "policy.err.pair_json")?;
                 let report = diff_compliance_snapshots(&pair.baseline, &pair.current)
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| Said::Other(e.to_string()))?;
                 Ok((report, pair.current))
             })
         }),
         tprm: read(tprm).map(|()| {
-            input_checked(tprm, "Questionnaire").and_then(|text| {
-                let bundle: TprmBundleInput = safe_input(text, "Invalid questionnaire JSON")?;
+            input_checked(tprm, "policy.input.questionnaire").and_then(|text| {
+                let bundle: TprmBundleInput = safe_input(text, "policy.err.questionnaire_json")?;
                 draft_tprm_questionnaire(&bundle.questions, &bundle.evidence)
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| Said::Other(e.to_string()))
             })
         }),
         maturity: read(maturity).map(|()| {
-            input_checked(maturity, "Scorecard").and_then(|text| {
-                let input: MaturityScorecardInput = safe_input(text, "Invalid scorecard JSON")?;
-                compute_maturity_scorecard(&input).map_err(|e| e.to_string())
+            input_checked(maturity, "policy.input.scorecard").and_then(|text| {
+                let input: MaturityScorecardInput = safe_input(text, "policy.err.scorecard_json")?;
+                compute_maturity_scorecard(&input).map_err(|e| Said::Other(e.to_string()))
             })
         }),
     }
@@ -499,12 +554,9 @@ impl Checks {
 pub(super) const MAX_INPUT_BYTES: usize = 1 << 20;
 
 /// `text`, or why it is too long to read.
-pub(super) fn input_checked<'a>(text: &'a str, name: &str) -> Result<&'a str, String> {
+pub(super) fn input_checked<'a>(text: &'a str, name: &'static str) -> Result<&'a str, Said> {
     if text.len() > MAX_INPUT_BYTES {
-        Err(format!(
-            "{name} input is longer than {} KiB.",
-            MAX_INPUT_BYTES / 1024
-        ))
+        Err(Said::TooLong(name))
     } else {
         Ok(text)
     }
@@ -542,25 +594,32 @@ pub(super) fn run_compliance_maturity_action(app: &mut App, notify: bool) {
                     .maturity_scorecard
                     .as_ref()
                     .map_or(0, |s| s.gap_recommendations.len());
+                let regressed = app.plural(
+                    "policy.cm.regressions_count",
+                    regressions as f64,
+                    &[("count", &regressions)],
+                );
+                let gaps = app.plural("policy.cm.gaps_count", gaps as f64, &[("count", &gaps)]);
                 app.toast(
                     if regressions > 0 {
                         Tone::Warning
                     } else {
                         Tone::Success
                     },
-                    format!(
-                        "Drift, vendors and maturity refreshed: {}, {}.",
-                        ui::count_label(regressions, "control regression", "control regressions"),
-                        ui::count_label(gaps, "maturity gap", "maturity gaps")
+                    app.format(
+                        "policy.cm.refreshed",
+                        &[("regressions", &regressed), ("gaps", &gaps)],
                     ),
                 );
             } else {
+                let errors = app.plural(
+                    "policy.cm.input_errors",
+                    errors as f64,
+                    &[("count", &errors)],
+                );
                 app.toast(
                     Tone::Danger,
-                    format!(
-                        "Drift, vendors and maturity completed with {}.",
-                        ui::count_label(errors, "input error", "input errors")
-                    ),
+                    app.format("policy.cm.with_errors", &[("errors", &errors)]),
                 );
             }
         },
@@ -576,7 +635,10 @@ pub(super) fn run_attestation_export_action(app: &mut App, notify: bool) {
         c.export_error = None;
         return;
     }
-    if let Err(msg) = input_checked(&app.policy_grc.checks.attestation_input, "Attestation") {
+    if let Err(msg) = input_checked(
+        &app.policy_grc.checks.attestation_input,
+        "policy.input.attestation",
+    ) {
         let c = &mut app.policy_grc.checks;
         c.attestation = None;
         c.attestation_error = Some(msg);
@@ -588,9 +650,8 @@ pub(super) fn run_attestation_export_action(app: &mut App, notify: bool) {
     let gen_ = app.policy_grc.checks.attest_gen;
     app.spawn(
         off_thread(move || {
-            let parsed: RetestAttestationInput =
-                safe_input(&text, "Invalid RetestAttestationInput JSON")?;
-            build_retest_attestation(&parsed).map_err(|err| err.to_string())
+            let parsed: RetestAttestationInput = safe_input(&text, "policy.err.attestation_json")?;
+            build_retest_attestation(&parsed).map_err(|err| Said::Other(err.to_string()))
         }),
         move |app, _, built| {
             if app.policy_grc.checks.attest_gen != gen_ {
@@ -603,18 +664,18 @@ pub(super) fn run_attestation_export_action(app: &mut App, notify: bool) {
                     render_active_export(app, notify);
                 }
                 Err(msg) => {
-                    let c = &mut app.policy_grc.checks;
-                    c.attestation = None;
-                    c.attestation_error = Some(msg.clone());
-                    c.export_preview = None;
                     if notify {
-                        let words = if msg.starts_with("Invalid") {
-                            msg
+                        let words = if matches!(msg, Said::Key("policy.err.attestation_json", _)) {
+                            msg.to_string()
                         } else {
-                            format!("Retest attestation failed: {msg}")
+                            app.format("policy.attest.failed", &[("e", &msg)])
                         };
                         app.toast(Tone::Danger, words);
                     }
+                    let c = &mut app.policy_grc.checks;
+                    c.attestation = None;
+                    c.attestation_error = Some(msg);
+                    c.export_preview = None;
                 }
             }
         },
@@ -635,21 +696,23 @@ pub(super) fn render_active_export(app: &mut App, notify: bool) {
     app.spawn(
         off_thread(move || match format {
             ExportFormat::AttestationMarkdown => match &att {
-                Some(att) => render_retest_attestation_markdown(att).map_err(|e| e.to_string()),
-                None => Err("Build a valid RetestAttestation first.".to_string()),
+                Some(att) => {
+                    render_retest_attestation_markdown(att).map_err(|e| Said::Other(e.to_string()))
+                }
+                None => Err(Said::Key("policy.err.build_attestation", Vec::new())),
             },
             ExportFormat::AttestationHtml => match &att {
-                Some(att) => render_retest_attestation_html(att).map_err(|e| e.to_string()),
-                None => Err("Build a valid RetestAttestation first.".to_string()),
+                Some(att) => {
+                    render_retest_attestation_html(att).map_err(|e| Said::Other(e.to_string()))
+                }
+                None => Err(Said::Key("policy.err.build_attestation", Vec::new())),
             },
             ExportFormat::BoardReportHtml => match (&snap, &card, &tprm) {
                 (Some(snap), Some(card), Some(tprm)) => {
-                    render_grc_board_report_html(snap, card, tprm).map_err(|e| e.to_string())
+                    render_grc_board_report_html(snap, card, tprm)
+                        .map_err(|e| Said::Other(e.to_string()))
                 }
-                _ => Err(
-                    "Run Compliance & Maturity first so snapshot, scorecard, and TPRM data are ready."
-                        .to_string(),
-                ),
+                _ => Err(Said::Key("policy.err.run_compliance_first", Vec::new())),
             },
         }),
         move |app, _, rendered| {
@@ -661,22 +724,30 @@ pub(super) fn render_active_export(app: &mut App, notify: bool) {
                     app.policy_grc.checks.export_preview = Some(content);
                     app.policy_grc.checks.export_error = None;
                     if notify {
+                        let scrubbed = app.plural(
+                            "policy.attest.redaction_count",
+                            redactions as f64,
+                            &[("count", &redactions)],
+                        );
+                        let title = app.text(format.title_key());
                         app.toast(
                             Tone::Success,
-                            format!(
-                                "Generated {} ({} scrubbed).",
-                                format.title(),
-                                ui::count_label(redactions, "redaction", "redactions")
+                            app.format(
+                                "policy.attest.generated",
+                                &[("title", &title), ("redactions", &scrubbed)],
                             ),
                         );
                     }
                 }
                 Err(msg) => {
-                    app.policy_grc.checks.export_preview = None;
-                    app.policy_grc.checks.export_error = Some(msg.clone());
                     if notify {
-                        app.toast(Tone::Danger, format!("Export render failed: {msg}"));
+                        app.toast(
+                            Tone::Danger,
+                            app.format("policy.attest.render_failed", &[("e", &msg)]),
+                        );
                     }
+                    app.policy_grc.checks.export_preview = None;
+                    app.policy_grc.checks.export_error = Some(msg);
                 }
             }
         },

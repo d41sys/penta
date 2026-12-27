@@ -3,7 +3,7 @@
 //! them with the store.
 
 use weft::kit::{BreakdownItem, BreakdownList, ChartSwatch};
-use weft::{Cx, El, Theme, col};
+use weft::{Cx, El, Strings, Theme, col};
 
 use super::model::{DURATION_BOUNDS_MS, TrafficStats};
 use super::overview;
@@ -62,17 +62,17 @@ fn bin_stamp(start: i64, bin_ms: i64) -> String {
 }
 
 /// How long a time bin is, as words: `250 ms`, `5 s`, `15 min`, `2 h`, `3 days`.
-fn span_words(ms: i64) -> String {
-    const UNITS: [(i64, &str, &str); 4] = [
-        (86_400_000, "day", "days"),
-        (3_600_000, "h", "h"),
-        (60_000, "min", "min"),
-        (1000, "s", "s"),
-    ];
-    for (size, one, many) in UNITS {
+fn span_words(words: &Strings, ms: i64) -> String {
+    const DAY: i64 = 86_400_000;
+    const UNITS: [(i64, &str); 3] = [(3_600_000, "h"), (60_000, "min"), (1000, "s")];
+    let count = |size: i64| (ms as f64 / size as f64).round() as i64;
+    if ms >= DAY {
+        let n = count(DAY);
+        return words.plural("dashboard.chart.days", n as f64, &[("count", &n)]);
+    }
+    for (size, unit) in UNITS {
         if ms >= size {
-            let n = (ms as f64 / size as f64).round() as i64;
-            return format!("{n} {}", if n == 1 { one } else { many });
+            return format!("{} {unit}", count(size));
         }
     }
     format!("{ms} ms")
@@ -159,13 +159,16 @@ fn breakdown(cx: &Cx, key: &str, name: &str, groups: &[Group], swatches: bool) -
 pub fn view(cx: &Cx, size: Size, sr: &Series, bin_ms: i64, severity: El<App>) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let none = "No traffic yet. Browse through the proxy or send a request from Repeater.";
+    let none = cx.text("dashboard.chart.no_traffic");
     let empty = |groups: &[Group]| groups.iter().all(|g| g.total() == 0);
     let time = if empty(&sr.over_time) {
         overview::nothing(cx, "dashboard-chart-time-plot", none)
     } else {
         let each = if bin_ms > 0 {
-            format!("each column is {}", span_words(bin_ms))
+            cx.format(
+                "dashboard.chart.column_span",
+                &[("span", &span_words(cx.strings(), bin_ms))],
+            )
         } else {
             String::new()
         };
@@ -182,14 +185,14 @@ pub fn view(cx: &Cx, size: Size, sr: &Series, bin_ms: i64, severity: El<App>) ->
         overview::nothing(
             cx,
             "dashboard-chart-duration-plot",
-            "No response times recorded yet.",
+            cx.text("dashboard.chart.no_times"),
         )
     } else {
         // Rows, so that every bin keeps its name at any width.
         breakdown(
             cx,
             "dashboard-chart-duration-plot",
-            "Response time (ms)",
+            cx.text("dashboard.chart.response_time"),
             &sr.durations,
             false,
         )
@@ -198,11 +201,16 @@ pub fn view(cx: &Cx, size: Size, sr: &Series, bin_ms: i64, severity: El<App>) ->
     let status = if empty(&sr.status_classes) {
         overview::nothing(cx, "dashboard-chart-status-bars", none)
     } else {
+        // The last class is words, not a status code.
+        let mut classes = sr.status_classes.clone();
+        if let Some(last) = classes.get_mut(5) {
+            last.label = cx.text("dashboard.chart.no_response").into();
+        }
         breakdown(
             cx,
             "dashboard-chart-status-bars",
-            "Status classes",
-            &sr.status_classes,
+            cx.text("dashboard.chart.status_classes"),
+            &classes,
             true,
         )
     };
@@ -222,38 +230,51 @@ pub fn view(cx: &Cx, size: Size, sr: &Series, bin_ms: i64, severity: El<App>) ->
         }
     };
     let cards = vec![
-        list_card(&sr.status_classes)(cx, "dashboard-chart-status", "Status classes", status),
+        list_card(&sr.status_classes)(
+            cx,
+            "dashboard-chart-status",
+            cx.text("dashboard.chart.status_classes"),
+            status,
+        ),
         list_card(&sr.durations)(
             cx,
             "dashboard-chart-duration",
-            "Response time (ms)",
+            cx.text("dashboard.chart.response_time"),
             duration,
         ),
         severity,
         list_card(&sr.hosts)(
             cx,
             "dashboard-chart-hosts",
-            "Top hosts",
-            list("dashboard-chart-hosts-bars", "Host", &sr.hosts),
+            cx.text("dashboard.chart.top_hosts"),
+            list("dashboard-chart-hosts-bars", cx.text("ui.host"), &sr.hosts),
         ),
         list_card(&sr.methods)(
             cx,
             "dashboard-chart-methods",
-            "Methods",
-            list("dashboard-chart-methods-bars", "Method", &sr.methods),
+            cx.text("dashboard.chart.methods"),
+            list(
+                "dashboard-chart-methods-bars",
+                cx.text("ui.method"),
+                &sr.methods,
+            ),
         ),
         list_card(&sr.tools)(
             cx,
             "dashboard-chart-tools",
-            "Traffic by tool",
-            list("dashboard-chart-tools-bars", "Tool", &sr.tools),
+            cx.text("dashboard.chart.by_tool"),
+            list(
+                "dashboard-chart-tools-bars",
+                cx.text("dashboard.chart.tool"),
+                &sr.tools,
+            ),
         ),
     ];
     let per_line = if size == Size::Compact { 1 } else { 2 };
     let wide = vec![overview::card(
         cx,
         "dashboard-chart-time",
-        "Requests over time",
+        cx.text("dashboard.chart.over_time"),
         time,
     )];
     col()
@@ -427,7 +448,7 @@ mod tests {
         assert_eq!(stats.over_time.len(), 24);
         assert!(stats.bin_ms > 0);
         assert_eq!(stats.over_time.iter().map(|b| b.1).sum::<u64>(), 4);
-        assert_eq!(span_words(stats.bin_ms), "10 s");
+        assert_eq!(span_words(&Strings::new(), stats.bin_ms), "10 s");
     }
 
     #[test]

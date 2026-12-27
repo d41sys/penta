@@ -19,6 +19,7 @@ mod live;
 mod mentor;
 mod meter;
 mod model;
+mod said;
 pub(crate) mod settings;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
@@ -71,7 +72,10 @@ pub fn load_agent_settings(app: &mut App) {
                 app.agent.linked = backend::Linked::from_view(&view);
                 meter::refresh(app);
             }
-            Err(err) => app.toast(Tone::Danger, format!("Agent settings: {err}")),
+            Err(err) => {
+                let err = app.format("agent.settings_error", &[("error", &err)]);
+                app.toast(Tone::Danger, err);
+            }
         },
     );
 }
@@ -94,14 +98,14 @@ pub fn on_event(app: &mut App, _act: &mut Act, ev: &WorkspaceEvent) {
 
 /// The header's tools: search over the saved chats, the chat list, a new chat, and reload
 /// behind More.
-pub fn header_tools(app: &App, _cx: &Cx) -> ui::HeaderTools<App> {
+pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     let a = &app.agent.autonomous;
     let mut tools = ui::header_tools("agent-toolbar");
     if !a.rows.is_empty() {
         if a.chats_open {
             tools = tools.search(
                 "agent-list-search",
-                "Search chats",
+                cx.text("agent.head.search"),
                 &a.list.search,
                 |app: &mut App, v| {
                     app.agent.autonomous.list.search = v;
@@ -123,13 +127,13 @@ pub fn header_tools(app: &App, _cx: &Cx) -> ui::HeaderTools<App> {
     tools
         .tool(
             "agent-new-chat",
-            "New chat",
+            cx.text("agent.head.new_chat"),
             Builtin::SquarePen,
             a.selected_id.is_none() && a.prompt_text.is_empty(),
             |app: &mut App, _| autonomous::new_chat(app),
         )
         .more(
-            MenuOption::new("Reload models, playbooks and Mentor cards")
+            MenuOption::new(app.text("agent.head.reload"))
                 .icon(Builtin::Refresh)
                 .on_press(|app: &mut App, _| reload_all(app)),
         )
@@ -181,7 +185,7 @@ fn chat_part(app: &App, cx: &Cx, width: f32, height: f32) -> El<App> {
         .autonomous
         .open
         .as_ref()
-        .map_or("New chat", |c| c.meta.title.as_str());
+        .map_or_else(|| cx.text("agent.head.new_chat"), |c| c.meta.title.as_str());
     ui::part("agent-chat-part")
         .title(title)
         .body([body])
@@ -208,7 +212,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         }
         let split = ui::split(
             "agent-side-split",
-            "Chat and side question",
+            cx.text("agent.side.split"),
             &app.agent.side.split,
             (w, h),
         )

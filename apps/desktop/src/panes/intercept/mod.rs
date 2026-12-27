@@ -8,7 +8,7 @@
 //! forward or drop is ignored.
 
 mod decisions;
-mod host;
+pub(crate) mod host;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod live;
@@ -163,10 +163,7 @@ pub fn refresh(app: &mut App) {
                 if full > seen {
                     app.toast(
                         Tone::Warning,
-                        format!(
-                            "Intercept queue full: {} message(s) passed without holding. Forward or drop held messages to make room.",
-                            full - seen
-                        ),
+                        app.format("intercept.queue_full", &[("count", &(full - seen))]),
                     );
                 }
             }
@@ -222,10 +219,7 @@ fn control(app: &mut App, change: impl FnOnce(&InterceptController) + Send + 'st
         },
         |app, _, ran| {
             if !ran {
-                app.toast(
-                    Tone::Danger,
-                    "Start the MITM proxy first before enabling intercept.",
-                );
+                app.toast(Tone::Danger, app.text("intercept.start_proxy_first"));
             }
             refresh(app);
         },
@@ -283,7 +277,11 @@ fn switch_w(tk: &Tokens) -> f32 {
 fn master(cx: &Cx, on: bool, words_too: bool) -> (El<App>, f32) {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let words = if on { "Intercept on" } else { "Intercept off" };
+    let words = cx.text(if on {
+        "intercept.switch.on"
+    } else {
+        "intercept.switch.off"
+    });
     let el = row()
         .gap(tk.gap)
         .align(Align::Center)
@@ -305,7 +303,10 @@ fn master(cx: &Cx, on: bool, words_too: bool) -> (El<App>, f32) {
         }));
     let mut w = switch_w(&tk);
     if words_too {
-        w += tk.gap + text_w(tk.text.label.size, "Intercept off");
+        // As wide as the longer of the two, so the bar does not move when it is pressed.
+        w += tk.gap
+            + text_w(tk.text.label.size, cx.text("intercept.switch.on"))
+                .max(text_w(tk.text.label.size, cx.text("intercept.switch.off")));
     }
     (el, w)
 }
@@ -313,14 +314,19 @@ fn master(cx: &Cx, on: bool, words_too: bool) -> (El<App>, f32) {
 /// The queue with nothing held: why, and the one action that fills it.
 fn idle(app: &App, cx: &Cx) -> El<App> {
     if app.proxy_addr.is_none() {
-        let start = ui::button(cx, "intercept-start-proxy", "Start proxy", Kind::Primary)
-            .disabled(app.proxy_busy)
-            .on_press(|s: &mut App, _| s.toggle_proxy())
-            .build(cx);
+        let start = ui::button(
+            cx,
+            "intercept-start-proxy",
+            cx.text("intercept.idle.start"),
+            Kind::Primary,
+        )
+        .disabled(app.proxy_busy)
+        .on_press(|s: &mut App, _| s.toggle_proxy())
+        .build(cx);
         return empty(
             "intercept-empty",
-            "The proxy is not running",
-            "Start it, then turn Intercept on to hold requests.",
+            cx.text("intercept.idle.stopped"),
+            cx.text("intercept.idle.stopped_body"),
             cx,
             Some(start),
         );
@@ -328,20 +334,20 @@ fn idle(app: &App, cx: &Cx) -> El<App> {
     if app.intercept.settings.enabled {
         return empty(
             "intercept-empty",
-            "Waiting for matching messages",
-            "Requests, responses and WebSocket frames that match your rules stack here, oldest first, until you forward or drop them.",
+            cx.text("intercept.idle.waiting"),
+            cx.text("intercept.idle.waiting_body"),
             cx,
             None,
         );
     }
-    let turn_on = ui::switch("intercept-empty-enable", "Turn Intercept on")
+    let turn_on = ui::switch("intercept-empty-enable", cx.text("intercept.idle.turn_on"))
         .on(false)
         .on_change(|s: &mut App, _, on| set_enabled(s, on))
         .build(cx);
     empty(
         "intercept-empty",
-        "Intercept is off",
-        "Turn it on to hold requests. Your rules choose which ones it holds.",
+        cx.text("intercept.idle.off"),
+        cx.text("intercept.idle.off_body"),
         cx,
         Some(turn_on),
     )
@@ -362,11 +368,11 @@ fn traffic_url(host: &str, path: &str) -> String {
     format!("{}{slash}{path}", host.trim())
 }
 
-/// "`name` (its shortcut)`rest`", the shortcut as the key map binds command `id`.
-fn with_keys(app: &App, id: &str, name: &str, rest: &str) -> String {
+/// "`name` (its shortcut)", the shortcut as the key map binds command `id`.
+fn with_keys(app: &App, id: &str, name: &str) -> String {
     match crate::shell::keys_of_app(app, id) {
-        Some(keys) => format!("{name} ({keys}){rest}"),
-        None => format!("{name}{rest}"),
+        Some(keys) => format!("{name} ({keys})"),
+        None => name.to_string(),
     }
 }
 
@@ -388,8 +394,8 @@ pub fn header_actions(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     // two views go to More.
     let compact = ui::Size::of(app.pane_width(cx, Pane::Intercept)) == ui::Size::Compact;
     let (switch, switch_w) = master(cx, s.settings.enabled, !compact);
-    let modes = ["Held", "Handled"];
-    let mode = ui::segmented("intercept-mode", "Queue view", modes)
+    let modes = [cx.text("intercept.held"), cx.text("intercept.handled")];
+    let mode = ui::segmented("intercept-mode", cx.text("intercept.queue_view"), modes)
         .chrome()
         .selected(Some(usize::from(s.tab == Tab::History)))
         .on_select(|s: &mut App, a, i| {
@@ -398,13 +404,17 @@ pub fn header_actions(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
         .build(cx);
     let panel = rules::panel(app, cx);
     let rules_on = panel.is_some();
-    let rules = ui::chrome_button(RULES_KEY, "Intercept rules", Builtin::Sliders)
-        .selected(rules_on)
-        .expanded(rules_on)
-        .on_press(move |s: &mut App, _| set_rules_open(s, !rules_on))
-        .build(cx)
-        .shrink(0.0)
-        .children(panel);
+    let rules = ui::chrome_button(
+        RULES_KEY,
+        cx.text("intercept.rules.title"),
+        Builtin::Sliders,
+    )
+    .selected(rules_on)
+    .expanded(rules_on)
+    .on_press(move |s: &mut App, _| set_rules_open(s, !rules_on))
+    .build(cx)
+    .shrink(0.0)
+    .children(panel);
     let mut bar = ui::header_tools("intercept-toolbar").control(switch, switch_w);
     if compact {
         for (i, label) in modes.into_iter().enumerate() {
@@ -423,59 +433,60 @@ pub fn header_actions(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
         .control(rules, tk.control_h)
         .tool(
             "intercept-repeater",
-            "Send to Repeater, with your edits",
+            cx.text("intercept.to_repeater"),
             Builtin::Send,
             !request || s.queue.busy,
             queue::shown_to_repeater,
         )
         .tool(
             "intercept-drop",
-            "Drop",
+            cx.text("intercept.drop"),
             Builtin::CircleX,
             !queue_tab || none || busy,
             |s: &mut App, _| queue::drop_shown(s),
         )
         .tool(
             "intercept-forward-all",
-            "Forward all",
+            cx.text("intercept.forward_all"),
             Builtin::Check,
             s.held == 0 || busy,
             |s: &mut App, _| queue::forward_all(s),
         )
         .primary(
             "intercept-forward",
-            "Forward",
+            cx.text("intercept.forward"),
             Some(Builtin::Play),
             !queue_tab || none || busy || queue::forward_blocked(app),
             |s: &mut App, _| queue::forward_shown(s),
         )
         .hint(
             "intercept-drop",
-            with_keys(
-                app,
-                "intercept-drop",
-                "Drop",
-                ": the client gets a 502 page from Penta Intercept",
+            cx.format(
+                "intercept.drop_hint",
+                &[(
+                    "action",
+                    &with_keys(app, "intercept-drop", cx.text("intercept.drop")),
+                )],
             ),
         )
         .hint(
             "intercept-forward",
-            with_keys(app, "intercept-forward", "Forward", ""),
+            with_keys(app, "intercept-forward", cx.text("intercept.forward")),
         )
         .more(
-            MenuOption::new("Forward and hold response")
+            MenuOption::new(cx.text("intercept.forward_hold"))
                 .disabled(!queue_tab || !request || busy || queue::forward_blocked(app))
                 .on_press(|s: &mut App, _| queue::forward_hold(s)),
         )
         .more(
-            MenuOption::new("Drop all")
+            MenuOption::new(cx.text("intercept.drop_all"))
                 .danger(true)
                 .disabled(s.held == 0 || busy)
                 .on_press(|s: &mut App, _| queue::drop_all(s)),
         )
         .more(MenuOption::separator())
         .more(
-            MenuOption::new("Skip this host")
+            MenuOption::new(cx.text("intercept.skip_host"))
                 .disabled(!queue_tab || !shown_http || busy)
                 .on_press(|s: &mut App, _| queue::skip(s, QuickExclusion::Host)),
         )
@@ -487,13 +498,13 @@ pub fn header_actions(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
         });
     if let Some(ext) = queue::shown_extension(app).filter(|_| queue_tab) {
         bar = bar.more(
-            MenuOption::new(format!("Skip .{ext}"))
+            MenuOption::new(cx.format("intercept.skip_extension", &[("ext", &ext)]))
                 .disabled(busy)
                 .on_press(|s: &mut App, _| queue::skip(s, QuickExclusion::Extension)),
         );
     }
     bar.more(MenuOption::separator()).more(
-        MenuOption::new("Clear handled")
+        MenuOption::new(cx.text("intercept.clear_handled"))
             .disabled(s.history.is_empty())
             .on_press(|s: &mut App, _| decisions::clear(s)),
     )
@@ -509,7 +520,7 @@ fn body(app: &App, cx: &Cx, size: Size) -> El<App> {
     }
     ui::split(
         "intercept-split",
-        "Resize queue and editor",
+        cx.text("intercept.split"),
         &s.split,
         (
             app.pane_width(cx, Pane::Intercept),
@@ -520,7 +531,7 @@ fn body(app: &App, cx: &Cx, size: Size) -> El<App> {
     .build(
         cx,
         ui::part("intercept-held")
-            .title("Held")
+            .title(cx.text("intercept.held"))
             .body([queue::table(app, cx, size)])
             .build(cx.theme()),
         queue::editor(app, cx),

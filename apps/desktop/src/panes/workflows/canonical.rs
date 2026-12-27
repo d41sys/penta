@@ -11,7 +11,7 @@ pub(super) fn view_canonical(app: &App, cx: &Cx) -> El<App> {
     let selected = selected_workflow(st);
     let split = ui::master_detail(
         "workflows-canonical-split",
-        "Resize the workflow list and the workflow",
+        cx.text("workflows.resize_list"),
         &st.splits.get("workflows-canonical-split"),
         app.body_box(cx, Pane::Workflows),
     );
@@ -22,10 +22,14 @@ pub(super) fn view_canonical(app: &App, cx: &Cx) -> El<App> {
         .map(|wf| {
             let id = wf.id.clone();
             let (run, _) = last_run_words(st, wf);
-            let steps = ui::count_label(wf.nodes.len(), "step", "steps");
+            let steps = cx.plural(
+                "workflows.count.steps",
+                wf.nodes.len() as f64,
+                &[("count", &wf.nodes.len())],
+            );
             ui::rail_row(format!("workflows-item-{}", wf.id), wf.name.as_str())
                 .wrap_name()
-                .detail(format!("{steps}, {}", run.to_lowercase()))
+                .detail(format!("{steps}, {}", cx.text(run).to_lowercase()))
                 .selected(selected.is_some_and(|s| s.id == wf.id))
                 .on_press(move |s: &mut App, _| {
                     s.workflows.selected_workflow_id = Some(id.clone());
@@ -37,25 +41,35 @@ pub(super) fn view_canonical(app: &App, cx: &Cx) -> El<App> {
             cx,
             "workflows-list-empty",
             ui::Art::NoResults,
-            "No workflows match",
-            Some("Clear the search or show all suites."),
+            cx.text("workflows.none_match"),
+            Some(cx.text("workflows.none_match_body")),
             Some(
-                ui::button(cx, "workflows-list-clear", "Show all", Kind::Quiet)
-                    .on_press(|s: &mut App, _| {
-                        s.workflows.query.clear();
-                        filter_suite(s, None);
-                    })
-                    .build(cx),
+                ui::button(
+                    cx,
+                    "workflows-list-clear",
+                    cx.text("workflows.show_all"),
+                    Kind::Quiet,
+                )
+                .on_press(|s: &mut App, _| {
+                    s.workflows.query.clear();
+                    filter_suite(s, None);
+                })
+                .build(cx),
             ),
         )
     } else {
-        ui::rail_list(cx, "workflows-list-pane", "Workflows", rows)
+        ui::rail_list(cx, "workflows-list-pane", cx.text("workflows.list"), rows)
     };
     let rail = col()
         .key("workflows-list")
         .w_full()
         .h_full()
-        .child(ui::rail_head(cx, "workflows-list-head", "Workflows", []))
+        .child(ui::rail_head(
+            cx,
+            "workflows-list-head",
+            cx.text("workflows.list"),
+            [],
+        ))
         .child(list);
 
     let detail = match selected {
@@ -63,8 +77,8 @@ pub(super) fn view_canonical(app: &App, cx: &Cx) -> El<App> {
         None => ui::empty_state(
             cx,
             "workflows-detail-empty",
-            "No workflow chosen",
-            Some("Choose a workflow to see its steps and run settings."),
+            cx.text("workflows.none_chosen"),
+            Some(cx.text("workflows.none_chosen_body")),
             None,
         ),
     };
@@ -138,27 +152,29 @@ fn view_workflow_detail(app: &App, cx: &Cx, width: f32, wf: &WorkflowSpec) -> El
             })
             .collect();
         let mut after = if next.is_empty() {
-            "Last step".to_string()
+            cx.text("workflows.step.last").to_string()
         } else {
-            format!("Then {}", next.join(", "))
+            cx.format("workflows.step.then", &[("list", &next.join(", "))])
         };
         if !node.skills.is_empty() {
-            after.push_str(&format!(". Skills: {}", node.skills.join(", ")));
+            after.push_str(". ");
+            after.push_str(&cx.format(
+                "workflows.step.skills",
+                &[("list", &node.skills.join(", "))],
+            ));
         }
         let mut facts = wrap_row()
             .w_full()
             .gap(tk.gap)
-            .child(ui::text::label(t, node_kind_label(node.kind)))
+            .child(ui::text::label(t, cx.text(node_kind_key(node.kind))))
             .child(
-                ui::text::label(t, risk_label(node.risk)).color(tone_ink(t, risk_tone(node.risk))),
+                ui::text::label(t, cx.text(risk_key(node.risk)))
+                    .color(tone_ink(t, risk_tone(node.risk))),
             );
         if let Some(s) = stage {
-            let tone = match s.status_label {
-                "Ready" => Tone::Success,
-                "Approval Required" => Tone::Warning,
-                _ => Tone::Danger,
-            };
-            facts = facts.child(ui::text::label(t, s.status_label).color(tone_ink(t, tone)));
+            facts = facts.child(
+                ui::text::label(t, cx.text(s.status.key())).color(tone_ink(t, s.status.tone())),
+            );
         }
         steps.push(
             row()
@@ -185,12 +201,12 @@ fn view_workflow_detail(app: &App, cx: &Cx, width: f32, wf: &WorkflowSpec) -> El
     }
 
     let lock = if wf.safety.passive_only_lock {
-        "On (NIST 800-82)"
+        cx.text("workflows.lock.on_nist")
     } else {
-        "Off"
+        cx.text("workflows.off")
     };
     let standards = if wf.standards.is_empty() {
-        "None".to_string()
+        cx.text("ui.none").to_string()
     } else {
         wf.standards.join(", ")
     };
@@ -204,33 +220,33 @@ fn view_workflow_detail(app: &App, cx: &Cx, width: f32, wf: &WorkflowSpec) -> El
         vec![
             value(
                 "workflows-set-suite",
-                "Suite",
+                cx.text("workflows.suite"),
                 ui::form::value(t, suite_short_name(wf.suite)),
             ),
             value(
                 "workflows-set-mode",
-                "Mode",
-                ui::form::value(t, mode_label(wf.mode)),
+                cx.text("workflows.mode"),
+                ui::form::value(t, cx.text(mode_key(wf.mode))),
             ),
             value(
                 "workflows-set-risk",
-                "Highest risk",
-                ui::form::value(t, risk_label(wf.safety.max_risk))
+                cx.text("workflows.highest_risk"),
+                ui::form::value(t, cx.text(risk_key(wf.safety.max_risk)))
                     .color(tone_ink(t, risk_tone(wf.safety.max_risk))),
             ),
             value(
                 "workflows-set-noise",
-                "Noise profile",
+                cx.text("workflows.noise"),
                 ui::form::value(t, wf.safety.noise_profile.clone()),
             ),
             value(
                 "workflows-set-budget",
-                "Token budget",
+                cx.text("workflows.token_budget"),
                 ui::text::body(t, wf.safety.token_budget.to_string()),
             ),
             value(
                 "workflows-set-lock",
-                "Passive lock",
+                cx.text("workflows.passive_lock"),
                 ui::form::value(t, lock),
             ),
             (
@@ -238,7 +254,7 @@ fn view_workflow_detail(app: &App, cx: &Cx, width: f32, wf: &WorkflowSpec) -> El
                 form::field(
                     cx,
                     "workflows-set-standards",
-                    "Standards",
+                    cx.text("workflows.standards"),
                     ui::text::body(t, standards),
                 ),
             ),
@@ -247,7 +263,7 @@ fn view_workflow_detail(app: &App, cx: &Cx, width: f32, wf: &WorkflowSpec) -> El
                 form::field(
                     cx,
                     "workflows-set-cli",
-                    "Command",
+                    cx.text("workflows.command"),
                     ui::code_view("workflows-cli", cli.as_str(), ui::text_version(&cli))
                         .max_height(80.0)
                         .build(cx)
@@ -259,15 +275,15 @@ fn view_workflow_detail(app: &App, cx: &Cx, width: f32, wf: &WorkflowSpec) -> El
 
     let last_run = match preview {
         Some(d) => {
-            let mut out = format!("{}\n", d.summary);
+            let mut out = format!("{}\n", d.summary());
             for s in &d.stages {
                 out.push_str(&format!(
                     "\n{:>2}  {:<18} {:<9} {}\n    {}",
                     s.order,
-                    s.status_label,
-                    risk_label(s.risk),
+                    cx.text(s.status.key()),
+                    cx.text(risk_key(s.risk)),
                     s.title,
-                    s.note
+                    s.status.note()
                 ));
             }
             let version = ui::text_version(&out);
@@ -275,7 +291,7 @@ fn view_workflow_detail(app: &App, cx: &Cx, width: f32, wf: &WorkflowSpec) -> El
                 .max_height(260.0)
                 .build(cx)
         }
-        None => ui::text::body(t, "A dry run shows each step's plan here.")
+        None => ui::text::body(t, cx.text("workflows.dry.empty"))
             .key("workflows-last-run-empty")
             .color(t.colors.text_muted),
     };
@@ -283,7 +299,7 @@ fn view_workflow_detail(app: &App, cx: &Cx, width: f32, wf: &WorkflowSpec) -> El
     let help = ui::info(
         cx,
         "workflows-settings-help",
-        "No step goes beyond the highest risk. Close this workspace in the app before running the command in a terminal.",
+        cx.text("workflows.settings_help"),
     );
     let content = col()
         .key("workflows-detail-pane")
@@ -292,18 +308,24 @@ fn view_workflow_detail(app: &App, cx: &Cx, width: f32, wf: &WorkflowSpec) -> El
         .pad_xy(tk.inset, tk.inset)
         .gap(tk.inset)
         .child(head)
-        .child(form::group(cx, "workflows-steps", "Steps", None, steps))
+        .child(form::group(
+            cx,
+            "workflows-steps",
+            cx.text("workflows.steps"),
+            None,
+            steps,
+        ))
         .child(form::group(
             cx,
             "workflows-settings",
-            "Run settings",
+            cx.text("workflows.run_settings"),
             Some(help),
             [settings],
         ))
         .child(form::group(
             cx,
             "workflows-last-run-section",
-            "Last run",
+            cx.text("workflows.last_run"),
             None,
             [last_run],
         ));

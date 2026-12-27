@@ -14,6 +14,7 @@ use domain::re::{
 use domain::static_re::{MAX_RE_PAGE_LIMIT, PagedReQuery, PagedReResult};
 use plugins::load_re_project;
 use policy::{WorkspaceRoot, read_picked_file};
+use weft::Cx;
 
 /// A function the navigator lists.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,13 +52,13 @@ pub(super) enum SymFilter {
 impl SymFilter {
     pub(super) const ALL: [SymFilter; 4] = [Self::All, Self::Imports, Self::Exports, Self::Defined];
 
-    pub(super) fn words(self) -> &'static str {
-        match self {
-            Self::All => "All",
-            Self::Imports => "Imports",
-            Self::Exports => "Exports",
-            Self::Defined => "Defined",
-        }
+    pub(super) fn words<'a>(self, cx: &'a Cx) -> &'a str {
+        cx.text(match self {
+            Self::All => "ui.all",
+            Self::Imports => "reverse.sym.imports",
+            Self::Exports => "reverse.sym.exports",
+            Self::Defined => "reverse.sym.defined_only",
+        })
     }
 
     fn takes(self, kind: SymKind) -> bool {
@@ -83,9 +84,9 @@ pub(super) enum StringEnc {
 impl StringEnc {
     pub(super) const ALL: [StringEnc; 3] = [Self::All, Self::Ascii, Self::Utf16];
 
-    pub(super) fn words(self) -> &'static str {
+    pub(super) fn words<'a>(self, cx: &'a Cx) -> &'a str {
         match self {
-            Self::All => "All",
+            Self::All => cx.text("ui.all"),
             Self::Ascii => "ASCII",
             Self::Utf16 => "UTF-16",
         }

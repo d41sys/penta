@@ -11,31 +11,35 @@ use crate::App;
 use domain::store::ORGANIZER_DEFAULT_COLLECTION_ID;
 use ui::{self, Kind, form, space};
 
-fn items(n: impl TryInto<usize>) -> String {
-    ui::count_label(n.try_into().unwrap_or(usize::MAX), "item", "items")
+/// What `key` says about `n` items of the collection `name`.
+fn about_items(cx: &Cx, key: &str, n: impl TryInto<usize>, name: &str) -> String {
+    let n = n.try_into().unwrap_or(usize::MAX);
+    cx.plural(key, n as f64, &[("n", &n), ("name", &name)])
 }
 
 /// New collection: its name and Create.
 pub(super) fn new_collection(o: &State, cx: &Cx) -> Vec<El<App>> {
-    ui::dialog("organizer-new-dialog", "New collection")
+    ui::dialog("organizer-new-dialog", cx.text("organizer.new_collection"))
         .field(form::field(
             cx,
             "organizer-new-collection-field",
-            "Name",
+            cx.text("ui.name"),
             ui::field(
                 cx,
                 "organizer-new-collection",
-                "New collection name",
+                cx.text("organizer.dialog.new_name"),
                 o.new_collection_name.clone(),
             )
-            .placeholder("IDOR triage")
+            .placeholder(cx.text("organizer.dialog.name_example"))
             .on_change(|app: &mut App, _, v| app.organizer.new_collection_name = v)
             .on_submit(|app: &mut App, _| create_collection(app))
             .build(cx)
             .w_full(),
         ))
         .focus("organizer-new-collection:input")
-        .primary("Create", |app: &mut App, _| create_collection(app))
+        .primary(cx.text("organizer.dialog.create"), |app: &mut App, _| {
+            create_collection(app)
+        })
         .primary_enabled(!o.new_collection_name.trim().is_empty())
         .on_dismiss(|app: &mut App, _| app.organizer.panel = None)
         .build(cx)
@@ -54,24 +58,24 @@ pub(super) fn collection(o: &State, cx: &Cx) -> Vec<El<App>> {
     };
 
     if let Some(action) = o.confirming {
-        let (title, words, label): (_, String, _) = match action {
+        let (title, words) = match action {
             ConfirmAction::Clear => (
-                "Clear collection",
-                format!(
-                    "This removes all {} from {}. They cannot be brought back.",
-                    items(cur.item_count),
-                    cur.name
+                cx.text("organizer.dialog.clear"),
+                about_items(
+                    cx,
+                    "organizer.dialog.clear_words",
+                    cur.item_count,
+                    &cur.name,
                 ),
-                "Clear collection",
             ),
             ConfirmAction::Delete => (
-                "Delete collection",
-                format!(
-                    "This deletes {}. Its {} move to Default.",
-                    cur.name,
-                    items(cur.item_count)
+                cx.text("organizer.dialog.delete"),
+                about_items(
+                    cx,
+                    "organizer.dialog.delete_words",
+                    cur.item_count,
+                    &cur.name,
                 ),
-                "Delete collection",
             ),
         };
         return ui::dialog("organizer-collection-dialog", title)
@@ -80,7 +84,7 @@ pub(super) fn collection(o: &State, cx: &Cx) -> Vec<El<App>> {
                     .key("organizer-confirm-words")
                     .wrap(true),
             )
-            .primary(label, move |app: &mut App, _| match action {
+            .primary(title, move |app: &mut App, _| match action {
                 ConfirmAction::Clear => clear_collection(app),
                 ConfirmAction::Delete => delete_collection(app),
             })
@@ -91,10 +95,15 @@ pub(super) fn collection(o: &State, cx: &Cx) -> Vec<El<App>> {
 
     let draft = o.renaming.clone().unwrap_or_else(|| cur.name.clone());
     let mut danger = vec![
-        ui::button(cx, "organizer-clear-col", "Clear collection…", Kind::Danger)
-            .disabled(cur.item_count == 0)
-            .on_press(|app: &mut App, _| app.organizer.confirming = Some(ConfirmAction::Clear))
-            .build(cx),
+        ui::button(
+            cx,
+            "organizer-clear-col",
+            cx.text("organizer.dialog.clear_more"),
+            Kind::Danger,
+        )
+        .disabled(cur.item_count == 0)
+        .on_press(|app: &mut App, _| app.organizer.confirming = Some(ConfirmAction::Clear))
+        .build(cx),
     ];
     let deletable = o.collection_id != ORGANIZER_DEFAULT_COLLECTION_ID;
     if deletable {
@@ -102,7 +111,7 @@ pub(super) fn collection(o: &State, cx: &Cx) -> Vec<El<App>> {
             ui::button(
                 cx,
                 "organizer-delete-col",
-                "Delete collection…",
+                cx.text("organizer.dialog.delete_more"),
                 Kind::Danger,
             )
             .on_press(|app: &mut App, _| {
@@ -111,11 +120,11 @@ pub(super) fn collection(o: &State, cx: &Cx) -> Vec<El<App>> {
             .build(cx),
         );
     }
-    let words = if deletable {
-        "Clearing removes the items. Deleting moves them to Default."
+    let words = cx.text(if deletable {
+        "organizer.dialog.apart"
     } else {
-        "Clearing removes the items. Default cannot be deleted."
-    };
+        "organizer.dialog.apart_default"
+    });
     let apart = weft::col()
         .key("organizer-danger")
         .w_full()
@@ -127,29 +136,34 @@ pub(super) fn collection(o: &State, cx: &Cx) -> Vec<El<App>> {
                 .wrap(true),
         )
         .child(ui::controls(cx, danger));
-    ui::dialog("organizer-collection-dialog", "Collection")
-        .field(form::field(
+    ui::dialog(
+        "organizer-collection-dialog",
+        cx.text("organizer.collection"),
+    )
+    .field(form::field(
+        cx,
+        "organizer-rename-field",
+        cx.text("ui.name"),
+        ui::field(
             cx,
-            "organizer-rename-field",
-            "Name",
-            ui::field(
-                cx,
-                "organizer-rename-input",
-                "Collection name",
-                draft.clone(),
-            )
-            .placeholder("Name")
-            .on_change(|app: &mut App, _, v| app.organizer.renaming = Some(v))
-            .on_submit(|app: &mut App, _| save_rename(app))
-            .build(cx)
-            .w_full(),
-        ))
-        .field(apart)
-        .focus("organizer-rename-input:input")
-        .primary("Rename", |app: &mut App, _| save_rename(app))
-        .primary_enabled(!draft.trim().is_empty() && draft.trim() != cur.name)
-        .on_dismiss(close)
+            "organizer-rename-input",
+            cx.text("organizer.dialog.name"),
+            draft.clone(),
+        )
+        .placeholder(cx.text("ui.name"))
+        .on_change(|app: &mut App, _, v| app.organizer.renaming = Some(v))
+        .on_submit(|app: &mut App, _| save_rename(app))
         .build(cx)
+        .w_full(),
+    ))
+    .field(apart)
+    .focus("organizer-rename-input:input")
+    .primary(cx.text("organizer.dialog.rename"), |app: &mut App, _| {
+        save_rename(app)
+    })
+    .primary_enabled(!draft.trim().is_empty() && draft.trim() != cur.name)
+    .on_dismiss(close)
+    .build(cx)
 }
 
 /// The dialog of the open panel, if it is one.

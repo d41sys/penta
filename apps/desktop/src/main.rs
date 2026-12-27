@@ -437,10 +437,7 @@ impl App {
     /// nothing.
     pub(crate) fn tool_host(&mut self) -> Option<Arc<Host>> {
         if self.host.is_none() {
-            self.toast(
-                Tone::Warning,
-                "No workspace is open. Open one from the workspace menu.",
-            );
+            self.toast(Tone::Warning, self.text("shell.main.no_workspace"));
         }
         self.host.clone()
     }
@@ -457,7 +454,7 @@ impl App {
             self.spawn(host.stop_proxy(), |app, _, ()| {
                 app.proxy_busy = false;
                 app.proxy_addr = None;
-                app.toast(Tone::Neutral, "Proxy stopped.");
+                app.toast(Tone::Neutral, app.text("shell.main.proxy_stopped"));
                 intercept::refresh(app);
                 websockets::refresh_proxy(app);
             });
@@ -466,12 +463,18 @@ impl App {
                 app.proxy_busy = false;
                 match result {
                     Ok(addr) => {
-                        app.toast(Tone::Success, format!("Proxy listening on {addr}."));
+                        app.toast(
+                            Tone::Success,
+                            app.format("shell.main.proxy_listening", &[("addr", &addr)]),
+                        );
                         app.proxy_addr = Some(addr);
                         intercept::refresh(app);
                         websockets::refresh_proxy(app);
                     }
-                    Err(e) => app.toast(Tone::Danger, format!("Proxy did not start: {e}")),
+                    Err(e) => app.toast(
+                        Tone::Danger,
+                        app.format("shell.main.proxy_failed", &[("e", &e)]),
+                    ),
                 }
             });
         }
@@ -519,10 +522,13 @@ impl App {
             Err(err) => {
                 self.shell.workspace_gate_error = Some(shell::GateError {
                     field: shell::GateField::Open,
-                    message: format!("Could not open workspace: {err}"),
+                    message: self.format("shell.main.open_failed", &[("err", &err)]),
                 });
                 if !self.shell.workspace_gate_open {
-                    self.toast(Tone::Danger, format!("Could not open workspace: {err}"));
+                    self.toast(
+                        Tone::Danger,
+                        self.format("shell.main.open_failed", &[("err", &err)]),
+                    );
                 }
                 return;
             }
@@ -542,9 +548,9 @@ impl App {
         if !abandoned.is_empty() {
             self.toast(
                 Tone::Warning,
-                format!(
-                    "Still stopping, left behind: {}. Leftover containers are removed when Penta next starts.",
-                    abandoned.join(", ")
+                self.format(
+                    "shell.main.left_behind",
+                    &[("names", &abandoned.join(", "))],
                 ),
             );
         }
@@ -603,13 +609,19 @@ impl App {
             let rest_host = Arc::clone(&new_host);
             self.spawn(rest_host.resume_rest_api(), |app, _, res| {
                 if let Err(err) = res {
-                    app.toast(Tone::Warning, format!("REST API did not resume: {err}"));
+                    app.toast(
+                        Tone::Warning,
+                        app.format("shell.main.rest_not_resumed", &[("err", &err)]),
+                    );
                 }
             });
         }
 
         self.enter_workspace_tabs(act);
-        self.toast(Tone::Success, format!("Switched workspace to {new_name}."));
+        self.toast(
+            Tone::Success,
+            self.format("shell.main.switched", &[("name", &new_name)]),
+        );
         authz::announce_live(self);
         panes::settings::trust::announce(self);
     }
@@ -795,15 +807,20 @@ fn frame_stats_hud(app: &App, cx: &Cx) -> Option<El<App>> {
     let tk = ui::Tokens::of(t);
     let (w, _) = cx.size();
     let snap = app.shell.perf_monitor.summary();
-    let label = format!(
-        "{:.0} fps · avg {:.1} ms · p95 {:.1} ms · {} frames",
-        snap.current_fps, snap.avg_frame_ms, snap.p95_frame_ms, snap.frame_count
+    let label = cx.format(
+        "shell.main.frame_stats",
+        &[
+            ("fps", &format!("{:.0}", snap.current_fps)),
+            ("avg", &format!("{:.1}", snap.avg_frame_ms)),
+            ("p95", &format!("{:.1}", snap.p95_frame_ms)),
+            ("frames", &snap.frame_count),
+        ],
     );
     Some(
         weft::overlay()
             .key("shell-frame-hud")
             .role(Role::Status)
-            .label("Frame rendering stats")
+            .label(cx.text("shell.main.frame_stats_name"))
             .no_focus()
             .press_through(true)
             .anchor_rect(weft::Rect::new(
@@ -960,7 +977,7 @@ fn toast_stack(app: &App, cx: &Cx) -> Option<El<App>> {
                     ui::pill_close_button(
                         cx,
                         &format!("{key}:close"),
-                        "Close notification",
+                        cx.text("shell.main.close_notification"),
                         close,
                         shell::icons::close(),
                     )
@@ -982,7 +999,7 @@ fn toast_stack(app: &App, cx: &Cx) -> Option<El<App>> {
         weft::overlay()
             .key("shell-toasts")
             .role(Role::Group)
-            .label("Notifications")
+            .label(cx.text("shell.main.notifications"))
             .live(Live::Polite)
             .no_focus()
             .press_through(true)
@@ -1083,7 +1100,7 @@ fn setup(rt: &mut Runtime<App>, headless: bool) {
                 Ok(server) => app.stop_server = Some(server),
                 Err(e) => app.toast(
                     Tone::Warning,
-                    format!("`penta stop` cannot reach this window: {e}"),
+                    app.format("shell.main.stop_unreachable", &[("e", &e)]),
                 ),
             },
         );
@@ -1111,7 +1128,8 @@ fn setup(rt: &mut Runtime<App>, headless: bool) {
                 .flatten();
                 let Some(mins) = mins else { return };
                 let period = std::time::Duration::from_secs(u64::from(mins) * 60);
-                let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+                let mut tick =
+                    tokio::time::interval_at(tokio::time::Instant::now() + period, period);
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
                     tick.tick().await;
@@ -1124,7 +1142,10 @@ fn setup(rt: &mut Runtime<App>, headless: bool) {
                         if errs > 0 {
                             app.toast(
                                 Tone::Warning,
-                                format!("Diagnostic heartbeat: {errs} error(s), {warns} warning(s) logged."),
+                                app.format(
+                                    "shell.main.heartbeat",
+                                    &[("errs", &errs), ("warns", &warns)],
+                                ),
                             );
                         } else {
                             act.view_unchanged();
@@ -1139,7 +1160,10 @@ fn setup(rt: &mut Runtime<App>, headless: bool) {
                 if let Err(err) = resume.await {
                     ui_rest.send(move |app: &mut App, _| {
                         if app.workspace_epoch == epoch {
-                            app.toast(Tone::Warning, format!("REST API did not resume: {err}"));
+                            app.toast(
+                                Tone::Warning,
+                                app.format("shell.main.rest_not_resumed", &[("err", &err)]),
+                            );
                         }
                     });
                 }

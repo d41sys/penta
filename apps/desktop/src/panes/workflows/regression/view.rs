@@ -2,7 +2,7 @@
 //! expected and actual beside it.
 
 use weft::kit::Tone;
-use weft::{Align, Builtin, Cursor, Cx, El, col, row, wrap_row};
+use weft::{Align, Builtin, Cursor, Cx, El, Strings, col, row, wrap_row};
 
 use super::{
     BudgetDraft, Run, RunKind, SUITE_NAME, Summary, case_notes, choose_case, choose_run,
@@ -15,14 +15,23 @@ use ui::{self, FadeScroll, Kind, Tokens, form, grid, space};
 /// Under this width the case's expected and actual stack: side by side each gets too little.
 const SIDE_BY_SIDE_MIN_W: f32 = 480.0;
 
-const CASES: [grid::Col<'static>; 3] = [
-    grid::Col::fill("Case", 160.0),
-    grid::Col::text("Result", 72.0),
-    grid::Col::num("Time", 72.0).drops(1),
-];
+fn case_cols(words: &Strings) -> [grid::Col<'_>; 3] {
+    [
+        grid::Col::fill(words.get("workflows.bench.case"), 160.0),
+        grid::Col::text(words.get("workflows.bench.result"), 72.0),
+        grid::Col::num(words.get("ui.time"), 72.0).drops(1),
+    ]
+}
 
 fn result_words(run: &Run) -> String {
-    format!("{} of {} passed", run.passed(), run.cases.len())
+    crate::i18n::format(
+        "workflows.bench.passed_of",
+        &[("passed", &run.passed()), ("all", &run.cases.len())],
+    )
+}
+
+fn case_count(n: usize) -> String {
+    crate::i18n::plural("workflows.count.cases", n as f64, &[("count", &n)])
 }
 
 /// Whether there is nothing but the way to make a first run.
@@ -42,7 +51,7 @@ pub(in crate::panes::workflows) fn header_tools(
     let budgets = |tools: ui::HeaderTools<App>| {
         tools.tool(
             "workflows-bench-budgets",
-            "Budgets",
+            &app.text("workflows.bench.budgets"),
             Builtin::Sliders,
             loading,
             |s: &mut App, _| open_budgets(s),
@@ -52,30 +61,36 @@ pub(in crate::panes::workflows) fn header_tools(
         return budgets(tools);
     }
     let status = match (&st.running, st.runs.last()) {
-        _ if loading => "Loading earlier runs…".to_string(),
-        (Some(r), _) => format!("Running {}…", ui::count_label(r.total, "case", "cases")),
-        (None, Some(last)) => format!("Last run {}", result_words(last)),
-        (None, None) => "No run yet".to_string(),
+        _ if loading => app.text("workflows.bench.loading"),
+        (Some(r), _) => app.format(
+            "workflows.bench.running",
+            &[("cases", &case_count(r.total))],
+        ),
+        (None, Some(last)) => app.format(
+            "workflows.bench.last_run",
+            &[("result", &result_words(last))],
+        ),
+        (None, None) => app.text("workflows.bench.no_run"),
     };
     let tools = tools
         .count(status)
         .tool(
             "workflows-bench-rerun",
-            "Re-run failed",
+            &app.text("workflows.bench.rerun"),
             Builtin::RotateCcw,
             !st.can_rerun_failed(),
             |s: &mut App, _| start(s, RunKind::Failed),
         )
         .tool(
             "workflows-bench-stop",
-            "Stop",
+            &app.text("ui.stop"),
             Builtin::Stop,
             !busy,
             |s: &mut App, _| stop(s),
         );
     budgets(tools).primary(
         "workflows-bench-run",
-        "Run",
+        &app.text("ui.run"),
         Some(Builtin::Play),
         busy || loading,
         |s: &mut App, _| start(s, RunKind::All),
@@ -85,24 +100,33 @@ pub(in crate::panes::workflows) fn header_tools(
 pub(in crate::panes::workflows) fn view(app: &App, cx: &Cx) -> El<App> {
     let st = &app.workflows.regression;
     let body = if st.loading {
-        ui::loading_state(cx, "workflows-bench-loading", "Loading earlier runs…")
+        ui::loading_state(
+            cx,
+            "workflows-bench-loading",
+            cx.text("workflows.bench.loading"),
+        )
     } else if untouched(st) {
         ui::empty_state(
             cx,
             "workflows-bench-history-empty",
-            "No runs yet",
-            Some("Run the suite to record its first result here."),
+            cx.text("workflows.bench.no_runs"),
+            Some(cx.text("workflows.bench.no_runs_body")),
             Some(
-                ui::button(cx, "workflows-bench-start", "Run", Kind::Primary)
-                    .icon(Builtin::Play)
-                    .on_press(|s: &mut App, _| start(s, RunKind::All))
-                    .build(cx),
+                ui::button(
+                    cx,
+                    "workflows-bench-start",
+                    cx.text("ui.run"),
+                    Kind::Primary,
+                )
+                .icon(Builtin::Play)
+                .on_press(|s: &mut App, _| start(s, RunKind::All))
+                .build(cx),
             ),
         )
     } else {
         let split = ui::master_detail(
             "workflows-bench-split",
-            "Resize the run list and the run",
+            cx.text("workflows.bench.resize"),
             &app.workflows.splits.get("workflows-bench-split"),
             app.body_box(cx, Pane::Workflows),
         );
@@ -141,7 +165,7 @@ fn history(app: &App, cx: &Cx) -> El<App> {
             let row = ui::rail_row(format!("workflows-bench-run-{id}"), at)
                 .detail(format!(
                     "{}, {}, {} ms",
-                    run.kind.label(),
+                    cx.text(run.kind.key()),
                     result_words(run),
                     run.duration_ms
                 ))
@@ -149,7 +173,9 @@ fn history(app: &App, cx: &Cx) -> El<App> {
                 .on_press(move |s: &mut App, _| choose_run(s, id));
             if run.failed() > 0 {
                 let t = cx.theme();
-                row.trail(ui::text::label(t, "Failed").color(t.colors.danger))
+                row.trail(
+                    ui::text::label(t, cx.text("workflows.bench.failed")).color(t.colors.danger),
+                )
             } else {
                 row
             }
@@ -157,7 +183,7 @@ fn history(app: &App, cx: &Cx) -> El<App> {
         .collect();
     let title = format!(
         "{SUITE_NAME}, {}",
-        ui::count_label(workflow::REGRESSION_CHECK_IDS.len(), "case", "cases")
+        case_count(workflow::REGRESSION_CHECK_IDS.len())
     );
     col()
         .key("workflows-bench-history")
@@ -172,7 +198,7 @@ fn history(app: &App, cx: &Cx) -> El<App> {
         .child(ui::rail_list(
             cx,
             "workflows-bench-history-table",
-            "Runs",
+            cx.text("workflows.bench.runs"),
             rows,
         ))
 }
@@ -184,7 +210,10 @@ fn run_detail(app: &App, cx: &Cx, size: (f32, f32)) -> El<App> {
         return ui::loading_state(
             cx,
             "workflows-bench-running",
-            &format!("Running {}…", ui::count_label(r.total, "case", "cases")),
+            &cx.format(
+                "workflows.bench.running",
+                &[("cases", &case_count(r.total))],
+            ),
         );
     }
     if let Some(err) = &st.error {
@@ -196,14 +225,14 @@ fn run_detail(app: &App, cx: &Cx, size: (f32, f32)) -> El<App> {
         return ui::empty_state(
             cx,
             "workflows-bench-cases-empty",
-            "No run chosen",
-            Some("Choose a run to see its cases."),
+            cx.text("workflows.bench.no_run_chosen"),
+            Some(cx.text("workflows.bench.no_run_chosen_body")),
             None,
         );
     };
     ui::split(
         "workflows-bench-right-split",
-        "Drag to resize",
+        cx.text("workflows.drag_resize"),
         &app.workflows.splits.get("workflows-bench-right-split"),
         size,
     )
@@ -224,16 +253,17 @@ fn cases_part(app: &App, cx: &Cx, run: &Run, width: f32) -> El<App> {
     let st = &app.workflows.regression;
     let part = ui::part("workflows-bench-cases");
 
-    let table = grid::Table::new(&ink, &CASES).fit(width);
+    let cols = case_cols(cx.strings());
+    let table = grid::Table::new(&ink, &cols).fit(width);
     let rows = run
         .cases
         .iter()
         .map(|case| {
             let id = case.id.clone();
             let (tag, tone) = if case.passed {
-                ("Pass", Tone::Success)
+                (cx.text("workflows.bench.pass"), Tone::Success)
             } else {
-                ("Fail", Tone::Danger)
+                (cx.text("workflows.bench.fail"), Tone::Danger)
             };
             table
                 .row(
@@ -251,13 +281,16 @@ fn cases_part(app: &App, cx: &Cx, run: &Run, width: f32) -> El<App> {
         })
         .collect();
     let count = result_words(run);
-    let status = run
-        .stopped
-        .then(|| ("Stopped early".to_string(), Tone::Warning));
+    let status = run.stopped.then(|| {
+        (
+            cx.text("workflows.bench.stopped_early").to_string(),
+            Tone::Warning,
+        )
+    });
     part.bar(ui::part::title_strip(
         t,
         "workflows-bench-cases-strip",
-        Some("Cases"),
+        Some(cx.text("workflows.bench.cases")),
         Some(&count),
         status,
         Vec::<El<App>>::new(),
@@ -280,17 +313,23 @@ fn summary_row(cx: &Cx, run: &Run) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let sum = Summary::of(run);
-    let yes_no = |b: bool| if b { "Yes" } else { "No" };
+    let yes_no = |b: bool| {
+        cx.text(if b {
+            "workflows.bench.yes"
+        } else {
+            "workflows.bench.no"
+        })
+    };
     let mut figures = vec![
         (
             "det",
-            "Deterministic",
+            cx.text("workflows.mode.deterministic"),
             yes_no(sum.deterministic).to_string(),
             sum.deterministic,
         ),
         (
             "budget",
-            "Within budgets",
+            cx.text("workflows.bench.within"),
             yes_no(sum.within_budget).to_string(),
             sum.within_budget,
         ),
@@ -300,7 +339,7 @@ fn summary_row(cx: &Cx, run: &Run) -> El<App> {
     }
     figures.push((
         "time",
-        "Total time",
+        cx.text("workflows.bench.total_time"),
         format!("{} ms", sum.duration_ms),
         true,
     ));
@@ -337,23 +376,23 @@ fn case_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let st = &app.workflows.regression;
-    let part = ui::part("workflows-bench-detail").title("Case");
+    let part = ui::part("workflows-bench-detail").title(cx.text("workflows.bench.case"));
     let Some((run, case)) = st.chosen_check() else {
         return part
             .body([ui::empty_state(
                 cx,
                 "workflows-bench-detail-empty",
-                "No case chosen",
-                Some("Choose a case to see what it expected beside what it got."),
+                cx.text("workflows.bench.no_case"),
+                Some(cx.text("workflows.bench.no_case_body")),
                 None,
             )])
             .build(t);
     };
 
     let (tag, tone) = if case.passed {
-        ("Pass", Tone::Success)
+        (cx.text("workflows.bench.pass"), Tone::Success)
     } else {
-        ("Fail", Tone::Danger)
+        (cx.text("workflows.bench.fail"), Tone::Danger)
     };
     let mut head = col()
         .key("workflows-bench-detail-head")
@@ -395,13 +434,24 @@ fn case_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let (expected, actual) = expected_actual(case, &run.budget);
     let missed = missed_measures(&expected, &actual);
     let words = if missed.is_empty() {
-        "It held to everything it expected.".to_string()
+        cx.text("workflows.bench.held").to_string()
     } else {
+        // The measure's name as `expected_actual` wrote its line, from the same key.
+        let context = cx.text("workflows.line.context_name");
         let named: Vec<&str> = missed
             .iter()
-            .map(|m| if m == "context" { "context size" } else { m })
+            .map(|m| {
+                if m == context {
+                    cx.text("workflows.bench.context_size")
+                } else {
+                    m
+                }
+            })
             .collect();
-        format!("Failed: {}.", named.join(", "))
+        cx.format(
+            "workflows.bench.failed_list",
+            &[("list", &named.join(", "))],
+        )
     };
     let ink = if missed.is_empty() {
         t.colors.text_muted
@@ -447,10 +497,15 @@ fn case_part(app: &App, cx: &Cx, width: f32) -> El<App> {
         }
         lines
     };
-    let want = block("workflows-bench-expected", "Expected", &expected, None);
+    let want = block(
+        "workflows-bench-expected",
+        cx.text("workflows.bench.expected"),
+        &expected,
+        None,
+    );
     let got = block(
         "workflows-bench-actual",
-        "Actual",
+        cx.text("workflows.bench.actual"),
         &actual,
         Some(expected.as_str()),
     );
@@ -499,27 +554,30 @@ fn budgets_dialog(cx: &Cx, draft: &BudgetDraft) -> Vec<El<App>> {
         )
     };
     let parsed = draft.parse();
-    let mut dialog = ui::dialog("workflows-bench-budgets-dialog", "Run budgets")
-        .field(field(
-            "workflows-bench-budget-latency",
-            "Latency cap (ms)",
-            &draft.latency,
-            |d, v| d.latency = v,
-        ))
-        .field(field(
-            "workflows-bench-budget-context",
-            "Context cap (bytes)",
-            &draft.context,
-            |d, v| d.context = v,
-        ))
-        .field(field(
-            "workflows-bench-budget-f1",
-            "Minimum F1",
-            &draft.f1,
-            |d, v| d.f1 = v,
-        ))
-        .focus("workflows-bench-budget-latency:input")
-        .on_dismiss(|s: &mut App, _| s.workflows.regression.dialog = None);
+    let mut dialog = ui::dialog(
+        "workflows-bench-budgets-dialog",
+        cx.text("workflows.bench.run_budgets"),
+    )
+    .field(field(
+        "workflows-bench-budget-latency",
+        cx.text("workflows.bench.latency_cap"),
+        &draft.latency,
+        |d, v| d.latency = v,
+    ))
+    .field(field(
+        "workflows-bench-budget-context",
+        cx.text("workflows.bench.context_cap"),
+        &draft.context,
+        |d, v| d.context = v,
+    ))
+    .field(field(
+        "workflows-bench-budget-f1",
+        cx.text("workflows.bench.min_f1"),
+        &draft.f1,
+        |d, v| d.f1 = v,
+    ))
+    .focus("workflows-bench-budget-latency:input")
+    .on_dismiss(|s: &mut App, _| s.workflows.regression.dialog = None);
     if let Err(e) = &parsed {
         dialog = dialog.field(ui::form::error(
             cx.theme(),
@@ -528,7 +586,7 @@ fn budgets_dialog(cx: &Cx, draft: &BudgetDraft) -> Vec<El<App>> {
         ));
     }
     dialog
-        .primary("Save", |s: &mut App, _| save_budgets(s))
+        .primary(cx.text("ui.save"), |s: &mut App, _| save_budgets(s))
         .primary_enabled(parsed.is_ok())
         .build(cx)
 }

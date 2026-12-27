@@ -9,11 +9,12 @@ use proxy::decoder_crypto::{
 use proxy::{DecoderStep, JwtInspectionResult, inspect_jwt, run_decoder_pipeline};
 use serde_json::{Map, Value};
 use weft::kit::Tone;
-use weft::{Align, Builtin, Cx, El, Family, col, rich, row, span};
+use weft::{Align, Builtin, Cx, El, Family, Strings, col, rich, row, span};
 
 use super::{Open, forge, muted_label, opener, verdict};
 use crate::App;
 use crate::panes::Pane;
+use crate::panes::findings::words::severity_key;
 use ui::{self, FadeScroll, Kind, Size, Tokens, color, form, space};
 
 /// A single-line field at the end of a form row.
@@ -31,8 +32,8 @@ pub(super) struct Workbench {
     /// The header and the claims as JSON text, as the token carries them or as last edited.
     header: String,
     payload: String,
-    header_error: Option<String>,
-    payload_error: Option<String>,
+    header_error: Option<JsonError>,
+    payload_error: Option<JsonError>,
     json_split: ui::SplitState,
     keys: Keys,
     /// The key signing and verifying use: one of `keys`, else `pasted_key`.
@@ -94,21 +95,114 @@ impl Keys {
 /// What each attack helper built from the token, until the token changes.
 #[derive(Default)]
 struct Helpers {
-    none: Option<Result<Built, String>>,
-    confusion: Option<Result<Built, String>>,
-    resign: Option<Result<Built, String>>,
+    none: Option<Result<Built, BuildError>>,
+    confusion: Option<Result<Built, BuildError>>,
+    resign: Option<Result<Built, BuildError>>,
 }
 
 /// A token an attack helper built, and what was checked about it.
+#[derive(Debug)]
 struct Built {
     token: String,
-    note: String,
+    note: Note,
 }
 
-#[derive(Clone, Copy)]
-enum Side {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Side {
     Header,
     Payload,
+}
+
+/// Why text cannot be the header or the claims.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum JsonError {
+    NotObject(Side),
+    Invalid(Side, String),
+}
+
+impl JsonError {
+    fn say(&self, words: &Strings) -> String {
+        match self {
+            Self::NotObject(side) => words
+                .get(match side {
+                    Side::Header => "decoder.jwt.header_not_object",
+                    Side::Payload => "decoder.jwt.claims_not_object",
+                })
+                .to_string(),
+            Self::Invalid(side, error) => words.format(
+                match side {
+                    Side::Header => "decoder.jwt.header_invalid",
+                    Side::Payload => "decoder.jwt.claims_invalid",
+                },
+                &[("error", error)],
+            ),
+        }
+    }
+}
+
+/// Why a helper built no token: the editors' JSON, or the signer's own words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum BuildError {
+    Json(JsonError),
+    Signer(String),
+}
+
+impl From<JsonError> for BuildError {
+    fn from(why: JsonError) -> Self {
+        Self::Json(why)
+    }
+}
+
+impl BuildError {
+    fn say(&self, words: &Strings) -> String {
+        match self {
+            Self::Json(why) => why.say(words),
+            Self::Signer(why) => why.clone(),
+        }
+    }
+}
+
+/// What was checked about a built token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Note {
+    Unsigned,
+    Checked {
+        valid: bool,
+        algorithm: String,
+        against: Against,
+    },
+    Unchecked(String),
+}
+
+/// The key a built token was checked against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Against {
+    KeyAbove,
+    ThisSecret,
+}
+
+impl Note {
+    fn say(&self, words: &Strings) -> String {
+        match self {
+            Self::Unsigned => words.get("decoder.jwt.note.unsigned").to_string(),
+            Self::Checked {
+                valid,
+                algorithm,
+                against,
+            } => words.format(
+                match (valid, against) {
+                    (true, Against::KeyAbove) => "decoder.jwt.note.verifies_key",
+                    (true, Against::ThisSecret) => "decoder.jwt.note.verifies_secret",
+                    (false, Against::KeyAbove) => "decoder.jwt.note.fails_key",
+                    (false, Against::ThisSecret) => "decoder.jwt.note.fails_secret",
+                },
+                &[("alg", algorithm)],
+            ),
+            Self::Unchecked(error) => {
+                words.format("decoder.jwt.note.unchecked", &[("error", error)])
+            }
+        }
+    }
 }
 
 impl Workbench {
@@ -156,8 +250,8 @@ impl Workbench {
             Side::Header => self.header = text,
             Side::Payload => self.payload = text,
         }
-        self.header_error = object_error(&self.header, "header");
-        self.payload_error = object_error(&self.payload, "claims");
+        self.header_error = object_error(&self.header, Side::Header);
+        self.payload_error = object_error(&self.payload, Side::Payload);
         self.sign_error = None;
         if self.ready() {
             self.input = reassemble(&self.input, &self.header, &self.payload);
@@ -212,7 +306,7 @@ impl Workbench {
         let (header, payload) = self.wire();
         self.helpers.none = Some(alg_none_token(&header, &payload).map(|token| Built {
             token,
-            note: "The header says alg none and the signature is empty.".to_string(),
+            note: Note::Unsigned,
         }));
     }
 
@@ -224,7 +318,7 @@ impl Workbench {
         }
         let (header, payload) = self.wire();
         let built = key_confusion_token(&header, &payload, key).map(|token| {
-            let note = verified_note(&token, key, "the key above");
+            let note = verified_note(&token, key, Against::KeyAbove);
             Built { token, note }
         });
         self.helpers.confusion = Some(built);
@@ -234,19 +328,22 @@ impl Workbench {
         let secret = &self.resign_secret;
         let (header, payload) = self.wire();
         let built = resign_token(&header, &payload, secret).map(|token| {
-            let note = verified_note(&token, secret, "this secret");
+            let note = verified_note(&token, secret, Against::ThisSecret);
             Built { token, note }
         });
         self.helpers.resign = Some(built);
     }
 }
 
-/// What a built token checks out as against `key`, said plainly.
-fn verified_note(token: &str, key: &str, what: &str) -> String {
+/// What a built token checks out as against `key`.
+fn verified_note(token: &str, key: &str, against: Against) -> Note {
     match jwt_verify(token, key) {
-        Ok(v) if v.valid => format!("Verifies as {} with {what}.", v.algorithm),
-        Ok(v) => format!("Does not verify as {} with {what}.", v.algorithm),
-        Err(e) => format!("Could not be verified: {e}."),
+        Ok(v) => Note::Checked {
+            valid: v.valid,
+            algorithm: v.algorithm.to_string(),
+            against,
+        },
+        Err(e) => Note::Unchecked(e),
     }
 }
 
@@ -401,26 +498,26 @@ fn reassemble(token: &str, header: &str, payload: &str) -> String {
     format!("{}.{}.{s}", segment(h, header), segment(p, payload))
 }
 
-fn parse_object(text: &str, what: &str) -> Result<Map<String, Value>, String> {
+fn parse_object(text: &str, side: Side) -> Result<Map<String, Value>, JsonError> {
     match serde_json::from_str::<Value>(text) {
         Ok(Value::Object(map)) => Ok(map),
-        Ok(_) => Err(format!("The {what} must be a JSON object.")),
-        Err(e) => Err(format!("The {what} is not valid JSON: {e}.")),
+        Ok(_) => Err(JsonError::NotObject(side)),
+        Err(e) => Err(JsonError::Invalid(side, e.to_string())),
     }
 }
 
 /// Why `text` cannot be the header or the claims, none while it is empty (nothing typed yet).
-fn object_error(text: &str, what: &str) -> Option<String> {
+fn object_error(text: &str, side: Side) -> Option<JsonError> {
     if text.trim().is_empty() {
         return None;
     }
-    parse_object(text, what).err()
+    parse_object(text, side).err()
 }
 
 /// The token with the header's `alg` set to `none` and no signature.
-pub(super) fn alg_none_token(header: &str, payload: &str) -> Result<String, String> {
-    let mut header = parse_object(header, "header")?;
-    parse_object(payload, "claims")?;
+pub(super) fn alg_none_token(header: &str, payload: &str) -> Result<String, BuildError> {
+    let mut header = parse_object(header, Side::Header)?;
+    parse_object(payload, Side::Payload)?;
     header.insert("alg".into(), Value::String("none".into()));
     Ok(assemble(&Value::Object(header).to_string(), payload, ""))
 }
@@ -431,16 +528,20 @@ pub(super) fn key_confusion_token(
     header: &str,
     payload: &str,
     public_key: &str,
-) -> Result<String, String> {
-    let mut header = parse_object(header, "header")?;
+) -> Result<String, BuildError> {
+    let mut header = parse_object(header, Side::Header)?;
     header.insert("alg".into(), Value::String("HS256".into()));
-    jwt_sign(&Value::Object(header).to_string(), payload, public_key)
+    jwt_sign(&Value::Object(header).to_string(), payload, public_key).map_err(BuildError::Signer)
 }
 
 /// The token signed again with `secret`: HS384 and HS512 are kept, any other algorithm becomes
 /// HS256.
-pub(super) fn resign_token(header: &str, payload: &str, secret: &str) -> Result<String, String> {
-    let mut header = parse_object(header, "header")?;
+pub(super) fn resign_token(
+    header: &str,
+    payload: &str,
+    secret: &str,
+) -> Result<String, BuildError> {
+    let mut header = parse_object(header, Side::Header)?;
     // The signer knows the names in capitals only, so a header's `hs512` is signed as HS512.
     let alg = match header.get("alg").and_then(Value::as_str) {
         Some(a) if a.eq_ignore_ascii_case("HS384") => "HS384",
@@ -448,7 +549,7 @@ pub(super) fn resign_token(header: &str, payload: &str, secret: &str) -> Result<
         _ => "HS256",
     };
     header.insert("alg".into(), Value::String(alg.into()));
-    jwt_sign(&Value::Object(header).to_string(), payload, secret)
+    jwt_sign(&Value::Object(header).to_string(), payload, secret).map_err(BuildError::Signer)
 }
 
 // ---- Keys ---------------------------------------------------------------------------------
@@ -613,12 +714,16 @@ fn token_part(w: &Workbench, width: f32, cx: &Cx) -> El<App> {
         .gap(space::SM)
         .child(
             // As tall as the token, so no empty room parts it from its coloured copy.
-            ui::text_area("decoder-jwt-input", "JWT token input", &w.input)
-                .placeholder("Paste a token, with or without a Bearer prefix: eyJhbGciOi…")
-                .mono()
-                .height(token_h(&w.input, width, &tk))
-                .on_change(|s: &mut App, _, v: String| set_jwt_input(s, &v))
-                .build(cx),
+            ui::text_area(
+                "decoder-jwt-input",
+                cx.text("decoder.jwt.token_input"),
+                &w.input,
+            )
+            .placeholder(cx.text("decoder.jwt.paste"))
+            .mono()
+            .height(token_h(&w.input, width, &tk))
+            .on_change(|s: &mut App, _, v: String| set_jwt_input(s, &v))
+            .build(cx),
         );
     if let Some([h, p, s]) = token_parts(&w.input).filter(|_| !w.is_empty()) {
         let [header, payload, signature] = parts_ink(t);
@@ -660,7 +765,7 @@ fn token_part(w: &Workbench, width: f32, cx: &Cx) -> El<App> {
                         .child(legend("decoder-jwt-legend-payload", "Payload", payload))
                         .child(legend(
                             "decoder-jwt-legend-signature",
-                            "Signature",
+                            cx.text("decoder.jwt.signature"),
                             signature,
                         )),
                 ),
@@ -680,7 +785,7 @@ fn token_part(w: &Workbench, width: f32, cx: &Cx) -> El<App> {
     }
     ui::card(
         ui::part("decoder-jwt-token-part")
-            .title("Token")
+            .title(cx.text("decoder.jwt.token"))
             .well(well)
             .build(t),
         t,
@@ -706,7 +811,7 @@ fn decoded_parts(w: &Workbench, size: Size, width: f32, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let editable = w.result.is_ok() || w.is_empty();
-    let side = |key: &str, title: &str, text: &str, error: &Option<String>, side: Side| {
+    let side = |key: &str, title: &str, text: &str, error: &Option<JsonError>, side: Side| {
         let body = if editable {
             let mut c = col().w_full().grow(1.0).min_h(0.0).child(
                 ui::text_area(key, title, text)
@@ -718,7 +823,7 @@ fn decoded_parts(w: &Workbench, size: Size, width: f32, cx: &Cx) -> El<App> {
             );
             if let Some(err) = error {
                 c = c.child(
-                    ui::text::label(t, err.clone())
+                    ui::text::label(t, err.say(cx.strings()))
                         .key(format!("{key}-error"))
                         .color(t.colors.danger)
                         .pad_xy(tk.inset, space::SM)
@@ -727,13 +832,11 @@ fn decoded_parts(w: &Workbench, size: Size, width: f32, cx: &Cx) -> El<App> {
             }
             c
         } else {
-            col().w_full().grow(1.0).pad_xy(tk.inset, space::MD).child(
-                muted_label(
-                    t,
-                    "The token does not decode, so there is nothing to edit yet.",
-                )
-                .max_lines(2),
-            )
+            col()
+                .w_full()
+                .grow(1.0)
+                .pad_xy(tk.inset, space::MD)
+                .child(muted_label(t, cx.text("decoder.jwt.no_decode")).max_lines(2))
         };
         ui::part(format!("{key}-part"))
             .title(title)
@@ -758,7 +861,7 @@ fn decoded_parts(w: &Workbench, size: Size, width: f32, cx: &Cx) -> El<App> {
     let height = if stacked { 2.0 * JSON_H } else { JSON_H };
     let split = ui::split(
         "decoder-jwt-json",
-        "Resize the header and the claims",
+        cx.text("decoder.jwt.resize"),
         &w.json_split,
         (width, height),
     )
@@ -776,21 +879,21 @@ fn decoded_parts(w: &Workbench, size: Size, width: f32, cx: &Cx) -> El<App> {
 /// What the audit says about the token: signature present, expiry and the findings.
 fn checks_section(res: &JwtInspectionResult, size: Size, cx: &Cx) -> El<App> {
     let (sig, sig_tone) = if res.signature_b64.is_empty() {
-        ("Empty", Tone::Danger)
+        (cx.text("decoder.jwt.sig_empty"), Tone::Danger)
     } else {
-        ("Present", Tone::Neutral)
+        (cx.text("decoder.jwt.sig_present"), Tone::Neutral)
     };
     let (exp, exp_tone) = match res.expired {
-        None => ("No exp claim", Tone::Warning),
-        Some(true) => ("Expired", Tone::Warning),
-        Some(false) => ("Active", Tone::Success),
+        None => (cx.text("decoder.jwt.no_exp"), Tone::Warning),
+        Some(true) => (cx.text("decoder.jwt.expired"), Tone::Warning),
+        Some(false) => (cx.text("decoder.jwt.active"), Tone::Success),
     };
     let mut rows = vec![
         form::row(
             cx,
             "decoder-jwt-sig",
             size,
-            "Signature",
+            cx.text("decoder.jwt.signature"),
             "",
             ui::tag(cx, sig, sig_tone),
         ),
@@ -798,7 +901,7 @@ fn checks_section(res: &JwtInspectionResult, size: Size, cx: &Cx) -> El<App> {
             cx,
             "decoder-jwt-exp",
             size,
-            "Expiry",
+            cx.text("decoder.jwt.expiry"),
             "",
             ui::tag(cx, exp, exp_tone),
         ),
@@ -812,24 +915,21 @@ fn checks_section(res: &JwtInspectionResult, size: Size, cx: &Cx) -> El<App> {
             &f.message,
             ui::tag(
                 cx,
-                ui::text::capitalize(&f.severity.to_lowercase()),
+                cx.text(severity_key(&f.severity)),
                 ui::tool::severity_tone(&f.severity),
             ),
         ));
     }
     let flagged = res.findings.len();
     let description = if flagged == 0 {
-        "No audit check flagged this token.".to_string()
+        cx.text("decoder.jwt.none_flagged").to_string()
     } else {
-        format!(
-            "{flagged} audit {} flagged this token.",
-            if flagged == 1 { "check" } else { "checks" }
-        )
+        cx.plural("decoder.jwt.flagged", flagged as f64, &[("n", &flagged)])
     };
     form::section(
         cx,
         "decoder-jwt-checks",
-        "Token checks",
+        cx.text("decoder.jwt.checks"),
         Some(&description),
         rows,
     )
@@ -852,16 +952,19 @@ fn signature_section(app: &App, size: Size, cx: &Cx) -> El<App> {
                 Tone::Neutral
             },
         ),
-        Err(_) => ("Not decoded".to_string(), Tone::Neutral),
+        Err(_) => (
+            cx.text("decoder.jwt.not_decoded").to_string(),
+            Tone::Neutral,
+        ),
     };
     let keys = w.keys.list();
     let mut choices: Vec<String> = keys.iter().map(|k| k.name.clone()).collect();
-    choices.push("Pasted key".to_string());
+    choices.push(cx.text("decoder.jwt.pasted_key").to_string());
     let chosen = w
         .key_choice
         .filter(|&i| i < keys.len())
         .unwrap_or(keys.len());
-    let key_select = ui::select("decoder-jwt-key", "Key source")
+    let key_select = ui::select("decoder-jwt-key", cx.text("decoder.jwt.key_source"))
         .options(choices.iter().map(String::as_str))
         .selected(Some(chosen))
         .open(d.open == Some(Open::JwtKey))
@@ -880,16 +983,16 @@ fn signature_section(app: &App, size: Size, cx: &Cx) -> El<App> {
             cx,
             "decoder-jwt-alg",
             size,
-            "Algorithm",
-            "From the header's alg. Edit the header to change it.",
+            cx.text("decoder.jwt.algorithm"),
+            cx.text("decoder.jwt.algorithm_help"),
             ui::tag(cx, alg, alg_tone),
         ),
         form::row(
             cx,
             "decoder-jwt-key-row",
             size,
-            "Key source",
-            "An HMAC secret, or an RSA or P-256 key as PEM or JWK. Verifying takes a public key.",
+            cx.text("decoder.jwt.key_source"),
+            cx.text("decoder.jwt.key_source_help"),
             key_select,
         ),
     ];
@@ -897,14 +1000,18 @@ fn signature_section(app: &App, size: Size, cx: &Cx) -> El<App> {
         rows.push(form::stacked(
             cx,
             "decoder-jwt-pasted-key-row",
-            "Secret or public key",
-            "Used for this session only; add it to the list below to keep it.",
-            ui::text_area("decoder-jwt-pasted-key", "Pasted JWT key", &w.pasted_key)
-                .placeholder("Secret, or -----BEGIN PUBLIC KEY-----")
-                .mono()
-                .height(84.0)
-                .on_change(|s: &mut App, _, v: String| s.decoder.jwt.set_pasted_key(v))
-                .build(cx),
+            cx.text("decoder.jwt.secret_or_key"),
+            cx.text("decoder.jwt.secret_or_key_help"),
+            ui::text_area(
+                "decoder-jwt-pasted-key",
+                cx.text("decoder.jwt.pasted_name"),
+                &w.pasted_key,
+            )
+            .placeholder(cx.text("decoder.jwt.pasted_placeholder"))
+            .mono()
+            .height(84.0)
+            .on_change(|s: &mut App, _, v: String| s.decoder.jwt.set_pasted_key(v))
+            .build(cx),
         ));
     }
     rows.push(
@@ -918,17 +1025,22 @@ fn signature_section(app: &App, size: Size, cx: &Cx) -> El<App> {
         cx,
         "decoder-jwt-sign-row",
         size,
-        "Sign",
-        "Signs the header and claims above with this key, as typed, and puts the token in the Token field.",
-        ui::button(cx, "decoder-jwt-sign-btn", "Sign", Kind::Quiet)
-            .disabled(key_empty || !w.ready())
-            .on_press(|s: &mut App, _| s.decoder.jwt.sign())
-            .build(cx),
+        cx.text("decoder.jwt.sign"),
+        cx.text("decoder.jwt.sign_help"),
+        ui::button(
+            cx,
+            "decoder-jwt-sign-btn",
+            cx.text("decoder.jwt.sign"),
+            Kind::Quiet,
+        )
+        .disabled(key_empty || !w.ready())
+        .on_press(|s: &mut App, _| s.decoder.jwt.sign())
+        .build(cx),
     ));
     if let Some(err) = &w.sign_error {
         rows.push(
             col().w_full().pad_xy(0.0, tk.block).child(
-                ui::text::label(t, format!("Could not sign: {err}"))
+                ui::text::label(t, cx.format("decoder.jwt.sign_failed", &[("error", err)]))
                     .key("decoder-jwt-sign-error")
                     .color(t.colors.danger),
             ),
@@ -938,8 +1050,8 @@ fn signature_section(app: &App, size: Size, cx: &Cx) -> El<App> {
     form::section(
         cx,
         "decoder-jwt-signature",
-        "Verify signature",
-        Some("Whether the token's signature verifies with a key you give."),
+        cx.text("decoder.jwt.verify"),
+        Some(cx.text("decoder.jwt.verify_help")),
         rows,
     )
 }
@@ -957,8 +1069,8 @@ fn verify_result(w: &Workbench, cx: &Cx) -> El<App> {
             t,
             "decoder-jwt-unsigned",
             Tone::Warning,
-            "Nothing to verify",
-            "The alg is none, so the token carries no signature to check. A server that accepts it trusts the header.".to_string(),
+            cx.text("decoder.jwt.unsigned"),
+            cx.text("decoder.jwt.unsigned_help").to_string(),
         );
     }
     match &w.verified {
@@ -966,29 +1078,29 @@ fn verify_result(w: &Workbench, cx: &Cx) -> El<App> {
             t,
             "decoder-jwt-valid",
             Tone::Success,
-            "Signature valid",
-            format!("The {} signature matches this key.", v.algorithm),
+            cx.text("decoder.jwt.valid"),
+            cx.format("decoder.jwt.matches", &[("alg", &v.algorithm)]),
         ),
         Some(Ok(v)) => verdict(
             t,
             "decoder-jwt-invalid",
             Tone::Danger,
-            "Signature invalid",
-            format!("The {} signature does not match this key.", v.algorithm),
+            cx.text("decoder.jwt.invalid"),
+            cx.format("decoder.jwt.mismatch", &[("alg", &v.algorithm)]),
         ),
         Some(Err(e)) => verdict(
             t,
             "decoder-jwt-unverifiable",
             Tone::Danger,
-            "Could not verify",
+            cx.text("decoder.jwt.unverifiable"),
             e.clone(),
         ),
         None => {
-            let words = if w.is_empty() || w.result.is_err() {
-                "Paste a token to check its signature."
+            let words = cx.text(if w.is_empty() || w.result.is_err() {
+                "decoder.jwt.paste_to_check"
             } else {
-                "Enter a secret or choose a key to check the signature."
-            };
+                "decoder.jwt.key_to_check"
+            });
             muted_label(t, words).key("decoder-jwt-no-key")
         }
     }
@@ -998,7 +1110,7 @@ fn verify_result(w: &Workbench, cx: &Cx) -> El<App> {
 fn helpers_section(w: &Workbench, size: Size, cx: &Cx) -> El<App> {
     let ready = w.ready();
     let key_empty = w.chosen_key().trim().is_empty();
-    let with_result = |line: El<App>, key: &str, shown: &Option<Result<Built, String>>| {
+    let with_result = |line: El<App>, key: &str, shown: &Option<Result<Built, BuildError>>| {
         col()
             .w_full()
             .child(line)
@@ -1010,12 +1122,17 @@ fn helpers_section(w: &Workbench, size: Size, cx: &Cx) -> El<App> {
                 cx,
                 "decoder-jwt-helper-none",
                 size,
-                "Algorithm none",
-                "Sets alg to none and drops the signature, for a server that trusts the header.",
-                ui::button(cx, "decoder-jwt-none-btn", "Build token", Kind::Quiet)
-                    .disabled(!ready)
-                    .on_press(|s: &mut App, _| s.decoder.jwt.build_none())
-                    .build(cx),
+                cx.text("decoder.jwt.alg_none"),
+                cx.text("decoder.jwt.alg_none_help"),
+                ui::button(
+                    cx,
+                    "decoder-jwt-none-btn",
+                    cx.text("decoder.jwt.build"),
+                    Kind::Quiet,
+                )
+                .disabled(!ready)
+                .on_press(|s: &mut App, _| s.decoder.jwt.build_none())
+                .build(cx),
             ),
             "decoder-jwt-none",
             &w.helpers.none,
@@ -1025,17 +1142,22 @@ fn helpers_section(w: &Workbench, size: Size, cx: &Cx) -> El<App> {
                 cx,
                 "decoder-jwt-helper-confusion",
                 size,
-                "Key confusion",
-                "Signs as HS256 with the key above as the secret. Choose the server's RS256 public key as that key.",
-                ui::button(cx, "decoder-jwt-confusion-btn", "Build token", Kind::Quiet)
-                    .disabled(!ready || key_empty)
-                    .on_press(|s: &mut App, _| s.decoder.jwt.build_confusion())
-                    .build(cx)
-                    .tooltip(if key_empty {
-                        "A public key is needed: choose or paste one above"
-                    } else {
-                        "Build the key confusion token"
-                    }),
+                cx.text("decoder.jwt.confusion"),
+                cx.text("decoder.jwt.confusion_help"),
+                ui::button(
+                    cx,
+                    "decoder-jwt-confusion-btn",
+                    cx.text("decoder.jwt.build"),
+                    Kind::Quiet,
+                )
+                .disabled(!ready || key_empty)
+                .on_press(|s: &mut App, _| s.decoder.jwt.build_confusion())
+                .build(cx)
+                .tooltip(cx.text(if key_empty {
+                    "decoder.jwt.confusion_needs_key"
+                } else {
+                    "decoder.jwt.confusion_tip"
+                })),
             ),
             "decoder-jwt-confusion",
             &w.helpers.confusion,
@@ -1045,25 +1167,30 @@ fn helpers_section(w: &Workbench, size: Size, cx: &Cx) -> El<App> {
                 cx,
                 "decoder-jwt-helper-resign",
                 size,
-                "Re-sign with a secret",
-                "Signs the header and claims with the secret you give, as HS256 (HS384 and HS512 are kept).",
+                cx.text("decoder.jwt.resign_title"),
+                cx.text("decoder.jwt.resign_help"),
                 ui::controls(
                     cx,
                     [
                         ui::field(
                             cx,
                             "decoder-jwt-resign-secret",
-                            "Secret to sign with",
+                            cx.text("decoder.jwt.resign_name"),
                             w.resign_secret.clone(),
                         )
-                        .placeholder("Secret")
+                        .placeholder(cx.text("decoder.jwt.secret"))
                         .on_change(|s: &mut App, _, v| s.decoder.jwt.resign_secret = v)
                         .build(cx)
                         .w(160.0),
-                        ui::button(cx, "decoder-jwt-resign-btn", "Re-sign", Kind::Quiet)
-                            .disabled(!ready || w.resign_secret.is_empty())
-                            .on_press(|s: &mut App, _| s.decoder.jwt.build_resign())
-                            .build(cx),
+                        ui::button(
+                            cx,
+                            "decoder-jwt-resign-btn",
+                            cx.text("decoder.jwt.resign"),
+                            Kind::Quiet,
+                        )
+                        .disabled(!ready || w.resign_secret.is_empty())
+                        .on_press(|s: &mut App, _| s.decoder.jwt.build_resign())
+                        .build(cx),
                     ],
                 ),
             ),
@@ -1074,14 +1201,14 @@ fn helpers_section(w: &Workbench, size: Size, cx: &Cx) -> El<App> {
     form::section(
         cx,
         "decoder-jwt-helpers",
-        "Attack helpers",
-        Some("Each builds a new token from the header and claims above and shows it here."),
+        cx.text("decoder.jwt.helpers"),
+        Some(cx.text("decoder.jwt.helpers_help")),
         rows,
     )
 }
 
 /// The token a helper built, with what was checked about it, or why it could not be built.
-fn built_result(cx: &Cx, key: &str, shown: &Result<Built, String>) -> El<App> {
+fn built_result(cx: &Cx, key: &str, shown: &Result<Built, BuildError>) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let body = col()
@@ -1091,9 +1218,15 @@ fn built_result(cx: &Cx, key: &str, shown: &Result<Built, String>) -> El<App> {
         .pad_xy(0.0, tk.block);
     match shown {
         Err(e) => body.child(
-            ui::text::label(t, format!("Could not build the token: {e}"))
-                .key(format!("{key}-error"))
-                .color(t.colors.danger),
+            ui::text::label(
+                t,
+                cx.format(
+                    "decoder.jwt.build_failed",
+                    &[("error", &e.say(cx.strings()))],
+                ),
+            )
+            .key(format!("{key}-error"))
+            .color(t.colors.danger),
         ),
         Ok(built) => {
             let (copy, load) = (built.token.clone(), built.token.clone());
@@ -1112,7 +1245,7 @@ fn built_result(cx: &Cx, key: &str, shown: &Result<Built, String>) -> El<App> {
                     .gap(tk.gap)
                     .align(Align::Center)
                     .child(
-                        ui::text::label(t, built.note.clone())
+                        ui::text::label(t, built.note.say(cx.strings()))
                             .key(format!("{key}-note"))
                             .color(t.colors.text_muted)
                             .w(0.0)
@@ -1121,19 +1254,29 @@ fn built_result(cx: &Cx, key: &str, shown: &Result<Built, String>) -> El<App> {
                             .max_lines(2),
                     )
                     .child(
-                        ui::button(cx, &format!("{key}-use"), "Use as token", Kind::Ghost)
-                            .on_press(move |s: &mut App, _| set_jwt_input(s, &load))
-                            .build(cx)
-                            .shrink(0.0),
+                        ui::button(
+                            cx,
+                            &format!("{key}-use"),
+                            cx.text("decoder.jwt.use_token"),
+                            Kind::Ghost,
+                        )
+                        .on_press(move |s: &mut App, _| set_jwt_input(s, &load))
+                        .build(cx)
+                        .shrink(0.0),
                     )
                     .child(
-                        ui::icon_button(cx, &format!("{key}-copy"), "Copy token", Builtin::Copy)
-                            .on_press(move |s: &mut App, act| {
-                                act.copy(copy.clone());
-                                s.toast(Tone::Neutral, "Copied the token.");
-                            })
-                            .build(cx)
-                            .shrink(0.0),
+                        ui::icon_button(
+                            cx,
+                            &format!("{key}-copy"),
+                            cx.text("decoder.jwt.copy_token"),
+                            Builtin::Copy,
+                        )
+                        .on_press(move |s: &mut App, act| {
+                            act.copy(copy.clone());
+                            s.toast(Tone::Neutral, s.text("decoder.jwt.copied_token"));
+                        })
+                        .build(cx)
+                        .shrink(0.0),
                     ),
             )
         }
@@ -1152,22 +1295,19 @@ fn keys_list(app: &App, size: Size, cx: &Cx) -> El<App> {
         .pad_xy(0.0, tk.block);
     list = match &d.jwt.keys {
         Keys::Idle | Keys::Loading => list.child(
-            ui::text::label(t, "Reading the workspace's keys…")
+            ui::text::label(t, cx.text("decoder.jwt.keys_loading"))
                 .key("decoder-jwt-keys-loading")
                 .color(t.colors.text_muted),
         ),
         Keys::Failed(e) => list.child(
-            ui::text::label(t, format!("Could not read the key list: {e}"))
+            ui::text::label(t, cx.format("decoder.jwt.keys_failed", &[("error", e)]))
                 .key("decoder-jwt-keys-error")
                 .color(t.colors.danger),
         ),
         Keys::Loaded(keys) if keys.is_empty() => list.child(
-            ui::text::label(
-                t,
-                "No saved keys. Add one below to keep it in this workspace.",
-            )
-            .key("decoder-jwt-keys-empty")
-            .color(t.colors.text_muted),
+            ui::text::label(t, cx.text("decoder.jwt.keys_empty"))
+                .key("decoder-jwt-keys-empty")
+                .color(t.colors.text_muted),
         ),
         Keys::Loaded(keys) => keys.iter().enumerate().fold(list, |list, (i, key)| {
             list.child(
@@ -1182,13 +1322,13 @@ fn keys_list(app: &App, size: Size, cx: &Cx) -> El<App> {
                         ui::icon_button(
                             cx,
                             &format!("decoder-jwt-key-remove-{i}"),
-                            &format!("Remove key {}", key.name),
+                            &cx.format("decoder.jwt.remove_key_named", &[("name", &key.name)]),
                             Builtin::Close,
                         )
                         .disabled(d.jwt.keys_saving)
                         .on_press(move |s: &mut App, _| remove_key(s, i))
                         .build(cx)
-                        .tooltip("Remove key"),
+                        .tooltip(cx.text("decoder.jwt.remove_key")),
                     ),
             )
         }),
@@ -1201,35 +1341,40 @@ fn keys_list(app: &App, size: Size, cx: &Cx) -> El<App> {
         cx,
         "decoder-jwt-key-name-row",
         size,
-        "New key",
-        "A name, then the secret or key below. A key of the same name is replaced.",
+        cx.text("decoder.jwt.new_key"),
+        cx.text("decoder.jwt.new_key_help"),
         ui::controls(
             cx,
             [
                 ui::field(
                     cx,
                     "decoder-jwt-key-name",
-                    "Key name",
+                    cx.text("decoder.jwt.key_name"),
                     d.jwt.new_key_name.clone(),
                 )
                 .placeholder("Staging HS256")
                 .on_change(|s: &mut App, _, v| s.decoder.jwt.new_key_name = v)
                 .build(cx)
                 .w(160.0),
-                ui::button(cx, "decoder-jwt-key-add", "Add key", Kind::Quiet)
-                    .disabled(!can_add)
-                    .on_press(|s: &mut App, _| add_key(s))
-                    .build(cx),
+                ui::button(
+                    cx,
+                    "decoder-jwt-key-add",
+                    cx.text("decoder.jwt.add_key"),
+                    Kind::Quiet,
+                )
+                .disabled(!can_add)
+                .on_press(|s: &mut App, _| add_key(s))
+                .build(cx),
             ],
         ),
     ))
     .child(
         ui::text_area(
             "decoder-jwt-key-material",
-            "New key material",
+            cx.text("decoder.jwt.material"),
             &d.jwt.new_key_material,
         )
-        .placeholder("Secret, PEM or JWK")
+        .placeholder(cx.text("decoder.jwt.material_placeholder"))
         .mono()
         .height(64.0)
         .on_change(|s: &mut App, _, v: String| s.decoder.jwt.new_key_material = v)
@@ -1266,6 +1411,10 @@ mod tests {
         token_parts(token).unwrap()[2]
     }
 
+    fn words() -> Strings {
+        crate::i18n::catalogs().unwrap().strings_for::<&str>(&[])
+    }
+
     #[test]
     fn hs256_verifies_with_the_right_secret_and_not_the_wrong_one() {
         let token = jwt_sign(HEADER, CLAIMS, "right").unwrap();
@@ -1288,7 +1437,7 @@ mod tests {
         assert_ne!(signature(&built.token), signature(&token));
         assert!(jwt_verify(&built.token, "new").unwrap().valid);
         assert!(!jwt_verify(&built.token, "old").unwrap().valid);
-        assert!(built.note.contains("Verifies as HS256"));
+        assert!(built.note.say(&words()).contains("Verifies as HS256"));
     }
 
     #[test]
@@ -1329,7 +1478,7 @@ mod tests {
         assert_eq!(v.algorithm, "HS256");
         assert!(v.valid);
         assert!(!jwt_verify(&built.token, "other").unwrap().valid);
-        assert!(built.note.contains("the key above"));
+        assert!(built.note.say(&words()).contains("the key above"));
         // No key, nothing to confuse.
         assert!(key_confusion_token(HEADER, CLAIMS, "").is_err());
     }
@@ -1404,7 +1553,8 @@ mod tests {
         assert!(w.header_error.is_some());
         assert_eq!(w.input, before);
         w.edit(Side::Header, r#"["a"]"#.to_string());
-        assert!(w.header_error.as_deref().unwrap().contains("JSON object"));
+        let why = w.header_error.as_ref().unwrap().say(&words());
+        assert!(why.contains("JSON object"));
     }
 
     #[test]

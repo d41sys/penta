@@ -3,6 +3,7 @@
 //! fields as typed, and its processing rules; [`EditablePayloadSet::to_set`] reads them into
 //! the engine's `PayloadSet`.
 
+use super::{BuildError, RangeField};
 use proxy::payloads::{
     CaseRule, DEFAULT_URL_ENCODE_CHARS, IteratorPosition, MAX_ITERATOR_POSITIONS, PayloadCodec,
     PayloadHash, PayloadSet, PayloadSource, ProcessingRule, RecursiveGrep,
@@ -21,12 +22,12 @@ pub enum PayloadKind {
 }
 
 pub const KINDS: [(PayloadKind, &str); 6] = [
-    (PayloadKind::List, "Simple list"),
-    (PayloadKind::Usernames, "Username generator"),
-    (PayloadKind::RecursiveGrep, "Recursive grep"),
-    (PayloadKind::CopyOther, "Copy other payload"),
-    (PayloadKind::CustomIterator, "Custom iterator"),
-    (PayloadKind::EcbBlockShuffler, "ECB block shuffler"),
+    (PayloadKind::List, "intruder.kind.list"),
+    (PayloadKind::Usernames, "intruder.kind.usernames"),
+    (PayloadKind::RecursiveGrep, "intruder.kind.recursive_grep"),
+    (PayloadKind::CopyOther, "intruder.kind.copy_other"),
+    (PayloadKind::CustomIterator, "intruder.kind.iterator"),
+    (PayloadKind::EcbBlockShuffler, "intruder.kind.ecb"),
 ];
 
 /// A processing rule's kind, in the rule select's order. Encodings and hashes are one kind
@@ -48,45 +49,83 @@ pub enum RuleKind {
 }
 
 pub const RULES: [(RuleKind, &str); 25] = [
-    (RuleKind::Prefix, "Add prefix"),
-    (RuleKind::Suffix, "Add suffix"),
-    (RuleKind::MatchReplace, "Match and replace"),
-    (RuleKind::Substring, "Substring"),
-    (RuleKind::ReverseSubstring, "Reverse substring"),
-    (RuleKind::Case(CaseRule::Lower), "Lower case"),
-    (RuleKind::Case(CaseRule::Upper), "Upper case"),
-    (RuleKind::Case(CaseRule::Capitalize), "Capitalize"),
-    (RuleKind::Encode(PayloadCodec::Url), "URL-encode all"),
-    (RuleKind::Encode(PayloadCodec::Html), "HTML-encode"),
-    (RuleKind::Encode(PayloadCodec::Base64), "Base64-encode"),
+    (RuleKind::Prefix, "intruder.rule.prefix"),
+    (RuleKind::Suffix, "intruder.rule.suffix"),
+    (RuleKind::MatchReplace, "intruder.rule.match_replace"),
+    (RuleKind::Substring, "intruder.rule.substring"),
+    (
+        RuleKind::ReverseSubstring,
+        "intruder.rule.reverse_substring",
+    ),
+    (RuleKind::Case(CaseRule::Lower), "intruder.rule.lower"),
+    (RuleKind::Case(CaseRule::Upper), "intruder.rule.upper"),
+    (
+        RuleKind::Case(CaseRule::Capitalize),
+        "intruder.rule.capitalize",
+    ),
+    (
+        RuleKind::Encode(PayloadCodec::Url),
+        "intruder.rule.url_encode",
+    ),
+    (
+        RuleKind::Encode(PayloadCodec::Html),
+        "intruder.rule.html_encode",
+    ),
+    (
+        RuleKind::Encode(PayloadCodec::Base64),
+        "intruder.rule.base64_encode",
+    ),
     (
         RuleKind::Encode(PayloadCodec::Base64Url),
-        "Base64URL-encode",
+        "intruder.rule.base64url_encode",
     ),
-    (RuleKind::Encode(PayloadCodec::Hex), "Hex-encode"),
-    (RuleKind::Encode(PayloadCodec::Unicode), "Unicode-escape"),
-    (RuleKind::Decode(PayloadCodec::Url), "URL-decode"),
-    (RuleKind::Decode(PayloadCodec::Base64), "Base64-decode"),
-    (RuleKind::Decode(PayloadCodec::Hex), "Hex-decode"),
-    (RuleKind::Hash(PayloadHash::Md5), "Hash MD5"),
-    (RuleKind::Hash(PayloadHash::Sha1), "Hash SHA-1"),
-    (RuleKind::Hash(PayloadHash::Sha256), "Hash SHA-256"),
-    (RuleKind::Hash(PayloadHash::Sha512), "Hash SHA-512"),
-    (RuleKind::SkipIfMatches, "Skip if matches regex"),
-    (RuleKind::AddRaw { prepend: true }, "Add raw payload before"),
-    (RuleKind::AddRaw { prepend: false }, "Add raw payload after"),
-    (RuleKind::ReplaceBase, "Replace placeholder with base value"),
+    (
+        RuleKind::Encode(PayloadCodec::Hex),
+        "intruder.rule.hex_encode",
+    ),
+    (
+        RuleKind::Encode(PayloadCodec::Unicode),
+        "intruder.rule.unicode_escape",
+    ),
+    (
+        RuleKind::Decode(PayloadCodec::Url),
+        "intruder.rule.url_decode",
+    ),
+    (
+        RuleKind::Decode(PayloadCodec::Base64),
+        "intruder.rule.base64_decode",
+    ),
+    (
+        RuleKind::Decode(PayloadCodec::Hex),
+        "intruder.rule.hex_decode",
+    ),
+    (RuleKind::Hash(PayloadHash::Md5), "intruder.rule.md5"),
+    (RuleKind::Hash(PayloadHash::Sha1), "intruder.rule.sha1"),
+    (RuleKind::Hash(PayloadHash::Sha256), "intruder.rule.sha256"),
+    (RuleKind::Hash(PayloadHash::Sha512), "intruder.rule.sha512"),
+    (RuleKind::SkipIfMatches, "intruder.rule.skip"),
+    (
+        RuleKind::AddRaw { prepend: true },
+        "intruder.rule.raw_before",
+    ),
+    (
+        RuleKind::AddRaw { prepend: false },
+        "intruder.rule.raw_after",
+    ),
+    (RuleKind::ReplaceBase, "intruder.rule.replace_base"),
 ];
 
 impl RuleKind {
-    /// The labels of the rule's fields; empty for a rule without any.
+    /// The keys of the labels of the rule's fields; empty for a rule without any.
     pub fn fields(self) -> &'static [&'static str] {
         match self {
-            RuleKind::Prefix | RuleKind::Suffix => &["Text"],
-            RuleKind::MatchReplace => &["Regex", "Replace with"],
-            RuleKind::Substring | RuleKind::ReverseSubstring => &["From", "To (empty: the end)"],
-            RuleKind::SkipIfMatches => &["Regex"],
-            RuleKind::ReplaceBase => &["Placeholder"],
+            RuleKind::Prefix | RuleKind::Suffix => &["intruder.rule.text"],
+            RuleKind::MatchReplace => &["intruder.rule.regex", "intruder.rule.replace_with"],
+            RuleKind::Substring | RuleKind::ReverseSubstring => {
+                &["intruder.rule.from", "intruder.rule.to"]
+            }
+            RuleKind::SkipIfMatches => &["intruder.rule.regex"],
+            RuleKind::ReplaceBase => &["intruder.rule.placeholder"],
             _ => &[],
         }
     }
@@ -118,11 +157,16 @@ impl EditableRule {
         }
     }
 
-    fn to_rule(&self, n: usize) -> Result<ProcessingRule, String> {
-        let number = |text: &str, what: &str| {
+    /// The engine's rule; `set` and `n` are the set's and the rule's numbers, for the messages.
+    fn to_rule(&self, set: usize, n: usize) -> Result<ProcessingRule, BuildError> {
+        let number = |text: &str, field: RangeField| {
             text.trim()
                 .parse::<usize>()
-                .map_err(|_| format!("processing rule {n}: {what} is not a whole number"))
+                .map_err(|_| BuildError::NotWhole {
+                    set,
+                    rule: n,
+                    field,
+                })
         };
         Ok(match self.kind {
             RuleKind::Prefix => ProcessingRule::Prefix {
@@ -136,11 +180,11 @@ impl EditableRule {
                 replacement: self.b.clone(),
             },
             RuleKind::Substring | RuleKind::ReverseSubstring => {
-                let start = number(&self.a, "From")?;
+                let start = number(&self.a, RangeField::From)?;
                 let end = if self.b.trim().is_empty() {
                     None
                 } else {
-                    Some(number(&self.b, "To")?)
+                    Some(number(&self.b, RangeField::To)?)
                 };
                 if self.kind == RuleKind::Substring {
                     ProcessingRule::Substring { start, end }
@@ -226,7 +270,7 @@ impl EditablePayloadSet {
     }
 
     /// The engine's set; `index` is this set's own (0-based), for the messages.
-    pub fn to_set(&self, index: usize) -> Result<PayloadSet, String> {
+    pub fn to_set(&self, index: usize) -> Result<PayloadSet, BuildError> {
         let source = match self.kind {
             PayloadKind::List => PayloadSource::List {
                 items: self.parsed_items(),
@@ -252,12 +296,11 @@ impl EditablePayloadSet {
             PayloadKind::EcbBlockShuffler => PayloadSource::EcbBlockShuffler {
                 value: (!self.ecb_value.is_empty()).then(|| self.ecb_value.clone()),
                 hex: self.ecb_hex,
-                block_size: self.ecb_block.trim().parse().map_err(|_| {
-                    format!(
-                        "payload set {}: block size is not a whole number",
-                        index + 1
-                    )
-                })?,
+                block_size: self
+                    .ecb_block
+                    .trim()
+                    .parse()
+                    .map_err(|_| BuildError::BlockSize { set: index + 1 })?,
                 every_order: self.ecb_every_order,
             },
         };
@@ -265,9 +308,8 @@ impl EditablePayloadSet {
             .rules
             .iter()
             .enumerate()
-            .map(|(n, r)| r.to_rule(n + 1))
-            .collect::<Result<_, _>>()
-            .map_err(|e| format!("payload set {}, {e}", index + 1))?;
+            .map(|(n, r)| r.to_rule(index + 1, n + 1))
+            .collect::<Result<_, _>>()?;
         Ok(PayloadSet {
             source,
             processing,
@@ -286,6 +328,14 @@ fn lines(text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn english(why: BuildError) -> String {
+        why.say(|key, args| {
+            crate::i18n::catalogs()
+                .map(|c| c.strings_for::<&str>(&[]).format(key, args))
+                .unwrap_or_default()
+        })
+    }
 
     #[test]
     fn each_type_reads_into_its_engine_source() {
@@ -320,7 +370,11 @@ mod tests {
         assert_eq!(positions[0].separator, "-");
         set.kind = PayloadKind::EcbBlockShuffler;
         set.ecb_block = "x".into();
-        assert!(set.to_set(2).is_err_and(|e| e.contains("payload set 3")));
+        assert!(
+            set.to_set(2)
+                .map_err(english)
+                .is_err_and(|e| e.contains("payload set 3"))
+        );
         set.ecb_block = " 8 ".into();
         assert_eq!(
             set.to_set(0).map(|s| s.source),
@@ -365,6 +419,7 @@ mod tests {
         set.rules[3].b = "two".into();
         assert!(
             set.to_set(0)
+                .map_err(english)
                 .is_err_and(|e| e.contains("processing rule 4") && e.contains("To"))
         );
         assert_eq!(RuleKind::ReplaceBase.index(), RULES.len() - 1);

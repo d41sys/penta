@@ -23,9 +23,9 @@ use ui::{self, FadeScroll, Kind, Size, Tokens, space};
 /// Hard size cap for workspace notes and text files (4 MiB).
 pub const MAX_WORKSPACE_FILE_BYTES: usize = 4 * 1024 * 1024;
 
-const TAB_LABELS: [&str; 2] = ["Knowledge base", "Playbook skills"];
+const TAB_LABELS: [&str; 2] = ["notes.tab_knowledge", "notes.tab_playbooks"];
 
-const EDITOR_MODE_LABELS: [&str; 3] = ["Edit", "Split", "Preview"];
+const EDITOR_MODE_LABELS: [&str; 3] = ["notes.mode_edit", "notes.mode_split", "notes.mode_preview"];
 
 const KB_FRAMEWORKS: [(&str, &str); 8] = [
     ("all", "All"),
@@ -254,7 +254,12 @@ pub fn opened(app: &mut App, _act: &mut Act) {
 
 /// The header's sub-tabs (`panes::subtabs`).
 pub fn subtabs(app: &App) -> Vec<ui::SubTab> {
-    super::sections("notes-tabs", TAB_LABELS, app.notes.tab.index())
+    let labels = TAB_LABELS.map(|key| app.text(key));
+    super::sections(
+        "notes-tabs",
+        labels.iter().map(String::as_str),
+        app.notes.tab.index(),
+    )
 }
 
 /// The header's sub-tab at `index` was chosen.
@@ -291,13 +296,17 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
 /// Edit, Split or Preview, in the strip of the part it changes.
 fn mode_segment(app: &App, cx: &Cx) -> El<App> {
     let size = app.pane_size(cx, Pane::Notes);
-    ui::segmented("notes-skill-mode", "Playbook view", EDITOR_MODE_LABELS)
-        .selected(Some(app.notes.skill_mode.index()))
-        .on_select(|s: &mut App, _, idx| s.notes.skill_mode = EditorMode::from_index(idx))
-        .fold(size, app.notes.open == Some(OpenMenu::SkillMode), |s, o| {
-            s.notes.open = o.then_some(OpenMenu::SkillMode)
-        })
-        .build(cx)
+    ui::segmented(
+        "notes-skill-mode",
+        cx.text("notes.playbook_view"),
+        EDITOR_MODE_LABELS.map(|key| cx.text(key)),
+    )
+    .selected(Some(app.notes.skill_mode.index()))
+    .on_select(|s: &mut App, _, idx| s.notes.skill_mode = EditorMode::from_index(idx))
+    .fold(size, app.notes.open == Some(OpenMenu::SkillMode), |s, o| {
+        s.notes.open = o.then_some(OpenMenu::SkillMode)
+    })
+    .build(cx)
 }
 
 /// Rendered Markdown on the island, scrolling with fades.
@@ -325,7 +334,7 @@ fn columns(
 ) -> El<App> {
     let split = ui::master_detail(
         key,
-        "Resize the list and the detail",
+        cx.text("notes.resize_columns"),
         &app.notes.splits.get(key),
         app.body_box(cx, Pane::Notes),
     );

@@ -7,9 +7,9 @@ use weft::kit::Tone;
 use weft::{Align, Builtin, Cx, El, col, el, row, wrap_row};
 
 use super::{
-    ALL_ACTION_KINDS, ALL_TOOLS, action_kind_label, action_label, add_step, delete_rule_at,
-    duplicate_rule_at, edit_action, edit_macro, edit_selected, format_status_codes, move_action,
-    new_action, remove_action, steps, toggle_tool, tool_label,
+    ALL_ACTION_KINDS, ALL_TOOLS, action_key, action_kind_id, action_kind_key, add_step,
+    delete_rule_at, duplicate_rule_at, edit_action, edit_macro, edit_selected, format_status_codes,
+    move_action, new_action, remove_action, steps, toggle_tool, tool_label,
 };
 use crate::App;
 use ui::form::{self, Width};
@@ -60,8 +60,8 @@ pub(super) fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
         return ui::empty_state(
             cx,
             "sessions-editor-empty",
-            "Choose a rule",
-            Some("Its scope, tools and actions show here."),
+            cx.text("sessions.choose_rule"),
+            Some(cx.text("sessions.choose_rule_body")),
             None,
         );
     };
@@ -83,18 +83,24 @@ pub(super) fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
     let bar = ui::action_bar(
         cx,
         "sessions-editor-bar",
-        [
-            ui::button(cx, "sessions-edit-del", "Delete rule", Kind::Quiet)
-                .icon(Builtin::Trash)
-                .on_press(move |app: &mut App, _| delete_rule_at(app, rule_idx))
-                .build(cx),
-        ],
-        [
-            ui::button(cx, "sessions-edit-dup", "Duplicate rule", Kind::Quiet)
-                .icon(Builtin::Copy)
-                .on_press(move |app: &mut App, _| duplicate_rule_at(app, rule_idx))
-                .build(cx),
-        ],
+        [ui::button(
+            cx,
+            "sessions-edit-del",
+            cx.text("sessions.rule.delete"),
+            Kind::Quiet,
+        )
+        .icon(Builtin::Trash)
+        .on_press(move |app: &mut App, _| delete_rule_at(app, rule_idx))
+        .build(cx)],
+        [ui::button(
+            cx,
+            "sessions-edit-dup",
+            cx.text("sessions.rule.duplicate"),
+            Kind::Quiet,
+        )
+        .icon(Builtin::Copy)
+        .on_press(move |app: &mut App, _| duplicate_rule_at(app, rule_idx))
+        .build(cx)],
     );
     col()
         .key("sessions-editor")
@@ -111,18 +117,18 @@ fn conditions(cx: &Cx, width: f32, rule: &SessionRule) -> El<App> {
     let name = text_field(
         cx,
         "sessions-edit-name",
-        "Name",
+        cx.text("ui.name"),
         &rule.name,
-        "Authenticated API session",
+        cx.text("sessions.name_hint"),
         |app, v| edit_selected(app, |r| r.name = v),
     );
     let state = labelled(
         cx,
         "sessions-edit-state",
-        "State",
+        cx.text("ui.state"),
         "",
         row().h(tk.control_h).align(Align::Center).child(
-            ui::switch("sessions-edit-enabled", "Enabled")
+            ui::switch("sessions-edit-enabled", cx.text("sessions.enabled"))
                 .on(rule.enabled)
                 .on_change(|app: &mut App, _, on| edit_selected(app, |r| r.enabled = on))
                 .build(cx),
@@ -131,12 +137,12 @@ fn conditions(cx: &Cx, width: f32, rule: &SessionRule) -> El<App> {
     let scope = labelled(
         cx,
         "sessions-edit-scope",
-        "URL scope",
-        "A regular expression; empty matches every URL.",
+        cx.text("sessions.url_scope"),
+        cx.text("sessions.url_scope_help"),
         ui::field(
             cx,
             "sessions-edit-scope",
-            "URL scope regex",
+            cx.text("sessions.url_scope_regex"),
             &rule.url_scope,
         )
         .placeholder("^https://app\\.example/")
@@ -161,7 +167,7 @@ fn conditions(cx: &Cx, width: f32, rule: &SessionRule) -> El<App> {
         body.push(form::warning(
             t,
             "sessions-rule-validation",
-            &format!("Cannot be saved yet: {err}"),
+            &cx.format("sessions.invalid", &[("error", &err)]),
         ));
     }
     body.push(form::grid(
@@ -173,15 +179,21 @@ fn conditions(cx: &Cx, width: f32, rule: &SessionRule) -> El<App> {
             (Width::Full, scope),
         ],
     ));
-    body.push(labelled(cx, "sessions-edit-tools", "Tools", "", toggles));
+    body.push(labelled(
+        cx,
+        "sessions-edit-tools",
+        cx.text("sessions.tools"),
+        "",
+        toggles,
+    ));
     form::group(
         cx,
         "sessions-conditions",
-        "When",
+        cx.text("sessions.when"),
         Some(ui::info(
             cx,
             "sessions-conditions-info",
-            "The rule applies to requests that match. Rules apply in the list's order.",
+            cx.text("sessions.when_help"),
         )),
         body,
     )
@@ -193,27 +205,18 @@ fn actions(app: &App, cx: &Cx, width: f32, rule: &SessionRule) -> El<App> {
     let total = rule.actions.len();
     let mut items: Vec<El<App>> = Vec::with_capacity(total + 2);
     if rule.actions.is_empty() {
-        items.push(
-            ui::text::body(
-                t,
-                "No actions yet. Add one below; a rule needs at least one.",
-            )
-            .color(t.colors.text_muted),
-        );
+        items.push(ui::text::body(t, cx.text("sessions.no_actions")).color(t.colors.text_muted));
     }
     for (idx, action) in rule.actions.iter().enumerate() {
         items.push(action_block(app, cx, width, rule, idx, action, total));
     }
     let mut add = wrap_row().w_full().gap(space::SM);
     for kind in ALL_ACTION_KINDS {
-        let label = action_kind_label(kind);
+        let label = cx.text(action_kind_key(kind));
         add = add.child(
             ui::button(
                 cx,
-                &format!(
-                    "sessions-add-action-{}",
-                    label.to_ascii_lowercase().replace(' ', "-")
-                ),
+                &format!("sessions-add-action-{}", action_kind_id(kind)),
                 label,
                 Kind::Quiet,
             )
@@ -226,12 +229,15 @@ fn actions(app: &App, cx: &Cx, width: f32, rule: &SessionRule) -> El<App> {
         );
     }
     items.push(col().key("sessions-add-actions").w_full().child(add));
-    let note = format!(
-        "{}, run in order.",
-        ui::count_label(total, "action", "actions")
-    );
+    let note = cx.plural("sessions.actions_note", total as f64, &[("count", &total)]);
     items.insert(0, ui::text::body(t, note).color(t.colors.text_muted));
-    form::group(cx, "sessions-actions", "Then", None, items)
+    form::group(
+        cx,
+        "sessions-actions",
+        cx.text("sessions.then"),
+        None,
+        items,
+    )
 }
 
 /// Action `idx`: its head (number, kind, order and remove) over its lines.
@@ -251,13 +257,13 @@ fn action_block(
         .gap(space::SM)
         .align(Align::Center)
         .child(ui::text::data_muted(t, format!("#{}", idx + 1)))
-        .child(ui::tag(cx, action_label(action), Tone::Neutral))
+        .child(ui::tag(cx, cx.text(action_key(action)), Tone::Neutral))
         .child(el().grow(1.0))
         .child(
             ui::icon_button(
                 cx,
                 &format!("sessions-act-{idx}-up"),
-                "Move action up",
+                cx.text("sessions.action.up"),
                 Builtin::ArrowUp,
             )
             .disabled(idx == 0)
@@ -268,7 +274,7 @@ fn action_block(
             ui::icon_button(
                 cx,
                 &format!("sessions-act-{idx}-down"),
-                "Move action down",
+                cx.text("sessions.action.down"),
                 Builtin::ArrowDown,
             )
             .disabled(idx + 1 >= total)
@@ -279,7 +285,7 @@ fn action_block(
             ui::icon_button(
                 cx,
                 &format!("sessions-act-{idx}-remove"),
-                "Remove action",
+                cx.text("sessions.action.remove"),
                 Builtin::Trash,
             )
             .on_press(move |app: &mut App, _| remove_action(app, idx))
@@ -294,11 +300,7 @@ fn action_block(
     match action {
         SessionAction::UseCookieJar => {
             block = block.child(
-                ui::text::body(
-                    t,
-                    "Adds the latest cookies set by recorded responses from the request's host.",
-                )
-                .color(t.colors.text_muted),
+                ui::text::body(t, cx.text("sessions.cookie_jar_help")).color(t.colors.text_muted),
             );
         }
         SessionAction::SetHeader { name, value } => {
@@ -311,7 +313,7 @@ fn action_block(
                         text_field(
                             cx,
                             &format!("sessions-act-{idx}-hdr-name"),
-                            "Header name",
+                            cx.text("sessions.header_name"),
                             name,
                             "Authorization",
                             move |app, v| {
@@ -328,7 +330,7 @@ fn action_block(
                         text_field(
                             cx,
                             &format!("sessions-act-{idx}-hdr-val"),
-                            "Header value",
+                            cx.text("sessions.header_value"),
                             value,
                             "Bearer token",
                             move |app, v| {
@@ -353,7 +355,7 @@ fn action_block(
                         text_field(
                             cx,
                             &format!("sessions-act-{idx}-ck-name"),
-                            "Cookie name",
+                            cx.text("sessions.cookie_name"),
                             name,
                             "session_id",
                             move |app, v| {
@@ -370,9 +372,9 @@ fn action_block(
                         text_field(
                             cx,
                             &format!("sessions-act-{idx}-ck-val"),
-                            "Cookie value",
+                            cx.text("sessions.cookie_value"),
                             value,
-                            "value",
+                            cx.text("sessions.value_hint"),
                             move |app, v| {
                                 edit_action(app, idx, |a| {
                                     if let SessionAction::SetCookie { value, .. } = a {
@@ -399,28 +401,38 @@ fn action_block(
                     cx,
                     width,
                     vec![
-                    (Width::Medium, text_field(
-                        cx,
-                    &format!("sessions-act-{idx}-statuses"),
-                    "Lost on status",
-                    &status_text,
-                    "401, 403",
-                    move |app, v| {
-                        let parsed = super::parse_status_codes(&v);
-                        app.sessions
-                            .statuses_draft
-                            .insert((rule_id.clone(), idx), v);
-                        edit_macro(app, idx, |_, check| check.invalid_statuses = parsed);
-                    },
-                    )),
-                    (Width::Medium, text_field(
-                        cx,
-                    &format!("sessions-act-{idx}-body-regex"),
-                    "Body matches",
-                    &check.invalid_body_regex,
-                    "Please log in|session expired",
-                    move |app, v| edit_macro(app, idx, |_, check| check.invalid_body_regex = v),
-                    )),
+                        (
+                            Width::Medium,
+                            text_field(
+                                cx,
+                                &format!("sessions-act-{idx}-statuses"),
+                                cx.text("sessions.lost_status"),
+                                &status_text,
+                                "401, 403",
+                                move |app, v| {
+                                    let parsed = super::parse_status_codes(&v);
+                                    app.sessions
+                                        .statuses_draft
+                                        .insert((rule_id.clone(), idx), v);
+                                    edit_macro(app, idx, |_, check| {
+                                        check.invalid_statuses = parsed
+                                    });
+                                },
+                            ),
+                        ),
+                        (
+                            Width::Medium,
+                            text_field(
+                                cx,
+                                &format!("sessions-act-{idx}-body-regex"),
+                                cx.text("sessions.body_matches"),
+                                &check.invalid_body_regex,
+                                "Please log in|session expired",
+                                move |app, v| {
+                                    edit_macro(app, idx, |_, check| check.invalid_body_regex = v)
+                                },
+                            ),
+                        ),
                     ],
                 ))
                 .child(
@@ -437,23 +449,23 @@ fn action_block(
                                     col()
                                         .grow(1.0)
                                         .min_w(0.0)
-                                        .child(ui::text::body_strong(t, "Login steps"))
+                                        .child(ui::text::body_strong(
+                                            t,
+                                            cx.text("sessions.login_steps"),
+                                        ))
                                         .child(
-                                            ui::text::caption(
-                                                t,
-                                                "Sent in order when the session is lost. Choose a step to edit its request.",
-                                            )
-                                            .color(t.colors.text_muted)
-                                            .w_full()
-                                            .max_lines(3)
-                                            .wrap(true),
+                                            ui::text::caption(t, cx.text("sessions.steps_help"))
+                                                .color(t.colors.text_muted)
+                                                .w_full()
+                                                .max_lines(3)
+                                                .wrap(true),
                                         ),
                                 )
                                 .child(
                                     ui::button(
                                         cx,
                                         &format!("sessions-act-{idx}-add-step"),
-                                        "Add login step",
+                                        cx.text("sessions.add_step"),
                                         Kind::Quiet,
                                     )
                                     .icon(Builtin::Plus)

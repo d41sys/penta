@@ -30,12 +30,12 @@ impl GraphTab {
         GraphTab::Ingest,
     ];
 
-    pub const fn label(self) -> &'static str {
+    pub const fn key(self) -> &'static str {
         match self {
-            GraphTab::AssetGraph => "Asset graph",
-            GraphTab::ExplorationGraph => "Exploration graph",
-            GraphTab::Hypotheses => "Hypotheses",
-            GraphTab::Ingest => "Import",
+            GraphTab::AssetGraph => "graph.tab.asset",
+            GraphTab::ExplorationGraph => "graph.tab.exploration",
+            GraphTab::Hypotheses => "graph.tab.hypotheses",
+            GraphTab::Ingest => "ui.import",
         }
     }
 }
@@ -136,7 +136,8 @@ pub enum Shape {
 /// A legend entry: the nodes of a kind (or of a family of kinds) and how they are marked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Group {
-    pub name: &'static str,
+    /// The catalog key of the group's name.
+    pub key: &'static str,
     /// `None`: the neutral ink.
     pub hue: Option<Hue>,
     pub shape: Shape,
@@ -145,37 +146,37 @@ pub struct Group {
 /// The asset families the canvas tells apart, in legend order.
 pub const ASSET_GROUPS: [Group; 7] = [
     Group {
-        name: "Host",
+        key: "graph.group.host",
         hue: Some(Hue::Blue),
         shape: Shape::Square,
     },
     Group {
-        name: "Endpoint",
+        key: "graph.group.endpoint",
         hue: Some(Hue::Purple),
         shape: Shape::Circle,
     },
     Group {
-        name: "Parameter",
+        key: "graph.group.parameter",
         hue: Some(Hue::Yellow),
         shape: Shape::Diamond,
     },
     Group {
-        name: "Technology",
+        key: "graph.group.technology",
         hue: Some(Hue::Green),
         shape: Shape::Square,
     },
     Group {
-        name: "Secret",
+        key: "graph.group.secret",
         hue: Some(Hue::Red),
         shape: Shape::Diamond,
     },
     Group {
-        name: "Code and build",
+        key: "graph.group.code",
         hue: Some(Hue::Orange),
         shape: Shape::Square,
     },
     Group {
-        name: "Other",
+        key: "graph.group.other",
         hue: None,
         shape: Shape::Circle,
     },
@@ -203,27 +204,27 @@ pub fn asset_group(kind: AssetKind) -> usize {
 /// The exploration kinds, in legend order (the order the agent walks them).
 pub const EXPLORATION_GROUPS: [Group; 5] = [
     Group {
-        name: "Goal",
+        key: "graph.group.goal",
         hue: Some(Hue::Blue),
         shape: Shape::Circle,
     },
     Group {
-        name: "Intent",
+        key: "graph.group.intent",
         hue: Some(Hue::Purple),
         shape: Shape::Diamond,
     },
     Group {
-        name: "Action",
+        key: "graph.group.action",
         hue: Some(Hue::Orange),
         shape: Shape::Square,
     },
     Group {
-        name: "Outcome",
+        key: "graph.group.outcome",
         hue: Some(Hue::Green),
         shape: Shape::Square,
     },
     Group {
-        name: "Finding",
+        key: "graph.group.finding",
         hue: Some(Hue::Red),
         shape: Shape::Diamond,
     },
@@ -254,30 +255,30 @@ pub fn exploration_status_index(status: ExplorationStatus) -> usize {
         .unwrap_or(0)
 }
 
-pub fn asset_kind_label(kind: AssetKind) -> &'static str {
+pub fn asset_kind_key(kind: AssetKind) -> &'static str {
     match kind {
-        AssetKind::Host => "Host",
-        AssetKind::Origin => "Origin",
-        AssetKind::Endpoint => "Endpoint",
-        AssetKind::Parameter => "Parameter",
-        AssetKind::Technology => "Technology",
-        AssetKind::Credential => "Credential",
-        AssetKind::Repository => "Repository",
-        AssetKind::PackageDependency => "Package",
-        AssetKind::CiPipeline => "CI pipeline",
-        AssetKind::IdentityPrincipal => "Principal",
-        AssetKind::CloudResource => "Cloud resource",
-        AssetKind::ClusterWorkload => "Cluster workload",
-        AssetKind::DatabaseInstance => "Database",
-        AssetKind::BinaryArtifact => "Binary",
-        AssetKind::MobileApp => "Mobile app",
-        AssetKind::Certificate => "Certificate",
-        AssetKind::AiEndpoint => "AI endpoint",
-        AssetKind::McpServer => "MCP server",
-        AssetKind::SmartContract => "Contract",
-        AssetKind::HardwareDevice => "Hardware",
-        AssetKind::ExposedSecret => "Secret",
-        AssetKind::DetectionRule => "Detection rule",
+        AssetKind::Host => "graph.asset.host",
+        AssetKind::Origin => "graph.asset.origin",
+        AssetKind::Endpoint => "graph.asset.endpoint",
+        AssetKind::Parameter => "graph.asset.parameter",
+        AssetKind::Technology => "graph.asset.technology",
+        AssetKind::Credential => "graph.asset.credential",
+        AssetKind::Repository => "graph.asset.repository",
+        AssetKind::PackageDependency => "graph.asset.package",
+        AssetKind::CiPipeline => "graph.asset.ci",
+        AssetKind::IdentityPrincipal => "graph.asset.principal",
+        AssetKind::CloudResource => "graph.asset.cloud",
+        AssetKind::ClusterWorkload => "graph.asset.cluster",
+        AssetKind::DatabaseInstance => "graph.asset.database",
+        AssetKind::BinaryArtifact => "graph.asset.binary",
+        AssetKind::MobileApp => "graph.asset.mobile",
+        AssetKind::Certificate => "graph.asset.certificate",
+        AssetKind::AiEndpoint => "graph.asset.ai_endpoint",
+        AssetKind::McpServer => "graph.asset.mcp",
+        AssetKind::SmartContract => "graph.asset.contract",
+        AssetKind::HardwareDevice => "graph.asset.hardware",
+        AssetKind::ExposedSecret => "graph.asset.secret",
+        AssetKind::DetectionRule => "graph.asset.rule",
     }
 }
 
@@ -298,13 +299,13 @@ fn asset_default_tier(kind: AssetKind) -> usize {
     }
 }
 
-pub fn exploration_status_label(status: ExplorationStatus) -> &'static str {
+pub fn exploration_status_key(status: ExplorationStatus) -> &'static str {
     match status {
-        ExplorationStatus::Pending => "Pending",
-        ExplorationStatus::Running => "Running",
-        ExplorationStatus::Completed => "Completed",
-        ExplorationStatus::Blocked => "Blocked",
-        ExplorationStatus::Failed => "Failed",
+        ExplorationStatus::Pending => "graph.status.pending",
+        ExplorationStatus::Running => "graph.status.running",
+        ExplorationStatus::Completed => "graph.status.completed",
+        ExplorationStatus::Blocked => "graph.status.blocked",
+        ExplorationStatus::Failed => "graph.status.failed",
     }
 }
 
@@ -697,6 +698,13 @@ pub fn filter_asset_snapshot_dsl(
     filter_assets_dsl(&searchable, query).map_err(|e| e.to_string())
 }
 
+/// Why a [`HypothesisRecord`] was not accepted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HypothesisError {
+    EmptyStatement,
+    NoCloseReason,
+}
+
 /// Validate a [`HypothesisRecord`] before persistence:
 /// - `hypothesis` must not be empty.
 /// - Closing a hypothesis (`status == "closed"`) strictly requires a non-empty `close_reason`.
@@ -708,14 +716,14 @@ pub fn validate_hypothesis(
     close_reason: String,
     new_evidence: String,
     reopen_reason: String,
-) -> Result<HypothesisRecord, String> {
+) -> Result<HypothesisRecord, HypothesisError> {
     let hyp = hypothesis.trim().to_string();
     if hyp.is_empty() {
-        return Err("hypothesis statement must not be empty".to_string());
+        return Err(HypothesisError::EmptyStatement);
     }
     let normalized_status = status.trim().to_ascii_lowercase();
     if normalized_status == "closed" && close_reason.trim().is_empty() {
-        return Err("closing a hypothesis requires a non-empty close_reason".to_string());
+        return Err(HypothesisError::NoCloseReason);
     }
     let dir = if direction.trim().is_empty() {
         "Authorization & state checks".to_string()

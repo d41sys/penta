@@ -173,16 +173,20 @@ impl Default for Columns {
 }
 
 impl Columns {
-    /// The optional columns in Table settings order: id, title, shown.
+    /// The optional columns in Table settings order: id, the key of its title, shown.
     fn list(self) -> [(&'static str, &'static str, bool); 7] {
         [
-            ("direction", "Direction", self.direction),
-            ("length", "Length", self.length),
-            ("time", "Time", self.time),
-            ("edited", "Edited", self.edited),
-            ("notes", "Notes", self.notes),
-            ("tls", "TLS", self.tls),
-            ("connection", "Connection id", self.connection),
+            ("direction", "websockets.col.direction", self.direction),
+            ("length", "websockets.col.length", self.length),
+            ("time", "ui.time", self.time),
+            ("edited", "websockets.col.edited", self.edited),
+            ("notes", "websockets.col.notes", self.notes),
+            ("tls", "websockets.col.tls", self.tls),
+            (
+                "connection",
+                "websockets.col.connection_id",
+                self.connection,
+            ),
         ]
     }
 
@@ -251,6 +255,8 @@ fn refresh(app: &mut App) {
 }
 
 pub fn opened(app: &mut App, act: &mut Act) {
+    // The language may have changed since the payload was laid out.
+    history::reword_payload(app);
     refresh(app);
     history::load_wrap(app);
     act.focus("websockets-search");
@@ -277,26 +283,26 @@ fn filter_panel(app: &App, cx: &Cx) -> El<App> {
     ui::popover_panel(
         "websockets-filter-panel",
         "websockets-filter",
-        "Filter frames",
+        cx.text("websockets.filter.title"),
     )
     .child(
-        ui::option_list("websockets-filter-show", "Show")
+        ui::option_list("websockets-filter-show", cx.text("websockets.filter.show"))
             .option(
                 "websockets-filter-scope",
-                "In scope only",
-                "Connections whose URL is in scope",
+                cx.text("websockets.filter.scope"),
+                cx.text("websockets.filter.scope_tip"),
                 f.in_scope_only,
             )
             .option(
                 "websockets-filter-notes",
-                "With notes",
-                "Frames you wrote a note on",
+                cx.text("websockets.filter.notes"),
+                cx.text("websockets.filter.notes_tip"),
                 f.with_notes,
             )
             .option(
                 "websockets-filter-highlighted",
-                "Highlighted",
-                "Frames with a highlight colour",
+                cx.text("websockets.filter.highlighted"),
+                cx.text("websockets.filter.highlighted_tip"),
                 f.highlighted,
             )
             .on_toggle(|s: &mut App, _, i, on| {
@@ -310,17 +316,17 @@ fn filter_panel(app: &App, cx: &Cx) -> El<App> {
             .build(cx),
     )
     .child(
-        ui::option_list("websockets-filter-search", "Search")
+        ui::option_list("websockets-filter-search", cx.text("ui.search"))
             .option(
                 "websockets-filter-regex",
                 "Regex",
-                "The search is a regular expression",
+                cx.text("websockets.filter.regex_tip"),
                 f.regex,
             )
             .option(
                 "websockets-filter-case",
-                "Case-sensitive",
-                "Upper and lower case differ",
+                cx.text("websockets.filter.case"),
+                cx.text("websockets.filter.case_tip"),
                 f.case_sensitive,
             )
             .on_toggle(|s: &mut App, _, i, on| {
@@ -334,17 +340,17 @@ fn filter_panel(app: &App, cx: &Cx) -> El<App> {
             .build(cx),
     )
     .child(
-        ui::option_list("websockets-filter-dir", "Direction")
+        ui::option_list("websockets-filter-dir", cx.text("websockets.col.direction"))
             .option(
                 "websockets-filter-c2s",
-                "Client to server",
-                "Frames the client sent",
+                cx.text("websockets.filter.to_server"),
+                cx.text("websockets.filter.to_server_tip"),
                 f.to_server,
             )
             .option(
                 "websockets-filter-s2c",
-                "Server to client",
-                "Frames the server sent",
+                cx.text("websockets.filter.to_client"),
+                cx.text("websockets.filter.to_client_tip"),
                 f.to_client,
             )
             .on_toggle(|s: &mut App, _, i, on| {
@@ -358,24 +364,29 @@ fn filter_panel(app: &App, cx: &Cx) -> El<App> {
             .build(cx),
     )
     .child(
-        ui::option_list("websockets-filter-type", "Type")
-            .option("websockets-filter-text", "Text", "UTF-8 messages", f.text)
+        ui::option_list("websockets-filter-type", cx.text("ui.type"))
+            .option(
+                "websockets-filter-text",
+                cx.text("websockets.text"),
+                cx.text("websockets.filter.text_tip"),
+                f.text,
+            )
             .option(
                 "websockets-filter-binary",
-                "Binary",
-                "Byte messages",
+                cx.text("websockets.binary"),
+                cx.text("websockets.filter.binary_tip"),
                 f.binary,
             )
             .option(
                 "websockets-filter-control",
-                "Control",
-                "Ping, pong and close frames",
+                cx.text("websockets.filter.control"),
+                cx.text("websockets.filter.control_tip"),
                 f.control,
             )
             .option(
                 "websockets-filter-continuation",
-                "Continuation",
-                "Later fragments of a message",
+                cx.text("websockets.filter.continuation"),
+                cx.text("websockets.filter.continuation_tip"),
                 f.continuation,
             )
             .on_toggle(|s: &mut App, _, i, on| {
@@ -401,13 +412,16 @@ fn columns_panel(app: &App, cx: &Cx) -> El<App> {
     ui::popover_panel(
         "websockets-columns-panel",
         "websockets-columns",
-        "Table settings",
+        cx.text("websockets.table_settings"),
     )
     .child(ui::table_settings(
         cx,
         "websockets-columns-list",
-        &c.list()
-            .map(|(id, title, shown)| Column { id, title, shown }),
+        &c.list().map(|(id, title, shown)| Column {
+            id,
+            title: cx.text(title),
+            shown,
+        }),
         |s: &mut App, _, i| s.websockets.columns.toggle(i),
     ))
     .on_reset(c != Columns::default(), |s: &mut App, _| {
@@ -429,7 +443,7 @@ pub fn header_actions(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     } else {
         segmented_w(t, &MODES)
     };
-    let mode = ui::segmented("websockets-mode", "Stream kind", MODES)
+    let mode = ui::segmented("websockets-mode", cx.text("websockets.stream_kind"), MODES)
         .chrome()
         .selected(Some(s.mode as usize))
         .on_select(|s: &mut App, _, i| {
@@ -444,7 +458,11 @@ pub fn header_actions(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
         .control(mode, modes_w)
         .search(
             "websockets-search",
-            if ws { "Search frames" } else { "Search events" },
+            cx.text(if ws {
+                "websockets.search_frames"
+            } else {
+                "websockets.search_events"
+            }),
             &s.search,
             |s: &mut App, v| s.websockets.search = v,
         );
@@ -464,17 +482,17 @@ pub fn header_actions(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     }
     let conn = s.history.selected_connection;
     bar.more(
-        MenuOption::new("Refresh")
+        MenuOption::new(cx.text("ui.refresh"))
             .icon(Builtin::Refresh)
             .on_press(|s: &mut App, _| refresh(s)),
     )
     .more(
-        MenuOption::new("Security findings")
+        MenuOption::new(cx.text("websockets.security_findings"))
             .disabled(conn.is_none() || !ws)
             .on_press(|s: &mut App, _| history::show_security(s)),
     )
     .more(
-        MenuOption::new("Resend from this connection")
+        MenuOption::new(cx.text("websockets.resend_conn"))
             .disabled(conn.is_none() || !ws)
             .on_press(move |s: &mut App, _| {
                 if let Some(id) = conn {
@@ -496,7 +514,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
             if s.history.open {
                 let split = ui::split(
                     "websockets-split",
-                    "Resize frames and detail",
+                    cx.text("websockets.split_detail"),
                     &s.split,
                     (width, height),
                 )
@@ -555,7 +573,7 @@ pub(super) fn direction_label(dir: &str) -> &'static str {
 /// Format a single-line frame payload preview: collapses control characters/newlines and caps length.
 pub(super) fn format_frame_preview(raw: &str, max_chars: usize) -> String {
     if raw.is_empty() {
-        return "(empty)".to_string();
+        return crate::i18n::text("websockets.empty_preview");
     }
     let mut out = String::new();
     let mut truncated = false;
@@ -650,10 +668,10 @@ pub(crate) fn text_to_hex(text: &str) -> String {
 pub(crate) fn hex_error(input: &str) -> Option<String> {
     let digits: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     if digits.iter().any(|b| !b.is_ascii_hexdigit()) {
-        return Some("Hex may only contain 0-9 and a-f.".to_string());
+        return Some(crate::i18n::text("websockets.hex.chars"));
     }
     if !digits.len().is_multiple_of(2) {
-        return Some("Hex needs an even number of digits.".to_string());
+        return Some(crate::i18n::text("websockets.hex.even"));
     }
     None
 }
@@ -671,7 +689,12 @@ pub(crate) fn decode_hex(input: &str) -> Result<Vec<u8>, String> {
             std::str::from_utf8(pair)
                 .ok()
                 .and_then(|s| u8::from_str_radix(s, 16).ok())
-                .ok_or_else(|| format!("'{}' is not a hex byte.", String::from_utf8_lossy(pair)))
+                .ok_or_else(|| {
+                    crate::i18n::format(
+                        "websockets.hex.byte",
+                        &[("byte", &String::from_utf8_lossy(pair))],
+                    )
+                })
         })
         .collect()
 }
@@ -688,11 +711,17 @@ pub(super) fn parse_header_lines(text: &str) -> Result<HeaderList, String> {
             continue;
         }
         let Some((name, val)) = line.split_once(':') else {
-            return Err(format!("Line {} needs the form \"Name: value\".", idx + 1));
+            return Err(crate::i18n::format(
+                "websockets.headers.form",
+                &[("line", &(idx + 1))],
+            ));
         };
         let name = name.trim();
         if name.is_empty() {
-            return Err(format!("Line {} needs a header name before ':'.", idx + 1));
+            return Err(crate::i18n::format(
+                "websockets.headers.name",
+                &[("line", &(idx + 1))],
+            ));
         }
         headers.push(name, val.trim());
     }

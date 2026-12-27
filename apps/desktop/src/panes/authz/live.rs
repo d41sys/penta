@@ -15,7 +15,10 @@ use tokio::sync::{broadcast, mpsc};
 use weft::Proxy;
 use weft::kit::Tone;
 
-use super::{build_original, is_static, load_settings, resolve_identities, store_result};
+use super::{
+    CANNOT_KEEP_UP, UNSCOPED, build_original, is_static, load_settings, resolve_identities, say,
+    store_result,
+};
 use crate::App;
 use crate::host::{Host, record_url};
 
@@ -27,6 +30,8 @@ const WAITING: usize = 256;
 pub(crate) enum LiveNote {
     Checked(Box<AuthzResult>),
     Warned(String),
+    /// The checks fell behind and this many events were missed.
+    Lagged(u64),
 }
 
 /// The workspace's live checks, and what every Authz run of it knows about its identities.
@@ -123,10 +128,7 @@ impl LiveChecker {
             // asked for must not send the identities to whatever was browsed.
             if policy.url_in_scope(&url) && !self.authz.said_unscoped.swap(true, Ordering::Relaxed)
             {
-                self.authz.say(LiveNote::Warned(
-                    "Live authorization checks need a target scope. Add the hosts to test."
-                        .to_string(),
-                ));
+                self.authz.say(LiveNote::Warned(UNSCOPED.to_string()));
             }
             return Ok(None);
         }
@@ -196,9 +198,7 @@ impl Host {
                     Ok(event) => event,
                     Err(RecvError::Lagged(missed)) => {
                         if authz.is_on() {
-                            authz.say(LiveNote::Warned(format!(
-                                "Live authorization checks fell behind: {missed} events were missed."
-                            )));
+                            authz.say(LiveNote::Lagged(missed));
                         }
                         continue;
                     }
@@ -222,10 +222,7 @@ impl Host {
                 }
                 let refused = queue.try_send((id, control)).is_err();
                 if refused && !full {
-                    authz.say(LiveNote::Warned(
-                        "Live authorization checks cannot keep up: some requests are not checked."
-                            .to_string(),
-                    ));
+                    authz.say(LiveNote::Warned(CANNOT_KEEP_UP.to_string()));
                 }
                 full = refused;
             }
@@ -264,7 +261,15 @@ pub(crate) fn follow(host: &Host, ui: &Proxy<App>, epoch: u64) {
                 }
                 match note {
                     Some(LiveNote::Checked(result)) => app.authz.upsert_result(*result),
-                    Some(LiveNote::Warned(words)) => app.toast(Tone::Danger, words),
+                    Some(LiveNote::Warned(words)) => app.toast(Tone::Danger, say(&words)),
+                    Some(LiveNote::Lagged(missed)) => {
+                        let words = app.plural(
+                            "authz.live.fell_behind",
+                            missed as f64,
+                            &[("count", &missed)],
+                        );
+                        app.toast(Tone::Danger, words);
+                    }
                     None => super::reload(app),
                 }
             });

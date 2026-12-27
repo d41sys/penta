@@ -5,9 +5,10 @@ use domain::SlaPolicy;
 use weft::Builtin;
 use weft::kit::MenuOption;
 use weft::kit::Tone;
-use weft::{Align, Cx, El, el, row};
+use weft::{Align, Cx, El, Strings, el, row};
 
 use super::model::{SEVERITIES, mttr_by_severity, sla_days, with_sla_days};
+use super::words::severity_key;
 use super::{DAY_MS, Mttr, Panel, set_panel};
 use crate::App;
 use ui::{self, Tokens, text as role};
@@ -24,7 +25,11 @@ pub(super) fn sla_fields_of(sla: &SlaPolicy) -> [String; 5] {
 }
 
 /// The SLA the panel's fields name, or the first field that is not a whole number of days.
-pub(super) fn sla_from_fields(base: SlaPolicy, fields: &[String; 5]) -> Result<SlaPolicy, String> {
+pub(super) fn sla_from_fields(
+    app: &App,
+    base: SlaPolicy,
+    fields: &[String; 5],
+) -> Result<SlaPolicy, String> {
     let mut policy = base;
     for (i, raw) in fields.iter().enumerate() {
         let days = raw
@@ -33,10 +38,8 @@ pub(super) fn sla_from_fields(base: SlaPolicy, fields: &[String; 5]) -> Result<S
             .ok()
             .filter(|d| (1..=3650).contains(d))
             .ok_or_else(|| {
-                format!(
-                    "{} needs a whole number of days from 1 to 3650.",
-                    SEVERITIES[i]
-                )
+                let severity = app.text(severity_key(SEVERITIES[i]));
+                app.format("findings.sla.bad_days", &[("severity", &severity)])
             })?;
         policy = with_sla_days(policy, i, days);
     }
@@ -45,18 +48,21 @@ pub(super) fn sla_from_fields(base: SlaPolicy, fields: &[String; 5]) -> Result<S
 
 /// Close the SLA panel, storing its days when they changed.
 /// The More entry that opens the panel.
-pub(super) fn menu_entry() -> MenuOption<App> {
-    MenuOption::new("Remediation SLA…")
+pub(super) fn menu_entry(cx: &Cx) -> MenuOption<App> {
+    MenuOption::new(cx.text("findings.sla.menu"))
         .icon(Builtin::Clock)
         .on_press(|app: &mut App, _| open(app))
 }
 
 pub(super) fn close(app: &mut App) {
     app.findings.panel = None;
-    let policy = match sla_from_fields(app.findings.sla, &app.findings.sla_fields) {
+    let policy = match sla_from_fields(app, app.findings.sla, &app.findings.sla_fields) {
         Ok(p) => p,
         Err(e) => {
-            app.toast(Tone::Warning, format!("Remediation SLA not saved: {e}"));
+            app.toast(
+                Tone::Warning,
+                app.format("findings.sla.not_saved", &[("error", &e)]),
+            );
             return;
         }
     };
@@ -71,7 +77,10 @@ pub(super) fn close(app: &mut App) {
     app.spawn(host.findings_save_sla(policy), move |app, _, result| {
         if let Err(e) = result {
             app.findings.sla = before;
-            app.toast(Tone::Danger, format!("Remediation SLA not saved: {e}"));
+            app.toast(
+                Tone::Danger,
+                app.format("findings.sla.not_saved", &[("error", &e)]),
+            );
         }
     });
 }
@@ -84,24 +93,19 @@ pub(super) fn panel(app: &App, cx: &Cx) -> El<App> {
     let mut panel = ui::popover_panel(
         "findings-sla-panel",
         "findings-issues-bar-more",
-        "Remediation SLA",
+        cx.text("findings.sla.title"),
     )
-    .child(
-        role::body(
-            t,
-            "Days to fix an open finding, counted from when it was raised.",
-        )
-        .color(t.colors.text_muted),
-    );
+    .child(role::body(t, cx.text("findings.sla.help")).color(t.colors.text_muted));
     for (i, name) in SEVERITIES.iter().enumerate() {
         let key = format!("findings-sla-{}", name.to_ascii_lowercase());
+        let severity = cx.text(severity_key(name));
         let field = ui::field(
             cx,
             &key,
-            &format!("{name} SLA days"),
+            &cx.format("findings.sla.field", &[("severity", &severity)]),
             f.sla_fields[i].clone(),
         )
-        .placeholder("Days")
+        .placeholder(cx.text("findings.sla.placeholder"))
         .on_change(move |app: &mut App, _, v| {
             if let Some(slot) = app.findings.sla_fields.get_mut(i) {
                 *slot = v;
@@ -111,8 +115,8 @@ pub(super) fn panel(app: &App, cx: &Cx) -> El<App> {
         .build(cx)
         .w(72.0);
         let mttr_words = mttr[i].map_or_else(
-            || "No fixes yet".to_string(),
-            |m| format!("MTTR {}", mttr_days(m)),
+            || cx.text("findings.sla.no_fixes").to_string(),
+            |m| format!("MTTR {}", mttr_days(cx.strings(), m)),
         );
         panel = panel.child(
             row()
@@ -121,13 +125,13 @@ pub(super) fn panel(app: &App, cx: &Cx) -> El<App> {
                 .gap(tk.gap)
                 .align(Align::Center)
                 .child(
-                    role::label(t, *name)
+                    role::label(t, severity)
                         .color(t.colors.text_body)
-                        .w(72.0)
+                        .w(80.0)
                         .shrink(0.0),
                 )
                 .child(field)
-                .child(role::label(t, "days").shrink(0.0))
+                .child(role::label(t, cx.text("findings.sla.days")).shrink(0.0))
                 .child(el().grow(1.0))
                 .child(role::data_muted(t, mttr_words).shrink(0.0)),
         );
@@ -142,7 +146,8 @@ pub(super) fn panel(app: &App, cx: &Cx) -> El<App> {
 }
 
 /// A mean time to remediate in days, one decimal.
-pub(crate) fn mttr_days(m: Mttr) -> String {
+pub(crate) fn mttr_days(words: &Strings, m: Mttr) -> String {
     let tenths = (m.mean_ms + DAY_MS / 20) / (DAY_MS / 10);
-    format!("{}.{} days", tenths / 10, tenths % 10)
+    let days = format!("{}.{}", tenths / 10, tenths % 10);
+    words.format("findings.sla.mean_days", &[("days", &days)])
 }

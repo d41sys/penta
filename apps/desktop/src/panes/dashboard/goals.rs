@@ -138,9 +138,9 @@ fn goals(app: &App, cx: &Cx, size: Size, inner: f32) -> El<App> {
                 input(
                     cx,
                     "dashboard-goal-title",
-                    "Goal",
+                    cx.text("dashboard.goal.field"),
                     &d.goal_title,
-                    "Verify tenant isolation",
+                    cx.text("dashboard.goal.field_hint"),
                     |app, v| app.dashboard.goal_title = v,
                 ),
             ),
@@ -149,9 +149,9 @@ fn goals(app: &App, cx: &Cx, size: Size, inner: f32) -> El<App> {
                 input(
                     cx,
                     "dashboard-goal-constraint",
-                    "Constraint",
+                    cx.text("dashboard.goal.constraint"),
                     &d.goal_constraint,
-                    "Read-only probes",
+                    cx.text("dashboard.goal.constraint_hint"),
                     |app, v| app.dashboard.goal_constraint = v,
                 ),
             ),
@@ -160,9 +160,9 @@ fn goals(app: &App, cx: &Cx, size: Size, inner: f32) -> El<App> {
                 input(
                     cx,
                     "dashboard-goal-proof",
-                    "Proof note",
+                    cx.text("dashboard.goal.proof_note"),
                     &d.goal_proof_note,
-                    "What proves it",
+                    cx.text("dashboard.goal.proof_hint"),
                     |app, v| app.dashboard.goal_proof_note = v,
                 ),
             ),
@@ -171,21 +171,30 @@ fn goals(app: &App, cx: &Cx, size: Size, inner: f32) -> El<App> {
     let mut actions = Vec::new();
     if editing {
         actions.push(
-            ui::button(cx, "dashboard-goal-cancel", "Cancel", Kind::Ghost)
-                .on_press(|app: &mut App, _| {
-                    app.dashboard.editing_goal_id = None;
-                    app.dashboard.goal_title.clear();
-                    app.dashboard.goal_constraint.clear();
-                    app.dashboard.goal_proof_note.clear();
-                })
-                .build(cx),
+            ui::button(
+                cx,
+                "dashboard-goal-cancel",
+                cx.text("ui.cancel"),
+                Kind::Ghost,
+            )
+            .on_press(|app: &mut App, _| {
+                app.dashboard.editing_goal_id = None;
+                app.dashboard.goal_title.clear();
+                app.dashboard.goal_constraint.clear();
+                app.dashboard.goal_proof_note.clear();
+            })
+            .build(cx),
         );
     }
     actions.push(
         ui::button(
             cx,
             "dashboard-goal-save",
-            if editing { "Update goal" } else { "Add goal" },
+            cx.text(if editing {
+                "dashboard.goal.update"
+            } else {
+                "dashboard.goal.add"
+            }),
             Kind::Primary,
         )
         .on_press(|app: &mut App, _| save_goal(app))
@@ -193,7 +202,11 @@ fn goals(app: &App, cx: &Cx, size: Size, inner: f32) -> El<App> {
     );
     let mut body = vec![fields, submit(actions)];
     if d.goals.is_empty() {
-        body.push(none_yet(cx, "dashboard-goals-none", "No goals yet."));
+        body.push(none_yet(
+            cx,
+            "dashboard-goals-none",
+            cx.text("dashboard.goal.none"),
+        ));
     }
     for g in &d.goals {
         let proven = g.status.eq_ignore_ascii_case("proven");
@@ -203,7 +216,11 @@ fn goals(app: &App, cx: &Cx, size: Size, inner: f32) -> El<App> {
             format!("dashboard-goal-row-{}", g.id),
             vec![ui::tag(
                 cx,
-                if proven { "Proven" } else { "Open" },
+                cx.text(if proven {
+                    "dashboard.goal.proven"
+                } else {
+                    "dashboard.goal.open"
+                }),
                 if proven { Tone::Success } else { Tone::Neutral },
             )],
             words(
@@ -214,7 +231,7 @@ fn goals(app: &App, cx: &Cx, size: Size, inner: f32) -> El<App> {
                     if g.proof_note.trim().is_empty() {
                         String::new()
                     } else {
-                        format!("Proof: {}", g.proof_note)
+                        cx.format("dashboard.goal.proof", &[("note", &g.proof_note)])
                     },
                 ],
             ),
@@ -222,7 +239,7 @@ fn goals(app: &App, cx: &Cx, size: Size, inner: f32) -> El<App> {
                 ui::button(
                     cx,
                     &format!("dashboard-goal-edit-{}", g.id),
-                    "Edit",
+                    cx.text("ui.edit"),
                     Kind::Ghost,
                 )
                 .on_press(move |app: &mut App, _| {
@@ -235,7 +252,11 @@ fn goals(app: &App, cx: &Cx, size: Size, inner: f32) -> El<App> {
                 ui::button(
                     cx,
                     &format!("dashboard-goal-toggle-{}", g.id),
-                    if proven { "Reopen" } else { "Mark proven" },
+                    cx.text(if proven {
+                        "dashboard.goal.reopen"
+                    } else {
+                        "dashboard.goal.mark_proven"
+                    }),
                     Kind::Quiet,
                 )
                 .on_press(move |app: &mut App, _| toggle_goal_proven(app, gid.clone()))
@@ -246,11 +267,11 @@ fn goals(app: &App, cx: &Cx, size: Size, inner: f32) -> El<App> {
     form::group(
         cx,
         "dashboard-goals-section",
-        "Task goals",
+        cx.text("dashboard.goal.section"),
         Some(ui::info(
             cx,
             "dashboard-goals-info",
-            "What the assessment must prove, and the rule it works within. Each goal is proven or open.",
+            cx.text("dashboard.goal.info"),
         )),
         body,
     )
@@ -269,9 +290,9 @@ fn gate(app: &App, cx: &Cx, size: Size, inner: f32) -> El<App> {
                 input(
                     cx,
                     "dashboard-staged-title",
-                    "Candidate title",
+                    cx.text("dashboard.gate.title"),
                     &d.staged_title,
-                    "Check tenant IDs",
+                    cx.text("dashboard.staged.title_hint"),
                     |app, v| {
                         app.dashboard.staged_title = v;
                         app.dashboard.staged_gate_error = None;
@@ -283,7 +304,7 @@ fn gate(app: &App, cx: &Cx, size: Size, inner: f32) -> El<App> {
                 input(
                     cx,
                     "dashboard-staged-tags",
-                    "Tags",
+                    cx.text("dashboard.gate.tags"),
                     &d.staged_tags,
                     "idor, authz",
                     |app, v| {
@@ -297,9 +318,9 @@ fn gate(app: &App, cx: &Cx, size: Size, inner: f32) -> El<App> {
                 input(
                     cx,
                     "dashboard-staged-body",
-                    "Guidance",
+                    cx.text("dashboard.gate.guidance"),
                     &d.staged_body,
-                    "The reusable lesson",
+                    cx.text("dashboard.staged.body_hint"),
                     |app, v| {
                         app.dashboard.staged_body = v;
                         app.dashboard.staged_gate_error = None;
@@ -315,7 +336,7 @@ fn gate(app: &App, cx: &Cx, size: Size, inner: f32) -> El<App> {
     body.push(submit([ui::button(
         cx,
         "dashboard-staged-submit",
-        "Stage",
+        cx.text("dashboard.staged.stage"),
         Kind::Quiet,
     )
     .on_press(|app: &mut App, _| stage_candidate_action(app))
@@ -331,9 +352,9 @@ fn gate(app: &App, cx: &Cx, size: Size, inner: f32) -> El<App> {
                     input(
                         cx,
                         "dashboard-staged-evidence",
-                        "Evidence digest (BLAKE3)",
+                        cx.text("dashboard.staged.digest"),
                         &d.staged_evidence,
-                        "64 hex characters",
+                        cx.text("dashboard.staged.digest_hint"),
                         |app, v| {
                             app.dashboard.staged_evidence = v;
                             app.dashboard.review_error = None;
@@ -345,7 +366,7 @@ fn gate(app: &App, cx: &Cx, size: Size, inner: f32) -> El<App> {
                     input(
                         cx,
                         "dashboard-staged-reviewer",
-                        "Reviewer",
+                        cx.text("dashboard.gate.reviewer"),
                         &d.staged_reviewer,
                         "operator",
                         |app, v| {
@@ -359,9 +380,9 @@ fn gate(app: &App, cx: &Cx, size: Size, inner: f32) -> El<App> {
                     input(
                         cx,
                         "dashboard-staged-reject-reason",
-                        "Rejection reason",
+                        cx.text("dashboard.gate.reason"),
                         &d.staged_reject_reason,
-                        "Only when rejecting",
+                        cx.text("dashboard.staged.reason_hint"),
                         |app, v| {
                             app.dashboard.staged_reject_reason = v;
                             app.dashboard.review_error = None;
@@ -375,30 +396,39 @@ fn gate(app: &App, cx: &Cx, size: Size, inner: f32) -> El<App> {
         body.push(form::error(t, "dashboard-review-error", err));
     }
     if d.staged_lessons.is_empty() {
-        body.push(none_yet(cx, "dashboard-staged-none", "No candidates yet."));
+        body.push(none_yet(
+            cx,
+            "dashboard-staged-none",
+            cx.text("dashboard.staged.none"),
+        ));
     }
     for lesson in &d.staged_lessons {
         let verified_ok = is_lesson_receipt_verified(lesson);
         let (stage_label, stage_tone) = match lesson.stage {
-            LessonStage::Pending => ("Pending", Tone::Warning),
-            LessonStage::Verified if verified_ok => ("Verified", Tone::Success),
-            LessonStage::Verified => ("Receipt invalid", Tone::Danger),
-            LessonStage::Rejected => ("Rejected", Tone::Danger),
+            LessonStage::Pending => ("dashboard.stage.pending", Tone::Warning),
+            LessonStage::Verified if verified_ok => ("dashboard.stage.verified", Tone::Success),
+            LessonStage::Verified => ("dashboard.stage.invalid", Tone::Danger),
+            LessonStage::Rejected => ("dashboard.stage.rejected", Tone::Danger),
         };
         let mut lines = vec![lesson.body.clone()];
         if !lesson.tags.is_empty() {
-            lines.push(format!("Tags: {}", lesson.tags.join(", ")));
+            lines.push(cx.format(
+                "dashboard.staged.tags_line",
+                &[("tags", &lesson.tags.join(", "))],
+            ));
         }
         if let Some(receipt) = &lesson.receipt {
-            lines.push(format!(
-                "Receipt {}, evidence {}, verified by {}",
-                short_blake3(&receipt.receipt_blake3),
-                short_blake3(&receipt.evidence_blake3),
-                receipt.verifier.canonical_label()
+            lines.push(cx.format(
+                "dashboard.staged.receipt",
+                &[
+                    ("receipt", &short_blake3(&receipt.receipt_blake3)),
+                    ("evidence", &short_blake3(&receipt.evidence_blake3)),
+                    ("verifier", &receipt.verifier.canonical_label()),
+                ],
             ));
         }
         if let Some(reason) = &lesson.rejection_reason {
-            lines.push(format!("Rejected: {reason}"));
+            lines.push(cx.format("dashboard.staged.rejected_line", &[("reason", reason)]));
         }
         let mut actions = Vec::new();
         if lesson.stage == LessonStage::Pending {
@@ -407,7 +437,7 @@ fn gate(app: &App, cx: &Cx, size: Size, inner: f32) -> El<App> {
                 ui::button(
                     cx,
                     &format!("dashboard-staged-promote-{}", lesson.id),
-                    "Promote",
+                    cx.text("dashboard.staged.promote"),
                     Kind::Quiet,
                 )
                 .on_press(move |app: &mut App, _| promote_staged_action(app, promote.clone()))
@@ -417,7 +447,7 @@ fn gate(app: &App, cx: &Cx, size: Size, inner: f32) -> El<App> {
                 ui::button(
                     cx,
                     &format!("dashboard-staged-reject-{}", lesson.id),
-                    "Reject",
+                    cx.text("dashboard.staged.reject"),
                     Kind::Ghost,
                 )
                 .on_press(move |app: &mut App, _| reject_staged_action(app, reject.clone()))
@@ -427,7 +457,7 @@ fn gate(app: &App, cx: &Cx, size: Size, inner: f32) -> El<App> {
         body.push(item(
             size,
             format!("dashboard-staged-row-{}", lesson.id),
-            vec![ui::tag(cx, stage_label, stage_tone)],
+            vec![ui::tag(cx, cx.text(stage_label), stage_tone)],
             words(t, &lesson.title, lines),
             actions,
         ));
@@ -436,7 +466,14 @@ fn gate(app: &App, cx: &Cx, size: Size, inner: f32) -> El<App> {
         0,
         role::label(
             t,
-            format!("{pending} pending, {verified} verified, {rejected} rejected"),
+            cx.format(
+                "dashboard.staged.counts",
+                &[
+                    ("pending", &pending),
+                    ("verified", &verified),
+                    ("rejected", &rejected),
+                ],
+            ),
         )
         .key("dashboard-staged-counts")
         .color(t.colors.text_muted),
@@ -444,11 +481,11 @@ fn gate(app: &App, cx: &Cx, size: Size, inner: f32) -> El<App> {
     form::group(
         cx,
         "dashboard-staged-section",
-        "Lesson promotion gate",
+        cx.text("dashboard.staged.section"),
         Some(ui::info(
             cx,
             "dashboard-staged-info",
-            "Stage a candidate, then promote it with an evidence digest or reject it with a reason.",
+            cx.text("dashboard.staged.info"),
         )),
         body,
     )
@@ -462,8 +499,8 @@ fn lessons(app: &App, cx: &Cx, size: Size, inner: f32) -> El<App> {
         .iter()
         .position(|&m| m == d.lesson_mode)
         .unwrap_or(0);
-    let mode_select = ui::select("dashboard-lesson-mode", "Mode")
-        .options(LessonMode::ALL.map(LessonMode::label))
+    let mode_select = ui::select("dashboard-lesson-mode", cx.text("dashboard.lesson.mode"))
+        .options(LessonMode::ALL.map(|m| cx.text(m.key())))
         .selected(Some(mode_idx))
         .open(d.open_menu == Some(OpenMenu::LessonMode))
         .on_open(|app: &mut App, open| {
@@ -484,24 +521,29 @@ fn lessons(app: &App, cx: &Cx, size: Size, inner: f32) -> El<App> {
                 input(
                     cx,
                     "dashboard-lesson-title",
-                    "Lesson",
+                    cx.text("dashboard.lesson.field"),
                     &d.lesson_title,
-                    "Lesson title",
+                    cx.text("dashboard.lesson.title_hint"),
                     |app, v| app.dashboard.lesson_title = v,
                 ),
             ),
             (
                 form::Width::Medium,
-                form::field(cx, "dashboard-lesson-mode-field", "Mode", mode_select),
+                form::field(
+                    cx,
+                    "dashboard-lesson-mode-field",
+                    cx.text("dashboard.lesson.mode"),
+                    mode_select,
+                ),
             ),
             (
                 form::Width::Full,
                 input(
                     cx,
                     "dashboard-lesson-body",
-                    "Guidance",
+                    cx.text("dashboard.gate.guidance"),
                     &d.lesson_body,
-                    "Injected into autonomous prompts",
+                    cx.text("dashboard.lesson.body_hint"),
                     |app, v| app.dashboard.lesson_body = v,
                 ),
             ),
@@ -510,25 +552,30 @@ fn lessons(app: &App, cx: &Cx, size: Size, inner: f32) -> El<App> {
     let mut actions = Vec::new();
     if editing {
         actions.push(
-            ui::button(cx, "dashboard-lesson-cancel", "Cancel", Kind::Ghost)
-                .on_press(|app: &mut App, _| {
-                    app.dashboard.editing_lesson_id = None;
-                    app.dashboard.lesson_title.clear();
-                    app.dashboard.lesson_body.clear();
-                    app.dashboard.lesson_category.clear();
-                })
-                .build(cx),
+            ui::button(
+                cx,
+                "dashboard-lesson-cancel",
+                cx.text("ui.cancel"),
+                Kind::Ghost,
+            )
+            .on_press(|app: &mut App, _| {
+                app.dashboard.editing_lesson_id = None;
+                app.dashboard.lesson_title.clear();
+                app.dashboard.lesson_body.clear();
+                app.dashboard.lesson_category.clear();
+            })
+            .build(cx),
         );
     }
     actions.push(
         ui::button(
             cx,
             "dashboard-lesson-save",
-            if editing {
-                "Update lesson"
+            cx.text(if editing {
+                "dashboard.lesson.update"
             } else {
-                "Save lesson"
-            },
+                "dashboard.lesson.save"
+            }),
             Kind::Quiet,
         )
         .on_press(|app: &mut App, _| save_lesson(app))
@@ -536,7 +583,11 @@ fn lessons(app: &App, cx: &Cx, size: Size, inner: f32) -> El<App> {
     );
     let mut body = vec![fields, submit(actions)];
     if d.lessons.is_empty() {
-        body.push(none_yet(cx, "dashboard-lessons-none", "No lessons yet."));
+        body.push(none_yet(
+            cx,
+            "dashboard-lessons-none",
+            cx.text("dashboard.lesson.none"),
+        ));
     }
     for l in &d.lessons {
         let mode = LessonMode::from_str_lossy(&l.mode);
@@ -546,10 +597,15 @@ fn lessons(app: &App, cx: &Cx, size: Size, inner: f32) -> El<App> {
             LessonMode::Off => Tone::Neutral,
         };
         let (lid_mode, lid_withdraw, edit) = (l.id.clone(), l.id.clone(), l.clone());
-        let mut tags = vec![ui::tag(cx, mode.label(), mode_tone)];
+        let mut tags = vec![ui::tag(cx, cx.text(mode.key()), mode_tone)];
         if l.withdrawn {
-            tags.push(ui::tag(cx, "Withdrawn", Tone::Danger));
+            tags.push(ui::tag(
+                cx,
+                cx.text("dashboard.lesson.withdrawn"),
+                Tone::Danger,
+            ));
         }
+        let next = cx.text(mode.next().key());
         body.push(item(
             size,
             format!("dashboard-lesson-row-{}", l.id),
@@ -559,7 +615,7 @@ fn lessons(app: &App, cx: &Cx, size: Size, inner: f32) -> El<App> {
                 ui::button(
                     cx,
                     &format!("dashboard-lesson-edit-{}", l.id),
-                    "Edit",
+                    cx.text("ui.edit"),
                     Kind::Ghost,
                 )
                 .on_press(move |app: &mut App, _| {
@@ -573,16 +629,20 @@ fn lessons(app: &App, cx: &Cx, size: Size, inner: f32) -> El<App> {
                 ui::button(
                     cx,
                     &format!("dashboard-lesson-mode-{}", l.id),
-                    &format!("Set {}", mode.next().label().to_ascii_lowercase()),
+                    &cx.format("dashboard.lesson.set", &[("mode", &next.to_lowercase())]),
                     Kind::Quiet,
                 )
                 .on_press(move |app: &mut App, _| cycle_lesson_mode(app, lid_mode.clone()))
                 .build(cx)
-                .tooltip(format!("Switch to {}", mode.next().label())),
+                .tooltip(cx.format("dashboard.lesson.switch", &[("mode", &next)])),
                 ui::button(
                     cx,
                     &format!("dashboard-lesson-withdraw-{}", l.id),
-                    if l.withdrawn { "Restore" } else { "Withdraw" },
+                    cx.text(if l.withdrawn {
+                        "dashboard.lesson.restore"
+                    } else {
+                        "dashboard.lesson.withdraw"
+                    }),
                     Kind::Ghost,
                 )
                 .on_press(move |app: &mut App, _| {
@@ -595,11 +655,11 @@ fn lessons(app: &App, cx: &Cx, size: Size, inner: f32) -> El<App> {
     form::group(
         cx,
         "dashboard-lessons-section",
-        "Engagement lessons",
+        cx.text("dashboard.lesson.section"),
         Some(ui::info(
             cx,
             "dashboard-lessons-info",
-            "Reusable lessons from past engagements. A lesson is off, shadowed (logged only) or injected into agent prompts.",
+            cx.text("dashboard.lesson.info"),
         )),
         body,
     )

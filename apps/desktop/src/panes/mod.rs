@@ -478,7 +478,7 @@ pub fn subtabs(app: &App, pane: impl Into<Block>) -> Vec<SubTab> {
         return shown_members(app, pane, group)
             .map(|(i, member)| SubTab {
                 key: format!("{key}:{i}"),
-                label: member.title().to_string(),
+                label: app.text(member.title_key()),
                 // Intercept's tab counts the messages it holds.
                 count: (member == Pane::Intercept && app.intercept.held > 0)
                     .then_some(app.intercept.held),

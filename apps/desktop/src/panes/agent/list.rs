@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 
 use weft::kit::MenuOption;
-use weft::{Align, Builtin, Cx, El, col, icon, row};
+use weft::{Align, Builtin, Cx, El, Strings, col, icon, row};
 
 use super::autonomous::{delete_chat, pin_chat, rename_chat, select_chat};
 use super::chats::ChatRow;
@@ -33,44 +33,54 @@ pub fn refresh_matches(app: &mut App) {
     a.list.matches = (!a.list.search.trim().is_empty()).then(|| a.registry.search(&a.list.search));
 }
 
+/// One group of the list: its day (`None` for the pinned chats), its heading and its chats.
+type Group<'a> = (Option<i64>, String, Vec<&'a ChatRow>);
+
 /// The rows as the list shows them: pinned chats under Pinned, the rest under the day they were
 /// last active (the rows come newest first). A search leaves only the chats it finds.
 pub fn groups<'a>(
+    words: &Strings,
     rows: &'a [ChatRow],
     matches: Option<&BTreeSet<ChatId>>,
     now_ms: i64,
-) -> Vec<(String, Vec<&'a ChatRow>)> {
-    let mut out: Vec<(String, Vec<&ChatRow>)> = Vec::new();
+) -> Vec<Group<'a>> {
+    let mut out: Vec<Group<'a>> = Vec::new();
     for row in rows
         .iter()
         .filter(|r| matches.is_none_or(|m| m.contains(&r.meta.id)))
     {
-        let heading = if row.meta.pinned {
-            "Pinned".to_string()
-        } else {
-            day_label(row.meta.updated_ms, now_ms)
-        };
+        let day = (!row.meta.pinned).then(|| row.meta.updated_ms.div_euclid(86_400_000));
         match out.last_mut() {
-            Some((last, rows)) if *last == heading => rows.push(row),
-            _ => out.push((heading, vec![row])),
+            Some((last, _, rows)) if *last == day => rows.push(row),
+            _ => {
+                let heading = match day {
+                    None => words.get("agent.list.pinned").to_string(),
+                    Some(_) => day_label(words, row.meta.updated_ms, now_ms),
+                };
+                out.push((day, heading, vec![row]));
+            }
         }
     }
     out
 }
 
-fn menu_items(row: &ChatRow) -> Vec<MenuOption<App>> {
+fn menu_items(app: &App, row: &ChatRow) -> Vec<MenuOption<App>> {
     let (id, title, pinned) = (row.meta.id, row.meta.title.clone(), row.meta.pinned);
     vec![
-        MenuOption::new("Rename")
+        MenuOption::new(app.text("agent.list.rename"))
             .icon(Builtin::Pencil)
             .on_press(move |app: &mut App, _| {
                 app.agent.autonomous.list.rename = Some((id, title.clone()));
             }),
-        MenuOption::new(if pinned { "Unpin" } else { "Pin" })
-            .icon(Builtin::Pin)
-            .on_press(move |app: &mut App, _| pin_chat(app, id, !pinned)),
+        MenuOption::new(app.text(if pinned {
+            "agent.list.unpin"
+        } else {
+            "agent.list.pin"
+        }))
+        .icon(Builtin::Pin)
+        .on_press(move |app: &mut App, _| pin_chat(app, id, !pinned)),
         MenuOption::separator(),
-        MenuOption::new("Delete")
+        MenuOption::new(app.text("ui.delete"))
             .icon(Builtin::Trash)
             .danger(true)
             .on_press(move |app: &mut App, _| app.agent.autonomous.list.delete = Some(id)),
@@ -84,11 +94,11 @@ pub fn chat_menu(app: &App, cx: &Cx, prefix: &str, row_data: &ChatRow) -> El<App
     ui::dropdown(
         cx,
         &menu_key,
-        "Chat actions",
-        ui::icon_button(cx, &menu_key, "Chat actions", Builtin::Dots).build(cx),
+        cx.text("agent.list.actions"),
+        ui::icon_button(cx, &menu_key, cx.text("agent.list.actions"), Builtin::Dots).build(cx),
         app.agent.autonomous.list.menu == Some(id),
     )
-    .items(menu_items(row_data))
+    .items(menu_items(app, row_data))
     .on_open(move |app: &mut App, open| {
         app.agent.autonomous.list.menu = open.then_some(id);
     })
@@ -121,9 +131,9 @@ fn chat_row(app: &App, cx: &Cx, row_data: &ChatRow, now: i64, compact: bool) -> 
         .level(1)
         .selected(app.agent.autonomous.selected_id == Some(id))
         .detail(if busy {
-            row_data.state.label().to_string()
+            cx.text(row_data.state.key()).to_string()
         } else {
-            ago(row_data.meta.updated_ms, now)
+            ago(cx.strings(), row_data.meta.updated_ms, now)
         })
         .trail(
             row()
@@ -147,9 +157,9 @@ pub fn rail(app: &App, cx: &Cx, size: Size) -> El<App> {
     let a = &app.agent.autonomous;
     let now = now_ms();
     let compact = size == Size::Compact;
-    let shown = groups(&a.rows, a.list.matches.as_ref(), now);
+    let shown = groups(cx.strings(), &a.rows, a.list.matches.as_ref(), now);
     let body = if !a.loaded {
-        ui::loading_state(cx, "agent-list-loading", "Reading saved chats…")
+        ui::loading_state(cx, "agent-list-loading", cx.text("agent.list.loading"))
     } else if shown.is_empty() {
         ui::empty_scene(
             cx,
@@ -161,11 +171,12 @@ pub fn rail(app: &App, cx: &Cx, size: Size) -> El<App> {
         )
     } else {
         let mut rows = Vec::new();
-        for (heading, chats) in shown {
-            let fold = format!("agent-chats-folded-{heading}");
+        for (day, heading, chats) in shown {
+            let id = day.map_or_else(|| "pinned".to_string(), |d| d.to_string());
+            let fold = format!("agent-chats-folded-{id}");
             let open = !app.agent.expanded.contains(&fold);
             rows.push(
-                ui::rail_row(format!("agent-chats-group-{heading}"), heading)
+                ui::rail_row(format!("agent-chats-group-{id}"), heading)
                     .dim(true)
                     .expanded(open)
                     .on_press(move |app: &mut App, _| super::chat::toggle(app, &fold)),
@@ -202,21 +213,26 @@ pub fn dialogs(app: &App, cx: &Cx) -> Vec<El<App>> {
                 rename_chat(app, id, &title);
             }
         };
-        return ui::dialog("agent-rename", "Rename chat")
+        return ui::dialog("agent-rename", app.text("agent.list.rename_title"))
             .field(form::field(
                 cx,
                 "agent-rename-field",
-                "Title",
-                ui::field(cx, "agent-rename-input", "Chat title", title.clone())
-                    .on_change(move |app: &mut App, _, v| {
-                        app.agent.autonomous.list.rename = Some((id, v));
-                    })
-                    .on_submit(commit)
-                    .build(cx)
-                    .w_full(),
+                cx.text("agent.list.title"),
+                ui::field(
+                    cx,
+                    "agent-rename-input",
+                    cx.text("agent.list.chat_title"),
+                    title.clone(),
+                )
+                .on_change(move |app: &mut App, _, v| {
+                    app.agent.autonomous.list.rename = Some((id, v));
+                })
+                .on_submit(commit)
+                .build(cx)
+                .w_full(),
             ))
             .focus("agent-rename-input:input")
-            .primary("Rename", commit)
+            .primary(app.text("agent.list.rename"), commit)
             .primary_enabled(!title.trim().is_empty())
             .on_dismiss(|app: &mut App, _| app.agent.autonomous.list.rename = None)
             .build(cx);
@@ -232,12 +248,15 @@ pub fn dialogs(app: &App, cx: &Cx) -> Vec<El<App>> {
         return ui::dialog("agent-delete", app.text("agent.delete_title"))
             .field(text::body(
                 cx.theme(),
-                format!("\u{201c}{title}\u{201d} and its messages are removed from this workspace. This cannot be undone."),
+                cx.format("agent.list.delete_body", &[("title", &title)]),
             ))
-            .primary("Delete chat", move |app: &mut App, _| {
-                app.agent.autonomous.list.delete = None;
-                delete_chat(app, id);
-            })
+            .primary(
+                app.text("agent.list.delete_chat"),
+                move |app: &mut App, _| {
+                    app.agent.autonomous.list.delete = None;
+                    delete_chat(app, id);
+                },
+            )
             .danger(true)
             .on_dismiss(|app: &mut App, _| app.agent.autonomous.list.delete = None)
             .build(cx);
@@ -276,9 +295,12 @@ mod tests {
             row(4, NOON - DAY, false),
             row(5, NOON - 9 * DAY, false),
         ];
-        let heads: Vec<(String, Vec<ChatId>)> = groups(&rows, None, NOON)
+        let en = crate::i18n::catalogs()
+            .expect("catalogs")
+            .strings_for::<&str>(&[]);
+        let heads: Vec<(String, Vec<ChatId>)> = groups(&en, &rows, None, NOON)
             .into_iter()
-            .map(|(h, rows)| (h, rows.iter().map(|r| r.meta.id).collect()))
+            .map(|(_, h, rows)| (h, rows.iter().map(|r| r.meta.id).collect()))
             .collect();
         assert_eq!(
             heads,
@@ -290,9 +312,9 @@ mod tests {
             ]
         );
         let found = BTreeSet::from([3, 5]);
-        let heads: Vec<String> = groups(&rows, Some(&found), NOON)
+        let heads: Vec<String> = groups(&en, &rows, Some(&found), NOON)
             .into_iter()
-            .map(|(h, _)| h)
+            .map(|(_, h, _)| h)
             .collect();
         assert_eq!(heads, ["Today", "22 Nov"]);
     }

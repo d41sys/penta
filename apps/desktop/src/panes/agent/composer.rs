@@ -41,13 +41,13 @@ pub enum Panel {
 }
 
 impl Panel {
-    const fn title(self) -> &'static str {
+    const fn title_key(self) -> &'static str {
         match self {
-            Self::Playbooks => "Playbooks",
-            Self::Files => "Files",
-            Self::Requests => "Requests from History",
-            Self::Findings => "Findings",
-            Self::Meter => "Context",
+            Self::Playbooks => "agent.panel.playbooks",
+            Self::Files => "agent.panel.files",
+            Self::Requests => "agent.panel.requests",
+            Self::Findings => "agent.panel.findings",
+            Self::Meter => "agent.panel.context",
         }
     }
 }
@@ -148,23 +148,23 @@ fn unavailable(cx: &Cx, key: &str, shown: &str, reason: &str) -> El<App> {
         .tooltip(reason.to_string())
 }
 
-fn mode_items(current: ChatMode) -> Vec<MenuOption<App>> {
+fn mode_items(app: &App, current: ChatMode) -> Vec<MenuOption<App>> {
     ChatMode::ALL
         .iter()
         .map(|&m| {
-            MenuOption::new(m.label())
-                .hint(m.hint())
+            MenuOption::new(app.text(m.key()))
+                .hint(app.text(m.hint_key()))
                 .checked(m == current)
                 .on_press(move |app: &mut App, _| update_setup(app, |s| s.mode = m))
         })
         .collect()
 }
 
-fn effort_items(current: Effort) -> Vec<MenuOption<App>> {
+fn effort_items(app: &App, current: Effort) -> Vec<MenuOption<App>> {
     Effort::ALL
         .iter()
         .map(|&e| {
-            MenuOption::new(e.label())
+            MenuOption::new(app.text(e.key()))
                 .checked(e == current)
                 .on_press(move |app: &mut App, _| update_setup(app, |s| s.effort = e))
         })
@@ -176,7 +176,7 @@ fn approval_items(app: &App, current: ApprovalMode) -> Vec<MenuOption<App>> {
         .iter()
         .map(|&m| {
             MenuOption::new(app.text(m.key()))
-                .hint(m.hint())
+                .hint(app.text(m.hint_key()))
                 .checked(m == current)
                 .on_press(move |app: &mut App, _| update_setup(app, |s| s.approval = m))
         })
@@ -184,6 +184,7 @@ fn approval_items(app: &App, current: ApprovalMode) -> Vec<MenuOption<App>> {
 }
 
 fn model_items(
+    app: &App,
     linked: &Linked,
     current: Option<&Backend>,
     session: Option<&acp::AcpSessionView>,
@@ -197,7 +198,7 @@ fn model_items(
         }
     };
     if !linked.providers.is_empty() {
-        items.push(MenuOption::heading("Models"));
+        items.push(MenuOption::heading(app.text("agent.models.heading")));
         for p in &linked.providers {
             let backend = Backend::Provider(p.id.clone());
             let id = p.id.clone();
@@ -223,7 +224,7 @@ fn model_items(
         .map(|d| (d.preset, d.name))
         .collect();
     if !agents.is_empty() || !addable.is_empty() {
-        items.push(MenuOption::heading("ACP agents"));
+        items.push(MenuOption::heading(app.text("agent.models.acp")));
     }
     for (id, name) in agents {
         let backend = Backend::Acp(id.clone());
@@ -236,17 +237,16 @@ fn model_items(
     }
     for (preset, name) in addable {
         items.push(
-            MenuOption::new(format!("Add {name}"))
+            MenuOption::new(app.format("agent.models.add", &[("name", &name)]))
                 .icon(Builtin::Plus)
                 .on_press(move |app: &mut App, _| acp::add_detected_agent(app, preset)),
         );
     }
     if let Some(session) = session.filter(|s| !s.models.is_empty()) {
         items.push(MenuOption::separator());
-        items.push(MenuOption::heading(format!(
-            "{} models",
-            session.agent_name
-        )));
+        items.push(MenuOption::heading(
+            app.format("agent.models.of", &[("name", &session.agent_name)]),
+        ));
         for m in &session.models {
             let id = m.id.clone();
             items.push(
@@ -258,7 +258,7 @@ fn model_items(
     }
     if let Some(Backend::Acp(id)) = current {
         items.push(
-            MenuOption::new("Check this ACP agent")
+            MenuOption::new(app.text("agent.models.check"))
                 .icon(Builtin::Refresh)
                 .on_press({
                     let id = id.clone();
@@ -269,10 +269,10 @@ fn model_items(
     if !items.is_empty() {
         items.push(MenuOption::separator());
     } else {
-        items.push(MenuOption::heading("No model is linked yet"));
+        items.push(MenuOption::heading(app.text("agent.models.none")));
     }
     items.push(
-        MenuOption::new("Link a provider")
+        MenuOption::new(app.text("agent.models.link"))
             .icon(Builtin::Link)
             .on_press(|app: &mut App, act: &mut Act| {
                 crate::panes::settings::open_section(app, act, Section::Agents);
@@ -281,17 +281,17 @@ fn model_items(
     items
 }
 
-fn add_items(has_skills: bool) -> Vec<MenuOption<App>> {
-    let entry = |label: &'static str, icon: Builtin, panel: Panel| {
-        MenuOption::new(label)
+fn add_items(app: &App, has_skills: bool) -> Vec<MenuOption<App>> {
+    let entry = |icon: Builtin, panel: Panel| {
+        MenuOption::new(app.text(panel.title_key()))
             .icon(icon)
             .on_press(move |app: &mut App, _| open_panel(app, panel))
     };
     vec![
-        entry("Playbooks", Builtin::BookOpen, Panel::Playbooks).disabled(!has_skills),
-        entry("Files", Builtin::File, Panel::Files),
-        entry("Requests from History", Builtin::Globe, Panel::Requests),
-        entry("Findings", Builtin::Bug, Panel::Findings),
+        entry(Builtin::BookOpen, Panel::Playbooks).disabled(!has_skills),
+        entry(Builtin::File, Panel::Files),
+        entry(Builtin::Globe, Panel::Requests),
+        entry(Builtin::Bug, Panel::Findings),
     ]
 }
 
@@ -302,7 +302,7 @@ fn chip(cx: &Cx, key: String, icon: Builtin, label: &str, remove: Rc<dyn Fn(&mut
         .trailing_icon(Builtin::Close)
         .on_press(move |app: &mut App, _| remove(app))
         .build(cx)
-        .tooltip(format!("Remove {label}"))
+        .tooltip(cx.format("agent.attach.remove", &[("label", &label)]))
 }
 
 fn chips(app: &App, cx: &Cx) -> Option<El<App>> {
@@ -393,18 +393,13 @@ fn toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
     let add = ui::dropdown(
         cx,
         "agent-add",
-        "Attach",
-        ui::icon_button(
-            cx,
-            "agent-add",
-            "Attach a playbook, file, request or finding",
-            Builtin::Plus,
-        )
-        .disabled(acp_chat)
-        .build(cx),
+        cx.text("agent.attach.menu"),
+        ui::icon_button(cx, "agent-add", cx.text("agent.attach.what"), Builtin::Plus)
+            .disabled(acp_chat)
+            .build(cx),
         c.open == Some(Picker::Add),
     )
-    .items(add_items(!a.skills.is_empty()))
+    .items(add_items(app, !a.skills.is_empty()))
     .on_open(|app: &mut App, open| {
         app.agent.autonomous.composer.open = open.then_some(Picker::Add);
     })
@@ -423,30 +418,31 @@ fn toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
         bar = bar.child(unavailable(
             cx,
             "agent-mode",
-            "Act",
-            &format!("{}.", super::model::ACP_ACT_ONLY),
+            cx.text("agent.mode.act"),
+            cx.text("agent.acp.act_only"),
         ));
     } else {
         bar = bar.child(picker(
             cx,
-            ("agent-mode", "Mode"),
-            setup.mode.label(),
-            setup.mode.hint(),
+            ("agent-mode", cx.text("agent.mode.label")),
+            cx.text(setup.mode.key()),
+            cx.text(setup.mode.hint_key()),
             Picker::Mode,
             c.open == Some(Picker::Mode),
-            mode_items(setup.mode),
+            mode_items(app, setup.mode),
         ));
     }
-    let model = linked.label(setup.backend.as_ref());
+    let model = linked.label(cx.strings(), setup.backend.as_ref());
     bar =
         bar.child(picker(
             cx,
-            ("agent-model", "Model and provider"),
+            ("agent-model", cx.text("agent.models.label")),
             &shorten(&model, if short { 14 } else { MODEL_LABEL_MAX }),
-            &format!("Model and provider: {model}"),
+            &cx.format("agent.models.tip", &[("model", &model)]),
             Picker::Model,
             c.open == Some(Picker::Model),
             model_items(
+                app,
                 linked,
                 setup.backend.as_ref(),
                 app.agent.acp.session.as_ref().filter(
@@ -458,33 +454,28 @@ fn toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
         bar = bar.child(unavailable(
             cx,
             "agent-effort",
-            "Effort",
-            "An ACP agent sets its own reasoning effort",
+            cx.text("agent.effort.word"),
+            cx.text("agent.effort.acp"),
         ));
     } else {
         let provider = linked.provider_for(setup.backend.as_ref());
         let words = if short {
-            setup.effort.label().to_string()
+            cx.text(setup.effort.key()).to_string()
         } else {
-            app.format("agent.effort", &[("level", &setup.effort.label())])
+            cx.format("agent.effort", &[("level", &cx.text(setup.effort.key()))])
         };
         bar = bar.child(if provider.is_none_or(|p| p.kind != LlmKind::Anthropic) {
             picker(
                 cx,
-                ("agent-effort", "Reasoning effort"),
+                ("agent-effort", cx.text("agent.effort.label")),
                 &words,
-                "Reasoning effort: how hard the model is asked to think",
+                cx.text("agent.effort.tip"),
                 Picker::Effort,
                 c.open == Some(Picker::Effort),
-                effort_items(setup.effort),
+                effort_items(app, setup.effort),
             )
         } else {
-            unavailable(
-                cx,
-                "agent-effort",
-                &words,
-                "This provider has no reasoning effort setting",
-            )
+            unavailable(cx, "agent-effort", &words, cx.text("agent.effort.none"))
         });
     }
     bar = bar.child(el().grow(1.0));
@@ -493,23 +484,26 @@ fn toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
             .child(unavailable(
                 cx,
                 "agent-meter",
-                "No count",
-                "No count: an ACP agent keeps its own context, so Penta cannot weigh the request",
+                cx.text("agent.meter.no_count"),
+                cx.text("agent.meter.no_count_acp"),
             ))
             .child(unavailable(
                 cx,
                 "agent-approval",
-                "Agent asks",
-                "An ACP agent asks for approval itself; its questions appear in the chat",
+                cx.text("agent.approval.acp"),
+                cx.text("agent.approval.acp_tip"),
             ));
     } else {
         bar = bar.child(meter_button(app, cx, short));
         if setup.mode.acts() {
             bar = bar.child(picker(
                 cx,
-                ("agent-approval", "Approval mode"),
-                &app.text(setup.approval.key()),
-                &format!("Approval mode: {}", setup.approval.hint()),
+                ("agent-approval", cx.text("agent.approval.label")),
+                cx.text(setup.approval.key()),
+                &cx.format(
+                    "agent.approval.tip",
+                    &[("hint", &cx.text(setup.approval.hint_key()))],
+                ),
                 Picker::Approval,
                 c.open == Some(Picker::Approval),
                 approval_items(app, setup.approval),
@@ -556,21 +550,25 @@ pub fn composer(app: &App, cx: &Cx, width: f32, height: f32) -> El<App> {
     let column = (width - 2.0 * side).max(0.0);
     let inner = side - space::SM;
 
-    let area = ui::text_area("agent-prompt", "Message the agent", a.prompt_text.clone())
-        .placeholder(placeholder(app, setup.mode, setup.backend.as_ref()))
-        .min_height(tk.control_h)
-        .on_change(|app: &mut App, _, v| {
-            app.agent.autonomous.prompt_text = v;
-            super::meter::refresh(app);
-        })
-        .on_submit(|app: &mut App, _| send_prompt(app))
-        .build(cx)
-        .submit_on_enter(true)
-        .max_rows(MAX_ROWS)
-        .fill(Color::TRANSPARENT)
-        .radius(0.0)
-        .border(0.0, Color::TRANSPARENT)
-        .pad_xy(0.0, tk.gap);
+    let area = ui::text_area(
+        "agent-prompt",
+        cx.text("agent.prompt.label"),
+        a.prompt_text.clone(),
+    )
+    .placeholder(placeholder(app, setup.mode, setup.backend.as_ref()))
+    .min_height(tk.control_h)
+    .on_change(|app: &mut App, _, v| {
+        app.agent.autonomous.prompt_text = v;
+        super::meter::refresh(app);
+    })
+    .on_submit(|app: &mut App, _| send_prompt(app))
+    .build(cx)
+    .submit_on_enter(true)
+    .max_rows(MAX_ROWS)
+    .fill(Color::TRANSPARENT)
+    .radius(0.0)
+    .border(0.0, Color::TRANSPARENT)
+    .pad_xy(0.0, tk.gap);
     let action = match running {
         Some(id) => ui::button(cx, "agent-stop", &app.text("agent.stop"), Kind::Quiet)
             .icon(Builtin::Stop)
@@ -627,7 +625,7 @@ fn meter_button(app: &App, cx: &Cx, short: bool) -> El<App> {
             "agent.context_of",
             &[("used", &compact(used)), ("limit", &compact(m.limit))],
         ),
-        None => "No count".to_string(),
+        None => cx.text("agent.meter.no_count").to_string(),
     };
     let open = app.agent.autonomous.composer.panel == Some(Panel::Meter);
     quiet(cx, "agent-meter", &words)
@@ -641,7 +639,7 @@ fn meter_button(app: &App, cx: &Cx, short: bool) -> El<App> {
             }
         })
         .build(cx)
-        .tooltip("Context: what the next message sends, of what a run may spend. Press for the breakdown.")
+        .tooltip(cx.text("agent.meter.tip"))
 }
 
 // ---- Panels -------------------------------------------------------------------------------
@@ -657,7 +655,7 @@ fn panel_view(app: &App, cx: &Cx, panel: Panel, height: f32) -> El<App> {
     let shell = ui::popover_panel(
         "agent-panel",
         if meter { "agent-meter" } else { PANEL_ANCHOR },
-        panel.title(),
+        cx.text(panel.title_key()),
     )
     .width(if meter { 320.0 } else { PANEL_W })
     .on_close(close_panel);
@@ -683,7 +681,11 @@ fn meter_panel(app: &App, cx: &Cx) -> El<App> {
                 .h(tk.control_h)
                 .gap(space::SM)
                 .align(Align::Center)
-                .child(text::body(t, *name).grow(1.0).min_w(0.0))
+                .child(
+                    text::body(t, cx.text(super::meter::part_key(name)))
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
                 .child(text::data(t, compact(*tokens)).shrink(0.0)),
         );
     }
@@ -697,10 +699,13 @@ fn meter_panel(app: &App, cx: &Cx) -> El<App> {
                 .h(tk.control_h)
                 .gap(space::SM)
                 .align(Align::Center)
-                .child(text::body_strong(t, "Next message").grow(1.0))
+                .child(text::body_strong(t, cx.text("agent.meter.next")).grow(1.0))
                 .child(text::data(
                     t,
-                    format!("{} of {}", compact(used), compact(m.limit)),
+                    cx.format(
+                        "agent.meter.of",
+                        &[("used", &compact(used)), ("limit", &compact(m.limit))],
+                    ),
                 )),
         )
         .child(rows)
@@ -721,7 +726,7 @@ fn attach_panel(app: &App, cx: &Cx, panel: Panel, room: f32) -> El<App> {
                     .map(|s| Item {
                         source: s.id.clone(),
                         title: s.name.clone(),
-                        detail: s.summary.clone(),
+                        detail: attach::Detail::Text(s.summary.clone()),
                     })
                     .collect(),
             ),
@@ -732,36 +737,49 @@ fn attach_panel(app: &App, cx: &Cx, panel: Panel, room: f32) -> El<App> {
         Panel::Meter => (None, Load::Idle),
     };
     let nothing = match panel {
-        Panel::Playbooks => "No playbooks are installed",
-        Panel::Files => "No files in this workspace",
-        Panel::Requests => "History has no requests yet",
-        _ => "No findings yet",
+        Panel::Playbooks => "agent.attach.no_playbooks",
+        Panel::Files => "agent.attach.no_files",
+        Panel::Requests => "agent.attach.no_requests",
+        _ => "agent.attach.no_findings",
     };
     let list = match load {
-        Load::Idle | Load::Loading => ui::loading_state(cx, "agent-attach-loading", "Reading…"),
+        Load::Idle | Load::Loading => {
+            ui::loading_state(cx, "agent-attach-loading", cx.text("agent.attach.reading"))
+        }
         Load::Failed(err) => ui::error_state(cx, "agent-attach-error", &err, move |app, _| {
             if let Some(kind) = kind {
                 attach::reload(app, kind);
             }
         }),
         Load::Ready(items) if items.is_empty() => {
-            ui::empty_state(cx, "agent-attach-empty", nothing, None, None)
+            ui::empty_state(cx, "agent-attach-empty", cx.text(nothing), None, None)
         }
         Load::Ready(items) => {
             let q = c.filter.trim().to_lowercase();
-            let shown: Vec<Item> = items
+            let now = crate::host::now_ms();
+            let shown: Vec<(Item, String)> = items
                 .into_iter()
-                .filter(|i| {
+                .map(|i| {
+                    let detail = i.detail.words(cx.strings(), now);
+                    (i, detail)
+                })
+                .filter(|(i, detail)| {
                     q.is_empty()
                         || i.title.to_lowercase().contains(&q)
-                        || i.detail.to_lowercase().contains(&q)
+                        || detail.to_lowercase().contains(&q)
                 })
                 .collect();
             if shown.is_empty() {
-                ui::empty_state(cx, "agent-attach-none", "Nothing matches", None, None)
+                ui::empty_state(
+                    cx,
+                    "agent-attach-none",
+                    cx.text("agent.attach.no_match"),
+                    None,
+                    None,
+                )
             } else {
-                let mut list = ui::option_list("agent-attach", &app.text("agent.selected"));
-                for (i, item) in shown.iter().enumerate() {
+                let mut list = ui::option_list("agent-attach", cx.text("agent.selected"));
+                for (i, (item, detail)) in shown.iter().enumerate() {
                     let on = match kind {
                         None => setup.skills.contains(&item.source),
                         Some(_) => setup.docs.iter().any(|d| d.source == item.source),
@@ -769,12 +787,14 @@ fn attach_panel(app: &App, cx: &Cx, panel: Panel, room: f32) -> El<App> {
                     list = list.option(
                         format!("agent-attach-opt-{i}"),
                         shorten(&item.title, 44),
-                        shorten(&item.detail, 50),
+                        shorten(detail, 50),
                         on,
                     );
                 }
                 list.on_toggle(move |app: &mut App, _, i, on| {
-                    let Some(item) = shown.get(i) else { return };
+                    let Some((item, _)) = shown.get(i) else {
+                        return;
+                    };
                     match kind {
                         None => {
                             let id = item.source.clone();
@@ -797,10 +817,15 @@ fn attach_panel(app: &App, cx: &Cx, panel: Panel, room: f32) -> El<App> {
         .w_full()
         .gap(Tokens::of(t).block)
         .child(
-            ui::field(cx, "agent-attach-filter", "Filter", c.filter.clone())
-                .placeholder("Filter")
-                .on_change(|app: &mut App, _, v| app.agent.autonomous.composer.filter = v)
-                .build(cx),
+            ui::field(
+                cx,
+                "agent-attach-filter",
+                cx.text("ui.filter"),
+                c.filter.clone(),
+            )
+            .placeholder(cx.text("ui.filter"))
+            .on_change(|app: &mut App, _, v| app.agent.autonomous.composer.filter = v)
+            .build(cx),
         )
         .child(
             col()

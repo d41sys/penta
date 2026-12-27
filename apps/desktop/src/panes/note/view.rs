@@ -11,7 +11,7 @@ use crate::panes::Pane;
 use crate::panes::notes::preview_region;
 use ui::{self, Size, form};
 
-const MODES: [&str; 2] = ["Split", "Source"];
+const MODES: [&str; 2] = ["note.mode_split", "note.mode_source"];
 
 /// More (rename, attach, the file, where it opens, delete) and New note.
 pub(super) fn header_tools(app: &App, _cx: &Cx) -> ui::HeaderTools<App> {
@@ -23,7 +23,7 @@ pub(super) fn header_tools(app: &App, _cx: &Cx) -> ui::HeaderTools<App> {
     let listed = st.meta().is_some();
     tools
         .more(
-            MenuOption::new("Rename…")
+            MenuOption::new(app.text("note.rename_menu"))
                 .icon(Builtin::Pencil)
                 .disabled(!listed)
                 .on_press(|s: &mut App, _| ask_rename(s)),
@@ -31,7 +31,7 @@ pub(super) fn header_tools(app: &App, _cx: &Cx) -> ui::HeaderTools<App> {
         .more(attach_entry(app).disabled(!listed))
         .more(MenuOption::separator())
         .more(
-            MenuOption::new(os::current_os_capabilities().file_manager_label)
+            MenuOption::new(crate::i18n::file_manager_label())
                 .icon(Builtin::Folder)
                 .on_press(super::reveal),
         )
@@ -47,7 +47,7 @@ pub(super) fn header_tools(app: &App, _cx: &Cx) -> ui::HeaderTools<App> {
         )
         .more(MenuOption::separator())
         .more(
-            MenuOption::new("Delete note…")
+            MenuOption::new(app.text("note.delete_menu"))
                 .icon(Builtin::Trash)
                 .danger(true)
                 .disabled(!listed)
@@ -55,7 +55,7 @@ pub(super) fn header_tools(app: &App, _cx: &Cx) -> ui::HeaderTools<App> {
         )
         .primary(
             "note-new",
-            "New note",
+            &app.text("note.new_note"),
             Some(Builtin::Plus),
             false,
             super::new_note,
@@ -72,11 +72,11 @@ fn status(st: &State) -> (&'static str, Tone) {
     let path = st.path();
     let unsaved = st.drafts.get(&path).is_some_and(|d| d.text != d.stored);
     if st.writer.failed() {
-        ("Not saved", Tone::Danger)
+        ("note.status_not_saved", Tone::Danger)
     } else if unsaved || st.writer.busy() {
-        ("Saving…", Tone::Neutral)
+        ("note.status_saving", Tone::Neutral)
     } else {
-        ("Saved", Tone::Neutral)
+        ("note.status_saved", Tone::Neutral)
     }
 }
 
@@ -89,11 +89,11 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
         });
     }
     if !st.loaded {
-        return ui::loading_state(cx, "note-loading", "Reading notes…");
+        return ui::loading_state(cx, "note-loading", cx.text("note.reading"));
     }
     let split = ui::master_detail(
         "note-columns",
-        "Resize the note list and the note",
+        cx.text("note.resize_columns"),
         &st.splits.get("note-columns"),
         app.body_box(cx, Pane::Note),
     );
@@ -118,14 +118,24 @@ fn rail(app: &App, cx: &Cx) -> El<App> {
         "note-rail-head",
         &app.text("note.rail_title"),
         [
-            ui::icon_button(cx, "note-rename-open", "Rename note", Builtin::Pencil)
-                .disabled(!listed)
-                .on_press(|s: &mut App, _| ask_rename(s))
-                .build(cx),
-            ui::icon_button(cx, "note-delete-open", "Delete note", Builtin::Trash)
-                .disabled(!listed)
-                .on_press(|s: &mut App, _| s.note.panel = Some(Panel::Delete))
-                .build(cx),
+            ui::icon_button(
+                cx,
+                "note-rename-open",
+                cx.text("note.rename_note"),
+                Builtin::Pencil,
+            )
+            .disabled(!listed)
+            .on_press(|s: &mut App, _| ask_rename(s))
+            .build(cx),
+            ui::icon_button(
+                cx,
+                "note-delete-open",
+                cx.text("note.delete_note"),
+                Builtin::Trash,
+            )
+            .disabled(!listed)
+            .on_press(|s: &mut App, _| s.note.panel = Some(Panel::Delete))
+            .build(cx),
         ],
     );
     let rows = st.titles().into_iter().enumerate().map(|(i, title)| {
@@ -139,7 +149,7 @@ fn rail(app: &App, cx: &Cx) -> El<App> {
             .map(ui::utc_stamp)
             .unwrap_or_default();
         let detail = match meta.and_then(|m| m.attach.as_ref()) {
-            Some(a) => format!("{date}, {}", a.words()),
+            Some(a) => format!("{date}, {}", a.shown()),
             None => date,
         };
         ui::rail_row(format!("note-row-{i}"), title)
@@ -147,11 +157,12 @@ fn rail(app: &App, cx: &Cx) -> El<App> {
             .selected(i == st.active)
             .on_press(move |s: &mut App, _| s.note.select(i))
     });
-    col()
-        .w_full()
-        .h_full()
-        .child(head)
-        .child(ui::rail_list(cx, "note-list", "Notes", rows))
+    col().w_full().h_full().child(head).child(ui::rail_list(
+        cx,
+        "note-list",
+        cx.text("note.notes"),
+        rows,
+    ))
 }
 
 /// The shown note: its text beside its rendering, or the text alone.
@@ -159,32 +170,38 @@ fn editor(app: &App, cx: &Cx, size: (f32, f32)) -> El<App> {
     let st = &app.note;
     let t = cx.theme();
     let (words, tone) = status(st);
-    let mode = ui::segmented("note-mode", "Note view", MODES)
-        .selected(Some(match st.mode {
-            Mode::Split => 0,
-            Mode::Source => 1,
-        }))
-        .on_select(|s: &mut App, _, i| {
-            s.note.mode = if i == 0 { Mode::Split } else { Mode::Source }
-        })
-        .build(cx);
+    let mode = ui::segmented(
+        "note-mode",
+        cx.text("note.view_name"),
+        MODES.map(|key| cx.text(key)),
+    )
+    .selected(Some(match st.mode {
+        Mode::Split => 0,
+        Mode::Source => 1,
+    }))
+    .on_select(|s: &mut App, _, i| s.note.mode = if i == 0 { Mode::Split } else { Mode::Source })
+    .build(cx);
     let attached = st
         .meta()
         .and_then(|m| m.attach.as_ref())
-        .map(|a| format!("On {}", a.words()));
+        .map(|a| cx.format("note.on", &[("what", &a.shown())]));
     let strip = ui::part::title_strip(
         t,
         "note-source-strip",
         Some("Markdown"),
         attached.as_deref(),
-        Some((words.to_string(), tone)),
+        Some((cx.text(words).to_string(), tone)),
         [mode],
     );
-    let area = ui::text_area("note-input", "Note text", st.shown_text().to_string())
-        .placeholder("Write in Markdown. It saves as you type.")
-        .fill()
-        .on_change(|s: &mut App, _, v| writer::edit(s, v))
-        .build(cx);
+    let area = ui::text_area(
+        "note-input",
+        cx.text("note.text_name"),
+        st.shown_text().to_string(),
+    )
+    .placeholder(cx.text("note.placeholder"))
+    .fill()
+    .on_change(|s: &mut App, _, v| writer::edit(s, v))
+    .build(cx);
     let source = ui::part("note-source")
         .bar(strip)
         .well(area)
@@ -196,17 +213,22 @@ fn editor(app: &App, cx: &Cx, size: (f32, f32)) -> El<App> {
         Mode::Source => col().w_full().grow(1.0).h(0.0).child(source),
         Mode::Split => {
             let preview = ui::part("note-preview")
-                .title("Preview")
+                .title(cx.text("note.preview"))
                 .body([preview_region(cx, "note-preview-body", &st.md)])
                 .build(t)
                 .w_full()
                 .grow(1.0)
                 .h(0.0);
             col().w_full().grow(1.0).h(0.0).child(
-                ui::split("note-split", "Resize", &st.splits.get("note-split"), size)
-                    .initial(0.5)
-                    .stack(Size::of(size.0) == Size::Compact)
-                    .build(cx, source, preview, |s| s.note.splits.at("note-split")),
+                ui::split(
+                    "note-split",
+                    cx.text("note.resize"),
+                    &st.splits.get("note-split"),
+                    size,
+                )
+                .initial(0.5)
+                .stack(Size::of(size.0) == Size::Compact)
+                .build(cx, source, preview, |s| s.note.splits.at("note-split")),
             )
         }
     }
@@ -221,8 +243,8 @@ fn attach_entry(app: &App) -> MenuOption<App> {
     let mut items = Vec::new();
     items.push(
         MenuOption::new(match focus {
-            Some(p) => format!("The {} pane", p.title()),
-            None => "The focused pane".to_string(),
+            Some(p) => app.format("note.the_pane", &[("title", &app.text(p.title_key()))]),
+            None => app.text("note.focused_pane"),
         })
         .disabled(focus.is_none())
         .on_press(move |s: &mut App, _| {
@@ -233,8 +255,8 @@ fn attach_entry(app: &App) -> MenuOption<App> {
     );
     items.push(
         MenuOption::new(match request {
-            Some(id) => format!("Request #{id}"),
-            None => "The request chosen in History".to_string(),
+            Some(id) => app.format("note.request_menu", &[("id", &id)]),
+            None => app.text("note.request_chosen"),
         })
         .disabled(request.is_none())
         .on_press(move |s: &mut App, _| {
@@ -245,8 +267,8 @@ fn attach_entry(app: &App) -> MenuOption<App> {
     );
     items.push(
         MenuOption::new(match &finding {
-            Some(id) => format!("Finding {id}"),
-            None => "The finding chosen in Findings".to_string(),
+            Some(id) => app.format("note.finding_menu", &[("id", &id)]),
+            None => app.text("note.finding_chosen"),
         })
         .disabled(finding.is_none())
         .on_press(move |s: &mut App, _| {
@@ -256,35 +278,44 @@ fn attach_entry(app: &App) -> MenuOption<App> {
         }),
     );
     items.push(MenuOption::separator());
-    items.push(MenuOption::new("Detach").on_press(|s: &mut App, _| super::attach_shown(s, None)));
-    MenuOption::new("Attach to").submenu(items)
+    items.push(
+        MenuOption::new(app.text("note.detach"))
+            .on_press(|s: &mut App, _| super::attach_shown(s, None)),
+    );
+    MenuOption::new(app.text("note.attach_to")).submenu(items)
 }
 
 fn dialogs(app: &App, cx: &Cx) -> Vec<El<App>> {
     let st = &app.note;
     match st.panel {
-        Some(Panel::Rename) => ui::dialog("note-rename-dialog", "Rename note")
+        Some(Panel::Rename) => ui::dialog("note-rename-dialog", cx.text("note.rename_note"))
             .field(form::field(
                 cx,
                 "note-rename-field",
-                "Title",
-                ui::field(cx, "note-rename", "Note title", st.rename.clone())
-                    .on_change(|s: &mut App, _, v| s.note.rename = v)
-                    .on_submit(|s: &mut App, _| super::rename_shown(s))
-                    .build(cx)
-                    .w_full(),
+                cx.text("note.title"),
+                ui::field(
+                    cx,
+                    "note-rename",
+                    cx.text("note.title_name"),
+                    st.rename.clone(),
+                )
+                .on_change(|s: &mut App, _, v| s.note.rename = v)
+                .on_submit(|s: &mut App, _| super::rename_shown(s))
+                .build(cx)
+                .w_full(),
             ))
             .focus("note-rename:input")
-            .primary("Rename", |s: &mut App, _| super::rename_shown(s))
+            .primary(cx.text("note.rename"), |s: &mut App, _| {
+                super::rename_shown(s)
+            })
             .primary_enabled(!st.rename.trim().is_empty())
             .on_dismiss(|s: &mut App, _| s.note.panel = None)
             .build(cx),
-        Some(Panel::Delete) => ui::dialog("note-delete-dialog", "Delete note")
-            .field(ui::text::body(
-                cx.theme(),
-                "The note and its file are removed. This cannot be undone.",
-            ))
-            .primary("Delete note", |s: &mut App, _| super::delete_shown(s))
+        Some(Panel::Delete) => ui::dialog("note-delete-dialog", cx.text("note.delete_note"))
+            .field(ui::text::body(cx.theme(), cx.text("note.delete_warning")))
+            .primary(cx.text("note.delete_note"), |s: &mut App, _| {
+                super::delete_shown(s)
+            })
             .danger(true)
             .on_dismiss(|s: &mut App, _| s.note.panel = None)
             .build(cx),

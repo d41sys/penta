@@ -107,6 +107,7 @@ fn parse_opcode(raw: &str) -> WsOpcode {
 fn session_lookup(
     sessions: &std::sync::Mutex<std::collections::HashMap<i64, Arc<WsRepeaterSession>>>,
     connection_id: i64,
+    closed: String,
 ) -> Result<Arc<WsRepeaterSession>, String> {
     let guard = sessions
         .lock()
@@ -115,7 +116,7 @@ fn session_lookup(
         .get(&connection_id)
         .filter(|s| s.is_open())
         .cloned()
-        .ok_or_else(|| "This WS Repeater connection is closed; connect again first.".to_string())
+        .ok_or(closed)
 }
 
 impl Host {
@@ -152,12 +153,13 @@ impl Host {
     ) -> impl Future<Output = Result<WsFrameDetail, String>> + Send + 'static {
         let store = self.store.clone();
         let blobs = self.blobs.clone();
+        let gone = crate::i18n::format("websockets.frame_gone", &[("id", &frame_id)]);
         async move {
             tokio::task::spawn_blocking(move || {
                 let frame = store
                     .get_ws_frame(frame_id)
                     .map_err(|e| e.to_string())?
-                    .ok_or_else(|| format!("WebSocket frame #{frame_id} is no longer stored."))?;
+                    .ok_or(gone)?;
                 let payload = match &frame.payload_blob_hash {
                     Some(hash) => blobs
                         .get(hash)
@@ -261,11 +263,10 @@ impl Host {
     ) -> impl Future<Output = Result<String, String>> + Send + 'static {
         let detail = self.ws_frame_detail(frame_id);
         let workspace_dir = self.workspace_dir.clone();
+        let missing = crate::i18n::format("websockets.payload_missing", &[("id", &frame_id)]);
         async move {
             let d = detail.await?;
-            let payload = d
-                .payload
-                .ok_or_else(|| format!("The payload of frame #{frame_id} is missing."))?;
+            let payload = d.payload.ok_or(missing)?;
             tokio::task::spawn_blocking(move || {
                 let (name, bytes) = match &payload.text {
                     Some(text) => (
@@ -383,10 +384,9 @@ impl Host {
         enabled: bool,
     ) -> impl Future<Output = Result<WsInterceptSnapshot, String>> + Send + 'static {
         let controller = self.ws_controller();
+        let need_proxy = crate::i18n::text("websockets.intercept_needs_proxy");
         async move {
-            let ws = controller.await.ok_or_else(|| {
-                "Start the proxy before intercepting WebSocket frames.".to_string()
-            })?;
+            let ws = controller.await.ok_or(need_proxy)?;
             ws.set_intercept(direction, enabled);
             Ok(WsInterceptSnapshot {
                 proxy_running: true,
@@ -403,10 +403,9 @@ impl Host {
         edited: Option<Vec<u8>>,
     ) -> impl Future<Output = Result<bool, String>> + Send + 'static {
         let controller = self.ws_controller();
+        let stopped = crate::i18n::text("websockets.proxy_stopped");
         async move {
-            let ws = controller
-                .await
-                .ok_or_else(|| "Proxy is not running.".to_string())?;
+            let ws = controller.await.ok_or(stopped)?;
             Ok(ws.forward(id, edited))
         }
     }
@@ -416,10 +415,9 @@ impl Host {
         id: u64,
     ) -> impl Future<Output = Result<bool, String>> + Send + 'static {
         let controller = self.ws_controller();
+        let stopped = crate::i18n::text("websockets.proxy_stopped");
         async move {
-            let ws = controller
-                .await
-                .ok_or_else(|| "Proxy is not running.".to_string())?;
+            let ws = controller.await.ok_or(stopped)?;
             Ok(ws.drop_frame(id))
         }
     }
@@ -428,10 +426,9 @@ impl Host {
         &self,
     ) -> impl Future<Output = Result<usize, String>> + Send + 'static {
         let controller = self.ws_controller();
+        let stopped = crate::i18n::text("websockets.proxy_stopped");
         async move {
-            let ws = controller
-                .await
-                .ok_or_else(|| "Proxy is not running.".to_string())?;
+            let ws = controller.await.ok_or(stopped)?;
             Ok(ws.forward_all())
         }
     }
@@ -469,14 +466,13 @@ impl Host {
         connection_id: i64,
     ) -> impl Future<Output = Result<WsRepeaterTemplate, String>> + Send + 'static {
         let store = self.store.clone();
+        let gone = crate::i18n::format("websockets.conn_gone", &[("id", &connection_id)]);
         async move {
             tokio::task::spawn_blocking(move || {
                 let conn = store
                     .get_ws_connection(connection_id)
                     .map_err(|e| e.to_string())?
-                    .ok_or_else(|| {
-                        format!("WebSocket connection #{connection_id} is no longer stored.")
-                    })?;
+                    .ok_or(gone)?;
                 let recorded =
                     HeaderList::from_json(&conn.request_headers_json).unwrap_or_default();
                 Ok(WsRepeaterTemplate {
@@ -554,8 +550,10 @@ impl Host {
         bytes: Vec<u8>,
     ) -> impl Future<Output = Result<i64, String>> + Send + 'static {
         let sessions = Arc::clone(&self.ws_sessions);
+        // The error words are read here, on the window's thread: the future runs on another.
+        let closed = crate::i18n::text("websockets.rep.session_closed");
         async move {
-            let session = session_lookup(&sessions, connection_id)?;
+            let session = session_lookup(&sessions, connection_id, closed)?;
             session.send(opcode, bytes).await.map_err(|e| e.to_string())
         }
     }

@@ -48,13 +48,13 @@ impl FindingsTab {
         FindingsTab::Export,
     ];
 
-    pub const fn label(self) -> &'static str {
+    pub const fn key(self) -> &'static str {
         match self {
-            FindingsTab::Issues => "Issues",
-            FindingsTab::Queue => "Exploitation queue",
-            FindingsTab::PassiveAlerts => "Passive alerts",
-            FindingsTab::Coverage => "Coverage",
-            FindingsTab::Export => "Export",
+            FindingsTab::Issues => "findings.tab.issues",
+            FindingsTab::Queue => "findings.tab.queue",
+            FindingsTab::PassiveAlerts => "findings.tab.passive",
+            FindingsTab::Coverage => "findings.tab.coverage",
+            FindingsTab::Export => "ui.export",
         }
     }
 }
@@ -117,15 +117,17 @@ impl ExportFormat {
         ExportFormat::Attestation,
     ];
 
-    pub const fn label(self) -> &'static str {
+    /// The name in the format list; a format that is only a proper name has it here, the others
+    /// a catalog key.
+    pub fn title(self, words: &weft::Strings) -> &str {
         match self {
-            ExportFormat::Html => "HTML report",
-            ExportFormat::Pdf => "PDF report",
+            ExportFormat::Html => words.get("findings.export.html"),
+            ExportFormat::Pdf => words.get("findings.export.pdf"),
             ExportFormat::Markdown => "Markdown",
             ExportFormat::Json => "JSON",
             ExportFormat::Csv => "CSV",
             ExportFormat::Sarif => "SARIF",
-            ExportFormat::Attestation => "Attestation report",
+            ExportFormat::Attestation => words.get("findings.export.attestation"),
         }
     }
 
@@ -475,11 +477,11 @@ pub enum QueueMove {
 }
 
 impl QueueMove {
-    pub const fn label(self) -> &'static str {
+    pub const fn key(self) -> &'static str {
         match self {
-            QueueMove::MarkExploited => "Mark exploited",
-            QueueMove::MarkNotExploitable => "Mark not exploitable",
-            QueueMove::Reopen => "Reopen",
+            QueueMove::MarkExploited => "findings.queue.mark_exploited",
+            QueueMove::MarkNotExploitable => "findings.queue.mark_refuted",
+            QueueMove::Reopen => "findings.queue.reopen",
         }
     }
 
@@ -1001,11 +1003,6 @@ fn extract_curl_method(poc: &str) -> Option<String> {
         }
     }
     None
-}
-
-/// A retest verdict in plain words; a word History does not know is shown as it is.
-pub fn verdict_words(verdict: &str) -> &str {
-    RetestVerdict::parse(verdict).map_or(verdict, |known| known.words())
 }
 
 /// The verdict of a retest of a finding with no control request: it can say the server did

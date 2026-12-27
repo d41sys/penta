@@ -157,12 +157,18 @@ pub(super) fn cycle_file_coverage_status(
                 app.code_review.coverage_summary = summary;
                 app.toast(
                     Tone::Success,
-                    format!("Marked file status as {}.", status_label(next_status)),
+                    app.format(
+                        "code.coverage.marked",
+                        &[("status", &app.text(status_key(next_status)))],
+                    ),
                 );
             }
             Err(err) => {
                 app.code_review.review.error = Some(err.clone());
-                app.toast(Tone::Danger, format!("Failed to update coverage: {err}"));
+                app.toast(
+                    Tone::Danger,
+                    app.format("code.coverage.failed", &[("e", &err)]),
+                );
             }
         },
     );

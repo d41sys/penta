@@ -171,8 +171,10 @@ pub fn user_turn(cx: &Cx, key: &str, width: f32, words: &str, meta: Vec<String>)
         );
     }
     let out_by = -(tk.control_h - tk.icon) / 2.0;
-    bubble_col
-        .child(copy_message(cx, &format!("{key}-copy"), words, "Copy message").margin_end(out_by))
+    bubble_col.child(
+        copy_message(cx, &format!("{key}-copy"), words, "agent.chat.copy_message")
+            .margin_end(out_by),
+    )
 }
 
 /// An agent turn: its Markdown across the column (code in wells with Copy), and a Copy for
@@ -191,18 +193,19 @@ pub fn copy_reply(cx: &Cx, key: &str, words: &str) -> El<App> {
     let out_by = -(tk.control_h - tk.icon) / 2.0;
     row()
         .w_full()
-        .child(copy_message(cx, key, words, "Copy reply").margin_start(out_by))
+        .child(copy_message(cx, key, words, "agent.chat.copy_reply").margin_start(out_by))
 }
 
-fn copy_message(cx: &Cx, key: &str, words: &str, tip: &'static str) -> El<App> {
+fn copy_message(cx: &Cx, key: &str, words: &str, tip_key: &'static str) -> El<App> {
     let words = words.to_string();
+    let tip = cx.text(tip_key);
     ui::icon_button(cx, key, tip, Builtin::Copy)
         .on_press(move |app: &mut App, act| {
             act.copy(words.clone());
-            app.toast(Tone::Success, "Copied.");
+            app.toast(Tone::Success, app.text("agent.chat.copied"));
         })
         .build(cx)
-        .tooltip(tip)
+        .tooltip(tip.to_string())
 }
 
 /// A quiet line of progress: a spinner while a turn works ("Working…"), a clock while it
@@ -339,7 +342,7 @@ fn status_mark(cx: &Cx, key: &str, status: ToolStatus) -> El<App> {
     let tk = Tokens::of(t);
     let (glyph, ink) = match status {
         ToolStatus::Running => {
-            return Spinner::new(format!("{key}-spin"), status.label())
+            return Spinner::new(format!("{key}-spin"), cx.text(status.key()))
                 .size(tk.icon)
                 .tone(Tone::Accent)
                 .build(cx)
@@ -378,7 +381,7 @@ pub fn tool_row(app: &App, cx: &Cx, r: ToolRow<'_>) -> El<App> {
     // A finished call says it with its mark alone; any other state is also in words.
     if r.status != ToolStatus::Done {
         head = head.trailing(
-            text::caption(t, r.status.label())
+            text::caption(t, cx.text(r.status.key()))
                 .color(match r.status {
                     ToolStatus::Failed | ToolStatus::Rejected => t.colors.danger,
                     ToolStatus::PendingApproval => t.colors.warning,
@@ -391,7 +394,12 @@ pub fn tool_row(app: &App, cx: &Cx, r: ToolRow<'_>) -> El<App> {
         .trailing(status_mark(cx, &r.key, r.status))
         .on_press(move |app: &mut App, _| toggle(app, &toggle_key))
         .build(cx)
-        .label(format!("{} {} {}", r.name, r.target, r.status.label()))
+        .label(format!(
+            "{} {} {}",
+            r.name,
+            r.target,
+            cx.text(r.status.key())
+        ))
         .h(tk.control_h)
         .min_h(tk.control_h)
         .radius(tk.radius.control);

@@ -31,6 +31,12 @@ impl UiState for Demo {
     }
 }
 
+/// The words the app ships in English: the kit's words are keys of the app's catalogs.
+pub fn english<S: 'static>(rt: &mut Runtime<S>) {
+    let en = include_str!("../../../apps/desktop/locales/en.json");
+    rt.set_catalogs(weft::locale::Catalogs::parse(&[("en", en)], "en").expect("en.json reads"));
+}
+
 /// A window of `view` at `size`, in the dark or light theme and the `parts` look.
 pub fn window(
     view: fn(&Demo, &Cx) -> El<Demo>,
@@ -40,6 +46,7 @@ pub fn window(
 ) -> Runtime<Demo> {
     let mut rt = Runtime::new(Demo::default(), view, size, 1.0, false);
     rt.set_fonts(crate::fonts());
+    english(&mut rt);
     let (light, darker) = penta_pair(Look {
         parts,
         ..Look::default()

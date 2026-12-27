@@ -90,7 +90,7 @@ fn run_allow(app: &mut App) {
         return;
     };
     let Some(host) = app.host.clone() else {
-        app.toast(Tone::Danger, "Workspace directory unavailable.");
+        app.toast(Tone::Danger, app.text("notes.no_workspace_dir"));
         return;
     };
     app.spawn(
@@ -108,9 +108,12 @@ fn run_allow(app: &mut App) {
             match res {
                 Ok(_) => app.toast(
                     Tone::Warning,
-                    format!("Allowed the blocked playbook '{name}'."),
+                    app.format("notes.allowed", &[("name", &name)]),
                 ),
-                Err(e) => app.toast(Tone::Danger, format!("Override not saved: {e}")),
+                Err(e) => app.toast(
+                    Tone::Danger,
+                    app.format("notes.override_not_saved", &[("e", &e)]),
+                ),
             }
             refresh_playbook_skills(app);
         },
@@ -124,12 +127,17 @@ fn blocked_row(app: &App, cx: &Cx, skill: &PlaybookSkill) -> Option<El<App>> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let saved = is_saved(st, skill);
-    let words = format!("Blocked: the agent does not load it. {}", findings(reason));
+    let words = cx.format("notes.blocked_words", &[("findings", &findings(reason))]);
     let confirm = (skill.name.clone(), reason.clone());
-    let allow = ui::button(cx, "notes-skill-allow", "Allow playbook", Kind::Quiet)
-        .disabled(!saved)
-        .on_press(move |s: &mut App, _| s.notes.blocked.confirm = Some(confirm.clone()))
-        .build(cx);
+    let allow = ui::button(
+        cx,
+        "notes-skill-allow",
+        cx.text("notes.allow_playbook"),
+        Kind::Quiet,
+    )
+    .disabled(!saved)
+    .on_press(move |s: &mut App, _| s.notes.blocked.confirm = Some(confirm.clone()))
+    .build(cx);
     Some(
         row()
             .key("notes-skill-blocked")
@@ -149,7 +157,7 @@ fn blocked_row(app: &App, cx: &Cx, skill: &PlaybookSkill) -> Option<El<App>> {
             .child(if saved {
                 allow
             } else {
-                allow.tooltip("Save first: allowing covers the saved text")
+                allow.tooltip(cx.text("notes.save_first"))
             }),
     )
 }
@@ -160,7 +168,7 @@ pub(super) fn create_new_playbook_skill(app: &mut App) {
         return;
     }
     let Some(host) = app.host.clone() else {
-        app.toast(Tone::Danger, "Workspace directory unavailable.");
+        app.toast(Tone::Danger, app.text("notes.no_workspace_dir"));
         return;
     };
     let template = format!(
@@ -184,7 +192,10 @@ pub(super) fn create_new_playbook_skill(app: &mut App) {
                 app.notes.skill_md.set(&app.notes.skill_draft);
                 refresh_playbook_skills(app);
             }
-            Err(err) => app.toast(Tone::Danger, format!("Could not create playbook: {err}")),
+            Err(err) => app.toast(
+                Tone::Danger,
+                app.format("notes.not_created", &[("err", &err)]),
+            ),
         },
     );
 }
@@ -197,7 +208,7 @@ pub(super) fn save_current_playbook_skill(app: &mut App) {
         return;
     };
     let Some(host) = app.host.clone() else {
-        app.toast(Tone::Danger, "Workspace directory unavailable.");
+        app.toast(Tone::Danger, app.text("notes.no_workspace_dir"));
         return;
     };
     let draft = app.notes.skill_draft.clone();
@@ -215,11 +226,17 @@ pub(super) fn save_current_playbook_skill(app: &mut App) {
                 Ok(saved) => {
                     app.toast(
                         Tone::Success,
-                        format!("Saved '{}' to skills/{}/SKILL.md.", saved.name, saved.id),
+                        app.format(
+                            "notes.saved_playbook",
+                            &[("name", &saved.name), ("id", &saved.id)],
+                        ),
                     );
                     refresh_playbook_skills(app);
                 }
-                Err(err) => app.toast(Tone::Danger, format!("Failed to save playbook: {err}")),
+                Err(err) => app.toast(
+                    Tone::Danger,
+                    app.format("notes.save_failed", &[("err", &err)]),
+                ),
             }
         },
     );
@@ -259,8 +276,6 @@ pub(super) fn selected_read_only(st: &State) -> bool {
         .is_some_and(|id| package_of(st, id).is_some())
 }
 
-const PACKAGE_HELP: &str = "A folder, .zip or .tar.gz with a playbook.json (name, version, description, skills) and skills/<id>/SKILL.md. Nothing in it runs on import. A relative path starts at the workspace folder.";
-
 fn open_import(app: &mut App) {
     app.notes.packages.import = Some(ImportDialog::default());
 }
@@ -276,7 +291,7 @@ fn resolve_source(workspace: &Path, typed: &str) -> PathBuf {
 
 fn run_import(app: &mut App) {
     let Some(host) = app.host.clone() else {
-        app.toast(Tone::Danger, "Workspace directory unavailable.");
+        app.toast(Tone::Danger, app.text("notes.no_workspace_dir"));
         return;
     };
     let Some(dialog) = app.notes.packages.import.as_mut() else {
@@ -306,24 +321,25 @@ fn finish_import(app: &mut App, res: Result<ImportedSkillPackage, String>) {
             let unused = if done.skipped.is_empty() {
                 String::new()
             } else {
-                format!(
-                    " Only SKILL.md is used; {} other {} ignored.",
-                    done.skipped.len(),
-                    if done.skipped.len() == 1 {
-                        "file"
-                    } else {
-                        "files"
-                    }
-                )
+                app.plural("notes.skipped", done.skipped.len() as f64, &[])
             };
             app.toast(
                 Tone::Success,
-                format!(
-                    "{} {} {} ({}).{unused}",
-                    if done.replaced { "Updated" } else { "Imported" },
-                    p.name,
-                    p.version,
-                    ui::count_label(p.skills.len(), "skill", "skills"),
+                app.format(
+                    if done.replaced {
+                        "notes.updated_package"
+                    } else {
+                        "notes.imported_package"
+                    },
+                    &[
+                        ("name", &p.name),
+                        ("version", &p.version),
+                        (
+                            "skills",
+                            &app.plural("notes.skills", p.skills.len() as f64, &[]),
+                        ),
+                        ("unused", &unused),
+                    ],
                 ),
             );
             refresh_playbook_skills(app);
@@ -333,7 +349,10 @@ fn finish_import(app: &mut App, res: Result<ImportedSkillPackage, String>) {
                 d.busy = false;
                 d.error = Some(error);
             }
-            None => app.toast(Tone::Danger, format!("Could not import: {error}")),
+            None => app.toast(
+                Tone::Danger,
+                app.format("notes.not_imported", &[("error", &error)]),
+            ),
         },
     }
 }
@@ -368,7 +387,10 @@ fn set_enabled(app: &mut App, name: String, on: bool) {
         },
         |app, _, res| {
             if let Err(e) = res {
-                app.toast(Tone::Danger, format!("Could not change the package: {e}"));
+                app.toast(
+                    Tone::Danger,
+                    app.format("notes.package_not_changed", &[("e", &e)]),
+                );
             }
             refresh_playbook_skills(app);
         },
@@ -392,8 +414,14 @@ fn run_remove(app: &mut App) {
         },
         move |app, _, res| {
             match res {
-                Ok(()) => app.toast(Tone::Success, format!("Removed package {shown}.")),
-                Err(e) => app.toast(Tone::Danger, format!("Could not remove {shown}: {e}")),
+                Ok(()) => app.toast(
+                    Tone::Success,
+                    app.format("notes.package_removed", &[("name", &shown)]),
+                ),
+                Err(e) => app.toast(
+                    Tone::Danger,
+                    app.format("notes.package_not_removed", &[("name", &shown), ("e", &e)]),
+                ),
             }
             refresh_playbook_skills(app);
         },
@@ -407,31 +435,37 @@ pub(super) fn overlays(app: &App, cx: &Cx) -> Vec<El<App>> {
         return Vec::new();
     }
     if let Some(d) = &st.packages.import {
-        let mut dialog = ui::dialog("notes-package-import", "Import playbook package")
+        let help = cx.text("notes.package_help");
+        let mut dialog = ui::dialog("notes-package-import", cx.text("notes.import_title"))
             .field(ui::form::field(
                 cx,
                 "notes-package-path-field",
-                "Package folder or archive",
-                ui::field(cx, "notes-package-path", "Package path", d.path.clone())
-                    .placeholder("/path/to/package  or  imports/web-kit.zip")
-                    .on_change(|s: &mut App, _, v| {
-                        if let Some(d) = s.notes.packages.import.as_mut() {
-                            d.path = v;
-                            d.error = None;
-                        }
-                    })
-                    .on_submit(|s: &mut App, _| run_import(s))
-                    .build(cx)
-                    .w_full(),
+                cx.text("notes.package_source"),
+                ui::field(
+                    cx,
+                    "notes-package-path",
+                    cx.text("notes.package_path"),
+                    d.path.clone(),
+                )
+                .placeholder(cx.text("notes.package_placeholder"))
+                .on_change(|s: &mut App, _, v| {
+                    if let Some(d) = s.notes.packages.import.as_mut() {
+                        d.path = v;
+                        d.error = None;
+                    }
+                })
+                .on_submit(|s: &mut App, _| run_import(s))
+                .build(cx)
+                .w_full(),
             ))
             .field(
-                ui::text::caption(cx.theme(), PACKAGE_HELP)
+                ui::text::caption(cx.theme(), help)
                     .key("notes-package-help")
                     .w_full()
                     .wrap(true)
                     .break_words(true)
                     .max_lines(5)
-                    .tooltip(PACKAGE_HELP),
+                    .tooltip(help),
             )
             .focus("notes-package-path:input")
             .on_dismiss(|s: &mut App, _| s.notes.packages.import = None);
@@ -444,7 +478,7 @@ pub(super) fn overlays(app: &App, cx: &Cx) -> Vec<El<App>> {
             );
         }
         return dialog
-            .primary("Import", |s: &mut App, _| run_import(s))
+            .primary(cx.text("notes.import"), |s: &mut App, _| run_import(s))
             .primary_enabled(!d.busy && !d.path.trim().is_empty())
             .build(cx);
     }
@@ -455,43 +489,50 @@ pub(super) fn overlays(app: &App, cx: &Cx) -> Vec<El<App>> {
             .iter()
             .find(|p| &p.name == name)
             .map_or(0, |p| p.skills.len());
-        return ui::dialog("notes-package-remove", format!("Remove {name}?"))
-            .field(
-                ui::text::body(
-                    cx.theme(),
-                    format!(
-                        "Its {} and files are deleted from this workspace. Your own playbooks are not touched.",
-                        ui::count_label(skills, "skill", "skills")
-                    ),
-                )
-                .key("notes-package-remove-text")
-                .wrap(true),
+        return ui::dialog(
+            "notes-package-remove",
+            cx.format("notes.remove_question", &[("name", &name)]),
+        )
+        .field(
+            ui::text::body(
+                cx.theme(),
+                cx.format(
+                    "notes.remove_warning",
+                    &[("skills", &cx.plural("notes.skills", skills as f64, &[]))],
+                ),
             )
-            .danger(true)
-            .primary("Remove package", |s: &mut App, _| run_remove(s))
-            .on_dismiss(|s: &mut App, _| s.notes.packages.confirm_remove = None)
-            .build(cx);
+            .key("notes-package-remove-text")
+            .wrap(true),
+        )
+        .danger(true)
+        .primary(cx.text("notes.remove_package"), |s: &mut App, _| {
+            run_remove(s)
+        })
+        .on_dismiss(|s: &mut App, _| s.notes.packages.confirm_remove = None)
+        .build(cx);
     }
     if let Some((name, reason)) = &st.blocked.confirm {
-        return ui::dialog("notes-skill-allow-dialog", format!("Allow {name}?"))
-            .field(
-                ui::text::body(
-                    cx.theme(),
-                    format!(
-                        "The agent will load this text despite: {}. A change to it is screened again. Your decision goes to the audit trail.",
-                        findings(reason)
-                    ),
-                )
-                .key("notes-skill-allow-text")
-                .wrap(true),
+        return ui::dialog(
+            "notes-skill-allow-dialog",
+            cx.format("notes.allow_question", &[("name", &name)]),
+        )
+        .field(
+            ui::text::body(
+                cx.theme(),
+                cx.format("notes.allow_warning", &[("findings", &findings(reason))]),
             )
-            .danger(true)
-            .primary("Allow playbook", |s: &mut App, _| run_allow(s))
-            .on_dismiss(|s: &mut App, _| s.notes.blocked.confirm = None)
-            .build(cx);
+            .key("notes-skill-allow-text")
+            .wrap(true),
+        )
+        .danger(true)
+        .primary(cx.text("notes.allow_playbook"), |s: &mut App, _| {
+            run_allow(s)
+        })
+        .on_dismiss(|s: &mut App, _| s.notes.blocked.confirm = None)
+        .build(cx);
     }
     if st.new_open {
-        return ui::dialog("notes-skill-new", "New playbook")
+        return ui::dialog("notes-skill-new", cx.text("notes.new_playbook"))
             .field(ui::form::field(
                 cx,
                 "notes-skill-new-field",
@@ -499,7 +540,7 @@ pub(super) fn overlays(app: &App, cx: &Cx) -> Vec<El<App>> {
                 ui::field(
                     cx,
                     "notes-skill-new-id",
-                    "New playbook ID",
+                    cx.text("notes.new_playbook_id"),
                     st.new_skill_id.clone(),
                 )
                 .placeholder("custom-api-check")
@@ -509,7 +550,9 @@ pub(super) fn overlays(app: &App, cx: &Cx) -> Vec<El<App>> {
                 .w_full(),
             ))
             .focus("notes-skill-new-id:input")
-            .primary("Create", |s: &mut App, _| create_new_playbook_skill(s))
+            .primary(cx.text("notes.create"), |s: &mut App, _| {
+                create_new_playbook_skill(s)
+            })
             .primary_enabled(!st.new_skill_id.trim().is_empty())
             .on_dismiss(|s: &mut App, _| s.notes.new_open = false)
             .build(cx);
@@ -531,17 +574,17 @@ fn sentence(words: &str) -> String {
 pub(super) fn skills_header(app: &App, _cx: &Cx) -> ui::HeaderTools<App> {
     let st = &app.notes;
     let mut tools = ui::header_tools("notes-toolbar")
-        .count(ui::count_label(st.skills.len(), "playbook", "playbooks"))
+        .count(app.plural("notes.playbooks", st.skills.len() as f64, &[]))
         .tool(
             "notes-package-import-open",
-            "Import package",
+            &app.text("notes.import_package"),
             Builtin::Upload,
             false,
             |s: &mut App, _| open_import(s),
         )
         .tool(
             "notes-skill-create",
-            "New playbook",
+            &app.text("notes.new_playbook"),
             Builtin::Plus,
             false,
             |s: &mut App, _| s.notes.new_open = true,
@@ -549,7 +592,7 @@ pub(super) fn skills_header(app: &App, _cx: &Cx) -> ui::HeaderTools<App> {
     if st.selected_skill_id.is_some() && !selected_read_only(st) {
         tools = tools.primary(
             "notes-skill-save",
-            "Save SKILL.md",
+            &app.text("notes.save_skill"),
             None,
             st.skill_saving,
             |s: &mut App, _| save_current_playbook_skill(s),
@@ -573,12 +616,20 @@ fn skill_row(app: &App, cx: &Cx, skill: &PlaybookSkill, chosen: bool) -> ui::Rai
     let t = cx.theme();
     let sid = skill.id.clone();
     let md_src = skill.markdown.clone();
+    // The category is compared with the English kind; what is shown is in the window's language.
     let kind = kind_of(&app.notes, skill);
+    let shown = if skill.builtin {
+        cx.text("notes.built_in")
+    } else if package_of(&app.notes, &skill.id).is_some() {
+        kind
+    } else {
+        cx.text("notes.custom")
+    };
     let mut row = ui::rail_row(format!("notes-skill-item-{}", skill.id), skill.name.clone())
         .detail(if skill.category == kind {
-            kind.to_string()
+            shown.to_string()
         } else {
-            format!("{}, {kind}", skill.category)
+            format!("{}, {shown}", skill.category)
         })
         .selected(chosen)
         .on_press(move |s: &mut App, _| {
@@ -588,7 +639,7 @@ fn skill_row(app: &App, cx: &Cx, skill: &PlaybookSkill, chosen: bool) -> ui::Rai
         });
     if app.notes.blocked.reasons.contains_key(&skill.id) {
         row = row.trail(
-            ui::text::label(t, "Blocked")
+            ui::text::label(t, cx.text("notes.blocked"))
                 .key(format!("notes-skill-item-blocked-{}", skill.id))
                 .color(t.colors.danger)
                 .shrink(0.0),
@@ -619,7 +670,7 @@ fn package_row(app: &App, cx: &Cx, pkg: &SkillPackage) -> ui::RailRow<App> {
             ui::button(
                 cx,
                 &format!("notes-package-import-{}", pkg.name),
-                "Import",
+                cx.text("notes.import"),
                 Kind::Quiet,
             )
             .on_press(move |s: &mut App, _| import_found(s, name.clone()))
@@ -630,7 +681,7 @@ fn package_row(app: &App, cx: &Cx, pkg: &SkillPackage) -> ui::RailRow<App> {
         row = row.lead(
             ui::switch(
                 format!("notes-package-enable-{}", pkg.name),
-                format!("Enable {}", pkg.name),
+                cx.format("notes.enable", &[("name", &pkg.name)]),
             )
             .on(pkg.enabled)
             .hide_label()
@@ -643,7 +694,7 @@ fn package_row(app: &App, cx: &Cx, pkg: &SkillPackage) -> ui::RailRow<App> {
             ui::icon_button(
                 cx,
                 &format!("notes-package-remove-{}", pkg.name),
-                &format!("Remove {}", pkg.name),
+                &cx.format("notes.remove_named", &[("name", &pkg.name)]),
                 Builtin::Trash,
             )
             .on_press(move |s: &mut App, _| s.notes.packages.confirm_remove = Some(name.clone()))
@@ -683,7 +734,7 @@ fn skill_editor_part(cx: &Cx, st: &State, mode: Option<El<App>>) -> El<App> {
         .well(
             ui::text_area(
                 "notes-skill-textarea",
-                "Playbook SKILL.md markdown",
+                cx.text("notes.markdown_name"),
                 st.skill_draft.clone(),
             )
             .fill()
@@ -704,7 +755,7 @@ fn skill_preview_part(cx: &Cx, st: &State, note: Option<String>, mode: Option<El
         .bar(ui::part::title_strip(
             cx.theme(),
             "notes-skill-preview-strip",
-            Some("Preview"),
+            Some(cx.text("notes.mode_preview")),
             note.as_deref(),
             None,
             mode,
@@ -734,7 +785,7 @@ fn skill_detail(app: &App, cx: &Cx, skill: &PlaybookSkill, size: (f32, f32)) -> 
                 EditorMode::Preview => skill_preview_part(cx, st, None, mode),
                 EditorMode::Split => {
                     let key = "notes-skill-split";
-                    ui::split(key, "Resize", &st.splits.get(key), size)
+                    ui::split(key, cx.text("notes.resize"), &st.splits.get(key), size)
                         .initial(0.5)
                         .stack(Size::of(size.0) == Size::Compact)
                         .build(
@@ -765,13 +816,13 @@ pub(super) fn view_playbook_skills(app: &App, cx: &Cx) -> El<App> {
         return ui::empty_state(
             cx,
             "notes-skills-empty",
-            "No playbooks yet",
-            Some("Create one or import a package."),
+            cx.text("notes.no_playbooks"),
+            Some(cx.text("notes.no_playbooks_hint")),
             Some(
                 ui::button(
                     cx,
                     "notes-skill-create-first",
-                    "New playbook",
+                    cx.text("notes.new_playbook"),
                     Kind::Primary,
                 )
                 .icon(Builtin::Plus)
@@ -785,7 +836,12 @@ pub(super) fn view_playbook_skills(app: &App, cx: &Cx) -> El<App> {
         app,
         cx,
         "notes-skills-split",
-        rail(cx, "notes-skills-list", "Playbooks", rows),
+        rail(
+            cx,
+            "notes-skills-list",
+            cx.text("notes.playbooks_title"),
+            rows,
+        ),
         |size| skill_detail(app, cx, skill, size),
         |s| s.notes.splits.at("notes-skills-split"),
     )

@@ -7,8 +7,8 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
     let st = &app.policy_grc.checks;
 
-    let section_select = ui::select("policy-grc-cm-editor-kind", "Input")
-        .options(GRC_EDITOR_LABELS)
+    let section_select = ui::select("policy-grc-cm-editor-kind", cx.text("policy.checks.input"))
+        .options(GRC_EDITOR_KEYS.map(|key| cx.text(key)))
         .selected(Some(st.grc_input_section.index()))
         .open(st.grc_input_open)
         .on_open(|s: &mut App, open| s.policy_grc.checks.grc_input_open = open)
@@ -20,7 +20,7 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
     let bar = ui::part::title_strip(
         t,
         "policy-grc-cm-bar",
-        Some("Input"),
+        Some(cx.text("policy.checks.input")),
         None,
         None,
         [section_select],
@@ -28,17 +28,17 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
     let (editor_key, editor_label, editor_value) = match st.grc_input_section {
         GrcInputSection::Drift => (
             "policy-grc-drift-editor",
-            "Baseline and current compliance snapshot JSON",
+            cx.text("policy.cm.drift_editor"),
             &st.drift_input,
         ),
         GrcInputSection::Tprm => (
             "policy-grc-tprm-editor",
-            "Questionnaire and verified evidence JSON",
+            cx.text("policy.cm.tprm_editor"),
             &st.tprm_input,
         ),
         GrcInputSection::Maturity => (
             "policy-grc-maturity-editor",
-            "OWASP SAMM and NIST CSF 2.0 scorecard input JSON",
+            cx.text("policy.cm.maturity_editor"),
             &st.maturity_input,
         ),
     };
@@ -58,17 +58,11 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
             paste_in_note(
                 cx,
                 "policy-grc-cm-paste-note",
-                match active_section {
-                    GrcInputSection::Drift => {
-                        "Drift compares two snapshots. Fill from workspace takes the baseline saved in Controls and the current posture."
-                    }
-                    GrcInputSection::Tprm => {
-                        "Paste-in: drafts answers from the questions and evidence below, not from this workspace."
-                    }
-                    GrcInputSection::Maturity => {
-                        "Paste-in: scores the SAMM and CSF answers below, not this workspace."
-                    }
-                },
+                cx.text(match active_section {
+                    GrcInputSection::Drift => "policy.cm.drift_note",
+                    GrcInputSection::Tprm => "policy.cm.tprm_note",
+                    GrcInputSection::Maturity => "policy.cm.maturity_note",
+                }),
             ),
             ui::code_editor(cx, "policy-grc-cm-editor", editor),
         ],
@@ -77,12 +71,16 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
     let rw = st.splits.result_w(width);
     let mut scroll = result_scroll(cx, "policy-grc-cm-right-scroll");
     // Control drift.
-    scroll = scroll.child(table_head(cx, "policy-grc-drift-head", "Control drift"));
+    scroll = scroll.child(table_head(
+        cx,
+        "policy-grc-drift-head",
+        cx.text("policy.cm.control_drift"),
+    ));
     if let Some(err) = &st.drift_error {
         scroll = scroll.child(ui::tool::failed(
             cx,
             "policy-grc-drift-error",
-            err,
+            &err.to_string(),
             |s: &mut App, _| run_compliance_maturity_action(s, true),
         ));
     }
@@ -92,20 +90,23 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
             "policy-grc-drift-metrics",
             [
                 (
-                    "Framework",
+                    cx.text("policy.framework"),
                     drift.framework.display_name().to_string(),
                     Tone::Neutral,
                 ),
                 (
-                    "Snapshots",
-                    format!(
-                        "{} to {}",
-                        drift.baseline_snapshot_id, drift.current_snapshot_id
+                    cx.text("policy.cm.snapshots"),
+                    cx.format(
+                        "policy.checks.from_to",
+                        &[
+                            ("from", &drift.baseline_snapshot_id),
+                            ("to", &drift.current_snapshot_id),
+                        ],
                     ),
                     Tone::Neutral,
                 ),
                 (
-                    "Pass rate",
+                    cx.text("policy.cm.pass_rate"),
                     format!(
                         "{:.1}% ({:+.1})",
                         drift.current_pass_rate, drift.pass_rate_delta
@@ -117,7 +118,7 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
                     },
                 ),
                 (
-                    "Regressions",
+                    cx.text("policy.cm.regressions"),
                     drift.regressions.len().to_string(),
                     if drift.regressions.is_empty() {
                         Tone::Success
@@ -126,12 +127,12 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
                     },
                 ),
                 (
-                    "Improvements",
+                    cx.text("policy.cm.improvements"),
                     drift.improvements.len().to_string(),
                     Tone::Neutral,
                 ),
                 (
-                    "Unchanged",
+                    cx.text("policy.cm.unchanged"),
                     drift.unchanged_count.to_string(),
                     Tone::Neutral,
                 ),
@@ -141,7 +142,7 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
             scroll = scroll.child(note(
                 cx,
                 "policy-grc-drift-none",
-                "No control changed between the snapshots.",
+                cx.text("policy.cm.no_change"),
                 None,
             ));
         } else {
@@ -150,22 +151,25 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
                 .iter()
                 .enumerate()
                 .map(|(idx, item)| {
-                    let from = item
-                        .baseline_status
-                        .map_or_else(|| "None".to_string(), |s| words(s.label()));
-                    let to = item
-                        .current_status
-                        .map_or_else(|| "none".to_string(), |s| s.label().to_lowercase());
+                    let from = cx.text(item.baseline_status.map_or("ui.none", control_status_key));
+                    let to = cx.text(
+                        item.current_status
+                            .map_or("policy.result.low_none", control_status_low_key),
+                    );
                     grid::Line::new(
                         format!("policy-grc-drift-item-{idx}"),
                         vec![
                             grid::words(
                                 &ink,
-                                drift_kind_label(item.drift_kind),
+                                cx.text(drift_kind_key(item.drift_kind)),
                                 tone_ink(t, drift_kind_tone(item.drift_kind)),
                             ),
                             grid::mono(&ink, item.control_id.as_str(), ink.body),
-                            grid::words(&ink, format!("{from} to {to}"), ink.body),
+                            grid::words(
+                                &ink,
+                                cx.format("policy.checks.from_to", &[("from", &from), ("to", &to)]),
+                                ink.body,
+                            ),
                             grid::words(&ink, item.title.replace('`', ""), ink.body),
                             grid::words(&ink, item.detail.replace('`', ""), ink.body),
                         ],
@@ -176,11 +180,11 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
                 grid::Table::new(
                     &grid::Ink::of(cx.theme()),
                     &[
-                        grid::Col::text("Change", 96.0),
-                        grid::Col::text("Control", 112.0).drops(2),
-                        grid::Col::text("Status", 160.0).drops(3),
-                        grid::Col::fill("Control title", 160.0),
-                        grid::Col::fill("Detail", 160.0).drops(1),
+                        grid::Col::text(cx.text("policy.cm.col_change"), 96.0),
+                        grid::Col::text(cx.text("policy.col.control"), 112.0).drops(2),
+                        grid::Col::text(cx.text("ui.status"), 160.0).drops(3),
+                        grid::Col::fill(cx.text("policy.cm.col_control_title"), 160.0),
+                        grid::Col::fill(cx.text("policy.evidence.detail"), 160.0).drops(1),
                     ],
                 )
                 .fit(rw)
@@ -193,13 +197,13 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
     scroll = scroll.child(table_head(
         cx,
         "policy-grc-tprm-head",
-        "Vendor questionnaire",
+        cx.text("policy.cm.questionnaire"),
     ));
     if let Some(err) = &st.tprm_error {
         scroll = scroll.child(ui::tool::failed(
             cx,
             "policy-grc-tprm-error",
-            err,
+            &err.to_string(),
             |s: &mut App, _| run_compliance_maturity_action(s, true),
         ));
     }
@@ -208,10 +212,18 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
             cx,
             "policy-grc-tprm-metrics",
             [
-                ("Questions", tprm.total_questions.to_string(), Tone::Neutral),
-                ("Evidenced", tprm.evidenced_count.to_string(), Tone::Success),
                 (
-                    "Partly evidenced",
+                    cx.text("policy.cm.questions"),
+                    tprm.total_questions.to_string(),
+                    Tone::Neutral,
+                ),
+                (
+                    cx.text("policy.control.evidenced_status"),
+                    tprm.evidenced_count.to_string(),
+                    Tone::Success,
+                ),
+                (
+                    cx.text("policy.cm.partly_evidenced"),
                     tprm.partially_evidenced_count.to_string(),
                     if tprm.partially_evidenced_count > 0 {
                         Tone::Warning
@@ -220,7 +232,7 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
                     },
                 ),
                 (
-                    "Not evidenced",
+                    cx.text("policy.result.not_evidenced"),
                     tprm.not_evidenced_count.to_string(),
                     if tprm.not_evidenced_count > 0 {
                         Tone::Danger
@@ -243,7 +255,7 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
                             grid::mono(&ink, ans.question_id.as_str(), ink.body),
                             grid::words(
                                 &ink,
-                                words(ans.status.label()),
+                                cx.text(tprm_status_key(ans.status)),
                                 tone_ink(t, tprm_status_tone(ans.status)),
                             ),
                             grid::words(&ink, ans.prompt.as_str(), ink.body),
@@ -259,10 +271,10 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
                 grid::Table::new(
                     &grid::Ink::of(cx.theme()),
                     &[
-                        grid::Col::text("Question", 96.0).drops(1),
-                        grid::Col::text("Status", 136.0),
-                        grid::Col::fill("Prompt", 160.0),
-                        grid::Col::num("Evidence", 80.0).drops(2),
+                        grid::Col::text(cx.text("policy.cm.col_question"), 96.0).drops(1),
+                        grid::Col::text(cx.text("ui.status"), 136.0),
+                        grid::Col::fill(cx.text("policy.cm.col_prompt"), 160.0),
+                        grid::Col::num(cx.text("policy.tab.evidence"), 80.0).drops(2),
                     ],
                 )
                 .fit(rw)
@@ -280,19 +292,26 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
                     cx,
                     "policy-grc-tprm-detail",
                     &ans.prompt,
-                    &[("Draft answer", &ans.draft_response), ("Evidence", &cites)],
+                    &[
+                        (cx.text("policy.cm.draft_answer"), &ans.draft_response),
+                        (cx.text("policy.tab.evidence"), &cites),
+                    ],
                 ));
             }
         }
     }
 
     // Maturity.
-    scroll = scroll.child(table_head(cx, "policy-grc-maturity-head", "Maturity"));
+    scroll = scroll.child(table_head(
+        cx,
+        "policy-grc-maturity-head",
+        cx.text("policy.cm.maturity"),
+    ));
     if let Some(err) = &st.maturity_error {
         scroll = scroll.child(ui::tool::failed(
             cx,
             "policy-grc-maturity-error",
-            err,
+            &err.to_string(),
             |s: &mut App, _| run_compliance_maturity_action(s, true),
         ));
     }
@@ -301,25 +320,35 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
             cx,
             "policy-grc-maturity-metrics",
             [
-                ("Organization", card.organization.clone(), Tone::Neutral),
+                (
+                    cx.text("policy.cm.organization"),
+                    card.organization.clone(),
+                    Tone::Neutral,
+                ),
                 (
                     "OWASP SAMM",
-                    format!(
-                        "{:.2} of 3, {}",
-                        card.overall_samm_score, card.samm_maturity_tier
+                    cx.format(
+                        "policy.cm.samm_overall",
+                        &[
+                            ("score", &format_args!("{:.2}", card.overall_samm_score)),
+                            ("tier", &card.samm_maturity_tier),
+                        ],
                     ),
                     Tone::Neutral,
                 ),
                 (
                     "NIST CSF 2.0",
-                    format!(
-                        "Tier {:.2} of 4, {}",
-                        card.overall_csf_tier, card.csf_maturity_tier
+                    cx.format(
+                        "policy.cm.csf_overall",
+                        &[
+                            ("score", &format_args!("{:.2}", card.overall_csf_tier)),
+                            ("tier", &card.csf_maturity_tier),
+                        ],
                     ),
                     Tone::Neutral,
                 ),
                 (
-                    "Gaps",
+                    cx.text("policy.tab.gaps"),
                     card.gap_recommendations.len().to_string(),
                     if card.gap_recommendations.is_empty() {
                         Tone::Success
@@ -327,21 +356,31 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
                         Tone::Warning
                     },
                 ),
-                ("Assessed", card.assessment_date.to_string(), Tone::Neutral),
+                (
+                    cx.text("policy.cm.assessed"),
+                    card.assessment_date.to_string(),
+                    Tone::Neutral,
+                ),
             ],
         ));
         let samm = card.samm_per_function.iter().map(|(func, score)| {
             (
                 "SAMM",
                 func.display_name().to_string(),
-                format!("{score:.2} of 3"),
+                cx.format(
+                    "policy.checks.of",
+                    &[("n", &format_args!("{score:.2}")), ("total", &3)],
+                ),
             )
         });
         let csf = card.csf_per_function.iter().map(|(func, tier)| {
             (
                 "CSF 2.0",
                 func.display_name().to_string(),
-                format!("{tier:.2} of 4"),
+                cx.format(
+                    "policy.checks.of",
+                    &[("n", &format_args!("{tier:.2}")), ("total", &4)],
+                ),
             )
         });
         let lines = samm
@@ -362,9 +401,9 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
             grid::Table::new(
                 &grid::Ink::of(cx.theme()),
                 &[
-                    grid::Col::text("Framework", 96.0),
-                    grid::Col::fill("Function", 160.0),
-                    grid::Col::num("Score", 96.0),
+                    grid::Col::text(cx.text("policy.framework"), 96.0),
+                    grid::Col::fill(cx.text("policy.cm.col_function"), 160.0),
+                    grid::Col::num(cx.text("policy.cm.col_score"), 96.0),
                 ],
             )
             .fit(rw)
@@ -381,14 +420,23 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
                         vec![
                             grid::words(
                                 &ink,
-                                ui::text::capitalize(&gap.priority),
+                                gap_priority_key(&gap.priority).map_or_else(
+                                    || ui::text::capitalize(&gap.priority),
+                                    |key| cx.text(key).to_string(),
+                                ),
                                 tone_ink(t, gap_priority_tone(&gap.priority)),
                             ),
                             grid::words(&ink, gap.framework.as_str(), ink.body),
                             grid::words(&ink, gap.function.as_str(), ink.body),
                             grid::figure(
                                 &ink,
-                                format!("{:.2} to {:.2}", gap.current_score, gap.target_score),
+                                cx.format(
+                                    "policy.checks.from_to",
+                                    &[
+                                        ("from", &format_args!("{:.2}", gap.current_score)),
+                                        ("to", &format_args!("{:.2}", gap.target_score)),
+                                    ],
+                                ),
                             ),
                             grid::words(&ink, gap.recommendation.as_str(), ink.body),
                         ],
@@ -399,17 +447,17 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
                 .child(table_head(
                     cx,
                     "policy-grc-maturity-gaps-head",
-                    "Maturity gaps",
+                    cx.text("policy.cm.maturity_gaps"),
                 ))
                 .child(
                     grid::Table::new(
                         &grid::Ink::under_strip(cx.theme(), ui::Surface::Island),
                         &[
-                            grid::Col::text("Priority", 80.0),
-                            grid::Col::text("Framework", 96.0).drops(2),
-                            grid::Col::text("Function", 120.0).drops(1),
-                            grid::Col::num("Score", 112.0).drops(3),
-                            grid::Col::fill("Recommendation", 160.0),
+                            grid::Col::text(cx.text("policy.cm.col_priority"), 80.0),
+                            grid::Col::text(cx.text("policy.framework"), 96.0).drops(2),
+                            grid::Col::text(cx.text("policy.cm.col_function"), 120.0).drops(1),
+                            grid::Col::num(cx.text("policy.cm.col_score"), 112.0).drops(3),
+                            grid::Col::fill(cx.text("policy.cm.col_recommendation"), 160.0),
                         ],
                     )
                     .fit(rw)
@@ -428,14 +476,17 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
         scroll = result_scroll(cx, "policy-grc-cm-right-scroll").child(ui::empty_state(
             cx,
             "policy-grc-cm-empty",
-            "No report yet",
+            cx.text("policy.cm.empty"),
+            Some(cx.text("policy.cm.empty_body")),
             Some(
-                "Paste snapshots, a vendor questionnaire or a maturity scorecard on the left and press Evaluate. Or try the demo data.",
-            ),
-            Some(
-                ui::button(cx, "policy-grc-cm-demo", "Load demo data", Kind::Quiet)
-                    .on_press(|s: &mut App, _| reset_compliance_samples(s))
-                    .build(cx),
+                ui::button(
+                    cx,
+                    "policy-grc-cm-demo",
+                    cx.text("policy.checks.load_demo"),
+                    Kind::Quiet,
+                )
+                .on_press(|s: &mut App, _| reset_compliance_samples(s))
+                .build(cx),
             ),
         ));
     }
@@ -443,7 +494,7 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
     let result = result_region(
         cx,
         "policy-grc-cm-right",
-        "Compliance report",
+        cx.text("policy.cm.report"),
         Vec::new(),
         scroll,
     );

@@ -383,7 +383,7 @@ impl<S: UiState> HeaderTools<S> {
                 let shown = app.open_overflow() == Some(view_key.as_str());
                 let open = view_key.clone();
                 folded.push(
-                    MenuOption::new("Controls")
+                    MenuOption::new(cx.text("ui.controls"))
                         .icon(Builtin::Sliders)
                         .on_press(move |s: &mut S, _| s.set_open_overflow(Some(open.clone()))),
                 );
@@ -392,7 +392,7 @@ impl<S: UiState> HeaderTools<S> {
                     let shut = view_key.clone();
                     extra.push(
                         stub(&anchor).child(
-                            popover_panel(&view_key, &anchor, "Controls")
+                            popover_panel(&view_key, &anchor, cx.text("ui.controls"))
                                 .child(weft::col().w_full().gap(tk.gap).children(own))
                                 .on_close(move |s: &mut S, _| close(s, &shut))
                                 .build(cx),
@@ -477,8 +477,18 @@ impl<S: UiState> HeaderTools<S> {
             );
         }
         for (panel, label, glyph, fold) in [
-            (self.filter, "Filter", Builtin::Filter, plan.filter),
-            (self.table, "Table settings", Builtin::Sliders, plan.table),
+            (
+                self.filter,
+                cx.text("ui.filter"),
+                Builtin::Filter,
+                plan.filter,
+            ),
+            (
+                self.table,
+                cx.text("ui.table_settings"),
+                Builtin::Sliders,
+                plan.table,
+            ),
         ] {
             let Some(p) = panel else { continue };
             let open = p.open;
@@ -494,7 +504,7 @@ impl<S: UiState> HeaderTools<S> {
                 continue;
             }
             let words = if p.active > 0 {
-                format!("{label}, {} on", p.active)
+                cx.format("ui.label_on", &[("label", &label), ("n", &p.active)])
             } else {
                 label.to_string()
             };
@@ -547,12 +557,12 @@ impl<S: UiState> HeaderTools<S> {
         }
         if !more.is_empty() {
             let open = app.open_overflow() == Some(more_key.as_str());
-            let trigger = chrome_button(&more_key, "More", Builtin::Dots)
+            let trigger = chrome_button(&more_key, cx.text("ui.more"), Builtin::Dots)
                 .build(cx)
                 .shrink(0.0);
             let key = more_key.clone();
             out.push(
-                super::dropdown(cx, &more_key, "More", trigger, open)
+                super::dropdown(cx, &more_key, cx.text("ui.more"), trigger, open)
                     .items(more)
                     .placement(Side::Bottom, Cross::End)
                     // Closing leaves alone what an entry has just opened.

@@ -29,7 +29,12 @@ fn a_save_whose_triage_failed_keeps_the_form_on_the_stored_finding() {
     };
     let rec = issue("F-manual-1", "IDOR on invoices", "high", "pending").finding;
 
+    let temp = tempfile::tempdir().unwrap();
+    let dir = crate::backend::workspace_catalog::create_workspace_dir(&temp.path().join("w"), "W")
+        .unwrap();
+    let app = crate::App::new(&dir, true);
     let (kept, selected, tone, words) = settle_save(
+        &app,
         Some(draft.clone()),
         Ok(SaveOutcome::TriageNotSaved(
             rec.clone(),
@@ -42,14 +47,19 @@ fn a_save_whose_triage_failed_keeps_the_form_on_the_stored_finding() {
     assert_eq!(tone, Tone::Warning);
     assert!(words.contains("not its status") && words.contains("disk full"));
 
-    let (closed, _, tone, _) = settle_save(Some(draft.clone()), Ok(SaveOutcome::Saved(rec)));
+    let (closed, _, tone, _) = settle_save(&app, Some(draft.clone()), Ok(SaveOutcome::Saved(rec)));
     assert!(closed.is_none());
     assert_eq!(tone, Tone::Success);
 
-    let (unchanged, selected, tone, _) = settle_save(Some(draft.clone()), Err("locked".into()));
+    let (unchanged, selected, tone, _) =
+        settle_save(&app, Some(draft.clone()), Err("locked".into()));
     assert_eq!(unchanged, Some(draft));
     assert!(selected.is_none());
     assert_eq!(tone, Tone::Danger);
+}
+
+fn english() -> weft::Strings {
+    crate::i18n::catalogs().unwrap().strings_for(&["en"])
 }
 
 pub(super) fn issue(id: &str, title: &str, severity: &str, state: &str) -> IssueRow {
@@ -169,7 +179,7 @@ fn sla_due_dates_overdue_and_mttr_come_from_real_times() {
     assert!(!open.is_overdue(&sla, 30 * DAY_MS));
     assert!(open.is_overdue(&sla, 30 * DAY_MS + 1));
     assert_eq!(
-        due_words(&open, &sla, 33 * DAY_MS).as_deref(),
+        due_words(&english(), &open, &sla, 33 * DAY_MS).as_deref(),
         Some("Overdue by 3 days")
     );
 
@@ -194,7 +204,7 @@ fn sla_due_dates_overdue_and_mttr_come_from_real_times() {
             fixed: 2
         })
     );
-    assert_eq!(mttr_days(mttr[1].unwrap()), "3.0 days");
+    assert_eq!(mttr_days(&english(), mttr[1].unwrap()), "3.0 days");
     assert_eq!(mttr[0], None);
 }
 
@@ -230,17 +240,21 @@ fn weekly_trend_counts_opened_and_closed_per_monday_week() {
 #[test]
 fn sla_fields_parse_to_a_policy_or_name_the_bad_severity() {
     let fields = ["3", "14", "60", "120", "365"].map(String::from);
-    let p = sla_from_fields(SlaPolicy::default(), &fields).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let dir = crate::backend::workspace_catalog::create_workspace_dir(&temp.path().join("w"), "W")
+        .unwrap();
+    let app = crate::App::new(&dir, true);
+    let p = sla_from_fields(&app, SlaPolicy::default(), &fields).unwrap();
     assert_eq!((p.critical_days, p.high_days, p.info_days), (3, 14, 365));
     assert_eq!(p.kev_days, SlaPolicy::default().kev_days);
     let bad = ["3", "soon", "60", "120", "365"].map(String::from);
     assert!(
-        sla_from_fields(SlaPolicy::default(), &bad)
+        sla_from_fields(&app, SlaPolicy::default(), &bad)
             .unwrap_err()
             .starts_with("High")
     );
     let zero = ["0", "14", "60", "120", "365"].map(String::from);
-    assert!(sla_from_fields(SlaPolicy::default(), &zero).is_err());
+    assert!(sla_from_fields(&app, SlaPolicy::default(), &zero).is_err());
 }
 
 #[test]

@@ -16,11 +16,69 @@ use ui::{self, Kind, Size, Tokens, form, grid, text as role};
 
 const GRID_KEY: &str = "policy-grc-evidence-grid";
 
-const COLS: [grid::Col<'static>; 3] = [
-    grid::Col::fill("Name", 200.0),
-    grid::Col::text("Detail", 200.0).drops(1),
-    grid::Col::num("Linked", 76.0).drops(2),
-];
+const COL_COUNT: usize = 3;
+
+fn cols<'a>(cx: &'a Cx) -> [grid::Col<'a>; COL_COUNT] {
+    [
+        grid::Col::fill(cx.text("ui.name"), 200.0),
+        grid::Col::text(cx.text("policy.evidence.detail"), 200.0).drops(1),
+        grid::Col::num(cx.text("policy.evidence.linked"), 76.0).drops(2),
+    ]
+}
+
+const fn source_key(s: Source) -> &'static str {
+    match s {
+        Source::Findings => "pane.findings",
+        Source::Scans => "pane.scans",
+        Source::History => "policy.evidence.history",
+        Source::Files => "policy.evidence.files",
+    }
+}
+
+/// The key of a stored severity, triage state or scan state, as a candidate's detail names it.
+fn detail_key(word: &str) -> Option<&'static str> {
+    Some(match word {
+        "critical" => "policy.word.critical",
+        "high" => "policy.word.high",
+        "medium" => "policy.word.medium",
+        "low" => "policy.word.low",
+        "info" => "policy.word.info",
+        "new" => "policy.word.new",
+        "confirmed" => "policy.word.confirmed",
+        "false_positive" => "policy.word.false_positive",
+        "fixed" => "policy.word.fixed",
+        "duplicate" => "policy.word.duplicate",
+        "ignored" => "policy.word.ignored",
+        "wont_fix" => "policy.word.wont_fix",
+        "crawling" => "policy.word.crawling",
+        "discovering" => "policy.word.discovering",
+        "auditing" => "policy.word.auditing",
+        "paused" => "policy.word.paused",
+        "finished" => "policy.word.finished",
+        "incomplete" => "policy.word.incomplete",
+        "stopped" => "policy.word.stopped",
+        "failed" => "policy.word.failed",
+        _ => return None,
+    })
+}
+
+/// A candidate's detail with its stored words in the window's language.
+fn detail_words(cx: &Cx, c: &Candidate) -> String {
+    let word = |w: &str| detail_key(w).map_or_else(|| w.to_string(), |k| cx.text(k).to_string());
+    match c.link {
+        EvidenceLink::Finding(_) => c
+            .detail
+            .split(", ")
+            .map(word)
+            .collect::<Vec<_>>()
+            .join(", "),
+        EvidenceLink::Scan { .. } => c.detail.rsplit_once(", ").map_or_else(
+            || c.detail.clone(),
+            |(target, state)| format!("{target}, {}", word(state)),
+        ),
+        EvidenceLink::Traffic(_) | EvidenceLink::File(_) => c.detail.clone(),
+    }
+}
 
 /// Opens the object a link names, in the pane that shows it.
 pub fn open_link(app: &mut App, act: &mut Act, link: &EvidenceLink) {
@@ -51,9 +109,7 @@ pub fn open_link(app: &mut App, act: &mut Act, link: &EvidenceLink) {
                 } else {
                     app.toast(
                         Tone::Warning,
-                        format!(
-                            "{path} is not a file inside this workspace, so it was not opened."
-                        ),
+                        app.format("policy.evidence.not_opened", &[("path", &path)]),
                     );
                 }
             });
@@ -97,15 +153,14 @@ fn link_file(app: &mut App) {
     }
     app.spawn(host.grc_file_exists(path.clone()), move |app, _, exists| {
         if exists {
-            app.policy_grc.file_error = None;
+            app.policy_grc.file_missing = false;
             let evidence = EvidenceRef {
                 link: EvidenceLink::File(path.clone()),
                 label: path,
             };
             model::link(app, &control, evidence);
         } else {
-            app.policy_grc.file_error =
-                Some("There is no such file in this workspace folder.".to_string());
+            app.policy_grc.file_missing = true;
         }
     });
 }
@@ -121,22 +176,26 @@ pub(super) fn header_tools(
     if st.open.is_none() {
         return tools;
     }
-    let labels = Source::ALL.map(Source::label);
+    let labels = Source::ALL.map(|s| cx.text(source_key(s)));
     let folded = app.pane_width(cx, PANE) < SOURCE_FOLDS_UNDER;
-    let source = ui::segmented("policy-grc-source", "Evidence source", labels)
-        .chrome()
-        .selected(Source::ALL.iter().position(|s| *s == st.source))
-        .on_select(|s: &mut App, _, i| {
-            if let Some(&src) = Source::ALL.get(i) {
-                model::set_source(s, src);
-            }
-        })
-        .fold(
-            if folded { Size::Compact } else { Size::Wide },
-            st.source_open,
-            |s: &mut App, o| s.policy_grc.source_open = o,
-        )
-        .build(cx);
+    let source = ui::segmented(
+        "policy-grc-source",
+        cx.text("policy.evidence.source"),
+        labels,
+    )
+    .chrome()
+    .selected(Source::ALL.iter().position(|s| *s == st.source))
+    .on_select(|s: &mut App, _, i| {
+        if let Some(&src) = Source::ALL.get(i) {
+            model::set_source(s, src);
+        }
+    })
+    .fold(
+        if folded { Size::Compact } else { Size::Wide },
+        st.source_open,
+        |s: &mut App, o| s.policy_grc.source_open = o,
+    )
+    .build(cx);
     let source_w = if folded {
         ui::tool::select_w(t, &labels, 200.0)
     } else {
@@ -154,13 +213,13 @@ pub(super) fn header_tools(
         tools = tools
             .search(
                 "policy-grc-evidence-search",
-                "Search evidence",
+                cx.text("policy.evidence.search"),
                 &st.cand_query,
                 |s: &mut App, v| s.policy_grc.cand_query = v,
             )
             .tool(
                 "policy-grc-candidate-open",
-                "Open",
+                cx.text("ui.open"),
                 Builtin::ChevronRight,
                 st.cand_selected.is_none(),
                 |s: &mut App, act: &mut Act| {
@@ -172,7 +231,7 @@ pub(super) fn header_tools(
     }
     tools.primary(
         "policy-grc-link",
-        "Link to control",
+        cx.text("policy.evidence.link"),
         Some(Builtin::Plus),
         link_off,
         |s: &mut App, _| {
@@ -195,13 +254,13 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         return ui::empty_state(
             cx,
             "policy-grc-evidence-none",
-            "No framework chosen",
-            Some("Choose a framework in Controls, then link evidence to its controls here."),
+            cx.text("policy.no_framework"),
+            Some(cx.text("policy.evidence.none_body")),
             Some(
                 ui::button(
                     cx,
                     "policy-grc-evidence-to-controls",
-                    "Go to Controls",
+                    cx.text("policy.go_to_controls"),
                     Kind::Quiet,
                 )
                 .on_press(|s: &mut App, _| model::select_tab(s, Tab::Controls))
@@ -211,9 +270,11 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
     }
 
     let target = match st.selected_control() {
-        Some(c) => format!("Linking to {} {}", c.id, c.title),
-        None => "Choose a control in Controls or Gaps first: evidence is linked to the control chosen there."
-            .to_string(),
+        Some(c) => cx.format(
+            "policy.evidence.linking_to",
+            &[("id", &c.id), ("title", &c.title)],
+        ),
+        None => cx.text("policy.evidence.choose_first").to_string(),
     };
     let strip = ui::strip(cx, "policy-grc-evidence-target").child(
         role::label(t, target)
@@ -225,9 +286,11 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         files_form(app, cx)
     } else {
         match &st.cand_load {
-            Load::Idle | Load::Loading => {
-                ui::loading_state(cx, "policy-grc-evidence-loading", "Reading the candidates…")
-            }
+            Load::Idle | Load::Loading => ui::loading_state(
+                cx,
+                "policy-grc-evidence-loading",
+                cx.text("policy.evidence.loading"),
+            ),
             Load::Failed(e) => {
                 ui::error_state(cx, "policy-grc-evidence-error", e, |s: &mut App, _| {
                     model::load_candidates(s);
@@ -245,26 +308,35 @@ fn files_form(app: &App, cx: &Cx) -> El<App> {
     let field = ui::field(
         cx,
         "policy-grc-file-path",
-        "File path",
+        cx.text("policy.evidence.file_path"),
         st.file_path.clone(),
     )
     .placeholder("reports/pentest-2025.pdf")
     .on_change(|s: &mut App, _, v| {
         s.policy_grc.file_path = v;
-        s.policy_grc.file_error = None;
+        s.policy_grc.file_missing = false;
     })
     .on_submit(|s: &mut App, _| link_file(s))
     .build(cx);
     let width = app.pane_width(cx, PANE).min(form::COLUMN_W) - 4.0 * tk.inset;
-    let cell = form::field(cx, "policy-grc-file-path-field", "File path", field);
+    let cell = form::field(
+        cx,
+        "policy-grc-file-path-field",
+        cx.text("policy.evidence.file_path"),
+        field,
+    );
     let mut body = vec![form::grid(cx, width, vec![(form::Width::Full, cell)])];
-    if let Some(e) = &st.file_error {
-        body.push(form::error(cx.theme(), "policy-grc-file-error", e));
+    if st.file_missing {
+        body.push(form::error(
+            cx.theme(),
+            "policy-grc-file-error",
+            cx.text("policy.evidence.no_such_file"),
+        ));
     }
     let help = ui::info(
         cx,
         "policy-grc-files-help",
-        "A file is linked by its path inside this workspace's folder. Penta checks that it exists, and shows the link as dangling if it is later removed.",
+        cx.text("policy.evidence.file_help"),
     );
     col()
         .key("policy-grc-files")
@@ -276,7 +348,7 @@ fn files_form(app: &App, cx: &Cx) -> El<App> {
         .child(form::group(
             cx,
             "policy-grc-files",
-            "Link a file",
+            cx.text("policy.evidence.link_file"),
             Some(help),
             body,
         ))
@@ -286,7 +358,7 @@ fn table_view(app: &App, cx: &Cx, _size: Size, width: f32) -> El<App> {
     let st = &app.policy_grc;
     let listing = st.evidence_listing();
     let head: listing::HeadFn<App> = Rc::new(move |_: &App, cx: &Cx| {
-        grid::Table::new(&grid::Ink::of(cx.theme()), &COLS)
+        grid::Table::new(&grid::Ink::of(cx.theme()), &cols(cx))
             .fit(width)
             .head()
     });
@@ -294,21 +366,24 @@ fn table_view(app: &App, cx: &Cx, _size: Size, width: f32) -> El<App> {
         let (title, words) = if st.candidates.is_empty() {
             match st.source {
                 Source::Findings => (
-                    "No findings yet",
-                    "Findings come from scans and from the Findings pane. Write or scan first, then link them here.",
+                    cx.text("policy.evidence.no_findings"),
+                    cx.text("policy.evidence.no_findings_body"),
                 ),
                 Source::Scans => (
-                    "No scans in this session",
-                    "Scans are kept while Penta runs. A link to a scan from an earlier session shows as dangling.",
+                    cx.text("policy.evidence.no_scans"),
+                    cx.text("policy.evidence.no_scans_body"),
                 ),
                 Source::History => (
-                    "History is empty",
-                    "Proxy some traffic, then link an exchange as evidence here.",
+                    cx.text("policy.evidence.no_history"),
+                    cx.text("policy.evidence.no_history_body"),
                 ),
                 Source::Files => ("", ""),
             }
         } else {
-            ("Nothing matches", "Clear the search to see everything.")
+            (
+                cx.text("policy.evidence.no_match"),
+                cx.text("policy.evidence.no_match_body"),
+            )
         };
         col()
             .w_full()
@@ -341,7 +416,7 @@ fn table_view(app: &App, cx: &Cx, _size: Size, width: f32) -> El<App> {
                     .unwrap_or(0);
                 let cells = vec![
                     Some(grid::words(&ink, c.label.as_str(), ink.body)),
-                    Some(grid::words(&ink, c.detail.as_str(), ink.muted)),
+                    Some(grid::words(&ink, detail_words(cx, c), ink.muted)),
                     Some(grid::figure(
                         &ink,
                         if linked == 0 {
@@ -352,7 +427,7 @@ fn table_view(app: &App, cx: &Cx, _size: Size, width: f32) -> El<App> {
                     )),
                 ];
                 let pick = c.link.reference();
-                grid::Table::new(&ink, &COLS)
+                grid::Table::new(&ink, &cols(cx))
                     .fit(width)
                     .row(chosen, cells)
                     .cursor(weft::Cursor::Pointer)
@@ -367,9 +442,9 @@ fn table_view(app: &App, cx: &Cx, _size: Size, width: f32) -> El<App> {
             Grid {
                 key: GRID_KEY,
                 row_key: "policy-grc-candidate-",
-                label: "Evidence candidates",
+                label: cx.text("policy.evidence.candidates"),
                 listing: Rc::clone(&listing),
-                columns: COLS.len(),
+                columns: COL_COUNT,
                 head,
                 row,
                 chosen: st.cand_selected.clone(),

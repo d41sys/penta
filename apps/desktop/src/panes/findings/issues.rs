@@ -7,12 +7,12 @@
 use std::rc::Rc;
 
 use domain::FindingLane;
-use domain::triage_label;
 use weft::kit::{ContextMenu, MenuOption};
 use weft::{Builtin, ContextEvent, Cx, El, col, row};
 
 use super::model::{SEVERITIES, TRIAGE_STATES, lane_bucket, severity_bucket};
 use super::rail::{self, GroupBy};
+use super::words::{lane_key, severity_key, triage_key};
 use super::{
     IssueRow, Panel, bulk_delete, bulk_lane, bulk_triage, delete_issues, detail, due_words, edit,
     export, issues_placeholder, lane_tone, now_ms, retest_selected, select_issue, set_lane,
@@ -23,14 +23,15 @@ use crate::panes::Pane;
 use ui::{self, Kind, space, text as role};
 
 /// What a row of the rail can say under or beside the title: its id and its name.
-const FIELDS: [(&str, &str); 7] = [
-    ("severity", "Severity"),
-    ("host", "Host"),
-    ("cwe", "CWE"),
-    ("lane", "State"),
-    ("status", "Status"),
-    ("due", "Due"),
-    ("updated", "Updated"),
+const FIELDS: [(&str, Option<&str>); 7] = [
+    ("severity", Some("findings.field.severity")),
+    ("host", Some("ui.host")),
+    // `CWE` reads the same in every language.
+    ("cwe", None),
+    ("lane", Some("findings.field.state")),
+    ("status", Some("findings.field.status")),
+    ("due", Some("findings.field.due")),
+    ("updated", Some("findings.field.updated")),
 ];
 pub(super) const NCOLS: usize = FIELDS.len();
 pub(super) const DEFAULT_COLS: [bool; NCOLS] = [true, true, false, true, true, true, false];
@@ -39,7 +40,8 @@ const GRID_KEY: &str = "findings-issue-grid";
 
 fn filter_panel(app: &App, cx: &Cx) -> El<App> {
     let f = &app.findings;
-    let mut sev = ui::option_list("findings-filter-sev", "Severity");
+    let count = |n: usize| cx.plural("findings.count.issues", n as f64, &[("count", &n)]);
+    let mut sev = ui::option_list("findings-filter-sev", cx.text("findings.field.severity"));
     for (i, name) in SEVERITIES.iter().enumerate() {
         let n = f
             .issues
@@ -48,8 +50,8 @@ fn filter_panel(app: &App, cx: &Cx) -> El<App> {
             .count();
         sev = sev.option(
             format!("findings-filter-sev-{}", name.to_ascii_lowercase()),
-            *name,
-            ui::count_label(n, "issue", "issues"),
+            cx.text(severity_key(name)),
+            count(n),
             f.severities[i],
         );
     }
@@ -61,11 +63,11 @@ fn filter_panel(app: &App, cx: &Cx) -> El<App> {
         })
         .on_all(|app: &mut App, _, on| app.findings.severities = [on; 5])
         .build(cx);
-    let mut states = ui::option_list("findings-filter-state", "Status");
+    let mut states = ui::option_list("findings-filter-state", cx.text("findings.field.status"));
     for (i, state) in TRIAGE_STATES.iter().enumerate() {
         states = states.option(
             format!("findings-filter-state-{state}"),
-            triage_label(state),
+            cx.text(triage_key(state)),
             "",
             f.states[i],
         );
@@ -78,13 +80,13 @@ fn filter_panel(app: &App, cx: &Cx) -> El<App> {
         })
         .on_all(|app: &mut App, _, on| app.findings.states = [on; 5])
         .build(cx);
-    let mut lanes = ui::option_list("findings-filter-lane", "State");
+    let mut lanes = ui::option_list("findings-filter-lane", cx.text("findings.field.state"));
     for (i, lane) in FindingLane::ALL.iter().enumerate() {
         let n = f.issues.iter().filter(|r| lane_bucket(r.lane) == i).count();
         lanes = lanes.option(
             format!("findings-filter-lane-{}", lane.as_str()),
-            lane.label(),
-            ui::count_label(n, "issue", "issues"),
+            cx.text(lane_key(*lane)),
+            count(n),
             f.lanes[i],
         );
     }
@@ -96,17 +98,21 @@ fn filter_panel(app: &App, cx: &Cx) -> El<App> {
         })
         .on_all(|app: &mut App, _, on| app.findings.lanes = [on; 3])
         .build(cx);
-    ui::popover_panel("findings-filter-panel", "findings-filter", "Filter")
-        .child(sev)
-        .child(lanes)
-        .child(states)
-        .on_reset(f.active_filters() > 0, |app: &mut App, _| {
-            app.findings.severities = [true; 5];
-            app.findings.states = [true; 5];
-            app.findings.lanes = [true; 3];
-        })
-        .on_close(|app: &mut App, _| app.findings.panel = None)
-        .build(cx)
+    ui::popover_panel(
+        "findings-filter-panel",
+        "findings-filter",
+        cx.text("ui.filter"),
+    )
+    .child(sev)
+    .child(lanes)
+    .child(states)
+    .on_reset(f.active_filters() > 0, |app: &mut App, _| {
+        app.findings.severities = [true; 5];
+        app.findings.states = [true; 5];
+        app.findings.lanes = [true; 3];
+    })
+    .on_close(|app: &mut App, _| app.findings.panel = None)
+    .build(cx)
 }
 
 fn columns_panel(app: &App, cx: &Cx) -> El<App> {
@@ -114,25 +120,33 @@ fn columns_panel(app: &App, cx: &Cx) -> El<App> {
     let cols: Vec<ui::Column<'_>> = FIELDS
         .iter()
         .zip(f.columns)
-        .map(|(&(id, title), shown)| ui::Column { id, title, shown })
-        .collect();
-    ui::popover_panel("findings-columns-panel", "findings-columns", "Row details")
-        .width(space::XXL * 7.0)
-        .child(ui::table_settings(
-            cx,
-            "findings-col",
-            &cols,
-            |app: &mut App, _, i| {
-                if let Some(slot) = app.findings.columns.get_mut(i) {
-                    *slot = !*slot;
-                }
-            },
-        ))
-        .on_reset(f.columns != DEFAULT_COLS, |app: &mut App, _| {
-            app.findings.columns = DEFAULT_COLS;
+        .map(|(&(id, key), shown)| ui::Column {
+            id,
+            title: key.map_or("CWE", |key| cx.text(key)),
+            shown,
         })
-        .on_close(|app: &mut App, _| app.findings.panel = None)
-        .build(cx)
+        .collect();
+    ui::popover_panel(
+        "findings-columns-panel",
+        "findings-columns",
+        cx.text("findings.issues.row_details"),
+    )
+    .width(space::XXL * 7.0)
+    .child(ui::table_settings(
+        cx,
+        "findings-col",
+        &cols,
+        |app: &mut App, _, i| {
+            if let Some(slot) = app.findings.columns.get_mut(i) {
+                *slot = !*slot;
+            }
+        },
+    ))
+    .on_reset(f.columns != DEFAULT_COLS, |app: &mut App, _| {
+        app.findings.columns = DEFAULT_COLS;
+    })
+    .on_close(|app: &mut App, _| app.findings.panel = None)
+    .build(cx)
 }
 
 /// The header's tools of Issues.
@@ -142,7 +156,7 @@ pub(super) fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     let refresh = |tools: ui::HeaderTools<App>| {
         tools.tool(
             "findings-refresh",
-            "Refresh",
+            cx.text("ui.refresh"),
             Builtin::Refresh,
             f.loading,
             |app: &mut App, _| super::reload(app),
@@ -154,9 +168,16 @@ pub(super) fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     }
     let visible = f.issue_listing().len();
     let count = if visible == f.issues.len() {
-        ui::count_label(visible, "issue", "issues")
+        cx.plural(
+            "findings.count.issues",
+            visible as f64,
+            &[("count", &visible)],
+        )
     } else {
-        format!("{visible} of {}", f.issues.len())
+        cx.format(
+            "findings.count.shown_of",
+            &[("shown", &visible), ("total", &f.issues.len())],
+        )
     };
     let none = f.checked.is_empty();
     let filter = (f.panel == Some(Panel::Filter)).then(|| filter_panel(app, cx));
@@ -175,7 +196,7 @@ pub(super) fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
         ui::header_tools(key)
             .search(
                 "findings-search",
-                "Search issues",
+                cx.text("findings.issues.search"),
                 &f.issues_search,
                 |app: &mut App, v| app.findings.issues_search = v,
             )
@@ -192,36 +213,42 @@ pub(super) fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
                 columns,
             ),
     )
-    .more(mark("Mark checked as confirmed", "confirmed"))
-    .more(mark("Mark checked as false positive", "false_positive"))
-    .more(mark("Mark checked as fixed", "fixed"))
+    .more(mark(cx.text("findings.issues.mark_confirmed"), "confirmed"))
+    .more(mark(
+        cx.text("findings.issues.mark_false_positive"),
+        "false_positive",
+    ))
+    .more(mark(cx.text("findings.issues.mark_fixed"), "fixed"))
     .more(MenuOption::separator())
-    .more(lane("Mark checked as exploited", FindingLane::Exploited))
     .more(lane(
-        "Mark checked as not exploitable",
+        cx.text("findings.issues.mark_exploited"),
+        FindingLane::Exploited,
+    ))
+    .more(lane(
+        cx.text("findings.issues.mark_refuted"),
         FindingLane::Refuted,
     ))
     .more(lane(
-        "Move checked back to candidates",
+        cx.text("findings.issues.back_to_candidates"),
         FindingLane::Candidate,
     ))
     .more(
-        MenuOption::new("Delete checked")
+        MenuOption::new(cx.text("findings.issues.delete_checked"))
             .icon(Builtin::Trash)
             .danger(true)
             .disabled(none)
             .on_press(|app: &mut App, _| bulk_delete(app)),
     )
     .more(MenuOption::separator())
-    .more(sla::menu_entry())
+    .more(sla::menu_entry(cx))
     .more(
-        MenuOption::new("Export report…")
+        MenuOption::new(cx.text("findings.issues.export_report"))
             .icon(Builtin::Download)
             .on_press(|app: &mut App, _| export::open(app)),
     )
     .primary(
         "findings-new",
-        "New finding",
+        cx.text("findings.action.new"),
         Some(Builtin::Plus),
         f.draft.as_ref().is_some_and(|d| d.id.is_none()),
         |app: &mut App, _| edit::new_finding(app),
@@ -234,7 +261,7 @@ pub(super) fn move_items(app: &App, id: &str) -> Vec<MenuOption<App>> {
         .into_iter()
         .map(|state| {
             let id = id.to_string();
-            MenuOption::new(triage_label(state))
+            MenuOption::new(app.text(triage_key(state)))
                 .on_press(move |app: &mut App, _| set_triage(app, vec![id.clone()], state))
         })
         .collect();
@@ -247,14 +274,14 @@ pub(super) fn move_items(app: &App, id: &str) -> Vec<MenuOption<App>> {
         .iter()
         .map(|&lane| {
             let id = id.to_string();
-            MenuOption::new(lane.label())
+            MenuOption::new(app.text(lane_key(lane)))
                 .disabled(current == Some(lane))
                 .on_press(move |app: &mut App, _| set_lane(app, vec![id.clone()], lane))
         })
         .collect();
     vec![
-        MenuOption::new("Mark as").submenu(marks),
-        MenuOption::new("State").submenu(lanes),
+        MenuOption::new(app.text("findings.issues.mark_as")).submenu(marks),
+        MenuOption::new(app.text("findings.field.state")).submenu(lanes),
     ]
 }
 
@@ -263,10 +290,10 @@ fn issue_menu_items(app: &App) -> Vec<MenuOption<App>> {
         return Vec::new();
     };
     let mut items = vec![
-        MenuOption::new("Edit")
+        MenuOption::new(app.text("ui.edit"))
             .icon(Builtin::Pencil)
             .on_press(|app: &mut App, _| edit::edit_selected(app)),
-        MenuOption::new("Retest")
+        MenuOption::new(app.text("findings.action.retest"))
             .icon(Builtin::Refresh)
             .disabled(app.findings.retest_busy)
             .on_press(|app: &mut App, _| retest_selected(app)),
@@ -274,7 +301,7 @@ fn issue_menu_items(app: &App) -> Vec<MenuOption<App>> {
     items.extend(move_items(app, &id));
     items.push(MenuOption::separator());
     items.push(
-        MenuOption::new("Delete")
+        MenuOption::new(app.text("ui.delete"))
             .icon(Builtin::Trash)
             .danger(true)
             .on_press(move |app: &mut App, _| delete_issues(app, vec![id.clone()])),
@@ -291,7 +318,7 @@ fn issue_row(app: &App, cx: &Cx, issue: &IssueRow) -> El<App> {
     let check_id = id.clone();
     let check = ui::checkbox(
         format!("findings-chk-{id}"),
-        format!("Check {}", issue.finding.title),
+        cx.format("findings.issues.check", &[("title", &issue.finding.title)]),
     )
     .hide_label()
     .state(f.checked.contains(&id))
@@ -307,8 +334,9 @@ fn issue_row(app: &App, cx: &Cx, issue: &IssueRow) -> El<App> {
     let words = [
         host.then(|| issue.location_label()),
         cwe.then(|| issue.finding.vuln_class.clone()),
-        status.then(|| triage_label(&issue.triage_state).to_string()),
-        due.then(|| due_words(issue, &f.sla, now)).flatten(),
+        status.then(|| cx.text(triage_key(&issue.triage_state)).to_string()),
+        due.then(|| due_words(cx.strings(), issue, &f.sla, now))
+            .flatten(),
         updated.then(|| ui::utc_stamp(issue.updated_ms)),
     ]
     .into_iter()
@@ -317,11 +345,13 @@ fn issue_row(app: &App, cx: &Cx, issue: &IssueRow) -> El<App> {
     .collect::<Vec<_>>()
     .join(", ");
     let tag = match f.group_by {
-        GroupBy::Severity => lane.then(|| ui::tag(cx, issue.lane.label(), lane_tone(issue.lane))),
+        GroupBy::Severity => {
+            lane.then(|| ui::tag(cx, cx.text(lane_key(issue.lane)), lane_tone(issue.lane)))
+        }
         GroupBy::State => severity.then(|| {
             ui::tag(
                 cx,
-                SEVERITIES[severity_bucket(&issue.finding.severity)],
+                cx.text(severity_key(&issue.finding.severity)),
                 ui::tool::severity_tone(&issue.finding.severity),
             )
         }),
@@ -350,8 +380,8 @@ fn issue_row(app: &App, cx: &Cx, issue: &IssueRow) -> El<App> {
 pub(super) fn group_control(app: &App, cx: &Cx) -> El<App> {
     ui::segmented(
         "findings-group",
-        "Group by",
-        GroupBy::ALL.map(GroupBy::label),
+        cx.text("findings.rail.group_by"),
+        GroupBy::ALL.map(|by| cx.text(by.key())),
     )
     .selected(
         GroupBy::ALL
@@ -379,7 +409,7 @@ fn rail_column(app: &App, cx: &Cx) -> El<App> {
     let listing = f.issue_listing();
     let t = cx.theme();
     let all = listing.all_in(&f.checked);
-    let select_all = ui::checkbox("findings-select-all", "Select all shown")
+    let select_all = ui::checkbox("findings-select-all", cx.text("findings.issues.select_all"))
         .hide_label()
         .state(all)
         .on_change({
@@ -405,7 +435,7 @@ fn rail_column(app: &App, cx: &Cx) -> El<App> {
         .gap(space::SM)
         .align(weft::Align::Center)
         .child(select_all)
-        .child(role::label(t, "Group by").color(t.colors.text_muted))
+        .child(role::label(t, cx.text("findings.rail.group_by")).color(t.colors.text_muted))
         .child(weft::el().grow(1.0))
         .child(group_control(app, cx));
     let body = if listing.is_empty() {
@@ -417,14 +447,14 @@ fn rail_column(app: &App, cx: &Cx) -> El<App> {
                 "findings-filtered-empty"
             },
             if f.issues.is_empty() {
-                "No findings yet"
+                cx.text("findings.issues.empty_title")
             } else {
-                "No issues match"
+                cx.text("findings.issues.no_match")
             },
             Some(if f.issues.is_empty() {
-                "Your new finding shows here after you save it."
+                cx.text("findings.issues.empty_after_new")
             } else {
-                "Clear the search or turn severities and states back on in Filter."
+                cx.text("findings.issues.no_match_help")
             }),
             None,
         )
@@ -434,7 +464,7 @@ fn rail_column(app: &App, cx: &Cx) -> El<App> {
             rail::Rail {
                 key: GRID_KEY,
                 row_key: "findings-row-",
-                label: "Findings",
+                label: cx.text("findings.rail.findings").to_string(),
                 listing: f.issue_rail(),
                 row: Rc::new(issue_row),
                 chosen: f.selected_id.clone(),
@@ -464,21 +494,24 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
         return ui::empty_state(
             cx,
             "findings-issues-empty",
-            "No findings yet",
+            cx.text("findings.issues.empty_title"),
+            Some(cx.text("findings.issues.empty_help")),
             Some(
-                "Findings come from scanner verification, agent PoC replay, scan ingestion and promoted passive alerts, or write one yourself.",
-            ),
-            Some(
-                ui::button(cx, "findings-empty-new", "New finding", Kind::Primary)
-                    .icon(Builtin::Plus)
-                    .on_press(|app: &mut App, _| edit::new_finding(app))
-                    .build(cx),
+                ui::button(
+                    cx,
+                    "findings-empty-new",
+                    cx.text("findings.action.new"),
+                    Kind::Primary,
+                )
+                .icon(Builtin::Plus)
+                .on_press(|app: &mut App, _| edit::new_finding(app))
+                .build(cx),
             ),
         );
     }
     let split = ui::master_detail(
         "findings",
-        "Resize the list and the detail",
+        cx.text("findings.split.list_detail"),
         &f.issues_split,
         app.body_box(cx, Pane::Findings),
     );

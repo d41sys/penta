@@ -15,18 +15,23 @@ pub(super) fn view_suites(app: &App, cx: &Cx) -> El<App> {
         return ui::empty_state(
             cx,
             "workflows-suites-empty",
-            "No domain suites loaded",
-            Some("Refresh the plugin registry to list its suites."),
+            cx.text("workflows.suites.empty"),
+            Some(cx.text("workflows.suites.empty_body")),
             Some(
-                ui::button(cx, "workflows-suites-reload", "Refresh", Kind::Primary)
-                    .on_press(|s: &mut App, _| reload_registry(s))
-                    .build(cx),
+                ui::button(
+                    cx,
+                    "workflows-suites-reload",
+                    cx.text("ui.refresh"),
+                    Kind::Primary,
+                )
+                .on_press(|s: &mut App, _| reload_registry(s))
+                .build(cx),
             ),
         );
     }
     let split = ui::master_detail(
         "workflows-suites-split",
-        "Resize the suite list and the suite",
+        cx.text("workflows.suites.resize"),
         &st.splits.get("workflows-suites-split"),
         app.body_box(cx, Pane::Workflows),
     );
@@ -51,8 +56,12 @@ pub(super) fn view_suites(app: &App, cx: &Cx) -> El<App> {
                 .wrap_name()
                 .detail(format!(
                     "{}, {}",
-                    ui::count_label(flows, "workflow", "workflows"),
-                    ui::count_label(tools, "tool", "tools")
+                    cx.plural(
+                        "workflows.count.workflows",
+                        flows as f64,
+                        &[("count", &flows)]
+                    ),
+                    cx.plural("workflows.count.tools", tools as f64, &[("count", &tools)])
                 ))
                 .selected(selected_suite.is_some_and(|s| s.id == suite.id))
                 .on_press(move |s: &mut App, _| s.workflows.selected_suite_id = Some(sid.clone()))
@@ -65,13 +74,13 @@ pub(super) fn view_suites(app: &App, cx: &Cx) -> El<App> {
         .child(ui::rail_head(
             cx,
             "workflows-suites-head",
-            "Domain suites",
+            cx.text("workflows.tab.suites"),
             [],
         ))
         .child(ui::rail_list(
             cx,
             "workflows-suites-left",
-            "Domain suites",
+            cx.text("workflows.tab.suites"),
             rows,
         ));
 
@@ -84,12 +93,17 @@ pub(super) fn view_suites(app: &App, cx: &Cx) -> El<App> {
                 .collect();
             let on_path = tools.iter().filter(|a| a.in_path).count();
             let standards = if suite.standards.is_empty() {
-                "None".to_string()
+                cx.text("ui.none").to_string()
             } else {
                 suite.standards.join(", ")
             };
             let value = |key: &str, label: &str, control: El<App>| {
                 (form::Width::Medium, form::field(cx, key, label, control))
+            };
+            let source = if st.registry_source == BUILTIN_SOURCE {
+                cx.text("workflows.suites.builtin_source").to_string()
+            } else {
+                st.registry_source.clone()
             };
             let facts = form::grid(
                 cx,
@@ -102,14 +116,14 @@ pub(super) fn view_suites(app: &App, cx: &Cx) -> El<App> {
                     ),
                     value(
                         "workflows-suite-lock",
-                        "Passive lock",
+                        cx.text("workflows.passive_lock"),
                         ui::form::value(
                             t,
-                            if suite.default_passive_only {
-                                "On"
+                            cx.text(if suite.default_passive_only {
+                                "workflows.on"
                             } else {
-                                "Off"
-                            },
+                                "workflows.off"
+                            }),
                         ),
                     ),
                     (
@@ -117,11 +131,11 @@ pub(super) fn view_suites(app: &App, cx: &Cx) -> El<App> {
                         form::field(
                             cx,
                             "workflows-suite-source",
-                            "Registry",
-                            ui::form::value(t, st.registry_source.clone())
+                            cx.text("workflows.suites.registry"),
+                            ui::form::value(t, source.clone())
                                 .w_full()
                                 .min_w(0.0)
-                                .tooltip(st.registry_source.clone()),
+                                .tooltip(source),
                         ),
                     ),
                     (
@@ -129,7 +143,7 @@ pub(super) fn view_suites(app: &App, cx: &Cx) -> El<App> {
                         form::field(
                             cx,
                             "workflows-suite-standards",
-                            "Standards",
+                            cx.text("workflows.standards"),
                             ui::text::body(t, standards),
                         ),
                     ),
@@ -139,14 +153,15 @@ pub(super) fn view_suites(app: &App, cx: &Cx) -> El<App> {
             for avail in &tools {
                 let p = &avail.entry;
                 let (state, tone) = if avail.in_path {
-                    ("On PATH", Tone::Success)
+                    (cx.text("workflows.tool.on_path"), Tone::Success)
                 } else {
-                    ("Missing", Tone::Neutral)
+                    (cx.text("workflows.tool.missing"), Tone::Neutral)
                 };
-                let path = avail
-                    .resolved_path
-                    .clone()
-                    .unwrap_or_else(|| "Install it from Tools, or put it on PATH.".to_string());
+                let path = match avail.resolved_path.as_deref() {
+                    Some(BUILTIN_TOOL) => cx.text("workflows.tool.builtin").to_string(),
+                    Some(path) => path.to_string(),
+                    None => cx.text("workflows.tool.install").to_string(),
+                };
                 tool_rows.push(
                     col()
                         .key(format!("workflows-suite-tool-{}", p.id))
@@ -164,7 +179,7 @@ pub(super) fn view_suites(app: &App, cx: &Cx) -> El<App> {
                                         .tooltip(p.summary.clone()),
                                 )
                                 .child(
-                                    ui::text::label(t, risk_label(p.risk))
+                                    ui::text::label(t, cx.text(risk_key(p.risk)))
                                         .color(tone_ink(t, risk_tone(p.risk)))
                                         .shrink(0.0),
                                 )
@@ -177,7 +192,10 @@ pub(super) fn view_suites(app: &App, cx: &Cx) -> El<App> {
                         .child(
                             ui::text::data_muted(
                                 t,
-                                format!("{}  Tier {}  {}", p.version, p.tier, path),
+                                cx.format(
+                                    "workflows.tool.line",
+                                    &[("version", &p.version), ("tier", &p.tier), ("path", &path)],
+                                ),
                             )
                             .min_w(0.0)
                             .tooltip(path),
@@ -186,11 +204,14 @@ pub(super) fn view_suites(app: &App, cx: &Cx) -> El<App> {
             }
             if tool_rows.is_empty() {
                 tool_rows.push(
-                    ui::text::body(t, "No plugin in the registry belongs to this suite.")
+                    ui::text::body(t, cx.text("workflows.suites.no_plugin"))
                         .color(t.colors.text_muted),
                 );
             }
-            let title = format!("Tools, {on_path} of {} on PATH", tools.len());
+            let title = cx.format(
+                "workflows.suites.tools_title",
+                &[("found", &on_path), ("all", &tools.len())],
+            );
             let content = col()
                 .key("workflows-suite-detail")
                 .w_full()
@@ -216,7 +237,7 @@ pub(super) fn view_suites(app: &App, cx: &Cx) -> El<App> {
                 .child(form::group(
                     cx,
                     "workflows-suite-facts",
-                    "Details",
+                    cx.text("workflows.details"),
                     None,
                     [facts],
                 ));
@@ -230,8 +251,8 @@ pub(super) fn view_suites(app: &App, cx: &Cx) -> El<App> {
         None => ui::empty_state(
             cx,
             "workflows-suite-detail-empty",
-            "No suite chosen",
-            Some("Choose a suite to see its tools."),
+            cx.text("workflows.suites.none_chosen"),
+            Some(cx.text("workflows.suites.none_chosen_body")),
             None,
         ),
     };

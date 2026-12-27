@@ -11,8 +11,8 @@ use proxy::{
 };
 use weft::kit::{MenuOption, Tone};
 use weft::{
-    Act, Align, Builtin, Color, Cursor, Cx, El, Family, Role, Shortcuts, Span, col, el, rich, row,
-    span, text,
+    Act, Align, Builtin, Color, Cursor, Cx, El, Family, Role, Shortcuts, Span, Strings, col, el,
+    rich, row, span, text,
 };
 
 use crate::App;
@@ -39,8 +39,9 @@ const MARK_W: f32 = 16.0;
 const RECENT_MAX_H: f32 = 192.0;
 const LIST_H: f32 = 168.0;
 const ADD_PANEL_W: f32 = 420.0;
-const MODES: [&str; 3] = ["Words", "Lines", "Bytes"];
-const LAYOUTS: [&str; 2] = ["Side by side", "Unified"];
+/// The keys of the mode and layout segments' labels.
+const MODES: [&str; 3] = ["comparer.words", "comparer.lines", "comparer.bytes"];
+const LAYOUTS: [&str; 2] = ["comparer.side_by_side", "comparer.unified"];
 
 /// How the text modes lay the diff out: A beside B (one scroll, so the sides move together), or
 /// one column of lines.
@@ -92,14 +93,38 @@ const MASKS_W: f32 = 360.0;
 pub struct RecentTraffic {
     pub id: i64,
     pub label: String,
+    pub answered: bool,
 }
 
 /// One text to compare: where it came from and its words.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ComparerItem {
     pub id: u64,
+    pub origin: Origin,
+    /// The tool and part a sent item came from, or a file's path; empty for the other origins.
     pub source: String,
     pub text: String,
+}
+
+/// How an item got into the list, for the words its source is shown with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// Sent by another tool or taken from recent traffic: `source` is its name.
+    Given,
+    Example,
+    Pasted,
+    File,
+}
+
+impl ComparerItem {
+    fn shown_source(&self, words: &Strings) -> String {
+        match self.origin {
+            Origin::Given => self.source.clone(),
+            Origin::Example => words.get("comparer.source.example").to_string(),
+            Origin::Pasted => words.get("comparer.source.pasted").to_string(),
+            Origin::File => words.format("comparer.source.file", &[("path", &self.source)]),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -211,8 +236,8 @@ impl Default for State {
             file_path: String::new(),
             loading_file: false,
         };
-        s.add("Example", DEFAULT_LEFT.to_string());
-        s.add("Example", DEFAULT_RIGHT.to_string());
+        s.add_from(Origin::Example, "", DEFAULT_LEFT.to_string());
+        s.add_from(Origin::Example, "", DEFAULT_RIGHT.to_string());
         s
     }
 }
@@ -226,10 +251,15 @@ impl State {
     /// Add `text` as a new item. It fills A, then B; once both are taken, B moves to A and
     /// the new item becomes B, so the newest two are compared.
     fn add(&mut self, source: &str, text: String) -> u64 {
+        self.add_from(Origin::Given, source, text)
+    }
+
+    fn add_from(&mut self, origin: Origin, source: &str, text: String) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
         self.items.push(ComparerItem {
             id,
+            origin,
             source: source.to_string(),
             text,
         });
@@ -790,8 +820,9 @@ fn refresh_recent_traffic(app: &mut App) {
                         let short_path: String = rec.path.chars().take(36).collect();
                         RecentTraffic {
                             id: rec.id,
+                            answered: rec.status_code != 0,
                             label: if rec.status_code == 0 {
-                                format!("#{} {} {short_path} (no response)", rec.id, rec.method)
+                                format!("#{} {} {short_path}", rec.id, rec.method)
                             } else {
                                 format!(
                                     "#{} {} {short_path} ({})",
@@ -829,7 +860,10 @@ fn add_exchange(app: &mut App, index: usize) {
                 app.comparer.add(&format!("#{id} {what}"), payload);
                 app.comparer.adding = false;
             }
-            Err(err) => app.toast(Tone::Danger, format!("Could not load #{id}: {err}")),
+            Err(err) => app.toast(
+                Tone::Danger,
+                app.format("comparer.toast.not_loaded", &[("id", &id), ("error", &err)]),
+            ),
         }
     });
 }
@@ -840,7 +874,7 @@ fn add_draft(app: &mut App) {
         return;
     }
     let text = std::mem::take(&mut c.draft);
-    c.add("Pasted", text);
+    c.add_from(Origin::Pasted, "", text);
     c.adding = false;
 }
 
@@ -891,12 +925,21 @@ fn add_file(app: &mut App) {
         app.comparer.loading_file = false;
         match result.map_err(|e| e.to_string()).and_then(|r| r) {
             Ok(Some(text)) => {
-                app.comparer.add(&format!("File {rel}"), text);
+                app.comparer.add_from(Origin::File, &rel, text);
                 app.comparer.file_path.clear();
                 app.comparer.adding = false;
             }
-            Ok(None) => app.toast(Tone::Danger, format!("No file '{rel}' in this workspace.")),
-            Err(e) => app.toast(Tone::Danger, format!("Could not read '{rel}': {e}")),
+            Ok(None) => app.toast(
+                Tone::Danger,
+                app.format("comparer.toast.no_file", &[("file", &rel)]),
+            ),
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format(
+                    "comparer.toast.file_unread",
+                    &[("file", &rel), ("error", &e)],
+                ),
+            ),
         }
     });
 }
@@ -940,14 +983,15 @@ pub fn header_actions(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     let c = &app.comparer;
     let size = Size::of(app.pane_width(cx, Pane::Comparer));
     let adding = c.adding;
-    let add = ui::chrome_button("comparer-add", "Add an item", Builtin::Plus)
+    let add_name = cx.text("comparer.add_item");
+    let add = ui::chrome_button("comparer-add", add_name, Builtin::Plus)
         .selected(adding)
         .on_press(move |s: &mut App, _| {
             s.comparer.adding = !adding;
             s.comparer.open = None;
         })
         .build(cx)
-        .tooltip("Add an item")
+        .tooltip(add_name)
         .children(adding.then(|| add_panel(app, cx)));
     let mut bar = ui::header_tools("comparer-toolbar");
     if !c.items.is_empty() {
@@ -956,7 +1000,8 @@ pub fn header_actions(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
             DiffMode::Lines => 1,
             DiffMode::Bytes => 2,
         };
-        let mode = ui::segmented("comparer-mode", "Compare by", MODES)
+        let modes = MODES.map(|key| cx.text(key));
+        let mode = ui::segmented("comparer-mode", cx.text("comparer.compare_by"), modes)
             .chrome()
             .selected(Some(mode_idx))
             .on_select(|s: &mut App, _, i| {
@@ -974,9 +1019,9 @@ pub fn header_actions(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
             })
             .build(cx);
         let mode_w = if size == Size::Compact {
-            button_w(&tk, MODES[mode_idx], true)
+            button_w(&tk, modes[mode_idx], true)
         } else {
-            segments_w(&tk, &MODES)
+            segments_w(&tk, &modes)
         };
         bar = bar.control(mode, mode_w);
     }
@@ -984,49 +1029,49 @@ pub fn header_actions(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     // Bytes has its own hex layout; the masks are for the text modes.
     if c.mode != DiffMode::Bytes && !c.items.is_empty() {
         let open = c.open == Some(Open::Masks);
-        let masks = ui::chrome_button(MASKS_KEY, "Masks", Builtin::Sliders)
+        let masks = ui::chrome_button(MASKS_KEY, cx.text("comparer.masks"), Builtin::Sliders)
             .selected(open || c.masks_count() > 0)
             .expanded(open)
             .on_press(move |s: &mut App, _| s.comparer.open = (!open).then_some(Open::Masks))
             .build(cx)
-            .tooltip("Masks: what to ignore on both sides")
+            .tooltip(cx.text("comparer.masks.tip"))
             .children(open.then(|| masks_panel(app, cx)));
         bar = bar.control(masks, tk.control_h);
     }
     if c.items.is_empty() {
         return bar.more(
-            MenuOption::new("Refresh recent traffic")
+            MenuOption::new(cx.text("comparer.refresh"))
                 .icon(Builtin::Refresh)
                 .on_press(|s: &mut App, _| refresh_recent_traffic(s)),
         );
     }
     bar.tool(
         "comparer-swap",
-        "Swap A and B",
+        cx.text("comparer.swap"),
         Builtin::ArrowUpDown,
         c.a.is_none() && c.b.is_none(),
         |s: &mut App, _| s.comparer.swap(),
     )
     .tool(
         "comparer-remove",
-        "Remove item",
+        cx.text("comparer.remove_item"),
         Builtin::Trash,
         c.selected.is_none(),
         |s: &mut App, _| remove_selected(s),
     )
     .more(
-        MenuOption::new("Ignore whitespace")
+        MenuOption::new(cx.text("comparer.ignore_whitespace"))
             .checked(c.ignore_whitespace)
             .disabled(c.mode == DiffMode::Bytes)
             .on_press(|s: &mut App, _| toggle_ignore_whitespace(s)),
     )
     .more(
-        MenuOption::new("Refresh recent traffic")
+        MenuOption::new(cx.text("comparer.refresh"))
             .icon(Builtin::Refresh)
             .on_press(|s: &mut App, _| refresh_recent_traffic(s)),
     )
     .more(
-        MenuOption::new("Clear all items")
+        MenuOption::new(cx.text("comparer.clear_all"))
             .icon(Builtin::Trash)
             .disabled(c.items.is_empty())
             .on_press(|s: &mut App, _| s.comparer.clear()),
@@ -1041,17 +1086,15 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         ui::empty_state(
             cx,
             "comparer-empty",
-            "No items to compare",
-            Some(
-                "Send a request or response here from any message's menu, or press Add to paste text or pick a recent exchange.",
-            ),
+            cx.text("comparer.empty"),
+            Some(cx.text("comparer.empty_help")),
             None,
         )
     } else {
         // The item list beside the diff; over it when the pane is narrow.
         let split = ui::split(
             "comparer-split",
-            "Resize item list",
+            cx.text("comparer.resize"),
             &c.split,
             app.body_box(cx, Pane::Comparer),
         );
@@ -1098,19 +1141,23 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
 fn masks_panel(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let c = &app.comparer;
-    let mut panel = ui::popover_panel("comparer-masks-panel", MASKS_KEY, "Masks")
+    let mut panel = ui::popover_panel("comparer-masks-panel", MASKS_KEY, cx.text("comparer.masks"))
         .width(MASKS_W)
         .child(form::stacked(
             cx,
             "comparer-masks-field",
-            "Ignore matches of",
-            "One regular expression per line, such as a date header or a CSRF token. Applies to Words and Lines.",
-            ui::text_area("comparer-masks-input", "Masks", &c.masks_text)
-                .placeholder("^Date: .*$\ncsrf_token=\\w+")
-                .mono()
-                .height(120.0)
-                .on_change(|s: &mut App, _, v: String| s.comparer.set_masks(v))
-                .build(cx),
+            cx.text("comparer.masks.label"),
+            cx.text("comparer.masks.help"),
+            ui::text_area(
+                "comparer-masks-input",
+                cx.text("comparer.masks"),
+                &c.masks_text,
+            )
+            .placeholder("^Date: .*$\ncsrf_token=\\w+")
+            .mono()
+            .height(120.0)
+            .on_change(|s: &mut App, _, v: String| s.comparer.set_masks(v))
+            .build(cx),
         ));
     if let Some(e) = &c.masks_error {
         panel = panel.child(form::error(t, "comparer-masks-error", e).w_full());
@@ -1132,19 +1179,28 @@ fn add_panel(app: &App, cx: &Cx) -> El<App> {
     let paste = form::field(
         cx,
         "comparer-add-text-field",
-        "Text",
-        ui::text_area("comparer-add-text", "Text to add", &c.draft)
-            .placeholder("Paste a request, a response or any text")
-            .mono()
-            .height(120.0)
-            .on_change(|s: &mut App, _, v: String| s.comparer.draft = v)
-            .build(cx),
+        cx.text("comparer.text"),
+        ui::text_area(
+            "comparer-add-text",
+            cx.text("comparer.text_to_add"),
+            &c.draft,
+        )
+        .placeholder(cx.text("comparer.paste"))
+        .mono()
+        .height(120.0)
+        .on_change(|s: &mut App, _, v: String| s.comparer.draft = v)
+        .build(cx),
     );
     let add_text = row().w_full().child(el().grow(1.0)).child(
-        ui::button(cx, "comparer-add-text-save", "Add text", Kind::Quiet)
-            .disabled(c.draft.is_empty())
-            .on_press(|s: &mut App, _| add_draft(s))
-            .build(cx),
+        ui::button(
+            cx,
+            "comparer-add-text-save",
+            cx.text("comparer.add_text"),
+            Kind::Quiet,
+        )
+        .disabled(c.draft.is_empty())
+        .on_press(|s: &mut App, _| add_draft(s))
+        .build(cx),
     );
 
     let recent: El<App> = if let Some(err) = &c.recent_error {
@@ -1154,24 +1210,25 @@ fn add_panel(app: &App, cx: &Cx) -> El<App> {
             .gap(tk.gap)
             .align(Align::Center)
             .child(
-                ui::text::label(t, format!("Recent traffic did not load: {err}"))
+                ui::text::label(t, cx.format("comparer.recent_failed", &[("error", err)]))
                     .color(t.colors.danger)
                     .w(0.0)
                     .grow(1.0),
             )
             .child(
-                ui::button(cx, "comparer-add-recent-retry", "Retry", Kind::Quiet)
-                    .on_press(|s: &mut App, _| refresh_recent_traffic(s))
-                    .build(cx),
+                ui::button(
+                    cx,
+                    "comparer-add-recent-retry",
+                    cx.text("ui.retry"),
+                    Kind::Quiet,
+                )
+                .on_press(|s: &mut App, _| refresh_recent_traffic(s))
+                .build(cx),
             )
     } else if !c.recent_loaded && app.host.is_some() {
-        ui::text::label(t, "Loading recent traffic…").color(t.colors.text_muted)
+        ui::text::label(t, cx.text("comparer.recent_loading")).color(t.colors.text_muted)
     } else if c.recent.is_empty() {
-        ui::text::label(
-            t,
-            "No traffic recorded yet. Browse through the proxy to add some.",
-        )
-        .color(t.colors.text_muted)
+        ui::text::label(t, cx.text("comparer.recent_empty")).color(t.colors.text_muted)
     } else {
         // Pressing an exchange adds it: a list, not a select, since nothing stays chosen.
         let mut list = col()
@@ -1180,11 +1237,16 @@ fn add_panel(app: &App, cx: &Cx) -> El<App> {
             .max_h(RECENT_MAX_H)
             .fade_scroll_y(cx, "comparer-add-recent-scroll", ui::Surface::Raised);
         for (i, r) in c.recent.iter().enumerate() {
+            let label = if r.answered {
+                r.label.clone()
+            } else {
+                cx.format("comparer.no_response", &[("exchange", &r.label)])
+            };
             list = list.child(
                 row()
                     .key(format!("comparer-add-recent-{i}"))
                     .role(Role::Button)
-                    .label(format!("Add {}", r.label))
+                    .label(cx.format("comparer.add_exchange", &[("exchange", &label)]))
                     .w_full()
                     .h(tk.row_h)
                     .align(Align::Center)
@@ -1193,9 +1255,9 @@ fn add_panel(app: &App, cx: &Cx) -> El<App> {
                     .cursor(Cursor::Pointer)
                     .on_press(move |s: &mut App| add_exchange(s, i))
                     .child(
-                        ui::text::data(t, r.label.clone())
+                        ui::text::data(t, label.clone())
                             .max_lines(1)
-                            .tooltip(r.label.clone())
+                            .tooltip(label)
                             .w(0.0)
                             .min_w(0.0)
                             .grow(1.0),
@@ -1204,18 +1266,23 @@ fn add_panel(app: &App, cx: &Cx) -> El<App> {
         }
         list
     };
-    let recent = form::field(cx, "comparer-add-recent-field", "Recent exchanges", recent);
+    let recent = form::field(
+        cx,
+        "comparer-add-recent-field",
+        cx.text("comparer.recent"),
+        recent,
+    );
     let file = form::field(
         cx,
         "comparer-add-file-field",
-        "Workspace file",
+        cx.text("comparer.file"),
         ui::controls(
             cx,
             [
                 ui::field(
                     cx,
                     "comparer-add-file",
-                    "Workspace file path",
+                    cx.text("comparer.file_path"),
                     c.file_path.clone(),
                 )
                 .placeholder("responses/admin.txt")
@@ -1224,16 +1291,21 @@ fn add_panel(app: &App, cx: &Cx) -> El<App> {
                 .on_submit(|s: &mut App, _| add_file(s))
                 .build(cx)
                 .w(240.0),
-                ui::button(cx, "comparer-add-file-load", "Load", Kind::Quiet)
-                    .loading(c.loading_file)
-                    .disabled(c.file_path.trim().is_empty() || app.host.is_none())
-                    .on_press(|s: &mut App, _| add_file(s))
-                    .build(cx),
+                ui::button(
+                    cx,
+                    "comparer-add-file-load",
+                    cx.text("comparer.load"),
+                    Kind::Quiet,
+                )
+                .loading(c.loading_file)
+                .disabled(c.file_path.trim().is_empty() || app.host.is_none())
+                .on_press(|s: &mut App, _| add_file(s))
+                .build(cx),
             ],
         ),
     );
 
-    ui::popover_panel("comparer-add-panel", "comparer-add", "Add")
+    ui::popover_panel("comparer-add-panel", "comparer-add", cx.text("ui.add"))
         .width(ADD_PANEL_W)
         .child(paste)
         .child(add_text)
@@ -1257,9 +1329,9 @@ fn inputs_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let cols = [
         grid::Col::text("A", ink.inset + MARK_W + ink.pad),
         grid::Col::text("B", MARK_W + 2.0 * ink.pad),
-        grid::Col::num("Length", 64.0).drops(2),
-        grid::Col::text("Source", 120.0).drops(1),
-        grid::Col::fill("Data", 96.0),
+        grid::Col::num(cx.text("comparer.length"), 64.0).drops(2),
+        grid::Col::text(cx.text("comparer.source"), 120.0).drops(1),
+        grid::Col::fill(cx.text("comparer.data"), 96.0),
     ];
     let table = grid::Table::new(&ink, &cols).fit((width - 2.0 * tk.inset).max(0.0));
 
@@ -1268,7 +1340,7 @@ fn inputs_part(app: &App, cx: &Cx, width: f32) -> El<App> {
         let id = item.id;
         let mark = |b: bool, on: bool| {
             let letter = if b { "B" } else { "A" };
-            let name = format!("Use item {} as {letter}", n + 1);
+            let name = cx.format("comparer.use_as", &[("n", &(n + 1)), ("letter", &letter)]);
             Some(
                 row()
                     .key(format!(
@@ -1291,6 +1363,7 @@ fn inputs_part(app: &App, cx: &Cx, width: f32) -> El<App> {
             )
         };
         let line = first_line(&item.text);
+        let source = item.shown_source(cx.strings());
         let cells = [
             mark(false, c.a == Some(id)),
             mark(true, c.b == Some(id)),
@@ -1298,7 +1371,7 @@ fn inputs_part(app: &App, cx: &Cx, width: f32) -> El<App> {
                 grid::data(&ink, item.text.len().to_string(), ink.muted)
                     .text_align(weft::TextAlign::End),
             ),
-            Some(grid::data(&ink, item.source.clone(), ink.muted).tooltip(item.source.clone())),
+            Some(grid::data(&ink, source.clone(), ink.muted).tooltip(source)),
             Some(grid::data(&ink, line, ink.body).tooltip(line)),
         ];
         rows.push(
@@ -1317,7 +1390,10 @@ fn inputs_part(app: &App, cx: &Cx, width: f32) -> El<App> {
                 .h(ink.row_h)
                 .pad_xy(tk.inset, 0.0)
                 .align(Align::Center)
-                .child(ui::text::label(t, "Loading exchange…").color(t.colors.text_muted)),
+                .child(
+                    ui::text::label(t, cx.text("comparer.loading_exchange"))
+                        .color(t.colors.text_muted),
+                ),
         );
     }
 
@@ -1328,31 +1404,33 @@ fn inputs_part(app: &App, cx: &Cx, width: f32) -> El<App> {
             "comparer-items",
             "comparer-items-scroll",
             rows,
-            Some(ui::count_label(c.items.len(), "item", "items")),
+            Some(cx.plural(
+                "comparer.items",
+                c.items.len() as f64,
+                &[("n", &c.items.len())],
+            )),
         )])
         .build(t)
 }
 
 /// What the result's strip counts: the runs of differences (Bytes: the changed byte ranges), and
 /// which one the next/previous buttons are at.
-fn changes_words(c: &State, computed: &ComputedDiff) -> String {
+fn changes_words(words: &Strings, c: &State, computed: &ComputedDiff) -> String {
+    let none = || words.get("comparer.no_changes").to_string();
+    let count = |n: usize| words.plural("comparer.changes", n as f64, &[("n", &n)]);
     if let ComputedDiff::Bytes(d) = computed {
         let runs = d.ranges.iter().filter(|r| r.op != DiffOp::Equal).count();
-        return if runs == 0 {
-            "No changes".to_string()
-        } else {
-            ui::count_label(runs, "change", "changes")
-        };
+        return if runs == 0 { none() } else { count(runs) };
     }
     match (c.hunks.len(), c.hunk) {
-        (0, _) => "No changes".to_string(),
-        (n, Some(at)) => format!("Change {} of {n}", at + 1),
-        (n, None) => ui::count_label(n, "change", "changes"),
+        (0, _) => none(),
+        (n, Some(at)) => words.format("comparer.change_of", &[("at", &(at + 1)), ("n", &n)]),
+        (n, None) => count(n),
     }
 }
 
 /// The strip's note when Words mode showed lines whole because they are too long to diff by word.
-fn too_long_note(c: &State) -> Option<(String, Tone)> {
+fn too_long_note(words: &Strings, c: &State) -> Option<(String, Tone)> {
     let n = c
         .line_marks
         .iter()
@@ -1360,10 +1438,7 @@ fn too_long_note(c: &State) -> Option<(String, Tone)> {
         .count();
     (n > 0).then(|| {
         (
-            format!(
-                "{} too long for word marks; shown as whole lines",
-                ui::count_label(n, "line", "lines")
-            ),
+            words.plural("comparer.too_long", n as f64, &[("n", &n)]),
             Tone::Warning,
         )
     })
@@ -1377,12 +1452,12 @@ fn diff_region(app: &App, cx: &Cx, width: f32) -> El<App> {
 
     let (Some(a), Some(b), Some(computed)) = (c.item(c.a), c.item(c.b), c.computed.as_ref()) else {
         return ui::part("comparer-result")
-            .title("Result")
+            .title(cx.text("comparer.result"))
             .body([ui::empty_state(
                 cx,
                 "comparer-pick",
-                "Pick two items",
-                Some("Mark one item A and another B in the list to compare them."),
+                cx.text("comparer.pick"),
+                Some(cx.text("comparer.pick_help")),
                 None,
             )])
             .build(t);
@@ -1404,52 +1479,56 @@ fn diff_region(app: &App, cx: &Cx, width: f32) -> El<App> {
                 .tooltip(if text_mode {
                     tip
                 } else {
-                    "Stepping through changes needs Words or Lines mode; Bytes lists every changed offset"
+                    cx.text("comparer.step_needs_text")
                 })
         };
         actions.push(step(
             "comparer-prev-diff",
-            "Previous change",
-            "Previous change (Shift+F3)",
+            cx.text("comparer.previous"),
+            cx.text("comparer.previous.tip"),
             Builtin::ArrowUp,
             false,
         ));
         actions.push(step(
             "comparer-next-diff",
-            "Next change",
-            "Next change (F3)",
+            cx.text("comparer.next"),
+            cx.text("comparer.next.tip"),
             Builtin::ArrowDown,
             true,
         ));
         if text_mode {
             actions.push(
-                ui::segmented("comparer-layout", "Layout", LAYOUTS)
-                    .selected(Some(usize::from(c.layout == LineLayout::Unified)))
-                    .on_select(|s: &mut App, _, i| {
-                        set_layout(
-                            s,
-                            if i == 0 {
-                                LineLayout::SideBySide
-                            } else {
-                                LineLayout::Unified
-                            },
-                        );
-                    })
-                    .fold(
-                        Size::of(width),
-                        c.open == Some(Open::Layout),
-                        |s: &mut App, open| s.comparer.open = open.then_some(Open::Layout),
-                    )
-                    .build(cx),
+                ui::segmented(
+                    "comparer-layout",
+                    cx.text("comparer.layout"),
+                    LAYOUTS.map(|key| cx.text(key)),
+                )
+                .selected(Some(usize::from(c.layout == LineLayout::Unified)))
+                .on_select(|s: &mut App, _, i| {
+                    set_layout(
+                        s,
+                        if i == 0 {
+                            LineLayout::SideBySide
+                        } else {
+                            LineLayout::Unified
+                        },
+                    );
+                })
+                .fold(
+                    Size::of(width),
+                    c.open == Some(Open::Layout),
+                    |s: &mut App, open| s.comparer.open = open.then_some(Open::Layout),
+                )
+                .build(cx),
             );
         }
     }
     let strip = ui::part::title_strip(
         t,
         "comparer-result-strip",
-        Some("Result"),
-        Some(&changes_words(c, computed)),
-        too_long_note(c),
+        Some(cx.text("comparer.result")),
+        Some(&changes_words(cx.strings(), c, computed)),
+        too_long_note(cx.strings(), c),
         actions,
     );
 
@@ -1464,7 +1543,10 @@ fn diff_region(app: &App, cx: &Cx, width: f32) -> El<App> {
     let intro = if side_by_side {
         el().grow(1.0)
     } else {
-        let words = format!("A is item {}, B is item {}", index_of(a.id), index_of(b.id));
+        let words = cx.format(
+            "comparer.a_b",
+            &[("a", &index_of(a.id)), ("b", &index_of(b.id))],
+        );
         ui::text::label(t, words.clone())
             .tooltip(words)
             .color(t.colors.text_muted)
@@ -1485,32 +1567,35 @@ fn diff_region(app: &App, cx: &Cx, width: f32) -> El<App> {
         .child(legend_part(
             "-",
             t.colors.danger,
-            format!(
-                "{} removed",
-                summary.removed.saturating_sub(summary.changed)
+            cx.format(
+                "comparer.removed",
+                &[("n", &summary.removed.saturating_sub(summary.changed))],
             ),
         ))
         .child(legend_part(
             "+",
             t.colors.success,
-            format!("{} added", summary.added.saturating_sub(summary.changed)),
+            cx.format(
+                "comparer.added",
+                &[("n", &summary.added.saturating_sub(summary.changed))],
+            ),
         ))
         .child(legend_part(
             "~",
             t.colors.warning,
-            format!("{} changed", summary.changed),
+            cx.format("comparer.changed", &[("n", &summary.changed)]),
         ))
         .child(
             ui::text::label(
                 t,
-                format!(
-                    "{} {} same",
-                    summary.unchanged,
-                    if summary.unchanged == 1 {
-                        summary.unit.trim_end_matches('s')
-                    } else {
-                        summary.unit
-                    }
+                cx.plural(
+                    match summary.unit {
+                        "words" => "comparer.same_words",
+                        "lines" => "comparer.same_lines",
+                        _ => "comparer.same_bytes",
+                    },
+                    summary.unchanged as f64,
+                    &[("n", &summary.unchanged)],
                 ),
             )
             .color(t.colors.text_muted)
@@ -1527,10 +1612,11 @@ fn diff_region(app: &App, cx: &Cx, width: f32) -> El<App> {
     if summary.coarse || summary.truncated {
         let mut msg = String::new();
         if summary.coarse {
-            msg.push_str("Large diff fell back to coarse alignment. ");
+            msg.push_str(cx.text("comparer.coarse"));
+            msg.push(' ');
         }
         if summary.truncated {
-            msg.push_str("Input exceeded the diff limit and was cut.");
+            msg.push_str(cx.text("comparer.cut"));
         }
         out = out.child(
             col()
@@ -1548,11 +1634,21 @@ fn diff_region(app: &App, cx: &Cx, width: f32) -> El<App> {
 
     if side_by_side {
         // The two sides under one head, in one scroll: they move together.
-        let side = |letter: &str, id: u64, source: &str| {
+        let side = |letter: &str, item: &ComparerItem| {
             row().w(0.0).grow(1.0).min_w(0.0).pad_start(tk.inset).child(
-                ui::text::label(t, format!("{letter}, item {}, {source}", index_of(id)))
-                    .color(t.colors.text_muted)
-                    .max_lines(1),
+                ui::text::label(
+                    t,
+                    cx.format(
+                        "comparer.side",
+                        &[
+                            ("letter", &letter),
+                            ("n", &index_of(item.id)),
+                            ("source", &item.shown_source(cx.strings())),
+                        ],
+                    ),
+                )
+                .color(t.colors.text_muted)
+                .max_lines(1),
             )
         };
         out = out.child(
@@ -1562,9 +1658,9 @@ fn diff_region(app: &App, cx: &Cx, width: f32) -> El<App> {
                 .shrink(0.0)
                 .h(grid::Ink::of(t).row_h)
                 .align(Align::Center)
-                .child(side("A", a.id, &a.source))
+                .child(side("A", a))
                 .child(ui::vdivider(t))
-                .child(side("B", b.id, &b.source)),
+                .child(side("B", b)),
         );
     }
 
@@ -1685,7 +1781,10 @@ fn unified_rows(lines: &[DiffLine], marks: &[LineMark], cx: &Cx) -> El<App> {
                 .pad_xy(tk.inset, space::SM)
                 .child(ui::text::caption(
                     t,
-                    format!("Showing the first {shown} of {} lines.", lines.len()),
+                    cx.format(
+                        "comparer.first_lines",
+                        &[("shown", &shown), ("total", &lines.len())],
+                    ),
                 )),
         );
     }
@@ -1824,7 +1923,10 @@ pub(crate) fn line_rows(
                 .pad_xy(tk.inset, space::SM)
                 .child(ui::text::caption(
                     t,
-                    format!("Showing the first {shown} of {} rows.", rows.len()),
+                    cx.format(
+                        "comparer.first_rows",
+                        &[("shown", &shown), ("total", &rows.len())],
+                    ),
                 )),
         );
     }
@@ -1855,16 +1957,14 @@ fn byte_rows(diff: &ByteDiffResult, left: &[u8], right: &[u8], width: f32, cx: &
                 .shrink(0.0)
                 .pad_xy(tk.inset, space::SM)
                 .child(
-                ui::text::label(
-                    t,
-                    format!(
-                        "Items larger than {MAX_HEX_VIEW_BYTES} bytes show the changed ranges only."
-                    ),
-                )
-                .key("comparer-byte-large")
-                .color(t.colors.warning)
-                .max_lines(3),
-            ),
+                    ui::text::label(
+                        t,
+                        cx.format("comparer.too_big", &[("bytes", &MAX_HEX_VIEW_BYTES)]),
+                    )
+                    .key("comparer-byte-large")
+                    .color(t.colors.warning)
+                    .max_lines(3),
+                ),
         );
     } else {
         // As many bytes a row as fit in half the region beside the gutter, offset and line.
@@ -1950,7 +2050,7 @@ fn byte_rows(diff: &ByteDiffResult, left: &[u8], right: &[u8], width: f32, cx: &
             .pad_xy(tk.inset, 0.0)
             .gap(tk.gap)
             .align(Align::Center)
-            .child(ui::text::body_strong(t, "Changed ranges"))
+            .child(ui::text::body_strong(t, cx.text("comparer.ranges")))
             .child(ui::text::label(t, changed.len().to_string()).color(t.colors.text_muted)),
     );
     if changed.is_empty() {
@@ -1960,13 +2060,13 @@ fn byte_rows(diff: &ByteDiffResult, left: &[u8], right: &[u8], width: f32, cx: &
                 .h(tk.row_h)
                 .pad_xy(tk.inset, 0.0)
                 .align(Align::Center)
-                .child(ui::text::label(t, "A and B are byte for byte the same.")),
+                .child(ui::text::label(t, cx.text("comparer.identical"))),
         );
     }
     for (i, r) in changed.iter().take(MAX_LISTED_BYTE_RANGES).enumerate() {
         let (sign, color, words) = match r.op {
-            DiffOp::Added => ("+", t.colors.success, "added in B at"),
-            _ => ("-", t.colors.danger, "removed from A at"),
+            DiffOp::Added => ("+", t.colors.success, cx.text("comparer.added_in_b")),
+            _ => ("-", t.colors.danger, cx.text("comparer.removed_from_a")),
         };
         let offset = if r.op == DiffOp::Added {
             r.right_offset
@@ -2012,6 +2112,10 @@ pub(crate) fn find_side(app: &App, left: bool) -> &str {
 mod tests {
     use super::*;
     use proxy::compute_text_diff;
+
+    fn words() -> Strings {
+        crate::i18n::catalogs().unwrap().strings_for::<&str>(&[])
+    }
 
     fn no_masks() -> DiffMasks {
         DiffMasks::default()
@@ -2332,7 +2436,7 @@ mod tests {
             let (_t, mut rt) = diff_window_of(DiffMode::Words, layout, &left, &right);
             let c = &rt.state().comparer;
             assert_eq!(c.mode, DiffMode::Words);
-            let note = too_long_note(c).unwrap();
+            let note = too_long_note(&words(), c).unwrap();
             assert_eq!(
                 note.0,
                 "2 lines too long for word marks; shown as whole lines"
@@ -2351,15 +2455,15 @@ mod tests {
         c.add("A", "a\nb\nc\nd\ne".into());
         c.add("B", "a\nB\nc\nD\ne".into());
         let computed = c.computed.clone().unwrap();
-        assert_eq!(changes_words(&c, &computed), "2 changes");
+        assert_eq!(changes_words(&words(), &c, &computed), "2 changes");
         c.hunk = step_hunk(c.hunks.len(), c.hunk, true);
-        assert_eq!(changes_words(&c, &computed), "Change 1 of 2");
+        assert_eq!(changes_words(&words(), &c, &computed), "Change 1 of 2");
         c.hunk = step_hunk(c.hunks.len(), c.hunk, false);
-        assert_eq!(changes_words(&c, &computed), "Change 2 of 2");
+        assert_eq!(changes_words(&words(), &c, &computed), "Change 2 of 2");
         c.clear();
         c.add("A", "same".into());
         c.add("B", "same".into());
         let computed = c.computed.clone().unwrap();
-        assert_eq!(changes_words(&c, &computed), "No changes");
+        assert_eq!(changes_words(&words(), &c, &computed), "No changes");
     }
 }

@@ -329,6 +329,7 @@ mod tests {
 
     fn window_of(parts: Parts, view: fn(&Demo, &Cx) -> El<Demo>) -> Runtime<Demo> {
         let mut rt = Runtime::new(Demo::default(), view, SIZE, 1.0, false);
+        crate::testing::english(&mut rt);
         rt.set_fonts(crate::fonts());
         let (light, dark) = penta_pair(Look {
             parts,
@@ -591,6 +592,7 @@ mod tests {
                 )
         }
         let mut rt = Runtime::new(Demo::default(), view, (600.0, 300.0), 1.0, false);
+        crate::testing::english(&mut rt);
         rt.frame();
         let head = rt.rect_of("in-head").expect("the rail's icon");
         let strip = rt.rect_of("in-strip").expect("the strip's icon");

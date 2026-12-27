@@ -230,7 +230,7 @@ fn axis<S: 'static>(cx: &Cx, key: &str, plot: El<S>, groups: &[Group], note: &st
         return plot;
     };
     let mut span = if groups.len() > 1 {
-        format!("{} to {}", first.label, last.label)
+        cx.format("ui.span", &[("first", &first.label), ("last", &last.label)])
     } else {
         first.tip()
     };
@@ -342,6 +342,7 @@ mod tests {
 
         fn window(parts: Parts) -> Runtime<Demo> {
             let mut rt = Runtime::new(Demo::default(), view, SIZE, 1.0, false);
+            crate::testing::english(&mut rt);
             rt.set_fonts(crate::fonts());
             let (light, dark) = penta_pair(Look {
                 parts,

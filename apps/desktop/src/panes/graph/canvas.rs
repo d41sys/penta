@@ -413,29 +413,44 @@ fn hud(cx: &Cx, c: &Canvas<'_>, pct: i32, content: (f32, f32), view: (f32, f32))
         .border(1.0, t.colors.line)
         .radius(tk.radius.control)
         .child(
-            ui::icon_button(cx, &format!("{key}:out"), "Zoom out", Builtin::Minus)
-                .on_press(move |app: &mut App, _| get(app).zoom_by(1.0 / STEP, content, view))
-                .build(cx)
-                .tooltip("Zoom out (Cmd −)"),
+            ui::icon_button(
+                cx,
+                &format!("{key}:out"),
+                cx.text("graph.zoom.out"),
+                Builtin::Minus,
+            )
+            .on_press(move |app: &mut App, _| get(app).zoom_by(1.0 / STEP, content, view))
+            .build(cx)
+            .tooltip(cx.text("graph.zoom.out_tip")),
         )
         .child(
             ui::button(cx, &format!("{key}:reset"), &format!("{pct}%"), Kind::Quiet)
                 .on_press(move |app: &mut App, _| get(app).reset(content, view))
                 .build(cx)
                 .w(60.0)
-                .tooltip("Reset to 100% (Cmd 0)"),
+                .tooltip(cx.text("graph.zoom.reset_tip")),
         )
         .child(
-            ui::icon_button(cx, &format!("{key}:in"), "Zoom in", Builtin::Plus)
-                .on_press(move |app: &mut App, _| get(app).zoom_by(STEP, content, view))
-                .build(cx)
-                .tooltip("Zoom in (Cmd +)"),
+            ui::icon_button(
+                cx,
+                &format!("{key}:in"),
+                cx.text("graph.zoom.in"),
+                Builtin::Plus,
+            )
+            .on_press(move |app: &mut App, _| get(app).zoom_by(STEP, content, view))
+            .build(cx)
+            .tooltip(cx.text("graph.zoom.in_tip")),
         )
         .child(
-            ui::icon_button(cx, &format!("{key}:fit"), "Fit to view", Builtin::Expand)
-                .on_press(move |app: &mut App, _| get(app).fit())
-                .build(cx)
-                .tooltip("Fit to view (0)"),
+            ui::icon_button(
+                cx,
+                &format!("{key}:fit"),
+                cx.text("graph.fit"),
+                Builtin::Expand,
+            )
+            .on_press(move |app: &mut App, _| get(app).fit())
+            .build(cx)
+            .tooltip(cx.text("graph.fit_tip")),
         )
 }
 
@@ -467,7 +482,7 @@ fn legend(app: &App, cx: &Cx, c: &Canvas<'_>) -> El<App> {
     let key = c.key;
     let toggle_key = format!("{key}-legend-toggle");
     let open = c.legend_open;
-    let toggle = ui::button(cx, &toggle_key, "Legend", Kind::Quiet)
+    let toggle = ui::button(cx, &toggle_key, cx.text("graph.legend.title"), Kind::Quiet)
         .icon(if open {
             Builtin::ChevronDown
         } else {
@@ -475,11 +490,11 @@ fn legend(app: &App, cx: &Cx, c: &Canvas<'_>) -> El<App> {
         })
         .on_press(move |app: &mut App, _| app.graph.set_legend(!open))
         .build(cx)
-        .tooltip(if open {
-            "Hide the legend"
+        .tooltip(cx.text(if open {
+            "graph.legend.hide"
         } else {
-            "Show the legend"
-        });
+            "graph.legend.show"
+        }));
     let panel = col()
         .key(format!("{key}-legend"))
         .absolute()
@@ -495,11 +510,14 @@ fn legend(app: &App, cx: &Cx, c: &Canvas<'_>) -> El<App> {
         let mut line = row()
             .key(format!("{key}-legend-node-{g}"))
             .role(Role::Button)
-            .label(if on {
-                format!("Hide {}", group.name)
-            } else {
-                format!("Show {}", group.name)
-            })
+            .label(cx.format(
+                if on {
+                    "graph.legend.hide_group"
+                } else {
+                    "graph.legend.show_group"
+                },
+                &[("group", &cx.text(group.key))],
+            ))
             .selected(on)
             .h(tk.row_h)
             .pad_xy(space::SM, 0.0)
@@ -515,7 +533,7 @@ fn legend(app: &App, cx: &Cx, c: &Canvas<'_>) -> El<App> {
                 super::rebuild(app);
             })
             .child(marker(t, group))
-            .child(role::label(t, group.name));
+            .child(role::label(t, cx.text(group.key)));
         if !on {
             line = line.opacity(0.4);
         }
@@ -536,7 +554,19 @@ fn legend(app: &App, cx: &Cx, c: &Canvas<'_>) -> El<App> {
                     .gap(space::SM)
                     .align(Align::Center)
                     .child(swatch(t, kind.style))
-                    .child(role::label(t, kind.label.clone()).color(t.colors.text_muted)),
+                    .child(
+                        role::label(
+                            t,
+                            if kind.other {
+                                cx.text("graph.legend.other").to_string()
+                            } else if kind.label == super::scene::LINKED {
+                                cx.text("graph.link.linked").to_string()
+                            } else {
+                                kind.label.clone()
+                            },
+                        )
+                        .color(t.colors.text_muted),
+                    ),
             );
         }
     }

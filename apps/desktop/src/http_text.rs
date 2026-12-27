@@ -1,9 +1,50 @@
 //! HTTP messages as the editors show them: a start line, `Name: value` header lines, a blank
 //! line, then the body. Parsing takes LF or CRLF line breaks; serialising writes LF.
 
+use std::fmt::Display;
+
 use domain::HeaderList;
 
 use crate::host::reason_phrase;
+
+/// Why an editor's text is not an HTTP message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParseError {
+    StatusLine,
+    RequestLine,
+    /// The header line (1-based, the start line is 1) with no colon.
+    Header {
+        line: usize,
+    },
+    /// The header line whose name is empty or holds a space.
+    HeaderName {
+        line: usize,
+        name: String,
+    },
+}
+
+impl ParseError {
+    /// The sentence, from a window's or a handler's `format`.
+    pub fn say(&self, format: impl Fn(&str, &[(&str, &dyn Display)]) -> String) -> String {
+        match self {
+            Self::StatusLine => format("http_text.error.status_line", &[]),
+            Self::RequestLine => format("http_text.error.request_line", &[]),
+            Self::Header { line } => format("http_text.error.header", &[("line", line)]),
+            Self::HeaderName { line, name } => format(
+                "http_text.error.header_name",
+                &[("line", line), ("name", name)],
+            ),
+        }
+    }
+}
+
+/// For `?` in a function whose error is shown as is: the sentence in the window's language, so
+/// only on the UI thread.
+impl From<ParseError> for String {
+    fn from(error: ParseError) -> String {
+        error.say(crate::i18n::format)
+    }
+}
 
 /// A request as typed in an editor.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,7 +61,7 @@ pub struct RawRequest {
 /// Parse a request: the request line `METHOD target HTTP/x`, header lines up to the first
 /// blank line, then the body. Blank lines before the request line are skipped; without a blank
 /// line the body is empty.
-pub fn parse_request(text: &str) -> Result<RawRequest, String> {
+pub fn parse_request(text: &str) -> Result<RawRequest, ParseError> {
     let ((method, target, version), headers, body) = parse_message(text, request_line)?;
     Ok(RawRequest {
         method: method.to_string(),
@@ -43,7 +84,7 @@ pub struct RawResponse {
 
 /// Parse a response: the status line `HTTP/x 200 Reason` (the reason may be left out), header
 /// lines up to the first blank line, then the body, as [`parse_request`] does.
-pub fn parse_response(text: &str) -> Result<RawResponse, String> {
+pub fn parse_response(text: &str) -> Result<RawResponse, ParseError> {
     let ((version, status), headers, body) = parse_message(text, status_line)?;
     Ok(RawResponse {
         version: version.to_string(),
@@ -57,8 +98,8 @@ pub fn parse_response(text: &str) -> Result<RawResponse, String> {
 /// after it.
 fn parse_message<'a, T>(
     text: &'a str,
-    start: impl FnOnce(&'a str) -> Result<T, String>,
-) -> Result<(T, HeaderList, &'a str), String> {
+    start: impl FnOnce(&'a str) -> Result<T, ParseError>,
+) -> Result<(T, HeaderList, &'a str), ParseError> {
     let text = text.trim_start_matches(['\r', '\n']);
     let mut lines = text.split_inclusive('\n');
     let line = lines.next().unwrap_or_default();
@@ -74,13 +115,13 @@ fn parse_message<'a, T>(
             break;
         }
         let Some((name, value)) = line.split_once(':') else {
-            return Err(format!(
-                "Line {}: use Name: value for each header, then a blank line before the body.",
-                n + 2
-            ));
+            return Err(ParseError::Header { line: n + 2 });
         };
         if name.is_empty() || name.contains(char::is_whitespace) {
-            return Err(format!("Line {}: \"{name}\" is not a header name.", n + 2));
+            return Err(ParseError::HeaderName {
+                line: n + 2,
+                name: name.to_string(),
+            });
         }
         headers.push(name, value.trim());
     }
@@ -92,8 +133,8 @@ fn trim_eol(line: &str) -> &str {
     line.strip_suffix('\r').unwrap_or(line)
 }
 
-fn status_line(line: &str) -> Result<(&str, u16), String> {
-    let invalid = || "Use a status line like HTTP/1.1 200 OK.".to_string();
+fn status_line(line: &str) -> Result<(&str, u16), ParseError> {
+    let invalid = || ParseError::StatusLine;
     let mut parts = line.splitn(3, |c: char| c.is_ascii_whitespace());
     let (Some(version), Some(code)) = (parts.next(), parts.next()) else {
         return Err(invalid());
@@ -109,8 +150,8 @@ fn status_line(line: &str) -> Result<(&str, u16), String> {
     Ok((version, status))
 }
 
-fn request_line(line: &str) -> Result<(&str, &str, &str), String> {
-    let invalid = || "Use a request line like GET / HTTP/1.1.".to_string();
+fn request_line(line: &str) -> Result<(&str, &str, &str), ParseError> {
+    let invalid = || ParseError::RequestLine;
     let mut parts = line.split_ascii_whitespace();
     let (Some(method), Some(target), Some(version), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
@@ -218,7 +259,9 @@ mod tests {
 
     #[test]
     fn a_line_that_is_not_a_header_is_an_error() {
-        let err = parse_request("GET / HTTP/1.1\nHost: a\nnot a header\n\n").unwrap_err();
+        let err: String = parse_request("GET / HTTP/1.1\nHost: a\nnot a header\n\n")
+            .unwrap_err()
+            .into();
         assert!(err.starts_with("Line 3:"), "{err}");
         assert!(parse_request("GET / HTTP/1.1\nBad Name: a\n\n").is_err());
     }

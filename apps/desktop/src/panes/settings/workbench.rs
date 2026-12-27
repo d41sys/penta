@@ -305,7 +305,7 @@ pub(super) fn terminal_groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>>
                         label: cx.text("settings.workbench.clipboard_write_osc_52"),
                         help: cx.text("settings.workbench.allow_writes_text_program_sends"),
                     },
-                    &ClipboardWritePolicy::ALL.map(|p| (p, p.label())),
+                    &ClipboardWritePolicy::ALL.map(|p| (p, super::word(cx, p.label()))),
                     wb.security.clipboard_write,
                     |s: &mut App, _, v| s.scope.workbench.security.clipboard_write = v,
                 ),

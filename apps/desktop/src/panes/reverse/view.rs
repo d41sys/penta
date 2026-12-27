@@ -29,26 +29,36 @@ const XREF_ROWS_SHOWN: f32 = 5.0;
 /// Files the Open popover lists at a time.
 const FILES_SHOWN: usize = 200;
 
-const LISTING_COLS: [grid::Col<'static>; 4] = [
-    grid::Col::text("Address", 112.0),
-    grid::Col::text("Bytes", 112.0).drops(2),
-    grid::Col::fill("Instruction", 200.0),
-    grid::Col::text("Comment", 200.0).drops(1),
-];
-const XREF_COLS: [grid::Col<'static>; 3] = [
-    grid::Col::fill("From", 140.0),
-    grid::Col::text("Address", 112.0),
-    grid::Col::text("Kind", 72.0).drops(1),
-];
-const FILE_COLS: [grid::Col<'static>; 2] =
-    [grid::Col::fill("File", 200.0), grid::Col::num("Size", 88.0)];
+fn listing_cols<'a>(cx: &'a Cx) -> [grid::Col<'a>; 4] {
+    [
+        grid::Col::text(cx.text("reverse.col.address"), 112.0),
+        grid::Col::text(cx.text("reverse.col.bytes"), 112.0).drops(2),
+        grid::Col::fill(cx.text("reverse.col.instruction"), 200.0),
+        grid::Col::text(cx.text("reverse.col.comment"), 200.0).drops(1),
+    ]
+}
 
-fn kind_words(k: XrefKind) -> &'static str {
+fn xref_cols<'a>(cx: &'a Cx) -> [grid::Col<'a>; 3] {
+    [
+        grid::Col::fill(cx.text("reverse.col.from"), 140.0),
+        grid::Col::text(cx.text("reverse.col.address"), 112.0),
+        grid::Col::text(cx.text("reverse.col.kind"), 72.0).drops(1),
+    ]
+}
+
+fn file_cols<'a>(cx: &'a Cx) -> [grid::Col<'a>; 2] {
+    [
+        grid::Col::fill(cx.text("reverse.col.file"), 200.0),
+        grid::Col::num(cx.text("reverse.col.size"), 88.0),
+    ]
+}
+
+fn kind_key(k: XrefKind) -> &'static str {
     match k {
-        XrefKind::Call => "Call",
-        XrefKind::Jump => "Jump",
-        XrefKind::Data => "Data",
-        XrefKind::String => "String",
+        XrefKind::Call => "reverse.xref.call",
+        XrefKind::Jump => "reverse.xref.jump",
+        XrefKind::Data => "reverse.xref.data",
+        XrefKind::String => "reverse.xref.string",
     }
 }
 
@@ -68,8 +78,8 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         ui::empty_state(
             cx,
             "reverse-no-workspace",
-            "No workspace is open",
-            Some("Open a workspace to keep names and comments for the binaries you read."),
+            cx.text("reverse.no_workspace"),
+            Some(cx.text("reverse.no_workspace_help")),
             None,
         )
     } else {
@@ -78,25 +88,35 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
             (Load::Failed { path, message, .. }, _) => ui::error_state(
                 cx,
                 "reverse-error",
-                &format!(
-                    "Could not open {}: {message}",
-                    path.file_name()
-                        .map_or_else(|| path.to_string_lossy(), |n| n.to_string_lossy())
+                &cx.format(
+                    "reverse.could_not_open",
+                    &[
+                        (
+                            "name",
+                            &path
+                                .file_name()
+                                .map_or_else(|| path.to_string_lossy(), |n| n.to_string_lossy()),
+                        ),
+                        ("error", message),
+                    ],
                 ),
                 |app: &mut App, _| retry(app),
             ),
             (Load::Idle, None) => ui::empty_state(
                 cx,
                 "reverse-empty",
-                "No binary open",
+                cx.text("reverse.no_binary"),
+                Some(cx.text("reverse.no_binary_help")),
                 Some(
-                    "Choose an executable, library or object file, or drop one here. It is read, never run.",
-                ),
-                Some(
-                    ui::button(cx, "reverse-empty-open", "Open binary", Kind::Quiet)
-                        .icon(Builtin::Folder)
-                        .on_press(|app: &mut App, _| toggle_open_panel(app, true))
-                        .build(cx),
+                    ui::button(
+                        cx,
+                        "reverse-empty-open",
+                        cx.text("reverse.open_binary"),
+                        Kind::Quiet,
+                    )
+                    .icon(Builtin::Folder)
+                    .on_press(|app: &mut App, _| toggle_open_panel(app, true))
+                    .build(cx),
                 ),
             ),
             (Load::Idle, Some(doc)) => parts(app, cx, doc),
@@ -124,14 +144,17 @@ fn middle(path: &str) -> String {
 }
 
 fn loading(cx: &Cx, path: &Path, (stage, done, total): (Stage, u64, u64)) -> El<App> {
-    let words = match stage {
-        Stage::Loading => "Reading the file",
-        Stage::Functions => "Finding functions",
-        Stage::References => "Finding references",
-        Stage::Strings => "Finding strings",
-    };
+    let words = cx.text(match stage {
+        Stage::Loading => "reverse.stage.reading",
+        Stage::Functions => "reverse.stage.functions",
+        Stage::References => "reverse.stage.references",
+        Stage::Strings => "reverse.stage.strings",
+    });
     let progress = if total > 0 {
-        format!("{words}: {done} of {total}")
+        cx.format(
+            "reverse.stage.of",
+            &[("stage", &words), ("done", &done), ("total", &total)],
+        )
     } else {
         format!("{words}…")
     };
@@ -147,10 +170,10 @@ fn loading(cx: &Cx, path: &Path, (stage, done, total): (Stage, u64, u64)) -> El<
         .child(ui::empty_state(
             cx,
             "reverse-loading-state",
-            &format!("Analysing {name}"),
+            &cx.format("reverse.analysing", &[("name", &name)]),
             Some(&progress),
             Some(
-                ui::button(cx, "reverse-cancel", "Cancel", Kind::Quiet)
+                ui::button(cx, "reverse-cancel", cx.text("ui.cancel"), Kind::Quiet)
                     .on_press(|app: &mut App, _| cancel(app))
                     .build(cx),
             ),
@@ -174,7 +197,7 @@ fn parts(app: &App, cx: &Cx, doc: &Doc) -> El<App> {
         .unwrap_or((app.pane_width(cx, Pane::Reverse), 600.0));
     let rows = ui::split(
         SPLIT_ROWS,
-        "Resize the file summary",
+        cx.text("reverse.resize_summary"),
         &s.splits.get(SPLIT_ROWS),
         (w, h),
     )
@@ -185,7 +208,7 @@ fn parts(app: &App, cx: &Cx, doc: &Doc) -> El<App> {
     let below = rows.layout().second;
     let cols = ui::split(
         SPLIT_COLS,
-        "Resize the navigator",
+        cx.text("reverse.resize_navigator"),
         &s.splits.get(SPLIT_COLS),
         below,
     )
@@ -200,7 +223,7 @@ fn parts(app: &App, cx: &Cx, doc: &Doc) -> El<App> {
         let total = (w, summary_h + nav_h + main_h + 2.0 * ui::DIVIDER);
         let rows = ui::split(
             SPLIT_ROWS,
-            "Resize the file summary",
+            cx.text("reverse.resize_summary"),
             &s.splits.get(SPLIT_ROWS),
             total,
         )
@@ -211,7 +234,7 @@ fn parts(app: &App, cx: &Cx, doc: &Doc) -> El<App> {
         let below = rows.layout().second;
         let cols = ui::split(
             SPLIT_COLS,
-            "Resize the navigator",
+            cx.text("reverse.resize_navigator"),
             &s.splits.get(SPLIT_COLS),
             below,
         )
@@ -258,40 +281,51 @@ fn main_part(app: &App, cx: &Cx, doc: &Doc, width: f32) -> El<App> {
                         .unwrap_or_else(|| hex(f.start))
                 })
                 .map(|n| super::data::demangle(&n).into_owned());
-            let words = if s.tab == Tab::Listing {
-                "Listing"
+            let words = cx.text(if s.tab == Tab::Listing {
+                "reverse.tab.listing"
             } else {
-                "Pseudo-C"
-            };
+                "reverse.tab.pseudo_c"
+            });
             part = part.title(match place {
                 Some(p) => format!("{words}: {p}"),
                 None => words.to_string(),
             });
             let none = s.cursor.is_none();
             part = part.actions([
-                ui::icon_button(cx, "reverse-rename", "Rename", Builtin::Pencil)
-                    .disabled(none)
-                    .on_press(|app: &mut App, _| {
-                        let on = app.reverse.panel != Panel::Rename;
-                        open_edit(app, Panel::Rename, on);
-                    })
-                    .build(cx),
-                ui::icon_button(cx, "reverse-comment", "Comment", Builtin::Message)
-                    .disabled(none)
-                    .on_press(|app: &mut App, _| {
-                        let on = app.reverse.panel != Panel::Comment;
-                        open_edit(app, Panel::Comment, on);
-                    })
-                    .build(cx),
+                ui::icon_button(
+                    cx,
+                    "reverse-rename",
+                    cx.text("reverse.rename"),
+                    Builtin::Pencil,
+                )
+                .disabled(none)
+                .on_press(|app: &mut App, _| {
+                    let on = app.reverse.panel != Panel::Rename;
+                    open_edit(app, Panel::Rename, on);
+                })
+                .build(cx),
+                ui::icon_button(
+                    cx,
+                    "reverse-comment",
+                    cx.text("reverse.comment"),
+                    Builtin::Message,
+                )
+                .disabled(none)
+                .on_press(|app: &mut App, _| {
+                    let on = app.reverse.panel != Panel::Comment;
+                    open_edit(app, Panel::Comment, on);
+                })
+                .build(cx),
             ]);
             let code = if !doc.summary.arch.disassembles() {
                 ui::empty_state(
                     cx,
                     "reverse-code-none",
-                    &format!("No disassembly for {}", doc.summary.machine),
-                    Some(
-                        "The engine disassembles x86, x86-64 and AArch64. The Hex and Headers tabs and the lists still read this file.",
+                    &cx.format(
+                        "reverse.no_disassembly",
+                        &[("machine", &doc.summary.machine)],
                     ),
+                    Some(cx.text("reverse.no_disassembly_help")),
                     None,
                 )
             } else if s.tab == Tab::Listing {
@@ -348,10 +382,10 @@ fn main_part(app: &App, cx: &Cx, doc: &Doc, width: f32) -> El<App> {
                     width,
                 ));
             }
-            part.title("Hex").body(body).build(t)
+            part.title(cx.text("reverse.tab.hex")).body(body).build(t)
         }
         Tab::Headers => part
-            .title("Headers")
+            .title(cx.text("reverse.tab.headers"))
             .body([summary::headers(cx, doc).grow(1.0).h(0.0).fade_scroll_y(
                 cx,
                 "reverse-headers-scroll",
@@ -370,8 +404,8 @@ fn listing_view(app: &App, cx: &Cx, doc: &Doc, width: f32) -> El<App> {
         return ui::empty_state(
             cx,
             "reverse-listing-none",
-            "No function chosen",
-            Some("Choose a function in the navigator."),
+            cx.text("reverse.no_function"),
+            Some(cx.text("reverse.no_function_help")),
             None,
         );
     };
@@ -379,13 +413,14 @@ fn listing_view(app: &App, cx: &Cx, doc: &Doc, width: f32) -> El<App> {
         return ui::empty_state(
             cx,
             "reverse-listing-error",
-            "No listing for this function",
+            cx.text("reverse.no_listing"),
             Some(e),
             None,
         );
     }
     let ink = grid::Ink::under_strip(t, Surface::Island);
-    let table = grid::Table::new(&ink, &LISTING_COLS).fit(width);
+    let cols = listing_cols(cx);
+    let table = grid::Table::new(&ink, &cols).fit(width);
     let total = f.lines.len();
     let first = (s.listing_page * LISTING_PAGE).min(total);
     let last = (first + LISTING_PAGE).min(total);
@@ -420,7 +455,7 @@ fn listing_view(app: &App, cx: &Cx, doc: &Doc, width: f32) -> El<App> {
                 .key(format!("reverse-line-{at}-target"))
                 .role(weft::Role::Link)
                 .cursor(Cursor::Pointer)
-                .tooltip(format!("Go to {}", hex(to)))
+                .tooltip(cx.format("reverse.go_to", &[("address", &hex(to))]))
                 .on_press(move |app: &mut App| go(app, to, true)),
             None => grid::mono(&ink, line.operands.clone(), ink.body),
         };
@@ -465,17 +500,30 @@ fn listing_view(app: &App, cx: &Cx, doc: &Doc, width: f32) -> El<App> {
             cx,
             vec![text::caption(
                 t,
-                format!("Lines {}–{} of {total}", first + 1, last),
+                cx.format(
+                    "reverse.lines",
+                    &[("first", &(first + 1)), ("last", &last), ("total", &total)],
+                ),
             )],
             vec![
-                ui::button(cx, "reverse-listing-earlier", "Earlier", Kind::Ghost)
+                ui::button(
+                    cx,
+                    "reverse-listing-earlier",
+                    cx.text("reverse.earlier"),
+                    Kind::Ghost,
+                )
                     .icon(Builtin::ChevronUp)
                     .disabled(page == 0)
                     .on_press(|app: &mut App, _| {
                         app.reverse.listing_page = app.reverse.listing_page.saturating_sub(1);
                     })
                     .build(cx),
-                ui::button(cx, "reverse-listing-later", "Later", Kind::Ghost)
+                ui::button(
+                    cx,
+                    "reverse-listing-later",
+                    cx.text("reverse.later"),
+                    Kind::Ghost,
+                )
                     .icon(Builtin::ChevronDown)
                     .disabled(page + 1 >= pages)
                     .on_press(move |app: &mut App, _| {
@@ -493,8 +541,8 @@ fn decompiled_view(app: &App, cx: &Cx) -> El<App> {
         return ui::empty_state(
             cx,
             "reverse-decompiled-none",
-            "No function chosen",
-            Some("Choose a function in the navigator."),
+            cx.text("reverse.no_function"),
+            Some(cx.text("reverse.no_function_help")),
             None,
         );
     };
@@ -502,7 +550,7 @@ fn decompiled_view(app: &App, cx: &Cx) -> El<App> {
         return ui::empty_state(
             cx,
             "reverse-decompiled-error",
-            "No pseudo-C for this function",
+            cx.text("reverse.no_pseudo_c"),
             Some(e),
             None,
         );
@@ -538,9 +586,21 @@ fn xrefs(
     let ink = grid::Ink::of(t);
     let head = ui::strip(cx, &format!("{key}-head")).child(ui::strip_head(
         cx,
-        vec![text::body_strong(t, format!("References to {place}")).max_lines(1)],
+        vec![
+            text::body_strong(t, cx.format("reverse.references_to", &[("place", &place)]))
+                .max_lines(1),
+        ],
         (total > 0)
-            .then(|| text::caption(t, ui::count_label(total, "reference", "references")))
+            .then(|| {
+                text::caption(
+                    t,
+                    cx.plural(
+                        "reverse.reference_count",
+                        total as f64,
+                        &[("count", &total)],
+                    ),
+                )
+            })
             .into_iter()
             .collect(),
     ));
@@ -550,12 +610,10 @@ fn xrefs(
             .grow(1.0)
             .h(0.0)
             .pad_xy(tk.inset, tk.block)
-            .child(text::caption(
-                t,
-                "Nothing in the code refers to this address.",
-            ))
+            .child(text::caption(t, cx.text("reverse.no_references")))
     } else {
-        let table = grid::Table::new(&ink, &XREF_COLS).fit(width);
+        let cols = xref_cols(cx);
+        let table = grid::Table::new(&ink, &cols).fit(width);
         let rows = items
             .iter()
             .enumerate()
@@ -574,16 +632,25 @@ fn xrefs(
                         vec![
                             Some(grid::mono(&ink, place, ink.body)),
                             Some(grid::data(&ink, hex(from), ink.muted)),
-                            Some(grid::words(&ink, kind_words(x.kind), ink.muted)),
+                            Some(grid::words(
+                                &ink,
+                                cx.text(kind_key(x.kind)).to_string(),
+                                ink.muted,
+                            )),
                         ],
                     )
                     .key(format!("{key}-{i}"))
                     .cursor(Cursor::Pointer)
-                    .tooltip("Show in the listing")
+                    .tooltip(cx.text("reverse.show_in_listing"))
                     .on_press(move |app: &mut App| go_to_listing(app, from))
             })
             .collect();
-        let note = (total > items.len()).then(|| format!("{} of {total} references", items.len()));
+        let note = (total > items.len()).then(|| {
+            cx.format(
+                "reverse.references_of",
+                &[("shown", &items.len()), ("total", &total)],
+            )
+        });
         table.list(cx, key, &format!("{key}-scroll"), rows, note)
     };
     col()
@@ -628,10 +695,10 @@ fn open_panel(app: &App, cx: &Cx) -> El<App> {
     let search = ui::field(
         cx,
         "reverse-open-search",
-        "Search files",
+        cx.text("reverse.open.search"),
         s.file_query.clone(),
     )
-    .placeholder("Search files")
+    .placeholder(cx.text("reverse.open.search"))
     .leading_icon(Builtin::Search)
     .clearable(true)
     .on_change(|app: &mut App, _, v| app.reverse.file_query = v)
@@ -639,23 +706,31 @@ fn open_panel(app: &App, cx: &Cx) -> El<App> {
     .w_full();
     let needle = s.file_query.trim().to_ascii_lowercase();
     let matches = |shown: &str| needle.is_empty() || shown.to_ascii_lowercase().contains(&needle);
-    let table = grid::Table::new(&ink, &FILE_COLS).fit(PANEL_W);
-    let mut panel = ui::popover_panel("reverse-open-panel", "reverse-open", "Open binary")
-        .width(PANEL_W)
-        .child(text::caption(
-            t,
-            "Any file you can read. It is read only and never run.",
-        ))
-        .child(
-            row().w_full().child(
-                ui::button(cx, "reverse-open-choose", "Choose file…", Kind::Quiet)
-                    .icon(Builtin::File)
-                    .on_press(|_: &mut App, act: &mut Act| {
-                        act.open_panel(FILE_TAG, OpenOptions::new().title("Open binary"));
-                    })
-                    .build(cx),
-            ),
-        );
+    let cols = file_cols(cx);
+    let table = grid::Table::new(&ink, &cols).fit(PANEL_W);
+    let mut panel = ui::popover_panel(
+        "reverse-open-panel",
+        "reverse-open",
+        cx.text("reverse.open_binary"),
+    )
+    .width(PANEL_W)
+    .child(text::caption(t, cx.text("reverse.open.help")))
+    .child(
+        row().w_full().child(
+            ui::button(
+                cx,
+                "reverse-open-choose",
+                cx.text("reverse.open.choose"),
+                Kind::Quiet,
+            )
+            .icon(Builtin::File)
+            .on_press(|app: &mut App, act: &mut Act| {
+                let title = app.text("reverse.open_binary");
+                act.open_panel(FILE_TAG, OpenOptions::new().title(title));
+            })
+            .build(cx),
+        ),
+    );
     let recent: Vec<FileEntry> = s
         .recent
         .iter()
@@ -681,7 +756,7 @@ fn open_panel(app: &App, cx: &Cx) -> El<App> {
                 .chosen(false, move |app: &mut App| open(app, path.clone(), None))
             })
             .collect::<Vec<_>>();
-        let one = [grid::Col::fill("Recent", 200.0)];
+        let one = [grid::Col::fill(cx.text("reverse.col.recent"), 200.0)];
         panel = panel.child(
             grid::Table::new(&ink, &one)
                 .fit(PANEL_W)
@@ -692,9 +767,9 @@ fn open_panel(app: &App, cx: &Cx) -> El<App> {
         Some(Ok(files)) => {
             let shown: Vec<&FileEntry> = files.iter().filter(|f| matches(&f.shown)).collect();
             if files.is_empty() {
-                text::caption(t, "The workspace folder has no files yet.")
+                text::caption(t, cx.text("reverse.open.no_files"))
             } else if shown.is_empty() {
-                text::caption(t, "No file matches this search.")
+                text::caption(t, cx.text("reverse.open.no_match"))
             } else {
                 let more = shown.len().saturating_sub(FILES_SHOWN);
                 let block = table.block(
@@ -704,16 +779,16 @@ fn open_panel(app: &App, cx: &Cx) -> El<App> {
                 if more > 0 {
                     col().w_full().child(block).child(text::caption(
                         t,
-                        format!("{more} more. Search to find them."),
+                        cx.format("reverse.open.more", &[("count", &more)]),
                     ))
                 } else {
                     block
                 }
             }
         }
-        Some(Err(e)) => text::caption(t, format!("The workspace folder could not be listed. {e}"))
+        Some(Err(e)) => text::caption(t, cx.format("reverse.open.not_listed", &[("error", e)]))
             .color(t.colors.danger),
-        None => text::caption(t, "Reading the workspace folder…"),
+        None => text::caption(t, cx.text("reverse.open.reading")),
     };
     panel
         .child(search)
@@ -731,32 +806,48 @@ fn edit_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
         ui::form::field(
             cx,
             "reverse-edit-name-field",
-            "Name",
-            ui::field(cx, "reverse-edit-name", "Name", s.edit_text.clone())
-                .placeholder("Leave empty to remove the name")
-                .on_change(|app: &mut App, _, v| app.reverse.edit_text = v)
-                .on_submit(|app: &mut App, _| save_edit(app))
-                .build(cx)
-                .w_full(),
+            cx.text("reverse.edit.name"),
+            ui::field(
+                cx,
+                "reverse-edit-name",
+                cx.text("reverse.edit.name"),
+                s.edit_text.clone(),
+            )
+            .placeholder(cx.text("reverse.edit.empty_name"))
+            .on_change(|app: &mut App, _, v| app.reverse.edit_text = v)
+            .on_submit(|app: &mut App, _| save_edit(app))
+            .build(cx)
+            .w_full(),
         )
     } else {
         ui::form::field(
             cx,
             "reverse-edit-comment-field",
-            "Text",
-            ui::text_area("reverse-edit-comment", "Comment", &s.edit_text)
-                .placeholder("Leave empty to remove the comment")
-                .on_change(|app: &mut App, _, v: String| app.reverse.edit_text = v)
-                .build(cx),
+            cx.text("reverse.edit.text"),
+            ui::text_area(
+                "reverse-edit-comment",
+                cx.text("reverse.comment"),
+                &s.edit_text,
+            )
+            .placeholder(cx.text("reverse.edit.empty_comment"))
+            .on_change(|app: &mut App, _, v: String| app.reverse.edit_text = v)
+            .build(cx),
         )
     };
-    let mut dialog = ui::dialog("reverse-edit", if rename { "Rename" } else { "Comment" })
-        .width(PANEL_W)
-        .field(text::caption(
-            t,
-            format!("At {at}. Saved in this workspace folder."),
-        ))
-        .field(control);
+    let mut dialog = ui::dialog(
+        "reverse-edit",
+        cx.text(if rename {
+            "reverse.rename"
+        } else {
+            "reverse.comment"
+        }),
+    )
+    .width(PANEL_W)
+    .field(text::caption(
+        t,
+        cx.format("reverse.edit.at", &[("address", &at)]),
+    ))
+    .field(control);
     if let Some(e) = &s.edit_error {
         dialog = dialog.field(
             text::caption(t, e.clone())
@@ -767,7 +858,7 @@ fn edit_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
     }
     dialog
         .primary_enabled(!s.saving)
-        .primary("Save", |app: &mut App, _| save_edit(app))
+        .primary(cx.text("ui.save"), |app: &mut App, _| save_edit(app))
         .on_dismiss(|app: &mut App, _| {
             let panel = app.reverse.panel;
             open_edit(app, panel, false);
