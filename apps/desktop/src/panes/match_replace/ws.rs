@@ -380,7 +380,7 @@ pub fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
             Some(add),
         );
     }
-    let inner = http::form_w(cx, width);
+    let inner = ui::form::group_w(cx.theme(), width);
     let dir_idx = DIRECTIONS
         .iter()
         .position(|(d, _)| *d == f.direction)

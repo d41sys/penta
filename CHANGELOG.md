@@ -47,6 +47,8 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 
 ### Fixed
 
+- In Settings, Down moves from the search field to the first section listed under it.
+- The fields of Findings › Coverage and Export, Attack graph › Import, Protect › Incidents, and Policy › Checks and Evidence end where their box does in a wide window. The lists of Coverage and of saved Static RE reports have one header instead of two, with their count under the rows.
 - A row in HTTP History whose request body was too large to keep still says so when Penta quits, or cannot record the rest, while its response arrives.
 - A nuclei import opens a finding again that only the proof gate had dismissed, with the scanner's title and severity. It was counted as a duplicate and dropped. The import says how many it reopened, and a finding a person closed stays closed.
 - A nuclei import no longer overwrites a finding of an earlier one. A result of the same template on the same line of another file replaced it, also when a person had closed it, and the finding then named another address than its asset. Findings already overwritten are not restored; import the earlier file again to add them.

@@ -891,7 +891,7 @@ fn add_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let st = &app.tools;
-    let inner = (width - 2.0 * tk.inset).min(form::COLUMN_W) - 2.0 * tk.inset;
+    let inner = form::group_w(cx.theme(), width);
     let fields = vec![
         (
             form::Width::Medium,
@@ -1009,7 +1009,7 @@ fn add_part(app: &App, cx: &Cx, width: f32) -> El<App> {
 
 fn server_part(app: &App, cx: &Cx, width: f32, srv: &RemoteMcpServerConfig) -> El<App> {
     let t = cx.theme();
-    let inner = (width - 2.0 * Tokens::of(t).inset).min(form::COLUMN_W) - 2.0 * Tokens::of(t).inset;
+    let inner = form::group_w(t, width);
     let tk = Tokens::of(t);
     let st = &app.tools;
     let probe = st.mcp_probes.get(&srv.id);
