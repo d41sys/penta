@@ -1236,7 +1236,7 @@ async fn sample(
 ) -> Result<Observation, VerifyError> {
     let marker = oracle
         .is_script()
-        .then(|| format!("pnt_{}", generate_run_nonce()));
+        .then(|| format!("x{}", generate_run_nonce()));
     let marked;
     let req = match &marker {
         Some(function) => {
