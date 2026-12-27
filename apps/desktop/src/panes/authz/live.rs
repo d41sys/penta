@@ -237,7 +237,12 @@ impl Host {
                     continue;
                 }
                 match checker.check(id, &control).await {
-                    Ok(Some(result)) => authz.say(LiveNote::Checked(Box::new(result))),
+                    Ok(Some(result)) => {
+                        if let Some(why) = &result.unrecorded {
+                            authz.say(LiveNote::Warned(why.clone()));
+                        }
+                        authz.say(LiveNote::Checked(Box::new(result)));
+                    }
                     Ok(None) => {}
                     Err(err) => authz.say(LiveNote::Warned(err)),
                 }

@@ -26,7 +26,7 @@ use url::Url;
 use crate::active::{InsertionKind, InsertionPoint};
 use crate::egress::SessionJarStore;
 use crate::scan_report::UntestedReason;
-use crate::traffic_schema::fold_path_template;
+use domain::fold_path_template;
 
 /// Maximum inputs [`FrequentInsertionPointTracker`] counts; an input past it is always tested.
 pub const MAX_TRACKED_KEYS: usize = 8_192;

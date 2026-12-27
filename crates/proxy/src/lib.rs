@@ -276,13 +276,13 @@ pub use tls_profile::{
 };
 pub use tls_refusals::TlsRefusal;
 pub use traffic_schema::{
-    ActionParamSpec, CapturedHttpSample, FoldedPath, FoldedPathParam, MAX_ARRAY_SAMPLE_ITEMS,
-    MAX_BODY_BYTES, MAX_GRAPHQL_OPERATIONS, MAX_HEADERS_PER_OP, MAX_JSON_NODES_PER_BODY,
-    MAX_JSON_SCHEMA_DEPTH, MAX_OBJECT_PROPS, MAX_PATH_TEMPLATES, MAX_QUERY_PARAMS_PER_OP,
-    MAX_SERVERS, MAX_SYNTH_EXCHANGES, OPENAPI_SYNTH_DIGEST_DOMAIN,
-    READ_ONLY_CATALOG_SCHEMA_VERSION, ReadOnlyAction, ReadOnlyActionCatalog, SynthesisStats,
-    SynthesizedApiBundle, TrafficSchemaError, fold_path_template, is_sensitive_header_name,
-    synthesize_from_workspace_store, synthesize_openapi, synthesize_openapi_with_known_secrets,
+    ActionParamSpec, CapturedHttpSample, MAX_ARRAY_SAMPLE_ITEMS, MAX_BODY_BYTES,
+    MAX_GRAPHQL_OPERATIONS, MAX_HEADERS_PER_OP, MAX_JSON_NODES_PER_BODY, MAX_JSON_SCHEMA_DEPTH,
+    MAX_OBJECT_PROPS, MAX_PATH_TEMPLATES, MAX_QUERY_PARAMS_PER_OP, MAX_SERVERS,
+    MAX_SYNTH_EXCHANGES, OPENAPI_SYNTH_DIGEST_DOMAIN, READ_ONLY_CATALOG_SCHEMA_VERSION,
+    ReadOnlyAction, ReadOnlyActionCatalog, SynthesisStats, SynthesizedApiBundle,
+    TrafficSchemaError, is_sensitive_header_name, synthesize_from_workspace_store,
+    synthesize_openapi, synthesize_openapi_with_known_secrets,
 };
 pub use websocket::{
     DEFAULT_MAX_HELD_WS_FRAMES, DEFAULT_MAX_WS_FRAME_BYTES, DEFAULT_MAX_WS_MESSAGE_BYTES,

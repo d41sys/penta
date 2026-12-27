@@ -12,6 +12,7 @@ pub mod openapi_cmd;
 pub mod proof_verifier;
 mod recording_notes;
 mod restore_notes;
+mod tries_cmd;
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -107,6 +108,29 @@ enum Commands {
         /// Persist a hard NIST SP 800-82 passive-only safety lock in `penta.yaml`.
         #[arg(long = "passive-only", default_value_t = false)]
         passive_only: bool,
+    },
+    /// List what was tried on each endpoint seen, what came of it and why something could not
+    /// be tried.
+    Tries {
+        #[arg(long)]
+        workspace: PathBuf,
+        /// Only the endpoints of this host (`name`, `name:port` or an origin).
+        #[arg(long)]
+        host: Option<String>,
+        /// Print the listing as JSON.
+        #[arg(long)]
+        json: bool,
+        /// Also list the rows of SQL injection tried in fixed words of a path that found
+        /// nothing. JSON always has them.
+        #[arg(long)]
+        all: bool,
+        /// Reject the link with this number: the endpoint is not a case of that route. No
+        /// import makes the link again.
+        #[arg(long, value_name = "LINK", conflicts_with = "confirm")]
+        reject: Option<i64>,
+        /// Confirm the link with this number.
+        #[arg(long, value_name = "LINK")]
+        confirm: Option<i64>,
     },
     /// Manage built-in 1-click legal practice labs (zero Docker required).
     Lab {
@@ -890,7 +914,8 @@ enum StorageCommands {
         into: PathBuf,
     },
     /// Purge captured traffic records (and FTS5 index entries) for a specific host or the entire
-    /// workspace. Older hourly and upgrade backups are deleted once a fresh one has been made
+    /// workspace. What was recorded as tried on their endpoints, and its links, go with them.
+    /// Older hourly and upgrade backups are deleted once a fresh one has been made
     /// and checked; if it cannot be, they are kept and the output names them. Databases a
     /// restore replaced are never deleted.
     Purge {
@@ -2958,6 +2983,18 @@ fn render_workspace_export(
                     LinkedReport::default()
                 }
             };
+            let report = if matches!(format, ExportFormat::Md | ExportFormat::Html) {
+                let ledger = store.ledger(None).map_err(|e| e.to_string())?;
+                report.with_untried(&ledger, |text| {
+                    if no_redact {
+                        text.to_string()
+                    } else {
+                        redactor.redact(text).0
+                    }
+                })
+            } else {
+                report
+            };
 
             if no_redact {
                 Ok((report, 0))
@@ -3083,6 +3120,12 @@ fn writer_workspace(command: &Commands) -> Option<Writes<'_>> {
         | Commands::Skill {
             action: SkillCommands::Allow { workspace, .. },
         } => Some(Existing(workspace)),
+        Commands::Tries {
+            workspace,
+            reject,
+            confirm,
+            ..
+        } => reject.or(*confirm).map(|_| Existing(workspace)),
         Commands::Mcp {
             action: McpCommands::Serve { workspace, .. },
         } => Some(Existing(workspace)),
@@ -3335,6 +3378,23 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
         Some(Writes::Existing(_)) | None => None,
     };
     let result: Result<(), String> = match cli.command {
+        Commands::Tries {
+            workspace,
+            host,
+            json: as_json,
+            all,
+            reject,
+            confirm,
+        } => {
+            let layout = WorkspaceLayout::from_root(&workspace);
+            let judged = match reject.map(|n| (n, false)).or(confirm.map(|n| (n, true))) {
+                Some((link, holds)) => tries_cmd::judge(&layout, link, holds),
+                None => Ok(()),
+            };
+            judged
+                .and_then(|()| open_reader(&layout))
+                .and_then(|store| tries_cmd::run(&store, host.as_deref(), as_json, all))
+        }
         Commands::Version => {
             println!("penta {}", env!("CARGO_PKG_VERSION"));
             Ok(())

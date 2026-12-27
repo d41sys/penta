@@ -479,7 +479,7 @@ fn purge_panel(app: &App, cx: &Cx, log: Log) -> El<App> {
         ui::text::body(
             t,
             format!(
-                "Deletes every recorded exchange of the host. It cannot be undone. {}",
+                "Deletes every recorded exchange of the host, and the record of what was tried there. It cannot be undone. {}",
                 cx.text("settings.backups.purge_note")
             ),
         )
@@ -600,7 +600,7 @@ pub fn overlays(app: &App, cx: &Cx, log: Log) -> Vec<El<App>> {
                 .field(ui::text::body(
                     cx.theme(),
                     format!(
-                        "This deletes all {} recorded exchanges of this workspace. It cannot be undone. {}",
+                        "This deletes all {} recorded exchanges of this workspace, and the record of what was tried on their endpoints. It cannot be undone. {}",
                         log.of(app).total,
                         cx.text("settings.backups.purge_note")
                     ),

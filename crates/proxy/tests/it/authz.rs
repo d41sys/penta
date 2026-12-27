@@ -33,6 +33,8 @@ fn respond(path: &str, cookie: &str) -> (u16, String) {
         ("/orders/7", _) => (200, ALICE_ORDER.into()),
         ("/admin/stats", "admin") => (200, r#"{"users":12,"orders":340}"#.into()),
         ("/admin/stats", _) => (403, "forbidden".into()),
+        ("/busy", "admin") => (200, "{}".into()),
+        ("/busy", _) => (429, "slow down".into()),
         _ => (404, String::new()),
     }
 }
@@ -174,6 +176,82 @@ async fn idor_is_flagged_and_role_checks_count_as_enforced() -> TestResult {
     )
     .await?;
     assert!(skipped.is_none(), "unsafe methods are skipped by default");
+
+    let mut ledger = Vec::new();
+    for entry in store.ledger(None)? {
+        let endpoint = entry.subject.endpoint.ok_or("endpoint")?;
+        for cell in entry.cells {
+            ledger.push(format!(
+                "{} {} {} {}",
+                endpoint.method(),
+                endpoint.template(),
+                cell.role,
+                cell.standing.verdict.outcome()
+            ));
+        }
+    }
+    ledger.sort();
+    assert_eq!(
+        ledger,
+        [
+            "DELETE /orders/{id} anonymous not_run",
+            "DELETE /orders/{id} bob not_run",
+            "GET /admin/stats anonymous no_issue",
+            "GET /admin/stats bob no_issue",
+            "GET /orders/{id} anonymous no_issue",
+            "GET /orders/{id} bob issue",
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn results_are_returned_when_the_ledger_refuses_what_was_tried() -> TestResult {
+    let addr = start_app().await?;
+    let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+    let pacer = EgressPacer::new(PaceConfig {
+        requests_per_second: 10_000.0,
+        burst: 10_000.0,
+    });
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("workspace.sqlite");
+    let store = WorkspaceStore::open(&db)?;
+    rusqlite::Connection::open(&db)?.execute_batch(
+        "CREATE TRIGGER no_tries BEFORE INSERT ON tries
+         BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+    )?;
+    let ctx = AttackContext {
+        policy: &policy,
+        pacer: &pacer,
+        store: &store,
+        blobs: None,
+        bus: None,
+    };
+    let request = ReplayRequest {
+        method: "GET".into(),
+        url: format!("http://{addr}/orders/7"),
+        headers: HeaderList::from_iter([("Cookie", "sid=admin")]),
+        body: Vec::new(),
+    };
+    let result = check_authorization(
+        AuthzOriginal {
+            request: &request,
+            status: 200,
+            body: ALICE_ORDER.as_bytes(),
+            traffic_id: None,
+        },
+        &[identity("bob", "Cookie", "sid=bob")],
+        None,
+        &AuthzSessions::default(),
+        &AuthzConfig::default(),
+        ctx,
+        &AttackControl::default(),
+    )
+    .await?
+    .ok_or("no result")?;
+    assert_eq!(result.worst(), Some(AuthzVerdict::Bypassed));
+    let why = result.unrecorded.unwrap_or_default();
+    assert!(why.contains("could not be recorded"), "{why}");
     Ok(())
 }
 
@@ -265,6 +343,51 @@ fn taken(wire: &Wire) -> Vec<String> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner),
     )
+}
+
+#[tokio::test]
+async fn an_identity_turned_away_for_too_many_requests_is_no_answer_on_access() -> TestResult {
+    let addr = start_app().await?;
+    let rig = Rig::new(addr)?;
+    let request = ReplayRequest {
+        method: "GET".into(),
+        url: format!("http://{addr}/busy"),
+        headers: HeaderList::from_iter([("Cookie", "sid=admin")]),
+        body: Vec::new(),
+    };
+    let config = AuthzConfig {
+        test_unauthenticated: false,
+        ..AuthzConfig::default()
+    };
+    let result = check_authorization(
+        AuthzOriginal {
+            request: &request,
+            status: 200,
+            body: b"{}",
+            traffic_id: None,
+        },
+        &[identity("bob", "Cookie", "sid=bob")],
+        None,
+        &AuthzSessions::default(),
+        &config,
+        AttackContext {
+            policy: &rig.policy,
+            pacer: &rig.pacer,
+            store: &rig.store,
+            blobs: None,
+            bus: None,
+        },
+        &AttackControl::default(),
+    )
+    .await?
+    .ok_or("no result")?;
+    assert_eq!(result.worst(), Some(AuthzVerdict::Uncertain));
+    let tried = rig.store.tries()?.pop().ok_or("no try")?;
+    assert_eq!(
+        tried.verdict,
+        domain::Verdict::Unclear(domain::TryReason::RateLimited)
+    );
+    Ok(())
 }
 
 fn identity(name: &str, header: &str, value: &str) -> AuthzIdentity {

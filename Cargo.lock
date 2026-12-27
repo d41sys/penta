@@ -1930,6 +1930,7 @@ dependencies = [
  "tree-sitter-typescript",
  "ttf-parser",
  "unicode-normalization",
+ "url",
  "yaxpeax-arch",
  "yaxpeax-arm",
 ]
