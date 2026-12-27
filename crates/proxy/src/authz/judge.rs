@@ -88,7 +88,8 @@ pub(super) enum Judged {
 }
 
 /// An answer, its body decoded.
-pub(super) struct Reading<'a> {
+#[derive(Debug)]
+pub struct Reading<'a> {
     pub status: u16,
     pub body: Cow<'a, [u8]>,
     /// `Location`, percent-decoded, and `Content-Disposition`: values are looked for there too.
@@ -109,7 +110,8 @@ impl<'a> Reading<'a> {
     }
 
     /// The answer to a replay. `None` when its body cannot be decoded.
-    pub(super) fn replayed(
+    #[must_use]
+    pub fn replayed(
         status: u16,
         headers: &HeaderList,
         body: Vec<u8>,
@@ -172,16 +174,17 @@ fn compared(body: &[u8]) -> Cow<'_, str> {
     String::from_utf8_lossy(&body[..body.len().min(MAX_COMPARED_BODY_BYTES)])
 }
 
-/// A value of an account that the original answer itself holds.
+/// A value of an account that an answer itself holds.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum Value {
+pub enum Value {
     Email(String),
     /// Found in another answer only under the same key.
     Field(&'static str, String),
 }
 
 /// Enough of `value` to tell which one, without repeating it.
-fn shown(value: &str) -> String {
+#[must_use]
+pub fn shown(value: &str) -> String {
     let (name, domain) = value.split_once('@').unwrap_or((value, ""));
     let kept = if domain.is_empty() { 4 } else { 3 };
     if name.chars().count() <= kept && domain.is_empty() {
@@ -196,7 +199,9 @@ fn shown(value: &str) -> String {
 }
 
 impl Value {
-    fn text(&self) -> &str {
+    /// The value itself, in small letters.
+    #[must_use]
+    pub fn text(&self) -> &str {
         match self {
             Self::Email(value) | Self::Field(_, value) => value,
         }
@@ -212,7 +217,9 @@ impl Value {
             if address.split_once('@').is_some_and(|(name, _)| ROLE_MAILBOXES.contains(&name)))
     }
 
-    fn shown(&self) -> String {
+    /// Which value this is, masked.
+    #[must_use]
+    pub fn masked(&self) -> String {
         match self {
             Self::Email(address) => format!("the address {}", shown(address)),
             Self::Field(key, value) => format!("the {key} {}", shown(value)),
@@ -297,8 +304,18 @@ fn values_of(reading: &Reading<'_>) -> BTreeSet<Value> {
     found
 }
 
+/// The values of `reading` that can say on their own whose it is: long enough not to turn up
+/// by chance, and no mailbox of a role.
+#[must_use]
+pub fn owner_values(reading: &Reading<'_>) -> BTreeSet<Value> {
+    let mut found = values_of(reading);
+    found.retain(|value| value.tells() && !value.of_a_role());
+    found
+}
+
 /// Whether `text` holds `value` as a whole token. Both are in small letters.
-fn holds_token(text: &str, value: &str) -> bool {
+#[must_use]
+pub fn holds_token(text: &str, value: &str) -> bool {
     let starts = value.starts_with(char::is_alphanumeric);
     let ends = value.ends_with(char::is_alphanumeric);
     let mut from = 0;
@@ -316,7 +333,8 @@ fn holds_token(text: &str, value: &str) -> bool {
 }
 
 /// The named values that are long enough to tell, in small letters.
-pub(super) fn counted(values: &[String]) -> Vec<String> {
+#[must_use]
+pub fn counted(values: &[String]) -> Vec<String> {
     values
         .iter()
         .map(|value| value.trim())
@@ -349,7 +367,8 @@ pub(super) fn holds_any(reading: &Reading<'_>, values: &[String]) -> bool {
 
 /// Everything the request sends without a login, decoded and in small letters: an answer that
 /// repeats it shows nothing.
-pub(super) fn sent_text(url: &str, headers: &HeaderList, body: &[u8]) -> String {
+#[must_use]
+pub fn sent_text(url: &str, headers: &HeaderList, body: &[u8]) -> String {
     let mut text = String::new();
     let decoded = |part: &[u8]| {
         percent_encoding::percent_decode(part)
@@ -544,7 +563,7 @@ impl<'a> Judge<'a> {
             finding.reason = format!(
                 "{}, and it holds {}: check whether it should be open",
                 finding.reason,
-                value.shown()
+                value.masked()
             );
             finding.open = Some(TryReason::NeedsFollowup);
         }
@@ -595,7 +614,7 @@ impl<'a> Judge<'a> {
                     TryReason::LeadOnly,
                     format!(
                         "a visitor is turned away, but the answer holds {}",
-                        value.shown()
+                        value.masked()
                     ),
                 ),
                 None => Finding::says(
@@ -682,7 +701,7 @@ impl<'a> Judge<'a> {
                                 TryReason::LeadOnly,
                                 format!(
                                     "its answer holds {} of the original, but not everything that says whose it is",
-                                    value.shown()
+                                    value.masked()
                                 ),
                             )
                         } else if value.tells() {
@@ -690,7 +709,7 @@ impl<'a> Judge<'a> {
                                 AuthzVerdict::Bypassed,
                                 format!(
                                     "its answer holds {} of the original, which a visitor does not get",
-                                    value.shown()
+                                    value.masked()
                                 ),
                             )
                         } else {
@@ -698,7 +717,7 @@ impl<'a> Judge<'a> {
                                 TryReason::LeadOnly,
                                 format!(
                                     "its answer holds {} of the original, which is too short to say whose it is: name a value",
-                                    value.shown()
+                                    value.masked()
                                 ),
                             )
                         };
@@ -712,7 +731,7 @@ impl<'a> Judge<'a> {
             Err(why) => {
                 let value = first_named(got, &named, |_| true)
                     .map(shown)
-                    .or_else(|| held.first().map(|value| value.shown()));
+                    .or_else(|| held.first().map(|value| value.masked()));
                 if let Some(value) = value {
                     return Judged::Said(Finding::uncertain(
                         TryReason::LeadOnly,
@@ -727,7 +746,7 @@ impl<'a> Judge<'a> {
             return match held.first() {
                 Some(value) => Judged::Said(Finding::uncertain(
                     TryReason::LeadOnly,
-                    format!("it is turned away, but the answer holds {}", value.shown()),
+                    format!("it is turned away, but the answer holds {}", value.masked()),
                 )),
                 None => Judged::Refused,
             };

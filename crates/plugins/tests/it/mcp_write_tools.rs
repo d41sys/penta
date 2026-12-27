@@ -510,6 +510,10 @@ impl PocVerifier for StubVerifier {
         json!({ "type": "object", "title": "stub proof gate input" })
     }
 
+    fn further_sends(&self, _: &Value) -> Vec<&'static str> {
+        Vec::new()
+    }
+
     fn verify<'a>(&'a self, submission: PocSubmission<'a>) -> PocFuture<'a> {
         Box::pin(async move {
             Ok(json!({
@@ -2090,6 +2094,10 @@ struct FakeSecretVerifier(&'static str);
 impl PocVerifier for FakeSecretVerifier {
     fn schema(&self) -> Value {
         json!({ "type": "object" })
+    }
+
+    fn further_sends(&self, _: &Value) -> Vec<&'static str> {
+        Vec::new()
     }
 
     fn verify<'a>(&'a self, _: PocSubmission<'a>) -> PocFuture<'a> {

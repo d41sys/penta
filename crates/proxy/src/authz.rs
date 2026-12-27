@@ -32,7 +32,10 @@ mod run;
 mod sessions;
 mod tries;
 
-pub use judge::MIN_VALUE_LEN;
+pub use judge::{
+    MIN_VALUE_LEN, Reading, Value as OwnerValue, counted, holds_token, owner_values, sent_text,
+    shown,
+};
 pub use run::check_authorization;
 pub use sessions::AuthzSessions;
 
@@ -300,6 +303,8 @@ struct Stripped {
     unremovable: Option<&'static str>,
     /// Names sent on that no rule knows.
     unknown: BTreeSet<String>,
+    /// Every parameter and field sent on, with its value.
+    asked: BTreeSet<(String, String)>,
     /// Parameters and fields taken off.
     removed: BTreeSet<String>,
 }
@@ -392,39 +397,46 @@ fn could_be_typed(value: &str) -> bool {
         })
 }
 
-/// Note a parameter or field that stays on the request and may be the captured login.
-fn note_unknown(name: &str, value: &str, unknown: &mut BTreeSet<String>) {
-    if !could_be_typed(value) && !HARMLESS_PARAMS.contains(&normalized_name(name).as_str()) {
-        unknown.insert(name.to_string());
-    }
+/// Note a parameter or field that stays on the request.
+fn note_field(name: &str, value: &str, asked: &mut BTreeSet<(String, String)>) {
+    asked.insert((name.to_string(), value.to_string()));
+}
+
+/// Whether a parameter or field may be the captured login.
+fn may_be_login(name: &str, value: &str) -> bool {
+    !could_be_typed(value) && !HARMLESS_PARAMS.contains(&normalized_name(name).as_str())
 }
 
 /// [`note_unknown`] for every value of a JSON body, under the key it is held by.
-fn note_unknown_json(json: &serde_json::Value, name: &str, unknown: &mut BTreeSet<String>) {
+fn note_json_fields(
+    json: &serde_json::Value,
+    name: &str,
+    unknown: &mut BTreeSet<(String, String)>,
+) {
     match json {
         serde_json::Value::Object(members) => {
             for (name, value) in members {
-                note_unknown_json(value, name, unknown);
+                note_json_fields(value, name, unknown);
             }
         }
         serde_json::Value::Array(items) => {
             for item in items {
-                note_unknown_json(item, name, unknown);
+                note_json_fields(item, name, unknown);
             }
         }
-        serde_json::Value::String(text) => note_unknown(name, text, unknown),
-        serde_json::Value::Number(number) => note_unknown(name, &number.to_string(), unknown),
+        serde_json::Value::String(text) => note_field(name, text, unknown),
+        serde_json::Value::Number(number) => note_field(name, &number.to_string(), unknown),
         _ => {}
     }
 }
 
 /// The request's own URL, and the one in `Referer`, which repeats the page's.
 fn strip_urls(out: &mut Stripped, removal: &Removal<'_>) {
-    let mut unknown = std::mem::take(&mut out.unknown);
-    if let Some(url) = strip_url(out, &out.request.url.clone(), removal, &mut unknown) {
+    let mut asked = std::mem::take(&mut out.asked);
+    if let Some(url) = strip_url(out, &out.request.url.clone(), removal, &mut asked) {
         out.request.url = url;
     }
-    out.unknown = unknown;
+    out.asked = asked;
     let referer = out.request.headers.get("referer").map(str::to_string);
     // What the page's address holds is not a parameter this request sends, and it names what
     // the page shows: only a value there that could be a secret is looked for elsewhere.
@@ -445,7 +457,7 @@ fn strip_url(
     out: &mut Stripped,
     url: &str,
     removal: &Removal<'_>,
-    unknown: &mut BTreeSet<String>,
+    unknown: &mut BTreeSet<(String, String)>,
 ) -> Option<String> {
     let mut parsed = Url::parse(url).ok()?;
     let mut changed = false;
@@ -497,7 +509,7 @@ fn strip_url(
                     || (matches!(normalized_name(&key).as_str(), "code" | "key")
                         && looks_random(&value, 16));
                 if !credential {
-                    note_unknown(&key, &value, unknown);
+                    note_field(&key, &value, unknown);
                     return true;
                 }
                 out.removed.insert(key.into_owned());
@@ -618,7 +630,7 @@ fn strip_body(out: &mut Stripped, removal: &Removal<'_>) {
         if json_holds_credential(&json, removal) {
             out.unremovable = Some(BODY_FIELD);
         }
-        note_unknown_json(&json, "", &mut out.unknown);
+        note_json_fields(&json, "", &mut out.asked);
         return;
     }
     if body.trim_start().starts_with('<') {
@@ -639,7 +651,7 @@ fn strip_body(out: &mut Stripped, removal: &Removal<'_>) {
             if is_credential_field(name, value, removal) {
                 out.unremovable = Some(BODY_FIELD);
             } else {
-                note_unknown(name, value, &mut out.unknown);
+                note_field(name, value, &mut out.asked);
             }
         }
         return;
@@ -665,7 +677,7 @@ fn strip_body(out: &mut Stripped, removal: &Removal<'_>) {
             if is_credential_field(&name, &value, removal) {
                 out.unremovable = Some(BODY_FIELD);
             } else if form {
-                note_unknown(&name, &value, &mut out.unknown);
+                note_field(&name, &value, &mut out.asked);
             }
             true
         })
@@ -684,11 +696,18 @@ fn without_session(original: &ReplayRequest, removal: &Removal<'_>) -> Stripped 
         lost_csrf: false,
         unremovable: None,
         unknown: BTreeSet::new(),
+        asked: BTreeSet::new(),
         removed: BTreeSet::new(),
     };
     strip_headers(&mut out, removal);
     strip_urls(&mut out, removal);
     strip_body(&mut out, removal);
+    out.unknown.extend(
+        out.asked
+            .iter()
+            .filter(|(name, value)| may_be_login(name, value))
+            .map(|(name, _)| name.clone()),
+    );
     out.sent.retain(|value| value.len() >= MIN_CREDENTIAL_LEN);
     out
 }
@@ -781,6 +800,132 @@ pub(crate) fn request_role(
         (Some(identity), None) => Role::Named(identity.name.clone()),
         _ => Role::Unknown,
     }
+}
+
+/// A captured request as someone with no login would send it.
+#[derive(Debug)]
+pub struct Visitor {
+    pub request: ReplayRequest,
+    /// Why nobody else may be sent it: the captured login cannot be taken out.
+    pub unsendable: Option<&'static str>,
+    /// Every value that was taken off as a credential.
+    pub sent: Vec<Zeroizing<String>>,
+    /// Something that says who asks was taken off.
+    pub had_login: bool,
+    /// An anti-forgery header or form field was taken off.
+    lost_csrf: bool,
+    /// Names sent on that no rule knows: one of them may be the login.
+    unknown: BTreeSet<String>,
+    asked: BTreeSet<(String, String)>,
+    /// Parameters and fields taken off.
+    removed: BTreeSet<String>,
+}
+
+impl Visitor {
+    /// The first of the names sent on that may be the login, when there are any.
+    #[must_use]
+    pub fn unknown_names(&self) -> Option<String> {
+        listed(&self.unknown)
+    }
+
+    /// [`Self::unknown_names`] without the parameters and fields that say what is asked for: a
+    /// name of a thing (`…id`, `account`) that `other`, a request of the same login, carries with
+    /// another value.
+    #[must_use]
+    pub fn unknown_names_besides(&self, other: &Visitor) -> Option<String> {
+        let values = |visitor: &'_ Visitor, name: &str| {
+            visitor
+                .asked
+                .iter()
+                .filter(|(n, _)| n == name)
+                .map(|(_, value)| value.clone())
+                .collect::<BTreeSet<_>>()
+        };
+        let names = self
+            .unknown
+            .iter()
+            .filter(|name| {
+                let theirs = values(other, name);
+                self.request.headers.get(name).is_some()
+                    || !names_a_thing(name)
+                    || theirs.is_empty()
+                    || !theirs.is_disjoint(&values(self, name))
+            })
+            .cloned()
+            .collect();
+        listed(&names)
+    }
+}
+
+/// `original` without its session: credential headers and parameters, the headers listed in
+/// `session_headers` and those the `identities` set are taken off (see the module
+/// documentation).
+#[must_use]
+pub fn without_login(
+    original: &ReplayRequest,
+    session_headers: &[String],
+    identities: &[AuthzIdentity],
+) -> Visitor {
+    // What one identity sends, no other replay may carry over from the captured request.
+    let own: Vec<&str> = identities
+        .iter()
+        .flat_map(|i| i.headers.keys())
+        .map(String::as_str)
+        .filter(|name| !is_representation_header(name))
+        .collect();
+    let removal = Removal {
+        listed: session_headers
+            .iter()
+            .map(|name| normalized_name(name))
+            .collect(),
+        own: &own,
+    };
+    let Stripped {
+        mut request,
+        sent,
+        lost_csrf,
+        unremovable,
+        unknown,
+        asked,
+        removed,
+    } = without_session(original, &removal);
+    let had_login = request.headers.len() < original.headers.len()
+        || request.url != original.url
+        || request.body != original.body
+        || !removed.is_empty();
+    // A 304 would say nothing: every send asks for the whole answer.
+    request.headers.remove("if-none-match");
+    request.headers.remove("if-modified-since");
+    // Only what can be undone here: a browser also offers zstd.
+    if request.headers.get("accept-encoding").is_some() {
+        request.headers.set("Accept-Encoding", "gzip, br");
+    }
+    let redactor = ResponseRedactor::from_secrets(sent.clone());
+    let unsendable = unremovable.or_else(|| carries_credential(&request, &redactor));
+    Visitor {
+        request,
+        unsendable,
+        sent,
+        had_login,
+        lost_csrf,
+        unknown,
+        asked,
+        removed,
+    }
+}
+
+/// Headers that say how to read the body, not who sends it: an identity setting one does not
+/// make the captured one part of a session.
+fn is_representation_header(name: &str) -> bool {
+    [
+        "content-type",
+        "content-length",
+        "accept",
+        "accept-encoding",
+        "accept-language",
+    ]
+    .iter()
+    .any(|h| name.eq_ignore_ascii_case(h))
 }
 
 /// Why `stripped` cannot be sent as someone else: it still holds a credential the capture

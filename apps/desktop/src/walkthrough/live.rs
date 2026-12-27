@@ -197,7 +197,7 @@ fn prove(app: &App, lab: SocketAddr, attack_id: i64, control_id: i64) {
             "headers": BTreeMap::from([("Authorization", "Bearer bob")]),
         })
     };
-    let submission = agent::parse_submission(&serde_json::json!({
+    let mut submission = agent::parse_submission(&serde_json::json!({
         "finding_id": "F-invoice",
         "title": TITLE,
         "cwe": "CWE-639",
@@ -213,9 +213,15 @@ fn prove(app: &App, lab: SocketAddr, attack_id: i64, control_id: i64) {
         "attack": request(INVOICE),
         "control": request("/api/invoices/202"),
         "oracle": { "type": "body_regex", "pattern": "\"owner\":\"alice\"" },
+        "victim_role": "Alice",
         "evidence": { "traffic_ids": [attack_id] }
     }))
     .unwrap();
+    // No vault here: Alice's login is given as it is, like Bob's.
+    let victim = submission.proof.victim.as_mut().unwrap();
+    victim
+        .headers
+        .insert("Authorization".into(), "Bearer alice".into());
     let outcome = host.runtime.block_on(async {
         let policy = host.scope.lock().await.for_operator();
         let ctx = agent::GateContext {

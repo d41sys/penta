@@ -4,18 +4,16 @@ use std::time::{Duration, Instant};
 
 use domain::{HeaderList, TryReason, Verdict, is_csrf_name};
 use policy::PolicyDecision;
-use protect::ResponseRedactor;
 use url::Url;
 
 use super::judge::{self, Finding, Judge, Judged, Reading};
 use super::sessions::{Checked, PageAnswer, REFUSED};
 use super::{
     AuthzConfig, AuthzIdentity, AuthzOriginal, AuthzResult, AuthzSessions, AuthzVariant,
-    AuthzVerdict, Removal, SENT_WITHOUT, Stripped, carries_credential, is_login_redirect, listed,
-    roles, says_token_invalid, tries, unknown_note, with_identity, without_session,
+    AuthzVerdict, SENT_WITHOUT, Visitor, is_login_redirect, listed, roles, says_token_invalid,
+    tries, unknown_note, with_identity, without_login,
 };
 use crate::audit_config::action_risk_for_method;
-use crate::credential_names::normalized_name;
 use crate::intruder::{AttackContext, AttackControl};
 use crate::is_withheld_body;
 use crate::replay::{
@@ -37,20 +35,6 @@ fn not_sent(identity: String, verdict: AuthzVerdict, why: &str) -> AuthzVariant 
         traffic_id: None,
         note: Some(why.to_string()),
     }
-}
-
-/// Headers that say how to read the body, not who sends it: an identity setting one does not
-/// make the captured one part of a session.
-fn is_representation_header(name: &str) -> bool {
-    [
-        "content-type",
-        "content-length",
-        "accept",
-        "accept-encoding",
-        "accept-language",
-    ]
-    .iter()
-    .any(|h| name.eq_ignore_ascii_case(h))
 }
 
 /// The name of the row sent with no login.
@@ -478,38 +462,14 @@ pub async fn check_authorization(
         tries::refused(ctx.store, &original, identities, config, reason)?;
         return Ok(None);
     }
-    // What one identity sends, no other replay may carry over from the captured request.
-    let own: Vec<&str> = identities
-        .iter()
-        .flat_map(|i| i.headers.keys())
-        .map(String::as_str)
-        .filter(|name| !is_representation_header(name))
-        .collect();
-    let removal = Removal {
-        listed: config
-            .session_headers
-            .iter()
-            .map(|name| normalized_name(name))
-            .collect(),
-        own: &own,
-    };
-    let Stripped {
-        request: mut stripped,
-        sent,
+    let Visitor {
+        request: stripped,
+        unsendable,
         lost_csrf,
-        unremovable,
         unknown,
         removed,
-    } = without_session(original.request, &removal);
-    // A 304 would say nothing: every send asks for the whole answer.
-    stripped.headers.remove("if-none-match");
-    stripped.headers.remove("if-modified-since");
-    // Only what can be undone here: a browser also offers zstd.
-    if stripped.headers.get("accept-encoding").is_some() {
-        stripped.headers.set("Accept-Encoding", "gzip, br");
-    }
-    let unsendable = unremovable
-        .or_else(|| carries_credential(&stripped, &ResponseRedactor::from_secrets(sent)));
+        ..
+    } = without_login(original.request, &config.session_headers, identities);
     let unknown = unknown_note(&unknown);
     // Said of every verdict: an ordinary parameter such as `?sid=17` may be what was taken off.
     let removed = listed(&removed).map(|names| format!("{SENT_WITHOUT}{names}"));

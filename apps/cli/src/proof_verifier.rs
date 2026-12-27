@@ -2,7 +2,8 @@
 //! sends, decided by the same gate.
 
 use agent::{
-    GateContext, GateError, ProxyRoute, parse_submission, submit_finding, verify_poc_input_schema,
+    GateContext, GateError, ProxyRoute, further_sends, parse_submission, submit_finding,
+    verify_poc_input_schema,
 };
 use plugins::{PocFuture, PocSubmission, PocVerifier};
 use serde_json::Value;
@@ -13,6 +14,10 @@ pub struct ProofGateVerifier;
 impl PocVerifier for ProofGateVerifier {
     fn schema(&self) -> Value {
         verify_poc_input_schema("send_http")
+    }
+
+    fn further_sends(&self, arguments: &Value) -> Vec<&'static str> {
+        further_sends(arguments)
     }
 
     fn verify<'a>(&'a self, submission: PocSubmission<'a>) -> PocFuture<'a> {
