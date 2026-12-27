@@ -127,6 +127,11 @@ async fn forged_tokens_the_server_accepts_are_reported() -> TestResult {
             ..JwtForgeOptions::default()
         },
     )?;
+    for variant in &forged.variants {
+        let header = variant.token.split('.').next().unwrap_or_default();
+        let header = String::from_utf8(B64.decode(header)?)?;
+        assert!(!header.contains("pnt"), "{header}");
+    }
     let request = |path: &str| AuditRequest {
         method: "GET".into(),
         url: format!("http://{addr}{path}"),

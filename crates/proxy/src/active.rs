@@ -1058,9 +1058,11 @@ struct Found {
     exchanges: Vec<ProofExchange>,
 }
 
+/// The marker for `seed`: the same for as long as Penta runs, and random to anyone else.
 pub(crate) fn canary(seed: &str) -> String {
-    let digest = Sha256::digest(seed.as_bytes());
-    format!("pnt{}", &hex::encode(digest)[..8])
+    static KEY: LazyLock<String> = LazyLock::new(policy::generate_run_nonce);
+    let digest = Sha256::digest(format!("{}{seed}", *KEY));
+    format!("x{}", &hex::encode(digest)[..10])
 }
 
 /// Different for every run.
@@ -1273,9 +1275,10 @@ async fn run_check(
         }
         CheckId::CommandInjection => {
             // The marker only appears if the shell evaluated the arithmetic.
-            let expected = "pnt1337";
+            let word = canary(&format!("cmd{}{}", req.url, point.name));
+            let expected = format!("{word}1337");
+            let command = format!("echo {word}$((7*191))");
             for sep in [";", "|", "&&", "\n", "$(", "`"] {
-                let command = "echo pnt$((7*191))";
                 let payload = match sep {
                     "$(" => format!("{v}$({command})"),
                     "`" => format!("{v}`{command}`"),
@@ -1286,11 +1289,11 @@ async fn run_check(
                     continue;
                 }
                 let probe = scan.probe(req, point, &payload).await?;
-                if probe.body.contains(expected) && !base.probe.body.contains(expected) {
+                if probe.body.contains(&expected) && !base.probe.body.contains(&expected) {
                     return Some(Found {
                         confidence: Confidence::Certain,
                         payload,
-                        evidence: vec![expected.to_string()],
+                        evidence: vec![expected],
                         detail: "A shell arithmetic expression sent in this parameter was evaluated and its result returned.".into(),
                         exchanges: vec![ProofExchange::attack(probe.traffic_id)],
                     });
@@ -1481,7 +1484,7 @@ async fn run_check(
             if let Some(m) = sigs.unix_passwd.find(&probe.body) {
                 return Some(Found {
                     confidence: Confidence::Certain,
-                    payload: "<!ENTITY pntx SYSTEM \"file:///etc/passwd\">".into(),
+                    payload: "<!ENTITY x SYSTEM \"file:///etc/passwd\">".into(),
                     evidence: vec![m.as_str().to_string()],
                     detail: "An external entity declared in the XML body was resolved and its file content returned.".into(),
                     exchanges: vec![ProofExchange::attack(probe.traffic_id)],
@@ -1690,11 +1693,12 @@ async fn cache_poisoning(
     // Fresh cache keys and tokens per run, so a response cached by an earlier run cannot
     // confirm this one.
     let run = run_id();
+    let buster = canary(&format!("cb{run}"));
     let busted = |tag: &str, extra: Option<(&str, &str)>| -> Option<String> {
         let mut url = Url::parse(&req.url).ok()?;
         {
             let mut pairs = url.query_pairs_mut();
-            pairs.append_pair("pntcb", &canary(&format!("cb{run}{}{tag}", req.url)));
+            pairs.append_pair(&buster, &canary(&format!("cb{run}{}{tag}", req.url)));
             if let Some((k, v)) = extra {
                 pairs.append_pair(k, v);
             }
@@ -1884,7 +1888,8 @@ async fn custom_check(
                     };
                     let point = InsertionPoint {
                         kind: InsertionKind::PathSegment,
-                        name: path.clone(),
+                        // Not the filled path: a finding is known by this name after a restart too.
+                        name: spec.path.replace("{{path}}", url.path()),
                         base_value: String::new(),
                         position: 0,
                     };
@@ -2010,8 +2015,8 @@ fn script_context(body: &str, needle: &str) -> bool {
 fn with_external_entity(body: &str, point: &InsertionPoint, system_id: &str) -> Option<String> {
     let start = point.position;
     let end = start + point.base_value.len();
-    let with_ref = format!("{}&pntx;{}", body.get(..start)?, body.get(end..)?);
-    let decl = format!("<!DOCTYPE pnt [<!ENTITY pntx SYSTEM \"{system_id}\">]>");
+    let with_ref = format!("{}&x;{}", body.get(..start)?, body.get(end..)?);
+    let decl = format!("<!DOCTYPE x [<!ENTITY x SYSTEM \"{system_id}\">]>");
     Some(match with_ref.find("?>") {
         Some(i) if with_ref.trim_start().starts_with("<?xml") => {
             format!("{}{decl}{}", &with_ref[..i + 2], &with_ref[i + 2..])
@@ -2694,7 +2699,7 @@ mod tests {
         assert_eq!(
             with_external_entity(&r.body, &xml, "file:///etc/passwd").as_deref(),
             Some(
-                "<?xml version=\"1.0\"?><!DOCTYPE pnt [<!ENTITY pntx SYSTEM \"file:///etc/passwd\">]><a><b>&pntx;</b></a>"
+                "<?xml version=\"1.0\"?><!DOCTYPE x [<!ENTITY x SYSTEM \"file:///etc/passwd\">]><a><b>&x;</b></a>"
             )
         );
     }
