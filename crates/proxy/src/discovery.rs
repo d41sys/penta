@@ -13,6 +13,7 @@ use policy::{ActionRisk, PolicyDecision};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+use crate::active::canary;
 use crate::intruder::{AttackContext, AttackControl};
 use crate::replay::{
     ForeignHost, Refusals, ReplayError, ReplayOptions, ReplayRequest, replay_with_options,
@@ -263,11 +264,8 @@ fn candidate_names(cfg: &DiscoveryConfig) -> Vec<String> {
 /// A name no real application uses; unique per call.
 fn random_name() -> String {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.subsec_nanos());
     let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    format!("pnt{nanos:08x}{n:04x}")
+    canary(&format!("missing{n}"))
 }
 
 /// The reply to a GET of `url`, or `None` when there is none; the error says why a request

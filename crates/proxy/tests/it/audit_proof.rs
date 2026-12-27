@@ -4,6 +4,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use super::active_audit::shell_echo;
 use bytes::Bytes;
 use domain::{BlobStore, EventBus, FindingRecord, HeaderList, WorkspaceStore};
 use http_body_util::Full;
@@ -107,14 +108,11 @@ async fn start_app(dns: Option<SocketAddr>) -> Result<SocketAddr, Box<dyn std::e
                         }
                         // A shell that is given the header inside double quotes.
                         let agent = req.headers().get("user-agent");
-                        let runs = agent
+                        let ran = agent
                             .and_then(|v| v.to_str().ok())
-                            .is_some_and(|v| v.contains("$(echo pnt$((7*191)))"));
-                        let body = if runs && req.uri().path() == "/log" {
-                            "pnt1337".to_string()
-                        } else {
-                            query(req.uri().path(), &id, &quoted)
-                        };
+                            .filter(|v| v.contains("$(echo ") && req.uri().path() == "/log")
+                            .and_then(shell_echo);
+                        let body = ran.unwrap_or_else(|| query(req.uri().path(), &id, &quoted));
                         Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::from(
                             body,
                         ))))
