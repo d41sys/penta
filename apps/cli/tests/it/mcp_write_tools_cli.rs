@@ -147,7 +147,13 @@ fn reflect_q(target: &str) -> String {
         .find(|(k, _)| k == "q")
         .map(|(_, v)| v.into_owned())
         .unwrap_or_default();
-    format!("<html>results for {q}</html>")
+    // The payload also breaks the page, whose error names a file no request sends.
+    let leak = if q.contains("<svg") {
+        "template app/views/results.tpl failed at line 14"
+    } else {
+        ""
+    };
+    format!("<html>results for {q}</html>{leak}")
 }
 
 fn always_matching(_: &str) -> String {
@@ -262,9 +268,10 @@ fn mcp_verify_poc_verifies_a_proof_holds_a_text_only_xss_open_and_dismisses_nois
         "{open}"
     );
 
-    // The same proof of a weakness that is about the text itself is enough.
+    // What the payload made the page give away is enough for another weakness.
     let mut unescaped = xss_submission("F-ECHO-1", real, real_traffic, real_control);
     unescaped["cwe"] = json!("CWE-116");
+    unescaped["oracle"]["pattern"] = json!("results\\.tpl failed");
     let (err, text) = tool("verify_poc", unescaped)?;
     assert!(!err, "{text}");
     let verified: Value = serde_json::from_str(&text)?;

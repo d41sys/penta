@@ -957,7 +957,7 @@ pub fn verify_poc_input_schema(send_tool: &str) -> Value {
         "properties": {
             "finding_id": { "type": "string" },
             "title": { "type": "string" },
-            "cwe": { "type": "string", "description": "e.g. CWE-639. For XSS (CWE-79, CWE-80, CWE-83, CWE-87) the oracle must include script_executed; any other proof leaves the finding open at L2." },
+            "cwe": { "type": "string", "description": "e.g. CWE-639. It decides what verifies. XSS (CWE-79, 80, 83, 87): an oracle with script_executed. Injection (CWE-77, 78, 89, 94, 95, 564, 917, 1336): an oracle with computed or timed. Open redirect (CWE-601): only a header_regex on Location, where a 3xx goes to another host that the attack sent. Header injection (CWE-93, 113): header_regex on the header the attack adds after %0d%0a. Any other: a body_regex or header_regex that still matches once the text the attack sent is left out; a status alone verifies only access control (CWE-284, 285, 639, 862, 863). A proof that holds but is not of the needed kind leaves the finding open at L2." },
             "summary": { "type": "string" },
             "cvss_metrics": {
                 "type": "object",
@@ -985,8 +985,8 @@ pub fn verify_poc_input_schema(send_tool: &str) -> Value {
             },
             "oracle": {
                 "type": "object",
-                "description": "What must hold on the attack and fail on the control. type: status {status} | body_regex {pattern} | header_regex {name, pattern} | time_at_least_ms {ms} | script_executed (needed to verify an XSS: the attack's payload calls {{xss_marker}}() with no arguments where its script runs, every {{xss_marker}} written as that call, e.g. <img src=x onerror={{xss_marker}}()>; each response is loaded in an offline browser and must call it; scripts the page loads come from History, so request the page and its script files first) | all {oracles}",
-                "properties": { "type": { "enum": ["status", "body_regex", "header_regex", "time_at_least_ms", "script_executed", "all"] } },
+                "description": "What must hold on the attack and fail on the control. type: status {status} | body_regex {pattern} | header_regex {name, pattern} | time_at_least_ms {ms} | computed (needed for an injection that shows what it works out: the attack writes {{calc_a}}*{{calc_b}} as one value where the injected code runs, e.g. {{{{calc_a}}*{{calc_b}}}} for a template or 1 UNION SELECT {{calc_a}}*{{calc_b}} for SQL; each request gets fresh numbers and their product must stand on its own in the response) | timed (needed for a blind injection: the attack holds {{delay_s}} inside the injected code, never as a value of its own, e.g. 1;sleep {{delay_s}}; it is sent with 0 and other delays, and each answer must take that much longer) | script_executed (needed to verify an XSS: the attack's payload calls {{xss_marker}}() with no arguments where its script runs, every {{xss_marker}} written as that call, e.g. <img src=x onerror={{xss_marker}}()>; each response is loaded in an offline browser and must call it; scripts the page loads come from History, so request the page and its script files first) | all {oracles}. The control never holds {{calc_a}}, {{calc_b}} or {{delay_s}}; cite a control exchange without them",
+                "properties": { "type": { "enum": ["status", "body_regex", "header_regex", "time_at_least_ms", "computed", "timed", "script_executed", "all"] } },
                 "required": ["type"]
             },
             "evidence": {
@@ -1114,7 +1114,7 @@ pub fn agent_tool_schemas() -> Vec<ToolSchema> {
         },
         ToolSchema {
             name: "verify_poc".to_string(),
-            description: "Submit a finding to the proof gate. The harness checks the cited evidence, then sends the attack request, a control request (the attack with the payload removed) and a fresh replay of the attack. The finding is verified at L3 only if the oracle holds on both attack runs and fails on the control; otherwise it is stored as dismissed with the reason. An XSS is verified only with a script_executed oracle; another proof leaves it open at L2. Severity is computed from cvss_metrics; there is no severity field.".to_string(),
+            description: "Submit a finding to the proof gate. The harness checks the cited evidence, then sends the attack request, a control request (the attack with the payload removed) and a fresh replay of the attack. The finding is verified at L3 only if the oracle holds on both attack runs and fails on the control; otherwise it is stored as dismissed with the reason. What verifies depends on the CWE: an XSS needs a script_executed oracle, an injection a computed or timed one, and text the attack itself sent is not proof. A proof that holds but is not of the needed kind leaves the finding open at L2 with what to submit instead. Severity is computed from cvss_metrics; there is no severity field.".to_string(),
             parameters: verify_poc_input_schema("http_request"),
         },
         ToolSchema {
