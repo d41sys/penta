@@ -679,6 +679,24 @@ mod tests {
     use domain::WorkspaceStore;
     use policy::ScopePolicy;
 
+    #[test]
+    fn a_replaced_session_does_not_take_the_age_of_the_new_one() {
+        let entry = Entry {
+            digest: blake3::hash(b""),
+            gate: tokio::sync::Mutex::new(()),
+            state: Mutex::default(),
+        };
+        entry.hold(Session::default(), 1_000, true);
+        let old = locked(&entry.state).revision;
+        assert_eq!(entry.signed_in_at(old), Some(1_000));
+
+        entry.hold(Session::default(), 90_000, true);
+        let new = locked(&entry.state).revision;
+
+        assert_eq!(entry.signed_in_at(old), None);
+        assert_eq!(entry.signed_in_at(new), Some(90_000));
+    }
+
     #[tokio::test]
     async fn a_step_that_never_answers_ends_at_its_timeout()
     -> Result<(), Box<dyn std::error::Error>> {
