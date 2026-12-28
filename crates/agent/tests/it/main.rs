@@ -2,6 +2,7 @@
 
 use domain::WorkspaceStore;
 
+mod access_rules;
 mod agent_tasks;
 #[path = "../../../policy/tests/it/alone.rs"]
 mod alone;

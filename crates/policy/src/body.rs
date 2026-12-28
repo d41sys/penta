@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 
 use crate::effect::{
-    Effect, OVERRIDE_FIELDS, graphql_effect, graphql_strings_end, is_document, is_override_field,
+    Effect, OVERRIDE_FIELDS, field_effect, graphql_strings_end, is_override_field,
 };
 
 /// Everything a body says.
@@ -214,14 +214,16 @@ fn doubtful_override(name: &str, seen: &mut bool) -> Read<()> {
     Ok(())
 }
 
-/// Whether `piece`, read as a pair of its own, is an override or a GraphQL operation that
-/// changes something.
+/// Whether `piece`, read as a pair of its own, is an override or asks for a change.
 fn says_more(piece: &str) -> bool {
     let (name, value) = piece.split_once('=').unwrap_or((piece, ""));
     let (Some(name), Some(value)) = (percent_decoded(name), percent_decoded(value)) else {
         return true;
     };
-    is_override_field(&name) || (is_document(&name) && graphql_effect(&value) > Effect::Read)
+    is_override_field(&name)
+        || field(name, value)
+            .and_then(|field| field_effect(&field))
+            .map_or(true, |effect| effect > Effect::Read)
 }
 
 fn form(body: &[u8]) -> Read<Vec<Field>> {

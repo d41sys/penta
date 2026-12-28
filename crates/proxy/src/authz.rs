@@ -1,9 +1,10 @@
 //! Authorization testing: replay a captured request as other identities (and with no session)
-//! and compare each response with the original to flag broken access control.
+//! and say of each only what was seen ([`judge`]).
 //!
-//! A variant counts as **enforced** when the server refuses it (401/403, a configured denial
-//! marker, or a redirect the original did not get), as **bypassed** when it gets the original's
-//! status and a near-identical body, and as **uncertain** otherwise.
+//! An account is **bypassed** when its answer holds the captured account's data and a visitor's
+//! does not, or the visitor's holds a value named for that account; **public** when a visitor
+//! gets it all anyway; **enforced** when it is turned away with a login known to work; and
+//! **uncertain** otherwise. A read is sent once without a login first, to know what anyone gets.
 //!
 //! Each identity is its own session. A replay carries that identity's credentials and no other
 //! session's: the captured request's cookies, its headers, query and path parameters whose
@@ -18,40 +19,37 @@
 
 use domain::{is_csrf_name, is_ordinary_value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use domain::{HeaderList, Role, TryReason, Verdict, WorkspaceStore};
-use policy::PolicyDecision;
+use domain::{HeaderList, Role, WorkspaceStore};
 use protect::{ResponseRedactor, ScanSurface, SecretScanner, secret_parts};
 use serde::{Deserialize, Serialize};
 use url::Url;
 use zeroize::Zeroizing;
 
+mod judge;
 pub mod roles;
+mod run;
+mod sessions;
 mod tries;
 
-use crate::audit_config::action_risk_for_method;
+pub use judge::{
+    MIN_VALUE_LEN, Reading, Value as OwnerValue, counted, holds_token, owner_values, sent_text,
+    shown,
+};
+pub use run::check_authorization;
+pub use sessions::AuthzSessions;
+
 use crate::credential_names::{
     is_credential_name, is_password_field, is_secret_field, normalized_name,
 };
-use crate::intruder::{AttackContext, AttackControl};
-use crate::is_withheld_body;
-use crate::replay::{
-    ForeignHost, ReplayError, ReplayOptions, ReplayRequest, replay_with_options,
-    token_jaccard_similarity,
-};
-use crate::suite::ToolSource;
-use crate::traffic_schema::{
-    baseline_refusal, is_sensitive_header_name, is_standard_transport_header, unanswered,
-};
+use crate::replay::ReplayRequest;
+use crate::traffic_schema::{is_sensitive_header_name, is_standard_transport_header};
 
 /// How a variant's note starts to name the parameters taken off its request.
 pub const SENT_WITHOUT: &str = "it was sent without ";
 
-/// Body similarity at or above which a same-status variant counts as a bypass.
+/// Body similarity at or above which two answers hold the same content.
 pub const DEFAULT_SIMILARITY_THRESHOLD: f64 = 0.9;
-/// Only this much of each body is compared.
-const MAX_COMPARED_BODY_BYTES: usize = 512 * 1024;
 
 /// Another user's session: the headers to send instead of the original session headers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +60,16 @@ pub struct AuthzIdentity {
     pub headers: BTreeMap<String, String>,
 }
 
+/// What a person saved about one account, by identity or role name.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AuthzAccount {
+    /// Text that only this account's data holds, such as a name or an invoice number.
+    pub values: Vec<String>,
+    /// A page that shows one of them while the account's login works.
+    pub check_url: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AuthzConfig {
@@ -69,6 +77,10 @@ pub struct AuthzConfig {
     /// The hosts each role's credential may go to, by role name ([`roles::parse_binding`]). A
     /// role without an entry is not an agent's to use, and is sent by Authz as before.
     pub role_hosts: BTreeMap<String, Vec<String>>,
+    /// Values and check pages of the accounts tested, by identity or role name.
+    pub accounts: BTreeMap<String, AuthzAccount>,
+    /// Values of the account the traffic was captured as.
+    pub original_values: Vec<String>,
     /// Also replay with every session header removed.
     pub test_unauthenticated: bool,
     /// Headers that carry the session besides the credential headers
@@ -85,6 +97,8 @@ impl Default for AuthzConfig {
     fn default() -> Self {
         Self {
             role_hosts: BTreeMap::new(),
+            accounts: BTreeMap::new(),
+            original_values: Vec::new(),
             identities: Vec::new(),
             test_unauthenticated: true,
             session_headers: Vec::new(),
@@ -115,6 +129,10 @@ pub enum AuthzVerdict {
     Uncertain,
     /// The identity has no credential that is still good, so it says nothing about access.
     Expired,
+    /// Anyone gets the answer without a login, so no account got past anything.
+    Public,
+    /// The server gave no answer.
+    NoAnswer,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -128,7 +146,7 @@ pub struct AuthzVariant {
     pub verdict: AuthzVerdict,
     /// The recorded replay; `None` when nothing was sent.
     pub traffic_id: Option<i64>,
-    /// Why nothing was sent, or why the responses could not be compared.
+    /// What the verdict rests on, or why nothing was sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
@@ -149,13 +167,16 @@ pub struct AuthzResult {
 }
 
 impl AuthzResult {
-    /// The worst verdict across variants: bypassed, uncertain, expired, then enforced.
+    /// The worst verdict across variants: bypassed, uncertain, no answer, expired, public, then
+    /// enforced.
     #[must_use]
     pub fn worst(&self) -> Option<AuthzVerdict> {
         let rank = |v: AuthzVerdict| match v {
-            AuthzVerdict::Bypassed => 3,
-            AuthzVerdict::Uncertain => 2,
-            AuthzVerdict::Expired => 1,
+            AuthzVerdict::Bypassed => 5,
+            AuthzVerdict::Uncertain => 4,
+            AuthzVerdict::NoAnswer => 3,
+            AuthzVerdict::Expired => 2,
+            AuthzVerdict::Public => 1,
             AuthzVerdict::Enforced => 0,
         };
         self.variants
@@ -173,61 +194,6 @@ pub struct AuthzOriginal<'a> {
     pub body: &'a [u8],
     pub traffic_id: Option<i64>,
 }
-
-/// The identities a server has refused as no longer valid. A refusal holds for one origin and
-/// for one identity as it was sent, its name and its headers (vault handles, in the app): it says
-/// nothing about another server, about any other identity, or about the same one once its
-/// credential changes.
-#[derive(Debug, Default)]
-pub struct AuthzSessions {
-    refused: Mutex<Vec<(String, AuthzIdentity)>>,
-}
-
-impl AuthzSessions {
-    fn refused(&self) -> MutexGuard<'_, Vec<(String, AuthzIdentity)>> {
-        self.refused.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Try every identity again.
-    pub fn forget(&self) {
-        self.refused().clear();
-    }
-
-    fn is_refused(&self, origin: &str, identity: &AuthzIdentity) -> bool {
-        self.refused()
-            .iter()
-            .any(|(at, who)| at == origin && who == identity)
-    }
-
-    /// Why `identity` is not to be sent to `origin`, if it is not.
-    fn expired(
-        &self,
-        origin: &str,
-        identity: &AuthzIdentity,
-        vault: Option<&protect::AgentVaultBroker>,
-    ) -> Option<&'static str> {
-        if identity.headers.values().all(String::is_empty) {
-            return Some("no credential is stored for this identity");
-        }
-        if self.is_refused(origin, identity) {
-            return Some(REFUSED);
-        }
-        // Only the vault can read the expiry of a credential it holds.
-        identity
-            .headers
-            .values()
-            .any(|value| vault.is_some_and(|vault| vault.credential_expired(value)))
-            .then_some("its token has expired")
-    }
-
-    fn refuse(&self, origin: &str, identity: &AuthzIdentity) {
-        if !self.is_refused(origin, identity) {
-            self.refused().push((origin.to_string(), identity.clone()));
-        }
-    }
-}
-
-const REFUSED: &str = "the server says its token is no longer valid";
 
 /// Whether a response says the credential it was sent is no good (RFC 6750 `invalid_token`).
 fn says_token_invalid(status: u16, headers: &HeaderList) -> bool {
@@ -337,6 +303,8 @@ struct Stripped {
     unremovable: Option<&'static str>,
     /// Names sent on that no rule knows.
     unknown: BTreeSet<String>,
+    /// Every parameter and field sent on, with its value.
+    asked: BTreeSet<(String, String)>,
     /// Parameters and fields taken off.
     removed: BTreeSet<String>,
 }
@@ -418,20 +386,57 @@ fn strip_headers(out: &mut Stripped, removal: &Removal<'_>) {
     });
 }
 
-/// Note a parameter that stays on the request.
-fn note_unknown(name: &str, unknown: &mut BTreeSet<String>) {
-    if !HARMLESS_PARAMS.contains(&normalized_name(name).as_str()) {
-        unknown.insert(name.to_string());
+/// Whether a stranger could type `value`: a short string of words and small numbers. A login
+/// is not such a thing, so a parameter holding one of these says nothing of who asks.
+fn could_be_typed(value: &str) -> bool {
+    value.len() <= 64
+        && value.split(|c: char| !c.is_alphanumeric()).all(|piece| {
+            let length = piece.chars().count();
+            (length <= 6 && piece.bytes().all(|b| b.is_ascii_digit()))
+                || (length <= 16 && piece.chars().all(char::is_alphabetic))
+        })
+}
+
+/// Note a parameter or field that stays on the request.
+fn note_field(name: &str, value: &str, asked: &mut BTreeSet<(String, String)>) {
+    asked.insert((name.to_string(), value.to_string()));
+}
+
+/// Whether a parameter or field may be the captured login.
+fn may_be_login(name: &str, value: &str) -> bool {
+    !could_be_typed(value) && !HARMLESS_PARAMS.contains(&normalized_name(name).as_str())
+}
+
+/// [`note_unknown`] for every value of a JSON body, under the key it is held by.
+fn note_json_fields(
+    json: &serde_json::Value,
+    name: &str,
+    unknown: &mut BTreeSet<(String, String)>,
+) {
+    match json {
+        serde_json::Value::Object(members) => {
+            for (name, value) in members {
+                note_json_fields(value, name, unknown);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                note_json_fields(item, name, unknown);
+            }
+        }
+        serde_json::Value::String(text) => note_field(name, text, unknown),
+        serde_json::Value::Number(number) => note_field(name, &number.to_string(), unknown),
+        _ => {}
     }
 }
 
 /// The request's own URL, and the one in `Referer`, which repeats the page's.
 fn strip_urls(out: &mut Stripped, removal: &Removal<'_>) {
-    let mut unknown = std::mem::take(&mut out.unknown);
-    if let Some(url) = strip_url(out, &out.request.url.clone(), removal, &mut unknown) {
+    let mut asked = std::mem::take(&mut out.asked);
+    if let Some(url) = strip_url(out, &out.request.url.clone(), removal, &mut asked) {
         out.request.url = url;
     }
-    out.unknown = unknown;
+    out.asked = asked;
     let referer = out.request.headers.get("referer").map(str::to_string);
     // What the page's address holds is not a parameter this request sends, and it names what
     // the page shows: only a value there that could be a secret is looked for elsewhere.
@@ -452,7 +457,7 @@ fn strip_url(
     out: &mut Stripped,
     url: &str,
     removal: &Removal<'_>,
-    unknown: &mut BTreeSet<String>,
+    unknown: &mut BTreeSet<(String, String)>,
 ) -> Option<String> {
     let mut parsed = Url::parse(url).ok()?;
     let mut changed = false;
@@ -504,7 +509,7 @@ fn strip_url(
                     || (matches!(normalized_name(&key).as_str(), "code" | "key")
                         && looks_random(&value, 16));
                 if !credential {
-                    note_unknown(&key, unknown);
+                    note_field(&key, &value, unknown);
                     return true;
                 }
                 out.removed.insert(key.into_owned());
@@ -625,6 +630,7 @@ fn strip_body(out: &mut Stripped, removal: &Removal<'_>) {
         if json_holds_credential(&json, removal) {
             out.unremovable = Some(BODY_FIELD);
         }
+        note_json_fields(&json, "", &mut out.asked);
         return;
     }
     if body.trim_start().starts_with('<') {
@@ -634,18 +640,19 @@ fn strip_body(out: &mut Stripped, removal: &Removal<'_>) {
         return;
     }
     if kind.contains("multipart/") {
-        let holds = body.split("name=\"").skip(1).any(|part| {
+        for part in body.split("name=\"").skip(1) {
             let Some((name, rest)) = part.split_once('"') else {
-                return false;
+                continue;
             };
             let value = rest
                 .split_once("\r\n\r\n")
                 .and_then(|(_, v)| v.split("\r\n").next())
                 .unwrap_or_default();
-            is_credential_field(name, value, removal)
-        });
-        if holds {
-            out.unremovable = Some(BODY_FIELD);
+            if is_credential_field(name, value, removal) {
+                out.unremovable = Some(BODY_FIELD);
+            } else {
+                note_field(name, value, &mut out.asked);
+            }
         }
         return;
     }
@@ -670,7 +677,7 @@ fn strip_body(out: &mut Stripped, removal: &Removal<'_>) {
             if is_credential_field(&name, &value, removal) {
                 out.unremovable = Some(BODY_FIELD);
             } else if form {
-                note_unknown(&name, &mut out.unknown);
+                note_field(&name, &value, &mut out.asked);
             }
             true
         })
@@ -689,13 +696,33 @@ fn without_session(original: &ReplayRequest, removal: &Removal<'_>) -> Stripped 
         lost_csrf: false,
         unremovable: None,
         unknown: BTreeSet::new(),
+        asked: BTreeSet::new(),
         removed: BTreeSet::new(),
     };
     strip_headers(&mut out, removal);
     strip_urls(&mut out, removal);
     strip_body(&mut out, removal);
+    out.unknown.extend(
+        out.asked
+            .iter()
+            .filter(|(name, value)| may_be_login(name, value))
+            .map(|(name, _)| name.clone()),
+    );
     out.sent.retain(|value| value.len() >= MIN_CREDENTIAL_LEN);
     out
+}
+
+/// The saved settings of authorization checks: the defaults when nothing is saved, or what is
+/// saved cannot be read.
+#[must_use]
+pub fn saved_config(store: &WorkspaceStore) -> AuthzConfig {
+    store
+        .get_kv(domain::AUTHZ_SETTINGS_KEY)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|saved| serde_json::from_value(saved.get("config")?.clone()).ok())
+        .unwrap_or_default()
 }
 
 /// The identities saved for authorization checks, and the headers listed as carrying a session.
@@ -703,17 +730,8 @@ fn without_session(original: &ReplayRequest, removal: &Removal<'_>) -> Stripped 
 pub(crate) struct SavedIdentities(AuthzConfig);
 
 impl SavedIdentities {
-    /// None when nothing is saved, or what is saved cannot be read.
     pub(crate) fn load(store: &WorkspaceStore) -> Self {
-        Self(
-            store
-                .get_kv(domain::AUTHZ_SETTINGS_KEY)
-                .ok()
-                .flatten()
-                .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-                .and_then(|saved| serde_json::from_value(saved.get("config")?.clone()).ok())
-                .unwrap_or_default(),
-        )
+        Self(saved_config(store))
     }
 }
 
@@ -782,6 +800,132 @@ pub(crate) fn request_role(
         (Some(identity), None) => Role::Named(identity.name.clone()),
         _ => Role::Unknown,
     }
+}
+
+/// A captured request as someone with no login would send it.
+#[derive(Debug)]
+pub struct Visitor {
+    pub request: ReplayRequest,
+    /// Why nobody else may be sent it: the captured login cannot be taken out.
+    pub unsendable: Option<&'static str>,
+    /// Every value that was taken off as a credential.
+    pub sent: Vec<Zeroizing<String>>,
+    /// Something that says who asks was taken off.
+    pub had_login: bool,
+    /// An anti-forgery header or form field was taken off.
+    lost_csrf: bool,
+    /// Names sent on that no rule knows: one of them may be the login.
+    unknown: BTreeSet<String>,
+    asked: BTreeSet<(String, String)>,
+    /// Parameters and fields taken off.
+    removed: BTreeSet<String>,
+}
+
+impl Visitor {
+    /// The first of the names sent on that may be the login, when there are any.
+    #[must_use]
+    pub fn unknown_names(&self) -> Option<String> {
+        listed(&self.unknown)
+    }
+
+    /// [`Self::unknown_names`] without the parameters and fields that say what is asked for: a
+    /// name of a thing (`…id`, `account`) that `other`, a request of the same login, carries with
+    /// another value.
+    #[must_use]
+    pub fn unknown_names_besides(&self, other: &Visitor) -> Option<String> {
+        let values = |visitor: &'_ Visitor, name: &str| {
+            visitor
+                .asked
+                .iter()
+                .filter(|(n, _)| n == name)
+                .map(|(_, value)| value.clone())
+                .collect::<BTreeSet<_>>()
+        };
+        let names = self
+            .unknown
+            .iter()
+            .filter(|name| {
+                let theirs = values(other, name);
+                self.request.headers.get(name).is_some()
+                    || !names_a_thing(name)
+                    || theirs.is_empty()
+                    || !theirs.is_disjoint(&values(self, name))
+            })
+            .cloned()
+            .collect();
+        listed(&names)
+    }
+}
+
+/// `original` without its session: credential headers and parameters, the headers listed in
+/// `session_headers` and those the `identities` set are taken off (see the module
+/// documentation).
+#[must_use]
+pub fn without_login(
+    original: &ReplayRequest,
+    session_headers: &[String],
+    identities: &[AuthzIdentity],
+) -> Visitor {
+    // What one identity sends, no other replay may carry over from the captured request.
+    let own: Vec<&str> = identities
+        .iter()
+        .flat_map(|i| i.headers.keys())
+        .map(String::as_str)
+        .filter(|name| !is_representation_header(name))
+        .collect();
+    let removal = Removal {
+        listed: session_headers
+            .iter()
+            .map(|name| normalized_name(name))
+            .collect(),
+        own: &own,
+    };
+    let Stripped {
+        mut request,
+        sent,
+        lost_csrf,
+        unremovable,
+        unknown,
+        asked,
+        removed,
+    } = without_session(original, &removal);
+    let had_login = request.headers.len() < original.headers.len()
+        || request.url != original.url
+        || request.body != original.body
+        || !removed.is_empty();
+    // A 304 would say nothing: every send asks for the whole answer.
+    request.headers.remove("if-none-match");
+    request.headers.remove("if-modified-since");
+    // Only what can be undone here: a browser also offers zstd.
+    if request.headers.get("accept-encoding").is_some() {
+        request.headers.set("Accept-Encoding", "gzip, br");
+    }
+    let redactor = ResponseRedactor::from_secrets(sent.clone());
+    let unsendable = unremovable.or_else(|| carries_credential(&request, &redactor));
+    Visitor {
+        request,
+        unsendable,
+        sent,
+        had_login,
+        lost_csrf,
+        unknown,
+        asked,
+        removed,
+    }
+}
+
+/// Headers that say how to read the body, not who sends it: an identity setting one does not
+/// make the captured one part of a session.
+fn is_representation_header(name: &str) -> bool {
+    [
+        "content-type",
+        "content-length",
+        "accept",
+        "accept-encoding",
+        "accept-language",
+    ]
+    .iter()
+    .any(|h| name.eq_ignore_ascii_case(h))
 }
 
 /// Why `stripped` cannot be sent as someone else: it still holds a credential the capture
@@ -902,348 +1046,6 @@ pub fn is_login_redirect(from: &str, location: &str) -> bool {
                 .any(|(name, _)| RETURN_PARAMS.contains(&normalized_name(&name).as_str())))
 }
 
-fn compared(body: &[u8]) -> std::borrow::Cow<'_, str> {
-    String::from_utf8_lossy(&body[..body.len().min(MAX_COMPARED_BODY_BYTES)])
-}
-
-/// Classify one variant response against the original.
-#[must_use]
-pub fn classify(
-    original_status: u16,
-    original_body: &[u8],
-    status: u16,
-    headers: &HeaderList,
-    body: &[u8],
-    config: &AuthzConfig,
-) -> (AuthzVerdict, f64) {
-    let similarity = token_jaccard_similarity(&compared(original_body), &compared(body));
-    let location = headers.get("location").unwrap_or_default();
-    let text = compared(body).to_ascii_lowercase();
-    let marker_hit = config.enforced_markers.iter().any(|m| {
-        let m = m.trim().to_ascii_lowercase();
-        !m.is_empty() && (text.contains(&m) || location.to_ascii_lowercase().contains(&m))
-    });
-    let refused_redirect = (300..400).contains(&status) && !(300..400).contains(&original_status);
-    let verdict = if matches!(status, 401 | 403) || marker_hit || refused_redirect {
-        AuthzVerdict::Enforced
-    } else if is_withheld_body(original_body) || is_withheld_body(body) {
-        // Placeholders match each other whatever the server sent.
-        return (AuthzVerdict::Uncertain, 0.0);
-    } else if status == original_status && similarity >= config.similarity_threshold {
-        AuthzVerdict::Bypassed
-    } else {
-        AuthzVerdict::Uncertain
-    };
-    (verdict, similarity)
-}
-
-fn not_sent(identity: String, verdict: AuthzVerdict, why: &str) -> AuthzVariant {
-    AuthzVariant {
-        identity,
-        status: 0,
-        length: 0,
-        similarity: 0.0,
-        verdict,
-        traffic_id: None,
-        note: Some(why.to_string()),
-    }
-}
-
-/// Headers that say how to read the body, not who sends it: an identity setting one does not
-/// make the captured one part of a session.
-fn is_representation_header(name: &str) -> bool {
-    [
-        "content-type",
-        "content-length",
-        "accept",
-        "accept-encoding",
-        "accept-language",
-    ]
-    .iter()
-    .any(|h| name.eq_ignore_ascii_case(h))
-}
-
-/// Replay `original` once per identity (and once unauthenticated, if enabled) and classify each
-/// response. An identity `sessions` or the vault knows to be expired is not sent. Returns `None` when the original is not a successful response, its method is not
-/// allowed, nothing is configured to test, or the run was stopped before any variant was sent.
-///
-/// # Errors
-/// [`ReplayError::Unrecorded`] when a variant was sent but History could not record it, and
-/// [`ReplayError::Vault`] when a handle names no credential; the variants after it are not sent.
-/// `vault` fills in the `{{vault:...}}` handles that identity headers carry.
-pub async fn check_authorization(
-    original: AuthzOriginal<'_>,
-    identities: &[AuthzIdentity],
-    vault: Option<&protect::AgentVaultBroker>,
-    sessions: &AuthzSessions,
-    config: &AuthzConfig,
-    ctx: AttackContext<'_>,
-    control: &AttackControl,
-) -> Result<Option<AuthzResult>, ReplayError> {
-    let _work = policy::stop::begin(policy::stop::WorkKind::Authz);
-    let refusal = if (200..300).contains(&original.status) {
-        (!config.allows_method(&original.request.method)).then_some(TryReason::UnsafeMethod)
-    } else {
-        // Any other answer is not one to compare with, and says nothing of the endpoint.
-        let Some(reason) = baseline_refusal(&original.request.url, original.status, "") else {
-            return Ok(None);
-        };
-        Some(reason)
-    };
-    if let Some(reason) = refusal {
-        tries::refused(ctx.store, &original, identities, config, reason)?;
-        return Ok(None);
-    }
-    // What one identity sends, no other replay may carry over from the captured request.
-    let own: Vec<&str> = identities
-        .iter()
-        .flat_map(|i| i.headers.keys())
-        .map(String::as_str)
-        .filter(|name| !is_representation_header(name))
-        .collect();
-    let removal = Removal {
-        listed: config
-            .session_headers
-            .iter()
-            .map(|name| normalized_name(name))
-            .collect(),
-        own: &own,
-    };
-    let Stripped {
-        request: stripped,
-        sent,
-        lost_csrf,
-        unremovable,
-        unknown,
-        removed,
-    } = without_session(original.request, &removal);
-    let unsendable = unremovable
-        .or_else(|| carries_credential(&stripped, &ResponseRedactor::from_secrets(sent)));
-    let unknown = unknown_note(&unknown);
-    // Said of every verdict: an ordinary parameter such as `?sid=17` may be what was taken off.
-    let removed = listed(&removed).map(|names| format!("{SENT_WITHOUT}{names}"));
-    let runs: Vec<Option<&AuthzIdentity>> = identities
-        .iter()
-        .map(Some)
-        .chain(config.test_unauthenticated.then_some(None))
-        .collect();
-    if runs.is_empty() {
-        return Ok(None);
-    }
-    let risk = action_risk_for_method(&original.request.method);
-    if !matches!(
-        ctx.policy.evaluate_url(&original.request.url, risk),
-        PolicyDecision::Allow
-    ) {
-        tries::refused(ctx.store, &original, identities, config, TryReason::Blocked)?;
-        return Ok(None);
-    }
-    let url = Url::parse(&original.request.url).ok();
-    let host = url.as_ref().and_then(|u| u.host_str().map(str::to_string));
-    let origin = url.map_or_else(String::new, |u| u.origin().ascii_serialization());
-    // A vault handle outside the headers names a credential whoever sends it.
-    let names_handle = [
-        stripped.url.as_str(),
-        &String::from_utf8_lossy(&stripped.body),
-    ]
-    .iter()
-    .any(|part| part.contains("{{vault:"));
-    let reads = matches!(
-        original.request.method.to_ascii_uppercase().as_str(),
-        "GET" | "HEAD" | "OPTIONS"
-    );
-    let mut variants = Vec::with_capacity(runs.len());
-    let mut tried = tries::Recorder::default();
-    for &identity in &runs {
-        if !control.proceed().await {
-            break;
-        }
-        let name = identity
-            .map_or("Unauthenticated", |i| i.name.as_str())
-            .to_string();
-        if let Some(why) = identity.and_then(|i| sessions.expired(&origin, i, vault)) {
-            tried.add(identity, Verdict::NotRun(TryReason::SessionExpired), None);
-            variants.push(not_sent(name, AuthzVerdict::Expired, why));
-            continue;
-        }
-        // Without a session there is no vault, so there the replay itself refuses a handle.
-        let why = unsendable.or_else(|| {
-            (identity.is_some() && names_handle)
-                .then_some("the request itself names a stored credential")
-        });
-        if let Some(why) = why {
-            tried.add(
-                identity,
-                Verdict::NotRun(TryReason::CredentialInRequest),
-                None,
-            );
-            variants.push(not_sent(name, AuthzVerdict::Uncertain, why));
-            continue;
-        }
-        if let Some(identity) = identity
-            && let Some(hosts) = roles::hosts_of(&config.role_hosts, &identity.name)
-            && !Url::parse(&stripped.url).is_ok_and(|url| roles::fits(hosts, &url).is_some())
-        {
-            variants.push(not_sent(
-                name,
-                AuthzVerdict::Uncertain,
-                "left out: this role is not bound to this host",
-            ));
-            continue;
-        }
-        let mut req = stripped.clone();
-        if let Some(identity) = identity {
-            with_identity(&mut req, identity);
-        }
-        if let Some(host) = &host
-            && !control.paced(ctx.pacer, host).await
-        {
-            break;
-        }
-        let options = ReplayOptions {
-            blobs: ctx.blobs,
-            bus: ctx.bus,
-            tool_source: ToolSource::Authz,
-            // Without a session there is nothing for the vault to fill in.
-            vault_broker: identity.and(vault),
-            actor_label: "authz",
-            foreign_host: ForeignHost::IfInScope,
-            ..ReplayOptions::default()
-        };
-        let resp = match control
-            .in_flight(replay_with_options(&req, ctx.policy, ctx.store, options))
-            .await
-        {
-            Ok(resp) => resp,
-            Err(ReplayError::Vault(_)) if identity.is_none() => {
-                tried.add(
-                    identity,
-                    Verdict::NotRun(TryReason::CredentialInRequest),
-                    None,
-                );
-                variants.push(not_sent(
-                    name,
-                    AuthzVerdict::Uncertain,
-                    "the request itself names a stored credential",
-                ));
-                continue;
-            }
-            Err(err @ (ReplayError::Unrecorded { .. } | ReplayError::Vault(_))) => return Err(err),
-            Err(ReplayError::PolicyDenied(reason)) => {
-                tried.add(identity, Verdict::NotRun(TryReason::Blocked), None);
-                variants.push(not_sent(name, AuthzVerdict::Uncertain, &reason));
-                continue;
-            }
-            Err(_) => {
-                tried.add(identity, Verdict::Unclear(TryReason::NoAnswer), None);
-                continue;
-            }
-        };
-        if let Some(host) = &host {
-            ctx.pacer
-                .record_status(host, resp.status_code, resp.headers.get("retry-after"));
-        }
-        let (mut verdict, similarity) = classify(
-            original.status,
-            original.body,
-            resp.status_code,
-            &resp.headers,
-            &resp.body,
-            config,
-        );
-        let withheld = is_withheld_body(original.body) || is_withheld_body(&resp.body);
-        let mut note = withheld
-            .then(|| "a response body was withheld, so the two cannot be compared".to_string());
-        let mut unclear = if withheld {
-            TryReason::BodyWithheld
-        } else {
-            TryReason::ResponsesDiffer
-        };
-        if let Some(identity) = identity {
-            if says_token_invalid(resp.status_code, &resp.headers) {
-                // The refusal is of the credential, not of the access it was to test.
-                sessions.refuse(&origin, identity);
-                verdict = AuthzVerdict::Expired;
-                note = Some(REFUSED.to_string());
-            } else if verdict == AuthzVerdict::Enforced {
-                let location = resp.headers.get("location").unwrap_or_default();
-                let why = if unanswered(&req.url, resp.status_code, location)
-                    == Some(TryReason::SessionExpired)
-                {
-                    Some((
-                        "it was asked to sign in, so its session may have expired",
-                        TryReason::SessionExpired,
-                    ))
-                } else if lost_csrf && !reads && !identity.headers.keys().any(|n| is_csrf_name(n)) {
-                    Some((
-                        "the captured CSRF token was removed, so the refusal may be only of that",
-                        TryReason::CsrfRemoved,
-                    ))
-                } else {
-                    None
-                };
-                if let Some((why, reason)) = why {
-                    unclear = reason;
-                    verdict = AuthzVerdict::Uncertain;
-                    note = Some(why.to_string());
-                }
-            }
-        }
-        // Too many requests or a gateway's page is no answer of the server's, refusal or not.
-        if let Some(reason @ (TryReason::RateLimited | TryReason::GatewayError)) =
-            unanswered(&req.url, resp.status_code, "")
-        {
-            note = Some(reason.words().to_string());
-            unclear = reason;
-            verdict = AuthzVerdict::Uncertain;
-        }
-        if verdict == AuthzVerdict::Bypassed {
-            note = note.or_else(|| unknown.clone());
-        }
-        if let Some(removed) = &removed {
-            note = Some(note.map_or_else(|| removed.clone(), |note| format!("{note}; {removed}")));
-        }
-        let outcome = match verdict {
-            AuthzVerdict::Bypassed => Verdict::Issue,
-            AuthzVerdict::Enforced => Verdict::NoIssue,
-            AuthzVerdict::Uncertain => Verdict::Unclear(unclear),
-            AuthzVerdict::Expired => Verdict::Unclear(TryReason::SessionExpired),
-        };
-        tried.add(identity, outcome, Some(resp.traffic_id));
-        variants.push(AuthzVariant {
-            note,
-            identity: name,
-            status: resp.status_code,
-            length: resp.body.len(),
-            similarity,
-            verdict,
-            traffic_id: Some(resp.traffic_id),
-        });
-    }
-    // A stop leaves the identities after it unrun.
-    let unrecorded = tried
-        .finish(ctx.store, &original, &runs, TryReason::Stopped)
-        .err();
-    if variants.is_empty() {
-        return match unrecorded {
-            Some(why) => Err(ReplayError::Store(why)),
-            None => Ok(None),
-        };
-    }
-    Ok(Some(AuthzResult {
-        unrecorded: unrecorded.map(|why| format!("What was tried could not be recorded: {why}")),
-        original_traffic_id: original.traffic_id,
-        method: original.request.method.clone(),
-        url: original.request.url.clone(),
-        original_status: original.status,
-        original_length: original.body.len(),
-        variants,
-        checked_at_ms: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX)),
-    }))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1296,42 +1098,56 @@ mod tests {
         );
     }
 
-    #[test]
-    fn classification_covers_refusals_bypasses_and_differences() {
-        let cfg = AuthzConfig {
-            enforced_markers: vec!["please log in".into()],
-            ..AuthzConfig::default()
+    /// The names a request without the session still sends and a login may be under.
+    fn left_on(url: &str, content_type: &str, body: &str) -> Vec<String> {
+        let mut request = req(&[("Content-Type", content_type)]);
+        request.url = url.into();
+        request.body = body.into();
+        let removal = Removal {
+            listed: BTreeSet::new(),
+            own: &[],
         };
-        let none = HeaderList::new();
-        let body = br#"{"id":7,"owner":"alice","total":42}"#;
-        assert_eq!(
-            classify(200, body, 403, &none, b"no", &cfg).0,
-            AuthzVerdict::Enforced
+        without_session(&request, &removal)
+            .unknown
+            .into_iter()
+            .collect()
+    }
+
+    #[test]
+    fn a_name_no_rule_knows_blocks_only_with_a_value_a_stranger_could_not_type() {
+        let typed =
+            "https://shop.test/o?tab=orders&page=2&next=%2Forders&date=2025-01-01&lang=en-US";
+        assert_eq!(left_on(typed, "text/plain", ""), [""; 0]);
+        let held =
+            "https://shop.test/o?s=s123&k=a8f3&u=6f1c2b7e-9d4a-4c1f-8e2b-1a2b3c4d5e6f&n=1234567";
+        assert_eq!(left_on(held, "text/plain", ""), ["k", "n", "s", "u"]);
+
+        // A long word, or a long run of short ones, is nothing a person types here.
+        let long = format!(
+            "https://shop.test/o?w=abcdefghijklmnopq&z={}",
+            "ab-".repeat(22)
         );
+        assert_eq!(left_on(&long, "text/plain", ""), ["w", "z"]);
+
+        let url = "https://shop.test/o";
+        let json =
+            r#"{"who":{"sess":"a8f3k2"},"ids":[12345678],"tab":"orders","qty":2,"gift":true}"#;
+        assert_eq!(left_on(url, "application/json", json), ["ids", "sess"]);
         assert_eq!(
-            classify(200, body, 200, &none, body, &cfg).0,
-            AuthzVerdict::Bypassed
+            left_on(
+                url,
+                "application/x-www-form-urlencoded",
+                "sess=a8f3k2&tab=orders"
+            ),
+            ["sess"]
         );
+        let part = |name: &str, value: &str| {
+            format!("--x\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n")
+        };
+        let parts = part("sess", "a8f3k2") + &part("tab", "orders");
         assert_eq!(
-            classify(200, body, 200, &none, b"<p>Please log in</p>", &cfg).0,
-            AuthzVerdict::Enforced
-        );
-        let login = HeaderList::from_iter([("Location", "/login")]);
-        assert_eq!(
-            classify(200, body, 302, &login, b"", &cfg).0,
-            AuthzVerdict::Enforced
-        );
-        assert_eq!(
-            classify(
-                200,
-                body,
-                200,
-                &none,
-                br#"{"id":8,"owner":"bob","total":1,"x":2}"#,
-                &cfg
-            )
-            .0,
-            AuthzVerdict::Uncertain
+            left_on(url, "multipart/form-data; boundary=x", &parts),
+            ["sess"]
         );
     }
 

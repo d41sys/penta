@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
+use std::time::Duration;
 
 use hickory_resolver::TokioResolver;
 use hickory_resolver::config::LookupIpStrategy;
@@ -14,6 +15,11 @@ use crate::scope::{ActionRisk, PolicyDecision, ScopePolicy};
 
 /// Hard upper bound on HTTP redirect hops enforced by `validate_redirect_hop`.
 pub const MAX_REDIRECT_HOPS: usize = 10;
+
+/// Longest one name may take to resolve. The system's own limit is per question, and one lookup
+/// asks several (each search domain, IPv4 and IPv6, retries), which adds up to minutes when a
+/// DNS server does not answer.
+const LOOKUP_DEADLINE: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Error)]
 pub enum DnsPinError {
@@ -207,14 +213,19 @@ impl PinnedResolver {
             return Ok(vec![SocketAddr::new(ip, port)]);
         }
 
-        let lookup =
-            self.resolver
-                .lookup_ip(bare_host)
-                .await
-                .map_err(|e| DnsPinError::ResolveFailed {
-                    host: host.to_string(),
-                    message: e.to_string(),
-                })?;
+        let failed = |message: String| DnsPinError::ResolveFailed {
+            host: host.to_string(),
+            message,
+        };
+        let lookup = tokio::time::timeout(LOOKUP_DEADLINE, self.resolver.lookup_ip(bare_host))
+            .await
+            .map_err(|_| {
+                failed(format!(
+                    "DNS did not answer within {} seconds",
+                    LOOKUP_DEADLINE.as_secs()
+                ))
+            })?
+            .map_err(|e| failed(e.to_string()))?;
 
         let mut addrs = Vec::new();
         for ip in lookup.iter() {
@@ -305,6 +316,55 @@ fn parse_http_redirect_url(location_url: &str) -> Result<Url, DnsPinError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hickory_resolver::config::{NameServerConfig, ResolveHosts, ResolverConfig};
+    use hickory_resolver::net::runtime::TokioRuntimeProvider;
+
+    /// Against a DNS server that never answers: addresses and `localhost` are not asked of it,
+    /// and another name fails after [`LOOKUP_DEADLINE`], not after every retry has run out.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_dns_server_holds_up_only_real_names_and_not_for_long()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let silent = std::net::UdpSocket::bind("127.0.0.1:0")?;
+        silent.set_nonblocking(true)?;
+        let at = silent.local_addr()?;
+        let mut server = NameServerConfig::udp(at.ip());
+        for connection in &mut server.connections {
+            connection.port = at.port();
+        }
+        let mut builder = TokioResolver::builder_with_config(
+            ResolverConfig::from_parts(None, vec!["corp.test.".parse()?], vec![server]),
+            TokioRuntimeProvider::default(),
+        );
+        builder.options_mut().use_hosts_file = ResolveHosts::Never;
+        builder.options_mut().timeout = Duration::from_secs(60);
+        let resolver = PinnedResolver {
+            resolver: builder.build()?,
+        };
+        let policy = ScopePolicy::new(vec![], vec![], true).for_operator();
+        let asked = || silent.recv(&mut [0; 512]).is_ok();
+
+        for host in ["127.0.0.1", "::1", "[::1]", "localhost"] {
+            resolver
+                .resolve_and_pin(&policy, host, 80, ActionRisk::Passive)
+                .await?;
+            assert!(!asked(), "{host} was asked of DNS");
+        }
+
+        let started = tokio::time::Instant::now();
+        let got = resolver
+            .resolve_and_pin(&policy, "shop.example", 80, ActionRisk::Passive)
+            .await;
+        assert!(asked(), "the silent server was never asked");
+        assert!(started.elapsed() < LOOKUP_DEADLINE + Duration::from_secs(1));
+        assert_eq!(
+            got.map_err(|e| e.to_string()),
+            Err(
+                "DNS resolution failed for 'shop.example': DNS did not answer within 10 seconds"
+                    .to_string()
+            )
+        );
+        Ok(())
+    }
 
     #[test]
     fn format_host_port_brackets_bare_ipv6_literals() {

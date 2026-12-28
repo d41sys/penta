@@ -32,11 +32,15 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
 
+pub(crate) mod access;
 mod echo;
 mod fill;
 mod retest;
 mod scripts;
+use crate::proof_gate::GateContext;
+pub use access::{SavedAccounts, Victim};
 pub use fill::Filled;
+pub(crate) use retest::has_password_field;
 pub use retest::{RecordedControl, RetestCheck, RetestReport, run_retest};
 use scripts::PageScriptSource;
 pub use scripts::{PageScripts, ScriptHistory, ServedScript};
@@ -310,15 +314,6 @@ impl Oracle {
         }
     }
 
-    /// Whether every term reads only the status.
-    pub(crate) fn status_only(&self) -> bool {
-        match self {
-            Self::Status { .. } => true,
-            Self::All { oracles } => oracles.iter().all(Self::status_only),
-            _ => false,
-        }
-    }
-
     /// Reject an oracle that cannot be evaluated, without sending anything.
     pub fn validate(&self) -> Result<(), VerifyError> {
         self.compile(0).map(drop)
@@ -408,6 +403,9 @@ pub struct PocProof {
     /// The attack with the payload removed or replaced by a benign value.
     pub control: PocRequest,
     pub oracle: Oracle,
+    /// For access control: the account the data the attack gets belongs to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub victim: Option<Victim>,
     /// The status the control is expected to return when it is not a 2xx or 3xx, for example
     /// 401 for an IDOR control sent without credentials. Without it a control must answer 2xx
     /// or 3xx, or the attack's status class.
@@ -1068,14 +1066,13 @@ async fn send_vaulted(
         .iter()
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    // Before the vault fills the handles in: they mark every header of a role.
-    if let Some(why) = refused_range(&req.url, &headers) {
-        return Err(VerifyError::PolicyDenied(why.to_string()));
-    }
+    refuse_range(req)?;
     let via = match via {
         Via::Send(via) => via,
         Via::Recorded(store, blobs) => {
-            return send_recorded(policy, req, vault, store, blobs).await;
+            return send_recorded(policy, req, vault, store, blobs, None)
+                .await
+                .map(|(obs, _)| obs);
         }
     };
     let Some(vault) = vault else {
@@ -1127,6 +1124,19 @@ async fn send_vaulted(
     Ok(obs)
 }
 
+/// Refuse a part of an answer asked for with a credential. Asked before the vault fills the
+/// handles in: they mark every header of a role.
+fn refuse_range(req: &PocRequest) -> Result<(), VerifyError> {
+    let headers: HeaderList = req
+        .headers
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    refused_range(&req.url, &headers).map_or(Ok(()), |why| {
+        Err(VerifyError::PolicyDenied(why.to_string()))
+    })
+}
+
 fn holds_handle(req: &PocRequest) -> bool {
     std::iter::once(&req.url)
         .chain(req.headers.values())
@@ -1142,7 +1152,8 @@ async fn send_recorded(
     vault: Option<&AgentVaultBroker>,
     store: &WorkspaceStore,
     blobs: Option<&BlobStore>,
-) -> Result<Observation, VerifyError> {
+    upstream: Option<&Upstream>,
+) -> Result<(Observation, i64), VerifyError> {
     let request = ReplayRequest {
         method: req.method.trim().to_ascii_uppercase(),
         url: req.url.clone(),
@@ -1159,6 +1170,7 @@ async fn send_recorded(
         vault_broker: vault,
         actor_label: "verify_poc",
         tool_source: ToolSource::Agent,
+        upstream,
         ..ReplayOptions::default()
     };
     let resp = tokio::time::timeout(
@@ -1176,7 +1188,7 @@ async fn send_recorded(
             limit_bytes: MAX_POC_RESPONSE_BYTES,
         });
     }
-    Ok(Observation {
+    let observation = Observation {
         status: resp.status_code,
         headers: resp
             .headers
@@ -1188,7 +1200,8 @@ async fn send_recorded(
         script_ran: None,
         scripts: PageScripts::default(),
         filled: Filled::default(),
-    })
+    };
+    Ok((observation, resp.traffic_id))
 }
 
 /// An oracle run on the placeholder would prove or clear a finding on nothing.
@@ -1208,7 +1221,14 @@ fn exposes_secret() -> VerifyError {
 /// that is not Penta's own is never gone around, and would have to be given the secret a handle
 /// stands for, to keep: so those two do not go together.
 fn route<'a>(proof: &PocProof, proxy: ProxyRoute<'a>) -> Result<Via<'a>, VerifyError> {
-    let secret = holds_handle(&proof.attack) || holds_handle(&proof.control);
+    let secret = holds_handle(&proof.attack)
+        || holds_handle(&proof.control)
+        || proof.victim.as_ref().is_some_and(|victim| {
+            victim
+                .headers
+                .values()
+                .any(|value| !extract_vault_handles(value).is_empty())
+        });
     match proxy {
         ProxyRoute::Direct(upstream) => Ok(Via::Send(SendVia::Direct(upstream))),
         ProxyRoute::History { store, blobs } => Ok(Via::Recorded(store, blobs)),
@@ -1361,6 +1381,40 @@ fn dismissed(
         dismissal: Some(reason),
         curl_command,
     }
+}
+
+/// Send what a proof of access control still needs, once it held, and judge it
+/// ([`access::look`]). The extra exchanges go as the proof's own did, and are kept in History.
+pub(crate) async fn look_at_access(
+    ctx: &GateContext<'_>,
+    proof: &PocProof,
+    report: &ProofReport,
+    proxy: ProxyRoute<'_>,
+    accounts: &SavedAccounts,
+) -> Result<access::Looked, VerifyError> {
+    let oracle = proof.oracle.compile(0)?;
+    let Some(control) = &report.control else {
+        return Err(VerifyError::InvalidSpec("the proof has no control".into()));
+    };
+    let via = match proxy {
+        // Penta's own listener connects straight to targets, and History is its record.
+        ProxyRoute::Listener { store, blobs, .. } => Via::Recorded(store, blobs),
+        other => route(proof, other)?,
+    };
+    let held = access::Held {
+        policy: ctx.policy,
+        proof,
+        oracle: &oracle,
+        attack: &report.attack,
+        control,
+        vault: ctx.vault,
+        accounts,
+    };
+    let keep = access::Keep {
+        store: ctx.store,
+        blobs: ctx.blobs,
+    };
+    access::look(held, via, Some(keep)).await
 }
 
 /// Run the L3 proof: the oracle must hold on the attack, fail on the control, and hold again on
@@ -1602,6 +1656,7 @@ mod tests {
         let attack = get("http://127.0.0.1:3000/?q=x".to_string());
         let control = get("http://127.0.0.1:3000/?q=y".to_string());
         let proof = |oracle: Oracle| PocProof {
+            victim: None,
             expected_control_status: None,
             attack: attack.clone(),
             control: control.clone(),
@@ -1660,6 +1715,7 @@ mod tests {
 
         // Identical attack and control prove nothing.
         let same = PocProof {
+            victim: None,
             expected_control_status: None,
             attack: attack.clone(),
             control: attack.clone(),
@@ -1708,6 +1764,7 @@ mod tests {
 
         // Cloud metadata is blocked at dial time even when allowlisted.
         let metadata = PocProof {
+            victim: None,
             expected_control_status: None,
             attack: get("http://169.254.169.254/latest/meta-data/".to_string()),
             control: get("http://169.254.169.254/latest/".to_string()),
@@ -1790,6 +1847,7 @@ mod tests {
     async fn an_always_matching_page_fails_at_the_control_step() -> TestResult {
         let addr = serve(|_, _| (200, "welcome PENTA-MARK".to_string(), zero())).await?;
         let proof = PocProof {
+            victim: None,
             expected_control_status: None,
             attack: get(format!("http://{addr}/p?q=PENTA-MARK")),
             control: get(format!("http://{addr}/p?q=benign")),
@@ -1821,6 +1879,7 @@ mod tests {
         })
         .await?;
         let proof = PocProof {
+            victim: None,
             expected_control_status: None,
             attack: get(format!(
                 "http://{addr}/search?q=%3Csvg%2Fonload%3Dalert(1)%3E"
@@ -1856,6 +1915,7 @@ mod tests {
         })
         .await?;
         let proof = PocProof {
+            victim: None,
             expected_control_status: None,
             attack: get(format!("http://{addr}/?v=attack")),
             control: get(format!("http://{addr}/?v=control")),
@@ -1884,6 +1944,7 @@ mod tests {
         })
         .await?;
         let proof = PocProof {
+            victim: None,
             expected_control_status: None,
             attack: get(format!("http://{addr}/?v=attack")),
             control: get(format!("http://{addr}/?v=control")),
@@ -1906,6 +1967,7 @@ mod tests {
     {
         let addr = serve(|_, _| (200, "nothing here".to_string(), zero())).await?;
         let proof = PocProof {
+            victim: None,
             expected_control_status: None,
             attack: get(format!("http://{addr}/?v=attack")),
             control: get(format!("http://{addr}/?v=control")),
@@ -1939,6 +2001,7 @@ mod tests {
         })
         .await?;
         let proof = PocProof {
+            victim: None,
             expected_control_status: None,
             attack: get(format!("http://{addr}/?v=slow")),
             control: get(format!("http://{addr}/?v=fast")),
@@ -1960,6 +2023,7 @@ mod tests {
     async fn an_all_oracle_that_also_holds_on_the_control_is_dismissed() -> TestResult {
         let addr = serve(|_, _| (200, "x".to_string(), zero())).await?;
         let proof = PocProof {
+            victim: None,
             expected_control_status: None,
             attack: get(format!("http://{addr}/?v=a")),
             control: get(format!("http://{addr}/?v=b")),
@@ -1985,6 +2049,28 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_configured_proxy_is_not_given_a_victims_credential() {
+        let mut proof = retest_proof(
+            std::net::SocketAddr::from(([127, 0, 0, 1], 9)),
+            Oracle::BodyRegex {
+                pattern: "x".to_string(),
+            },
+        );
+        let external = ProxyRoute::External("http://127.0.0.1:8080");
+        assert!(route(&proof, external).is_ok());
+        let handle = "{{vault:bob-session}}";
+        proof.victim = Some(Victim {
+            role: "bob".to_string(),
+            headers: std::iter::once(("Authorization".to_string(), handle.to_string())).collect(),
+            attacker: None,
+        });
+        assert!(matches!(
+            route(&proof, external),
+            Err(VerifyError::PolicyDenied(_))
+        ));
+    }
+
     /// The check saved for a finding whose control answered `control` when it was proven.
     fn saved(proof: PocProof, control: (u16, &str)) -> RetestCheck {
         RetestCheck {
@@ -1995,6 +2081,7 @@ mod tests {
                 key_paths: None,
             },
             scripts_then: None,
+            accounts: None,
         }
     }
 
@@ -2007,6 +2094,7 @@ mod tests {
             request
         };
         PocProof {
+            victim: None,
             expected_control_status: None,
             attack: signed_in("attack"),
             control: signed_in("control"),
@@ -2105,6 +2193,7 @@ mod tests {
         ];
         for (control, attack, expected) in anonymous {
             let proof = PocProof {
+                victim: None,
                 expected_control_status: None,
                 control: get(format!("http://{addr}{control}")),
                 attack: get(format!("http://{addr}{attack}")),
@@ -2722,6 +2811,7 @@ mod tests {
         })
         .await?;
         let proof = PocProof {
+            victim: None,
             expected_control_status: None,
             control: get(format!("http://{addr}/public")),
             attack: get(format!("http://{addr}/private")),
@@ -2789,6 +2879,7 @@ mod tests {
 
     fn marker_proof(addr: std::net::SocketAddr) -> PocProof {
         PocProof {
+            victim: None,
             expected_control_status: None,
             attack: get(format!("http://{addr}/?v=attack")),
             control: get(format!("http://{addr}/?v=control")),
@@ -2903,6 +2994,7 @@ mod tests {
         })
         .await?;
         let proof = PocProof {
+            victim: None,
             expected_control_status: None,
             attack: get(format!("http://{addr}/?v=slow")),
             control: get(format!("http://{addr}/?v=fast")),
@@ -3055,6 +3147,7 @@ mod tests {
             ("{{delay_s}}", "1", Oracle::Computed),
         ] {
             let proof = PocProof {
+                victim: None,
                 expected_control_status: None,
                 attack: get(format!("http://{addr}/?q={attack}")),
                 control: get(format!("http://{addr}/?q={control}")),
@@ -3133,6 +3226,7 @@ mod tests {
         })
         .await?;
         let proof = PocProof {
+            victim: None,
             expected_control_status: None,
             attack: get(format!("http://{addr}/?q={{{{calc_a}}}}*{{{{calc_b}}}}")),
             control: get(format!("http://{addr}/?q=1")),
@@ -3202,6 +3296,7 @@ mod tests {
 
     fn timed_proof(addr: std::net::SocketAddr) -> PocProof {
         PocProof {
+            victim: None,
             expected_control_status: None,
             attack: get(format!("http://{addr}/s?q=1;{{{{delay_s}}}}")),
             control: get(format!("http://{addr}/c")),

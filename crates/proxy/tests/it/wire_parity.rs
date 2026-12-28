@@ -4,7 +4,10 @@
 use domain::store::{AuthMacroRecord, TrafficPage, TrafficQueryFilter, TrafficSearch, TrafficSort};
 use domain::{BlobStore, EventBus, HeaderList, TrafficRecord, TrafficState, WorkspaceStore};
 use flate2::{Compression, write::GzEncoder};
-use policy::{EgressPacer, PaceConfig, ScopePolicy};
+use policy::{
+    AgentGrants, ApprovalMatchKind, ApprovalRule, ApprovalRuleAction, EgressPacer, PaceConfig,
+    ScopePolicy,
+};
 use protect::{AccessBundle, AgentVaultBroker, SecretVault};
 use proxy::active::{ActiveAuditConfig, AuditRequest, run_active_audit};
 use proxy::api_scan::{ApiScanOptions, run_api_scan};
@@ -673,6 +676,70 @@ async fn a_send_error_never_shows_a_filled_in_secret() -> TestResult {
     let shown = format!("{out:?}");
     assert!(shown.contains("control characters"), "{shown}");
     assert!(!shown.contains("s3cretvalue"), "{shown}");
+    Ok(())
+}
+
+/// An agent's send is judged by what its secrets make of it, and the refusal shows none.
+#[tokio::test]
+async fn an_agents_send_is_judged_with_its_secrets_filled_in() -> TestResult {
+    let (addr, mut lines) = request_lines().await?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let policy =
+        loopback(addr).with_agent_gate("send_http", Vec::new().into(), AgentGrants::default());
+    for (secret, sent) in [("DELETE", false), ("GET", true)] {
+        let broker = broker(addr, secret)?;
+        let request = get(
+            format!("http://{addr}/a?_method={{{{vault:e/api/key}}}}"),
+            &[],
+        );
+        let options = ReplayOptions {
+            vault_broker: Some(&broker),
+            ..ReplayOptions::default()
+        };
+        let out = replay_with_options(&request, &policy, &store, options).await;
+        if sent {
+            out?;
+            lines.try_recv()?;
+        } else {
+            let refusal = out.err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(refusal.contains("--allow-destroy"), "{refusal}");
+            assert!(!refusal.contains(secret), "{refusal}");
+            assert!(lines.try_recv().is_err(), "nothing reached the server");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_deny_rule_holds_for_the_url_a_secret_makes() -> TestResult {
+    let (addr, mut lines) = request_lines().await?;
+    let store = WorkspaceStore::open_in_memory()?;
+    // As written, with a space, and as sent, with its dots resolved.
+    for (denied, secret, sent) in [
+        ("closed door", "closed door", false),
+        ("shut", "../shut", false),
+        ("shut", "open", true),
+    ] {
+        let rule = ApprovalRule {
+            id: "r".to_string(),
+            name: "r".to_string(),
+            enabled: true,
+            match_kind: ApprovalMatchKind::String,
+            pattern: format!("http://{addr}/{denied}"),
+            action: ApprovalRuleAction::Deny,
+        };
+        let policy =
+            loopback(addr).with_agent_gate("send_http", vec![rule].into(), AgentGrants::default());
+        let broker = broker(addr, secret)?;
+        let request = get(format!("http://{addr}/{{{{vault:e/api/key}}}}"), &[]);
+        let options = ReplayOptions {
+            vault_broker: Some(&broker),
+            ..ReplayOptions::default()
+        };
+        let out = replay_with_options(&request, &policy, &store, options).await;
+        assert_eq!(out.is_ok(), sent, "{secret}: {out:?}");
+        assert_eq!(lines.try_recv().is_ok(), sent, "{secret}");
+    }
     Ok(())
 }
 

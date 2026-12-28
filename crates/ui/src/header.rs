@@ -61,6 +61,7 @@ pub struct HeaderTools<S> {
     controls: Vec<(El<S>, f32)>,
     search: Option<Search<S>>,
     count: Option<String>,
+    detail: Option<String>,
     filter: Option<Panel<S>>,
     table: Option<Panel<S>>,
     tools: Vec<Tool<S>>,
@@ -78,6 +79,7 @@ pub fn header_tools<S: 'static>(key: &str) -> HeaderTools<S> {
         controls: Vec::new(),
         search: None,
         count: None,
+        detail: None,
         filter: None,
         table: None,
         tools: Vec::new(),
@@ -124,6 +126,12 @@ impl<S: UiState> HeaderTools<S> {
     /// "12 items"; leave it out when there is nothing.
     pub fn count(mut self, words: impl Into<String>) -> Self {
         self.count = Some(words.into());
+        self
+    }
+
+    /// More words after the count, shown only where there is room for both.
+    pub fn count_detail(mut self, words: impl Into<String>) -> Self {
+        self.detail = Some(words.into());
         self
     }
 
@@ -330,19 +338,33 @@ impl<S: UiState> HeaderTools<S> {
         self.width(&tk, &plan)
     }
 
+    /// The count's words for `room` px beside `taken` of buttons, and the width they take: with
+    /// the detail when both fit, none when not even the count does.
+    fn counted(&self, tk: &Tokens, plan: &Plan, taken: f32, room: f32) -> Option<(String, f32)> {
+        let count = self.count.as_deref()?;
+        if plan.search == SearchAt::More {
+            return None;
+        }
+        let pad = (tk.chrome_h - tk.icon) / 2.0 + tk.gap;
+        let fitting = |words: String| {
+            let w = text_w(tk.text.label.size, &words) + pad;
+            (taken + w <= room).then_some((words, w))
+        };
+        self.detail
+            .as_deref()
+            .and_then(|detail| fitting(format!("{count} · {detail}")))
+            .or_else(|| fitting(count.to_string()))
+    }
+
     /// The width the elements [`HeaderTools::build`] makes for `room` px take, gaps and all.
     pub fn taken(&self, t: &weft::Theme, room: f32) -> f32 {
         let tk = Tokens::of(t);
         let plan = self.plan(&tk, room.max(1.0));
         let taken = self.width(&tk, &plan);
-        let count = self.count.as_deref().map_or(0.0, |c| {
-            text_w(tk.text.label.size, c) + (tk.chrome_h - tk.icon) / 2.0 + tk.gap
-        });
-        if plan.search != SearchAt::More && taken + count <= room {
-            taken + count
-        } else {
-            taken
-        }
+        taken
+            + self
+                .counted(&tk, &plan, taken, room)
+                .map_or(0.0, |(_, w)| w)
     }
 
     /// The header's elements for `room` px.
@@ -355,16 +377,12 @@ impl<S: UiState> HeaderTools<S> {
         let taken = self.width(&tk, &plan);
         let search_min = self.search_min(&tk);
         let count_pad = (h - tk.icon) / 2.0;
+        let counted = self.counted(&tk, &plan, taken, room);
         let hints = self.hints;
         let hinted = |key: &str, el: El<S>| match hints.iter().find(|h| h.0 == key) {
             Some((_, words)) => el.tooltip(words.clone()),
             None => el,
         };
-        let count_w = self
-            .count
-            .as_deref()
-            .map_or(0.0, |c| text_w(tk.text.label.size, c) + count_pad + gap);
-        let show_count = plan.search != SearchAt::More && taken + count_w <= room;
 
         let more_key = format!("{}-more", self.key);
         let view_key = format!("{}-aside", self.key);
@@ -419,7 +437,7 @@ impl<S: UiState> HeaderTools<S> {
             };
             match plan.search {
                 SearchAt::Field => {
-                    let beside = taken - search_min + if show_count { count_w } else { 0.0 };
+                    let beside = taken - search_min + counted.as_ref().map_or(0.0, |c| c.1);
                     let w = (room - beside - gap).clamp(search_min, SEARCH_W);
                     out.push(search_field(cx, s).w(w).shrink(0.0));
                 }
@@ -458,7 +476,7 @@ impl<S: UiState> HeaderTools<S> {
                 }
             }
         }
-        if show_count && let Some(c) = self.count {
+        if let Some((c, _)) = counted {
             // An icon button's box pads its glyph; the words keep that much more room, so
             // search, count, More and the primary read as evenly spaced.
             out.push(
@@ -731,6 +749,16 @@ mod tests {
                 .align(weft::Align::Center)
                 .children(full(cx).build(d, cx, w)),
         )
+    }
+
+    #[test]
+    fn a_count_detail_leaves_before_the_count_does() {
+        let t = weft::Theme::dark();
+        let tools = || header_tools::<Demo>("t").count("12 items");
+        let both = || tools().count_detail("scores at the end");
+        let alone = tools().taken(&t, 400.0);
+        assert!(both().taken(&t, 400.0) > alone, "both where they fit");
+        assert_eq!(both().taken(&t, alone), alone, "the count stays");
     }
 
     fn open(w: f32) -> Runtime<Demo> {

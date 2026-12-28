@@ -4,6 +4,7 @@
 pub mod acp;
 pub mod acp_client;
 pub mod attack_chain;
+mod auth_diff;
 pub mod autonomous;
 pub mod budget;
 pub mod compaction;
@@ -133,10 +134,11 @@ pub use tabletop::{
     TabletopInject, TabletopInjectEvaluation, TabletopScenario, TabletopSession,
     builtin_tabletop_scenarios,
 };
+pub use verifier::access::further_sends;
 pub use verifier::{
     DismissalReason, Filled, FindingStage, Observation, Oracle, PageScripts, PocProof, PocRequest,
-    ProofLevel, ProofReport, ProxyRoute, RecordedControl, RetestCheck, RetestReport, ScriptHistory,
-    SendVia, ServedScript, VerifyError, run_proof, run_retest, send_once,
+    ProofLevel, ProofReport, ProxyRoute, RecordedControl, RetestCheck, RetestReport, SavedAccounts,
+    ScriptHistory, SendVia, ServedScript, VerifyError, Victim, run_proof, run_retest, send_once,
 };
 pub use workbench_settings::{
     AGENT_WORKBENCH_SETTINGS_KV, AgentNotificationPrefs, AgentPlacement, AgentSettingsError,
@@ -300,6 +302,7 @@ mod tests {
                                                 "SC": "N", "SI": "N", "SA": "N"
                                             },
                                             "summary": "UserA accessed UserB invoice #102",
+                                            "victim_role": "user_b",
                                             "attack": {
                                                 "method": "GET",
                                                 "url": format!("{lab_url_for_llm}/api/invoices/102"),
@@ -314,7 +317,7 @@ mod tests {
                                                 "type": "all",
                                                 "oracles": [
                                                     { "type": "status", "status": 200 },
-                                                    { "type": "body_regex", "pattern": "PENTA\\{idor_verified_102\\}" }
+                                                    { "type": "body_regex", "pattern": "\"amount\":9900" }
                                                 ]
                                             },
                                             "evidence": { "traffic_ids": [1] },
@@ -356,8 +359,11 @@ mod tests {
         let hosts = [format!("http://{}", lab.addr)];
         store.set_kv(
             domain::AUTHZ_SETTINGS_KEY,
-            &serde_json::json!({ "config": { "roleHosts": { "user_a": hosts, "user_b": hosts } } })
-                .to_string(),
+            &serde_json::json!({ "config": {
+                "roleHosts": { "user_a": hosts, "user_b": hosts },
+                "accounts": { "user_b": { "values": ["9900"] } }
+            } })
+            .to_string(),
             1,
         )?;
         vault.set_role_credential(AuthRole::UserA, "Authorization", "Bearer demo-token-alice")?;
@@ -414,8 +420,11 @@ mod tests {
         assert_eq!(seed_traffic(&replay_store, &lab.addr.to_string())?, 2);
         replay_store.set_kv(
             domain::AUTHZ_SETTINGS_KEY,
-            &serde_json::json!({ "config": { "roleHosts": { "user_a": hosts, "user_b": hosts } } })
-                .to_string(),
+            &serde_json::json!({ "config": {
+                "roleHosts": { "user_a": hosts, "user_b": hosts },
+                "accounts": { "user_b": { "values": ["9900"] } }
+            } })
+            .to_string(),
             1,
         )?;
         let mut replay_cfg = AutonomousConfig::new("sess-idor-replay");

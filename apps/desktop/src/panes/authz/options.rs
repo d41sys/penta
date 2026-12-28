@@ -4,7 +4,9 @@
 use weft::{Cx, El, col, row};
 
 use super::identities::{problem, save_bar};
-use super::{AuthzForm, FormField, OpenMenu, VAULT_ROLE_KEYS, VAULT_ROLES, store_vault_secret};
+use super::{
+    AccountDraft, AuthzForm, FormField, OpenMenu, VAULT_ROLE_KEYS, VAULT_ROLES, store_vault_secret,
+};
 use crate::App;
 use ui::{self, FadeScroll, Kind, Size, Tokens, form, space};
 
@@ -24,6 +26,7 @@ pub(super) fn tab(app: &App, cx: &Cx, size: Size) -> El<App> {
         [
             vault_section(app, cx, size),
             super::role_hosts::section(app, cx, problem(&s.form_errors(), FormField::RoleHosts)),
+            accounts_section(app, cx),
             detection_section(app, cx),
         ],
     );
@@ -153,6 +156,112 @@ fn vault_section(app: &App, cx: &Cx, size: Size) -> El<App> {
             row().w_full().child(button),
         ],
     )
+}
+
+/// What is known of the accounts the answers belong to: the one the traffic was captured as,
+/// and each Vault role that can be replayed.
+fn accounts_section(app: &App, cx: &Cx) -> El<App> {
+    let tk = Tokens::of(cx.theme());
+    let s = &app.authz;
+    let errors = s.form_errors();
+    let original = ui::text_area(
+        "authz-original-values",
+        cx.text("authz.account.original"),
+        &s.form.original_values_text,
+    )
+    .placeholder("jane@example.test\nINV-1042")
+    .mono()
+    .on_change(|app: &mut App, _, v: String| app.authz.form.original_values_text = v)
+    .build(cx);
+    let mut cells = vec![(
+        form::Width::Full,
+        form::helped(
+            cx,
+            "authz-original-values-field",
+            cx.text("authz.account.original"),
+            cx.text("authz.account.original_help"),
+            original,
+        ),
+    )];
+    for (place, (role, shown)) in VAULT_ROLES.into_iter().zip(VAULT_ROLE_KEYS).enumerate() {
+        let draft = s.form.role_accounts.get(role);
+        let used = s.form.vault_roles.iter().any(|r| r == role)
+            || s.stored_roles.iter().any(|r| r == role);
+        // `anon` is no account.
+        if role == "anon" || (!used && draft.is_none()) {
+            continue;
+        }
+        let empty = AccountDraft::default();
+        let draft = draft.unwrap_or(&empty);
+        let name = cx.text(shown);
+        let values_label = cx.format("authz.account.values_of", &[("role", &name)]);
+        let values = ui::text_area(
+            format!("authz-role-{role}-values"),
+            values_label.clone(),
+            &draft.values_text,
+        )
+        .mono()
+        .on_change(move |app: &mut App, _, v: String| {
+            account_of(app, role).values_text = v;
+        })
+        .build(cx);
+        cells.push((
+            form::Width::Full,
+            form::helped(
+                cx,
+                &format!("authz-role-{role}-values-field"),
+                &values_label,
+                cx.text("authz.account.values_help"),
+                values,
+            ),
+        ));
+        let page_label = cx.format("authz.account.check_page_of", &[("role", &name)]);
+        let page_problem = problem(&errors, FormField::RoleCheckPage(place));
+        let page = ui::field(
+            cx,
+            &format!("authz-role-{role}-page"),
+            &page_label,
+            &draft.check_page,
+        )
+        .placeholder("https://app.example.test/account")
+        .invalid(page_problem.is_some())
+        .on_change(move |app: &mut App, _, v: String| account_of(app, role).check_page = v)
+        .build(cx)
+        .w_full();
+        let mut page = col().w_full().gap(space::XS).child(page);
+        if let Some(problem) = page_problem {
+            page = page.child(form::error(
+                cx.theme(),
+                &format!("authz-role-{role}-page-error"),
+                problem,
+            ));
+        }
+        cells.push((
+            form::Width::Full,
+            form::helped(
+                cx,
+                &format!("authz-role-{role}-page-field"),
+                &page_label,
+                cx.text("authz.account.check_page_help"),
+                page,
+            ),
+        ));
+    }
+    form::group(
+        cx,
+        "authz-accounts-section",
+        cx.text("authz.account.title"),
+        None,
+        [form::grid(cx, form_w(app, cx) - 2.0 * tk.inset, cells)],
+    )
+}
+
+fn account_of<'a>(app: &'a mut App, role: &str) -> &'a mut AccountDraft {
+    app.authz
+        .form
+        .role_accounts
+        .entry(role.to_string())
+        .or_default()
 }
 
 /// How wide the options' groups are.

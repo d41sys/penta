@@ -9,8 +9,7 @@ use regex::Regex;
 use regex_automata::{Input, meta};
 use url::{Position, Url};
 
-use super::{CompiledOracle, Observation, PocRequest, is_success};
-use crate::proof_gate::ACCESS_CONTROL;
+use super::{CompiledOracle, Observation, PocRequest};
 
 /// A stretch this long of what the attack sent is left out even when only part of a value came
 /// back.
@@ -23,9 +22,7 @@ const DECODE_PASSES: usize = 3;
 
 /// Whether `oracle` still holds on `obs`, the answer to `attack`, once every place that repeats
 /// what `attack` sent is left out of it. A text is excused only when `control` sent it in the same
-/// field and the control's answer holds it too: then the page shows it whatever is attacked. For
-/// access control the answer of a refused control is not asked: a refusal shows nothing, and such
-/// a finding is verified by the two statuses alone until it has a proof of its own.
+/// field and the control's answer holds it too: then the page shows it whatever is attacked.
 ///
 /// A pattern has to match between two places left out. `control_obs` is the control's answer. For
 /// an open redirect and a header injection, where the flaw is that sent text arrives in one
@@ -39,9 +36,7 @@ pub(super) fn holds_beyond_echo(
     obs: &Observation,
     control_obs: &Observation,
 ) -> bool {
-    let shown_by =
-        (!ACCESS_CONTROL.contains(&cwe) || is_success(control_obs.status)).then_some(control_obs);
-    let sent = Sent::new(attack, control, shown_by);
+    let sent = Sent::new(attack, control, control_obs);
     let headers: Vec<(&str, Kept)> = obs
         .headers
         .iter()
@@ -169,21 +164,16 @@ fn grams<'a>(texts: impl IntoIterator<Item = &'a Vec<u8>>) -> HashSet<[u8; PART]
 }
 
 impl Sent {
-    /// `shown_by` is the control's answer, when what the control sent is excused only if it is
-    /// there too.
-    fn new(attack: &PocRequest, control: &PocRequest, shown_by: Option<&Observation>) -> Self {
+    /// `shown_by` is the control's answer: what the control sent is excused only if it is there
+    /// too.
+    fn new(attack: &PocRequest, control: &PocRequest, shown_by: &Observation) -> Self {
         let (attack_fields, control_fields) = (folded_fields(attack), folded_fields(control));
         let (attack_whole, control_whole) =
             (places(whole_texts(attack)), places(whole_texts(control)));
-        let answer: Vec<Vec<u8>> = shown_by
-            .iter()
-            .flat_map(|seen| {
-                std::iter::once(seen.body.as_slice())
-                    .chain(seen.headers.iter().map(|(_, v)| v.as_bytes()))
-            })
+        let answer: Vec<Vec<u8>> = std::iter::once(shown_by.body.as_slice())
+            .chain(shown_by.headers.iter().map(|(_, v)| v.as_bytes()))
             .map(|text| Decoded::new(text).bytes)
             .collect();
-        let any_answer = shown_by.is_none();
         let groups = [
             (&attack_fields, &control_fields),
             (&attack_whole, &control_whole),
@@ -206,9 +196,7 @@ impl Sent {
             for (place, texts) in ours {
                 let mut new = grams(texts);
                 let same_field = grams(theirs.get(place).map_or(&[][..], Vec::as_slice));
-                new.retain(|gram| {
-                    !(same_field.contains(gram) && (any_answer || shown.contains(gram)))
-                });
+                new.retain(|gram| !(same_field.contains(gram) && shown.contains(gram)));
                 parts.extend(new);
             }
         }
@@ -235,7 +223,7 @@ impl Sent {
         }
         // Only what the control did not send is joined below.
         let differing: HashSet<Vec<u8>> = values.iter().cloned().collect();
-        if let Some(finder) = shown_by.and_then(|_| AhoCorasick::new(&also_sent).ok()) {
+        if let Ok(finder) = AhoCorasick::new(&also_sent) {
             let mut held = vec![false; also_sent.len()];
             for text in &answer {
                 for found in finder.find_overlapping_iter(text) {
@@ -249,7 +237,7 @@ impl Sent {
                     .filter(|(_, held)| !held)
                     .map(|(value, _)| value.clone()),
             );
-        } else if !any_answer {
+        } else {
             values.extend(also_sent.into_iter().cloned());
         }
         // Sorted, so that what is sent a thousand times is looked for once.
@@ -1028,14 +1016,6 @@ mod tests {
         ] {
             assert!(!holds(&attack, &control, &oracle, page), "{control:?}");
         }
-        // For access control only a refused control excuses without showing the value.
-        let elsewhere = ("/s?q=zq_root_marker", "/?q=zq_root_marker");
-        let seen = answer(200, &[], page.as_bytes());
-        for (status, excused) in [(200, false), (401, true)] {
-            let control = answer(status, &[], b"home");
-            let verified = shown("CWE-639", elsewhere, &oracle, &seen, &control);
-            assert_eq!(verified, excused, "{status}");
-        }
         // A value the control's page shows too is the page's to show.
         let both = answer(200, &[], b"zq_root_marker");
         let same = ("/s?q=zq_root_marker", "/s?q=zq_root_marker&n=1");
@@ -1089,7 +1069,7 @@ mod tests {
     fn what_is_sent_over_and_over_is_looked_for_once() {
         let mut attack = get("/");
         attack.body = Some(format!("[{}]", vec!["\"a1\""; 1_000].join(",")));
-        let sent = Sent::new(&attack, &get("/"), None);
+        let sent = Sent::new(&attack, &get("/"), &answer(200, &[], b""));
         // The value, and all of them joined.
         assert_eq!(sent.values.map(|v| v.patterns_len()), Some(2));
     }

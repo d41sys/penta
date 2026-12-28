@@ -296,6 +296,16 @@ fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
             .max_lines(3)
             .min_w(0.0),
         );
+    let page_problem = problem(&errors, FormField::IdentityCheckPage(idx));
+    let values = ui::text_area(
+        format!("authz-id-{idx}-values"),
+        cx.text("authz.account.values"),
+        &draft.values_text,
+    )
+    .placeholder("jane@example.test")
+    .mono()
+    .on_change(move |app: &mut App, _, v: String| edit_identity(app, idx, |d| d.values_text = v))
+    .build(cx);
     let cells = vec![
         (
             form::Width::Medium,
@@ -352,6 +362,42 @@ fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
                 &format!("authz-id-{idx}-headers-line"),
                 cx.text("authz.identity.other_headers"),
                 headers,
+            ),
+        ),
+        (
+            form::Width::Full,
+            form::helped(
+                cx,
+                &format!("authz-id-{idx}-values-line"),
+                cx.text("authz.account.values"),
+                cx.text("authz.account.values_help"),
+                values,
+            ),
+        ),
+        (
+            form::Width::Full,
+            form::helped(
+                cx,
+                &format!("authz-id-{idx}-page-line"),
+                cx.text("authz.account.check_page"),
+                cx.text("authz.account.check_page_help"),
+                with_problem(
+                    cx,
+                    ui::field(
+                        cx,
+                        &format!("authz-id-{idx}-page"),
+                        cx.text("authz.account.check_page"),
+                        &draft.check_page,
+                    )
+                    .placeholder("https://app.example.test/account")
+                    .invalid(page_problem.is_some())
+                    .on_change(move |app: &mut App, _, v: String| {
+                        edit_identity(app, idx, |d| d.check_page = v);
+                    })
+                    .build(cx)
+                    .w_full(),
+                    page_problem,
+                ),
             ),
         ),
     ];

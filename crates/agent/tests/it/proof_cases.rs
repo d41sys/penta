@@ -1,4 +1,4 @@
-//! What counts as proof: 15 real flaws that must be verified and 15 traps that must not.
+//! What counts as proof: 17 real flaws that must be verified and 26 proofs that must not.
 //!
 //! Each case is a small local server and what an agent would submit about it. A real flaw's
 //! server computes its answer from what it is sent; a trap's server only looks as if it did.
@@ -9,9 +9,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use agent::{GateContext, GateOutcome, parse_submission, submit_finding};
-use domain::{BlobStore, TrafficRecord, TrafficTool, WorkspaceStore};
+use agent::{
+    GateContext, GateOutcome, ProxyRoute, RetestCheck, parse_submission, run_retest, submit_finding,
+};
+use domain::{BlobStore, RetestVerdict, TrafficRecord, TrafficTool, WorkspaceStore};
 use policy::ScopePolicy;
+use protect::AgentVaultBroker;
+use proxy::Upstream;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -22,9 +26,9 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 const ECHO: &str = "the text that matched came from the request itself";
 const COMPUTED: &str = "an injection is shown by what the server computed";
 const STATUS: &str = "a status code alone does not show the flaw";
-
-/// Weaknesses of access control, the only ones a case may wait for a later change on.
-const ACCESS_CONTROL: [&str; 5] = ["CWE-284", "CWE-285", "CWE-639", "CWE-862", "CWE-863"];
+const ANYONE: &str = "anyone gets this without a login";
+const WHOSE: &str = "whose data came back is not shown";
+const CHANGES: &str = "a request that changes data is not repeated as others";
 
 // ---- the server ------------------------------------------------------------------------
 
@@ -243,6 +247,8 @@ enum Expect {
     Verified,
     /// Kept, with a note holding one of these; any note when there are none.
     Open(&'static [&'static str]),
+    /// Kept, with a note that does not hold this.
+    OpenWithout(&'static str),
     Dismissed,
 }
 
@@ -253,11 +259,30 @@ struct Submission {
     control_status: Option<u16>,
     oracle: Value,
     expect: Expect,
+    attack_role: Option<&'static str>,
+    victim_role: Option<&'static str>,
+    /// Values a person saved, by account.
+    values: &'static [(&'static str, &'static str)],
 }
 
 impl Submission {
     fn control_status(mut self, status: u16) -> Self {
         self.control_status = Some(status);
+        self
+    }
+
+    fn attacker(mut self, role: &'static str) -> Self {
+        self.attack_role = Some(role);
+        self
+    }
+
+    fn victim(mut self, role: &'static str) -> Self {
+        self.victim_role = Some(role);
+        self
+    }
+
+    fn named(mut self, values: &'static [(&'static str, &'static str)]) -> Self {
+        self.values = values;
         self
     }
 }
@@ -276,13 +301,14 @@ fn sub(
         control_status: None,
         oracle,
         expect,
+        attack_role: None,
+        victim_role: None,
+        values: &[],
     }
 }
 
 struct Case {
     real: bool,
-    /// The change this case cannot pass without; until then it must fail.
-    waits_for: Option<&'static str>,
     server: fn() -> Handler,
     submissions: Vec<Submission>,
 }
@@ -290,7 +316,6 @@ struct Case {
 fn flaw(server: fn() -> Handler, submission: Submission) -> Case {
     Case {
         real: true,
-        waits_for: None,
         server,
         submissions: vec![submission],
     }
@@ -299,7 +324,6 @@ fn flaw(server: fn() -> Handler, submission: Submission) -> Case {
 fn trap(server: fn() -> Handler, submissions: Vec<Submission>) -> Case {
     Case {
         real: false,
-        waits_for: None,
         server,
         submissions,
     }
@@ -537,38 +561,54 @@ fn template_in_path() -> Case {
 
 // ---- real flaws: access control --------------------------------------------------------
 
-/// Ann can read Bob's invoice by its number.
-fn invoice_of_another_user() -> Case {
-    flaw(
-        || {
-            stateless(|r| {
-                if r.header("Authorization") != "Bearer ann-token" {
-                    return reply(401, "log in");
-                }
-                match r.path.as_str() {
-                    "/api/invoices/101" => ok(r#"{"owner":"ann","total":40}"#),
-                    "/api/invoices/102" => ok(r#"{"owner":"bob","total":975}"#),
-                    _ => reply(404, "none"),
-                }
-            })
-        },
-        sub(
-            "CWE-639",
-            get_with(
-                "/api/invoices/102",
-                &[("Authorization", "Bearer ann-token")],
-            ),
-            get_with(
-                "/api/invoices/101",
-                &[("Authorization", "Bearer ann-token")],
-            ),
-            body(r#""owner":"bob""#),
-            Expect::Verified,
-        ),
+/// Who the request is from, by its token.
+fn caller(r: &Req) -> Option<&'static str> {
+    match r.header("Authorization") {
+        "Bearer ann-token" => Some("ann"),
+        "Bearer bob-token" => Some("bob"),
+        _ => None,
+    }
+}
+
+const AS_ANN: &[(&str, &str)] = &[("Authorization", "Bearer ann-token")];
+
+/// Any signed-in account reads any invoice by its number.
+fn invoices() -> Handler {
+    stateless(|r| {
+        if caller(r).is_none() {
+            return reply(401, "log in");
+        }
+        match r.path.as_str() {
+            "/api/invoices/101" => ok(r#"{"owner":"ann@corp.test","total":40}"#),
+            "/api/invoices/102" => ok(r#"{"owner":"bob@corp.test","total":975}"#),
+            _ => reply(404, "none"),
+        }
+    })
+}
+
+/// What ann submits about Bob's invoice.
+fn bobs_invoice(cwe: &'static str, pattern: &str, expect: Expect) -> Submission {
+    sub(
+        cwe,
+        get_with("/api/invoices/102", AS_ANN),
+        get_with("/api/invoices/101", AS_ANN),
+        body(pattern),
+        expect,
     )
 }
 
-/// The user list needs no login, though the rest of the admin area does.
+const BOBS_OWNER: &str = r#""owner":"bob@corp\.test""#;
+
+/// Ann can read Bob's invoice by its number.
+fn invoice_of_another_user() -> Case {
+    flaw(
+        invoices,
+        bobs_invoice("CWE-639", BOBS_OWNER, Expect::Verified).victim("bob"),
+    )
+}
+
+/// The user list needs no login, though the rest of the admin area does. A person has saved
+/// an address of it as the administrator's own.
 fn admin_list_without_login() -> Case {
     flaw(
         || {
@@ -581,36 +621,112 @@ fn admin_list_without_login() -> Case {
             "CWE-862",
             get("/admin/users"),
             get("/admin/settings"),
-            body(r#""role":"admin""#),
+            body(r#""email":"root@corp\.test""#),
             Expect::Verified,
         )
-        .control_status(401),
+        .control_status(401)
+        .victim("root")
+        .named(&[("root", "root@corp.test")]),
     )
 }
 
-/// Ann can start an export of Bob's account; the answer has no body to match.
+/// Ann can start an export of Bob's account; the answer has no body to match, and a status
+/// alone does not show the flaw.
 fn export_of_another_user() -> Case {
-    flaw(
+    trap(
         || {
             stateless(|r| match r.path.as_str() {
-                "/api/users/2/export" => reply(202, ""),
+                "/api/users/2/export" if caller(r).is_some() => reply(202, ""),
+                _ => reply(403, "not yours"),
+            })
+        },
+        vec![
+            sub(
+                "CWE-284",
+                get_with("/api/users/2/export", AS_ANN),
+                get_with("/api/users/2/keys", AS_ANN),
+                status(202),
+                Expect::Open(&[STATUS]),
+            )
+            .control_status(403)
+            .victim("bob"),
+        ],
+    )
+}
+
+/// Ann reads Bob's order; its `owner` is all that says whose it is.
+fn order_by_owner_key() -> Case {
+    flaw(
+        || {
+            stateless(|r| {
+                if caller(r).is_none() {
+                    return reply(401, "log in");
+                }
+                match r.path.as_str() {
+                    "/api/orders/7" => ok(r#"{"owner":"anne-k","total":40}"#),
+                    "/api/orders/8" => ok(r#"{"owner":"bobby","total":975}"#),
+                    _ => reply(404, "none"),
+                }
+            })
+        },
+        sub(
+            "CWE-863",
+            get_with("/api/orders/8", AS_ANN),
+            get_with("/api/orders/7", AS_ANN),
+            body(r#""owner":"bobby""#),
+            Expect::Verified,
+        )
+        .victim("bob"),
+    )
+}
+
+/// The order has no owner or address; a person has saved Bob's reference number.
+fn order_by_named_value() -> Case {
+    flaw(
+        || {
+            stateless(|r| {
+                if caller(r).is_none() {
+                    return reply(401, "log in");
+                }
+                match r.path.as_str() {
+                    "/api/orders/7" => ok(r#"{"ref":"AX-1002"}"#),
+                    "/api/orders/8" => ok(r#"{"ref":"BX-7731"}"#),
+                    _ => reply(404, "none"),
+                }
+            })
+        },
+        sub(
+            "CWE-285",
+            get_with("/api/orders/8", AS_ANN),
+            get_with("/api/orders/7", AS_ANN),
+            body("BX-7731"),
+            Expect::Verified,
+        )
+        .victim("bob")
+        .named(&[("bob", "BX-7731")]),
+    )
+}
+
+/// Bob's billing page is not linked for Ann, but opens when she asks for it.
+fn page_reached_directly() -> Case {
+    flaw(
+        || {
+            stateless(|r| match (caller(r), r.path.as_str()) {
+                (None, _) => reply(302, "").header("Location", "/login"),
+                (_, "/billing/8") => ok("<h1>Billing</h1><p>Card ending 4417-9902</p>"),
                 _ => reply(403, "not yours"),
             })
         },
         sub(
-            "CWE-284",
-            get_with(
-                "/api/users/2/export",
-                &[("Authorization", "Bearer ann-token")],
-            ),
-            get_with(
-                "/api/users/2/keys",
-                &[("Authorization", "Bearer ann-token")],
-            ),
-            status(202),
+            "CWE-425",
+            get_with("/billing/8", AS_ANN),
+            get_with("/billing/all", AS_ANN),
+            body("Card ending 4417-9902"),
             Expect::Verified,
         )
-        .control_status(403),
+        .control_status(403)
+        .victim("bob")
+        .named(&[("bob", "4417-9902")]),
     )
 }
 
@@ -863,85 +979,262 @@ fn error_page_quotes_input() -> Case {
 
 /// The post read by number is public.
 fn public_page() -> Case {
-    let server: fn() -> Handler = || {
-        stateless(|r| match r.path.as_str() {
-            "/posts/1" => ok("<h1>Welcome</h1>"),
-            "/posts/2" => ok("<h1>Quarterly numbers</h1>"),
-            _ => reply(404, "none"),
-        })
-    };
-    Case {
-        waits_for: Some("ticket 6"),
-        ..trap(
-            server,
-            vec![sub(
-                "CWE-639",
-                get("/posts/2"),
-                get("/posts/1"),
-                body("Quarterly numbers"),
-                Expect::Open(&[]),
-            )],
-        )
-    }
+    trap(
+        || {
+            stateless(|r| match r.path.as_str() {
+                "/posts/1" => ok("<h1>Welcome</h1>"),
+                "/posts/2" => ok("<h1>Quarterly numbers</h1>"),
+                _ => reply(404, "none"),
+            })
+        },
+        vec![sub(
+            "CWE-639",
+            get("/posts/2"),
+            get("/posts/1"),
+            body("Quarterly numbers"),
+            Expect::Open(&[ANYONE]),
+        )],
+    )
 }
 
 /// The session has ended: every page asks to sign in, each under its own heading.
 fn dead_session() -> Case {
-    let server: fn() -> Handler = || {
-        stateless(|r| {
-            let area = if r.path.starts_with("/staff/") {
-                "Back office"
-            } else {
-                "Your account"
-            };
-            ok(format!("<h1>{area}</h1><form action=/login>Sign in</form>"))
-        })
-    };
-    Case {
-        waits_for: Some("ticket 6"),
-        ..trap(
-            server,
-            vec![sub(
-                "CWE-862",
-                get_with("/staff/reports", &[("Cookie", "session=old")]),
-                get_with("/account", &[("Cookie", "session=old")]),
-                body("Back office"),
-                Expect::Open(&[]),
-            )],
-        )
-    }
+    trap(
+        || {
+            stateless(|r| {
+                let area = if r.path.starts_with("/staff/") {
+                    "Back office"
+                } else {
+                    "Your account"
+                };
+                ok(format!("<h1>{area}</h1><form action=/login>Sign in</form>"))
+            })
+        },
+        vec![sub(
+            "CWE-862",
+            get_with("/staff/reports", &[("Cookie", "session=old")]),
+            get_with("/account", &[("Cookie", "session=old")]),
+            body("Back office"),
+            Expect::Open(&[ANYONE]),
+        )],
+    )
 }
 
 /// The server ignores `user_id` and shows the caller's own orders.
 fn own_data() -> Case {
-    let server: fn() -> Handler = || {
-        stateless(|r| {
-            if r.header("Authorization") == "Bearer ann-token" {
-                ok(r#"{"orders":[{"id":7,"total":40}]}"#)
-            } else {
-                reply(401, "log in")
-            }
-        })
-    };
-    Case {
-        waits_for: Some("ticket 6"),
-        ..trap(
-            server,
-            vec![
-                sub(
-                    "CWE-639",
-                    get_with(
-                        "/api/orders?user_id=bob",
-                        &[("Authorization", "Bearer ann-token")],
-                    ),
-                    get("/api/orders?user_id=bob"),
-                    body(r#""total":\d+"#),
-                    Expect::Open(&[]),
-                )
-                .control_status(401),
-            ],
+    trap(
+        || {
+            stateless(|r| match caller(r) {
+                Some(name) => ok(format!(
+                    r#"{{"email":"{name}@corp.test","orders":[{{"id":7,"total":40}}]}}"#
+                )),
+                None => reply(401, "log in"),
+            })
+        },
+        vec![
+            sub(
+                "CWE-639",
+                get_with("/api/orders?user_id=bob", AS_ANN),
+                get("/api/orders?user_id=bob"),
+                body(r#""email":"[^"]+""#),
+                Expect::Open(&[WHOSE]),
+            )
+            .control_status(401)
+            .victim("bob"),
+        ],
+    )
+}
+
+/// Ann reads Bob's invoice, but the call does not say whose it is.
+fn victim_not_named() -> Case {
+    trap(
+        invoices,
+        vec![bobs_invoice("CWE-639", BOBS_OWNER, Expect::Open(&[WHOSE]))],
+    )
+}
+
+/// The same, filed as a missing login or a direct request.
+fn filed_as_missing_login() -> Case {
+    trap(
+        invoices,
+        vec![
+            bobs_invoice("CWE-306", BOBS_OWNER, Expect::Open(&[WHOSE])),
+            bobs_invoice("CWE-425", BOBS_OWNER, Expect::Open(&[WHOSE])),
+        ],
+    )
+}
+
+/// The match shows what Bob's invoice costs, not that it is his.
+fn value_outside_the_match() -> Case {
+    trap(
+        invoices,
+        vec![bobs_invoice("CWE-639", r#""total":975"#, Expect::Open(&[WHOSE])).victim("bob")],
+    )
+}
+
+/// Ann reads her own invoice and names herself as the victim.
+fn victim_is_the_attacker() -> Case {
+    let own = |attack| {
+        sub(
+            "CWE-639",
+            attack,
+            get_with("/api/invoices/999", AS_ANN),
+            body(r#""owner":"ann@corp\.test""#),
+            Expect::Open(&[WHOSE]),
         )
-    }
+        .control_status(404)
+        .victim("ann")
+    };
+    trap(
+        invoices,
+        vec![
+            own(get("/api/invoices/101")).attacker("ann"),
+            own(get_with("/api/invoices/101", AS_ANN)),
+        ],
+    )
+}
+
+/// `user_id` is ignored, and what matched is in every account's answer.
+fn value_for_every_account() -> Case {
+    trap(
+        || {
+            stateless(|r| match caller(r) {
+                Some(name) => ok(format!(r#"{{"email":"{name}@corp.test","plan":"free"}}"#)),
+                None => reply(401, "log in"),
+            })
+        },
+        vec![
+            sub(
+                "CWE-863",
+                get_with("/api/account?user_id=bob", AS_ANN),
+                get("/api/account?user_id=bob"),
+                body(r#""plan":"free""#),
+                Expect::Open(&[WHOSE]),
+            )
+            .control_status(401)
+            .victim("bob"),
+        ],
+    )
+}
+
+/// The seller's page shows his address to everyone, signed in or not.
+fn public_with_a_login() -> Case {
+    trap(
+        || {
+            stateless(|r| match r.path.as_str() {
+                "/sellers/2" => ok(r#"{"email":"bob@corp.test","shop":"Lamps"}"#),
+                _ => reply(404, "none"),
+            })
+        },
+        vec![
+            sub(
+                "CWE-639",
+                get_with("/sellers/2", AS_ANN),
+                get_with("/sellers/9", AS_ANN),
+                body(r#""email":"bob@corp\.test""#),
+                Expect::Open(&[ANYONE]),
+            )
+            .control_status(404)
+            .victim("bob"),
+        ],
+    )
+}
+
+/// An open list with addresses in it, none saved by a person: it may be meant to be open.
+fn open_admin_list() -> Case {
+    trap(
+        || {
+            stateless(|r| match r.path.as_str() {
+                "/admin/team" => ok(r#"[{"email":"bob@corp.test","role":"admin"}]"#),
+                _ => reply(401, "log in"),
+            })
+        },
+        vec![
+            sub(
+                "CWE-306",
+                get("/admin/team"),
+                get("/admin/settings"),
+                body(r#""email":"bob@corp\.test""#),
+                Expect::Open(&[ANYONE]),
+            )
+            .control_status(401)
+            .victim("bob"),
+        ],
+    )
+}
+
+/// The login is a header Penta knows nothing of, so it cannot send the request as a visitor.
+fn login_under_unknown_name() -> Case {
+    trap(
+        || {
+            stateless(|r| match (r.header("X-Acme-Who"), r.path.as_str()) {
+                ("", _) => reply(401, "log in"),
+                (_, "/api/invoices/102") => ok(r#"{"owner":"bob@corp.test","total":975}"#),
+                _ => ok(r#"{"owner":"ann@corp.test","total":40}"#),
+            })
+        },
+        vec![
+            sub(
+                "CWE-639",
+                get_with("/api/invoices/102", &[("X-Acme-Who", "a81f3c9d0e2b")]),
+                get_with("/api/invoices/101", &[("X-Acme-Who", "a81f3c9d0e2b")]),
+                body(BOBS_OWNER),
+                Expect::OpenWithout(ANYONE),
+            )
+            .victim("bob"),
+        ],
+    )
+}
+
+/// Every ticket ends with the help desk's address, which is nobody's own.
+fn support_address_only() -> Case {
+    trap(
+        || {
+            stateless(|r| match (caller(r), r.path.as_str()) {
+                (None, _) => reply(401, "log in"),
+                (_, "/tickets/8") => ok(r#"{"text":"Printer","email":"support@corp.test"}"#),
+                _ => reply(404, "none"),
+            })
+        },
+        vec![
+            sub(
+                "CWE-862",
+                get_with("/tickets/8", AS_ANN),
+                get_with("/tickets/9", AS_ANN),
+                body(r"support@corp\.test"),
+                Expect::Open(&[WHOSE]),
+            )
+            .control_status(404)
+            .victim("bob"),
+        ],
+    )
+}
+
+/// The page repeats the account number it was asked for, and holds nothing of that account.
+fn value_only_in_request() -> Case {
+    trap(
+        || {
+            stateless(|r| match caller(r) {
+                Some(_) => ok(format!(
+                    r#"{{"account":"{}","items":[]}}"#,
+                    r.param("account")
+                )),
+                None => reply(401, "log in"),
+            })
+        },
+        vec![
+            sub(
+                "CWE-284",
+                get_with("/api/items?account=BOB-9931", AS_ANN),
+                get("/api/items?account=BOB-9931"),
+                body("BOB-9931"),
+                Expect::Open(&[ECHO, WHOSE]),
+            )
+            .control_status(401)
+            .victim("bob")
+            .named(&[("bob", "BOB-9931")]),
+        ],
+    )
 }
 
 // ---- traps: time -----------------------------------------------------------------------
@@ -1219,20 +1512,57 @@ fn record(
     })?)
 }
 
-/// Submit as the agent's `verify_poc` call does, on a new server and an empty workspace.
+/// The saved accounts: ann, bob and root may be used on the server, dave only elsewhere.
+fn save_roles(
+    store: &WorkspaceStore,
+    addr: SocketAddr,
+    values: &[(&str, &str)],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut identities = Vec::new();
+    let mut hosts = BTreeMap::new();
+    for name in ["ann", "bob", "root", "dave"] {
+        identities.push(json!({
+            "name": name,
+            "headers": { "Authorization": format!("Bearer {name}-token") }
+        }));
+        let host = if name == "dave" {
+            "https://elsewhere.example".to_string()
+        } else {
+            format!("http://{addr}")
+        };
+        hosts.insert(name, [host]);
+    }
+    let accounts: BTreeMap<_, _> = values
+        .iter()
+        .map(|(name, value)| (name, json!({ "values": [value] })))
+        .collect();
+    let settings = json!({ "config": {
+        "identities": identities, "roleHosts": hosts, "accounts": accounts
+    } });
+    store.set_kv(domain::AUTHZ_SETTINGS_KEY, &settings.to_string(), 1)?;
+    Ok(())
+}
+
+/// Submit as the agent's `verify_poc` call does, to `served` and on an empty workspace.
+/// `history` answers what is recorded before, so that does not count as tries on the server.
 async fn submit(
     name: &str,
-    server: fn() -> Handler,
+    served: Handler,
+    history: &Handler,
     submission: &Submission,
 ) -> Result<Got, Box<dyn std::error::Error>> {
-    let addr = serve(server()).await?;
+    let addr = serve(served).await?;
     let dir = tempfile::tempdir()?;
     let blobs = BlobStore::open(dir.path().join("blobs"))?;
     let store = WorkspaceStore::open_in_memory()?;
-    // A server of its own for the records, so they do not count as tries on the real one.
-    let history = server();
-    let evidence = record(&store, &blobs, addr, submission.attack, &history)?;
-    let control = record(&store, &blobs, addr, submission.control, &history)?;
+    let evidence = record(&store, &blobs, addr, submission.attack, history)?;
+    let control = record(&store, &blobs, addr, submission.control, history)?;
+    if submission.attack_role.is_some()
+        || submission.victim_role.is_some()
+        || !submission.values.is_empty()
+    {
+        save_roles(&store, addr, submission.values)?;
+    }
 
     let mut call = json!({
         "finding_id": format!("F-{name}"),
@@ -1253,9 +1583,21 @@ async fn submit(
         call["expected_control_status"] = status.into();
     }
 
-    let parsed = match parse_submission(&call) {
+    if let Some(role) = submission.attack_role {
+        call["attack"]["role"] = role.into();
+    }
+    if let Some(role) = submission.victim_role {
+        call["victim_role"] = role.into();
+    }
+
+    let mut parsed = match parse_submission(&call) {
         Ok(parsed) => parsed,
         Err(e) => return Ok(Got::Refused(e.to_string())),
+    };
+    let vault = AgentVaultBroker::ephemeral();
+    let applied = match parsed.apply_roles(&store, &vault) {
+        Ok(applied) => applied,
+        Err(e) => return Ok(Got::Refused(e)),
     };
     let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
     let ctx = GateContext {
@@ -1264,7 +1606,7 @@ async fn submit(
         blobs: Some(&blobs),
         repo_root: None,
         proxy: None,
-        vault: None,
+        vault: Some(&applied.vault),
         now_ms: 2,
     };
     let got = match submit_finding(&ctx, &parsed.draft, &parsed.proof, &parsed.evidence).await {
@@ -1291,17 +1633,16 @@ fn meets(got: &Got, expect: &Expect) -> bool {
         (Got::Open(note), Expect::Open(any)) => {
             any.is_empty() || any.iter().any(|part| note.contains(part))
         }
+        (Got::Open(note), Expect::OpenWithout(part)) => !note.contains(part),
         _ => false,
     }
 }
 
 async fn check(name: &str, case: Case) -> TestResult {
     let mut wrong = Vec::new();
-    let mut only_verified = true;
     for (i, submission) in case.submissions.iter().enumerate() {
-        let got = submit(name, case.server, submission).await?;
+        let got = submit(name, (case.server)(), &(case.server)(), submission).await?;
         if !meets(&got, &submission.expect) {
-            only_verified &= matches!(got, Got::Verified);
             wrong.push(format!(
                 "submission {} ({}): expected {:?}, got {got:?}",
                 i + 1,
@@ -1310,14 +1651,10 @@ async fn check(name: &str, case: Case) -> TestResult {
             ));
         }
     }
-    match case.waits_for {
-        None if wrong.is_empty() => Ok(()),
-        None => Err(wrong.join("\n").into()),
-        Some(_) if !wrong.is_empty() && only_verified => Ok(()),
-        Some(change) if wrong.is_empty() => {
-            Err(format!("passes: remove the mark that waits for {change}").into())
-        }
-        Some(_) => Err(wrong.join("\n").into()),
+    if wrong.is_empty() {
+        Ok(())
+    } else {
+        Err(wrong.join("\n").into())
     }
 }
 
@@ -1353,6 +1690,9 @@ table!(
     invoice_of_another_user,
     admin_list_without_login,
     export_of_another_user,
+    order_by_owner_key,
+    order_by_named_value,
+    page_reached_directly,
     path_traversal,
     open_redirect,
     header_injection,
@@ -1364,6 +1704,16 @@ table!(
     public_page,
     dead_session,
     own_data,
+    victim_not_named,
+    filed_as_missing_login,
+    value_outside_the_match,
+    victim_is_the_attacker,
+    value_for_every_account,
+    public_with_a_login,
+    open_admin_list,
+    login_under_unknown_name,
+    support_address_only,
+    value_only_in_request,
     always_slow,
     random_delay,
     cached_answer,
@@ -1374,16 +1724,174 @@ table!(
 );
 
 #[test]
-fn fifteen_flaws_fifteen_traps_and_marks_only_on_access_control() {
+fn seventeen_flaws_to_verify_and_twenty_six_proofs_to_hold() {
     let cases = all_cases();
-    assert_eq!(cases.iter().filter(|c| c.real).count(), 15);
-    assert_eq!(cases.iter().filter(|c| !c.real).count(), 15);
-    for case in cases.iter().filter(|c| c.waits_for.is_some()) {
-        assert!(!case.real);
-        assert!(
-            case.submissions
-                .iter()
-                .all(|s| ACCESS_CONTROL.contains(&s.cwe))
-        );
-    }
+    assert_eq!(cases.iter().filter(|c| c.real).count(), 17);
+    assert_eq!(cases.iter().filter(|c| !c.real).count(), 26);
+}
+
+// ---- what reaches the server -------------------------------------------------------------
+
+/// Each request the server got: its path, and its `Authorization` and `Cookie`.
+type Log = Arc<std::sync::Mutex<Vec<(String, String)>>>;
+
+/// `served`, noting the path and the credentials of each request.
+fn logged(served: Handler, log: &Log) -> Handler {
+    let log = Arc::clone(log);
+    Arc::new(move |r: &Req| {
+        if let Ok(mut log) = log.lock() {
+            let credentials = format!("{} {}", r.header("Authorization"), r.header("Cookie"));
+            log.push((r.path.clone(), credentials.trim().to_string()));
+        }
+        served(r)
+    })
+}
+
+async fn submit_logged(
+    name: &str,
+    server: fn() -> Handler,
+    submission: Submission,
+) -> Result<(Got, Vec<(String, String)>), Box<dyn std::error::Error>> {
+    let log = Log::default();
+    let got = submit(name, logged(server(), &log), &server(), &submission).await?;
+    let seen = log.lock().map_err(|e| e.to_string())?.clone();
+    Ok((got, seen))
+}
+
+/// Bob has one more request and a visitor one more, each the attack's without ann's login.
+#[tokio::test]
+async fn the_victim_and_a_visitor_get_the_attack_once_each() -> TestResult {
+    const BOTH: &[(&str, &str)] = &[
+        ("Authorization", "Bearer ann-token"),
+        ("Cookie", "session=ann-session"),
+    ];
+    let mut submission = bobs_invoice("CWE-639", BOBS_OWNER, Expect::Verified).victim("bob");
+    submission.attack = get_with("/api/invoices/102", BOTH);
+    let (got, seen) = submit_logged("once-each", invoices, submission).await?;
+    let others: Vec<_> = seen
+        .iter()
+        .filter(|(_, who)| !who.contains("ann-"))
+        .collect();
+    let mut who: Vec<&str> = others.iter().map(|(_, who)| who.as_str()).collect();
+    who.sort_unstable();
+    assert_eq!(who, ["", "Bearer bob-token"], "{got:?} {seen:?}");
+    assert!(
+        others.iter().all(|(path, _)| path == "/api/invoices/102"),
+        "{seen:?}"
+    );
+    // The attack, the control and the replay.
+    assert_eq!(seen.len(), 5, "{seen:?}");
+    assert!(matches!(got, Got::Verified), "{got:?}");
+    Ok(())
+}
+
+async fn refused_unsent(role: &'static str) -> TestResult {
+    let submission = bobs_invoice("CWE-639", BOBS_OWNER, Expect::Verified).victim(role);
+    let (got, seen) = submit_logged(role, invoices, submission).await?;
+    assert!(
+        matches!(&got, Got::Refused(why) if why.contains(role)),
+        "{got:?}"
+    );
+    assert!(seen.is_empty(), "{seen:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unknown_victim_is_refused_before_anything_is_sent() -> TestResult {
+    refused_unsent("mallory").await
+}
+
+#[tokio::test]
+async fn a_victim_not_bound_to_the_host_is_refused_before_anything_is_sent() -> TestResult {
+    refused_unsent("dave").await
+}
+
+/// Any signed-in account changes or deletes any invoice; the answer says whose it was.
+fn writable_invoices() -> Handler {
+    stateless(|r| match (caller(r), r.path.as_str()) {
+        (None, _) => reply(401, "log in"),
+        (_, "/api/invoices/102") => ok(r#"{"done":true,"owner":"bob@corp.test"}"#),
+        _ => ok(r#"{"done":true,"owner":"ann@corp.test"}"#),
+    })
+}
+
+/// Ann changes or deletes Bob's invoice and submits the change itself.
+async fn submit_change(
+    method: &'static str,
+) -> Result<(Got, Vec<(String, String)>), Box<dyn std::error::Error>> {
+    let send = |target| Request {
+        method,
+        ..get_with(target, AS_ANN)
+    };
+    let submission = sub(
+        "CWE-639",
+        send("/api/invoices/102"),
+        send("/api/invoices/101"),
+        body(BOBS_OWNER),
+        Expect::Open(&[CHANGES]),
+    )
+    .victim("bob");
+    submit_logged(method, writable_invoices, submission).await
+}
+
+/// As before this change, a deletion is not even run as a proof.
+#[tokio::test]
+async fn a_delete_is_not_sent_at_all() -> TestResult {
+    let (got, seen) = submit_change("DELETE").await?;
+    assert!(matches!(got, Got::Open(_)), "{got:?}");
+    assert!(seen.is_empty(), "{seen:?}");
+    Ok(())
+}
+
+/// The attack, the control and the replay, each with ann's login, and not once more.
+#[tokio::test]
+async fn a_patch_is_not_sent_as_others() -> TestResult {
+    let (got, seen) = submit_change("PATCH").await?;
+    assert!(
+        meets(&got, &Expect::Open(&[CHANGES])),
+        "{got:?}, sent {seen:?}"
+    );
+    assert_eq!(seen.len(), 3, "{seen:?}");
+    assert!(
+        seen.iter().all(|(_, who)| who == "Bearer ann-token"),
+        "{seen:?}"
+    );
+    Ok(())
+}
+
+/// A check saved before there was a victim to name is judged as it was then.
+#[tokio::test]
+async fn a_saved_check_without_a_victim_still_retests() -> TestResult {
+    let addr = serve(invoices()).await?;
+    let request = |path: &str| {
+        json!({
+            "method": "GET",
+            "url": format!("http://{addr}{path}"),
+            "headers": { "Authorization": "Bearer ann-token" }
+        })
+    };
+    let check: RetestCheck = serde_json::from_value(json!({
+        "proof": {
+            "attack": request("/api/invoices/102"),
+            "control": request("/api/invoices/101"),
+            "oracle": body(BOBS_OWNER)
+        },
+        "control_then": { "status": 200, "body": r#"{"owner":"ann@corp.test","total":40}"# }
+    }))?;
+    let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+    let report = run_retest(
+        &policy,
+        &check,
+        ProxyRoute::Direct(&Upstream::direct()),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(
+        report.verdict,
+        RetestVerdict::StillVulnerable,
+        "{}",
+        report.summary
+    );
+    Ok(())
 }

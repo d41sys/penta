@@ -206,6 +206,14 @@ pub fn normalize_url_path(raw_path: &str) -> Result<CanonicalPath, PathNormaliza
     canonicalize_path_slice(path_part, false)
 }
 
+/// Whether every server takes `path` for the path it is written as: no segment of it climbs or
+/// stands still once decoded, and it decodes cleanly.
+pub(crate) fn reads_one_way(path: &str) -> bool {
+    normalize_url_path(path).is_ok()
+        && decode_path(path, false)
+            .is_ok_and(|decoded| !decoded.split(['/', '\\']).any(|s| s == "." || s == ".."))
+}
+
 fn normalize_path_rule(raw_rule: &str) -> Result<CanonicalPath, PathNormalizationError> {
     if raw_rule.len() > MAX_SCOPE_PATH_BYTES {
         return Err(PathNormalizationError::TooLong {
