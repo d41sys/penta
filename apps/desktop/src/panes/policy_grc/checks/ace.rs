@@ -33,7 +33,7 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
         .on_choose(|s, idx| s.policy_grc.checks.ace_method_idx = idx)
         .build(cx);
     // The part's inset, then the group's, on both sides.
-    let cell_w = (st.splits.input_w(width).min(ui::form::COLUMN_W) - 4.0 * tk.inset).max(96.0);
+    let cell_w = ui::form::group_w(cx.theme(), st.splits.input_w(width));
     let cells = vec![
         (
             ui::form::Width::Short,

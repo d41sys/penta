@@ -318,7 +318,7 @@ fn files_form(app: &App, cx: &Cx) -> El<App> {
     })
     .on_submit(|s: &mut App, _| link_file(s))
     .build(cx);
-    let width = app.pane_width(cx, PANE).min(form::COLUMN_W) - 4.0 * tk.inset;
+    let width = form::group_w(cx.theme(), app.pane_width(cx, PANE));
     let cell = form::field(
         cx,
         "policy-grc-file-path-field",

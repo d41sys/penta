@@ -1142,12 +1142,6 @@ fn with_draft(app: &mut App, change: impl FnOnce(&mut Draft)) {
     }
 }
 
-/// The width inside a group of the form, for a detail `width` wide.
-pub(super) fn form_w(cx: &Cx, width: f32) -> f32 {
-    let tk = Tokens::of(cx.theme());
-    (width - 2.0 * tk.inset).min(ui::form::COLUMN_W) - 2.0 * tk.inset
-}
-
 /// A field of the grid: `label` (and `help` behind an icon when there is any) over `control`,
 /// what is wrong with it in red under it.
 pub(super) fn labelled(
@@ -1341,7 +1335,7 @@ pub fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
             Some(add),
         );
     };
-    let inner = form_w(cx, width);
+    let inner = ui::form::group_w(cx.theme(), width);
     let fault = s
         .editor_error
         .as_deref()

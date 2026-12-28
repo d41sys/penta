@@ -10,7 +10,7 @@ use super::{OpenMenu, Panel};
 use crate::App;
 use crate::host::now_ms;
 use domain::ReportFormat;
-use ui::{self, Tokens, space, text as role};
+use ui::{self, Tokens, text as role};
 
 fn generate_export(app: &mut App, format: ExportFormat) {
     let Some(host) = app.host.clone() else {
@@ -213,7 +213,7 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
     .on_change(|app: &mut App, _, v| app.findings.export_filename = v)
     .build(cx)
     .w_full();
-    let inner = (width.min(ui::form::COLUMN_W) - 2.0 * tk.inset - 2.0 * space::LG).max(0.0);
+    let inner = ui::form::group_w(cx.theme(), width);
     let grid = ui::form::grid(
         cx,
         inner,

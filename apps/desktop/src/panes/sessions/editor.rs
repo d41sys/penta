@@ -66,7 +66,7 @@ pub(super) fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
         );
     };
 
-    let form_w = (width - 2.0 * tk.inset).min(form::COLUMN_W) - 2.0 * tk.inset;
+    let form_w = form::group_w(cx.theme(), width);
     let page = col()
         .key("sessions-editor-page")
         .w_full()
