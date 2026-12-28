@@ -710,15 +710,25 @@ fn always_allow_on_an_acp_card_answers_the_same_command_and_no_other() {
 
 /// The chat open on a fake ACP agent that asks for `tool_call` when it is sent a message.
 fn acp_asking(name: &str, tool_call: &Value) -> (Runtime<App>, PathBuf, PathBuf) {
+    let options = serde_json::json!([
+        { "optionId": "yes", "name": "Allow once", "kind": "allow_once" },
+        { "optionId": "no", "name": "Reject", "kind": "reject_once" },
+    ]);
+    acp_offering(name, tool_call, &options)
+}
+
+/// As [`acp_asking`], with the answers the agent offers.
+fn acp_offering(
+    name: &str,
+    tool_call: &Value,
+    options: &Value,
+) -> (Runtime<App>, PathBuf, PathBuf) {
     let (addr, _seen) = provider();
     let (folder, log) = acp_workspace(name, addr);
     let script = log.with_extension("sh");
     let asks = serde_json::json!({
         "jsonrpc": "2.0", "id": 901, "method": "session/request_permission",
-        "params": { "sessionId": "s1", "toolCall": tool_call, "options": [
-            { "optionId": "yes", "name": "Allow once", "kind": "allow_once" },
-            { "optionId": "no", "name": "Reject", "kind": "reject_once" },
-        ] },
+        "params": { "sessionId": "s1", "toolCall": tool_call, "options": options },
     });
     let source = std::fs::read_to_string(&script).unwrap().replace(
         "*'\"method\":\"session/prompt\"'*)\n",
@@ -732,6 +742,72 @@ fn acp_asking(name: &str, tool_call: &Value) -> (Runtime<App>, PathBuf, PathBuf)
         "press agent-model\ntick 100\npress agent-model:menu:3\ntick 100",
     );
     (rt, shots, log)
+}
+
+/// The answers on an ACP card from left to right by their words, and what the agent is told
+/// when `press` is pressed.
+fn acp_card(name: &str, options: &Value, press: &str) -> (Vec<String>, Value) {
+    let call = serde_json::json!({
+        "toolCallId": "c1", "title": "git status", "kind": "execute",
+        "rawInput": { "command": "git status" },
+    });
+    let (mut rt, shots, log) = acp_offering(name, &call, options);
+    send(&mut rt, &shots, "status");
+    until(&mut rt, "the approval card", |a| {
+        !a.agent.acp.permissions.is_empty()
+    });
+    step(&mut rt, &shots, "tick 100\nsettle");
+    let shown = rt.state().agent.acp.permissions[0].options.clone();
+    let mut buttons: Vec<(String, String)> = shown
+        .iter()
+        .enumerate()
+        .map(|(i, o)| (format!("agent-acp-perm-opt-{i}"), o.name.clone()))
+        .collect();
+    buttons.push(("agent-acp-perm-cancel".into(), "Deny".into()));
+    buttons.push(("agent-acp-perm-always".into(), "Always allow".into()));
+    let mut placed: Vec<(f32, f32, String, String)> = buttons
+        .into_iter()
+        .filter_map(|(key, words)| rt.rect_of(&key).map(|r| (r.y, r.x, key, words)))
+        .collect();
+    placed.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    let key = &placed.iter().find(|b| b.3 == press).unwrap().2;
+    step(&mut rt, &shots, &format!("press {key}\ntick 100"));
+    let told = || {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .find(|l| l["id"] == 901 && l.get("result").is_some())
+    };
+    until(&mut rt, "the answer", |_| told().is_some());
+    let words = placed.into_iter().map(|b| b.3).collect();
+    (words, told().unwrap()["result"]["outcome"].clone())
+}
+
+#[test]
+fn an_acp_card_offers_one_plain_no_first_and_yes_last() {
+    let options = serde_json::json!([
+        { "optionId": "never", "name": "Never", "kind": "reject_always" },
+        { "optionId": "yes", "name": "Allow once", "kind": "allow_once" },
+        { "optionId": "no", "name": "Reject", "kind": "reject_once" },
+    ]);
+    // The agent's own "no" stands for Deny: there is no second one beside it.
+    let order = ["Reject", "Never", "Always allow", "Allow once"];
+    let (words, told) = acp_card("acp-order-no", &options, "Reject");
+    assert_eq!(words, order);
+    assert_eq!(told["optionId"], "no", "{told}");
+    let (words, told) = acp_card("acp-order-yes", &options, "Allow once");
+    assert_eq!(words, order);
+    assert_eq!(told["optionId"], "yes", "{told}");
+
+    // An agent that offers no plain "no" still gets one: Penta's.
+    let options = serde_json::json!([
+        { "optionId": "never", "name": "Never", "kind": "reject_always" },
+        { "optionId": "yes", "name": "Allow once", "kind": "allow_once" },
+    ]);
+    let (words, told) = acp_card("acp-order-deny", &options, "Deny");
+    assert_eq!(words, ["Deny", "Never", "Always allow", "Allow once"]);
+    assert_eq!(told["outcome"], "cancelled", "{told}");
 }
 
 #[test]
