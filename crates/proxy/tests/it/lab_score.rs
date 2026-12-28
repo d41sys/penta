@@ -799,8 +799,8 @@ impl Lab<'_> {
                             what: format!("bypassed as {}", variant.identity),
                         });
                     }
-                    AuthzVerdict::Enforced => {}
-                    AuthzVerdict::Uncertain | AuthzVerdict::Expired => {
+                    AuthzVerdict::Enforced | AuthzVerdict::Public => {}
+                    AuthzVerdict::Uncertain | AuthzVerdict::Expired | AuthzVerdict::NoAnswer => {
                         let verdict = format!("{:?}", variant.verdict).to_lowercase();
                         run.untested.insert(Line {
                             route: id.clone(),

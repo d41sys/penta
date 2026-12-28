@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::auth_diff;
 use crate::effect_gate;
 use crate::egress::ModelGate;
 use domain::{
@@ -32,12 +33,9 @@ use policy::{
 };
 use protect::{AgentVaultBroker, ModelVisibleScrubber};
 use proxy::api_map::{API_MAP_DESCRIPTION, API_MAP_TOOL};
-use proxy::authz::roles;
+use proxy::authz::{AuthzSessions, roles};
 use proxy::model_view::ModelView;
-use proxy::{
-    ReplayOptions, ReplayRequest, ToolSource, decode_body_for_text, diff_role_replay,
-    replay_with_options,
-};
+use proxy::{ReplayOptions, ReplayRequest, ToolSource, decode_body_for_text, replay_with_options};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -632,6 +630,8 @@ pub struct AutonomousRunOptions {
     pub on_event: Option<AgentEventCallback>,
     /// What the run may do; only `Act` runs tools that reach the target.
     pub mode: RunMode,
+    /// What `diff_auth_roles` has seen of the roles' logins.
+    pub authz_sessions: Arc<AuthzSessions>,
 }
 
 /// What a run may do. `Act` is the autonomous agent. `Ask` answers a question and `Plan` writes a
@@ -957,8 +957,9 @@ pub fn verify_poc_input_schema(send_tool: &str) -> Value {
         "properties": {
             "finding_id": { "type": "string" },
             "title": { "type": "string" },
-            "cwe": { "type": "string", "description": "e.g. CWE-639. It decides what verifies. XSS (CWE-79, 80, 83, 87): an oracle with script_executed. Injection (CWE-77, 78, 89, 94, 95, 564, 917, 1336): an oracle with computed or timed. Open redirect (CWE-601): only a header_regex on Location, where a 3xx goes to another host that the attack sent. Header injection (CWE-93, 113): header_regex on the header the attack adds after %0d%0a. Any other: a body_regex or header_regex that still matches once the text the attack sent is left out; a status alone verifies only access control (CWE-284, 285, 639, 862, 863). A proof that holds but is not of the needed kind leaves the finding open at L2." },
+            "cwe": { "type": "string", "description": "e.g. CWE-639. It decides what verifies. XSS (CWE-79, 80, 83, 87): an oracle with script_executed. Injection (CWE-77, 78, 89, 94, 95, 564, 917, 1336): an oracle with computed or timed. Open redirect (CWE-601): only a header_regex on Location, where a 3xx goes to another host that the attack sent. Header injection (CWE-93, 113): header_regex on the header the attack adds after %0d%0a. Any other: a body_regex or header_regex that still matches once the text the attack sent is left out; a status alone verifies nothing. Access control (CWE-284, 285, 306, 425, 639, 862, 863) needs more, see victim_role. A proof that holds but is not of the needed kind leaves the finding open at L2." },
             "summary": { "type": "string" },
+            "victim_role": { "type": "string", "description": "For access control (CWE-284, 285, 306, 425, 639, 862, 863): the account the data belongs to, by role name (list_roles), not the one the attack is sent as. Once the proof holds, a GET, HEAD or OPTIONS attack is also sent once without a login and once as this role. Verified only when the attack carried a login, a visitor's answer does not satisfy the oracle, and the text the oracle matched holds a value of this account: one the person named for it, or else its e-mail address or owner field, which this account's own answer holds and the control's does not. Text the attack sent never counts, and a value needs 4 characters. A value the person named that a visitor gets too is verified without victim_role. A request that changes data is never repeated as others and stays open: if the change can be read back, submit that GET." },
             "cvss_metrics": {
                 "type": "object",
                 "description": "CVSS v4.0 base metric letters",
@@ -1066,7 +1067,7 @@ pub fn agent_tool_schemas() -> Vec<ToolSchema> {
         },
         ToolSchema {
             name: "diff_auth_roles".to_string(),
-            description: "Replay a target URL under two authorization roles (e.g. user_b vs user_a) to test for IDOR/BOLA or broken access control.".to_string(),
+            description: auth_diff::DESCRIPTION.to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -1114,7 +1115,7 @@ pub fn agent_tool_schemas() -> Vec<ToolSchema> {
         },
         ToolSchema {
             name: "verify_poc".to_string(),
-            description: "Submit a finding to the proof gate. The harness checks the cited evidence, then sends the attack request, a control request (the attack with the payload removed) and a fresh replay of the attack. The finding is verified at L3 only if the oracle holds on both attack runs and fails on the control; otherwise it is stored as dismissed with the reason. What verifies depends on the CWE: an XSS needs a script_executed oracle, an injection a computed or timed one, and text the attack itself sent is not proof. A proof that holds but is not of the needed kind leaves the finding open at L2 with what to submit instead. Severity is computed from cvss_metrics; there is no severity field.".to_string(),
+            description: "Submit a finding to the proof gate. The harness checks the cited evidence, then sends the attack request, a control request (the attack with the payload removed) and a fresh replay of the attack. The finding is verified at L3 only if the oracle holds on both attack runs and fails on the control; otherwise it is stored as dismissed with the reason. What verifies depends on the CWE: an XSS needs a script_executed oracle, an injection a computed or timed one, access control a match that holds a value of the account named in victim_role which a visitor without a login does not get, and text the attack itself sent is not proof. A proof that holds but is not of the needed kind leaves the finding open at L2 with what to submit instead. Severity is computed from cvss_metrics; there is no severity field.".to_string(),
             parameters: verify_poc_input_schema("http_request"),
         },
         ToolSchema {
@@ -2227,12 +2228,17 @@ async fn execute_agent_tool(
                 .get("headers")
                 .and_then(|h| serde_json::from_value::<HeaderList>(h.clone()).ok())
                 .unwrap_or_default();
-            let role = match call.arguments["role"].as_str() {
-                Some(name) => roles::apply(store, vault, name, url).and_then(|role| {
-                    role.put(&mut headers)?;
-                    Ok(Some(role))
-                }),
-                None => Ok(None),
+            // A role that is not a name is refused: without it the request would be sent
+            // with no login, which answers another question.
+            let role = match call.arguments.get("role") {
+                None | Some(serde_json::Value::Null) => Ok(None),
+                Some(named) => match named.as_str() {
+                    Some(name) => roles::apply(store, vault, name, url).and_then(|role| {
+                        role.put(&mut headers)?;
+                        Ok(Some(role))
+                    }),
+                    None => Err("'role' has to be a role's name; nothing was sent".to_string()),
+                },
             };
             let role = match role {
                 Ok(role) => role,
@@ -2320,61 +2326,18 @@ async fn execute_agent_tool(
             }
         }
         "diff_auth_roles" => {
-            let method = call.arguments["method"]
-                .as_str()
-                .unwrap_or("GET")
-                .to_string();
-            let Some(url) = call.arguments["url"].as_str() else {
-                return (ToolOutput::plain("error: missing 'url'".to_string()), None);
-            };
-            let base_role_str = call.arguments["baseline_role"].as_str().unwrap_or("user_b");
-            let test_role_str = call.arguments["test_role"].as_str().unwrap_or("user_a");
-            let applied = roles::apply(store, vault, base_role_str, url)
-                .and_then(|base| Ok((base, roles::apply(store, vault, test_role_str, url)?)));
-            let (base, test) = match applied {
-                Ok(applied) => applied,
-                Err(e) => {
-                    return (
-                        ToolOutput::framed("tool_error", format!("diff_auth_roles error: {e}")),
-                        None,
-                    );
-                }
-            };
-            let (base_headers, test_headers) = (base.headers, test.headers);
-            let handles: Vec<&str> = base_headers
-                .iter()
-                .chain(&test_headers)
-                .map(|(_, handle)| handle.as_str())
-                .collect();
-            let both = vault.granting(&handles);
-
-            let req = ReplayRequest {
-                method,
-                url: url.to_string(),
-                headers: HeaderList::new(),
-                body: Vec::new(),
-            };
-            match diff_role_replay(
-                &req,
-                base_role_str,
-                &base_headers,
-                test_role_str,
-                &test_headers,
+            let services = auth_diff::Services {
                 policy,
+                pacer,
                 store,
-                ReplayOptions {
-                    blobs,
-                    bus: Some(bus),
-                    vault_broker: Some(&both),
-                    actor_label: "autonomous-agent",
-                    tool_source: ToolSource::Agent,
-                    ..ReplayOptions::default()
-                },
-            )
-            .await
-            {
-                Ok(diff) => {
-                    for id in [diff.baseline_traffic_id, diff.test_traffic_id] {
+                blobs,
+                bus,
+                vault,
+                sessions: &options.authz_sessions,
+            };
+            match auth_diff::diff_auth_roles(&call.arguments, services).await {
+                Ok(compared) => {
+                    for &id in &compared.shown {
                         if let Err(why) = run.view.learn_shown(store, blobs, id) {
                             return (
                                 ToolOutput::plain(store_failed(store_fault, "History", &why)),
@@ -2383,19 +2346,10 @@ async fn execute_agent_tool(
                         }
                     }
                     run.view.refresh(scrubber);
-                    for (role, id) in [
-                        (base_role_str, diff.baseline_traffic_id),
-                        (test_role_str, diff.test_traffic_id),
-                    ] {
-                        if role.trim().eq_ignore_ascii_case(roles::ANONYMOUS) {
-                            vault.note_anonymous(id);
-                        }
-                    }
-                    let raw =
-                        serde_json::to_string_pretty(&diff).unwrap_or_else(|_| "{}".to_string());
-                    let shown = [diff.baseline_traffic_id, diff.test_traffic_id];
+                    let raw = serde_json::to_string_pretty(&compared.answer)
+                        .unwrap_or_else(|_| "{}".to_string());
                     (
-                        ToolOutput::framed("diff_auth_roles", raw).showing(shown),
+                        ToolOutput::framed("diff_auth_roles", raw).showing(compared.shown),
                         None,
                     )
                 }
@@ -4772,6 +4726,69 @@ mod tests {
         assert_eq!(blocks[0]["tool_use_id"], "c1");
         assert_eq!(blocks[1]["type"], "tool_result");
         assert_eq!(blocks[1]["tool_use_id"], "c2");
+        Ok(())
+    }
+
+    /// A request asked for as a role goes out with its login or not at all.
+    #[tokio::test]
+    async fn http_request_with_a_role_that_has_no_login_is_never_sent_anonymously()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+        let pacer = EgressPacer::from_profile(NoiseProfile::Balanced);
+        let store = WorkspaceStore::open_in_memory()?;
+        let hosts = [format!("http://{addr}")];
+        store.set_kv(
+            domain::AUTHZ_SETTINGS_KEY,
+            &serde_json::json!({ "config": { "roleHosts": { "admin": hosts } } }).to_string(),
+            1,
+        )?;
+        let bus = EventBus::new();
+        let vault = AgentVaultBroker::ephemeral();
+        let ctx = AutonomousContext {
+            policy: &policy,
+            store: &store,
+            blobs: None,
+            bus: &bus,
+            vault: &vault,
+            proxy: None,
+        };
+        let view = ModelView::new(AgentVaultBroker::ephemeral());
+        let run = RunScope {
+            session_id: "",
+            workspace_dir: None,
+            own_turns: HiddenTurns {
+                session_id: "",
+                from_ms: 0,
+            },
+            view: &view,
+        };
+        for role in [json!("admin"), json!("nobody"), json!(""), json!(5)] {
+            let call = ToolCall {
+                id: "c".to_string(),
+                name: "http_request".to_string(),
+                arguments: json!({ "url": format!("http://{addr}/"), "role": role }),
+            };
+            let (out, _) = execute_agent_tool(
+                &call,
+                &pacer,
+                &ctx,
+                &AutonomousRunOptions::default(),
+                &run,
+                &mut None,
+                &mut ModelVisibleScrubber::new(Some(&vault)),
+            )
+            .await;
+            let out = out.into_prompt(&ModelVisibleScrubber::new(Some(&vault)), "n");
+            assert!(out.contains("http_request error"), "{role}: {out}");
+        }
+        // Nothing connected.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
         Ok(())
     }
 

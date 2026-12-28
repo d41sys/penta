@@ -132,6 +132,10 @@ fn kv_grant(key: &str) -> Option<Kv> {
             ("/live", Safe::False),
             // Which hosts each role's credential may go to.
             ("/config/roleHosts", Safe::EmptyObject),
+            // A check page is fetched with the person's login, and values decide what a check
+            // says.
+            ("/config/accounts", Safe::EmptyObject),
+            ("/config/originalValues", Safe::EmptyList),
         ]),
         "agent_workbench_settings_v1" => Kv::Fields(&[
             ("/mcp_servers", Safe::EmptyList),

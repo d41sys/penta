@@ -226,8 +226,8 @@ pub use race::{
 };
 pub use replay::{
     ForeignHost, HttpVersion, ReplayError, ReplayOptions, ReplayRequest, ReplayResponse,
-    RoleDiffResult, asks_for_host, diff_role_replay, replay_request, replay_request_with_vault,
-    replay_traffic_by_id, replay_with_options, replay_with_pipeline,
+    asks_for_host, replay_request, replay_request_with_vault, replay_traffic_by_id,
+    replay_with_options, replay_with_pipeline,
 };
 pub use rewrite::{
     RewriteAction, RewriteEngine, RewriteError, RewriteMatcher, RewritePhase, RewriteRule,
@@ -1108,7 +1108,10 @@ async fn forward_http_exchange(
         Ok(guard) => guard,
         Err(reason) => return error_response(StatusCode::LOCKED, &reason),
     };
-    pipeline.pace_egress(&host_port).await;
+    let pacing = pipeline.pace_egress(&host_port);
+    if let Err(stop) = policy::stop::run(policy::stop::WorkKind::Request, pacing).await {
+        return error_response(StatusCode::BAD_GATEWAY, &stop.to_string());
+    }
 
     let (parts, mut body) = req.into_parts();
     let mut req_bytes = match read_incoming_body_bounded(
@@ -1496,9 +1499,14 @@ async fn forward_http_exchange(
         policy: &policy,
         upstream: &current,
     };
-    let mut conn = match pool.connect(&target).await {
-        Ok(conn) => conn,
-        Err(reason) => return error_response(StatusCode::BAD_GATEWAY, &reason),
+    // From here until its response is read or passed on, a Global Stop drops the request.
+    let work = policy::stop::begin(policy::stop::WorkKind::Request);
+    let stopped =
+        |stop: policy::stop::Stopped| error_response(StatusCode::BAD_GATEWAY, &stop.to_string());
+    let mut conn = match work.unless_stopped(pool.connect(&target)).await {
+        Ok(Ok(conn)) => conn,
+        Ok(Err(reason)) => return error_response(StatusCode::BAD_GATEWAY, &reason),
+        Err(stop) => return stopped(stop),
     };
 
     // HTTPS upstreams are offered h2 and http/1.1 and spoken to in what they pick; plain HTTP
@@ -1536,9 +1544,10 @@ async fn forward_http_exchange(
             Ok(req) => req,
             Err((status, reason)) => return error_response(status, &reason),
         };
-        let failure = match conn.send(upstream_req).await {
-            Ok(resp) => break (resp, version),
-            Err(failure) => failure,
+        let failure = match work.unless_stopped(conn.send(upstream_req)).await {
+            Ok(Ok(resp)) => break (resp, version),
+            Ok(Err(failure)) => failure,
+            Err(stop) => return stopped(stop),
         };
         // Once more on a new connection, when that cannot do anything twice that matters.
         let may_repeat = match failure {
@@ -1549,6 +1558,12 @@ async fn forward_http_exchange(
                 conn.reused()
                     && wire_req_bytes.is_empty()
                     && matches!(method_str.as_str(), "GET" | "HEAD" | "OPTIONS")
+                    && policy::request_effect(
+                        &method_str,
+                        &format!("{scheme_str}://{host_port}{wire_path}"),
+                        wire_headers.iter(),
+                        &wire_req_bytes,
+                    ) == policy::Effect::Read
             }
             pool::SendError::Failed(_) => false,
         };
@@ -1562,10 +1577,14 @@ async fn forward_http_exchange(
             return error_response(StatusCode::BAD_GATEWAY, &format!("upstream {failure}"));
         }
         sent_again = true;
-        pipeline.pace_egress(&host_port).await;
-        conn = match pool.connect_new(&target).await {
-            Ok(conn) => conn,
-            Err(reason) => return error_response(StatusCode::BAD_GATEWAY, &reason),
+        let again = async {
+            pipeline.pace_egress(&host_port).await;
+            pool.connect_new(&target).await
+        };
+        conn = match work.unless_stopped(again).await {
+            Ok(Ok(conn)) => conn,
+            Ok(Err(reason)) => return error_response(StatusCode::BAD_GATEWAY, &reason),
+            Err(stop) => return stopped(stop),
         };
         // Pacing and dialling take time, in which the tester may have withdrawn the host.
         if !unchanged() {
@@ -1700,6 +1719,7 @@ async fn forward_http_exchange(
             .map(|mut inj| std::mem::take(&mut inj.redactor));
         return relay::stream(
             exchange,
+            work,
             resp_body,
             checkin,
             redactor,
@@ -1757,7 +1777,11 @@ async fn forward_http_exchange(
                 .is_ok_and(|n| n > MAX_ACCEPTED_BODY_BYTES as u64)
         });
     while holds && !over {
-        match resp_body.frame().await {
+        let next = match work.unless_stopped(resp_body.frame()).await {
+            Ok(next) => next,
+            Err(stop) => return stopped(stop),
+        };
+        match next {
             None => break,
             Some(Ok(frame)) => {
                 if let Ok(data) = frame.into_data() {
@@ -1896,10 +1920,12 @@ async fn forward_http_exchange(
             capture_limit,
             checkin,
         };
-        return relay::pass_on(exchange, download, status, &client_headers);
+        return relay::pass_on(exchange, work, download, status, &client_headers);
     } else if cut.is_none() {
         checkin.done();
     }
+    // Read whole: it may now be held at Intercept, which a stop has nothing to do with.
+    drop(work);
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
     pipeline.record_egress_status(&host_port, status_code, resp_headers.get("retry-after"));
 
@@ -3433,54 +3459,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn repeater_and_role_diff_detect_idor_like_similarity()
-    -> Result<(), Box<dyn std::error::Error>> {
+    async fn a_recorded_exchange_can_be_sent_again() -> Result<(), Box<dyn std::error::Error>> {
         let upstream = TcpListener::bind("127.0.0.1:0").await?;
         let upstream_addr = upstream.local_addr()?;
         tokio::spawn(async move {
-            for _ in 0..3 {
-                if let Ok((mut sock, _)) = upstream.accept().await {
-                    let mut buf = [0_u8; 2048];
-                    let _ = sock.read(&mut buf).await;
-                    let body = r#"{"invoice":102,"owner":"bob","amount":9900}"#;
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-                        body.len()
-                    );
-                    let _ = sock.write_all(resp.as_bytes()).await;
-                }
+            while let Ok((mut sock, _)) = upstream.accept().await {
+                let mut buf = [0_u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\npaid 7";
+                let _ = sock.write_all(resp).await;
             }
         });
-
         let store = WorkspaceStore::open_in_memory()?;
-        let bus = EventBus::new();
         let policy = ScopePolicy::new(vec![upstream_addr.to_string()], vec![], true);
-        let req = ReplayRequest {
+        let request = ReplayRequest {
             method: "GET".to_string(),
             url: format!("http://{upstream_addr}/api/invoices/102"),
             headers: HeaderList::new(),
             body: Vec::new(),
         };
-
-        let diff = diff_role_replay(
-            &req,
-            "UserB",
-            &[("Authorization".to_string(), "Bearer bob".to_string())],
-            "UserA",
-            &[("Authorization".to_string(), "Bearer alice".to_string())],
-            &policy,
-            &store,
-            ReplayOptions {
-                bus: Some(&bus),
-                ..ReplayOptions::default()
-            },
-        )
-        .await?;
-        assert!(diff.potential_auth_bypass);
-        assert!(diff.similarity_ratio >= 0.99);
-
+        let first = replay_request(&request, &policy, &store, None, None).await?;
         let replayed = replay_traffic_by_id(
-            diff.baseline_traffic_id,
+            first.traffic_id,
             &HeaderList::new(),
             &policy,
             &store,
@@ -3489,7 +3489,7 @@ mod tests {
         )
         .await?;
         assert_eq!(replayed.status_code, 200);
-        assert!(replayed.body_utf8.contains("9900"));
+        assert!(replayed.body_utf8.contains("paid 7"));
         Ok(())
     }
 

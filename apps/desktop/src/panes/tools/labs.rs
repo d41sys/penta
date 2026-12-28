@@ -299,7 +299,7 @@ fn detail(app: &App, cx: &Cx, chosen: usize, width: f32) -> El<App> {
             None,
         );
     };
-    let inner = (width - 2.0 * tk.inset).min(form::COLUMN_W) - 2.0 * tk.inset;
+    let inner = form::group_w(cx.theme(), width);
     let full = st
         .lab_running_url
         .as_ref()

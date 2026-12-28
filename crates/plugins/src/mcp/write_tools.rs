@@ -100,6 +100,9 @@ pub trait PocVerifier {
     /// The input schema `tools/list` shows for `verify_poc`.
     fn schema(&self) -> Value;
     fn verify<'a>(&'a self, submission: PocSubmission<'a>) -> PocFuture<'a>;
+    /// What the gate may send for `arguments` besides the attack, the control and the replay,
+    /// by name. Each is the attack's request again, and is decided and audited as such.
+    fn further_sends(&self, arguments: &Value) -> Vec<&'static str>;
 }
 
 /// Everything the write tools need; built once by `penta mcp serve`.
@@ -1860,7 +1863,10 @@ async fn verify_poc(
         if allowed.agent_granted(control.effect, &control.url) {
             policy.agent_allow(control.effect, &control.url);
         }
-        authorize_phase(ctx, tool.name, &poc_intent(&attack, risk), "replay")?;
+        let further = verifier.further_sends(args);
+        for phase in std::iter::once("replay").chain(further) {
+            authorize_phase(ctx, tool.name, &poc_intent(&attack, risk), phase)?;
+        }
     }
     // The gate sends the URLs the rules just checked, not the caller's spelling of them.
     let mut canonical = args.clone();

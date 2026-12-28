@@ -9,6 +9,7 @@ use policy::ScopePolicy;
 use protect::AgentVaultBroker;
 use serde::{Deserialize, Serialize};
 
+use super::access::{self, Held, SavedAccounts, Shown};
 use super::{
     CompiledOracle, Observation, PageScripts, PocProof, PocRequest, ProxyRoute, ScriptCheck,
     ScriptHistory, VerifyError, Via, check_proof, extract_vault_handles, holds_handle,
@@ -64,6 +65,9 @@ pub struct RetestCheck {
     /// saved before pages were given any.
     #[serde(default)]
     pub scripts_then: Option<PageScripts>,
+    /// What a proof of access control was judged by; `None` for any other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accounts: Option<SavedAccounts>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,6 +92,7 @@ impl RetestCheck {
                 key_paths: key_paths(&control.body),
             },
             scripts_then: Some(scripts.clone()),
+            accounts: None,
         }
     }
 }
@@ -236,6 +241,12 @@ pub async fn run_retest(
         [&proof.control, &proof.attack]
             .iter()
             .flat_map(|request| request.headers.values())
+            .chain(
+                proof
+                    .victim
+                    .iter()
+                    .flat_map(|victim| victim.headers.values()),
+            )
             .any(|value| vault.credential_expired(value))
     }) {
         return RetestReport::new(
@@ -262,8 +273,12 @@ async fn retest(
     let proof = &saved.proof;
     let (delays, _) = super::fill::delays();
     let sent = sample(policy, &proof.control, via, vault, oracle, scripts, delays).await;
+    let control_as_sent;
     let (control, readable) = match sent {
-        Ok(control) => decoded(control),
+        Ok(control) => {
+            control_as_sent = saved.accounts.is_some().then(|| control.clone());
+            decoded(control)
+        }
         Err(err) => {
             return RetestReport::new(
                 ControlCheck::ExecutionFailed,
@@ -289,8 +304,37 @@ async fn retest(
     .await;
     let (attack_check, attack, why) = match sent {
         Ok(attack) => {
+            // Kept as it came: the access judgement decodes for itself.
+            let raw = saved.accounts.as_ref().map(|by| (by, attack.clone()));
             let (attack, readable) = decoded(attack);
-            let (check, why) = read_attack(saved, oracle, &control, &attack, readable);
+            let (mut check, mut why) = read_attack(saved, oracle, &control, &attack, readable);
+            if check == AttackCheck::Reproduced
+                && let Some((accounts, raw)) = raw
+            {
+                let held = Held {
+                    policy,
+                    proof,
+                    oracle,
+                    attack: &raw,
+                    control: control_as_sent.as_ref().unwrap_or(&control),
+                    vault,
+                    accounts,
+                };
+                match access::look(held, via, None)
+                    .await
+                    .map(|looked| looked.shown)
+                {
+                    Ok(Shown::Flaw(seen)) => why = format!("{why} {seen}"),
+                    Ok(Shown::Held(note)) => {
+                        check = AttackCheck::Ambiguous;
+                        why = note.into_owned();
+                    }
+                    Err(err) => {
+                        check = AttackCheck::ExecutionFailed;
+                        why = format!("Who else gets the answer could not be asked: {err}");
+                    }
+                }
+            }
             (check, Some(attack), why)
         }
         Err(err @ VerifyError::ResponseTooLarge { .. }) => (
@@ -728,7 +772,7 @@ fn is_server_trouble(status: u16) -> bool {
     status >= 500 || status == 429
 }
 
-fn has_password_field(body: &[u8]) -> bool {
+pub(crate) fn has_password_field(body: &[u8]) -> bool {
     let body = String::from_utf8_lossy(body).to_ascii_lowercase();
     ["type=\"password\"", "type='password'", "type=password"]
         .iter()

@@ -40,8 +40,11 @@ mod workspace_page;
 
 use pty::PtyConfig;
 use settings::terminal::TerminalPrefs;
-use weft::kit::Dialog;
-use weft::{Act, Align, Builtin, Cx, Edges, El, Icon, KeyEvent, Nav, Role, col, el, icon, row};
+use weft::kit::{Dialog, InputShell};
+use weft::{
+    Act, Align, Builtin, Color, Cx, Edges, El, Icon, KeyEvent, Nav, Role, col, el, icon, row,
+    text_field,
+};
 
 use crate::App;
 use crate::backend::user_settings::UserSettings;
@@ -744,7 +747,7 @@ fn frame(app: &App, cx: &Cx, area: (f32, f32)) -> El<App> {
         .align(Align::Center)
         .child(lead)
         .children((!folded).then(|| el().grow(1.0)))
-        .children(folded.then(|| search(app, cx).grow(1.0).w(0.0).min_w(0.0)))
+        .children(folded.then(|| search(app, cx, None).grow(1.0).w(0.0).min_w(0.0)))
         .children(file_button(app, cx, folded));
     let body = match section {
         Some(section) => {
@@ -846,6 +849,10 @@ fn frame(app: &App, cx: &Cx, area: (f32, f32)) -> El<App> {
     })
 }
 
+fn nav_key(section: Section) -> String {
+    format!("settings-nav-{}", section.id())
+}
+
 /// A row of the nav: an icon and a name, `trail` at its end.
 fn nav_row(
     cx: &Cx,
@@ -856,33 +863,57 @@ fn nav_row(
 ) -> ui::RailRow<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let row = ui::rail_row(
-        format!("settings-nav-{}", section.id()),
-        cx.text(section.label()),
-    )
-    .lead(icon(glyph).size(tk.icon).color(t.colors.text_muted).el())
-    .selected(active)
-    .on_press(move |s: &mut App, _| select_section(s, section));
+    let row = ui::rail_row(nav_key(section), cx.text(section.label()))
+        .lead(icon(glyph).size(tk.icon).color(t.colors.text_muted).el())
+        .selected(active)
+        .on_press(move |s: &mut App, _| select_section(s, section));
     match trail {
         Some(words) => row.trail(text::caption(t, words).max_lines(1).shrink(0.0)),
         None => row,
     }
 }
 
-/// The search over the sections' rows.
-fn search(app: &App, cx: &Cx) -> El<App> {
-    ui::field(
-        cx,
-        "settings-search",
-        cx.text("settings.search_settings"),
-        app.scope.query.clone(),
-    )
-    .placeholder(cx.text("settings.search_settings"))
-    .on_change(|s: &mut App, _, v| {
-        s.scope.query = v;
-        load(s);
-    })
-    .build(cx)
+/// The search over the sections' rows. Down goes on to `below`, the first section listed under
+/// it: a field keeps the arrows for its caret, and only a handler of its own sees them first,
+/// which `ui::field` has no way to take.
+fn search(app: &App, cx: &Cx, below: Option<Section>) -> El<App> {
+    const INPUT: &str = "settings-search:input";
+    let t = cx.theme();
+    let (size, words_px) = ui::input_look(t);
+    let words = cx.text("settings.search_settings");
+    let input = text_field(INPUT)
+        .label(words)
+        .value(&app.scope.query)
+        .placeholder(words)
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .align(Align::Center)
+        .font_size(words_px)
+        .color(t.colors.text_strong)
+        .focus_ring(Color::TRANSPARENT)
+        .on_change(|s: &mut App, _, v: &str| {
+            s.scope.query = v.to_string();
+            load(s);
+        })
+        .on_key_with(move |_: &mut App, act, ev: &KeyEvent| {
+            let m = ev.mods;
+            let plain = !(m.cmd || m.ctrl || m.alt || m.shift);
+            match below {
+                Some(section) if plain && ev.key == "ArrowDown" => {
+                    act.focus(nav_key(section));
+                    true
+                }
+                _ => false,
+            }
+        });
+    InputShell::new()
+        .key("settings-search")
+        .size(size)
+        .focused(cx.is_focused(INPUT))
+        .child(input)
+        .build(cx)
+        .w_full()
 }
 
 /// The nav: the search, then the sections; while a search is typed, the sections that hold
@@ -925,6 +956,11 @@ fn nav(app: &App, cx: &Cx, counts: &[(Section, usize)]) -> El<App> {
             })
             .collect()
     };
+    let first = if s.searching() {
+        counts.first().map(|(section, _)| *section)
+    } else {
+        Section::ALL.first().copied()
+    };
     col()
         .key("settings-nav")
         .role(Role::Navigation)
@@ -937,7 +973,7 @@ fn nav(app: &App, cx: &Cx, counts: &[(Section, usize)]) -> El<App> {
         .child(
             el().w_full()
                 .pad_xy(space::SM, tk.block)
-                .child(search(app, cx).w_full()),
+                .child(search(app, cx, first)),
         )
         .child(
             el().key("settings-nav-list")
@@ -1218,6 +1254,43 @@ mod tests {
             assert!(rt.rect_of("settings-panel").is_none());
             assert_eq!(rt.state().shell.tabs.len(), tabs);
         }
+    }
+
+    #[test]
+    fn down_from_the_search_goes_to_the_first_section_listed() {
+        let (_dir, mut rt) = window((1512.0, 949.0));
+        open_on(&mut rt, Section::Terminal);
+        let press = |rt: &mut Runtime<App>, key: &str| {
+            rt.key_down(&weft::KeyEvent::new(key));
+            rt.advance(0.1);
+            rt.focused().map(|k| k.as_str().to_string())
+        };
+        assert_eq!(
+            press(&mut rt, "ArrowDown").as_deref(),
+            Some("settings-nav-general")
+        );
+        let back = press(&mut rt, "ArrowUp");
+        assert!(
+            back.as_deref()
+                .is_some_and(|k| k.starts_with("settings-search")),
+            "Up goes back to the field: {back:?}"
+        );
+        // While a search is typed, the first section that holds a row it finds.
+        search(&mut rt, "gpu");
+        assert_eq!(
+            press(&mut rt, "ArrowDown").as_deref(),
+            Some("settings-nav-appearance")
+        );
+        // With nothing found there is nowhere to go.
+        press(&mut rt, "ArrowUp");
+        search(&mut rt, "zzqq");
+        let stays = press(&mut rt, "ArrowDown");
+        assert!(
+            stays
+                .as_deref()
+                .is_some_and(|k| k.starts_with("settings-search")),
+            "{stays:?}"
+        );
     }
 
     #[test]

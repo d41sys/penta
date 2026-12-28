@@ -745,7 +745,7 @@ fn editor_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let st = &app.tools;
     let is_http = st.custom_kind() == "http";
     // The room of a group's fields: the column, less the page's and the group's insets.
-    let inner = (width - 2.0 * tk.inset).min(form::COLUMN_W) - 2.0 * tk.inset;
+    let inner = form::group_w(cx.theme(), width);
 
     let mut tool = vec![
         (

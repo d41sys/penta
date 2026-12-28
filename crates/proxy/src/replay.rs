@@ -146,25 +146,6 @@ const H2_FORBIDDEN_HEADERS: &[&str] = &[
     "host",
 ];
 
-/// Differential comparison result when replaying the same endpoint under two roles (e.g., UserA vs UserB).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RoleDiffResult {
-    pub baseline_role: String,
-    pub test_role: String,
-    pub baseline_status: u16,
-    pub test_status: u16,
-    pub status_match: bool,
-    pub baseline_len: usize,
-    pub test_len: usize,
-    pub similarity_ratio: f64,
-    pub potential_auth_bypass: bool,
-    pub baseline_traffic_id: i64,
-    pub test_traffic_id: i64,
-    /// Why the responses could not be compared, when they could not be.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub uncertain_reason: Option<String>,
-}
-
 /// Who may send a `Host` header that names another host than the one connected to.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ForeignHost {
@@ -508,9 +489,10 @@ pub(crate) async fn replay_once(
     }
     // An agent's send that changes or deletes data needs a person's permission.
     policy
-        .check_agent_send(
+        .check_filled_agent_send(
             &working_method,
             &working_url,
+            wire_url,
             wire_headers.iter(),
             wire_body,
         )
@@ -1808,68 +1790,6 @@ pub async fn replay_traffic_by_id(
         body,
     };
     replay_request(&req, policy, store, blobs, bus).await
-}
-
-/// Replay a request under two authorization contexts and compute an IDOR/auth-bypass differential.
-#[allow(clippy::too_many_arguments)]
-pub async fn diff_role_replay(
-    base_req: &ReplayRequest,
-    baseline_role: &str,
-    baseline_headers: &[(String, String)],
-    test_role: &str,
-    test_headers: &[(String, String)],
-    policy: &ScopePolicy,
-    store: &WorkspaceStore,
-    options: ReplayOptions<'_>,
-) -> Result<RoleDiffResult, ReplayError> {
-    let mut req_a = base_req.clone();
-    strip_auth_headers(&mut req_a.headers);
-    for (k, v) in baseline_headers {
-        req_a.headers.push(k.as_str(), v.as_str());
-    }
-    let mut req_b = base_req.clone();
-    strip_auth_headers(&mut req_b.headers);
-    for (k, v) in test_headers {
-        req_b.headers.push(k.as_str(), v.as_str());
-    }
-
-    let resp_a = replay_with_options(&req_a, policy, store, options.clone()).await?;
-    let resp_b = replay_with_options(&req_b, policy, store, options).await?;
-
-    // A withheld body is a placeholder: two of them match whatever the server sent.
-    let uncertain_reason = (crate::is_withheld_body(&resp_a.body)
-        || crate::is_withheld_body(&resp_b.body))
-    .then(|| "a response body was withheld, so the two cannot be compared".to_string());
-    let similarity = if uncertain_reason.is_some() {
-        0.0
-    } else {
-        token_jaccard_similarity(&resp_a.body_utf8, &resp_b.body_utf8)
-    };
-    let status_match = resp_a.status_code == resp_b.status_code;
-    // Flag potential IDOR/auth bypass when the lower-privileged / alternate role also gets HTTP 2xx
-    // and receives a substantively similar payload.
-    let potential_auth_bypass =
-        (200..300).contains(&resp_a.status_code) && status_match && similarity >= 0.70;
-
-    Ok(RoleDiffResult {
-        baseline_role: baseline_role.to_string(),
-        test_role: test_role.to_string(),
-        baseline_status: resp_a.status_code,
-        test_status: resp_b.status_code,
-        status_match,
-        baseline_len: resp_a.body.len(),
-        test_len: resp_b.body.len(),
-        similarity_ratio: similarity,
-        potential_auth_bypass,
-        baseline_traffic_id: resp_a.traffic_id,
-        test_traffic_id: resp_b.traffic_id,
-        uncertain_reason,
-    })
-}
-
-fn strip_auth_headers(headers: &mut HeaderList) {
-    headers.remove("authorization");
-    headers.remove("cookie");
 }
 
 pub(crate) fn token_jaccard_similarity(a: &str, b: &str) -> f64 {

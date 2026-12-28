@@ -747,12 +747,6 @@ fn detail(app: &App, cx: &Cx, width: f32, r: &Request) -> El<App> {
         .build(t)
 }
 
-/// The room inside a group of the detail's form, in a pane `width` wide.
-fn group_w(cx: &Cx, width: f32) -> f32 {
-    let inset = ui::Tokens::of(cx.theme()).inset;
-    (width - 2.0 * inset).min(ui::form::COLUMN_W) - 2.0 * inset
-}
-
 /// The erasure check as a step of an erasure request: the form, the last result kept with
 /// the request, and the full report of this run.
 fn erasure(app: &App, cx: &Cx, width: f32, r: &Request) -> El<App> {
@@ -968,7 +962,11 @@ fn erasure(app: &App, cx: &Cx, width: f32, r: &Request) -> El<App> {
                 "privacy-check-help",
                 cx.text("privacy.check.help"),
             )),
-            [ui::form::grid(cx, group_w(cx, width), cells)],
+            [ui::form::grid(
+                cx,
+                ui::form::group_w(cx.theme(), width),
+                cells,
+            )],
         ))
         .child(tail)
 }

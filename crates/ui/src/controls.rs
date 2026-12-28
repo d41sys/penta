@@ -48,6 +48,17 @@ fn input_size(t: &Theme) -> InputSize {
     }
 }
 
+/// What [`field`] draws with, its size and that of the words typed in it, for a field put
+/// together from the kit's `InputShell` because it has keys of its own.
+pub fn input_look(t: &Theme) -> (InputSize, f32) {
+    let size = input_size(t);
+    let words = match size {
+        InputSize::Medium => t.text.sm.size - 1.0,
+        _ => t.text.sm.size - 1.5,
+    };
+    (size, words.max(11.0))
+}
+
 /// A button of the pane body's height. Chain `.icon(..)`, `.disabled(..)`, `.on_press(..)`,
 /// then `.build(cx)`.
 pub fn button<S: 'static>(cx: &Cx, key: &str, label: &str, kind: Kind) -> Button<S> {

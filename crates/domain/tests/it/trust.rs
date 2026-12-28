@@ -141,6 +141,18 @@ fn a_copied_workspace_keeps_its_denials_and_none_of_its_permissions() -> Result<
     Ok(())
 }
 
+/// A check page is fetched with the person's login, and a value decides what a check says.
+#[test]
+fn a_received_workspace_brings_no_check_page_and_no_account_values() -> Result<(), Box<dyn Error>> {
+    let saved = r#"{"config":{"accounts":{"bob":{"checkUrl":"https://app.test/logout"}},"originalValues":["ann.lee"]}}"#;
+    let (root, store) = written("accounts", &[&kv("authz_settings", saved)])?;
+    let shown = store.get_kv("authz_settings")?.ok_or("authz")?;
+    assert!(!shown.contains("logout"), "{shown}");
+    assert!(!shown.contains("ann.lee"), "{shown}");
+    let _ = fs::remove_dir_all(root);
+    Ok(())
+}
+
 #[test]
 fn saving_around_an_inactive_field_does_not_allow_or_lose_it() -> Result<(), Box<dyn Error>> {
     let (root, store) = received("resave")?;

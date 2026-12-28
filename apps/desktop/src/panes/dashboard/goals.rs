@@ -19,7 +19,7 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
     }
     let tk = Tokens::of(cx.theme());
     // The width inside a group: the column, less the page's and the group's insets.
-    let inner = (width - 2.0 * tk.inset).min(form::COLUMN_W) - 2.0 * tk.inset;
+    let inner = form::group_w(cx.theme(), width);
     let page = col().w_full().gap(space::LG).children([
         goals(app, cx, size, inner),
         gate(app, cx, size, inner),
