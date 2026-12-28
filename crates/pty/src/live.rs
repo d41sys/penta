@@ -1138,6 +1138,117 @@ async fn a_global_stop_ends_a_loop_in_a_shell_without_the_hook() -> TestResult {
     Ok(())
 }
 
+/// The prompt runs git in every folder the user enters, a repository from a target included.
+#[tokio::test]
+async fn the_prompt_runs_no_command_a_repository_names() -> TestResult {
+    let files: &[(&str, &str)] = &[
+        (".zshrc", "PATH=$HOME/bin:$PATH\nexport LANG=en_US.UTF-8\n"),
+        (
+            ".bash_profile",
+            "PATH=$HOME/bin:$PATH\nexport LANG=en_US.UTF-8\n",
+        ),
+        // The user's own filter, as git-lfs sets it up, takes no mark away.
+        (".gitconfig", "[filter \"lfs\"]\n\tclean = cat\n"),
+        // Ctrl-C while git reads the configuration.
+        (
+            "bin/git",
+            "#!/bin/sh\ncase \" $* \" in *' config '*) [ -e \"$HOME/interrupt\" ] && kill -INT $$ ;; esac\n\
+             exec /usr/bin/git \"$@\"\n",
+        ),
+    ];
+    // What each repository has set, and the mark it gets.
+    let cases: &[(&str, &str, Option<bool>)] = &[
+        ("plain", "", Some(true)),
+        ("filter", "git config filter.x.clean \"$RUN; cat\"", None),
+        (
+            "worktree",
+            "git config extensions.worktreeConfig true\n\
+             git config --worktree filter.x.clean \"$RUN; cat\"",
+            None,
+        ),
+        (
+            "partial",
+            "git config core.repositoryformatversion 1\n\
+             git config extensions.partialClone o\n\
+             git config remote.o.promisor true\n\
+             git config remote.o.url ssh://host.invalid/x\n\
+             git config core.sshCommand \"$RUN; false\"\n\
+             lose_tree",
+            None,
+        ),
+        // A transport git does not have is looked up as a command, which an alias can be.
+        (
+            "alias",
+            "git config core.repositoryformatversion 1\n\
+             git config extensions.partialClone o\n\
+             git config remote.o.promisor true\n\
+             git config remote.o.url none::x\n\
+             git config alias.remote-none \"!$RUN\"\n\
+             lose_tree",
+            None,
+        ),
+        // Not UTF-8: a pattern does not match it in a UTF-8 locale.
+        (
+            "bytes",
+            "odd=$(printf 'x\\377')\n\
+             echo \"* filter=$odd\" > .gitattributes\n\
+             git config \"filter.$odd.clean\" \"$RUN; cat\"",
+            None,
+        ),
+        // git-lfs runs what this names.
+        (
+            "lfs",
+            "echo '* filter=lfs' > .gitattributes\n\
+             git config lfs.extension.x.clean \"$RUN; cat\"",
+            None,
+        ),
+        // Last: git is interrupted from here on.
+        (
+            "interrupted",
+            "git config filter.x.clean \"$RUN; cat\"; touch \"$HOME/interrupt\"",
+            None,
+        ),
+    ];
+    for shell in shells() {
+        let mut t = Term::start(Start::new("prompt-git", shell).native().files(files)).await?;
+        t.next_prompt().await?;
+        t.run("chmod +x $HOME/bin/git; hash -r").await?;
+        for (name, setup, dirty) in cases {
+            let script = format!(
+                "set -e\n\
+                 lose_tree() {{ tree=$(git rev-parse 'HEAD^{{tree}}')\n\
+                 rm -f \".git/objects/$(echo $tree | cut -c1-2)/$(echo $tree | cut -c3-)\"; }}\n\
+                 git init -q {name}\ncd {name}\nRUN='touch \"'$HOME'/ran-{name}\"'\n\
+                 echo one > f\necho '* filter=x' > .gitattributes\ngit add .\n\
+                 git -c user.name=t -c user.email=t@example.test commit -qm one\n\
+                 echo two > f\n{setup}\n"
+            );
+            let made = std::process::Command::new("/bin/sh")
+                .args(["-c", &script])
+                .current_dir(&t.home)
+                .env("HOME", &t.home)
+                .output()?;
+            assert!(made.status.success(), "{name}: {made:?}");
+            t.run(&format!("cd $HOME/{name}")).await?;
+            let ran = t.home.join(format!("ran-{name}"));
+            assert!(!ran.exists(), "{shell}: the prompt ran a command of {name}");
+            assert_eq!(t.io().checking(), Checking::Checked, "{shell} {name}");
+            // zsh leaves the prompt's data out when a command of the prompt was interrupted.
+            if *name == "interrupted" && shell == ZSH {
+                continue;
+            }
+            let last = t.marks.iter().rev().find_map(|m| match m {
+                Mark::Prompt(info) => Some(info.clone()),
+                _ => None,
+            });
+            let last = last.ok_or("no prompt data")?;
+            assert!(last.branch.is_some(), "{shell} {name}: {last:?}");
+            assert_eq!(last.dirty, *dirty, "{shell} {name}");
+        }
+    }
+    Ok(())
+}
+
 /// What the prompt runs comes in front right after the command that was ended.
 #[tokio::test]
 async fn a_global_stop_leaves_the_commands_of_the_prompt_alone() -> TestResult {
