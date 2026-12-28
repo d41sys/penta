@@ -521,8 +521,9 @@ fn run_cbom_analysis(app: &mut App) {
     let score = compute_quantum_readiness_score(&report);
     app.toast(
         Tone::Success,
-        app.format(
+        crate::i18n::plural(
             "workflows.cbom.analyzed",
+            report.total_crypto_assets as f64,
             &[("count", &report.total_crypto_assets), ("score", &score)],
         ),
     );
@@ -814,5 +815,18 @@ mod tests {
         // Pure PQC input should score 100
         let pure_pqc = analyze_cbom_text("ML-KEM-768 ML-DSA-65", "editor");
         assert_eq!(compute_quantum_readiness_score(&pure_pqc), 100);
+    }
+
+    #[test]
+    fn a_cbom_of_one_asset_says_asset() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir =
+            crate::backend::workspace_catalog::create_workspace_dir(&temp.path().join("w"), "W")
+                .unwrap();
+        let mut app = App::new(&dir, true);
+        app.workflows.cbom_input = "ML-KEM-768".into();
+        run_cbom_analysis(&mut app);
+        let said = format!("{:?}", app.toasts);
+        assert!(said.contains("1 asset,"), "{said}");
     }
 }

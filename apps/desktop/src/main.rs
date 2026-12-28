@@ -877,11 +877,21 @@ pub struct ToastQueue {
 
 impl ToastQueue {
     fn push(&mut self, tone: Tone, text: String) {
-        self.next += 1;
         let left = match tone {
             Tone::Warning | Tone::Danger => TOAST_STAY_LONG,
             _ => TOAST_STAY,
         };
+        // The same words again are the same news: the toast that says them stays longer, and
+        // no copy of it covers more of the pane.
+        if let Some(same) = self
+            .items
+            .iter_mut()
+            .find(|i| i.tone == tone && i.text == text)
+        {
+            same.left = left;
+            return;
+        }
+        self.next += 1;
         self.items.push(ToastItem {
             id: self.next,
             tone,
@@ -1254,6 +1264,20 @@ mod tests {
         q.push(Tone::Success, "second".into());
         assert!(q.tick(TOAST_STAY + 0.1));
         assert!(q.shown().is_empty());
+    }
+
+    #[test]
+    fn the_same_words_again_keep_one_toast_and_keep_it_longer() {
+        let mut q = ToastQueue::default();
+        q.push(Tone::Success, "Scope saved.".into());
+        q.tick(TOAST_STAY - 1.0);
+        q.push(Tone::Success, "Scope saved.".into());
+        assert_eq!(q.items.len(), 1);
+        q.tick(2.0);
+        assert_eq!(q.items.len(), 1, "its time starts over");
+        q.push(Tone::Danger, "Scope saved.".into());
+        q.push(Tone::Success, "Rule saved.".into());
+        assert_eq!(q.items.len(), 3, "another tone or other words are other news");
     }
 
     #[test]

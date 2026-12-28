@@ -60,9 +60,9 @@ fn code_point(c: char) -> String {
     format!("U+{:04X}", u32::from(c))
 }
 
-/// "Fill in target url.", for a required value left blank.
+/// "Fill in Target URL.", the field named as its label writes it, for a required value left blank.
 fn fill_in(key: &str) -> String {
-    say("tools.cmd.fill", &label(key).to_lowercase())
+    say("tools.cmd.fill", &label(key))
 }
 
 fn say(words: &str, name: &str) -> String {
@@ -267,7 +267,7 @@ mod tests {
         let a = fuzz();
         assert_eq!(
             render(&a, &values(&[("wordlist", "w.txt")])),
-            Err("Fill in target url.".to_string())
+            Err("Fill in Target URL.".to_string())
         );
         assert_eq!(
             render(
