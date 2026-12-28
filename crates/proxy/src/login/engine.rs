@@ -3,7 +3,9 @@
 use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
-use domain::{HeaderList, LoginGate, LoginOutcome, SessionCookieRecord, WorkspaceStore};
+use domain::{
+    HeaderList, LoginGate, LoginOutcome, SessionCookieRecord, WorkspaceStore, is_csrf_name,
+};
 use policy::{ActionRisk, PolicyDecision, ScopePolicy};
 use protect::HostCertificate;
 use serde::Serialize;
@@ -76,6 +78,12 @@ pub(crate) struct Session {
 impl Session {
     pub(crate) fn is_empty(&self) -> bool {
         self.jar.is_empty() && self.headers.is_empty()
+    }
+
+    /// The login filled a header that is a credential, not an anti-forgery token, and set a
+    /// cookie.
+    pub(crate) fn fills_both(&self) -> bool {
+        self.headers.iter().any(|(name, _)| !is_csrf_name(name)) && !self.jar.is_empty()
     }
 
     pub(crate) fn has_cookie(&self, name: &str) -> bool {
@@ -526,9 +534,11 @@ pub(crate) async fn ask(
         return CheckResult::Unknown;
     };
     let overlay = session.overlay(&login.label, url, &request.headers, &[], None, false);
+    // Recorded and masked as the answer to a login step is: an account's page holds tokens.
     let wire = Wire {
         session: Some(&overlay),
         must_verify: login.certificate(&parsed) == HostCertificate::MustVerify && overlay.sends(),
+        seal: Some(&TokenExtractor::SetCookieOnly),
         ..Wire::default()
     };
     let sent = tokio::time::timeout(
@@ -536,15 +546,17 @@ pub(crate) async fn ask(
         replay_once(&request, policy, ctx.store, step_options(ctx), wire),
     )
     .await;
-    let Ok(Ok((response, _))) = sent else {
+    let Ok(Ok((response, received))) = sent else {
         return CheckResult::Unknown;
     };
+    // Judged as it came: the text the page holds may be a value the record masks.
+    let received = received.unwrap_or_default();
+    let body = String::from_utf8_lossy(&received.body);
     let status = response.status_code;
     if status == 429 || status >= 500 {
         CheckResult::Unknown
-    } else if login.fails(status, &response.headers, &response.body_utf8)
-        || (!holds.is_empty()
-            && !((200..300).contains(&status) && response.body_utf8.contains(holds)))
+    } else if login.fails(status, &received.headers, &body)
+        || (!holds.is_empty() && !((200..300).contains(&status) && body.contains(holds)))
     {
         CheckResult::Failed
     } else {

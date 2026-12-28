@@ -2,15 +2,16 @@
 //! authenticates) beside the chosen one's editor. Changes apply when saved.
 
 use weft::kit::Tone;
-use weft::{Align, Builtin, Cx, El, col, el, row};
+use weft::{Align, Builtin, Cx, El, col, el, row, wrap_row};
 
 use super::{
-    FormError, FormField, add_identity, draft_color, edit_identity, remove_identity,
-    revert_settings, save_settings,
+    FormError, FormField, SignsIn, add_identity, draft_color, edit_identity, login_of,
+    remove_identity, revert_settings, save_settings,
 };
 use crate::App;
 use crate::panes::filter_form::{Form, chip, chip_w, chips};
 use crate::panes::message::highlight_key;
+use crate::panes::sessions::{login_words, show_rule};
 use ui::theme;
 use ui::{self, FadeScroll, Kind, Size, Tokens, form, space};
 
@@ -161,8 +162,13 @@ fn list(app: &App, cx: &Cx) -> El<App> {
         } else {
             draft.name.clone()
         };
+        let detail = if login_of(&s.signs_in, &draft.name).is_some() {
+            cx.text("authz.identity.signs_in").to_string()
+        } else {
+            draft.authenticates_with()
+        };
         ui::rail_row(format!("authz-id-row-{idx}"), name)
-            .detail(draft.authenticates_with())
+            .detail(detail)
             .lead(dot(cx, draft_color(s, idx)))
             .selected(selected == Some(idx))
             .on_press(move |app: &mut App, _| app.authz.selected_identity = Some(idx))
@@ -209,6 +215,54 @@ fn field_cell(
         &format!("{key}-line"),
         label,
         with_problem(cx, field, caption),
+    )
+}
+
+/// What an identity with a login says: where the login stands, the way to it, and what stands
+/// in its way.
+fn own_login(cx: &Cx, idx: usize, login: &SignsIn) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let (words, tone) = login_words(cx, login.state);
+    let rule_id = login.rule.rule_id.clone();
+    let open = ui::button(
+        cx,
+        &format!("authz-id-{idx}-open-login"),
+        cx.text("authz.identity.open_login"),
+        Kind::Ghost,
+    )
+    .on_press(move |app: &mut App, act| show_rule(app, act, rule_id.clone()))
+    .build(cx);
+    let line = wrap_row()
+        .w_full()
+        .gap(tk.gap)
+        .align(Align::Center)
+        .child(ui::tag(cx, words, tone).key(format!("authz-id-{idx}-login-state")))
+        .child(open);
+    let mut notes = Vec::new();
+    if login.rule.needs_check_page {
+        notes.push(cx.text("authz.identity.login_needs_page").to_string());
+    }
+    if !login.rule.same_user_as.is_empty() {
+        let names = login.rule.same_user_as.join(", ");
+        notes.push(cx.format("authz.identity.login_same_user", &[("names", &names)]));
+    }
+    let body = col()
+        .w_full()
+        .gap(space::XS)
+        .child(line)
+        .children(notes.into_iter().map(|words| {
+            ui::text::caption(t, words)
+                .color(t.colors.warning)
+                .max_lines(4)
+                .min_w(0.0)
+        }));
+    form::helped(
+        cx,
+        &format!("authz-id-{idx}-login-line"),
+        cx.text("authz.identity.signs_in"),
+        cx.text("authz.identity.signs_in_help"),
+        body,
     )
 }
 
@@ -265,6 +319,12 @@ fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
     let name_problem = problem(&errors, FormField::IdentityName(idx));
     let auth_problem = problem(&errors, FormField::IdentityAuth(idx));
     let headers_problem = problem(&errors, FormField::IdentityHeaders(idx));
+    let login = login_of(&s.signs_in, &draft.name);
+    let headers_help = if login.is_some() {
+        "authz.identity.headers_help_login"
+    } else {
+        "authz.identity.headers_help"
+    };
 
     let headers = col()
         .w_full()
@@ -284,17 +344,14 @@ fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
             .build(cx),
         )
         .child(
-            ui::text::caption(
-                t,
-                headers_problem.unwrap_or_else(|| cx.text("authz.identity.headers_help")),
-            )
-            .color(if headers_problem.is_some() {
-                t.colors.danger
-            } else {
-                t.colors.text_muted
-            })
-            .max_lines(3)
-            .min_w(0.0),
+            ui::text::caption(t, headers_problem.unwrap_or_else(|| cx.text(headers_help)))
+                .color(if headers_problem.is_some() {
+                    t.colors.danger
+                } else {
+                    t.colors.text_muted
+                })
+                .max_lines(3)
+                .min_w(0.0),
         );
     let page_problem = problem(&errors, FormField::IdentityCheckPage(idx));
     let values = ui::text_area(
@@ -306,7 +363,27 @@ fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
     .mono()
     .on_change(move |app: &mut App, _, v: String| edit_identity(app, idx, |d| d.values_text = v))
     .build(cx);
-    let cells = vec![
+    let token = field_cell(
+        cx,
+        &format!("authz-id-{idx}-token"),
+        "Token",
+        &draft.token_text,
+        "Bearer eyJ…",
+        auth_problem.is_some(),
+        auth_problem,
+        move |app, v| edit_identity(app, idx, |d| d.token_text = v),
+    );
+    let cookie = field_cell(
+        cx,
+        &format!("authz-id-{idx}-cookie"),
+        "Cookie",
+        &draft.cookies_text,
+        "sid=user_b_session; role=viewer",
+        auth_problem.is_some(),
+        None,
+        move |app, v| edit_identity(app, idx, |d| d.cookies_text = v),
+    );
+    let mut cells = vec![
         (
             form::Width::Medium,
             field_cell(
@@ -327,32 +404,6 @@ fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
                 &format!("authz-id-{idx}-color-line"),
                 cx.text("authz.identity.color"),
                 chips(cx, chips_form, swatches),
-            ),
-        ),
-        (
-            form::Width::Full,
-            field_cell(
-                cx,
-                &format!("authz-id-{idx}-token"),
-                "Token",
-                &draft.token_text,
-                "Bearer eyJ…",
-                auth_problem.is_some(),
-                auth_problem,
-                move |app, v| edit_identity(app, idx, |d| d.token_text = v),
-            ),
-        ),
-        (
-            form::Width::Full,
-            field_cell(
-                cx,
-                &format!("authz-id-{idx}-cookie"),
-                "Cookie",
-                &draft.cookies_text,
-                "sid=user_b_session; role=viewer",
-                auth_problem.is_some(),
-                None,
-                move |app, v| edit_identity(app, idx, |d| d.cookies_text = v),
             ),
         ),
         (
@@ -401,6 +452,24 @@ fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
             ),
         ),
     ];
+    // Name and colour come first. A stored token and cookie are what another identity is, so
+    // they follow them; for one with a login they are not sent, so they go to the end.
+    if let Some(login) = login {
+        cells.insert(2, (form::Width::Full, own_login(cx, idx, login)));
+        let note = ui::text::caption(t, cx.text("authz.identity.unused_fields"))
+            .key(format!("authz-id-{idx}-unused"))
+            .color(t.colors.text_muted)
+            .max_lines(3)
+            .min_w(0.0);
+        let token = col().w_full().gap(space::XS).child(note).child(token);
+        let page = cells.pop();
+        cells.push((form::Width::Full, token));
+        cells.push((form::Width::Full, cookie));
+        cells.extend(page);
+    } else {
+        cells.insert(2, (form::Width::Full, token));
+        cells.insert(3, (form::Width::Full, cookie));
+    }
     let page = col()
         .key("authz-identity-form")
         .w_full()

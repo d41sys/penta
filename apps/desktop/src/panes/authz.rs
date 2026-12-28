@@ -17,11 +17,15 @@ use domain::store::{TrafficPage, TrafficQueryFilter, TrafficSort};
 use domain::{BlobStore, HeaderList, TrafficRecord, TrafficTool, WorkspaceStore};
 use protect::{AgentVaultBroker, AuthRole};
 use proxy::authz::{
-    AuthzAccount, AuthzConfig, AuthzIdentity, AuthzOriginal, AuthzResult, AuthzVariant,
+    AccountUse, AuthzAccount, AuthzConfig, AuthzIdentity, AuthzOriginal, AuthzResult, AuthzVariant,
     AuthzVerdict, DEFAULT_SIMILARITY_THRESHOLD, check_authorization,
 };
 use proxy::intruder::{AttackContext, AttackControl};
-use proxy::{DEFAULT_MAX_DECODED_BYTES, ReplayError, ReplayRequest, decode_http_body};
+use proxy::session_rules::load_session_rules;
+use proxy::{
+    AccountRule, Caller, DEFAULT_MAX_DECODED_BYTES, LoginState, ReplayError, ReplayRequest,
+    SignInMode, account_rules, decode_http_body, login_state,
+};
 use serde::{Deserialize, Serialize};
 use weft::kit::{ContextMenuModel, Tone};
 use weft::{Act, Builtin, Color, ContextEvent, Cx, El, Proxy, Theme, col};
@@ -208,6 +212,22 @@ pub struct AuthzLoaded {
     pub settings: AuthzSettings,
     pub results: Vec<AuthzResult>,
     pub stored_roles: Vec<String>,
+    pub(crate) signs_in: Vec<SignsIn>,
+}
+
+/// An account that a login in Sessions signs in, as the pane shows it.
+#[derive(Debug, Clone)]
+pub(crate) struct SignsIn {
+    pub rule: AccountRule,
+    pub state: Option<LoginState>,
+}
+
+/// The login among `signs_in` that names `name`.
+pub(crate) fn login_of<'a>(signs_in: &'a [SignsIn], name: &str) -> Option<&'a SignsIn> {
+    let name = name.trim();
+    signs_in
+        .iter()
+        .find(|login| login.rule.account.eq_ignore_ascii_case(name))
 }
 
 // ---- Filtering, sorting, validation & matrix row model ------------------------------------
@@ -608,6 +628,16 @@ pub struct AuthzForm {
     pub original_values_text: String,
     /// The accounts of the names that are no typed identity: the Vault roles.
     pub role_accounts: BTreeMap<String, AccountDraft>,
+    /// The names a login signs in: their identities need no credential here.
+    pub own_login: Vec<String>,
+}
+
+impl AuthzForm {
+    fn signs_itself_in(&self, name: &str) -> bool {
+        self.own_login
+            .iter()
+            .any(|held| held.eq_ignore_ascii_case(name))
+    }
 }
 
 impl Default for AuthzForm {
@@ -694,6 +724,7 @@ impl AuthzForm {
             })
             .collect();
         Self {
+            own_login: Vec::new(),
             identities,
             vault_roles: settings.vault_roles.clone(),
             test_unauthenticated: settings.config.test_unauthenticated,
@@ -805,7 +836,7 @@ impl AuthzForm {
             if !cookies.is_empty() {
                 headers.insert("Cookie".to_string(), cookies.join("; "));
             }
-            if headers.is_empty() {
+            if headers.is_empty() && !self.signs_itself_in(trimmed_name) {
                 errors.push(FormError::new(
                     FormField::IdentityAuth(index),
                     said("authz.form.needs_auth"),
@@ -1105,6 +1136,7 @@ impl Host {
     pub(crate) fn load_authz(&self) -> impl Future<Output = AuthzLoaded> + Send + 'static {
         let store = self.store.clone();
         let vault = self.vault.clone();
+        let logins = self.load_signs_in();
         async move {
             let settings = load_settings(&store);
             let results = load_results(&store);
@@ -1113,7 +1145,29 @@ impl Host {
                 settings,
                 results,
                 stored_roles,
+                signs_in: logins.await,
             }
+        }
+    }
+
+    /// The accounts that sign in by themselves, and where each login stands. Rules that cannot
+    /// be read give none: Sessions says why, and a run fails.
+    fn load_signs_in(&self) -> impl Future<Output = Vec<SignsIn>> + Send + 'static {
+        let store = self.store.clone();
+        let sessions = Arc::clone(&self.sessions);
+        async move {
+            let rules = load_session_rules(&store).unwrap_or_default();
+            account_rules(&store)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|rule| SignsIn {
+                    state: rules
+                        .iter()
+                        .find(|held| held.id == rule.rule_id)
+                        .map(|held| login_state(&store, &sessions, held)),
+                    rule,
+                })
+                .collect()
         }
     }
 
@@ -1205,6 +1259,7 @@ impl Host {
         let pacer = Arc::clone(&self.pacer);
         let vault = self.vault.clone();
         let authz = Arc::clone(&self.authz);
+        let logins = Arc::clone(&self.sessions);
         async move {
             let settings = load_settings(&store);
             let identities = resolve_identities(&vault, &settings)?;
@@ -1261,7 +1316,7 @@ impl Host {
                     store: &store,
                     blobs: Some(&blobs),
                     bus: Some(&bus),
-                    sessions: None,
+                    sessions: Some(&logins),
                 };
                 let outcome = check_authorization(
                     AuthzOriginal {
@@ -1276,6 +1331,10 @@ impl Host {
                     &settings.config,
                     ctx,
                     &control,
+                    AccountUse {
+                        caller: Caller::Operator,
+                        sign_in: SignInMode::May,
+                    },
                 )
                 .await;
                 summary.done += 1;
@@ -1380,6 +1439,8 @@ pub struct State {
     /// Set once a save found problems: the form then marks them in place, as it is edited.
     show_errors: bool,
     stored_roles: Vec<String>,
+    /// The accounts that sign in by themselves.
+    signs_in: Vec<SignsIn>,
     saving: bool,
     // Inline vault secret store helper
     vault_role_idx: usize,
@@ -1437,6 +1498,7 @@ impl Default for State {
             form,
             show_errors: false,
             stored_roles: Vec::new(),
+            signs_in: Vec::new(),
             saving: false,
             vault_role_idx: 0,
             vault_header_name: "Authorization".to_string(),
@@ -1467,6 +1529,24 @@ impl Default for State {
 }
 
 impl State {
+    /// Replace the form with what `settings` hold.
+    fn reset_form(&mut self, settings: &AuthzSettings) {
+        self.form = AuthzForm::from_settings(settings);
+        self.form.own_login = self
+            .signs_in
+            .iter()
+            .map(|login| login.rule.account.clone())
+            .collect();
+    }
+
+    fn set_signs_in(&mut self, signs_in: Vec<SignsIn>) {
+        self.form.own_login = signs_in
+            .iter()
+            .map(|login| login.rule.account.clone())
+            .collect();
+        self.signs_in = signs_in;
+    }
+
     fn configured(&self) -> bool {
         let has_stored_vault = self
             .saved
@@ -1519,8 +1599,17 @@ fn reload(app: &mut App) {
     });
 }
 
+/// Read again where the logins stand: Sessions may have changed, or a run signed one in.
+fn refresh_signs_in(app: &mut App) {
+    let Some(host) = app.host.clone() else { return };
+    app.spawn(host.load_signs_in(), |app, _, signs_in| {
+        app.authz.set_signs_in(signs_in);
+    });
+}
+
 pub fn opened(app: &mut App, _act: &mut Act) {
     if app.authz.loaded {
+        refresh_signs_in(app);
         return;
     }
     let Some(host) = app.host.clone() else { return };
@@ -1528,7 +1617,8 @@ pub fn opened(app: &mut App, _act: &mut Act) {
         let configured = !loaded.settings.config.identities.is_empty()
             || !loaded.settings.vault_roles.is_empty()
             || loaded.settings.config.test_unauthenticated;
-        app.authz.form = AuthzForm::from_settings(&loaded.settings);
+        app.authz.reset_form(&loaded.settings);
+        app.authz.set_signs_in(loaded.signs_in);
         app.authz.saved = loaded.settings;
         app.authz.results = loaded.results;
         app.authz.stored_roles = loaded.stored_roles;
@@ -1624,7 +1714,7 @@ fn save_settings(app: &mut App) {
             Ok(stored) => {
                 // Edits made while the save ran stay in the form, unsaved.
                 if app.authz.form == sent {
-                    app.authz.form = AuthzForm::from_settings(&stored);
+                    app.authz.reset_form(&stored);
                     app.authz.show_errors = false;
                 }
                 app.authz.saved = stored;
@@ -1697,6 +1787,7 @@ fn start_batch_check(app: &mut App) {
     let ui = app.ui.clone();
     app.spawn(host.run_authz_batch(spec, control, ui), |app, _, res| {
         app.authz.active_control = None;
+        refresh_signs_in(app);
         match res {
             Ok(summary) => {
                 let tested = summary.tested;
@@ -1815,7 +1906,7 @@ fn load_detail(app: &mut App) {
 
 /// Back to the saved settings: the edits of the form are dropped.
 fn revert_settings(app: &mut App) {
-    app.authz.form = AuthzForm::from_settings(&app.authz.saved);
+    app.authz.reset_form(&app.authz.saved.clone());
     app.authz.show_errors = false;
     app.authz.selected_identity = None;
 }

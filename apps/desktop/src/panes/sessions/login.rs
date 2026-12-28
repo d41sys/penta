@@ -322,11 +322,16 @@ fn keep_secret(app: &mut App) {
 // ---- Words ---------------------------------------------------------------------------------
 
 fn state_words(cx: &Cx, info: Option<&LoginInfo>) -> (String, Tone) {
+    login_words(cx, info.map(|i| i.state))
+}
+
+/// Where an account's login stands, in words.
+pub(crate) fn login_words(cx: &Cx, state: Option<LoginState>) -> (String, Tone) {
     let at = |key: &str, ms: i64| {
         let time = format!("{} UTC", ui::utc_stamp(ms));
         cx.format(key, &[("time", &time)])
     };
-    match info.map(|i| i.state) {
+    match state {
         None | Some(LoginState::Never) => {
             (cx.text("sessions.state.never").to_string(), Tone::Neutral)
         }
@@ -373,6 +378,10 @@ fn why_words(app: &App, why: &SignInWhy, check: CheckResult) -> String {
             app.text("sessions.why.no_verdict")
         }
         SignInWhy::StillSignedOut => app.text("sessions.why.signed_out"),
+        SignInWhy::PageProvesNothing => app.text("sessions.why.page_proves_nothing"),
+        SignInWhy::NeedsVault => app.text("sessions.why.needs_vault"),
+        SignInWhy::RunLimit => app.text("sessions.why.run_limit"),
+        SignInWhy::NotSignedIn => app.text("sessions.why.not_signed_in"),
     }
 }
 

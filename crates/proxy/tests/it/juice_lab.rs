@@ -709,6 +709,10 @@ async fn authorization_check_finds_the_idor_and_not_the_guarded_invoice() -> Tes
             &config,
             ws.ctx(),
             &AttackControl::default(),
+            proxy::authz::AccountUse {
+                caller: proxy::Caller::Operator,
+                sign_in: proxy::SignInMode::May,
+            },
         )
         .await?
         .ok_or("no authz result")?;

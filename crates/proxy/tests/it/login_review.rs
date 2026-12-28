@@ -848,6 +848,10 @@ async fn senders_that_are_off_sign_in_for_nobody() -> TestResult {
         &AuthzConfig::default(),
         ctx,
         &AttackControl::default(),
+        proxy::authz::AccountUse {
+            caller: proxy::Caller::Operator,
+            sign_in: proxy::SignInMode::May,
+        },
     )
     .await;
 

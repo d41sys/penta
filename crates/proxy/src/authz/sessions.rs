@@ -38,6 +38,8 @@ pub struct AuthzSessions {
     refused: Mutex<Vec<(String, AuthzIdentity)>>,
     working: Mutex<Vec<(String, AuthzIdentity, Instant)>>,
     checked: Mutex<Vec<Checked>>,
+    /// Accounts that could not sign in, by name in small letters, and why.
+    down: Mutex<Vec<(String, String)>>,
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -49,6 +51,7 @@ impl AuthzSessions {
     /// check that is running keeps it.
     pub fn retry_refused(&self) {
         locked(&self.refused).clear();
+        locked(&self.down).clear();
     }
 
     /// Try every identity again, and take no login to work until it is seen to.
@@ -56,6 +59,22 @@ impl AuthzSessions {
         locked(&self.refused).clear();
         locked(&self.working).clear();
         locked(&self.checked).clear();
+        locked(&self.down).clear();
+    }
+
+    /// Why the account `name` is not to be tried again in this run, if it is not.
+    pub(super) fn down(&self, name: &str) -> Option<String> {
+        let name = name.to_lowercase();
+        locked(&self.down)
+            .iter()
+            .find(|(held, _)| *held == name)
+            .map(|(_, why)| why.clone())
+    }
+
+    pub(super) fn mark_down(&self, name: &str, why: &str) {
+        if self.down(name).is_none() {
+            locked(&self.down).push((name.to_lowercase(), why.to_string()));
+        }
     }
 
     pub(super) fn is_refused(&self, origin: &str, identity: &AuthzIdentity) -> bool {

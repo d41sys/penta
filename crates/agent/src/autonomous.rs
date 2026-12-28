@@ -1504,11 +1504,13 @@ pub async fn run_autonomous_loop_with_options(
         .workspace_dir
         .as_deref()
         .or(config.workspace_dir.as_deref());
+    let logins = auth_diff::RunLogins::default();
     let run = RunScope {
         session_id: &config.session_id,
         workspace_dir,
         own_turns,
         view: &view,
+        logins: &logins,
     };
     let goal = effective_goal(options);
     // A Global Stop cancels the run the same way the person cancelling it does.
@@ -2174,6 +2176,8 @@ struct RunScope<'a> {
     own_turns: HiddenTurns<'a>,
     /// The workspace's secrets, for what a tool is about to quote.
     view: &'a ModelView,
+    /// The accounts this run has signed in.
+    logins: &'a auth_diff::RunLogins,
 }
 
 async fn execute_agent_tool(
@@ -2334,6 +2338,8 @@ async fn execute_agent_tool(
                 bus,
                 vault,
                 sessions: &options.authz_sessions,
+                logins: run.logins,
+                proxy: ctx.proxy,
             };
             match auth_diff::diff_auth_roles(&call.arguments, services).await {
                 Ok(compared) => {
@@ -4778,6 +4784,7 @@ mod tests {
             proxy: None,
         };
         let view = ModelView::new(AgentVaultBroker::ephemeral());
+        let logins = auth_diff::RunLogins::default();
         let run = RunScope {
             session_id: "",
             workspace_dir: None,
@@ -4786,6 +4793,7 @@ mod tests {
                 from_ms: 0,
             },
             view: &view,
+            logins: &logins,
         };
         for role in [json!("admin"), json!("nobody"), json!(""), json!(5)] {
             let call = ToolCall {
@@ -4865,6 +4873,7 @@ mod tests {
             }),
         };
         let view = ModelView::new(AgentVaultBroker::ephemeral());
+        let logins = auth_diff::RunLogins::default();
         let no_run = RunScope {
             session_id: "",
             workspace_dir: None,
@@ -4873,6 +4882,7 @@ mod tests {
                 from_ms: 0,
             },
             view: &view,
+            logins: &logins,
         };
         let (diff_out, _) = execute_agent_tool(
             &diff_call,
