@@ -9,14 +9,17 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use domain::{BlobStore, EventBus, HeaderList, WorkspaceStore};
 use flate2::Compression;
 use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
-use policy::ScopePolicy;
+use policy::{EgressPacer, PaceConfig, ScopePolicy};
 use protect::{AccessBundle, AgentVaultBroker};
-use proxy::authz::{AuthzConfig, AuthzVerdict, classify};
+use proxy::authz::{
+    AuthzConfig, AuthzIdentity, AuthzOriginal, AuthzSessions, AuthzVerdict, check_authorization,
+};
+use proxy::intruder::{AttackContext, AttackControl};
 use proxy::race::run_last_byte_race;
 use proxy::replay::{RedirectMode, ReplayInput, replay_following_redirects};
 use proxy::{
-    ProxyConfig, ReplayOptions, ReplayRequest, diff_role_replay, redact_response_with_vault,
-    replay_with_options, start_proxy_with_vault,
+    ProxyConfig, ReplayOptions, ReplayRequest, redact_response_with_vault, replay_with_options,
+    start_proxy_with_vault,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -335,7 +338,7 @@ async fn a_handle_no_vault_fills_in_never_reaches_the_server() -> TestResult {
 }
 
 #[tokio::test]
-async fn two_withheld_bodies_are_not_evidence_of_a_bypass() -> TestResult {
+async fn a_withheld_body_is_not_evidence_of_a_bypass() -> TestResult {
     let addr = broken_gzip_server().await?;
     let env = Env::new(addr, "compare")?;
     let request = ReplayRequest {
@@ -344,39 +347,39 @@ async fn two_withheld_bodies_are_not_evidence_of_a_bypass() -> TestResult {
         headers: HeaderList::new(),
         body: Vec::new(),
     };
-    let diff = diff_role_replay(
-        &request,
-        "user_b",
-        &[("X-Key".to_string(), "{{vault:env/key}}".to_string())],
-        "user_a",
-        &[("X-Key".to_string(), "{{vault:env/key}}".to_string())],
-        &env.policy,
-        &env.store,
-        ReplayOptions {
-            blobs: Some(&env.blobs),
-            vault_broker: Some(&env.broker),
-            ..ReplayOptions::default()
+    let identity = AuthzIdentity {
+        name: "bob".into(),
+        headers: [("X-Key".to_string(), "{{vault:env/key}}".to_string())].into(),
+    };
+    let result = check_authorization(
+        AuthzOriginal {
+            request: &request,
+            status: 200,
+            body: b"[REDACTED]",
+            traffic_id: None,
         },
-    )
-    .await?;
-    assert!(!diff.potential_auth_bypass, "{diff:?}");
-    let shown = serde_json::to_string(&diff)?;
-    assert!(shown.contains("withheld"), "{shown}");
-
-    let record = env.store.list_traffic(1)?.pop().ok_or("nothing recorded")?;
-    let placeholder = env
-        .blobs
-        .get(&record.response_blob_hash.ok_or("no body")?)?;
-    let (verdict, similarity) = classify(
-        200,
-        &placeholder,
-        200,
-        &HeaderList::new(),
-        &placeholder,
+        &[identity],
+        Some(&env.broker),
+        &AuthzSessions::default(),
         &AuthzConfig::default(),
-    );
-    assert_eq!(verdict, AuthzVerdict::Uncertain);
-    assert!(similarity < 0.01, "{similarity}");
+        AttackContext {
+            policy: &env.policy,
+            pacer: &EgressPacer::new(PaceConfig {
+                requests_per_second: 100.0,
+                burst: 100.0,
+            }),
+            store: &env.store,
+            blobs: Some(&env.blobs),
+            bus: None,
+        },
+        &AttackControl::default(),
+    )
+    .await?
+    .ok_or("no result")?;
+    let bob = &result.variants[0];
+    assert_eq!(bob.verdict, AuthzVerdict::Uncertain, "{bob:?}");
+    let note = bob.note.as_deref().unwrap_or_default();
+    assert!(note.contains("withheld"), "{note}");
     Ok(())
 }
 

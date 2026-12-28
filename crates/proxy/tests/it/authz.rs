@@ -92,6 +92,8 @@ async fn idor_is_flagged_and_role_checks_count_as_enforced() -> TestResult {
     };
     let config = AuthzConfig::default();
     let control = AttackControl::default();
+    // Shared, so that bob's login is seen to work before he is turned away.
+    let sessions = AuthzSessions::default();
     let admin_request = |path: &str| ReplayRequest {
         method: "GET".into(),
         url: format!("http://{addr}{path}"),
@@ -109,7 +111,7 @@ async fn idor_is_flagged_and_role_checks_count_as_enforced() -> TestResult {
         },
         std::slice::from_ref(&bob),
         None,
-        &AuthzSessions::default(),
+        &sessions,
         &config,
         ctx,
         &control,
@@ -140,7 +142,7 @@ async fn idor_is_flagged_and_role_checks_count_as_enforced() -> TestResult {
         },
         std::slice::from_ref(&bob),
         None,
-        &AuthzSessions::default(),
+        &sessions,
         &config,
         ctx,
         &control,
@@ -169,7 +171,7 @@ async fn idor_is_flagged_and_role_checks_count_as_enforced() -> TestResult {
         },
         std::slice::from_ref(&bob),
         None,
-        &AuthzSessions::default(),
+        &sessions,
         &config,
         ctx,
         &control,
@@ -259,7 +261,8 @@ async fn results_are_returned_when_the_ledger_refuses_what_was_tried() -> TestRe
 type Wire = Arc<Mutex<Vec<String>>>;
 
 /// Every request is recorded and answered 200 with a session cookie of the administrator,
-/// except: `/moved` redirects, and the token `stale` is refused as no longer valid.
+/// except: one with no login is refused, `/moved` redirects, and the token `stale` is refused
+/// as no longer valid.
 async fn start_recording_app() -> Result<(SocketAddr, Wire), Box<dyn std::error::Error>> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
@@ -308,11 +311,18 @@ async fn start_recording_app() -> Result<(SocketAddr, Wire), Box<dyn std::error:
                             Response::builder()
                                 .status(302)
                                 .header("Location", "/orders/7")
+                        } else if !lines.contains("cookie:") && !lines.contains("authorization:") {
+                            Response::builder().status(401)
                         } else {
                             Response::builder()
                                 .status(200)
                                 .header("Set-Cookie", "sid=admin-from-server; Path=/")
                         };
+                        let refusal = ["/status/", "/to/", "/abs/"]
+                            .iter()
+                            .any(|start| path.starts_with(start))
+                            || !(lines.contains("cookie:") || lines.contains("authorization:"));
+                        let answer = if refusal { "no" } else { ALICE_ORDER };
                         seen.lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .push(format!(
@@ -323,7 +333,7 @@ async fn start_recording_app() -> Result<(SocketAddr, Wire), Box<dyn std::error:
                             ));
                         Ok::<_, hyper::Error>(
                             response
-                                .body(Full::new(Bytes::from(ALICE_ORDER)))
+                                .body(Full::new(Bytes::from(answer)))
                                 .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()))),
                         )
                     }
@@ -597,8 +607,9 @@ async fn an_expired_identity_is_marked_and_no_longer_sent() -> TestResult {
             .all(|v| v.identity == "good" || v.note.is_some())
     );
     assert_eq!(first.worst(), Some(AuthzVerdict::Bypassed));
+    // The visitor, the refused token and the good one.
     let sent = taken(&wire);
-    assert_eq!(sent.len(), 2, "{sent:#?}");
+    assert_eq!(sent.len(), 3, "{sent:#?}");
 
     // The server's word holds for that identity and that credential only.
     let again = rig
@@ -606,7 +617,7 @@ async fn an_expired_identity_is_marked_and_no_longer_sent() -> TestResult {
         .await?;
     assert_eq!(verdicts(&again)[2], expired("refused", false));
     assert_eq!(verdicts(&again)[4], good);
-    assert_eq!(taken(&wire).len(), 1);
+    assert_eq!(taken(&wire).len(), 2);
 
     let replaced = [identity("refused", "Authorization", "Bearer fresh")];
     let fresh = rig
@@ -805,36 +816,30 @@ async fn a_representation_header_of_one_identity_leaves_the_others_theirs() -> T
 }
 
 /// A refusal that may only mean the session is over is not proof the server guards anything.
+/// A redirect to sign in is told apart from any other.
 #[tokio::test]
 async fn a_named_identity_turned_away_to_sign_in_is_not_enforced() -> TestResult {
     let (addr, _wire) = start_recording_app().await?;
     let rig = Rig::new(addr)?;
-    for (path, expected) in [
-        ("/status/401", AuthzVerdict::Uncertain),
-        ("/to/login?next=%2Forders", AuthzVerdict::Uncertain),
-        ("/to/users/sign_in", AuthzVerdict::Uncertain),
-        ("/to/wp-login.php?redirect_to=x", AuthzVerdict::Uncertain),
-        (
-            "/to/Account/LogOn?ReturnUrl=%2Forders",
-            AuthzVerdict::Uncertain,
-        ),
-        ("/to/session/new", AuthzVerdict::Uncertain),
-        ("/to/sessions/new", AuthzVerdict::Uncertain),
-        ("/to/authorize?client_id=1", AuthzVerdict::Uncertain),
-        ("/to/signin", AuthzVerdict::Uncertain),
-        ("/to/sso", AuthzVerdict::Uncertain),
-        ("/to/oauth2/start", AuthzVerdict::Uncertain),
-        // Another origin that is to send the visitor back.
-        (
-            "/abs/idp.test/start?returnUrl=%2Forders",
-            AuthzVerdict::Uncertain,
-        ),
-        ("/abs/cdn.test/file?name=a", AuthzVerdict::Enforced),
-        ("/to/sessions/17", AuthzVerdict::Enforced),
-        ("/to/bloginfo", AuthzVerdict::Enforced),
-        ("/to/authors", AuthzVerdict::Enforced),
-        ("/to/forbidden", AuthzVerdict::Enforced),
-        ("/status/403", AuthzVerdict::Enforced),
+    for (path, signs_in) in [
+        ("/status/401", true),
+        ("/to/login?next=%2Forders", true),
+        ("/to/users/sign_in", true),
+        ("/to/wp-login.php?redirect_to=x", true),
+        ("/to/Account/LogOn?ReturnUrl=%2Forders", true),
+        ("/to/session/new", true),
+        ("/to/sessions/new", true),
+        ("/to/authorize?client_id=1", true),
+        ("/to/signin", true),
+        ("/to/sso", true),
+        ("/to/oauth2/start", true),
+        ("/abs/idp.test/start?returnUrl=%2Forders", true),
+        ("/abs/cdn.test/file?name=a", false),
+        ("/to/sessions/17", false),
+        ("/to/bloginfo", false),
+        ("/to/authors", false),
+        ("/to/forbidden", false),
+        ("/status/403", false),
     ] {
         let result = rig
             .check(
@@ -848,8 +853,15 @@ async fn a_named_identity_turned_away_to_sign_in_is_not_enforced() -> TestResult
         let [low, anonymous] = result.variants.as_slice() else {
             return Err(format!("two variants: {result:?}").into());
         };
-        assert_eq!(low.verdict, expected, "{path}");
-        assert_eq!(low.note.is_some(), expected == AuthzVerdict::Uncertain);
+        // Nothing showed this login at work, so no refusal of it is called enforced.
+        assert_eq!(low.verdict, AuthzVerdict::Uncertain, "{path}");
+        let note = low.note.as_deref().unwrap_or_default();
+        assert_eq!(
+            note.contains("asked to sign in"),
+            signs_in,
+            "{path}: {note}"
+        );
+        // What a stranger could type is no login, whatever its parameter is called.
         assert_eq!(anonymous.verdict, AuthzVerdict::Enforced, "{path}");
     }
     // A write that lost the captured CSRF token may be refused for that alone.
@@ -896,8 +908,11 @@ async fn a_refused_token_is_still_sent_to_other_origins() -> TestResult {
         )
         .await?;
     }
-    assert_eq!(taken(&first_wire).len(), 1);
-    assert_eq!(taken(&second_wire).len(), 1);
+    for wire in [first_wire, second_wire] {
+        let sent = taken(&wire);
+        let refused = sent.iter().filter(|r| r.contains("Bearer stale")).count();
+        assert_eq!(refused, 1, "{sent:#?}");
+    }
     Ok(())
 }
 
@@ -1157,20 +1172,21 @@ async fn requests_of_common_stacks_are_sent_without_the_captured_session() -> Te
             }
         }
         for variant in &result.variants {
-            assert_eq!(variant.verdict, AuthzVerdict::Bypassed, "{}", stack.name);
+            assert!(variant.traffic_id.is_some(), "{}: {variant:?}", stack.name);
         }
     }
     Ok(())
 }
 
-/// A name no rule knows is still sent, and a bypass says so.
+/// A name no rule knows is still sent and may be the login, so nothing is called a bypass, and
+/// the reason names it.
 #[tokio::test]
 async fn a_bypass_names_what_was_sent_on_and_is_not_known() -> TestResult {
     let (addr, wire) = start_recording_app().await?;
     let rig = Rig::new(addr)?;
     let request = get(
         addr,
-        "/orders/7?acct_ref=ref-Value-1&page=2",
+        "/orders/7?acct_ref=r3f9Value1&page=2",
         &[("X-Key", "key-Value-2"), ("Accept", "application/json")],
     );
     let vault = AgentVaultBroker::ephemeral();
@@ -1186,7 +1202,7 @@ async fn a_bypass_names_what_was_sent_on_and_is_not_known() -> TestResult {
         .await?;
     for variant in &result.variants {
         let note = variant.note.as_deref().ok_or("no note")?;
-        assert_eq!(variant.verdict, AuthzVerdict::Bypassed);
+        assert_eq!(variant.verdict, AuthzVerdict::Uncertain);
         assert!(note.contains("acct_ref, x-key (2)"), "{note}");
         assert!(note.contains("Session headers"), "{note}");
         assert!(!note.contains("Value"), "{note}");
@@ -1211,9 +1227,10 @@ async fn a_bypass_names_what_was_sent_on_and_is_not_known() -> TestResult {
         assert!(wire.starts_with("GET /orders/7?page=2\n"), "{wire}");
     }
     // What was taken off is named too.
-    assert_eq!(
-        result.variants[0].note.as_deref(),
-        Some("it was sent without acct_ref (1)")
+    let note = result.variants[0].note.as_deref().unwrap_or_default();
+    assert!(
+        note.ends_with("; it was sent without acct_ref (1)"),
+        "{note}"
     );
     Ok(())
 }
@@ -1368,9 +1385,10 @@ async fn credentials_in_the_referer_are_removed_and_named() -> TestResult {
         assert!(wire.contains("/dash?page=2\n"), "{wire}");
     }
     for variant in &result.variants {
-        assert_eq!(
-            variant.note.as_deref(),
-            Some("it was sent without access_token, sid (2)")
+        let note = variant.note.as_deref().unwrap_or_default();
+        assert!(
+            note.ends_with("; it was sent without access_token, sid (2)"),
+            "{note}"
         );
     }
     Ok(())

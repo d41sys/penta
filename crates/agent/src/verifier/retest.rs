@@ -728,7 +728,7 @@ fn is_server_trouble(status: u16) -> bool {
     status >= 500 || status == 429
 }
 
-fn has_password_field(body: &[u8]) -> bool {
+pub(crate) fn has_password_field(body: &[u8]) -> bool {
     let body = String::from_utf8_lossy(body).to_ascii_lowercase();
     ["type=\"password\"", "type='password'", "type=password"]
         .iter()

@@ -224,8 +224,8 @@ pub use race::{
 };
 pub use replay::{
     ForeignHost, HttpVersion, ReplayError, ReplayOptions, ReplayRequest, ReplayResponse,
-    RoleDiffResult, asks_for_host, diff_role_replay, replay_request, replay_request_with_vault,
-    replay_traffic_by_id, replay_with_options, replay_with_pipeline,
+    asks_for_host, replay_request, replay_request_with_vault, replay_traffic_by_id,
+    replay_with_options, replay_with_pipeline,
 };
 pub use rewrite::{
     RewriteAction, RewriteEngine, RewriteError, RewriteMatcher, RewritePhase, RewriteRule,
@@ -3431,54 +3431,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn repeater_and_role_diff_detect_idor_like_similarity()
-    -> Result<(), Box<dyn std::error::Error>> {
+    async fn a_recorded_exchange_can_be_sent_again() -> Result<(), Box<dyn std::error::Error>> {
         let upstream = TcpListener::bind("127.0.0.1:0").await?;
         let upstream_addr = upstream.local_addr()?;
         tokio::spawn(async move {
-            for _ in 0..3 {
-                if let Ok((mut sock, _)) = upstream.accept().await {
-                    let mut buf = [0_u8; 2048];
-                    let _ = sock.read(&mut buf).await;
-                    let body = r#"{"invoice":102,"owner":"bob","amount":9900}"#;
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-                        body.len()
-                    );
-                    let _ = sock.write_all(resp.as_bytes()).await;
-                }
+            while let Ok((mut sock, _)) = upstream.accept().await {
+                let mut buf = [0_u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\npaid 7";
+                let _ = sock.write_all(resp).await;
             }
         });
-
         let store = WorkspaceStore::open_in_memory()?;
-        let bus = EventBus::new();
         let policy = ScopePolicy::new(vec![upstream_addr.to_string()], vec![], true);
-        let req = ReplayRequest {
+        let request = ReplayRequest {
             method: "GET".to_string(),
             url: format!("http://{upstream_addr}/api/invoices/102"),
             headers: HeaderList::new(),
             body: Vec::new(),
         };
-
-        let diff = diff_role_replay(
-            &req,
-            "UserB",
-            &[("Authorization".to_string(), "Bearer bob".to_string())],
-            "UserA",
-            &[("Authorization".to_string(), "Bearer alice".to_string())],
-            &policy,
-            &store,
-            ReplayOptions {
-                bus: Some(&bus),
-                ..ReplayOptions::default()
-            },
-        )
-        .await?;
-        assert!(diff.potential_auth_bypass);
-        assert!(diff.similarity_ratio >= 0.99);
-
+        let first = replay_request(&request, &policy, &store, None, None).await?;
         let replayed = replay_traffic_by_id(
-            diff.baseline_traffic_id,
+            first.traffic_id,
             &HeaderList::new(),
             &policy,
             &store,
@@ -3487,7 +3461,7 @@ mod tests {
         )
         .await?;
         assert_eq!(replayed.status_code, 200);
-        assert!(replayed.body_utf8.contains("9900"));
+        assert!(replayed.body_utf8.contains("paid 7"));
         Ok(())
     }
 

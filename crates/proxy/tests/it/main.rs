@@ -14,6 +14,8 @@ mod audit_strategy_and_macros;
 mod audit_tries;
 mod audit_untested;
 mod authz;
+mod authz_cases;
+mod authz_rules;
 mod blob_write_failures;
 mod body_and_oast_caps;
 mod browser_crawl;
