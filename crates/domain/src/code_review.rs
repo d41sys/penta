@@ -52,6 +52,8 @@ pub struct GitMarks {
 pub enum CodeReviewError {
     #[error("path escapes repository root or is invalid: '{path}'")]
     PathEscapeBlocked { path: String },
+    #[error("'{path}' holds secrets that Penta keeps and is not read")]
+    HoldsSecrets { path: String },
     #[error("file '{path}' exceeds maximum read limit of {limit} bytes")]
     FileTooLarge { path: String, limit: u64 },
     #[error("diff exceeds maximum size limit of {limit} bytes")]
@@ -344,6 +346,11 @@ impl ConfinedRepo {
     ) -> Result<Vec<u8>, CodeReviewError> {
         let rel = rel_path.as_ref();
         validate_confined_relative_path(rel)?;
+        if holds_penta_secrets(&self.root_path, rel) {
+            return Err(CodeReviewError::HoldsSecrets {
+                path: rel.display().to_string(),
+            });
+        }
         let file = self.dir.open(rel).map_err(|e| map_cap_escape(rel, e))?;
         let mut limited = file.take(max_bytes.saturating_add(1));
         let mut bytes = Vec::new();
@@ -403,6 +410,24 @@ impl ConfinedRepo {
     pub fn git_status(&self) -> Result<GitMarks, CodeReviewError> {
         crate::git_marks::status(self, &crate::git_marks::GitRun::default())
     }
+}
+
+/// Whether `rel` under `root`, followed through links, is a file in which Penta keeps secrets
+/// (passwords of logins and proxies, client certificates, signing keys, the agent's keys, the
+/// proxy's private key), or a lock, temporary or backup copy of one. A workspace is often inside
+/// the source folder, so whatever reads files for an agent asks this first.
+#[must_use]
+pub fn holds_penta_secrets(root: &Path, rel: &Path) -> bool {
+    names_penta_secrets(rel)
+        || std::fs::canonicalize(root.join(rel)).is_ok_and(|real| names_penta_secrets(&real))
+}
+
+fn names_penta_secrets(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| {
+        // A case-insensitive disk opens the file under any spelling of its name.
+        let name = name.to_string_lossy().to_ascii_lowercase();
+        name.contains(".penta-vault") || name.contains("penta-proxy-ca.key")
+    })
 }
 
 /// Strictly validate a repository-relative file path (shared by [`ConfinedRepo`] and SQLite store).
@@ -1462,7 +1487,7 @@ fn walk_confined_dir(
             if let Ok(sub) = entry.open_dir() {
                 walk_confined_dir(&sub, &rel, depth + 1, cap, out)?;
             }
-        } else if ft.is_file() {
+        } else if ft.is_file() && !names_penta_secrets(Path::new(name)) {
             out.push(rel);
         }
     }

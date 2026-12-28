@@ -305,6 +305,54 @@ async fn a_repeat_of_a_cut_answer_reports_no_size_difference() -> TestResult {
     Ok(())
 }
 
+/// The workspace is often inside the source folder, so its secret files are within reach.
+#[tokio::test]
+async fn no_source_tool_gives_out_a_file_penta_keeps_secrets_in() -> TestResult {
+    let h = Harness::new("source-secrets")?;
+    let data = h.source.join(".penta/workspace");
+    std::fs::create_dir_all(&data)?;
+    let secret = "hunter2-is-a-secret";
+    let names = [
+        ".penta-vault-logins.json",
+        ".penta-vault-logins.json.tmp-1",
+        ".penta-vault-proxy-auth.json",
+        ".penta-vault-jwt-keys.json",
+        ".penta-vault-agent-secrets.json",
+        "penta-proxy-ca.key.pem",
+    ];
+    for name in names {
+        std::fs::write(data.join(name), secret)?;
+    }
+    let mut paths: Vec<String> = names
+        .iter()
+        .map(|name| format!(".penta/workspace/{name}"))
+        .collect();
+    paths.push(".penta/workspace/.PENTA-Vault-Logins.JSON".to_string());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(".penta/workspace", h.source.join("data"))?;
+        std::os::unix::fs::symlink(
+            ".penta/workspace/.penta-vault-logins.json",
+            h.source.join("plain.txt"),
+        )?;
+        paths.push("data/.penta-vault-logins.json".to_string());
+        paths.push("plain.txt".to_string());
+    }
+    let ctx = h.ctx(lab_scope(), None)?;
+
+    for path in paths {
+        let (err, out) = call(&ctx, "source_read", json!({ "path": path })).await;
+        assert!(err && !out.to_string().contains(secret), "{path}: {out}");
+    }
+    let (_, list) = call(&ctx, "source_list", json!({})).await;
+    let list = list.to_string();
+    assert!(list.contains("app/main.rs"), "{list}");
+    assert!(!names.iter().any(|name| list.contains(name)), "{list}");
+    let (err, grep) = call(&ctx, "source_grep", json!({ "pattern": "hunter2" })).await;
+    assert!(!err && !grep.to_string().contains(secret), "{grep}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn source_tools_stay_inside_the_repo() -> TestResult {
     let h = Harness::new("source")?;
