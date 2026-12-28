@@ -436,6 +436,12 @@ pub fn tool_row(app: &App, cx: &Cx, r: ToolRow<'_>) -> El<App> {
             };
             block = block.child(text::caption(t, d.label)).child(body);
         }
+        // What stands under an open call, such as the answers to its question, is as far from
+        // it as its own parts are from each other.
+        block = block.pad_edges(weft::Edges {
+            bottom: space::SM - space::XXS,
+            ..weft::Edges::default()
+        });
     }
     block
 }
