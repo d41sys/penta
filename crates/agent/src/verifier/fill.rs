@@ -244,6 +244,7 @@ pub(super) fn with(req: &PocRequest, values: &[(&str, &str)]) -> PocRequest {
             .map(|(k, v)| (k.clone(), filled(v)))
             .collect(),
         body: req.body.as_deref().map(filled),
+        account: req.account.clone(),
     }
 }
 

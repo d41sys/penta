@@ -160,7 +160,7 @@ pub(super) fn read_logins(
             },
         );
     }
-    let accounts = roles::list(store, vault)
+    let accounts = roles::list(store, vault, sessions)
         .map(|roles| roles.into_iter().map(|role| role.name).collect())
         .unwrap_or_default();
     Read {

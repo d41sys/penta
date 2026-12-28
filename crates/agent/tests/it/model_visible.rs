@@ -205,6 +205,7 @@ impl Env {
         objective: &str,
     ) -> Result<AutonomousRunSummary, Box<dyn std::error::Error>> {
         let ctx = AutonomousContext {
+            logins: &agent::RunLogins::default(),
             policy: &self.policy,
             store: &self.store,
             blobs: Some(&self.blobs),
@@ -530,6 +531,7 @@ async fn first_request(
 ) -> Result<String, Box<dyn std::error::Error>> {
     let backend = Recorder::new(Vec::new());
     let ctx = AutonomousContext {
+        logins: &agent::RunLogins::default(),
         policy: &env.policy,
         store: &env.store,
         blobs: Some(&env.blobs),
@@ -710,6 +712,7 @@ async fn compaction_keeps_secrets_from_the_summarizer_and_out_of_the_summary() -
         }
     }
     let ctx = AutonomousContext {
+        logins: &agent::RunLogins::default(),
         policy: &env.policy,
         store: &env.store,
         blobs: Some(&env.blobs),
@@ -810,6 +813,7 @@ async fn poc_with_a_role(
     )]);
     let url = format!("http://{proxy}");
     let ctx = AutonomousContext {
+        logins: &agent::RunLogins::default(),
         policy: &env.policy,
         store: &env.store,
         blobs: Some(&env.blobs),
@@ -876,6 +880,7 @@ async fn a_handle_without_a_vault_is_not_sent_by_a_poc() -> TestResult {
     let sent = agent::send_once(
         &ScopePolicy::new(vec![addr.to_string()], vec![], true),
         &agent::PocRequest {
+            account: None,
             method: "GET".into(),
             url: format!("http://{addr}/"),
             headers: std::collections::BTreeMap::from([(
@@ -924,6 +929,7 @@ async fn an_earlier_conversation_is_scrubbed_before_the_model_reads_it_again() -
         ..AutonomousRunOptions::default()
     };
     let ctx = AutonomousContext {
+        logins: &agent::RunLogins::default(),
         policy: &env.policy,
         store: &env.store,
         blobs: Some(&env.blobs),

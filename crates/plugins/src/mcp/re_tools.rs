@@ -962,6 +962,8 @@ mod tests {
                 grants: Default::default(),
                 docker: None,
                 view: super::super::workspace_view(&self.dir),
+                sessions: Default::default(),
+                budget: Default::default(),
             };
             self.runtime.block_on(handle_mcp_server_request_with_ctx(
                 &req,

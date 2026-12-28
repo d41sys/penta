@@ -15,7 +15,11 @@ use domain::{
 };
 use protect::SecretScanner;
 use protect::screenshot::write_markdown_report;
-use proxy::{ReplayError, ReplayOptions, ReplayRequest, replay_with_options};
+use proxy::{
+    AccountLogin, AccountSend, Caller, LoginContext, ReplayError, ReplayOptions, ReplayRequest,
+    ReplayResponse, SignInMode, Standing, agent_send_error, confirm_standing, not_signed_in,
+    recorded_account, replay_with_options, send_as,
+};
 
 use super::model::{
     ExportFormat, IssueRow, RedactedExport, ReportContent, ScannerRedactor, TRIAGE_STATES,
@@ -54,7 +58,56 @@ struct RetestRun {
     evidence: Option<Vec<u8>>,
 }
 
+/// The plain retest of a request that `account` sent. An answer counts only while the account
+/// is known to have been signed in when it came.
+async fn retest_as<'a>(
+    account: &AccountLogin,
+    req: &ReplayRequest,
+    send: impl Fn() -> AccountSend<'a>,
+    options: ReplayOptions<'_>,
+) -> RetestRun {
+    let answer = match send_as(account, req, send(), options).await {
+        Ok(answer) => answer,
+        Err(err @ ReplayError::SignIn { .. }) => {
+            return RetestRun::not_signed_in(agent_send_error(account, &err));
+        }
+        Err(err) => return RetestRun::not_sent(&err.to_string()),
+    };
+    let (standing, doubt) = match (answer.standing, url::Url::parse(&req.url)) {
+        (Some(standing), _) => (standing, answer.doubt),
+        (None, Ok(url)) => confirm_standing(account, answer.by, &url, &send()).await,
+        (None, Err(_)) => (Standing::Unknown, None),
+    };
+    if standing != Standing::Alive {
+        return RetestRun::not_signed_in(not_signed_in(
+            account.name(),
+            doubt.unwrap_or("it is not known to have been signed in when the answer came"),
+        ));
+    }
+    RetestRun::unchecked(&answer.response)
+}
+
 impl RetestRun {
+    fn not_signed_in(why: String) -> Self {
+        Self {
+            verdict: RetestVerdict::AuthFailed,
+            status_code: None,
+            summary: format!("Nothing was concluded. {why}"),
+            evidence: None,
+        }
+    }
+
+    fn unchecked(resp: &ReplayResponse) -> Self {
+        let (verdict, summary) =
+            judge_unchecked(resp.status_code, resp.body_utf8.len(), resp.duration_ms);
+        Self {
+            verdict,
+            status_code: Some(resp.status_code),
+            evidence: Some(build_retest_evidence_blob(resp)),
+            summary,
+        }
+    }
+
     fn not_sent(why: &str) -> Self {
         Self {
             verdict: RetestVerdict::ExecutionFailed,
@@ -317,6 +370,7 @@ impl Host {
                             store: &store,
                             blobs: &blobs,
                         }),
+                        &sessions,
                     )
                     .await;
                     RetestRun {
@@ -393,43 +447,52 @@ impl Host {
                         headers: sent.headers,
                         body: sent.body,
                     };
-                    let mut run = match unsendable {
-                        Some(why) => RetestRun::not_sent(&why),
+                    let options = ReplayOptions {
+                        blobs: Some(&blobs),
+                        bus: Some(&bus),
+                        vault_broker: Some(&vault),
+                        actor_label: "operator",
+                        typed_target: true,
+                        sessions: Some(&sessions),
+                        login: proxy::LoginUse::Rules,
+                        ..ReplayOptions::default()
+                    };
+                    // A recorded signed-in request is sent again as the account that sent
+                    // it, not as whichever login rule matches.
+                    let account = match url::Url::parse(&req.url) {
+                        Ok(url) => recorded_account(&store, &url, &req.headers),
+                        Err(_) => Ok(None),
+                    };
+                    let mut run = match (unsendable, account) {
+                        (Some(why), _) => RetestRun::not_sent(&why),
+                        (None, Err(why)) => RetestRun::not_signed_in(why),
+                        (None, Ok(Some((account, headers)))) => {
+                            let req = ReplayRequest { headers, ..req };
+                            let send = || AccountSend {
+                                ctx: LoginContext {
+                                    policy: &policy,
+                                    store: &store,
+                                    blobs: Some(&blobs),
+                                    bus: Some(&bus),
+                                    vault_broker: None,
+                                },
+                                sessions: &sessions,
+                                caller: Caller::Retest,
+                                sign_in: SignInMode::May,
+                                refused: &|_| false,
+                                tested: &[],
+                            };
+                            retest_as(&account, &req, send, options).await
+                        }
                         // The recorded path is what was proved, so it goes out as recorded.
-                        None => match replay_with_options(
-                            &req,
-                            &policy,
-                            &store,
-                            ReplayOptions {
-                                blobs: Some(&blobs),
-                                bus: Some(&bus),
-                                vault_broker: Some(&vault),
-                                actor_label: "operator",
-                                typed_target: true,
-                                sessions: Some(&sessions),
-                                login: proxy::LoginUse::Rules,
-                                ..ReplayOptions::default()
-                            },
-                        )
-                        .await
-                        {
-                            Ok(resp) => {
-                                let (verdict, summary) = judge_unchecked(
-                                    resp.status_code,
-                                    resp.body_utf8.len(),
-                                    resp.duration_ms,
-                                );
-                                RetestRun {
-                                    verdict,
-                                    status_code: Some(resp.status_code),
-                                    evidence: Some(build_retest_evidence_blob(&resp)),
-                                    summary,
-                                }
+                        (None, Ok(None)) => {
+                            match replay_with_options(&req, &policy, &store, options).await {
+                                Ok(resp) => RetestRun::unchecked(&resp),
+                                // Nothing was tested, so there is no verdict to record.
+                                Err(err @ ReplayError::Vault(_)) => return Err(err.to_string()),
+                                Err(err) => RetestRun::not_sent(&err.to_string()),
                             }
-                            // Nothing was tested, so there is no verdict to record.
-                            Err(err @ ReplayError::Vault(_)) => return Err(err.to_string()),
-                            Err(err) => RetestRun::not_sent(&err.to_string()),
-                        },
+                        }
                     };
                     if let Some(words) = left_out {
                         run.summary = format!("{} {words}", run.summary);

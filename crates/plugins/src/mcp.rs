@@ -20,7 +20,7 @@ use domain::static_re::{
     MAX_FILE_BYTES as MAX_RE_BLOB_BYTES, MAX_RE_PAGE_LIMIT, MAX_RE_SLICE_BYTES, PagedReQuery,
     ReQueryError, query_byte_slice, query_sections_paged, query_strings_paged,
 };
-use domain::{BlobError, BlobStore, WorkspaceStore};
+use domain::{BlobError, BlobStore, TrafficRecord, WorkspaceStore};
 use policy::{ActionRisk, PolicyDecision, ScopePolicy, frame_untrusted_output};
 use proxy::api_map::{
     API_MAP_DESCRIPTION, API_MAP_TOOL, ApiMapQuery, api_map, api_map_input_schema,
@@ -1058,7 +1058,8 @@ fn dispatch(
                         });
                     store
                         .list_traffic(limit)
-                        .map(|rows| {
+                        .map(|mut rows| {
+                            rows.iter_mut().for_each(TrafficRecord::hide_login_step);
                             json!({ "content": [{ "type": "text", "text": serde_json::to_string(&rows).unwrap_or_default() }] })
                         })
                         .map_err(|e| (JSONRPC_SERVER_ERROR, e.to_string()))

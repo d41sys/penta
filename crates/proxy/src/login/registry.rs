@@ -52,6 +52,12 @@ pub(crate) struct State {
 }
 
 impl State {
+    /// The session held is one nothing has proven, about to be dropped: it stands for a login
+    /// that may have failed. `true` the first time, when the caller counts that failure.
+    fn end_unproven(&mut self) -> bool {
+        self.session.is_some() && self.unproven && !std::mem::replace(&mut self.counted, true)
+    }
+
     fn remember(&mut self) {
         if let Some(session) = &self.session {
             self.past
@@ -93,6 +99,24 @@ impl Entry {
 
     pub(super) fn is_refused(&self, request: &blake3::Hash) -> bool {
         locked(&self.state).refused.contains(request)
+    }
+
+    /// The check page turned the session of `revision` away: it is not sent again, and the
+    /// next request signs in. `true` when the caller counts a failed login for it.
+    pub(super) fn expire(&self, revision: u64) -> bool {
+        let mut state = locked(&self.state);
+        if state.revision != revision {
+            return false;
+        }
+        let uncounted = state.end_unproven();
+        state.session = None;
+        state.revision += 1;
+        uncounted
+    }
+
+    /// [`State::end_unproven`], of a session about to be replaced.
+    fn end_unproven(&self) -> bool {
+        locked(&self.state).end_unproven()
     }
 
     /// The check page has been seen to fail without a session.
@@ -237,6 +261,9 @@ impl Lease<'_> {
         let mut next = Session::clone(held);
         if next.absorb(&url, set_cookies.get_all("set-cookie"), now_ms, true) {
             let same = state.revision == self.revision;
+            if next.is_empty() && state.end_unproven() {
+                let _ = self.ctx.store.count_failed_login(&self.login.key, now_ms);
+            }
             state.session = (!next.is_empty()).then(|| Arc::new(next));
             state.revision += 1;
             state.remember();
@@ -457,15 +484,8 @@ impl SessionRegistry {
         lease: &Lease<'_>,
         url: Option<&Url>,
     ) -> Result<(), SignInWhy> {
-        // A session nothing has proven, about to be replaced, stands for a login that may have
-        // failed: it is counted before the next one is made.
-        let uncounted = {
-            let mut state = locked(&lease.entry.state);
-            state.session.is_some()
-                && state.unproven
-                && !std::mem::replace(&mut state.counted, true)
-        };
-        if uncounted {
+        // Counted before the next one is made.
+        if lease.entry.end_unproven() {
             let _ = lease
                 .ctx
                 .store

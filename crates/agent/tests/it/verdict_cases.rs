@@ -122,6 +122,7 @@ impl Lab {
         let parsed = parse_submission(&call)?;
         let policy = ScopePolicy::new(vec![self.addr.to_string()], vec![], true);
         let ctx = GateContext {
+            logins: &agent::RunLogins::default(),
             policy: &policy,
             store: &self.store,
             blobs: Some(&self.blobs),

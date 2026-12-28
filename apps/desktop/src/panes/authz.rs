@@ -2464,6 +2464,185 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A row an account sent is resent by signing that account in, and says nothing once the
+    /// account cannot sign in.
+    #[tokio::test]
+    async fn the_plain_retest_signs_in_as_the_account_that_sent_the_row() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // The session that works, and whether the password no longer does.
+        let live = Arc::new(AtomicUsize::new(0));
+        let locked = Arc::new(AtomicBool::new(false));
+        let (served_live, served_locked) = (Arc::clone(&live), Arc::clone(&locked));
+        let (tx, mut wire) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let mut issued = 0;
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0_u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let mut cookie = String::new();
+                let held = served_live.load(Ordering::SeqCst);
+                let status = if request.starts_with("POST /login") {
+                    if served_locked.load(Ordering::SeqCst) {
+                        "401 Unauthorized"
+                    } else {
+                        issued += 1;
+                        served_live.store(issued, Ordering::SeqCst);
+                        cookie = format!("Set-Cookie: sid=pane{issued}x7Qm; Path=/\r\n");
+                        "200 OK"
+                    }
+                } else if request.contains(&format!("sid=pane{held}x7Qm")) {
+                    "200 OK"
+                } else {
+                    "401 Unauthorized"
+                };
+                // The address the row is of answers with a token, as a session's refresh does.
+                let body = if request.starts_with("GET /orders/") {
+                    r#"{"refresh_token":"paneRotated7Kq9"}"#
+                } else {
+                    "ok"
+                };
+                let _ = tx.send(request);
+                let response = format!(
+                    "HTTP/1.1 {status}\r\n{cookie}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(response.as_bytes()).await;
+            }
+        });
+        let dir = temp_workspace("account-retest");
+        let host = open_host(&dir).await;
+        host.update_scope(vec![addr.to_string()], vec![], true)
+            .await
+            .unwrap();
+        let server = format!("http://{addr}");
+        proxy::session_rules::save_session_rules(
+            &host.store,
+            &[serde_json::from_value(serde_json::json!({
+                "id": "r-alice", "name": "alice login", "enabled": true,
+                "tools": ["scanner"], "url_scope": "",
+                "actions": [{
+                    "kind": "login_macro",
+                    "steps": [{
+                        "method": "POST", "url": format!("{server}/login"), "headers": [],
+                        "body": "user=alice",
+                        "extractor": { "kind": "set_cookie_only" }
+                    }],
+                    "check": {
+                        "invalid_statuses": [401],
+                        "page": { "url": format!("{server}/me"), "holds": "ok" }
+                    },
+                    "account": "alice",
+                    "hosts": [server]
+                }]
+            }))
+            .unwrap()],
+        )
+        .unwrap();
+        // The row, sent as alice with a login of its own.
+        let account = proxy::account_login(
+            &host.store,
+            "alice",
+            &url::Url::parse(&format!("{server}/orders/1")).unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        let request = proxy::ReplayRequest {
+            method: "GET".into(),
+            url: format!("{server}/orders/1"),
+            headers: domain::HeaderList::new(),
+            body: Vec::new(),
+        };
+        let policy = host.scope.lock().await.for_operator();
+        let earlier = proxy::SessionRegistry::new();
+        let send = proxy::AccountSend {
+            ctx: proxy::LoginContext {
+                policy: &policy,
+                store: &host.store,
+                blobs: Some(&host.blobs),
+                bus: None,
+                vault_broker: None,
+            },
+            sessions: &earlier,
+            // Sealed, so nothing but the retest could store the token.
+            caller: proxy::Caller::Retest,
+            sign_in: proxy::SignInMode::May,
+            refused: &|_| false,
+            tested: &[],
+        };
+        let row = proxy::send_as(&account, &request, send, Default::default())
+            .await
+            .unwrap()
+            .response
+            .traffic_id;
+        host.store
+            .upsert_finding(
+                &domain::store::FindingRecord {
+                    id: "F-account".into(),
+                    title: "IDOR".into(),
+                    severity: "high".into(),
+                    vuln_class: "idor".into(),
+                    status: "open".into(),
+                    asset_id: None,
+                    traffic_id: Some(row),
+                    summary: String::new(),
+                    poc_script: None,
+                    created_at_ms: 1,
+                },
+                domain::VerdictSource::Scan,
+            )
+            .unwrap();
+
+        let retest = host.findings_retest("F-account".into()).await.unwrap().0;
+        assert_eq!(retest.status_code, Some(200), "{retest:?}");
+        // No token the answers held is kept: not in History, the evidence or an export.
+        let hash = retest.evidence_blob_hash.clone().unwrap();
+        let mut kept = vec![
+            host.blobs.get(&hash).unwrap(),
+            domain::export_findings_json(&host.store.enriched_findings().unwrap()).into_bytes(),
+        ];
+        let mut folders = vec![dir.clone()];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else {
+                    kept.push(std::fs::read(path).unwrap());
+                }
+            }
+        }
+        for bytes in kept {
+            assert!(
+                !bytes.windows(15).any(|held| held == b"paneRotated7Kq9"),
+                "{}",
+                String::from_utf8_lossy(&bytes)
+            );
+        }
+
+        // Its session ends and the password no longer works.
+        locked.store(true, Ordering::SeqCst);
+        live.store(0, Ordering::SeqCst);
+        while wire.try_recv().is_ok() {}
+        let retest = host.findings_retest("F-account".into()).await.unwrap().0;
+        assert_eq!(retest.verdict, "auth_failed", "{retest:?}");
+        assert!(retest.summary.contains("alice"), "{retest:?}");
+
+        // With no login for the account any more, the recorded request is not sent at all.
+        proxy::session_rules::save_session_rules(&host.store, &[]).unwrap();
+        while wire.try_recv().is_ok() {}
+        let retest = host.findings_retest("F-account".into()).await.unwrap().0;
+        assert_eq!(retest.verdict, "auth_failed", "{retest:?}");
+        assert!(wire.try_recv().is_err(), "the request was sent");
+        tokio::task::spawn_blocking(move || drop(host))
+            .await
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A row recorded with a handle is resent as the credential it named, or not at all.
     #[tokio::test]
     async fn retest_and_repeater_resend_a_recorded_handle_or_refuse() {

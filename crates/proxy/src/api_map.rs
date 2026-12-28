@@ -118,6 +118,7 @@ fn answer(
         .list_traffic(MAX_SYNTH_EXCHANGES)
         .map_err(|e| TrafficSchemaError::Store(e.to_string()))?;
     let older_not_read = records.len() == MAX_SYNTH_EXCHANGES;
+    records.iter_mut().for_each(TrafficRecord::hide_login_step);
     // An exchange without an answer says nothing about the API.
     records.retain(|r| (100..=599).contains(&r.status_code) && !is_static_file(r));
     let sightings: Option<Vec<Sighting>> = judge.map(|judge| records.iter().map(judge).collect());
