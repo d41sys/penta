@@ -25,7 +25,7 @@ fn now_ms() -> i64 {
 
 fn open_store(workspace: &Path) -> Result<WorkspaceStore, String> {
     let layout = WorkspaceLayout::from_root(workspace);
-    WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())
+    crate::open_store(&layout.db_file)
 }
 
 /// Appends `run` to the workspace's saved runs and numbers it.

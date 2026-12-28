@@ -27,6 +27,8 @@ use ui::{self, Kind, Tokens, space};
 /// What the store says of one saved rule's login.
 pub(super) struct LoginInfo {
     state: LoginState,
+    /// Its secrets were saved for this workspace at another place.
+    elsewhere: bool,
     /// The secrets with no value here: step (from 0) and name.
     missing: Vec<(usize, String)>,
     /// The saved steps' secrets that have one.
@@ -151,10 +153,12 @@ pub(super) fn read_logins(
             }
         }
         let state = login_state(store, sessions, rule);
+        let elsewhere = !missing.is_empty() && proxy::secrets_saved_elsewhere(store);
         logins.insert(
             rule.id.clone(),
             LoginInfo {
                 state,
+                elsewhere,
                 missing,
                 held,
             },
@@ -406,6 +410,8 @@ pub(super) fn status(app: &App, cx: &Cx, rule: &SessionRule) -> El<App> {
             .join(", ");
         words = cx.format("sessions.state.needs_secret_at", &[("steps", &at)]);
     }
+    let elsewhere =
+        info.is_some_and(|info| info.elsewhere && info.state == LoginState::NeedsSecret);
     let test = s.test.as_ref();
     let mine = test.filter(|test| test.rule_id == rule.id);
     let running = mine.is_some_and(|test| test.running);
@@ -440,6 +446,13 @@ pub(super) fn status(app: &App, cx: &Cx, rule: &SessionRule) -> El<App> {
                         .tooltip(words),
                 ),
             )
+            .children(elsewhere.then(|| {
+                ui::text::body(t, cx.text("secrets.elsewhere"))
+                    .key("sessions-login-elsewhere")
+                    .color(t.colors.text_muted)
+                    .w_full()
+                    .wrap(true)
+            }))
             .child(
                 row()
                     .w_full()

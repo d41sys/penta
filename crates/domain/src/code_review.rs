@@ -419,7 +419,16 @@ impl ConfinedRepo {
 #[must_use]
 pub fn holds_penta_secrets(root: &Path, rel: &Path) -> bool {
     names_penta_secrets(rel)
-        || std::fs::canonicalize(root.join(rel)).is_ok_and(|real| names_penta_secrets(&real))
+        || std::fs::canonicalize(root.join(rel))
+            .is_ok_and(|real| names_penta_secrets(&real) || in_secrets_folder(&real))
+}
+
+/// Whether the real path `file` lies in the `secrets/` folder of Penta's own folder, which a
+/// source folder may hold.
+fn in_secrets_folder(file: &Path) -> bool {
+    os::penta_home()
+        .and_then(|home| std::fs::canonicalize(home.join("secrets")).ok())
+        .is_some_and(|secrets| file.starts_with(secrets))
 }
 
 fn names_penta_secrets(path: &Path) -> bool {
@@ -1633,6 +1642,26 @@ fn normalize_git_cwd_path(path: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_source_folder_holding_penta_own_folder_does_not_give_its_secrets() {
+        let home = os::penta_home().unwrap_or_default();
+        let saved = home.join("secrets").join("domain-probe");
+        assert!(std::fs::create_dir_all(&saved).is_ok());
+        assert!(std::fs::write(saved.join(".lock"), "").is_ok());
+        assert!(std::fs::write(home.join("domain-probe"), "").is_ok());
+
+        assert!(super::holds_penta_secrets(
+            &home,
+            std::path::Path::new("secrets/domain-probe/.lock")
+        ));
+        assert!(!super::holds_penta_secrets(
+            &home,
+            std::path::Path::new("domain-probe")
+        ));
+        let _ = std::fs::remove_dir_all(saved);
+        let _ = std::fs::remove_file(home.join("domain-probe"));
+    }
+
     use super::*;
 
     #[test]

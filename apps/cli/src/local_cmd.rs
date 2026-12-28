@@ -131,9 +131,7 @@ pub fn run(workspace: &Path, action: Option<LocalOnlyAction>) -> Result<(), Stri
         return Ok(());
     }
     let store = match action {
-        LocalOnlyAction::On | LocalOnlyAction::Off => {
-            WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?
-        }
+        LocalOnlyAction::On | LocalOnlyAction::Off => crate::open_store(&layout.db_file)?,
         _ => crate::open_reader(&layout)?,
     };
     let failed = |e: domain::StoreError| e.to_string();

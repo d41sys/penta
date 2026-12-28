@@ -277,14 +277,25 @@ impl WorkspaceRoot {
 
     /// Reads the regular file `rel` like [`Self::read_bytes`], but follows no symlink at all:
     /// every folder on the way is opened one component at a time without following links, the
-    /// file itself is opened with `O_NOFOLLOW`, and a file with more than one hard link is
-    /// refused (a link made inside the root to a file elsewhere would otherwise be read). For
-    /// folders a process that is still running can write to, such as a tool's run folder.
+    /// name itself may be no link, and a file with more than one hard link is refused (a link
+    /// made inside the root to a file elsewhere would otherwise be read). For folders a
+    /// process that is still running can write to, such as a tool's run folder.
     pub fn read_bytes_no_links(
         &self,
         rel_path: impl AsRef<Path>,
         max_bytes: u64,
     ) -> Result<Vec<u8>, FsConfinementError> {
+        self.read_no_links_with_owner(rel_path, max_bytes)
+            .map(|(bytes, _)| bytes)
+    }
+
+    /// [`Self::read_bytes_no_links`], with the user who owns the file read, taken from the open
+    /// handle; `None` where files have no owner.
+    pub fn read_no_links_with_owner(
+        &self,
+        rel_path: impl AsRef<Path>,
+        max_bytes: u64,
+    ) -> Result<(Vec<u8>, Option<u32>), FsConfinementError> {
         let rel = rel_path.as_ref();
         validate_relative(rel)?;
         let blocked = || FsConfinementError::EscapeBlocked {
@@ -299,14 +310,12 @@ impl WorkspaceRoot {
                 &opened
             }
         };
-        let file = parent
-            .open_with(name, &read_options(true))
-            .map_err(|e| map_escape(rel, e))?;
-        let meta = require_regular(&file, rel)?;
-        if meta.nlink() > 1 {
-            return Err(blocked());
-        }
-        read_capped(file, rel, max_bytes)
+        let file = open_named(parent, name, rel, || {})?;
+        #[cfg(unix)]
+        let owner = Some(file.metadata()?.uid());
+        #[cfg(not(unix))]
+        let owner = None;
+        Ok((read_capped(file, rel, max_bytes)?, owner))
     }
 
     /// Removes the empty directory `rel`. Refuses a symlink and a path with a symlink among its
@@ -368,6 +377,50 @@ fn require_regular(
         )));
     }
     Ok(meta)
+}
+
+/// The user this process acts as (its effective uid); `None` where files have no owner.
+#[must_use]
+pub fn effective_user() -> Option<u32> {
+    #[cfg(unix)]
+    return Some(rustix::process::geteuid().as_raw());
+    #[cfg(not(unix))]
+    return None;
+}
+
+/// Open the regular file `name` of `parent` that is no link and has no other name. The confined
+/// open resolves a link inside the root by itself, whatever flag it is given, so the file opened
+/// has to be the one the name itself stood for. A file replaced between the two looks is looked
+/// at once more. `looked` runs between them.
+fn open_named(
+    parent: &Dir,
+    name: &std::ffi::OsStr,
+    rel: &Path,
+    mut looked: impl FnMut(),
+) -> Result<cap_std::fs::File, FsConfinementError> {
+    let blocked = || FsConfinementError::EscapeBlocked {
+        path: rel.display().to_string(),
+    };
+    for _ in 0..2 {
+        let named = parent
+            .symlink_metadata(name)
+            .map_err(|e| map_escape(rel, e))?;
+        if named.is_symlink() {
+            return Err(blocked());
+        }
+        looked();
+        let file = parent
+            .open_with(name, &read_options(true))
+            .map_err(|e| map_escape(rel, e))?;
+        let meta = require_regular(&file, rel)?;
+        if (meta.dev(), meta.ino()) == (named.dev(), named.ino()) {
+            if meta.nlink() > 1 {
+                return Err(blocked());
+            }
+            return Ok(file);
+        }
+    }
+    Err(blocked())
 }
 
 /// Reads `file` to the end, refusing it as `TooLarge` once it passes `max_bytes`.
@@ -735,6 +788,31 @@ fn map_escape(rel: &Path, err: io::Error) -> FsConfinementError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_file_replaced_while_it_is_opened_is_read_once_more() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("kept"), "first")?;
+        let parent = super::Dir::open_ambient_dir(dir.path(), super::ambient_authority())?;
+        let name = std::ffi::OsStr::new("kept");
+        let replace = || {
+            let next = dir.path().join("next");
+            assert!(std::fs::write(&next, "second").is_ok());
+            assert!(std::fs::rename(next, dir.path().join("kept")).is_ok());
+        };
+
+        let mut once = true;
+        let opened = super::open_named(&parent, name, Path::new("kept"), || {
+            if std::mem::take(&mut once) {
+                replace();
+            }
+        });
+        assert!(opened.is_ok(), "{:?}", opened.err());
+        // One that never holds still is refused.
+        let opened = super::open_named(&parent, name, Path::new("kept"), replace);
+        assert!(opened.is_err());
+        Ok(())
+    }
+
     use super::*;
     use std::fs;
     use std::path::PathBuf;

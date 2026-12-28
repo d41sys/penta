@@ -867,6 +867,32 @@ fn is_valid_container_name(name: &str) -> bool {
         })
 }
 
+/// Where Penta's own folder lies inside `workspace_dir`, relative to it with `/` between
+/// names; `None` when it lies elsewhere.
+///
+/// # Errors
+/// The workspace is Penta's folder itself, or a name in between is not one a mount can say.
+fn home_inside(workspace_dir: &Path) -> Result<Option<String>, RunnerError> {
+    let Some(home) = os::penta_home().and_then(|home| std::fs::canonicalize(home).ok()) else {
+        return Ok(None);
+    };
+    let workspace = std::fs::canonicalize(workspace_dir)
+        .map_err(|e| RunnerError::Invalid(format!("cannot resolve the workspace folder: {e}")))?;
+    let Ok(inside) = home.strip_prefix(&workspace) else {
+        return Ok(None);
+    };
+    let names: Option<Vec<&str>> = inside.iter().map(|name| name.to_str()).collect();
+    match names {
+        Some(names) if !names.is_empty() && !names.iter().any(|name| name.contains(':')) => {
+            Ok(Some(names.join("/")))
+        }
+        _ => Err(RunnerError::PolicyDenied(
+            "this workspace cannot be mounted: Penta's own folder is in it and cannot be left out"
+                .to_string(),
+        )),
+    }
+}
+
 fn container_argv(
     manifest: &PluginManifest,
     action_args: &[String],
@@ -904,6 +930,11 @@ fn container_argv(
     if container_mounts_workspace(manifest) {
         argv.push("-v".to_string());
         argv.push(format!("{mount_path}:/workspace:ro"));
+        if let Some(inside) = home_inside(workspace_dir)? {
+            // Penta's own folder, secrets included, is covered by an empty one.
+            argv.push("--tmpfs".to_string());
+            argv.push(format!("/workspace/{inside}:ro"));
+        }
     }
     let out_path = normalize_container_mount_path(out_dir)?;
     argv.push("-v".to_string());
