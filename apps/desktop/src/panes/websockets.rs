@@ -484,7 +484,7 @@ pub fn header_actions(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     bar.more(
         MenuOption::new(cx.text("ui.refresh"))
             .icon(Builtin::Refresh)
-            .on_press(|s: &mut App, _| refresh(s)),
+            .on_press(|s: &mut App, _| s.refreshing(refresh)),
     )
     .more(
         MenuOption::new(cx.text("websockets.security_findings"))

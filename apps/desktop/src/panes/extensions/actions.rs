@@ -74,6 +74,9 @@ pub(super) fn refresh_workspace_data(app: &mut App) {
         },
         |app, _, res| match res {
             Ok((scripts, templates, hosts, matches, history_rows, registry, errors)) => {
+                if !errors.is_empty() {
+                    app.read_failed();
+                }
                 for (what, error) in errors {
                     let what = app.text(what);
                     let words = app.format(

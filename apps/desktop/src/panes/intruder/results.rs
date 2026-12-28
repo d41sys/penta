@@ -202,7 +202,8 @@ enum Kind {
 }
 
 /// The table's columns: `#`, Payload and Status always, then the shown ones of
-/// [`super::OPTIONAL_COLUMNS`]; the narrow ones leave a narrow table, Grep match last.
+/// [`super::OPTIONAL_COLUMNS`]; all but Odd leave a narrow table, Error or stop last:
+/// nothing else in a row says that its request failed.
 fn result_cols<'a>(
     cx: &'a Cx<'a>,
     shown: [bool; OPTIONAL_COLUMNS.len()],
@@ -220,15 +221,15 @@ fn result_cols<'a>(
             Kind::Length,
         ),
         (
-            grid::Col::num(cx.text("intruder.col.duration"), 88.0).drops(2),
+            grid::Col::num(cx.text("intruder.col.duration"), 88.0).drops(4),
             Kind::Time,
         ),
         (
-            grid::Col::text(cx.text("intruder.col.grep"), 120.0).drops(1),
+            grid::Col::text(cx.text("intruder.col.grep"), 120.0).drops(2),
             Kind::Grep,
         ),
         (
-            grid::Col::fill(cx.text("intruder.col.error"), 160.0).drops(4),
+            grid::Col::fill(cx.text("intruder.col.error"), 160.0).drops(1),
             Kind::Error,
         ),
     ];

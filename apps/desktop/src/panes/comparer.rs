@@ -833,7 +833,10 @@ fn refresh_recent_traffic(app: &mut App) {
                     })
                     .collect();
             }
-            Err(err) => app.comparer.recent_error = Some(err.to_string()),
+            Err(err) => {
+                app.comparer.recent_error = Some(err.to_string());
+                app.read_failed();
+            }
         }
     });
 }
@@ -1042,7 +1045,7 @@ pub fn header_actions(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
         return bar.more(
             MenuOption::new(cx.text("comparer.refresh"))
                 .icon(Builtin::Refresh)
-                .on_press(|s: &mut App, _| refresh_recent_traffic(s)),
+                .on_press(|s: &mut App, _| s.refreshing(refresh_recent_traffic)),
         );
     }
     bar.tool(
@@ -1068,7 +1071,7 @@ pub fn header_actions(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     .more(
         MenuOption::new(cx.text("comparer.refresh"))
             .icon(Builtin::Refresh)
-            .on_press(|s: &mut App, _| refresh_recent_traffic(s)),
+            .on_press(|s: &mut App, _| s.refreshing(refresh_recent_traffic)),
     )
     .more(
         MenuOption::new(cx.text("comparer.clear_all"))

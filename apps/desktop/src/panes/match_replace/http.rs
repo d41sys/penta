@@ -308,25 +308,27 @@ pub fn restore_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
     if !app.match_replace.http.confirm_restore {
         return Vec::new();
     }
+    let (had, bundled) = (app.match_replace.http.rules.len(), PRESETS.len());
+    // With no rule saved there is nothing to delete and nothing to warn about.
+    let words = if had == 0 {
+        cx.format("match_replace.restore.body_none", &[("bundled", &bundled)])
+    } else {
+        cx.plural(
+            "match_replace.restore.body",
+            had as f64,
+            &[("rules", &had), ("bundled", &bundled)],
+        )
+    };
     ui::dialog(
         "match-replace-restore-confirm",
         cx.text("match_replace.restore.title"),
     )
-    .field(ui::text::body(
-        cx.theme(),
-        cx.format(
-            "match_replace.restore.body",
-            &[
-                ("rules", &app.match_replace.http.rules.len()),
-                ("bundled", &PRESETS.len()),
-            ],
-        ),
-    ))
+    .field(ui::text::body(cx.theme(), words).key("match-replace-restore-words"))
     .primary(
         cx.text("match_replace.restore.confirm"),
         |s: &mut App, _| restore_defaults(s),
     )
-    .danger(true)
+    .danger(had > 0)
     .on_dismiss(|s: &mut App, _| s.match_replace.http.confirm_restore = false)
     .build(cx)
 }
@@ -375,6 +377,7 @@ pub fn load(app: &mut App) {
         Err(e) => {
             let s = &mut app.match_replace.http;
             s.problems = vec![RewriteProblem::Read(e)];
+            app.read_failed();
         }
     });
     if !app.match_replace.http.vars_dirty {
@@ -1589,6 +1592,36 @@ mod tests {
                 name: "x".to_string(),
             }],
         }
+    }
+
+    fn restore_view(app: &App, cx: &Cx) -> El<App> {
+        col().children(restore_dialog(app, cx))
+    }
+
+    #[test]
+    fn restoring_with_no_rule_saved_says_nothing_is_deleted() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir =
+            crate::backend::workspace_catalog::create_workspace_dir(&temp.path().join("w"), "W")
+                .unwrap();
+        let mut rt = weft::Runtime::new(
+            App::new(&dir, true),
+            restore_view,
+            (900.0, 600.0),
+            1.0,
+            false,
+        );
+        crate::setup(&mut rt, true);
+        rt.update(|app, _| app.match_replace.http.confirm_restore = true);
+        rt.advance(0.3);
+        let drawn = rt.tree().to_string();
+        assert!(drawn.contains("This adds the"), "{drawn}");
+        assert!(!drawn.contains("deletes"), "{drawn}");
+
+        rt.update(|app, _| app.match_replace.http.rules = vec![rule("a", 10)]);
+        rt.advance(0.3);
+        let drawn = rt.tree().to_string();
+        assert!(drawn.contains("deletes your 1 HTTP rule and"), "{drawn}");
     }
 
     #[test]

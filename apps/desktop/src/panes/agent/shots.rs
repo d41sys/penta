@@ -158,7 +158,13 @@ fn the_chat_folds_tool_calls_waits_for_approval_streams_and_retries_failures() {
     assert!(rt.rect_of("agent-tool-1-2-row").is_some());
     assert!(rt.rect_of("agent-tool-1-2-detail-0").is_none());
     assert!(rt.rect_of("agent-approve-4").is_some(), "approval inline");
+    assert!(
+        rt.rect_of("agent-tool-4-6-detail-0").is_some(),
+        "a call that waits for an answer shows what it does"
+    );
     pictures(&mut rt, "approval");
+    rt.update(|_, act| act.scroll_into_view("agent-tool-1-2-row"));
+    step(&mut rt, &shots, "tick 300\nsettle\n");
     let tool = rt.rect_of("agent-tool-1-2-row").unwrap();
     rt.press_at(tool.x + tool.w / 2.0, tool.y + tool.h / 2.0);
     step(&mut rt, &shots, "tick 300\nsettle\n");

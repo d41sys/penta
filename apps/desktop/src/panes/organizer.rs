@@ -18,7 +18,7 @@ use domain::store::{
 use domain::{BlobStore, HeaderList, TrafficTool, WorkspaceStore};
 use weft::kit::{ContextMenu, ContextMenuModel, MenuOption, Tone};
 use weft::{
-    Act, Builtin, ContextEvent, Cursor, Cx, El, SortOrder, TextAlign, col, el, icon, list, row,
+    Act, Builtin, ContextEvent, Cursor, Cx, El, SortOrder, TextAlign, col, icon, list, row,
 };
 
 use crate::App;
@@ -846,7 +846,10 @@ fn reload_collections(app: &mut App) {
                 }
                 app.organizer.collections = cols;
             }
-            Err(e) => app.organizer.list_error = Some(ListError::Collections(e)),
+            Err(e) => {
+                app.organizer.list_error = Some(ListError::Collections(e));
+                app.read_failed();
+            }
         }
     });
 }
@@ -876,7 +879,10 @@ fn reload_items(app: &mut App) {
                     }
                 }
             }
-            Err(e) => app.organizer.list_error = Some(ListError::Items(e)),
+            Err(e) => {
+                app.organizer.list_error = Some(ListError::Items(e));
+                app.read_failed();
+            }
         }
     });
 }
@@ -896,6 +902,7 @@ fn load_detail(app: &mut App, id: i64) {
             Err(e) => {
                 app.organizer.detail = None;
                 app.organizer.detail_error = Some((id, e));
+                app.read_failed();
             }
         }
     });
@@ -1587,7 +1594,7 @@ pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
             cx.text("organizer.reload"),
             Builtin::Refresh,
             false,
-            |s, _| reload_all(s),
+            |s, _| s.refreshing(reload_all),
         )
         .more(
             MenuOption::new(cx.text("organizer.manual_more"))
@@ -1719,17 +1726,10 @@ fn manual_stash_panel(app: &App, cx: &Cx, anchor: &str) -> El<App> {
         .on_change(|app: &mut App, _, v| app.organizer.manual_response = v)
         .build(cx),
     ))
-    .child(
-        row().w_full().child(el().grow(1.0)).child(
-            ui::button(
-                cx,
-                "organizer-manual-save",
-                cx.text("organizer.manual.stash"),
-                Kind::Primary,
-            )
-            .on_press(|app: &mut App, _| submit_manual_stash(app))
-            .build(cx),
-        ),
+    .primary(
+        "organizer-manual-save",
+        cx.text("organizer.manual.stash"),
+        |app: &mut App, _| submit_manual_stash(app),
     )
     .on_close(|s: &mut App, _| s.organizer.panel = None)
     .build(cx)
@@ -2260,11 +2260,19 @@ fn detail_region(app: &App, cx: &Cx, width: f32) -> El<App> {
     };
     ui::part("organizer-detail")
         .bar(heading)
-        .body(if o.notes.open {
-            vec![messages, notes::area(app, cx, item)]
+        .body([if o.notes.open {
+            // In a low window the detail scrolls: the messages keep a readable height over the
+            // note area instead of giving it theirs.
+            col()
+                .w_full()
+                .grow(1.0)
+                .h(0.0)
+                .fade_scroll_y(cx, "organizer-detail-scroll", ui::Surface::Island)
+                .child(messages.min_h(editor::pair::MIN_H))
+                .child(notes::area(app, cx, item))
         } else {
-            vec![messages]
-        })
+            messages
+        }])
         .build(t)
 }
 

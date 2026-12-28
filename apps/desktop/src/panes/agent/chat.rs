@@ -311,6 +311,9 @@ pub struct ToolRow<'a> {
     /// What it came to, in a few words; empty while it has no result.
     pub summary: String,
     pub details: Vec<Detail>,
+    /// The call waits for the operator's answer: its input shows until it is folded, since an
+    /// answer is to what the call does, not to its name.
+    pub asking: bool,
 }
 
 /// `body` as a fenced block of `lang`: the fence is longer than any run of backticks in it.
@@ -360,9 +363,14 @@ fn status_mark(cx: &Cx, key: &str, status: ToolStatus) -> El<App> {
 pub fn tool_row(app: &App, cx: &Cx, r: ToolRow<'_>) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let open = is_open(app, &r.key);
     let can_open = !r.details.is_empty();
-    let toggle_key = r.key.clone();
+    // A call that waits keeps its own fold, so it starts open and ends folded once answered.
+    let toggle_key = if r.asking {
+        format!("{}-asked", r.key)
+    } else {
+        r.key.clone()
+    };
+    let open = is_open(app, &toggle_key) != r.asking;
     let mut head = Disclosure::new(format!("{}-row", r.key), r.name, open)
         .icon(Builtin::Wrench)
         .detail(r.target.clone())
@@ -428,6 +436,12 @@ pub fn tool_row(app: &App, cx: &Cx, r: ToolRow<'_>) -> El<App> {
             };
             block = block.child(text::caption(t, d.label)).child(body);
         }
+        // What stands under an open call, such as the answers to its question, is as far from
+        // it as its own parts are from each other.
+        block = block.pad_edges(weft::Edges {
+            bottom: space::SM - space::XXS,
+            ..weft::Edges::default()
+        });
     }
     block
 }

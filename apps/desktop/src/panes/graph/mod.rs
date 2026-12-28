@@ -464,7 +464,10 @@ pub fn refresh(app: &mut App) {
                 }
                 g.touched();
             }
-            Err(e) => app.graph.load_error = Some(e),
+            Err(e) => {
+                app.graph.load_error = Some(e);
+                app.read_failed();
+            }
         }
         rebuild(app);
     });
@@ -588,7 +591,7 @@ pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
             cx.text("ui.refresh"),
             weft::Builtin::Refresh,
             app.graph.loading,
-            |app: &mut App, _| refresh(app),
+            |app: &mut App, _| app.refreshing(refresh),
         ),
     }
 }

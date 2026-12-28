@@ -106,6 +106,7 @@ generic #shell @0,0,1512,949
              image @417.18,96,12,12 deco
         generic #repeater-tab-strip-rule @0,122,1512,1
        generic #repeater-pair @0,123,1512,804
+        generic #repeater-pair-probe @0,123,1512,804 sc=0,0,0,0 end
         generic #repeater-pair-body @0,123,1512,804
          generic #repeater-halves @0,123,1512,804
           generic #repeater-request @0,123,755.5,804

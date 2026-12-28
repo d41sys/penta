@@ -20,7 +20,10 @@ pub fn load(app: &mut App) {
     let Some(host) = app.host.clone() else { return };
     app.spawn(host.luau_hooks(), |app, _, result| match result {
         Ok(hooks) => app.match_replace.script.hooks = hooks,
-        Err(e) => app.toast(Tone::Danger, e),
+        Err(e) => {
+            app.toast(Tone::Danger, e);
+            app.read_failed();
+        }
     });
 }
 

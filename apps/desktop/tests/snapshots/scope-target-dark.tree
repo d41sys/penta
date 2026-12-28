@@ -234,25 +234,19 @@ generic #shell @0,0,900,600
   generic #shell-footer-proxy @818.88,582,65.12,14
    image @818.88,582,14,14 deco
    text @836.88,582,47.12,14 t="Proxy off"
- group #shell-toasts @524,336,360,170 lb="Notifications" ovl side="top"
-  generic @524,336,360,170
-   status #shell-toasts:1 @524,336,360,46 lb="Scope saved."
-    generic @537,349,16,18
-     image @537,350,16,16 deco
-    text @561,349,286,18 t="Scope saved."
-    button #shell-toasts:1:close @855,349,20,20 lb="Close notification" tab
-     image @859,353,12,12 deco
-   status #shell-toasts:2 @524,390,360,46 lb="Scope saved."
+ group #shell-toasts @524,390,360,116 lb="Notifications" ovl side="top"
+  generic @524,390,360,116
+   status #shell-toasts:1 @524,390,360,46 lb="Scope saved."
     generic @537,403,16,18
      image @537,404,16,16 deco
     text @561,403,286,18 t="Scope saved."
-    button #shell-toasts:2:close @855,403,20,20 lb="Close notification" tab
+    button #shell-toasts:1:close @855,403,20,20 lb="Close notification" tab
      image @859,407,12,12 deco
-   status #shell-toasts:3 @524,444,360,62 lb="Listener saved: the proxy will listen on 127.0.0.1:18899."
+   status #shell-toasts:2 @524,444,360,62 lb="Listener saved: the proxy will listen on 127.0.0.1:18899."
     generic @537,457,16,18
      image @537,458,16,16 deco
     text @561,457,286,36 t="Listener saved: the proxy will listen on 127.0.0.1:18899."
-    button #shell-toasts:3:close @855,457,20,20 lb="Close notification" tab
+    button #shell-toasts:2:close @855,457,20,20 lb="Close notification" tab
      image @859,461,12,12 deco
  generic #settings-panel:scrim @0,0,900,600 ovl
  dialog #settings-panel @32,31.75,836,536.5 lb="Settings" ovl

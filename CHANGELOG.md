@@ -56,6 +56,14 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 
 ### Fixed
 
+- An agent's question shows what the call does before you answer: the input is open and the line says the HTTP method. An outside agent's card offers one plain Deny or Reject first and Allow once last.
+- In a low window the buttons of a tall dialog stay in view, a request and its response sit side by side instead of squeezing each other, and notes and questions that open below the fold are scrolled to.
+- The Intruder results keep the Error or stop column longest in a narrow window.
+- Stash and Apply sit at the foot of their panels, next to Cancel.
+- A redirect's status is no longer the colour of a warning, the chosen row stands out among highlighted rows, and the same notice does not pile up.
+- Restoring the bundled rules with none saved no longer warns that rules will be deleted, a list of one asset is counted as one, and "Fill in …" names a field as its label does.
+- Refresh says "Refreshed." when it is done, even when nothing changed, and says nothing of the kind when a read failed.
+- A plugin's source no longer runs out of the install dialog.
 - In the authorization matrix the results stand under the name of their identity, also when a name is long.
 - Whether an agent's request changes or deletes data is judged from what is sent, with its vault secrets filled in, and deny rules are held against that too. A `;` in the query separates fields as `&` does. An allow rule that names a path covers a request only when its path fits the rule as written and with needless escapes decoded; any other is asked for. A rule that names only the host covers every path on it, as before.
 - Stop all also ends a request that waits its turn at the proxy or for the server's answer, and one whose response is still being read whole; a request already in History says there that it was stopped. The last piece of a finished download, waiting for a slow browser, no longer counts as running.

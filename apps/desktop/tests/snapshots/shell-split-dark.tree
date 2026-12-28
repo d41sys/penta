@@ -221,6 +221,7 @@ generic #shell @0,0,1512,949 hov
                 text @802.99,94,56.53,16 t="Request 1"
            generic #repeater-tab-strip-rule @756.5,122,755.5,1
           generic #repeater-pair @756.5,123,755.5,804
+           generic #repeater-pair-probe @756.5,123,755.5,804 sc=0,0,0,0 end
            generic #repeater-pair-body @756.5,123,755.5,804
             generic #repeater-pair-scroll @756.5,123,755.5,804 sc=0,0,0,0 end
              generic #repeater-split @756.5,123,755.5,804

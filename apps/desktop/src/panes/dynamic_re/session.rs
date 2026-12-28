@@ -123,7 +123,7 @@ fn caps_part(app: &App, cx: &Cx, width: f32) -> El<App> {
         cx.text("dynamic_re.caps.refresh"),
         Builtin::Refresh,
     )
-    .on_press(|s: &mut App, _| super::probe_tools(s))
+    .on_press(|s: &mut App, _| s.refreshing(super::probe_tools))
     .build(cx);
     part("dynamic-re-caps")
         .title(cx.text("dynamic_re.caps.title"))

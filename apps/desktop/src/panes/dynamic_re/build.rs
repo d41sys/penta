@@ -185,8 +185,7 @@ fn checked<'a>(say: &Say<'_>, label: &str, value: &'a str) -> Result<&'a str, St
 fn word<'a>(say: &Say<'_>, label: &str, value: &'a str) -> Result<&'a str, String> {
     let v = checked(say, label, value)?;
     if v.is_empty() {
-        let name = say(label, &[]).to_lowercase();
-        return Err(say("dynamic_re.build.fill", &[("name", &name)]));
+        return Err(say("dynamic_re.build.fill", &[("name", &say(label, &[]))]));
     }
     if v.starts_with('-') {
         return Err(say(
@@ -706,7 +705,7 @@ mod tests {
     fn missing_and_option_like_values_say_what_to_fix() {
         assert_eq!(
             build(&form(Kind::LldbLaunch)),
-            Err("Fill in program.".to_string())
+            Err("Fill in Program.".to_string())
         );
         let dash = Form {
             target: "-x".into(),

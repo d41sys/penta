@@ -1945,7 +1945,10 @@ fn settings_panel(app: &App, cx: &Cx) -> El<App> {
             Kind::Quiet,
         )
         .disabled(s.busy)
-        .on_press(|app: &mut App, _| start_http(app, false))
+        .on_press(|app: &mut App, a| {
+            start_http(app, false);
+            show_confirm(app.collaborator.confirm_network, "http", a);
+        })
         .build(cx),
     ];
     if http_running {
@@ -2115,7 +2118,10 @@ fn settings_panel(app: &App, cx: &Cx) -> El<App> {
             Kind::Quiet,
         )
         .disabled(s.busy)
-        .on_press(|app: &mut App, _| start_dns(app, false))
+        .on_press(|app: &mut App, a| {
+            start_dns(app, false);
+            show_confirm(app.collaborator.confirm_dns_network, "dns", a);
+        })
         .build(cx),
     ];
     let has_zone = status.is_some_and(|st| !st.settings.dns_zone.is_empty());
@@ -2394,7 +2400,10 @@ fn smtp_controls(app: &App, cx: &Cx, inner_w: f32) -> El<App> {
             Kind::Quiet,
         )
         .disabled(s.busy)
-        .on_press(|app: &mut App, _| start_smtp(app, false))
+        .on_press(|app: &mut App, a| {
+            start_smtp(app, false);
+            show_confirm(app.collaborator.confirm_smtp_network, "smtp", a);
+        })
         .build(cx),
     ];
     if smtp.is_some() {
@@ -2552,6 +2561,14 @@ fn exposed_words(cx: &Cx, key: &str, words: String) -> El<App> {
         .max_lines(3)
 }
 
+/// Start asked before it opened `which` listener (`asked`): the settings scroll to the question
+/// and its buttons, which can be past the end of what a low window shows.
+fn show_confirm(asked: bool, which: &str, a: &mut Act) {
+    if asked {
+        a.glide_into_view(format!("collaborator-confirm-{which}"));
+    }
+}
+
 /// The question before a listener opens to other machines: what it means, Allow, Cancel.
 fn confirm(
     cx: &Cx,
@@ -2562,6 +2579,7 @@ fn confirm(
 ) -> El<App> {
     let tk = Tokens::of(cx.theme());
     col()
+        .key(format!("collaborator-confirm-{which}"))
         .w_full()
         .gap(tk.gap)
         .child(ui::text::body_strong(

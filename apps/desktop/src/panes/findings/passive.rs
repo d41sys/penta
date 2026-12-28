@@ -80,7 +80,7 @@ pub(super) fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
         cx.text("ui.refresh"),
         Builtin::Refresh,
         f.loading,
-        |app: &mut App, _| super::reload(app),
+        |app: &mut App, _| app.refreshing(super::reload),
     );
     if f.passive_alerts.is_empty() {
         return tools;

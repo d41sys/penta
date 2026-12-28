@@ -585,7 +585,10 @@ pub fn reload(app: &mut App) {
                     );
                 }
             }
-            Err(e) => app.findings.load_error = Some(e),
+            Err(e) => {
+                app.findings.load_error = Some(e);
+                app.read_failed();
+            }
         }
         if app.findings.load_error.is_none()
             && let Some(reveal) = app.findings.reveal.take()
@@ -1094,7 +1097,7 @@ pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
             cx.text("ui.refresh"),
             Builtin::Refresh,
             app.findings.loading,
-            |app: &mut App, _| reload(app),
+            |app: &mut App, _| app.refreshing(reload),
         ),
         FindingsTab::Export => export::header_tools(app, cx),
     }
