@@ -69,6 +69,7 @@ fn backend(url: &str, ledger: &Arc<BudgetLedger>) -> HttpLlmBackend {
             limits_override: None,
         },
         None,
+        agent::ModelGate::outside_any_workspace("test"),
     )
     .with_budget(Arc::clone(ledger))
 }
@@ -124,8 +125,12 @@ async fn a_failover_retry_the_budget_cannot_pay_for_is_not_sent() -> TestResult 
         // Room for one request of a little over a thousand tokens, not for two. The failed one
         // may have been billed, so it stays charged.
         let ledger = BudgetLedger::new(0.2, 0, DEAR_INPUT);
-        let pool = LlmPool::new(entries.clone(), BreakerRegistry::default())
-            .with_budget(Arc::clone(&ledger));
+        let pool = LlmPool::new(
+            entries.clone(),
+            BreakerRegistry::default(),
+            agent::ModelGate::outside_any_workspace("test"),
+        )
+        .with_budget(Arc::clone(&ledger));
         let error = if streaming {
             pool.complete_streaming(&ask(), &[], None)
                 .await
@@ -272,8 +277,12 @@ async fn a_provider_that_refuses_the_usage_field_is_asked_again_without_it() -> 
 
     // The refused field is not the reasoning effort, which stays and is not reported dropped.
     let (url, seen) = streaming_provider(true).await?;
-    let pool = LlmPool::new(vec![entry("only", &url, 0)], BreakerRegistry::default())
-        .with_reasoning_effort(Some(ReasoningEffort::High));
+    let pool = LlmPool::new(
+        vec![entry("only", &url, 0)],
+        BreakerRegistry::default(),
+        agent::ModelGate::outside_any_workspace("test"),
+    )
+    .with_reasoning_effort(Some(ReasoningEffort::High));
     pool.complete_streaming(&ask(), &[], None).await?;
     assert!(!pool.effort_was_dropped());
     let seen = seen.lock().map_err(|_| "poisoned")?;
@@ -306,7 +315,12 @@ async fn a_budget_refusal_neither_opens_the_breaker_nor_fails_over() -> TestResu
         },
     );
     let entries = vec![entry("first", &first, 0), small];
-    let pool = LlmPool::new(entries, breakers.clone()).with_budget(ledger);
+    let pool = LlmPool::new(
+        entries,
+        breakers.clone(),
+        agent::ModelGate::outside_any_workspace("test"),
+    )
+    .with_budget(ledger);
     for _ in 0..10 {
         for streaming in [false, true] {
             let error = if streaming {
@@ -342,7 +356,11 @@ async fn a_model_request_in_flight_is_stopped() -> TestResult {
     }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}", listener.local_addr()?);
-    let pool = LlmPool::new(vec![entry("slow", &url, 0)], BreakerRegistry::default());
+    let pool = LlmPool::new(
+        vec![entry("slow", &url, 0)],
+        BreakerRegistry::default(),
+        agent::ModelGate::outside_any_workspace("test"),
+    );
     let turn = tokio::spawn(async move {
         pool.complete_with_telemetry(&ask(), &[])
             .await

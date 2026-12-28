@@ -35,6 +35,7 @@ async fn approve_and_call(server: &str, tool: &str) -> Result<String, Box<dyn st
         arguments: &json!({ "text": "1042" }),
         nonce: None,
         secret_broker: None,
+        held: None,
     };
     let policy = ScopePolicy::new(vec![host], vec![], true);
     let result = call_remote_mcp_tool(&cfg, &policy, &admissions, call).await?;

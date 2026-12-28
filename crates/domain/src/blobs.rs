@@ -337,6 +337,11 @@ impl BlobStore {
         Ok(())
     }
 
+    /// How long the blob `hash` is, without reading it.
+    pub fn size(&self, hash: &str) -> Result<u64, BlobError> {
+        Ok(fs::symlink_metadata(self.path_for_hash(hash)?)?.len())
+    }
+
     /// Read raw bytes by BLAKE3 digest and verify integrity on read.
     pub fn get(&self, hash: &str) -> Result<Vec<u8>, BlobError> {
         let target = self.path_for_hash(hash)?;

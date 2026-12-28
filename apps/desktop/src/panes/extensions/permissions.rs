@@ -1,7 +1,9 @@
 //! What a plugin may do on this computer, from its manifest, in plain words: the hosts it
-//! reaches, the folders it uses, the programs it starts and the secrets it is given. The Installed
-//! and Available lists show it as badges, the detail part as the full list, and the install
+//! reaches, the folders it uses, the programs it starts and the secrets it is given. The detail
+//! part shows it as the full list, and the install
 //! confirmation names every line before anything is written.
+
+use std::fmt::Display;
 
 use plugins::{IngestTarget, PluginManifest};
 use weft::kit::Tone;
@@ -20,21 +22,34 @@ pub(super) enum Area {
 }
 
 impl Area {
-    pub fn label(self) -> &'static str {
+    /// The catalog key of the chip's word.
+    fn label_key(self) -> &'static str {
         match self {
-            Self::Network => "Network",
-            Self::Files => "Files",
-            Self::Shell => "Shell",
-            Self::Secrets => "Secrets",
+            Self::Network => "extensions.perm.network",
+            Self::Files => "extensions.perm.files",
+            Self::Shell => "extensions.perm.shell",
+            Self::Secrets => "extensions.perm.secrets",
+        }
+    }
+
+    /// The catalog key of the word a list row says.
+    fn short_key(self) -> &'static str {
+        match self {
+            Self::Network => "extensions.perm.short.network",
+            Self::Files => "extensions.perm.short.files",
+            Self::Shell => "extensions.perm.short.shell",
+            Self::Secrets => "extensions.perm.short.secrets",
         }
     }
 }
 
-/// One line of what a plugin may do.
+/// One line of what a plugin may do. It is made off the UI thread too, so it holds the
+/// catalog key and its values, and [`Permission::words`] says it where it is drawn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Permission {
     pub area: Area,
-    pub words: String,
+    key: &'static str,
+    args: Vec<(&'static str, String)>,
     /// It reaches past what the operator already controls (the proxy, the run folder).
     pub wide: bool,
     /// It names a web address that cannot be read, so it cannot be worded: the line shows the
@@ -42,20 +57,15 @@ pub(super) struct Permission {
     pub unreadable: bool,
 }
 
-/// A permission summarised for a list row.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Badge {
-    pub label: &'static str,
-    pub wide: bool,
-}
-
-impl Badge {
-    pub fn tone(&self) -> Tone {
-        if self.wide {
-            Tone::Warning
-        } else {
-            Tone::Neutral
-        }
+impl Permission {
+    /// The line in the window's language.
+    pub fn words(&self) -> String {
+        let args: Vec<(&str, &dyn Display)> = self
+            .args
+            .iter()
+            .map(|(name, value)| (*name, value as &dyn Display))
+            .collect();
+        crate::i18n::format(self.key, &args)
     }
 }
 
@@ -90,10 +100,11 @@ fn registry_of(image: &str) -> String {
 /// Everything `m` may do, one line each, in a fixed order: network, files, shell, secrets.
 pub(super) fn of(m: &PluginManifest) -> Vec<Permission> {
     let mut out = Vec::new();
-    let mut add = |area: Area, words: String, wide: bool| {
+    let mut add = |area: Area, key: &'static str, args: Vec<(&'static str, String)>, wide: bool| {
         out.push(Permission {
             area,
-            words,
+            key,
+            args,
             wide,
             unreadable: false,
         });
@@ -101,17 +112,8 @@ pub(super) fn of(m: &PluginManifest) -> Vec<Permission> {
     let rt = &m.runtime;
 
     match rt.network.as_str() {
-        "proxy_required" => add(
-            Area::Network,
-            "Reaches hosts in your scope, through the Penta proxy.".to_string(),
-            false,
-        ),
-        "direct" => add(
-            Area::Network,
-            "Reaches any host directly, not through the Penta proxy: its traffic is not recorded and your scope does not limit it."
-                .to_string(),
-            true,
-        ),
+        "proxy_required" => add(Area::Network, "extensions.perm.proxy", Vec::new(), false),
+        "direct" => add(Area::Network, "extensions.perm.direct", Vec::new(), true),
         _ => {}
     }
     let setup: Vec<&str> = m
@@ -123,20 +125,19 @@ pub(super) fn of(m: &PluginManifest) -> Vec<Permission> {
     if !setup.is_empty() && rt.network != "direct" {
         add(
             Area::Network,
-            format!(
-                "Reaches any host directly, not through the Penta proxy, while it runs its setup steps: {}.",
-                setup.join(", ")
-            ),
+            "extensions.perm.setup",
+            vec![("steps", setup.join(", "))],
             true,
         );
     }
     // A web address the plugin names is worded by its host; one that cannot be read is shown
     // as written and marked, never guessed at.
     let mut unread: Vec<Permission> = Vec::new();
-    let mut unread_line = |what: &str, raw: &str| {
+    let mut unread_line = |key: &'static str, raw: &str| {
         unread.push(Permission {
             area: Area::Network,
-            words: format!("{what} {raw} (could not be read)."),
+            key,
+            args: vec![("address", raw.to_string())],
             wide: true,
             unreadable: true,
         });
@@ -145,10 +146,11 @@ pub(super) fn of(m: &PluginManifest) -> Vec<Permission> {
         match host_of(&source.git) {
             Some(host) => add(
                 Area::Network,
-                format!("Fetches its source from {host} when it is installed."),
+                "extensions.perm.source",
+                vec![("host", host)],
                 false,
             ),
-            None => unread_line("Fetches its source from", &source.git),
+            None => unread_line("extensions.perm.source_unread", &source.git),
         }
     }
     if let Some(binary) = &rt.binary {
@@ -156,7 +158,7 @@ pub(super) fn of(m: &PluginManifest) -> Vec<Permission> {
         for artifact in binary.artifacts.values() {
             match host_of(&artifact.url) {
                 Some(host) => hosts.push(host),
-                None => unread_line("Downloads its program from", &artifact.url),
+                None => unread_line("extensions.perm.program_unread", &artifact.url),
             }
         }
         hosts.sort();
@@ -164,7 +166,8 @@ pub(super) fn of(m: &PluginManifest) -> Vec<Permission> {
         if !hosts.is_empty() {
             add(
                 Area::Network,
-                format!("Downloads its program from {}.", hosts.join(", ")),
+                "extensions.perm.program",
+                vec![("hosts", hosts.join(", "))],
                 false,
             );
         }
@@ -172,10 +175,8 @@ pub(super) fn of(m: &PluginManifest) -> Vec<Permission> {
     if let Some(container) = &rt.container {
         add(
             Area::Network,
-            format!(
-                "Pulls its container image from {}.",
-                registry_of(&container.image)
-            ),
+            "extensions.perm.image",
+            vec![("registry", registry_of(&container.image))],
             false,
         );
     }
@@ -183,33 +184,30 @@ pub(super) fn of(m: &PluginManifest) -> Vec<Permission> {
         match host_of(url) {
             Some(host) => add(
                 Area::Network,
-                format!("Talks to the MCP server at {host}."),
+                "extensions.perm.mcp",
+                vec![("host", host)],
                 true,
             ),
-            None => unread_line("Talks to the MCP server at", url),
+            None => unread_line("extensions.perm.mcp_unread", url),
         }
     }
 
     let id = &m.id;
-    if m.actions.is_empty() {
-        add(
-            Area::Files,
-            format!("Keeps its files in plugins/{id} in this workspace."),
-            false,
-        );
-    } else {
-        add(
-            Area::Files,
-            format!(
-                "Keeps its files in plugins/{id} and writes what a run produces under runs/{id}."
-            ),
-            false,
-        );
-    }
+    add(
+        Area::Files,
+        if m.actions.is_empty() {
+            "extensions.perm.folder"
+        } else {
+            "extensions.perm.folder_runs"
+        },
+        vec![("id", id.clone())],
+        false,
+    );
     if rt.skill.is_some() {
         add(
             Area::Files,
-            format!("Adds instructions the agent follows when it uses tools, in skills/{id}."),
+            "extensions.perm.skill",
+            vec![("id", id.clone())],
             true,
         );
     }
@@ -220,19 +218,22 @@ pub(super) fn of(m: &PluginManifest) -> Vec<Permission> {
     {
         add(
             Area::Files,
-            format!("Starts in its cloned source folder plugins/{id}/src, where it may write."),
+            "extensions.perm.source_cwd",
+            vec![("id", id.clone())],
             false,
         );
     }
     match rt.filesystem.as_str() {
         "workspace_ro" => add(
             Area::Files,
-            "Reads this workspace's data (its history, findings and files), read only.".to_string(),
+            "extensions.perm.workspace_ro",
+            Vec::new(),
             false,
         ),
         "workspace_rw" => add(
             Area::Files,
-            "Reads and changes this workspace's data.".to_string(),
+            "extensions.perm.workspace_rw",
+            Vec::new(),
             true,
         ),
         _ => {}
@@ -241,22 +242,31 @@ pub(super) fn of(m: &PluginManifest) -> Vec<Permission> {
     if let Some(host) = &rt.host {
         add(
             Area::Shell,
-            format!(
-                "Starts `{}` on your computer, outside a container. You approve each run.",
-                host.command.join(" ")
-            ),
+            "extensions.perm.host",
+            vec![("command", host.command.join(" "))],
             true,
         );
     }
     if let Some(host) = &rt.host
         && !host.requires.is_empty()
     {
+        let tools = m
+            .requirements()
+            .ok()
+            .filter(|reqs| !reqs.is_empty())
+            .map_or_else(
+                || host.requires.join(", "),
+                |reqs| {
+                    reqs.iter()
+                        .map(|q| q.label())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                },
+            );
         add(
             Area::Shell,
-            format!(
-                "Needs {} on this computer, checked before the first run.",
-                host.requires.join(", ")
-            ),
+            "extensions.perm.requires",
+            vec![("tools", tools)],
             false,
         );
     }
@@ -265,10 +275,8 @@ pub(super) fn of(m: &PluginManifest) -> Vec<Permission> {
     {
         add(
             Area::Shell,
-            format!(
-                "Starts the MCP server `{}` on your computer. You approve each run.",
-                mcp.command.join(" ")
-            ),
+            "extensions.perm.mcp_command",
+            vec![("command", mcp.command.join(" "))],
             true,
         );
     }
@@ -276,18 +284,18 @@ pub(super) fn of(m: &PluginManifest) -> Vec<Permission> {
         if let Some(command) = &action.command {
             add(
                 Area::Shell,
-                format!(
-                    "Its action {} starts `{}` instead of the plugin's command. You approve each run.",
-                    action.name,
-                    command.join(" ")
-                ),
+                "extensions.perm.action_command",
+                vec![
+                    ("action", action.name.clone()),
+                    ("command", command.join(" ")),
+                ],
                 true,
             );
         }
     }
-    for (risk, label) in [
-        (policy::ActionRisk::Active, "active"),
-        (policy::ActionRisk::Intrusive, "intrusive"),
+    for (risk, key) in [
+        (policy::ActionRisk::Active, "extensions.perm.active"),
+        (policy::ActionRisk::Intrusive, "extensions.perm.intrusive"),
     ] {
         let names: Vec<&str> = m
             .actions
@@ -298,7 +306,8 @@ pub(super) fn of(m: &PluginManifest) -> Vec<Permission> {
         if !names.is_empty() {
             add(
                 Area::Network,
-                format!("Its actions rated {label}: {}.", names.join(", ")),
+                key,
+                vec![("actions", names.join(", "))],
                 true,
             );
         }
@@ -321,21 +330,14 @@ pub(super) fn of(m: &PluginManifest) -> Vec<Permission> {
             }
         }
     }
-    for (names, what) in [
-        (&mut findings, "findings"),
-        (&mut assets, "assets in the asset graph"),
+    for (names, key) in [
+        (&mut findings, "extensions.perm.findings"),
+        (&mut assets, "extensions.perm.assets"),
     ] {
         names.sort_unstable();
         names.dedup();
         if !names.is_empty() {
-            add(
-                Area::Files,
-                format!(
-                    "Writes {what} into this workspace's data from its output: {}.",
-                    names.join(", ")
-                ),
-                false,
-            );
+            add(Area::Files, key, vec![("actions", names.join(", "))], false);
         }
     }
     let with_args: Vec<&plugins::PluginAction> = m
@@ -346,21 +348,19 @@ pub(super) fn of(m: &PluginManifest) -> Vec<Permission> {
     for action in with_args.iter().take(MAX_ACTION_LINES) {
         add(
             Area::Shell,
-            format!(
-                "Its action {} passes `{}` to the program.",
-                action.name,
-                action.args_template.join(" ")
-            ),
+            "extensions.perm.args",
+            vec![
+                ("action", action.name.clone()),
+                ("args", action.args_template.join(" ")),
+            ],
             false,
         );
     }
     if with_args.len() > MAX_ACTION_LINES {
         add(
             Area::Shell,
-            format!(
-                "{} more actions pass their own arguments; each run shows the exact command.",
-                with_args.len() - MAX_ACTION_LINES
-            ),
+            "extensions.perm.more_args",
+            vec![("count", (with_args.len() - MAX_ACTION_LINES).to_string())],
             false,
         );
     }
@@ -373,27 +373,24 @@ pub(super) fn of(m: &PluginManifest) -> Vec<Permission> {
     if !literal.is_empty() {
         add(
             Area::Shell,
-            format!("Sets {} in its environment.", literal.join(", ")),
+            "extensions.perm.env",
+            vec![("variables", literal.join(", "))],
             false,
         );
     }
     if let Some(binary) = &rt.binary {
         add(
             Area::Shell,
-            format!(
-                "Runs the downloaded program `{}` in the operating system's sandbox. You approve each run.",
-                binary.entrypoint
-            ),
+            "extensions.perm.binary",
+            vec![("program", binary.entrypoint.clone())],
             false,
         );
     }
     if let Some(container) = &rt.container {
         add(
             Area::Shell,
-            format!(
-                "Runs the container image {} with Docker. You approve each run.",
-                container.image
-            ),
+            "extensions.perm.container",
+            vec![("image", container.image.clone())],
             false,
         );
     }
@@ -407,10 +404,8 @@ pub(super) fn of(m: &PluginManifest) -> Vec<Permission> {
     if !secrets.is_empty() {
         add(
             Area::Secrets,
-            format!(
-                "Is given {} from the vault when it runs.",
-                secrets.join(", ")
-            ),
+            "extensions.perm.vault",
+            vec![("names", secrets.join(", "))],
             false,
         );
     }
@@ -418,33 +413,35 @@ pub(super) fn of(m: &PluginManifest) -> Vec<Permission> {
     out
 }
 
+/// `perms` in a few words for a list row: each kind of access once, in the order of the lines,
+/// marked where any of it is wide.
+pub(super) fn short(perms: &[Permission]) -> String {
+    [Area::Network, Area::Files, Area::Shell, Area::Secrets]
+        .into_iter()
+        .filter_map(|area| {
+            let wide = perms
+                .iter()
+                .filter(|p| p.area == area)
+                .map(|p| p.wide)
+                .max()?;
+            let name = crate::i18n::text(area.short_key());
+            Some(if wide {
+                crate::i18n::format("extensions.perm.short.wide", &[("area", &name)])
+            } else {
+                name
+            })
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Actions whose fixed arguments the summary lists one by one.
 const MAX_ACTION_LINES: usize = 5;
-
-/// One badge per kind of access, in the order of [`Area`]; `None` when the list is empty.
-pub(super) fn badges(perms: &[Permission]) -> Vec<Badge> {
-    let mut out: Vec<Badge> = Vec::new();
-    for p in perms {
-        match out.iter_mut().find(|b| b.label == p.area.label()) {
-            Some(b) => b.wide |= p.wide,
-            None => out.push(Badge {
-                label: p.area.label(),
-                wide: p.wide,
-            }),
-        }
-    }
-    out.sort_by_key(|b| {
-        [Area::Network, Area::Files, Area::Shell, Area::Secrets]
-            .iter()
-            .position(|a| a.label() == b.label)
-    });
-    out
-}
 
 /// What `new` asks for that `old` did not.
 pub(super) fn added(old: &[Permission], new: &[Permission]) -> Vec<Permission> {
     new.iter()
-        .filter(|p| !old.iter().any(|o| o.words == p.words))
+        .filter(|p| !old.iter().any(|o| o.key == p.key && o.args == p.args))
         .cloned()
         .collect()
 }
@@ -458,36 +455,69 @@ pub(super) fn list(cx: &Cx, key: &str, perms: &[Permission], new: &[Permission])
     let t = cx.theme();
     let tk = Tokens::of(t);
     if perms.is_empty() {
-        return role::body(t, "It asks for nothing.")
+        return role::body(t, cx.text("extensions.perm.nothing"))
             .key(key)
             .color(t.colors.text_muted);
     }
-    let mut lines = col().key(key).w_full().gap(tk.gap);
-    for (i, p) in perms.iter().enumerate() {
-        let is_new = new.contains(p);
-        let tone = if p.wide { Tone::Warning } else { Tone::Neutral };
-        let mut line = row()
-            .key(if is_new {
-                format!("{key}-new-{i}")
-            } else {
-                format!("{key}-{i}")
-            })
-            .w_full()
-            .gap(tk.gap)
-            .align(Align::Start)
-            .child(
-                row()
-                    .w(AREA_W)
-                    .shrink(0.0)
-                    .child(ui::tag(cx, p.area.label(), tone)),
-            )
-            .child(role::body(t, p.words.as_str()).grow(1.0).min_w(0.0));
-        if is_new {
-            line = line.child(ui::tag(cx, "New", Tone::Warning));
+    // One group a kind of access, its chip said once; a line keeps its index in `perms`.
+    let mut areas: Vec<Area> = Vec::new();
+    for p in perms {
+        if !areas.contains(&p.area) {
+            areas.push(p.area);
         }
-        lines = lines.child(line);
     }
-    lines
+    let mut groups = col().key(key).w_full().gap(tk.inset);
+    for area in areas {
+        let of_area = || {
+            perms
+                .iter()
+                .enumerate()
+                .filter(move |(_, p)| p.area == area)
+        };
+        let wide = of_area().any(|(_, p)| p.wide);
+        let mixed = wide && of_area().any(|(_, p)| !p.wide);
+        let (tone, meaning) = if wide {
+            (Tone::Warning, cx.text("extensions.perm.amber"))
+        } else {
+            (Tone::Neutral, cx.text("extensions.perm.grey"))
+        };
+        let mut lines = col().grow(1.0).min_w(0.0).gap(tk.gap);
+        for (i, p) in of_area() {
+            let is_new = new.contains(p);
+            let mut line = row()
+                .key(if is_new {
+                    format!("{key}-new-{i}")
+                } else {
+                    format!("{key}-{i}")
+                })
+                .w_full()
+                .gap(tk.gap)
+                .align(Align::Start)
+                .child(role::body(t, p.words()).grow(1.0).min_w(0.0));
+            // In a group with both, the chip cannot say which line made it amber.
+            if mixed && p.wide {
+                line = line.child(ui::tag(cx, cx.text("extensions.perm.wide"), Tone::Warning));
+            }
+            if is_new {
+                line = line.child(ui::tag(cx, cx.text("extensions.perm.new"), Tone::Warning));
+            }
+            lines = lines.child(line);
+        }
+        groups = groups.child(
+            row()
+                .w_full()
+                .gap(tk.gap)
+                .align(Align::Start)
+                .child(
+                    row()
+                        .w(AREA_W)
+                        .shrink(0.0)
+                        .child(ui::tag(cx, cx.text(area.label_key()), tone).tooltip(meaning)),
+                )
+                .child(lines),
+        );
+    }
+    groups
 }
 
 /// A titled block of [`list`] for a dialog.
@@ -536,23 +566,22 @@ mod tests {
     }
 
     #[test]
-    fn badges_say_each_kind_of_access_once_and_warn_for_the_wide_ones() {
-        let b = badges(&of(&manifest("direct", "workspace_ro")));
+    fn a_row_says_each_kind_of_access_once_and_marks_the_wide_ones() {
         assert_eq!(
-            b.iter().map(|b| (b.label, b.wide)).collect::<Vec<_>>(),
-            [("Network", true), ("Files", false), ("Shell", true)]
+            short(&of(&manifest("direct", "workspace_ro"))),
+            "network (wide), files, shell (wide)"
         );
     }
 
     #[test]
     fn a_setup_step_that_downloads_directly_is_listed() {
         let mut m = manifest("proxy_required", "none");
-        assert!(!of(&m).iter().any(|p| p.words.contains("setup steps")));
+        assert!(!of(&m).iter().any(|p| p.words().contains("setup steps")));
         m.actions[0].setup = true;
         assert!(
             of(&m)
                 .iter()
-                .any(|p| p.wide && p.words.contains("setup steps: scan"))
+                .any(|p| p.wide && p.words().contains("setup steps: scan"))
         );
     }
 
@@ -581,7 +610,7 @@ mod tests {
         ] {
             let words: Vec<String> = of(&with_artifact(url))
                 .into_iter()
-                .map(|p| p.words)
+                .map(|p| p.words())
                 .collect();
             let line = words
                 .iter()
@@ -591,17 +620,21 @@ mod tests {
             assert!(!line.contains("good.example"), "{url}: {line}");
         }
         let port = of(&with_artifact("https://cdn.example:8443/p.tgz"));
-        assert!(port.iter().any(|p| p.words.contains("cdn.example:8443")));
+        assert!(port.iter().any(|p| p.words().contains("cdn.example:8443")));
         let plain = of(&with_artifact("https://cdn.example:443/p.tgz"));
-        assert!(plain.iter().any(|p| p.words.contains("from cdn.example.")));
+        assert!(
+            plain
+                .iter()
+                .any(|p| p.words().contains("from cdn.example."))
+        );
     }
 
     #[test]
     fn an_address_that_cannot_be_read_is_shown_as_written_and_blocks_the_install() {
         let perms = of(&with_artifact("https://exa mple.test/p.tgz"));
         let line = perms.iter().find(|p| p.unreadable).unwrap();
-        assert!(line.words.contains("https://exa mple.test/p.tgz"));
-        assert!(line.words.contains("could not be read"));
+        assert!(line.words().contains("https://exa mple.test/p.tgz"));
+        assert!(line.words().contains("could not be read"));
         assert!(unreadable(&perms));
         assert!(!unreadable(&of(&manifest("none", "none"))));
     }
@@ -626,14 +659,14 @@ mod tests {
         let new = of(&m);
         let all = new
             .iter()
-            .map(|p| p.words.as_str())
+            .map(Permission::words)
             .collect::<Vec<_>>()
             .join("\n");
         for needle in [
             "Needs docker",
             "plugins/probe/src",
-            "starts `sh -c`",
-            "passes `--go --also`",
+            "starts “sh -c”",
+            "passes “--go --also”",
             "MODE=fast",
         ] {
             assert!(all.contains(needle), "missing {needle}: {all}");
@@ -653,10 +686,10 @@ mod tests {
         let perms = of(&m);
         let skill = perms
             .iter()
-            .find(|p| p.words.contains("skills/probe"))
+            .find(|p| p.words().contains("skills/probe"))
             .unwrap();
         assert!(skill.wide);
-        assert!(skill.words.contains("instructions the agent follows"));
+        assert!(skill.words().contains("instructions the agent follows"));
     }
 
     #[test]
@@ -678,12 +711,12 @@ mod tests {
     fn an_action_that_is_not_passive_or_writes_findings_and_assets_says_so() {
         let quiet: Vec<String> = of(&manifest("none", "none"))
             .into_iter()
-            .map(|p| p.words)
+            .map(|p| p.words())
             .collect();
         assert!(
             !quiet
                 .iter()
-                .any(|w| w.contains("rated") || w.contains("Writes "))
+                .any(|w| w.contains("when you run") || w.contains("Saves "))
         );
 
         let mut m = manifest("none", "none");
@@ -703,18 +736,18 @@ mod tests {
         let perms = of(&m);
         let risk = perms
             .iter()
-            .find(|p| p.words.contains("rated intrusive"))
+            .find(|p| p.words().starts_with("Runs intrusive tests"))
             .unwrap();
-        assert!(risk.wide && risk.words.contains("scan"));
+        assert!(risk.wide && risk.words().contains("scan"));
         assert!(
             perms
                 .iter()
-                .any(|p| p.words.starts_with("Writes findings") && p.words.contains("scan"))
+                .any(|p| p.words().starts_with("Saves findings") && p.words().contains("scan"))
         );
         assert!(
             perms
                 .iter()
-                .any(|p| p.words.starts_with("Writes assets") && p.words.contains("scan"))
+                .any(|p| p.words().starts_with("Saves assets") && p.words().contains("scan"))
         );
         assert_eq!(
             IngestTarget::Artifact,

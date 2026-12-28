@@ -3,12 +3,14 @@
 //! a gate is stored as dismissed with the reason; a draft missing an id, a CWE or CVSS metrics is
 //! an error and stores nothing.
 
+use protect::AgentVaultBroker;
+use proxy::authz::roles;
 use std::path::{Path, PathBuf};
 
 use domain::blobs::{BlobError, BlobStore};
 use domain::{
     CvssV4Metrics, FindingEvidenceRecord, FindingLane, FindingRecord, FindingTriageRecord,
-    HeaderList, PocReplayRecord, ProofManifest, ProvenFinding, StoreError, TrafficRecord,
+    HeaderList, PocReplayRecord, ProofManifest, ProvenFinding, Role, StoreError, TrafficRecord,
     TrafficScheme, TrafficState, WorkspaceStore, compute_finding_fingerprint, severity_label,
 };
 use policy::ScopePolicy;
@@ -22,7 +24,8 @@ use url::Position;
 use crate::evidence::{EvidenceClaim, check_evidence, check_traffic_matches_target};
 use crate::verifier::{
     DismissalReason, FindingStage, Oracle, PocProof, PocRequest, ProofLevel, ProofReport,
-    ProxyRoute, RetestCheck, ScriptHistory, VerifyError, is_framing_header, run_proof_in,
+    ProxyRoute, RetestCheck, ScriptHistory, VerifyError, check_filled_in, delay_not_refuted,
+    is_framing_header, run_proof_in, shown_beyond_echo, shown_beyond_status,
 };
 
 const MAX_ID_CHARS: usize = 128;
@@ -157,6 +160,95 @@ pub struct ParsedSubmission {
     pub control_role: Option<String>,
 }
 
+/// What [`ParsedSubmission::apply_roles`] put on a proof.
+#[derive(Debug)]
+pub struct ProofRoles {
+    /// Sends the proof: it fills in the handles of the named roles and no other role's.
+    pub vault: AgentVaultBroker,
+    /// Says which role each request is sent as, and whose session looks over.
+    pub note: String,
+    /// As whom the attack was sent, for the ledger of tries: unknown when no role was named
+    /// for it.
+    pub tried_as: Role,
+}
+
+impl ParsedSubmission {
+    /// Put the credentials of the roles the call names on the attack and the control.
+    ///
+    /// # Errors
+    /// A role that cannot be used on its request, or one that sends a header the call also
+    /// sets. Nothing may be sent then.
+    pub fn apply_roles(
+        &mut self,
+        store: &WorkspaceStore,
+        vault: &AgentVaultBroker,
+    ) -> Result<ProofRoles, String> {
+        let mut granted = Vec::new();
+        let mut notes = Vec::new();
+        let mut tried_as = Role::Unknown;
+        for (side, request, name) in [
+            (
+                "attack",
+                &mut self.proof.attack,
+                self.attack_role.as_deref(),
+            ),
+            (
+                "control",
+                &mut self.proof.control,
+                self.control_role.as_deref(),
+            ),
+        ] {
+            let Some(name) = name else { continue };
+            let role = roles::apply(store, vault, name, &request.url)?;
+            role.refuse_conflict(
+                request
+                    .headers
+                    .iter()
+                    .map(|(name, value)| (name.as_str(), value.as_str())),
+            )?;
+            let expired = if role.expired() {
+                " (its session looks expired)"
+            } else {
+                ""
+            };
+            notes.push(format!("{side} sent as {}{expired}", role.name));
+            if side == "attack" {
+                tried_as = if role.name == roles::ANONYMOUS {
+                    Role::Anonymous
+                } else {
+                    Role::Named(role.name)
+                };
+            }
+            for (header, handle) in role.headers {
+                granted.push(handle.clone());
+                // The call's anti-forgery cookies, which the conflict check let through, stay.
+                let own = header
+                    .eq_ignore_ascii_case("cookie")
+                    .then(|| {
+                        let key = request
+                            .headers
+                            .keys()
+                            .find(|key| key.eq_ignore_ascii_case("cookie"))?
+                            .clone();
+                        request.headers.remove(&key)
+                    })
+                    .flatten();
+                let value = match own {
+                    Some(own) => format!("{handle}; {own}"),
+                    None => handle,
+                };
+                request.headers.insert(header, value);
+            }
+        }
+        let handles: Vec<&str> = granted.iter().map(String::as_str).collect();
+        Ok(ProofRoles {
+            vault: vault.granting(&handles),
+            note: notes.join(", "),
+            tried_as,
+        })
+    }
+}
+
 fn request_part(
     v: &Value,
     key: &str,
@@ -258,18 +350,32 @@ pub fn parse_submission(args: &Value) -> Result<ParsedSubmission, DraftError> {
 }
 
 /// What a proof has to show before findings of a weakness are verified, beyond an oracle that
-/// holds. A CWE that is not in the table needs nothing more.
-const NEEDED_PROOF: [(&str, NeededProof); 4] = [
+/// holds. A CWE that is not in the table falls under the general rule of [`missing`].
+const NEEDED_PROOF: [(&str, NeededProof); 12] = [
     ("CWE-79", NeededProof::ScriptRan),
     ("CWE-80", NeededProof::ScriptRan),
     ("CWE-83", NeededProof::ScriptRan),
     ("CWE-87", NeededProof::ScriptRan),
+    ("CWE-77", NeededProof::ServerWork),
+    ("CWE-78", NeededProof::ServerWork),
+    ("CWE-89", NeededProof::ServerWork),
+    ("CWE-94", NeededProof::ServerWork),
+    ("CWE-95", NeededProof::ServerWork),
+    ("CWE-564", NeededProof::ServerWork),
+    ("CWE-917", NeededProof::ServerWork),
+    ("CWE-1336", NeededProof::ServerWork),
 ];
+
+/// Weaknesses of access control, which a status code alone still verifies.
+pub(crate) const ACCESS_CONTROL: [&str; 5] =
+    ["CWE-284", "CWE-285", "CWE-639", "CWE-862", "CWE-863"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NeededProof {
     /// The oracle includes `script_executed`.
     ScriptRan,
+    /// The oracle includes `computed` or `timed`.
+    ServerWork,
 }
 
 impl NeededProof {
@@ -280,9 +386,10 @@ impl NeededProof {
             .map(|(_, needed)| *needed)
     }
 
-    fn shown_by(self, report: &ProofReport) -> bool {
+    fn shown_by(self, proof: &PocProof, report: &ProofReport) -> bool {
         match self {
             Self::ScriptRan => report.attack.script_ran == Some(true),
+            Self::ServerWork => proof.oracle.asks_server_work(),
         }
     }
 
@@ -295,8 +402,53 @@ impl NeededProof {
                  oracle, which needs Chrome, Chromium, Edge or Brave installed. An XSS that is \
                  stored first, or that needs a click, cannot be verified this way and stays open."
             }
+            Self::ServerWork => {
+                "Not verified: an injection is shown by what the server computed. Send \
+                 {{calc_a}}*{{calc_b}} where the injected code runs, with a computed oracle, or a \
+                 delay of {{delay_s}} seconds with a timed oracle. An injection that answers only \
+                 true or false stays open."
+            }
         }
     }
+}
+
+const SLOW_UNDELAYED_NOTE: &str = "Not verified: each delayed answer took the delay asked for, but \
+    the answer without a delay was slow too, so the delay is not shown and not ruled out. Submit \
+    it again when the server answers quickly.";
+
+const STATUS_ONLY_NOTE: &str = "Not verified: a status code alone does not show the flaw. Add a \
+    body_regex or header_regex that matches what the flaw gave away.";
+
+const ECHO_NOTE: &str = "Not verified: the text that matched came from the request itself, so a \
+    page that only repeats its input would match too. Match text that only the flaw can produce, \
+    such as the content of a file or a value the server computed.";
+
+const REDIRECT_NOTE: &str = "Not verified: an open redirect is shown only by where the answer \
+    sends the visitor. Add a header_regex on Location that matches a 3xx to another host, one the \
+    attack sent.";
+
+/// Why a proof that held does not verify a finding of `cwe`; `None` when it does.
+fn missing(
+    cwe: &str,
+    proof: &PocProof,
+    report: &ProofReport,
+) -> Result<Option<&'static str>, VerifyError> {
+    if let Some(needed) = NeededProof::of(cwe) {
+        return Ok((!needed.shown_by(proof, report)).then(|| needed.note()));
+    }
+    // An open redirect is shown by its `Location` and nothing else.
+    if cwe == "CWE-601" {
+        let shown = proof.oracle.reads_location() && shown_beyond_echo(proof, cwe, report)?;
+        return Ok((!shown).then_some(REDIRECT_NOTE));
+    }
+    if ACCESS_CONTROL.contains(&cwe) {
+        if proof.oracle.status_only() {
+            return Ok(None);
+        }
+    } else if !shown_beyond_status(proof, report)? {
+        return Ok(Some(STATUS_ONLY_NOTE));
+    }
+    Ok((!shown_beyond_echo(proof, cwe, report)?).then_some(ECHO_NOTE))
 }
 
 /// Why a finding stays open when its script oracle had no browser to run in.
@@ -466,6 +618,8 @@ async fn submit_finding_in(
         problems: vec![e.to_string()],
     })?;
     let severity = severity_label(&score).to_string();
+    // A control that holds a placeholder is no request History could hold.
+    check_filled_in(proof)?;
     let fp = fingerprint(draft, proof);
 
     // An id that already names a finding is never overwritten by a failed proof, and a finding
@@ -538,7 +692,8 @@ async fn submit_finding_in(
     let id_in_use = || -> Result<bool, StoreError> {
         Ok(taken()? && existing_fingerprint.as_deref() != Some(fp.as_str()))
     };
-    let hold_open = |note: &'static str| {
+    // `curl` is the attack as the proof sent it, numbers filled in; `None` when none was sent.
+    let hold_open = |note: &'static str, curl: Option<String>| {
         if id_in_use()? {
             return Err(GateError::IdInUse(draft.id.clone()));
         }
@@ -556,7 +711,7 @@ async fn submit_finding_in(
             FindingStage::Candidate,
             proof,
             claim,
-            None,
+            curl,
             ctx.now_ms,
         );
         store_open(ctx, &fp, &finding, &score.vector, claim, note)?;
@@ -566,10 +721,9 @@ async fn submit_finding_in(
     // The gate sends the attack twice. A second deletion finds nothing and would refute a
     // finding that is true, so none is sent.
     if proof.destroys() {
-        return hold_open(DESTRUCTIVE_PROOF_NOTE);
+        return hold_open(DESTRUCTIVE_PROOF_NOTE, None);
     }
 
-    let needed = NeededProof::of(&draft.cwe);
     // With no proxy named, the proof leaves as the workspace saved.
     let saved;
     let proxy = match ctx.proxy {
@@ -581,16 +735,21 @@ async fn submit_finding_in(
     };
     let ran = run_proof_in(browser, ctx.policy, proof, proxy, ctx.vault, ctx.scripts()).await;
     let report = match ran {
-        Err(VerifyError::NoBrowser) if needed == Some(NeededProof::ScriptRan) => {
-            return hold_open(NO_BROWSER_NOTE);
+        Err(VerifyError::NoBrowser)
+            if NeededProof::of(&draft.cwe) == Some(NeededProof::ScriptRan) =>
+        {
+            return hold_open(NO_BROWSER_NOTE, None);
         }
         ran => ran?,
     };
+    if delay_not_refuted(proof, &report)? {
+        return hold_open(SLOW_UNDELAYED_NOTE, Some(report.curl_command));
+    }
     if let Some(reason) = report.dismissal.clone() {
         return Ok(dismiss(reason, ProofLevel::L1Claim, Some(report))?);
     }
-    if let Some(needed) = needed.filter(|needed| !needed.shown_by(&report)) {
-        return hold_open(needed.note());
+    if let Some(note) = missing(&draft.cwe, proof, &report)? {
+        return hold_open(note, Some(report.curl_command));
     }
     if id_in_use()? {
         return Err(GateError::IdInUse(draft.id.clone()));
@@ -628,6 +787,11 @@ async fn submit_finding_in(
         check.as_deref(),
     )?;
     Ok(GateOutcome::Verified { finding, report })
+}
+
+/// Whether a finding held open with `note` had its proof sent.
+pub(crate) fn proof_ran(note: &str) -> bool {
+    note != DESTRUCTIVE_PROOF_NOTE && note != NO_BROWSER_NOTE
 }
 
 const DESTRUCTIVE_PROOF_NOTE: &str = "Not verified: proving this would send a request that \
@@ -986,9 +1150,12 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::test_support::serve;
+    use crate::test_support::{serve, serve_raw};
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    /// What the page under test gives away on the payload: nothing a request sends.
+    const LEAK: &str = "template app/views/results.tpl failed at line 14";
 
     fn traffic() -> TrafficRecord {
         TrafficRecord {
@@ -1052,7 +1219,7 @@ mod tests {
                 "url": format!("http://{addr}/search?q=%3Csvg%2Fonload%3Dalert(1)%3E")
             },
             "control": { "method": "GET", "url": format!("http://{addr}/search?q=harmless") },
-            "oracle": { "type": "body_regex", "pattern": "<svg/onload=alert\\(1\\)>" },
+            "oracle": { "type": "body_regex", "pattern": "results\\.tpl failed" },
             "evidence": { "traffic_ids": [traffic_id] },
             "counterevidence": {
                 "control_traffic_id": control_id,
@@ -1062,8 +1229,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_proof_records_its_try_and_stands_when_the_ledger_refuses_it() -> TestResult {
+        let (_, server) = leaking_server();
+        let addr = server.await?;
+        let dir = scratch_dir()?;
+        let db = dir.join("workspace.sqlite");
+        let store = WorkspaceStore::open(&db)?;
+        let blobs = BlobStore::open(dir.join("blobs"))?;
+        let traffic_id = store.record_traffic(&traffic())?;
+        let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+        let ctx = GateContext {
+            policy: &policy,
+            store: &store,
+            blobs: Some(&blobs),
+            repo_root: None,
+            proxy: None,
+            vault: None,
+            now_ms: 5,
+        };
+        let good = args(&store, addr, traffic_id);
+        let mut unmatched = good.clone();
+        unmatched["finding_id"] = json!("F-ECHO-2");
+        unmatched["oracle"]["pattern"] = json!("never there");
+        // The role the attack names is the one the try is recorded as.
+        let vault = AgentVaultBroker::ephemeral();
+        let hosts = json!({ "config": {
+            "identities": [{ "name": "alice", "headers": { "Authorization": "Bearer a" } }],
+            "roleHosts": { "alice": [format!("http://{addr}")] },
+        } });
+        store.set_kv(domain::AUTHZ_SETTINGS_KEY, &hosts.to_string(), 1)?;
+        let mut as_role = good.clone();
+        as_role["attack"]["role"] = json!("alice");
+        let as_alice = parse_submission(&as_role)?
+            .apply_roles(&store, &vault)?
+            .tried_as;
+        for (submitted, expected) in [(&good, "issue"), (&unmatched, "unclear")] {
+            let parsed = parse_submission(submitted)?;
+            let outcome =
+                submit_finding(&ctx, &parsed.draft, &parsed.proof, &parsed.evidence).await;
+            crate::ledger::record_proof(&store, Some(&blobs), &parsed.draft, &outcome, &as_alice)?;
+            let tried = store.tries()?.pop().ok_or("no try")?;
+            assert_eq!(tried.verdict.outcome(), expected);
+            assert_eq!(tried.actor, domain::TryActor::Proof);
+            assert_eq!(tried.role, domain::Role::Named("alice".into()));
+        }
+
+        rusqlite::Connection::open(&db)?.execute_batch(
+            "CREATE TRIGGER no_tries BEFORE INSERT ON tries
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )?;
+        let parsed = parse_submission(&good)?;
+        let outcome = submit_finding(&ctx, &parsed.draft, &parsed.proof, &parsed.evidence).await;
+        let why =
+            crate::ledger::record_proof(&store, Some(&blobs), &parsed.draft, &outcome, &as_alice);
+        assert!(matches!(outcome, Ok(GateOutcome::Verified { .. })));
+        let said = why.err().map(|e| crate::ledger::not_recorded(&e));
+        assert!(said.is_some_and(|said| said.contains("could not be recorded")));
+        assert_eq!(store.tries()?.len(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn counterevidence_must_cite_the_recorded_negative_control() -> TestResult {
-        let (hits, server) = reflecting_server();
+        let (hits, server) = leaking_server();
         let addr = server.await?;
         let store = WorkspaceStore::open_in_memory()?;
         let traffic_id = store.record_traffic(&traffic())?;
@@ -1181,7 +1409,7 @@ mod tests {
     /// A control shows that something does not happen, which part of an answer cannot.
     #[tokio::test]
     async fn a_cut_answer_is_not_a_control() -> TestResult {
-        let (_, server) = reflecting_server();
+        let (_, server) = leaking_server();
         let addr = server.await?;
         let store = WorkspaceStore::open_in_memory()?;
         let dir = scratch_dir()?;
@@ -1217,7 +1445,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_cited_exchange_must_be_the_control_request_and_not_the_attack() -> TestResult {
-        let (_, server) = reflecting_server();
+        let (_, server) = leaking_server();
         let addr = server.await?;
         let store = WorkspaceStore::open_in_memory()?;
         let dir = scratch_dir()?;
@@ -1364,7 +1592,7 @@ mod tests {
         Ok(())
     }
 
-    fn reflecting_server() -> (
+    fn leaking_server() -> (
         Arc<AtomicUsize>,
         impl std::future::Future<Output = Result<std::net::SocketAddr, Box<dyn std::error::Error>>>,
     ) {
@@ -1377,7 +1605,12 @@ mod tests {
                 .find(|(k, _)| k == "q")
                 .map(|(_, v)| v.into_owned())
                 .unwrap_or_default();
-            (200, format!("<html>results for {q}</html>"), Duration::ZERO)
+            let leak = if q.contains("<svg") { LEAK } else { "" };
+            (
+                200,
+                format!("<html>results for {q}</html>{leak}"),
+                Duration::ZERO,
+            )
         });
         (hits, fut)
     }
@@ -1473,13 +1706,14 @@ mod tests {
     /// An echoed payload is not a script that ran: a page may escape it or keep it in a comment.
     #[tokio::test]
     async fn an_xss_shown_only_by_its_text_stays_open_at_l2() -> TestResult {
-        let (_, server) = reflecting_server();
+        let (_, server) = leaking_server();
         let addr = server.await?;
         for cwe in ["CWE-79", "cwe-80", "CWE-83", "CWE-87"] {
             let store = WorkspaceStore::open_in_memory()?;
             let traffic_id = store.record_traffic(&traffic())?;
             let mut a = args(&store, addr, traffic_id);
             a["cwe"] = json!(cwe);
+            a["oracle"]["pattern"] = json!("<svg/onload=alert\\(1\\)>");
             let dir = scratch_dir()?;
             let blobs = BlobStore::open(dir.join("blobs"))?;
             let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
@@ -1523,7 +1757,7 @@ mod tests {
     /// A person who reproduced what the gate had dismissed has the last word.
     #[tokio::test]
     async fn a_dismissed_finding_a_person_judged_is_not_rewritten() -> TestResult {
-        let (_, server) = reflecting_server();
+        let (_, server) = leaking_server();
         let addr = server.await?;
         let store = WorkspaceStore::open_in_memory()?;
         let traffic_id = store.record_traffic(&traffic())?;
@@ -1565,7 +1799,7 @@ mod tests {
     /// Without a browser the finding is kept, and its note says what is missing.
     #[tokio::test]
     async fn an_xss_stays_open_at_l2_when_no_browser_is_installed() -> TestResult {
-        let (_, server) = reflecting_server();
+        let (_, server) = leaking_server();
         let addr = server.await?;
         let store = WorkspaceStore::open_in_memory()?;
         let traffic_id = store.record_traffic(&traffic())?;
@@ -1616,7 +1850,7 @@ mod tests {
             eprintln!("no Chromium-family browser installed; skipping");
             return Ok(());
         }
-        let (_, server) = reflecting_server();
+        let (_, server) = leaking_server();
         let addr = server.await?;
         let store = WorkspaceStore::open_in_memory()?;
         let traffic_id = store.record_traffic(&traffic())?;
@@ -1677,7 +1911,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_proof_that_holds_reaches_l3_and_is_stored_with_its_observations() -> TestResult {
-        let (_, server) = reflecting_server();
+        let (_, server) = leaking_server();
         let addr = server.await?;
         let store = WorkspaceStore::open_in_memory()?;
         let traffic_id = store.record_traffic(&traffic())?;
@@ -1735,14 +1969,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_always_matching_page_is_stored_as_dismissed_at_the_control_step() -> TestResult {
-        let addr = serve(|_, _| {
-            (
-                200,
-                "<svg/onload=alert(1)> is on every page".to_string(),
-                Duration::ZERO,
-            )
-        })
-        .await?;
+        let addr = serve(|_, _| (200, format!("{LEAK} is on every page"), Duration::ZERO)).await?;
         let store = WorkspaceStore::open_in_memory()?;
         let traffic_id = store.record_traffic(&traffic())?;
         let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
@@ -1776,7 +2003,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_missing_traffic_id_is_refused_before_anything_is_sent() -> TestResult {
-        let (hits, server) = reflecting_server();
+        let (hits, server) = leaking_server();
         let addr = server.await?;
         let store = WorkspaceStore::open_in_memory()?;
         let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
@@ -1814,8 +2041,184 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_control_with_a_placeholder_stores_nothing_and_sends_nothing() -> TestResult {
+        let (hits, server) = leaking_server();
+        let addr = server.await?;
+        let r = rig(addr)?;
+        let mut a = args(&r.store, addr, r.traffic_id);
+        a["cwe"] = json!("CWE-89");
+        a["attack"]["url"] = json!(format!(
+            "http://{addr}/search?q={{{{calc_a}}}}*{{{{calc_b}}}}"
+        ));
+        a["control"]["url"] = json!(format!("http://{addr}/search?q={{{{calc_a}}}}"));
+        a["oracle"] = json!({ "type": "computed" });
+        let parsed = parse_submission(&a)?;
+        let refused = submit_finding(
+            &r.ctx(5, true),
+            &parsed.draft,
+            &parsed.proof,
+            &parsed.evidence,
+        )
+        .await;
+        assert!(
+            matches!(refused, Err(GateError::Verify(VerifyError::InvalidSpec(_)))),
+            "{refused:?}"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        assert!(r.store.list_findings()?.is_empty());
+        std::fs::remove_dir_all(&r.dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_status_beside_a_term_that_tells_nothing_is_a_status_alone() -> TestResult {
+        let addr = serve_raw(|target, _| {
+            if target.contains("harmless") {
+                return (404, Vec::new(), "none".to_string(), Duration::ZERO);
+            }
+            (
+                200,
+                Vec::new(),
+                "file not found".to_string(),
+                Duration::ZERO,
+            )
+        })
+        .await?;
+        let r = rig(addr)?;
+        for (id, term) in [
+            ("F-any", json!({ "type": "body_regex", "pattern": ".*" })),
+            ("F-time", json!({ "type": "time_at_least_ms", "ms": 1 })),
+        ] {
+            let mut a = args(&r.store, addr, r.traffic_id);
+            a["finding_id"] = json!(id);
+            a["cwe"] = json!(format!("CWE-22{}", id.len()));
+            a["expected_control_status"] = json!(404);
+            a["oracle"] = json!({ "type": "all", "oracles": [
+                { "type": "status", "status": 200 }, term,
+            ] });
+            let told = submit(&r.ctx(5, true), &a).await?.to_json();
+            assert_eq!(told["stage"], "candidate", "{told}");
+            let note = told["note"].as_str().unwrap_or_default();
+            assert!(note.contains("status code alone"), "{told}");
+        }
+        std::fs::remove_dir_all(&r.dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_delay_behind_a_slow_undelayed_answer_is_held_open() -> TestResult {
+        let addr = serve_raw(|target, _| {
+            let asked = target
+                .rsplit(';')
+                .next()
+                .and_then(|s| s.parse::<u64>().ok());
+            // 3 s without a delay; the control has its own page.
+            let secs = asked.map_or(0, |d| if d == 0 { 3 } else { d });
+            (200, Vec::new(), "ok".to_string(), Duration::from_secs(secs))
+        })
+        .await?;
+        let r = rig(addr)?;
+        let mut a = args(&r.store, addr, r.traffic_id);
+        a["cwe"] = json!("CWE-78");
+        a["attack"]["url"] = json!(format!("http://{addr}/search?q=1;{{{{delay_s}}}}"));
+        a["oracle"] = json!({ "type": "timed" });
+        let told = submit(&r.ctx(5, true), &a).await?.to_json();
+        assert_eq!(told["stage"], "candidate", "{told}");
+        let note = told["note"].as_str().unwrap_or_default();
+        assert!(note.contains("not ruled out"), "{told}");
+        std::fs::remove_dir_all(&r.dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_computed_proof_left_open_keeps_a_command_that_runs() -> TestResult {
+        let addr = serve_raw(|target, _| {
+            let product = target
+                .rsplit('=')
+                .next()
+                .and_then(|asked| asked.split_once('*'))
+                .and_then(|(a, b)| Some(a.parse::<u64>().ok()? * b.parse::<u64>().ok()?));
+            let body = product.map_or_else(String::new, |p| p.to_string());
+            (200, Vec::new(), body, Duration::ZERO)
+        })
+        .await?;
+        let r = rig(addr)?;
+        let mut a = args(&r.store, addr, r.traffic_id);
+        // Held open: a redirect is not shown by a number.
+        a["cwe"] = json!("CWE-601");
+        a["attack"]["url"] = json!(format!(
+            "http://{addr}/search?q={{{{calc_a}}}}*{{{{calc_b}}}}"
+        ));
+        a["oracle"] = json!({ "type": "computed" });
+        let outcome = submit(&r.ctx(5, true), &a).await?;
+        assert_eq!(
+            outcome.to_json()["stage"],
+            "candidate",
+            "{}",
+            outcome.to_json()
+        );
+        let script = outcome.finding().poc_script.clone().unwrap_or_default();
+        assert!(
+            !script.contains("calc_a") && script.contains('*'),
+            "{script}"
+        );
+        std::fs::remove_dir_all(&r.dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_open_redirect_and_an_expression_injection_need_their_own_proof() -> TestResult {
+        // Anything but the control is sent on to the site's own sign-on.
+        let addr = serve_raw(|target, _| {
+            if target.contains("harmless") {
+                return (200, Vec::new(), String::new(), Duration::ZERO);
+            }
+            let to = ("Location".to_string(), "https://sso.corp.test/".to_string());
+            (302, vec![to], LEAK.to_string(), Duration::ZERO)
+        })
+        .await?;
+        let r = rig(addr)?;
+        for (cwe, oracle, wanted) in [
+            (
+                "CWE-601",
+                json!({ "type": "header_regex", "name": "Location", "pattern": "^https://sso\\." }),
+                "header_regex on Location",
+            ),
+            (
+                "CWE-601",
+                json!({ "type": "body_regex", "pattern": "results\\.tpl" }),
+                "header_regex on Location",
+            ),
+            (
+                "CWE-564",
+                json!({ "type": "body_regex", "pattern": "results\\.tpl" }),
+                "what the server computed",
+            ),
+            (
+                "CWE-917",
+                json!({ "type": "body_regex", "pattern": "results\\.tpl" }),
+                "what the server computed",
+            ),
+        ] {
+            let mut a = args(&r.store, addr, r.traffic_id);
+            a["finding_id"] = json!(format!(
+                "F-{cwe}-{}",
+                oracle["type"].as_str().unwrap_or_default()
+            ));
+            a["cwe"] = json!(cwe);
+            a["oracle"] = oracle;
+            let told = submit(&r.ctx(5, true), &a).await?.to_json();
+            assert_eq!(told["stage"], "candidate", "{cwe}: {told}");
+            let note = told["note"].as_str().unwrap_or_default();
+            assert!(note.contains(wanted), "{cwe}: {told}");
+        }
+        std::fs::remove_dir_all(&r.dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_finding_without_counterevidence_cannot_pass_l2() -> TestResult {
-        let (hits, server) = reflecting_server();
+        let (hits, server) = leaking_server();
         let addr = server.await?;
         let store = WorkspaceStore::open_in_memory()?;
         let traffic_id = store.record_traffic(&traffic())?;
@@ -1849,7 +2252,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_excerpt_that_does_not_match_the_repo_is_dismissed() -> TestResult {
-        let (hits, server) = reflecting_server();
+        let (hits, server) = leaking_server();
         let addr = server.await?;
         let store = WorkspaceStore::open_in_memory()?;
         let dir = scratch_dir()?;
@@ -1973,15 +2376,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_reproof_never_overwrites_a_verified_finding() -> TestResult {
-        let (_, server) = reflecting_server();
+        let (_, server) = leaking_server();
         let good = server.await?;
         let r = rig(good)?;
         let first = submit(&r.ctx(5, true), &args(&r.store, good, r.traffic_id)).await?;
         assert!(matches!(first, GateOutcome::Verified { .. }));
 
         // The same id again, against a page that matches everything: dismissed, but under a new id.
-        let always =
-            serve(|_, _| (200, "<svg/onload=alert(1)>".to_string(), Duration::ZERO)).await?;
+        let always = serve(|_, _| (200, LEAK.to_string(), Duration::ZERO)).await?;
         let policy = ScopePolicy::new(vec![always.to_string()], vec![], true);
         let ctx = GateContext {
             policy: &policy,
@@ -2018,7 +2420,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_passing_proof_cannot_take_over_another_findings_id() -> TestResult {
-        let (_, server) = reflecting_server();
+        let (_, server) = leaking_server();
         let addr = server.await?;
         let r = rig(addr)?;
         assert!(matches!(
@@ -2057,7 +2459,7 @@ mod tests {
 
     #[tokio::test]
     async fn l3_is_refused_without_a_blob_store_and_stores_nothing() -> TestResult {
-        let (_, server) = reflecting_server();
+        let (_, server) = leaking_server();
         let addr = server.await?;
         let r = rig(addr)?;
         let parsed = parse_submission(&args(&r.store, addr, r.traffic_id))?;
@@ -2079,7 +2481,7 @@ mod tests {
 
     #[tokio::test]
     async fn traffic_for_another_host_does_not_count_as_evidence() -> TestResult {
-        let (hits, server) = reflecting_server();
+        let (hits, server) = leaking_server();
         let addr = server.await?;
         let r = rig(addr)?;
         let mut elsewhere = traffic();

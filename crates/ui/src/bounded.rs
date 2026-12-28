@@ -170,10 +170,10 @@ pub fn strip<S: crate::UiState>(
     let t = cx.theme();
     let tk = Tokens::of(t);
     let (k, sc) = (key.to_string(), scope.to_string());
-    let uses = if copy.is_some() {
-        "Send and save use all of it; the editor's Copy takes only this part."
+    let said = if copy.is_some() {
+        "ui.capped_copies_shown"
     } else {
-        "Send, save and copy use all of it."
+        "ui.capped"
     };
     let mut strip = row()
         .key(format!("{key}-capped"))
@@ -185,27 +185,34 @@ pub fn strip<S: crate::UiState>(
         .align(Align::Center)
         .child(text::label(
             t,
-            format!(
-                "Body is {}; showing the first {}. {uses}",
-                size(total),
-                size(CAP)
-            ),
+            cx.format(said, &[("size", &size(total)), ("shown", &size(CAP))]),
         ))
         .child(
-            button(cx, &format!("{key}-edit-all"), "Edit all", Kind::Quiet)
-                .on_press(move |_: &mut S, _| show_all(&k, &sc))
-                .build(cx),
+            button(
+                cx,
+                &format!("{key}-edit-all"),
+                cx.text("ui.edit_all"),
+                Kind::Quiet,
+            )
+            .on_press(move |_: &mut S, _| show_all(&k, &sc))
+            .build(cx),
         );
     if let Some(whole) = copy {
+        let copied = cx.text("ui.copied_whole").to_string();
         strip = strip.child(
-            button(cx, &format!("{key}-copy-all"), "Copy all", Kind::Quiet)
-                .on_press(move |app: &mut S, act| {
-                    if let Some(text) = whole(app) {
-                        act.copy(text);
-                        app.toast(Tone::Neutral, "Copied the whole message.".to_string());
-                    }
-                })
-                .build(cx),
+            button(
+                cx,
+                &format!("{key}-copy-all"),
+                cx.text("ui.copy_all"),
+                Kind::Quiet,
+            )
+            .on_press(move |app: &mut S, act| {
+                if let Some(text) = whole(app) {
+                    act.copy(text);
+                    app.toast(Tone::Neutral, copied.clone());
+                }
+            })
+            .build(cx),
         );
     }
     strip

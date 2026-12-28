@@ -260,7 +260,8 @@ async fn retest(
     scripts: &mut ScriptCheck<'_>,
 ) -> RetestReport {
     let proof = &saved.proof;
-    let sent = sample(policy, &proof.control, via, vault, oracle, scripts).await;
+    let (delays, _) = super::fill::delays();
+    let sent = sample(policy, &proof.control, via, vault, oracle, scripts, delays).await;
     let (control, readable) = match sent {
         Ok(control) => decoded(control),
         Err(err) => {
@@ -283,6 +284,7 @@ async fn retest(
         vault,
         oracle,
         scripts,
+        delays,
     )
     .await;
     let (attack_check, attack, why) = match sent {
@@ -572,6 +574,13 @@ fn read_attack(
             "The answer is in an encoding that cannot be decoded",
         );
     }
+    // A busy server's delay can be there and still not be in step.
+    if oracle.is_timed() && seen.filled.waited_as_asked() {
+        return answered(
+            AttackCheck::Ambiguous,
+            "Each answer was as slow as the delay asked for, though not in step with it",
+        );
+    }
     let carried = credentials(&proof.attack);
     let sent_to_sign_in = asks_to_sign_in(&proof.attack, seen, &saved.control_then);
     // In a 2xx only: a 403 that says "unauthorized" is the application refusing.
@@ -763,7 +772,12 @@ impl CompiledOracle {
         self.any(&|oracle| {
             matches!(
                 oracle,
-                Self::Body(_) | Self::Header(..) | Self::Time(_) | Self::Script
+                Self::Body(_)
+                    | Self::Header(..)
+                    | Self::Time(_)
+                    | Self::Computed
+                    | Self::Timed
+                    | Self::Script
             )
         })
     }

@@ -1,19 +1,18 @@
-//! The conversation list: the chats of the workspace grouped by day (pinned ones first), each
+//! The rail of saved chats: the chats of the workspace grouped by day (pinned ones first), each
 //! with its title, what it is doing or when it was last active, and a menu to rename, pin or
-//! delete it. Search reads titles and messages.
+//! delete it. Search (in the island's header) reads titles and messages.
 
 use std::collections::BTreeSet;
-use std::rc::Rc;
 
 use weft::kit::MenuOption;
-use weft::{Align, Builtin, Color, Cx, El, Role, col, row};
+use weft::{Align, Builtin, Cx, El, Strings, col, icon, row};
 
-use super::autonomous::{delete_chat, new_chat, pin_chat, rename_chat, select_chat};
+use super::autonomous::{delete_chat, pin_chat, rename_chat, select_chat};
 use super::chats::ChatRow;
 use super::model::{AgentTaskState, ChatId, ago, day_label};
 use crate::App;
 use crate::host::now_ms;
-use ui::{self, FadeScroll, Size, Tokens, color, form, space, text};
+use ui::{self, RailRow, Size, Tokens, color, form, space, text};
 
 #[derive(Default)]
 pub struct ListState {
@@ -34,187 +33,174 @@ pub fn refresh_matches(app: &mut App) {
     a.list.matches = (!a.list.search.trim().is_empty()).then(|| a.registry.search(&a.list.search));
 }
 
+/// One group of the list: its day (`None` for the pinned chats), its heading and its chats.
+type Group<'a> = (Option<i64>, String, Vec<&'a ChatRow>);
+
 /// The rows as the list shows them: pinned chats under Pinned, the rest under the day they were
 /// last active (the rows come newest first). A search leaves only the chats it finds.
 pub fn groups<'a>(
+    words: &Strings,
     rows: &'a [ChatRow],
     matches: Option<&BTreeSet<ChatId>>,
     now_ms: i64,
-) -> Vec<(String, Vec<&'a ChatRow>)> {
-    let mut out: Vec<(String, Vec<&ChatRow>)> = Vec::new();
+) -> Vec<Group<'a>> {
+    let mut out: Vec<Group<'a>> = Vec::new();
     for row in rows
         .iter()
         .filter(|r| matches.is_none_or(|m| m.contains(&r.meta.id)))
     {
-        let heading = if row.meta.pinned {
-            "Pinned".to_string()
-        } else {
-            day_label(row.meta.updated_ms, now_ms)
-        };
+        let day = (!row.meta.pinned).then(|| row.meta.updated_ms.div_euclid(86_400_000));
         match out.last_mut() {
-            Some((last, rows)) if *last == heading => rows.push(row),
-            _ => out.push((heading, vec![row])),
+            Some((last, _, rows)) if *last == day => rows.push(row),
+            _ => {
+                let heading = match day {
+                    None => words.get("agent.list.pinned").to_string(),
+                    Some(_) => day_label(words, row.meta.updated_ms, now_ms),
+                };
+                out.push((day, heading, vec![row]));
+            }
         }
     }
     out
 }
 
-fn menu_items(row: &ChatRow) -> Vec<MenuOption<App>> {
+fn menu_items(app: &App, row: &ChatRow) -> Vec<MenuOption<App>> {
     let (id, title, pinned) = (row.meta.id, row.meta.title.clone(), row.meta.pinned);
     vec![
-        MenuOption::new("Rename")
+        MenuOption::new(app.text("agent.list.rename"))
             .icon(Builtin::Pencil)
             .on_press(move |app: &mut App, _| {
                 app.agent.autonomous.list.rename = Some((id, title.clone()));
             }),
-        MenuOption::new(if pinned { "Unpin" } else { "Pin" })
-            .icon(Builtin::Pin)
-            .on_press(move |app: &mut App, _| pin_chat(app, id, !pinned)),
+        MenuOption::new(app.text(if pinned {
+            "agent.list.unpin"
+        } else {
+            "agent.list.pin"
+        }))
+        .icon(Builtin::Pin)
+        .on_press(move |app: &mut App, _| pin_chat(app, id, !pinned)),
         MenuOption::separator(),
-        MenuOption::new("Delete")
+        MenuOption::new(app.text("ui.delete"))
             .icon(Builtin::Trash)
             .danger(true)
             .on_press(move |app: &mut App, _| app.agent.autonomous.list.delete = Some(id)),
     ]
 }
 
-fn chat_row(app: &App, cx: &Cx, row_data: &ChatRow, now: i64, compact: bool) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
+/// Rename, pin or delete the chat `row`, behind a "more" button keyed `<prefix>-<id>`.
+pub fn chat_menu(app: &App, cx: &Cx, prefix: &str, row_data: &ChatRow) -> El<App> {
     let id = row_data.meta.id;
-    let chosen = app.agent.autonomous.selected_id == Some(id);
-    let caption = match row_data.state {
-        AgentTaskState::Idle => ago(row_data.meta.updated_ms, now),
-        busy => busy.label().to_string(),
-    };
-    let menu_key = format!("agent-chat-menu-{id}");
-    let menu = ui::dropdown(
+    let menu_key = format!("{prefix}-{id}");
+    ui::dropdown(
         cx,
         &menu_key,
-        "Chat actions",
-        ui::icon_button(cx, &menu_key, "Chat actions", Builtin::Dots).build(cx),
+        cx.text("agent.list.actions"),
+        ui::icon_button(cx, &menu_key, cx.text("agent.list.actions"), Builtin::Dots).build(cx),
         app.agent.autonomous.list.menu == Some(id),
     )
-    .items(menu_items(row_data))
+    .items(menu_items(app, row_data))
     .on_open(move |app: &mut App, open| {
         app.agent.autonomous.list.menu = open.then_some(id);
     })
-    .build(cx);
-    let choose: Rc<dyn Fn(&mut App)> = Rc::new(move |app: &mut App| {
-        select_chat(app, id);
-        if compact {
-            app.agent.autonomous.chats_open = false;
-        }
-    });
-    row()
-        .key(format!("agent-chat-row-{id}"))
-        .role(Role::Option)
-        .label(row_data.meta.title.clone())
-        .selected(chosen)
-        .focusable()
-        .focus_ring(t.colors.focus_ring)
-        .w_full()
-        .min_h(tk.row_h)
-        .pad_xy(tk.inset, space::XS)
-        .gap(space::SM)
-        .align(Align::Center)
-        .fill(if chosen {
-            color::selection(t)
-        } else {
-            Color::TRANSPARENT
-        })
-        .radius(tk.radius.control)
-        .hover_fill(if chosen {
-            color::selection(t)
-        } else {
-            color::hover(t)
-        })
-        .on_press(move |app: &mut App| choose(app))
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(space::XXS)
-                .child(
-                    text::body_strong(t, row_data.meta.title.clone())
-                        .max_lines(1)
-                        .tooltip(row_data.meta.title.clone())
-                        .min_w(0.0),
-                )
-                .child(text::caption(t, caption).color(match row_data.state {
-                    AgentTaskState::Idle => t.colors.text_muted,
-                    AgentTaskState::Running => t.colors.accent,
-                    AgentTaskState::WaitingApproval => t.colors.warning,
-                })),
-        )
-        .child(menu)
+    .build(cx)
 }
 
-/// The list as a part: a search field over the groups.
-pub fn list_part(app: &App, cx: &Cx, size: Size) -> El<App> {
+fn chat_row(app: &App, cx: &Cx, row_data: &ChatRow, now: i64, compact: bool) -> RailRow<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
+    let id = row_data.meta.id;
+    // A busy chat has its mark at the row's end, so every title starts on one line.
+    let busy = row_data.state != AgentTaskState::Idle;
+    let mark = busy.then(|| {
+        let waiting = row_data.state == AgentTaskState::WaitingApproval;
+        icon(if waiting {
+            Builtin::Shield
+        } else {
+            Builtin::Clock
+        })
+        .size(tk.icon)
+        .color(if waiting {
+            t.colors.warning
+        } else {
+            t.colors.accent
+        })
+        .el()
+        .shrink(0.0)
+    });
+    ui::rail_row(format!("agent-chat-row-{id}"), row_data.meta.title.clone())
+        .level(1)
+        .selected(app.agent.autonomous.selected_id == Some(id))
+        .detail(if busy {
+            cx.text(row_data.state.key()).to_string()
+        } else {
+            ago(cx.strings(), row_data.meta.updated_ms, now)
+        })
+        .trail(
+            row()
+                .shrink(0.0)
+                .gap(space::XS)
+                .align(Align::Center)
+                .children(mark)
+                .child(chat_menu(app, cx, "agent-chat-menu", row_data)),
+        )
+        .on_press(move |app: &mut App, _| {
+            select_chat(app, id);
+            if compact {
+                app.agent.autonomous.chats_open = false;
+            }
+        })
+}
+
+/// The rail of saved chats: its title over the groups, each folding.
+pub fn rail(app: &App, cx: &Cx, size: Size) -> El<App> {
+    let t = cx.theme();
     let a = &app.agent.autonomous;
     let now = now_ms();
     let compact = size == Size::Compact;
-    let search = ui::field(
-        cx,
-        "agent-list-search",
-        "Search chats",
-        a.list.search.clone(),
-    )
-    .placeholder("Search chats")
-    .on_change(|app: &mut App, _, v| {
-        app.agent.autonomous.list.search = v;
-        refresh_matches(app);
-    })
-    .build(cx)
-    .w_full();
-    let shown = groups(&a.rows, a.list.matches.as_ref(), now);
+    let shown = groups(cx.strings(), &a.rows, a.list.matches.as_ref(), now);
     let body = if !a.loaded {
-        ui::loading_state(cx, "agent-list-loading", "Reading saved chats…")
-    } else if a.rows.is_empty() {
-        ui::empty_state(
+        ui::loading_state(cx, "agent-list-loading", cx.text("agent.list.loading"))
+    } else if shown.is_empty() {
+        ui::empty_scene(
             cx,
-            "agent-list-empty",
-            "No conversations yet",
-            Some("Your first message starts one, and it is kept with this workspace."),
+            "agent-list-none",
+            ui::Art::NoResults,
+            &app.text("agent.no_chat_matches"),
+            None,
             None,
         )
-    } else if shown.is_empty() {
-        ui::empty_state(cx, "agent-list-none", "No chat matches", None, None)
     } else {
-        let mut list = col()
-            .key("agent-chats-list")
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .fade_scroll_y(cx, "agent-chats-scroll", ui::Surface::Island)
-            .gap(space::XXS);
-        for (heading, rows) in shown {
-            list = list.child(
-                row()
-                    .key(format!("agent-chats-group-{heading}"))
-                    .w_full()
-                    .pad_xy(tk.inset, space::XS)
-                    .child(text::caption(t, heading.clone())),
+        let mut rows = Vec::new();
+        for (day, heading, chats) in shown {
+            let id = day.map_or_else(|| "pinned".to_string(), |d| d.to_string());
+            let fold = format!("agent-chats-folded-{id}");
+            let open = !app.agent.expanded.contains(&fold);
+            rows.push(
+                ui::rail_row(format!("agent-chats-group-{id}"), heading)
+                    .dim(true)
+                    .expanded(open)
+                    .on_press(move |app: &mut App, _| super::chat::toggle(app, &fold)),
             );
-            for r in rows {
-                list = list.child(chat_row(app, cx, r, now, compact));
+            if open {
+                rows.extend(chats.iter().map(|r| chat_row(app, cx, r, now, compact)));
             }
         }
-        list
+        ui::rail_list(cx, "agent-chats-list", &app.text("agent.chats"), rows)
     };
-    ui::part("agent-chats")
-        .title("Conversations")
-        .actions([
-            ui::icon_button(cx, "agent-chats-new", "New chat", Builtin::SquarePen)
-                .disabled(a.selected_id.is_none() && a.prompt_text.is_empty())
-                .on_press(|app: &mut App, _| new_chat(app))
-                .build(cx),
-        ])
-        .body([col().w_full().pad_xy(tk.inset, tk.gap).child(search), body])
-        .build(t)
+    col()
+        .key("agent-chats")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .fill(color::rail(t))
+        .radius(0.0)
+        .child(ui::rail_head(
+            cx,
+            "agent-chats-head",
+            &app.text("agent.chats"),
+            [],
+        ))
+        .child(body)
 }
 
 /// The rename and delete dialogs, while one is open.
@@ -227,21 +213,26 @@ pub fn dialogs(app: &App, cx: &Cx) -> Vec<El<App>> {
                 rename_chat(app, id, &title);
             }
         };
-        return ui::dialog("agent-rename", "Rename chat")
+        return ui::dialog("agent-rename", app.text("agent.list.rename_title"))
             .field(form::field(
                 cx,
                 "agent-rename-field",
-                "Title",
-                ui::field(cx, "agent-rename-input", "Chat title", title.clone())
-                    .on_change(move |app: &mut App, _, v| {
-                        app.agent.autonomous.list.rename = Some((id, v));
-                    })
-                    .on_submit(commit)
-                    .build(cx)
-                    .w_full(),
+                cx.text("agent.list.title"),
+                ui::field(
+                    cx,
+                    "agent-rename-input",
+                    cx.text("agent.list.chat_title"),
+                    title.clone(),
+                )
+                .on_change(move |app: &mut App, _, v| {
+                    app.agent.autonomous.list.rename = Some((id, v));
+                })
+                .on_submit(commit)
+                .build(cx)
+                .w_full(),
             ))
             .focus("agent-rename-input:input")
-            .primary("Rename", commit)
+            .primary(app.text("agent.list.rename"), commit)
             .primary_enabled(!title.trim().is_empty())
             .on_dismiss(|app: &mut App, _| app.agent.autonomous.list.rename = None)
             .build(cx);
@@ -254,15 +245,18 @@ pub fn dialogs(app: &App, cx: &Cx) -> Vec<El<App>> {
             .iter()
             .find(|r| r.meta.id == id)
             .map_or_else(String::new, |r| r.meta.title.clone());
-        return ui::dialog("agent-delete", "Delete chat")
+        return ui::dialog("agent-delete", app.text("agent.delete_title"))
             .field(text::body(
                 cx.theme(),
-                format!("\u{201c}{title}\u{201d} and its messages are removed from this workspace. This cannot be undone."),
+                cx.format("agent.list.delete_body", &[("title", &title)]),
             ))
-            .primary("Delete chat", move |app: &mut App, _| {
-                app.agent.autonomous.list.delete = None;
-                delete_chat(app, id);
-            })
+            .primary(
+                app.text("agent.list.delete_chat"),
+                move |app: &mut App, _| {
+                    app.agent.autonomous.list.delete = None;
+                    delete_chat(app, id);
+                },
+            )
             .danger(true)
             .on_dismiss(|app: &mut App, _| app.agent.autonomous.list.delete = None)
             .build(cx);
@@ -301,9 +295,12 @@ mod tests {
             row(4, NOON - DAY, false),
             row(5, NOON - 9 * DAY, false),
         ];
-        let heads: Vec<(String, Vec<ChatId>)> = groups(&rows, None, NOON)
+        let en = crate::i18n::catalogs()
+            .unwrap_or_else(|e| panic!("{e}"))
+            .strings_for::<&str>(&[]);
+        let heads: Vec<(String, Vec<ChatId>)> = groups(&en, &rows, None, NOON)
             .into_iter()
-            .map(|(h, rows)| (h, rows.iter().map(|r| r.meta.id).collect()))
+            .map(|(_, h, rows)| (h, rows.iter().map(|r| r.meta.id).collect()))
             .collect();
         assert_eq!(
             heads,
@@ -315,9 +312,9 @@ mod tests {
             ]
         );
         let found = BTreeSet::from([3, 5]);
-        let heads: Vec<String> = groups(&rows, Some(&found), NOON)
+        let heads: Vec<String> = groups(&en, &rows, Some(&found), NOON)
             .into_iter()
-            .map(|(h, _)| h)
+            .map(|(_, h, _)| h)
             .collect();
         assert_eq!(heads, ["Today", "22 Nov"]);
     }

@@ -7,7 +7,13 @@
 //! with the same rule, so what the preview accepts is exactly what the paste accepts. A value
 //! that begins with `-` where a tool would read it as an option is refused as well.
 
+use std::fmt::Display;
+
 use plugins::{quote_command, validate_symbol_identifier};
+
+/// The window's words for a key with its `{name}` places filled, so that what is still to fill
+/// in reads in the window's language. The command itself is never translated.
+pub type Say<'a> = dyn Fn(&str, &[(&str, &dyn Display)]) -> String + 'a;
 
 /// What a session starts or watches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -37,17 +43,18 @@ impl Kind {
         Kind::LogStream,
     ];
 
-    pub const fn label(self) -> &'static str {
+    /// The catalog key of its name.
+    pub const fn label_key(self) -> &'static str {
         match self {
-            Self::LldbLaunch => "lldb: launch a program",
-            Self::LldbAttach => "lldb: attach to a process",
-            Self::FridaTrace => "frida-trace: trace functions",
-            Self::Frida => "frida: load a script",
-            Self::Dtruss => "dtruss: trace system calls",
-            Self::Dtrace => "dtrace: one probe",
-            Self::Sample => "sample: profile a process",
-            Self::FsUsage => "fs_usage: file system activity",
-            Self::LogStream => "log stream: unified log",
+            Self::LldbLaunch => "dynamic_re.kind.lldb_launch",
+            Self::LldbAttach => "dynamic_re.kind.lldb_attach",
+            Self::FridaTrace => "dynamic_re.kind.frida_trace",
+            Self::Frida => "dynamic_re.kind.frida",
+            Self::Dtruss => "dynamic_re.kind.dtruss",
+            Self::Dtrace => "dynamic_re.kind.dtrace",
+            Self::Sample => "dynamic_re.kind.sample",
+            Self::FsUsage => "dynamic_re.kind.fs_usage",
+            Self::LogStream => "dynamic_re.kind.log_stream",
         }
     }
 
@@ -75,7 +82,7 @@ pub const FS_MODES: [&str; 6] = ["all", "filesys", "pathname", "network", "exec"
 pub const LOG_STYLES: [&str; 3] = ["compact", "ndjson", "syslog"];
 pub const LOG_LEVELS: [&str; 3] = ["default", "info", "debug"];
 /// How a frida or dtruss session reaches its target.
-pub const REACH: [&str; 2] = ["Start a program", "Attach to a process"];
+pub const REACH: [&str; 2] = ["dynamic_re.reach.start", "dynamic_re.reach.attach"];
 
 /// What the form holds, as typed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -160,47 +167,54 @@ impl Form {
 
 /// One line of text of a field: refused when it holds a character nobody can read, and the
 /// reason names the field.
-fn checked<'a>(label: &str, value: &'a str) -> Result<&'a str, String> {
+fn checked<'a>(say: &Say<'_>, label: &str, value: &'a str) -> Result<&'a str, String> {
     if let Some((at, c)) = pty::first_unreviewable_char(value) {
-        return Err(format!(
-            "{label} holds a control or invisible character (U+{:04X}, position {at}). Remove it first.",
-            u32::from(c)
+        return Err(say(
+            "dynamic_re.build.hidden",
+            &[
+                ("label", &say(label, &[])),
+                ("code", &format!("{:04X}", u32::from(c))),
+                ("at", &at),
+            ],
         ));
     }
     Ok(value.trim())
 }
 
 /// A required value that is no option.
-fn word<'a>(label: &str, value: &'a str) -> Result<&'a str, String> {
-    let v = checked(label, value)?;
+fn word<'a>(say: &Say<'_>, label: &str, value: &'a str) -> Result<&'a str, String> {
+    let v = checked(say, label, value)?;
     if v.is_empty() {
-        return Err(format!("Fill in {}.", label.to_lowercase()));
+        let name = say(label, &[]).to_lowercase();
+        return Err(say("dynamic_re.build.fill", &[("name", &name)]));
     }
     if v.starts_with('-') {
-        return Err(format!(
-            "{label} starts with '-' and would be read as an option."
+        return Err(say(
+            "dynamic_re.build.option",
+            &[("label", &say(label, &[]))],
         ));
     }
     Ok(v)
 }
 
 /// An optional value, left out when blank.
-fn optional<'a>(label: &str, value: &'a str) -> Result<Option<&'a str>, String> {
-    let v = checked(label, value)?;
+fn optional<'a>(say: &Say<'_>, label: &str, value: &'a str) -> Result<Option<&'a str>, String> {
+    let v = checked(say, label, value)?;
     if v.starts_with('-') {
-        return Err(format!(
-            "{label} starts with '-' and would be read as an option."
+        return Err(say(
+            "dynamic_re.build.option",
+            &[("label", &say(label, &[]))],
         ));
     }
     Ok((!v.is_empty()).then_some(v))
 }
 
 /// The lines of a list field, blanks left out; each is checked.
-fn lines<'a>(label: &str, value: &'a str) -> Result<Vec<&'a str>, String> {
+fn lines<'a>(say: &Say<'_>, label: &str, value: &'a str) -> Result<Vec<&'a str>, String> {
     let mut out = Vec::new();
     for line in value.split('\n') {
         let line = line.trim_end_matches('\r');
-        let v = checked(label, line)?;
+        let v = checked(say, label, line)?;
         if !v.is_empty() {
             out.push(v);
         }
@@ -209,31 +223,33 @@ fn lines<'a>(label: &str, value: &'a str) -> Result<Vec<&'a str>, String> {
 }
 
 /// A list whose items an option would swallow: no item begins with `-`.
-fn option_lines<'a>(label: &str, value: &'a str) -> Result<Vec<&'a str>, String> {
-    let items = lines(label, value)?;
+fn option_lines<'a>(say: &Say<'_>, label: &str, value: &'a str) -> Result<Vec<&'a str>, String> {
+    let items = lines(say, label, value)?;
     if items.iter().any(|i| i.starts_with('-')) {
-        return Err(format!(
-            "{label} starts with '-' and would be read as an option."
+        return Err(say(
+            "dynamic_re.build.option",
+            &[("label", &say(label, &[]))],
         ));
     }
     Ok(items)
 }
 
-fn whole(label: &str, value: &str, min: u64, max: u64) -> Result<u64, String> {
-    let v = word(label, value)?;
+fn whole(say: &Say<'_>, label: &str, value: &str, min: u64, max: u64) -> Result<u64, String> {
+    let v = word(say, label, value)?;
     match v.parse::<u64>() {
         Ok(n) if (min..=max).contains(&n) => Ok(n),
-        _ => Err(format!(
-            "{label} must be a whole number from {min} to {max}."
+        _ => Err(say(
+            "dynamic_re.build.whole",
+            &[("label", &say(label, &[])), ("min", &min), ("max", &max)],
         )),
     }
 }
 
 /// A process id or a name, as the flag and the value a tool takes: `-p 123`, `-n name`.
-fn process(label: &str, value: &str) -> Result<(&'static str, String), String> {
-    let v = word(label, value)?;
+fn process(say: &Say<'_>, label: &str, value: &str) -> Result<(&'static str, String), String> {
+    let v = word(say, label, value)?;
     if v.bytes().all(|b| b.is_ascii_digit()) {
-        let pid = whole(label, v, 1, u64::from(u32::MAX))?;
+        let pid = whole(say, label, v, 1, u64::from(u32::MAX))?;
         Ok(("-p", pid.to_string()))
     } else {
         Ok(("-n", v.to_string()))
@@ -245,8 +261,8 @@ fn s(v: &str) -> String {
 }
 
 /// `tee` for the copy of the output kept in `save`, when there is one.
-fn with_copy(line: String, save: &str) -> Result<String, String> {
-    match optional("Save a copy to", save)? {
+fn with_copy(say: &Say<'_>, line: String, save: &str) -> Result<String, String> {
+    match optional(say, "dynamic_re.field.save_copy", save)? {
         Some(path) => Ok(format!(
             "{line} 2>&1 | {}",
             quote_command("tee", &[path.to_string()])
@@ -256,7 +272,7 @@ fn with_copy(line: String, save: &str) -> Result<String, String> {
 }
 
 /// The command line the form stands for, or what is still to fill in or to fix.
-pub fn build(form: &Form) -> Result<String, String> {
+pub fn build(form: &Form, say: &Say<'_>) -> Result<String, String> {
     let mut args: Vec<String> = Vec::new();
     let program = if form.kind.root() {
         "sudo"
@@ -268,10 +284,10 @@ pub fn build(form: &Form) -> Result<String, String> {
     }
     match form.kind {
         Kind::LldbLaunch => {
-            let target = word("Program", &form.target)?;
-            let program_args = lines("Arguments", &form.args)?;
+            let target = word(say, "dynamic_re.field.program", &form.target)?;
+            let program_args = lines(say, "dynamic_re.field.arguments", &form.args)?;
             args.extend([s("--batch"), s("--no-lldbinit")]);
-            if let Some(sym) = optional("Stop at symbol", &form.symbol)? {
+            if let Some(sym) = optional(say, "dynamic_re.field.symbol", &form.symbol)? {
                 let sym = validate_symbol_identifier(sym).map_err(|e| e.to_string())?;
                 args.extend([s("-o"), format!("breakpoint set -n {sym}")]);
             }
@@ -287,7 +303,7 @@ pub fn build(form: &Form) -> Result<String, String> {
             args.extend(program_args.into_iter().map(s));
         }
         Kind::LldbAttach => {
-            let (flag, value) = process("Process", &form.process)?;
+            let (flag, value) = process(say, "dynamic_re.field.process", &form.process)?;
             args.extend([s("--batch"), s("--no-lldbinit"), s(flag), value]);
             if form.backtrace {
                 args.extend([s("-o"), s("bt")]);
@@ -297,12 +313,12 @@ pub fn build(form: &Form) -> Result<String, String> {
             }
         }
         Kind::FridaTrace => {
-            let functions = option_lines("Functions", &form.functions)?;
-            let modules = option_lines("Modules", &form.modules)?;
+            let functions = option_lines(say, "dynamic_re.field.functions", &form.functions)?;
+            let modules = option_lines(say, "dynamic_re.field.modules", &form.modules)?;
             if functions.is_empty() && modules.is_empty() {
-                return Err("Fill in functions or modules to trace.".to_string());
+                return Err(say("dynamic_re.build.trace", &[]));
             }
-            let rest = reach(form, &mut args)?;
+            let rest = reach(say, form, &mut args)?;
             for f in functions {
                 args.extend([s("-i"), s(f)]);
             }
@@ -312,8 +328,8 @@ pub fn build(form: &Form) -> Result<String, String> {
             args.extend(rest);
         }
         Kind::Frida => {
-            let script = word("Script", &form.script)?;
-            let rest = reach(form, &mut args)?;
+            let script = word(say, "dynamic_re.field.script", &form.script)?;
+            let rest = reach(say, form, &mut args)?;
             args.extend([s("-l"), s(script)]);
             if form.reach == 0 {
                 args.push(s("--no-pause"));
@@ -327,41 +343,48 @@ pub fn build(form: &Form) -> Result<String, String> {
             if form.relative {
                 args.push(s("-d"));
             }
-            if let Some(call) = optional("System call", &form.syscall)? {
+            if let Some(call) = optional(say, "dynamic_re.field.system_call", &form.syscall)? {
                 if !call.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-                    return Err("System call holds only letters, digits and '_'.".to_string());
+                    return Err(say("dynamic_re.build.syscall_chars", &[]));
                 }
                 args.extend([s("-t"), s(call)]);
             }
             if form.reach == 0 {
-                let target = word("Program", &form.target)?;
-                let program_args = lines("Arguments", &form.args)?;
+                let target = word(say, "dynamic_re.field.program", &form.target)?;
+                let program_args = lines(say, "dynamic_re.field.arguments", &form.args)?;
                 args.push(s(target));
                 args.extend(program_args.into_iter().map(s));
             } else {
-                let (flag, value) = process("Process", &form.process)?;
+                let (flag, value) = process(say, "dynamic_re.field.process", &form.process)?;
                 args.extend([s(flag), value]);
             }
         }
         Kind::Dtrace => {
-            let probe = word("Probe", &form.probe)?;
+            let probe = word(say, "dynamic_re.field.probe", &form.probe)?;
             args.extend([s("-n"), s(probe)]);
-            if let Some(pid) = optional("Process id", &form.process)? {
+            if let Some(pid) = optional(say, "dynamic_re.field.process_id", &form.process)? {
                 args.extend([
                     s("-p"),
-                    whole("Process id", pid, 1, u64::from(u32::MAX))?.to_string(),
+                    whole(
+                        say,
+                        "dynamic_re.field.process_id",
+                        pid,
+                        1,
+                        u64::from(u32::MAX),
+                    )?
+                    .to_string(),
                 ]);
             }
         }
         Kind::Sample => {
-            let target = word("Process", &form.process)?;
+            let target = word(say, "dynamic_re.field.process", &form.process)?;
             let secs = if form.duration.trim().is_empty() {
                 10
             } else {
-                whole("Seconds", &form.duration, 1, 300)?
+                whole(say, "dynamic_re.field.seconds", &form.duration, 1, 300)?
             };
             args.extend([s(target), secs.to_string()]);
-            if let Some(file) = optional("Report file", &form.file)? {
+            if let Some(file) = optional(say, "dynamic_re.field.report_file", &form.file)? {
                 args.extend([s("-file"), s(file)]);
             }
             if form.wait {
@@ -377,10 +400,14 @@ pub fn build(form: &Form) -> Result<String, String> {
             if !form.duration.trim().is_empty() {
                 args.extend([
                     s("-t"),
-                    whole("Seconds", &form.duration, 1, 3600)?.to_string(),
+                    whole(say, "dynamic_re.field.seconds", &form.duration, 1, 3600)?.to_string(),
                 ]);
             }
-            args.extend(option_lines("Processes", &form.args)?.into_iter().map(s));
+            args.extend(
+                option_lines(say, "dynamic_re.field.processes", &form.args)?
+                    .into_iter()
+                    .map(s),
+            );
         }
         Kind::LogStream => {
             args.push(s("stream"));
@@ -390,27 +417,27 @@ pub fn build(form: &Form) -> Result<String, String> {
             if level != "default" {
                 args.extend([s("--level"), s(level)]);
             }
-            if let Some(p) = optional("Process", &form.process)? {
+            if let Some(p) = optional(say, "dynamic_re.field.process", &form.process)? {
                 args.extend([s("--process"), s(p)]);
             }
-            if let Some(p) = optional("Predicate", &form.predicate)? {
+            if let Some(p) = optional(say, "dynamic_re.field.predicate", &form.predicate)? {
                 args.extend([s("--predicate"), s(p)]);
             }
             if !form.duration.trim().is_empty() {
-                let minutes = whole("Minutes", &form.duration, 1, 1440)?;
+                let minutes = whole(say, "dynamic_re.field.minutes", &form.duration, 1, 1440)?;
                 args.extend([s("--timeout"), format!("{minutes}m")]);
             }
         }
     }
-    with_copy(quote_command(program, &args), &form.save)
+    with_copy(say, quote_command(program, &args), &form.save)
 }
 
 /// The target of a frida session: `-f program` or `-p`/`-n process`. Returns what goes at the
 /// end of the line (`-- arguments` of a started program).
-fn reach(form: &Form, args: &mut Vec<String>) -> Result<Vec<String>, String> {
+fn reach(say: &Say<'_>, form: &Form, args: &mut Vec<String>) -> Result<Vec<String>, String> {
     if form.reach == 0 {
-        let target = word("Program", &form.target)?;
-        let program_args = lines("Arguments", &form.args)?;
+        let target = word(say, "dynamic_re.field.program", &form.target)?;
+        let program_args = lines(say, "dynamic_re.field.arguments", &form.args)?;
         args.extend([s("-f"), s(target)]);
         if program_args.is_empty() {
             Ok(Vec::new())
@@ -420,7 +447,7 @@ fn reach(form: &Form, args: &mut Vec<String>) -> Result<Vec<String>, String> {
             Ok(rest)
         }
     } else {
-        let (flag, value) = process("Process", &form.process)?;
+        let (flag, value) = process(say, "dynamic_re.field.process", &form.process)?;
         args.extend([s(flag), value]);
         Ok(Vec::new())
     }
@@ -430,6 +457,13 @@ fn reach(form: &Form, args: &mut Vec<String>) -> Result<Vec<String>, String> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    fn build(f: &Form) -> Result<String, String> {
+        let words = crate::i18n::catalogs()
+            .unwrap_or_else(|e| panic!("{e}"))
+            .strings_for(&["en"]);
+        super::build(f, &|key, args| words.format(key, args))
+    }
 
     fn form(kind: Kind) -> Form {
         Form::new(kind)

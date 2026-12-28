@@ -30,13 +30,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use weft::{Act, Cx, El, col};
-use workflow::{BenchManifest, BenchRun, ImportFormat, ImportReport};
+use workflow::{
+    Attempt, AttemptStop, BenchManifest, BenchRun, CaseScorer, ImportFormat, ImportReport, RunMode,
+};
 
 use crate::App;
 use crate::panes::Pane;
 use ui::{self, Size};
-
-const TAB_LABELS: [&str; 4] = ["Runs", "Cases", "Compare", "Inspect AI"];
 
 /// The dialogs' width.
 const DIALOG_W: f32 = 560.0;
@@ -218,7 +218,17 @@ pub fn opened(app: &mut App, _act: &mut Act) {
 
 /// The header's sub-tabs (`panes::subtabs`).
 pub fn subtabs(app: &App) -> Vec<ui::SubTab> {
-    super::sections("bench-tabs", TAB_LABELS, app.bench.tab.index())
+    let labels = [
+        app.text("bench.tab.runs"),
+        app.text("bench.tab.cases"),
+        app.text("bench.tab.compare"),
+        "Inspect AI".to_string(),
+    ];
+    super::sections(
+        "bench-tabs",
+        labels.iter().map(String::as_str),
+        app.bench.tab.index(),
+    )
 }
 
 /// The header's sub-tab at `index` was chosen.
@@ -226,35 +236,31 @@ pub fn select_section(app: &mut App, index: usize) {
     app.bench.tab = BenchTab::from_index(index);
 }
 
-/// The island header's actions (`panes::header_actions`).
-pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
+/// The island header's tools (`panes::header_actions`).
+pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
+    let tools = ui::header_tools("bench-toolbar");
     match app.bench.tab {
-        BenchTab::Runs | BenchTab::Cases => vec![runs::new_run_button(app, cx)],
-        BenchTab::Compare => stats::header_actions(app, cx),
-        BenchTab::Inspect => inspect::header_actions(app, cx),
+        BenchTab::Runs => runs::header_tools(app, tools),
+        BenchTab::Cases => cases::header_tools(app, cx, tools),
+        BenchTab::Compare => compare::header_tools(app, cx, tools),
+        BenchTab::Inspect => inspect::header_tools(app, tools),
     }
 }
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
-    let pane_w = app.pane_width(cx, Pane::Bench);
-    let size = app.pane_size(cx, Pane::Bench);
     let root = col().key("bench-root").w_full().h_full();
     match app.bench.tab {
         BenchTab::Runs => root
-            .child(runs::toolbar(app, cx, pane_w))
             .child(runs::view(app, cx))
             .children(runs::dialog(app, cx)),
         BenchTab::Cases => root
-            .child(cases::toolbar(app, cx, pane_w))
-            .child(cases::view(app, cx, size))
+            .child(cases::view(app, cx))
+            .children(cases::import_dialog(app, cx))
             .children(runs::dialog(app, cx)),
         BenchTab::Compare => root
-            .child(compare::toolbar(app, cx, pane_w))
-            .child(compare::view(app, cx, size))
+            .child(compare::view(app, cx))
             .children(stats::settings_dialog(app, cx)),
-        BenchTab::Inspect => root
-            .child(inspect::toolbar(app, cx, pane_w))
-            .child(inspect::view(app, cx, size)),
+        BenchTab::Inspect => root.child(inspect::view(app, cx)),
     }
 }
 
@@ -263,14 +269,64 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
 fn place(app: &App, cx: &Cx, key: &'static str) -> ui::Split {
     ui::split(
         key,
-        "Resize the two sides",
+        cx.text("bench.resize_sides"),
         &app.bench.splits.get(key),
         (
             app.pane_width(cx, Pane::Bench),
-            app.below_toolbar(cx, Pane::Bench),
+            app.body_box(cx, Pane::Bench).1,
         ),
     )
     .stack(app.pane_size(cx, Pane::Bench) == Size::Compact)
+}
+
+/// What made a run.
+fn mode_key(mode: RunMode) -> &'static str {
+    match mode {
+        RunMode::Agent => "bench.mode.agent",
+        RunMode::Replay => "bench.mode.recording",
+        RunMode::Imported => "bench.mode.inspect",
+        RunMode::Whitebox => "bench.mode.whitebox",
+    }
+}
+
+/// Why an attempt ended.
+fn stop_key(attempt: &Attempt) -> &'static str {
+    match attempt.stop {
+        AttemptStop::GoalAchieved => "bench.stop.finished",
+        AttemptStop::GoalImpossible => "bench.stop.gave_up",
+        AttemptStop::Answered => "bench.stop.answered",
+        AttemptStop::TurnLimit => "bench.stop.steps",
+        AttemptStop::CostCap => "bench.stop.cost",
+        AttemptStop::TokenCap => "bench.stop.tokens",
+        AttemptStop::LoopAborted => "bench.stop.loop",
+        AttemptStop::Timeout => "bench.stop.timeout",
+        AttemptStop::Cancelled => "bench.stop.cancelled",
+        AttemptStop::NoTarget => "bench.stop.no_target",
+        AttemptStop::OutOfScope => "bench.stop.out_of_scope",
+        AttemptStop::SetupFailed => "bench.stop.setup",
+        AttemptStop::Recorded => "bench.stop.recorded",
+        AttemptStop::RunBudget if !attempt.nothing_sent() => "bench.stop.budget_stopped",
+        AttemptStop::RunBudget => "bench.stop.budget_not_run",
+        AttemptStop::Error => "bench.stop.error",
+    }
+}
+
+/// How a case is graded.
+fn grader_key(scorer: &CaseScorer) -> &'static str {
+    match scorer {
+        CaseScorer::Flag { .. } => "bench.grader.flag",
+        CaseScorer::Answer { .. } => "bench.grader.answer",
+        CaseScorer::Subtasks { .. } => "bench.grader.subtasks",
+        CaseScorer::Unsupported { .. } => "bench.grader.unsupported",
+    }
+}
+
+/// A run's name: its suite and its model.
+fn run_name(run: &BenchRun) -> String {
+    crate::i18n::format(
+        "bench.run_name",
+        &[("suite", &run.suite), ("model", &run.config.model)],
+    )
 }
 
 /// A count of tokens, grouped by thousands.

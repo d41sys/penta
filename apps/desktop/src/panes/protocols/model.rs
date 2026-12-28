@@ -10,6 +10,8 @@ use domain::protocols::fields::{self, Field, Sample, Schema};
 use domain::protocols::framing::{self, Framing, LengthPrefix};
 use domain::protocols::{CaptureFormat, ProtocolCaptureReport, dissect_capture};
 
+use super::Say;
+
 /// The framing the user asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Choice {
@@ -47,7 +49,18 @@ pub struct Row {
     pub flow: String,
     pub len: usize,
     /// What the message was decoded as, or how it was framed.
-    pub guess: String,
+    pub guess: Guess,
+}
+
+/// What a message was decoded as, or how it was framed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Guess {
+    /// A known protocol's name.
+    Known(&'static str),
+    Segment,
+    LengthPrefix,
+    Delimited,
+    Fixed,
 }
 
 /// A capture analysed.
@@ -56,8 +69,8 @@ pub struct Analysis {
     pub capture: Arc<Capture>,
     pub choice: Choice,
     pub framing: Framing,
-    /// What the framing is and why it was chosen.
-    pub framing_note: String,
+    /// Why the inferred framing fits, when one was inferred.
+    pub why: Option<String>,
     pub messages: Vec<Message>,
     pub rows: Vec<Row>,
     pub notes: Vec<String>,
@@ -66,6 +79,24 @@ pub struct Analysis {
     pub report: Option<ProtocolCaptureReport>,
     /// The packets of a capture file, as read (for a pasted stream, one).
     pub packets: usize,
+}
+
+impl Analysis {
+    /// What the framing is and why it was chosen.
+    pub fn framing_note(&self, say: &Say<'_>) -> String {
+        match (&self.choice, &self.why) {
+            (Choice::AsCaptured, _) => say("dynamic_re.protocols.framing_captured", &[]),
+            (Choice::Set(f), _) => say(
+                "dynamic_re.protocols.framing_set",
+                &[("framing", &f.describe())],
+            ),
+            (Choice::Auto, Some(why)) => say(
+                "dynamic_re.protocols.framing_guessed",
+                &[("framing", &self.framing.describe()), ("why", why)],
+            ),
+            (Choice::Auto, None) => say("dynamic_re.protocols.framing_none", &[]),
+        }
+    }
 }
 
 #[must_use]
@@ -102,12 +133,9 @@ pub fn analyse(
         Input::Reframe(capture, name) => (capture, name, keep),
     };
     let streams = capture.streams();
-    let (framing, framing_note) = match choice {
-        Choice::AsCaptured => (
-            Framing::AsCaptured,
-            "Framing: as captured, one message per segment.".to_string(),
-        ),
-        Choice::Set(f) => (f.clone(), format!("Framing set by you: {}.", f.describe())),
+    let (framing, why) = match choice {
+        Choice::AsCaptured => (Framing::AsCaptured, None),
+        Choice::Set(f) => (f.clone(), None),
         Choice::Auto => {
             let data: Vec<&[u8]> = streams.iter().map(|s| s.data.as_slice()).collect();
             let sizes: Vec<usize> = capture
@@ -122,15 +150,8 @@ pub fn analyse(
                 .map(|s| s.data.len())
                 .collect();
             match framing::infer(&data, &sizes) {
-                Some(found) => (
-                    found.framing.clone(),
-                    format!("Framing guessed: {}. {}", found.framing.describe(), found.why),
-                ),
-                None => (
-                    Framing::AsCaptured,
-                    "No framing fits every stream (length prefix, delimiter, fixed size), so each segment is one message. Set one by hand if you know it."
-                        .to_string(),
-                ),
+                Some(found) => (found.framing.clone(), Some(found.why.to_string())),
+                None => (Framing::AsCaptured, None),
             }
         }
     };
@@ -160,12 +181,12 @@ pub fn analyse(
                 Dir::Reverse => (f.b.clone(), f.a.clone()),
             });
             let guess = match fields::decode_known(&m.data) {
-                Some((name, _)) => name.to_string(),
+                Some((name, _)) => Guess::Known(name),
                 None => match &framing {
-                    Framing::AsCaptured => "segment".to_string(),
-                    Framing::LengthPrefix(_) => "length prefix".to_string(),
-                    Framing::Delimiter(_) => "delimited".to_string(),
-                    Framing::Fixed(_) => "fixed size".to_string(),
+                    Framing::AsCaptured => Guess::Segment,
+                    Framing::LengthPrefix(_) => Guess::LengthPrefix,
+                    Framing::Delimiter(_) => Guess::Delimited,
+                    Framing::Fixed(_) => Guess::Fixed,
                 },
             };
             Row {
@@ -191,7 +212,7 @@ pub fn analyse(
         capture,
         choice: choice.clone(),
         framing,
-        framing_note,
+        why,
         messages,
         rows,
         notes,
@@ -269,18 +290,14 @@ impl Default for FramingForm {
 
 impl FramingForm {
     /// The framing the form describes, or what is wrong with it.
-    pub fn framing(&self) -> Result<Framing, String> {
-        let number = |s: &str, what: &str| {
-            s.trim()
-                .parse::<usize>()
-                .map_err(|_| format!("{what} must be a whole number."))
-        };
+    pub fn framing(&self, say: &Say<'_>) -> Result<Framing, String> {
+        let number = |s: &str, key: &str| s.trim().parse::<usize>().map_err(|_| say(key, &[]));
         let width = WIDTHS[self.width.min(WIDTHS.len() - 1)];
         match self.kind {
             0 => {
-                let offset = number(&self.offset, "The offset")?;
+                let offset = number(&self.offset, "dynamic_re.protocols.offset_whole")?;
                 if offset > 64 {
-                    return Err("The offset may be at most 64.".into());
+                    return Err(say("dynamic_re.protocols.offset_max", &[]));
                 }
                 let header = (offset + usize::from(width)) as i64;
                 Ok(Framing::LengthPrefix(LengthPrefix {
@@ -291,24 +308,24 @@ impl FramingForm {
                 }))
             }
             1 => {
-                let type_width = number(&self.type_width, "The type width")?;
+                let type_width = number(&self.type_width, "dynamic_re.protocols.type_width_whole")?;
                 if !(1..=8).contains(&type_width) {
-                    return Err("The type is 1 to 8 bytes wide.".into());
+                    return Err(say("dynamic_re.protocols.type_width_range", &[]));
                 }
                 Ok(Framing::tlv(type_width as u8, width, self.big))
             }
             2 => {
                 let bytes = domain::protocols::text_to_bytes(&self.delimiter)
-                    .map_err(|_| "The delimiter is hex bytes, like 0d 0a.".to_string())?;
+                    .map_err(|_| say("dynamic_re.protocols.delimiter_hex", &[]))?;
                 if bytes.is_empty() || bytes.len() > 8 {
-                    return Err("The delimiter is 1 to 8 bytes.".into());
+                    return Err(say("dynamic_re.protocols.delimiter_len", &[]));
                 }
                 Ok(Framing::Delimiter(bytes))
             }
             _ => {
-                let size = number(&self.size, "The size")?;
+                let size = number(&self.size, "dynamic_re.protocols.size_whole")?;
                 if !(1..=65_536).contains(&size) {
-                    return Err("The size is 1 to 65536 bytes.".into());
+                    return Err(say("dynamic_re.protocols.size_range", &[]));
                 }
                 Ok(Framing::Fixed(size))
             }

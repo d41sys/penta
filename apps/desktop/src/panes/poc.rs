@@ -14,15 +14,16 @@ use domain::HeaderList;
 use domain::store::{TrafficPage, TrafficQueryFilter, TrafficSort};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use weft::kit::{Banner, CodeEditor, Slider, SliderModel, Tone};
-use weft::{Act, Align, Builtin, Cx, El, col, el, row};
+use weft::kit::{CodeEditor, Slider, SliderModel, Tone};
+use weft::{Act, Align, Builtin, Cx, El, col, row};
 
 use crate::App;
 use crate::host::{Detail, Host};
 use crate::http_text::{parse_request, parse_response};
 use crate::panes::Pane;
 use crate::panes::message::Message;
-use ui::{self, FadeScroll, Kind, Size, Tokens, space, text as role};
+use ui::form::Width;
+use ui::{self, FadeScroll, Size, Tokens, space, text as role};
 
 /// PoC pages are served under this hostname, never `127.0.0.1`: browsers ignore ports when
 /// deciding same-site, so `127.0.0.1` would count as same-site with loopback targets.
@@ -34,14 +35,17 @@ const MAX_RECENT_TRAFFIC: usize = 40;
 
 const METHODS: [&str; 6] = ["POST", "GET", "PUT", "PATCH", "DELETE", "OPTIONS"];
 
-const TECHNIQUE_LABELS: [&str; 6] = [
-    "Auto (detect)",
-    "Form (urlencoded)",
-    "Form (text/plain)",
-    "Form (multipart)",
-    "Fetch (include)",
-    "XHR (credentials)",
-];
+/// The techniques as the window names them, in [`CsrfTechnique::index`] order.
+fn technique_labels<'c>(cx: &'c Cx) -> [&'c str; 6] {
+    [
+        cx.text("poc.technique.auto"),
+        "Form (urlencoded)",
+        "Form (text/plain)",
+        "Form (multipart)",
+        "Fetch (include)",
+        "XHR (credentials)",
+    ]
+}
 
 const DEFAULT_RAW_REQUEST: &str = "POST /account/email HTTP/1.1\n\
 Host: app.example.test\n\
@@ -251,7 +255,7 @@ impl Default for State {
             width_text: cj.width.to_string(),
             height_text: cj.height.to_string(),
             opacity_slider: SliderModel::new(cj.opacity),
-            opacity_text: format!("{:.2}", cj.opacity),
+            opacity_text: percent(cj.opacity),
             decoy_x_text: cj.decoy_x.to_string(),
             decoy_y_text: cj.decoy_y.to_string(),
             clickjack: cj,
@@ -420,10 +424,10 @@ impl PocServer {
         html: String,
     ) -> Result<(SocketAddr, String), String> {
         if html.trim().is_empty() {
-            return Err("Generate or enter PoC HTML before opening in the testing browser.".into());
+            return Err(crate::i18n::text("poc.error.empty_page"));
         }
         if html.len() > MAX_PAGE_BYTES {
-            return Err("PoC page is larger than 1 MiB".into());
+            return Err(crate::i18n::text("poc.error.too_large"));
         }
         let mut guard = self
             .inner
@@ -641,16 +645,16 @@ fn parse_header_lines(text: &str) -> Result<Vec<(String, String)>, String> {
             continue;
         }
         let Some((name, value)) = trimmed.split_once(':') else {
-            return Err(format!(
-                "Header line {}: use 'Name: value' format.",
-                idx + 1
+            return Err(crate::i18n::format(
+                "poc.error.header_line",
+                &[("line", &(idx + 1))],
             ));
         };
         let name = name.trim();
         if name.is_empty() || name.contains(char::is_whitespace) {
-            return Err(format!(
-                "Header line {}: '{name}' is not a valid header name.",
-                idx + 1
+            return Err(crate::i18n::format(
+                "poc.error.header_name",
+                &[("line", &(idx + 1)), ("name", &name)],
             ));
         }
         out.push((name.to_string(), value.trim().to_string()));
@@ -663,9 +667,9 @@ fn split_absolute_url(url: &str) -> Result<(String, String, String, Option<Strin
     let url = url.trim();
     let (scheme, rest) = url
         .split_once("://")
-        .ok_or_else(|| "URL must start with http:// or https://.".to_string())?;
+        .ok_or_else(|| crate::i18n::text("poc.error.url_start"))?;
     if !matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https") {
-        return Err("URL must use http:// or https://.".to_string());
+        return Err(crate::i18n::text("poc.error.url_scheme"));
     }
     let no_frag = rest.split('#').next().unwrap_or(rest);
     let (host, path_and_query) = match no_frag.find(['/', '?']) {
@@ -682,7 +686,7 @@ fn split_absolute_url(url: &str) -> Result<(String, String, String, Option<Strin
         None => (no_frag, "/".to_string()),
     };
     if host.is_empty() || host.contains(char::is_whitespace) {
-        return Err("URL is missing a valid host.".to_string());
+        return Err(crate::i18n::text("poc.error.url_host"));
     }
     let (path_only, query) = match path_and_query.split_once('?') {
         Some((p, q)) => (p, Some(q.to_string())),
@@ -703,9 +707,8 @@ pub fn request_from_raw(text: &str) -> Result<CsrfRequest, String> {
     let url = if parsed.target.starts_with("http://") || parsed.target.starts_with("https://") {
         parsed.target.clone()
     } else {
-        let host = header_ci(&headers, "host").ok_or_else(|| {
-            "Add a Host header or an absolute URL in the request line.".to_string()
-        })?;
+        let host =
+            header_ci(&headers, "host").ok_or_else(|| crate::i18n::text("poc.error.no_host"))?;
         let path = if parsed.target.starts_with('/') {
             parsed.target.clone()
         } else {
@@ -731,7 +734,7 @@ pub fn request_from_structured(
 ) -> Result<CsrfRequest, String> {
     let method = method.trim().to_ascii_uppercase();
     if method.is_empty() || !method.bytes().all(|b| b.is_ascii_alphabetic()) {
-        return Err("Enter a valid HTTP method (e.g. POST, GET).".to_string());
+        return Err(crate::i18n::text("poc.error.method"));
     }
     let url = url.trim().to_string();
     let _ = split_absolute_url(&url)?;
@@ -930,8 +933,9 @@ pub fn build_csrf_poc(request: &CsrfRequest, options: &CsrfOptions) -> Result<Cs
                 | CsrfTechnique::FormMultipart
         )
     {
-        notes.push(format!(
-            "HTML forms can't send {method}; using fetch instead."
+        notes.push(crate::i18n::format(
+            "poc.note.no_form_method",
+            &[("method", &method)],
         ));
         technique = CsrfTechnique::Fetch;
     }
@@ -944,31 +948,23 @@ pub fn build_csrf_poc(request: &CsrfRequest, options: &CsrfOptions) -> Result<Cs
             CsrfTechnique::FormTextPlain | CsrfTechnique::FormMultipart
         )
     {
-        notes.push(
-            "A GET form sends its fields as the query string and ignores the encoding; using a URL-encoded form instead.".to_string(),
-        );
+        notes.push(crate::i18n::text("poc.note.get_form"));
         technique = CsrfTechnique::FormUrlencoded;
     }
 
     if !options.auto_submit && !options.include_submit_button {
-        notes.push(
-            "Neither auto-submit nor a submit button is on, so the page has nothing that sends the request.".to_string(),
-        );
+        notes.push(crate::i18n::text("poc.note.nothing_sends"));
     }
 
     if header_ci(&request.headers, "authorization").is_some() {
-        notes.push(
-            "The request carries an Authorization header. Browsers don't add it automatically, so a cross-site request will be missing it.".to_string(),
-        );
+        notes.push(crate::i18n::text("poc.note.authorization"));
     }
 
     match technique {
         CsrfTechnique::Fetch => {
             let headers = filter_script_headers(&request.headers);
             if !simple_type || !formable {
-                notes.push(
-                    "This request needs a CORS preflight; it only succeeds if the target allows your origin with credentials.".to_string(),
-                );
+                notes.push(crate::i18n::text("poc.note.preflight"));
             }
             let mut call_lines = vec![
                 format!("fetch({}, {{", json_for_script(&request.url)),
@@ -1007,9 +1003,7 @@ pub fn build_csrf_poc(request: &CsrfRequest, options: &CsrfOptions) -> Result<Cs
         CsrfTechnique::Xhr => {
             let headers = filter_script_headers(&request.headers);
             if !simple_type || !formable {
-                notes.push(
-                    "This XHR request needs a CORS preflight; it only succeeds if the target allows your origin with credentials.".to_string(),
-                );
+                notes.push(crate::i18n::text("poc.note.xhr_preflight"));
             }
             let mut lines = vec![
                 "        var xhr = new XMLHttpRequest();".to_string(),
@@ -1063,16 +1057,14 @@ pub fn build_csrf_poc(request: &CsrfRequest, options: &CsrfOptions) -> Result<Cs
             let (name, value) = match request.body.split_once('=') {
                 Some((n, v)) => (n, v),
                 None => {
-                    notes.push(
-                        "The body is sent with a trailing \"=\" (text/plain form encoding)."
-                            .to_string(),
-                    );
+                    notes.push(crate::i18n::text("poc.note.trailing"));
                     (request.body.as_str(), "")
                 }
             };
             if !content_type.is_empty() && !is_text_plain {
-                notes.push(format!(
-                    "The server receives Content-Type text/plain instead of {content_type}; this only works if it doesn't check the type."
+                notes.push(crate::i18n::format(
+                    "poc.note.text_plain",
+                    &[("type", &content_type)],
                 ));
             }
             let inputs = vec![hidden_input(name, value)];
@@ -1170,13 +1162,17 @@ fn build_form_html(
 pub fn build_clickjack_poc(options: &ClickjackOptions) -> String {
     let opacity = options.opacity.clamp(0.0, 1.0);
     let body = format!(
-        "    <style>\n\
-           body {{ margin: 0; font-family: sans-serif; }}\n\
-           #target {{ position: absolute; top: 0; left: 0; width: {}px; height: {}px; opacity: {:.2}; z-index: 2; border: 0; }}\n\
-           #decoy {{ position: absolute; top: {}px; left: {}px; z-index: 1; padding: 12px 20px; }}\n\
-         </style>\n\
-         <button id=\"decoy\">{}</button>\n\
-         <iframe id=\"target\" src=\"{}\"></iframe>",
+        concat!(
+            "    <style>\n",
+            "      body {{ margin: 0; font-family: sans-serif; }}\n",
+            "      #target {{ position: absolute; top: 0; left: 0; width: {}px; height: {}px; ",
+            "opacity: {:.2}; z-index: 2; border: 0; }}\n",
+            "      #decoy {{ position: absolute; top: {}px; left: {}px; z-index: 1; ",
+            "padding: 12px 20px; }}\n",
+            "    </style>\n",
+            "    <button id=\"decoy\">{}</button>\n",
+            "    <iframe id=\"target\" src=\"{}\"></iframe>",
+        ),
         options.width,
         options.height,
         opacity,
@@ -1212,12 +1208,12 @@ pub fn framing_verdict(headers: &HeaderList) -> FramingVerdict {
         if trimmed.contains('*') {
             return FramingVerdict {
                 kind: FramingKind::Unprotected,
-                reason: format!("CSP frame-ancestors allows {trimmed}"),
+                reason: crate::i18n::format("poc.verdict.allows", &[("value", &trimmed)]),
             };
         }
         return FramingVerdict {
             kind: FramingKind::Partial,
-            reason: format!("CSP frame-ancestors limits framing to {trimmed}"),
+            reason: crate::i18n::format("poc.verdict.limits", &[("value", &trimmed)]),
         };
     }
 
@@ -1231,12 +1227,12 @@ pub fn framing_verdict(headers: &HeaderList) -> FramingVerdict {
     if !xfo.is_empty() {
         return FramingVerdict {
             kind: FramingKind::Partial,
-            reason: format!("X-Frame-Options {xfo} is not a value browsers enforce"),
+            reason: crate::i18n::format("poc.verdict.xfo_unknown", &[("value", &xfo)]),
         };
     }
     FramingVerdict {
         kind: FramingKind::Unprotected,
-        reason: "No X-Frame-Options or CSP frame-ancestors header".to_string(),
+        reason: crate::i18n::text("poc.verdict.none"),
     }
 }
 
@@ -1317,7 +1313,7 @@ fn load_traffic_into_poc(app: &mut App, index: usize) {
             Ok(detail) => apply_traffic_detail(app, act, detail),
             Err(err) => app.toast(
                 Tone::Danger,
-                format!("Could not load exchange #{id}: {err}"),
+                app.format("poc.load_failed", &[("id", &id), ("error", &err)]),
             ),
         }
     });
@@ -1329,12 +1325,12 @@ fn apply_traffic_detail(app: &mut App, act: &mut Act, detail: Detail) {
 
 fn open_in_testing_browser(app: &mut App) {
     let Some(host) = app.host.clone() else {
-        app.toast(Tone::Danger, "No workspace open.");
+        app.toast(Tone::Danger, app.text("poc.no_workspace"));
         return;
     };
     let html = app.poc.effective_html();
     if html.trim().is_empty() {
-        app.toast(Tone::Warning, "Nothing to open yet.");
+        app.toast(Tone::Warning, app.text("poc.nothing_to_open"));
         return;
     }
     if app.poc.launching {
@@ -1344,7 +1340,7 @@ fn open_in_testing_browser(app: &mut App) {
     app.spawn(host.open_poc_in_testing_browser(html), |app, _, result| {
         app.poc.launching = false;
         match result {
-            Ok(url) => app.toast(Tone::Success, format!("Opened {url} in testing browser.")),
+            Ok(url) => app.toast(Tone::Success, app.format("poc.opened", &[("url", &url)])),
             Err(err) => app.toast(Tone::Danger, err),
         }
     });
@@ -1355,14 +1351,11 @@ fn open_in_testing_browser(app: &mut App) {
 pub fn receive(app: &mut App, act: &mut Act, msg: &Message) {
     app.poc.take_message(msg);
     app.open_pane(act, Pane::Poc);
-    let from = match msg.record {
-        Some(id) => format!("exchange #{id}"),
-        None => format!("the {} request", msg.source),
+    let words = match msg.record {
+        Some(id) => app.format("poc.loaded_exchange", &[("id", &id)]),
+        None => app.format("poc.loaded_request", &[("source", &msg.source)]),
     };
-    app.toast(
-        Tone::Neutral,
-        format!("Loaded {from} into the PoC generator."),
-    );
+    app.toast(Tone::Neutral, words);
 }
 
 /// [`receive`], then show `tab` (the message menu's Generate CSRF PoC and Generate
@@ -1383,7 +1376,7 @@ fn save_path(tab: PocTab, ms: i64) -> String {
 
 fn save_html(app: &mut App) {
     let Some(host) = app.host.clone() else {
-        app.toast(Tone::Danger, "No workspace open.");
+        app.toast(Tone::Danger, app.text("poc.no_workspace"));
         return;
     };
     let html = app.poc.effective_html();
@@ -1408,8 +1401,11 @@ fn save_html(app: &mut App) {
         move |app, _, res| {
             app.poc.saving = false;
             match res {
-                Ok(()) => app.toast(Tone::Success, format!("Saved {rel} in the workspace.")),
-                Err(err) => app.toast(Tone::Danger, format!("Could not save {rel}: {err}")),
+                Ok(()) => app.toast(Tone::Success, app.format("poc.saved", &[("path", &rel)])),
+                Err(err) => app.toast(
+                    Tone::Danger,
+                    app.format("poc.save_failed", &[("path", &rel), ("error", &err)]),
+                ),
             }
         },
     );
@@ -1421,55 +1417,156 @@ fn opener(which: Open) -> impl Fn(&mut App, bool) + 'static {
 
 // ---- View ----------------------------------------------------------------------------------
 
-/// The island header's actions: none; the page's actions sit in its own parts.
-pub fn header_actions(_app: &App, _cx: &Cx) -> Vec<El<App>> {
-    Vec::new()
+/// The island header's tools: what to do with the generated page.
+pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
+    let p = &app.poc;
+    let html = p.effective_html();
+    let has_html = !html.trim().is_empty();
+    let tools = ui::header_tools("poc-toolbar");
+    if !has_html && p.edit().is_none() {
+        return tools;
+    }
+    tools
+        .tool(
+            "poc-regenerate",
+            cx.text("poc.regenerate"),
+            Builtin::Refresh,
+            p.edit().is_none(),
+            |app: &mut App, _| app.poc.set_edit(None),
+        )
+        .tool(
+            "poc-copy",
+            cx.text("poc.copy_html"),
+            Builtin::Copy,
+            !has_html,
+            |app: &mut App, act| {
+                act.copy(app.poc.effective_html());
+                app.toast(Tone::Success, app.text("poc.copied"));
+            },
+        )
+        .tool(
+            "poc-save",
+            cx.text("poc.save_html"),
+            Builtin::Save,
+            !has_html || p.saving,
+            |app: &mut App, _| save_html(app),
+        )
+        .primary(
+            "poc-open-browser",
+            if p.launching {
+                cx.text("poc.opening")
+            } else {
+                cx.text("poc.open_browser")
+            },
+            Some(Builtin::ExternalLink),
+            !has_html || p.launching,
+            |app: &mut App, _| open_in_testing_browser(app),
+        )
 }
 
 /// The options part's share of the pane until the divider is moved, and the least it keeps
-/// beside the page (a label, a select and the form's insets); a narrower pane stacks them.
-const CONFIG_W: f32 = 560.0;
-const CONFIG_MIN_W: f32 = 480.0;
+/// beside the page; a narrower pane scrolls everything in one column.
+const CONFIG_W: f32 = 520.0;
+const CONFIG_MIN_W: f32 = 420.0;
 
-/// The width of a field beside its label, and of the control that stands for one.
-const FIELD_W: f32 = 264.0;
+/// The height of the code and of the preview where the pane scrolls as one column.
+const STACKED_CODE_H: f32 = 360.0;
+const STACKED_PREVIEW_H: f32 = 320.0;
+
+/// What the request reads as: the request and its page, why it cannot be read, or nothing yet.
+type Parts = Option<Result<(CsrfRequest, CsrfPoc), String>>;
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
     let p = &app.poc;
-    let (width, height) = crate::shell::pane_body_size(app, cx, Pane::Poc).unwrap_or((0.0, 0.0));
-    let compact = Size::of(width) == Size::Compact;
+    let tk = Tokens::of(cx.theme());
+    let (width, height) = app.body_box(cx, Pane::Poc);
+    let parts: Parts = match p.tab {
+        PocTab::Csrf => p.csrf_parts(),
+        PocTab::Clickjack => None,
+    };
+    let error = match &parts {
+        Some(Err(e)) => Some(e.as_str()),
+        _ => None,
+    };
+    if Size::of(width) == Size::Compact {
+        let body = col()
+            .w_full()
+            .h_full()
+            .fade_scroll_y(cx, "poc-page-scroll", ui::Surface::Island)
+            .child(config(app, cx, width, error))
+            .child(
+                col()
+                    .w_full()
+                    .h(STACKED_CODE_H)
+                    .shrink(0.0)
+                    .child(code_part(app, cx).w_full().grow(1.0).h(0.0)),
+            )
+            .child(
+                col()
+                    .w_full()
+                    .h(STACKED_PREVIEW_H)
+                    .shrink(0.0)
+                    .child(preview_part(app, cx, &parts).w_full().grow(1.0).h(0.0)),
+            );
+        return col().key("poc-pane").w_full().h_full().child(body);
+    }
     let main = ui::split(
         "poc-split",
-        "Resize the options and the page",
+        cx.text("poc.resize_options"),
         &p.split_main,
         (width, height),
     )
     .min(CONFIG_MIN_W, 340.0)
-    .initial_px(CONFIG_W)
-    .stack(compact);
-    let main = if main.layout().stacked {
-        main.initial(0.5)
-    } else {
-        main
-    };
+    .initial_px(CONFIG_W.min(width * 0.5));
     let layout = main.layout();
     let output = ui::split(
         "poc-output-split",
-        "Resize the code and its preview",
+        cx.text("poc.resize_preview"),
         &p.split_output,
         layout.second,
     )
     .over(0.6);
-    let page = output.build(cx, code_part(app, cx), preview_part(app, cx), |app| {
-        &mut app.poc.split_output
-    });
-    let body = main.build(
+    let page = output.build(
         cx,
-        config_part(app, cx, layout.first.0, layout.stacked),
-        page,
-        |app| &mut app.poc.split_main,
+        code_part(app, cx),
+        preview_part(app, cx, &parts),
+        |app| &mut app.poc.split_output,
     );
+    let options = col()
+        .w_full()
+        .h_full()
+        .fade_scroll_y(
+            cx,
+            match p.tab {
+                PocTab::Csrf => "poc-csrf-scroll",
+                PocTab::Clickjack => "poc-cj-scroll",
+            },
+            ui::Surface::Island,
+        )
+        .pad_edges(weft::Edges {
+            bottom: tk.inset,
+            ..weft::Edges::default()
+        })
+        .child(config(app, cx, layout.first.0, error));
+    let options = ui::part("poc-options").body([options]).build(cx.theme());
+    let body = main.build(cx, options, page, |app| &mut app.poc.split_main);
     col().key("poc-pane").w_full().h_full().child(body)
+}
+
+/// The groups of the chosen tab, laid out for a column `width` wide.
+fn config(app: &App, cx: &Cx, width: f32, error: Option<&str>) -> El<App> {
+    let tk = Tokens::of(cx.theme());
+    let inner = (width - 2.0 * tk.inset - 2.0 * space::LG).max(0.0);
+    let groups = match app.poc.tab {
+        PocTab::Csrf => csrf_groups(app, cx, inner, error),
+        PocTab::Clickjack => clickjack_groups(app, cx, inner),
+    };
+    col()
+        .key("poc-config")
+        .w_full()
+        .shrink(0.0)
+        .pad_xy(tk.inset, space::LG)
+        .child(ui::form::sections("poc-config-sections", groups))
 }
 
 /// The header's sub-tabs (`panes::subtabs`).
@@ -1495,18 +1592,18 @@ pub fn select_section(app: &mut App, index: usize) {
 fn history_select(app: &App, cx: &Cx) -> El<App> {
     let p = &app.poc;
     let labels: Vec<String> = if !p.recent_loaded {
-        vec!["Loading…".to_string()]
+        vec![cx.text("poc.loading").to_string()]
     } else if p.recent.is_empty() {
-        vec!["Nothing recorded yet".to_string()]
+        vec![cx.text("poc.nothing_recorded").to_string()]
     } else {
         p.recent.iter().map(|r| r.label.clone()).collect()
     };
     ui::select(
         "poc-load-traffic",
         if p.loading_traffic {
-            "Loading…"
+            cx.text("poc.loading")
         } else {
-            "Pick an exchange"
+            cx.text("poc.pick_exchange")
         },
     )
     .options(labels)
@@ -1518,287 +1615,206 @@ fn history_select(app: &App, cx: &Cx) -> El<App> {
         }
     })
     .build(cx)
+    .w_full()
+    .min_w(0.0)
 }
 
-/// A control that stands for a field: the whole row under its words in a narrow part, a fixed
-/// width beside them otherwise.
-fn sized(size: Size, control: El<App>) -> El<App> {
-    if size == Size::Compact {
-        control.w_full()
-    } else {
-        control.w(FIELD_W)
-    }
-}
-
-/// The options: the groups of the chosen tab, scrolling, under the part's strip.
-fn config_part(app: &App, cx: &Cx, width: f32, stacked: bool) -> El<App> {
-    let tk = Tokens::of(cx.theme());
-    // A row keeps its words beside its control from the width a label and a field share.
-    let size = if width >= CONFIG_W - 40.0 {
-        Size::Regular
-    } else {
-        Size::Compact
-    };
-    let (title, key, groups) = match app.poc.tab {
-        PocTab::Csrf => (
-            "CSRF request",
-            "poc-csrf-scroll",
-            csrf_groups(app, cx, size),
-        ),
-        PocTab::Clickjack => (
-            "Clickjacking page",
-            "poc-cj-scroll",
-            clickjack_groups(app, cx, size),
-        ),
-    };
-    let scroll = col()
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .fade_scroll_y(cx, key, ui::Surface::Island)
-        .pad_xy(tk.inset, space::LG)
-        .child(ui::form::sections(&format!("{key}-sections"), groups));
-    // Over the code, a row's rule at the foot of the scroll would sit against the divider.
-    let foot = stacked.then(|| el().w_full().h(space::XL).shrink(0.0));
-    ui::part("poc-config")
-        .title(title)
-        .body(std::iter::once(scroll).chain(foot))
-        .build(cx.theme())
-}
-
-/// The Output group: what to do with the page once it is generated.
-fn output_group(app: &App, cx: &Cx, key: &str, size: Size) -> El<App> {
+fn csrf_groups(app: &App, cx: &Cx, width: f32, error: Option<&str>) -> Vec<El<App>> {
     let p = &app.poc;
-    let has_html = !p.effective_html().trim().is_empty();
-    ui::form::section(
-        cx,
-        key,
-        "Output",
-        None,
-        [
-            ui::form::inline(
-                cx,
-                &format!("{key}-open-row"),
-                "Open in the testing browser",
-                "Serves the page on its own loopback origin, so the browser treats it as another site.",
-                ui::button(cx, "poc-open-browser", "Open in browser", Kind::Quiet)
-                    .icon(Builtin::ExternalLink)
-                    .disabled(!has_html)
-                    .loading(p.launching)
-                    .on_press(|app: &mut App, _| open_in_testing_browser(app))
-                    .build(cx),
-            ),
-            ui::form::row(
-                cx,
-                &format!("{key}-regenerate-row"),
-                size,
-                "Hand edits",
-                if p.edit().is_some() {
-                    "The code was edited by hand. Regenerate drops the edits and rebuilds it from the options."
-                } else {
-                    "The code follows the options. Edit it and it stops following them."
-                },
-                ui::button(cx, "poc-regenerate", "Regenerate", Kind::Ghost)
-                    .icon(Builtin::Refresh)
-                    .disabled(p.edit().is_none())
-                    .on_press(|app: &mut App, _| app.poc.set_edit(None))
-                    .build(cx),
-            ),
-        ],
-    )
-}
+    let t = cx.theme();
+    let field = |key: &str, label: &str, control: El<App>| ui::form::field(cx, key, label, control);
 
-fn csrf_groups(app: &App, cx: &Cx, size: Size) -> Vec<El<App>> {
-    let p = &app.poc;
-
-    const INPUT_MODES: [&str; 2] = ["Raw", "Fields"];
+    let input_modes = ["Raw", cx.text("poc.input.fields")];
     let input_idx = usize::from(p.input_mode == CsrfInputMode::Structured);
-    let input_seg = ui::segmented("poc-csrf-input-mode", "Enter the request as", INPUT_MODES)
-        .selected(Some(input_idx))
-        .on_select(|app: &mut App, _, idx| {
-            let next = if idx == 1 {
-                CsrfInputMode::Structured
-            } else {
-                CsrfInputMode::Raw
-            };
-            if next != app.poc.input_mode {
-                match next {
-                    CsrfInputMode::Structured => app.poc.sync_structured_from_raw(),
-                    CsrfInputMode::Raw => app.poc.sync_raw_from_structured(),
-                }
-                app.poc.input_mode = next;
-                app.poc.set_edit(None);
+    let input_seg = ui::segmented(
+        "poc-csrf-input-mode",
+        cx.text("poc.input.enter_as_long"),
+        input_modes,
+    )
+    .selected(Some(input_idx))
+    .on_select(|app: &mut App, _, idx| {
+        let next = if idx == 1 {
+            CsrfInputMode::Structured
+        } else {
+            CsrfInputMode::Raw
+        };
+        if next != app.poc.input_mode {
+            match next {
+                CsrfInputMode::Structured => app.poc.sync_structured_from_raw(),
+                CsrfInputMode::Raw => app.poc.sync_raw_from_structured(),
             }
-            app.poc.open = None;
-        })
-        .build(cx);
+            app.poc.input_mode = next;
+            app.poc.set_edit(None);
+        }
+        app.poc.open = None;
+    })
+    .build(cx);
+    let at_field = |control: El<App>| {
+        col()
+            .w_full()
+            .gap(space::XS)
+            .child(control)
+            .children(error.map(|e| ui::form::error(t, "poc-csrf-error", e)))
+    };
 
     let mut source = vec![
-        ui::form::row(
-            cx,
-            "poc-csrf-from-history",
-            size,
-            "From History",
-            "Or send a request here from any tool's message menu.",
-            history_select(app, cx),
+        (
+            Width::Medium,
+            field(
+                "poc-csrf-from-history",
+                cx.text("poc.from_history"),
+                history_select(app, cx),
+            ),
         ),
-        ui::form::inline(
-            cx,
-            "poc-csrf-input-row",
-            "Enter as",
-            "The request as raw text, or as its parts.",
-            input_seg,
+        (
+            Width::Medium,
+            field(
+                "poc-csrf-input-row",
+                cx.text("poc.input.enter_as"),
+                input_seg,
+            ),
         ),
     ];
     match p.input_mode {
-        CsrfInputMode::Raw => source.push(ui::form::stacked(
-            cx,
-            "poc-csrf-raw-field",
-            "Request",
-            "",
-            ui::text_area("poc-csrf-raw", "Raw HTTP request", &p.raw_text)
+        CsrfInputMode::Raw => {
+            let raw = ui::text_area("poc-csrf-raw", cx.text("poc.raw_request"), &p.raw_text)
                 .placeholder(DEFAULT_RAW_REQUEST)
                 .mono()
-                .min_height(160.0)
+                .min_height(200.0)
                 .on_change(|app: &mut App, _, val| {
                     app.poc.raw_text = val;
                     app.poc.set_edit(None);
                 })
-                .build(cx),
-        )),
-        CsrfInputMode::Structured => source.extend([
-            ui::form::inline(
-                cx,
-                "poc-csrf-method-field",
-                "Method",
-                "",
-                ui::select("poc-csrf-method", "HTTP method")
-                    .options(METHODS)
-                    .selected(Some(p.method_idx))
-                    .open(p.open == Some(Open::Method))
-                    .on_open(opener(Open::Method))
-                    .on_choose(|app: &mut App, idx| {
-                        app.poc.method_idx = idx;
-                        app.poc.set_edit(None);
-                        app.poc.open = None;
-                    })
-                    .build(cx),
-            ),
-            ui::form::row(
-                cx,
-                "poc-csrf-url-field",
-                size,
-                "URL",
-                "",
-                sized(
-                    size,
-                    ui::field(cx, "poc-csrf-url", "Target URL", &p.target_url)
-                        .placeholder("https://app.example.test/account/email")
-                        .on_change(|app: &mut App, _, val| {
-                            app.poc.target_url = val;
-                            app.poc.set_edit(None);
-                        })
-                        .build(cx),
+                .build(cx);
+            source.push((
+                Width::Full,
+                field("poc-csrf-raw-field", "Request", at_field(raw)),
+            ));
+        }
+        CsrfInputMode::Structured => {
+            let method = ui::select("poc-csrf-method", "HTTP method")
+                .options(METHODS)
+                .selected(Some(p.method_idx))
+                .open(p.open == Some(Open::Method))
+                .on_open(opener(Open::Method))
+                .on_choose(|app: &mut App, idx| {
+                    app.poc.method_idx = idx;
+                    app.poc.set_edit(None);
+                    app.poc.open = None;
+                })
+                .build(cx);
+            let url = ui::field(cx, "poc-csrf-url", cx.text("poc.target_url"), &p.target_url)
+                .placeholder("https://app.example.test/account/email")
+                .on_change(|app: &mut App, _, val| {
+                    app.poc.target_url = val;
+                    app.poc.set_edit(None);
+                })
+                .build(cx)
+                .w_full();
+            let headers = ui::text_area(
+                "poc-csrf-headers",
+                cx.text("poc.request_headers"),
+                &p.headers_text,
+            )
+            .placeholder("Content-Type: application/x-www-form-urlencoded")
+            .mono()
+            .min_height(84.0)
+            .on_change(|app: &mut App, _, val| {
+                app.poc.headers_text = val;
+                app.poc.set_edit(None);
+            })
+            .build(cx);
+            let body = ui::text_area("poc-csrf-body", cx.text("poc.request_body"), &p.body_text)
+                .placeholder("email=attacker@example.test")
+                .mono()
+                .min_height(84.0)
+                .on_change(|app: &mut App, _, val| {
+                    app.poc.body_text = val;
+                    app.poc.set_edit(None);
+                })
+                .build(cx);
+            source.extend([
+                (
+                    Width::Short,
+                    field("poc-csrf-method-field", "Method", method),
                 ),
-            ),
-            ui::form::stacked(
-                cx,
-                "poc-csrf-headers-field",
-                "Headers",
-                "One Name: value per line.",
-                ui::text_area("poc-csrf-headers", "Request headers", &p.headers_text)
-                    .placeholder("Content-Type: application/x-www-form-urlencoded")
-                    .mono()
-                    .min_height(84.0)
-                    .on_change(|app: &mut App, _, val| {
-                        app.poc.headers_text = val;
-                        app.poc.set_edit(None);
-                    })
-                    .build(cx),
-            ),
-            ui::form::stacked(
-                cx,
-                "poc-csrf-body-field",
-                "Body",
-                "",
-                ui::text_area("poc-csrf-body", "Request body", &p.body_text)
-                    .placeholder("email=attacker@example.test")
-                    .mono()
-                    .min_height(84.0)
-                    .on_change(|app: &mut App, _, val| {
-                        app.poc.body_text = val;
-                        app.poc.set_edit(None);
-                    })
-                    .build(cx),
-            ),
-        ]),
+                (
+                    Width::Full,
+                    field("poc-csrf-url-field", "URL", at_field(url)),
+                ),
+                (
+                    Width::Full,
+                    field(
+                        "poc-csrf-headers-field",
+                        cx.text("poc.headers_help"),
+                        headers,
+                    ),
+                ),
+                (Width::Full, field("poc-csrf-body-field", "Body", body)),
+            ]);
+        }
     }
 
     let switch = |key: &str, label: &str, on: bool, set: fn(&mut CsrfOptions, bool)| {
         ui::switch(key, label)
             .on(on)
-            .hide_label()
             .on_change(move |app: &mut App, _, v| {
                 set(&mut app.poc.csrf_opts, v);
                 app.poc.set_edit(None);
             })
             .build(cx)
     };
+    let technique = ui::select("poc-csrf-technique", cx.text("poc.csrf_technique"))
+        .options(technique_labels(cx))
+        .selected(Some(p.csrf_opts.technique.index()))
+        .open(p.open == Some(Open::Technique))
+        .on_open(opener(Open::Technique))
+        .on_choose(|app: &mut App, idx| {
+            app.poc.csrf_opts.technique = CsrfTechnique::from_index(idx);
+            app.poc.set_edit(None);
+            app.poc.open = None;
+        })
+        .build(cx);
+    let title = ui::field(
+        cx,
+        "poc-csrf-title",
+        cx.text("poc.page_title"),
+        &p.csrf_opts.page_title,
+    )
+    .placeholder("CSRF PoC")
+    .on_change(|app: &mut App, _, val| {
+        app.poc.csrf_opts.page_title = val;
+        app.poc.set_edit(None);
+    })
+    .build(cx)
+    .w_full();
     let options = vec![
-        ui::form::inline(
-            cx,
-            "poc-csrf-technique-field",
-            "Technique",
-            "Auto picks the form or script the request's content type needs.",
-            ui::select("poc-csrf-technique", "CSRF technique")
-                .options(TECHNIQUE_LABELS)
-                .selected(Some(p.csrf_opts.technique.index()))
-                .open(p.open == Some(Open::Technique))
-                .on_open(opener(Open::Technique))
-                .on_choose(|app: &mut App, idx| {
-                    app.poc.csrf_opts.technique = CsrfTechnique::from_index(idx);
-                    app.poc.set_edit(None);
-                    app.poc.open = None;
-                })
-                .build(cx),
-        ),
-        ui::form::row(
-            cx,
-            "poc-csrf-title-field",
-            size,
-            "Page title",
-            "",
-            sized(
-                size,
-                ui::field(cx, "poc-csrf-title", "Page title", &p.csrf_opts.page_title)
-                    .placeholder("CSRF PoC")
-                    .on_change(|app: &mut App, _, val| {
-                        app.poc.csrf_opts.page_title = val;
-                        app.poc.set_edit(None);
-                    })
-                    .build(cx),
+        (
+            Width::Medium,
+            field(
+                "poc-csrf-technique-field",
+                cx.text("poc.technique_label"),
+                technique,
             ),
         ),
-        ui::form::inline(
-            cx,
-            "poc-csrf-autosubmit-row",
-            "Submit on load",
-            "The page sends the request as soon as it opens.",
+        (
+            Width::Medium,
+            field("poc-csrf-title-field", cx.text("poc.page_title"), title),
+        ),
+        (
+            Width::Medium,
             switch(
                 "poc-csrf-autosubmit",
-                "Submit on load",
+                cx.text("poc.submit_on_load"),
                 p.csrf_opts.auto_submit,
                 |o, v| o.auto_submit = v,
             ),
         ),
-        ui::form::inline(
-            cx,
-            "poc-csrf-submit-btn-row",
-            "Submit button",
-            "Show a button that sends it by hand.",
+        (
+            Width::Medium,
             switch(
                 "poc-csrf-submit-btn",
-                "Submit button",
+                cx.text("poc.submit_button"),
                 p.csrf_opts.include_submit_button,
                 |o, v| o.include_submit_button = v,
             ),
@@ -1806,79 +1822,108 @@ fn csrf_groups(app: &App, cx: &Cx, size: Size) -> Vec<El<App>> {
     ];
 
     vec![
-        ui::form::section(cx, "poc-csrf-source", "Source request", None, source),
-        ui::form::section(cx, "poc-csrf-options", "Options", None, options),
-        output_group(app, cx, "poc-csrf-output", size),
+        ui::form::group(
+            cx,
+            "poc-csrf-source",
+            cx.text("poc.source_request"),
+            Some(ui::info(
+                cx,
+                "poc-csrf-source-help",
+                cx.text("poc.source_help"),
+            )),
+            [ui::form::grid(cx, width, source)],
+        ),
+        ui::form::group(
+            cx,
+            "poc-csrf-options",
+            cx.text("poc.options"),
+            Some(ui::info(
+                cx,
+                "poc-csrf-options-help",
+                cx.text("poc.options_help"),
+            )),
+            [ui::form::grid(cx, width, options)],
+        ),
     ]
 }
 
 /// A whole-pixel field of the clickjacking form, capped at 4000.
-fn px_row(
+fn px_cell(
     cx: &Cx,
     key: &'static str,
-    label: &'static str,
-    help: &'static str,
+    label: &str,
     value: &str,
     set: fn(&mut State, String, Option<u32>),
-) -> El<App> {
-    ui::form::inline(
-        cx,
-        &format!("{key}-field"),
-        label,
-        help,
-        ui::field(cx, key, label, value)
-            .on_change(move |app: &mut App, _, val: String| {
-                let n = val.trim().parse::<u32>().ok().map(|n| n.min(4000));
-                set(&mut app.poc, val, n);
-                if n.is_some() {
-                    app.poc.set_edit(None);
-                }
-            })
-            .build(cx)
-            .w(PX_W),
+) -> (Width, El<App>) {
+    let input = ui::field(cx, key, label, value)
+        .on_change(move |app: &mut App, _, val: String| {
+            let n = val.trim().parse::<u32>().ok().map(|n| n.min(4000));
+            set(&mut app.poc, val, n);
+            if n.is_some() {
+                app.poc.set_edit(None);
+            }
+        })
+        .build(cx)
+        .w_full();
+    (
+        Width::Short,
+        ui::form::field(cx, &format!("{key}-field"), label, input),
     )
 }
 
-/// The width of a pixel field.
-const PX_W: f32 = 96.0;
+/// The width of the opacity's figure field.
+const PCT_W: f32 = 72.0;
 
-fn clickjack_groups(app: &App, cx: &Cx, size: Size) -> Vec<El<App>> {
+fn clickjack_groups(app: &App, cx: &Cx, width: f32) -> Vec<El<App>> {
     let p = &app.poc;
     let cj = &p.clickjack;
+    let field = |key: &str, label: &str, control: El<App>| ui::form::field(cx, key, label, control);
+    let text = |key: &str,
+                label: &str,
+                value: &str,
+                placeholder: &str,
+                set: fn(&mut ClickjackOptions, String)| {
+        ui::field(cx, key, label, value)
+            .placeholder(placeholder)
+            .on_change(move |app: &mut App, _, val| {
+                set(&mut app.poc.clickjack, val);
+                app.poc.set_edit(None);
+            })
+            .build(cx)
+            .w_full()
+    };
 
     let source = vec![
-        ui::form::row(
-            cx,
-            "poc-cj-from-history",
-            size,
-            "From History",
-            "Its response's framing headers are checked too.",
-            history_select(app, cx),
+        (
+            Width::Medium,
+            field(
+                "poc-cj-from-history",
+                cx.text("poc.from_history"),
+                history_select(app, cx),
+            ),
         ),
-        ui::form::row(
-            cx,
-            "poc-cj-url-field",
-            size,
-            "Target URL",
-            "The page framed under the decoy.",
-            sized(
-                size,
-                ui::field(cx, "poc-cj-url", "Target URL", &cj.target_url)
-                    .placeholder("https://app.example.test/settings")
-                    .on_change(|app: &mut App, _, val| {
-                        app.poc.clickjack.target_url = val;
-                        app.poc.set_edit(None);
-                    })
-                    .build(cx),
+        (
+            Width::Full,
+            field(
+                "poc-cj-url-field",
+                cx.text("poc.target_url"),
+                text(
+                    "poc-cj-url",
+                    cx.text("poc.target_url"),
+                    &cj.target_url,
+                    "https://app.example.test/settings",
+                    |o, v| o.target_url = v,
+                ),
             ),
         ),
     ];
 
     let opacity = row()
+        .w_full()
         .gap(space::SM)
         .align(Align::Center)
         .child(
-            Slider::new("poc-cj-opacity-slider", "Overlay opacity")
+            Slider::new("poc-cj-opacity-slider", cx.text("poc.overlay_opacity"))
                 .range(0.0, 1.0)
                 .step(0.05)
                 .value(p.opacity_slider.value())
@@ -1888,7 +1933,7 @@ fn clickjack_groups(app: &App, cx: &Cx, size: Size) -> Vec<El<App>> {
                     app.poc.opacity_slider.apply(ev);
                     let clamped = app.poc.opacity_slider.value().clamp(0.0, 1.0);
                     app.poc.clickjack.opacity = clamped;
-                    app.poc.opacity_text = format!("{clamped:.2}");
+                    app.poc.opacity_text = percent(clamped);
                     app.poc.set_edit(None);
                 })
                 .build(cx)
@@ -1896,37 +1941,56 @@ fn clickjack_groups(app: &App, cx: &Cx, size: Size) -> Vec<El<App>> {
                 .grow(1.0),
         )
         .child(
-            ui::field(cx, "poc-cj-opacity-input", "Opacity", &p.opacity_text)
-                .on_change(|app: &mut App, _, val: String| {
-                    if let Ok(parsed) = val.trim().parse::<f64>()
-                        && parsed.is_finite()
-                    {
-                        let clamped = parsed.clamp(0.0, 1.0);
-                        app.poc.clickjack.opacity = clamped;
-                        app.poc.opacity_slider.set(clamped);
-                        app.poc.set_edit(None);
-                    }
-                    app.poc.opacity_text = val;
-                })
-                .build(cx)
-                .w(PX_W)
-                .shrink(0.0),
-        );
+            ui::field(
+                cx,
+                "poc-cj-opacity-input",
+                cx.text("poc.opacity_percent"),
+                &p.opacity_text,
+            )
+            .on_change(|app: &mut App, _, val: String| {
+                if let Ok(parsed) = val.trim().trim_end_matches('%').parse::<f64>()
+                    && parsed.is_finite()
+                {
+                    let clamped = (parsed / 100.0).clamp(0.0, 1.0);
+                    app.poc.clickjack.opacity = clamped;
+                    app.poc.opacity_slider.set(clamped);
+                    app.poc.set_edit(None);
+                }
+                app.poc.opacity_text = val;
+            })
+            .build(cx)
+            .w(PCT_W)
+            .shrink(0.0),
+        )
+        .child(role::label(cx.theme(), "%"));
 
+    let decoy = text(
+        "poc-cj-decoy",
+        cx.text("poc.decoy_button_label"),
+        &cj.decoy_text,
+        "Click here",
+        |o, v| o.decoy_text = v,
+    );
+    let title = text(
+        "poc-cj-title",
+        cx.text("poc.page_title"),
+        &cj.page_title,
+        "Clickjacking PoC",
+        |o, v| o.page_title = v,
+    );
     let options = vec![
-        ui::form::row(
-            cx,
-            "poc-cj-opacity-row",
-            size,
-            "Overlay opacity",
-            "0 hides the framed page; 1 shows it fully.",
-            sized(size, opacity),
+        (
+            Width::Full,
+            field(
+                "poc-cj-opacity-row",
+                cx.text("poc.overlay_opacity"),
+                opacity,
+            ),
         ),
-        px_row(
+        px_cell(
             cx,
             "poc-cj-width",
-            "Frame width",
-            "Pixels, up to 4000.",
+            cx.text("poc.frame_width"),
             &p.width_text,
             |s, v, n| {
                 s.width_text = v;
@@ -1935,11 +1999,10 @@ fn clickjack_groups(app: &App, cx: &Cx, size: Size) -> Vec<El<App>> {
                 }
             },
         ),
-        px_row(
+        px_cell(
             cx,
             "poc-cj-height",
-            "Frame height",
-            "Pixels, up to 4000.",
+            cx.text("poc.frame_height"),
             &p.height_text,
             |s, v, n| {
                 s.height_text = v;
@@ -1948,11 +2011,10 @@ fn clickjack_groups(app: &App, cx: &Cx, size: Size) -> Vec<El<App>> {
                 }
             },
         ),
-        px_row(
+        px_cell(
             cx,
             "poc-cj-x",
-            "Decoy left",
-            "Distance from the page's left edge.",
+            cx.text("poc.decoy_left"),
             &p.decoy_x_text,
             |s, v, n| {
                 s.decoy_x_text = v;
@@ -1961,11 +2023,10 @@ fn clickjack_groups(app: &App, cx: &Cx, size: Size) -> Vec<El<App>> {
                 }
             },
         ),
-        px_row(
+        px_cell(
             cx,
             "poc-cj-y",
-            "Decoy top",
-            "Distance from the page's top edge.",
+            cx.text("poc.decoy_top"),
             &p.decoy_y_text,
             |s, v, n| {
                 s.decoy_y_text = v;
@@ -1974,104 +2035,73 @@ fn clickjack_groups(app: &App, cx: &Cx, size: Size) -> Vec<El<App>> {
                 }
             },
         ),
-        ui::form::row(
-            cx,
-            "poc-cj-decoy-field",
-            size,
-            "Decoy label",
-            "The words on the button the victim thinks they press.",
-            sized(
-                size,
-                ui::field(cx, "poc-cj-decoy", "Decoy button label", &cj.decoy_text)
-                    .placeholder("Click here")
-                    .on_change(|app: &mut App, _, val| {
-                        app.poc.clickjack.decoy_text = val;
-                        app.poc.set_edit(None);
-                    })
-                    .build(cx),
-            ),
+        (
+            Width::Medium,
+            field("poc-cj-decoy-field", cx.text("poc.decoy_label"), decoy),
         ),
-        ui::form::row(
-            cx,
-            "poc-cj-title-field",
-            size,
-            "Page title",
-            "",
-            sized(
-                size,
-                ui::field(cx, "poc-cj-title", "Page title", &cj.page_title)
-                    .placeholder("Clickjacking PoC")
-                    .on_change(|app: &mut App, _, val| {
-                        app.poc.clickjack.page_title = val;
-                        app.poc.set_edit(None);
-                    })
-                    .build(cx),
-            ),
+        (
+            Width::Medium,
+            field("poc-cj-title-field", cx.text("poc.page_title"), title),
         ),
     ];
 
     vec![
-        ui::form::section(cx, "poc-cj-source", "Target", None, source),
-        ui::form::section(cx, "poc-cj-options", "Options", None, options),
-        output_group(app, cx, "poc-cj-output", size),
+        ui::form::group(
+            cx,
+            "poc-cj-source",
+            cx.text("poc.target"),
+            Some(ui::info(
+                cx,
+                "poc-cj-source-help",
+                cx.text("poc.target_help"),
+            )),
+            [ui::form::grid(cx, width, source)],
+        ),
+        ui::form::group(
+            cx,
+            "poc-cj-options",
+            cx.text("poc.options"),
+            Some(ui::info(cx, "poc-cj-options-help", cx.text("poc.cj_help"))),
+            [ui::form::grid(cx, width, options)],
+        ),
     ]
 }
 
-/// The generated page as code: editable, with Copy and Save in the strip.
+/// An opacity from 0 to 1 as whole percent.
+fn percent(opacity: f64) -> String {
+    format!("{:.0}", opacity * 100.0)
+}
+
+/// The generated page as code, editable.
 fn code_part(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let p = &app.poc;
     let html = p.effective_html();
     let has_html = !html.trim().is_empty();
 
-    let mut actions = Vec::new();
-    if p.edit().is_some() {
-        actions.push(role::label(t, "Edited by hand").color(t.colors.text_muted));
-    } else if has_html {
-        actions.push(role::data(t, format_size(html.len())).color(t.colors.text_muted));
-    }
-    let copied = html.clone();
-    actions.push(
-        ui::icon_button(cx, "poc-copy", "Copy HTML", Builtin::Copy)
-            .disabled(!has_html)
-            .on_press(move |app: &mut App, act| {
-                act.copy(copied.clone());
-                app.toast(Tone::Success, "Copied the PoC HTML.");
-            })
-            .build(cx),
-    );
-    actions.push(
-        ui::icon_button(
-            cx,
-            "poc-save",
-            "Save HTML to the workspace's pocs folder",
-            Builtin::Save,
-        )
-        .disabled(!has_html || p.saving)
-        .on_press(|app: &mut App, _| save_html(app))
-        .build(cx),
-    );
-    let part = ui::part("poc-code").title("Generated PoC").actions(actions);
+    let actions = p
+        .edit()
+        .is_some()
+        .then(|| role::label(t, cx.text("poc.edited")).color(t.colors.text_muted));
+    let part = ui::part("poc-code")
+        .title(cx.text("poc.generated"))
+        .actions(actions);
     if !has_html && p.edit().is_none() {
         let msg = match p.tab {
-            PocTab::Csrf => {
-                "Paste a request, fill in the fields, or pick one from History. The page appears here."
-            }
-            PocTab::Clickjack => {
-                "Enter a target URL or pick an exchange from History. The page appears here."
-            }
+            PocTab::Csrf => cx.text("poc.empty_csrf"),
+            PocTab::Clickjack => cx.text("poc.empty_cj"),
         };
         return part
             .body([ui::empty_state(
                 cx,
                 "poc-code-empty",
-                "No page yet",
+                cx.text("poc.no_page"),
                 Some(msg),
                 None,
             )])
             .build(t);
     }
-    let editor = CodeEditor::new("poc-html-editor", "Generated PoC HTML", html)
+    let editor = CodeEditor::new("poc-html-editor", cx.text("poc.generated_html"), html)
         .language("html")
         .on_change(|app: &mut App, _, next| {
             app.poc.set_edit(Some(next));
@@ -2081,11 +2111,11 @@ fn code_part(app: &App, cx: &Cx) -> El<App> {
 }
 
 /// What the page does, in words and figures read from the options, and what is wrong with them.
-fn preview_part(app: &App, cx: &Cx) -> El<App> {
+fn preview_part(app: &App, cx: &Cx, parts: &Parts) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let p = &app.poc;
-    let part = ui::part("poc-preview").title("Preview");
+    let part = ui::part("poc-preview").title(cx.text("poc.preview"));
 
     let fact = |key: &str, name: &str, value: String| {
         row()
@@ -2108,76 +2138,88 @@ fn preview_part(app: &App, cx: &Cx) -> El<App> {
                     .tooltip(value),
             )
     };
-    let notice = |banner: Banner<App>| col().w_full().pad_xy(0.0, tk.block).child(banner.build(cx));
     let mut rows: Vec<El<App>> = Vec::new();
     match p.tab {
-        PocTab::Csrf => match p.csrf_parts() {
-            None => {}
-            Some(Err(err)) => {
-                rows.push(notice(Banner::new("poc-csrf-error", Tone::Danger, err)));
-            }
-            Some(Ok((req, poc))) => {
+        PocTab::Csrf => {
+            if let Some(Ok((req, poc))) = parts {
+                // What may stop the page working comes before what it does.
+                for (idx, note) in poc.notes.iter().enumerate() {
+                    rows.push(
+                        col()
+                            .key(format!("poc-csrf-note-{idx}"))
+                            .w_full()
+                            .pad_xy(0.0, space::XS)
+                            .child(role::body(t, note.as_str()).color(t.colors.warning)),
+                    );
+                }
                 rows.push(fact("poc-preview-method", "Method", req.method.clone()));
-                rows.push(fact("poc-preview-target", "Sent to", req.url.clone()));
+                rows.push(fact(
+                    "poc-preview-target",
+                    cx.text("poc.sent_to"),
+                    req.url.clone(),
+                ));
                 rows.push(fact(
                     "poc-preview-technique",
-                    "Technique",
-                    TECHNIQUE_LABELS[poc.technique.index()].to_string(),
+                    cx.text("poc.technique_label"),
+                    technique_labels(cx)[poc.technique.index()].to_string(),
                 ));
                 let sends = match (p.csrf_opts.auto_submit, p.csrf_opts.include_submit_button) {
-                    (true, true) => "When it opens, or by its button",
-                    (true, false) => "When it opens",
-                    (false, true) => "By its button",
-                    (false, false) => "Never: turn on a submit button or Submit on load",
+                    (true, true) => cx.text("poc.sends.both"),
+                    (true, false) => cx.text("poc.sends.open"),
+                    (false, true) => cx.text("poc.sends.button"),
+                    (false, false) => cx.text("poc.sends.never"),
                 };
                 rows.push(fact(
                     "poc-preview-sends",
-                    "Sends the request",
+                    cx.text("poc.sends_label"),
                     sends.to_string(),
                 ));
                 rows.push(fact(
                     "poc-preview-size",
-                    "Page size",
+                    cx.text("poc.page_size"),
                     format_size(p.effective_html().len()),
                 ));
-                for (idx, note) in poc.notes.iter().enumerate() {
-                    rows.push(notice(Banner::new(
-                        format!("poc-csrf-note-{idx}"),
-                        Tone::Warning,
-                        note.as_str(),
-                    )));
-                }
             }
-        },
+        }
         PocTab::Clickjack => {
             let cj = &p.clickjack;
             if !cj.target_url.trim().is_empty() {
                 rows.push(fact(
                     "poc-preview-framed",
-                    "Framed page",
+                    cx.text("poc.framed"),
                     cj.target_url.clone(),
                 ));
                 rows.push(fact(
                     "poc-preview-frame",
-                    "Frame",
-                    format!("{} by {} px", cj.width, cj.height),
+                    cx.text("poc.frame"),
+                    cx.format(
+                        "poc.frame_size",
+                        &[("width", &cj.width), ("height", &cj.height)],
+                    ),
                 ));
                 rows.push(fact(
                     "poc-preview-decoy",
-                    "Decoy button",
-                    format!("\"{}\" at {}, {} px", cj.decoy_text, cj.decoy_x, cj.decoy_y),
+                    cx.text("poc.decoy_button"),
+                    cx.format(
+                        "poc.decoy_at",
+                        &[
+                            ("text", &cj.decoy_text),
+                            ("x", &cj.decoy_x),
+                            ("y", &cj.decoy_y),
+                        ],
+                    ),
                 ));
                 rows.push(fact(
                     "poc-preview-opacity",
-                    "Framed page shows at",
+                    cx.text("poc.framed_opacity"),
                     format!("{:.0}%", cj.opacity * 100.0),
                 ));
             }
             if let Some(verdict) = &p.verdict {
                 let (label, color) = match verdict.kind {
-                    FramingKind::Blocked => ("Framing blocked", t.colors.success),
-                    FramingKind::Partial => ("Framing partly blocked", t.colors.warning),
-                    FramingKind::Unprotected => ("Framing allowed", t.colors.danger),
+                    FramingKind::Blocked => (cx.text("poc.framing.blocked"), t.colors.success),
+                    FramingKind::Partial => (cx.text("poc.framing.partial"), t.colors.warning),
+                    FramingKind::Unprotected => (cx.text("poc.framing.allowed"), t.colors.danger),
                 };
                 rows.insert(
                     0,
@@ -2190,10 +2232,7 @@ fn preview_part(app: &App, cx: &Cx) -> El<App> {
                         .child(
                             role::body(
                                 t,
-                                format!(
-                                    "{}. Open the PoC to see what the browser does.",
-                                    verdict.reason
-                                ),
+                                cx.format("poc.verdict.open", &[("reason", &verdict.reason)]),
                             )
                             .color(t.colors.text_muted),
                         ),
@@ -2203,14 +2242,15 @@ fn preview_part(app: &App, cx: &Cx) -> El<App> {
     }
     if rows.is_empty() {
         let msg = match p.tab {
-            PocTab::Csrf => "Enter a request. What the page does is described here.",
-            PocTab::Clickjack => "Enter a target URL. What the page frames is described here.",
+            PocTab::Csrf if parts.is_some() => cx.text("poc.preview.fix"),
+            PocTab::Csrf => cx.text("poc.preview.enter_request"),
+            PocTab::Clickjack => cx.text("poc.preview.enter_url"),
         };
         return part
             .body([ui::empty_state(
                 cx,
                 "poc-preview-empty",
-                "Nothing to preview",
+                cx.text("poc.preview.none"),
                 Some(msg),
                 None,
             )])
@@ -2229,7 +2269,7 @@ fn preview_part(app: &App, cx: &Cx) -> El<App> {
 /// The width of a fact's name in the preview.
 const FACT_W: f32 = 168.0;
 
-/// A byte count as the preview's header says it.
+/// A byte count as the preview says it.
 fn format_size(bytes: usize) -> String {
     if bytes < 1024 {
         format!("{bytes} B")

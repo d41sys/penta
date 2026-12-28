@@ -1,40 +1,41 @@
 //! A login macro's steps as a list: the step's number, the method and URL it sends, where its
 //! token comes from, and its order (move, remove). A press on a step opens its panel, the
-//! request it sends and its token source on the shared rules form (`panes::filter_form`),
-//! hung under its row.
+//! request it sends and its token source as labelled fields, hung under its row.
 
 use proxy::TokenExtractor;
 use proxy::session_rules::{LoginStep, SessionAction};
-use weft::{Builtin, Cx, El, row};
+use weft::{Builtin, Cx, El, Strings, row};
 
-use super::editor::text_line;
+use super::editor::{labelled, text_field};
 use super::{
-    EXTRACTOR_LABELS, edit_step, extractor_index, format_step_headers, move_step,
-    parse_step_headers, remove_step, switch_extractor,
+    EXTRACTOR_KEYS, edit_step, extractor_index, format_step_headers, move_step, parse_step_headers,
+    remove_step, switch_extractor,
 };
 use crate::App;
-use crate::panes::filter_form::{Form, line};
-use ui::{self, grid, space};
+use ui::form::{self, Width};
+use ui::{self, Tokens, grid, space};
 
-/// The panel's width: wide enough for the form's label column beside its controls.
+/// The panel's width.
 const PANEL_W: f32 = 600.0;
 /// Room for the three order buttons and the cell's padding.
 const ORDER_W: f32 = 3.0 * 32.0 + 2.0 * space::XS + 2.0 * space::SM;
 
-const COLS: [grid::Col<'static>; 5] = [
-    grid::Col::num("#", 40.0),
-    grid::Col::text("Method", 80.0),
-    grid::Col::fill("URL", 160.0),
-    grid::Col::text("Token from", 160.0).drops(1),
-    grid::Col::text("Order", ORDER_W),
-];
+fn step_cols(words: &Strings) -> [grid::Col<'_>; 5] {
+    [
+        grid::Col::num("#", 40.0),
+        grid::Col::text(words.get("ui.method"), 80.0).drops(2),
+        grid::Col::fill("URL", 120.0),
+        grid::Col::text(words.get("sessions.token_from"), 160.0).drops(1),
+        grid::Col::text(words.get("sessions.order"), ORDER_W),
+    ]
+}
 
 /// Where a step's token comes from, in words.
-fn token_source(extractor: &TokenExtractor) -> String {
+fn token_source(cx: &Cx, extractor: &TokenExtractor) -> String {
     match extractor {
-        TokenExtractor::SetCookieOnly => "Set-Cookie headers".to_string(),
+        TokenExtractor::SetCookieOnly => cx.text(EXTRACTOR_KEYS[0]).to_string(),
         TokenExtractor::JsonPointer { pointer, .. } => format!("JSON {pointer}"),
-        TokenExtractor::PrefixSuffix { .. } => "Text between delimiters".to_string(),
+        TokenExtractor::PrefixSuffix { .. } => cx.text(EXTRACTOR_KEYS[2]).to_string(),
     }
 }
 
@@ -46,12 +47,13 @@ fn row_key(action: usize, step: usize) -> String {
 /// The steps of login macro `action` as a table `width` wide.
 pub(super) fn list(app: &App, cx: &Cx, action: usize, steps: &[LoginStep], width: f32) -> El<App> {
     let t = cx.theme();
-    // The table sits inside the editor's inset: its words line up with the form's labels.
+    // The table sits inside its group's inset: its words line up with the labels.
     let ink = grid::Ink {
         inset: 0.0,
         ..grid::Ink::of(t)
     };
-    let table = grid::Table::new(&ink, &COLS).fit(width);
+    let cols = step_cols(cx.strings());
+    let table = grid::Table::new(&ink, &cols).fit(width);
     let open = app.sessions.step;
     let count = steps.len();
     let lines = steps
@@ -59,7 +61,7 @@ pub(super) fn list(app: &App, cx: &Cx, action: usize, steps: &[LoginStep], width
         .enumerate()
         .map(|(i, step)| {
             let url = if step.url.trim().is_empty() {
-                "No URL yet".to_string()
+                cx.text("sessions.no_url").to_string()
             } else {
                 step.url.clone()
             };
@@ -69,7 +71,7 @@ pub(super) fn list(app: &App, cx: &Cx, action: usize, steps: &[LoginStep], width
                     ui::icon_button(
                         cx,
                         &format!("sessions-act-{action}-step-{i}-up"),
-                        "Move step up",
+                        cx.text("sessions.step.up"),
                         Builtin::ArrowUp,
                     )
                     .disabled(i == 0)
@@ -80,7 +82,7 @@ pub(super) fn list(app: &App, cx: &Cx, action: usize, steps: &[LoginStep], width
                     ui::icon_button(
                         cx,
                         &format!("sessions-act-{action}-step-{i}-down"),
-                        "Move step down",
+                        cx.text("sessions.step.down"),
                         Builtin::ArrowDown,
                     )
                     .disabled(i + 1 >= count)
@@ -91,7 +93,7 @@ pub(super) fn list(app: &App, cx: &Cx, action: usize, steps: &[LoginStep], width
                     ui::icon_button(
                         cx,
                         &format!("sessions-act-{action}-step-{i}-del"),
-                        "Remove step",
+                        cx.text("sessions.step.remove"),
                         Builtin::Trash,
                     )
                     .disabled(count <= 1)
@@ -104,7 +106,7 @@ pub(super) fn list(app: &App, cx: &Cx, action: usize, steps: &[LoginStep], width
                     grid::figure(&ink, (i + 1).to_string()),
                     grid::data(&ink, step.method.clone(), ink.body),
                     grid::mono(&ink, url, ink.body),
-                    grid::words(&ink, token_source(&step.extractor), ink.muted),
+                    grid::words(&ink, token_source(cx, &step.extractor), ink.muted),
                     order,
                 ],
             )
@@ -127,8 +129,11 @@ pub(super) fn panel(app: &App, cx: &Cx) -> Option<El<App>> {
         return None;
     };
     let step = steps.get(i)?;
-    let form = Form::of(cx, PANEL_W);
-    let t = cx.theme();
+    let tk = Tokens::of(cx.theme());
+    // Never wider than the window leaves. The form is less the panel's inset and its 1 px
+    // border, each side.
+    let panel_w = PANEL_W.min(cx.size().0 - 2.0 * tk.inset);
+    let form_w = panel_w - 2.0 * tk.inset - 2.0;
     let key = |id: &str| format!("sessions-act-{action}-step-{i}-{id}");
 
     let headers_key = (rule.id.clone(), action, i);
@@ -137,19 +142,20 @@ pub(super) fn panel(app: &App, cx: &Cx) -> Option<El<App>> {
         .get(&headers_key)
         .cloned()
         .unwrap_or_else(|| format_step_headers(&step.headers));
-    let headers = col_of(
-        ui::text_area(key("headers"), "Login step headers", headers_text)
-            .placeholder("Content-Type: application/json")
-            .min_height(72.0)
-            .on_change(move |app: &mut App, _, v: String| {
-                let parsed = parse_step_headers(&v);
-                app.sessions.headers_draft.insert(headers_key.clone(), v);
-                edit_step(app, action, i, |step| step.headers = parsed);
-            })
-            .build(cx),
-        ui::text::caption(t, "One Name: value per line.").color(t.colors.text_muted),
-    );
-    let body = ui::text_area(key("body"), "Login step body", &step.body)
+    let headers = ui::text_area(
+        key("headers"),
+        cx.text("sessions.step.headers"),
+        headers_text,
+    )
+    .placeholder("Content-Type: application/json")
+    .min_height(72.0)
+    .on_change(move |app: &mut App, _, v: String| {
+        let parsed = parse_step_headers(&v);
+        app.sessions.headers_draft.insert(headers_key.clone(), v);
+        edit_step(app, action, i, |step| step.headers = parsed);
+    })
+    .build(cx);
+    let body = ui::text_area(key("body"), cx.text("sessions.step.body"), &step.body)
         .placeholder("{\"username\":\"admin\",\"password\":\"secret\"}")
         .min_height(72.0)
         .on_change(move |app: &mut App, _, v: String| {
@@ -157,8 +163,8 @@ pub(super) fn panel(app: &App, cx: &Cx) -> Option<El<App>> {
         })
         .build(cx);
     let source = row().w_full().child(
-        ui::select(&key("ext"), "Token from response")
-            .options(EXTRACTOR_LABELS)
+        ui::select(&key("ext"), cx.text("sessions.token_from_response"))
+            .options(EXTRACTOR_KEYS.map(|k| cx.text(k)))
             .selected(Some(extractor_index(&step.extractor)))
             .open(s.extractor_open)
             .on_open(|app: &mut App, open| app.sessions.extractor_open = open)
@@ -177,38 +183,48 @@ pub(super) fn panel(app: &App, cx: &Cx) -> Option<El<App>> {
                value: &str,
                placeholder: &str,
                set: fn(&mut TokenExtractor, String)| {
-        text_line(
-            cx,
-            form,
-            &key(id),
-            label,
-            value,
-            placeholder,
-            move |app, v| edit_step(app, action, i, |step| set(&mut step.extractor, v)),
-        )
+        text_field(cx, &key(id), label, value, placeholder, move |app, v| {
+            edit_step(app, action, i, |step| set(&mut step.extractor, v))
+        })
     };
-    let mut lines = vec![
-        text_line(
-            cx,
-            form,
-            &key("method"),
-            "Method",
-            &step.method,
-            "POST",
-            move |app, v| edit_step(app, action, i, |step| step.method = v),
+    let mut cells = vec![
+        (
+            Width::Short,
+            text_field(
+                cx,
+                &key("method"),
+                cx.text("ui.method"),
+                &step.method,
+                "POST",
+                move |app, v| edit_step(app, action, i, |step| step.method = v),
+            ),
         ),
-        text_line(
-            cx,
-            form,
-            &key("url"),
-            "URL",
-            &step.url,
-            "https://app.example/login",
-            move |app, v| edit_step(app, action, i, |step| step.url = v),
+        (
+            Width::Full,
+            text_field(
+                cx,
+                &key("url"),
+                "URL",
+                &step.url,
+                "https://app.example/login",
+                move |app, v| edit_step(app, action, i, |step| step.url = v),
+            ),
         ),
-        line(cx, form, &key("headers-line"), "Headers", headers),
-        line(cx, form, &key("body-line"), "Body", body),
-        line(cx, form, &key("ext-line"), "Token from", source),
+        (
+            Width::Full,
+            labelled(
+                cx,
+                &key("headers"),
+                cx.text("sessions.headers"),
+                cx.text("sessions.headers_help"),
+                headers,
+            ),
+        ),
+        (Width::Full, labelled(cx, &key("body"), "Body", "", body)),
+        (
+            Width::Full,
+            labelled(cx, &key("ext"), cx.text("sessions.token_from"), "", source),
+        ),
     ];
     match &step.extractor {
         TokenExtractor::SetCookieOnly => {}
@@ -217,38 +233,47 @@ pub(super) fn panel(app: &App, cx: &Cx) -> Option<El<App>> {
             header_name,
             value_prefix,
         } => {
-            lines.push(ext(
-                "ptr",
-                "JSON pointer",
-                pointer,
-                "/access_token",
-                |e, v| {
-                    if let TokenExtractor::JsonPointer { pointer, .. } = e {
-                        *pointer = v;
-                    }
-                },
+            cells.push((
+                Width::Medium,
+                ext(
+                    "ptr",
+                    cx.text("sessions.extractor.json"),
+                    pointer,
+                    "/access_token",
+                    |e, v| {
+                        if let TokenExtractor::JsonPointer { pointer, .. } = e {
+                            *pointer = v;
+                        }
+                    },
+                ),
             ));
-            lines.push(ext(
-                "ext-hdr",
-                "Send in header",
-                header_name,
-                "Authorization",
-                |e, v| {
-                    if let TokenExtractor::JsonPointer { header_name, .. } = e {
-                        *header_name = v;
-                    }
-                },
+            cells.push((
+                Width::Medium,
+                ext(
+                    "ext-hdr",
+                    cx.text("sessions.send_header"),
+                    header_name,
+                    "Authorization",
+                    |e, v| {
+                        if let TokenExtractor::JsonPointer { header_name, .. } = e {
+                            *header_name = v;
+                        }
+                    },
+                ),
             ));
-            lines.push(ext(
-                "ext-pref",
-                "Value prefix",
-                value_prefix,
-                "Bearer ",
-                |e, v| {
-                    if let TokenExtractor::JsonPointer { value_prefix, .. } = e {
-                        *value_prefix = v;
-                    }
-                },
+            cells.push((
+                Width::Medium,
+                ext(
+                    "ext-pref",
+                    cx.text("sessions.value_prefix"),
+                    value_prefix,
+                    "Bearer ",
+                    |e, v| {
+                        if let TokenExtractor::JsonPointer { value_prefix, .. } = e {
+                            *value_prefix = v;
+                        }
+                    },
+                ),
             ));
         }
         TokenExtractor::PrefixSuffix {
@@ -257,43 +282,61 @@ pub(super) fn panel(app: &App, cx: &Cx) -> Option<El<App>> {
             header_name,
             value_prefix,
         } => {
-            lines.push(ext(
-                "ps-pre",
-                "Starts after",
-                prefix,
-                "token\":\"",
-                |e, v| {
-                    if let TokenExtractor::PrefixSuffix { prefix, .. } = e {
-                        *prefix = v;
-                    }
-                },
+            cells.push((
+                Width::Medium,
+                ext(
+                    "ps-pre",
+                    cx.text("sessions.starts_after"),
+                    prefix,
+                    "token\":\"",
+                    |e, v| {
+                        if let TokenExtractor::PrefixSuffix { prefix, .. } = e {
+                            *prefix = v;
+                        }
+                    },
+                ),
             ));
-            lines.push(ext("ps-suf", "Ends before", suffix, "\"", |e, v| {
-                if let TokenExtractor::PrefixSuffix { suffix, .. } = e {
-                    *suffix = v;
-                }
-            }));
-            lines.push(ext(
-                "ext-hdr",
-                "Send in header",
-                header_name,
-                "Authorization",
-                |e, v| {
-                    if let TokenExtractor::PrefixSuffix { header_name, .. } = e {
-                        *header_name = v;
-                    }
-                },
+            cells.push((
+                Width::Medium,
+                ext(
+                    "ps-suf",
+                    cx.text("sessions.ends_before"),
+                    suffix,
+                    "\"",
+                    |e, v| {
+                        if let TokenExtractor::PrefixSuffix { suffix, .. } = e {
+                            *suffix = v;
+                        }
+                    },
+                ),
             ));
-            lines.push(ext(
-                "ext-pref",
-                "Value prefix",
-                value_prefix,
-                "Bearer ",
-                |e, v| {
-                    if let TokenExtractor::PrefixSuffix { value_prefix, .. } = e {
-                        *value_prefix = v;
-                    }
-                },
+            cells.push((
+                Width::Medium,
+                ext(
+                    "ext-hdr",
+                    cx.text("sessions.send_header"),
+                    header_name,
+                    "Authorization",
+                    |e, v| {
+                        if let TokenExtractor::PrefixSuffix { header_name, .. } = e {
+                            *header_name = v;
+                        }
+                    },
+                ),
+            ));
+            cells.push((
+                Width::Medium,
+                ext(
+                    "ext-pref",
+                    cx.text("sessions.value_prefix"),
+                    value_prefix,
+                    "Bearer ",
+                    |e, v| {
+                        if let TokenExtractor::PrefixSuffix { value_prefix, .. } = e {
+                            *value_prefix = v;
+                        }
+                    },
+                ),
             ));
         }
     }
@@ -301,17 +344,10 @@ pub(super) fn panel(app: &App, cx: &Cx) -> Option<El<App>> {
     let mut panel = ui::popover_panel(
         "sessions-step",
         &row_key(action, i),
-        &format!("Login step {}", i + 1),
+        &cx.format("sessions.step_n", &[("number", &(i + 1))]),
     )
-    .width(PANEL_W)
+    .width(panel_w)
     .on_close(|app: &mut App, _| app.sessions.close_step());
-    for l in lines {
-        panel = panel.child(l);
-    }
+    panel = panel.child(form::grid(cx, form_w, cells));
     Some(panel.build(cx))
-}
-
-/// `a` over `b`, as one control of a form line.
-fn col_of(a: El<App>, b: El<App>) -> El<App> {
-    weft::col().w_full().gap(space::XS).child(a).child(b)
 }

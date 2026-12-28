@@ -2,24 +2,26 @@
 //! walk, and the reviewer's decision (confirm, dismiss with a reason, link a Penta finding).
 //! With nothing chosen, what the last scan covered and left out.
 
-use domain::review::{DismissReason, RuleInfo, StepRole, TriageState, rule_info};
+use domain::review::{RuleInfo, StepRole, TriageState, rule_info};
 use weft::{Align, Cursor, Role, col, row};
 
 use super::state::{Item, Status};
-use super::viewer::{level_tone, level_word};
+use super::viewer::{level_key, level_tone};
 use super::*;
 
-const TRACE_COLS: [grid::Col<'static>; 3] = [
-    grid::Col::num("Step", 48.0),
-    grid::Col::text("Role", 72.0),
-    grid::Col::fill("Where", 160.0),
-];
+fn trace_cols<'a>(cx: &'a Cx) -> [grid::Col<'a>; 3] {
+    [
+        grid::Col::num(cx.text("code.trace.step"), 56.0),
+        grid::Col::text(cx.text("code.trace.role"), 72.0),
+        grid::Col::fill(cx.text("code.trace.where"), 160.0),
+    ]
+}
 
 pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
     let r = &app.code_review.review;
     let (title, body) = match r.selected_item() {
         Some(item) => (title_of(&item.f.rule_id), finding(app, cx, item)),
-        None => ("Finding".to_string(), summary(app, cx)),
+        None => (cx.text("code.col.finding").to_string(), summary(app, cx)),
     };
     ui::region(
         cx,
@@ -47,41 +49,49 @@ fn summary(app: &App, cx: &Cx) -> El<App> {
         return ui::empty_state(
             cx,
             "code-review-detail-none",
-            "No finding chosen",
-            Some(
-                "Choose a finding in the list or under a line of code. Its steps, the rule's limits and your decision show here.",
-            ),
+            cx.text("code.detail.none"),
+            Some(cx.text("code.detail.none_body")),
             None,
         );
     };
-    let mut c = ui::strip(cx, "code-review-scan-summary").child(ui::text::body(
-        t,
-        format!(
-            "{} scanned, {} left out{}.",
-            ui::count_label(sum.scanned, "file", "files"),
-            sum.skipped_total,
-            sum.changed_files
-                .map(|n| format!(" ({} changed in the range)", n))
-                .unwrap_or_default()
+    let files = cx.plural(
+        "code.count.files",
+        sum.scanned as f64,
+        &[("count", &sum.scanned)],
+    );
+    let covered = match sum.changed_files {
+        Some(changed) => cx.format(
+            "code.scan.covered_range",
+            &[
+                ("files", &files),
+                ("left", &sum.skipped_total),
+                ("changed", &changed),
+            ],
         ),
-    ));
+        None => cx.format(
+            "code.scan.covered",
+            &[("files", &files), ("left", &sum.skipped_total)],
+        ),
+    };
+    let mut c = ui::strip(cx, "code-review-scan-summary").child(ui::text::body(t, covered));
     if sum.fixed > 0 {
         c = c.child(ui::text::caption(
             t,
-            format!("{} no longer reported: shown as Fixed.", sum.fixed),
+            cx.format("code.scan.fixed", &[("count", &sum.fixed)]),
         ));
     }
     if sum.truncated {
-        c = c.child(ui::text::caption(
-            t,
-            "The folder has more files than are listed; the rest were not scanned.",
-        ));
+        c = c.child(ui::text::caption(t, cx.text("code.scan.truncated")));
     }
-    for note in &sum.notes {
-        c = c.child(ui::text::caption(t, note.clone()).max_lines(3));
+    if sum.changed_files.is_some() {
+        c = c.child(ui::text::caption(t, cx.text("code.scan.as_now")).max_lines(3));
+    }
+    if let Some((count, tool)) = &sum.left_out {
+        let note = cx.format("code.sarif.left_out", &[("count", count), ("tool", tool)]);
+        c = c.child(ui::text::caption(t, note).max_lines(3));
     }
     if !sum.skipped.is_empty() {
-        c = c.child(ui::text::label(t, "Left out"));
+        c = c.child(ui::text::label(t, cx.text("code.scan.left_out")));
         for s in &sum.skipped {
             let line = format!("{}: {}", ident(&s.file), s.reason);
             c = c.child(
@@ -93,7 +103,10 @@ fn summary(app: &App, cx: &Cx) -> El<App> {
         if sum.skipped_total > sum.skipped.len() {
             c = c.child(ui::text::caption(
                 t,
-                format!("and {} more", sum.skipped_total - sum.skipped.len()),
+                cx.format(
+                    "code.scan.and_more",
+                    &[("count", &(sum.skipped_total - sum.skipped.len()))],
+                ),
             ));
         }
     }
@@ -109,25 +122,33 @@ fn finding(app: &App, cx: &Cx, item: &Item) -> El<App> {
     let fp = f.fingerprint.clone();
     let info = rule_info(&f.rule_id);
 
-    let mut tags = vec![ui::tag(cx, level_word(f.level), level_tone(f.level))];
+    let mut tags = vec![ui::tag(
+        cx,
+        cx.text(level_key(f.level)),
+        level_tone(f.level),
+    )];
     match status {
         Status::Open => {}
-        Status::Confirmed => tags.push(ui::tag(cx, "Confirmed", Tone::Success)),
-        Status::Dismissed => tags.push(ui::tag(cx, "Dismissed", Tone::Neutral)),
-        Status::Fixed => tags.push(ui::tag(cx, "Fixed", Tone::Neutral)),
+        Status::Confirmed => {
+            tags.push(ui::tag(cx, cx.text("code.status.confirmed"), Tone::Success))
+        }
+        Status::Dismissed => {
+            tags.push(ui::tag(cx, cx.text("code.status.dismissed"), Tone::Neutral))
+        }
+        Status::Fixed => tags.push(ui::tag(cx, cx.text("code.status.fixed"), Tone::Neutral)),
     }
-    tags.push(ui::tag(cx, f.engine.label(), Tone::Neutral));
+    tags.push(ui::tag(cx, cx.text(engine_key(f.engine)), Tone::Neutral));
     if let Some(cwe) = &f.cwe {
         tags.push(ui::tag(cx, cwe.clone(), Tone::Neutral));
     }
     if f.in_diff {
-        tags.push(ui::tag(cx, "In the diff", Tone::Accent));
+        tags.push(ui::tag(cx, cx.text("code.detail.in_diff"), Tone::Accent));
     }
     if let Some(s) = &f.suppression {
         tags.push(
-            ui::tag(cx, "Suppressed in the imported report", Tone::Neutral).tooltip(format!(
-                "The report says: {} ({}). This does not dismiss it here.",
-                s.justification, s.status
+            ui::tag(cx, cx.text("code.detail.suppressed"), Tone::Neutral).tooltip(cx.format(
+                "code.detail.report_says",
+                &[("why", &s.justification), ("status", &s.status)],
             )),
         );
     }
@@ -147,13 +168,13 @@ fn finding(app: &App, cx: &Cx, item: &Item) -> El<App> {
     let decide = decision_row(app, cx, &fp, status);
     let mut out = ui::strip(cx, "code-review-finding-detail")
         .child(head)
-        .child(ui::text::body(t, f.message.clone()))
+        .child(ui::text::body(t, f.message.replace('`', "")))
         .child(decide);
-    if let Some(note) = decision_words(app, &fp) {
+    if let Some(note) = decision_words(app, cx, &fp) {
         out = out.child(ui::text::caption(t, note).max_lines(4));
     }
     if let Some(info) = info {
-        out = out.child(rule_note(t, info));
+        out = out.child(rule_note(cx, info));
     }
     if !f.trace.is_empty() {
         out = out.child(trace(app, cx, item));
@@ -162,32 +183,37 @@ fn finding(app: &App, cx: &Cx, item: &Item) -> El<App> {
 }
 
 /// The reviewer's decision in words: the reason and note of a dismissal, a linked finding.
-fn decision_words(app: &App, fp: &str) -> Option<String> {
+fn decision_words(app: &App, cx: &Cx, fp: &str) -> Option<String> {
     let t = app.code_review.review.triage.get(fp)?;
     let mut parts = Vec::new();
     if t.state == TriageState::Dismissed {
-        parts.push(format!(
-            "Dismissed: {}",
-            t.reason.map_or("no reason", DismissReason::label)
-        ));
+        let reason = cx.text(t.reason.map_or("code.reason.none", dismiss_reason_key));
+        parts.push(cx.format("code.detail.dismissed", &[("reason", &reason)]));
     }
     if !t.note.is_empty() {
         parts.push(t.note.clone());
     }
     if let Some(id) = &t.linked_finding_id {
-        parts.push(format!("Linked to Penta finding {id}"));
+        parts.push(cx.format("code.detail.linked", &[("id", &id)]));
     }
     (!parts.is_empty()).then(|| parts.join(". "))
 }
 
-fn rule_note(t: &weft::Theme, info: &RuleInfo) -> El<App> {
+fn rule_note(cx: &Cx, info: &RuleInfo) -> El<App> {
+    let t = cx.theme();
     col()
         .key("code-review-rule-note")
         .w_full()
         .gap(space::XS)
-        .child(ui::text::label(t, "What the rule does and does not see"))
+        .child(ui::text::label(t, cx.text("code.detail.rule_scope")))
         .child(ui::text::caption(t, info.what).max_lines(6))
-        .child(ui::text::caption(t, format!("Limits: {}", info.limits)).max_lines(8))
+        .child(
+            ui::text::caption(
+                t,
+                cx.format("code.detail.limits", &[("limits", &info.limits)]),
+            )
+            .max_lines(8),
+        )
 }
 
 /// Confirm, Dismiss, Create finding and Link, or Reopen once decided.
@@ -199,29 +225,44 @@ fn decision_row(app: &App, cx: &Cx, fp: &str, status: Status) -> El<App> {
     if matches!(status, Status::Open | Status::Dismissed | Status::Fixed) {
         let f = fp.to_string();
         actions.push(
-            ui::button(cx, "code-review-confirm", "Confirm", Kind::Primary)
-                .icon(Builtin::Check)
-                .disabled(fixed)
-                .on_press(move |s: &mut App, _| scan::confirm(s, &f))
-                .build(cx),
+            ui::button(
+                cx,
+                "code-review-confirm",
+                cx.text("code.detail.confirm"),
+                Kind::Primary,
+            )
+            .icon(Builtin::Check)
+            .disabled(fixed)
+            .on_press(move |s: &mut App, _| scan::confirm(s, &f))
+            .build(cx),
         );
     }
     if matches!(status, Status::Open | Status::Confirmed | Status::Fixed) {
         let f = fp.to_string();
         actions.push(
-            ui::button(cx, "code-review-dismiss", "Dismiss…", Kind::Quiet)
-                .icon(Builtin::CircleX)
-                .on_press(move |s: &mut App, _| scan::ask_dismiss(s, &f))
-                .build(cx),
+            ui::button(
+                cx,
+                "code-review-dismiss",
+                cx.text("code.detail.dismiss"),
+                Kind::Quiet,
+            )
+            .icon(Builtin::CircleX)
+            .on_press(move |s: &mut App, _| scan::ask_dismiss(s, &f))
+            .build(cx),
         );
     }
     if matches!(status, Status::Confirmed | Status::Dismissed) {
         let f = fp.to_string();
         actions.push(
-            ui::button(cx, "code-review-reopen", "Reopen", Kind::Ghost)
-                .icon(Builtin::RotateCcw)
-                .on_press(move |s: &mut App, _| scan::reopen(s, &f))
-                .build(cx),
+            ui::button(
+                cx,
+                "code-review-reopen",
+                cx.text("code.detail.reopen"),
+                Kind::Ghost,
+            )
+            .icon(Builtin::RotateCcw)
+            .on_press(move |s: &mut App, _| scan::reopen(s, &f))
+            .build(cx),
         );
     }
     let linked = r.linked(fp).is_some();
@@ -230,11 +271,11 @@ fn decision_row(app: &App, cx: &Cx, fp: &str, status: Status) -> El<App> {
         ui::button(
             cx,
             "code-review-make-finding",
-            if linked {
-                "Penta finding made"
+            cx.text(if linked {
+                "code.detail.made"
             } else {
-                "Create finding"
-            },
+                "code.detail.create"
+            }),
             Kind::Ghost,
         )
         .icon(Builtin::Plus)
@@ -244,10 +285,15 @@ fn decision_row(app: &App, cx: &Cx, fp: &str, status: Status) -> El<App> {
     );
     let f = fp.to_string();
     actions.push(
-        ui::button(cx, "code-review-link", "Link…", Kind::Ghost)
-            .icon(Builtin::Link)
-            .on_press(move |s: &mut App, _| scan::ask_link(s, &f))
-            .build(cx),
+        ui::button(
+            cx,
+            "code-review-link",
+            cx.text("code.detail.link"),
+            Kind::Ghost,
+        )
+        .icon(Builtin::Link)
+        .on_press(move |s: &mut App, _| scan::ask_link(s, &f))
+        .build(cx),
     );
     weft::wrap_row()
         .key("code-review-decision")
@@ -263,14 +309,15 @@ fn trace(app: &App, cx: &Cx, item: &Item) -> El<App> {
     let ink = grid::Ink::of(t);
     let r = &app.code_review.review;
     let steps = &item.f.trace;
+    let cols = trace_cols(cx);
     let rows = steps.iter().enumerate().map(|(n, s)| {
-        let role = match s.role {
-            StepRole::Source => "Source",
-            StepRole::Step => "Flows to",
-            StepRole::Sink => "Sink",
-        };
+        let role = cx.text(match s.role {
+            StepRole::Source => "code.trace.source",
+            StepRole::Step => "code.trace.flows_to",
+            StepRole::Sink => "code.trace.sink",
+        });
         let place = format!("{}:{}  {}", ident(&s.file), s.line, s.message);
-        grid::Table::new(&ink, &TRACE_COLS)
+        grid::Table::new(&ink, &cols)
             .row(
                 r.step == Some(n),
                 vec![
@@ -281,12 +328,12 @@ fn trace(app: &App, cx: &Cx, item: &Item) -> El<App> {
             )
             .key(format!("code-review-step-{n}"))
             .role(Role::Row)
-            .label(format!("Step {}: {role}", n + 1))
+            .label(cx.format("code.trace.step_of", &[("n", &(n + 1)), ("role", &role)]))
             .tooltip(place)
             .cursor(Cursor::Pointer)
             .on_press_with(move |s: &mut App, act| scan::select_step(s, act, n))
     });
-    let go = |key: &'static str, label: &'static str, glyph: Builtin, delta: isize| {
+    let go = |key: &'static str, label: &str, glyph: Builtin, delta: isize| {
         let (n, cur) = (steps.len(), r.step);
         let target = match (cur, delta) {
             (None, d) if d > 0 => Some(0),
@@ -314,19 +361,29 @@ fn trace(app: &App, cx: &Cx, item: &Item) -> El<App> {
                 .child(
                     ui::text::label(
                         t,
-                        format!("Trace, {}", ui::count_label(steps.len(), "step", "steps")),
+                        cx.format(
+                            "code.trace.title",
+                            &[(
+                                "steps",
+                                &cx.plural(
+                                    "code.count.steps",
+                                    steps.len() as f64,
+                                    &[("count", &steps.len())],
+                                ),
+                            )],
+                        ),
                     )
                     .grow(1.0),
                 )
                 .child(go(
                     "code-review-step-prev",
-                    "Previous step",
+                    cx.text("code.trace.prev"),
                     Builtin::ChevronUp,
                     -1,
                 ))
                 .child(go(
                     "code-review-step-next",
-                    "Next step",
+                    cx.text("code.trace.next"),
                     Builtin::ChevronDown,
                     1,
                 )),
@@ -334,7 +391,7 @@ fn trace(app: &App, cx: &Cx, item: &Item) -> El<App> {
         .child(
             col()
                 .w_full()
-                .child(grid::Table::new(&ink, &TRACE_COLS).head())
+                .child(grid::Table::new(&ink, &cols).head())
                 .children(rows),
         )
 }

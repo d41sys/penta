@@ -22,8 +22,8 @@ use policy::{ApprovalScope, PolicyDecision};
 use protect::{AgentVaultBroker, SecretScanner};
 use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
-use weft::Proxy;
 use weft::kit::Tone;
+use weft::{Cx, Proxy};
 
 use super::autonomous::{client_proxy_addr, persist, set_backend, sync};
 use super::backend::Linked;
@@ -152,7 +152,7 @@ impl AcpBridgeRuntime {
                     a.generation,
                 )
             })
-            .ok_or_else(|| "No ACP agent is running. Start a session first.".to_string())
+            .ok_or_else(|| NOT_STARTED.to_string())
     }
 }
 
@@ -223,6 +223,10 @@ pub struct PendingPermissionView {
 }
 
 pub enum AcpUiEvent {
+    /// The workspace's data is to stay local now, so the agent's session is being ended.
+    KeptLocal {
+        generation: u64,
+    },
     Update {
         generation: u64,
         update: Value,
@@ -276,6 +280,9 @@ impl AcpState {
     }
 }
 
+/// How often a live session is checked against "keep this workspace's data local".
+const SWITCH_POLL: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// Runs `change` on the chat `id` of the registry, if it still exists.
 fn with_chat<R>(app: &App, id: ChatId, change: impl FnOnce(&mut TaskRecord) -> R) -> Option<R> {
     app.agent
@@ -320,13 +327,18 @@ fn apply_event(app: &mut App, event: AcpUiEvent) {
     let (generation, chat) = match &event {
         AcpUiEvent::Update { generation, .. }
         | AcpUiEvent::AutoDecision { generation, .. }
-        | AcpUiEvent::Closed { generation, .. } => (*generation, app.agent.acp.chat_id),
+        | AcpUiEvent::Closed { generation, .. }
+        | AcpUiEvent::KeptLocal { generation } => (*generation, app.agent.acp.chat_id),
         AcpUiEvent::Permission(p) => (p.generation, app.agent.acp.chat_id),
     };
     if !app.agent.acp.is_current(generation) {
         return;
     }
     match event {
+        AcpUiEvent::KeptLocal { .. } => {
+            forget_session(app);
+            app.toast(Tone::Warning, app.text("settings.local.agent_stopped"));
+        }
         AcpUiEvent::Update { update, .. } => {
             if let Some(id) = chat {
                 let at_ms = now_ms();
@@ -524,10 +536,7 @@ pub fn gate_permission(
         Some(PolicyDecision::Allow)
             if has_unread_command(&request.tool_call) || (is_execute && command.is_none()) =>
         {
-            AcpGate::Ask(
-                "The agent wants to run a command Penta cannot read; check it before allowing."
-                    .to_string(),
-            )
+            AcpGate::Ask(ASK_UNREAD.to_string())
         }
         Some(PolicyDecision::Allow) if allowed_by_scope => {
             AcpGate::Allow("allowed by a saved approval rule".to_string())
@@ -557,7 +566,7 @@ pub fn gate_permission(
         }
         _ => AcpGate::Ask(match scope_decision {
             PolicyDecision::RequireApproval { reason } => reason,
-            _ => "The agent asks before running this tool.".to_string(),
+            _ => ASK_TOOL.to_string(),
         }),
     };
     // Allowing for the chat answers the agent with its one-time allow.
@@ -565,6 +574,33 @@ pub fn gate_permission(
         matches!(gate, AcpGate::Ask(_)) && request.option_of_kind("allow_once").is_some()
     });
     (gate, offer)
+}
+
+/// Why Penta itself asks, as the audit trail and the chat keep it.
+const ASK_UNREAD: &str =
+    "The agent wants to run a command Penta cannot read; check it before allowing.";
+const ASK_TOOL: &str = "The agent asks before running this tool.";
+/// What follows a gate's reason when the agent offers no one-time allow.
+const NO_ONCE: &str = ", but the agent offers no one-time allow; only you can grant it for good.";
+
+/// A card's reason in the window's language. A policy rule's own words stay as they are.
+pub fn reason_words<'a>(cx: &'a Cx, reason: &'a str) -> std::borrow::Cow<'a, str> {
+    fn own<'a>(cx: &'a Cx, reason: &'a str) -> &'a str {
+        match reason {
+            ASK_UNREAD => cx.text("agent.gate.unread"),
+            ASK_TOOL => cx.text("agent.gate.asks"),
+            "allowed by a saved approval rule" => cx.text("agent.gate.by_rule"),
+            "you chose Always allow for this in this chat" => cx.text("agent.gate.by_always"),
+            "a read tool of Penta's own server" => cx.text("agent.gate.read_tool"),
+            other => other,
+        }
+    }
+    match reason.strip_suffix(NO_ONCE) {
+        Some(why) => cx
+            .format("agent.gate.no_once", &[("reason", &own(cx, why))])
+            .into(),
+        None => own(cx, reason).into(),
+    }
 }
 
 /// The options of a request the operator is shown. An "allow always" of the agent's own is
@@ -608,9 +644,7 @@ pub fn answer(gate: AcpGate, request: &AcpPermissionRequest) -> AcpAnswer<'_> {
                 allowed: true,
                 reason,
             },
-            None => AcpAnswer::Ask(format!(
-                "{reason}, but the agent offers no one-time allow; only you can grant it for good."
-            )),
+            None => AcpAnswer::Ask(format!("{reason}{NO_ONCE}")),
         },
         AcpGate::Reject(reason) => AcpAnswer::Respond {
             option: request
@@ -816,6 +850,9 @@ fn proxy_ca_cert_path(workspace_dir: &Path) -> Option<PathBuf> {
 }
 
 async fn agent_launch(host: &Host, agent: &AcpAgentConfig) -> Result<AcpLaunch, String> {
+    // Its model is its own to choose and cannot be seen from here.
+    ::agent::ModelGate::admit_outside_agent(&host.store, "outside agent", &agent.name)
+        .map_err(|e| e.to_string())?;
     let proxy_url = host
         .proxy
         .lock()
@@ -900,7 +937,23 @@ async fn forward_events(route: Route, mut events: mpsc::UnboundedReceiver<AcpEve
         agent_id,
     } = route;
     let mut next_key = 0_u64;
-    while let Some(event) = events.recv().await {
+    // The switch may be turned on here, by the command line or by nobody who tells the app, so
+    // it is read again while the agent lives.
+    let mut switch = tokio::time::interval(SWITCH_POLL);
+    loop {
+        let event = tokio::select! {
+            event = events.recv() => event,
+            _ = switch.tick() => {
+                if ::agent::ModelGate::outside_agent_refused(&host.store).is_none() {
+                    continue;
+                }
+                lock_permissions(&permissions).clear();
+                emit_acp(&ui, AcpUiEvent::KeptLocal { generation });
+                runtime.retire(generation).await;
+                break;
+            }
+        };
+        let Some(event) = event else { break };
         match event {
             AcpEvent::Update { update, .. } => emit_acp(
                 &ui,
@@ -1006,7 +1059,15 @@ pub fn add_detected_agent(app: &mut App, preset: &'static str) {
         return;
     };
     let Some(command) = found.command.clone() else {
-        app.toast(Tone::Warning, found.install_hint);
+        let hint = match found.preset {
+            "omp" => app.text("agent.hint.omp"),
+            "claude_code" => app.text("agent.hint.claude_code"),
+            "codex" => app.text("agent.hint.codex"),
+            "copilot" => app.text("agent.hint.copilot"),
+            "gemini" => app.text("agent.hint.gemini"),
+            _ => found.install_hint.to_string(),
+        };
+        app.toast(Tone::Warning, hint);
         return;
     };
     app.spawn(
@@ -1034,9 +1095,13 @@ pub fn add_detected_agent(app: &mut App, preset: &'static str) {
             Ok(view) => {
                 app.agent.linked = Linked::from_view(&view);
                 set_backend(app, Backend::Acp(preset.to_string()));
-                app.toast(Tone::Success, format!("Added ACP agent '{preset}'."));
+                let words = app.format("agent.acp.added", &[("name", &preset)]);
+                app.toast(Tone::Success, words);
             }
-            Err(err) => app.toast(Tone::Danger, err),
+            Err(err) => {
+                let words = say(app, &err);
+                app.toast(Tone::Danger, words);
+            }
         },
     );
 }
@@ -1045,7 +1110,7 @@ pub fn add_detected_agent(app: &mut App, preset: &'static str) {
 /// ready. Starting retires the session that ran before.
 pub fn start_session(app: &mut App, agent_id: String, chat_id: ChatId) {
     let Some(host) = app.host.clone() else {
-        app.toast(Tone::Danger, "Workspace is not open.");
+        app.toast(Tone::Danger, app.text("agent.no_workspace"));
         return;
     };
     let runtime = Arc::clone(&app.agent.acp.runtime);
@@ -1282,7 +1347,7 @@ pub fn probe_agent(app: &mut App, agent_id: String) {
         return;
     }
     let Some(host) = app.host.clone() else {
-        app.toast(Tone::Danger, "Workspace is not open.");
+        app.toast(Tone::Danger, app.text("agent.no_workspace"));
         return;
     };
     app.agent.acp.probing = true;
@@ -1317,10 +1382,7 @@ pub fn probe_agent(app: &mut App, agent_id: String) {
                     .as_deref()
                     .unwrap_or("default")
                     .to_string();
-                Ok::<_, agent::AcpError>(format!(
-                    "{name}: ready ({} model(s), active: {current})",
-                    session.models.len()
-                ))
+                Ok::<_, agent::AcpError>((name, session.models.len(), current))
             }
             .await;
             client.shutdown().await;
@@ -1329,8 +1391,17 @@ pub fn probe_agent(app: &mut App, agent_id: String) {
         |app, _, result| {
             app.agent.acp.probing = false;
             match result {
-                Ok(msg) => app.toast(Tone::Success, msg),
-                Err(err) => app.toast(Tone::Danger, err),
+                Ok((name, count, current)) => {
+                    let words = app.format(
+                        "agent.acp.ready",
+                        &[("name", &name), ("count", &count), ("current", &current)],
+                    );
+                    app.toast(Tone::Success, words);
+                }
+                Err(err) => {
+                    let words = say(app, &err);
+                    app.toast(Tone::Danger, words);
+                }
             }
         },
     );
@@ -1354,8 +1425,16 @@ pub fn send_chat_message(app: &mut App, chat_id: ChatId, agent_id: String, words
 fn send_text(app: &mut App, chat_id: ChatId, prompt: String) {
     app.agent.acp.status = BridgeStatus::Running;
     let runtime = Arc::clone(&app.agent.acp.runtime);
+    let host = app.host.clone();
     app.spawn(
         async move {
+            // The switch may have been turned on since the agent was started.
+            if let Some(why) = host
+                .as_ref()
+                .and_then(|h| ::agent::ModelGate::outside_agent_refused(&h.store))
+            {
+                return Err((why, None));
+            }
             let (client, session_id, _, generation) =
                 runtime.active_client().await.map_err(|e| (e, None))?;
             client.prompt(&session_id, &prompt).await.map_err(|e| {
@@ -1414,7 +1493,8 @@ pub fn cancel_turn(app: &mut App) {
         },
         |app, _, result| {
             if let Err(err) = result {
-                app.toast(Tone::Danger, err);
+                let words = say(app, &err);
+                app.toast(Tone::Danger, words);
             }
         },
     );
@@ -1442,7 +1522,7 @@ pub fn set_model(app: &mut App, model: String) {
                         a.session.clone(),
                     )
                 })
-                .ok_or_else(|| "No ACP agent is running.".to_string())?;
+                .ok_or_else(|| NOT_RUNNING.to_string())?;
             client
                 .set_model(&session, &model)
                 .await
@@ -1463,7 +1543,10 @@ pub fn set_model(app: &mut App, model: String) {
                     sess.current_model = Some(model_for_ui);
                 }
             }
-            Err(err) => app.toast(Tone::Danger, err),
+            Err(err) => {
+                let words = say(app, &err);
+                app.toast(Tone::Danger, words);
+            }
         },
     );
 }
@@ -1501,17 +1584,15 @@ pub fn respond_permission(app: &mut App, key: String, option_id: Option<String>)
             let (client, _, permissions, _) = runtime.active_client().await?;
             let request = {
                 let mut waiting = lock_permissions(&permissions);
-                let req = waiting
-                    .get(&key)
-                    .ok_or_else(|| "That tool call is no longer waiting.".to_string())?;
+                let req = waiting.get(&key).ok_or_else(|| NOT_WAITING.to_string())?;
                 if let Some(id) = &option_id
                     && !req.options.iter().any(|o| &o.option_id == id)
                 {
-                    return Err(format!("The agent did not offer option '{id}'."));
+                    return Err(format!("{NOT_OFFERED}'{id}'."));
                 }
                 waiting
                     .remove(&key)
-                    .ok_or_else(|| "That tool call is no longer waiting.".to_string())?
+                    .ok_or_else(|| NOT_WAITING.to_string())?
             };
             client
                 .respond_permission(&request.request_id, option_id.as_deref())
@@ -1520,10 +1601,36 @@ pub fn respond_permission(app: &mut App, key: String, option_id: Option<String>)
         },
         |app, _, result| {
             if let Err(err) = result {
-                app.toast(Tone::Danger, err);
+                let words = say(app, &err);
+                app.toast(Tone::Danger, words);
             }
         },
     );
+}
+
+const NOT_WAITING: &str = "That tool call is no longer waiting.";
+const NOT_OFFERED: &str = "The agent did not offer option ";
+const NOT_STARTED: &str = "No ACP agent is running. Start a session first.";
+const NOT_RUNNING: &str = "No ACP agent is running.";
+
+/// The window's words for an error of the bridge; other text is the agent's or the system's own.
+fn say(app: &App, err: &str) -> String {
+    match err {
+        NOT_WAITING => app.text("agent.gate.not_waiting"),
+        NOT_STARTED => app.text("agent.acp.not_started"),
+        NOT_RUNNING => app.text("agent.acp.not_running"),
+        _ => {
+            if let Some(id) = err.strip_prefix(NOT_OFFERED) {
+                return app.format("agent.gate.not_offered", &[("id", &id)]);
+            }
+            err.strip_prefix("No ACP agent '")
+                .and_then(|w| w.strip_suffix("' is linked."))
+                .map_or_else(
+                    || err.to_string(),
+                    |id| app.format("agent.said.not_linked", &[("id", &id)]),
+                )
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1555,6 +1662,59 @@ mod tests {
                 created_at_ms: 1,
             })
             .expect("save rule");
+    }
+
+    #[test]
+    fn an_outside_agent_is_not_started_on_data_kept_local() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let folder = dir.path().join("w");
+        domain::init_workspace(&folder.join(".penta/workspace"), "w", &[]).expect("workspace");
+        let host = crate::host::Host::open(&folder).expect("host");
+        host.store.set_local_only(true).expect("switch on");
+        let agent: AcpAgentConfig =
+            serde_json::from_value(json!({ "id": "a", "name": "A", "command": "true" }))
+                .expect("agent");
+        let refused = host.runtime().block_on(agent_launch(&host, &agent));
+        assert!(
+            refused.is_err_and(|why| why.contains("data stays local")),
+            "it was given a launch"
+        );
+    }
+
+    #[test]
+    fn a_running_outside_agent_is_stopped_when_the_data_is_to_stay_local() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let folder = dir.path().join("w");
+        domain::init_workspace(&folder.join(".penta/workspace"), "w", &[]).expect("workspace");
+        let host = Arc::new(crate::host::Host::open(&folder).expect("host"));
+        let agent: AcpAgentConfig =
+            serde_json::from_value(json!({ "id": "a", "name": "A", "command": "sleep 30" }))
+                .expect("agent");
+        host.runtime().block_on(async {
+            let launch = agent_launch(&host, &agent).await.expect("launch");
+            let (tx, rx) = mpsc::unbounded_channel();
+            let client = Arc::new(AcpClient::spawn(launch, tx.clone()).expect("spawn"));
+            let route = Route {
+                host: Arc::clone(&host),
+                runtime: Arc::default(),
+                ui: None,
+                client,
+                permissions: Arc::default(),
+                generation: 0,
+                registry: Arc::default(),
+                chat_id: ChatId::default(),
+                agent_id: "a".into(),
+            };
+            let forwarding = tokio::spawn(forward_events(route, rx));
+            tokio::time::sleep(SWITCH_POLL * 2).await;
+            assert!(!forwarding.is_finished(), "nothing changed yet");
+            host.store.set_local_only(true).expect("switch on");
+            tokio::time::timeout(SWITCH_POLL * 4, forwarding)
+                .await
+                .expect("the session goes on")
+                .expect("no panic");
+            drop(tx);
+        });
     }
 
     fn opt(id: &str, kind: &str) -> AcpPermissionOption {

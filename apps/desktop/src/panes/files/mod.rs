@@ -366,19 +366,23 @@ pub fn open_path(
     path: &std::path::Path,
     line: Option<u32>,
 ) -> Result<(), String> {
-    let host = app.host.clone().ok_or("No workspace is open.")?;
+    let host = app
+        .host
+        .clone()
+        .ok_or_else(|| app.text("files.no_workspace"))?;
     let ws = host.workspace_dir.clone();
     let rel = if path.is_absolute() {
         let inside = ws.canonicalize().ok().zip(path.canonicalize().ok());
-        let (root, file) = inside.ok_or_else(|| format!("{} is not readable.", path.display()))?;
+        let (root, file) =
+            inside.ok_or_else(|| app.format("files.not_readable", &[("path", &path.display())]))?;
         file.strip_prefix(&root)
-            .map_err(|_| format!("{} is outside the workspace.", path.display()))?
+            .map_err(|_| app.format("files.outside", &[("path", &path.display())]))?
             .to_str()
-            .ok_or("The path is not UTF-8.")?
+            .ok_or_else(|| app.text("files.not_utf8"))?
             .to_string()
     } else {
         path.to_str()
-            .ok_or("The path is not UTF-8.")?
+            .ok_or_else(|| app.text("files.not_utf8"))?
             .trim_start_matches("./")
             .to_string()
     };
@@ -485,7 +489,7 @@ fn edit(app: &mut App, text: String) {
 /// Writes the open file through the confined writer.
 pub(super) fn save(app: &mut App) {
     let Some(host) = app.host.clone() else {
-        app.toast(Tone::Danger, "Workspace directory unavailable.");
+        app.toast(Tone::Danger, app.text("files.no_workspace_dir"));
         return;
     };
     let Some(doc) = app.files.docs.get_mut(app.files.active) else {
@@ -516,10 +520,13 @@ pub(super) fn save(app: &mut App) {
                     doc.saved = text;
                     doc.dirty = doc.text != doc.saved;
                     let name = doc.name().to_string();
-                    app.toast(Tone::Success, format!("Saved {name}."));
+                    app.toast(Tone::Success, app.format("files.saved", &[("name", &name)]));
                     refresh(app);
                 }
-                Err(err) => app.toast(Tone::Danger, format!("Could not save {path}: {err}")),
+                Err(err) => app.toast(
+                    Tone::Danger,
+                    app.format("files.not_saved", &[("path", &path), ("err", &err)]),
+                ),
             }
         },
     );
@@ -561,7 +568,7 @@ pub(super) fn create_file(app: &mut App) {
         return;
     };
     let Some(host) = app.host.clone() else {
-        app.toast(Tone::Danger, "Workspace directory unavailable.");
+        app.toast(Tone::Danger, app.text("files.no_workspace_dir"));
         return;
     };
     let name = name.trim().to_string();
@@ -584,7 +591,10 @@ pub(super) fn create_file(app: &mut App) {
                 refresh(app);
                 open_in_tab(app, act, &path);
             }
-            Err(err) => app.toast(Tone::Danger, format!("Could not create {path}: {err}")),
+            Err(err) => app.toast(
+                Tone::Danger,
+                app.format("files.not_created", &[("path", &path), ("err", &err)]),
+            ),
         },
     );
 }
@@ -616,9 +626,15 @@ pub(super) fn press_delete(app: &mut App, path: &str) {
                     drop_doc(app, at);
                 }
                 refresh(app);
-                app.toast(Tone::Success, format!("Deleted {gone}."));
+                app.toast(
+                    Tone::Success,
+                    app.format("files.deleted", &[("path", &gone)]),
+                );
             }
-            Err(err) => app.toast(Tone::Danger, format!("Could not delete {gone}: {err}")),
+            Err(err) => app.toast(
+                Tone::Danger,
+                app.format("files.not_deleted", &[("path", &gone), ("err", &err)]),
+            ),
         },
     );
 }
@@ -640,7 +656,7 @@ pub fn subtabs(app: &App) -> Vec<SubTab> {
         .map(|(i, d)| SubTab {
             key: format!("files-tabs:{i}"),
             label: if d.dirty {
-                format!("{} (unsaved)", d.name())
+                app.format("files.unsaved_tab", &[("name", &d.name())])
             } else {
                 d.name().to_string()
             },
@@ -656,8 +672,8 @@ pub fn select_section(app: &mut App, index: usize) {
     }
 }
 
-pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
-    pane::header_actions(app, cx)
+pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
+    pane::header_tools(app, cx)
 }
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {

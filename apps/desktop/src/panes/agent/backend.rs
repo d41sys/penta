@@ -2,6 +2,7 @@
 //! means in words that say what to do.
 
 use agent::LlmProviderKind;
+use weft::Strings;
 
 use super::model::Backend;
 use super::settings::{AcpAgentConfig, AgentSettingsView, DetectedAgent, LlmKind};
@@ -77,18 +78,21 @@ impl Linked {
     }
 
     /// What the picker shows for `backend`: the model, and who serves it.
-    pub fn label(&self, backend: Option<&Backend>) -> String {
+    pub fn label(&self, words: &Strings, backend: Option<&Backend>) -> String {
         match backend {
-            Some(Backend::Acp(id)) => self
-                .acp_agent(id)
-                .map_or_else(|| format!("{id} (not set up)"), |a| a.name.clone()),
+            Some(Backend::Acp(id)) => self.acp_agent(id).map_or_else(
+                || words.format("agent.models.not_set_up", &[("id", id)]),
+                |a| a.name.clone(),
+            ),
             other => self.provider_for(other).map_or_else(
                 || {
-                    if self.loaded {
-                        "No model linked".to_string()
-                    } else {
-                        "Loading models".to_string()
-                    }
+                    words
+                        .get(if self.loaded {
+                            "agent.models.none_linked"
+                        } else {
+                            "agent.models.loading"
+                        })
+                        .to_string()
                 },
                 |p| p.model.clone(),
             ),
@@ -125,16 +129,16 @@ pub fn provider_error_words(name: &str, kind: LlmKind, base_url: &str, cause: &s
             format!("Ollama is not running at {at}. Start it or pick another provider.")
         } else {
             format!(
-                "{name} can't be reached at {at}. Check its endpoint in Settings > Agents or pick another provider."
+                "{name} can't be reached at {at}. Check its endpoint in Settings › Agents or pick another provider."
             )
         }
     } else if has(&["401", "403", "unauthorized", "forbidden", "invalid api key"]) {
         format!(
-            "{name} refused the API key. Update it in Settings > Agents or pick another provider."
+            "{name} refused the API key. Update it in Settings › Agents or pick another provider."
         )
     } else if has(&["404", "not found"]) {
         format!(
-            "{name} does not know this model or endpoint. Check them in Settings > Agents or pick another model."
+            "{name} does not know this model or endpoint. Check them in Settings › Agents or pick another model."
         )
     } else if has(&["429", "rate limit"]) {
         format!("{name} is rate limiting requests. Wait a minute, or pick another provider.")

@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 use agent::{ReasoningEffort, RunMode, StopReason};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use weft::Strings;
 use weft::kit::Tone;
 
 pub type ChatId = u64;
@@ -29,21 +30,21 @@ pub enum ChatMode {
 impl ChatMode {
     pub const ALL: [ChatMode; 4] = [Self::Ask, Self::Plan, Self::Act, Self::Mentor];
 
-    pub const fn label(self) -> &'static str {
+    pub const fn key(self) -> &'static str {
         match self {
-            Self::Ask => "Ask",
-            Self::Plan => "Plan",
-            Self::Act => "Act",
-            Self::Mentor => "Mentor",
+            Self::Ask => "agent.mode.ask",
+            Self::Plan => "agent.mode.plan",
+            Self::Act => "agent.mode.act",
+            Self::Mentor => "agent.mode.mentor",
         }
     }
 
-    pub const fn hint(self) -> &'static str {
+    pub const fn hint_key(self) -> &'static str {
         match self {
-            Self::Ask => "Answers from the workspace",
-            Self::Plan => "Writes a test plan, runs nothing",
-            Self::Act => "Tests the target with tools",
-            Self::Mentor => "Explains and coaches, no tools",
+            Self::Ask => "agent.mode.ask_hint",
+            Self::Plan => "agent.mode.plan_hint",
+            Self::Act => "agent.mode.act_hint",
+            Self::Mentor => "agent.mode.mentor_hint",
         }
     }
 
@@ -90,12 +91,12 @@ pub enum Effort {
 impl Effort {
     pub const ALL: [Effort; 4] = [Self::Auto, Self::Low, Self::Medium, Self::High];
 
-    pub const fn label(self) -> &'static str {
+    pub const fn key(self) -> &'static str {
         match self {
-            Self::Auto => "Auto",
-            Self::Low => "Low",
-            Self::Medium => "Medium",
-            Self::High => "High",
+            Self::Auto => "agent.level.auto",
+            Self::Low => "agent.level.low",
+            Self::Medium => "agent.level.medium",
+            Self::High => "agent.level.high",
         }
     }
 
@@ -122,19 +123,19 @@ pub enum ApprovalMode {
 impl ApprovalMode {
     pub const ALL: [ApprovalMode; 3] = [Self::AskTargets, Self::AskAll, Self::Auto];
 
-    pub const fn label(self) -> &'static str {
+    pub const fn key(self) -> &'static str {
         match self {
-            Self::AskTargets => "Ask targets",
-            Self::AskAll => "Ask all",
-            Self::Auto => "Auto",
+            Self::AskTargets => "agent.approval.targets",
+            Self::AskAll => "agent.approval.all",
+            Self::Auto => "agent.approval.never",
         }
     }
 
-    pub const fn hint(self) -> &'static str {
+    pub const fn hint_key(self) -> &'static str {
         match self {
-            Self::AskTargets => "Ask before a tool reaches the target",
-            Self::AskAll => "Ask before every tool",
-            Self::Auto => "Run tools without asking",
+            Self::AskTargets => "agent.approval.targets_hint",
+            Self::AskAll => "agent.approval.all_hint",
+            Self::Auto => "agent.approval.never_hint",
         }
     }
 }
@@ -190,11 +191,11 @@ pub enum AgentTaskState {
 }
 
 impl AgentTaskState {
-    pub const fn label(self) -> &'static str {
+    pub const fn key(self) -> &'static str {
         match self {
-            Self::Idle => "Idle",
-            Self::Running => "Working",
-            Self::WaitingApproval => "Needs your approval",
+            Self::Idle => "agent.task.idle",
+            Self::Running => "agent.task.working",
+            Self::WaitingApproval => "agent.task.waiting",
         }
     }
 
@@ -219,14 +220,14 @@ pub enum ToolStatus {
 }
 
 impl ToolStatus {
-    pub const fn label(self) -> &'static str {
+    pub const fn key(self) -> &'static str {
         match self {
-            Self::PendingApproval => "Needs approval",
-            Self::Running => "Running",
-            Self::Done => "Done",
-            Self::Failed => "Failed",
-            Self::Rejected => "Denied",
-            Self::Cancelled => "Cancelled",
+            Self::PendingApproval => "agent.status.pending",
+            Self::Running => "agent.status.running",
+            Self::Done => "agent.status.done",
+            Self::Failed => "agent.status.failed",
+            Self::Rejected => "agent.status.denied",
+            Self::Cancelled => "agent.status.cancelled",
         }
     }
 
@@ -264,15 +265,15 @@ pub enum FinishReason {
 }
 
 impl FinishReason {
-    pub const fn label(self) -> &'static str {
+    pub const fn key(self) -> &'static str {
         match self {
-            Self::Answered => "Answered",
-            Self::GoalAchieved => "Goal achieved",
-            Self::GoalImpossible => "Goal impossible",
-            Self::TurnLimit => "Turn limit reached",
-            Self::Cancelled => "Cancelled",
-            Self::CutOff => "Reply cut off at the output limit",
-            Self::Error => "Error",
+            Self::Answered => "agent.finish.answered",
+            Self::GoalAchieved => "agent.finish.goal_achieved",
+            Self::GoalImpossible => "agent.finish.goal_impossible",
+            Self::TurnLimit => "agent.finish.turn_limit",
+            Self::Cancelled => "agent.finish.cancelled",
+            Self::CutOff => "agent.finish.cut_off",
+            Self::Error => "agent.finish.error",
         }
     }
 }
@@ -349,8 +350,8 @@ pub enum AgentEntry {
 
 /// The tool's target, for its folded row: the argument that names what it touches.
 pub fn tool_target(target: &str, arguments: &Value) -> String {
-    const NAMED: [&str; 8] = [
-        "url", "target", "host", "path", "query", "endpoint", "id", "name",
+    const NAMED: [&str; 9] = [
+        "command", "url", "target", "host", "path", "query", "endpoint", "id", "name",
     ];
     if !target.is_empty() {
         return target.to_string();
@@ -375,10 +376,10 @@ pub fn tool_target(target: &str, arguments: &Value) -> String {
 
 /// What a finished tool call came to, in a few words for its folded row: its first line, and
 /// how many more there are.
-pub fn result_summary(result: &str) -> String {
+pub fn result_summary(words: &Strings, result: &str) -> String {
     let mut lines = result.lines().map(str::trim).filter(|l| !l.is_empty());
     let Some(first) = lines.next() else {
-        return "No output".to_string();
+        return words.get("agent.result.none").to_string();
     };
     let more = lines.count();
     let head: String = first.chars().take(80).collect();
@@ -389,8 +390,11 @@ pub fn result_summary(result: &str) -> String {
     };
     match more {
         0 => head,
-        1 => format!("{head} (1 more line)"),
-        n => format!("{head} ({n} more lines)"),
+        n => words.plural(
+            "agent.result.more",
+            n as f64,
+            &[("head", &head), ("count", &n)],
+        ),
     }
 }
 
@@ -412,36 +416,49 @@ fn civil(days: i64) -> (i64, u32, u32) {
 
 /// The day a moment falls on, as a heading: Today, Yesterday, or the date (UTC days, as the
 /// History grid's times are).
-pub fn day_label(ms: i64, now_ms: i64) -> String {
+pub fn day_label(words: &Strings, ms: i64, now_ms: i64) -> String {
     const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        "agent.month.jan",
+        "agent.month.feb",
+        "agent.month.mar",
+        "agent.month.apr",
+        "agent.month.may",
+        "agent.month.jun",
+        "agent.month.jul",
+        "agent.month.aug",
+        "agent.month.sep",
+        "agent.month.oct",
+        "agent.month.nov",
+        "agent.month.dec",
     ];
     let day = ms.div_euclid(DAY_MS);
     let today = now_ms.div_euclid(DAY_MS);
     match today - day {
-        0 => "Today".to_string(),
-        1 => "Yesterday".to_string(),
+        0 => words.get("agent.day.today").to_string(),
+        1 => words.get("agent.day.yesterday").to_string(),
         _ => {
             let (y, m, d) = civil(day);
-            let month = MONTHS[(m as usize).saturating_sub(1).min(11)];
-            if y == civil(today).0 {
-                format!("{d} {month}")
+            let month = words.get(MONTHS[(m as usize).saturating_sub(1).min(11)]);
+            let key = if y == civil(today).0 {
+                "agent.day.date"
             } else {
-                format!("{d} {month} {y}")
-            }
+                "agent.day.date_year"
+            };
+            words.format(key, &[("day", &d), ("month", &month), ("year", &y)])
         }
     }
 }
 
 /// How long ago a moment was, in the coarsest unit that keeps it exact enough to read.
-pub fn ago(ms: i64, now_ms: i64) -> String {
+pub fn ago(words: &Strings, ms: i64, now_ms: i64) -> String {
     let secs = (now_ms - ms).max(0) / 1000;
-    match secs {
-        0..=59 => "just now".to_string(),
-        60..=3599 => format!("{} min ago", secs / 60),
-        3600..=86_399 => format!("{} h ago", secs / 3600),
-        _ => format!("{} d ago", secs / 86_400),
-    }
+    let (key, n) = match secs {
+        0..=59 => return words.get("agent.ago.now").to_string(),
+        60..=3599 => ("agent.ago.minutes", secs / 60),
+        3600..=86_399 => ("agent.ago.hours", secs / 3600),
+        _ => ("agent.ago.days", secs / 86_400),
+    };
+    words.format(key, &[("count", &n)])
 }
 
 /// Why a mode other than Act cannot run on an ACP agent: it brings its own write and exec tools,
@@ -470,34 +487,43 @@ mod tests {
 
     use super::*;
 
+    fn en() -> Strings {
+        crate::i18n::catalogs()
+            .expect("catalogs")
+            .strings_for::<&str>(&[])
+    }
+
     const NOON: i64 = 1_796_119_200_000;
 
     #[test]
     fn days_are_named_today_yesterday_then_by_date() {
-        assert_eq!(day_label(NOON - 3_600_000, NOON), "Today");
-        assert_eq!(day_label(NOON - DAY_MS, NOON), "Yesterday");
-        assert_eq!(day_label(NOON - 3 * DAY_MS, NOON), "28 Nov");
-        assert_eq!(day_label(NOON - 400 * DAY_MS, NOON), "27 Oct 2025");
+        let en = en();
+        assert_eq!(day_label(&en, NOON - 3_600_000, NOON), "Today");
+        assert_eq!(day_label(&en, NOON - DAY_MS, NOON), "Yesterday");
+        assert_eq!(day_label(&en, NOON - 3 * DAY_MS, NOON), "28 Nov");
+        assert_eq!(day_label(&en, NOON - 400 * DAY_MS, NOON), "27 Oct 2025");
     }
 
     #[test]
     fn ago_uses_the_coarsest_unit() {
-        assert_eq!(ago(NOON, NOON + 30_000), "just now");
-        assert_eq!(ago(NOON, NOON + 5 * 60_000), "5 min ago");
-        assert_eq!(ago(NOON, NOON + 3 * 3_600_000), "3 h ago");
-        assert_eq!(ago(NOON, NOON + 2 * DAY_MS), "2 d ago");
+        let en = en();
+        assert_eq!(ago(&en, NOON, NOON + 30_000), "just now");
+        assert_eq!(ago(&en, NOON, NOON + 5 * 60_000), "5 min ago");
+        assert_eq!(ago(&en, NOON, NOON + 3 * 3_600_000), "3 h ago");
+        assert_eq!(ago(&en, NOON, NOON + 2 * DAY_MS), "2 d ago");
     }
 
     #[test]
     fn a_result_is_summed_up_by_its_first_line() {
-        assert_eq!(result_summary(""), "No output");
-        assert_eq!(result_summary("HTTP 200"), "HTTP 200");
+        let en = en();
+        assert_eq!(result_summary(&en, ""), "No output");
+        assert_eq!(result_summary(&en, "HTTP 200"), "HTTP 200");
         assert_eq!(
-            result_summary("3 exchanges\nGET /a\nGET /b"),
+            result_summary(&en, "3 exchanges\nGET /a\nGET /b"),
             "3 exchanges (2 more lines)"
         );
         let long = "x".repeat(200);
-        assert!(result_summary(&long).chars().count() < 90);
+        assert!(result_summary(&en, &long).chars().count() < 90);
     }
 
     #[test]

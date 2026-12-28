@@ -338,11 +338,25 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             &format!("settings-row-session-{idx}"),
             &sess.name,
             cx.format(
-                "settings.sessions.tab_s_pane_s_on_2",
+                "settings.sessions.counts_on",
                 &[
-                    ("len", &(sess.tabs.len())),
-                    ("pane_count", &pane_count),
-                    ("host_label", &host_label),
+                    (
+                        "tabs",
+                        &cx.plural(
+                            "shell.palette.tab_count",
+                            sess.tabs.len() as f64,
+                            &[("count", &(sess.tabs.len()))],
+                        ),
+                    ),
+                    (
+                        "panes",
+                        &cx.plural(
+                            "settings.sessions.pane_count",
+                            pane_count as f64,
+                            &[("count", &pane_count)],
+                        ),
+                    ),
+                    ("host", &host_label),
                 ],
             ),
             actions_row,
@@ -454,7 +468,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                 label: cx.text("settings.sessions.clicking_another_sessions_tab"),
                 help: cx.text("settings.sessions.what_happens_when_activating_tab"),
             },
-            &CrossSessionClick::ALL.map(|c| (c, c.label())),
+            &CrossSessionClick::ALL.map(|c| (c, super::word(cx, c.label()))),
             p.cross_session_tab_click,
             |s: &mut App, _, v| s.scope.sessions.prefs.cross_session_tab_click = v,
         ),

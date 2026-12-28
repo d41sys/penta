@@ -263,7 +263,10 @@ fn attestation_exports_go_through_safe_mode() -> Result<(), Box<dyn std::error::
     let mut input: RetestAttestationInput =
         serde_json::from_str(&sample_attestation_input_json(true))?;
     input.scope_summary = format!("Set-Cookie: sid={secret}");
-    let checked = engine::safe_input(&serde_json::to_string(&input)?, "Invalid")?;
+    let checked = engine::safe_input(
+        &serde_json::to_string(&input)?,
+        "policy.err.attestation_json",
+    )?;
     let att = build_retest_attestation(&checked)?;
     for out in [
         render_retest_attestation_markdown(&att)?,

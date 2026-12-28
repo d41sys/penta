@@ -16,7 +16,7 @@ use policy::{
 };
 use serde::{Deserialize, Serialize};
 use weft::kit::Tone;
-use weft::{Act, Align, Builtin, Cx, El, col, row};
+use weft::{Act, Align, Builtin, Cx, El, Strings, col, row};
 
 use crate::App;
 use crate::host::Host;
@@ -90,11 +90,12 @@ pub struct Loaded {
     pub record_out_of_scope: bool,
 }
 
-fn compile_rules(rules: Vec<ScopeRuleSpec>) -> Result<Vec<ScopeRule>, String> {
+/// The rules compiled, or the number of the first that does not and why.
+fn compile_rules(rules: Vec<ScopeRuleSpec>) -> Result<Vec<ScopeRule>, (usize, String)> {
     rules
         .into_iter()
         .enumerate()
-        .map(|(i, spec)| ScopeRule::try_from(spec).map_err(|e| format!("Rule {}: {e}", i + 1)))
+        .map(|(i, spec)| ScopeRule::try_from(spec).map_err(|e| (i + 1, e.to_string())))
         .collect()
 }
 
@@ -173,7 +174,8 @@ impl Host {
             {
                 let mut guard = scope.lock().await;
                 let current = guard.rules().iter().map(|r| r.spec().clone()).collect();
-                let rules = compile_rules(edit(current))?;
+                let rules = compile_rules(edit(current))
+                    .map_err(|(rule, e)| format!("Rule {rule}: {e}"))?;
                 let candidate = rebuilt(&guard, hosts, rules);
                 save_desktop_scope(&store, &candidate)?;
                 *guard = candidate;
@@ -322,9 +324,25 @@ impl State {
     }
 
     /// "2 allowed, 3 denied" for the draft.
-    pub fn count_words(&self) -> String {
+    pub fn count_words(&self, words: &Strings) -> String {
         let h = self.hosts();
-        format!("{} allowed, {} denied", h.allow.len(), h.deny.len())
+        words.format(
+            "scope.count",
+            &[("allowed", &h.allow.len()), ("denied", &h.deny.len())],
+        )
+    }
+
+    /// The first draft rule whose typed port is not one, and what was typed.
+    fn bad_port(&self) -> Option<(usize, &str)> {
+        self.rule_ports
+            .iter()
+            .take(self.rules.len())
+            .enumerate()
+            .find_map(|(i, p)| {
+                let typed = p.trim();
+                (!typed.is_empty() && !matches!(typed.parse::<u16>(), Ok(n) if n > 0))
+                    .then_some((i + 1, typed))
+            })
     }
 
     /// Imported rules are waiting for confirmation.
@@ -420,10 +438,29 @@ pub fn save(app: &mut App) {
     if app.target_scope.saving {
         return;
     }
-    let rules = match app.target_scope.draft_rules() {
+    // A bad port is the one reason a draft cannot be read, and a rule that does not compile
+    // the one the save would refuse it for: both are said here, in the window's language.
+    let checked =
+        match app.target_scope.bad_port() {
+            Some((rule, typed)) => {
+                Err(app.format("scope.bad_port", &[("rule", &rule), ("port", &typed)]))
+            }
+            None => app.target_scope.draft_rules().and_then(|rules| {
+                match compile_rules(rules.clone()) {
+                    Ok(_) => Ok(rules),
+                    Err((rule, e)) => {
+                        Err(app.format("scope.bad_rule", &[("rule", &rule), ("error", &e)]))
+                    }
+                }
+            }),
+        };
+    let rules = match checked {
         Ok(rules) => rules,
         Err(e) => {
-            app.toast(Tone::Danger, format!("Scope not saved: {e}"));
+            app.toast(
+                Tone::Danger,
+                app.format("scope.not_saved", &[("error", &e)]),
+            );
             return;
         }
     };
@@ -439,12 +476,15 @@ pub fn save(app: &mut App) {
             app.target_scope.saving = false;
             match result {
                 Ok(()) => {
-                    app.toast(Tone::Success, "Scope saved.");
+                    app.toast(Tone::Success, app.text("scope.saved"));
                     // What was sent is now saved; edits typed meanwhile stay in the draft and
                     // keep the Save bar dirty.
                     app.target_scope.saved_as(sent);
                 }
-                Err(e) => app.toast(Tone::Danger, format!("Scope not saved: {e}")),
+                Err(e) => app.toast(
+                    Tone::Danger,
+                    app.format("scope.not_saved", &[("error", &e)]),
+                ),
             }
         },
     );
@@ -465,7 +505,10 @@ pub fn edit_rules(
                 app.toast(Tone::Success, notice);
                 on_lag(app);
             }
-            Err(e) => app.toast(Tone::Danger, format!("Scope not saved: {e}")),
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format("scope.not_saved", &[("error", &e)]),
+            ),
         },
     );
 }
@@ -490,7 +533,10 @@ pub fn on_file_choice(app: &mut App, _act: &mut Act, choice: &weft::FileChoice) 
         read_burp_scope(path.clone()),
         |app, _, result| match result {
             Ok(found) => app.target_scope.import = Some(found),
-            Err(e) => app.toast(Tone::Danger, format!("Burp scope not read: {e}")),
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format("scope.import.not_read", &[("error", &e)]),
+            ),
         },
     );
 }
@@ -501,6 +547,7 @@ fn add_imported(app: &mut App) {
         return;
     };
     let new: Vec<ScopeRuleSpec> = found.rules.iter().map(|r| r.spec().clone()).collect();
+    let notice = app.text("scope.import.added");
     edit_rules(
         app,
         move |mut rules| {
@@ -511,7 +558,7 @@ fn add_imported(app: &mut App) {
             }
             rules
         },
-        "Added the Burp scope rules.".to_string(),
+        notice,
     );
 }
 
@@ -521,11 +568,11 @@ fn import_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
         return Vec::new();
     };
     let intro = if found.rules.is_empty() {
-        "The file holds no rule Penta can add. Nothing changes."
+        cx.text("scope.import.nothing")
     } else {
-        "These rules are added to the workspace scope. Include rules widen what tools may reach."
+        cx.text("scope.import.intro")
     };
-    let mut dialog = ui::dialog("scope-import", "Import Burp scope")
+    let mut dialog = ui::dialog("scope-import", cx.text("scope.import.title"))
         .width(520.0)
         .scroll_fields()
         .field(ui::text::body(t, intro).w_full());
@@ -552,9 +599,9 @@ fn import_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
         );
     }
     let dialog = match found.rules.len() {
-        0 => dialog.close_only("Close"),
+        0 => dialog.close_only(cx.text("ui.close")),
         n => dialog.primary(
-            format!("Add {}", ui::count_label(n, "rule", "rules")),
+            cx.plural("scope.import.add", n as f64, &[("count", &n)]),
             |s: &mut App, _| add_imported(s),
         ),
     };
@@ -579,7 +626,10 @@ pub fn set_record(app: &mut App, record: bool) {
         move |app, _, result| {
             if let Err(e) = result {
                 app.target_scope.record = before;
-                app.toast(Tone::Danger, format!("Capture setting not saved: {e}"));
+                app.toast(
+                    Tone::Danger,
+                    app.format("scope.capture_not_saved", &[("error", &e)]),
+                );
             }
         },
     );
@@ -632,9 +682,15 @@ fn match_all() -> Option<ScopeRule> {
 
 /// Whether `url` is in scope under `hosts` and `rules`, as automated tools judge it, and the
 /// host or rule that decided. Each candidate is probed alone so the answer names it.
-pub fn verdict(hosts: &Hosts, rules: &[ScopeRuleSpec], url: &str) -> Result<Verdict, String> {
-    let compiled = compile_rules(rules.to_vec())?;
-    let all = match_all().ok_or("The tester could not build its probe rule.")?;
+pub fn verdict(
+    words: &Strings,
+    hosts: &Hosts,
+    rules: &[ScopeRuleSpec],
+    url: &str,
+) -> Result<Verdict, String> {
+    let compiled = compile_rules(rules.to_vec())
+        .map_err(|(rule, e)| words.format("scope.bad_rule", &[("rule", &rule), ("error", &e)]))?;
+    let all = match_all().ok_or_else(|| words.get("scope.test.no_probe").to_string())?;
     let open = |deny: Vec<String>, extra: Vec<ScopeRule>| {
         let mut rs = vec![all.clone()];
         rs.extend(extra);
@@ -642,11 +698,14 @@ pub fn verdict(hosts: &Hosts, rules: &[ScopeRuleSpec], url: &str) -> Result<Verd
     };
     let found = |in_scope: bool, reason: String| Ok(Verdict { in_scope, reason });
     if !open(Vec::new(), Vec::new()).url_in_scope(url) {
-        return found(false, "Not a full http, https, ws or wss URL.".to_string());
+        return found(false, words.get("scope.test.not_url").to_string());
     }
+    let by_rule = |key: &str, i: usize, spec: &ScopeRuleSpec| {
+        words.format(key, &[("rule", &(i + 1)), ("pattern", &rule_pattern(spec))])
+    };
     for d in &hosts.deny {
         if !open(vec![d.clone()], Vec::new()).url_in_scope(url) {
-            return found(false, format!("Denied host {d}."));
+            return found(false, words.format("scope.test.denied", &[("host", d)]));
         }
     }
     for (i, rule) in compiled.iter().enumerate() {
@@ -654,15 +713,12 @@ pub fn verdict(hosts: &Hosts, rules: &[ScopeRuleSpec], url: &str) -> Result<Verd
             && rule.spec().kind == ScopeRuleKind::Exclude
             && !open(Vec::new(), vec![rule.clone()]).url_in_scope(url)
         {
-            return found(
-                false,
-                format!("Excluded by rule {}: {}.", i + 1, rule_pattern(rule.spec())),
-            );
+            return found(false, by_rule("scope.test.excluded", i, rule.spec()));
         }
     }
     for a in &hosts.allow {
         if ScopePolicy::new(vec![a.clone()], Vec::new(), false).url_in_scope(url) {
-            return found(true, format!("Allowed host {a}."));
+            return found(true, words.format("scope.test.allowed", &[("host", a)]));
         }
     }
     for (i, rule) in compiled.iter().enumerate() {
@@ -672,25 +728,19 @@ pub fn verdict(hosts: &Hosts, rules: &[ScopeRuleSpec], url: &str) -> Result<Verd
                 .with_rules(vec![rule.clone()])
                 .url_in_scope(url)
         {
-            return found(
-                true,
-                format!("Included by rule {}: {}.", i + 1, rule_pattern(rule.spec())),
-            );
+            return found(true, by_rule("scope.test.included", i, rule.spec()));
         }
     }
     let unscoped = hosts.allow.is_empty()
         && !rules
             .iter()
             .any(|r| r.enabled && r.kind == ScopeRuleKind::Include);
-    found(
-        false,
-        if unscoped {
-            "No allowed host or include rule yet: automated tools treat every URL as out of scope."
-                .to_string()
-        } else {
-            "No allowed host or include rule matches it.".to_string()
-        },
-    )
+    let key = if unscoped {
+        "scope.test.unscoped"
+    } else {
+        "scope.test.no_match"
+    };
+    found(false, words.get(key).to_string())
 }
 
 // ---- Controls shared with Settings -------------------------------------------------------
@@ -700,18 +750,14 @@ pub fn hosts_field(app: &App, cx: &Cx, key: &str, deny: bool) -> El<App> {
     let s = &app.target_scope;
     let (label, value, placeholder) = if deny {
         (
-            "Denied hosts",
+            DENY_LABEL,
             &s.deny_text,
             "prod.example.com, billing.target.local",
         )
     } else {
-        (
-            "Allowed hosts",
-            &s.allow_text,
-            "127.0.0.1:3000, *.target.local",
-        )
+        (ALLOW_LABEL, &s.allow_text, "127.0.0.1:3000, *.target.local")
     };
-    ui::field(cx, key, label, value.clone())
+    ui::field(cx, key, cx.text(label), value.clone())
         .placeholder(placeholder)
         .on_change(move |s: &mut App, _, v| {
             if deny {
@@ -727,7 +773,7 @@ pub fn hosts_field(app: &App, cx: &Cx, key: &str, deny: bool) -> El<App> {
 
 /// The allow-loopback switch, keyed `key`.
 pub fn loopback_switch(app: &App, cx: &Cx, key: &str) -> El<App> {
-    ui::switch(key, "Allow loopback target")
+    ui::switch(key, cx.text(LOOPBACK_LABEL))
         .hide_label()
         .on(app.target_scope.loopback)
         .on_change(|s: &mut App, _, on| s.target_scope.loopback = on)
@@ -737,7 +783,7 @@ pub fn loopback_switch(app: &App, cx: &Cx, key: &str) -> El<App> {
 /// The record-out-of-scope switch, keyed `key`; it saves as it flips.
 pub fn record_switch(app: &App, cx: &Cx, key: &str) -> El<App> {
     let record = app.target_scope.record;
-    ui::switch(key, "Record out-of-scope traffic")
+    ui::switch(key, cx.text(RECORD_LABEL))
         .hide_label()
         .on(record == Some(true))
         .disabled(record.is_none())
@@ -745,34 +791,33 @@ pub fn record_switch(app: &App, cx: &Cx, key: &str) -> El<App> {
         .build(cx)
 }
 
-pub const ALLOW_HELP: &str =
-    "Comma-separated hosts, ports, or wildcards authorized for active testing.";
-pub const DENY_HELP: &str = "Never contacted, even from your browser. Overrides allowlist rules.";
-pub const LOOPBACK_HELP: &str =
-    "Permit automated tools to reach 127.0.0.1 for local targets and the Practice Lab.";
-pub const RECORD_HELP: &str = "Off: once scope is set, the proxy passes out-of-scope traffic through without recording it. On: History records everything; scope still decides what automated tools may touch.";
-pub const RULES_HELP: &str = "Include and exclude rules by protocol, host, port and path.";
-pub const ALLOW_LABEL: &str = "Allowed hosts";
-pub const DENY_LABEL: &str = "Denied hosts";
-pub const LOOPBACK_LABEL: &str = "Allow loopback target";
-pub const RECORD_LABEL: &str = "Record out-of-scope traffic";
-pub const LOCK_LABEL: &str = "Passive-only lock";
-pub const RULES_LABEL: &str = "Advanced rules";
-pub const LOCK_HELP: &str = "penta.yaml locks this workspace to passive actions. Saving here keeps the lock. The lock checks the commands as written, not the files they run.";
+/// The catalog keys of the rows Settings › Target scope shows too.
+pub const ALLOW_HELP: &str = "scope.allow.help";
+pub const DENY_HELP: &str = "scope.deny.help";
+pub const LOOPBACK_HELP: &str = "scope.loopback.help";
+pub const RECORD_HELP: &str = "scope.record.help";
+pub const RULES_HELP: &str = "scope.rules.help";
+pub const ALLOW_LABEL: &str = "scope.allow.label";
+pub const DENY_LABEL: &str = "scope.deny.label";
+pub const LOOPBACK_LABEL: &str = "scope.loopback.label";
+pub const RECORD_LABEL: &str = "scope.record.label";
+pub const LOCK_LABEL: &str = "scope.lock.label";
+pub const RULES_LABEL: &str = "scope.rules.label";
+pub const LOCK_HELP: &str = "scope.lock.help";
 
 // ---- The pane ----------------------------------------------------------------------------
 
 /// The island header's actions (`panes::header_actions`): read the scope again.
 pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
     vec![
-        ui::chrome_button("scope-reload", "Read scope again", Builtin::Refresh)
+        ui::chrome_button("scope-reload", cx.text("scope.reload"), Builtin::Refresh)
             .disabled(app.target_scope.loading || app.target_scope.dirty())
             .on_press(|app: &mut App, _| revert(app))
             .build(cx)
             .tooltip(if app.target_scope.dirty() {
-                "Revert or save your edits first"
+                cx.text("scope.edits_first")
             } else {
-                "Read scope again"
+                cx.text("scope.reload")
             }),
     ]
 }
@@ -780,23 +825,33 @@ pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
 fn tester_section(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let s = &app.target_scope;
-    let field = ui::field(cx, "scope-test-url", "URL to test", s.test_url.clone())
-        .placeholder("https://shop.example/api/cart")
-        .leading_icon(Builtin::Search)
-        .clearable(true)
-        .on_change(|s: &mut App, _, v| s.target_scope.test_url = v)
-        .build(cx)
-        .w_full();
+    let field = ui::field(
+        cx,
+        "scope-test-url",
+        cx.text("scope.test.url"),
+        s.test_url.clone(),
+    )
+    .placeholder("https://shop.example/api/cart")
+    .leading_icon(Builtin::Search)
+    .clearable(true)
+    .on_change(|s: &mut App, _, v| s.target_scope.test_url = v)
+    .build(cx)
+    .w_full();
     let url = s.test_url.trim();
     let result = if url.is_empty() {
-        ui::text::body(t, "Type a URL to see whether the scope below covers it.")
+        ui::text::body(t, cx.text("scope.test.hint"))
             .color(t.colors.text_muted)
             .key("scope-test-hint")
     } else {
-        match s
-            .draft_rules()
-            .and_then(|rules| verdict(&s.hosts(), &rules, url))
-        {
+        let checked = match s.bad_port() {
+            Some((rule, typed)) => {
+                Err(cx.format("scope.bad_port", &[("rule", &rule), ("port", &typed)]))
+            }
+            None => s
+                .draft_rules()
+                .and_then(|rules| verdict(cx.strings(), &s.hosts(), &rules, url)),
+        };
+        match checked {
             Ok(v) => row()
                 .key("scope-test-result")
                 .w_full()
@@ -806,9 +861,9 @@ fn tester_section(app: &App, cx: &Cx) -> El<App> {
                     ui::tag(
                         cx,
                         if v.in_scope {
-                            "In scope"
+                            cx.text("scope.test.in_scope")
                         } else {
-                            "Out of scope"
+                            cx.text("scope.test.out_of_scope")
                         },
                         if v.in_scope {
                             Tone::Success
@@ -825,7 +880,7 @@ fn tester_section(app: &App, cx: &Cx) -> El<App> {
                         .grow(1.0)
                         .min_w(0.0),
                 ),
-            Err(e) => ui::text::body(t, format!("Fix the rules first. {e}"))
+            Err(e) => ui::text::body(t, cx.format("scope.test.fix_rules", &[("error", &e)]))
                 .color(t.colors.danger)
                 .key("scope-test-error")
                 .max_lines(4),
@@ -834,8 +889,8 @@ fn tester_section(app: &App, cx: &Cx) -> El<App> {
     form::section(
         cx,
         "scope-test",
-        "Test a URL",
-        Some("Checked against the scope on this page, saved or not."),
+        cx.text("scope.test.title"),
+        Some(cx.text("scope.test.about")),
         [col()
             .w_full()
             .pad_xy(0.0, Tokens::of(t).block)
@@ -855,26 +910,26 @@ fn hosts_group(app: &App, cx: &Cx, size: Size) -> El<App> {
             cx,
             "scope-lock",
             size,
-            LOCK_LABEL,
-            LOCK_HELP,
-            ui::tag(cx, "Locked", Tone::Warning),
+            cx.text(LOCK_LABEL),
+            cx.text(LOCK_HELP),
+            ui::tag(cx, cx.text("scope.lock.tag"), Tone::Warning),
         ));
     }
     rows.push(form::stacked(
         cx,
         "scope-row-allow",
-        ALLOW_LABEL,
-        ALLOW_HELP,
+        cx.text(ALLOW_LABEL),
+        cx.text(ALLOW_HELP),
         hosts_field(app, cx, "scope-allow", false),
     ));
     rows.push(form::stacked(
         cx,
         "scope-row-deny",
-        DENY_LABEL,
-        DENY_HELP,
+        cx.text(DENY_LABEL),
+        cx.text(DENY_HELP),
         hosts_field(app, cx, "scope-deny", true),
     ));
-    form::section(cx, "scope-hosts", "Hosts", None, rows)
+    form::section(cx, "scope-hosts", cx.text("scope.hosts"), None, rows)
 }
 
 /// The Requests group: how loopback targets and out-of-scope traffic are treated.
@@ -882,39 +937,41 @@ fn requests_group(app: &App, cx: &Cx) -> El<App> {
     form::section(
         cx,
         "scope-requests",
-        "Requests",
+        cx.text("scope.requests"),
         None,
         [
             form::inline(
                 cx,
                 "scope-row-loopback",
-                LOOPBACK_LABEL,
-                LOOPBACK_HELP,
+                cx.text(LOOPBACK_LABEL),
+                cx.text(LOOPBACK_HELP),
                 loopback_switch(app, cx, "scope-loopback"),
             ),
             form::inline(
                 cx,
                 "scope-row-record",
-                RECORD_LABEL,
-                RECORD_HELP,
+                cx.text(RECORD_LABEL),
+                cx.text(RECORD_HELP),
                 record_switch(app, cx, "scope-record"),
             ),
         ],
     )
 }
 
-const RULE_COLS: [grid::Col<'static>; 6] = [
-    grid::Col::text("Rule", 88.0),
-    grid::Col::text("Protocol", 88.0).drops(2),
-    grid::Col::fill("Host", 160.0),
-    grid::Col::num("Port", 64.0).drops(3),
-    grid::Col::text("Path", 160.0).drops(1),
-    grid::Col::text("State", 80.0),
-];
+fn rule_cols<'c>(cx: &'c Cx) -> [grid::Col<'c>; 6] {
+    [
+        grid::Col::text(cx.text("scope.rule.one"), 88.0),
+        grid::Col::text(cx.text("scope.rule.protocol"), 88.0).drops(2),
+        grid::Col::fill(cx.text("ui.host"), 160.0),
+        grid::Col::num(cx.text("ui.port"), 64.0).drops(3),
+        grid::Col::text(cx.text("ui.path"), 160.0).drops(1),
+        grid::Col::text(cx.text("ui.state"), 80.0),
+    ]
+}
 
-fn protocol_label(p: ScopeProtocol) -> &'static str {
+fn protocol_label<'c>(cx: &'c Cx, p: ScopeProtocol) -> &'c str {
     match p {
-        ScopeProtocol::Any => "Any",
+        ScopeProtocol::Any => cx.text("ui.any"),
         ScopeProtocol::Http => "HTTP",
         ScopeProtocol::Https => "HTTPS",
     }
@@ -928,7 +985,8 @@ fn rules_table(app: &App, cx: &Cx, width: f32) -> El<App> {
         inset: 0.0,
         ..grid::Ink::of(t)
     };
-    let table = grid::Table::new(&ink, &RULE_COLS).fit(width);
+    let cols = rule_cols(cx);
+    let table = grid::Table::new(&ink, &cols).fit(width);
     let lines = s
         .rules
         .iter()
@@ -936,7 +994,7 @@ fn rules_table(app: &App, cx: &Cx, width: f32) -> El<App> {
         .map(|(i, rule)| {
             let ink_of = |on: bool| if on { ink.body } else { ink.muted };
             let host = if rule.host.trim().is_empty() {
-                "No host yet".to_string()
+                cx.text("scope.rule.no_host").to_string()
             } else if rule.host_regex {
                 format!("/{}/", rule.host)
             } else {
@@ -947,9 +1005,9 @@ fn rules_table(app: &App, cx: &Cx, width: f32) -> El<App> {
                 .get(i)
                 .map(|p| p.trim().to_string())
                 .filter(|p| !p.is_empty())
-                .unwrap_or_else(|| "Any".to_string());
+                .unwrap_or_else(|| cx.text("ui.any").to_string());
             let path = if rule.path.is_empty() {
-                "Any path".to_string()
+                cx.text("scope.rule.any_path").to_string()
             } else {
                 rule.path.clone()
             };
@@ -959,21 +1017,29 @@ fn rules_table(app: &App, cx: &Cx, width: f32) -> El<App> {
                     grid::words(
                         &ink,
                         match rule.kind {
-                            ScopeRuleKind::Include => "Include",
-                            ScopeRuleKind::Exclude => "Exclude",
+                            ScopeRuleKind::Include => cx.text("scope.rule.include"),
+                            ScopeRuleKind::Exclude => cx.text("scope.rule.exclude"),
                         },
                         match rule.kind {
                             ScopeRuleKind::Include => t.colors.success,
                             ScopeRuleKind::Exclude => t.colors.danger,
                         },
                     ),
-                    grid::words(&ink, protocol_label(rule.protocol), ink_of(rule.enabled)),
+                    grid::words(
+                        &ink,
+                        protocol_label(cx, rule.protocol),
+                        ink_of(rule.enabled),
+                    ),
                     grid::mono(&ink, host, ink_of(rule.enabled)),
                     grid::figure(&ink, port),
                     grid::mono(&ink, path, ink_of(rule.enabled)),
                     grid::words(
                         &ink,
-                        if rule.enabled { "Enabled" } else { "Disabled" },
+                        if rule.enabled {
+                            cx.text("ui.enabled")
+                        } else {
+                            cx.text("ui.disabled")
+                        },
                         ink_of(rule.enabled),
                     ),
                 ],
@@ -994,36 +1060,44 @@ fn rule_panel(app: &App, cx: &Cx, at: usize) -> Option<El<App>> {
     let s = &app.target_scope;
     let rule = s.rules.get(at)?;
     let form = Form::of(cx, PANEL_W);
-    let kind = ui::segmented("scope-rule-kind", "Rule kind", ["Include", "Exclude"])
-        .selected(Some(usize::from(rule.kind == ScopeRuleKind::Exclude)))
-        .on_select(|app: &mut App, _, i| {
-            edit_rule(app, |r| {
-                r.kind = if i == 1 {
-                    ScopeRuleKind::Exclude
-                } else {
-                    ScopeRuleKind::Include
-                };
-            });
-        })
-        .build(cx);
-    let protocol = ui::segmented("scope-rule-protocol", "Protocol", ["Any", "HTTP", "HTTPS"])
-        .selected(Some(match rule.protocol {
-            ScopeProtocol::Any => 0,
-            ScopeProtocol::Http => 1,
-            ScopeProtocol::Https => 2,
-        }))
-        .on_select(|app: &mut App, _, i| {
-            edit_rule(app, |r| {
-                r.protocol = match i {
-                    1 => ScopeProtocol::Http,
-                    2 => ScopeProtocol::Https,
-                    _ => ScopeProtocol::Any,
-                };
-            });
-        })
-        .build(cx);
-    let host = ui::field(cx, "scope-rule-host", "Host", rule.host.clone())
-        .placeholder("shop.example or *.shop.example")
+    let kind = ui::segmented(
+        "scope-rule-kind",
+        cx.text("scope.rule.kind"),
+        [cx.text("scope.rule.include"), cx.text("scope.rule.exclude")],
+    )
+    .selected(Some(usize::from(rule.kind == ScopeRuleKind::Exclude)))
+    .on_select(|app: &mut App, _, i| {
+        edit_rule(app, |r| {
+            r.kind = if i == 1 {
+                ScopeRuleKind::Exclude
+            } else {
+                ScopeRuleKind::Include
+            };
+        });
+    })
+    .build(cx);
+    let protocol = ui::segmented(
+        "scope-rule-protocol",
+        cx.text("scope.rule.protocol"),
+        [cx.text("ui.any"), "HTTP", "HTTPS"],
+    )
+    .selected(Some(match rule.protocol {
+        ScopeProtocol::Any => 0,
+        ScopeProtocol::Http => 1,
+        ScopeProtocol::Https => 2,
+    }))
+    .on_select(|app: &mut App, _, i| {
+        edit_rule(app, |r| {
+            r.protocol = match i {
+                1 => ScopeProtocol::Http,
+                2 => ScopeProtocol::Https,
+                _ => ScopeProtocol::Any,
+            };
+        });
+    })
+    .build(cx);
+    let host = ui::field(cx, "scope-rule-host", cx.text("ui.host"), rule.host.clone())
+        .placeholder(cx.text("scope.rule.host_hint"))
         .on_change(|app: &mut App, _, v| edit_rule(app, |r| r.host = v))
         .build(cx)
         .w_full();
@@ -1031,7 +1105,7 @@ fn rule_panel(app: &App, cx: &Cx, at: usize) -> Option<El<App>> {
     let regex = check(
         cx,
         "scope-rule-regex",
-        "Host is a regex",
+        cx.text("scope.rule.host_regex"),
         regex,
         move |app| {
             edit_rule(app, |r| r.host_regex = !regex);
@@ -1040,10 +1114,10 @@ fn rule_panel(app: &App, cx: &Cx, at: usize) -> Option<El<App>> {
     let port = ui::field(
         cx,
         "scope-rule-port",
-        "Port",
+        cx.text("ui.port"),
         s.rule_ports.get(at).cloned().unwrap_or_default(),
     )
-    .placeholder("Any")
+    .placeholder(cx.text("ui.any"))
     .on_change(move |app: &mut App, _, v| {
         if let Some(p) = app.target_scope.rule_ports.get_mut(at) {
             *p = v;
@@ -1051,45 +1125,91 @@ fn rule_panel(app: &App, cx: &Cx, at: usize) -> Option<El<App>> {
     })
     .build(cx)
     .w(PORT_W);
-    let path = ui::field(cx, "scope-rule-path", "Path regex", rule.path.clone())
-        .placeholder("^/api/")
-        .on_change(|app: &mut App, _, v| edit_rule(app, |r| r.path = v))
-        .build(cx)
-        .w_full();
+    let path = ui::field(
+        cx,
+        "scope-rule-path",
+        cx.text("scope.rule.path_regex"),
+        rule.path.clone(),
+    )
+    .placeholder("^/api/")
+    .on_change(|app: &mut App, _, v| edit_rule(app, |r| r.path = v))
+    .build(cx)
+    .w_full();
     let enabled = rule.enabled;
-    let enabled = check(cx, "scope-rule-enabled", "Enabled", enabled, move |app| {
-        edit_rule(app, |r| r.enabled = !enabled);
-    });
+    let enabled = check(
+        cx,
+        "scope-rule-enabled",
+        cx.text("ui.enabled"),
+        enabled,
+        move |app| {
+            edit_rule(app, |r| r.enabled = !enabled);
+        },
+    );
     let body = col()
         .key("scope-rule-form")
         .w_full()
         .gap(tk.block)
-        .child(line(cx, form, "scope-rule-kind-line", "Kind", kind))
+        .child(line(
+            cx,
+            form,
+            "scope-rule-kind-line",
+            cx.text("ui.kind"),
+            kind,
+        ))
         .child(line(
             cx,
             form,
             "scope-rule-protocol-line",
-            "Protocol",
+            cx.text("scope.rule.protocol"),
             protocol,
         ))
-        .child(line(cx, form, "scope-rule-host-line", "Host", host))
+        .child(line(
+            cx,
+            form,
+            "scope-rule-host-line",
+            cx.text("ui.host"),
+            host,
+        ))
         .child(line(cx, form, "scope-rule-regex-line", "", regex))
-        .child(line(cx, form, "scope-rule-port-line", "Port", port))
-        .child(line(cx, form, "scope-rule-path-line", "Path regex", path))
-        .child(line(cx, form, "scope-rule-enabled-line", "State", enabled));
+        .child(line(
+            cx,
+            form,
+            "scope-rule-port-line",
+            cx.text("ui.port"),
+            port,
+        ))
+        .child(line(
+            cx,
+            form,
+            "scope-rule-path-line",
+            cx.text("scope.rule.path_regex"),
+            path,
+        ))
+        .child(line(
+            cx,
+            form,
+            "scope-rule-enabled-line",
+            cx.text("ui.state"),
+            enabled,
+        ));
     Some(
         ui::popover_panel(
             "scope-rule",
             &format!("scope-rule-{at}"),
-            &format!("Rule {}", at + 1),
+            &cx.format("scope.rule.numbered", &[("number", &(at + 1))]),
         )
         .width(PANEL_W)
         .child(body)
         .foot(
-            ui::button(cx, "scope-rule-delete", "Delete rule", Kind::Ghost)
-                .icon(Builtin::Trash)
-                .on_press(move |app: &mut App, _| delete_rule(app, at))
-                .build(cx),
+            ui::button(
+                cx,
+                "scope-rule-delete",
+                cx.text("scope.rule.delete"),
+                Kind::Ghost,
+            )
+            .icon(Builtin::Trash)
+            .on_press(move |app: &mut App, _| delete_rule(app, at))
+            .build(cx),
         )
         .on_close(|app: &mut App, _| app.target_scope.editing = None)
         .build(cx),
@@ -1102,24 +1222,30 @@ fn rules_group(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let s = &app.target_scope;
-    let add = ui::button(cx, "scope-rule-add", "Add rule", Kind::Quiet)
+    let add = ui::button(cx, "scope-rule-add", cx.text("scope.rule.add"), Kind::Quiet)
         .icon(Builtin::Plus)
         .on_press(add_rule)
         .build(cx);
-    let import = ui::button(cx, "scope-burp-import", "Import Burp scope…", Kind::Quiet)
-        .disabled(app.host.is_none() || s.dirty())
-        .on_press(|_: &mut App, act: &mut Act| {
-            act.open_panel(
-                BURP_SCOPE_TAG,
-                weft::OpenOptions::new().title("Import Burp scope (options JSON)"),
-            );
-        })
-        .build(cx)
-        .tooltip(if s.dirty() {
-            "Revert or save your edits first"
-        } else {
-            "Rules from a Burp project or user options file"
-        });
+    let panel_title = cx.text("scope.import.panel_title").to_string();
+    let import = ui::button(
+        cx,
+        "scope-burp-import",
+        cx.text("scope.import.button"),
+        Kind::Quiet,
+    )
+    .disabled(app.host.is_none() || s.dirty())
+    .on_press(move |_: &mut App, act: &mut Act| {
+        act.open_panel(
+            BURP_SCOPE_TAG,
+            weft::OpenOptions::new().title(panel_title.as_str()),
+        );
+    })
+    .build(cx)
+    .tooltip(if s.dirty() {
+        cx.text("scope.edits_first")
+    } else {
+        cx.text("scope.import.about")
+    });
     let control = if s.rules.is_empty() {
         row()
             .key("scope-rules-empty")
@@ -1127,13 +1253,10 @@ fn rules_group(app: &App, cx: &Cx, width: f32) -> El<App> {
             .gap(tk.inset)
             .align(Align::Center)
             .child(
-                ui::text::body(
-                    t,
-                    "No rules yet. The allowed hosts above decide what is in scope.",
-                )
-                .color(t.colors.text_muted)
-                .grow(1.0)
-                .min_w(0.0),
+                ui::text::body(t, cx.text("scope.rules.none"))
+                    .color(t.colors.text_muted)
+                    .grow(1.0)
+                    .min_w(0.0),
             )
             .child(add)
             .child(import)
@@ -1154,18 +1277,16 @@ fn rules_group(app: &App, cx: &Cx, width: f32) -> El<App> {
     form::section_notes(
         cx,
         "scope-rules",
-        "Rules",
+        cx.text("scope.rules.title"),
         None,
         [form::stacked(
             cx,
             "scope-row-rules",
-            RULES_LABEL,
-            RULES_HELP,
+            cx.text(RULES_LABEL),
+            cx.text(RULES_HELP),
             control,
         )],
-        [
-            "An exclude wins over every include and allowed host. Path is a regex matched from the start of the path.",
-        ],
+        [cx.text("scope.rules.note")],
     )
 }
 
@@ -1177,9 +1298,9 @@ fn footer(app: &App, cx: &Cx) -> El<App> {
     let dirty = s.dirty();
     let saving = s.saving;
     let status = if dirty {
-        ui::tag(cx, "Unsaved changes", Tone::Warning).key("scope-dirty")
+        ui::tag(cx, cx.text("scope.unsaved"), Tone::Warning).key("scope-dirty")
     } else {
-        ui::text::label(t, s.count_words())
+        ui::text::label(t, s.count_words(cx.strings()))
             .color(t.colors.text_muted)
             .key("scope-count")
     };
@@ -1193,14 +1314,22 @@ fn footer(app: &App, cx: &Cx) -> El<App> {
         .child(weft::el().grow(1.0))
         .child(
             ui::button_row("scope-actions")
-                .button("scope-revert", "Revert", Kind::Ghost, move |b| {
-                    b.disabled(!dirty).on_press(|s: &mut App, _| revert(s))
-                })
-                .button("scope-save", "Save scope", Kind::Primary, move |b| {
-                    b.disabled(!dirty)
-                        .loading(saving)
-                        .on_press(|s: &mut App, _| save(s))
-                })
+                .button(
+                    "scope-revert",
+                    cx.text("ui.revert"),
+                    Kind::Ghost,
+                    move |b| b.disabled(!dirty).on_press(|s: &mut App, _| revert(s)),
+                )
+                .button(
+                    "scope-save",
+                    cx.text("scope.save"),
+                    Kind::Primary,
+                    move |b| {
+                        b.disabled(!dirty)
+                            .loading(saving)
+                            .on_press(|s: &mut App, _| save(s))
+                    },
+                )
                 .build(cx),
         )
 }
@@ -1217,13 +1346,13 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
             .w_full()
             .h_full()
             .child(if app.host.is_some() {
-                ui::loading_state(cx, "scope-loading", "Reading the scope…")
+                ui::loading_state(cx, "scope-loading", cx.text("scope.loading"))
             } else {
                 ui::empty_state(
                     cx,
                     "scope-no-workspace",
-                    "No workspace is open",
-                    Some("Open a workspace to set its scope."),
+                    cx.text("ui.no_workspace"),
+                    Some(cx.text("scope.open_workspace")),
                     None,
                 )
             });
@@ -1271,6 +1400,10 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
 mod tests {
     use super::*;
 
+    fn english() -> Strings {
+        crate::i18n::catalogs().unwrap().strings_for(&["en"])
+    }
+
     fn rule(kind: ScopeRuleKind, host: &str, path: &str) -> ScopeRuleSpec {
         ScopeRuleSpec {
             kind,
@@ -1317,7 +1450,8 @@ mod tests {
             rule(ScopeRuleKind::Include, "*.lab.example", ""),
         ];
         let h = hosts(&["shop.example"], &["ads.example"]);
-        let v = |url: &str| verdict(&h, &rules, url).unwrap();
+        let words = english();
+        let v = |url: &str| verdict(&words, &h, &rules, url).unwrap();
 
         let allowed = v("https://shop.example/cart");
         assert!(allowed.in_scope);
@@ -1351,7 +1485,8 @@ mod tests {
 
     #[test]
     fn the_tester_reports_an_empty_scope_and_bad_rules() {
-        let none = verdict(&hosts(&[], &[]), &[], "https://shop.example/").unwrap();
+        let words = english();
+        let none = verdict(&words, &hosts(&[], &[]), &[], "https://shop.example/").unwrap();
         assert!(!none.in_scope);
         assert!(
             none.reason
@@ -1361,6 +1496,7 @@ mod tests {
         let mut off = rule(ScopeRuleKind::Exclude, "shop.example", "");
         off.enabled = false;
         let v = verdict(
+            &words,
             &hosts(&["shop.example"], &[]),
             &[off],
             "https://shop.example/",
@@ -1370,7 +1506,7 @@ mod tests {
         let bad = rule(ScopeRuleKind::Include, "(", "");
         let mut bad = bad;
         bad.host_regex = true;
-        let err = verdict(&hosts(&[], &[]), &[bad], "https://shop.example/").unwrap_err();
+        let err = verdict(&words, &hosts(&[], &[]), &[bad], "https://shop.example/").unwrap_err();
         assert!(err.starts_with("Rule 1: invalid host regex"), "{err}");
     }
 
@@ -1440,6 +1576,6 @@ mod tests {
         assert!(!s.dirty(), "typed hosts compare as they save");
         s.loopback = true;
         assert!(s.dirty());
-        assert_eq!(s.count_words(), "1 allowed, 0 denied");
+        assert_eq!(s.count_words(&english()), "1 allowed, 0 denied");
     }
 }

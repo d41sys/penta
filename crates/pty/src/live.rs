@@ -813,6 +813,9 @@ async fn eval_and_continuation_lines_are_refused_by_the_default_gate() -> TestRe
             t.send(b"echo 'unterminated\r")?;
             t.until("the continuation prompt", |t| t.screen.ends_with("> "))
                 .await?;
+            // macOS's bash 3.2 hangs, without Penta too, when Ctrl-C comes within a fraction
+            // of a millisecond of this prompt; nobody types that fast.
+            tokio::time::sleep(Duration::from_millis(300)).await;
             t.send(b"\x03")?;
             t.until("the prompt", |t| t.prompts() > seen).await?;
             1
@@ -1038,6 +1041,33 @@ async fn a_line_that_skips_the_gate_is_reported_and_stops_the_checked_claim() ->
             t.io().checking(),
             Checking::Unchecked(Unchecked::HookBypassed)
         );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_global_stop_names_the_command_it_ended_while_another_hook_is_slow() -> TestResult {
+    for shell in shells() {
+        let slow = policy::stop::on_stop(|| {
+            std::thread::sleep(Duration::from_millis(1500));
+            Vec::new()
+        });
+        let mut t = Term::start(Start::new("global-stop", shell)).await?;
+        t.next_prompt().await?;
+        // Dies of the interrupt itself, long before the slow hook is done.
+        t.send(b"sleep 600\r")?;
+        t.until("the job", |t| {
+            t.io().foreground_process().as_deref() == Some("sleep")
+        })
+        .await?;
+        let report = policy::stop::stop_all(Duration::from_secs(10)).await;
+        assert_eq!(
+            report.stopped.get(&policy::stop::WorkKind::Terminal),
+            Some(&1),
+            "{shell}: {report:?}"
+        );
+        assert!(report.running.is_empty(), "{shell}: {report:?}");
+        drop(slow);
     }
     Ok(())
 }

@@ -4,9 +4,13 @@
 //! excluded, or one whose name says it holds secrets, is never sent. What the model suggests
 //! is text until the reviewer adds a suggestion as a finding; it never sets a triage.
 
+use domain::SentRefs;
 use std::sync::Arc;
 
-use ::agent::{AgentMessage, LlmPool, LlmPoolEntry, estimate_request_tokens, request_body};
+use ::agent::{
+    AgentMessage, LlmBackend, LlmPool, LlmPoolEntry, ModelGate, estimate_request_tokens,
+    request_body,
+};
 use domain::review::{Engine, Level, ReviewFinding, fingerprint_for};
 use protect::{AgentVaultBroker, SecretScanner};
 use serde::Deserialize;
@@ -80,12 +84,12 @@ pub(super) fn build_messages(
     vault: &AgentVaultBroker,
 ) -> Result<Vec<AgentMessage>, String> {
     if from == 0 || to < from {
-        return Err("Select the lines to send first.".to_string());
+        return Err(crate::i18n::text("code.agent.select_first"));
     }
     if to - from + 1 > MAX_LINES {
-        return Err(format!(
-            "The selection has {} lines; at most {MAX_LINES} are sent in one request.",
-            to - from + 1
+        return Err(crate::i18n::format(
+            "code.agent.too_many_lines",
+            &[("count", &(to - from + 1)), ("max", &MAX_LINES)],
         ));
     }
     let mut code = String::new();
@@ -93,10 +97,9 @@ pub(super) fn build_messages(
         code.push_str(&format!("{n}| {}\n", doc.line(n)));
     }
     if code.len() > MAX_BYTES {
-        return Err(format!(
-            "The selection is {} KiB; at most {} KiB are sent in one request.",
-            code.len() / 1024,
-            MAX_BYTES / 1024
+        return Err(crate::i18n::format(
+            "code.agent.too_big",
+            &[("kib", &(code.len() / 1024)), ("max", &(MAX_BYTES / 1024))],
         ));
     }
     // Vault secrets, private keys and recognised tokens stay out of the prompt. Nothing else is touched: the
@@ -104,7 +107,7 @@ pub(super) fn build_messages(
     let (code, _) = domain::redact_private_keys(&vault.redact_tracked(&code));
     let (code, _) = SecretScanner { include_pii: false }.redact_readable(&code);
     if code.contains(nonce) {
-        return Err("The selection contains the request's marker; select again.".to_string());
+        return Err(crate::i18n::text("code.agent.marker"));
     }
     // The name is inside the markers: nothing the reviewed folder names can end the block.
     let user =
@@ -212,7 +215,7 @@ pub(super) fn open(app: &mut App) {
         r.viewer.doc.clone(),
         r.viewer.selection,
     ) else {
-        r.agent.error = Some("Select the lines to send first.".to_string());
+        r.agent.error = Some(crate::i18n::text("code.agent.select_first"));
         return;
     };
     r.agent.error = None;
@@ -225,14 +228,15 @@ pub(super) fn open(app: &mut App) {
         return;
     }
     if r.is_excluded(&file) {
-        r.agent.error = Some(format!(
-            "{file} is marked as kept from the model, so nothing of it is sent."
+        r.agent.error = Some(crate::i18n::format(
+            "code.agent.excluded",
+            &[("file", &file)],
         ));
         r.dialog = Some(Modal::Agent);
         return;
     }
     let Some(host) = app.host.clone() else {
-        r.agent.error = Some("The workspace is not open.".to_string());
+        r.agent.error = Some(crate::i18n::text("code.agent.no_workspace"));
         r.dialog = Some(Modal::Agent);
         return;
     };
@@ -248,13 +252,12 @@ pub(super) fn open(app: &mut App) {
     r.agent.preparing = true;
     r.agent.gen_ += 1;
     let gen_ = r.agent.gen_;
+    let words = crate::i18n::words();
     app.spawn(
         async move {
             tokio::task::spawn_blocking(move || {
-                let cfg = settings::llm_config(&host, None)?.ok_or_else(|| {
-                    "No model is linked. Link one in Settings > Agents, then send again."
-                        .to_string()
-                })?;
+                let cfg = settings::llm_config(&host, None)?
+                    .ok_or_else(|| words.get("code.agent.no_model_link").to_string())?;
                 let entry = LlmPoolEntry {
                     id: cfg.id.clone(),
                     name: cfg.name.clone(),
@@ -318,9 +321,9 @@ pub(super) fn send(app: &mut App) {
         return;
     }
     if r.is_excluded(&preview.file) {
-        r.agent.error = Some(format!(
-            "{} is marked as kept from the model, so nothing of it is sent.",
-            preview.file
+        r.agent.error = Some(crate::i18n::format(
+            "code.agent.excluded",
+            &[("file", &preview.file)],
         ));
         return;
     }
@@ -337,13 +340,20 @@ pub(super) fn send(app: &mut App) {
     let gen_ = r.agent.gen_;
     let range = preview.lines;
     let messages = Arc::new(preview.messages);
+    let words = crate::i18n::words();
+    let sent = SentRefs {
+        files: [preview.file.clone()].into(),
+        // The request is made of these lines of this file and nothing else.
+        complete: true,
+        ..SentRefs::default()
+    };
     app.spawn(
         async move {
+            let unlinked = words.get("code.agent.no_model").to_string();
             let cfg = tokio::task::spawn_blocking({
                 let host = Arc::clone(&host);
                 move || {
-                    let cfg = settings::llm_config(&host, None)?
-                        .ok_or_else(|| "No model is linked.".to_string())?;
+                    let cfg = settings::llm_config(&host, None)?.ok_or(unlinked)?;
                     let entry = LlmPoolEntry {
                         id: cfg.id.clone(),
                         name: cfg.name.clone(),
@@ -361,12 +371,16 @@ pub(super) fn send(app: &mut App) {
             .await
             .map_err(|e| e.to_string())??;
             let (entries, cfg) = cfg;
-            let pool = LlmPool::new(entries, host.llm_breakers.clone());
+            let gate = ModelGate::for_workspace(&host.store, "code review", "");
+            let pool = LlmPool::new(entries, host.llm_breakers.clone(), gate);
+            pool.put_in(sent);
             // No tools: the model can read the lines it was given and nothing else.
             pool.complete_with_telemetry(&messages, &[])
                 .await
                 .map(|(turn, _)| turn.content)
-                .map_err(|e| format!("{} did not answer: {e}", cfg.name))
+                .map_err(|e| {
+                    words.format("code.agent.no_answer", &[("name", &cfg.name), ("e", &e)])
+                })
         },
         move |app, _, res| {
             let a = &mut app.code_review.review.agent;
@@ -407,12 +421,12 @@ pub(super) fn add_suggestion(app: &mut App, idx: usize) {
         .map(|i| i.f.clone())
         .collect();
     if all.iter().any(|f| f.fingerprint == finding.fingerprint) {
-        app.toast(Tone::Neutral, "That suggestion is already a finding.");
+        app.toast(Tone::Neutral, app.text("code.agent.duplicate"));
         return;
     }
     all.push(finding);
     scan::save_source(app, "agent", all);
-    app.toast(Tone::Success, "Added as a finding.");
+    app.toast(Tone::Success, app.text("code.agent.added"));
 }
 
 #[cfg(test)]

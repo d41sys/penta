@@ -7,22 +7,14 @@ use weft::{Cx, El, col};
 use crate::App;
 use ui::{self, grid};
 
-const COLS: [grid::Col<'static>; 5] = [
-    grid::Col::text("Severity", 88.0),
-    grid::Col::text("Id", 96.0).drops(2),
-    grid::Col::fill("Finding", 140.0),
-    grid::Col::text("CWE", 88.0).drops(1),
-    grid::Col::num("Offset", 64.0).drops(3),
-];
-
 /// One line on what the report covers.
-pub(super) fn summary(report: &ProtocolCaptureReport) -> String {
-    let mut words = ui::count_label(report.packet_count, "packet", "packets");
+pub(super) fn summary(cx: &Cx, report: &ProtocolCaptureReport) -> String {
+    let mut words = super::packets(cx, report.packet_count);
     if !report.protocols_seen.is_empty() {
         words.push_str(&format!(", {}", report.protocols_seen.join(", ")));
     }
     if report.truncated {
-        words.push_str(", cut short");
+        words.push_str(cx.text("dynamic_re.protocols.cut_short"));
     }
     words
 }
@@ -33,10 +25,8 @@ pub(super) fn view(app: &App, cx: &Cx, report: Option<&ProtocolCaptureReport>) -
         return ui::empty_state(
             cx,
             "protocols-findings-none",
-            "No findings report",
-            Some(
-                "A findings report is made for a pcap file or pcapng file, Modbus hex, a CAN candump or BLE GATT text.",
-            ),
+            cx.text("dynamic_re.protocols.no_report"),
+            Some(cx.text("dynamic_re.protocols.no_report_help")),
             None,
         );
     };
@@ -44,14 +34,21 @@ pub(super) fn view(app: &App, cx: &Cx, report: Option<&ProtocolCaptureReport>) -
         return ui::empty_state(
             cx,
             "protocols-findings-clean",
-            "No findings",
-            Some("The dissector flagged nothing in this capture."),
+            cx.text("dynamic_re.protocols.no_findings"),
+            Some(cx.text("dynamic_re.protocols.no_findings_help")),
             None,
         );
     }
     let ink = grid::Ink::of(cx.theme());
     let t = cx.theme();
-    let table = grid::Table::new(&ink, &COLS);
+    let cols = [
+        grid::Col::text(cx.text("dynamic_re.firmware.severity"), 88.0),
+        grid::Col::text(cx.text("dynamic_re.toolchain.id"), 96.0).drops(2),
+        grid::Col::fill(cx.text("dynamic_re.protocols.finding"), 140.0),
+        grid::Col::text("CWE", 88.0).drops(1),
+        grid::Col::num(cx.text("dynamic_re.protocols.offset"), 64.0).drops(3),
+    ];
+    let table = grid::Table::new(&ink, &cols);
     let rows = report
         .findings
         .iter()
@@ -63,7 +60,7 @@ pub(super) fn view(app: &App, cx: &Cx, report: Option<&ProtocolCaptureReport>) -
                     vec![
                         Some(ui::tag(
                             cx,
-                            ui::text::capitalize(&f.severity.to_lowercase()),
+                            super::severity_word(cx, &f.severity),
                             ui::tool::severity_tone(&f.severity),
                         )),
                         Some(grid::mono(&ink, f.id.clone(), ink.body)),

@@ -1,6 +1,7 @@
 //! Hotspots section: ranked review prompts and the line-anchored annotations.
 
 use super::*;
+use ui::form::Width;
 
 pub(super) fn scan_repo_hotspots_action(app: &mut App) {
     let root = app.code_review.opened_repo_root.clone().or_else(|| {
@@ -8,8 +9,7 @@ pub(super) fn scan_repo_hotspots_action(app: &mut App) {
         (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
     });
     let Some(root) = root else {
-        app.code_review.hotspot_error =
-            Some("Open or enter a repository path before scanning.".to_string());
+        app.code_review.hotspot_error = Some(app.text("code.hot.no_path"));
         return;
     };
     let store = app.host.as_ref().map(|h| h.store.clone());
@@ -21,7 +21,8 @@ pub(super) fn scan_repo_hotspots_action(app: &mut App) {
             tokio::task::spawn_blocking(move || {
                 let repo = ConfinedRepo::open(&root).map_err(|e| e.to_string())?;
                 let canonical_root = repo.root_path().to_path_buf();
-                let scores = scan_repo_hotspots(&repo, MAX_REPO_FILES_UI).map_err(|e| e.to_string())?;
+                let scores =
+                    scan_repo_hotspots(&repo, MAX_REPO_FILES_UI).map_err(|e| e.to_string())?;
                 let ledger = if let Some(store) = store {
                     store
                         .ingest_code_review_hotspots(&scores, ts)
@@ -50,14 +51,27 @@ pub(super) fn scan_repo_hotspots_action(app: &mut App) {
                         app.code_review.file_records = files;
                         app.code_review.coverage_summary = summary;
                     }
+                    let hotspots = app.plural(
+                        "code.count.hotspots",
+                        total_hits as f64,
+                        &[("count", &total_hits)],
+                    );
+                    let files = app.plural(
+                        "code.count.files",
+                        file_count as f64,
+                        &[("count", &file_count)],
+                    );
                     app.toast(
                         Tone::Success,
-                        format!("Hotspot scan complete: {total_hits} hotspot(s) across {file_count} file(s)."),
+                        app.format(
+                            "code.hot.done",
+                            &[("hotspots", &hotspots), ("files", &files)],
+                        ),
                     );
                 }
                 Err(err) => {
                     app.code_review.hotspot_error = Some(err.clone());
-                    app.toast(Tone::Danger, format!("Hotspot scan failed: {err}"));
+                    app.toast(Tone::Danger, app.format("code.hot.failed", &[("e", &err)]));
                 }
             }
         },
@@ -66,12 +80,12 @@ pub(super) fn scan_repo_hotspots_action(app: &mut App) {
 
 pub(super) fn create_annotation_action(app: &mut App) {
     let Some(host) = app.host.clone() else {
-        app.code_review.ann_error = Some("Workspace store is unavailable.".to_string());
+        app.code_review.ann_error = Some(app.text("code.ann.no_store"));
         return;
     };
     let file_path = app.code_review.ann_file_path.trim().to_string();
     if file_path.is_empty() {
-        app.code_review.ann_error = Some("Repository-relative file path is required.".to_string());
+        app.code_review.ann_error = Some(app.text("code.ann.no_path"));
         return;
     }
     let (line_start, line_end) = match parse_line_range(
@@ -80,13 +94,13 @@ pub(super) fn create_annotation_action(app: &mut App) {
     ) {
         Ok(range) => range,
         Err(msg) => {
-            app.code_review.ann_error = Some(msg.to_string());
+            app.code_review.ann_error = Some(app.text(msg));
             return;
         }
     };
     let body = app.code_review.ann_body.trim().to_string();
     if body.is_empty() {
-        app.code_review.ann_error = Some("Annotation note body cannot be empty.".to_string());
+        app.code_review.ann_error = Some(app.text("code.ann.no_body"));
         return;
     }
     let severity = SEVERITY_OPTIONS
@@ -134,11 +148,14 @@ pub(super) fn create_annotation_action(app: &mut App) {
                 app.code_review.ann_body.clear();
                 app.code_review.ann_error = None;
                 app.code_review.ann_dialog_open = false;
-                app.toast(Tone::Success, "Saved line-anchored annotation.");
+                app.toast(Tone::Success, app.text("code.ann.saved"));
             }
             Err(err) => {
                 app.code_review.ann_error = Some(err.clone());
-                app.toast(Tone::Danger, format!("Could not save annotation: {err}"));
+                app.toast(
+                    Tone::Danger,
+                    app.format("code.ann.save_failed", &[("e", &err)]),
+                );
             }
         },
     );
@@ -165,10 +182,13 @@ pub(super) fn delete_annotation_action(app: &mut App, id: String) {
             Ok((list, summary)) => {
                 app.code_review.annotations = list;
                 app.code_review.coverage_summary = summary;
-                app.toast(Tone::Neutral, "Deleted code review annotation.");
+                app.toast(Tone::Neutral, app.text("code.ann.deleted"));
             }
             Err(err) => {
-                app.toast(Tone::Danger, format!("Delete failed: {err}"));
+                app.toast(
+                    Tone::Danger,
+                    app.format("code.ann.delete_failed", &[("e", &err)]),
+                );
             }
         },
     );
@@ -177,7 +197,8 @@ pub(super) fn delete_annotation_action(app: &mut App, id: String) {
 /// The annotation form's line fields: a 1-based start, and an end that is the start when left
 /// empty and never before it.
 pub(super) fn parse_line_range(start: &str, end: &str) -> Result<(u32, u32), &'static str> {
-    const MSG: &str = "Enter valid 1-based line numbers (line_end >= line_start).";
+    // The key of what the form says.
+    const MSG: &str = "code.ann.bad_lines";
     let line_start = start.trim().parse::<u32>().map_err(|_| MSG)?;
     let end = end.trim();
     let line_end = if end.is_empty() {
@@ -195,9 +216,9 @@ pub(super) fn parse_line_range(start: &str, end: &str) -> Result<(u32, u32), &'s
 /// category.
 pub(super) fn shown_hotspots(st: &State) -> (Vec<&domain::SecurityHotspot>, &'static str) {
     let (scores, source) = if st.hotspot_scores.is_empty() {
-        (&st.diff_hotspots, "from the parsed diff")
+        (&st.diff_hotspots, "code.hot.from_diff")
     } else {
-        (&st.hotspot_scores, "from the repository scan")
+        (&st.hotspot_scores, "code.hot.from_scan")
     };
     let items = scores
         .iter()
@@ -207,54 +228,17 @@ pub(super) fn shown_hotspots(st: &State) -> (Vec<&domain::SecurityHotspot>, &'st
     (items, source)
 }
 
-pub(super) fn hotspots_toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
+/// The header's tools: the list shown, its category filter, its count and the scan.
+pub(super) fn header_tools(
+    app: &App,
+    cx: &Cx,
+    tools: ui::HeaderTools<App>,
+) -> ui::HeaderTools<App> {
+    let t = cx.theme();
     let st = &app.code_review;
-    let selected = st
-        .hotspot_category_filter
-        .and_then(|f| ALL_HOTSPOT_CATEGORIES.iter().position(|c| *c == f))
-        .map_or(0, |i| i + 1);
-    let category = ui::select("code-review-hs-category", "Category")
-        .option("All categories")
-        .options(ALL_HOTSPOT_CATEGORIES.map(category_label))
-        .selected(Some(selected))
-        .open(st.category_open)
-        .on_open(|s: &mut App, open| s.code_review.category_open = open)
-        .on_choose(|s, idx| {
-            s.code_review.hotspot_category_filter = idx
-                .checked_sub(1)
-                .and_then(|i| ALL_HOTSPOT_CATEGORIES.get(i).copied());
-        })
-        .build(cx);
-    let (items, source) = shown_hotspots(st);
-    let caption = match st.finding_list {
-        FindingList::Hotspots => {
-            format!("{} {source}", shown_caption(items.len(), MAX_HOTSPOT_ROWS))
-        }
-        FindingList::Annotations => format!("{} saved", st.annotations.len()),
-    };
-    let caption_w = ui::text_w(Tokens::of(cx.theme()).text.caption.size, &caption);
-    ui::toolbar("code-review-toolbar", pane_w)
-        .start(Item::new(category, 200.0))
-        .end(Item::new(ui::text::caption(cx.theme(), caption), caption_w))
-        .build(app, cx)
-}
-
-pub(super) const HOTSPOT_COLS: [grid::Col<'static>; 4] = [
-    grid::Col::text("Severity", 88.0),
-    grid::Col::text("Category", 96.0),
-    grid::Col::fill("Location", 120.0),
-    grid::Col::num("Score", 56.0),
-];
-
-pub(super) const ANNOTATION_COLS: [grid::Col<'static>; 3] = [
-    grid::Col::text("Severity", 88.0),
-    grid::Col::text("Category", 112.0),
-    grid::Col::fill("Location", 120.0),
-];
-
-pub(super) fn view_hotspots(app: &App, cx: &Cx, size: Size) -> El<App> {
-    let st = &app.code_review;
-    let list_tabs = ui::segmented("code-review-hs-view", "List", ["Hotspots", "Annotations"])
+    let labels = [cx.text("code.tab.hotspots"), cx.text("code.ann.tab")];
+    let list_tabs = ui::segmented("code-review-hs-view", cx.text("code.list.label"), labels)
+        .chrome()
         .selected(Some(match st.finding_list {
             FindingList::Hotspots => 0,
             FindingList::Annotations => 1,
@@ -267,25 +251,122 @@ pub(super) fn view_hotspots(app: &App, cx: &Cx, size: Size) -> El<App> {
             };
             s.code_review.finding_list_open = false;
         })
-        .fold(size, st.finding_list_open, |s, open| {
-            s.code_review.finding_list_open = open;
+        .build(cx);
+    let mut tools = tools.control(
+        list_tabs,
+        crate::panes::intercept::table::segmented_w(t, &labels),
+    );
+    match st.finding_list {
+        FindingList::Hotspots => {
+            let (items, source) = shown_hotspots(st);
+            if !items.is_empty() {
+                tools = tools.count(cx.format(
+                    source,
+                    &[("shown", &shown_caption(items.len(), MAX_HOTSPOT_ROWS))],
+                ));
+            }
+            tools = tools.filter(
+                "code-review-hs-filter",
+                usize::from(st.hotspot_category_filter.is_some()),
+                |s: &mut App, on| {
+                    s.code_review.filters_open = on;
+                    s.code_review.category_open = false;
+                },
+                st.filters_open.then(|| category_panel(app, cx)),
+            );
+        }
+        FindingList::Annotations => {
+            if !st.annotations.is_empty() {
+                tools =
+                    tools.count(cx.format("code.ann.count", &[("count", &st.annotations.len())]));
+            }
+        }
+    }
+    let scanning = st.hotspot_scanning;
+    tools.primary(
+        "code-review-scan-hotspots",
+        cx.text(if scanning {
+            "code.job.scan"
+        } else {
+            "code.head.scan"
+        }),
+        Some(Builtin::Play),
+        scanning,
+        |s: &mut App, _| scan_repo_hotspots_action(s),
+    )
+}
+
+fn category_panel(app: &App, cx: &Cx) -> El<App> {
+    let st = &app.code_review;
+    let selected = st
+        .hotspot_category_filter
+        .and_then(|f| ALL_HOTSPOT_CATEGORIES.iter().position(|c| *c == f))
+        .map_or(0, |i| i + 1);
+    let category = ui::select("code-review-hs-category", cx.text("code.col.category"))
+        .option(cx.text("code.hot.all_categories"))
+        .options(ALL_HOTSPOT_CATEGORIES.map(|cat| cx.text(category_key(cat))))
+        .selected(Some(selected))
+        .open(st.category_open)
+        .on_open(|s: &mut App, open| s.code_review.category_open = open)
+        .on_choose(|s, idx| {
+            s.code_review.hotspot_category_filter = idx
+                .checked_sub(1)
+                .and_then(|i| ALL_HOTSPOT_CATEGORIES.get(i).copied());
         })
         .build(cx);
+    ui::popover_panel(
+        "code-review-hs-panel",
+        "code-review-hs-filter",
+        cx.text("ui.filter"),
+    )
+    .width(300.0)
+    .child(ui::form::field(
+        cx,
+        "code-review-hs-category-field",
+        cx.text("code.col.category"),
+        category.w_full(),
+    ))
+    .on_reset(st.hotspot_category_filter.is_some(), |s: &mut App, _| {
+        s.code_review.hotspot_category_filter = None;
+    })
+    .on_close(|s: &mut App, _| s.code_review.filters_open = false)
+    .build(cx)
+}
+
+fn hotspot_cols<'a>(cx: &'a Cx) -> [grid::Col<'a>; 4] {
+    [
+        grid::Col::text(cx.text("code.col.severity"), 104.0),
+        grid::Col::text(cx.text("code.col.category"), 96.0),
+        grid::Col::fill(cx.text("code.col.location"), 120.0),
+        grid::Col::num(cx.text("code.col.score"), 56.0),
+    ]
+}
+
+fn annotation_cols<'a>(cx: &'a Cx) -> [grid::Col<'a>; 3] {
+    [
+        grid::Col::text(cx.text("code.col.severity"), 104.0),
+        grid::Col::text(cx.text("code.col.category"), 112.0),
+        grid::Col::fill(cx.text("code.col.location"), 120.0),
+    ]
+}
+
+pub(super) fn view_hotspots(app: &App, cx: &Cx, _size: Size) -> El<App> {
+    let st = &app.code_review;
     let list_body = match st.finding_list {
         FindingList::Hotspots => hotspot_list(app, cx),
         FindingList::Annotations => annotation_list(app, cx),
     };
-    let list = ui::region(
-        cx,
-        "code-review-hotspots-left",
-        "Findings",
-        vec![list_tabs],
-        list_body,
-    );
+    let list = ui::part("code-review-hotspots-left")
+        .body([list_body])
+        .build(cx.theme());
     let detail = ui::region(
         cx,
         "code-review-ann-pane",
-        st.review.viewer.file.as_deref().unwrap_or("File"),
+        st.review
+            .viewer
+            .file
+            .as_deref()
+            .unwrap_or_else(|| cx.text("code.col.file")),
         Vec::new(),
         finding_detail(app, cx),
     );
@@ -293,7 +374,7 @@ pub(super) fn view_hotspots(app: &App, cx: &Cx, size: Size) -> El<App> {
         app,
         cx,
         "code-review-hotspots-body",
-        (grid::cols_w(&HOTSPOT_COLS), 0.0),
+        (grid::cols_w(&hotspot_cols(cx)), 0.0),
         (list, detail),
     )
 }
@@ -305,7 +386,7 @@ pub(super) fn hotspot_list(app: &App, cx: &Cx) -> El<App> {
         return ui::loading_state(
             cx,
             "code-review-hotspots-loading",
-            "Scanning the repository…",
+            cx.text("code.hot.scanning"),
         );
     }
     if let Some(err) = &st.hotspot_error {
@@ -318,11 +399,12 @@ pub(super) fn hotspot_list(app: &App, cx: &Cx) -> El<App> {
         return ui::empty_state(
             cx,
             "code-review-hotspots-empty",
-            "No hotspots",
-            Some("Scan the repository from the header to rank its security hotspots."),
+            cx.text("code.hot.none"),
+            Some(cx.text("code.hot.none_body")),
             None,
         );
     }
+    let cols = hotspot_cols(cx);
     let rows = items
         .iter()
         .take(MAX_HOTSPOT_ROWS)
@@ -334,18 +416,18 @@ pub(super) fn hotspot_list(app: &App, cx: &Cx) -> El<App> {
                 .selected_hotspot
                 .as_ref()
                 .is_some_and(|(p, l)| *p == hs.file_path && *l == hs.line);
-            grid::Table::new(&ink, &HOTSPOT_COLS)
+            grid::Table::new(&ink, &cols)
                 .row(
                     chosen,
                     vec![
                         Some(ui::tag(
                             cx,
-                            ui::text::capitalize(&sev.to_lowercase()),
+                            severity_word(sev),
                             hotspot_score_tone(hs.score),
                         )),
                         Some(grid::words(
                             &ink,
-                            category_label(hs.category).to_string(),
+                            cx.text(category_key(hs.category)).to_string(),
                             ink.body,
                         )),
                         Some(grid::mono(
@@ -363,7 +445,7 @@ pub(super) fn hotspot_list(app: &App, cx: &Cx) -> El<App> {
                 })
         })
         .collect();
-    grid::Table::new(&ink, &HOTSPOT_COLS).list(
+    grid::Table::new(&ink, &cols).list(
         cx,
         "code-review-hotspots",
         "code-review-hotspots-scroll",
@@ -379,24 +461,25 @@ pub(super) fn annotation_list(app: &App, cx: &Cx) -> El<App> {
         return ui::empty_state(
             cx,
             "code-review-ann-empty",
-            "No annotations yet",
-            Some("Pick a hotspot and choose Annotate to save a note on its lines."),
+            cx.text("code.ann.none"),
+            Some(cx.text("code.ann.none_body")),
             None,
         );
     }
+    let cols = annotation_cols(cx);
     let rows = st
         .annotations
         .iter()
         .enumerate()
         .map(|(idx, ann)| {
             let (id, path, line) = (ann.id.clone(), ann.file_path.clone(), ann.line_start);
-            grid::Table::new(&ink, &ANNOTATION_COLS)
+            grid::Table::new(&ink, &cols)
                 .row(
                     st.selected_annotation.as_deref() == Some(ann.id.as_str()),
                     vec![
                         Some(ui::tag(
                             cx,
-                            ui::text::capitalize(&ann.severity.to_lowercase()),
+                            severity_word(&ann.severity),
                             ui::tool::severity_tone(&ann.severity),
                         )),
                         Some(grid::words(&ink, ann.category.clone(), ink.body)),
@@ -414,13 +497,7 @@ pub(super) fn annotation_list(app: &App, cx: &Cx) -> El<App> {
                 })
         })
         .collect();
-    grid::Table::new(&ink, &ANNOTATION_COLS).list(
-        cx,
-        "code-review-ann",
-        "code-review-ann-list",
-        rows,
-        None,
-    )
+    grid::Table::new(&ink, &cols).list(cx, "code-review-ann", "code-review-ann-list", rows, None)
 }
 
 /// The chosen finding's words in a strip over the file it points into.
@@ -445,30 +522,30 @@ pub(super) fn finding_detail(app: &App, cx: &Cx) -> El<App> {
                         hs.category.as_str().to_string(),
                     );
                     let note = format!("{}: {}", hs.rationale, truncate_chars(&hs.snippet, 120));
-                    let annotate =
-                        ui::button(cx, "code-review-hs-annotate", "Annotate", Kind::Quiet)
-                            .icon(Builtin::Plus)
-                            .on_press(move |s: &mut App, _| {
-                                let c = &mut s.code_review;
-                                c.ann_file_path = fp.clone();
-                                c.ann_line_start = line.to_string();
-                                c.ann_line_end = line.to_string();
-                                c.ann_severity_idx = severity_to_index(sev);
-                                c.ann_category = cat.clone();
-                                c.ann_body = note.clone();
-                                c.ann_error = None;
-                                c.ann_dialog_open = true;
-                            })
-                            .build(cx);
+                    let annotate = ui::button(
+                        cx,
+                        "code-review-hs-annotate",
+                        cx.text("code.ann.annotate"),
+                        Kind::Quiet,
+                    )
+                    .icon(Builtin::Plus)
+                    .on_press(move |s: &mut App, _| {
+                        let c = &mut s.code_review;
+                        c.ann_file_path = fp.clone();
+                        c.ann_line_start = line.to_string();
+                        c.ann_line_end = line.to_string();
+                        c.ann_severity_idx = severity_to_index(sev);
+                        c.ann_category = cat.clone();
+                        c.ann_body = note.clone();
+                        c.ann_error = None;
+                        c.ann_dialog_open = true;
+                    })
+                    .build(cx);
                     ui::strip(cx, "code-review-finding-strip")
                         .child(ui::strip_head(
                             cx,
                             vec![
-                                ui::tag(
-                                    cx,
-                                    ui::text::capitalize(&sev.to_lowercase()),
-                                    hotspot_score_tone(hs.score),
-                                ),
+                                ui::tag(cx, severity_word(sev), hotspot_score_tone(hs.score)),
                                 ui::text::data(t, format!("{}:{}", hs.file_path, hs.line))
                                     .min_w(0.0)
                                     .shrink(1.0)
@@ -494,7 +571,7 @@ pub(super) fn finding_detail(app: &App, cx: &Cx) -> El<App> {
                 let to_variant = ui::button(
                     cx,
                     "code-review-ann-to-variant",
-                    "Variant rule",
+                    cx.text("code.rules.variant"),
                     Kind::Quiet,
                 )
                 .icon(Builtin::Shield)
@@ -518,7 +595,7 @@ pub(super) fn finding_detail(app: &App, cx: &Cx) -> El<App> {
                 let delete = ui::icon_button(
                     cx,
                     "code-review-ann-delete",
-                    "Delete annotation",
+                    cx.text("code.ann.delete"),
                     Builtin::Trash,
                 )
                 .on_press(move |s: &mut App, _| {
@@ -533,7 +610,7 @@ pub(super) fn finding_detail(app: &App, cx: &Cx) -> El<App> {
                         vec![
                             ui::tag(
                                 cx,
-                                ui::text::capitalize(&ann.severity.to_lowercase()),
+                                severity_word(&ann.severity),
                                 ui::tool::severity_tone(&ann.severity),
                             ),
                             ui::text::data(t, loc.clone())
@@ -550,8 +627,8 @@ pub(super) fn finding_detail(app: &App, cx: &Cx) -> El<App> {
         return ui::empty_state(
             cx,
             "code-review-finding-none",
-            "No finding chosen",
-            Some("Pick a finding in the list: its file opens here with the line in view."),
+            cx.text("code.detail.none"),
+            Some(cx.text("code.hot.pick_body")),
             None,
         );
     };
@@ -569,14 +646,13 @@ pub(super) fn annotation_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
         return Vec::new();
     }
     let tk = Tokens::of(cx.theme());
-    let size = Size::Regular;
     let lines = ui::controls(
         cx,
         [
             ui::field(
                 cx,
                 "code-review-ann-start",
-                "Start line",
+                cx.text("code.ann.start_line"),
                 st.ann_line_start.clone(),
             )
             .on_change(|s: &mut App, _, v| s.code_review.ann_line_start = v)
@@ -585,7 +661,7 @@ pub(super) fn annotation_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
             ui::field(
                 cx,
                 "code-review-ann-end",
-                "End line",
+                cx.text("code.ann.end_line"),
                 st.ann_line_end.clone(),
             )
             .on_change(|s: &mut App, _, v| s.code_review.ann_line_end = v)
@@ -593,102 +669,116 @@ pub(super) fn annotation_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
             .w(80.0),
         ],
     );
-    let rows = ui::form::rows(
-        cx,
-        "code-review-ann-form",
-        [
-            ui::form::row(
+    let cells = vec![
+        (
+            Width::Full,
+            ui::form::helped(
                 cx,
                 "code-review-ann-file-row",
-                size,
-                "File",
-                "The path inside the repository.",
+                cx.text("code.col.file"),
+                cx.text("code.ann.path_help"),
                 ui::field(
                     cx,
                     "code-review-ann-file",
-                    "File path",
+                    cx.text("code.ann.file_path"),
                     st.ann_file_path.clone(),
                 )
                 .on_change(|s: &mut App, _, v| s.code_review.ann_file_path = v)
                 .build(cx)
-                .w(240.0),
+                .w_full(),
             ),
-            ui::form::row(
+        ),
+        (
+            Width::Medium,
+            ui::form::helped(
                 cx,
                 "code-review-ann-lines-row",
-                size,
-                "Lines",
-                "The first and last line; leave the last empty for one line.",
+                cx.text("code.ann.lines"),
+                cx.text("code.ann.lines_help"),
                 lines,
             ),
-            ui::form::row(
+        ),
+        (
+            Width::Medium,
+            ui::form::field(
                 cx,
                 "code-review-ann-severity-row",
-                size,
-                "Severity",
-                "",
-                ui::select("code-review-ann-severity", "Severity")
-                    .options(SEVERITY_OPTIONS.map(ui::text::capitalize))
+                cx.text("code.col.severity"),
+                ui::select("code-review-ann-severity", cx.text("code.col.severity"))
+                    .options(SEVERITY_OPTIONS.map(severity_word))
                     .selected(Some(st.ann_severity_idx))
                     .open(st.ann_severity_open)
                     .on_open(|s: &mut App, open| s.code_review.ann_severity_open = open)
                     .on_choose(|s, idx| s.code_review.ann_severity_idx = idx)
                     .build(cx),
             ),
-            ui::form::row(
+        ),
+        (
+            Width::Full,
+            ui::form::field(
                 cx,
                 "code-review-ann-category-row",
-                size,
-                "Category",
-                "",
+                cx.text("code.col.category"),
                 ui::field(
                     cx,
                     "code-review-ann-category",
-                    "Category",
+                    cx.text("code.col.category"),
                     st.ann_category.clone(),
                 )
                 .on_change(|s: &mut App, _, v| s.code_review.ann_category = v)
                 .build(cx)
-                .w(240.0),
+                .w_full(),
             ),
-            ui::form::stacked(
+        ),
+        (
+            Width::Full,
+            ui::form::field(
                 cx,
                 "code-review-ann-body-row",
-                "Note",
-                "",
-                ui::text_area("code-review-ann-body", "Note", st.ann_body.clone())
-                    .placeholder("What a reviewer should know about these lines…")
-                    .min_height(96.0)
-                    .on_change(|s: &mut App, _, v| s.code_review.ann_body = v)
-                    .build(cx),
+                cx.text("ui.note"),
+                ui::text_area(
+                    "code-review-ann-body",
+                    cx.text("ui.note"),
+                    st.ann_body.clone(),
+                )
+                .placeholder(cx.text("code.ann.body_placeholder"))
+                .min_height(96.0)
+                .on_change(|s: &mut App, _, v| s.code_review.ann_body = v)
+                .build(cx),
             ),
-        ],
-    );
+        ),
+    ];
+    let rows = ui::form::grid(cx, DIALOG_W - 2.0 * tk.block - 2.0 * tk.inset, cells);
     let body = col()
         .key("code-review-ann-dialog-body")
         .w_full()
         .gap(tk.block)
         .child(rows)
-        .children(st.ann_error.as_ref().map(|err| {
-            Banner::callout("code-review-ann-error", Tone::Danger, err.clone()).build(cx)
-        }))
+        .children(
+            st.ann_error
+                .as_ref()
+                .map(|err| ui::form::error(cx.theme(), "code-review-ann-error", &err.clone())),
+        )
         .child(
             ui::button_row("code-review-ann-actions")
                 .at_end()
-                .button("code-review-ann-cancel", "Cancel", Kind::Ghost, |b| {
-                    b.on_press(|s: &mut App, _| s.code_review.ann_dialog_open = false)
-                })
+                .button(
+                    "code-review-ann-cancel",
+                    cx.text("ui.cancel"),
+                    Kind::Ghost,
+                    |b| b.on_press(|s: &mut App, _| s.code_review.ann_dialog_open = false),
+                )
                 .button(
                     "code-review-ann-save",
-                    "Save annotation",
+                    cx.text("code.ann.save"),
                     Kind::Primary,
                     |b| b.on_press(|s: &mut App, _| create_annotation_action(s)),
                 )
                 .build(cx),
         );
-    Dialog::new("code-review-ann-dialog", "Annotate")
+    Dialog::new("code-review-ann-dialog", cx.text("code.ann.annotate"))
         .size(DIALOG_W)
-        .close_label("Close")
+        .close_label(cx.text("ui.close"))
         .child(body)
         .initial_focus("code-review-ann-body:area")
         .on_dismiss(|s: &mut App, _| s.code_review.ann_dialog_open = false)

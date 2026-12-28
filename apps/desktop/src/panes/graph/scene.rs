@@ -19,7 +19,12 @@ pub struct EdgeKind {
     pub label: String,
     /// Index into the canvas's line styles (`< EDGE_STYLES`).
     pub style: usize,
+    /// The kind that holds the relations past the styles.
+    pub other: bool,
 }
+
+/// What [`relation_label`] makes of an edge that names no relation.
+pub const LINKED: &str = "Linked";
 
 /// An edge's box in content px: `(left, top, right, bottom)`.
 pub type Bounds = (f32, f32, f32, f32);
@@ -30,8 +35,6 @@ pub struct Scene {
     pub layout: VisualGraphLayout,
     /// How many nodes the filters let through: more than the layout holds when it stops short.
     pub shown: usize,
-    /// The groups of node on the canvas, in legend order.
-    pub groups: Vec<usize>,
     /// The kinds of edge on the canvas, in legend order.
     pub kinds: Vec<EdgeKind>,
     /// Per edge of the layout: its index in `kinds`.
@@ -51,7 +54,7 @@ pub fn relation_label(relation: &str) -> String {
     let mut chars = words.chars();
     match chars.next() {
         Some(first) => first.to_uppercase().chain(chars).collect(),
-        None => "Linked".to_string(),
+        None => LINKED.to_string(),
     }
 }
 
@@ -68,6 +71,7 @@ fn kinds_of(edges: &[LaidEdge]) -> (Vec<EdgeKind>, Vec<usize>) {
                 kinds.push(EdgeKind {
                     label: "Other relations".to_string(),
                     style: EDGE_STYLES - 1,
+                    other: true,
                 });
             }
             slot.insert(label, kinds.len() - 1);
@@ -76,6 +80,7 @@ fn kinds_of(edges: &[LaidEdge]) -> (Vec<EdgeKind>, Vec<usize>) {
             kinds.push(EdgeKind {
                 label: label.clone(),
                 style: i,
+                other: false,
             });
         }
     }
@@ -153,7 +158,6 @@ impl Scene {
         Scene {
             id,
             shown,
-            groups,
             kinds,
             edge_kind,
             edge_bounds: layout.edges.iter().map(bounds_of).collect(),

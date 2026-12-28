@@ -16,7 +16,7 @@ use super::trace::{self, Parsed};
 use crate::App;
 use crate::panes::Pane;
 use crate::panes::notes::list_confined_workspace_files;
-use ui::{self, Held, Item, Kind, Size, grid, part};
+use ui::{self, Held, Size, grid, part};
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum Source {
@@ -26,7 +26,8 @@ pub(super) enum Source {
 
 pub(super) enum Load {
     Empty,
-    Working(String),
+    /// The workspace file being read, or `None` for the pasted text.
+    Working(Option<String>),
     Ready(Arc<Parsed>),
     Failed(String),
 }
@@ -142,11 +143,11 @@ pub(super) fn start(app: &mut App, source: Source) {
     let (stamp, filter) = (st.read_gen, st.filter.clone());
     let pasted = match &source {
         Source::Paste => {
-            st.load = Load::Working("Reading the pasted text".to_string());
+            st.load = Load::Working(None);
             Some(st.input.clone())
         }
         Source::File(rel) => {
-            st.load = Load::Working(format!("Reading {rel}"));
+            st.load = Load::Working(Some(rel.clone()));
             None
         }
     };
@@ -257,60 +258,68 @@ fn retry(app: &mut App) {
     }
 }
 
-pub(super) fn toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
+pub(super) fn header_tools(
+    app: &App,
+    cx: &Cx,
+    tools: ui::HeaderTools<App>,
+) -> ui::HeaderTools<App> {
     let st = &app.dynamic_re.results;
-    let open = ui::select("dynamic-re-results-file", "Open a workspace file")
-        .options(st.files.iter().cloned())
-        .selected(None)
-        .open(st.files_open)
-        .on_open(|s: &mut App, open| {
-            s.dynamic_re.results.files_open = open;
-            if open {
-                list_files(s);
-            }
-        })
-        .on_choose(|s, i| {
-            s.dynamic_re.results.files_open = false;
-            if let Some(rel) = s.dynamic_re.results.files.get(i).cloned() {
-                start(s, Source::File(rel));
-            }
-        })
-        .build(cx);
-    let filter = ui::field(
-        cx,
-        "dynamic-re-results-filter",
-        "Filter",
-        st.filter.as_str(),
+    let open = ui::select(
+        "dynamic-re-results-file",
+        cx.text("dynamic_re.results.open_file"),
     )
-    .placeholder("Filter calls and strings")
-    .on_change(|s: &mut App, _, v| set_filter(s, v))
+    .options(st.files.iter().cloned())
+    .selected(None)
+    .open(st.files_open)
+    .on_open(|s: &mut App, open| {
+        s.dynamic_re.results.files_open = open;
+        if open {
+            list_files(s);
+        }
+    })
+    .on_choose(|s, i| {
+        s.dynamic_re.results.files_open = false;
+        if let Some(rel) = s.dynamic_re.results.files.get(i).cloned() {
+            start(s, Source::File(rel));
+        }
+    })
+    .max_w(220.0)
+    .chrome()
     .build(cx);
-    let parse_w = ui::control_w(cx.theme(), "Parse", true);
-    let parse = ui::button(cx, "dynamic-re-results-parse", "Parse", Kind::Primary)
-        .icon(Builtin::Play)
-        .disabled(st.is_working())
-        .on_press(|s: &mut App, _| start(s, Source::Paste))
-        .build(cx);
-    ui::toolbar("dynamic-re-toolbar", pane_w)
-        .start(Item::new(open, 220.0))
-        .start(Item::fill(filter, 160.0))
-        .end(Item::new(parse, parse_w))
-        .build(app, cx)
+    tools
+        .control(open, 220.0)
+        .search(
+            "dynamic-re-results-filter",
+            cx.text("dynamic_re.results.filter"),
+            &st.filter,
+            |s: &mut App, v| set_filter(s, v),
+        )
+        .primary(
+            "dynamic-re-results-parse",
+            cx.text("dynamic_re.results.parse"),
+            Some(Builtin::Play),
+            st.is_working(),
+            |s, _| start(s, Source::Paste),
+        )
 }
 
-const CALL_COLS: [grid::Col<'static>; 5] = [
-    grid::Col::text("Time", 96.0).drops(3),
-    grid::Col::text("Process", 112.0).drops(2),
-    grid::Col::text("Call", 140.0),
-    grid::Col::fill("Arguments", 160.0),
-    grid::Col::text("Result", 104.0).drops(1),
-];
+fn call_cols<'a>(cx: &'a Cx) -> [grid::Col<'a>; 5] {
+    [
+        grid::Col::text(cx.text("ui.time"), 96.0).drops(3),
+        grid::Col::text(cx.text("dynamic_re.field.process"), 112.0).drops(2),
+        grid::Col::text(cx.text("dynamic_re.results.call"), 140.0),
+        grid::Col::fill(cx.text("dynamic_re.field.arguments"), 160.0),
+        grid::Col::text(cx.text("dynamic_re.results.result"), 104.0).drops(1),
+    ]
+}
 
-const STRING_COLS: [grid::Col<'static>; 3] = [
-    grid::Col::num("Seen", 64.0),
-    grid::Col::fill("String", 160.0),
-    grid::Col::text("First seen in", 140.0).drops(1),
-];
+fn string_cols<'a>(cx: &'a Cx) -> [grid::Col<'a>; 3] {
+    [
+        grid::Col::num(cx.text("dynamic_re.results.seen"), 64.0),
+        grid::Col::fill(cx.text("dynamic_re.results.string"), 160.0),
+        grid::Col::text(cx.text("dynamic_re.results.first_seen"), 140.0).drops(1),
+    ]
+}
 
 /// A virtual grid: the head is the first (sticky) row, then `count` rows built as they come
 /// into sight, `row_key(i)` naming row `i`.
@@ -318,11 +327,11 @@ const STRING_COLS: [grid::Col<'static>; 3] = [
 fn virtual_grid(
     cx: &Cx,
     key: &'static str,
-    label: &'static str,
+    label: &str,
     count: usize,
     columns: usize,
-    head: impl Fn() -> El<App> + 'static,
-    row: impl Fn(&App, usize) -> El<App> + 'static,
+    head: impl Fn(&Cx) -> El<App> + 'static,
+    row: impl Fn(&App, &Cx, usize) -> El<App> + 'static,
     row_key: impl Fn(usize) -> String + 'static,
     on_nav: impl Fn(&mut App, usize) + 'static,
     at: Option<usize>,
@@ -337,9 +346,9 @@ fn virtual_grid(
             Some(r) => row_key(r),
             None => format!("{key}:head"),
         },
-        move |s: &App, _: &Cx, i| match i.checked_sub(1) {
-            Some(r) => row(s, r),
-            None => head(),
+        move |s: &App, cx: &Cx, i| match i.checked_sub(1) {
+            Some(r) => row(s, cx, r),
+            None => head(cx),
         },
     )
     .role(Role::Grid)
@@ -396,17 +405,17 @@ fn calls_grid(app: &App, cx: &Cx, parsed: &Arc<Parsed>, width: f32) -> El<App> {
     virtual_grid(
         cx,
         "dynamic-re-calls",
-        "Calls",
+        cx.text("dynamic_re.results.calls"),
         shown.len(),
-        CALL_COLS.len(),
-        move || grid::Table::new(&ink, &CALL_COLS).fit(width).head(),
-        move |s: &App, i| {
+        5,
+        move |cx: &Cx| grid::Table::new(&ink, &call_cols(cx)).fit(width).head(),
+        move |s: &App, cx: &Cx, i| {
             let Some(&r) = shown.get(i) else {
                 return col();
             };
             let row = &rows.rows[r as usize];
             let chosen = s.dynamic_re.results.selected == Some(r);
-            grid::Table::new(&ink, &CALL_COLS)
+            grid::Table::new(&ink, &call_cols(cx))
                 .fit(width)
                 .row(
                     chosen,
@@ -442,16 +451,16 @@ fn strings_grid(app: &App, cx: &Cx, parsed: &Arc<Parsed>, width: f32) -> El<App>
     virtual_grid(
         cx,
         "dynamic-re-strings",
-        "Strings",
+        cx.text("dynamic_re.results.strings"),
         shown.len(),
-        STRING_COLS.len(),
-        move || grid::Table::new(&ink, &STRING_COLS).fit(width).head(),
-        move |_: &App, i| {
+        3,
+        move |cx: &Cx| grid::Table::new(&ink, &string_cols(cx)).fit(width).head(),
+        move |_: &App, cx: &Cx, i| {
             let Some(&r) = shown.get(i) else {
                 return col();
             };
             let s = &rows.strings[r as usize];
-            grid::Table::new(&ink, &STRING_COLS)
+            grid::Table::new(&ink, &string_cols(cx))
                 .fit(width)
                 .row(
                     false,
@@ -472,24 +481,35 @@ fn strings_grid(app: &App, cx: &Cx, parsed: &Arc<Parsed>, width: f32) -> El<App>
     )
 }
 
+fn rows_of(cx: &Cx, count: usize) -> String {
+    cx.plural(
+        "dynamic_re.results.rows",
+        count as f64,
+        &[("count", &count)],
+    )
+}
+
 /// The formats found and what was left out.
-fn summary(parsed: &Parsed) -> String {
+fn summary(cx: &Cx, parsed: &Parsed) -> String {
     let mut words: Vec<String> = parsed
         .formats
         .iter()
-        .map(|(f, n)| format!("{} {}", f.label(), ui::count_label(*n, "row", "rows")))
+        .map(|(f, n)| format!("{} {}", f.label(), rows_of(cx, *n)))
         .collect();
     if parsed.skipped > 0 {
-        words.push(format!(
-            "{} not recognised",
-            ui::count_label(parsed.skipped, "line", "lines")
+        words.push(cx.plural(
+            "dynamic_re.results.not_recognised",
+            parsed.skipped as f64,
+            &[("count", &parsed.skipped)],
         ));
     }
     if parsed.truncated {
-        words.push(format!(
-            "cut at {} MB or {} rows",
-            trace::MAX_BYTES / (1024 * 1024),
-            trace::MAX_ROWS
+        words.push(cx.format(
+            "dynamic_re.results.cut_at",
+            &[
+                ("mb", &(trace::MAX_BYTES / (1024 * 1024))),
+                ("rows", &trace::MAX_ROWS),
+            ],
         ));
     }
     words.join(", ")
@@ -498,7 +518,9 @@ fn summary(parsed: &Parsed) -> String {
 fn detail(app: &App, cx: &Cx, parsed: &Parsed) -> Option<El<App>> {
     let t = cx.theme();
     let st = &app.dynamic_re.results;
-    let row = parsed.rows.get(st.selected? as usize)?;
+    // A row the filter hides has no detail.
+    let at = st.selected.filter(|i| st.calls.contains(i))?;
+    let row = parsed.rows.get(at as usize)?;
     let head = format!("{} {}", row.call, row.result).trim().to_string();
     Some(
         ui::strip(cx, "dynamic-re-call-detail")
@@ -517,14 +539,18 @@ pub(super) fn view(app: &App, cx: &Cx, span: (f32, f32)) -> El<App> {
     let st = &app.dynamic_re.results;
     let size = app.pane_size(cx, Pane::DynamicRe);
     let input = part("dynamic-re-results-input")
-        .title("Pasted output")
+        .title(cx.text("dynamic_re.results.pasted"))
         .well(
-            ui::text_area("dynamic-re-results-text", "Output to read", st.input.clone())
-                .placeholder("Paste dtruss, frida-trace, lldb, fs_usage or log stream output here, then choose Parse.")
-                .mono()
-                .fill()
-                .on_change(|s: &mut App, _, v| s.dynamic_re.results.set_input(v))
-                .build(cx),
+            ui::text_area(
+                "dynamic-re-results-text",
+                cx.text("dynamic_re.results.to_read"),
+                st.input.clone(),
+            )
+            .placeholder(cx.text("dynamic_re.results.paste_hint"))
+            .mono()
+            .fill()
+            .on_change(|s: &mut App, _, v| s.dynamic_re.results.set_input(v))
+            .build(cx),
         )
         .build(t);
     let split = super::place(app, cx, "dynamic-re-results-split", span).list_detail(260.0, 320.0);
@@ -545,25 +571,29 @@ fn results_part(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
     let parsed = match &st.load {
         Load::Empty => {
             return part("dynamic-re-results")
-                .title("Calls")
+                .title(cx.text("dynamic_re.results.calls"))
                 .body([ui::empty_state(
                     cx,
                     "dynamic-re-results-empty",
-                    "Nothing read yet",
-                    Some("Paste the output of dtruss, frida-trace, lldb, fs_usage or log stream and choose Parse, or open a file from the workspace folder."),
+                    cx.text("dynamic_re.results.empty_title"),
+                    Some(cx.text("dynamic_re.results.empty_help")),
                     None,
                 )])
                 .build(t);
         }
-        Load::Working(words) => {
+        Load::Working(file) => {
+            let words = match file {
+                Some(rel) => cx.format("dynamic_re.results.reading_file", &[("file", rel)]),
+                None => cx.text("dynamic_re.results.reading_paste").to_string(),
+            };
             return part("dynamic-re-results")
-                .title("Calls")
-                .body([ui::loading_state(cx, "dynamic-re-results-loading", words)])
+                .title(cx.text("dynamic_re.results.calls"))
+                .body([ui::loading_state(cx, "dynamic-re-results-loading", &words)])
                 .build(t);
         }
         Load::Failed(why) => {
             return part("dynamic-re-results")
-                .title("Calls")
+                .title(cx.text("dynamic_re.results.calls"))
                 .body([ui::error_state(
                     cx,
                     "dynamic-re-results-error",
@@ -574,36 +604,46 @@ fn results_part(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         }
         Load::Ready(p) => p,
     };
-    let modes = ["Calls", "Strings"];
+    let modes = [
+        cx.text("dynamic_re.results.calls"),
+        cx.text("dynamic_re.results.strings"),
+    ];
     let selected = match st.mode {
         Mode::Calls => 0,
         Mode::Strings => 1,
     };
-    let view = ui::segmented("dynamic-re-results-mode", "Show", modes)
-        .selected(Some(selected))
-        .on_select(|s: &mut App, _, i| {
-            s.dynamic_re.results.mode = if i == 0 { Mode::Calls } else { Mode::Strings };
-        })
-        .build(cx);
+    let view = ui::segmented(
+        "dynamic-re-results-mode",
+        cx.text("dynamic_re.field.show"),
+        modes,
+    )
+    .selected(Some(selected))
+    .on_select(|s: &mut App, _, i| {
+        s.dynamic_re.results.mode = if i == 0 { Mode::Calls } else { Mode::Strings };
+    })
+    .build(cx);
     let (shown, total) = match st.mode {
         Mode::Calls => (st.calls.len(), parsed.rows.len()),
         Mode::Strings => (st.strings.len(), parsed.strings.len()),
     };
     let count = if shown == total {
-        ui::count_label(total, "row", "rows")
+        rows_of(cx, total)
     } else {
-        format!("{shown} of {total}")
+        cx.format(
+            "dynamic_re.results.shown",
+            &[("shown", &shown), ("total", &total)],
+        )
     };
-    let status = parsed
-        .truncated
-        .then(|| ("Cut short".to_string(), Tone::Warning));
+    let status = parsed.truncated.then(|| {
+        (
+            cx.text("dynamic_re.results.cut_short").to_string(),
+            Tone::Warning,
+        )
+    });
     let bar = ui::part::title_strip(
         t,
         "dynamic-re-results-strip",
-        Some(match st.mode {
-            Mode::Calls => "Calls",
-            Mode::Strings => "Strings",
-        }),
+        None,
         Some(&count),
         status,
         [view],
@@ -614,12 +654,36 @@ fn results_part(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
             .body([ui::empty_state(
                 cx,
                 "dynamic-re-results-none",
-                "No calls found",
-                Some(&format!(
-                    "None of the {} read looks like dtruss, frida-trace, lldb, fs_usage or log stream (compact style) output.",
-                    ui::count_label(parsed.lines, "line", "lines")
+                cx.text("dynamic_re.results.none_title"),
+                Some(&cx.plural(
+                    "dynamic_re.results.none_help",
+                    parsed.lines as f64,
+                    &[("count", &parsed.lines)],
                 )),
                 None,
+            )])
+            .build(t);
+    }
+    if shown == 0 && !st.filter.is_empty() {
+        let clear = ui::button(
+            cx,
+            "dynamic-re-results-clear",
+            cx.text("dynamic_re.results.clear_filter"),
+            ui::Kind::Quiet,
+        )
+        .on_press(|s: &mut App, _| set_filter(s, String::new()))
+        .build(cx);
+        return part("dynamic-re-results")
+            .bar(bar)
+            .body([ui::empty_state(
+                cx,
+                "dynamic-re-results-no-match",
+                cx.text("dynamic_re.results.no_match"),
+                Some(&cx.format(
+                    "dynamic_re.results.nothing_matches",
+                    &[("filter", &st.filter)],
+                )),
+                Some(clear),
             )])
             .build(t);
     }
@@ -633,7 +697,7 @@ fn results_part(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         .h(0.0)
         .child(
             ui::strip(cx, "dynamic-re-results-summary")
-                .child(ui::text::caption(t, summary(parsed)).key("dynamic-re-results-formats")),
+                .child(ui::text::caption(t, summary(cx, parsed)).key("dynamic-re-results-formats")),
         )
         .child(col().w_full().grow(1.0).h(0.0).child(table))
         .children(match st.mode {

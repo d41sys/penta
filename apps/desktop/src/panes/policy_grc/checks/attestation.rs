@@ -7,30 +7,14 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
     let st = &app.policy_grc.checks;
 
-    let bar = ui::toolbar("policy-grc-attest-bar", st.splits.input_w(width))
-        .start(bar_title(cx, "Retest attestation"))
-        .end(run_item(
-            cx,
-            "policy-grc-attest-run",
-            "Generate",
-            false,
-            |s| {
-                run_attestation_export_action(s, true);
-            },
-        ))
-        .more(
-            MenuOption::new("Load sample with secrets to redact").on_press(|s: &mut App, _| {
-                s.policy_grc.checks.attestation_input = sample_attestation_input_json(true);
-                run_attestation_export_action(s, true);
-            }),
-        )
-        .more(
-            MenuOption::new("Load clean sample").on_press(|s: &mut App, _| {
-                s.policy_grc.checks.attestation_input = sample_attestation_input_json(false);
-                run_attestation_export_action(s, true);
-            }),
-        )
-        .build(app, cx);
+    let bar = ui::part::title_strip(
+        t,
+        "policy-grc-attest-bar",
+        Some(cx.text("policy.attest.title")),
+        None,
+        None,
+        [],
+    );
     let input = region(
         "policy-grc-attest-left",
         t,
@@ -39,14 +23,14 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
             paste_in_note(
                 cx,
                 "policy-grc-attest-paste-note",
-                "Paste-in: builds the letter from the JSON below, not from this workspace's findings.",
+                cx.text("policy.attest.paste_note"),
             ),
             ui::code_editor(
                 cx,
                 "policy-grc-attest-input-code",
                 CodeEditor::new(
                     "policy-grc-attest-input",
-                    "Retest attestation input JSON",
+                    cx.text("policy.attest.editor"),
                     st.attestation_input.as_str(),
                 )
                 .language("json")
@@ -56,10 +40,10 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
     );
 
     let rw = st.splits.result_w(width);
-    let export_title = st.export_format.title();
+    let export_title = st.export_format.title_key();
     let trailing = vec![
-        ui::select("policy-grc-attest-fmt", "Export format")
-            .options(EXPORT_FORMAT_LABELS)
+        ui::select("policy-grc-attest-fmt", cx.text("policy.export.format"))
+            .options(EXPORT_FORMAT_KEYS.map(|key| cx.text(key)))
             .selected(Some(st.export_format.index()))
             .open(st.export_format_open)
             .on_open(|s: &mut App, open| s.policy_grc.checks.export_format_open = open)
@@ -69,15 +53,24 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
             })
             .max_w(180.0)
             .build(cx),
-        ui::icon_button(cx, "policy-grc-attest-copy", "Copy export", Builtin::Copy)
-            .disabled(st.export_preview.is_none())
-            .on_press(move |s: &mut App, act: &mut Act| {
-                if let Some(content) = &s.policy_grc.checks.export_preview {
-                    act.copy(content.clone());
-                    s.toast(Tone::Success, format!("Copied the {export_title}."));
-                }
-            })
-            .build(cx),
+        ui::icon_button(
+            cx,
+            "policy-grc-attest-copy",
+            cx.text("policy.attest.copy_export"),
+            Builtin::Copy,
+        )
+        .disabled(st.export_preview.is_none())
+        .on_press(move |s: &mut App, act: &mut Act| {
+            if let Some(content) = &s.policy_grc.checks.export_preview {
+                act.copy(content.clone());
+                let title = s.text(export_title);
+                s.toast(
+                    Tone::Success,
+                    s.format("policy.attest.copied", &[("title", &title)]),
+                );
+            }
+        })
+        .build(cx),
     ];
 
     let mut scroll = result_scroll(cx, "policy-grc-attest-right-scroll");
@@ -85,7 +78,7 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
         scroll = scroll.child(ui::tool::failed(
             cx,
             "policy-grc-attest-error",
-            err,
+            &err.to_string(),
             |s: &mut App, _| run_attestation_export_action(s, true),
         ));
     }
@@ -93,7 +86,7 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
         scroll = scroll.child(ui::tool::failed(
             cx,
             "policy-grc-attest-error",
-            err,
+            &err.to_string(),
             |s: &mut App, _| render_active_export(s, true),
         ));
     }
@@ -101,29 +94,46 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
         scroll = scroll.child(ui::section_header(
             cx,
             "policy-grc-attestation-head",
-            "Attestation",
+            cx.text("policy.attest.attestation"),
             [copy_button(
                 cx,
                 "policy-grc-copy-digest",
-                "Copy BLAKE3 digest",
+                cx.text("policy.attest.copy_digest"),
                 Some(att.attestation_digest_blake3.clone()),
-                "Copied the attestation digest.",
+                "policy.attest.digest_copied",
             )],
         ));
         scroll = scroll.child(summary(
             cx,
             "policy-grc-attest-metrics",
             [
-                ("Client", att.client_org.clone(), Tone::Neutral),
                 (
-                    "Retest",
-                    format!("{} to {}", att.original_test_date, att.retest_date),
+                    cx.text("policy.attest.client"),
+                    att.client_org.clone(),
                     Tone::Neutral,
                 ),
-                ("Redactions", att.redaction_count.to_string(), Tone::Neutral),
                 (
-                    "Verified fixed",
-                    format!("{} of {}", att.verified_fixed_count, att.total_findings),
+                    cx.text("policy.attest.retest"),
+                    cx.format(
+                        "policy.checks.from_to",
+                        &[("from", &att.original_test_date), ("to", &att.retest_date)],
+                    ),
+                    Tone::Neutral,
+                ),
+                (
+                    cx.text("policy.attest.redactions"),
+                    att.redaction_count.to_string(),
+                    Tone::Neutral,
+                ),
+                (
+                    cx.text("policy.retest.verified_fixed"),
+                    cx.format(
+                        "policy.checks.of",
+                        &[
+                            ("n", &att.verified_fixed_count),
+                            ("total", &att.total_findings),
+                        ],
+                    ),
                     if att.still_open_count == 0 {
                         Tone::Success
                     } else {
@@ -131,12 +141,12 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
                     },
                 ),
                 (
-                    "Partly mitigated",
+                    cx.text("policy.attest.partly_mitigated"),
                     att.partially_mitigated_count.to_string(),
                     Tone::Neutral,
                 ),
                 (
-                    "Still open",
+                    cx.text("policy.retest.still_open"),
                     att.still_open_count.to_string(),
                     if att.still_open_count > 0 {
                         Tone::Danger
@@ -145,7 +155,7 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
                     },
                 ),
                 (
-                    "Accepted risk",
+                    cx.text("policy.retest.accepted_risk"),
                     att.accepted_risk_count.to_string(),
                     Tone::Neutral,
                 ),
@@ -160,25 +170,31 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
     match &st.export_preview {
         Some(text) => {
             scroll = scroll
-                .child(table_head(cx, "policy-grc-attest-panel-head", "Preview"))
+                .child(table_head(
+                    cx,
+                    "policy-grc-attest-panel-head",
+                    cx.text("policy.export.preview"),
+                ))
                 .child(preview(cx, "policy-grc-attest-panel", text));
         }
         None if st.export_error.is_none() && st.attestation_error.is_none() => {
             scroll = scroll.child(ui::empty_state(
                 cx,
                 "policy-grc-attest-empty",
-                "No attestation yet",
+                cx.text("policy.attest.empty"),
+                Some(cx.text("policy.attest.empty_body")),
                 Some(
-                    "Paste the retest input on the left and press Generate to preview the letter, redacted. Or try the demo data.",
-                ),
-                Some(
-                    ui::button(cx, "policy-grc-attest-demo", "Load demo data", Kind::Quiet)
-                        .on_press(|s: &mut App, _| {
-                            s.policy_grc.checks.attestation_input =
-                                sample_attestation_input_json(true);
-                            run_attestation_export_action(s, true);
-                        })
-                        .build(cx),
+                    ui::button(
+                        cx,
+                        "policy-grc-attest-demo",
+                        cx.text("policy.checks.load_demo"),
+                        Kind::Quiet,
+                    )
+                    .on_press(|s: &mut App, _| {
+                        s.policy_grc.checks.attestation_input = sample_attestation_input_json(true);
+                        run_attestation_export_action(s, true);
+                    })
+                    .build(cx),
                 ),
             ));
         }
@@ -200,10 +216,10 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
                         grid::words(&ink, ui::text::capitalize(&f.severity), ink.body),
                         grid::words(
                             &ink,
-                            words(f.retest_status.label()),
+                            cx.text(retest_status_key(f.retest_status)),
                             tone_ink(t, retest_status_tone(f.retest_status)),
                         ),
-                        grid::words(&ink, f.title.as_str(), ink.body),
+                        grid::words(&ink, f.title.replace('`', ""), ink.body),
                         grid::mono(&ink, f.verification_evidence_digest.as_str(), ink.body),
                     ],
                 )
@@ -213,17 +229,17 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
             .child(table_head(
                 cx,
                 "policy-grc-retest-head",
-                "Retested findings",
+                cx.text("policy.attest.retested"),
             ))
             .child(
                 grid::Table::new(
                     &grid::Ink::under_strip(cx.theme(), ui::Surface::Island),
                     &[
-                        grid::Col::text("Finding", 112.0).drops(2),
-                        grid::Col::text("Severity", 88.0),
-                        grid::Col::text("Status", 136.0),
-                        grid::Col::fill("Title", 160.0),
-                        grid::Col::text("Evidence digest", 140.0).drops(1),
+                        grid::Col::text(cx.text("policy.col.finding"), 112.0).drops(2),
+                        grid::Col::text(cx.text("policy.col.severity"), 104.0),
+                        grid::Col::text(cx.text("ui.status"), 136.0),
+                        grid::Col::fill(cx.text("policy.gaps.title"), 160.0),
+                        grid::Col::text(cx.text("policy.attest.col_digest"), 140.0).drops(1),
                     ],
                 )
                 .fit(rw)
@@ -241,17 +257,17 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
                     format!("policy-grc-w19-node-{idx}"),
                     vec![
                         grid::mono(&ink, node.id.as_str(), ink.body),
-                        grid::words(&ink, workflow_kind_label(node.kind), ink.body),
+                        grid::words(&ink, cx.text(workflow_kind_key(node.kind)), ink.body),
                         grid::words(
                             &ink,
-                            workflow_risk_label(node.risk),
+                            cx.text(workflow_risk_key(node.risk)),
                             tone_ink(t, workflow_risk_tone(node.risk)),
                         ),
                         grid::words(&ink, node.title.as_str(), ink.body),
                         grid::mono(
                             &ink,
                             if node.next.is_empty() {
-                                "End".to_string()
+                                cx.text("policy.attest.end").to_string()
                             } else {
                                 node.next.join(", ")
                             },
@@ -268,19 +284,27 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
                 "policy-grc-w19-facts",
                 [
                     ("Workflow", wf.id.clone(), Tone::Neutral),
-                    ("Stages", wf.nodes.len().to_string(), Tone::Neutral),
-                    ("Standards", wf.standards.join(", "), Tone::Neutral),
+                    (
+                        cx.text("policy.attest.stages"),
+                        wf.nodes.len().to_string(),
+                        Tone::Neutral,
+                    ),
+                    (
+                        cx.text("policy.attest.standards"),
+                        wf.standards.join(", "),
+                        Tone::Neutral,
+                    ),
                 ],
             ))
             .child(
                 grid::Table::new(
                     &grid::Ink::of(cx.theme()),
                     &[
-                        grid::Col::text("Stage", 140.0),
-                        grid::Col::text("Kind", 132.0).drops(2),
-                        grid::Col::text("Risk", 80.0),
-                        grid::Col::fill("Step", 160.0),
-                        grid::Col::text("Next", 140.0).drops(1),
+                        grid::Col::text(cx.text("policy.node.stage"), 140.0),
+                        grid::Col::text(cx.text("ui.kind"), 132.0).drops(2),
+                        grid::Col::text(cx.text("policy.attest.col_risk"), 80.0),
+                        grid::Col::fill(cx.text("policy.attest.col_step"), 160.0),
+                        grid::Col::text(cx.text("policy.attest.col_next"), 140.0).drops(1),
                     ],
                 )
                 .fit(rw)
@@ -288,7 +312,13 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
             );
     }
 
-    let result = result_region(cx, "policy-grc-attest-right", "Export", trailing, scroll);
+    let result = result_region(
+        cx,
+        "policy-grc-attest-right",
+        cx.text("policy.tab.export"),
+        trailing,
+        scroll,
+    );
     tool(app, cx, "policy-grc-attest-body", width, input, result)
 }
 

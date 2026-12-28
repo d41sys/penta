@@ -16,21 +16,17 @@ pub type Refused = &'static str;
 /// An Inspector edit: the rewritten message, or why it was refused.
 pub type Edit = Result<Raw, Refused>;
 
-pub const LINE_BREAK: Refused =
-    "Not changed: a line break would start a new header line. Type the value on one line.";
-pub const HEADER_NAME: Refused =
-    "Not changed: a header name cannot contain a colon, a space or a line break.";
-pub const COOKIE_NAME: Refused =
-    "Not changed: a cookie name cannot contain =, ;, a comma, a space or a line break.";
-pub const COOKIE_VALUE: Refused = "Not changed: a semicolon would start another cookie. Add it as its own row, or write it as %3B.";
-pub const NO_NAME: Refused = "Not added: type a name for the new row first.";
-pub const PART_NAME: Refused = "Not changed: a part name cannot contain a quote or a line break.";
-pub const PART_BOUNDARY: Refused = "Not changed: the value contains the multipart boundary, which would end the part. Change it in the raw view.";
-pub const FILE_PART: Refused = "Not changed: a file part's content is edited in the raw view.";
-pub const NO_CLOSE: Refused =
-    "Not added: the multipart body has no closing boundary. Fix the body in the raw view first.";
-pub const NOT_OBJECT: Refused = "Not added: the body is not a JSON object.";
-pub const NO_PARAMS: Refused = "Not added: the body has no parameter format. Set a Content-Type for a form, JSON or multipart body first.";
+pub const LINE_BREAK: Refused = "editor.refused.line_break";
+pub const HEADER_NAME: Refused = "editor.refused.header_name";
+pub const COOKIE_NAME: Refused = "editor.refused.cookie_name";
+pub const COOKIE_VALUE: Refused = "editor.refused.cookie_value";
+pub const NO_NAME: Refused = "editor.refused.no_name";
+pub const PART_NAME: Refused = "editor.refused.part_name";
+pub const PART_BOUNDARY: Refused = "editor.refused.part_boundary";
+pub const FILE_PART: Refused = "editor.refused.file_part";
+pub const NO_CLOSE: Refused = "editor.refused.no_close";
+pub const NOT_OBJECT: Refused = "editor.refused.not_object";
+pub const NO_PARAMS: Refused = "editor.refused.no_params";
 
 fn has_line_break(text: &str) -> bool {
     text.contains(['\r', '\n'])
@@ -848,7 +844,10 @@ pub fn body_params(raw: &Raw) -> Vec<BodyParam> {
                 .map(|p| BodyParam {
                     name: raw.body[p.name.0..p.name.1].to_string(),
                     value: if p.file {
-                        format!("{} bytes of file content", p.content.1 - p.content.0)
+                        crate::i18n::format(
+                            "editor.file_content",
+                            &[("bytes", &(p.content.1 - p.content.0))],
+                        )
                     } else {
                         raw.body[p.content.0..p.content.1].to_string()
                     },

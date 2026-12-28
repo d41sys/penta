@@ -95,6 +95,13 @@ impl LinkedReport {
         &self.preview
     }
 
+    /// Change what follows the last screenshot.
+    pub(super) fn map_tail(mut self, change: impl FnOnce(&mut String)) -> Self {
+        change(&mut self.tail);
+        self.preview = self.written(|shot| format!("{PREVIEW_LINK}{}", shot.attachment_id));
+        self
+    }
+
     /// The same report with `mask` applied to every piece of its text and to every caption and
     /// alternative text. The links are not among them.
     #[must_use]

@@ -493,7 +493,10 @@ fn query_failed(app: &mut App, log: Log, e: &str) {
         Some((_, msg)) => h.httpql_error = Some(msg.to_string()),
         // Without rows the grid's place says what failed, beside Retry.
         None if h.rows.is_empty() => h.error = Some(e.to_string()),
-        None => app.toast(Tone::Danger, format!("Traffic query failed: {e}")),
+        None => app.toast(
+            Tone::Danger,
+            app.format("history.query_failed", &[("error", &e)]),
+        ),
     }
 }
 
@@ -992,20 +995,9 @@ fn upsert_rows(h: &mut State, ids: &[i64], fetched: Vec<TrafficQueryRow>) {
     });
 }
 
-/// The island header's action: send the selected exchange to Repeater.
-pub fn header_actions(app: &App, cx: &Cx, log: Log) -> Vec<El<App>> {
-    let selected = log.of(app).selected();
-    vec![
-        ui::chrome_button(
-            &log.key("to-repeater"),
-            "Send to Repeater",
-            weft::Builtin::Send,
-        )
-        .disabled(selected.is_none())
-        .on_press(move |s: &mut App, act| actions::send_to_repeater(s, act, log, selected))
-        .build(cx)
-        .tooltip("Send to Repeater"),
-    ]
+/// The island header's tools (`toolbar::header_tools`).
+pub fn header_actions(app: &App, cx: &Cx, log: Log) -> ui::HeaderTools<App> {
+    toolbar::header_tools(app, cx, log)
 }
 
 /// Apply an HTTPQL expression to HTTP History's filter (the Site map's Open in History).
@@ -1016,7 +1008,6 @@ pub fn apply_expression(app: &mut App, expression: &str) {
 pub fn view(app: &App, cx: &Cx, log: Log) -> El<App> {
     let h = log.of(app);
     let pane = log.pane();
-    let width = app.pane_width(cx, pane);
     // The grid takes the whole body until a row is chosen. Then the exchange shows under it, the
     // grid's share 44 to 56 (React's `wb-split-v`) until the divider is dragged.
     // Without rows the grid's place (loading, error, empty) takes the whole body.
@@ -1025,9 +1016,9 @@ pub fn view(app: &App, cx: &Cx, log: Log) -> El<App> {
     } else {
         let split = ui::split(
             log.key("split"),
-            "Resize traffic and detail",
+            cx.text("history.split"),
             &h.split_ratio,
-            (width, app.below_toolbar(cx, pane)),
+            app.body_box(cx, pane),
         )
         .axis(ui::Axis::Vertical)
         .bounds(0.2, 0.8);

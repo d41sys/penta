@@ -11,7 +11,7 @@ use crate::host::now_ms;
 use crate::panes::agent::limits::RunLimits;
 use crate::panes::agent::settings::{
     AcpAgentConfig, AgentSettings, AgentSettingsView, LlmKind, LlmProvider, get_settings_view,
-    save_settings,
+    said_error, save_settings,
 };
 use ui::{self, Kind, Size, Tokens, space, text};
 
@@ -185,7 +185,10 @@ fn persist_agent_settings(
                 }
                 Err(e) => app.toast(
                     Tone::Danger,
-                    app.format("settings.agent_page.agent_settings_not_saved", &[("e", &e)]),
+                    app.format(
+                        "settings.agent_page.agent_settings_not_saved",
+                        &[("e", &said_error(&e))],
+                    ),
                 ),
             }
         },
@@ -474,7 +477,11 @@ fn providers_section(app: &App, cx: &Cx, size: Size, view: &AgentSettingsView) -
             );
 
             let mut badges = controls(cx)
-                .child(ui::tag(cx, prov.kind.label(), Tone::Neutral))
+                .child(ui::tag(
+                    cx,
+                    super::word(cx, prov.kind.label()),
+                    Tone::Neutral,
+                ))
                 .child(ui::tag(
                     cx,
                     if has_key {

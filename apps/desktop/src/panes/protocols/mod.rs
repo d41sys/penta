@@ -25,6 +25,7 @@ mod run;
 #[cfg(test)]
 mod tests;
 
+use std::fmt::Display;
 use std::rc::Rc;
 
 use weft::kit::MenuOption;
@@ -34,7 +35,29 @@ use self::load::{Load, PASTE_FORMATS, Source};
 use self::model::{Analysis, Choice, FramingForm, WIDTHS, field_at};
 use crate::App;
 use crate::panes::Pane;
-use ui::{self, FadeScroll, Held, Item, Kind, Size, Tokens, form};
+use ui::{self, FadeScroll, Held, Kind, Size, Tokens, form};
+
+/// The window's words for a key with its `{name}` places filled, for code with no `Cx`.
+pub(super) type Say<'a> = dyn Fn(&str, &[(&str, &dyn Display)]) -> String + 'a;
+
+/// A severity a report was given, as a tag says it.
+pub(super) fn severity_word(cx: &Cx, severity: &str) -> String {
+    match severity.to_ascii_lowercase().as_str() {
+        "critical" => cx.text("dynamic_re.severity.critical").to_string(),
+        "high" => cx.text("dynamic_re.severity.high").to_string(),
+        "medium" => cx.text("dynamic_re.severity.medium").to_string(),
+        "low" => cx.text("dynamic_re.severity.low").to_string(),
+        other => ui::text::capitalize(other),
+    }
+}
+
+fn packets(cx: &Cx, count: usize) -> String {
+    cx.plural(
+        "dynamic_re.protocols.packets",
+        count as f64,
+        &[("count", &count)],
+    )
+}
 
 /// The native file panel's tag (`panes::on_file_choice`).
 pub const FILE_TAG: &str = "protocols-open";
@@ -69,8 +92,8 @@ pub struct State {
     paste: String,
     paste_format: usize,
     paste_format_open: bool,
-    /// Stored WebSocket connections, newest first: id and a line for the menu.
-    connections: Vec<(i64, String)>,
+    /// Stored WebSocket connections, newest first: id, URL and how many frames.
+    connections: Vec<(i64, String, i64)>,
     run: run::State,
 }
 
@@ -98,11 +121,6 @@ impl Default for State {
     }
 }
 
-/// The sub-tab's header actions: none.
-pub fn header_actions(_app: &App, _cx: &Cx) -> Vec<El<App>> {
-    Vec::new()
-}
-
 /// The sub-tab opened: read which WebSocket connections are stored.
 pub fn opened(app: &mut App, _act: &mut Act) {
     let Some(host) = app.host.clone() else {
@@ -115,11 +133,20 @@ pub fn opened(app: &mut App, _act: &mut Act) {
                 .take(MAX_CONNECTIONS)
                 .map(|c| {
                     let frames = c.frames_to_server + c.frames_to_client;
-                    (c.id, format!("#{} {} ({frames} frames)", c.id, c.url))
+                    (c.id, c.url, frames)
                 })
                 .collect();
         }
     });
+}
+
+/// The name of a capture's source, as the window says it.
+fn source_name<'a>(cx: &'a Cx, source: &'a str) -> &'a str {
+    if source == load::PASTED {
+        cx.text("dynamic_re.protocols.pasted_text")
+    } else {
+        source
+    }
 }
 
 /// The native file panel answered with a capture to open.
@@ -132,8 +159,11 @@ pub fn on_file_choice(app: &mut App, _act: &mut Act, choice: &weft::FileChoice) 
     }
 }
 
-fn open_file(act: &mut Act) {
-    act.open_panel(FILE_TAG, OpenOptions::new().title("Open a capture"));
+fn open_file(app: &App, act: &mut Act) {
+    act.open_panel(
+        FILE_TAG,
+        OpenOptions::new().title(app.text("dynamic_re.protocols.open_title")),
+    );
 }
 
 // ---- Choosing ------------------------------------------------------------------------
@@ -168,8 +198,13 @@ fn reframe(app: &mut App, choice: Choice) {
 }
 
 fn apply_form(app: &mut App) {
+    let framing = app
+        .dynamic_re
+        .protocols
+        .form
+        .framing(&|key, args| app.format(key, args));
     let st = &mut app.dynamic_re.protocols;
-    match st.form.framing() {
+    match framing {
         Ok(f) => {
             st.form_error = None;
             st.panel = Panel::None;
@@ -195,97 +230,114 @@ fn retry(app: &mut App) {
 
 // ---- View ------------------------------------------------------------------------------
 
-/// The whole Protocols body, toolbar included.
-pub fn view(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
+/// The whole Protocols body.
+pub fn view(app: &App, cx: &Cx) -> El<App> {
     col()
         .key("protocols-root")
         .w_full()
         .grow(1.0)
         .h(0.0)
-        .child(toolbar(app, cx, pane_w))
         .child(body(app, cx))
         .children(overlays(app, cx))
 }
 
-fn toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
+/// Open a capture, paste one, and the stored WebSocket connections.
+pub fn header_tools(app: &App, cx: &Cx, mut tools: ui::HeaderTools<App>) -> ui::HeaderTools<App> {
     let st = &app.dynamic_re.protocols;
-    let open = ui::button(cx, "protocols-open-file", "Open capture", Kind::Primary)
-        .icon(Builtin::Folder)
-        .on_press(|_: &mut App, act| open_file(act))
-        .build(cx);
-    let open_w = ui::control_w(cx.theme(), "Open capture", true);
-    let paste = ui::icon_button(cx, "protocols-paste", "Paste a capture", Builtin::Clipboard)
-        .on_press(|s: &mut App, _| s.dynamic_re.protocols.panel = Panel::Paste)
-        .build(cx);
-    let paste_w = Tokens::of(cx.theme()).control_h;
-    let mut bar = ui::toolbar("protocols-toolbar", pane_w)
-        .start(Item::new(open, open_w))
-        .start(Item::new(paste, paste_w));
     if let Some(a) = &st.analysis
         && !a.messages.is_empty()
     {
-        let count = format!(
-            "{} from {}, {}",
-            ui::count_label(a.messages.len(), "message", "messages"),
-            a.source,
-            ui::count_label(a.packets, "packet", "packets"),
+        let messages = cx.plural(
+            "dynamic_re.protocols.message_count",
+            a.messages.len() as f64,
+            &[("count", &a.messages.len())],
         );
-        let w = ui::text_w(cx.theme().text.sm.size, &count) + 8.0;
-        bar = bar.end(Item::new(
-            ui::text::caption(cx.theme(), count.clone()).tooltip(count),
-            w,
+        tools = tools.count(cx.format(
+            "dynamic_re.protocols.header_count",
+            &[
+                ("messages", &messages),
+                ("source", &source_name(cx, &a.source)),
+                ("packets", &packets(cx, a.packets)),
+            ],
         ));
     }
-    bar = bar.more(
-        MenuOption::new("What is not supported").on_press(|s: &mut App, _| {
-            s.dynamic_re.protocols.panel = Panel::Limits;
-        }),
+    tools = tools
+        .tool(
+            "protocols-paste",
+            cx.text("dynamic_re.protocols.paste_title"),
+            Builtin::Clipboard,
+            false,
+            |s, _| s.dynamic_re.protocols.panel = Panel::Paste,
+        )
+        .primary(
+            "protocols-open-file",
+            cx.text("dynamic_re.protocols.open_capture"),
+            Some(Builtin::Folder),
+            false,
+            |s, act| open_file(s, act),
+        );
+    tools = tools.more(
+        MenuOption::new(cx.text("dynamic_re.protocols.not_supported")).on_press(
+            |s: &mut App, _| {
+                s.dynamic_re.protocols.panel = Panel::Limits;
+            },
+        ),
     );
     if st.connections.is_empty() {
-        bar = bar.more(MenuOption::new("No stored WebSocket connection").disabled(true));
+        tools = tools
+            .more(MenuOption::new(cx.text("dynamic_re.protocols.no_websocket")).disabled(true));
     }
-    for (id, label) in &st.connections {
-        let (id, shown) = (*id, label.clone());
-        bar = bar.more(MenuOption::new(format!("Load WebSocket {label}")).on_press(
-            move |s: &mut App, _| {
-                load::start(
-                    s,
-                    Source::WebSocket {
-                        id,
-                        label: format!("WebSocket #{id}"),
-                    },
-                    Choice::Auto,
-                );
-                let _ = &shown;
-            },
-        ));
+    for (id, url, frames) in &st.connections {
+        let id = *id;
+        let option = cx.plural(
+            "dynamic_re.protocols.load_websocket",
+            *frames as f64,
+            &[("id", &id), ("url", url), ("count", frames)],
+        );
+        tools = tools.more(MenuOption::new(option).on_press(move |s: &mut App, _| {
+            load::start(
+                s,
+                Source::WebSocket {
+                    id,
+                    label: format!("WebSocket #{id}"),
+                },
+                Choice::Auto,
+            );
+        }));
     }
-    bar.build(app, cx)
+    tools
 }
 
 fn body(app: &App, cx: &Cx) -> El<App> {
     let st = &app.dynamic_re.protocols;
     match &st.load {
         Load::Running { name, .. } => {
-            return ui::loading_state(cx, "protocols-loading", &format!("Reading {name}…"));
+            let words = cx.format(
+                "dynamic_re.protocols.reading",
+                &[("name", &source_name(cx, name))],
+            );
+            return ui::loading_state(cx, "protocols-loading", &words);
         }
-        Load::Failed { message, .. } => {
+        Load::Failed { message, .. } if st.analysis.is_none() => {
             return ui::error_state(cx, "protocols-error", message, |s: &mut App, _| retry(s));
         }
-        Load::Idle => {}
+        Load::Idle | Load::Failed { .. } => {}
     }
     let Some(a) = &st.analysis else {
-        let open = ui::button(cx, "protocols-empty-open", "Open capture", Kind::Primary)
-            .icon(Builtin::Folder)
-            .on_press(|_: &mut App, act| open_file(act))
-            .build(cx);
+        let open = ui::button(
+            cx,
+            "protocols-empty-open",
+            cx.text("dynamic_re.protocols.open_capture"),
+            Kind::Quiet,
+        )
+        .icon(Builtin::Folder)
+        .on_press(|s: &mut App, act| open_file(s, act))
+        .build(cx);
         return ui::empty_state(
             cx,
             "protocols-empty",
-            "No capture loaded",
-            Some(
-                "Open a pcap or pcapng file, paste hex, base64, a candump or BLE GATT text, or load a stored WebSocket connection from More. The list of what is not supported is in More.",
-            ),
+            cx.text("dynamic_re.protocols.empty_title"),
+            Some(cx.text("dynamic_re.protocols.empty_help")),
             Some(open),
         );
     };
@@ -293,7 +345,7 @@ fn body(app: &App, cx: &Cx) -> El<App> {
     let compact = size == Size::Compact;
     let span = (
         app.pane_width(cx, Pane::DynamicRe),
-        app.below_toolbar(cx, Pane::DynamicRe),
+        app.body_box(cx, Pane::DynamicRe).1,
     );
     if span.0 < SIDE_BY_SIDE_W {
         return compact_body(app, cx, a, span.0);
@@ -351,10 +403,10 @@ fn compact_body(app: &App, cx: &Cx, a: &Rc<Held<Analysis>>, width: f32) -> El<Ap
 
 /// A split of this pane under its toolbar (stacked when compact), its divider kept in the
 /// pane's state.
-fn place(app: &App, _cx: &Cx, key: &'static str, compact: bool, span: (f32, f32)) -> ui::Split {
+fn place(app: &App, cx: &Cx, key: &'static str, compact: bool, span: (f32, f32)) -> ui::Split {
     ui::split(
         key,
-        "Resize",
+        cx.text("dynamic_re.protocols.resize"),
         &app.dynamic_re.protocols.splits.get(key),
         span,
     )
@@ -367,43 +419,59 @@ fn messages_part(app: &App, cx: &Cx, a: &Rc<Held<Analysis>>, width: f32) -> El<A
     let findings = a.report.as_ref().map_or(0, |r| r.findings.len());
     let tabs = ui::segmented(
         "protocols-left-tab",
-        "Messages or findings",
+        cx.text("dynamic_re.protocols.left_tabs"),
         [
-            format!("Messages {}", a.messages.len()),
-            format!("Findings {findings}"),
+            cx.format(
+                "dynamic_re.protocols.tab_messages",
+                &[("count", &a.messages.len())],
+            ),
+            cx.format("dynamic_re.protocols.tab_findings", &[("count", &findings)]),
         ],
     )
     .selected(Some(st.left))
     .on_select(|s: &mut App, _, i| s.dynamic_re.protocols.left = i)
     .build(cx);
-    let content = if st.left == 1 {
-        findings::view(app, cx, a.report.as_ref())
-    } else if a.messages.is_empty() {
-        ui::empty_state(
-            cx,
-            "protocols-no-messages",
-            "No messages",
-            Some("This input has a findings report but no messages to list."),
-            None,
-        )
-    } else {
-        let mut c = col().w_full().grow(1.0).h(0.0);
-        let mut note = a.framing_note.clone();
-        for n in &a.notes {
-            note.push(' ');
-            note.push_str(n);
-        }
-        c = c.child(
-            ui::strip(cx, "protocols-framing-note")
-                .child(
-                    ui::text::caption(t, note.clone())
-                        .max_lines(3)
-                        .tooltip(note),
-                )
-                // The strip is a column: the button sits on a row of its own, as wide as its words.
-                .child(
-                    row().child(
-                        ui::button(cx, "protocols-framing", "Change framing", Kind::Quiet)
+    let content =
+        if st.left == 1 {
+            findings::view(app, cx, a.report.as_ref())
+        } else if a.messages.is_empty() {
+            ui::empty_state(
+                cx,
+                "protocols-no-messages",
+                cx.text("dynamic_re.protocols.no_messages"),
+                Some(cx.text("dynamic_re.protocols.no_messages_help")),
+                None,
+            )
+        } else {
+            let mut c = col().w_full().grow(1.0).h(0.0);
+            // A new input that failed leaves the capture on screen, with why over it.
+            if let Load::Failed { message, .. } = &st.load {
+                let tk = ui::Tokens::of(t);
+                c = c.child(col().w_full().shrink(0.0).pad_xy(tk.inset, tk.gap).child(
+                    ui::error_line(cx, "protocols-error", message, |s: &mut App, _| retry(s)),
+                ));
+            }
+            let mut note = a.framing_note(&|key, args| cx.format(key, args));
+            for n in &a.notes {
+                note.push(' ');
+                note.push_str(n);
+            }
+            c = c.child(
+                ui::strip(cx, "protocols-framing-note")
+                    .child(
+                        ui::text::caption(t, note.clone())
+                            .max_lines(3)
+                            .tooltip(note),
+                    )
+                    // The strip is a column: the button sits on a row of its own, as wide as its words.
+                    .child(
+                        row().child(
+                            ui::button(
+                                cx,
+                                "protocols-framing",
+                                cx.text("dynamic_re.protocols.change_framing"),
+                                Kind::Quiet,
+                            )
                             .on_press(|s: &mut App, _| {
                                 let st = &mut s.dynamic_re.protocols;
                                 st.panel = if st.panel == Panel::Framing {
@@ -413,24 +481,24 @@ fn messages_part(app: &App, cx: &Cx, a: &Rc<Held<Analysis>>, width: f32) -> El<A
                                 };
                             })
                             .build(cx),
+                        ),
                     ),
-                ),
-        );
-        c.child(
-            col()
-                .w_full()
-                .grow(1.0)
-                .h(0.0)
-                .child(list::messages(app, cx, a, width)),
-        )
-    };
+            );
+            c.child(
+                col()
+                    .w_full()
+                    .grow(1.0)
+                    .h(0.0)
+                    .child(list::messages(app, cx, a, width)),
+            )
+        };
     let status = a
         .report
         .as_ref()
         .filter(|_| st.left == 1)
-        .map(findings::summary);
+        .map(|r| findings::summary(cx, r));
     ui::part("protocols-messages-part")
-        .title("Capture")
+        .title(cx.text("dynamic_re.protocols.capture"))
         .actions([tabs])
         .body([content])
         .build(t)
@@ -455,28 +523,28 @@ fn detail_parts(app: &App, cx: &Cx, room: (f32, f32), bytes_w: f32) -> (El<App>,
         Some(v) => (
             detail::fields_part(app, cx, v, room),
             ui::part("protocols-bytes-part")
-                .title("Bytes")
+                .title(cx.text("dynamic_re.protocols.bytes"))
                 .body([detail::hex_view(app, cx, v, bytes_w)])
                 .build(t),
         ),
         None => (
             ui::part("protocols-fields-part")
-                .title("Fields")
+                .title(cx.text("dynamic_re.protocols.fields"))
                 .body([ui::empty_state(
                     cx,
                     "protocols-fields-empty",
-                    "No message chosen",
-                    Some("Choose a message to see its fields."),
+                    cx.text("dynamic_re.protocols.no_message"),
+                    Some(cx.text("dynamic_re.protocols.no_message_fields")),
                     None,
                 )])
                 .build(t),
             ui::part("protocols-bytes-part")
-                .title("Bytes")
+                .title(cx.text("dynamic_re.protocols.bytes"))
                 .body([ui::empty_state(
                     cx,
                     "protocols-bytes-empty",
-                    "No message chosen",
-                    Some("Its bytes appear here."),
+                    cx.text("dynamic_re.protocols.no_message"),
+                    Some(cx.text("dynamic_re.protocols.no_message_bytes")),
                     None,
                 )])
                 .build(t),
@@ -486,11 +554,11 @@ fn detail_parts(app: &App, cx: &Cx, room: (f32, f32), bytes_w: f32) -> (El<App>,
 
 fn send_part(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
-    let status = run::tone_of(app);
+    let status = run::tone_of(cx, app);
     let strip = ui::part::title_strip(
         t,
         "protocols-send-part-strip",
-        Some("Replay and fuzz"),
+        Some(cx.text("dynamic_re.protocols.replay_fuzz")),
         None,
         status,
         Vec::new(),
@@ -509,7 +577,7 @@ fn results_part(app: &App, cx: &Cx, span: (f32, f32)) -> El<App> {
     let strip = ui::part::title_strip(
         t,
         "protocols-results-part-strip",
-        Some("Results"),
+        Some(cx.text("dynamic_re.tab.results")),
         count.as_deref(),
         None,
         Vec::new(),
@@ -539,14 +607,19 @@ fn framing_panel(app: &App, cx: &Cx) -> El<App> {
     let tk = Tokens::of(t);
     let kinds = ui::segmented(
         "protocols-form-kind",
-        "Kind of framing",
-        ["Length", "TLV", "Delimiter", "Fixed"],
+        cx.text("dynamic_re.protocols.framing_kind"),
+        [
+            cx.text("dynamic_re.protocols.length"),
+            "TLV",
+            cx.text("dynamic_re.protocols.delimiter"),
+            cx.text("dynamic_re.protocols.fixed"),
+        ],
     )
     .selected(Some(f.kind))
     .on_select(|s: &mut App, _, i| s.dynamic_re.protocols.form.kind = i)
     .build(cx);
     let number =
-        |key: &'static str, label: &'static str, value: &str, set: fn(&mut FramingForm, String)| {
+        |key: &'static str, label: &str, value: &str, set: fn(&mut FramingForm, String)| {
             form::field(
                 cx,
                 &format!("{key}-field"),
@@ -559,15 +632,21 @@ fn framing_panel(app: &App, cx: &Cx) -> El<App> {
         };
     let widths = ui::segmented(
         "protocols-form-width",
-        "Length field width",
-        WIDTHS.map(|w| format!("{w} byte{}", if w == 1 { "" } else { "s" })),
+        cx.text("dynamic_re.protocols.width"),
+        WIDTHS.map(|w| {
+            cx.plural(
+                "dynamic_re.protocols.bytes_wide",
+                f64::from(w),
+                &[("count", &w)],
+            )
+        }),
     )
     .selected(Some(f.width))
     .on_select(|s: &mut App, _, i| s.dynamic_re.protocols.form.width = i)
     .build(cx);
     let endian = ui::segmented(
         "protocols-form-endian",
-        "Byte order",
+        cx.text("dynamic_re.protocols.byte_order"),
         ["Big endian", "Little endian"],
     )
     .selected(Some(usize::from(!f.big)))
@@ -575,8 +654,11 @@ fn framing_panel(app: &App, cx: &Cx) -> El<App> {
     .build(cx);
     let counts = ui::segmented(
         "protocols-form-counts",
-        "What the length counts",
-        ["Bytes after the field", "Whole message"],
+        cx.text("dynamic_re.protocols.counts"),
+        [
+            cx.text("dynamic_re.protocols.after_field"),
+            cx.text("dynamic_re.protocols.whole_message"),
+        ],
     )
     .selected(Some(usize::from(f.whole)))
     .on_select(|s: &mut App, _, i| s.dynamic_re.protocols.form.whole = i == 1)
@@ -589,14 +671,14 @@ fn framing_panel(app: &App, cx: &Cx) -> El<App> {
             panel = panel
                 .child(number(
                     "protocols-form-offset",
-                    "Length field at byte",
+                    cx.text("dynamic_re.protocols.length_at"),
                     &f.offset,
                     |f, v| f.offset = v,
                 ))
                 .child(form::field(
                     cx,
                     "protocols-form-width-field",
-                    "Length field width",
+                    cx.text("dynamic_re.protocols.width"),
                     widths,
                 ))
                 .child(endian)
@@ -606,14 +688,14 @@ fn framing_panel(app: &App, cx: &Cx) -> El<App> {
             panel = panel
                 .child(number(
                     "protocols-form-type",
-                    "Type width in bytes",
+                    cx.text("dynamic_re.protocols.type_width"),
                     &f.type_width,
                     |f, v| f.type_width = v,
                 ))
                 .child(form::field(
                     cx,
                     "protocols-form-width-field",
-                    "Length field width",
+                    cx.text("dynamic_re.protocols.width"),
                     widths,
                 ))
                 .child(endian);
@@ -621,7 +703,7 @@ fn framing_panel(app: &App, cx: &Cx) -> El<App> {
         2 => {
             panel = panel.child(number(
                 "protocols-form-delimiter",
-                "Delimiter (hex bytes)",
+                cx.text("dynamic_re.protocols.delimiter_bytes"),
                 &f.delimiter,
                 |f, v| f.delimiter = v,
             ));
@@ -629,7 +711,7 @@ fn framing_panel(app: &App, cx: &Cx) -> El<App> {
         _ => {
             panel = panel.child(number(
                 "protocols-form-size",
-                "Message size in bytes",
+                cx.text("dynamic_re.protocols.message_size"),
                 &f.size,
                 |f, v| f.size = v,
             ));
@@ -642,13 +724,18 @@ fn framing_panel(app: &App, cx: &Cx) -> El<App> {
                 .max_lines(3),
         );
     }
-    let apply = ui::button(cx, "protocols-form-apply", "Apply", Kind::Primary)
-        .on_press(|s: &mut App, _| apply_form(s))
-        .build(cx);
+    let apply = ui::button(
+        cx,
+        "protocols-form-apply",
+        cx.text("dynamic_re.protocols.apply"),
+        Kind::Quiet,
+    )
+    .on_press(|s: &mut App, _| apply_form(s))
+    .build(cx);
     let captured = ui::button(
         cx,
         "protocols-form-captured",
-        "One message per packet",
+        cx.text("dynamic_re.protocols.per_packet"),
         Kind::Quiet,
     )
     .on_press(|s: &mut App, _| {
@@ -662,10 +749,11 @@ fn framing_panel(app: &App, cx: &Cx) -> El<App> {
         .is_some_and(|a| a.choice == Choice::Auto);
     panel
         .child(
-            col().w_full().gap(tk.gap).child(row().gap(tk.gap).child(apply).child(captured)).child(
-                ui::text::caption(t, "TLV is a length prefix after a type; a datagram or WebSocket frame needs no framing.")
-                    .max_lines(3),
-            ),
+            col()
+                .w_full()
+                .gap(tk.gap)
+                .child(row().gap(tk.gap).child(apply).child(captured))
+                .child(ui::text::caption(t, cx.text("dynamic_re.protocols.tlv_help")).max_lines(3)),
         )
         .on_reset(!guessed, |s: &mut App, _| {
             s.dynamic_re.protocols.panel = Panel::None;
@@ -677,67 +765,80 @@ fn framing_panel(app: &App, cx: &Cx) -> El<App> {
 
 fn paste_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
     let st = &app.dynamic_re.protocols;
-    let select = ui::select("protocols-paste-format", "Format")
-        .options(PASTE_FORMATS)
-        .selected(Some(st.paste_format))
-        .open(st.paste_format_open)
-        .on_open(|s: &mut App, open| s.dynamic_re.protocols.paste_format_open = open)
-        .on_choose(|s, i| {
-            let st = &mut s.dynamic_re.protocols;
-            st.paste_format = i;
-            st.paste_format_open = false;
-        })
-        .build(cx);
-    let text = ui::text_area("protocols-paste-text", "Capture text", st.paste.clone())
-        .placeholder("Paste hex like 00 06 00 01 …, base64, a candump log or BLE GATT text")
-        .mono()
-        .height(200.0)
-        .on_change(|s: &mut App, _, v| s.dynamic_re.protocols.paste = v)
-        .build(cx);
-    ui::dialog("protocols-paste-dialog", "Paste a capture")
-        .width(560.0)
-        .field(form::field(
-            cx,
-            "protocols-paste-format-field",
-            "Format",
-            select,
-        ))
-        .field(text)
-        .focus("protocols-paste-text:area")
-        .primary("Load", |s: &mut App, _| {
-            let st = &mut s.dynamic_re.protocols;
-            st.panel = Panel::None;
-            let source = Source::Paste {
-                text: st.paste.clone(),
-                format: st.paste_format,
-            };
-            load::start(s, source, Choice::Auto);
-        })
-        .primary_enabled(!st.paste.trim().is_empty())
-        .on_dismiss(|s: &mut App, _| s.dynamic_re.protocols.panel = Panel::None)
-        .build(cx)
+    let select = ui::select(
+        "protocols-paste-format",
+        cx.text("dynamic_re.protocols.format"),
+    )
+    .options(PASTE_FORMATS.map(|key| cx.text(key).to_string()))
+    .selected(Some(st.paste_format))
+    .open(st.paste_format_open)
+    .on_open(|s: &mut App, open| s.dynamic_re.protocols.paste_format_open = open)
+    .on_choose(|s, i| {
+        let st = &mut s.dynamic_re.protocols;
+        st.paste_format = i;
+        st.paste_format_open = false;
+    })
+    .build(cx);
+    let text = ui::text_area(
+        "protocols-paste-text",
+        cx.text("dynamic_re.protocols.capture_text"),
+        st.paste.clone(),
+    )
+    .placeholder(cx.text("dynamic_re.protocols.paste_hint"))
+    .mono()
+    .height(200.0)
+    .on_change(|s: &mut App, _, v| s.dynamic_re.protocols.paste = v)
+    .build(cx);
+    ui::dialog(
+        "protocols-paste-dialog",
+        cx.text("dynamic_re.protocols.paste_title"),
+    )
+    .width(560.0)
+    .field(form::field(
+        cx,
+        "protocols-paste-format-field",
+        cx.text("dynamic_re.protocols.format"),
+        select,
+    ))
+    .field(text)
+    .focus("protocols-paste-text:area")
+    .primary(cx.text("dynamic_re.protocols.load"), |s: &mut App, _| {
+        let st = &mut s.dynamic_re.protocols;
+        st.panel = Panel::None;
+        let source = Source::Paste {
+            text: st.paste.clone(),
+            format: st.paste_format,
+        };
+        load::start(s, source, Choice::Auto);
+    })
+    .primary_enabled(!st.paste.trim().is_empty())
+    .on_dismiss(|s: &mut App, _| s.dynamic_re.protocols.panel = Panel::None)
+    .build(cx)
 }
 
 /// What the sub-tab does not do, in plain words.
 fn limits_dialog(cx: &Cx) -> Vec<El<App>> {
     let t = cx.theme();
     const LIMITS: [&str; 7] = [
-        "Live capture: Penta reads files and pasted text, it does not sniff a network.",
-        "TLS decryption: encrypted streams are listed as bytes you cannot read.",
-        "IP fragments are skipped, not reassembled.",
-        "TCP segments that are lost or out of order are noted, not repaired.",
-        "Raw TCP streams from History: Penta stores HTTP exchanges and WebSocket frames, not raw TCP.",
-        "Fields are guessed from the messages going the same way; only Modbus TCP and HTTP/1 are decoded by name.",
-        "Replay and fuzz go to hosts in scope only, at the workspace's pace, one press per run. Penta never starts the target.",
+        "dynamic_re.protocols.limit_live",
+        "dynamic_re.protocols.limit_tls",
+        "dynamic_re.protocols.limit_fragments",
+        "dynamic_re.protocols.limit_tcp",
+        "dynamic_re.protocols.limit_raw",
+        "dynamic_re.protocols.limit_fields",
+        "dynamic_re.protocols.limit_send",
     ];
     let mut body = col().w_full().gap(8.0);
     for line in LIMITS {
-        body = body.child(ui::text::body(t, line));
+        body = body.child(ui::text::body(t, cx.text(line)));
     }
-    ui::dialog("protocols-limits-dialog", "What is not supported")
-        .width(520.0)
-        .field(body)
-        .close_only("Close")
-        .on_dismiss(|s: &mut App, _| s.dynamic_re.protocols.panel = Panel::None)
-        .build(cx)
+    ui::dialog(
+        "protocols-limits-dialog",
+        cx.text("dynamic_re.protocols.not_supported"),
+    )
+    .width(520.0)
+    .field(body)
+    .close_only(cx.text("ui.close"))
+    .on_dismiss(|s: &mut App, _| s.dynamic_re.protocols.panel = Panel::None)
+    .build(cx)
 }

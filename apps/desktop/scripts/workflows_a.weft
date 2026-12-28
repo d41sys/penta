@@ -25,8 +25,8 @@ settle
 press workflows-bench-budgets-dialog-primary
 tick 100
 settle
-press workflows-bench-run
+press workflows-bench-start
 tick 100
 settle
 expect workflows-bench-run-1 w > 100
-expect workflows-bench-differs text contains It missed: result, context.
+expect workflows-bench-differs text contains Failed: result, context size.

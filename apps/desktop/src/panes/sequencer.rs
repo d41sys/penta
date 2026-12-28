@@ -12,14 +12,14 @@ use proxy::{
     CompiledTokenLocation, EntropyReport, FipsStatus, FipsTestResult, ReplayError, ReplayRequest,
     TokenLocation, ToolSource,
 };
-use weft::kit::{Banner, MenuOption, ProgressBar, Tone};
-use weft::{Act, Align, Builtin, Cx, El, col, el, row};
+use weft::kit::{ProgressBar, Tone};
+use weft::{Act, Align, Builtin, Cx, El, Strings, col, el, row};
 
 use crate::App;
 use crate::panes::Pane;
 use crate::panes::message::Message;
 use ui::chart::{self, Group};
-use ui::{self, FadeScroll, Item, Kind, Size, Tokens, grid, space};
+use ui::{self, FadeScroll, Size, Tokens, grid, space};
 
 const MAX_CAPTURE_REQUESTS: usize = 5_000;
 const MAX_CAPTURE_DELAY_MS: u64 = 10_000;
@@ -27,10 +27,10 @@ const MAX_CONSECUTIVE_CAPTURE_ERRORS: usize = 5;
 const MAX_RENDERED_POSITIONS: usize = 128;
 
 const METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
-const LOCATION_LABELS: [&str; 3] = [
-    "Set-Cookie value",
-    "Response header",
-    "Body regex (capture group 1)",
+const LOCATION_KEYS: [&str; 3] = [
+    "sequencer.location.cookie",
+    "sequencer.location.header",
+    "sequencer.location.body_regex",
 ];
 
 static NEXT_CAPTURE_ID: AtomicU64 = AtomicU64::new(1);
@@ -80,20 +80,73 @@ pub struct CaptureProgress {
     pub sent: usize,
     pub tokens: usize,
     pub errors: usize,
-    pub last_error: Option<String>,
+    pub last_error: Option<CaptureError>,
     pub done: bool,
     pub stopped: bool,
+}
+
+/// What went wrong with the capture's last request, said in the window's language when shown.
+#[derive(Debug, Clone)]
+pub enum CaptureError {
+    /// A response that held no token where one was looked for.
+    NoToken { traffic_id: i64, status: u16 },
+    /// Another crate's words.
+    Other(String),
+}
+
+impl CaptureError {
+    fn say(&self, words: &Strings) -> String {
+        match self {
+            Self::NoToken { traffic_id, status } => words.format(
+                "sequencer.capture.no_token",
+                &[("id", traffic_id), ("status", status)],
+            ),
+            Self::Other(why) => why.clone(),
+        }
+    }
+}
+
+/// Why a capture cannot start.
+#[derive(Debug, Clone)]
+pub enum Refusal {
+    HeaderFormat(usize),
+    HeaderName(usize, String),
+    Url,
+    NoLocation(LocationKind),
+    /// The token location's own refusal, another crate's words.
+    Location(String),
+}
+
+impl Refusal {
+    fn say(&self, app: &App) -> String {
+        match self {
+            Self::HeaderFormat(line) => {
+                app.format("sequencer.refuse.header_format", &[("line", line)])
+            }
+            Self::HeaderName(line, name) => app.format(
+                "sequencer.refuse.header_name",
+                &[("line", line), ("name", name)],
+            ),
+            Self::Url => app.text("sequencer.refuse.url"),
+            Self::NoLocation(kind) => app.text(match kind {
+                LocationKind::Cookie => "sequencer.refuse.cookie",
+                LocationKind::Header => "sequencer.refuse.header",
+                LocationKind::BodyRegex => "sequencer.refuse.regex",
+            }),
+            Self::Location(why) => why.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FipsRowData {
     pub label: &'static str,
-    pub status_label: &'static str,
+    pub status_label: String,
     pub tone: Tone,
     pub statistic: String,
     pub bounds: String,
     /// What the result means for the tester, in plain words.
-    pub meaning: &'static str,
+    pub meaning: String,
     /// How the test is computed.
     pub method: String,
 }
@@ -205,7 +258,7 @@ pub fn parse_samples(text: &str) -> Vec<String> {
         .collect()
 }
 
-pub fn parse_headers(text: &str) -> Result<HeaderList, String> {
+pub fn parse_headers(text: &str) -> Result<HeaderList, Refusal> {
     let mut headers = HeaderList::new();
     for (idx, raw_line) in text.lines().enumerate() {
         let line = raw_line.trim();
@@ -213,17 +266,11 @@ pub fn parse_headers(text: &str) -> Result<HeaderList, String> {
             continue;
         }
         let Some((name, value)) = line.split_once(':') else {
-            return Err(format!(
-                "Header line {}: use 'Name: Value' format.",
-                idx + 1
-            ));
+            return Err(Refusal::HeaderFormat(idx + 1));
         };
         let name = name.trim();
         if name.is_empty() || name.contains(char::is_whitespace) {
-            return Err(format!(
-                "Header line {}: '{name}' is not a valid header name.",
-                idx + 1
-            ));
+            return Err(Refusal::HeaderName(idx + 1, name.to_string()));
         }
         if [
             "content-length",
@@ -246,13 +293,10 @@ pub fn build_capture_request(
     url: &str,
     headers_text: &str,
     body_text: &str,
-) -> Result<ReplayRequest, String> {
+) -> Result<ReplayRequest, Refusal> {
     let url = url.trim();
     if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return Err(
-            "Enter a target URL starting with http:// or https://, e.g. https://app.example/login."
-                .to_string(),
-        );
+        return Err(Refusal::Url);
     }
     let headers = parse_headers(headers_text)?;
     Ok(ReplayRequest {
@@ -266,18 +310,10 @@ pub fn build_capture_request(
 pub fn build_token_location(
     kind: LocationKind,
     raw: &str,
-) -> Result<CompiledTokenLocation, String> {
+) -> Result<CompiledTokenLocation, Refusal> {
     let value = raw.trim();
     if value.is_empty() {
-        return Err(match kind {
-            LocationKind::Cookie => "Enter the Set-Cookie name carrying the token.".to_string(),
-            LocationKind::Header => {
-                "Enter the response header name carrying the token.".to_string()
-            }
-            LocationKind::BodyRegex => {
-                "Enter a regex with one capture group around the token.".to_string()
-            }
-        });
+        return Err(Refusal::NoLocation(kind));
     }
     let loc = match kind {
         LocationKind::Cookie => TokenLocation::Cookie {
@@ -290,7 +326,17 @@ pub fn build_token_location(
             pattern: value.to_string(),
         },
     };
-    CompiledTokenLocation::new(loc)
+    CompiledTokenLocation::new(loc).map_err(Refusal::Location)
+}
+
+/// The grade the analysis gave, as the window says it; another grade is left as it is.
+fn grade_words<'a>(words: &'a Strings, grade: &'a str) -> &'a str {
+    match grade {
+        "Strong" => words.get("sequencer.grade.strong"),
+        "Moderate" => words.get("sequencer.grade.moderate"),
+        "Weak" => words.get("sequencer.grade.weak"),
+        other => other,
+    }
 }
 
 pub fn grade_tone(grade: &str) -> Tone {
@@ -315,66 +361,57 @@ pub fn fips_label(test: &str) -> &'static str {
     }
 }
 
-/// How a test is computed, as the analysis does it.
+/// The key of how a test is computed, as the analysis does it; none for an unknown test.
 pub fn test_method(test: &str) -> &'static str {
     match test {
-        "monobit" => {
-            "Counts the one bits at each bit position across the tokens. FIPS 140-2 accepts 9,725 to 10,275 ones in 20,000 bits; smaller samples scale that band."
-        }
-        "poker" => {
-            "Splits each bit position into 4-bit values and checks that all 16 values appear about equally often (statistic X, accepted 2.16 to 46.17)."
-        }
-        "runs" => {
-            "Counts runs of identical bits at each position by length (1 to 6 and longer) and checks each count against its FIPS 140-2 interval."
-        }
-        "long_run" => {
-            "Finds the longest run of identical bits at each position; FIPS 140-2 fails a run of 26 or more."
-        }
-        "spectral" => {
-            "Discrete Fourier transform of each bit position (NIST SP 800-22, test 2.6): too many strong peaks mean a repeating pattern. Passes at p of 0.001 or more."
-        }
-        "correlation" => {
-            "Lag-1 serial correlation: how well a position in one token predicts it in the next. Passes when the correlation is within 3.29 standard deviations of zero."
-        }
-        "compression" => {
-            "Compresses each bit position with deflate; random bits do not shrink. Passes when compressed size is at least 95% of the original."
-        }
+        "monobit" => "sequencer.method.monobit",
+        "poker" => "sequencer.method.poker",
+        "runs" => "sequencer.method.runs",
+        "long_run" => "sequencer.method.long_run",
+        "spectral" => "sequencer.method.spectral",
+        "correlation" => "sequencer.method.correlation",
+        "compression" => "sequencer.method.compression",
         _ => "",
     }
 }
 
-/// What a test's result means for the tester.
+/// The key of what a test's result means for the tester; none for an unknown test.
 pub fn test_meaning(test: &str, status: FipsStatus) -> &'static str {
     match (test, status) {
-        (_, FipsStatus::InsufficientData) => "Not run: it needs at least 100 tokens. Collect more.",
-        ("monobit", FipsStatus::Pass) => "Ones and zeros are about equally common.",
-        ("monobit", FipsStatus::Fail) => "One bit value is far more common than the other.",
-        ("poker", FipsStatus::Pass) => "All 4-bit patterns appear about equally often.",
-        ("poker", FipsStatus::Fail) => "Some 4-bit patterns appear far more often than others.",
-        ("runs", FipsStatus::Pass) => "Runs of equal bits have the lengths chance would give.",
-        ("runs", FipsStatus::Fail) => {
-            "Runs of equal bits are too long or too short for random data."
-        }
-        ("long_run", FipsStatus::Pass) => "No suspiciously long run of identical bits.",
-        ("long_run", FipsStatus::Fail) => "A run of 26 or more identical bits: not random.",
-        ("spectral", FipsStatus::Pass) => "No repeating pattern in the bit stream.",
-        ("spectral", FipsStatus::Fail) => "The bit stream repeats a pattern.",
-        ("correlation", FipsStatus::Pass) => "Each bit tells nothing about the next.",
-        ("correlation", FipsStatus::Fail) => "Each bit helps predict the next one.",
-        ("compression", FipsStatus::Pass) => "The bits do not compress, as random data does not.",
-        ("compression", FipsStatus::Fail) => "The bits compress: they hold a pattern.",
+        (_, FipsStatus::InsufficientData) => "sequencer.meaning.not_run",
+        ("monobit", FipsStatus::Pass) => "sequencer.meaning.monobit_pass",
+        ("monobit", FipsStatus::Fail) => "sequencer.meaning.monobit_fail",
+        ("poker", FipsStatus::Pass) => "sequencer.meaning.poker_pass",
+        ("poker", FipsStatus::Fail) => "sequencer.meaning.poker_fail",
+        ("runs", FipsStatus::Pass) => "sequencer.meaning.runs_pass",
+        ("runs", FipsStatus::Fail) => "sequencer.meaning.runs_fail",
+        ("long_run", FipsStatus::Pass) => "sequencer.meaning.long_run_pass",
+        ("long_run", FipsStatus::Fail) => "sequencer.meaning.long_run_fail",
+        ("spectral", FipsStatus::Pass) => "sequencer.meaning.spectral_pass",
+        ("spectral", FipsStatus::Fail) => "sequencer.meaning.spectral_fail",
+        ("correlation", FipsStatus::Pass) => "sequencer.meaning.correlation_pass",
+        ("correlation", FipsStatus::Fail) => "sequencer.meaning.correlation_fail",
+        ("compression", FipsStatus::Pass) => "sequencer.meaning.compression_pass",
+        ("compression", FipsStatus::Fail) => "sequencer.meaning.compression_fail",
         _ => "",
     }
 }
 
-pub fn fips_table_rows(tests: &[FipsTestResult]) -> Vec<FipsRowData> {
+pub fn fips_table_rows(words: &Strings, tests: &[FipsTestResult]) -> Vec<FipsRowData> {
+    let say = |key: &'static str| {
+        if key.is_empty() {
+            String::new()
+        } else {
+            words.get(key).to_string()
+        }
+    };
     tests
         .iter()
         .map(|t| {
             let (status_label, tone) = match t.status {
-                FipsStatus::Pass => ("Pass", Tone::Success),
-                FipsStatus::Fail => ("Fail", Tone::Danger),
-                FipsStatus::InsufficientData => ("Insufficient data", Tone::Neutral),
+                FipsStatus::Pass => ("sequencer.result.pass", Tone::Success),
+                FipsStatus::Fail => ("sequencer.result.fail", Tone::Danger),
+                FipsStatus::InsufficientData => ("sequencer.result.insufficient", Tone::Neutral),
             };
             let statistic = if t.status == FipsStatus::InsufficientData {
                 "—".to_string()
@@ -382,17 +419,17 @@ pub fn fips_table_rows(tests: &[FipsTestResult]) -> Vec<FipsRowData> {
                 format!("{:.2}", t.statistic)
             };
             let method = if t.detail.is_empty() || t.status == FipsStatus::InsufficientData {
-                test_method(&t.test).to_string()
+                say(test_method(&t.test))
             } else {
-                format!("{} {}", test_method(&t.test), t.detail)
+                format!("{} {}", say(test_method(&t.test)), t.detail)
             };
             FipsRowData {
                 label: fips_label(&t.test),
-                status_label,
+                status_label: say(status_label),
                 tone,
                 statistic,
                 bounds: t.bounds.clone(),
-                meaning: test_meaning(&t.test, t.status),
+                meaning: say(test_meaning(&t.test, t.status)),
                 method,
             }
         })
@@ -412,11 +449,12 @@ pub fn char_frequency(tokens: &[String]) -> Vec<(char, usize)> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Card {
     pub key: &'static str,
+    /// The key of the figure's name.
     pub label: &'static str,
     pub figure: String,
     pub tone: Tone,
     pub meaning: String,
-    /// How the figure is computed.
+    /// The key of how the figure is computed.
     pub method: &'static str,
 }
 
@@ -425,45 +463,39 @@ pub struct Card {
 const BALANCE_Z: f64 = 3.29;
 
 /// The six summary figures of a report, each with its plain verdict.
-pub fn summary_cards(report: &EntropyReport) -> Vec<Card> {
+pub fn summary_cards(words: &Strings, report: &EntropyReport) -> Vec<Card> {
+    let say = |key: &str| words.get(key).to_string();
     let (bits_tone, bits_words) = if report.effective_bits < 64.0 {
-        (
-            Tone::Danger,
-            "Too few bits: an attacker can search this space.",
-        )
+        (Tone::Danger, say("sequencer.card.bits_few"))
     } else if report.effective_bits < 112.0 {
-        (
-            Tone::Warning,
-            "Below the 128 bits advised for session tokens.",
-        )
+        (Tone::Warning, say("sequencer.card.bits_below"))
     } else {
-        (Tone::Success, "Enough bits to resist guessing.")
+        (Tone::Success, say("sequencer.card.bits_enough"))
     };
 
     let max_bits = (report.charset_size as f64).log2();
+    let max = format!("{max_bits:.2}");
     let (char_tone, char_words) = if max_bits <= 0.0 {
-        (Tone::Danger, "Only one character appears.".to_string())
+        (Tone::Danger, say("sequencer.card.chars_one"))
     } else if report.shannon_bits_per_char >= 0.9 * max_bits {
         (
             Tone::Success,
-            format!("Close to the {max_bits:.2} the characters seen could give."),
+            words.format("sequencer.card.chars_close", &[("max", &max)]),
         )
     } else {
         (
             Tone::Warning,
-            format!(
-                "Well under the {max_bits:.2} the characters seen could give: some are used more."
-            ),
+            words.format("sequencer.card.chars_under", &[("max", &max)]),
         )
     };
 
     let repeated = report.sample_count.saturating_sub(report.unique_count);
     let (unique_tone, unique_words) = if repeated == 0 {
-        (Tone::Success, "No token repeats.".to_string())
+        (Tone::Success, say("sequencer.card.unique_all"))
     } else {
         (
             Tone::Danger,
-            format!("{repeated} repeated: a repeated token can be replayed or guessed."),
+            words.format("sequencer.card.unique_repeated", &[("n", &repeated)]),
         )
     };
 
@@ -471,15 +503,15 @@ pub fn summary_cards(report: &EntropyReport) -> Vec<Card> {
 
     let n = report.bit_stream_len;
     let (balance_tone, balance_words) = if n == 0 {
-        (Tone::Neutral, "No bits to count.".to_string())
+        (Tone::Neutral, say("sequencer.card.ones_none"))
     } else {
         let z = (report.monobit_ones_ratio - 0.5).abs() / (0.5 / (n as f64).sqrt());
         if z < BALANCE_Z {
-            (Tone::Success, "Ones and zeros are balanced.".to_string())
+            (Tone::Success, say("sequencer.card.ones_balanced"))
         } else if report.monobit_ones_ratio > 0.5 {
-            (Tone::Warning, "Leans toward ones.".to_string())
+            (Tone::Warning, say("sequencer.card.ones_high"))
         } else {
-            (Tone::Warning, "Leans toward zeros.".to_string())
+            (Tone::Warning, say("sequencer.card.ones_low"))
         }
     };
 
@@ -495,23 +527,26 @@ pub fn summary_cards(report: &EntropyReport) -> Vec<Card> {
         .collect();
     let (tests_figure, tests_tone, tests_words) = if ran == 0 {
         (
-            "Not run".to_string(),
+            say("sequencer.card.not_run"),
             Tone::Neutral,
-            "Needs at least 100 tokens.".to_string(),
+            say("sequencer.card.tests_need"),
         )
     } else if failed.is_empty() {
         (
-            format!("{ran} of {ran} passed"),
+            words.format("sequencer.card.passed", &[("n", &ran), ("of", &ran)]),
             Tone::Success,
-            "No statistical test failed.".to_string(),
+            say("sequencer.card.tests_passed"),
         )
     } else {
         (
-            format!("{} of {ran} passed", ran - failed.len()),
+            words.format(
+                "sequencer.card.passed",
+                &[("n", &(ran - failed.len())), ("of", &ran)],
+            ),
             Tone::Danger,
-            format!(
-                "{} failed: the bits are not uniform random.",
-                failed.join(", ")
+            words.format(
+                "sequencer.card.tests_failed",
+                &[("tests", &failed.join(", "))],
             ),
         )
     };
@@ -519,59 +554,74 @@ pub fn summary_cards(report: &EntropyReport) -> Vec<Card> {
     vec![
         Card {
             key: "bits",
-            label: "Effective bits",
+            label: "sequencer.card.bits",
             figure: format!("{:.1}", report.effective_bits),
             tone: bits_tone,
-            meaning: bits_words.to_string(),
-            method: "Shannon entropy per character times the average length, capped by the entropy left in the positions and bits that actually vary.",
+            meaning: bits_words,
+            method: "sequencer.card.bits_method",
         },
         Card {
             key: "shannon",
-            label: "Bits per character",
+            label: "sequencer.card.per_char",
             figure: format!("{:.2}", report.shannon_bits_per_char),
             tone: char_tone,
             meaning: char_words,
-            method: "Shannon entropy of all the characters in all the tokens: how evenly they are used.",
+            method: "sequencer.card.per_char_method",
         },
         Card {
             key: "unique",
-            label: "Unique tokens",
-            figure: format!("{} of {}", report.unique_count, report.sample_count),
+            label: "sequencer.card.unique",
+            figure: words.format(
+                "sequencer.card.of",
+                &[("n", &report.unique_count), ("of", &report.sample_count)],
+            ),
             tone: unique_tone,
             meaning: unique_words,
-            method: "Counts the tokens that differ from every other token.",
+            method: "sequencer.card.unique_method",
         },
         Card {
             key: "length",
-            label: "Length",
+            label: "sequencer.card.length",
             figure: if same_length {
                 report.min_length.to_string()
             } else {
-                format!("{} to {}", report.min_length, report.max_length)
+                words.format(
+                    "sequencer.card.range",
+                    &[("min", &report.min_length), ("max", &report.max_length)],
+                )
             },
             tone: Tone::Neutral,
             meaning: if same_length {
-                "Every token is the same length.".to_string()
+                say("sequencer.card.length_same")
             } else {
-                "Lengths differ; the options can pad or leave out odd ones.".to_string()
+                say("sequencer.card.length_differ")
             },
-            method: "The shortest and longest token, in characters.",
+            method: "sequencer.card.length_method",
         },
         Card {
             key: "ones",
-            label: "Ones in the bit stream",
-            figure: format!("{:.1}% of {n}", report.monobit_ones_ratio * 100.0),
+            label: "sequencer.card.ones",
+            figure: words.format(
+                "sequencer.card.ones_of",
+                &[
+                    (
+                        "percent",
+                        &format!("{:.1}", report.monobit_ones_ratio * 100.0),
+                    ),
+                    ("n", &n),
+                ],
+            ),
             tone: balance_tone,
             meaning: balance_words,
-            method: "Each character is turned into the bits of its place in the alphabet. Balanced means the share of ones is within 3.29 standard deviations of half.",
+            method: "sequencer.card.ones_method",
         },
         Card {
             key: "tests",
-            label: "Bit tests",
+            label: "sequencer.bit_tests",
             figure: tests_figure,
             tone: tests_tone,
             meaning: tests_words,
-            method: "The seven tests listed under Bit tests, run on the same bit stream.",
+            method: "sequencer.card.tests_method",
         },
     ]
 }
@@ -589,22 +639,28 @@ pub struct PositionRow {
 }
 
 impl PositionRow {
-    pub fn randomness_words(&self) -> String {
-        self.randomness
-            .map_or_else(|| "1 sample".to_string(), |p| format!("{p} %"))
+    pub fn randomness_words(&self, words: &Strings) -> String {
+        self.randomness.map_or_else(
+            || words.get("sequencer.position.one_sample").to_string(),
+            |p| format!("{p} %"),
+        )
     }
 
     /// What a chart column's tooltip adds to its value.
-    fn note(&self) -> String {
-        format!(
-            "{} distinct, entropy {}, top {}",
-            self.distinct, self.entropy, self.top
+    fn note(&self, words: &Strings) -> String {
+        words.format(
+            "sequencer.position.note",
+            &[
+                ("distinct", &self.distinct),
+                ("entropy", &self.entropy),
+                ("top", &self.top),
+            ],
         )
     }
 }
 
 /// The first positions' rows: Position, Distinct, Entropy, Top character, Randomness.
-pub fn position_rows(report: &EntropyReport) -> Vec<PositionRow> {
+pub fn position_rows(words: &Strings, report: &EntropyReport) -> Vec<PositionRow> {
     report
         .char_positions
         .iter()
@@ -612,7 +668,13 @@ pub fn position_rows(report: &EntropyReport) -> Vec<PositionRow> {
         .map(|p| PositionRow {
             position: p.position,
             distinct: p.distinct.to_string(),
-            entropy: format!("{:.2} of {:.2} bits", p.entropy_bits, p.max_bits),
+            entropy: words.format(
+                "sequencer.position.entropy",
+                &[
+                    ("entropy", &format!("{:.2}", p.entropy_bits)),
+                    ("max", &format!("{:.2}", p.max_bits)),
+                ],
+            ),
             top: format!(
                 "'{}' {} %",
                 p.top_char,
@@ -680,27 +742,38 @@ fn pace_host(url: &str) -> Option<String> {
 fn analyze(app: &mut App) {
     let list = parse_samples(&app.sequencer.samples);
     if list.len() < 2 {
-        app.toast(Tone::Danger, "Add at least 2 tokens, one per line.");
+        app.toast(Tone::Danger, app.text("sequencer.toast.too_few"));
         return;
     }
-    let report = set_analysis(&mut app.sequencer, &list);
-    app.toast(grade_tone(&report.0), report.1);
+    set_analysis(&mut app.sequencer, &list);
+    let Some(report) = app.sequencer.analysis.as_ref().map(|a| &a.report) else {
+        return;
+    };
+    let grade = match report.grade.as_str() {
+        "Strong" => app.text("sequencer.grade.strong"),
+        "Moderate" => app.text("sequencer.grade.moderate"),
+        "Weak" => app.text("sequencer.grade.weak"),
+        other => other.to_string(),
+    };
+    let summary = app.format(
+        "sequencer.toast.entropy",
+        &[
+            ("grade", &grade),
+            ("bits", &format!("{:.1}", report.effective_bits)),
+            ("n", &report.sample_count),
+        ],
+    );
+    app.toast(grade_tone(&report.grade), summary);
 }
 
-/// Analyse `list` with the chosen options and keep the result; returns the grade and a summary.
-fn set_analysis(sq: &mut State, list: &[String]) -> (String, String) {
+/// Analyse `list` with the chosen options and keep the result.
+fn set_analysis(sq: &mut State, list: &[String]) {
     let report = analyze_token_samples_with(list, &sq.analysis_options());
-    let summary = format!(
-        "Entropy: {} ({:.1} effective bits from {} tokens).",
-        report.grade, report.effective_bits, report.sample_count
-    );
-    let grade = report.grade.clone();
     sq.analysis = Some(Analysis {
         report,
         frequency: char_frequency(list),
     });
     sq.report_stale = false;
-    (grade, summary)
 }
 
 fn start_capture(app: &mut App) {
@@ -708,7 +781,7 @@ fn start_capture(app: &mut App) {
         return;
     }
     let (Some(host), Some(ui)) = (app.host.clone(), app.ui.clone()) else {
-        app.toast(Tone::Danger, "No workspace is open.");
+        app.toast(Tone::Danger, app.text("sequencer.toast.no_workspace"));
         return;
     };
     let method = METHODS
@@ -723,7 +796,7 @@ fn start_capture(app: &mut App) {
     ) {
         Ok(req) => req,
         Err(err) => {
-            app.toast(Tone::Danger, err);
+            app.toast(Tone::Danger, err.say(app));
             return;
         }
     };
@@ -731,7 +804,7 @@ fn start_capture(app: &mut App) {
         match build_token_location(app.sequencer.location_kind, &app.sequencer.location_value) {
             Ok(ext) => ext,
             Err(err) => {
-                app.toast(Tone::Danger, err);
+                app.toast(Tone::Danger, err.say(app));
                 return;
             }
         };
@@ -740,7 +813,10 @@ fn start_capture(app: &mut App) {
         _ => {
             app.toast(
                 Tone::Danger,
-                format!("Request count must be between 1 and {MAX_CAPTURE_REQUESTS}."),
+                app.format(
+                    "sequencer.toast.count_range",
+                    &[("max", &MAX_CAPTURE_REQUESTS)],
+                ),
             );
             return;
         }
@@ -750,7 +826,10 @@ fn start_capture(app: &mut App) {
         _ => {
             app.toast(
                 Tone::Danger,
-                format!("Delay ms must be between 0 and {MAX_CAPTURE_DELAY_MS}."),
+                app.format(
+                    "sequencer.toast.delay_range",
+                    &[("max", &MAX_CAPTURE_DELAY_MS)],
+                ),
             );
             return;
         }
@@ -761,7 +840,7 @@ fn start_capture(app: &mut App) {
     if let Ok(mut stops) = host.sequencer_stops.lock() {
         stops.insert(capture_id, Arc::clone(&stop));
     } else {
-        app.toast(Tone::Danger, "Sequencer state lock is unavailable.");
+        app.toast(Tone::Danger, app.text("sequencer.toast.lock"));
         return;
     }
 
@@ -830,7 +909,7 @@ fn start_capture(app: &mut App) {
 
             sent += 1;
             let mut extracted: Option<String> = None;
-            let mut err_msg: Option<String> = None;
+            let mut err_msg: Option<CaptureError> = None;
             let mut fatal = false;
 
             match outcome {
@@ -844,10 +923,10 @@ fn start_capture(app: &mut App) {
                         tokens += 1;
                     } else {
                         errors += 1;
-                        err_msg = Some(format!(
-                            "Response #{} (HTTP {}) had no token at the chosen location.",
-                            resp.traffic_id, resp.status_code
-                        ));
+                        err_msg = Some(CaptureError::NoToken {
+                            traffic_id: resp.traffic_id,
+                            status: resp.status_code,
+                        });
                     }
                 }
                 Err(err) => {
@@ -860,7 +939,7 @@ fn start_capture(app: &mut App) {
                             | ReplayError::Unrecorded { .. }
                             | ReplayError::Vault(_)
                     ) || consecutive_errors >= MAX_CONSECUTIVE_CAPTURE_ERRORS;
-                    err_msg = Some(err.to_string());
+                    err_msg = Some(CaptureError::Other(err.to_string()));
                 }
             }
 
@@ -948,7 +1027,7 @@ fn stop_capture(app: &mut App) {
             true
         });
     if stopped {
-        app.toast(Tone::Neutral, "Stopping Sequencer capture…");
+        app.toast(Tone::Neutral, app.text("sequencer.toast.stopping"));
     }
 }
 
@@ -967,7 +1046,7 @@ type Capture = (usize, String, String, Option<String>);
 /// the first cookie the response sets, when it sets one. The request is
 /// [`super::intruder::editable_request`]'s: a decoded body loses its `Content-Encoding`, and a
 /// body text cannot hold is refused with the reason.
-fn capture_from_message(msg: &Message) -> Result<Capture, String> {
+fn capture_from_message(msg: &Message) -> Result<Capture, super::intruder::BinaryBody> {
     let request = super::intruder::editable_request(msg)?;
     let method = METHODS
         .iter()
@@ -1019,7 +1098,11 @@ pub fn receive(app: &mut App, act: &mut Act, msg: &Message) {
     let (method, headers, body, cookie) = match capture_from_message(msg) {
         Ok(c) => c,
         Err(why) => {
-            app.toast(Tone::Warning, format!("Not sent to Sequencer: {why}"));
+            let why = why.say(app);
+            app.toast(
+                Tone::Warning,
+                app.format("sequencer.toast.not_sent", &[("why", &why)]),
+            );
             return;
         }
     };
@@ -1036,10 +1119,7 @@ pub fn receive(app: &mut App, act: &mut Act, msg: &Message) {
             sq.location_value = name;
         }
     } else {
-        app.toast(
-            Tone::Warning,
-            "Sequencer is capturing: stop the capture before loading another request.",
-        );
+        app.toast(Tone::Warning, app.text("sequencer.toast.busy"));
     }
     app.open_pane(act, Pane::Sequencer);
 }
@@ -1062,41 +1142,109 @@ fn opener(which: Open) -> impl Fn(&mut App, bool) + 'static {
 
 // ---- View ---------------------------------------------------------------------------------
 
-/// The island header's actions (`panes::header_actions`): none; the pane's actions are at the
-/// end of its one toolbar.
-pub fn header_actions(_app: &App, _cx: &Cx) -> Vec<El<App>> {
-    Vec::new()
+/// The island header's tools: analysis options, Clear, and Analyze or Start capture, the one
+/// that is the next step as the primary.
+pub fn header_actions(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
+    let tk = Tokens::of(cx.theme());
+    let sq = &app.sequencer;
+    let running = sq.active_capture_id.is_some();
+    let live = sq.source == SourceMode::LiveCapture;
+    let count = parse_samples(&sq.samples).len();
+    let options_open = sq.open == Some(Open::Options);
+    let options = ui::chrome_button(OPTIONS_KEY, cx.text("sequencer.options"), Builtin::Settings)
+        .selected(options_open || sq.options_changed())
+        .expanded(options_open)
+        .on_press(move |s: &mut App, _| {
+            s.sequencer.open = (!options_open).then_some(Open::Options);
+        })
+        .build(cx)
+        .tooltip(cx.text("sequencer.options.tip"))
+        .children(options_open.then(|| options_panel(app, cx)));
+    let mut bar = ui::header_tools("sequencer-toolbar")
+        .control(options, tk.control_h)
+        .tool(
+            "sequencer-clear",
+            cx.text("sequencer.clear_samples"),
+            Builtin::Trash,
+            running || sq.samples.is_empty(),
+            |s: &mut App, _| clear_samples(s),
+        );
+    let analyze_off = running || count < 2;
+    // One primary: Start capture while capturing is the job, Analyze otherwise.
+    if !live || !(running || count < 2) {
+        if live {
+            bar = bar.tool(
+                "sequencer-start",
+                cx.text("sequencer.start"),
+                Builtin::Play,
+                app.host.is_none(),
+                |s: &mut App, _| start_capture(s),
+            );
+        }
+        return bar.primary(
+            "sequencer-analyze",
+            cx.text("sequencer.analyze"),
+            Some(Builtin::TrendingUp),
+            analyze_off,
+            |s: &mut App, _| analyze(s),
+        );
+    }
+    bar = bar.tool(
+        "sequencer-analyze",
+        cx.text("sequencer.analyze.tip"),
+        Builtin::TrendingUp,
+        analyze_off,
+        |s: &mut App, _| analyze(s),
+    );
+    if running {
+        bar.primary(
+            "sequencer-stop",
+            cx.text("sequencer.stop"),
+            Some(Builtin::CircleX),
+            false,
+            |s: &mut App, _| stop_capture(s),
+        )
+    } else {
+        bar.primary(
+            "sequencer-start",
+            cx.text("sequencer.start"),
+            Some(Builtin::Play),
+            app.host.is_none(),
+            |s: &mut App, _| start_capture(s),
+        )
+    }
 }
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
-    let width = app.pane_width(cx, Pane::Sequencer);
     let split = ui::split(
         "sequencer-split",
-        "Resize source and analysis",
+        cx.text("sequencer.resize"),
         &app.sequencer.split,
-        (width, app.below_toolbar(cx, Pane::Sequencer)),
+        app.body_box(cx, Pane::Sequencer),
     )
     .list_detail(360.0, 360.0)
-    .initial(0.45);
+    // A capture's form needs the room while there is nothing to show beside it.
+    .initial(
+        if app.sequencer.source == SourceMode::LiveCapture && app.sequencer.analysis.is_none() {
+            0.6
+        } else {
+            0.45
+        },
+    );
     let layout = split.layout();
 
-    col()
-        .key("sequencer-pane")
-        .w_full()
-        .h_full()
-        .child(toolbar(app, width, cx))
-        .child(
-            split
-                .build(
-                    cx,
-                    source_part(app, Size::of(layout.first.0), cx),
-                    analysis_part(app, layout.second.0, cx),
-                    |s| &mut s.sequencer.split,
-                )
-                .w_full()
-                .grow(1.0)
-                .h(0.0),
-        )
+    col().key("sequencer-pane").w_full().h_full().child(
+        split
+            .build(
+                cx,
+                source_part(app, Size::of(layout.first.0), cx),
+                analysis_part(app, layout.second.0, cx),
+                |s| &mut s.sequencer.split,
+            )
+            .w_full()
+            .grow(1.0)
+            .h(0.0),
+    )
 }
 
 /// The samples text changed by hand (not while a capture fills it).
@@ -1121,8 +1269,12 @@ fn source_part(app: &App, size: Size, cx: &Cx) -> El<App> {
     let strip = ui::part::title_strip(
         t,
         "sequencer-source-strip",
-        Some(if live { "Capture" } else { "Samples" }),
-        Some(&ui::count_label(count, "sample", "samples")),
+        Some(cx.text(if live {
+            "sequencer.capture"
+        } else {
+            "sequencer.samples"
+        })),
+        Some(&cx.plural("sequencer.sample_count", count as f64, &[("n", &count)])),
         None,
         [],
     );
@@ -1132,12 +1284,10 @@ fn source_part(app: &App, size: Size, cx: &Cx) -> El<App> {
             .well(
                 ui::text_area(
                     "sequencer-samples-input",
-                    "Sequencer token samples",
+                    cx.text("sequencer.samples.name"),
                     &sq.samples,
                 )
-                .placeholder(
-                    "Paste session IDs, CSRF or reset tokens, one per line. At least 2; 100 or more for the bit tests.",
-                )
+                .placeholder(cx.text("sequencer.samples.placeholder"))
                 .mono()
                 .fill()
                 .on_change(|s: &mut App, _, v: String| set_samples(s, v))
@@ -1170,11 +1320,11 @@ fn analysis_part(app: &App, width: f32, cx: &Cx) -> El<App> {
     let sq = &app.sequencer;
     let stale = sq
         .report_stale
-        .then(|| ("Samples changed: press Analyze".to_string(), Tone::Warning));
+        .then(|| (cx.text("sequencer.stale").to_string(), Tone::Warning));
     let strip = ui::part::title_strip(
         t,
         "sequencer-analysis-strip",
-        Some("Analysis"),
+        Some(cx.text("sequencer.analysis")),
         None,
         stale,
         [],
@@ -1186,24 +1336,30 @@ fn analysis_part(app: &App, width: f32, cx: &Cx) -> El<App> {
         ui::empty_state(
             cx,
             "sequencer-capturing",
-            "Capturing tokens…",
-            Some(&progress_words(p)),
+            cx.text("sequencer.capturing"),
+            Some(&progress_words(cx.strings(), p)),
             None,
         )
-    } else if let Some(err) = progress.and_then(|p| p.last_error.as_ref()) {
-        ui::error_state(cx, "sequencer-error", err, |s: &mut App, _| {
-            start_capture(s)
-        })
+    } else if let Some(err) = progress
+        .filter(|_| sq.source == SourceMode::LiveCapture)
+        .and_then(|p| p.last_error.as_ref())
+    {
+        ui::error_state(
+            cx,
+            "sequencer-error",
+            &err.say(cx.strings()),
+            |s: &mut App, _| start_capture(s),
+        )
     } else {
         ui::empty_state(
             cx,
             "sequencer-empty",
-            "No analysis yet",
-            Some(if sq.source == SourceMode::LiveCapture {
-                "Start a capture, or paste tokens below it, then press Analyze."
+            cx.text("sequencer.empty"),
+            Some(cx.text(if sq.source == SourceMode::LiveCapture {
+                "sequencer.empty.live"
             } else {
-                "Paste at least 2 tokens, one per line, then press Analyze. 100 or more give the bit tests enough data."
-            }),
+                "sequencer.empty.manual"
+            })),
             None,
         )
     };
@@ -1245,8 +1401,8 @@ fn card(cx: &Cx, c: Card) -> El<App> {
             .w_full()
             .pad(tk.inset)
             .gap(space::XS)
-            .tooltip(c.method)
-            .child(ui::text::label(t, c.label).color(t.colors.text_muted))
+            .tooltip(cx.text(c.method))
+            .child(ui::text::label(t, cx.text(c.label)).color(t.colors.text_muted))
             .child(
                 ui::text::title(t, c.figure.clone())
                     .key(format!("sequencer-card-{}-figure", c.key))
@@ -1273,9 +1429,16 @@ fn results(a: &Analysis, sq: &State, width: f32, cx: &Cx) -> El<App> {
         .w_full()
         .gap(tk.gap)
         .child(
-            ui::tag(cx, report.grade.clone(), tone)
-                .key("sequencer-grade")
-                .label(format!("Entropy rating: {}", report.grade)),
+            ui::tag(
+                cx,
+                grade_words(cx.strings(), &report.grade).to_string(),
+                tone,
+            )
+            .key("sequencer-grade")
+            .label(cx.format(
+                "sequencer.rating",
+                &[("grade", &grade_words(cx.strings(), &report.grade))],
+            )),
         )
         .child(
             ui::text::body(t, report.verdict.clone())
@@ -1283,9 +1446,12 @@ fn results(a: &Analysis, sq: &State, width: f32, cx: &Cx) -> El<App> {
                 .grow(1.0)
                 .min_w(0.0),
         );
-    let alphabet = ui::text::label(t, format!("Alphabet: {}", report.alphabet))
-        .key("sequencer-alphabet")
-        .color(t.colors.text_muted);
+    let alphabet = ui::text::label(
+        t,
+        cx.format("sequencer.alphabet", &[("alphabet", &report.alphabet)]),
+    )
+    .key("sequencer-alphabet")
+    .color(t.colors.text_muted);
 
     let mut sections = Vec::new();
     if !report.findings.is_empty() {
@@ -1304,7 +1470,7 @@ fn results(a: &Analysis, sq: &State, width: f32, cx: &Cx) -> El<App> {
         sections.push(ui::form::section(
             cx,
             "sequencer-findings",
-            "Findings",
+            cx.text("sequencer.findings"),
             None,
             rows,
         ));
@@ -1327,7 +1493,7 @@ fn results(a: &Analysis, sq: &State, width: f32, cx: &Cx) -> El<App> {
                 .gap(tk.block)
                 .child(verdict)
                 .child(alphabet)
-                .child(cards_grid(cx, summary_cards(report), width))
+                .child(cards_grid(cx, summary_cards(cx.strings(), report), width))
                 .child(ui::form::sections("sequencer-result-sections", sections)),
         )
 }
@@ -1364,8 +1530,11 @@ fn characters_section(a: &Analysis, sq: &State, width: f32, cx: &Cx) -> El<App> 
     let overall = sq.freq_view == FreqView::Overall;
     let view = ui::segmented(
         "sequencer-freq-view",
-        "Characters shown",
-        ["Per position", "Overall"],
+        cx.text("sequencer.freq.name"),
+        [
+            cx.text("sequencer.freq.per_position"),
+            cx.text("sequencer.freq.overall"),
+        ],
     )
     .selected(Some(usize::from(overall)))
     .on_select(|s: &mut App, _, i| {
@@ -1386,16 +1555,9 @@ fn characters_section(a: &Analysis, sq: &State, width: f32, cx: &Cx) -> El<App> 
         let most = a.frequency.iter().map(|&(_, n)| n).max().unwrap_or(0);
         let least = a.frequency.iter().map(|&(_, n)| n).min().unwrap_or(0);
         let verdict = if a.frequency.len() > 1 && most > 3 * least.max(1) {
-            (
-                Tone::Warning,
-                "Some characters are far more common than others: guesses can favour them."
-                    .to_string(),
-            )
+            (Tone::Warning, cx.text("sequencer.freq.skewed").to_string())
         } else {
-            (
-                Tone::Success,
-                "Characters are used about evenly.".to_string(),
-            )
+            (Tone::Success, cx.text("sequencer.freq.even").to_string())
         };
         (
             chart::columns(
@@ -1403,13 +1565,13 @@ fn characters_section(a: &Analysis, sq: &State, width: f32, cx: &Cx) -> El<App> 
                 "sequencer-chart-overall",
                 &groups,
                 120.0,
-                "No characters to count.",
+                cx.text("sequencer.freq.none"),
             ),
-            "How often each character appears in all the tokens, as captured.",
+            cx.text("sequencer.freq.overall_help"),
             verdict,
         )
     } else {
-        let rows = position_rows(report);
+        let rows = position_rows(cx.strings(), report);
         let groups: Vec<Group> = rows
             .iter()
             .map(|r| {
@@ -1419,10 +1581,15 @@ fn characters_section(a: &Analysis, sq: &State, width: f32, cx: &Cx) -> El<App> 
                     Some(p) => (p, c.danger),
                     None => (0, c.text_muted),
                 };
-                let g = Group::one(format!("Position {}", r.position), pct, ink).unit("%");
+                let g = Group::one(
+                    cx.format("sequencer.position.name", &[("n", &r.position)]),
+                    pct,
+                    ink,
+                )
+                .unit("%");
                 match r.randomness {
-                    Some(_) => g.note(r.note()),
-                    None => g.note("seen in 1 sample: nothing to measure"),
+                    Some(_) => g.note(r.note(cx.strings())),
+                    None => g.note(cx.text("sequencer.position.nothing")),
                 }
             })
             .collect();
@@ -1430,15 +1597,12 @@ fn characters_section(a: &Analysis, sq: &State, width: f32, cx: &Cx) -> El<App> 
         let verdict = if fixed == 0 {
             (
                 Tone::Success,
-                "No position repeats one character.".to_string(),
+                cx.text("sequencer.position.none_fixed").to_string(),
             )
         } else {
             (
                 Tone::Danger,
-                format!(
-                    "{fixed} position{} never change: a fixed part nobody has to guess.",
-                    if fixed == 1 { "" } else { "s" }
-                ),
+                cx.plural("sequencer.position.fixed", fixed as f64, &[("n", &fixed)]),
             )
         };
         (
@@ -1450,26 +1614,26 @@ fn characters_section(a: &Analysis, sq: &State, width: f32, cx: &Cx) -> El<App> 
                     "sequencer-chart-positions",
                     &groups,
                     120.0,
-                    "No positions to show.",
+                    cx.text("sequencer.position.empty"),
                 )
             },
-            "How random each position is: 0 % is always the same character, 100 % is every character the position could hold, equally often. A position seen in one token has nothing to measure.",
+            cx.text("sequencer.position.help"),
             verdict,
         )
     };
     let frequency_row = ui::form::inline(
         cx,
         "sequencer-freq-view-row",
-        "Show",
-        "One column for each position, or each character.",
+        cx.text("sequencer.show"),
+        cx.text("sequencer.freq.show_help"),
         view,
     );
     let switch_row = (!overall).then(|| {
         ui::form::inline(
             cx,
             "sequencer-chars-view-row",
-            "View",
-            "The chart, or every position's figures.",
+            cx.text("sequencer.view"),
+            cx.text("sequencer.view_help"),
             chart_table_switch(cx, "sequencer-chars-chart-view", sq.chars_view, |s, v| {
                 s.sequencer.chars_view = v
             }),
@@ -1478,7 +1642,7 @@ fn characters_section(a: &Analysis, sq: &State, width: f32, cx: &Cx) -> El<App> 
     ui::form::section(
         cx,
         "sequencer-characters",
-        "Characters",
+        cx.text("sequencer.characters"),
         None,
         [
             Some(frequency_row),
@@ -1486,7 +1650,7 @@ fn characters_section(a: &Analysis, sq: &State, width: f32, cx: &Cx) -> El<App> 
             Some(chart_row(
                 cx,
                 "sequencer-chars-row",
-                "Character frequency",
+                cx.text("sequencer.char_frequency"),
                 help,
                 plot,
                 verdict,
@@ -1499,19 +1663,23 @@ fn characters_section(a: &Analysis, sq: &State, width: f32, cx: &Cx) -> El<App> 
 
 /// The Chart | Table choice of a per-position result.
 fn chart_table_switch(cx: &Cx, key: &str, now: ChartView, set: fn(&mut App, ChartView)) -> El<App> {
-    ui::segmented(key, "Chart or table", ["Chart", "Table"])
-        .selected(Some(usize::from(now == ChartView::Table)))
-        .on_select(move |s: &mut App, _, i| {
-            set(
-                s,
-                if i == 1 {
-                    ChartView::Table
-                } else {
-                    ChartView::Chart
-                },
-            );
-        })
-        .build(cx)
+    ui::segmented(
+        key,
+        cx.text("sequencer.chart_or_table"),
+        [cx.text("sequencer.chart"), cx.text("sequencer.table")],
+    )
+    .selected(Some(usize::from(now == ChartView::Table)))
+    .on_select(move |s: &mut App, _, i| {
+        set(
+            s,
+            if i == 1 {
+                ChartView::Table
+            } else {
+                ChartView::Chart
+            },
+        );
+    })
+    .build(cx)
 }
 
 /// The room a table has in a section's group: the part's width less the insets round it.
@@ -1524,11 +1692,11 @@ fn positions_table(rows: &[PositionRow], width: f32, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let ink = grid::Ink::of(t);
     let cols = [
-        grid::Col::num("Position", 72.0),
-        grid::Col::num("Distinct", 72.0).drops(2),
-        grid::Col::text("Entropy", 168.0).drops(1),
-        grid::Col::text("Top character", 128.0).drops(3),
-        grid::Col::fill("Randomness", 96.0),
+        grid::Col::num(cx.text("sequencer.col.position"), 72.0),
+        grid::Col::num(cx.text("sequencer.col.distinct"), 72.0).drops(2),
+        grid::Col::text(cx.text("sequencer.col.entropy"), 168.0).drops(1),
+        grid::Col::text(cx.text("sequencer.col.top"), 128.0).drops(3),
+        grid::Col::fill(cx.text("sequencer.col.randomness"), 96.0),
     ];
     let lines = rows
         .iter()
@@ -1540,7 +1708,7 @@ fn positions_table(rows: &[PositionRow], width: f32, cx: &Cx) -> El<App> {
                     ui::text::figure(t, r.distinct.clone()),
                     ui::text::data_muted(t, r.entropy.clone()),
                     ui::text::data_muted(t, r.top.clone()),
-                    ui::text::data_muted(t, r.randomness_words()),
+                    ui::text::data_muted(t, r.randomness_words(cx.strings())),
                 ],
             )
         })
@@ -1555,10 +1723,10 @@ fn bits_table(rows: &[BitRow], width: f32, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let ink = grid::Ink::of(t);
     let cols = [
-        grid::Col::num("Bit", 72.0),
-        grid::Col::text("Ones", 96.0),
-        grid::Col::text("Expected", 96.0),
-        grid::Col::fill("Verdict", 96.0),
+        grid::Col::num(cx.text("sequencer.col.bit"), 72.0),
+        grid::Col::text(cx.text("sequencer.col.ones"), 96.0),
+        grid::Col::text(cx.text("sequencer.col.expected"), 96.0),
+        grid::Col::fill(cx.text("sequencer.col.verdict"), 96.0),
     ];
     let lines = rows
         .iter()
@@ -1569,7 +1737,15 @@ fn bits_table(rows: &[BitRow], width: f32, cx: &Cx) -> El<App> {
                     ui::text::figure(t, r.bit.to_string()),
                     ui::text::data_muted(t, r.ones.clone()),
                     ui::text::data_muted(t, r.expected.clone()),
-                    ui::text::data_muted(t, if r.biased { "Biased" } else { "Fair" }.to_string()),
+                    ui::text::data_muted(
+                        t,
+                        cx.text(if r.biased {
+                            "sequencer.biased"
+                        } else {
+                            "sequencer.fair"
+                        })
+                        .to_string(),
+                    ),
                 ],
             )
         })
@@ -1595,40 +1771,40 @@ fn bits_section(report: &EntropyReport, sq: &State, width: f32, cx: &Cx) -> El<A
                 t.colors.success
             };
             Group::one(
-                format!("Bit {}", r.bit),
+                cx.format("sequencer.bit.name", &[("n", &r.bit)]),
                 (b.ones_ratio * 100.0).round() as u64,
                 ink,
             )
             .unit("%")
-            .note(format!("expected {}", r.expected))
+            .note(cx.format("sequencer.bit.expected", &[("value", &r.expected)]))
         })
         .collect();
     let biased = report.bit_positions.iter().filter(|b| b.biased).count();
     let verdict = if biased == 0 {
         (
             Tone::Success,
-            "No bit leans away from what the alphabet gives.".to_string(),
+            cx.text("sequencer.bit.none_lean").to_string(),
         )
     } else {
         (
             Tone::Warning,
-            format!(
-                "{biased} of {} bits lean: they are 1 more often or less often than a uniform alphabet makes them.",
-                report.bit_positions.len()
+            cx.format(
+                "sequencer.bit.lean",
+                &[("n", &biased), ("of", &report.bit_positions.len())],
             ),
         )
     };
     ui::form::section(
         cx,
         "sequencer-bits",
-        "Bits",
+        cx.text("sequencer.bits"),
         None,
         [
             ui::form::inline(
                 cx,
                 "sequencer-bits-view-row",
-                "Show",
-                "The chart, or every bit's share and what a uniform alphabet gives.",
+                cx.text("sequencer.show"),
+                cx.text("sequencer.bit.show_help"),
                 chart_table_switch(cx, "sequencer-bits-chart-view", sq.bits_view, |s, v| {
                     s.sequencer.bits_view = v
                 }),
@@ -1636,8 +1812,8 @@ fn bits_section(report: &EntropyReport, sq: &State, width: f32, cx: &Cx) -> El<A
             chart_row(
                 cx,
                 "sequencer-bits-row",
-                "Share of ones at each bit",
-                "Red bits are significantly biased (3.29 standard deviations from the share a uniform alphabet gives).",
+                cx.text("sequencer.bit.share"),
+                cx.text("sequencer.bit.share_help"),
                 if sq.bits_view == ChartView::Table {
                     bits_table(&rows, width, cx)
                 } else {
@@ -1646,7 +1822,7 @@ fn bits_section(report: &EntropyReport, sq: &State, width: f32, cx: &Cx) -> El<A
                         "sequencer-chart-bits",
                         &groups,
                         120.0,
-                        "No bits to show.",
+                        cx.text("sequencer.bit.empty"),
                     )
                 },
                 verdict,
@@ -1660,14 +1836,14 @@ fn bits_section(report: &EntropyReport, sq: &State, width: f32, cx: &Cx) -> El<A
 fn tests_section(report: &EntropyReport, width: f32, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let ink = grid::Ink::of(t);
-    let mut rows = fips_table_rows(&report.fips);
-    rows.extend(fips_table_rows(&report.stream_tests));
+    let mut rows = fips_table_rows(cx.strings(), &report.fips);
+    rows.extend(fips_table_rows(cx.strings(), &report.stream_tests));
     let cols = [
-        grid::Col::text("Test", 88.0),
-        grid::Col::text("Result", 128.0),
-        grid::Col::num("Statistic", 80.0).drops(2),
-        grid::Col::text("Accepted", 140.0).drops(1),
-        grid::Col::fill("Means", 160.0),
+        grid::Col::text(cx.text("sequencer.col.test"), 88.0),
+        grid::Col::text(cx.text("sequencer.col.result"), 128.0),
+        grid::Col::num(cx.text("sequencer.col.statistic"), 80.0).drops(2),
+        grid::Col::text(cx.text("sequencer.col.accepted"), 140.0).drops(1),
+        grid::Col::fill(cx.text("sequencer.col.means"), 160.0),
     ];
     let table = grid::Table::new(&ink, &cols).fit(table_w(cx, width));
     let lines = rows
@@ -1693,10 +1869,8 @@ fn tests_section(report: &EntropyReport, width: f32, cx: &Cx) -> El<App> {
     ui::form::section(
         cx,
         "sequencer-tests",
-        "Bit tests",
-        Some(
-            "Each token character becomes bits; these tests look for patterns in the bits. Hover a test to see how it is computed.",
-        ),
+        cx.text("sequencer.bit_tests"),
+        Some(cx.text("sequencer.bit_tests.help")),
         [table.block("sequencer-fips-table", lines)],
     )
 }
@@ -1705,7 +1879,10 @@ fn tests_section(report: &EntropyReport, width: f32, cx: &Cx) -> El<App> {
 pub fn subtabs(app: &App) -> Vec<ui::SubTab> {
     super::sections(
         "sequencer-mode",
-        ["Live capture", "Manual load"],
+        [
+            app.text("sequencer.tab.live").as_str(),
+            app.text("sequencer.tab.manual").as_str(),
+        ],
         usize::from(app.sequencer.source == SourceMode::ManualLoad),
     )
 }
@@ -1721,103 +1898,33 @@ pub fn select_section(app: &mut App, index: usize) {
 }
 
 /// `120 of 200 sent, 118 tokens, 2 errors`, and whether it is still running.
-fn progress_words(p: &CaptureProgress) -> String {
-    let state = if !p.done {
-        ""
+fn progress_words(words: &Strings, p: &CaptureProgress) -> String {
+    let key = if !p.done {
+        "sequencer.progress.running"
     } else if p.stopped {
-        ", stopped"
+        "sequencer.progress.stopped"
     } else {
-        ", finished"
+        "sequencer.progress.finished"
     };
-    format!(
-        "{} of {} sent, {} token{}, {} error{}{state}",
-        p.sent,
-        p.total,
-        p.tokens,
-        if p.tokens == 1 { "" } else { "s" },
-        p.errors,
-        if p.errors == 1 { "" } else { "s" },
+    let tokens = words.plural(
+        "sequencer.progress.tokens",
+        p.tokens as f64,
+        &[("n", &p.tokens)],
+    );
+    let errors = words.plural(
+        "sequencer.progress.errors",
+        p.errors as f64,
+        &[("n", &p.errors)],
+    );
+    words.format(
+        key,
+        &[
+            ("sent", &p.sent),
+            ("total", &p.total),
+            ("tokens", &tokens),
+            ("errors", &errors),
+        ],
     )
-}
-
-fn toolbar(app: &App, width: f32, cx: &Cx) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    let sq = &app.sequencer;
-    let running = sq.active_capture_id.is_some();
-    let live = sq.source == SourceMode::LiveCapture;
-    let count = parse_samples(&sq.samples).len();
-
-    let mut tb = ui::toolbar("sequencer-toolbar", width);
-
-    let clear_btn = ui::button(cx, "sequencer-clear", "Clear", Kind::Ghost)
-        .icon(Builtin::Trash)
-        .disabled(running || sq.samples.is_empty())
-        .on_press(|s: &mut App, _| clear_samples(s))
-        .build(cx)
-        .tooltip("Empty the samples and the analysis");
-    tb = tb.end(
-        Item::new(clear_btn, button_w(&tk, "Clear", true)).fold(
-            2,
-            MenuOption::new("Clear samples")
-                .disabled(running || sq.samples.is_empty())
-                .on_press(|s: &mut App, _| clear_samples(s)),
-        ),
-    );
-
-    // One primary: Start capture while capturing is the job, Analyze otherwise.
-    let analyze_kind = if live && (running || count < 2) {
-        Kind::Quiet
-    } else {
-        Kind::Primary
-    };
-    let options_open = sq.open == Some(Open::Options);
-    let options_btn = ui::icon_button(cx, OPTIONS_KEY, "Analysis options", Builtin::Settings)
-        .selected(options_open || sq.options_changed())
-        .expanded(options_open)
-        .on_press(move |s: &mut App, _| {
-            s.sequencer.open = (!options_open).then_some(Open::Options);
-        })
-        .build(cx)
-        .tooltip("Base64 decoding, length deviation and padding before the analysis")
-        .children(options_open.then(|| options_panel(app, cx)));
-    tb = tb.end(
-        Item::new(options_btn, tk.control_h).fold(
-            2,
-            MenuOption::new("Analysis options")
-                .on_press(|s: &mut App, _| s.sequencer.open = Some(Open::Options)),
-        ),
-    );
-    let analyze_btn = ui::button(cx, "sequencer-analyze", "Analyze", analyze_kind)
-        .icon(Builtin::TrendingUp)
-        .disabled(running || count < 2)
-        .on_press(|s: &mut App, _| analyze(s))
-        .build(cx)
-        .tooltip("At least 2 samples; 100 or more for the FIPS 140-2 tests");
-    tb = tb.end(Item::new(analyze_btn, button_w(&tk, "Analyze", true)));
-
-    if live {
-        if running {
-            let stop_btn = ui::button(cx, "sequencer-stop", "Stop capture", Kind::Danger)
-                .icon(Builtin::CircleX)
-                .on_press(|s: &mut App, _| stop_capture(s))
-                .build(cx);
-            tb = tb.end(Item::new(stop_btn, button_w(&tk, "Stop capture", true)));
-        } else {
-            let kind = if analyze_kind == Kind::Primary {
-                Kind::Quiet
-            } else {
-                Kind::Primary
-            };
-            let start_btn = ui::button(cx, "sequencer-start", "Start capture", kind)
-                .icon(Builtin::Play)
-                .disabled(app.host.is_none())
-                .on_press(|s: &mut App, _| start_capture(s))
-                .build(cx);
-            tb = tb.end(Item::new(start_btn, button_w(&tk, "Start capture", true)));
-        }
-    }
-    tb.build(app, cx)
 }
 
 /// The analysis options: how samples are read before they are analysed. A change marks the
@@ -1844,76 +1951,83 @@ fn options_panel(app: &App, cx: &Cx) -> El<App> {
             })
             .build(cx)
     };
-    ui::popover_panel("sequencer-options-panel", OPTIONS_KEY, "Analysis options")
-        .width(OPTIONS_W)
-        .child(
-            check(
-                "sequencer-opt-base64",
-                "Base64-decode before analysing",
-                sq.base64_decode,
-                |s| s.base64_decode = !s.base64_decode,
-            )
-            .tooltip("Analyse the bytes each Base64 or Base64URL token holds, not its characters"),
+    ui::popover_panel(
+        "sequencer-options-panel",
+        OPTIONS_KEY,
+        cx.text("sequencer.options"),
+    )
+    .width(OPTIONS_W)
+    .child(
+        check(
+            "sequencer-opt-base64",
+            cx.text("sequencer.opt.base64"),
+            sq.base64_decode,
+            |s| s.base64_decode = !s.base64_decode,
         )
-        .child(check(
-            "sequencer-opt-ignore-length",
-            "Leave out tokens of unusual length",
+        .tooltip(cx.text("sequencer.opt.base64_tip")),
+    )
+    .child(check(
+        "sequencer-opt-ignore-length",
+        cx.text("sequencer.opt.ignore_length"),
+        sq.ignore_length,
+        |s| s.ignore_length = !s.ignore_length,
+    ))
+    .child(ui::form::field(
+        cx,
+        "sequencer-opt-deviation-field",
+        cx.text("sequencer.opt.deviation_help"),
+        small(
+            "sequencer-opt-deviation",
+            cx.text("sequencer.opt.deviation"),
+            &sq.length_deviation,
+            |s, v| s.length_deviation = v,
             sq.ignore_length,
-            |s| s.ignore_length = !s.ignore_length,
-        ))
-        .child(ui::form::field(
-            cx,
-            "sequencer-opt-deviation-field",
-            "Most characters from the usual length",
-            small(
-                "sequencer-opt-deviation",
-                "Length deviation",
-                &sq.length_deviation,
-                |s, v| s.length_deviation = v,
-                sq.ignore_length,
-            ),
-        ))
-        .child(check(
-            "sequencer-opt-pad",
-            "Pad short tokens",
-            sq.pad,
-            |s| s.pad = !s.pad,
-        ))
-        .child(
-            ui::checkbox("sequencer-opt-pad-start", "Pad at the start")
-                .state(sq.pad_at_start)
-                .disabled(!sq.pad)
-                .on_change(|s: &mut App, _, _| {
-                    s.sequencer.pad_at_start = !s.sequencer.pad_at_start;
-                    mark_stale(s);
-                })
-                .build(cx),
+        ),
+    ))
+    .child(check(
+        "sequencer-opt-pad",
+        cx.text("sequencer.opt.pad"),
+        sq.pad,
+        |s| s.pad = !s.pad,
+    ))
+    .child(
+        ui::checkbox(
+            "sequencer-opt-pad-start",
+            cx.text("sequencer.opt.pad_start"),
         )
-        .child(ui::form::field(
-            cx,
-            "sequencer-opt-pad-with-field",
-            "Padding character",
-            small(
-                "sequencer-opt-pad-with",
-                "Padding character",
-                &sq.pad_with,
-                |s, v| s.pad_with = v.chars().take(1).collect(),
-                sq.pad,
-            ),
-        ))
-        .on_reset(sq.options_changed(), |s: &mut App, _| {
-            let d = State::default();
-            let sq = &mut s.sequencer;
-            sq.base64_decode = d.base64_decode;
-            sq.ignore_length = d.ignore_length;
-            sq.length_deviation = d.length_deviation;
-            sq.pad = d.pad;
-            sq.pad_at_start = d.pad_at_start;
-            sq.pad_with = d.pad_with;
+        .state(sq.pad_at_start)
+        .disabled(!sq.pad)
+        .on_change(|s: &mut App, _, _| {
+            s.sequencer.pad_at_start = !s.sequencer.pad_at_start;
             mark_stale(s);
         })
-        .on_close(|s: &mut App, _| s.sequencer.open = None)
-        .build(cx)
+        .build(cx),
+    )
+    .child(ui::form::field(
+        cx,
+        "sequencer-opt-pad-with-field",
+        cx.text("sequencer.opt.pad_with"),
+        small(
+            "sequencer-opt-pad-with",
+            cx.text("sequencer.opt.pad_with"),
+            &sq.pad_with,
+            |s, v| s.pad_with = v.chars().take(1).collect(),
+            sq.pad,
+        ),
+    ))
+    .on_reset(sq.options_changed(), |s: &mut App, _| {
+        let d = State::default();
+        let sq = &mut s.sequencer;
+        sq.base64_decode = d.base64_decode;
+        sq.ignore_length = d.ignore_length;
+        sq.length_deviation = d.length_deviation;
+        sq.pad = d.pad;
+        sq.pad_at_start = d.pad_at_start;
+        sq.pad_with = d.pad_with;
+        mark_stale(s);
+    })
+    .on_close(|s: &mut App, _| s.sequencer.open = None)
+    .build(cx)
 }
 
 fn mark_stale(app: &mut App) {
@@ -1938,19 +2052,24 @@ fn live_capture_sections(app: &App, size: Size, cx: &Cx) -> Vec<El<App>> {
         LocationKind::BodyRegex => r#"name="csrf" value="([^"]+)""#,
     };
 
-    let method_select = ui::select("sequencer-method", "Method")
+    let method_select = ui::select("sequencer-method", cx.text("ui.method"))
         .options(METHODS)
         .selected(Some(sq.method_idx))
         .open(sq.open == Some(Open::Method))
         .on_open(opener(Open::Method))
         .on_choose(|s: &mut App, i| s.sequencer.method_idx = i.min(METHODS.len() - 1))
         .build(cx);
-    let url_field = ui::field(cx, "sequencer-url", "Target URL", sq.url.clone())
-        .placeholder("https://app.example/login")
-        .on_change(|s: &mut App, _, v| s.sequencer.url = v)
-        .build(cx)
-        .w(0.0)
-        .grow(1.0);
+    let url_field = ui::field(
+        cx,
+        "sequencer-url",
+        cx.text("sequencer.url"),
+        sq.url.clone(),
+    )
+    .placeholder("https://app.example/login")
+    .on_change(|s: &mut App, _, v| s.sequencer.url = v)
+    .build(cx)
+    .w(0.0)
+    .grow(1.0);
     let target = row()
         .w_full()
         .gap(tk.gap)
@@ -1960,20 +2079,24 @@ fn live_capture_sections(app: &App, size: Size, cx: &Cx) -> Vec<El<App>> {
     let request = ui::form::section(
         cx,
         "sequencer-request",
-        "Request",
-        Some(
-            "Every request passes the workspace scope and egress pacing, and is logged in History.",
-        ),
+        cx.text("sequencer.request"),
+        Some(cx.text("sequencer.request.help")),
         [
-            ui::form::stacked(cx, "sequencer-target-row", "Target", "", target),
+            ui::form::stacked(
+                cx,
+                "sequencer-target-row",
+                cx.text("sequencer.target"),
+                "",
+                target,
+            ),
             ui::form::stacked(
                 cx,
                 "sequencer-headers-row",
                 "Headers",
-                "Name: Value, one per line.",
+                cx.text("sequencer.headers.help"),
                 ui::text_area(
                     "sequencer-headers",
-                    "Capture request headers",
+                    cx.text("sequencer.headers.name"),
                     &sq.headers_text,
                 )
                 .placeholder("Cookie: sid=demo\nAccept: application/json")
@@ -1986,19 +2109,23 @@ fn live_capture_sections(app: &App, size: Size, cx: &Cx) -> Vec<El<App>> {
                 cx,
                 "sequencer-body-row",
                 "Body",
-                "Optional.",
-                ui::text_area("sequencer-body", "Capture request body", &sq.body_text)
-                    .placeholder("user=demo&password=demo")
-                    .mono()
-                    .height(tk.control_h * 3.0)
-                    .on_change(|s: &mut App, _, v: String| s.sequencer.body_text = v)
-                    .build(cx),
+                cx.text("sequencer.body.help"),
+                ui::text_area(
+                    "sequencer-body",
+                    cx.text("sequencer.body.name"),
+                    &sq.body_text,
+                )
+                .placeholder("user=demo&password=demo")
+                .mono()
+                .height(tk.control_h * 3.0)
+                .on_change(|s: &mut App, _, v: String| s.sequencer.body_text = v)
+                .build(cx),
             ),
         ],
     );
 
-    let loc_select = ui::select("sequencer-loc-kind", "Token location")
-        .options(LOCATION_LABELS)
+    let loc_select = ui::select("sequencer-loc-kind", cx.text("sequencer.location"))
+        .options(LOCATION_KEYS.map(|k| cx.text(k)))
         .selected(Some(loc_idx))
         .open(sq.open == Some(Open::Location))
         .on_open(opener(Open::Location))
@@ -2013,7 +2140,7 @@ fn live_capture_sections(app: &App, size: Size, cx: &Cx) -> Vec<El<App>> {
     let loc_input = ui::field(
         cx,
         "sequencer-loc-value",
-        "Token name or regex",
+        cx.text("sequencer.location.value"),
         sq.location_value.clone(),
     )
     .placeholder(loc_placeholder)
@@ -2029,8 +2156,8 @@ fn live_capture_sections(app: &App, size: Size, cx: &Cx) -> Vec<El<App>> {
             ui::form::stacked(
                 cx,
                 "sequencer-loc-kind-row",
-                "Found in",
-                "Where each response carries the token.",
+                cx.text("sequencer.location.found_in"),
+                cx.text("sequencer.location.found_help"),
                 loc_select,
             ),
             ui::form::stacked(
@@ -2038,13 +2165,13 @@ fn live_capture_sections(app: &App, size: Size, cx: &Cx) -> Vec<El<App>> {
                 "sequencer-loc-value-row",
                 match sq.location_kind {
                     LocationKind::BodyRegex => "Regex",
-                    _ => "Name",
+                    _ => cx.text("ui.name"),
                 },
-                match sq.location_kind {
-                    LocationKind::Cookie => "The cookie's name.",
-                    LocationKind::Header => "The header's name.",
-                    LocationKind::BodyRegex => "Capture group 1 is the token.",
-                },
+                cx.text(match sq.location_kind {
+                    LocationKind::Cookie => "sequencer.location.cookie_help",
+                    LocationKind::Header => "sequencer.location.header_help",
+                    LocationKind::BodyRegex => "sequencer.location.regex_help",
+                }),
                 loc_input,
             ),
         ],
@@ -2055,23 +2182,33 @@ fn live_capture_sections(app: &App, size: Size, cx: &Cx) -> Vec<El<App>> {
             cx,
             "sequencer-count-row",
             size,
-            "Requests",
-            format!("How many to send, 1 to {MAX_CAPTURE_REQUESTS}."),
-            ui::field(cx, "sequencer-count", "Requests", sq.count_text.clone())
-                .on_change(|s: &mut App, _, v| s.sequencer.count_text = v)
-                .build(cx)
-                .w(NUMBER_W),
+            cx.text("sequencer.count"),
+            cx.format("sequencer.count.help", &[("max", &MAX_CAPTURE_REQUESTS)]),
+            ui::field(
+                cx,
+                "sequencer-count",
+                cx.text("sequencer.count"),
+                sq.count_text.clone(),
+            )
+            .on_change(|s: &mut App, _, v| s.sequencer.count_text = v)
+            .build(cx)
+            .w(NUMBER_W),
         ),
         ui::form::row(
             cx,
             "sequencer-delay-row",
             size,
-            "Delay",
-            format!("Milliseconds between requests, at most {MAX_CAPTURE_DELAY_MS}."),
-            ui::field(cx, "sequencer-delay", "Delay ms", sq.delay_text.clone())
-                .on_change(|s: &mut App, _, v| s.sequencer.delay_text = v)
-                .build(cx)
-                .w(NUMBER_W),
+            cx.text("sequencer.delay"),
+            cx.format("sequencer.delay.help", &[("max", &MAX_CAPTURE_DELAY_MS)]),
+            ui::field(
+                cx,
+                "sequencer-delay",
+                cx.text("sequencer.delay.name"),
+                sq.delay_text.clone(),
+            )
+            .on_change(|s: &mut App, _, v| s.sequencer.delay_text = v)
+            .build(cx)
+            .w(NUMBER_W),
         ),
     ];
     if let Some(p) = &sq.progress {
@@ -2086,21 +2223,35 @@ fn live_capture_sections(app: &App, size: Size, cx: &Cx) -> Vec<El<App>> {
             .pad_xy(0.0, tk.block)
             .gap(tk.gap)
             .child(
-                ProgressBar::new("sequencer-progress-bar", "Capture progress")
+                ProgressBar::new("sequencer-progress-bar", cx.text("sequencer.progress.name"))
                     .value(Some(f64::from(ratio)))
                     .build(cx),
             )
-            .child(ui::text::label(t, progress_words(p)).key("sequencer-progress-words"));
+            .child(
+                ui::text::label(t, progress_words(cx.strings(), p)).key("sequencer-progress-words"),
+            );
         if let Some(err) = &p.last_error {
             progress = progress.child(
-                Banner::callout("sequencer-capture-err", Tone::Warning, err.clone())
-                    .title("Last capture warning")
-                    .build(cx),
+                ui::form::error(
+                    t,
+                    "sequencer-capture-err",
+                    &cx.format(
+                        "sequencer.capture.last",
+                        &[("error", &err.say(cx.strings()))],
+                    ),
+                )
+                .w_full(),
             );
         }
         capture_rows.push(progress);
     }
-    let capture = ui::form::section(cx, "sequencer-capture", "Capture", None, capture_rows);
+    let capture = ui::form::section(
+        cx,
+        "sequencer-capture",
+        cx.text("sequencer.capture"),
+        None,
+        capture_rows,
+    );
     vec![request, location, capture]
 }
 
@@ -2108,27 +2259,27 @@ fn samples_section(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let sq = &app.sequencer;
-    let help = if sq.source == SourceMode::LiveCapture {
-        "Captured tokens land here. You can also paste more."
+    let help = cx.text(if sq.source == SourceMode::LiveCapture {
+        "sequencer.samples.help_live"
     } else {
-        "Paste session IDs, CSRF or reset tokens, one per line: at least 2, 100 or more for the FIPS 140-2 tests."
-    };
+        "sequencer.samples.help_manual"
+    });
     ui::form::section(
         cx,
         "sequencer-samples-section",
-        "Token samples",
+        cx.text("sequencer.samples.section"),
         None,
         [ui::form::stacked(
             cx,
             "sequencer-samples-row",
-            "Tokens",
+            cx.text("sequencer.samples.tokens"),
             help,
             ui::text_area(
                 "sequencer-samples-input",
-                "Sequencer token samples",
+                cx.text("sequencer.samples.name"),
                 &sq.samples,
             )
-            .placeholder("One token per line")
+            .placeholder(cx.text("sequencer.samples.one_per_line"))
             .mono()
             .height(tk.control_h * 5.0)
             .on_change(|s: &mut App, _, v: String| set_samples(s, v))
@@ -2176,7 +2327,7 @@ mod tests {
             .map(|i| format!("{:08x}", i.wrapping_mul(2_654_435_761)))
             .collect();
         let report = analyze_token_samples(&samples);
-        let names: Vec<&str> = fips_table_rows(&report.stream_tests)
+        let names: Vec<&str> = fips_table_rows(&words(), &report.stream_tests)
             .iter()
             .map(|r| r.label)
             .collect();
@@ -2312,6 +2463,10 @@ mod tests {
             .collect()
     }
 
+    fn words() -> Strings {
+        crate::i18n::catalogs().unwrap().strings_for::<&str>(&[])
+    }
+
     fn card<'a>(cards: &'a [Card], key: &str) -> &'a Card {
         cards.iter().find(|c| c.key == key).unwrap()
     }
@@ -2322,7 +2477,7 @@ mod tests {
         let report = analyze_token_samples(&tokens);
         assert_eq!((report.sample_count, report.unique_count), (200, 200));
         assert_eq!(report.grade, "Strong");
-        let cards = summary_cards(&report);
+        let cards = summary_cards(&words(), &report);
         let keys: Vec<&str> = cards.iter().map(|c| c.key).collect();
         assert_eq!(
             keys,
@@ -2337,7 +2492,7 @@ mod tests {
         assert_eq!(card(&cards, "tests").meaning, "No statistical test failed.");
         assert_eq!(constant_positions(&report), 0);
         assert!(
-            position_rows(&report)
+            position_rows(&words(), &report)
                 .iter()
                 .all(|r| r.randomness.is_some_and(|p| p >= 50))
         );
@@ -2356,7 +2511,7 @@ mod tests {
         let report = analyze_token_samples(&tokens);
         assert_eq!((report.sample_count, report.unique_count), (102, 100));
         assert_eq!(report.grade, "Weak");
-        let cards = summary_cards(&report);
+        let cards = summary_cards(&words(), &report);
         assert_eq!(card(&cards, "bits").tone, Tone::Danger);
         assert_eq!(card(&cards, "unique").figure, "100 of 102");
         assert_eq!(card(&cards, "unique").tone, Tone::Danger);
@@ -2364,7 +2519,7 @@ mod tests {
         // "sess-2024-" never changes.
         assert!(constant_positions(&report) >= 10);
         assert!(
-            position_rows(&report)[..10]
+            position_rows(&words(), &report)[..10]
                 .iter()
                 .all(|r| r.randomness == Some(0))
         );
@@ -2380,7 +2535,7 @@ mod tests {
                     .collect::<Vec<_>>(),
             ),
         ] {
-            let rows = position_rows(&report);
+            let rows = position_rows(&words(), &report);
             assert_eq!(rows.len(), report.char_positions.len());
             for (row, p) in rows.iter().zip(&report.char_positions) {
                 assert_eq!(row.position, p.position);
@@ -2414,23 +2569,23 @@ mod tests {
                 .map(|n| format!("sess-2024-{n:06}"))
                 .collect::<Vec<_>>(),
         );
-        let rows = position_rows(&report);
+        let rows = position_rows(&words(), &report);
         assert_eq!(rows[0].distinct, "1");
         assert_eq!(rows[0].top, "'s' 100 %");
-        assert_eq!(rows[0].randomness_words(), "0 %");
+        assert_eq!(rows[0].randomness_words(&words()), "0 %");
     }
 
     #[test]
     fn a_position_seen_in_one_token_says_so_and_stays_out_of_the_verdicts() {
         let report = analyze_token_samples(&["abc".to_string(), "abcdef".to_string()]);
-        let rows = position_rows(&report);
+        let rows = position_rows(&words(), &report);
         assert_eq!(rows.len(), 6);
         for r in &rows[..3] {
             assert_eq!(r.randomness, Some(0));
         }
         for r in &rows[3..] {
             assert_eq!(r.randomness, None);
-            assert_eq!(r.randomness_words(), "1 sample");
+            assert_eq!(r.randomness_words(&words()), "1 sample");
         }
         // Only the three positions two tokens share can be called fixed.
         assert_eq!(constant_positions(&report), 3);
@@ -2468,7 +2623,7 @@ mod tests {
     #[test]
     fn too_few_bits_say_the_tests_did_not_run() {
         let report = analyze_token_samples(&["ab12".to_string(), "cd34".to_string()]);
-        let cards = summary_cards(&report);
+        let cards = summary_cards(&words(), &report);
         assert_eq!(card(&cards, "tests").figure, "Not run");
         assert_eq!(card(&cards, "tests").tone, Tone::Neutral);
     }
@@ -2506,7 +2661,7 @@ mod tests {
         assert!(!report.char_positions.is_empty());
         assert!(!report.bit_positions.is_empty());
 
-        let rows = fips_table_rows(&report.fips);
+        let rows = fips_table_rows(&words(), &report.fips);
         let labels: Vec<&str> = rows.iter().map(|r| r.label).collect();
         assert_eq!(labels, vec!["Monobit", "Poker", "Runs", "Long run"]);
         assert!(

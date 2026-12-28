@@ -38,7 +38,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use weft::kit::{Banner, MenuOption, Tone};
+use weft::kit::{MenuOption, Tone};
 use weft::{Act, Builtin, Cx, El, ImageFit, Picture, col};
 
 use crate::App;
@@ -289,7 +289,7 @@ pub fn inspector(
             key,
             &response,
             Section::ResponseHeaders,
-            "Response headers",
+            cx.text("editor.response_headers"),
             taker.as_ref(),
         ));
     }
@@ -297,8 +297,8 @@ pub fn inspector(
         return ui::empty_state(
             cx,
             &format!("{key}-empty"),
-            "Nothing to inspect",
-            Some("The request and response appear here once the message has them."),
+            cx.text("editor.nothing_to_inspect"),
+            Some(cx.text("editor.nothing_to_inspect_hint")),
             None,
         );
     }
@@ -326,12 +326,18 @@ fn selected_section(cx: &Cx, key: &str, text: &str) -> El<App> {
     let decodings = convert::decodings(cut);
     let name_w = headers::name_w(
         &headers::Look::of(t).flush(),
-        ["Text"]
+        [cx.text("editor.text")]
             .into_iter()
             .chain(decodings.iter().map(|(l, _)| *l)),
     );
     let sel = format!("{key}-selected");
-    let mut rows = vec![value_row(cx, &format!("{sel}-0"), name_w, "Text", cut)];
+    let mut rows = vec![value_row(
+        cx,
+        &format!("{sel}-0"),
+        name_w,
+        cx.text("editor.text"),
+        cut,
+    )];
     rows.extend(
         decodings
             .into_iter()
@@ -340,17 +346,15 @@ fn selected_section(cx: &Cx, key: &str, text: &str) -> El<App> {
                 value_row(cx, &format!("{sel}-{}", i + 1), name_w, label, &decoded)
             }),
     );
-    let note = format!("{} characters selected", text.chars().count());
+    let note = cx.plural("editor.chars_selected", text.chars().count() as f64, &[]);
     form::section(
         cx,
         &format!("{key}-selected"),
-        "Selected text",
+        cx.text("editor.selected_text"),
         Some(&note),
         [col().key(format!("{sel}-table")).w_full().children(rows)],
     )
-    .child(
-        role::caption(t, "Decodings that change nothing are left out.").color(t.colors.text_muted),
-    )
+    .child(role::caption(t, cx.text("editor.decodings_left_out")).color(t.colors.text_muted))
 }
 
 /// A read-only name and value row; the value wraps, so a long decoding shows in full.
@@ -365,9 +369,6 @@ fn value_row(cx: &Cx, key: &str, name_w: f32, name: &str, value: &str) -> El<App
         cx.theme().colors.text_muted,
     )
 }
-
-/// Why a row is not a field.
-const NOT_SHOWN: &str = "Edit in Raw: contains bytes that cannot be shown here";
 
 /// Whether `text` is what a field shows of it: no control characters (a tab apart), no
 /// byte-order mark, no replacement character where bytes were not text.
@@ -416,19 +417,36 @@ fn edit_row(
     // A part that cannot change (the request line's, a file part's value) is the same words,
     // not a locked field.
     let name = match set_name {
-        Some(set) => cell(format!("{key}-name"), "Name", name, look.name, set),
+        Some(set) => cell(
+            format!("{key}-name"),
+            cx.text("editor.name"),
+            name,
+            look.name,
+            set,
+        ),
         None => headers::fixed_name(&look, name),
     };
     let value = match set_value {
-        Some(set) => cell(format!("{key}-value"), "Value", value, look.value, set),
+        Some(set) => cell(
+            format!("{key}-value"),
+            cx.text("editor.value"),
+            value,
+            look.value,
+            set,
+        ),
         None if exact => headers::fixed_value(&look, value),
-        None => headers::fixed_value(&look, value).tooltip(NOT_SHOWN),
+        None => headers::fixed_value(&look, value).tooltip(cx.text("editor.not_shown")),
     };
     let remove = remove.map(|remove| {
         let raw = Rc::clone(raw);
-        ui::icon_button(cx, &format!("{key}-remove"), "Remove row", Builtin::Trash)
-            .on_press(taker.handler(section, move |_| Ok(remove(&raw))))
-            .build(cx)
+        ui::icon_button(
+            cx,
+            &format!("{key}-remove"),
+            cx.text("editor.remove_row"),
+            Builtin::Trash,
+        )
+        .on_press(taker.handler(section, move |_| Ok(remove(&raw))))
+        .build(cx)
     });
     headers::edit_row(&look, name_w, name, value, remove)
 }
@@ -462,7 +480,7 @@ fn add_row(
     let look = headers::Look::of(t).flush();
     let typed = |i: usize,
                  k: &str,
-                 label: &'static str,
+                 (label, hint): (&str, &str),
                  text: &str,
                  ink,
                  submit: Option<headers::Submit>| {
@@ -471,7 +489,7 @@ fn add_row(
             let row = &mut of(s).adding[slot];
             *if i == 0 { &mut row.0 } else { &mut row.1 } = typed.to_string();
         })
-        .placeholder(label.trim_start_matches("New "));
+        .placeholder(hint);
         match submit {
             Some(f) => cell.on_submit(move |s: &mut App, act| f(s, act)),
             None => cell,
@@ -479,17 +497,22 @@ fn add_row(
         .build(cx)
     };
     let submit: headers::Submit = Rc::clone(&add) as _;
-    let button = ui::icon_button(cx, &format!("{key}-add"), "Add row", Builtin::Plus)
-        .disabled(name.is_empty())
-        .on_press(move |s: &mut App, act| add(s, act))
-        .build(cx);
+    let button = ui::icon_button(
+        cx,
+        &format!("{key}-add"),
+        cx.text("editor.add_row"),
+        Builtin::Plus,
+    )
+    .disabled(name.is_empty())
+    .on_press(move |s: &mut App, act| add(s, act))
+    .build(cx);
     headers::edit_row(
         &look,
         name_w,
         typed(
             0,
             &format!("{key}-new-name"),
-            "New name",
+            (cx.text("editor.new_name"), cx.text("editor.name_hint")),
             name,
             look.name,
             None,
@@ -497,7 +520,7 @@ fn add_row(
         typed(
             1,
             &format!("{key}-new-value"),
-            "New value",
+            (cx.text("editor.new_value"), cx.text("editor.value_hint")),
             value,
             look.value,
             Some(submit),
@@ -553,7 +576,7 @@ fn table(
     let table = form::section(cx, &key, &format!("{title} ({count})"), None, [table]);
     Some(match refused {
         Some((_, why)) => {
-            table.child(Banner::callout(format!("{key}-refused"), Tone::Danger, why).build(cx))
+            table.child(form::error(cx.theme(), &format!("{key}-refused"), cx.text(why)).w_full())
         }
         None => table,
     })
@@ -563,7 +586,11 @@ fn request_sections(cx: &Cx, key: &str, req: &Rc<Raw>, taker: Option<&Taker>) ->
     let (method, target, version) = req.request_line();
     let name_w = headers::name_w(
         &headers::Look::of(cx.theme()).flush(),
-        ["Method", "Path", "Protocol"],
+        [
+            cx.text("editor.method"),
+            cx.text("editor.path"),
+            cx.text("editor.protocol"),
+        ],
     );
     let attr = |i: usize, label: &str, value: &str, which: Attribute| {
         edit_row(
@@ -582,9 +609,9 @@ fn request_sections(cx: &Cx, key: &str, req: &Rc<Raw>, taker: Option<&Taker>) ->
         )
     };
     let attrs = vec![
-        attr(0, "Method", method, Attribute::Method),
-        attr(1, "Path", target, Attribute::Path),
-        attr(2, "Protocol", version, Attribute::Protocol),
+        attr(0, cx.text("editor.method"), method, Attribute::Method),
+        attr(1, cx.text("editor.path"), target, Attribute::Path),
+        attr(2, cx.text("editor.protocol"), version, Attribute::Protocol),
     ];
     // Three one-line rows of one height: parted by the gap, not a rule each.
     let t = cx.theme();
@@ -593,7 +620,7 @@ fn request_sections(cx: &Cx, key: &str, req: &Rc<Raw>, taker: Option<&Taker>) ->
             .key(format!("{key}-attrs"))
             .w_full()
             .gap(Tokens::of(t).gap)
-            .child(role::title(t, "Request attributes"))
+            .child(role::title(t, cx.text("editor.request_attributes")))
             .child(
                 col()
                     .key(format!("{key}-attrs-rows"))
@@ -607,15 +634,15 @@ fn request_sections(cx: &Cx, key: &str, req: &Rc<Raw>, taker: Option<&Taker>) ->
         key,
         req,
         Section::Query,
-        "Query parameters",
+        cx.text("editor.query_params"),
         taker,
     ));
     // A body takes new parameters only in a format that carries them.
     let (body_title, body_taker) = match raw::body_kind(req) {
-        Some(BodyKind::Json) => ("Body parameters, JSON", taker),
-        Some(BodyKind::Multipart) => ("Body parameters, multipart", taker),
-        Some(BodyKind::Form) => ("Body parameters", taker),
-        None => ("Body parameters", None),
+        Some(BodyKind::Json) => (cx.text("editor.body_params_json"), taker),
+        Some(BodyKind::Multipart) => (cx.text("editor.body_params_multipart"), taker),
+        Some(BodyKind::Form) => (cx.text("editor.body_params"), taker),
+        None => (cx.text("editor.body_params"), None),
     };
     out.extend(table(cx, key, req, Section::Body, body_title, body_taker));
     out.extend(table(
@@ -623,7 +650,7 @@ fn request_sections(cx: &Cx, key: &str, req: &Rc<Raw>, taker: Option<&Taker>) ->
         key,
         req,
         Section::Cookies,
-        "Request cookies",
+        cx.text("editor.request_cookies"),
         taker,
     ));
     out.extend(table(
@@ -631,7 +658,7 @@ fn request_sections(cx: &Cx, key: &str, req: &Rc<Raw>, taker: Option<&Taker>) ->
         key,
         req,
         Section::RequestHeaders,
-        "Request headers",
+        cx.text("editor.request_headers"),
         taker,
     ));
     out
@@ -653,7 +680,12 @@ pub fn convert_menu(
                 .iter()
                 .map(|&c| convert_item(text, area, sel.clone(), apply, c))
                 .collect();
-            MenuOption::new(*group).submenu(subs)
+            let group = if *group == "Construct string" {
+                crate::i18n::text("editor.construct_string")
+            } else {
+                (*group).to_string()
+            };
+            MenuOption::new(group).submenu(subs)
         })
         .collect()
 }
@@ -666,10 +698,10 @@ fn convert_item(
     c: Conversion,
 ) -> MenuOption<App> {
     let Some(range) = sel else {
-        return MenuOption::new(c.label()).disabled(true);
+        return MenuOption::new(crate::i18n::text(c.key())).disabled(true);
     };
     let (text, area, apply) = (text.to_string(), format!("{area}:area"), Arc::clone(apply));
-    MenuOption::new(c.label()).on_press(move |s: &mut App, act| {
+    MenuOption::new(crate::i18n::text(c.key())).on_press(move |s: &mut App, act| {
         match c.apply(&text[range.clone()]) {
             Ok(out) => {
                 let mut next = String::with_capacity(text.len() + out.len());
@@ -679,7 +711,7 @@ fn convert_item(
                 apply(s, act, next);
                 act.set_selection(area.clone(), range.start, range.start + out.len());
             }
-            Err(e) => s.toast(Tone::Warning, format!("{}: {e}", c.label())),
+            Err(e) => s.toast(Tone::Warning, format!("{}: {e}", s.text(c.key()))),
         }
     })
 }
@@ -696,7 +728,7 @@ pub fn request_menu(
     let current = raw::body_kind(&req);
     let method = {
         let (apply, req) = (Arc::clone(apply), req.clone());
-        MenuOption::new("Change request method")
+        MenuOption::new(crate::i18n::text("editor.change_method"))
             .disabled(!is_request)
             .on_press(move |s: &mut App, act| apply(s, act, raw::change_method(&req).to_text()))
     };
@@ -710,15 +742,16 @@ pub fn request_menu(
                 .on_press(
                     move |s: &mut App, act| match raw::change_body_encoding(&req, kind) {
                         Some(out) => apply(s, act, out.to_text()),
-                        None => s.toast(Tone::Warning, "The body has no parameters to re-encode."),
+                        None => s.toast(Tone::Warning, s.text("editor.no_params_to_reencode")),
                     },
                 )
         })
         .collect();
     vec![
         method,
-        MenuOption::new("Change body encoding").submenu(encodings),
-        MenuOption::new("Paste URL as request…").on_press(move |s: &mut App, act| paste(s, act)),
+        MenuOption::new(crate::i18n::text("editor.change_encoding")).submenu(encodings),
+        MenuOption::new(crate::i18n::text("editor.paste_url"))
+            .on_press(move |s: &mut App, act| paste(s, act)),
     ]
 }
 
@@ -747,27 +780,30 @@ pub fn edit_menu(
 /// selection or at the caret, then selected.
 fn insert_payload(text: &str, area: &str, at: Range<usize>, apply: &OnText) -> MenuOption<App> {
     let (text, area, apply) = (text.to_string(), format!("{area}:area"), Arc::clone(apply));
-    MenuOption::new("Insert Collaborator payload").on_press(move |s: &mut App, _| {
-        let (text, area, apply, at) = (text.clone(), area.clone(), Arc::clone(&apply), at.clone());
-        crate::panes::collaborator::payload(s, move |s, act, url| {
-            let mut next = String::with_capacity(text.len() + url.len());
-            next.push_str(&text[..at.start]);
-            next.push_str(&url);
-            next.push_str(&text[at.end..]);
-            apply(s, act, next);
-            act.set_selection(area, at.start, at.start + url.len());
-        });
-    })
+    MenuOption::new(crate::i18n::text("editor.insert_collaborator")).on_press(
+        move |s: &mut App, _| {
+            let (text, area, apply, at) =
+                (text.clone(), area.clone(), Arc::clone(&apply), at.clone());
+            crate::panes::collaborator::payload(s, move |s, act, url| {
+                let mut next = String::with_capacity(text.len() + url.len());
+                next.push_str(&text[..at.start]);
+                next.push_str(&url);
+                next.push_str(&text[at.end..]);
+                apply(s, act, next);
+                act.set_selection(area, at.start, at.start + url.len());
+            });
+        },
+    )
 }
 
 /// An Edit button opening `items`, open while the shell's overflow names `key`.
 pub fn edit_dropdown(app: &App, cx: &Cx, key: &str, items: Vec<MenuOption<App>>) -> El<App> {
     let open = app.shell.overflow.as_deref() == Some(key);
-    let trigger = ui::button(cx, key, "Edit", ui::Kind::Quiet)
+    let trigger = ui::button(cx, key, cx.text("editor.edit"), ui::Kind::Quiet)
         .icon(Builtin::ChevronDown)
         .build(cx);
     let shut = key.to_string();
-    ui::dropdown(cx, key, "Edit", trigger, open)
+    ui::dropdown(cx, key, cx.text("editor.edit"), trigger, open)
         .items(items)
         .on_open(move |s: &mut App, o| s.shell.overflow = o.then(|| shut.clone()))
         .build(cx)
@@ -821,55 +857,47 @@ pub fn render_view(cx: &Cx, key: &str, rendered: &Rendered) -> El<App> {
     let tk = Tokens::of(t);
     match rendered {
         Rendered::Picture(p) => col()
-                .key(key)
-                .w_full()
-                .grow(1.0)
-                .h(0.0)
-                .pad(tk.inset)
-                .child(
-                    weft::image(p)
-                        .fit(ImageFit::Contain)
-                        .w_full()
-                        .grow(1.0)
-                        .h(0.0),
-                ),
-        Rendered::PictureMissing => ui::empty_state(
+            .key(key)
+            .w_full()
+            .grow(1.0)
+            .h(0.0)
+            .pad(tk.inset)
+            .child(
+                weft::image(p)
+                    .fit(ImageFit::Contain)
+                    .w_full()
+                    .grow(1.0)
+                    .h(0.0),
+            ),
+        Rendered::PictureMissing => ui::empty_words(
             cx,
             key,
-            "The picture is not stored here",
-            Some("Only the text of this response was kept. Open the exchange in History, or Open response in browser, to see the picture."),
-            None,
+            cx.text("editor.no_picture"),
+            cx.text("editor.no_picture_hint"),
         ),
-        Rendered::Outline(text, _) if text.is_empty() => ui::empty_state(
+        Rendered::Outline(text, _) if text.is_empty() => ui::empty_words(
             cx,
             key,
-            "The page has no visible content",
-            Some("Raw shows its markup."),
-            None,
+            cx.text("editor.no_content"),
+            cx.text("editor.no_content_hint"),
         ),
-        Rendered::Outline(text, version) => {
-            col()
-                .key(key)
-                .w_full()
-                .grow(1.0)
-                .h(0.0)
-                .min_h(0.0)
-                .child(
-                    role::caption(
-                        t,
-                        "An outline of the page: nothing in it is loaded or run. Open response in browser shows it drawn.",
-                    )
+        Rendered::Outline(text, version) => col()
+            .key(key)
+            .w_full()
+            .grow(1.0)
+            .h(0.0)
+            .min_h(0.0)
+            .child(
+                role::caption(t, cx.text("editor.outline"))
                     .color(t.colors.text_muted)
                     .pad_xy(tk.inset, space::XS),
-                )
-                .child(ui::code_view(format!("{key}-outline"), text.clone(), *version).build(cx))
-        }
-        Rendered::None => ui::empty_state(
+            )
+            .child(ui::code_view(format!("{key}-outline"), text.clone(), *version).build(cx)),
+        Rendered::None => ui::empty_words(
             cx,
             key,
-            "No render for this response",
-            Some("Pictures and HTML pages render here; Raw shows everything else."),
-            None,
+            cx.text("editor.no_render"),
+            cx.text("editor.no_render_hint"),
         ),
     }
 }

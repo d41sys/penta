@@ -129,7 +129,7 @@ impl<S: 'static> SmallDialog<S> {
         let d = Rc::clone(&dismiss);
         let (label, kind) = match &self.close_only {
             Some(label) => (label.as_str(), Kind::Primary),
-            None => ("Cancel", Kind::Quiet),
+            None => (cx.text("ui.cancel"), Kind::Quiet),
         };
         let mut actions = button_row(&format!("{}-actions", self.key))
             .at_end()

@@ -40,14 +40,14 @@ impl Splits {
         width >= INPUT_MIN_W + DIVIDER + RESULT_MIN_W
     }
 
-    fn split(&self, key: &str, (w, h): (f32, f32)) -> super::Split {
+    fn split(&self, key: &str, label: &str, (w, h): (f32, f32)) -> super::Split {
         if Self::side_by_side(w) {
-            split(key, "Resize input and result", &self.side, (w, h))
+            split(key, label, &self.side, (w, h))
                 .initial_px(INPUT_W)
                 .min(INPUT_MIN_W, RESULT_MIN_W)
                 .max_first(INPUT_MAX_W)
         } else {
-            split(key, "Resize input and result", &self.top, (w, h))
+            split(key, label, &self.top, (w, h))
                 .axis(Axis::Vertical)
                 .initial_px(INPUT_H)
                 .min(INPUT_MIN_H, INPUT_MIN_H)
@@ -57,12 +57,12 @@ impl Splits {
 
     /// The input's width beside or over its result in a pane `width` wide.
     pub fn input_w(&self, width: f32) -> f32 {
-        self.split("", (width, 0.0)).layout().first.0
+        self.split("", "", (width, 0.0)).layout().first.0
     }
 
     /// The result's width beside or under its input.
     pub fn result_w(&self, width: f32) -> f32 {
-        self.split("", (width, 0.0)).layout().second.0
+        self.split("", "", (width, 0.0)).layout().second.0
     }
 
     /// A tool filling `span`: `input` beside `result` with a divider to drag, or over it in a
@@ -77,7 +77,7 @@ impl Splits {
         get: fn(&mut S) -> &mut Splits,
     ) -> El<S> {
         let side = Self::side_by_side(span.0);
-        self.split(key, span)
+        self.split(key, cx.text("ui.resize_input_result"), span)
             .build(cx, input, result, move |s| {
                 let splits = get(s);
                 if side {

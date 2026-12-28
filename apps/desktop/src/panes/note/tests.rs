@@ -109,6 +109,29 @@ fn a_note_attached_to_a_request_opens_from_that_request() {
     assert_eq!(attached(&again, &Attach::Request(8)), 0);
 }
 
+/// A new note opens in the main area, a tab of its own, and is listed after a restart; with
+/// "Open at the right" chosen it opens beside the pane in focus.
+#[test]
+fn a_new_note_opens_in_a_tab_and_is_listed_after_a_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = workspace(tmp.path(), "a");
+    let mut app = open(&a);
+    let act = &mut Act::default();
+    let panes = |app: &App| app.shell.tabs[app.shell.active].panes().len();
+    new_note(&mut app, act);
+    assert_eq!(app.shell.tabs[app.shell.active].focus, Pane::Note.into());
+    assert_eq!(panes(&app), 1);
+    writer::edit(&mut app, "kept".to_string());
+    flush_pending(&mut app);
+    assert_eq!(open(&a).note.titles(), ["Workspace note", "Untitled note"]);
+
+    app.close_pane(act, Pane::Note);
+    app.open_pane(act, Pane::History);
+    app.shell.layout_prefs.note_at_right = true;
+    open_workspace_note(&mut app, act);
+    assert_eq!(panes(&app), 2);
+}
+
 /// A write that lands after a newer one never replaces it.
 #[test]
 fn a_late_write_cannot_replace_a_newer_one() {

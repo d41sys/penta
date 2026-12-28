@@ -9,7 +9,8 @@
 
 use std::rc::Rc;
 
-use weft::{Act, Align, Cursor, Cx, El, Justify, KeyEvent, Role, Theme, col, el, row};
+use weft::kit::{Button, ButtonSize, ButtonVariant, MenuOption};
+use weft::{Act, Align, Builtin, Cursor, Cx, El, Justify, KeyEvent, Role, Theme, col, el, row};
 
 use super::layout::medium_w;
 use super::scroll::{FadeScroll, Surface};
@@ -99,6 +100,21 @@ pub fn tab_cell<S: 'static>(cx: &Cx, key: &str, label: &str, active: bool) -> El
     )
 }
 
+/// The short line between two neighbouring document tabs; `quiet` (one of them is the chosen
+/// tab) keeps its room and draws nothing, so choosing moves nothing.
+pub fn tab_divider<S: 'static>(t: &Theme, quiet: bool) -> El<S> {
+    let line = el()
+        .w(1.0)
+        .h(space::LG)
+        .shrink(0.0)
+        .align_self(Align::Center);
+    if quiet {
+        line
+    } else {
+        line.fill(super::tokens::color::hairline(t))
+    }
+}
+
 /// A strip of document `tabs` named `label`: `height` px of tabs over a full-width 1 px rule
 /// (`<key>-rule`) that the chosen tab's underline sits on. The strip is keyed `key`, its tabs start one
 /// inset from the edge; scrolling it is the caller's.
@@ -125,6 +141,103 @@ pub fn tab_strip<S: 'static>(
                 .children(tabs),
         )
         .child(super::divider(cx.theme()).key(format!("{key}-rule")))
+}
+
+/// How wide [`subtab_bar`] draws `tabs` when they all fit.
+pub fn subtabs_width(t: &Theme, tabs: &[SubTab]) -> f32 {
+    let cells: f32 = tabs
+        .iter()
+        .map(|tab| (subtab_room(t, tab) + 2.0 * space::SM).max(MIN_W))
+        .sum();
+    cells + tabs.len().saturating_sub(1) as f32 * space::XS
+}
+
+fn subtab_room(t: &Theme, tab: &SubTab) -> f32 {
+    tab_room(t, &tab.label)
+        + tab
+            .count
+            .map_or(0.0, |n| space::XS + tab_room(t, &n.to_string()))
+}
+
+/// The fade over the far end of a strip that scrolls.
+const FADE: f32 = 36.0;
+
+/// Whether the active tab of `tabs` is in view in a [`subtab_bar`] `room` px wide that has
+/// not been scrolled.
+pub fn subtab_shows_active(t: &Theme, tabs: &[SubTab], room: f32) -> bool {
+    let end = tabs
+        .iter()
+        .position(|tab| tab.active)
+        .map_or(0.0, |at| subtabs_width(t, &tabs[..=at]));
+    let clear = if subtabs_width(t, tabs) > room {
+        FADE
+    } else {
+        0.0
+    };
+    end <= room - clear
+}
+
+/// The width of [`subtab_menu`] over `tabs`.
+pub fn subtab_menu_width(t: &Theme, tabs: &[SubTab]) -> f32 {
+    let words = tabs
+        .iter()
+        .find(|tab| tab.active)
+        .map_or("", |tab| tab.label.as_str());
+    super::control_w(t, words, true)
+}
+
+/// `tabs` as one button keyed `key`, named for the active one, that opens a menu of them all:
+/// for a header with no room to show the active tab in a [`subtab_bar`]. Without `words` it is
+/// a chevron alone.
+pub fn subtab_menu<S: super::UiState>(
+    app: &S,
+    cx: &Cx,
+    key: &str,
+    label: &str,
+    tabs: Vec<SubTab>,
+    words: bool,
+    on_select: impl Fn(&mut S, &mut Act, usize) + 'static,
+) -> El<S> {
+    let shown = tabs
+        .iter()
+        .find(|tab| tab.active)
+        .map_or_else(|| label.to_string(), |tab| tab.label.clone());
+    let on_select = Rc::new(on_select);
+    let items: Vec<MenuOption<S>> = tabs
+        .into_iter()
+        .enumerate()
+        .map(|(i, tab)| {
+            let words = match tab.count {
+                Some(n) => format!("{} {n}", tab.label),
+                None => tab.label,
+            };
+            let press = Rc::clone(&on_select);
+            MenuOption::new(words)
+                .checked(tab.active)
+                .on_press(move |s: &mut S, a| press(s, a, i))
+        })
+        .collect();
+    let open = app.open_overflow() == Some(key);
+    let trigger = if words {
+        Button::new(key, shown)
+            .variant(ButtonVariant::Ghost)
+            .size(ButtonSize::Compact)
+            .trailing_icon(Builtin::ChevronDown)
+            .build(cx)
+    } else {
+        super::chrome_button(key, &shown, Builtin::ChevronDown).build(cx)
+    };
+    let owned = key.to_string();
+    super::dropdown(cx, key, label, trigger, open)
+        .items(items)
+        .on_open(move |s: &mut S, o| {
+            if o {
+                s.set_open_overflow(Some(owned.clone()));
+            } else if s.open_overflow() == Some(owned.as_str()) {
+                s.set_open_overflow(None);
+            }
+        })
+        .build(cx)
 }
 
 /// `tabs` as a tab list named `label`, as high as the island's header, a row that scrolls
@@ -159,10 +272,7 @@ pub fn subtab_bar<S: 'static>(
                     .tabular_nums(),
             );
         }
-        let room = tab_room(t, &tab.label)
-            + tab
-                .count
-                .map_or(0.0, |n| space::XS + tab_room(t, &n.to_string()));
+        let room = subtab_room(t, &tab);
         let press = Rc::clone(&on_select);
         strip = strip.child(
             tab_cell(cx, &tab.key, &tab.label, tab.active)

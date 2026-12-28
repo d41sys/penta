@@ -79,8 +79,6 @@ impl<S: 'static> Row<S> {
 
 /// A titled group of rows with notes under it.
 pub struct Group<S> {
-    /// The named part of the page the group belongs to, when the page has several.
-    part: Option<String>,
     title: String,
     rows: Vec<Row<S>>,
     notes: Vec<String>,
@@ -89,17 +87,10 @@ pub struct Group<S> {
 impl<S: 'static> Group<S> {
     pub fn new(title: impl Into<String>, rows: Vec<Row<S>>) -> Group<S> {
         Group {
-            part: None,
             title: title.into(),
             rows,
             notes: Vec::new(),
         }
-    }
-
-    /// Puts the group under the heading `part`; consecutive groups of one part share it.
-    pub fn part(mut self, part: impl Into<String>) -> Group<S> {
-        self.part = Some(part.into());
-        self
     }
 
     pub fn notes<N: Into<String>>(mut self, notes: impl IntoIterator<Item = N>) -> Group<S> {
@@ -140,31 +131,18 @@ pub fn count<S: 'static>(groups: &[Group<S>]) -> usize {
     groups.iter().map(|g| g.rows.len()).sum()
 }
 
-/// The groups one under the other, group `i` keyed `<key>-<i>`. A group with a part comes
-/// under that part's heading, keyed `<key>-part-<n>`, unless the group before it has the same.
+/// The groups one under the other, group `i` keyed `<key>-<i>`.
 pub fn view<S: 'static>(cx: &Cx, key: &str, groups: Vec<Group<S>>) -> El<S> {
-    let t = cx.theme();
-    let mut last: Option<String> = None;
-    let mut parts = 0;
-    let mut out = Vec::new();
-    for (i, g) in groups.into_iter().enumerate() {
-        if let Some(part) = g.part.as_deref()
-            && g.part != last
-        {
-            let heading = text::heading(t, part);
-            out.push(heading.key(format!("{key}-part-{parts}")));
-            parts += 1;
-        }
-        last = g.part;
-        out.push(form::section_notes(
+    let out = groups.into_iter().enumerate().map(|(i, g)| {
+        form::section_notes(
             cx,
             &format!("{key}-{i}"),
             &g.title,
             None,
             g.rows.into_iter().map(|r| r.el),
             g.notes.iter().map(String::as_str),
-        ));
-    }
+        )
+    });
     form::sections(key, out)
 }
 
@@ -194,7 +172,7 @@ pub fn choice<S: UiState, T: Copy + PartialEq + 'static>(
     let menu = key.clone();
     let control = ui::segmented(&key, label, choices.iter().map(|(_, l)| *l))
         .selected(values.iter().position(|v| *v == now))
-        .fold(size, open, move |s: &mut S, o| {
+        .fold(folds_at(cx, size, choices), open, move |s: &mut S, o| {
             s.set_open_overflow(o.then(|| menu.clone()))
         })
         .on_select(move |s: &mut S, a, i| {
@@ -211,6 +189,23 @@ pub fn choice<S: UiState, T: Copy + PartialEq + 'static>(
         help,
         control,
     )
+}
+
+/// What the segments of a narrow page have room for.
+const NARROW_SEGMENTS_W: f32 = 320.0;
+
+/// The size a choice folds by: `size`, unless its segments fit a narrow page too.
+fn folds_at<T>(cx: &Cx, size: Size, choices: &[(T, &str)]) -> Size {
+    let text = Tokens::of(cx.theme()).text.label.size;
+    let w: f32 = choices
+        .iter()
+        .map(|(_, l)| ui::text_w(text, l) + 4.0 * ui::space::SM)
+        .sum();
+    if w <= NARROW_SEGMENTS_W {
+        Size::Regular
+    } else {
+        size
+    }
 }
 
 /// A switch as a row, keyed `settings-<base>` (its row `settings-row-<base>`).
@@ -275,7 +270,8 @@ impl Stepper<'_> {
                 text::figure(t, self.shown)
                     .key(format!("settings-{b}-value"))
                     .color(t.colors.text_strong)
-                    .w(space::XXL * 2.0 + space::LG),
+                    .w(space::XXL * 2.0 + space::LG)
+                    .text_align(weft::TextAlign::Center),
                 ui::icon_button(
                     cx,
                     &format!("settings-{b}-up"),
@@ -291,19 +287,14 @@ impl Stepper<'_> {
 }
 
 /// A section's action bar, pinned under its rows: a status at the start, the actions at the
-/// end, inset like the head. Keyed `settings-actions`.
+/// end. Keyed `settings-actions`.
 pub fn footer<S: 'static>(cx: &Cx, status: El<S>, actions: Vec<El<S>>) -> El<S> {
-    let tk = Tokens::of(cx.theme());
-    weft::row()
-        .key("settings-actions")
-        .w_full()
-        .shrink(0.0)
-        .pad(tk.inset)
-        .gap(tk.gap)
-        .align(weft::Align::Center)
-        .child(status.min_w(0.0).shrink(1.0))
-        .child(weft::el().grow(1.0))
-        .children(actions)
+    ui::action_bar(
+        cx,
+        "settings-actions",
+        [status.min_w(0.0).shrink(1.0)],
+        actions,
+    )
 }
 
 pub fn status_text<S: 'static>(cx: &Cx, key: &str, words: String) -> El<S> {

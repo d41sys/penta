@@ -37,6 +37,8 @@ pub enum Surface {
     Raised,
     /// The window behind the islands.
     Page,
+    /// The list column of a master and detail.
+    Rail,
 }
 
 impl Surface {
@@ -52,6 +54,7 @@ impl Surface {
             Surface::Well => over(color::well(t), canvas),
             Surface::Raised => t.colors.raised,
             Surface::Page => t.colors.page,
+            Surface::Rail => color::rail(t),
         }
     }
 }
@@ -439,12 +442,14 @@ mod tests {
     fn a_list_fades_at_the_bottom_on_overflow_and_not_at_its_end() {
         // Short: nothing to fade.
         let mut rt = Runtime::new(Rows(3, None), view, (200.0, 300.0), 1.0, false);
+        crate::testing::english(&mut rt);
         settle(&mut rt);
         assert!(rt.rect_of("list-fade-top").is_none());
         assert!(rt.rect_of("list-fade-bottom").is_none());
 
         // Long, at the top: the bottom fades, over the view's last 22 px.
         let mut rt = Runtime::new(Rows(20, None), view, (200.0, 300.0), 1.0, false);
+        crate::testing::english(&mut rt);
         settle(&mut rt);
         assert!(rt.rect_of("list-fade-top").is_none());
         let list = rt.rect_of("list").expect("the list is laid out");
@@ -472,6 +477,7 @@ mod tests {
     #[test]
     fn scrolling_between_the_same_edges_runs_no_view_and_the_fades_stay_on_the_edges() {
         let mut rt = Runtime::new(Rows(20, None), view, (200.0, 300.0), 1.0, false);
+        crate::testing::english(&mut rt);
         settle(&mut rt);
         rt.scroll_by("list", 0.0, 40.0);
         settle(&mut rt);

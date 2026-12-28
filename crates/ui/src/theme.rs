@@ -99,13 +99,12 @@ pub struct Look {
 }
 
 impl Default for Look {
-    /// The look of the reference screenshots: amber accent, default density, round corners,
-    /// 13 px.
+    /// Penta's look: amber accent, default density, square corners, 13 px.
     fn default() -> Look {
         Look {
             accent: Accent::Amber,
             density: Density::Default,
-            corners: CornerStyle::Round,
+            corners: CornerStyle::Sharp,
             font_size: BASE_FONT_SIZE,
             parts: Parts::Lines,
         }
@@ -125,6 +124,20 @@ pub fn penta(scheme: Scheme, look: Look) -> Theme {
         .with_text_scale(look.font_size / BASE_FONT_SIZE);
     let sem = Sem::of(scheme);
     let c = &mut theme.colors;
+    // One cool temperature in the light theme: the kit's warm paper against Penta's grey
+    // surfaces read as two themes.
+    if scheme == Scheme::Light {
+        c.page = Color::hex(0xF4F6F9);
+        c.raised = Color::hex(0xFFFFFF);
+        c.overlay = Color::hex(0xFFFFFF);
+        c.line = Color::hex(0xDFE3EA);
+        c.line_strong = Color::hex(0xC9CFD9);
+    }
+    // A secondary button is a fill of this: it has to show on the island, a dialog and a part.
+    c.sunken = Color::hex(match scheme {
+        Scheme::Dark => 0x262B38,
+        Scheme::Light => 0xE6E9EF,
+    });
     c.success = sem.ok;
     c.warning = sem.warn;
     c.danger = sem.err;
@@ -152,6 +165,10 @@ pub fn penta(scheme: Scheme, look: Look) -> Theme {
     ty.weight.semibold = tokens::SEMIBOLD;
     ty.weight.bold = tokens::SEMIBOLD;
     theme.spacing = tokens::spacing(look.density);
+    if scheme == Scheme::Light {
+        theme.code.surface = Color::hex(0xF4F6F9);
+        theme.code.strip = Color::hex(0xE9ECF1);
+    }
     look.parts.mark(&mut theme);
     theme
 }

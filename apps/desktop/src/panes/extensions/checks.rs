@@ -2,158 +2,98 @@
 
 use super::*;
 
-pub(super) fn view_yaml_templates(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
+pub(super) fn view_yaml_templates(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let st = &app.extensions;
-    let ink = grid::Ink::of(t);
 
-    let split_at = split(
-        app,
+    let state = st.splits.get("extensions-tpl-split");
+    let split_at = ui::master_detail(
         "extensions-tpl-split",
-        (width, app.below_toolbar(cx, Pane::Extensions)),
-    )
-    .master(size);
-    let list_w = split_at.layout().first.0;
-    let cols = [
-        grid::Col::fill("Check", 120.0),
-        grid::Col::text("Mode", 72.0).drops(2),
-        grid::Col::text("Severity", 76.0).drops(1),
-        grid::Col::text("", tk.control_h + 2.0 * tk.gap),
-    ];
-    let table = grid::Table::new(&ink, &cols).fit(list_w);
-    let rows: Vec<El<App>> = st
+        cx.text("extensions.check.resize"),
+        &state,
+        app.body_box(cx, Pane::Extensions),
+    );
+    let rows = st
         .templates
         .iter()
         .map(|tpl| {
-            let chosen = st.selected_template_id.as_deref() == Some(tpl.id.as_str());
             let is_active = parse_yaml_template(&tpl.yaml_text)
                 .ok()
                 .is_some_and(|p| p.active.is_some());
             let (tpl_click, tpl_del) = (tpl.clone(), tpl.id.clone());
-            table
-                .row(
-                    chosen,
-                    [
-                        Some(grid::words(&ink, tpl.name.as_str(), ink.strong)),
-                        Some(grid::words(
-                            &ink,
-                            if is_active { "Active" } else { "Passive" },
-                            ink.body,
-                        )),
-                        Some(grid::words(
-                            &ink,
-                            ui::text::capitalize(&tpl.severity),
-                            ui::tool::tone_ink(t, ui::tool::severity_tone(&tpl.severity)),
-                        )),
-                        Some(
-                            ui::icon_button(
-                                cx,
-                                &format!("extensions-tpl-del-{}", tpl.id),
-                                &format!("Delete {}", tpl.name),
-                                Builtin::Trash,
-                            )
-                            .on_press(move |app, _| {
-                                delete_yaml_template_action(app, tpl_del.clone())
-                            })
-                            .build(cx)
-                            .tooltip("Delete"),
-                        ),
-                    ],
-                )
-                .key(format!("extensions-tpl-row-{}", tpl.id))
-                .label(tpl.name.clone())
-                .cursor(Cursor::Pointer)
-                .on_press(move |app: &mut App| app.extensions.select_template(&tpl_click))
+            let delete = ui::icon_button(
+                cx,
+                &format!("extensions-tpl-del-{}", tpl.id),
+                &cx.format("extensions.check.delete_named", &[("name", &tpl.name)]),
+                Builtin::Trash,
+            )
+            .on_press(move |app, _| delete_yaml_template_action(app, tpl_del.clone()))
+            .build(cx)
+            .tooltip(cx.text("ui.delete"));
+            ui::rail_row(format!("extensions-tpl-row-{}", tpl.id), tpl.name.clone())
+                .detail(cx.format(
+                    if is_active {
+                        "extensions.check.row_active"
+                    } else {
+                        "extensions.check.row_passive"
+                    },
+                    &[("severity", &severity_words(&tpl.severity))],
+                ))
+                .trail(delete)
+                .selected(st.selected_template_id.as_deref() == Some(tpl.id.as_str()))
+                .on_press(move |app: &mut App, _| app.extensions.select_template(&tpl_click))
         })
-        .collect();
+        .collect::<Vec<_>>();
     let list: El<App> = if st.templates.is_empty() {
-        ui::empty_state(
+        note_line(
             cx,
             "extensions-tpl-empty",
-            "No saved checks",
-            Some("Save the one in the editor to keep it."),
-            None,
+            cx.text("extensions.check.empty"),
+            t.colors.text_muted,
         )
     } else {
-        table.body(
+        ui::rail_list(
             cx,
             "extensions-tpl-list",
-            "extensions-tpl-left",
+            cx.text("extensions.check.saved_list"),
             rows,
-            Some(ui::count_label(st.templates.len(), "check", "checks")),
         )
     };
-    let master = ui::part("extensions-tpl-master")
-        .bar(table.strip(t, "extensions-tpl-master-strip"))
-        .body([list])
-        .build(t);
+    let master = col()
+        .w_full()
+        .h_full()
+        .child(ui::rail_head(
+            cx,
+            "extensions-tpl-head",
+            cx.text("extensions.tab.checks"),
+            [],
+        ))
+        .child(list);
 
-    let detail_w = split_at.layout().second.0;
-    let (passive_l, active_l) = ("Passive sample", "Active sample");
-    let on_l = "Enabled";
-    let bar = ui::toolbar("extensions-tpl-actions", detail_w)
-        .start(
-            Item::new(
-                ui::button(cx, "extensions-tpl-sample-passive", passive_l, Kind::Quiet)
-                    .on_press(|app, _| new_check(app))
-                    .build(cx),
-                ui::control_w(cx.theme(), passive_l, false),
-            )
-            .fold(
-                2,
-                MenuOption::new(passive_l).on_press(|app: &mut App, _| new_check(app)),
-            ),
-        )
-        .start(
-            Item::new(
-                ui::button(cx, "extensions-tpl-sample-active", active_l, Kind::Quiet)
-                    .on_press(|app: &mut App, _| {
-                        app.extensions.selected_template_id = None;
-                        app.extensions.yaml_enabled = true;
-                        app.extensions
-                            .set_yaml_draft(sample_active_template_yaml().to_string());
-                    })
-                    .build(cx),
-                ui::control_w(cx.theme(), active_l, false),
-            )
-            .fold(
-                1,
-                MenuOption::new(active_l).on_press(|app: &mut App, _| {
-                    app.extensions.selected_template_id = None;
-                    app.extensions.yaml_enabled = true;
-                    app.extensions
-                        .set_yaml_draft(sample_active_template_yaml().to_string());
-                }),
-            ),
-        )
-        .end(Item::new(
-            ui::switch("extensions-tpl-enabled", on_l)
+    let enabled = row()
+        .key("extensions-tpl-state")
+        .w_full()
+        .shrink(0.0)
+        .pad_xy(tk.inset, tk.block)
+        .child(
+            ui::switch("extensions-tpl-enabled", cx.text("ui.enabled"))
                 .on(st.yaml_enabled)
                 .on_change(|app: &mut App, _, v| app.extensions.yaml_enabled = v)
                 .build(cx),
-            ui::text_w(tk.text.body.size, on_l) + 2.0 * tk.control_h,
-        ))
-        .build(app, cx);
+        );
 
     let validation = match &st.yaml_validation {
         Ok(parsed) => note_line(
             cx,
             "extensions-yaml-valid",
-            format!(
-                "Valid. {} check {}, severity {}; {}.",
+            cx.format(
                 if parsed.active.is_some() {
-                    "Active"
+                    "extensions.check.valid_active"
                 } else {
-                    "Passive"
+                    "extensions.check.valid_passive"
                 },
-                parsed.id,
-                parsed.severity,
-                if parsed.active.is_some() {
-                    "it runs in scans and the bench"
-                } else {
-                    "it runs over History without sending anything"
-                }
+                &[("id", &parsed.id), ("severity", &parsed.severity)],
             ),
             t.colors.text_muted,
         ),
@@ -165,7 +105,7 @@ pub(super) fn view_yaml_templates(app: &App, cx: &Cx, width: f32, size: Size) ->
         "extensions-yaml-ed",
         CodeEditor::new(
             "extensions-yaml-source",
-            "YAML check",
+            cx.text("extensions.check.yaml_editor"),
             st.yaml_draft.as_str(),
         )
         .language("yaml")
@@ -173,9 +113,9 @@ pub(super) fn view_yaml_templates(app: &App, cx: &Cx, width: f32, size: Size) ->
     );
 
     let detail = ui::part("extensions-tpl-editor")
-        .title("Check")
+        .title(cx.text("extensions.runs.check"))
         .body([
-            bar,
+            enabled,
             validation,
             col().w_full().grow(1.0).h(0.0).child(editor),
         ])

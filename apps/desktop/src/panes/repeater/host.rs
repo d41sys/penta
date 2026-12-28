@@ -157,13 +157,12 @@ impl Host {
         let bus = self.bus.clone();
         let scope = Arc::clone(&self.scope);
         let vault = self.vault.for_operator();
+        // Worded here, on the UI thread.
+        let hooks_refusal = crate::i18n::text("repeater.group.hooks_refused");
         crate::host::stoppable(policy::stop::WorkKind::Replay, async move {
             let hooks = store.list_luau_hooks().map_err(|e| e.to_string())?;
             if hooks.iter().any(|h| h.enabled && h.phase == "request") {
-                return Err(
-                    "a group send does not run Luau request hooks yet; turn them off first"
-                        .to_string(),
-                );
+                return Err(hooks_refusal);
             }
             let policy = scope.lock().await.for_operator();
             let requests: Vec<GroupRequest> = requests
@@ -333,15 +332,13 @@ impl Host {
         let blobs = self.blobs.clone();
         let bus = self.bus.clone();
         let scope = Arc::clone(&self.scope);
+        let not_found = crate::i18n::format("repeater.macro.not_found", &[("id", &id)]);
         async move {
             let macros = {
                 let store = store.clone();
                 blocking(move || store.list_auth_macros().map_err(|e| e.to_string())).await?
             };
-            let m = macros
-                .into_iter()
-                .find(|x| x.id == id)
-                .ok_or_else(|| format!("auth macro '{id}' not found"))?;
+            let m = macros.into_iter().find(|x| x.id == id).ok_or(not_found)?;
             let policy = scope.lock().await.clone();
             execute_auth_macro(&m, &policy, &store, Some(&blobs), Some(&bus)).await
         }

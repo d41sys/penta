@@ -143,7 +143,10 @@ pub(super) fn flush_pending(app: &mut App) {
         // A write already on its way has an older number: it is dropped if it lands after this.
         match host.runtime().block_on(write) {
             Ok(_) => stored(&mut app.organizer, id, text),
-            Err(e) => app.toast(Tone::Danger, format!("Note not saved: {e}")),
+            Err(e) => {
+                let words = app.format("organizer.toast.note_failed", &[("error", &e)]);
+                app.toast(Tone::Danger, words);
+            }
         }
     }
 }
@@ -171,7 +174,8 @@ pub(super) fn pump(app: &mut App) {
                 if o.detail.as_ref().is_some_and(|d| d.item.id == id) {
                     o.notes.failed = true;
                 }
-                app.toast(Tone::Danger, format!("Note not saved: {e}"));
+                let words = app.format("organizer.toast.note_failed", &[("error", &e)]);
+                app.toast(Tone::Danger, words);
             }
         }
         pump(app);
@@ -191,11 +195,11 @@ fn stored(o: &mut State, id: i64, text: String) {
 
 /// The button that shows and hides the note area. A dot after the name says the item has a note.
 pub(super) fn toggle(app: &App, cx: &Cx, item: &OrganizerItem) -> El<App> {
-    let label = if item.notes.is_empty() {
-        "Notes"
+    let label = cx.text(if item.notes.is_empty() {
+        "organizer.notes.title"
     } else {
-        "Notes •"
-    };
+        "organizer.notes.dotted"
+    });
     ui::chip_toggle(
         cx,
         "organizer-notes-toggle",
@@ -212,18 +216,25 @@ pub(super) fn area(app: &App, cx: &Cx, item: &OrganizerItem) -> El<App> {
     let tk = Tokens::of(t);
     let n = &app.organizer.notes;
     let (words, tone) = if n.draft == item.notes {
-        (if n.draft.is_empty() { "" } else { "Saved" }, Tone::Neutral)
+        (
+            if n.draft.is_empty() {
+                ""
+            } else {
+                cx.text("ui.saved")
+            },
+            Tone::Neutral,
+        )
     } else if n.failed {
-        ("Not saved", Tone::Danger)
+        (cx.text("organizer.notes.not_saved"), Tone::Danger)
     } else {
-        ("Saving…", Tone::Neutral)
+        (cx.text("organizer.notes.saving"), Tone::Neutral)
     };
     let head = row()
         .key("organizer-notes-head")
         .w_full()
         .align(Align::Center)
         .gap(tk.gap)
-        .child(ui::text::label(t, "Notes"))
+        .child(ui::text::label(t, cx.text("organizer.notes.title")))
         .child(el().grow(1.0))
         .child(
             ui::text::label(t, words)
@@ -239,11 +250,15 @@ pub(super) fn area(app: &App, cx: &Cx, item: &OrganizerItem) -> El<App> {
         .pad_xy(tk.inset, tk.block)
         .child(head)
         .child(
-            ui::text_area("organizer-notes-input", "Item notes", n.draft.clone())
-                .placeholder("Notes for this item, in Markdown. They save as you type.")
-                .height(AREA_H)
-                .on_change(|app: &mut App, _, v| edit(app, v))
-                .build(cx),
+            ui::text_area(
+                "organizer-notes-input",
+                cx.text("organizer.notes.area"),
+                n.draft.clone(),
+            )
+            .placeholder(cx.text("organizer.notes.placeholder"))
+            .height(AREA_H)
+            .on_change(|app: &mut App, _, v| edit(app, v))
+            .build(cx),
         )
 }
 

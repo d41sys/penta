@@ -14,6 +14,16 @@ pub const MAX_TARGETS: usize = 200;
 
 const INDEX_KEY: &str = "blue_crypto.tls.targets.v1";
 
+/// The words for a list that cannot be read, as templates: the reads run off the UI thread,
+/// so they are looked up before.
+#[derive(Clone)]
+pub struct Words {
+    /// Takes `{target}` and `{error}`.
+    pub history: String,
+    /// Takes `{error}`.
+    pub targets: String,
+}
+
 /// Serialises read-modify-write of the lists: two assessments finishing together must both
 /// land.
 static WRITE_LOCK: Mutex<()> = Mutex::new(());
@@ -23,29 +33,37 @@ fn key(target: &str) -> String {
 }
 
 /// The assessments of `target`, newest first.
-pub fn history(store: &WorkspaceStore, target: &str) -> Result<Vec<TlsAssessment>, String> {
+pub fn history(
+    store: &WorkspaceStore,
+    target: &str,
+    words: &Words,
+) -> Result<Vec<TlsAssessment>, String> {
     match store.get_kv(&key(target)).map_err(|e| e.to_string())? {
         None => Ok(Vec::new()),
-        Some(json) => serde_json::from_str(&json)
-            .map_err(|e| format!("The saved assessments of {target} are not readable: {e}")),
+        Some(json) => serde_json::from_str(&json).map_err(|e| {
+            words
+                .history
+                .replace("{target}", target)
+                .replace("{error}", &e.to_string())
+        }),
     }
 }
 
 /// Every target assessed, most recent first.
-pub fn targets(store: &WorkspaceStore) -> Result<Vec<String>, String> {
+pub fn targets(store: &WorkspaceStore, words: &Words) -> Result<Vec<String>, String> {
     match store.get_kv(INDEX_KEY).map_err(|e| e.to_string())? {
         None => Ok(Vec::new()),
         Some(json) => serde_json::from_str(&json)
-            .map_err(|e| format!("The saved list of targets is not readable: {e}")),
+            .map_err(|e| words.targets.replace("{error}", &e.to_string())),
     }
 }
 
 /// The newest assessment of each of `targets`, in that order; a target that cannot be read is
 /// left out.
-pub fn latest(store: &WorkspaceStore, targets: &[String]) -> Vec<TlsAssessment> {
+pub fn latest(store: &WorkspaceStore, targets: &[String], words: &Words) -> Vec<TlsAssessment> {
     targets
         .iter()
-        .filter_map(|t| history(store, t).ok()?.into_iter().next())
+        .filter_map(|t| history(store, t, words).ok()?.into_iter().next())
         .collect()
 }
 
@@ -55,13 +73,14 @@ pub fn append(
     store: &WorkspaceStore,
     a: &TlsAssessment,
     now_ms: i64,
+    words: &Words,
 ) -> Result<(Vec<TlsAssessment>, Vec<String>), String> {
     let _guard = WRITE_LOCK.lock().map_err(|e| e.to_string())?;
     let target = a.target();
-    let mut saved = history(store, &target)?;
+    let mut saved = history(store, &target, words)?;
     saved.insert(0, a.clone());
     saved.truncate(MAX_HISTORY);
-    let mut list = targets(store)?;
+    let mut list = targets(store, words)?;
     list.retain(|t| *t != target);
     list.insert(0, target.clone());
     let dropped: Vec<String> = list.split_off(list.len().min(MAX_TARGETS));

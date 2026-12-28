@@ -3,7 +3,7 @@
 
 use proxy::TlsRefusal;
 use ui::{Kind, Tokens, space, text as role};
-use weft::{Align, Builtin, Cx, El, Role, col, row};
+use weft::{Align, Cx, El, Role, col, row};
 
 use crate::App;
 use crate::panes::settings::{self, Section};
@@ -87,19 +87,11 @@ fn notice(app: &App, cx: &Cx, refusal: &TlsRefusal) -> El<App> {
                 .pad_xy(tk.inset, space::SM)
                 .gap(tk.gap)
                 .align(Align::Center)
-                .fill(t.colors.warning.with_alpha(0.1))
-                .radius(0.0)
-                .child(
-                    weft::icon(Builtin::Warning)
-                        .size(tk.icon)
-                        .color(t.colors.warning)
-                        .el(),
-                )
                 .child(
                     col()
                         .grow(1.0)
                         .min_w(0.0)
-                        .child(role::body_strong(t, title))
+                        .child(role::body_strong(t, title).color(t.colors.danger))
                         .child(role::caption(t, words)),
                 )
                 .child(trust)

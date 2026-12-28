@@ -4,11 +4,11 @@
 //! filled and every one outlined.
 
 use domain::TrafficTool;
-use weft::{Align, Cx, El, col};
+use weft::{Cx, El, col};
 
 use super::actions::{self as a, set_filter};
 use super::filter::{
-    FILTER_TOOLS, HistoryFilter, MIME_CLASSES, STATIC_EXTENSIONS, WRITE_METHODS, mime_label,
+    FILTER_TOOLS, HistoryFilter, MIME_CLASSES, STATIC_EXTENSIONS, WRITE_METHODS, mime_text,
     toggle_in, tool_name,
 };
 use super::toolbar::{FILTER_W, control_w, httpql_block, preset_row, set_panel};
@@ -64,7 +64,7 @@ pub fn build(app: &App, cx: &Cx, log: Log) -> El<App> {
                     cx,
                     log,
                     &log.key("f-scope"),
-                    "In scope only",
+                    cx.text("history.filter.in_scope"),
                     f.in_scope_only,
                     |f| f.in_scope_only = !f.in_scope_only,
                 ),
@@ -75,7 +75,7 @@ pub fn build(app: &App, cx: &Cx, log: Log) -> El<App> {
                     cx,
                     log,
                     &log.key("f-response"),
-                    "Hide items without response",
+                    cx.text("history.filter.with_response"),
                     f.hide_without_response,
                     |f| f.hide_without_response = !f.hide_without_response,
                 ),
@@ -86,7 +86,7 @@ pub fn build(app: &App, cx: &Cx, log: Log) -> El<App> {
                     cx,
                     log,
                     &log.key("f-404"),
-                    "Hide 404s",
+                    cx.text("history.filter.no_404"),
                     f.hide_not_found,
                     |f| f.hide_not_found = !f.hide_not_found,
                 ),
@@ -97,7 +97,7 @@ pub fn build(app: &App, cx: &Cx, log: Log) -> El<App> {
                     cx,
                     log,
                     &log.key("f-params"),
-                    "Only with parameters",
+                    cx.text("history.filter.params"),
                     f.only_with_params,
                     |f| f.only_with_params = !f.only_with_params,
                 ),
@@ -108,7 +108,7 @@ pub fn build(app: &App, cx: &Cx, log: Log) -> El<App> {
                     cx,
                     log,
                     &log.key("f-note"),
-                    "Only with notes",
+                    cx.text("history.filter.notes"),
                     f.has_note,
                     |f| f.has_note = !f.has_note,
                 ),
@@ -141,7 +141,10 @@ pub fn build(app: &App, cx: &Cx, log: Log) -> El<App> {
     );
 
     let write_only = f.write_only();
-    let write_label = format!("Only {}", WRITE_METHODS.join(", "));
+    let write_label = cx.format(
+        "history.filter.only_methods",
+        &[("methods", &WRITE_METHODS.join(", "))],
+    );
     let method = checks(
         cx,
         form,
@@ -171,7 +174,7 @@ pub fn build(app: &App, cx: &Cx, log: Log) -> El<App> {
         MIME_CLASSES
             .into_iter()
             .map(|m| {
-                let label = mime_label(m);
+                let label = mime_text(cx, m);
                 (
                     chip(
                         cx,
@@ -179,7 +182,7 @@ pub fn build(app: &App, cx: &Cx, log: Log) -> El<App> {
                         log.key(&format!("f-mime-{}", m.as_db_str())),
                         label,
                         None,
-                        f.mime_shown(m),
+                        f.mime_picked(m),
                         move |f| f.toggle_mime(m),
                     ),
                     chip_w(cx, label, false),
@@ -187,18 +190,6 @@ pub fn build(app: &App, cx: &Cx, log: Log) -> El<App> {
             })
             .collect(),
     );
-    let mime = col()
-        .w_full()
-        .gap(tk.gap)
-        .align(Align::Start)
-        .child(mime)
-        .child(
-            ui::button(cx, &log.key("f-hide-all"), "Hide all", Kind::Ghost)
-                .disabled(f.hide_all_mime)
-                .on_press(move |s: &mut App, _| set_filter(s, log, HistoryFilter::hide_all))
-                .build(cx),
-        );
-
     let tools = chips(
         cx,
         form,
@@ -228,18 +219,18 @@ pub fn build(app: &App, cx: &Cx, log: Log) -> El<App> {
         theme::HIGHLIGHTS
             .into_iter()
             .map(|name| {
-                let label = ui::text::capitalize(name);
+                let label = cx.text(crate::panes::message::highlight_key(name));
                 (
                     chip(
                         cx,
                         log,
                         log.key(&format!("f-color-{name}")),
-                        &label,
+                        label,
                         theme::highlight_color(t, name),
                         f.colors.iter().any(|c| c == name),
                         move |f| toggle_in(&mut f.colors, name.to_string()),
                     ),
-                    chip_w(cx, &label, true),
+                    chip_w(cx, label, true),
                 )
             })
             .collect(),
@@ -248,6 +239,7 @@ pub fn build(app: &App, cx: &Cx, log: Log) -> El<App> {
     let hide_static = f.hides_static();
     let field = |key: &str,
                  label: &str,
+                 spoken: &str,
                  placeholder: &str,
                  value: &str,
                  set: fn(&mut HistoryFilter, String)| {
@@ -255,7 +247,7 @@ pub fn build(app: &App, cx: &Cx, log: Log) -> El<App> {
             cx,
             &format!("{key}-field"),
             label,
-            ui::field(cx, key, &format!("{label} extensions"), value)
+            ui::field(cx, key, spoken, value)
                 .placeholder(placeholder)
                 .on_change(move |s: &mut App, _, v| set_filter(s, log, |f| set(f, v)))
                 .build(cx)
@@ -269,19 +261,21 @@ pub fn build(app: &App, cx: &Cx, log: Log) -> El<App> {
         .child(grid(
             cx,
             form.w,
-            control_w(t, "Show only", false) + 2.0 * tk.inset,
+            control_w(t, cx.text("history.filter.show_only"), false) + 2.0 * tk.inset,
             tk.gap,
             vec![
                 field(
                     &log.key("f-show"),
-                    "Show only",
+                    cx.text("history.filter.show_only"),
+                    cx.text("history.filter.show_only_name"),
                     "html, php",
                     &f.show_extensions,
                     |f, v| f.show_extensions = v,
                 ),
                 field(
                     &log.key("f-hide"),
-                    "Hide",
+                    cx.text("history.filter.hide"),
+                    cx.text("history.filter.hide_name"),
                     "png, css",
                     &f.hide_extensions,
                     |f, v| f.hide_extensions = v,
@@ -292,7 +286,7 @@ pub fn build(app: &App, cx: &Cx, log: Log) -> El<App> {
             cx,
             log,
             &log.key("f-static"),
-            "Hide static files",
+            cx.text("history.filter.static"),
             hide_static,
             move |f| {
                 f.hide_extensions = if hide_static {
@@ -308,12 +302,18 @@ pub fn build(app: &App, cx: &Cx, log: Log) -> El<App> {
         ("f-regex", "Regex", f.search_regex, |f| {
             f.search_regex = !f.search_regex
         }),
-        ("f-case", "Case-sensitive", f.search_case_sensitive, |f| {
-            f.search_case_sensitive = !f.search_case_sensitive
-        }),
-        ("f-negate", "Negative match", f.search_negate, |f| {
-            f.search_negate = !f.search_negate
-        }),
+        (
+            "f-case",
+            cx.text("history.filter.case"),
+            f.search_case_sensitive,
+            |f| f.search_case_sensitive = !f.search_case_sensitive,
+        ),
+        (
+            "f-negate",
+            cx.text("history.filter.negate"),
+            f.search_negate,
+            |f| f.search_negate = !f.search_negate,
+        ),
     ];
     let search = checks(
         cx,
@@ -332,9 +332,8 @@ pub fn build(app: &App, cx: &Cx, log: Log) -> El<App> {
 
     let active = f.describe().len() + usize::from(!h.httpql_draft.is_empty());
     let count = match active {
-        0 => "No filters active".to_string(),
-        1 => "1 filter active".to_string(),
-        n => format!("{n} filters active"),
+        0 => cx.text("history.filter.none_active").to_string(),
+        n => cx.plural("history.filter.active", n as f64, &[("count", &n)]),
     };
     let changed = h.filter_opened.as_ref().is_some_and(|o| o != f);
     let group = |rows: Vec<El<App>>| col().w_full().gap(tk.block).children(rows);
@@ -342,65 +341,116 @@ pub fn build(app: &App, cx: &Cx, log: Log) -> El<App> {
     // Filters apply as they are set, so the footer group's one primary is Done (the panel puts
     // it last). Clear all and Revert are plain: neither is the main action, and Clear all
     // never becomes the primary.
-    ui::popover_panel(&log.key("filter-panel"), &log.key("chip-filter"), "Filter")
-        .width(panel_w)
-        .child(
-            col()
-                .w_full()
-                .gap(space::XL)
-                .child(group(vec![line(
+    ui::popover_panel(
+        &log.key("filter-panel"),
+        &log.key("chip-filter"),
+        cx.text("ui.filter"),
+    )
+    .width(panel_w)
+    .child(
+        col()
+            .w_full()
+            .gap(space::XL)
+            .child(group(vec![line(
+                cx,
+                form,
+                &log.key("f-row-show"),
+                cx.text("history.filter.show"),
+                show,
+            )]))
+            .child(group(vec![
+                line(
                     cx,
                     form,
-                    &log.key("f-row-show"),
-                    "Show",
-                    show,
-                )]))
-                .child(group(vec![
-                    line(cx, form, &log.key("f-row-status"), "Status", status),
-                    line(cx, form, &log.key("f-row-method"), "Method", method),
-                    line(cx, form, &log.key("f-row-mime"), "MIME type", mime),
-                    line(cx, form, &log.key("f-row-tool"), "Tool", tools),
-                    line(cx, form, &log.key("f-row-color"), "Highlight", colors),
-                ]))
-                .child(group(vec![
-                    line(cx, form, &log.key("f-row-ext"), "Extensions", extensions),
-                    line(cx, form, &log.key("f-row-search"), "Search", search),
-                ]))
-                .child(group(vec![
-                    line(
-                        cx,
-                        form,
-                        &log.key("f-row-httpql"),
-                        "HTTPQL",
-                        httpql_block(app, cx, log, panel_w),
-                    ),
-                    line(
-                        cx,
-                        form,
-                        &log.key("f-row-saved"),
-                        "Saved filters",
-                        preset_row(app, cx, log),
-                    ),
-                ])),
-        )
-        .foot(
-            ui::text::body(t, count)
-                .key(log.key("f-count"))
-                .color(t.colors.text_muted),
-        )
-        .foot(ui::controls(
-            cx,
-            [
-                ui::button(cx, &log.key("f-show-all"), "Clear all", Kind::Ghost)
-                    .disabled(active == 0)
-                    .on_press(move |s: &mut App, _| a::reset_filter(s, log))
-                    .build(cx),
-                ui::button(cx, &log.key("f-revert"), "Revert", Kind::Ghost)
-                    .disabled(!changed)
-                    .on_press(move |s: &mut App, _| a::revert_filter(s, log))
-                    .build(cx),
-            ],
-        ))
-        .on_close(move |s: &mut App, _| set_panel(s, log, Panel::None, false))
-        .build(cx)
+                    &log.key("f-row-status"),
+                    cx.text("ui.status"),
+                    status,
+                ),
+                line(
+                    cx,
+                    form,
+                    &log.key("f-row-method"),
+                    cx.text("ui.method"),
+                    method,
+                ),
+                line(
+                    cx,
+                    form,
+                    &log.key("f-row-mime"),
+                    cx.text("history.filter.mime"),
+                    mime,
+                ),
+                line(
+                    cx,
+                    form,
+                    &log.key("f-row-tool"),
+                    cx.text("history.filter.tool"),
+                    tools,
+                ),
+                line(
+                    cx,
+                    form,
+                    &log.key("f-row-color"),
+                    cx.text("history.filter.highlight"),
+                    colors,
+                ),
+            ]))
+            .child(group(vec![
+                line(
+                    cx,
+                    form,
+                    &log.key("f-row-ext"),
+                    cx.text("history.filter.extensions"),
+                    extensions,
+                ),
+                line(
+                    cx,
+                    form,
+                    &log.key("f-row-search"),
+                    cx.text("ui.search"),
+                    search,
+                ),
+            ]))
+            .child(group(vec![
+                line(
+                    cx,
+                    form,
+                    &log.key("f-row-httpql"),
+                    "HTTPQL",
+                    httpql_block(app, cx, log, panel_w),
+                ),
+                line(
+                    cx,
+                    form,
+                    &log.key("f-row-saved"),
+                    cx.text("history.filter.saved"),
+                    preset_row(app, cx, log),
+                ),
+            ])),
+    )
+    .foot(
+        ui::text::body(t, count)
+            .key(log.key("f-count"))
+            .color(t.colors.text_muted),
+    )
+    .foot(ui::controls(
+        cx,
+        [
+            ui::button(
+                cx,
+                &log.key("f-show-all"),
+                cx.text("history.filter.clear_all"),
+                Kind::Ghost,
+            )
+            .disabled(active == 0)
+            .on_press(move |s: &mut App, _| a::reset_filter(s, log))
+            .build(cx),
+            ui::button(cx, &log.key("f-revert"), cx.text("ui.revert"), Kind::Ghost)
+                .disabled(!changed)
+                .on_press(move |s: &mut App, _| a::revert_filter(s, log))
+                .build(cx),
+        ],
+    ))
+    .on_close(move |s: &mut App, _| set_panel(s, log, Panel::None, false))
+    .build(cx)
 }

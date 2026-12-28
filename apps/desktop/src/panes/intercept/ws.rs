@@ -269,7 +269,7 @@ pub fn switch_mode(app: &mut App, id: u64, next: PayloadViewMode) {
                 draft.value = text;
                 draft.mode = PayloadViewMode::Text;
             } else {
-                app.toast(Tone::Warning, "These bytes are not valid UTF-8 text.");
+                app.toast(Tone::Warning, app.text("intercept.editor.not_utf8"));
             }
         }
     }
@@ -299,7 +299,7 @@ pub fn editor(app: &App, cx: &Cx, frame: &HeldWsFrame) -> El<App> {
             &format!("intercept-ws-code-{id}"),
             CodeEditor::new(
                 format!("intercept-ws-payload-{id}"),
-                "Held frame payload",
+                cx.text("intercept.editor.frame_payload"),
                 draft.value,
             )
             .language("text")
@@ -315,9 +315,10 @@ pub fn editor(app: &App, cx: &Cx, frame: &HeldWsFrame) -> El<App> {
     body
 }
 
-pub fn direction_word(dir: WsDirection) -> &'static str {
+/// The message key of where a held frame is going.
+pub fn direction_key(dir: WsDirection) -> &'static str {
     match dir {
-        WsDirection::ClientToServer => "To server",
-        WsDirection::ServerToClient => "To client",
+        WsDirection::ClientToServer => "intercept.direction.to_server",
+        WsDirection::ServerToClient => "intercept.direction.to_client",
     }
 }

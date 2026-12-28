@@ -428,8 +428,8 @@ mod ui_path {
         assert!(w.rt.rect_of("blue-crypto-tls-target-0").is_some());
 
         // Findings on request.
-        w.press("blue-crypto-tls-bar-more");
-        w.press("blue-crypto-tls-bar-more:menu:0");
+        w.press("blue-crypto-tools-more");
+        w.press("blue-crypto-tools-more:menu:0");
         let stored = WorkspaceStore::open(&WorkspaceLayout::from_root(&w.dir).db_file)
             .unwrap()
             .list_findings()
@@ -452,7 +452,7 @@ mod ui_path {
         }
         let rows = w.rt.state().blue_crypto.inventory.rows().to_vec();
         assert!(rows.iter().any(|r| r.0.name == "TLS 1.3"));
-        let cbom = super::super::inventory::cbom_json(&rows).unwrap();
+        let cbom = super::super::inventory::cbom_json(&rows, "{error}").unwrap();
         let json: serde_json::Value = serde_json::from_str(&cbom).unwrap();
         workflow::crypto_inventory::validate_cbom(&json).unwrap();
         w.press("blue-crypto-inv-save");
@@ -583,7 +583,9 @@ fn an_untested_rule_reads_as_not_proven_and_says_what_to_add() {
     };
     let said = |cases: &str| {
         let cases: Vec<DetectionTestCase> = serde_json::from_str(cases).unwrap();
-        subset_summary(&run_detection_test_suite(&rule, &cases).unwrap())
+        let report = run_detection_test_suite(&rule, &cases).unwrap();
+        let words = crate::i18n::catalogs().unwrap().strings_for(&["en"]);
+        subset_summary(&report, &|key, args| words.format(key, args))
     };
     let evil = r#"{"id":"a","expected_match":true,"payload":"evil"}"#;
     let good = r#"{"id":"b","expected_match":false,"payload":"good"}"#;

@@ -72,6 +72,7 @@ portable-pty = "0.9"
 mlua = { version = "0.10", features = ["luau", "vendored", "serialize"] }
 clap = { version = "4", features = ["derive"] }
 regex = "1"
+regex-automata = "0.4"
 # Built-in code review rules: intra-function taint on JS/TS and Python syntax trees (MIT).
 tree-sitter = "0.25"
 tree-sitter-javascript = "0.25"

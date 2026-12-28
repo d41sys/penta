@@ -1,7 +1,13 @@
 //! A pasted curl command (bash or Windows cmd quoting, as browsers' "Copy as cURL" writes it)
 //! made into a Repeater request: a port of React's `lib/curlImport.ts`.
 
+/// What a body read from a file is refused with, as the tests see it.
+#[cfg(test)]
 const FILE_BODY_ERROR: &str = "file bodies are not supported";
+
+fn file_body_error() -> String {
+    crate::i18n::text("repeater.curl.err.file_body")
+}
 
 /// What a curl command asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -169,14 +175,14 @@ fn tokenize_posix(text: &str) -> Result<Vec<String>, String> {
             let end = t[i + 1..]
                 .iter()
                 .position(|&c| c == '\'')
-                .ok_or("unterminated single quote")?;
+                .ok_or_else(|| crate::i18n::text("repeater.curl.err.single_quote"))?;
             current.extend(&t[i + 1..i + 1 + end]);
             i += end + 2;
         } else if ch == '$' && t.get(i + 1) == Some(&'\'') {
             i += 2;
             loop {
                 match t.get(i) {
-                    None => return Err("unterminated $'…' quote".to_string()),
+                    None => return Err(crate::i18n::text("repeater.curl.err.ansi_quote")),
                     Some('\'') => break,
                     Some('\\') => {
                         let (decoded, next) = read_ansi_c_escape(&t, i + 1);
@@ -194,7 +200,7 @@ fn tokenize_posix(text: &str) -> Result<Vec<String>, String> {
             i += if ch == '$' { 2 } else { 1 };
             loop {
                 let Some(&c) = t.get(i) else {
-                    return Err("unterminated double quote".to_string());
+                    return Err(crate::i18n::text("repeater.curl.err.double_quote"));
                 };
                 if c == '"' {
                     break;
@@ -315,7 +321,7 @@ fn tokenize_cmd(text: &str) -> Result<Vec<String>, String> {
         }
     }
     if quoted {
-        return Err("unterminated double quote".to_string());
+        return Err(crate::i18n::text("repeater.curl.err.double_quote"));
     }
     if in_token {
         tokens.push(current);
@@ -342,7 +348,7 @@ fn url_encode_data(value: &str) -> Result<String, String> {
     if let Some(at) = at
         && eq.is_none_or(|eq| at < eq)
     {
-        return Err(FILE_BODY_ERROR.to_string());
+        return Err(file_body_error());
     }
     let Some(eq) = eq else {
         return Ok(curl_escape(value));
@@ -358,7 +364,7 @@ fn url_encode_data(value: &str) -> Result<String, String> {
 
 fn no_file(value: &str) -> Result<&str, String> {
     if value.starts_with('@') {
-        Err(FILE_BODY_ERROR.to_string())
+        Err(file_body_error())
     } else {
         Ok(value)
     }
@@ -450,7 +456,7 @@ fn piped_body(tokens: Vec<String>) -> Result<(Option<String>, Vec<String>), Stri
         return Ok((None, tokens));
     }
     let body = String::from_utf8(printf_bytes(&tokens[2]))
-        .map_err(|_| "the piped body is binary; the cURL import takes text bodies".to_string())?;
+        .map_err(|_| crate::i18n::text("repeater.curl.err.binary_pipe"))?;
     Ok((Some(body), tokens[4..].to_vec()))
 }
 
@@ -479,9 +485,10 @@ impl Parse {
                             self.headers.add(name, header_value);
                         }
                     }
-                    _ => self
-                        .warnings
-                        .push(format!("Ignored malformed header: {value}")),
+                    _ => self.warnings.push(crate::i18n::format(
+                        "repeater.curl.warn.header",
+                        &[("header", &value)],
+                    )),
                 }
             }
             "--data" | "--data-ascii" | "--data-binary" => {
@@ -504,8 +511,9 @@ impl Parse {
                     let v = v.strip_suffix(';').unwrap_or(v);
                     self.cookies.push(v.to_string());
                 } else {
-                    self.warnings.push(format!(
-                        "Ignored cookie file {value}: cookie files are not supported"
+                    self.warnings.push(crate::i18n::format(
+                        "repeater.curl.warn.cookie_file",
+                        &[("file", &value)],
                     ));
                 }
             }
@@ -525,10 +533,11 @@ impl Parse {
                 value.strip_suffix(";auto").unwrap_or(value).to_string(),
             )),
             "--url" => self.urls.push(value.to_string()),
-            "--form" | "--form-string" => self.warnings.push(format!(
-                "Ignored multipart field {value}: --form is not supported"
+            "--form" | "--form-string" => self.warnings.push(crate::i18n::format(
+                "repeater.curl.warn.form",
+                &[("field", &value)],
             )),
-            "--upload-file" => return Err(FILE_BODY_ERROR.to_string()),
+            "--upload-file" => return Err(file_body_error()),
             _ => {}
         }
         Ok(())
@@ -557,7 +566,7 @@ fn cmd_style(text: &str) -> bool {
 pub fn parse_curl(command: &str) -> Result<CurlImport, String> {
     let text = command.trim();
     if text.is_empty() {
-        return Err("paste a curl command".to_string());
+        return Err(crate::i18n::text("repeater.curl.err.empty"));
     }
     let (stdin, tokens) = if cmd_style(text) {
         (None, tokenize_cmd(text)?)
@@ -568,7 +577,7 @@ pub fn parse_curl(command: &str) -> Result<CurlImport, String> {
         t.rfind(['\\', '/']).map_or(t.as_str(), |at| &t[at + 1..])
     });
     if !(program.eq_ignore_ascii_case("curl") || program.eq_ignore_ascii_case("curl.exe")) {
-        return Err("the command must start with curl".to_string());
+        return Err(crate::i18n::text("repeater.curl.err.not_curl"));
     }
 
     let mut p = Parse {
@@ -591,10 +600,9 @@ pub fn parse_curl(command: &str) -> Result<CurlImport, String> {
         }
         let take_value = |i: &mut usize, option: &str| -> Result<String, String> {
             *i += 1;
-            tokens
-                .get(*i)
-                .cloned()
-                .ok_or_else(|| format!("{option} needs a value"))
+            tokens.get(*i).cloned().ok_or_else(|| {
+                crate::i18n::format("repeater.curl.err.needs_value", &[("option", &option)])
+            })
         };
         if token.starts_with("--") {
             match long_option(token) {
@@ -608,7 +616,10 @@ pub fn parse_curl(command: &str) -> Result<CurlImport, String> {
                 Some(Kind::Skip) => {}
                 None if token == "--get" => p.get = true,
                 None if token == "--head" => p.head = true,
-                None => p.warnings.push(format!("Ignored unknown option {token}")),
+                None => p.warnings.push(crate::i18n::format(
+                    "repeater.curl.warn.option",
+                    &[("option", &token)],
+                )),
             }
             i += 1;
             continue;
@@ -632,7 +643,10 @@ pub fn parse_curl(command: &str) -> Result<CurlImport, String> {
                 'G' => p.get = true,
                 'I' => p.head = true,
                 l if SHORT_SKIP.contains(l) => {}
-                l => p.warnings.push(format!("Ignored unknown option -{l}")),
+                l => p.warnings.push(crate::i18n::format(
+                    "repeater.curl.warn.option",
+                    &[("option", &format_args!("-{l}"))],
+                )),
             }
         }
         i += 1;
@@ -640,13 +654,13 @@ pub fn parse_curl(command: &str) -> Result<CurlImport, String> {
 
     let mut urls = std::mem::take(&mut p.urls).into_iter();
     let Some(first) = urls.next() else {
-        return Err("no URL found in the curl command".to_string());
+        return Err(crate::i18n::text("repeater.curl.err.no_url"));
     };
     let extra: Vec<String> = urls.collect();
     if !extra.is_empty() {
-        p.warnings.push(format!(
-            "Imported only the first URL; ignored {}",
-            extra.join(", ")
+        p.warnings.push(crate::i18n::format(
+            "repeater.curl.warn.extra_urls",
+            &[("urls", &extra.join(", "))],
         ));
     }
     let mut url = if has_scheme(&first) {
@@ -656,7 +670,10 @@ pub fn parse_curl(command: &str) -> Result<CurlImport, String> {
     };
     let lower = url.to_ascii_lowercase();
     if !(lower.starts_with("http://") || lower.starts_with("https://")) {
-        return Err(format!("unsupported URL scheme: {first}"));
+        return Err(crate::i18n::format(
+            "repeater.curl.err.scheme",
+            &[("url", &first)],
+        ));
     }
 
     for (name, value) in std::mem::take(&mut p.generated) {

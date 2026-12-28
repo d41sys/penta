@@ -10,13 +10,13 @@ use proxy::{
     SecretChanges, UpstreamKind, UpstreamProxy, UpstreamProxyKind, UpstreamRuleSetting,
 };
 use settings_ui::page::{Group, Row};
-use weft::kit::Tone;
 use weft::{Align, Builtin, Cx, El, FileChoice, OpenOptions, col, row};
+use weft::{Strings, kit::Tone};
 use zeroize::Zeroizing;
 
 use super::add_form::add_form;
 use crate::App;
-use ui::{self, Kind, Size, Tokens, form, space, text};
+use ui::{self, Kind, Size, Tokens, form, space};
 
 const CERT_FILE: &str = "settings-upstream-cert-file";
 const KEY_FILE: &str = "settings-upstream-key-file";
@@ -205,6 +205,7 @@ fn submit_rule(app: &mut App) {
             form.username.trim().to_string()
         },
     };
+    let gone = app.text("settings.upstream.rule_gone");
     let password = Zeroizing::new(form.password.0.clone());
     save(
         app,
@@ -224,7 +225,7 @@ fn submit_rule(app: &mut App) {
                         .upstream_rules
                         .iter()
                         .position(|r| &r.id == id)
-                        .ok_or("that rule is no longer saved")?,
+                        .ok_or(gone)?,
                 ),
                 None => None,
             };
@@ -553,13 +554,7 @@ fn rule_dialog(app: &App, cx: &Cx, f: &RuleForm) -> Vec<El<App>> {
     }
     if let Some(error) = &f.error {
         let t = cx.theme();
-        dialog = dialog.field(
-            text::caption(t, error.as_str())
-                .key("settings-upstream-error")
-                .color(t.colors.danger)
-                .max_lines(4)
-                .w_full(),
-        );
+        dialog = dialog.field(form::error(t, "settings-upstream-error", error).w_full());
     }
     dialog
         .primary(cx.text("settings.upstream.save"), |s: &mut App, _| {
@@ -573,11 +568,16 @@ fn rule_dialog(app: &App, cx: &Cx, f: &RuleForm) -> Vec<El<App>> {
 // ---- Client certificates ----------------------------------------------------------------
 
 /// The bytes of a file the person named, no more than a certificate may be.
-fn read_file(path: &str) -> Result<Zeroizing<Vec<u8>>, String> {
-    let failed = |e: std::io::Error| format!("cannot read {path}: {e}");
+fn read_file(path: &str, words: &Strings) -> Result<Zeroizing<Vec<u8>>, String> {
+    let failed = |e: std::io::Error| {
+        words.format(
+            "settings.upstream.cannot_read",
+            &[("path", &path), ("e", &e)],
+        )
+    };
     let file = std::fs::File::open(path).map_err(failed)?;
     if !file.metadata().map_err(failed)?.is_file() {
-        return Err(format!("{path} is not a file"));
+        return Err(words.format("settings.upstream.not_a_file", &[("path", &path)]));
     }
     let mut bytes = Zeroizing::new(Vec::new());
     // One byte over, so the import refuses a longer file instead of reading part of it.
@@ -587,14 +587,14 @@ fn read_file(path: &str) -> Result<Zeroizing<Vec<u8>>, String> {
     Ok(bytes)
 }
 
-fn import(form: &CertForm) -> Result<ClientIdentity, String> {
-    let cert = read_file(&form.cert_path)?;
+fn import(form: &CertForm, words: &Strings) -> Result<ClientIdentity, String> {
+    let cert = read_file(&form.cert_path, words)?;
     let identity = if form.pkcs12 {
         ClientIdentity::from_pkcs12(&cert, &form.passphrase.0)
     } else if form.key_path.is_empty() {
         ClientIdentity::from_combined_pem(&cert)
     } else {
-        ClientIdentity::from_pem(&cert, &read_file(&form.key_path)?)
+        ClientIdentity::from_pem(&cert, &read_file(&form.key_path, words)?)
     };
     identity.map_err(|e| e.to_string())
 }
@@ -617,10 +617,11 @@ fn submit_cert(app: &mut App) {
         key_path: f.key_path.trim().to_string(),
         passphrase: Secret(f.passphrase.0.clone()),
     };
+    let words = crate::i18n::words();
     save(
         app,
         move |settings| {
-            let identity = import(&form)?;
+            let identity = import(&form, &words)?;
             let id = free_id("cert-", settings.client_certs.iter().map(|c| c.id.as_str()));
             settings.client_certs.push(ClientCertSetting {
                 id: id.clone(),
@@ -691,8 +692,9 @@ fn cert_rows(cx: &Cx, size: Size, saved: &ListenerSettings) -> Vec<Row<App>> {
             )
         })
         .collect();
-    rows.push(Row::inline(
+    rows.push(Row::auto(
         cx,
+        size,
         "settings-row-upstream-cert-add",
         cx.text("settings.upstream.new_certificate"),
         cx.text("settings.upstream.certificate_help"),

@@ -48,13 +48,13 @@ impl FindingsTab {
         FindingsTab::Export,
     ];
 
-    pub const fn label(self) -> &'static str {
+    pub const fn key(self) -> &'static str {
         match self {
-            FindingsTab::Issues => "Issues",
-            FindingsTab::Queue => "Exploitation queue",
-            FindingsTab::PassiveAlerts => "Passive alerts",
-            FindingsTab::Coverage => "Coverage",
-            FindingsTab::Export => "Export",
+            FindingsTab::Issues => "findings.tab.issues",
+            FindingsTab::Queue => "findings.tab.queue",
+            FindingsTab::PassiveAlerts => "findings.tab.passive",
+            FindingsTab::Coverage => "findings.tab.coverage",
+            FindingsTab::Export => "ui.export",
         }
     }
 }
@@ -75,16 +75,6 @@ pub const TRIAGE_STATES: [&str; 5] = [
     "fixed",
     "duplicate",
 ];
-
-pub fn triage_label(state: &str) -> &'static str {
-    match state.trim().to_ascii_lowercase().as_str() {
-        "confirmed" => "Confirmed",
-        "false_positive" => "False positive",
-        "fixed" => "Fixed",
-        "duplicate" => "Duplicate",
-        _ => "New",
-    }
-}
 
 /// Which of [`TRIAGE_STATES`] `state` is: an empty or unknown state is new (`pending`).
 pub fn triage_bucket(state: &str) -> usize {
@@ -127,15 +117,17 @@ impl ExportFormat {
         ExportFormat::Attestation,
     ];
 
-    pub const fn label(self) -> &'static str {
+    /// The name in the format list; a format that is only a proper name has it here, the others
+    /// a catalog key.
+    pub fn title(self, words: &weft::Strings) -> &str {
         match self {
-            ExportFormat::Html => "HTML report",
-            ExportFormat::Pdf => "PDF report",
+            ExportFormat::Html => words.get("findings.export.html"),
+            ExportFormat::Pdf => words.get("findings.export.pdf"),
             ExportFormat::Markdown => "Markdown",
             ExportFormat::Json => "JSON",
             ExportFormat::Csv => "CSV",
             ExportFormat::Sarif => "SARIF",
-            ExportFormat::Attestation => "Attestation report",
+            ExportFormat::Attestation => words.get("findings.export.attestation"),
         }
     }
 
@@ -155,7 +147,7 @@ impl ExportFormat {
             ExportFormat::Html => "html",
             ExportFormat::Markdown | ExportFormat::Attestation => "markdown",
             ExportFormat::Json | ExportFormat::Sarif => "json",
-            ExportFormat::Csv | ExportFormat::Pdf => "text",
+            ExportFormat::Csv | ExportFormat::Pdf => "Text",
         }
     }
 
@@ -485,11 +477,11 @@ pub enum QueueMove {
 }
 
 impl QueueMove {
-    pub const fn label(self) -> &'static str {
+    pub const fn key(self) -> &'static str {
         match self {
-            QueueMove::MarkExploited => "Mark exploited",
-            QueueMove::MarkNotExploitable => "Mark not exploitable",
-            QueueMove::Reopen => "Reopen",
+            QueueMove::MarkExploited => "findings.queue.mark_exploited",
+            QueueMove::MarkNotExploitable => "findings.queue.mark_refuted",
+            QueueMove::Reopen => "findings.queue.reopen",
         }
     }
 
@@ -518,15 +510,6 @@ pub const fn queue_moves(lane: FindingLane) -> &'static [QueueMove] {
     match lane {
         FindingLane::Candidate => &[QueueMove::MarkExploited, QueueMove::MarkNotExploitable],
         FindingLane::Exploited | FindingLane::Refuted => &[QueueMove::Reopen],
-    }
-}
-
-/// The queue's states in words: a lane as the queue and the issue list name it.
-pub const fn lane_label(lane: FindingLane) -> &'static str {
-    match lane {
-        FindingLane::Candidate => "Candidate",
-        FindingLane::Exploited => "Exploited",
-        FindingLane::Refuted => "Not exploitable",
     }
 }
 
@@ -1022,11 +1005,6 @@ fn extract_curl_method(poc: &str) -> Option<String> {
     None
 }
 
-/// A retest verdict in plain words; a word History does not know is shown as it is.
-pub fn verdict_words(verdict: &str) -> &str {
-    RetestVerdict::parse(verdict).map_or(verdict, |known| known.words())
-}
-
 /// The verdict of a retest of a finding with no control request: it can say the server did
 /// not answer, and otherwise nothing.
 pub fn judge_unchecked(
@@ -1264,12 +1242,17 @@ pub fn render_redacted_export(
                 .map_err(|e| format!("list passive alerts: {e}"))?;
             let (name, in_name) = redactor.redact(workspace_name);
             secrets_redacted += in_name;
-            ReportContent::Linked(export_executive_report_html_linked(
-                &name, &masked, &coverage, &passive,
-            ))
+            let ledger = store.ledger(None).map_err(|e| e.to_string())?;
+            ReportContent::Linked(
+                export_executive_report_html_linked(&name, &masked, &coverage, &passive)
+                    .with_untried(&ledger, |text| redactor.redact(text).0),
+            )
         }
         ExportFormat::Markdown => {
-            ReportContent::Linked(export_findings_markdown_linked(&masked).map_text(|text| {
+            let ledger = store.ledger(None).map_err(|e| e.to_string())?;
+            let report =
+                export_findings_markdown_linked(&masked).with_untried(&ledger, str::to_string);
+            ReportContent::Linked(report.map_text(|text| {
                 let (content, found) = redactor.redact(text);
                 secrets_redacted += found;
                 content

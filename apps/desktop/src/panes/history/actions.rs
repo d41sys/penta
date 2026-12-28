@@ -29,9 +29,10 @@ pub fn load_detail(app: &mut App, log: Log, id: i64) {
         match result {
             Ok(d) if current == Some(id) => super::detail::show(app, log, d),
             Ok(_) => {}
-            Err(e) if current == Some(id) => {
-                app.toast(Tone::Danger, format!("Failed to load #{id}: {e}"))
-            }
+            Err(e) if current == Some(id) => app.toast(
+                Tone::Danger,
+                app.format("history.load_failed", &[("id", &id), ("error", &e)]),
+            ),
             Err(_) => {}
         }
         // The same id again is a re-read asked for while this one was in flight (the exchange
@@ -122,7 +123,10 @@ fn patch(app: &mut App, log: Log, ids: Vec<i64>, patch: TrafficAnnotationPatch) 
                 let ids: Vec<String> = what.iter().map(i64::to_string).collect();
                 app.toast(
                     Tone::Danger,
-                    format!("Could not save the annotation on #{}: {e}", ids.join(", #")),
+                    app.format(
+                        "history.annotation_failed",
+                        &[("ids", &ids.join(", #")), ("error", &e)],
+                    ),
                 );
             }
         },
@@ -169,32 +173,34 @@ pub fn menu(app: &App, cx: &Cx, log: Log, id: i64) -> Vec<MenuOption<App>> {
     let bookmarked = row.is_some_and(|r| r.bookmarked);
     let current = row.map(|r| r.color.as_str()).unwrap_or_default();
     let mut annotations = vec![
-        MenuOption::new(if has_tags {
-            "Edit tags…"
+        MenuOption::new(cx.text(if has_tags {
+            "history.menu.edit_tags"
         } else {
-            "Add tags…"
-        })
+            "history.menu.add_tags"
+        }))
         .on_press(move |s: &mut App, a| begin_note(s, a, log, true)),
     ];
     if has_note {
-        annotations
-            .push(MenuOption::new("Clear note").on_press(move |s: &mut App, _| clear_note(s, log)));
+        annotations.push(
+            MenuOption::new(cx.text("history.menu.clear_note"))
+                .on_press(move |s: &mut App, _| clear_note(s, log)),
+        );
     }
     annotations.push(
-        MenuOption::new(if bookmarked {
-            "Remove bookmark"
+        MenuOption::new(cx.text(if bookmarked {
+            "history.menu.remove_bookmark"
         } else {
-            "Bookmark"
-        })
+            "history.menu.bookmark"
+        }))
         .on_press(move |s: &mut App, _| bookmark(s, log, !bookmarked)),
     );
     let kind = MenuKind::default()
         .note(
-            if has_note {
-                "Edit note…"
+            cx.text(if has_note {
+                "history.menu.edit_note"
             } else {
-                "Add note…"
-            },
+                "history.menu.add_note"
+            }),
             move |s: &mut App, a| begin_note(s, a, log, false),
         )
         .highlight(targets(app, log), current)
@@ -204,16 +210,16 @@ pub fn menu(app: &App, cx: &Cx, log: Log, id: i64) -> Vec<MenuOption<App>> {
     let mut extra = Vec::new();
     if row.is_some_and(|r| r.record.status_code > 0) {
         extra.push(
-            MenuOption::new("Copy links in response")
+            MenuOption::new(cx.text("history.menu.copy_links"))
                 .on_press(move |s: &mut App, _| copy_links(s, id)),
         );
     }
     extra.push(
-        MenuOption::new(if many {
-            "Save selected items"
+        MenuOption::new(cx.text(if many {
+            "history.menu.save_selected"
         } else {
-            "Save item"
-        })
+            "history.menu.save"
+        }))
         .on_press(move |s: &mut App, _| {
             let ids = targets(s, log);
             save_items(s, ids);
@@ -221,9 +227,9 @@ pub fn menu(app: &App, cx: &Cx, log: Log, id: i64) -> Vec<MenuOption<App>> {
     );
     let kind = kind.extra(extra).delete(
         &if many {
-            format!("Delete {} items", ids.len())
+            cx.format("history.menu.delete_many", &[("count", &ids.len())])
         } else {
-            "Delete item".to_string()
+            cx.text("history.menu.delete").to_string()
         },
         move |s: &mut App, _| {
             let ids = targets(s, log);
@@ -266,7 +272,7 @@ pub fn copy_links(app: &mut App, id: i64) {
                 if links.is_empty() {
                     app.toast(
                         Tone::Neutral,
-                        format!("The response of #{id} has no links."),
+                        app.format("history.no_links", &[("id", &id)]),
                     );
                     return;
                 }
@@ -274,10 +280,13 @@ pub fn copy_links(app: &mut App, id: i64) {
                 act.copy(links.join("\n"));
                 app.toast(
                     Tone::Neutral,
-                    format!("Copied {}.", ui::count_label(n, "link", "links")),
+                    app.plural("history.links_copied", n as f64, &[("count", &n)]),
                 );
             }
-            Err(e) => app.toast(Tone::Danger, format!("Could not read #{id}: {e}")),
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format("history.read_failed", &[("id", &id), ("error", &e)]),
+            ),
         },
     );
 }
@@ -293,9 +302,12 @@ pub fn save_items(app: &mut App, ids: Vec<i64>) {
         move |app, _, result| match result {
             Ok(path) => app.toast(
                 Tone::Neutral,
-                format!("Saved to {path}, with secrets redacted."),
+                app.format("history.saved_redacted", &[("path", &path)]),
             ),
-            Err(e) => app.toast(Tone::Danger, format!("Could not save: {e}")),
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format("history.save_failed", &[("error", &e)]),
+            ),
         },
     );
 }
@@ -319,12 +331,15 @@ pub fn delete(app: &mut App, log: Log, ids: Vec<i64>) {
     app.spawn(host.delete_traffic(ids), move |app, _, result| {
         match result {
             Ok(gone) => {
-                report_deletion(app, &gone, "exchange", "exchanges");
+                report_deletion(app, &gone, Deleted::Exchanges);
                 if unasked && gone.deleted > 0 {
                     app.toast(Tone::Neutral, app.text("settings.backups.keep_note"));
                 }
             }
-            Err(e) => app.toast(Tone::Danger, format!("Could not delete: {e}")),
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format("history.delete_failed", &[("error", &e)]),
+            ),
         }
         log.of_mut(app).detail = None;
         log.of_mut(app).grid.clear();
@@ -332,19 +347,35 @@ pub fn delete(app: &mut App, log: Log, ids: Vec<i64>) {
     });
 }
 
+/// What the rows of a deletion were.
+#[derive(Clone, Copy)]
+pub(crate) enum Deleted {
+    Exchanges,
+    Frames,
+}
+
+impl Deleted {
+    fn key(self) -> &'static str {
+        match self {
+            Deleted::Exchanges => "history.deleted.exchanges",
+            Deleted::Frames => "history.deleted.frames",
+        }
+    }
+}
+
 /// Toast what a deletion did: how many rows went and which stayed, then (apart, as a danger)
 /// any body that could not be removed. History, Logger, WebSockets and the Site map share it.
-pub(crate) fn report_deletion(app: &mut App, gone: &DeletedTraffic, one: &str, many: &str) {
-    let (tone, text) = deletion_message(gone, one, many);
+pub(crate) fn report_deletion(app: &mut App, gone: &DeletedTraffic, what: Deleted) {
+    let (tone, text) = deletion_message(app, gone, what);
     app.toast(tone, text);
-    if let Some(failure) = blob_failure_message(gone) {
+    if let Some(failure) = blob_failure_message(app, gone) {
         app.toast(Tone::Danger, failure);
     }
 }
 
 /// "Deleted 2 exchanges. 1 kept: evidence for a finding." (a warning when any stayed).
-pub(crate) fn deletion_message(gone: &DeletedTraffic, one: &str, many: &str) -> (Tone, String) {
-    let mut text = format!("Deleted {}.", ui::count_label(gone.deleted, one, many));
+pub(crate) fn deletion_message(app: &App, gone: &DeletedTraffic, what: Deleted) -> (Tone, String) {
+    let mut text = app.plural(what.key(), gone.deleted as f64, &[("count", &gone.deleted)]);
     let tone = match gone.kept_summary() {
         Some(kept) => {
             text.push_str(&format!(" {kept}."));
@@ -352,25 +383,23 @@ pub(crate) fn deletion_message(gone: &DeletedTraffic, one: &str, many: &str) -> 
         }
         None => Tone::Neutral,
     };
-    match gone.kept_fresh {
-        0 => {}
-        1 => text.push_str(" 1 body stays on disk until the next storage clean-up."),
-        n => text.push_str(&format!(
-            " {n} bodies stay on disk until the next storage clean-up."
-        )),
+    let n = gone.kept_fresh;
+    if n > 0 {
+        text.push(' ');
+        text.push_str(&app.plural("history.deleted.fresh", n as f64, &[("count", &n)]));
     }
     (tone, text)
 }
 
 /// Why some bodies stayed on disk after their rows went, or `None`.
-pub(crate) fn blob_failure_message(gone: &DeletedTraffic) -> Option<String> {
+pub(crate) fn blob_failure_message(app: &App, gone: &DeletedTraffic) -> Option<String> {
     let first = gone.blob_failures.first()?;
     let n = gone.blob_failures.len();
-    Some(if n == 1 {
-        format!("1 stored body could not be removed and stays on disk: {first}")
-    } else {
-        format!("{n} stored bodies could not be removed and stay on disk: {first}")
-    })
+    Some(app.plural(
+        "history.deleted.failed",
+        n as f64,
+        &[("count", &n), ("first", first)],
+    ))
 }
 
 pub fn bookmark(app: &mut App, log: Log, on: bool) {
@@ -477,32 +506,28 @@ pub fn export_har(app: &mut App, log: Log) {
     };
     app.spawn(host.export_har(rows), |app, _, result| match result {
         Ok(saved) => {
-            let mut words = format!("Saved {} exchange(s) to {}.", saved.entries, saved.path);
+            let mut words = app.format(
+                "history.har.saved",
+                &[("count", &saved.entries), ("path", &saved.path)],
+            );
             let mut tone = Tone::Success;
-            if saved.unreadable_bodies > 0 {
-                tone = Tone::Warning;
-                words = format!(
-                    "{words} {} bodies could not be read; the file says which.",
-                    saved.unreadable_bodies
-                );
-            }
-            if saved.missing > 0 {
-                tone = Tone::Warning;
-                words = format!(
-                    "{words} {} exchanges were deleted meanwhile and are not in the file.",
-                    saved.missing
-                );
-            }
-            if saved.unread > 0 {
-                tone = Tone::Warning;
-                words = format!(
-                    "{words} {} could not be searched and are not in it.",
-                    saved.unread
-                );
+            for (key, count) in [
+                ("history.har.unreadable", saved.unreadable_bodies as u64),
+                ("history.har.missing", saved.missing as u64),
+                ("history.har.unread", saved.unread),
+            ] {
+                if count > 0 {
+                    tone = Tone::Warning;
+                    words.push(' ');
+                    words.push_str(&app.format(key, &[("count", &count)]));
+                }
             }
             app.toast(tone, words);
         }
-        Err(e) => app.toast(Tone::Danger, format!("HAR export failed: {e}")),
+        Err(e) => app.toast(
+            Tone::Danger,
+            app.format("history.har.failed", &[("error", &e)]),
+        ),
     });
 }
 
@@ -515,16 +540,19 @@ pub fn purge(app: &mut App, log: Log, host_name: Option<String>) {
         move |app, _, result| {
             match (result, host_name) {
                 (Ok(gone), host_name) => {
-                    report_deletion(app, &gone, "exchange", "exchanges");
+                    report_deletion(app, &gone, Deleted::Exchanges);
                     if host_name.is_some() {
                         log.of_mut(app).purge_host.clear();
                     }
                 }
                 (Err(e), Some(h)) => app.toast(
                     Tone::Danger,
-                    format!("Failed to purge traffic for \"{h}\": {e}"),
+                    app.format("history.purge.failed_host", &[("host", &h), ("error", &e)]),
                 ),
-                (Err(e), None) => app.toast(Tone::Danger, format!("Failed to purge traffic: {e}")),
+                (Err(e), None) => app.toast(
+                    Tone::Danger,
+                    app.format("history.purge.failed", &[("error", &e)]),
+                ),
             }
             log.of_mut(app).detail = None;
             log.of_mut(app).grid.clear();
@@ -539,7 +567,10 @@ fn save_setting(app: &mut App, key: String, value: String) {
         host.save_history_setting(key, value),
         move |app, _, result| {
             if let Err(e) = result {
-                app.toast(Tone::Danger, format!("History settings not saved: {e}"));
+                app.toast(
+                    Tone::Danger,
+                    app.format("history.settings_not_saved", &[("error", &e)]),
+                );
             }
         },
     );
@@ -668,7 +699,10 @@ pub fn save_preset(app: &mut App, log: Log) {
     let raw = serde_json::to_string(&h.presets).unwrap_or_default();
     let key = filter::presets_key(log, &workspace(app));
     save_setting(app, key, raw);
-    app.toast(Tone::Neutral, format!("Saved filter \"{name}\"."));
+    app.toast(
+        Tone::Neutral,
+        app.format("history.filter_saved", &[("name", &name)]),
+    );
 }
 
 pub fn delete_preset(app: &mut App, log: Log) {
@@ -715,11 +749,14 @@ pub fn revert_filter(app: &mut App, log: Log) {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use domain::store::{DeletedTraffic, KeptReason, KeptTraffic};
     use weft::kit::Tone;
 
-    use super::{blob_failure_message, deletion_message};
+    use super::{Deleted, blob_failure_message, deletion_message};
+    use crate::App;
+    use crate::backend::workspace_catalog::create_workspace_dir;
 
     #[test]
     fn a_deletion_says_what_stayed_and_which_bodies_could_not_go() {
@@ -739,8 +776,11 @@ mod tests {
             blob_failures: vec!["ab: permission denied".to_string()],
             kept_fresh: 1,
         };
+        let temp = tempfile::tempdir().unwrap();
+        let dir = create_workspace_dir(&temp.path().join("w"), "W").unwrap();
+        let app = App::new(&dir, true);
         assert_eq!(
-            deletion_message(&gone, "exchange", "exchanges"),
+            deletion_message(&app, &gone, Deleted::Exchanges),
             (
                 Tone::Warning,
                 "Deleted 1 exchange. 2 kept: evidence for a finding. \
@@ -749,7 +789,7 @@ mod tests {
             )
         );
         assert_eq!(
-            blob_failure_message(&gone).as_deref(),
+            blob_failure_message(&app, &gone).as_deref(),
             Some("1 stored body could not be removed and stays on disk: ab: permission denied")
         );
         let clean = DeletedTraffic {
@@ -757,9 +797,16 @@ mod tests {
             ..DeletedTraffic::default()
         };
         assert_eq!(
-            deletion_message(&clean, "frame", "frames"),
+            deletion_message(&app, &clean, Deleted::Frames),
             (Tone::Neutral, "Deleted 3 frames.".to_string())
         );
-        assert_eq!(blob_failure_message(&clean), None);
+        assert_eq!(blob_failure_message(&app, &clean), None);
+    }
+
+    #[test]
+    fn links_are_the_href_src_and_action_values_once_each_without_fragments() {
+        let body = r##"<a href="/a#top">x</a><img SRC='/b.png'><form action = "/c">
+            <a href="/a">again</a><a href="#only">no</a>"##;
+        assert_eq!(super::links_in(body), ["/a", "/b.png", "/c"]);
     }
 }

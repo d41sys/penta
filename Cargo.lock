@@ -230,6 +230,7 @@ name = "agent"
 version = "0.1.0"
 dependencies = [
  "aes-gcm 0.10.3",
+ "aho-corasick",
  "base64 0.22.1",
  "blake3",
  "domain",
@@ -243,6 +244,7 @@ dependencies = [
  "proxy",
  "rand 0.9.5",
  "regex",
+ "regex-automata",
  "reqwest",
  "rusqlite",
  "serde",
@@ -250,6 +252,7 @@ dependencies = [
  "sha2 0.10.9",
  "shell-words",
  "tar",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "url",
@@ -1930,6 +1933,7 @@ dependencies = [
  "tree-sitter-typescript",
  "ttf-parser",
  "unicode-normalization",
+ "url",
  "yaxpeax-arch",
  "yaxpeax-arm",
 ]
@@ -4755,6 +4759,7 @@ dependencies = [
  "protect",
  "protocol",
  "proxy",
+ "rand 0.9.5",
  "regex",
  "reqwest",
  "serde",

@@ -132,9 +132,9 @@ pub fn target_error(item: &PendingIntercept, draft: &str) -> Option<String> {
     }
     let edit = parse_request(draft).ok()?;
     let refuse = |to: &str| {
-        Some(format!(
-            "This message is held for {}://{}; the edit points it at {to}. Send it to Repeater to aim at another host.",
-            item.scheme, item.host
+        Some(crate::i18n::format(
+            "intercept.editor.target_refused",
+            &[("scheme", &item.scheme), ("host", &item.host), ("to", &to)],
         ))
     };
     let target = edit.target.trim();
@@ -314,7 +314,7 @@ fn keep_line_ends(held: &str, body: &str) -> Vec<u8> {
 fn edited_body(item: &PendingIntercept, body: &str) -> Result<Option<String>, String> {
     match &item.body_text {
         None if body.is_empty() => Ok(None),
-        None => Err("This body is binary; edit only the start line and headers.".to_string()),
+        None => Err(crate::i18n::text("intercept.editor.binary_refused")),
         Some(held) if body == held => Ok(None),
         Some(held) => {
             let kept = keep_line_ends(held, body);
@@ -346,11 +346,10 @@ fn resolve(app: &mut App, id: u64, resolution: InterceptResolution) {
     }
     app.intercept.queue.busy = true;
     let controller = host.intercept();
+    let not_running = app.text("intercept.not_running");
     app.spawn(
         async move {
-            let c = controller
-                .await
-                .ok_or_else(|| "The proxy is not running.".to_string())?;
+            let c = controller.await.ok_or(not_running)?;
             c.resolve(id, resolution).map_err(|e| e.to_string())
         },
         move |app, _, result| {
@@ -430,7 +429,10 @@ fn quick_exclude(app: &mut App, id: u64, kind: QuickExclusion) {
             match result {
                 Ok(rule) => app.toast(
                     Tone::Neutral,
-                    format!("Added exclude rule: {}.", super::rules::describe(&rule)),
+                    app.format(
+                        "intercept.rule_added",
+                        &[("rule", &super::rules::describe(&rule))],
+                    ),
                 ),
                 Err(e) => app.toast(Tone::Danger, e),
             }
@@ -589,17 +591,17 @@ pub fn directory_skip(app: &App) -> (String, QuickExclusion) {
         _ => None,
     };
     let Some(path) = path else {
-        return ("Skip this directory".to_string(), QuickExclusion::Directory);
+        return (
+            app.text("intercept.skip_directory"),
+            QuickExclusion::Directory,
+        );
     };
     match path_directory(path) {
         Some(dir) => (
-            format!("Skip {}", clip_directory(&dir)),
+            app.format("intercept.skip_path", &[("path", &clip_directory(&dir))]),
             QuickExclusion::Directory,
         ),
-        None => (
-            "Skip this host (the path is /)".to_string(),
-            QuickExclusion::Host,
-        ),
+        None => (app.text("intercept.skip_root"), QuickExclusion::Host),
     }
 }
 
@@ -633,18 +635,23 @@ pub fn target_words(app: &App) -> Option<String> {
     match shown(s)? {
         Entry::Http(_) => {
             let item = &s.queue.selected_held()?.item;
-            let what = match item.phase {
-                InterceptPhase::Request => "Request to",
-                InterceptPhase::Response => "Response from",
+            let key = match item.phase {
+                InterceptPhase::Request => "intercept.request_to",
+                InterceptPhase::Response => "intercept.response_from",
             };
-            Some(format!("{what} {}", full_target(item)))
+            Some(app.format(key, &[("url", &full_target(item))]))
         }
         Entry::Ws(_) => {
             let f = s.ws.selected_frame()?;
-            Some(format!(
-                "{} frame {}",
-                super::ws::direction_word(f.direction),
-                f.url
+            Some(app.format(
+                "intercept.frame_to",
+                &[
+                    (
+                        "direction",
+                        &app.text(super::ws::direction_key(f.direction)),
+                    ),
+                    ("url", &f.url),
+                ],
             ))
         }
     }
@@ -715,30 +722,31 @@ fn row_key(id: u64) -> String {
 }
 
 /// The queue's columns (time, type, direction, method, URL, status, length): URL takes what
-/// the fixed ones leave; time, status and length leave as the pane narrows.
-fn columns(ink: &grid::Ink, size: Size) -> Vec<(&'static str, &'static str, W)> {
+/// the fixed ones leave; time, status and length leave as the pane narrows. Each is its id,
+/// the key of its title and its width.
+fn columns(cx: &Cx, ink: &grid::Ink, size: Size) -> Vec<(&'static str, &'static str, W)> {
     let mut cols = Vec::new();
     if size != Size::Compact {
-        cols.push(("time", "Time", "00:00:00"));
+        cols.push(("time", "ui.time", "00:00:00"));
     }
     cols.extend([
-        ("type", "Type", "HTTP"),
-        ("direction", "Direction", "Response"),
-        ("method", "Method", "OPTIONS"),
+        ("type", "ui.type", "HTTP"),
+        ("direction", "intercept.col.direction", "Response"),
+        ("method", "ui.method", "OPTIONS"),
     ]);
     let mut out: Vec<(&str, &str, W)> = cols
         .into_iter()
         .enumerate()
         .map(|(i, (id, title, widest))| (id, title, fit(ink, i, widest)))
         .collect();
-    out.push(("url", "URL", W::Share(1.0)));
+    out.push(("url", "intercept.col.url", W::Share(1.0)));
     if size != Size::Compact {
         let n = out.len();
-        out.push(("status", "Status", fit(ink, n, "Status")));
+        out.push(("status", "ui.status", fit(ink, n, cx.text("ui.status"))));
     }
     if size == Size::Wide {
         let n = out.len();
-        out.push(("length", "Length", fit(ink, n, "999.9 KB")));
+        out.push(("length", "intercept.col.length", fit(ink, n, "999.9 KB")));
     }
     out
 }
@@ -778,13 +786,16 @@ fn http_cells(cx: &Cx, held: &Held) -> Cells {
 }
 
 fn ws_cells(cx: &Cx, ink: &grid::Ink, f: &HeldWsFrame) -> Cells {
-    let direction = super::ws::direction_word(f.direction);
+    let direction = cx.text(super::ws::direction_key(f.direction));
     Cells {
         time: ui::clock(f.held_at_ms),
         kind: "WS",
         direction: direction.to_string(),
         method: data(ink, f.opcode.as_str(), cx.theme().colors.text_body),
-        label: format!("WebSocket frame {}: {direction} {}", f.id, f.url),
+        label: cx.format(
+            "intercept.frame_label",
+            &[("id", &f.id), ("direction", &direction), ("url", &f.url)],
+        ),
         url: f.url.clone(),
         status: String::new(),
         length: format_bytes(i64::try_from(f.payload.len()).ok()),
@@ -818,7 +829,7 @@ fn queue_row(app: &App, cx: &Cx, e: Entry) -> El<App> {
     let ink_of = if chosen { c.text_strong } else { c.text_body };
     let key = entry_key(e);
     let mut method = Some(std::mem::replace(&mut cells.method, el()));
-    let row_cells = columns(&ink, size)
+    let row_cells = columns(cx, &ink, size)
         .into_iter()
         .enumerate()
         .map(|(i, (col, _, w))| {
@@ -886,7 +897,7 @@ fn menu_items(app: &App, cx: &Cx) -> Vec<MenuOption<App>> {
     let busy = app.intercept.queue.busy || app.intercept.ws.busy;
     let blocked = forward_blocked(app);
     let mut own = vec![
-        MenuOption::new("Forward")
+        MenuOption::new(cx.text("intercept.forward"))
             .disabled(busy || blocked)
             .on_press(|s: &mut App, _| forward_shown(s)),
     ];
@@ -898,14 +909,14 @@ fn menu_items(app: &App, cx: &Cx) -> Vec<MenuOption<App>> {
             .is_some_and(|h| h.item.phase == InterceptPhase::Request);
         if request {
             own.push(
-                MenuOption::new("Forward and hold response")
+                MenuOption::new(cx.text("intercept.forward_hold"))
                     .disabled(busy || blocked)
                     .on_press(|s: &mut App, _| forward_hold(s)),
             );
         }
     }
     own.push(
-        MenuOption::new("Drop")
+        MenuOption::new(cx.text("intercept.drop"))
             .disabled(busy)
             .danger(true)
             .on_press(|s: &mut App, _| drop_shown(s)),
@@ -917,7 +928,7 @@ fn menu_items(app: &App, cx: &Cx) -> Vec<MenuOption<App>> {
     };
     own.push(MenuOption::separator());
     own.push(
-        MenuOption::new("Skip this host")
+        MenuOption::new(cx.text("intercept.skip_host"))
             .disabled(busy)
             .on_press(|s: &mut App, _| skip(s, QuickExclusion::Host)),
     );
@@ -929,7 +940,7 @@ fn menu_items(app: &App, cx: &Cx) -> Vec<MenuOption<App>> {
     );
     if let Some(ext) = shown_extension(app) {
         own.push(
-            MenuOption::new(format!("Skip .{ext}"))
+            MenuOption::new(cx.format("intercept.skip_extension", &[("ext", &ext)]))
                 .disabled(busy)
                 .on_press(|s: &mut App, _| skip(s, QuickExclusion::Extension)),
         );
@@ -941,9 +952,11 @@ fn menu_items(app: &App, cx: &Cx) -> Vec<MenuOption<App>> {
 pub fn table(app: &App, cx: &Cx, size: Size) -> El<App> {
     let t = cx.theme();
     let ink = grid::Ink::of(t);
-    let cols: Vec<(&str, W)> = columns(&ink, size)
+    let spec = columns(cx, &ink, size);
+    let numeric = spec.iter().position(|&(id, ..)| id == "length");
+    let cols: Vec<(&str, W)> = spec
         .into_iter()
-        .map(|(_, title, w)| (title, w))
+        .map(|(_, title, w)| (cx.text(title), w))
         .collect();
     let all = entries(&app.intercept);
     let keys = all.clone();
@@ -959,7 +972,7 @@ pub fn table(app: &App, cx: &Cx, size: Size) -> El<App> {
     .w_full();
     let body = col()
         .role(Role::ListBox)
-        .label("Held messages")
+        .label(cx.text("intercept.held_messages"))
         .w_full()
         .grow(1.0)
         .h(0.0)
@@ -973,7 +986,7 @@ pub fn table(app: &App, cx: &Cx, size: Size) -> El<App> {
         .key("intercept-queue-box")
         .w_full()
         .h_full()
-        .child(head("intercept-queue-head", &ink, &cols))
+        .child(head("intercept-queue-head", &ink, &cols, numeric))
         .child(
             ContextMenu::new("intercept-menu", body)
                 .items(menu_items(app, cx))
@@ -983,9 +996,17 @@ pub fn table(app: &App, cx: &Cx, size: Size) -> El<App> {
 }
 
 /// What the editor of a held message tells under its header: a refused target, a binary body.
-fn editor_notes(cx: &Cx, held: &Held, draft: Option<&String>) -> Option<El<App>> {
+fn editor_notes(
+    cx: &Cx,
+    held: &Held,
+    draft: Option<&String>,
+    target: Option<String>,
+) -> Option<El<App>> {
     let c = &cx.theme().colors;
     let mut notes = Vec::new();
+    if let Some(words) = target {
+        notes.push(note(cx, "intercept-target", words.clone(), c.text_muted).tooltip(words));
+    }
     if let Some(e) = draft.and_then(|d| target_error(&held.item, d)) {
         notes.push(note(cx, "intercept-target-error", e, c.danger).role(Role::Alert));
     }
@@ -993,8 +1014,7 @@ fn editor_notes(cx: &Cx, held: &Held, draft: Option<&String>) -> Option<El<App>>
         notes.push(note(
             cx,
             "intercept-eol-note",
-            "The line ends after your edit are sent as held. Use Repeater to change them."
-                .to_string(),
+            cx.text("intercept.editor.line_ends"),
             c.text_muted,
         ));
     }
@@ -1002,10 +1022,7 @@ fn editor_notes(cx: &Cx, held: &Held, draft: Option<&String>) -> Option<El<App>>
         notes.push(note(
             cx,
             "intercept-binary-note",
-            format!(
-                "Binary body, {} bytes. Edit only the start line and headers; the bytes are forwarded unchanged.",
-                held.bytes
-            ),
+            cx.format("intercept.editor.binary", &[("count", &held.bytes)]),
             c.text_muted,
         ));
     }
@@ -1022,12 +1039,17 @@ fn http_editor(app: &App, cx: &Cx, held: &Held) -> El<App> {
     let request = item.phase == InterceptPhase::Request;
     let source = draft.unwrap_or(&held.text);
     let scope = format!("{id}-{}", if request { "request" } else { "response" });
-    let action_trigger =
-        ui::button(cx, "intercept-action-trigger", "Action", ui::Kind::Quiet).build(cx);
+    let action_trigger = ui::button(
+        cx,
+        "intercept-action-trigger",
+        cx.text("intercept.action"),
+        ui::Kind::Quiet,
+    )
+    .build(cx);
     let action = ui::dropdown(
         cx,
         "intercept-action",
-        "Action",
+        cx.text("intercept.action"),
         action_trigger,
         s.action_open,
     )
@@ -1043,18 +1065,18 @@ fn http_editor(app: &App, cx: &Cx, held: &Held) -> El<App> {
     )
     .highlight("http")
     .actions([action])
-    .overlay(editor_notes(cx, held, draft));
+    .overlay(editor_notes(cx, held, draft, target_words(app)));
     let mut pair = Pair::new("intercept", &s.pair, |s| &mut s.intercept.pair)
         .width(app.pane_width(cx, Pane::Intercept));
     if request {
         pair = pair.request(edit);
     } else {
         if let Some(sent) = &held.sent {
-            let title = if item.request.as_ref().is_some_and(|r| r.was_held) {
-                "Request, held by you"
+            let title = cx.text(if item.request.as_ref().is_some_and(|r| r.was_held) {
+                "intercept.editor.request_held"
             } else {
-                "Request, as sent"
-            };
+                "intercept.editor.request_sent"
+            });
             pair = pair.request(
                 Half::text(sent, |app| {
                     app.intercept
@@ -1075,19 +1097,23 @@ fn http_editor(app: &App, cx: &Cx, held: &Held) -> El<App> {
 fn ws_editor(app: &App, cx: &Cx, frame: &HeldWsFrame) -> El<App> {
     let id = frame.id;
     let hex = app.intercept.ws.draft_mode(id) == PayloadViewMode::Hex;
-    let tabs = ui::segmented("intercept-ws-view", "Payload encoding", ["Text", "Hex"])
-        .selected(Some(usize::from(hex)))
-        .on_select(move |s: &mut App, _, i| {
-            let mode = if i == 1 {
-                PayloadViewMode::Hex
-            } else {
-                PayloadViewMode::Text
-            };
-            super::ws::switch_mode(s, id, mode);
-        })
-        .build(cx);
+    let tabs = ui::segmented(
+        "intercept-ws-view",
+        cx.text("intercept.editor.encoding"),
+        [cx.text("websockets.text"), "Hex"],
+    )
+    .selected(Some(usize::from(hex)))
+    .on_select(move |s: &mut App, _, i| {
+        let mode = if i == 1 {
+            PayloadViewMode::Hex
+        } else {
+            PayloadViewMode::Text
+        };
+        super::ws::switch_mode(s, id, mode);
+    })
+    .build(cx);
     ui::part("intercept-ws")
-        .title("Frame")
+        .title(target_words(app).unwrap_or_else(|| "Frame".to_string()))
         .actions([tabs])
         .well(super::ws::editor(app, cx, frame))
         .build(cx.theme())

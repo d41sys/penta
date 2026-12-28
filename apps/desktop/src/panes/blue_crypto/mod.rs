@@ -57,20 +57,18 @@ use workflow::{DetectionRuleKind, DetectionTestCase};
 use crate::App;
 use crate::panes::Pane;
 use ui::FadeScroll;
-use ui::tool::{
-    detail, note, option_row, preview, region, result_scroll, select_w, summary, tone_ink,
-};
-use ui::{self, Item, Kind, Tokens, grid, space};
+use ui::tool::{detail, note, option_row, preview, result_scroll, select_w, summary, tone_ink};
+use ui::{self, Kind, Tokens, grid, space};
 
 use samples::*;
 
-const TAB_LABELS: [&str; 6] = [
-    "TLS",
-    "Inventory",
-    "Detection",
-    "Audit tools",
-    "CTI and forensics",
-    "IR tabletop",
+const TAB_KEYS: [&str; 6] = [
+    "blue_crypto.tab.tls",
+    "blue_crypto.tab.inventory",
+    "blue_crypto.tab.detection",
+    "blue_crypto.tab.audit",
+    "blue_crypto.tab.cti",
+    "blue_crypto.tab.tabletop",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -123,7 +121,12 @@ pub struct State {
 
 /// The header's sub-tabs (`panes::subtabs`).
 pub fn subtabs(app: &App) -> Vec<ui::SubTab> {
-    super::sections("blue-crypto-tabs", TAB_LABELS, app.blue_crypto.tab.index())
+    let labels = TAB_KEYS.map(|key| app.text(key));
+    super::sections(
+        "blue-crypto-tabs",
+        labels.iter().map(String::as_str),
+        app.blue_crypto.tab.index(),
+    )
 }
 
 /// The header's sub-tab at `index` was chosen.
@@ -134,10 +137,17 @@ pub fn select_section(app: &mut App, index: usize) {
     }
 }
 
-/// The island header's actions: every section has its run on its own bar, so the header has
-/// none.
-pub fn header_actions(_app: &App, _cx: &Cx) -> Vec<El<App>> {
-    Vec::new()
+/// The island header's tools: each section's choices and its run.
+pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
+    let tools = ui::header_tools("blue-crypto-tools");
+    match app.blue_crypto.tab {
+        Tab::Tls => tls::header_tools(app, cx, tools),
+        Tab::Inventory => inventory::header_tools(app, cx, tools),
+        Tab::Detection => detection::header_tools(app, cx, tools),
+        Tab::Audit => audit::header_tools(app),
+        Tab::Cti => cti::header_tools(app, cx, tools),
+        Tab::Tabletop => tabletop::header_tools(app, cx, tools),
+    }
 }
 
 /// The pane was shown: read what it keeps, once.
@@ -159,7 +169,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         Tab::Tls => tls::view(app, cx),
         Tab::Inventory => inventory::view(app, cx),
         Tab::Detection => detection::view(app, cx),
-        Tab::Audit => audit::view_crypto_tab(app, cx, width),
+        Tab::Audit => audit::view_crypto_tab(app, cx),
         Tab::Cti => cti::view_cti_forensics_tab(app, cx, width),
         Tab::Tabletop => tabletop::view_tabletop_tab(app, cx, width),
     };
@@ -184,24 +194,25 @@ fn crypto_severity_tone(sev: CryptoAuditSeverity) -> Tone {
     }
 }
 
-fn crypto_severity_label(sev: CryptoAuditSeverity) -> &'static str {
+/// The catalog key of the severity as it is read.
+fn crypto_severity_key(sev: CryptoAuditSeverity) -> &'static str {
     match sev {
-        CryptoAuditSeverity::Critical => "Critical",
-        CryptoAuditSeverity::High => "High",
-        CryptoAuditSeverity::Medium => "Medium",
-        CryptoAuditSeverity::Low => "Low",
-        CryptoAuditSeverity::Info => "Info",
+        CryptoAuditSeverity::Critical => "blue_crypto.severity.critical",
+        CryptoAuditSeverity::High => "blue_crypto.severity.high",
+        CryptoAuditSeverity::Medium => "blue_crypto.severity.medium",
+        CryptoAuditSeverity::Low => "blue_crypto.severity.low",
+        CryptoAuditSeverity::Info => "blue_crypto.severity.info",
     }
 }
 
-fn crypto_category_label(cat: CryptoAuditCategory) -> &'static str {
+fn crypto_category_key(cat: CryptoAuditCategory) -> &'static str {
     match cat {
-        CryptoAuditCategory::OAuthOidc => "OAuth and OIDC",
-        CryptoAuditCategory::Saml => "SAML",
-        CryptoAuditCategory::NonceIvReuse => "Nonce and IV",
-        CryptoAuditCategory::TimingSideChannel => "Timing",
-        CryptoAuditCategory::KeyZeroization => "Zeroization",
-        CryptoAuditCategory::TestVector => "Known-answer test",
+        CryptoAuditCategory::OAuthOidc => "blue_crypto.category.oauth",
+        CryptoAuditCategory::Saml => "blue_crypto.category.saml",
+        CryptoAuditCategory::NonceIvReuse => "blue_crypto.category.nonce",
+        CryptoAuditCategory::TimingSideChannel => "blue_crypto.category.timing",
+        CryptoAuditCategory::KeyZeroization => "blue_crypto.category.zeroization",
+        CryptoAuditCategory::TestVector => "blue_crypto.category.kat",
     }
 }
 
@@ -213,18 +224,18 @@ fn forensic_severity_tone(sev: ForensicSeverity) -> Tone {
     }
 }
 
-fn forensic_severity_label(sev: ForensicSeverity) -> &'static str {
+fn forensic_severity_key(sev: ForensicSeverity) -> &'static str {
     match sev {
-        ForensicSeverity::Critical => "Critical",
-        ForensicSeverity::High => "High",
-        ForensicSeverity::Medium => "Medium",
-        ForensicSeverity::Low => "Low",
+        ForensicSeverity::Critical => "blue_crypto.severity.critical",
+        ForensicSeverity::High => "blue_crypto.severity.high",
+        ForensicSeverity::Medium => "blue_crypto.severity.medium",
+        ForensicSeverity::Low => "blue_crypto.severity.low",
     }
 }
 
 /// This pane's tool split, bound to its models.
 fn tool(app: &App, cx: &Cx, key: &str, width: f32, input: El<App>, result: El<App>) -> El<App> {
-    let h = app.below_toolbar(cx, Pane::BlueCrypto);
+    let h = app.body_box(cx, Pane::BlueCrypto).1;
     let result = ui::part(format!("{key}-result"))
         .body([result])
         .build(cx.theme())
@@ -237,21 +248,9 @@ fn tool(app: &App, cx: &Cx, key: &str, width: f32, input: El<App>, result: El<Ap
         })
 }
 
-/// The primary Run button on a tool's input bar, as a toolbar item.
-fn run_item(cx: &Cx, key: &str, label: &str, f: impl Fn(&mut App) + 'static) -> Item<App> {
-    let t = cx.theme();
-    Item::new(
-        ui::button(cx, key, label, Kind::Primary)
-            .icon(Builtin::Play)
-            .on_press(move |s: &mut App, _| f(s))
-            .build(cx),
-        ui::control_w(t, label, true),
-    )
-}
-
-/// A select on a tool's input bar, as a toolbar item.
-fn select_item(cx: &Cx, select: El<App>, options: &[&str], max: f32) -> Item<App> {
-    Item::new(select, select_w(cx.theme(), options, max))
+/// A tool's input beside its result, without a bar of its own: the header holds the choices.
+fn input_part(cx: &Cx, key: &str, body: impl IntoIterator<Item = El<App>>) -> El<App> {
+    ui::part(key).body(body).build(cx.theme()).w_full().h_full()
 }
 
 /// An editor region under its header: the header names it, the well fills the rest.
@@ -286,9 +285,14 @@ fn demo_empty(cx: &Cx, key: &str, title: &str, words: &str, load: fn(&mut App)) 
         title,
         Some(words),
         Some(
-            ui::button(cx, &format!("{key}-demo"), "Load demo data", Kind::Primary)
-                .on_press(move |s: &mut App, _| load(s))
-                .build(cx),
+            ui::button(
+                cx,
+                &format!("{key}-demo"),
+                cx.text("blue_crypto.load_demo"),
+                Kind::Quiet,
+            )
+            .on_press(move |s: &mut App, _| load(s))
+            .build(cx),
         ),
     )
 }

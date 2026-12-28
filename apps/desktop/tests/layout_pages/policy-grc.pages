@@ -49,6 +49,9 @@ type 5
 tick 100
 settle
 == family-open
+press policy-grc-filter
+tick 100
+settle
 press policy-grc-family
 tick 100
 settle
@@ -57,6 +60,11 @@ press policy-grc-family:list:3
 tick 200
 settle
 == status-filter-open
+key Escape
+tick 100
+press policy-grc-filter
+tick 100
+settle
 press policy-grc-status-filter
 tick 100
 settle
@@ -113,7 +121,7 @@ tick 200
 settle
 press files-options
 tick 100
-press files-new
+press files-options:menu:0
 tick 100
 focus files-new-name:input
 type evidence-note.md
@@ -148,11 +156,21 @@ press policy-grc-tabs:0
 tick 300
 settle
 expect policy-grc-ev-1 x > -1
+key Escape
+tick 100
+press policy-grc-filter
+tick 100
+settle
 press policy-grc-family
 tick 100
 settle
 press policy-grc-family:list:0
 tick 200
+settle
+key Escape
+tick 100
+press policy-grc-filter
+tick 100
 settle
 press policy-grc-status-filter
 tick 100
@@ -201,6 +219,9 @@ tick 300
 settle
 expect policy-grc-gaps-grid x > -1
 == gaps-kind-open
+press policy-grc-gap-filter
+tick 100
+settle
 press policy-grc-gap-kind
 tick 100
 settle
@@ -275,7 +296,7 @@ press policy-grc-cm-demo
 tick 300
 settle
 == checks-compliance-from-workspace
-press policy-grc-cm-bar-more
+press policy-grc-toolbar-more
 tick 100
 settle
 == checks-attestation

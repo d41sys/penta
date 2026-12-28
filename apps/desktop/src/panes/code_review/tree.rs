@@ -7,62 +7,69 @@ use std::sync::Arc;
 use weft::{Act, Align, Cursor, Justify, Role, ScrollState, col, el, list, row};
 
 use super::state::{Counts, LeftList, StateFilter, Status, TreeRow};
-use super::viewer::{level_tone, level_word};
+use super::viewer::{level_key, level_tone};
 use super::*;
 
 const TREE_KEY: &str = "code-review-tree";
 const FINDINGS_KEY: &str = "code-review-finding-list";
 const INDENT: f32 = 14.0;
 
-const TREE_COLS: [grid::Col<'static>; 2] = [
-    grid::Col::fill("Name", 120.0),
-    grid::Col::num("Findings", 76.0),
-];
+fn tree_cols<'a>(cx: &'a Cx) -> [grid::Col<'a>; 2] {
+    [
+        grid::Col::fill(cx.text("ui.name"), 120.0),
+        grid::Col::num(cx.text("code.col.findings"), 76.0),
+    ]
+}
 
-const FINDING_COLS: [grid::Col<'static>; 3] = [
-    grid::Col::text("Severity", 84.0),
-    grid::Col::fill("Location", 120.0),
-    grid::Col::text("Rule", 130.0),
-];
+fn finding_cols<'a>(cx: &'a Cx) -> [grid::Col<'a>; 3] {
+    [
+        grid::Col::text(cx.text("code.col.severity"), 104.0),
+        grid::Col::fill(cx.text("code.col.location"), 120.0),
+        grid::Col::text(cx.text("code.col.rule"), 130.0),
+    ]
+}
 
 /// The part: its strip (the choice of list), the filters, and the list.
 pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
-    let t = cx.theme();
     let r = &app.code_review.review;
-    let which = ui::segmented("code-review-left-view", "List", ["Files", "Findings"])
-        .selected(Some(match r.left {
-            LeftList::Files => 0,
-            LeftList::Findings => 1,
-        }))
-        .on_select(|s: &mut App, _, i| {
-            s.code_review.review.left = if i == 1 {
-                LeftList::Findings
-            } else {
-                LeftList::Files
-            };
-        })
-        .build(cx);
+    let which = ui::segmented(
+        "code-review-left-view",
+        cx.text("code.list.label"),
+        [cx.text("code.list.files"), cx.text("code.col.findings")],
+    )
+    .selected(Some(match r.left {
+        LeftList::Files => 0,
+        LeftList::Findings => 1,
+    }))
+    .on_select(|s: &mut App, _, i| {
+        s.code_review.review.left = if i == 1 {
+            LeftList::Findings
+        } else {
+            LeftList::Files
+        };
+    })
+    .build(cx);
     let count = match r.left {
-        LeftList::Files => ui::count_label(r.tree.len(), "row", "rows"),
-        LeftList::Findings => ui::count_label(r.list.len(), "finding", "findings"),
+        LeftList::Files => cx.plural(
+            "code.count.entries",
+            r.tree.len() as f64,
+            &[("count", &r.tree.len())],
+        ),
+        LeftList::Findings => cx.plural(
+            "code.count.findings",
+            r.list.len() as f64,
+            &[("count", &r.list.len())],
+        ),
     };
     let body = col()
         .key("code-review-left-body")
         .w_full()
         .grow(1.0)
         .h(0.0)
+        .child(super::page::source_form(app, cx))
         .child(filters(app, cx))
         .child(list_body(app, cx));
-    ui::region(
-        cx,
-        "code-review-files-pane",
-        match r.left {
-            LeftList::Files => "Files",
-            LeftList::Findings => "Findings",
-        },
-        vec![ui::text::caption(t, count), which],
-        body,
-    )
+    ui::region(cx, "code-review-files-pane", &count, vec![which], body)
 }
 
 fn filters(app: &App, cx: &Cx) -> El<App> {
@@ -71,10 +78,10 @@ fn filters(app: &App, cx: &Cx) -> El<App> {
     let filter = ui::field(
         cx,
         "code-review-file-filter",
-        "Filter by path, rule or words",
+        cx.text("code.filter.field"),
         r.filter.clone(),
     )
-    .placeholder("Filter")
+    .placeholder(cx.text("ui.filter"))
     .leading_icon(Builtin::Search)
     .on_change(|s: &mut App, _, v| {
         s.code_review.review.filter = v;
@@ -83,8 +90,8 @@ fn filters(app: &App, cx: &Cx) -> El<App> {
     .build(cx)
     .grow(1.0)
     .min_w(80.0);
-    let state = ui::select("code-review-state-filter", "Show")
-        .options(StateFilter::ALL.map(StateFilter::label))
+    let state = ui::select("code-review-state-filter", cx.text("code.filter.show"))
+        .options(StateFilter::ALL.map(|filter| cx.text(filter.key())))
         .selected(StateFilter::ALL.iter().position(|f| *f == r.state_filter))
         .open(r.state_open)
         .on_open(|s: &mut App, open| s.code_review.review.state_open = open)
@@ -110,7 +117,7 @@ fn filters(app: &App, cx: &Cx) -> El<App> {
 fn list_body(app: &App, cx: &Cx) -> El<App> {
     let r = &app.code_review.review;
     if let Some(job) = r.job {
-        return ui::loading_state(cx, "code-review-list-loading", job.label());
+        return ui::loading_state(cx, "code-review-list-loading", cx.text(job.key()));
     }
     if let Some(err) = &r.error {
         return ui::error_state(cx, "code-review-list-error", err, |s: &mut App, _| {
@@ -124,18 +131,16 @@ fn list_body(app: &App, cx: &Cx) -> El<App> {
                     ui::empty_state(
                         cx,
                         "code-review-tree-empty",
-                        "No files",
-                        Some(
-                            "Enter a folder above, then open it. Its files list here, with the findings in each.",
-                        ),
+                        cx.text("code.tree.no_files"),
+                        Some(cx.text("code.tree.no_files_body")),
                         None,
                     )
                 } else {
                     ui::empty_state(
                         cx,
                         "code-review-tree-nomatch",
-                        "No file matches",
-                        Some("Change or clear the filter."),
+                        cx.text("code.tree.no_match"),
+                        Some(cx.text("code.tree.no_match_body")),
                         None,
                     )
                 };
@@ -155,23 +160,20 @@ fn findings_empty(app: &App, cx: &Cx) -> El<App> {
     let r = &app.code_review.review;
     let (title, words) = if r.items.is_empty() {
         if r.summary.is_some() {
-            (
-                "No findings",
-                "The scan found nothing the rules cover. Read what they cover and what they miss in Rules.",
-            )
+            ("code.list.clean", "code.list.clean_body")
         } else {
-            (
-                "Not scanned yet",
-                "Scan the folder from the header, import a SARIF report, or run Opengrep from Rules.",
-            )
+            ("code.list.not_scanned", "code.list.not_scanned_body")
         }
     } else {
-        (
-            "No finding to show",
-            "Nothing matches the filter or the state chosen above.",
-        )
+        ("code.list.none_shown", "code.list.none_shown_body")
     };
-    ui::empty_state(cx, "code-review-findings-empty", title, Some(words), None)
+    ui::empty_state(
+        cx,
+        "code-review-findings-empty",
+        cx.text(title),
+        Some(cx.text(words)),
+        None,
+    )
 }
 
 fn tree_list(app: &App, cx: &Cx) -> El<App> {
@@ -180,9 +182,9 @@ fn tree_list(app: &App, cx: &Cx) -> El<App> {
     virtual_list(
         cx,
         TREE_KEY,
-        "Files",
+        cx.text("code.list.files"),
         n,
-        |cx| grid::Table::new(&grid::Ink::of(cx.theme()), &TREE_COLS).head(),
+        |cx| grid::Table::new(&grid::Ink::of(cx.theme()), &tree_cols(cx)).head(),
         |i| format!("code-review-tree-{i}"),
         move |app: &App, cx: &Cx, i: usize| {
             let Some(tr) = app.code_review.review.tree.get(i) else {
@@ -238,15 +240,15 @@ fn tree_row(app: &App, cx: &Cx, i: usize, tr: &TreeRow) -> El<App> {
             .shrink(1.0)
             .max_lines(1),
         );
-    let counts = counts_cell(t, &ink, tr.counts);
+    let counts = counts_cell(cx, &ink, tr.counts);
     let path = tr.path.clone();
     let dir = tr.dir;
     let tip = if tr.dir {
-        format!("{} (folder)", ident(&tr.path))
+        cx.format("code.tree.folder", &[("path", &ident(&tr.path))])
     } else {
         ident(&tr.path)
     };
-    grid::Table::new(&ink, &TREE_COLS)
+    grid::Table::new(&ink, &tree_cols(cx))
         .row(selected, vec![Some(name), counts])
         .key(format!("code-review-tree-{i}"))
         .role(Role::Row)
@@ -263,12 +265,17 @@ fn tree_row(app: &App, cx: &Cx, i: usize, tr: &TreeRow) -> El<App> {
 }
 
 /// The number of findings, coloured by the worst of them.
-fn counts_cell(t: &weft::Theme, ink: &grid::Ink, c: Counts) -> Option<El<App>> {
+fn counts_cell(cx: &Cx, ink: &grid::Ink, c: Counts) -> Option<El<App>> {
+    let t = cx.theme();
     let worst = c.worst()?;
     let tone = level_tone(worst);
-    let label = format!(
-        "{} errors, {} warnings, {} notes",
-        c.error, c.warning, c.note
+    let label = cx.format(
+        "code.tree.counts",
+        &[
+            ("errors", &c.error),
+            ("warnings", &c.warning),
+            ("notes", &c.note),
+        ],
     );
     Some(
         row().w_full().justify(Justify::End).child(
@@ -288,9 +295,9 @@ fn findings_list(app: &App, cx: &Cx) -> El<App> {
     virtual_list(
         cx,
         FINDINGS_KEY,
-        "Findings",
+        cx.text("code.col.findings"),
         n,
-        |cx| grid::Table::new(&grid::Ink::of(cx.theme()), &FINDING_COLS).head(),
+        |cx| grid::Table::new(&grid::Ink::of(cx.theme()), &finding_cols(cx)).head(),
         {
             let ids = Arc::clone(&ids);
             move |i| format!("code-review-find-{}", ids.get(i).copied().unwrap_or(i))
@@ -312,12 +319,12 @@ fn findings_list(app: &App, cx: &Cx) -> El<App> {
             } else {
                 level_tone(f.level)
             };
-            let word = match status {
-                Status::Dismissed => "Dismissed",
-                Status::Fixed => "Fixed",
-                _ => level_word(f.level),
-            };
-            grid::Table::new(&ink, &FINDING_COLS)
+            let word = cx.text(match status {
+                Status::Dismissed => "code.status.dismissed",
+                Status::Fixed => "code.status.fixed",
+                _ => level_key(f.level),
+            });
+            grid::Table::new(&ink, &finding_cols(cx))
                 .row(
                     chosen,
                     vec![
@@ -344,7 +351,7 @@ fn findings_list(app: &App, cx: &Cx) -> El<App> {
 fn virtual_list(
     cx: &Cx,
     key: &'static str,
-    label: &'static str,
+    label: &str,
     count: usize,
     head: impl Fn(&Cx) -> El<App> + 'static,
     row_key: impl Fn(usize) -> String + 'static,
@@ -366,7 +373,7 @@ fn virtual_list(
         },
     )
     .role(Role::Grid)
-    .label(label)
+    .label(label.to_string())
     .a11y_grid(count + 1, 2)
     .estimate(move |_| row_h)
     .sticky_header_rows(1, |_| 0)

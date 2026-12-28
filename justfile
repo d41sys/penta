@@ -28,9 +28,10 @@ test *args:
     cargo nextest run --workspace --profile ci -E 'not ({{live_tests}})' {{args}}
     cargo test --workspace --doc --quiet
 
-# Real shells (PTY, Terminal, Dynamic RE, Tools), agent chat, Intercept over loopback, a browser deadline, an engagement
+# Real shells (PTY, Terminal, Dynamic RE, Tools), agent chat, Intercept over loopback, a browser deadline, an engagement; the layout lint in Vietnamese
 live *args:
     cargo nextest run --workspace --profile ci -E '{{live_tests}}' {{args}}
+    LAYOUT_LINT_LOCALE=vi cargo nextest run -p penta --profile ci --test layout_lint
 
 # Crate layers; plugins, guides and the registry agree
 spec:

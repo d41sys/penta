@@ -30,7 +30,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use weft::kit::{ContextMenu, ContextMenuModel, MenuOption};
-use weft::{Act, Align, Builtin, Color, Cx, El, Theme, col, el, row};
+use weft::{Act, Align, Builtin, Cx, El, Theme, col, el, row};
 
 use ui::FadeScroll;
 
@@ -138,7 +138,7 @@ fn set_wrap(app: &mut App, get: Get, on: bool) {
             if let Err(e) = result {
                 app.toast(
                     weft::kit::Tone::Danger,
-                    format!("Wrap setting not saved: {e}"),
+                    crate::i18n::format("editor.wrap_not_saved", &[("e", &e)]),
                 );
             }
         },
@@ -153,15 +153,6 @@ pub struct Status {
     pub code: Option<u16>,
     pub facts: Vec<String>,
     pub note: Option<String>,
-}
-
-fn status_color(t: &Theme, code: u16) -> Color {
-    match code {
-        500.. => t.colors.danger,
-        400..=499 => t.colors.warning,
-        300..=399 => t.colors.accent,
-        _ => t.colors.success,
-    }
 }
 
 /// The status line: the code whole, then the facts that fit whole (`shown`), the full list in a
@@ -186,7 +177,7 @@ fn status_line(
             ui::text::data(t, words.clone())
                 .key(format!("{key}-status"))
                 .label(words)
-                .color(status_color(t, code))
+                .color(ui::theme::status_color(t, Some(code)))
                 .shrink(0.0),
         );
     }
@@ -229,10 +220,24 @@ fn fitting(size: f32, status: &Status, room: f32) -> (String, String) {
     (kept, full)
 }
 
+/// A failed send in one line: a name that does not resolve is told as that, not as the
+/// resolver's record of its query.
+pub fn failed_words(error: &str) -> String {
+    match error
+        .split_once("DNS resolution failed for '")
+        .and_then(|(_, rest)| rest.split_once('\''))
+    {
+        Some((host, _)) => crate::i18n::format("editor.failed_resolve", &[("host", &host)]),
+        None => crate::i18n::format("editor.failed", &[("error", &error)]),
+    }
+}
+
 /// What a half shows.
 enum Body<'a> {
     /// Words in the well: nothing to show yet.
     Empty(&'a str),
+    /// Why there is nothing to show: the send or the exchange failed.
+    Failed(&'a str),
     Read {
         view: Arc<DetailView>,
         rev: u64,
@@ -288,6 +293,16 @@ impl<'a> Half<'a> {
     /// Nothing to show: `words` in the well (Select an exchange to inspect its request.).
     pub fn empty(words: &'a str) -> Half<'a> {
         Half::new(Body::Empty(words))
+    }
+
+    /// The words of an empty half report a failure, when `yes`: they are drawn as one.
+    pub fn failed(mut self, yes: bool) -> Self {
+        if let Body::Empty(words) = self.body
+            && yes
+        {
+            self.body = Body::Failed(words);
+        }
+        self
     }
 
     /// A side of a laid-out message. `rev` moves whenever `view` is replaced. An empty side (no
@@ -501,7 +516,7 @@ impl<'a> Pair<'a> {
                     .max(least);
                 let split = ui::split(
                     format!("{key}-split"),
-                    "Resize the request and the response",
+                    cx.text("editor.resize_pair"),
                     &state.split,
                     (width, height),
                 )
@@ -660,7 +675,10 @@ fn header(
     head.push(
         ui::segmented(
             &format!("{base}-mode"),
-            &format!("{} view", which.title()),
+            cx.text(match which {
+                Which::Request => "editor.request_view",
+                Which::Response => "editor.response_view",
+            }),
             self::labels(render),
         )
         .selected(at)
@@ -695,12 +713,15 @@ fn header(
             ui::icon_button(
                 cx,
                 &format!("{base}-copy"),
-                &format!("Copy {}", id),
+                cx.text(match which {
+                    Which::Request => "editor.copy_request",
+                    Which::Response => "editor.copy_response",
+                }),
                 Builtin::Copy,
             )
             .on_press(move |s: &mut App, act| {
                 act.copy(copy(s));
-                s.toast(weft::kit::Tone::Neutral, "Copied.");
+                s.toast(weft::kit::Tone::Neutral, s.text("editor.copied"));
             })
             .build(cx)
             .shrink(0.0),
@@ -711,7 +732,7 @@ fn header(
             ui::icon_button(
                 cx,
                 &format!("{key}-hide"),
-                "Hide request and response",
+                cx.text("editor.hide_pair"),
                 Builtin::Close,
             )
             .on_press(move |s: &mut App, act| hide(s, act))
@@ -761,6 +782,7 @@ fn side(
         (Some(rendered), true) => rendered,
         _ => match body {
             Body::Empty(words) => view::empty(cx.theme(), &format!("{base}-view"), words),
+            Body::Failed(words) => view::failed(cx.theme(), &format!("{base}-view"), words),
             Body::Read { view, rev } => {
                 lines(cx, &base, (view, which, rev), (mode, state.wrap), marks)
             }
@@ -854,7 +876,10 @@ fn edit(
             let on = Arc::clone(&on_text);
             let editor = weft::kit::CodeEditor::new(
                 field.clone(),
-                format!("{} text", which.title()),
+                cx.text(match which {
+                    Which::Request => "editor.request_text",
+                    Which::Response => "editor.response_text",
+                }),
                 shown.head,
             )
             .language(language.unwrap_or("text"))
@@ -868,7 +893,10 @@ fn edit(
             let on = Arc::clone(&on_text);
             ui::bounded_text_area(
                 format!("{base}-edit"),
-                format!("{} text", which.title()),
+                cx.text(match which {
+                    Which::Request => "editor.request_text",
+                    Which::Response => "editor.response_text",
+                }),
                 scope,
                 text,
             )
@@ -1206,5 +1234,40 @@ mod tests {
         // The response half has no editor: its Raw view is lines.
         assert!(rt.press_key("t-response-mode:2"));
         assert!(rt.rect_of("t-response-edit").is_none());
+    }
+
+    /// Pretty, Headers, Raw and Hex start their words at the same place, so switching views
+    /// moves nothing.
+    #[test]
+    fn every_view_starts_at_the_same_inset() {
+        let (_temp, mut rt) = window(false);
+        let inset = ui::Tokens::of(rt.theme()).inset;
+        let mut tops = Vec::new();
+        // The views in their order; Headers splits a line into a padded name and value.
+        for (mode, (line, pad)) in [
+            ("t-request-t1", 0.0),
+            ("t-request-t1-n", 0.0),
+            ("t-request-t1", 0.0),
+            ("t-request-t1", 0.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(rt.press_key(&format!("t-request-mode:{mode}")));
+            for _ in 0..4 {
+                rt.frame();
+            }
+            let words = rt.rect_of(line).unwrap();
+            assert!(
+                (words.x + pad - inset).abs() < 0.5,
+                "view {mode} starts at {}, not {inset}",
+                words.x + pad
+            );
+            tops.push(words.y);
+        }
+        assert!(
+            tops.windows(2).all(|w| (w[0] - w[1]).abs() < 0.5),
+            "{tops:?}"
+        );
     }
 }
