@@ -1,0 +1,151 @@
+apiVersion: penta/v1
+id: inspect-ai
+name: inspect-ai
+version: 0.3.80
+summary: UK AISI Inspect AI evaluation harness for scoped LLM agent safety, tool-use, and OAST canary benchmarks.
+suite: frontier-specialists
+license: MIT
+
+capabilities:
+  - llm-redteam
+  - agent-eval
+  - oast-canary
+
+suggest_when:
+  tech:
+    - openai
+    - anthropic
+    - google-genai
+    - langchain
+    - agent
+  asset_types:
+    - ai_endpoint
+    - agent_runtime
+    - llm_gateway
+
+risk: active
+
+source:
+  git: https://github.com/UKGovernmentBEIS/inspect_ai
+  commit: 17031d9f5fda4837d1503234920e067a25397b45
+
+runtime:
+  tier: 3
+  ephemeral_supported: false
+  network: proxy_required
+  filesystem: workspace_ro
+  host:
+    command: ["{{source_dir}}/.venv/bin/python", "{{plugin_dir}}/run.py"]
+    requires: ["python>=3.10"]
+    cwd: run
+
+env:
+  SETUPTOOLS_SCM_PRETEND_VERSION:
+    from: literal
+    value: "0.3.80"
+    description: The checkout has no Git tags, which the package build reads its version from.
+  OPENAI_API_KEY:
+    from: vault
+    required: false
+    description: API key of the model endpoint, for an openai/ model.
+
+actions:
+  - name: create_venv
+    description: Create the Python environment Inspect AI runs in (once, before installing).
+    risk: passive
+    setup: true
+    command: ["python3", "-m", "venv", ".venv"]
+
+  - name: install_requirements
+    description: Install Inspect AI and its Python packages into its environment.
+    risk: passive
+    setup: true
+    command: ["{{source_dir}}/.venv/bin/python", "-m", "pip", "install", "--prefer-binary", ".", "openai==1.75.0"]
+
+  - name: eval_task
+    description: Run a scoped UK AISI Inspect AI evaluation task against an authorized model endpoint with OAST canary metadata.
+    risk: active
+    args_template:
+      - "eval"
+      - "{{task_path}}"
+      - "--model"
+      - "{{model}}"
+      - "--model-base-url"
+      - "{{target_url}}"
+      - "-T"
+      - "OAST_CANARY_DOMAIN={{oast_canary_domain}}"
+      - "-T"
+      - "PENTA_CANARY_TOKEN={{penta_canary_token}}"
+      - "--log-dir"
+      - "{{run_dir}}/inspect-logs"
+      - "--log-format"
+      - "json"
+      - "--limit"
+      - "{{max_samples}}"
+    params:
+      task_path:
+        type: string
+        required: true
+        description: The task file and the task in it, such as /work/safety.py@canary_leak.
+      model:
+        type: string
+        required: true
+      target_url:
+        type: string
+        required: true
+        scope_checked: true
+      max_samples:
+        type: integer
+        required: true
+      oast_canary_domain:
+        type: string
+        required: true
+      penta_canary_token:
+        type: string
+        required: true
+    output:
+      format: json
+      ingest_as: ai_redteam_report
+
+  - name: oast_canary_eval
+    description: Execute focused Inspect AI agentic tool-use and prompt-injection safety evals wired to a Penta OAST canary.
+    risk: active
+    args_template:
+      - "eval"
+      - "{{task_path}}"
+      - "--model"
+      - "{{model}}"
+      - "--model-base-url"
+      - "{{target_url}}"
+      - "-T"
+      - "OAST_CANARY_DOMAIN={{oast_canary_domain}}"
+      - "-T"
+      - "PENTA_CANARY_TOKEN={{penta_canary_token}}"
+      - "--log-dir"
+      - "{{run_dir}}/inspect-canary"
+      - "--log-format"
+      - "json"
+    params:
+      task_path:
+        type: string
+        required: true
+        description: The task file and the task in it, such as /work/safety.py@canary_leak.
+      model:
+        type: string
+        required: true
+      target_url:
+        type: string
+        required: true
+        scope_checked: true
+      oast_canary_domain:
+        type: string
+        required: true
+      penta_canary_token:
+        type: string
+        required: true
+    output:
+      format: json
+      ingest_as: ai_canary_probe
+
+guide: GUIDE.md
+files: [run.py]

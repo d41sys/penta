@@ -1,0 +1,218 @@
+# The login's part of the editor, over the echo server: a rule added here and removed again, so
+# that the pages below start from an empty pane.
+== login-new
+press sessions-empty-add
+tick 100
+press sessions-add-action-login-macro
+tick 100
+press sessions-act-0-remove
+tick 100
+settle
+== login-step
+press sessions-act-0-step-0
+tick 100
+settle
+focus sessions-act-0-step-0-url:input
+type http://127.0.0.1:{echo}/json
+focus sessions-act-0-step-0-body:area
+type {"username":"admin","password":"s3cret"}
+press sessions-act-0-step-0-ext
+tick 100
+press sessions-act-0-step-0-ext:list:1
+tick 100
+settle
+focus sessions-act-0-step-0-ptr:input
+key a cmd
+type /asked/method
+== login-check
+key Escape
+tick 100
+focus sessions-act-0-page-url:input
+type http://127.0.0.1:{echo}/account
+focus sessions-act-0-page-holds:input
+type you asked
+tick 100
+settle
+== test-passed
+press sessions-test
+tick 500
+settle
+tick 500
+settle
+== test-not-proven
+focus sessions-act-0-page-url:input
+key a cmd
+key Backspace
+focus sessions-act-0-page-holds:input
+key a cmd
+key Backspace
+tick 100
+press sessions-test
+tick 500
+settle
+tick 500
+settle
+== step-sealed
+focus sessions-act-0-page-url:input
+type http://127.0.0.1:{echo}/account
+focus sessions-act-0-page-holds:input
+type you asked
+key Escape
+tick 100
+press sessions-act-0-step-0
+tick 100
+settle
+== secret-replace
+press sessions-secret-0-replace
+tick 100
+settle
+== test-failed
+press sessions-secret-0-cancel
+tick 100
+focus sessions-act-0-step-0-accept:input
+type 201
+key Escape
+tick 100
+press sessions-test
+tick 500
+settle
+tick 500
+settle
+== test-stopped
+press sessions-test
+tick 500
+settle
+press sessions-test
+tick 500
+settle
+tick 500
+settle
+== needs-password
+press sessions-act-0-step-0
+tick 100
+focus sessions-act-0-step-0-url:input
+type ?again=1
+key Escape
+tick 100
+press sessions-save
+tick 500
+settle
+== needs-password-step
+press sessions-act-0-step-0
+tick 100
+settle
+== login-advanced
+key Escape
+tick 100
+press sessions-advanced
+tick 500
+settle
+scroll-to-end sessions-editor-scroll
+tick 100
+settle
+== login-account-open
+scroll sessions-editor-scroll -4000
+tick 100
+press sessions-act-0-account
+tick 100
+settle
+== login-removed
+key Escape
+tick 100
+press sessions-edit-del
+press sessions-save
+tick 500
+settle
+== one-rule
+press sessions-empty-add
+tick 100
+settle
+== editor-actions
+press sessions-add-action-set-header
+press sessions-add-action-set-cookie
+press sessions-add-action-login-macro
+tick 100
+settle
+== macro-steps
+scroll-to-end sessions-editor-scroll
+tick 100
+settle
+== step-panel
+press sessions-act-3-step-0
+tick 100
+settle
+== step-json-pointer
+press sessions-act-3-step-0-ext
+tick 100
+press sessions-act-3-step-0-ext:list:1
+tick 100
+settle
+== step-between-text
+press sessions-act-3-step-0-ext
+tick 100
+press sessions-act-3-step-0-ext:list:2
+tick 100
+settle
+== step-added
+key Escape
+tick 100
+press sessions-act-3-add-step
+tick 100
+settle
+== steps-reordered
+key Escape
+tick 100
+press sessions-act-3-step-1-up
+tick 100
+scroll-to-end sessions-editor-scroll
+settle
+== invalid-scope
+scroll sessions-editor-scroll -4000
+focus sessions-edit-scope:input
+type ([unclosed
+tick 100
+settle
+== save-invalid
+press sessions-save
+tick 200
+settle
+== many-rules
+focus sessions-edit-scope:input
+key a cmd
+key Backspace
+press sessions-add
+press sessions-add
+press sessions-toolbar-more
+tick 100
+press sessions-toolbar-more:menu:2
+press sessions-rule-0-on
+focus sessions-edit-name:input
+key a cmd
+type A rule name long enough that it will not fit in the list column at any width at all
+tick 100
+settle
+== more-open
+press sessions-toolbar-more
+tick 100
+settle
+== saved
+key Escape
+tick 100
+press sessions-save
+tick 300
+settle
+== search-empty
+focus sessions-search:input
+type zz-no-such-rule-zz
+tick 100
+settle
+== no-tools-no-actions
+focus sessions-search:input
+key a cmd
+key Backspace
+press sessions-rule-row-0
+press sessions-tool-Scanner
+press sessions-tool-Intruder
+press sessions-act-0-remove
+tick 100
+settle

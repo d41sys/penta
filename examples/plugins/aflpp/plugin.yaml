@@ -1,0 +1,78 @@
+apiVersion: penta/v1
+id: aflpp
+name: aflpp
+version: 4.21.0
+summary: AFL++ coverage-guided QA fuzzing harness with bounded CPU time, RSS memory, and corpus execution caps.
+suite: client-binary
+license: Apache-2.0
+
+capabilities:
+  - coverage-fuzzing
+  - crash-triage
+  - binary-qa
+
+suggest_when:
+  tech:
+    - c
+    - cpp
+    - rust
+    - fuzz-harness
+  asset_types:
+    - binary_artifact
+    - fuzz_target
+
+risk: active
+
+runtime:
+  tier: 2
+  ephemeral_supported: true
+  network: none
+  filesystem: workspace_ro
+  container:
+    # Official image of the AFL++ project (tag v4.21c); digest is the multi-arch index of that tag.
+    image: docker.io/aflplusplus/aflplusplus@sha256:316f515ded116684a0e7a55cdbb094f6dcdd0b16f040bcf368c193824180b291
+    entrypoint: ["afl-fuzz"]
+
+actions:
+  - name: fuzz_bounded
+    description: Run coverage-guided fuzzing with strict wall-clock, RSS memory, and execution limits in an offline container.
+    risk: active
+    args_template:
+      - "-i"
+      - "{{corpus_dir}}"
+      - "-o"
+      - "/out/afl-out"
+      - "-V"
+      - "{{max_time_secs}}"
+      - "-m"
+      - "{{max_rss_mib}}"
+      - "-E"
+      - "{{max_corpus_inputs}}"
+      - "--"
+      - "{{target_binary}}"
+    params:
+      corpus_dir:
+        type: string
+        required: true
+        scope_checked: false
+      max_time_secs:
+        type: string
+        required: true
+        scope_checked: false
+      max_rss_mib:
+        type: string
+        required: true
+        scope_checked: false
+      max_corpus_inputs:
+        type: string
+        required: true
+        scope_checked: false
+      target_binary:
+        type: string
+        required: true
+        scope_checked: false
+    output:
+      format: json
+      ingest_as: fuzz_summary
+
+guide: GUIDE.md

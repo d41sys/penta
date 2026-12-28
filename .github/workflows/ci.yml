@@ -2,9 +2,8 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, feat/full-security-workbench, "release/**"]
   pull_request:
-    branches: [main]
 
 permissions:
   contents: read
@@ -14,72 +13,36 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  rust-check:
-    name: Rust (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+  check:
+    name: just check (macOS)
+    runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v7
+      - name: Install the pinned Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: taiki-e/install-action@v2
         with:
-          components: rustfmt, clippy
+          tool: just,cargo-nextest,cargo-deny
       - uses: Swatinem/rust-cache@v2
-      - name: Check formatting
-        if: matrix.os == 'ubuntu-latest'
-        run: cargo fmt --all -- --check
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Test workspace & adversarial security suite
-        run: cargo test --workspace
-      - name: Smoke test penta CLI
-        run: |
-          cargo run -p penta-cli -- version
-          cargo run -p penta-cli -- lab list
-          cargo run -p penta-cli -- plugin list
-
-  desktop-ui:
-    name: Desktop UI (Lint · Typecheck · Test · Build)
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: apps/desktop
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
         with:
-          node-version: "22"
-          cache: "npm"
-          cache-dependency-path: apps/desktop/package-lock.json
-      - name: Install dependencies
-        run: npm ci
-      - name: Lint (Biome)
-        run: npm run lint
-      - name: Typecheck (tsc)
-        run: npm run typecheck
-      - name: Unit tests (Vitest)
-        run: npm run test
-      - name: Production build (Vite)
-        run: npm run build
+          workspaces: |
+            . -> target
+      - name: The same gate as local
+        run: just check
 
-  security-audit:
-    name: Security & Spec Hygiene
-    runs-on: ubuntu-latest
+  live:
+    name: just live (macOS)
+    runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
-      - name: Verify all 6 starter plugin manifests, beginner guides, and registry
-        run: |
-          test -f registry/registry.json
-          count=0
-          for dir in examples/plugins/*; do
-            test -f "$dir/plugin.yaml"
-            test -f "$dir/GUIDE.md"
-            count=$((count + 1))
-          done
-          test "$count" -ge 6
-      - name: Verify Tauri v2 strict CSP configuration
-        run: |
-          grep -q '"csp":' apps/desktop/src-tauri/tauri.conf.json
-          grep -q "object-src 'none'" apps/desktop/src-tauri/tauri.conf.json
+      - uses: actions/checkout@v7
+      - name: Install the pinned Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just,cargo-nextest
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+      - name: Real shells, agents and sockets
+        run: just live

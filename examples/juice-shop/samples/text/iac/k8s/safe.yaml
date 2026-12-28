@@ -1,0 +1,19 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: citrus-worker-safe
+spec:
+  automountServiceAccountToken: false
+  containers:
+    - name: worker
+      image: citrus/worker:1.4.2
+      securityContext:
+        privileged: false
+        allowPrivilegeEscalation: false
+        runAsNonRoot: true
+        runAsUser: 10001
+        readOnlyRootFilesystem: true
+      resources:
+        limits:
+          cpu: 500m
+          memory: 256Mi

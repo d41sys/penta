@@ -1,0 +1,701 @@
+# The shell: the avatar menu, the workspace panel and dialog, the tabs (colour, groups, the
+# context menu), the + popover, splits and islands, the icon tools, notifications, toasts,
+# shortcuts, the palette and its categories, and the status bar.
+size 1512 949
+a11y on
+settle
+expect shell-avatar role = button
+expect shell-workspace w > 40
+expect shell-tab-1 role = tab
+expect shell-tab-1 label = Proxy
+expect shell-proxy label = Proxy off
+expect shell-find label = Find and replace (⌘F)
+expect shell-search label = Command palette (/ or ⌘K)
+expect shell-settings label = Settings (⌘,)
+expect-missing shell-theme
+expect-missing shell-held
+expect-missing shell-bell-dot
+expect-missing shell-island-history-close
+expect shell-footer h = 22
+expect shell-footer-path w > 40
+expect shell-footer-proxy w > 40
+expect-missing shell-footer-branch
+
+# A context menu stays where it opened: hovering its items and submenus moves nothing.
+secondary-press-at 600 180
+tick 400
+settle
+expect history-menu:menu x = 600
+expect history-menu:menu y = 180
+expect history-menu:menu w > 262
+expect history-menu:menu w < 264
+expect history-menu:menu h = 263
+# This row has a response, so its own entries (links, save, delete) fold under the source.
+expect history-menu:menu:11 label = Proxy
+hover history-menu:menu:2
+tick 200
+settle
+expect history-menu:menu x = 600
+expect history-menu:menu y = 180
+expect history-menu:menu w > 262
+expect history-menu:menu w < 264
+expect history-menu:menu h = 263
+hover history-menu:menu:4
+tick 200
+settle
+expect history-menu:menu x = 600
+expect history-menu:menu y = 180
+expect history-menu:menu w > 262
+expect history-menu:menu w < 264
+expect history-menu:menu h = 263
+hover history-menu:menu:5
+tick 200
+settle
+expect history-menu:menu x = 600
+expect history-menu:menu y = 180
+expect history-menu:menu w > 262
+expect history-menu:menu w < 264
+expect history-menu:menu h = 263
+hover history-menu:menu:7
+tick 200
+settle
+expect history-menu:menu x = 600
+expect history-menu:menu y = 180
+expect history-menu:menu w > 262
+expect history-menu:menu w < 264
+expect history-menu:menu h = 263
+hover history-menu:menu:8
+tick 200
+settle
+expect history-menu:menu x = 600
+expect history-menu:menu y = 180
+expect history-menu:menu w > 262
+expect history-menu:menu w < 264
+expect history-menu:menu h = 263
+hover history-menu:menu:8:sub:0
+tick 200
+settle
+expect history-menu:menu x = 600
+expect history-menu:menu y = 180
+expect history-menu:menu w > 262
+expect history-menu:menu w < 264
+expect history-menu:menu h = 263
+hover history-menu:menu:8:sub:1
+tick 200
+settle
+expect history-menu:menu x = 600
+expect history-menu:menu y = 180
+expect history-menu:menu w > 262
+expect history-menu:menu w < 264
+expect history-menu:menu h = 263
+hover history-menu:menu:8:sub:2
+tick 200
+settle
+expect history-menu:menu x = 600
+expect history-menu:menu y = 180
+expect history-menu:menu w > 262
+expect history-menu:menu w < 264
+expect history-menu:menu h = 263
+hover history-menu:menu:8:sub:3
+tick 200
+settle
+expect history-menu:menu x = 600
+expect history-menu:menu y = 180
+expect history-menu:menu w > 262
+expect history-menu:menu w < 264
+expect history-menu:menu h = 263
+hover history-menu:menu:9
+tick 200
+settle
+expect history-menu:menu x = 600
+expect history-menu:menu y = 180
+expect history-menu:menu w > 262
+expect history-menu:menu w < 264
+expect history-menu:menu h = 263
+hover history-menu:menu:9:sub:0
+tick 200
+settle
+expect history-menu:menu x = 600
+expect history-menu:menu y = 180
+expect history-menu:menu w > 262
+expect history-menu:menu w < 264
+expect history-menu:menu h = 263
+hover history-menu:menu:9:sub:1
+tick 200
+settle
+expect history-menu:menu x = 600
+expect history-menu:menu y = 180
+expect history-menu:menu w > 262
+expect history-menu:menu w < 264
+expect history-menu:menu h = 263
+hover history-menu:menu:11
+tick 200
+settle
+expect history-menu:menu x = 600
+expect history-menu:menu y = 180
+expect history-menu:menu w > 262
+expect history-menu:menu w < 264
+expect history-menu:menu h = 263
+key Escape
+tick 200
+settle
+
+
+# The window's buttons (where the window is asked to put them), the avatar, the workspace
+# button, the tab, + and the tools share one centre line, 20 px under the window's top.
+expect shell-lights y = 13
+expect shell-lights h = 14
+expect shell-avatar y = 6
+expect shell-avatar h = 28
+expect shell-workspace y = 6
+expect shell-workspace h = 28
+expect shell-tab-1 y = 6
+expect shell-tab-1 h = 28
+expect shell-add y = 6
+expect shell-add h = 28
+expect shell-find y = 6
+expect shell-find h = 28
+expect shell-settings y = 6
+expect shell-settings h = 28
+
+# The account panel opens below the avatar: who this is, then Appearance and Settings.
+press shell-avatar
+tick 100
+settle
+expect shell-avatar-head w > 200
+expect shell-avatar-appearance w > 200
+expect shell-avatar-settings w > 200
+expect-missing shell-avatar-quit
+press shell-avatar
+tick 100
+settle
+# About is in the menu bar and the palette.
+press shell-search
+tick 100
+settle
+type About Penta
+press shell-palette-row-about
+tick 100
+settle
+# A dialog leaves the header to the window: its edges and its tools move and zoom it; the
+# dialog itself and the page under its dim do not.
+expect-titlebar 2 20 yes
+expect-titlebar 1507 20 yes
+expect-titlebar 1450 20 yes
+expect-titlebar 756 475 no
+expect-titlebar 20 600 no
+press shell-about:close
+tick 300
+settle
+expect-missing shell-about
+
+# The workspace button opens the palette on its Workspaces category: the open workspace
+# marked, with its tab count, then Open folder and New workspace.
+press shell-workspace
+tick 100
+settle
+expect shell-palette:search w > 100
+expect shell-palette-row-workspace-current w > 200
+expect shell-palette-tabs-workspace-current text = 1 tab
+expect shell-palette-rename-workspace-current w > 0
+expect-missing shell-palette-remove-workspace-current
+expect shell-palette-row-open-folder w > 200
+press shell-palette-row-new-workspace
+tick 300
+settle
+expect shell-workspace-gate w > 500
+expect shell-gate-create-submit disabled = true
+expect shell-gate-kind:0 w > 20
+expect shell-gate-kind:1 w > 20
+expect shell-gate-open-folder tooltip = Open folder
+
+# Remote and Cloud have no backend: each says so and shows nothing else.
+press shell-gate-kind:1
+tick 100
+settle
+expect shell-gate-unavailable w > 100
+expect-missing shell-gate-create-submit
+expect-missing shell-gate-current
+press shell-gate-kind:2
+tick 100
+settle
+expect shell-gate-unavailable w > 100
+press shell-gate-kind:0
+tick 100
+settle
+expect-missing shell-gate-unavailable
+
+# An error stands under the field it is about.
+focus shell-gate-path:input
+type relative/dir
+focus shell-gate-name:input
+type Acme
+tick 100
+settle
+press shell-gate-create-submit
+tick 100
+settle
+expect shell-gate-path-error text contains absolute
+expect-missing shell-gate-name-error
+press shell-workspace-gate:close
+tick 300
+settle
+expect-missing shell-workspace-gate
+
+# The + popover lists tools, not their sub-tabs: one Proxy, one Target, and none of
+# History, Intercept, WebSockets, Match and replace, Site Map, Scope or Issues.
+press shell-add
+tick 100
+settle
+expect shell-add:open-proxy label contains Proxy
+expect shell-add:open-target label contains Target
+expect-missing shell-add:open-history
+expect-missing shell-add:open-intercept
+expect-missing shell-add:open-websockets
+expect-missing shell-add:open-match-replace
+expect-missing shell-add:open-sitemap
+expect-missing shell-add:open-scope
+expect-missing shell-add:open-issues
+expect-missing shell-add:open-settings
+expect shell-add-menu max_y = 0
+
+# A filter that matches nothing leaves the popover as wide, and in the same place, as the
+# full list, with the empty note inside it.
+expect shell-add-grid w = 1020
+expect shell-add-grid x > 330
+expect shell-add-grid x < 331
+type zzzz
+tick 100
+settle
+expect-missing shell-add:open-proxy
+expect shell-add-grid w = 1020
+expect shell-add-grid x > 330
+expect shell-add-grid x < 331
+expect shell-add-body w = 1020
+expect shell-add-empty w = 1020
+key Escape
+tick 100
+settle
+
+# At 1280x800 the grid fits without scrolling and holds every tool once.
+size 1280 800
+settle
+press shell-add
+tick 100
+settle
+expect shell-add-menu max_y = 0
+expect shell-add:open-proxy w > 20
+expect shell-add:open-repeater w > 20
+expect shell-add:open-intruder w > 20
+expect shell-add:open-organizer w > 20
+expect shell-add:open-target w > 20
+expect shell-add:open-decoder w > 20
+expect shell-add:open-comparer w > 20
+expect shell-add:open-sequencer w > 20
+expect shell-add:open-sessions w > 20
+expect shell-add:open-authz w > 20
+expect shell-add:open-collaborator w > 20
+expect shell-add:open-poc w > 20
+expect shell-add:open-scans w > 20
+expect shell-add:open-dashboard w > 20
+expect shell-add:open-findings w > 20
+expect shell-add:open-graph w > 20
+expect shell-add:open-workflows w > 20
+expect shell-add:open-protect w > 20
+expect shell-add:open-code-review w > 20
+expect shell-add:open-bench w > 20
+expect shell-add:open-dynamic-re w > 20
+expect shell-add:open-blue-crypto w > 20
+expect shell-add:open-privacy w > 20
+expect shell-add:open-policy-grc w > 20
+expect shell-add:open-reverse w > 20
+expect shell-add:open-agent w > 20
+expect shell-add:open-tools w > 20
+expect shell-add:open-extensions w > 20
+expect shell-add:open-notes w > 20
+expect shell-add:open-terminal w > 20
+# The Logger is a sub-tab of Analytics & Logs now: its name still finds that tool.
+focus shell-add-filter:input
+type logger
+tick 100
+settle
+expect shell-add:open-dashboard w > 20
+expect-missing shell-add:open-proxy
+key Escape
+tick 100
+settle
+size 1512 949
+settle
+
+# A group opens with the sub-tab last shown: Intercept chosen in Proxy, then Proxy from the
+# + menu goes back to it.
+press shell-island-proxy-tabs:0
+tick 100
+settle
+expect shell-island-intercept w > 100
+press shell-add
+tick 100
+settle
+press shell-add:open-decoder
+tick 100
+settle
+expect shell-tab-2 label = Decoder & JWT
+press shell-add
+tick 100
+settle
+press shell-add:open-proxy
+tick 100
+settle
+expect shell-tab-1 label = Proxy
+expect shell-island-intercept w > 100
+expect-missing shell-tab-3
+press shell-island-proxy-tabs:1
+tick 100
+settle
+expect shell-island-history w > 100
+
+# A pane opens in a new tab from the + popover.
+press shell-add
+tick 100
+settle
+press shell-add:open-repeater
+tick 100
+settle
+expect shell-tab-3 label = Repeater
+expect shell-island-repeater w > 100
+
+# Back to History, then Repeater split in beside it from the + popover: the tab shows the
+# focused pane's title.
+press shell-tab-1
+tick 100
+settle
+press shell-add
+tick 100
+settle
+press shell-add:right-repeater
+tick 100
+settle
+expect shell-tab-1 label = Proxy
+
+# Focus follows a press.
+press-at 1130 60
+move -1 -1
+tick 100
+settle
+expect shell-tab-1 label = Repeater
+press-at 500 60
+move -1 -1
+tick 100
+settle
+expect shell-tab-1 label = Proxy
+
+# Decoder split in below moves here and its tab closes.
+press shell-add
+tick 100
+settle
+press shell-add:down-decoder
+tick 100
+settle
+expect-missing shell-tab-2
+expect shell-island-history h < 500
+expect shell-island-repeater h > 700
+press shell-island-decoder-close
+tick 100
+settle
+expect-missing shell-island-decoder
+expect-missing history-search-pop
+snapshot shell-split-light
+
+# Divider drag moves the split ratio interactively (gutter sits at x=756 in 1512px window).
+down 756 400
+move 906 400
+up 906 400
+tick 100
+settle
+expect shell-island-history w > 820
+expect shell-island-repeater w < 620
+# Drag back to equal split so later dark snapshot stays symmetric.
+down 906 400
+move 756 400
+up 756 400
+move 10 10
+tick 100
+settle
+expect shell-island-history w > 720
+expect shell-island-history w < 770
+
+# Cmd+, opens Settings as a panel over the window, with no tab of its own.
+key , cmd
+tick 100
+settle
+expect settings-frame w > 100
+expect settings-panel w > 100
+expect shell-island-history w > 100
+
+# Cmd+K opens the palette above Settings: a click on its Panes chip (at its place in the window)
+# reaches it. Escape closes the palette alone.
+key k cmd
+tick 100
+settle
+press-at 514 184
+tick 100
+settle
+expect shell-palette-group-panes w > 0
+expect-missing shell-palette-group-settings
+expect shell-palette-group-panes-traffic w > 0
+expect-missing shell-palette-row-history
+# Rows are 40 px high and 2 px apart: the next row starts 42 px below the one before.
+expect shell-palette-row-proxy h = 40
+expect shell-palette-row-proxy y > 267
+expect shell-palette-row-proxy y < 269
+expect shell-palette-row-repeater y > 309
+expect shell-palette-row-repeater y < 311
+key Escape
+tick 300
+settle
+expect-missing shell-palette:search
+expect settings-frame w > 100
+
+# A toast (a scope save) is kept in the notifications.
+expect-missing shell-bell-dot
+press settings-nav-scope
+tick 100
+settle
+press settings-scope-save
+tick 100
+settle
+key Escape
+tick 300
+settle
+expect-missing settings-nav
+expect-missing settings-panel
+expect shell-island-history w > 100
+expect shell-island-repeater w > 100
+expect-missing shell-island-intercept
+expect shell-island-history w > 100
+expect shell-bell-dot w = 6
+press shell-bell
+tick 100
+settle
+expect shell-notes-0 w > 100
+expect shell-notes-group-hour w > 100
+expect shell-notes-0-unread w = 6
+expect shell-notes-unread text = 1 unread
+# A press on a notification reads it; Dismiss removes it.
+press shell-notes-0
+tick 100
+settle
+expect-missing shell-notes-0-unread
+expect-missing shell-notes-unread
+expect-missing shell-bell-dot
+press shell-notes-0-dismiss
+tick 100
+settle
+expect shell-notes-empty w > 100
+expect-missing shell-notes-clear
+press shell-notes-close
+tick 100
+settle
+
+# A long toast wraps inside the stack's width and closes with its button.
+key k cmd
+tick 100
+type Copy CA
+tick 100
+key Enter
+tick 100
+settle
+expect shell-toasts w = 360
+expect shell-toasts:2 h > 60
+press shell-toasts:2:close
+tick 300
+settle
+expect-missing shell-toasts:2
+
+# Mark all read keeps the notes; Clear all removes them and the empty state shows.
+press shell-bell
+tick 100
+settle
+expect shell-notes-unread w > 20
+press shell-notes-read
+tick 100
+settle
+expect-missing shell-notes-unread
+expect shell-notes-0 w > 100
+press shell-notes-clear
+tick 100
+settle
+expect shell-notes-empty w > 100
+expect-missing shell-notes-clear
+press shell-notes-close
+tick 100
+settle
+
+# The palette opens with Cmd+K on All; the arrows walk its categories while the query is empty.
+key k cmd
+tick 100
+settle
+expect shell-palette:search w > 100
+expect shell-palette-group-panes w > 0
+# At the end of the virtual list the last row is visible, not necessarily its group heading.
+scroll-to-end shell-palette-list
+tick 100
+settle
+expect shell-palette-row-settings-advanced w > 100
+scroll shell-palette-list -100000
+tick 100
+settle
+expect shell-palette-group-panes w > 0
+key ArrowRight
+tick 100
+settle
+expect shell-palette-group-panes w > 0
+expect-missing shell-palette-group-commands
+expect-missing shell-palette-group-settings
+key ArrowLeft
+key ArrowLeft
+tick 100
+settle
+expect-missing shell-palette-group-panes
+expect shell-palette-row-settings-appearance w > 100
+expect-missing shell-palette-row-settings-pane
+key Escape
+tick 300
+settle
+expect-missing shell-palette:search
+
+# `/` outside a field opens the palette too; a pane title and Enter go to it.
+key /
+tick 100
+settle
+expect shell-palette:search w > 100
+type Intercept
+tick 100
+key Enter
+tick 100
+settle
+expect-missing shell-palette:search
+expect shell-island-intercept w > 100
+
+dark on
+press shell-tab-1
+tick 100
+settle
+snapshot shell-split-dark
+dark off
+
+# A click focuses its pane without any movement: the button goes down and up at one point. A
+# click on a control in a pane that is not focused focuses the pane and works the control.
+down 1130 60
+up 1130 60
+move -1 -1
+tick 100
+settle
+expect shell-tab-1 label = Repeater
+# The Rules button of the Intercept header.
+down 568 64
+up 568 64
+move -1 -1
+tick 100
+settle
+expect shell-tab-1 label = Proxy
+expect intercept-rules-panel w > 100
+key Escape
+tick 100
+settle
+expect-missing intercept-rules-panel
+# Repeater's target field, in its island header.
+down 1159 64
+up 1159 64
+move -1 -1
+tick 100
+settle
+expect shell-tab-1 label = Repeater
+expect repeater-target:input focused = true
+down 407 61
+up 407 61
+move -1 -1
+tick 100
+settle
+expect shell-tab-1 label = Proxy
+down 135 61
+up 135 61
+move -1 -1
+tick 100
+settle
+expect shell-tab-1 label = Proxy
+
+# Cmd+W closes the focused pane.
+press-at 1130 60
+move -1 -1
+tick 100
+key w cmd
+tick 100
+settle
+expect-missing shell-island-repeater
+
+# The tab menu: a colour, a new group, folding it, renaming it.
+press shell-tab-1
+tick 100
+settle
+secondary-press-at 270 20
+tick 100
+settle
+expect shell-tab-menu:menu w > 100
+press shell-tab-menu:menu:0
+tick 100
+settle
+press shell-tab-menu:menu:0:sub:5
+tick 100
+settle
+expect-missing shell-tab-menu:menu
+
+# Add to new group: a chip in the tab's colour stands before it.
+secondary-press-at 270 20
+tick 100
+settle
+press shell-tab-menu:menu:2
+tick 100
+settle
+expect shell-group-1 label contains Group 1
+
+# A second tab outside the group; folding the group hides its tab while another is active.
+press shell-add
+tick 100
+settle
+press shell-add:open-decoder
+tick 300
+settle
+press shell-group-1
+tick 300
+settle
+expect shell-group-1 label contains folded
+expect-missing shell-tab-1
+press shell-group-1
+tick 300
+settle
+expect shell-tab-1 w > 40
+
+# The group is renamed from its tab's menu.
+secondary-press-at 340 20
+tick 100
+settle
+press shell-tab-menu:menu:4
+tick 100
+settle
+key a cmd
+type Auth
+key Enter
+tick 100
+settle
+expect shell-group-1 label contains Auth
+
+# Close other tabs keeps this one.
+secondary-press-at 340 20
+tick 100
+settle
+press shell-tab-menu:menu:7
+tick 300
+settle
+expect-missing shell-island-decoder
+expect shell-tab-1 w > 40

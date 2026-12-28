@@ -2,16 +2,14 @@
 target/
 **/*.rs.bk
 
-# Node / Frontend
-node_modules/
-apps/desktop/dist/
-apps/desktop/.vite/
-
 # OS & Editor
 .DS_Store
 Thumbs.db
 .idea/
 .vscode/
+
+# Python
+__pycache__/
 
 # Local docs & plans (kept locally, not tracked in git)
 docs/
@@ -23,3 +21,6 @@ docs/
 .env
 .env.*
 !.env.example
+
+# graft's local graph cache — regenerable, not committed (run `graft build`).
+/graft/

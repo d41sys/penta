@@ -1,0 +1,3 @@
+testMode: assertion
+testLimit: 20000
+seqLen: 20

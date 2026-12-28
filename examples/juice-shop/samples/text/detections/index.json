@@ -1,0 +1,47 @@
+[
+  {
+    "file": "sigma/web_sqli.yml",
+    "tool": "sigma",
+    "expect": "Valid rule that matches the first request in traffic.har."
+  },
+  {
+    "file": "sigma/web_sqli.cases.json",
+    "tool": "detection-test",
+    "expect": "One match and one quiet case both pass."
+  },
+  {
+    "file": "sigma/proc_reverse_shell.yml",
+    "tool": "sigma",
+    "expect": "Valid process rule."
+  },
+  {
+    "file": "sigma/proc_reverse_shell.cases.json",
+    "tool": "detection-test",
+    "expect": "One match and one quiet case both pass."
+  },
+  {
+    "file": "yara/webshell.yar",
+    "tool": "yara-x",
+    "expect": "Matches the inert web shell marker."
+  },
+  {
+    "file": "yara/webshell.cases.json",
+    "tool": "detection-test",
+    "expect": "One match and one quiet case both pass."
+  },
+  {
+    "file": "falco/shell_in_container.yaml",
+    "tool": "falco",
+    "expect": "Flags a shell in a container."
+  },
+  {
+    "file": "falco/shell_in_container.cases.json",
+    "tool": "detection-test",
+    "expect": "One match and one quiet case both pass."
+  },
+  {
+    "file": "traffic.har",
+    "tool": "traffic-detection",
+    "expect": "The SQL injection rule matches one of two exchanges."
+  }
+]

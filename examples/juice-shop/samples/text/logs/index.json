@@ -1,0 +1,22 @@
+[
+  {
+    "file": "okta.json",
+    "tool": "forensics",
+    "expect": "MFA removal then session and token, plus impossible location."
+  },
+  {
+    "file": "entra.json",
+    "tool": "forensics",
+    "expect": "High-privilege consent and an admin role grant."
+  },
+  {
+    "file": "github.jsonl",
+    "tool": "forensics",
+    "expect": "A new token followed by a mass clone."
+  },
+  {
+    "file": "quiet.json",
+    "tool": "forensics",
+    "expect": "No findings."
+  }
+]

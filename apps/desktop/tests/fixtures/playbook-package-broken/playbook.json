@@ -1,0 +1,7 @@
+{
+  "name": "broken-kit",
+  "version": "1.2.0",
+  "description": "Reflected and stored XSS sweeps and CSRF token checks.",
+  "author": "Penta examples",
+  "skills": ["xss-sweep", "csrf-check"]
+}

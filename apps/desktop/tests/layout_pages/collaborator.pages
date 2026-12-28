@@ -1,0 +1,192 @@
+== empty
+tick 100
+settle
+== settings-open
+press collaborator-settings
+tick 100
+settle
+== confirm-network
+focus collaborator-http-bind:input
+key a cmd
+type 0.0.0.0
+press collaborator-http-start
+tick 100
+settle
+== http-running
+press collaborator-confirm-http-cancel
+focus collaborator-http-bind:input
+key a cmd
+type 127.0.0.1
+focus collaborator-http-port:input
+key a cmd
+type {free1}
+press collaborator-http-start
+tick 300
+settle
+== payloads
+focus collaborator-gen-count:input
+key a cmd
+type 3
+press collaborator-gen-btn
+tick 300
+settle
+== dns-confirm
+focus collaborator-dns-zone:input
+type oast.example.test
+focus collaborator-dns-bind:input
+key a cmd
+type 0.0.0.0
+press collaborator-dns-start
+tick 100
+settle
+scroll-to-end collaborator-settings-panel-body
+settle
+== dns-running
+press collaborator-confirm-dns-cancel
+focus collaborator-dns-bind:input
+key a cmd
+type 127.0.0.1
+focus collaborator-dns-port:input
+key a cmd
+type {free2}
+press collaborator-dns-start
+tick 300
+settle
+== dns-payloads
+press collaborator-gen-dns-btn
+tick 300
+settle
+== public-base
+focus collaborator-public-base:input
+type https://callbacks.example.test/
+press collaborator-save-base
+tick 300
+settle
+== interaction
+press collaborator-settings
+key , cmd
+tick 100
+settle
+press settings-nav-scope
+tick 100
+settle
+press settings-scope-loopback
+press settings-scope-save
+tick 200
+settle
+key Escape
+tick 300
+settle
+key 3 cmd
+tick 300
+settle
+focus repeater-target:input
+key a cmd
+type http://127.0.0.1:{free1}
+focus repeater-request-edit:area
+key a cmd
+type GET /cb/manualprobe?x=1 HTTP/1.1
+key Enter
+type Host: 127.0.0.1:{free1}
+key Enter
+type X-Probe: one
+key Enter
+key Enter
+press repeater-send
+tick 500
+settle
+key k cmd
+tick 100
+settle
+type Collaborator
+tick 100
+key Enter
+tick 200
+settle
+press collaborator-poll
+tick 300
+settle
+== chosen
+press collaborator-hit-row-1
+tick 200
+settle
+== comment
+focus collaborator-comment:input
+type out-of-band from the probe
+press collaborator-comment-save
+tick 300
+settle
+== filter-none
+focus collaborator-filter:input
+type nothing-matches
+tick 100
+settle
+== type-filter
+focus collaborator-filter:input
+key a cmd
+key Backspace
+press collaborator-type-filter
+tick 100
+settle
+press collaborator-type-http
+tick 100
+settle
+== stopped
+press collaborator-type-filter
+press collaborator-settings
+tick 100
+press collaborator-http-stop
+tick 300
+press collaborator-dns-stop
+tick 300
+settle
+== smtp-confirm
+focus collaborator-smtp-bind:input
+key a cmd
+type 0.0.0.0
+press collaborator-smtp-start
+tick 100
+settle
+scroll-to-end collaborator-settings-panel-body
+settle
+== smtp-running
+press collaborator-confirm-smtp-cancel
+focus collaborator-smtp-bind:input
+key a cmd
+type 127.0.0.1
+focus collaborator-smtp-port:input
+key a cmd
+type {free2}
+press collaborator-smtp-start
+tick 300
+settle
+scroll-to-end collaborator-settings-panel-body
+settle
+== smtp-interaction
+press collaborator-smtp-test
+tick 500
+settle
+press collaborator-settings
+tick 300
+settle
+== smtp-filter
+press collaborator-type-filter
+tick 100
+press collaborator-type-http
+press collaborator-type-smtp
+tick 100
+settle
+== hidden
+press collaborator-type-filter
+press collaborator-detail-hide
+tick 100
+settle
+== payloads-tab
+press collaborator-type-filter
+press collaborator-tab:1
+tick 100
+settle
+== forgotten
+press collaborator-forget
+tick 300
+settle

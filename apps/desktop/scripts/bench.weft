@@ -1,0 +1,55 @@
+# Bench & Eval smoke & interaction script: import a benchmark, open the run dialog, the
+# Compare and Inspect AI tabs.
+size 1280 800
+a11y on
+settle
+
+key k cmd
+tick 100
+settle
+type Bench & Eval
+tick 100
+key Enter
+tick 200
+settle
+expect bench-tabs:0 w > 20
+
+# Runs: the new run dialog says what it needs
+press bench-new-run
+tick 200
+settle
+press bench-new-run-dialog-dismiss
+tick 100
+settle
+
+# Cases: an import that fails says why
+press bench-tabs:1
+tick 100
+settle
+expect bench-import-path w > 100
+focus bench-import-path:input
+type /no/such/benchmark.json
+press bench-import-go
+tick 300
+settle
+
+# Compare: nothing to compare yet
+press bench-tabs:2
+tick 100
+settle
+
+# Inspect AI: the suite's task, then the plugins table
+press bench-tabs:3
+tick 100
+settle
+press bench-inspect-view:1
+tick 100
+settle
+
+size 900 600
+dark on
+tick 100
+settle
+dark off
+size 1280 800
+settle

@@ -1,0 +1,16 @@
+[
+  {
+    "id": "shell",
+    "description": "Inert web shell text",
+    "expected_match": true,
+    "payload": "<?php /* CITRUS-LAB-WEBSHELL */ shell_exec($_GET['c']);",
+    "payload_hex": null
+  },
+  {
+    "id": "page",
+    "description": "Ordinary page",
+    "expected_match": false,
+    "payload": "<?php echo 'lemonade'; ?>",
+    "payload_hex": null
+  }
+]

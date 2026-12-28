@@ -1,0 +1,80 @@
+[package]
+name = "penta"
+version.workspace = true
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Penta desktop front end drawn by the Weft GPU UI engine."
+
+[[bin]]
+name = "penta"
+path = "src/main.rs"
+
+[dependencies]
+blake3.workspace = true
+weft.workspace = true
+ui = { path = "../../crates/ui" }
+settings_ui = { path = "../../crates/settings_ui" }
+workspace = { path = "../../crates/workspace" }
+protocol = { path = "../../crates/protocol" }
+settings = { path = "../../crates/settings" }
+os = { path = "../../crates/os" }
+domain = { path = "../../crates/domain" }
+host = { path = "../../crates/host" }
+re = { path = "../../crates/re" }
+remote = { path = "../../crates/remote" }
+proxy = { path = "../../crates/proxy" }
+policy = { path = "../../crates/policy" }
+plugins = { path = "../../crates/plugins" }
+protect = { path = "../../crates/protect", default-features = false }
+agent = { path = "../../crates/agent" }
+pty = { path = "../../crates/pty" }
+workflow = { path = "../../crates/workflow" }
+lab = { path = "../../crates/lab" }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "net", "io-util"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64.workspace = true
+rand = "0.9"
+regex = "1"
+tempfile = "3"
+notify.workspace = true
+# The vault keeps a shown secret in memory that is wiped when it drops (the version protect uses).
+zeroize = "1"
+url = "2"
+# The Terminal's screen: a VT emulator fed with the PTY's bytes (MIT).
+vt100 = "0.18"
+# The status bar's memory in use and the avatar menu's machine name.
+sysinfo = { version = "0.37", default-features = false, features = ["system"] }
+# Toolbars measure their words with the fonts Weft draws them with.
+weft-text.workspace = true
+# Symbol names are shown demangled: Rust (legacy and v0) and Itanium C++ (MIT or Apache-2.0).
+rustc-demangle = "0.1.28"
+cpp_demangle = "0.6.0"
+
+[dev-dependencies]
+# Reads the screenshots of saved reports back.
+png.workspace = true
+# Reads exported PDF reports back.
+pdf-extract.workspace = true
+# Small ELF, Mach-O and PE executables assembled in code for the Reverse pane's tests.
+domain = { path = "../../crates/domain", features = ["samples"] }
+# Local TLS servers with certificates made at test time, for the Crypto & Blue Ops pane's tests.
+rcgen = { version = "0.13", default-features = false, features = ["pem", "ring"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "ring", "std", "tls12"] }
+tokio-rustls = "0.26"
+# Breaks a table under a pane, so that a read of it fails.
+rusqlite.workspace = true
+# Calls with something added to them, against the grant of the plain one.
+proptest.workspace = true
+os = { path = "../../crates/os", features = ["test-home"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+
+[build-dependencies]
+weft-catalog.workspace = true

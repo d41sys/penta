@@ -1,0 +1,55 @@
+[
+ {
+  "mode": "redesign",
+  "depth": "full",
+  "scope": "page",
+  "shape": "Feature Stack",
+  "theme": "Ribbon",
+  "axes": "dark/grotesk-sans/warm",
+  "hero": "Counter",
+  "nav": "edge-aligned",
+  "footer": "colophon block",
+  "imagery": "screenshots 6 (apps/desktop/tests/snapshots)",
+  "photos": [],
+  "entry": "apps/web/src/app/page.tsx",
+  "fingerprint": "feature-stack|ribbon|counter|edge-aligned|colophon|screenshots",
+  "sections": [
+   "Hero (Counter + real GPU desktop capture with Dark/Light toggle)",
+   "Specs (Hairline rows)",
+   "Screens (4-screen GPU switcher showcase)",
+   "Themes (Real Dark vs Light compare scrubber)",
+   "Whitelist (Target Scope screen + Wave 1 form)",
+   "Footer (Colophon block)"
+  ],
+  "signature": "real GPU Penta desktop captures with interactive dark/light compare scrubber",
+  "waived": [],
+  "prompt": "Penta native GPU desktop security workbench app and Wave 1 whitelist for oursnerver.com",
+  "date": "2026-12-15"
+ },
+ {
+  "shape": "Map / Diagram",
+  "theme": "Cobalt",
+  "axes": "light/grotesk-sans/cool",
+  "hero": "Stage",
+  "nav": "floating cut bar",
+  "footer": "mast",
+  "imagery": "the product",
+  "photos": [],
+  "entry": "apps/web/src/app/page.tsx",
+  "fingerprint": "map-diagram|cobalt|stage|floating-cut-bar|mast|product",
+  "sections": [
+   "Hero (Stage + live workbench)",
+   "Showcase (Policy mapping)",
+   "Pinned (Workflow stages)",
+   "Switcher + Table (Suites & Crates)",
+   "Rows (Questions)",
+   "Band + Form (Wave 1 whitelist)",
+   "Footer (Mast)"
+  ],
+  "signature": "live graphite Intercept, Repeater, and CLI console over Cobalt 8x16 ASCII traffic field",
+  "waived": [],
+  "prompt": "Penta marketing page and Wave 1 early-access whitelist for oursnerver.com",
+  "date": "2026-12-15",
+  "mode": "build"
+ }
+]

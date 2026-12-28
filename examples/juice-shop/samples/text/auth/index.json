@@ -1,0 +1,37 @@
+[
+  {
+    "file": "weak.saml.xml",
+    "tool": "crypto-audit",
+    "expect": "DOCTYPE, wrapping, empty reference, comment in NameID, no expiry, no InResponseTo and SHA-1."
+  },
+  {
+    "file": "unsigned.saml.xml",
+    "tool": "crypto-audit",
+    "expect": "Missing signature."
+  },
+  {
+    "file": "safe.saml.xml",
+    "tool": "crypto-audit",
+    "expect": "No findings."
+  },
+  {
+    "file": "oauth.json",
+    "tool": "crypto-audit",
+    "expect": "Plain PKCE, reused state, no nonce, wildcard and plaintext redirect, alg none."
+  },
+  {
+    "file": "safe.oauth.json",
+    "tool": "crypto-audit",
+    "expect": "No findings."
+  },
+  {
+    "file": "nonces.json",
+    "tool": "crypto-audit",
+    "expect": "A reused nonce and an all-zero nonce."
+  },
+  {
+    "file": "safe.nonces.json",
+    "tool": "crypto-audit",
+    "expect": "No findings."
+  }
+]

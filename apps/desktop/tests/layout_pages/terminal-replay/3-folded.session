@@ -1,0 +1,68 @@
+# A long output that can fold.
+tab checked
+prompt /Users/dev/acme-shop | 0 | 0 | main
+native /Users/dev
+promptstart
+text \r\n  
+promptend
+text echo hello
+start echo hello
+text \r\n
+output
+text hello\r\n
+end 0 0
+prompt /Users/dev/acme-shop | 0 | 0 | main
+native /Users/dev
+promptstart
+text \r\n  
+promptend
+text seq 1 40
+start seq 1 40
+text \r\n
+output
+text 1\r\n
+text 2\r\n
+text 3\r\n
+text 4\r\n
+text 5\r\n
+text 6\r\n
+text 7\r\n
+text 8\r\n
+text 9\r\n
+text 10\r\n
+text 11\r\n
+text 12\r\n
+text 13\r\n
+text 14\r\n
+text 15\r\n
+text 16\r\n
+text 17\r\n
+text 18\r\n
+text 19\r\n
+text 20\r\n
+text 21\r\n
+text 22\r\n
+text 23\r\n
+text 24\r\n
+text 25\r\n
+text 26\r\n
+text 27\r\n
+text 28\r\n
+text 29\r\n
+text 30\r\n
+text 31\r\n
+text 32\r\n
+text 33\r\n
+text 34\r\n
+text 35\r\n
+text 36\r\n
+text 37\r\n
+text 38\r\n
+text 39\r\n
+text 40\r\n
+end 0 2
+prompt /Users/dev/acme-shop | 0 | 2 | main
+native /Users/dev
+promptstart
+text \r\n  
+promptend

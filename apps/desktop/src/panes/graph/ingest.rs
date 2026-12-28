@@ -1,0 +1,257 @@
+//! The Import tab: import an API schema or scanner output into the graph, and enrich a host.
+
+use weft::{Align, Builtin, ContextEvent, Cx, El, col, el, row};
+
+use super::OpenMenu;
+use super::actions::{endpoint_message, enrich_host, open_menu, run_ingest, send_to_repeater};
+use super::model::IngestKind;
+use crate::App;
+use ui::{self, FadeScroll, Kind, Surface, Tokens, form, space, text as role};
+
+/// The format of a report in the words the Format choice uses.
+fn format_words(format: &str) -> String {
+    IngestKind::ALL
+        .into_iter()
+        .find(|k| k.scan_format().is_some_and(|f| f.as_str() == format))
+        .map_or_else(|| format.to_string(), |k| k.label().to_string())
+}
+
+pub fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let g = &app.graph;
+    let inner = form::group_w(t, width);
+
+    let kind_idx = IngestKind::ALL
+        .iter()
+        .position(|&k| k == g.ingest_kind)
+        .unwrap_or(0);
+    let kind_select = ui::select("graph-ingest-kind", cx.text("graph.ingest.format"))
+        .options(IngestKind::ALL.map(IngestKind::label))
+        .selected(Some(kind_idx))
+        .open(g.open_menu == Some(OpenMenu::IngestKind))
+        .on_open(|app: &mut App, open| {
+            app.graph.open_menu = open.then_some(OpenMenu::IngestKind);
+        })
+        .on_choose(|app: &mut App, i| {
+            if let Some(&k) = IngestKind::ALL.get(i) {
+                app.graph.ingest_kind = k;
+            }
+        })
+        .build(cx)
+        .w_full()
+        .min_w(0.0);
+    let mut cells = vec![(
+        form::Width::Medium,
+        form::field(
+            cx,
+            "graph-ingest-kind-row",
+            cx.text("graph.ingest.format"),
+            kind_select,
+        ),
+    )];
+    if g.ingest_kind == IngestKind::ApiSchema {
+        let base = ui::field(
+            cx,
+            "graph-ingest-base-url",
+            cx.text("graph.ingest.base_spoken"),
+            g.ingest_base_url.clone(),
+        )
+        .placeholder("http://127.0.0.1:3000")
+        .on_change(|app: &mut App, _, v| app.graph.ingest_base_url = v)
+        .build(cx)
+        .w_full();
+        cells.push((
+            form::Width::Medium,
+            form::field(
+                cx,
+                "graph-ingest-base-row",
+                cx.text("graph.ingest.base"),
+                base,
+            ),
+        ));
+    }
+    let payload = ui::text_area("graph-ingest-payload", "Payload", g.ingest_payload.clone())
+        .placeholder(cx.text("graph.ingest.payload_hint"))
+        .mono()
+        .min_height(160.0)
+        .on_change(|app: &mut App, _, v: String| app.graph.ingest_payload = v)
+        .build(cx);
+    cells.push((
+        form::Width::Full,
+        form::field(cx, "graph-ingest-payload-row", "Payload", payload),
+    ));
+    let actions = row()
+        .key("graph-ingest-actions")
+        .w_full()
+        .gap(space::SM)
+        .align(Align::Center)
+        .child(
+            ui::button(
+                cx,
+                "graph-ingest-sample",
+                cx.text("graph.ingest.sample"),
+                Kind::Quiet,
+            )
+            .on_press(|app: &mut App, _| {
+                let sample = app.graph.ingest_kind.sample_payload();
+                app.graph.ingest_payload = sample.to_string();
+            })
+            .build(cx),
+        )
+        .child(el().grow(1.0))
+        .child(
+            ui::button(
+                cx,
+                "graph-ingest-run",
+                cx.text(if g.ingest_busy {
+                    "graph.ingest.busy"
+                } else {
+                    "ui.import"
+                }),
+                Kind::Primary,
+            )
+            .disabled(g.ingest_busy || g.ingest_payload.trim().is_empty())
+            .on_press(|app: &mut App, _| run_ingest(app))
+            .build(cx),
+        );
+    let mut parts = vec![form::group(
+        cx,
+        "graph-ingest-import",
+        cx.text("graph.import_scan"),
+        Some(ui::info(
+            cx,
+            "graph-ingest-help",
+            cx.text("graph.ingest.help"),
+        )),
+        [form::grid(cx, inner, cells), actions],
+    )];
+
+    if let Some(rep) = &g.last_ingest_report {
+        let findings = format!(
+            "+{}{}",
+            rep.findings_added,
+            super::actions::known_words(app, rep)
+        );
+        parts.push(form::group(
+            cx,
+            "graph-ingest-report",
+            cx.text("graph.ingest.last"),
+            None,
+            [
+                form::fact(t, cx.text("graph.ingest.format"), format_words(&rep.format)),
+                form::fact(
+                    t,
+                    cx.text("graph.ingest.assets"),
+                    format!("+{}", rep.assets_added),
+                ),
+                form::fact(t, cx.text("pane.findings"), findings),
+                form::fact(
+                    t,
+                    cx.text("graph.ingest.coverage"),
+                    format!("+{}", rep.coverage_added),
+                ),
+            ],
+        ));
+    }
+    if !g.imported_endpoints.is_empty() {
+        let mut rows = Vec::new();
+        for (idx, ep) in g.imported_endpoints.iter().enumerate() {
+            let msg = endpoint_message(&ep.method, &ep.url, &ep.sample_body);
+            let mut line = row()
+                .key(format!("graph-imported-ep-{idx}"))
+                .w_full()
+                .h(tk.row_h)
+                .gap(space::SM)
+                .align(Align::Center)
+                .child(role::method(t, &ep.method).w(56.0).shrink(0.0))
+                .child(
+                    role::data(t, ep.url.clone())
+                        .tooltip(ep.url.clone())
+                        .min_w(0.0)
+                        .grow(1.0),
+                );
+            if let Some(msg) = msg {
+                let (send, menu) = (msg.clone(), msg);
+                line = line
+                    .on_context_menu_with(move |app: &mut App, _, ev: ContextEvent| {
+                        open_menu(app, menu.clone(), ev);
+                    })
+                    .child(
+                        ui::button(
+                            cx,
+                            &format!("graph-ep-repeater-{idx}"),
+                            cx.text("graph.send_repeater"),
+                            Kind::Ghost,
+                        )
+                        .icon(Builtin::Send)
+                        .on_press(move |app: &mut App, act| send_to_repeater(app, act, &send))
+                        .build(cx),
+                    );
+            }
+            rows.push(line);
+        }
+        parts.push(form::group(
+            cx,
+            "graph-ingest-endpoints",
+            cx.text("graph.ingest.endpoints"),
+            None,
+            rows,
+        ));
+    }
+
+    let target = ui::field(
+        cx,
+        "graph-enrich-target",
+        cx.text("graph.enrich.target"),
+        g.enrich_target.clone(),
+    )
+    .placeholder("http://127.0.0.1:3000")
+    .on_change(|app: &mut App, _, v| app.graph.enrich_target = v)
+    .on_submit(|app: &mut App, _| enrich_host(app))
+    .build(cx)
+    .w_full();
+    let enrich = ui::button(
+        cx,
+        "graph-enrich-btn",
+        cx.text(if g.enrich_busy {
+            "graph.enrich.busy"
+        } else {
+            "graph.enrich.run"
+        }),
+        Kind::Quiet,
+    )
+    .disabled(g.enrich_busy || g.enrich_target.trim().is_empty())
+    .on_press(|app: &mut App, _| enrich_host(app))
+    .build(cx);
+    parts.push(form::group(
+        cx,
+        "graph-ingest-enrich",
+        cx.text("graph.enrich.title"),
+        Some(ui::info(
+            cx,
+            "graph-enrich-help",
+            cx.text("graph.enrich.help"),
+        )),
+        [
+            form::field(
+                cx,
+                "graph-enrich-row",
+                cx.text("graph.enrich.target"),
+                target,
+            ),
+            row().w_full().child(el().grow(1.0)).child(enrich),
+        ],
+    ));
+
+    col()
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
+        .fade_scroll_y(cx, "graph-ingest-scroll", Surface::Island)
+        .pad_xy(tk.inset, space::LG)
+        .child(form::column(
+            "graph-ingest-column",
+            form::sections("graph-ingest-form", parts),
+        ))
+}

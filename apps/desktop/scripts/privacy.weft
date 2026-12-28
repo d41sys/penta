@@ -1,0 +1,113 @@
+# Privacy & DSAR over the exchanges tests/scripts.rs `seed` puts in the workspace (one has an
+# email in a request body). Nothing is seeded in the pane itself: it starts empty, scans the
+# stored traffic, opens a match in the message pair, keeps a request with a deadline, and
+# exports the records masked.
+size 1280 800
+a11y on
+settle
+
+key k cmd
+tick 100
+settle
+type Privacy & DSAR
+tick 100
+key Enter
+tick 200
+settle
+
+# Inventory is empty until something is scanned; demo data is an offer, never a default.
+expect privacy-inv-empty w > 100
+expect privacy-demo-load w > 20
+expect-missing privacy-demo
+
+# PII in traffic: the scan reads the stored exchanges. The seed's only address is on a
+# reserved `.example` domain, which the detectors leave out, so the scan finds nothing and says so.
+press privacy-tabs:1
+tick 100
+settle
+expect privacy-scan-empty w > 20
+press privacy-scan-empty
+tick 400
+settle
+expect privacy-pii-empty w > 100
+expect-missing privacy-pii-grid
+
+# Demo rows stand in for results and say what they are; they come out again.
+press privacy-demo-load
+tick 100
+settle
+expect privacy-demo w > 100
+expect privacy-pii-row-0 w > 200
+press privacy-pii-row-0
+tick 300
+settle
+press privacy-filter
+tick 100
+settle
+expect privacy-type-email w > 10
+key Escape
+tick 100
+settle
+press privacy-toolbar-more
+tick 100
+settle
+press privacy-toolbar-more:menu:2
+tick 100
+settle
+expect-missing privacy-demo
+expect privacy-scan-empty w > 20
+
+# Requests: one with a reference, due a month after it was received.
+press privacy-tabs:2
+tick 100
+settle
+expect privacy-req-new-empty w > 20
+press privacy-req-new-empty
+tick 100
+settle
+focus privacy-new-subject:input
+type CASE-1042
+press privacy-new-primary
+tick 200
+settle
+expect privacy-req-detail w > 200
+expect privacy-req-row-1 w > 200
+
+# A reference that looks like personal data is refused.
+press privacy-req-new
+tick 100
+settle
+focus privacy-new-subject:input
+type jane.doe@mail.test
+press privacy-new-primary
+tick 100
+settle
+expect privacy-new-error w > 100
+key Escape
+tick 100
+settle
+
+# Exports: the records have nothing to say yet; the request log has the request made above.
+press privacy-tabs:3
+tick 100
+settle
+expect-missing privacy-export-preview
+press privacy-export-format
+tick 100
+press privacy-export-format:list:2
+tick 100
+settle
+expect privacy-export-preview w > 200
+press privacy-export-save
+tick 400
+settle
+expect privacy-export-preview w > 200
+
+# The tabs hold when the window is small.
+size 900 600
+dark on
+tick 100
+settle
+dark off
+size 1280 800
+settle

@@ -1,0 +1,15 @@
+[package]
+name = "protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure-data wire, UI IR, plugin capability, and control-plane contracts shared across Penta CLI, desktop, daemon, and plugins."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

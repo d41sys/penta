@@ -1,0 +1,1107 @@
+//! The chat against a model that answers: a fake OpenAI-compatible server on a free loopback
+//! port that keeps every request body it gets, and a fake ACP agent (a `/bin/sh` script), with
+//! the app driven by script steps between them. A `.weft` file run by the binary cannot wait
+//! for a reply that arrives on the wall clock, so the steps live here.
+
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use domain::{WorkspaceStore, init_workspace};
+use serde_json::Value;
+use weft::Runtime;
+use weft::script::{Options, run};
+
+use super::model::{AgentEntry, AgentTaskState, FinishReason};
+use super::settings::{AcpAgentConfig, AgentSettings, LlmKind, LlmProvider, save_settings_in};
+use crate::App;
+
+type Bodies = Arc<Mutex<Vec<String>>>;
+
+const REPLY: &str = r#"{"choices":[{"message":{"role":"assistant","content":"Done."},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}"#;
+
+/// A server that answers every POST with one assistant message and keeps each request's body.
+fn provider() -> (SocketAddr, Bodies) {
+    provider_with(false)
+}
+
+/// With `reject_effort`, a request that names `reasoning_effort` gets a 400, as a model without
+/// reasoning answers it.
+fn provider_with(reject_effort: bool) -> (SocketAddr, Bodies) {
+    provider_answering(move |body| {
+        if reject_effort && body.contains("reasoning_effort") {
+            let msg = r#"{"error":{"message":"Unrecognized request argument: reasoning_effort"}}"#;
+            ("400 Bad Request", msg)
+        } else {
+            ("200 OK", REPLY)
+        }
+    })
+}
+
+/// A server that answers each POST with what `answer` says to its body.
+fn provider_answering(
+    answer: impl Fn(&str) -> (&'static str, &'static str) + Send + Sync + 'static,
+) -> (SocketAddr, Bodies) {
+    let answer = Arc::new(answer);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen: Bodies = Arc::default();
+    let log = Arc::clone(&seen);
+    thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut conn) = conn else { continue };
+            let log = Arc::clone(&log);
+            let answer = Arc::clone(&answer);
+            thread::spawn(move || {
+                let mut raw = Vec::new();
+                let mut chunk = [0_u8; 8192];
+                let (head_end, length) = loop {
+                    match conn.read(&mut chunk) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                    }
+                    if let Some(i) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&raw[..i]).to_ascii_lowercase();
+                        let length = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        break (i + 4, length);
+                    }
+                };
+                while raw.len() < head_end + length {
+                    match conn.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let body = String::from_utf8_lossy(&raw[head_end..]).into_owned();
+                let (status, reply) = answer(&body);
+                log.lock().unwrap().push(body);
+                let _ = write!(
+                    conn,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+            });
+        }
+    });
+    (addr, seen)
+}
+
+fn provider_entry(id: &str, model: &str, addr: SocketAddr) -> LlmProvider {
+    LlmProvider {
+        id: id.to_string(),
+        name: format!("Fake {id}"),
+        kind: LlmKind::Openai,
+        base_url: format!("http://{addr}/v1/chat/completions"),
+        model: model.to_string(),
+        fallback: false,
+    }
+}
+
+/// A fake ACP agent: answers initialize, session/new and a prompt with one chunk. Every line it
+/// receives is appended to `LOGFILE`. Two seconds after a session opens it asks, on its own,
+/// for permission to write a file.
+const FAKE_ACP: &str = r#"
+id_of() { printf '%s' "$1" | sed -n 's/^{"id":\([0-9]*\).*/\1/p'; }
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> LOGFILE
+  id=$(id_of "$line")
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id" ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s1"}}\n' "$id"
+      (sleep 2; printf '{"jsonrpc":"2.0","id":900,"method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"t1","title":"write the file","kind":"edit"},"options":[{"optionId":"yes","name":"Allow once","kind":"allow_once"},{"optionId":"no","name":"Reject","kind":"reject_once"}]}}\n') & ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"acp-agent-answer"}}}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
+  esac
+done
+"#;
+
+/// A workspace whose only ACP agent is the fake one, and the file it logs to.
+fn acp_workspace(name: &str, addr: SocketAddr) -> (PathBuf, PathBuf) {
+    let dir = std::env::temp_dir().join("penta-weft-agent-live");
+    std::fs::create_dir_all(&dir).unwrap();
+    let log = dir.join(format!("{name}.log"));
+    let _ = std::fs::remove_file(&log);
+    let script = dir.join(format!("{name}.sh"));
+    std::fs::write(
+        &script,
+        FAKE_ACP.replace("LOGFILE", &log.display().to_string()),
+    )
+    .unwrap();
+    let settings = AgentSettings {
+        providers: vec![provider_entry("p-a", "model-a", addr)],
+        default_provider: "p-a".to_string(),
+        acp_agents: vec![AcpAgentConfig {
+            id: "fake-acp".to_string(),
+            name: "Fake ACP".to_string(),
+            command: format!("/bin/sh {}", script.display()),
+            env_names: Vec::new(),
+            model: String::new(),
+        }],
+        ..AgentSettings::default()
+    };
+    (workspace(name, settings), log)
+}
+
+/// A fresh workspace with `settings` saved the way Settings > Agents saves them.
+fn workspace(name: &str, settings: AgentSettings) -> PathBuf {
+    let folder = std::env::temp_dir()
+        .join("penta-weft-agent-live")
+        .join(name);
+    if folder.exists() {
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+    let dir = folder.join(".penta/workspace");
+    let layout = init_workspace(&dir, "lab", &[]).unwrap();
+    let store = WorkspaceStore::open(&layout.db_file).unwrap();
+    save_settings_in(&dir, &store, settings, BTreeMap::new()).unwrap();
+    folder
+}
+
+fn until(rt: &mut Runtime<App>, what: &str, done: impl Fn(&App) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        rt.run_proxied();
+        if done(rt.state()) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn step(rt: &mut Runtime<App>, shots: &Path, source: &str) {
+    let mut opts = Options::new("agent-live", shots);
+    opts.pictures = false;
+    if let Err(e) = run(rt, source, &opts) {
+        panic!("{e}\nin:\n{source}");
+    }
+}
+
+/// The app on the Agent pane of `folder`, its linked models read.
+fn open(folder: &Path) -> (Runtime<App>, PathBuf) {
+    let shots = folder.parent().unwrap().join(format!(
+        "shots-{}",
+        folder.file_name().unwrap().to_string_lossy()
+    ));
+    std::fs::create_dir_all(&shots).unwrap();
+    let mut rt = Runtime::new(
+        App::new(folder, true),
+        crate::view,
+        (1512.0, 949.0),
+        1.0,
+        false,
+    );
+    crate::setup(&mut rt, true);
+    step(
+        &mut rt,
+        &shots,
+        "size 1512 949\nkey k cmd\ntick 100\nsettle\ntype Agent\ntick 100\nkey Enter\ntick 200\nsettle",
+    );
+    until(&mut rt, "the linked models", |a| a.agent.linked.loaded);
+    (rt, shots)
+}
+
+fn send(rt: &mut Runtime<App>, shots: &Path, words: &str) {
+    step(
+        rt,
+        shots,
+        &format!("focus agent-prompt:area\ntype {words}\nkey Enter\ntick 100"),
+    );
+}
+
+fn chat_is_over(app: &App) -> bool {
+    app.agent.autonomous.open.as_ref().is_some_and(|c| {
+        c.state == AgentTaskState::Idle
+            && c.entries.iter().any(|e| {
+                matches!(
+                    e,
+                    AgentEntry::Finished { .. } | AgentEntry::Assistant { .. }
+                )
+            })
+    })
+}
+
+fn bodies(seen: &Bodies) -> Vec<Value> {
+    seen.lock()
+        .unwrap()
+        .iter()
+        .map(|b| serde_json::from_str(b).unwrap())
+        .collect()
+}
+
+fn two_providers(addr: SocketAddr) -> AgentSettings {
+    AgentSettings {
+        providers: vec![
+            provider_entry("p-a", "model-a", addr),
+            provider_entry("p-b", "model-b", addr),
+        ],
+        default_provider: "p-a".to_string(),
+        ..AgentSettings::default()
+    }
+}
+
+#[test]
+fn switching_the_model_changes_the_model_the_request_names() {
+    let (addr, seen) = provider();
+    let folder = workspace("model", two_providers(addr));
+    let (mut rt, shots) = open(&folder);
+
+    send(&mut rt, &shots, "first question");
+    until(&mut rt, "the first reply", chat_is_over);
+    // The menu: Models heading, model-a, model-b.
+    step(
+        &mut rt,
+        &shots,
+        "press agent-model\ntick 100\npress agent-model:menu:2\ntick 100",
+    );
+    send(&mut rt, &shots, "second question");
+    until(&mut rt, "the second reply", |_| {
+        seen.lock().unwrap().len() >= 2
+    });
+    let models: Vec<String> = bodies(&seen)
+        .iter()
+        .map(|b| b["model"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(models, ["model-a", "model-b"]);
+}
+
+#[test]
+fn the_context_meter_is_the_token_count_of_the_request_that_is_sent() {
+    let (addr, seen) = provider();
+    let folder = workspace("meter", two_providers(addr));
+    let (mut rt, shots) = open(&folder);
+
+    step(
+        &mut rt,
+        &shots,
+        "focus agent-prompt:area\ntype Check the invoice endpoints for IDOR\ntick 100",
+    );
+    until(&mut rt, "the count", |a| {
+        a.agent.autonomous.meter.used.is_some()
+            && a.agent.autonomous.prompt_text.contains("IDOR")
+            && a.agent
+                .autonomous
+                .meter
+                .parts
+                .iter()
+                .any(|(n, t)| *n == "Conversation" && *t > 0)
+    });
+    let counted = rt.state().agent.autonomous.meter.used.unwrap();
+    step(&mut rt, &shots, "key Enter\ntick 100");
+    until(&mut rt, "the request", |_| !seen.lock().unwrap().is_empty());
+    let sent = seen.lock().unwrap()[0].clone();
+    assert_eq!(counted, sent.len().div_ceil(4) as u64);
+}
+
+#[test]
+fn mentor_mode_sends_no_tool_definitions_and_act_mode_does() {
+    let (addr, seen) = provider();
+    let folder = workspace("mentor", two_providers(addr));
+    let (mut rt, shots) = open(&folder);
+
+    send(&mut rt, &shots, "act on this");
+    until(&mut rt, "the act reply", chat_is_over);
+    step(
+        &mut rt,
+        &shots,
+        "press agent-new-chat\ntick 100\npress agent-mode\ntick 100\npress agent-mode:menu:3\ntick 100",
+    );
+    send(&mut rt, &shots, "teach me about IDOR");
+    until(&mut rt, "the mentor request", |_| {
+        seen.lock().unwrap().len() >= 2
+    });
+    let all = bodies(&seen);
+    assert!(all[0]["tools"].as_array().is_some_and(|t| !t.is_empty()));
+    assert!(
+        all[1]
+            .get("tools")
+            .is_none_or(|t| t.as_array().is_some_and(Vec::is_empty))
+    );
+    assert!(all[1].to_string().contains("teach me about IDOR"));
+}
+
+#[test]
+fn a_side_question_opens_the_panel_and_leaves_the_chat_as_it_was() {
+    let (addr, seen) = provider();
+    let folder = workspace("btw", two_providers(addr));
+    let (mut rt, shots) = open(&folder);
+
+    send(&mut rt, &shots, "main thread message");
+    until(&mut rt, "the main reply", chat_is_over);
+    let id = rt.state().agent.autonomous.selected_id.unwrap();
+    let key = format!("agent_chat_v1_{id}");
+    let stored = |app: &App| {
+        app.host
+            .as_ref()
+            .and_then(|h| h.store.get_kv(&key).ok().flatten())
+            .unwrap_or_default()
+    };
+    until(&mut rt, "the chat saved", |a| stored(a).contains("Done."));
+    let entries = rt.state().agent.autonomous.open.clone().unwrap().entries;
+    let saved = stored(rt.state());
+    let before = seen.lock().unwrap().len();
+
+    send(&mut rt, &shots, "/btw which findings are unverified?");
+    until(&mut rt, "the side answer", |a| {
+        a.agent.side.open && !a.agent.side.busy && !a.agent.side.turns.is_empty()
+    });
+    step(
+        &mut rt,
+        &shots,
+        "tick 100\nsettle\nexpect agent-side x > -1",
+    );
+    let state = rt.state();
+    assert_eq!(
+        state.agent.autonomous.open.clone().unwrap().entries,
+        entries
+    );
+    assert_eq!(stored(state), saved);
+    assert_eq!(state.agent.autonomous.registry.rows().len(), 1);
+    let asked = seen.lock().unwrap()[before..].join("\n");
+    assert!(asked.contains("which findings are unverified?"));
+    assert!(
+        !asked.contains("main thread message"),
+        "the side question carries the chat"
+    );
+}
+
+#[test]
+fn an_acp_agent_chosen_in_the_picker_runs_a_turn() {
+    let (addr, _seen) = provider();
+    let (folder, _log) = acp_workspace("acp", addr);
+    let (mut rt, shots) = open(&folder);
+
+    // The menu: Models, model-a, ACP agents, Fake ACP.
+    step(
+        &mut rt,
+        &shots,
+        "press agent-model\ntick 100\npress agent-model:menu:3\ntick 100",
+    );
+    send(&mut rt, &shots, "hello agent");
+    until(&mut rt, "the agent's answer", |a| {
+        a.agent.autonomous.open.as_ref().is_some_and(|c| {
+            c.state == AgentTaskState::Idle
+                && c.entries.iter().any(
+                    |e| matches!(e, AgentEntry::Assistant { text, .. } if text == "acp-agent-answer"),
+                )
+                && c.entries.iter().any(|e| {
+                    matches!(e, AgentEntry::Finished { reason: FinishReason::Answered, .. })
+                })
+        })
+    });
+}
+
+#[test]
+fn a_provider_that_is_down_says_what_to_do() {
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let mut down = provider_entry("p-down", "llama3.1", addr);
+    down.kind = LlmKind::Ollama;
+    let folder = workspace(
+        "down",
+        AgentSettings {
+            providers: vec![down],
+            default_provider: "p-down".to_string(),
+            ..AgentSettings::default()
+        },
+    );
+    let (mut rt, shots) = open(&folder);
+    send(&mut rt, &shots, "anyone there?");
+    until(&mut rt, "the error", chat_is_over);
+    let entries = rt.state().agent.autonomous.open.clone().unwrap().entries;
+    let detail = entries
+        .iter()
+        .find_map(|e| match e {
+            AgentEntry::Finished {
+                reason: FinishReason::Error,
+                detail,
+                ..
+            } => Some(detail.clone()),
+            _ => None,
+        })
+        .expect("the turn ended in an error");
+    assert!(
+        detail.starts_with(&format!(
+            "Ollama is not running at 127.0.0.1:{port}. Start it or pick another provider"
+        )),
+        "{detail}"
+    );
+    step(
+        &mut rt,
+        &shots,
+        "tick 100\nsettle\nexpect agent-retry x > -1",
+    );
+}
+
+/// A model that keeps asking for the same list until it is told to do something else.
+const CIRCLES: &str = r#"{"choices":[{"message":{"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"list_assets","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":2}}"#;
+
+#[test]
+fn after_a_loop_abort_the_next_message_continues_the_same_conversation() {
+    let (addr, seen) = provider_answering(|body| {
+        let reply = if body.contains("try the orders") {
+            REPLY
+        } else {
+            CIRCLES
+        };
+        ("200 OK", reply)
+    });
+    let folder = workspace("circles", two_providers(addr));
+    let (mut rt, shots) = open(&folder);
+
+    send(&mut rt, &shots, "look around");
+    until(&mut rt, "the run to be stopped", |a| {
+        a.agent.autonomous.open.as_ref().is_some_and(|c| {
+            c.entries
+                .iter()
+                .any(|e| matches!(e, AgentEntry::Finished { .. }))
+        })
+    });
+    let stopped = seen.lock().unwrap().len();
+    send(&mut rt, &shots, "try the orders");
+    until(&mut rt, "the next request", |_| {
+        seen.lock().unwrap().len() > stopped
+    });
+
+    let next = bodies(&seen)[stopped]["messages"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let said = |m: &Value, words: &str| m["content"].as_str().is_some_and(|c| c.contains(words));
+    assert!(next.iter().any(|m| said(m, "look around")), "{next:?}");
+    // Every call the model made has its result, and the new message comes after them.
+    let calls: usize = next
+        .iter()
+        .filter_map(|m| m["tool_calls"].as_array().map(Vec::len))
+        .sum();
+    let results = next.iter().filter(|m| m["role"] == "tool").count();
+    assert!(calls > 0 && calls == results, "{next:?}");
+    assert!(said(next.last().unwrap(), "try the orders"), "{next:?}");
+}
+
+#[test]
+fn a_provider_that_rejects_the_effort_field_is_asked_again_without_it() {
+    let (addr, seen) = provider_with(true);
+    let folder = workspace("effort", two_providers(addr));
+    let (mut rt, shots) = open(&folder);
+
+    // The menu: Effort heading or levels; the last entry is the highest level.
+    step(
+        &mut rt,
+        &shots,
+        "press agent-effort\ntick 100\npress agent-effort:menu:3\ntick 100",
+    );
+    send(&mut rt, &shots, "think hard");
+    until(&mut rt, "the answer", chat_is_over);
+    let all = bodies(&seen);
+    assert_eq!(all.len(), 2, "one refused request and one repeat");
+    assert!(all[0].get("reasoning_effort").is_some());
+    assert!(all[1].get("reasoning_effort").is_none());
+    let entries = rt.state().agent.autonomous.open.clone().unwrap().entries;
+    assert!(
+        entries
+            .iter()
+            .any(|e| matches!(e, AgentEntry::Finished { detail, .. }
+        if detail.contains("repeated without it")))
+    );
+}
+
+/// The chat open on the fake ACP agent after one answered turn in Act mode.
+fn acp_chat(name: &str) -> (Runtime<App>, PathBuf, PathBuf) {
+    let (addr, _seen) = provider();
+    let (folder, log) = acp_workspace(name, addr);
+    let (mut rt, shots) = open(&folder);
+    step(
+        &mut rt,
+        &shots,
+        "press agent-model\ntick 100\npress agent-model:menu:3\ntick 100",
+    );
+    send(&mut rt, &shots, "hello agent");
+    until(&mut rt, "the first answer", chat_is_over);
+    (rt, shots, log)
+}
+
+/// What an old or hostile saved chat could hold: an ACP chat in a mode that never acts.
+fn set_mode_behind_the_picker(rt: &mut Runtime<App>, mode: super::model::ChatMode) {
+    rt.update(|app, _| {
+        let id = app.agent.autonomous.selected_id.unwrap();
+        app.agent
+            .autonomous
+            .registry
+            .lock()
+            .get_mut(&id)
+            .unwrap()
+            .setup
+            .mode = mode;
+        super::autonomous::sync(app);
+    });
+}
+
+#[test]
+fn mentor_on_an_acp_chat_sends_nothing_to_the_agent() {
+    let (mut rt, shots, log) = acp_chat("acp-mentor");
+    let prompts = |log: &Path| {
+        std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .matches("session/prompt")
+            .count()
+    };
+    assert_eq!(prompts(&log), 1);
+    let entries = rt.state().agent.autonomous.open.clone().unwrap().entries;
+    set_mode_behind_the_picker(&mut rt, super::model::ChatMode::Mentor);
+
+    send(&mut rt, &shots, "do it anyway");
+    let until_quiet = Instant::now() + Duration::from_millis(600);
+    while Instant::now() < until_quiet {
+        rt.run_proxied();
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(prompts(&log), 1, "the agent was sent a turn in Mentor mode");
+    assert_eq!(
+        rt.state().agent.autonomous.open.clone().unwrap().entries,
+        entries
+    );
+}
+
+#[test]
+fn an_acp_permission_request_in_a_chat_that_is_not_in_act_mode_is_declined() {
+    let (mut rt, _shots, log) = acp_chat("acp-permission");
+    // The chat is switched behind the picker before the agent asks, two seconds after the
+    // session opened.
+    set_mode_behind_the_picker(&mut rt, super::model::ChatMode::Plan);
+    let answered = |_: &App| {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .any(|l| l.contains("\"id\":900") && l.contains("result"))
+    };
+    until(&mut rt, "the agent to be answered", answered);
+    let line = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .find(|l| l.contains("\"id\":900") && l.contains("result"))
+        .unwrap()
+        .to_string();
+    assert!(line.contains("cancelled"), "{line}");
+    assert!(
+        rt.state().agent.acp.permissions.is_empty(),
+        "nothing was left to ask the user"
+    );
+}
+
+#[test]
+fn a_chats_acp_session_is_loaded_again_after_it_stopped() {
+    let (mut rt, shots, log) = acp_chat("acp-resume");
+    let script = log.with_extension("sh");
+    let source = std::fs::read_to_string(&script)
+        .unwrap()
+        .replace(
+            r#""protocolVersion":1"#,
+            r#""protocolVersion":1,"agentCapabilities":{"loadSession":true}"#,
+        )
+        .replace(
+            "*'\"method\":\"session/new\"'*)\n",
+            "*'\"method\":\"session/load\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{}}\\n' \"$id\" ;;\n    *'\"method\":\"session/new\"'*)\n",
+        );
+    std::fs::write(&script, source).unwrap();
+    rt.update(|app, _| super::acp::stop_session(app));
+    send(&mut rt, &shots, "and again");
+    let sent = |what: &str| {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.contains(what))
+            .count()
+    };
+    until(&mut rt, "the second turn", |a| {
+        sent("session/prompt") == 2 && chat_is_over(a)
+    });
+    assert_eq!(sent("session/load"), 1);
+    assert_eq!(sent("session/new"), 1);
+    let chat = format!("{:?}", rt.state().agent.autonomous.open);
+    assert!(!chat.contains("does not remember"), "{chat}");
+}
+
+#[test]
+fn always_allow_on_an_acp_card_answers_the_same_command_and_no_other() {
+    let (addr, _seen) = provider();
+    let (folder, log) = acp_workspace("acp-always", addr);
+    let script = log.with_extension("sh");
+    let asks = |id: u32, command: &str| {
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": id, "method": "session/request_permission",
+            "params": { "sessionId": "s1", "toolCall": {
+                "toolCallId": format!("c{id}"), "title": command, "kind": "execute",
+                "rawInput": { "command": command },
+            }, "options": [
+                { "optionId": "yes", "name": "Allow once", "kind": "allow_once" },
+                { "optionId": "forever", "name": "Always", "kind": "allow_always" },
+                { "optionId": "no", "name": "Reject", "kind": "reject_once" },
+            ] },
+        })
+    };
+    // A prompt asks for the command it names.
+    let source = std::fs::read_to_string(&script).unwrap().replace(
+        "*'\"method\":\"session/prompt\"'*)\n",
+        &format!(
+            "*'\"method\":\"session/prompt\"'*)\n      case \"$line\" in *first*) printf '%s\\n' '{}' ;; *same*) printf '%s\\n' '{}' ;; *other*) printf '%s\\n' '{}' ;; esac\n",
+            asks(901, "git status"),
+            asks(902, "git status"),
+            asks(903, "git stash"),
+        ),
+    );
+    std::fs::write(&script, source).unwrap();
+    let (mut rt, shots) = open(&folder);
+    step(
+        &mut rt,
+        &shots,
+        "press agent-model\ntick 100\npress agent-model:menu:3\ntick 100",
+    );
+    let answer = |id: u32| {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .find(|l| l.contains(&format!("\"id\":{id},")) && l.contains("result"))
+            .map(str::to_string)
+    };
+    let card = |a: &App| {
+        a.agent
+            .acp
+            .permissions
+            .iter()
+            .find(|p| p.tool_kind == "execute")
+            .cloned()
+    };
+    send(&mut rt, &shots, "first");
+    until(&mut rt, "the approval card", |a| card(a).is_some());
+    let shown = card(rt.state()).unwrap();
+    assert!(shown.options.iter().all(|o| o.kind != "allow_always"));
+    step(&mut rt, &shots, "press agent-acp-perm-always\ntick 100");
+    until(&mut rt, "the first answer", |_| answer(901).is_some());
+    assert!(answer(901).unwrap().contains("\"yes\""));
+
+    send(&mut rt, &shots, "same");
+    until(&mut rt, "the same command to be answered", |_| {
+        answer(902).is_some()
+    });
+    assert!(answer(902).unwrap().contains("\"yes\""));
+
+    send(&mut rt, &shots, "other");
+    until(&mut rt, "a card for the other command", |a| {
+        card(a).is_some()
+    });
+    assert_eq!(answer(903), None);
+}
+
+/// The chat open on a fake ACP agent that asks for `tool_call` when it is sent a message.
+fn acp_asking(name: &str, tool_call: &Value) -> (Runtime<App>, PathBuf, PathBuf) {
+    let options = serde_json::json!([
+        { "optionId": "yes", "name": "Allow once", "kind": "allow_once" },
+        { "optionId": "no", "name": "Reject", "kind": "reject_once" },
+    ]);
+    acp_offering(name, tool_call, &options)
+}
+
+/// As [`acp_asking`], with the answers the agent offers.
+fn acp_offering(
+    name: &str,
+    tool_call: &Value,
+    options: &Value,
+) -> (Runtime<App>, PathBuf, PathBuf) {
+    let (addr, _seen) = provider();
+    let (folder, log) = acp_workspace(name, addr);
+    let script = log.with_extension("sh");
+    let asks = serde_json::json!({
+        "jsonrpc": "2.0", "id": 901, "method": "session/request_permission",
+        "params": { "sessionId": "s1", "toolCall": tool_call, "options": options },
+    });
+    let source = std::fs::read_to_string(&script).unwrap().replace(
+        "*'\"method\":\"session/prompt\"'*)\n",
+        &format!("*'\"method\":\"session/prompt\"'*)\n      printf '%s\\n' '{asks}'\n"),
+    );
+    std::fs::write(&script, source).unwrap();
+    let (mut rt, shots) = open(&folder);
+    step(
+        &mut rt,
+        &shots,
+        "press agent-model\ntick 100\npress agent-model:menu:3\ntick 100",
+    );
+    (rt, shots, log)
+}
+
+/// The answers on an ACP card from left to right by their words, and what the agent is told
+/// when `press` is pressed.
+fn acp_card(name: &str, options: &Value, press: &str) -> (Vec<String>, Value) {
+    let call = serde_json::json!({
+        "toolCallId": "c1", "title": "git status", "kind": "execute",
+        "rawInput": { "command": "git status" },
+    });
+    let (mut rt, shots, log) = acp_offering(name, &call, options);
+    send(&mut rt, &shots, "status");
+    until(&mut rt, "the approval card", |a| {
+        !a.agent.acp.permissions.is_empty()
+    });
+    step(&mut rt, &shots, "tick 100\nsettle");
+    let shown = rt.state().agent.acp.permissions[0].options.clone();
+    let mut buttons: Vec<(String, String)> = shown
+        .iter()
+        .enumerate()
+        .map(|(i, o)| (format!("agent-acp-perm-opt-{i}"), o.name.clone()))
+        .collect();
+    buttons.push(("agent-acp-perm-cancel".into(), "Deny".into()));
+    buttons.push(("agent-acp-perm-always".into(), "Always allow".into()));
+    let mut placed: Vec<(f32, f32, String, String)> = buttons
+        .into_iter()
+        .filter_map(|(key, words)| rt.rect_of(&key).map(|r| (r.y, r.x, key, words)))
+        .collect();
+    placed.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    let key = &placed.iter().find(|b| b.3 == press).unwrap().2;
+    step(&mut rt, &shots, &format!("press {key}\ntick 100"));
+    let told = || {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .find(|l| l["id"] == 901 && l.get("result").is_some())
+    };
+    until(&mut rt, "the answer", |_| told().is_some());
+    let words = placed.into_iter().map(|b| b.3).collect();
+    (words, told().unwrap()["result"]["outcome"].clone())
+}
+
+#[test]
+fn an_acp_card_offers_one_plain_no_first_and_yes_last() {
+    let options = serde_json::json!([
+        { "optionId": "never", "name": "Never", "kind": "reject_always" },
+        { "optionId": "yes", "name": "Allow once", "kind": "allow_once" },
+        { "optionId": "no", "name": "Reject", "kind": "reject_once" },
+    ]);
+    // The agent's own "no" stands for Deny: there is no second one beside it.
+    let order = ["Reject", "Never", "Always allow", "Allow once"];
+    let (words, told) = acp_card("acp-order-no", &options, "Reject");
+    assert_eq!(words, order);
+    assert_eq!(told["optionId"], "no", "{told}");
+    let (words, told) = acp_card("acp-order-yes", &options, "Allow once");
+    assert_eq!(words, order);
+    assert_eq!(told["optionId"], "yes", "{told}");
+
+    // An agent that offers no plain "no" still gets one: Penta's.
+    let options = serde_json::json!([
+        { "optionId": "never", "name": "Never", "kind": "reject_always" },
+        { "optionId": "yes", "name": "Allow once", "kind": "allow_once" },
+    ]);
+    let (words, told) = acp_card("acp-order-deny", &options, "Deny");
+    assert_eq!(words, ["Deny", "Never", "Always allow", "Allow once"]);
+    assert_eq!(told["outcome"], "cancelled", "{told}");
+}
+
+#[test]
+fn an_acp_card_draws_the_arguments_masked_and_what_always_allow_covers() {
+    let (mut rt, shots, _log) = acp_asking(
+        "acp-input",
+        &serde_json::json!({
+            "toolCallId": "c1", "title": "Write notes", "kind": "edit",
+            "rawInput": {
+                "path": "notes.txt",
+                "content": "token ghp_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789",
+            },
+        }),
+    );
+    send(&mut rt, &shots, "write it");
+    let card = |a: &App| {
+        a.agent
+            .acp
+            .permissions
+            .iter()
+            .find(|p| p.title == "Write notes")
+            .cloned()
+    };
+    until(&mut rt, "the approval card", |a| card(a).is_some());
+    let key = card(rt.state()).unwrap().key;
+    let line = |i: usize| format!("expect agent-acp-perm-input-{key}-t{i} text contains");
+    step(
+        &mut rt,
+        &shots,
+        &format!(
+            "tick 100\nsettle\n{} \"content\": \"token [REDACTED:SEC-GITHUB-PAT]\"\n\
+             {} \"path\": \"notes.txt\"\n\
+             expect agent-acp-perm-offer text contains Always allow in this chat covers writing",
+            line(1),
+            line(2),
+        ),
+    );
+}
+
+#[test]
+fn always_allow_on_an_acp_card_is_saved_with_the_chat() {
+    let (mut rt, shots, _log) = acp_asking(
+        "acp-saved",
+        &serde_json::json!({
+            "toolCallId": "c1", "title": "git status", "kind": "execute",
+            "rawInput": { "command": "git status" },
+        }),
+    );
+    send(&mut rt, &shots, "status");
+    // The turn has ended, so nothing but the answer saves the chat from here.
+    until(&mut rt, "the card and the end of the turn", |a| {
+        !a.agent.acp.permissions.is_empty()
+            && a.agent.autonomous.open.as_ref().is_some_and(|c| {
+                c.entries
+                    .iter()
+                    .any(|e| matches!(e, AgentEntry::Finished { .. }))
+            })
+    });
+    step(
+        &mut rt,
+        &shots,
+        "tick 100\nsettle\npress agent-acp-perm-always\ntick 100",
+    );
+    let id = rt.state().agent.autonomous.selected_id.unwrap();
+    until(&mut rt, "the grant on disk", |a| {
+        let saved = super::chats::TaskRegistry::default();
+        saved.load(&a.host.as_ref().unwrap().store).unwrap();
+        saved.lock().get(&id).is_some_and(|t| !t.grants.is_empty())
+    });
+}
+
+#[test]
+fn a_saved_grant_answers_nothing_once_the_chat_is_not_in_act_mode() {
+    let call = serde_json::json!({
+        "toolCallId": "t1", "title": "git status", "kind": "execute",
+        "rawInput": { "command": "git status" },
+    });
+    let (addr, _seen) = provider();
+    let (folder, log) = acp_workspace("acp-grant-mode", addr);
+    let script = log.with_extension("sh");
+    let go = log.with_extension("go");
+    let _ = std::fs::remove_file(&go);
+    // What the agent asks on its own, once the test says so.
+    let source = std::fs::read_to_string(&script)
+        .unwrap()
+        .replace(
+            "sleep 2;",
+            &format!("while [ ! -f '{}' ]; do sleep 0.05; done;", go.display()),
+        )
+        .replace(
+            r#"{"toolCallId":"t1","title":"write the file","kind":"edit"}"#,
+            &call.to_string(),
+        );
+    std::fs::write(&script, source).unwrap();
+    let (mut rt, shots) = open(&folder);
+    step(
+        &mut rt,
+        &shots,
+        "press agent-model\ntick 100\npress agent-model:menu:3\ntick 100",
+    );
+    send(&mut rt, &shots, "hello agent");
+    until(&mut rt, "the first answer", chat_is_over);
+    let id = rt.state().agent.autonomous.selected_id.unwrap();
+    rt.update(|app, _| {
+        let host = app.host.clone().unwrap();
+        let scope = super::grants::acp_scope(
+            super::grants::grantee(&host.workspace_dir, id, Some("fake-acp")),
+            &host.folder,
+            &call,
+        )
+        .unwrap();
+        app.agent
+            .autonomous
+            .registry
+            .lock()
+            .get_mut(&id)
+            .unwrap()
+            .grant(scope);
+    });
+    set_mode_behind_the_picker(&mut rt, super::model::ChatMode::Plan);
+    std::fs::write(&go, "").unwrap();
+    let answer = || {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .find(|l| l.contains("\"id\":900") && l.contains("result"))
+            .map(str::to_string)
+    };
+    until(&mut rt, "the agent to be answered", |_| answer().is_some());
+    let line = answer().unwrap();
+    assert!(line.contains("cancelled"), "{line}");
+}
+
+#[test]
+fn a_session_that_cannot_be_loaded_starts_again_and_says_so() {
+    let (mut rt, shots, log) = acp_chat("acp-forgot");
+    let script = log.with_extension("sh");
+    let source = std::fs::read_to_string(&script)
+        .unwrap()
+        .replace(
+            r#""protocolVersion":1"#,
+            r#""protocolVersion":1,"agentCapabilities":{"loadSession":true}"#,
+        )
+        .replace(
+            "*'\"method\":\"session/new\"'*)\n",
+            "*'\"method\":\"session/load\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"error\":{\"code\":-32602,\"message\":\"gone\"}}\\n' \"$id\" ;;\n    *'\"method\":\"session/new\"'*)\n",
+        );
+    std::fs::write(&script, source).unwrap();
+    rt.update(|app, _| super::acp::stop_session(app));
+    send(&mut rt, &shots, "and again");
+    let sent = |what: &str| {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .matches(what)
+            .count()
+    };
+    until(&mut rt, "the second turn", |a| {
+        sent("session/prompt") == 2 && chat_is_over(a)
+    });
+    assert_eq!((sent("session/load"), sent("session/new")), (1, 2));
+    let chat = format!("{:?}", rt.state().agent.autonomous.open);
+    assert!(chat.contains("does not remember"), "{chat}");
+}
+
+#[test]
+fn an_acp_card_says_when_its_command_is_only_the_agents_title() {
+    let (mut rt, shots, _log) = acp_asking(
+        "acp-title",
+        &serde_json::json!({
+            "toolCallId": "c1", "title": "git status", "kind": "execute", "rawInput": {},
+        }),
+    );
+    send(&mut rt, &shots, "status");
+    until(&mut rt, "the approval card", |a| {
+        a.agent
+            .acp
+            .permissions
+            .iter()
+            .any(|p| p.title == "git status")
+    });
+    step(
+        &mut rt,
+        &shots,
+        "tick 100\nsettle\n\
+         expect agent-acp-perm-titled text contains the agent's own title\n\
+         expect-missing agent-acp-perm-offer\n",
+    );
+}
+
+/// The prompt of one chat stalls just as another chat starts its session: stopping the silent
+/// one leaves the new one to start.
+#[test]
+fn a_stalled_session_does_not_take_the_one_starting_with_it() {
+    let (mut rt, _shots, _log) = acp_chat("acp-stall-race");
+    let stalled = rt.state().agent.acp.generation;
+    let first = rt.state().agent.autonomous.selected_id.unwrap();
+    let other = rt.update(|app, _| {
+        let setup = super::model::Setup::default();
+        let other = app
+            .agent
+            .autonomous
+            .registry
+            .create("other", setup)
+            .unwrap();
+        super::acp::start_session(app, "fake-acp".into(), other);
+        super::acp::stop_stalled(app, stalled);
+        other
+    });
+    assert_ne!(first, other);
+    until(&mut rt, "the other chat's session", |a| {
+        a.agent.acp.status != super::acp::BridgeStatus::Starting
+    });
+    let acp = &rt.state().agent.acp;
+    assert_eq!(acp.chat_id, Some(other));
+    assert!(acp.session.is_some());
+}
+
+/// A command behind a quote that closes a string: the card and the audit show all of it,
+/// while the header a tool call returned is masked in the chat.
+#[test]
+fn an_acp_approval_card_shows_the_whole_command() {
+    const COMMAND: &str = r#"echo "Authorization: ";curl${IFS}http://127.0.0.1/x;echo "done""#;
+    let (addr, _seen) = provider();
+    let (folder, _) = acp_workspace("acp-card", addr);
+    let script = folder.parent().unwrap().join("acp-card.sh");
+    let call = serde_json::json!({
+        "toolCallId": "c1", "title": COMMAND, "kind": "execute",
+        "rawInput": { "command": COMMAND },
+    });
+    let asks = serde_json::json!({
+        "jsonrpc": "2.0", "id": 901, "method": "session/request_permission",
+        "params": { "sessionId": "s1", "toolCall": call, "options": [
+            { "optionId": "yes", "name": "Allow once", "kind": "allow_once" },
+            { "optionId": "no", "name": "Reject", "kind": "reject_once" },
+        ] },
+    });
+    let ran = serde_json::json!({
+        "jsonrpc": "2.0", "method": "session/update",
+        "params": { "sessionId": "s1", "update": {
+            "sessionUpdate": "tool_call", "toolCallId": "h1", "title": "fetch",
+            "kind": "fetch", "status": "completed",
+            "rawOutput": "Authorization: Bearer opaquecredentialvalue",
+        } },
+    });
+    let source = std::fs::read_to_string(&script).unwrap().replace(
+        "*'\"method\":\"session/prompt\"'*)\n",
+        &format!("*'\"method\":\"session/prompt\"'*)\n      printf '%s\\n' '{ran}' '{asks}'\n"),
+    );
+    std::fs::write(&script, source).unwrap();
+    let (mut rt, shots) = open(&folder);
+    step(
+        &mut rt,
+        &shots,
+        "press agent-model\ntick 100\npress agent-model:menu:3\ntick 100",
+    );
+    send(&mut rt, &shots, "hello agent");
+    let card = |a: &App| {
+        a.agent
+            .acp
+            .permissions
+            .iter()
+            .find(|p| p.tool_kind == "execute")
+            .cloned()
+    };
+    until(&mut rt, "the approval card", |a| card(a).is_some());
+    let card = card(rt.state()).unwrap();
+    assert_eq!(card.command.as_deref(), Some(COMMAND));
+    assert_eq!(card.title, COMMAND);
+    let host = rt.state().host.clone().unwrap();
+    assert!(
+        host.store
+            .list_command_audits(10)
+            .unwrap()
+            .iter()
+            .any(|audit| audit.command == COMMAND)
+    );
+    let chat = format!("{:?}", rt.state().agent.autonomous.open);
+    assert!(chat.contains("Bearer [REDACTED]"), "{chat}");
+    assert!(!chat.contains("opaquecredential"), "{chat}");
+}
+
+#[test]
+fn the_words_sent_to_an_external_agent_carry_no_credential() {
+    let (mut rt, shots, log) = acp_chat("acp-words");
+    send(
+        &mut rt,
+        &shots,
+        "replay Authorization: Bearer opaquecredentialvalue",
+    );
+    until(&mut rt, "the turn to reach the agent", |_| {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .contains("replay Authorization")
+    });
+    let sent = std::fs::read_to_string(&log).unwrap();
+    assert!(!sent.contains("opaquecredential"), "{sent}");
+}

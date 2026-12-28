@@ -1,0 +1,1281 @@
+//! Scans pane: manages crawl, active audit, content discovery, API schema, HTTP desync,
+//! headless browser crawl, and hidden parameter discovery tasks backed by `penta-proxy`.
+
+mod detail;
+mod host;
+pub(crate) use host::ScanRegistry;
+mod model;
+mod wizard;
+
+use weft::kit::{ContextMenuModel, MenuOption, Tone};
+use weft::{Act, Builtin, Cx, El, col};
+
+use crate::App;
+use crate::panes::Pane;
+use crate::panes::editor::pair;
+use crate::panes::history::HistoryDetail;
+use crate::panes::message::Message;
+use ui::{self, Size, grid};
+
+use proxy::active::AuditRequest;
+
+use model::{
+    DetailTab, ScanControlAction, ScanKind, ScanState, ScanTaskDetail, ScanTaskSpec,
+    ScanTaskSummary, ScanUiEvent, SelectedFinding, TaskFilter, ending_toast, filter_tasks,
+    issue_total, progress_fraction, state_tone, upsert_task,
+};
+use wizard::WizardState;
+
+#[derive(Default)]
+pub struct State {
+    pub tasks: Vec<ScanTaskSummary>,
+    pub selected_id: Option<u64>,
+    pub detail: Option<ScanTaskDetail>,
+    pub detail_tab: DetailTab,
+    pub detail_tabs_open: bool,
+    pub selected_finding: Option<SelectedFinding>,
+    /// The chosen issue's proof exchange, read from History, and its revision.
+    pub proof: Option<HistoryDetail>,
+    pub proof_rev: u64,
+    pub proof_error: Option<String>,
+    /// The proof's shared pair, and the message menus of its two halves.
+    pub pair: pair::State,
+    pub proof_request_menu: ContextMenuModel,
+    pub proof_response_menu: ContextMenuModel,
+    pub filter: TaskFilter,
+    /// The Filter popover is open.
+    pub filter_open: bool,
+    pub filter_query: String,
+    pub wizard_open: bool,
+    pub wizard: WizardState,
+    pub renaming: Option<(u64, String)>,
+    /// The message menu over the detail's issue, request and proof rows, and what it is for.
+    pub menu: ContextMenuModel,
+    pub menu_msg: Option<Message>,
+    /// A row with no recorded exchange: its menu only copies this URL.
+    pub menu_url: Option<String>,
+    /// The scans table's share over the detail, the scan's over the chosen issue, and the
+    /// issue's beside its proof exchange.
+    pub split_list: ui::SplitState,
+    pub split_issues: ui::SplitState,
+    pub split_proof: ui::SplitState,
+}
+
+pub fn opened(app: &mut App, _act: &mut Act) {
+    pair::load_wrap(app, |app| &mut app.scans.pair);
+    refresh_tasks(app);
+    wizard::refresh_oast_status(app);
+}
+
+pub fn refresh_tasks(app: &mut App) {
+    let Some(host) = app.host.as_ref() else {
+        return;
+    };
+    app.scans.tasks = host.list_scan_tasks();
+    if let Some(id) = app.scans.selected_id {
+        app.scans.detail = host.get_scan_task(id);
+        if app.scans.detail.is_none() {
+            app.scans.selected_id = None;
+            app.scans.selected_finding = None;
+            app.scans.proof = None;
+            app.scans.proof_error = None;
+        }
+    }
+}
+
+pub(crate) fn on_task_event(app: &mut App, event: ScanUiEvent) {
+    match event {
+        ScanUiEvent::Updated { task } => {
+            let task_id = task.id;
+            // A task of a workspace that was switched away still reports until it stops.
+            let Some(host) = app.host.as_ref().filter(|h| h.has_scan_task(task_id)) else {
+                return;
+            };
+            if app.scans.selected_id == Some(task_id) {
+                app.scans.detail = host.get_scan_task(task_id);
+            }
+            let ended = !task.state.is_running()
+                && app
+                    .scans
+                    .tasks
+                    .iter()
+                    .any(|t| t.id == task_id && t.state.is_running());
+            let toast = ended.then(|| ending_toast(&task)).flatten();
+            upsert_task(&mut app.scans.tasks, task);
+            if let Some((tone, words)) = toast {
+                app.toast(tone, words);
+            }
+        }
+        ScanUiEvent::Removed { task_id } => {
+            app.scans.tasks.retain(|t| t.id != task_id);
+            if app.scans.selected_id == Some(task_id) {
+                app.scans.selected_id = None;
+                app.scans.detail = None;
+                app.scans.selected_finding = None;
+                app.scans.proof = None;
+                app.scans.proof_error = None;
+            }
+            if app
+                .scans
+                .renaming
+                .as_ref()
+                .is_some_and(|(id, _)| *id == task_id)
+            {
+                app.scans.renaming = None;
+            }
+        }
+    }
+}
+
+pub fn select_task(app: &mut App, task_id: u64) {
+    app.scans.wizard_open = false;
+    app.scans.renaming = None;
+    if app.scans.selected_id != Some(task_id) {
+        app.scans.selected_id = Some(task_id);
+        app.scans.selected_finding = None;
+        app.scans.proof = None;
+        app.scans.proof_error = None;
+    }
+    if let Some(host) = app.host.as_ref() {
+        app.scans.detail = host.get_scan_task(task_id);
+    }
+}
+
+pub fn open_wizard(app: &mut App) {
+    app.scans.wizard_open = true;
+    app.scans.renaming = None;
+    wizard::refresh_oast_status(app);
+}
+
+pub fn start_from_wizard(app: &mut App) {
+    let Some(host) = app.host.clone() else {
+        app.toast(Tone::Danger, app.text("scans.not_open"));
+        return;
+    };
+    let spec = match app.scans.wizard.build_spec() {
+        Ok(s) => s,
+        Err(err) => {
+            app.toast(Tone::Danger, err);
+            return;
+        }
+    };
+    let ui = app.ui.clone();
+    match host.start_scan_task(spec, ui) {
+        Ok(id) => {
+            app.scans.wizard_open = false;
+            app.scans.tasks = host.list_scan_tasks();
+            select_task(app, id);
+            app.toast(Tone::Success, app.format("scans.started", &[("id", &id)]));
+        }
+        Err(err) => app.toast(Tone::Danger, err),
+    }
+}
+
+/// The task that scans one message (the message menu's Scan ›): an active audit of its request
+/// or the passive rules over its response. A recorded exchange is scanned by its History id;
+/// a held one (Repeater, Intercept) by its raw request, and its raw response for a passive
+/// scan.
+fn message_spec(msg: &Message, active: bool) -> Result<ScanTaskSpec, String> {
+    let kind = if active {
+        ScanKind::Audit
+    } else {
+        ScanKind::Passive
+    };
+    let mut spec = ScanTaskSpec::default_for(kind);
+    spec.name = format!(
+        "{} {} {}",
+        if active {
+            "Active scan"
+        } else {
+            "Passive scan"
+        },
+        msg.method,
+        msg.url
+    );
+    if let Some(id) = msg.record {
+        spec.traffic_ids = vec![id];
+        return Ok(spec);
+    }
+    if msg.request.is_empty() {
+        return Err(crate::i18n::text("scans.error.no_request"));
+    }
+    if !active && msg.response.is_none() {
+        return Err(crate::i18n::text("scans.error.no_response"));
+    }
+    let raw = crate::panes::editor::raw::Raw::parse(&msg.request);
+    let skip = ["host", "content-length", "transfer-encoding", "connection"];
+    spec.requests = vec![AuditRequest {
+        method: msg.method.clone(),
+        url: msg.url.clone(),
+        headers: raw
+            .headers()
+            .into_iter()
+            .filter(|(n, _)| !skip.iter().any(|s| n.eq_ignore_ascii_case(s)))
+            .map(|(n, v)| (n.to_string(), v.to_string()))
+            .collect(),
+        body: raw.body,
+    }];
+    spec.response.clone_from(&msg.response);
+    Ok(spec)
+}
+
+/// Start a passive or an active scan of `msg` and show its task in Scans.
+pub fn scan_message(app: &mut App, act: &mut Act, msg: &Message, active: bool) {
+    let Some(host) = app.host.clone() else {
+        app.toast(Tone::Danger, app.text("scans.not_open"));
+        return;
+    };
+    let started =
+        message_spec(msg, active).and_then(|spec| host.start_scan_task(spec, app.ui.clone()));
+    match started {
+        Ok(id) => {
+            app.open_pane(act, Pane::Scans);
+            app.scans.tasks = host.list_scan_tasks();
+            select_task(app, id);
+            let key = if active {
+                "scans.started_active"
+            } else {
+                "scans.started_passive"
+            };
+            app.toast(Tone::Success, app.format(key, &[("id", &id)]));
+        }
+        Err(err) => app.toast(Tone::Danger, err),
+    }
+}
+
+pub fn control_task(app: &mut App, task_id: Option<u64>, action: ScanControlAction) {
+    let Some(host) = app.host.as_ref() else {
+        return;
+    };
+    host.control_scan_task(task_id, action, app.ui.clone());
+    refresh_tasks(app);
+}
+
+pub fn commit_rename(app: &mut App) {
+    let Some((task_id, name)) = app.scans.renaming.take() else {
+        return;
+    };
+    let Some(host) = app.host.as_ref() else {
+        return;
+    };
+    host.rename_scan_task(task_id, name, app.ui.clone());
+    refresh_tasks(app);
+}
+
+pub fn delete_task(app: &mut App, task_id: u64) {
+    let Some(host) = app.host.as_ref() else {
+        return;
+    };
+    host.delete_scan_task(task_id, app.ui.clone());
+    app.scans.tasks.retain(|t| t.id != task_id);
+    if app.scans.selected_id == Some(task_id) {
+        app.scans.selected_id = None;
+        app.scans.detail = None;
+        app.scans.selected_finding = None;
+        app.scans.proof = None;
+        app.scans.proof_error = None;
+    }
+}
+
+pub fn rerun_task(app: &mut App, task_id: u64) {
+    let Some(host) = app.host.clone() else {
+        return;
+    };
+    match host.rerun_scan_task(task_id, app.ui.clone()) {
+        Ok(new_id) => {
+            app.scans.tasks = host.list_scan_tasks();
+            select_task(app, new_id);
+            app.toast(
+                Tone::Success,
+                app.format("scans.started", &[("id", &new_id)]),
+            );
+        }
+        Err(err) => app.toast(Tone::Danger, err),
+    }
+}
+
+/// The header's sub-tabs (`panes::subtabs`): Scans has one view, so none.
+pub fn subtabs(_app: &App) -> Vec<ui::SubTab> {
+    Vec::new()
+}
+
+/// The header's sub-tab at `index` was chosen: Scans has none.
+pub fn select_section(_app: &mut App, _index: usize) {}
+
+/// The island header's tools: search, the count and the status Filter over the scans, Refresh,
+/// Pause, Resume and Stop all, New scan.
+pub fn header_actions(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
+    let s = &app.scans;
+    let any_running = s.tasks.iter().any(|task| task.state.is_running());
+    let mut bar = ui::header_tools("scans-toolbar");
+    if !s.tasks.is_empty() {
+        let shown = filter_tasks(&s.tasks, &s.filter_query, s.filter).len();
+        let count = if shown == s.tasks.len() {
+            cx.plural("scans.count", shown as f64, &[("count", &shown)])
+        } else {
+            cx.format(
+                "scans.shown_of",
+                &[("shown", &shown), ("total", &s.tasks.len())],
+            )
+        };
+        let panel = s.filter_open.then(|| {
+            let at = TaskFilter::ALL
+                .iter()
+                .position(|&f| f == s.filter)
+                .unwrap_or(0);
+            ui::popover_panel("scans-filter-panel", "scans-filter", cx.text("ui.filter"))
+                .width(280.0)
+                .child(ui::form::field(
+                    cx,
+                    "scans-filter-state-field",
+                    cx.text("ui.status"),
+                    ui::segmented(
+                        "scans-filter-state",
+                        cx.text("scans.status_label"),
+                        TaskFilter::ALL.map(|f| cx.text(f.key())),
+                    )
+                    .selected(Some(at))
+                    .on_select(|app: &mut App, _, i| {
+                        if let Some(&f) = TaskFilter::ALL.get(i) {
+                            app.scans.filter = f;
+                        }
+                    })
+                    .build(cx),
+                ))
+                .on_reset(s.filter != TaskFilter::All, |app: &mut App, _| {
+                    app.scans.filter = TaskFilter::All;
+                })
+                .on_close(|app: &mut App, _| app.scans.filter_open = false)
+                .build(cx)
+        });
+
+        bar = bar
+            .search(
+                "scans-filter-query",
+                cx.text("scans.search"),
+                &s.filter_query,
+                |app: &mut App, v| app.scans.filter_query = v,
+            )
+            .count(count)
+            .filter(
+                "scans-filter",
+                usize::from(s.filter != TaskFilter::All),
+                |app: &mut App, open| app.scans.filter_open = open,
+                panel,
+            );
+    }
+    bar = bar.primary(
+        "scans-new",
+        cx.text("scans.new"),
+        Some(Builtin::Plus),
+        s.wizard_open,
+        |app: &mut App, _| open_wizard(app),
+    );
+    // With no scan there is nothing to refresh, pause or stop.
+    if s.tasks.is_empty() {
+        return bar;
+    }
+    bar.tool(
+        "scans-refresh",
+        cx.text("ui.refresh"),
+        Builtin::Refresh,
+        false,
+        |app: &mut App, _| {
+            app.refreshing(|app| {
+                refresh_tasks(app);
+                wizard::refresh_oast_status(app);
+            });
+        },
+    )
+    .more(
+        MenuOption::new(cx.text("scans.pause_all"))
+            .icon(Builtin::Pause)
+            .disabled(!any_running)
+            .on_press(|app, _| control_task(app, None, ScanControlAction::Pause)),
+    )
+    .more(
+        MenuOption::new(cx.text("scans.resume_all"))
+            .icon(Builtin::Play)
+            .disabled(!any_running)
+            .on_press(|app, _| control_task(app, None, ScanControlAction::Resume)),
+    )
+    .more(
+        MenuOption::new(cx.text("scans.stop_all"))
+            .icon(Builtin::CircleX)
+            .danger(true)
+            .disabled(!any_running)
+            .on_press(|app, _| control_task(app, None, ScanControlAction::Stop)),
+    )
+}
+
+pub fn view(app: &App, cx: &Cx) -> El<App> {
+    let width = app.pane_width(cx, Pane::Scans);
+    let size = Size::of(width);
+    let s = &app.scans;
+
+    let body = if s.wizard_open {
+        wizard::view(app, cx, width)
+    } else if s.tasks.is_empty() {
+        ui::empty_state(
+            cx,
+            "scans-list-empty",
+            cx.text("scans.empty"),
+            Some(cx.text("scans.empty_hint")),
+            None,
+        )
+    } else {
+        let results = results_part(app, cx, width, false);
+        let body = if s.selected_id.is_some() {
+            let split = ui::split(
+                "scans-split",
+                cx.text("scans.resize"),
+                &s.split_list,
+                app.body_box(cx, Pane::Scans),
+            )
+            .over(0.36);
+            let detail = detail::view(app, cx, size, split.layout().second);
+            split.build(cx, results, detail, |app| &mut app.scans.split_list)
+        } else {
+            results
+        };
+        body.w_full().h_full()
+    };
+
+    col().key("scans-pane").w_full().h_full().child(body)
+}
+
+/// What a scan's Status cell says: the state, and how far it got while it runs.
+fn status_text(cx: &Cx, task: &ScanTaskSummary) -> String {
+    let pct = (progress_fraction(task) * 100.0).round() as usize;
+    let state = cx.text(task.state.key());
+    match task.state {
+        ScanState::Finished => state.to_string(),
+        _ if task.items_total == 0 => state.to_string(),
+        _ => format!("{state} {pct}%"),
+    }
+}
+
+/// The scans, as a part on the shared table. `block` draws it as tall as its rows, for a page
+/// that scrolls as a whole.
+pub(crate) fn results_part(app: &App, cx: &Cx, width: f32, block: bool) -> El<App> {
+    let t = cx.theme();
+    let s = &app.scans;
+    let part = ui::part("scans-results").title(cx.text("scans.title"));
+    let visible = filter_tasks(&s.tasks, &s.filter_query, s.filter);
+    if visible.is_empty() {
+        return part
+            .body([ui::empty_state(
+                cx,
+                "scans-list-none",
+                cx.text("scans.no_match"),
+                None,
+                Some(
+                    ui::button(cx, "scans-list-clear", cx.text("ui.clear"), ui::Kind::Quiet)
+                        .on_press(|app: &mut App, _| {
+                            app.scans.filter_query.clear();
+                            app.scans.filter = TaskFilter::All;
+                        })
+                        .build(cx),
+                ),
+            )])
+            .build(t);
+    }
+    let ink = grid::Ink::under_strip(t, ui::Surface::Island);
+    let cols = [
+        grid::Col::fill(cx.text("scans.col.scan"), 160.0),
+        grid::Col::fill(cx.text("scans.col.target"), 180.0).drops(3),
+        grid::Col::text(cx.text("ui.type"), 160.0).drops(1),
+        grid::Col::text(cx.text("ui.status"), 150.0),
+        grid::Col::num(cx.text("scans.col.issues"), 88.0),
+        grid::Col::num(cx.text("scans.col.started"), 88.0).drops(2),
+    ];
+    let table = grid::Table::new(&ink, &cols).fit(width);
+    let rows: Vec<El<App>> = visible
+        .iter()
+        .map(|task| {
+            let id = task.id;
+            let state_color = match state_tone(task.state) {
+                Tone::Danger => t.colors.danger,
+                Tone::Warning => t.colors.warning,
+                Tone::Success => t.colors.success,
+                _ if task.state.is_running() => ink.body,
+                _ => ink.muted,
+            };
+            let cells = [
+                grid::words(&ink, task.name.clone(), ink.body),
+                grid::mono(&ink, task.target.clone(), ink.body),
+                grid::words(&ink, cx.text(task.kind.short_key()), ink.body),
+                grid::words(&ink, status_text(cx, task), state_color),
+                grid::figure(&ink, issue_total(task).to_string()),
+                grid::figure(&ink, ui::clock(task.created_at_ms)),
+            ];
+            table
+                .row(s.selected_id == Some(id), cells.into_iter().map(Some))
+                .key(format!("scans-task-{id}"))
+                .on_press(move |app: &mut App| select_task(app, id))
+        })
+        .collect();
+    let list = if block {
+        col()
+            .key("scans-task-list")
+            .w_full()
+            .shrink(0.0)
+            .children(rows)
+    } else {
+        table.body(cx, "scans-task-list", "scans-task-rows", rows, None)
+    };
+    part.bar(table.strip(t, "scans-results-strip"))
+        .body([list])
+        .build(t)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use std::sync::Arc;
+
+    use domain::{BlobStore, EventBus, WorkspaceStore};
+    use policy::{EgressPacer, NoiseProfile, ScopePolicy};
+    use proxy::browser::{BrowserCrawlReport, CrawledPage, PageForm, ScriptRequest};
+    use proxy::crawler::{CrawlReport, DiscoveredForm};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::Mutex;
+
+    use super::host::{
+        MAX_LOG_LINES, MAX_TASKS, ScanDeps, ScanRegistry, enabled_active_checks,
+        run_task_in_registry,
+    };
+    use super::model::{
+        ApiOptions, ScanControlAction, ScanKind, ScanState, ScanTaskSpec, api_spec_requests,
+        parse_seeds, requests_from_browser_crawl, requests_from_crawl, scope_to_seed_urls,
+        validate_spec,
+    };
+    use super::wizard::WizardState;
+
+    fn test_deps(policy: ScopePolicy) -> (ScanDeps, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "penta-weft-scans-test-{}-{}",
+            std::process::id(),
+            super::model::now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = WorkspaceStore::open_in_memory().unwrap();
+        let blobs = BlobStore::open(dir.join("blobs")).unwrap();
+        let deps = ScanDeps {
+            workspace_dir: dir.clone(),
+            store,
+            blobs,
+            bus: EventBus::new(),
+            scope: Arc::new(Mutex::new(policy)),
+            pacer: Arc::new(Mutex::new(EgressPacer::from_profile(
+                NoiseProfile::default(),
+            ))),
+            proxy: Arc::new(Mutex::new(None)),
+            sessions: Arc::new(proxy::SessionRegistry::new()),
+            active_oast: Arc::new(Mutex::new(None)),
+            active_oast_dns: Arc::new(Mutex::new(None)),
+        };
+        (deps, dir)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_scan_sends_nothing_more_once_history_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&hits);
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                counter.fetch_add(1, Ordering::SeqCst);
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            }
+        });
+        let (deps, dir) = test_deps(ScopePolicy::new(vec![], vec![], true));
+        let blobs = dir.join("blobs");
+        std::fs::set_permissions(&blobs, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let reg = Arc::new(ScanRegistry::new());
+
+        let mut discovery = ScanTaskSpec::default_for(ScanKind::Discovery);
+        discovery.seeds = vec![format!("http://{addr}/a/"), format!("http://{addr}/b/")];
+        discovery.discovery.wordlist = vec!["admin".into()];
+        discovery.discovery.concurrency = 1;
+        let mut api = ScanTaskSpec::default_for(ScanKind::Api);
+        api.requests = vec![proxy::active::AuditRequest {
+            method: "GET".to_string(),
+            url: format!("http://{addr}/api?q=1"),
+            headers: Default::default(),
+            body: String::new(),
+        }];
+        api.api.active_audit = true;
+
+        for spec in [discovery, api] {
+            let kind = spec.kind;
+            let before = hits.load(Ordering::SeqCst);
+            let (id, _, control) = reg.insert_task(spec.clone()).unwrap();
+            run_task_in_registry(
+                Arc::clone(&reg),
+                None,
+                deps.clone(),
+                id,
+                spec,
+                Vec::new(),
+                control,
+            )
+            .await;
+            assert_eq!(hits.load(Ordering::SeqCst) - before, 1, "{kind:?}");
+            let detail = reg.get(id).unwrap();
+            assert_eq!(detail.summary.state, ScanState::Failed);
+            // The audit the API scan did not get to lists its request.
+            assert_eq!(
+                detail.untested.total(),
+                usize::from(kind == ScanKind::Api),
+                "{kind:?}"
+            );
+        }
+
+        server.abort();
+        std::fs::set_permissions(&blobs, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_scan_that_left_inputs_untested_ends_incomplete() {
+        use proxy::scan_report::UntestedReason;
+        use weft::kit::Tone;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            }
+        });
+        let (deps, dir) = test_deps(ScopePolicy::new(vec![], vec![], true));
+        let reg = Arc::new(ScanRegistry::new());
+        let request = |target: &str| proxy::active::AuditRequest {
+            method: "GET".to_string(),
+            url: format!("http://{addr}{target}"),
+            headers: Default::default(),
+            body: String::new(),
+        };
+        let spec = |requests, budget| {
+            let mut spec = ScanTaskSpec::default_for(ScanKind::Audit);
+            spec.requests = requests;
+            spec.audit.checks = vec![proxy::active::CheckId::XssReflected];
+            spec.audit.test_headers = Vec::new();
+            spec.audit.max_requests = budget;
+            spec
+        };
+        let run = async |spec: ScanTaskSpec, stopped: bool| {
+            let (id, _, control) = reg.insert_task(spec.clone()).unwrap();
+            if stopped {
+                control.stop();
+            }
+            let deps = deps.clone();
+            run_task_in_registry(Arc::clone(&reg), None, deps, id, spec, Vec::new(), control).await;
+            reg.get(id).unwrap()
+        };
+
+        // The budget covers the first request only.
+        let requests = vec![request("/?a=1"), request("/?b=1"), request("/?c=1")];
+        let detail = run(spec(requests.clone(), 4), false).await;
+        assert_eq!(detail.summary.state, ScanState::Incomplete);
+        assert_eq!((detail.summary.items_done, detail.summary.untested), (1, 2));
+        assert_eq!(detail.untested.count(UntestedReason::BudgetSpent), 2);
+        assert_eq!(
+            super::ending_toast(&detail.summary),
+            Some((Tone::Warning, "Incomplete: 2 inputs not tested".to_string()))
+        );
+
+        // What the strategy leaves out does not make the scan incomplete.
+        let left_out = vec![request("/?a=1&csrf_token=2")];
+        let detail = run(spec(left_out, 100), false).await;
+        assert_eq!(detail.summary.state, ScanState::Finished);
+        assert_eq!(
+            super::ending_toast(&detail.summary),
+            Some((Tone::Success, "Finished: 1 input skipped".to_string()))
+        );
+
+        // A stopped scan keeps its state, sends nothing and lists what was left.
+        let detail = run(spec(requests, 100), true).await;
+        assert_eq!(detail.summary.state, ScanState::Stopped);
+        assert_eq!(detail.summary.requests_sent, 0);
+        assert_eq!(detail.untested.count(UntestedReason::Stopped), 3);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stopped_or_failed_task_keeps_the_progress_it_reached() {
+        use super::model::{ScanTaskSummary, progress_fraction};
+
+        let task = |state: ScanState| ScanTaskSummary {
+            id: 1,
+            name: "t".to_string(),
+            target: String::new(),
+            kind: ScanKind::Crawl,
+            state,
+            created_at_ms: 0,
+            finished_at_ms: None,
+            pages_crawled: 0,
+            paths_found: 0,
+            items_total: 4,
+            items_done: 1,
+            requests_sent: 0,
+            current_url: None,
+            issue_counts: Default::default(),
+            untested: 0,
+            error: None,
+        };
+        assert_eq!(progress_fraction(&task(ScanState::Crawling)), 0.25);
+        assert_eq!(progress_fraction(&task(ScanState::Stopped)), 0.25);
+        assert_eq!(progress_fraction(&task(ScanState::Failed)), 0.25);
+        assert_eq!(progress_fraction(&task(ScanState::Incomplete)), 0.25);
+        assert_eq!(progress_fraction(&task(ScanState::Finished)), 1.0);
+    }
+
+    #[test]
+    fn parse_seeds_normalizes_dedupes_and_rejects_non_http() {
+        let (seeds, rejected) = parse_seeds(
+            "example.test\nhttps://example.test/\nhttp://127.0.0.1:8080/app, ftp://bad.test/file, not a url",
+        );
+        assert_eq!(
+            seeds,
+            vec![
+                "https://example.test/".to_string(),
+                "http://127.0.0.1:8080/app".to_string()
+            ]
+        );
+        assert_eq!(rejected, vec!["ftp://bad.test/file", "not a url"]);
+    }
+
+    #[test]
+    fn scope_to_seed_urls_handles_wildcards_and_loopback() {
+        let urls = scope_to_seed_urls(&["*.app.example".into(), "localhost:3000".into()], false);
+        assert_eq!(urls, vec!["https://app.example/", "http://localhost:3000/"]);
+        let loopback = scope_to_seed_urls(&[], true);
+        assert_eq!(loopback, vec!["http://127.0.0.1/"]);
+    }
+
+    #[test]
+    fn wizard_spec_building_and_validation_across_all_kinds() {
+        // Crawl needs seeds
+        let mut w = WizardState {
+            kind: ScanKind::Crawl,
+            ..WizardState::default()
+        };
+        assert!(w.build_spec().is_err());
+        w.seeds_text = "https://target.test/".into();
+        let spec = w.build_spec().unwrap();
+        assert_eq!(spec.kind, ScanKind::Crawl);
+        assert_eq!(spec.seeds, vec!["https://target.test/"]);
+
+        // Desync needs at least one probe and timeout >= 1000
+        let mut d = WizardState {
+            kind: ScanKind::Desync,
+            seeds_text: "http://127.0.0.1:9000/".into(),
+            desync_cl_te: false,
+            desync_te_cl: false,
+            desync_cl_0: false,
+            ..WizardState::default()
+        };
+        assert!(d.build_spec().is_err());
+        d.desync_cl_te = true;
+        d.desync_timeout_ms = "500".into();
+        assert!(d.build_spec().is_err());
+        d.desync_timeout_ms = "2000".into();
+        assert!(d.build_spec().is_ok());
+
+        // ParamDiscovery needs at least one location and valid batch size
+        let mut p = WizardState {
+            kind: ScanKind::ParamDiscovery,
+            seeds_text: "http://127.0.0.1:9000/search".into(),
+            param_query: false,
+            param_headers: false,
+            param_body: false,
+            ..WizardState::default()
+        };
+        assert!(p.build_spec().is_err());
+        p.param_query = true;
+        p.param_batch_size = "256".into();
+        assert!(p.build_spec().is_err());
+        p.param_batch_size = "16".into();
+        assert!(p.build_spec().is_ok());
+
+        // API needs spec or targets and valid base URL
+        let mut a = WizardState {
+            kind: ScanKind::Api,
+            ..WizardState::default()
+        };
+        assert!(a.build_spec().is_err());
+        a.api_base_url = "ftp://invalid".into();
+        a.api_spec_text =
+            r#"{"openapi":"3.0.0","info":{"title":"t","version":"1"},"paths":{}}"#.into();
+        assert!(a.build_spec().is_err());
+        a.api_base_url = "https://api.test".into();
+        a.api_headers_text = "Authorization: Bearer tok".into();
+        let api_spec = a.build_spec().unwrap();
+        assert_eq!(
+            api_spec.api.headers.get_joined("Authorization").as_deref(),
+            Some("Bearer tok")
+        );
+
+        // Audit accepts traffic IDs or seed URLs
+        let mut au = WizardState {
+            kind: ScanKind::Audit,
+            ..WizardState::default()
+        };
+        assert!(au.build_spec().is_err());
+        au.traffic_ids_text = "#4, 7".into();
+        let au_spec = au.build_spec().unwrap();
+        assert_eq!(au_spec.traffic_ids, vec![4, 7]);
+        assert!(validate_spec(&au_spec).is_ok());
+    }
+
+    #[test]
+    fn api_spec_unsafe_methods_require_opt_in() -> Result<(), String> {
+        let mut api = ApiOptions {
+            spec: r#"{"openapi":"3.0.0","info":{"title":"t","version":"1"},
+                "paths":{"/users/{id}":{"get":{},"delete":{}},"/users":{"post":{}}}}"#
+                .into(),
+            base_url: "http://127.0.0.1:9".into(),
+            ..ApiOptions::default()
+        };
+        let (safe, skipped) = api_spec_requests(&api)?;
+        assert_eq!(safe.len(), 1);
+        assert_eq!(safe[0].method, "GET");
+        assert_eq!(skipped.len(), 2);
+
+        api.include_unsafe_methods = true;
+        let (all, skipped_after) = api_spec_requests(&api)?;
+        assert_eq!(all.len(), 3);
+        assert!(skipped_after.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn crawl_and_browser_targets_extract_forms_params_and_xhr() {
+        let crawl = CrawlReport {
+            discovered_urls: vec![
+                "http://t/".into(),
+                "http://t/about".into(),
+                "http://t/item?id=1".into(),
+            ],
+            forms_discovered: vec![
+                DiscoveredForm {
+                    action_url: "http://t/login".into(),
+                    method: "post".into(),
+                    field_names: vec!["user".into(), "pass word".into()],
+                },
+                DiscoveredForm {
+                    action_url: "http://t/search?lang=en".into(),
+                    method: "get".into(),
+                    field_names: vec!["q".into()],
+                },
+            ],
+            ..CrawlReport::default()
+        };
+        let fast = requests_from_crawl(&crawl, &["http://t/".into()], false);
+        assert_eq!(fast.len(), 4);
+        assert_eq!(fast[2].method, "POST");
+        assert_eq!(fast[2].body, "user=1&pass%20word=1");
+        assert_eq!(
+            requests_from_crawl(&crawl, &["http://t/".into()], true).len(),
+            5
+        );
+
+        let browser = BrowserCrawlReport {
+            pages: vec![
+                CrawledPage {
+                    url: "http://t/".into(),
+                    title: "Home".into(),
+                    depth: 0,
+                    links: 1,
+                },
+                CrawledPage {
+                    url: "http://t/items?page=2".into(),
+                    title: "Items".into(),
+                    depth: 1,
+                    links: 0,
+                },
+            ],
+            forms: vec![PageForm {
+                action: "http://t/comment".into(),
+                method: "POST".into(),
+                fields: vec!["body".into()],
+            }],
+            script_requests: vec![ScriptRequest {
+                method: "POST".into(),
+                url: "http://t/api/graphql".into(),
+                headers: std::collections::BTreeMap::from([
+                    (":authority".into(), "t".into()),
+                    ("content-type".into(), "application/json".into()),
+                ]),
+                body: r#"{"query":"{me{id}}"}"#.into(),
+                kind: "Fetch".into(),
+                page_url: "http://t/".into(),
+            }],
+            ..BrowserCrawlReport::default()
+        };
+        let b_reqs = requests_from_browser_crawl(&browser, &["http://t/".into()]);
+        assert_eq!(b_reqs.len(), 4);
+        assert_eq!(b_reqs[3].url, "http://t/api/graphql");
+        assert!(!b_reqs[3].headers.contains(":authority"));
+    }
+
+    #[test]
+    fn registry_enforces_state_transitions_task_cap_and_log_cap() {
+        let reg = ScanRegistry::new();
+        let mut spec = ScanTaskSpec::default_for(ScanKind::Crawl);
+        spec.seeds = vec!["http://127.0.0.1/".into()];
+        let (id, summary, control) = reg.insert_task(spec.clone()).unwrap();
+        assert_eq!(summary.state, ScanState::Crawling);
+
+        // Pause -> Resume -> Rename -> Stop -> Delete
+        let paused = reg.control(Some(id), ScanControlAction::Pause);
+        assert_eq!(paused.len(), 1);
+        assert_eq!(paused[0].state, ScanState::Paused);
+        assert!(control.is_paused());
+
+        let resumed = reg.control(Some(id), ScanControlAction::Resume);
+        assert_eq!(resumed[0].state, ScanState::Crawling);
+        assert!(!control.is_paused());
+
+        let renamed = reg.rename(id, "  My Crawl  ").unwrap();
+        assert_eq!(renamed.name, "My Crawl");
+
+        // Log cap at MAX_LOG_LINES
+        reg.update(id, |e| {
+            for i in 0..(MAX_LOG_LINES + 25) {
+                e.log("info", format!("line {i}"));
+            }
+        });
+        let detail = reg.get(id).unwrap();
+        assert_eq!(detail.log.len(), MAX_LOG_LINES);
+        assert_eq!(detail.log[0].message, "line 25");
+
+        let _ = reg.control(Some(id), ScanControlAction::Stop);
+        assert!(control.is_stopped());
+
+        assert!(reg.delete(id));
+        assert!(reg.get(id).is_none());
+
+        // Task cap: fill 64 running tasks -> 65th fails; mark oldest finished -> 65th succeeds and evicts oldest
+        let mut first_id = 0;
+        for i in 0..MAX_TASKS {
+            let (tid, _, _) = reg.insert_task(spec.clone()).unwrap();
+            if i == 0 {
+                first_id = tid;
+            }
+        }
+        assert!(reg.insert_task(spec.clone()).is_err());
+        reg.update(first_id, |e| {
+            e.running = false;
+            e.summary.state = ScanState::Finished;
+        });
+        let (new_id, _, _) = reg.insert_task(spec).unwrap();
+        assert!(reg.get(first_id).is_none());
+        assert!(reg.get(new_id).is_some());
+    }
+
+    #[tokio::test]
+    async fn real_crawl_and_discovery_tasks_run_end_to_end_against_loopback() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (status, content_type, body) = match path {
+                        "/" => (
+                            "200 OK",
+                            "text/html",
+                            "<html><body><a href=\"/about\">About</a><form method=\"POST\" action=\"/submit\"><input name=\"q\"></form></body></html>",
+                        ),
+                        "/about" => (
+                            "200 OK",
+                            "text/html",
+                            "<html><body>About page</body></html>",
+                        ),
+                        "/secret" => ("200 OK", "text/plain", "found-secret-endpoint"),
+                        _ => ("404 Not Found", "text/plain", "not found"),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let policy = ScopePolicy::new(vec![], vec![], true);
+        let (deps, dir) = test_deps(policy);
+        let reg = Arc::new(ScanRegistry::new());
+
+        // 1. Real Crawl task
+        let mut crawl_spec = ScanTaskSpec::default_for(ScanKind::Crawl);
+        crawl_spec.name = "Loopback Crawl".into();
+        crawl_spec.seeds = vec![format!("http://{addr}/")];
+        crawl_spec.crawl.max_depth = 2;
+        crawl_spec.crawl.max_pages = 10;
+        crawl_spec.crawl.respect_robots_txt = false;
+        let (cid, _, c_ctrl) = reg.insert_task(crawl_spec.clone()).unwrap();
+        run_task_in_registry(
+            Arc::clone(&reg),
+            None,
+            deps.clone(),
+            cid,
+            crawl_spec,
+            Vec::new(),
+            c_ctrl,
+        )
+        .await;
+        let crawl_detail = reg.get(cid).unwrap();
+        assert_eq!(crawl_detail.summary.state, ScanState::Finished);
+        assert!(crawl_detail.summary.pages_crawled >= 2);
+        let report = crawl_detail.crawl.as_ref().unwrap();
+        assert!(report.discovered_urls.iter().any(|u| u.ends_with("/about")));
+        assert_eq!(report.forms_discovered.len(), 1);
+
+        // 2. Real Content Discovery task
+        let mut disc_spec = ScanTaskSpec::default_for(ScanKind::Discovery);
+        disc_spec.name = "Loopback Discovery".into();
+        disc_spec.seeds = vec![format!("http://{addr}/")];
+        disc_spec.discovery.wordlist = vec!["secret".into(), "missing-path".into()];
+        disc_spec.discovery.max_depth = 0;
+        disc_spec.discovery.concurrency = 2;
+        let (did, _, d_ctrl) = reg.insert_task(disc_spec.clone()).unwrap();
+        run_task_in_registry(
+            Arc::clone(&reg),
+            None,
+            deps.clone(),
+            did,
+            disc_spec,
+            Vec::new(),
+            d_ctrl,
+        )
+        .await;
+        let disc_detail = reg.get(did).unwrap();
+        assert_eq!(disc_detail.summary.state, ScanState::Finished);
+        assert_eq!(disc_detail.summary.paths_found, 1);
+        assert!(
+            disc_detail
+                .discovered
+                .iter()
+                .any(|p| p.url.ends_with("/secret") && p.status == 200)
+        );
+
+        // 3. Enabled active YAML template helper loads cleanly from workspace store
+        assert!(enabled_active_checks(&deps.store).is_empty());
+
+        let active_yaml = proxy::templates::sample_active_template_yaml();
+        deps.store
+            .upsert_audit_template(&domain::AuditTemplateRecord {
+                id: "tpl-active-test".into(),
+                name: "Sample Active Check".into(),
+                severity: "medium".into(),
+                enabled: true,
+                yaml_text: active_yaml.into(),
+                updated_at_ms: 1,
+            })
+            .unwrap();
+        assert_eq!(enabled_active_checks(&deps.store).len(), 1);
+
+        // 4. Real Active Audit + Desync tasks run through operator scope & pacer
+        let mut audit_spec = ScanTaskSpec::default_for(ScanKind::Audit);
+        audit_spec.name = "Loopback Active Audit".into();
+        audit_spec.seeds = vec![format!("http://{addr}/about?q=hello")];
+        audit_spec.audit.checks = vec![proxy::active::CheckId::XssReflected];
+        audit_spec.audit.test_headers.clear();
+        audit_spec.audit.max_requests = 10;
+        let (aid, _, a_ctrl) = reg.insert_task(audit_spec.clone()).unwrap();
+        run_task_in_registry(
+            Arc::clone(&reg),
+            None,
+            deps.clone(),
+            aid,
+            audit_spec,
+            Vec::new(),
+            a_ctrl,
+        )
+        .await;
+        let audit_detail = reg.get(aid).unwrap();
+        assert_eq!(audit_detail.summary.state, ScanState::Finished);
+        assert!(audit_detail.summary.requests_sent > 0);
+        assert!(
+            audit_detail
+                .log
+                .iter()
+                .any(|l| l.message.contains("1 custom template(s)"))
+        );
+
+        let mut desync_spec = ScanTaskSpec::default_for(ScanKind::Desync);
+        desync_spec.name = "Loopback Desync".into();
+        desync_spec.seeds = vec![format!("http://{addr}/about")];
+        desync_spec.desync.timeout_ms = 1_500;
+        desync_spec.desync.probe_cl_te = false;
+        desync_spec.desync.probe_te_cl = false;
+        desync_spec.desync.probe_cl_0 = true;
+        let (dsid, _, ds_ctrl) = reg.insert_task(desync_spec.clone()).unwrap();
+        run_task_in_registry(
+            Arc::clone(&reg),
+            None,
+            deps.clone(),
+            dsid,
+            desync_spec,
+            Vec::new(),
+            ds_ctrl,
+        )
+        .await;
+        let desync_detail = reg.get(dsid).unwrap();
+        assert_eq!(desync_detail.summary.state, ScanState::Finished);
+        assert_eq!(desync_detail.summary.items_done, 1);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn presets_round_trip_and_a_hand_edit_is_custom() {
+        use super::model::{LIGHT_CHECKS, ScanKind};
+        use super::wizard::{Preset, WizardState};
+        use proxy::active::CheckId;
+
+        let mut w = WizardState {
+            kind: ScanKind::Crawl,
+            ..WizardState::default()
+        };
+        assert_eq!(
+            w.preset(),
+            Some(Preset::Passive),
+            "a plain crawl sends nothing"
+        );
+
+        w.apply_preset(Preset::Light);
+        assert_eq!(w.kind, ScanKind::CrawlAndAudit);
+        assert_eq!(w.audit_checks, LIGHT_CHECKS.to_vec());
+        assert_eq!(w.preset(), Some(Preset::Light));
+
+        w.apply_preset(Preset::Full);
+        assert_eq!(w.audit_checks.len(), CheckId::ALL.len());
+        assert_eq!(w.preset(), Some(Preset::Full));
+
+        w.audit_checks.retain(|c| *c != CheckId::SqlError);
+        assert_eq!(w.preset(), None, "one check off is a custom selection");
+
+        w.apply_preset(Preset::Passive);
+        assert_eq!(w.kind, ScanKind::Crawl);
+        assert_eq!(w.preset(), Some(Preset::Passive));
+
+        let audit = WizardState {
+            kind: ScanKind::Audit,
+            ..WizardState::default()
+        };
+        assert!(
+            !audit.presets().contains(&Preset::Passive),
+            "an audit of recorded traffic has no passive variant"
+        );
+    }
+
+    fn held(response: Option<&str>) -> crate::panes::message::Message {
+        crate::panes::message::Message::from_raw(
+            "https://shop.test/cart?x=1",
+            "POST /cart?x=1 HTTP/1.1\r\nHost: shop.test\r\nCookie: a=1\r\nContent-Length: 3\r\n\r\nq=1"
+                .to_string(),
+            response.map(str::to_string),
+            "Repeater",
+        )
+    }
+
+    #[test]
+    fn a_message_scan_uses_its_record_or_its_raw_request() {
+        let mut recorded = held(None);
+        recorded.record = Some(42);
+        let spec = super::message_spec(&recorded, false).unwrap();
+        assert_eq!(
+            (spec.kind, spec.traffic_ids.as_slice()),
+            (ScanKind::Passive, &[42][..])
+        );
+        assert!(validate_spec(&spec).is_ok());
+
+        let spec = super::message_spec(&held(None), true).unwrap();
+        assert_eq!(spec.kind, ScanKind::Audit);
+        let req = &spec.requests[0];
+        assert_eq!(
+            (req.method.as_str(), req.url.as_str()),
+            ("POST", "https://shop.test/cart?x=1")
+        );
+        assert_eq!(req.body, "q=1");
+        assert_eq!(req.headers.get("cookie"), Some("a=1"));
+        assert_eq!(req.headers.get("host"), None);
+        assert_eq!(req.headers.get("content-length"), None);
+        assert!(validate_spec(&spec).is_ok());
+
+        // A passive scan reads the response: a held message without one has nothing to read.
+        assert!(super::message_spec(&held(None), false).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_passive_scan_of_a_held_message_sends_nothing_and_stores_its_alerts() {
+        let (deps, dir) = test_deps(ScopePolicy::new(vec![], vec![], false));
+        let reg = Arc::new(ScanRegistry::new());
+        let response = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nServer: Apache/2.4.1\r\nX-Powered-By: PHP/5.6\r\n\r\n<html>hi</html>";
+        let spec = super::message_spec(&held(Some(response)), false).unwrap();
+        let (id, _, control) = reg.insert_task(spec.clone()).unwrap();
+        run_task_in_registry(
+            Arc::clone(&reg),
+            None,
+            deps.clone(),
+            id,
+            spec,
+            Vec::new(),
+            control,
+        )
+        .await;
+        let detail = reg.get(id).unwrap();
+        assert_eq!(detail.summary.state, ScanState::Finished);
+        assert_eq!(detail.summary.requests_sent, 0);
+        let counted: usize = detail.summary.issue_counts.values().sum();
+        assert!(counted > 0, "{:?}", detail.log);
+        // The store keeps one alert per rule and place (it ignores repeats).
+        let stored = deps.store.list_passive_alerts(100).unwrap();
+        assert!(!stored.is_empty() && stored.len() <= counted, "{stored:?}");
+        assert!(
+            stored
+                .iter()
+                .all(|a| a.host == "shop.test" && a.path == "/cart?x=1")
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

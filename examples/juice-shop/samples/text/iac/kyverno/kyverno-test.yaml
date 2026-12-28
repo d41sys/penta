@@ -1,0 +1,21 @@
+apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: disallow-privileged
+policies:
+  - policy.yaml
+resources:
+  - resources.yaml
+results:
+  - policy: disallow-privileged
+    rule: privileged-containers
+    kind: Pod
+    resources:
+      - bad-pod
+    result: fail
+  - policy: disallow-privileged
+    rule: privileged-containers
+    kind: Pod
+    resources:
+      - good-pod
+    result: pass

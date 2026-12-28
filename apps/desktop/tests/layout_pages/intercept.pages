@@ -1,0 +1,57 @@
+== proxy-on
+press intercept-start-proxy
+tick 300
+settle
+== intercept-on
+press intercept-empty-enable
+tick 200
+settle
+== more
+press intercept-toolbar-more
+tick 100
+settle
+== rules
+key Escape
+tick 100
+press intercept-rules-open
+tick 200
+settle
+== rule-added
+focus intercept-rule-host:input
+type api.example
+press intercept-rule-submit
+tick 200
+settle
+== rule-refused
+focus intercept-rule-path:input
+type (
+press intercept-rule-submit
+tick 200
+settle
+expect intercept-rule-path:input value = (
+== rule-edit
+press intercept-rule-2-edit
+tick 100
+settle
+== rule-select
+press intercept-rule-applies
+tick 100
+settle
+== rule-response-fields
+press intercept-rule-applies:list:2
+tick 100
+settle
+== handled
+press intercept-rule-cancel
+tick 100
+key Escape
+tick 100
+press intercept-mode:1
+tick 200
+settle
+== queue-off
+press intercept-mode:0
+tick 100
+press intercept-enabled
+tick 200
+settle

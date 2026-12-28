@@ -1,0 +1,101 @@
+apiVersion: penta/v1
+id: volatility
+name: volatility
+version: 2.11.0
+summary: Volatility 3 offline memory forensics analyzer for RAM image process, network, and injection triage.
+suite: dfir-purple
+license: SL-1.1
+
+capabilities:
+  - memory-forensics
+  - dfir-triage
+  - incident-timeline
+
+suggest_when:
+  tech:
+    - memory-dump
+    - ram-image
+    - windows-mem
+    - linux-mem
+  asset_types:
+    - memory_image
+    - forensic_artifact
+
+risk: passive
+
+source:
+  git: https://github.com/volatilityfoundation/volatility3
+  commit: 5e75cff62898042f0737e87407049d08df798262
+
+runtime:
+  tier: 3
+  ephemeral_supported: false
+  network: proxy_required
+  filesystem: workspace_ro
+  host:
+    command: ["{{source_dir}}/.venv/bin/vol"]
+    requires: ["python>=3.8"]
+    cwd: run
+
+actions:
+  - name: create_venv
+    description: Create the Python environment Volatility runs in (once, before installing).
+    risk: passive
+    setup: true
+    command: ["python3", "-m", "venv", ".venv"]
+
+  - name: install_requirements
+    description: Install Volatility 3 and its Python packages into its environment.
+    risk: passive
+    setup: true
+    command: ["{{source_dir}}/.venv/bin/python", "-m", "pip", "install", "."]
+
+  - name: run_plugin
+    description: Run a read-only Volatility 3 analysis plugin against a RAM dump using offline symbol tables.
+    risk: passive
+    args_template:
+      - "--offline"
+      - "-q"
+      - "-r"
+      - "json"
+      - "--cache-path"
+      - "{{run_dir}}"
+      - "-f"
+      - "{{memory_image}}"
+      - "--"
+      - "{{plugin_name}}"
+    params:
+      memory_image:
+        type: string
+        required: true
+      plugin_name:
+        type: string
+        required: true
+    output:
+      format: json
+      ingest_as: memory_artifacts
+
+  - name: build_timeline
+    description: Generate an offline forensic activity timeline from a memory image in structured JSON format.
+    risk: passive
+    args_template:
+      - "--offline"
+      - "-q"
+      - "-r"
+      - "json"
+      - "--cache-path"
+      - "{{run_dir}}"
+      - "-o"
+      - "{{run_dir}}"
+      - "-f"
+      - "{{memory_image}}"
+      - "timeliner.Timeliner"
+    params:
+      memory_image:
+        type: string
+        required: true
+    output:
+      format: json
+      ingest_as: forensic_timeline
+
+guide: GUIDE.md

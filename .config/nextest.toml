@@ -1,0 +1,20 @@
+# cargo-nextest: every test in a process of its own, test binaries side by side. `just test`
+# and `just live` pick the `ci` profile, which takes everything here from `default`.
+
+[profile.default]
+fail-fast = false
+# A test still running after 60 s is reported; after 4 periods it is stopped and fails.
+slow-timeout = { period = "60s", terminate-after = 4 }
+
+[profile.ci]
+retries = 0
+failure-output = "immediate-final"
+
+# Each test of the desktop crate's integration tests starts the headless app (several, for the
+# layout lint); more than a few at once only queue for the GPU and the cores.
+[test-groups]
+desktop-app = { max-threads = 4 }
+
+[[profile.default.overrides]]
+filter = "package(penta) & kind(test)"
+test-group = "desktop-app"

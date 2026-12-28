@@ -1,0 +1,72 @@
+apiVersion: penta/v1
+id: binwalk
+name: binwalk
+version: 2.3.3
+summary: Binwalk 2 offline firmware image signature scanner and SquashFS/CramFS filesystem extraction auditor.
+suite: client-binary
+license: MIT
+
+capabilities:
+  - firmware-integrity
+  - filesystem-extract
+  - embedded-audit
+
+suggest_when:
+  tech:
+    - squashfs
+    - cramfs
+    - uboot
+    - iot-image
+  asset_types:
+    - binary_artifact
+    - embedded_image
+
+risk: passive
+
+runtime:
+  tier: 2
+  ephemeral_supported: true
+  network: none
+  filesystem: workspace_ro
+  container:
+    # Third-party image (cincan/binwalk, Binwalk 2.3.3, amd64 only); the project publishes no pullable image. Digest is the manifest of the latest-stable tag.
+    image: docker.io/cincan/binwalk@sha256:45d7159e4449ab297c96c67b3bf4656e7e0f73be5b5e4f1877249fbde7f067fd
+    entrypoint: ["binwalk"]
+
+actions:
+  - name: scan_signatures
+    description: Inspect embedded partitions and SquashFS/CramFS headers without extracting files; the log is a text table.
+    risk: passive
+    args_template:
+      - "--log"
+      - "/out/binwalk-signatures.log"
+      - "{{image_path}}"
+    params:
+      image_path:
+        type: string
+        required: true
+        scope_checked: false
+    output:
+      format: text
+      ingest_as: firmware_signatures
+
+  - name: extract_confined
+    description: Extract embedded filesystems into the run directory for hardening checklist review.
+    risk: passive
+    args_template:
+      - "--extract"
+      - "--directory"
+      - "/out/binwalk-extracted"
+      - "--log"
+      - "/out/binwalk-extract.log"
+      - "{{image_path}}"
+    params:
+      image_path:
+        type: string
+        required: true
+        scope_checked: false
+    output:
+      format: text
+      ingest_as: firmware_extraction
+
+guide: GUIDE.md

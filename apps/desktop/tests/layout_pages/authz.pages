@@ -1,0 +1,313 @@
+== identity-added
+press authz-add-identity
+focus authz-id-0-name:input
+type Low-privilege user with a name long enough to be cut in the list
+focus authz-id-0-token:input
+type Bearer abc
+focus authz-id-0-cookie:input
+type sid=user_b_session; role=viewer
+focus authz-id-0-headers:area
+type X-Tenant-Id: 42
+key Enter
+type not a header
+press authz-id-color-green
+tick 100
+settle
+== two-identities
+press authz-add-identity
+focus authz-id-1-name:input
+type Admin
+focus authz-id-1-token:input
+type Bearer admin
+tick 100
+settle
+== identity-errors
+press authz-save-settings
+tick 100
+settle
+== identities-saved
+press authz-id-row-0
+focus authz-id-0-headers:area
+key a cmd
+type X-Tenant-Id: 42
+press authz-save-settings
+tick 200
+settle
+== identity-removed
+press authz-id-row-1
+press authz-id-1-remove
+tick 100
+settle
+== options
+press authz-tab:2
+tick 100
+settle
+== vault-role-open
+press authz-vault-store-role
+tick 100
+settle
+== options-errors
+key Escape
+focus authz-similarity:input
+key a cmd
+type 2
+press authz-opt-unauth
+press authz-opt-unsafe
+press authz-save-settings
+tick 100
+settle
+scroll-to-end authz-settings-scroll
+settle
+== options-saved
+focus authz-similarity:input
+key a cmd
+type 0.9
+press authz-save-settings
+tick 200
+settle
+== accounts
+press authz-vault-role-user_a
+press authz-vault-role-user_b
+focus authz-original-values:area
+type jane@example.test
+key Enter
+type INV-1042
+focus authz-role-user_a-page:input
+type not an address
+press authz-save-settings
+tick 100
+settle
+scroll-to-end authz-settings-scroll
+settle
+== accounts-saved
+focus authz-role-user_a-page:input
+key a cmd
+type https://app.example.test/account
+press authz-save-settings
+tick 200
+settle
+press authz-vault-role-user_a
+press authz-vault-role-user_b
+press authz-save-settings
+tick 200
+settle
+== matrix-empty
+press authz-tab:0
+tick 100
+settle
+== run-out-of-scope
+press authz-run-batch
+tick 300
+settle
+== scope-set
+key , cmd
+tick 100
+settle
+press settings-nav-scope
+tick 100
+settle
+focus settings-scope-allow:input
+type api.example
+tick 100
+press settings-scope-save
+tick 200
+settle
+key Escape
+tick 300
+settle
+key k cmd
+tick 100
+settle
+type Authorization
+tick 100
+key Enter
+tick 200
+settle
+== matrix-filled
+press authz-run-batch
+tick 500
+settle
+== cell-chosen
+press authz-cell-0-0
+tick 300
+settle
+== original-shown
+press authz-show-original
+tick 300
+settle
+== pair-hidden
+press authz-hide
+tick 100
+settle
+== filter-open
+press authz-filter
+tick 100
+settle
+== sort-open
+press authz-sort
+tick 100
+settle
+== filter-none
+press authz-sort:list:1
+press authz-filter-bypass
+tick 100
+settle
+== filter-search
+press authz-filter-all
+press authz-filter
+focus authz-search:input
+type products
+tick 100
+settle
+== expired
+press authz-tab:1
+press authz-id-row-0
+focus authz-id-0-token:input
+key a cmd
+type Bearer eyJhbGciOiJub25lIn0.eyJleHAiOjF9.
+press authz-save-settings
+tick 200
+settle
+key , cmd
+tick 100
+settle
+press settings-nav-scope
+tick 100
+settle
+focus settings-scope-allow:input
+key a cmd
+type shop.example
+tick 100
+press settings-scope-save
+tick 200
+settle
+key Escape
+tick 200
+settle
+press authz-tab:0
+press authz-run-batch
+tick 500
+settle
+# Identities that a login in Sessions signs in: one whose login still lacks a check page, one
+# whose login is complete, and two whose logins type the same user name.
+== login-identity-added
+press authz-tab:1
+tick 100
+press authz-add-identity
+focus authz-id-1-name:input
+type Second
+focus authz-id-1-token:input
+type Bearer second
+press authz-save-settings
+tick 200
+settle
+== identity-login-needs-page
+key k cmd
+tick 100
+settle
+type Session rules
+tick 100
+key Enter
+tick 200
+settle
+press sessions-empty-add
+tick 100
+press sessions-add-action-login-macro
+tick 100
+press sessions-act-0-remove
+tick 100
+press sessions-act-0-step-0
+tick 100
+focus sessions-act-0-step-0-url:input
+type http://127.0.0.1:{echo}/json
+focus sessions-act-0-step-0-body:area
+type {"username":"jane","password":"s3cret"}
+key Escape
+tick 100
+focus sessions-act-0-hosts:input
+type http://127.0.0.1:{echo}
+press sessions-act-0-account
+tick 100
+press sessions-act-0-account:list:1
+tick 100
+press sessions-save
+tick 500
+settle
+key k cmd
+tick 100
+settle
+type Authorization
+tick 100
+key Enter
+tick 200
+settle
+press authz-tab:1
+press authz-id-row-0
+tick 200
+settle
+== identity-login-hovered
+hover authz-id-0-open-login
+tick 200
+settle
+== identity-login-unsent
+scroll authz-identity-scroll 4000
+tick 100
+settle
+== identity-login-opened
+scroll authz-identity-scroll -4000
+tick 100
+press authz-id-0-open-login
+tick 500
+settle
+== identity-login
+focus sessions-act-0-page-url:input
+type http://127.0.0.1:{echo}/account
+focus sessions-act-0-page-holds:input
+type you asked
+key Escape
+tick 100
+press sessions-save
+tick 500
+settle
+key k cmd
+tick 100
+settle
+type Authorization
+tick 100
+key Enter
+tick 200
+settle
+press authz-tab:1
+press authz-id-row-0
+tick 200
+settle
+== identity-login-same-user
+key k cmd
+tick 100
+settle
+type Session rules
+tick 100
+key Enter
+tick 200
+settle
+press sessions-edit-dup
+tick 100
+press sessions-act-0-account
+tick 100
+press sessions-act-0-account:list:2
+tick 100
+press sessions-save
+tick 500
+settle
+key k cmd
+tick 100
+settle
+type Authorization
+tick 100
+key Enter
+tick 200
+settle
+press authz-tab:1
+press authz-id-row-0
+tick 200
+settle

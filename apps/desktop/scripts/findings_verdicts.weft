@@ -1,0 +1,61 @@
+# A newer result that disagrees with a person's verdict, over the findings tests/common/
+# verdicts.rs seeds: the sign in the list, the filter, the two answers and the history. Every
+# answer is a real button.
+size 1280 800
+a11y on
+settle
+key 4 cmd
+tick 300
+settle
+
+# Two rows carry the sign; the third does not.
+expect findings-new-sign-F-conf label = New result disagrees
+expect findings-new-sign-F-fixed label = New result disagrees
+expect-missing findings-new-sign-F-plain
+
+# The filter counts them, and keeps only them.
+press findings-filter
+tick 100
+settle
+expect findings-filter-new-marked-row w > 100
+press findings-filter-new-unmarked
+tick 100
+settle
+expect findings-row-F-conf w > 100
+expect findings-row-F-fixed w > 100
+expect-missing findings-row-F-plain
+key Escape
+tick 100
+settle
+
+# The detail says what the machine says, and keeps the history.
+press findings-row-F-conf
+tick 100
+settle
+expect findings-new-result-words text contains The retest of
+expect findings-new-result-words text contains says it is fixed. You said Confirmed.
+expect findings-verdict-1 w > 100
+expect findings-verdict-3 w > 100
+
+# Keep mine: the row and the sign go, the history gains a line, and the filter drops it.
+focus findings-keep-mine
+key Enter
+tick 400
+settle
+expect-missing findings-sec-new-result
+expect-missing findings-new-sign-F-conf
+expect-missing findings-row-F-conf
+expect findings-verdict-5 w > 100
+expect shell-toasts:1 label contains Kept your verdict: Confirmed.
+
+# Use new result on the other: it is open again, as nobody has judged it.
+press findings-row-F-fixed
+tick 100
+settle
+expect findings-new-result-words text contains says it is still there. You said Fixed.
+press findings-use-new
+tick 400
+settle
+expect-missing findings-sec-new-result
+expect-missing findings-new-sign-F-fixed
+expect findings-verdict-6 w > 100

@@ -1,0 +1,101 @@
+apiVersion: penta/v1
+id: security-audit
+name: Security audit skill
+version: 0.0.0+b76cf16b6b6b
+summary: Cloudflare's coding-agent security review skill, with audit planning and a diff gate that writes SARIF findings.
+suite: appsec-supply-chain
+license: MIT
+
+capabilities:
+  - agent-skill
+  - code-review
+  - sast-triage
+
+suggest_when:
+  tech:
+    - javascript
+    - typescript
+    - python
+    - go
+  asset_types:
+    - repository
+
+risk: passive
+
+source:
+  git: https://github.com/cloudflare/security-audit-skill
+  commit: b76cf16b6b6b9d386f37ca15dbc8b4d292c9a7f6
+
+runtime:
+  tier: 3
+  ephemeral_supported: false
+  network: none
+  filesystem: workspace_ro
+  skill:
+    dir: skills/security-audit
+    entry: SKILL.md
+  host:
+    command: ["node"]
+    requires: ["node>=18"]
+    cwd: run
+
+actions:
+  - name: advise
+    description: Plan a security review of a repository and print the plan as JSON.
+    risk: passive
+    command: ["node", "{{skill_dir}}/advise.cjs"]
+    args_template:
+      - "--repo"
+      - "{{repo}}"
+      - "--request"
+      - "{{request}}"
+      - "--json"
+    params:
+      repo:
+        type: path
+        required: true
+        description: Absolute path of the repository to review.
+      request:
+        type: enum
+        values: [audit, change, deep]
+        required: true
+        description: A full audit, a review of the current change, or a deep audit.
+
+  - name: diff_gate
+    description: Gate a reviewed diff and write SARIF, Markdown and JSON reports.
+    risk: passive
+    command: ["node", "{{skill_dir}}/diff-review/gate.cjs"]
+    args_template:
+      - "--input"
+      - "{{input}}"
+      - "--repo"
+      - "{{repo}}"
+      - "--fail-on"
+      - "never"
+      - "--sarif"
+      - "findings.sarif"
+      - "--markdown"
+      - "REVIEW.md"
+      - "--json"
+      - "review.json"
+    params:
+      input:
+        type: path
+        required: true
+        description: The review results file the skill's diff review produced.
+      repo:
+        type: path
+        required: true
+        description: Absolute path of the repository the diff belongs to.
+    outputs:
+      - path_glob: findings.sarif
+        format: sarif
+        ingest_as: sarif
+      - path_glob: REVIEW.md
+        format: md
+        ingest_as: artifact
+      - path_glob: review.json
+        format: json
+        ingest_as: artifact
+
+guide: GUIDE.md

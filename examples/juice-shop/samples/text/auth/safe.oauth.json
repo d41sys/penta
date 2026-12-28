@@ -1,0 +1,20 @@
+{
+  "response_type": "code",
+  "redirect_uri": "https://shop.citruscart.example/cb",
+  "registered_redirect_uris": [
+    "https://shop.citruscart.example/cb"
+  ],
+  "code_challenge": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+  "code_challenge_method": "S256",
+  "state": "b7Qm2xR9pL4vT8nK1sW6",
+  "prior_states": [],
+  "nonce": "h3Vd9cZ5yF2gJ7aP0eN4",
+  "prior_nonces": [],
+  "scopes": [
+    "openid"
+  ],
+  "jwt_alg": "RS256",
+  "jwt_token": null,
+  "jwt_hmac_key_bytes": null,
+  "jwt_key_hint": null
+}

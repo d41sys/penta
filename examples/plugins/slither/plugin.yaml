@@ -1,0 +1,77 @@
+apiVersion: penta/v1
+id: slither
+name: slither
+version: 0.11.6
+summary: Slither offline Solidity static analyzer for smart-contract vulnerability detection and SARIF reporting.
+suite: client-binary
+license: AGPL-3.0-only
+
+capabilities:
+  - smart-contract-audit
+  - solidity-sast
+  - static-analysis
+
+suggest_when:
+  tech:
+    - solidity
+    - evm
+    - smart-contract
+    - vyper
+  asset_types:
+    - smart_contract
+    - source_repo
+
+risk: passive
+
+runtime:
+  tier: 2
+  ephemeral_supported: true
+  network: none
+  filesystem: workspace_ro
+  container:
+    # Official Trail of Bits image (tag 0.11.6); digest is the multi-arch index of that tag.
+    image: ghcr.io/crytic/slither@sha256:89d4127ec3bfeba9725a863c58dd96b01781ff73737871dd3b07606ebc4cf16b
+    entrypoint: ["slither"]
+
+actions:
+  - name: analyze_contracts
+    description: Run Slither static vulnerability detectors against local Solidity contracts and output JSON findings.
+    risk: passive
+    args_template:
+      - "--json"
+      - "/out/slither-report.json"
+      - "--no-fail-pedantic"
+      - "--compile-force-framework"
+      - "solc"
+      - "--"
+      - "{{target_path}}"
+    params:
+      target_path:
+        type: string
+        required: true
+        scope_checked: false
+    output:
+      format: json
+      ingest_as: smart_contract_findings
+
+  - name: export_sarif
+    description: Run Slither static detectors and emit an OASIS SARIF 2.1.0 report in /out/slither-report.sarif.
+    risk: passive
+    args_template:
+      - "--sarif"
+      - "/out/slither-report.sarif"
+      - "--no-fail-pedantic"
+      - "--compile-force-framework"
+      - "solc"
+      - "--"
+      - "{{target_path}}"
+    params:
+      target_path:
+        type: string
+        required: true
+        scope_checked: false
+    output:
+      format: sarif
+      ingest_as: smart_contract_findings
+
+guide: GUIDE.md

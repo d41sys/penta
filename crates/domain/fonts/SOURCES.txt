@@ -1,0 +1,15 @@
+The fonts the PDF report embeds. Each file is as released, unchanged.
+Licence: SIL Open Font License 1.1 (OFL.txt, the same file in both releases).
+
+NotoSans-Regular.ttf, NotoSans-Bold.ttf
+  https://github.com/notofonts/latin-greek-cyrillic/releases/download/NotoSans-v2.015/NotoSans-v2.015.zip
+  zip sha256 0c34df072a3fa7efbb7cbf34950e1f971a4447cffe365d3a359e2d4089b958f5
+  path in zip NotoSans/unhinted/ttf/
+  sha256 f3961a9cde016d41a4879aecda1474d3a36d6bf54fa0e4643de029cc2248b0e8  NotoSans-Regular.ttf
+  sha256 87cb2d84472a7d66da659ee47b6cdb9552326e8c128245231f191b6ac72529d9  NotoSans-Bold.ttf
+
+NotoSansMono-Regular.ttf
+  https://github.com/notofonts/latin-greek-cyrillic/releases/download/NotoSansMono-v2.015/NotoSansMono-v2.015.zip
+  zip sha256 0ae8a469e7a4bcd2be9c340c3327c8caeb8455bc28d708a70ec3a7a824b8d455
+  path in zip NotoSansMono/unhinted/ttf/
+  sha256 b08581eed23b186c88738cebd46f40773650fbf8abc985d439a1642b6886af20  NotoSansMono-Regular.ttf

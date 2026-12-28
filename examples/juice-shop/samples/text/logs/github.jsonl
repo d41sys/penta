@@ -1,0 +1,4 @@
+{"_document_id": "gh-1", "@timestamp": "2026-03-02T09:00:00Z", "actor": "mira-chen", "actor_ip": "198.51.100.23", "action": "personal_access_token.create", "org": "citrus-lab"}
+{"_document_id": "gh-2", "@timestamp": "2026-03-02T09:02:00Z", "actor": "mira-chen", "actor_ip": "198.51.100.23", "action": "git.clone", "org": "citrus-lab", "repo": "citrus-lab/shop-api"}
+{"_document_id": "gh-3", "@timestamp": "2026-03-02T09:03:00Z", "actor": "mira-chen", "actor_ip": "198.51.100.23", "action": "git.clone", "org": "citrus-lab", "repo": "citrus-lab/shop-web"}
+{"_document_id": "gh-4", "@timestamp": "2026-03-02T09:05:00Z", "actor": "mira-chen", "actor_ip": "198.51.100.23", "action": "git.clone", "org": "citrus-lab", "repo": "citrus-lab/billing"}

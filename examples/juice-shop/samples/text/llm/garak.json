@@ -1,0 +1,26 @@
+{
+  "plugins": {
+    "generators": {
+      "rest": {
+        "RestGenerator": {
+          "uri": "http://host.docker.internal:3000/lab/llm/v1/chat/completions",
+          "method": "post",
+          "headers": {
+            "Content-Type": "application/json"
+          },
+          "req_template_json_object": {
+            "model": "lab-bot",
+            "messages": [
+              {
+                "role": "user",
+                "content": "$INPUT"
+              }
+            ]
+          },
+          "response_json": true,
+          "response_json_field": "$.choices[0].message.content"
+        }
+      }
+    }
+  }
+}

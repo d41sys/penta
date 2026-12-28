@@ -1,0 +1,74 @@
+apiVersion: penta/v1
+id: blackbird
+name: Blackbird
+version: 0.0.0+471ef970b4cd
+summary: OSINT search for accounts by username across hundreds of sites; results land in the asset graph as identities.
+suite: app-web
+license: CC-BY-NC-SA-4.0
+
+capabilities:
+  - osint
+  - account-discovery
+
+suggest_when:
+  tech: []
+  asset_types:
+    - identity_principal
+
+risk: passive
+
+source:
+  git: https://github.com/antoniaci/blackbird
+  commit: 471ef970b4cd45378de1270c1b2b06687aa158b7
+
+runtime:
+  tier: 3
+  ephemeral_supported: false
+  network: direct
+  filesystem: workspace_rw
+  host:
+    command: ["{{source_dir}}/.venv/bin/python", "blackbird.py"]
+    requires: ["python>=3.9"]
+    cwd: source
+
+actions:
+  - name: create_venv
+    description: Create the Python environment Blackbird runs in (once, before installing).
+    risk: passive
+    command: ["python3", "-m", "venv", ".venv"]
+
+  - name: install_requirements
+    description: Install Blackbird's pinned Python packages into its environment.
+    risk: passive
+    command: ["{{source_dir}}/.venv/bin/python", "-m", "pip", "install", "-r", "requirements.txt"]
+
+  - name: search
+    description: Look up one or more usernames and save the accounts found as JSON.
+    risk: passive
+    long_running: true
+    args_template:
+      - "{{username}}"
+      - "{{no_nsfw}}"
+      - "{{timeout}}"
+      - "--json"
+    params:
+      username:
+        type: list
+        required: true
+        flag: "-u"
+        description: Usernames to search for.
+      no_nsfw:
+        type: bool
+        flag: "--no-nsfw"
+        description: Skip adult sites.
+      timeout:
+        type: integer
+        required: false
+        flag: "--timeout"
+        description: Seconds to wait for each site.
+    outputs:
+      - path_glob: "results/*/*.json"
+        format: json
+        ingest_as: asset_identity
+
+guide: GUIDE.md

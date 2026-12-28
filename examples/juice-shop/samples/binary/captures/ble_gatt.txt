@@ -1,0 +1,5 @@
+# handle uuid properties value/flags: synthetic smart-lock peripheral
+0x0003 2A00 read PentaLabLock
+0x0012 FFE1 write,write_without_response just_works
+0x0015 FFE2 read,notify password=not-a-real-password
+0x0018 FFE3 read,write auth=true encrypted=true mitm=true bonding=true

@@ -1,0 +1,5 @@
+- rule: Shell started in a container
+  desc: An interactive shell was started inside a shop container.
+  condition: evt.type = execve and proc.name in (sh, bash) and container.id != host
+  output: Shell in container (command=%proc.cmdline)
+  priority: WARNING

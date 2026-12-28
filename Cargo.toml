@@ -1,48 +1,69 @@
 [workspace]
 resolver = "2"
-exclude = ["apps/desktop/src-tauri"]
 members = [
-    "crates/penta-core",
-    "crates/penta-policy",
-    "crates/penta-proxy",
-    "crates/penta-pty",
-    "crates/penta-plugins",
-    "crates/penta-agent",
-    "crates/penta-lab",
-    "crates/penta-cli",
+    "crates/protocol",
+    "crates/settings",
+    "crates/os",
+    "crates/domain",
+    "crates/policy",
+    "crates/protect",
+    "crates/workflow",
+    "crates/proxy",
+    "crates/pty",
+    "crates/re",
+    "crates/remote",
+    "crates/plugins",
+    "crates/agent",
+    "crates/lab",
+    "crates/host",
+    "crates/ui",
+    "crates/settings_ui",
+    "crates/workspace",
+    "apps/cli",
+    "apps/daemon",
+    "apps/desktop",
+    "xtask",
 ]
 
 [workspace.package]
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/d41sys/penta"
 
 [workspace.dependencies]
+aho-corasick = "1"
+# The GPU UI engine the desktop app and its UI crates are drawn with; one pin for all of them.
+weft = { git = "https://github.com/d41sys/weft.git", rev = "305e427f1056b844b87b69feb5a781b44a44446d", features = ["kit", "md"] }
+weft-text = { git = "https://github.com/d41sys/weft.git", rev = "305e427f1056b844b87b69feb5a781b44a44446d" }
+# Checks the message catalogs when the desktop app is built.
+weft-catalog = { git = "https://github.com/d41sys/weft.git", rev = "305e427f1056b844b87b69feb5a781b44a44446d" }
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# float_roundtrip: receipts hash f64 bits, so a report read back from JSON must parse to the same bits.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 serde_yaml_ng = "0.10"
 thiserror = "2"
-tracing = "0.1"
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled", "fallible_uint"] }
 blake3 = "1.8"
 petgraph = "0.8"
-hickory-resolver = "0.25"
+hickory-resolver = "0.26"
 brush-parser = "0.5"
 cap-std = "3"
+cap-primitives = "3"
 rand = "0.9"
 hex = "0.4"
 sha2 = "0.10"
-aes-gcm = "0.10"
+aes-gcm = { version = "0.10", features = ["zeroize"] }
 base64 = "0.22"
 url = "2.5"
+percent-encoding = "2.3"
 hyper = { version = "1", features = ["full"] }
 hyper-util = { version = "0.1", features = ["full"] }
 http-body-util = "0.1"
 bytes = "1"
 tokio-rustls = "0.26"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "ring", "std", "tls12"] }
 webpki-roots = "0.26"
 rcgen = { version = "0.13", default-features = false, features = ["pem", "ring"] }
 axum = "0.8"
@@ -51,10 +72,49 @@ portable-pty = "0.9"
 mlua = { version = "0.10", features = ["luau", "vendored", "serialize"] }
 clap = { version = "4", features = ["derive"] }
 regex = "1"
+regex-automata = "0.4"
+# Built-in code review rules: intra-function taint on JS/TS and Python syntax trees (MIT).
+tree-sitter = "0.25"
+tree-sitter-javascript = "0.25"
+tree-sitter-typescript = "0.23"
+tree-sitter-python = "0.25"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 flate2 = "1"
+# Reading and writing attached screenshots, the decoders Weft already draws pictures with: png
+# (MIT or Apache-2.0) and zune-jpeg (MIT, Apache-2.0 or Zlib).
+png = "0.18"
+zune-jpeg = "0.5"
+zune-core = "0.5"
+brotli-decompressor = "5"
 tar = "0.4"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
+zeroize = "1"
+subtle = "2"
+cvss = { version = "3.0", features = ["v4", "serde"] }
+keyring = "4.2"
+time = "0.3"
+x509-parser = "0.18"
+# Streaming reader for the Burp Suite XML import; it never reads a DTD or expands an entity (MIT).
+quick-xml = "0.41"
+# Sigma rule parsing and evaluation for the Crypto and Blue Ops detection tests (MIT or Apache-2.0).
+sigma-rust = "0.7"
+proptest = "1"
+# The PDF report: glyph metrics of the bundled fonts (MIT or Apache-2.0), their subsetting for
+# embedding (MIT or Apache-2.0) and composing decomposed letters into one glyph (MIT or Apache-2.0).
+ttf-parser = { version = "0.25", default-features = false, features = ["std"] }
+subsetter = { version = "0.2", default-features = false }
+unicode-normalization = "0.1"
+# An independent PDF reader for the tests of the report (MIT).
+pdf-extract = "0.12"
+# The settings file is JSON with comments; edits made from the Settings pane keep the comments (MIT).
+jsonc-parser = { version = "0.34", features = ["serde", "cst"] }
+# Watches the settings file so an edit made in any editor applies at once (CC0-1.0).
+notify = "9"
+shell-words = "1.1"
+sysinfo = { version = "0.37", default-features = false, features = ["system"] }
+iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "intel", "instr_info"] }
+yaxpeax-arm = { version = "0.5", default-features = false, features = ["std", "fmt"] }
+yaxpeax-arch = { version = "0.3", default-features = false, features = ["std"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -64,3 +124,24 @@ missing_debug_implementations = "warn"
 all = { level = "warn", priority = -1 }
 unwrap_used = "warn"
 expect_used = "warn"
+
+# Dev and test builds keep file and line in panics and backtraces, not full debug info: it was
+# most of the build directory and of link time. For a debugger session:
+# CARGO_PROFILE_DEV_DEBUG=full cargo build
+[profile.dev]
+debug = "line-tables-only"
+
+# Third-party crates (Weft's layout and text, SQLite, TLS, the terminal emulator, scrypt) are
+# built optimized and without debug info even in dev and test builds. They are compiled once and
+# cached; the UI tests drive them for most of their run time. Workspace crates stay unoptimized,
+# so editing them rebuilds as fast as before.
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+# The build to use the desktop app with day to day: optimized, quick to link.
+[profile.fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+debug = false

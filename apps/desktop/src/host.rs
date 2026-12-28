@@ -1,0 +1,1530 @@
+//! Everything that touches Penta's crates, tokio or the disk. The UI never blocks on it: each
+//! call returns a `'static` future that `App::spawn` runs on [`Host::runtime`].
+//!
+//! In-process desktop host: opens the workspace via `DesktopWorkspace::open`, loads scope via
+//! `load_desktop_scope`, manages the local MITM proxy, and bridges events to the Weft UI.
+//! `launch_proxy` does.
+
+use std::collections::{BTreeMap, HashMap};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex as StdMutex};
+
+use crate::backend::workspace_catalog::desktop_config_path;
+use crate::panes::authz::LiveAuthz;
+use agent::{BreakerRegistry, MentorLens};
+use domain::store::{
+    TrafficAnnotationPatch, TrafficPage, TrafficQueryFilter, TrafficQueryResult, TrafficSort,
+};
+use domain::{
+    Actor, BlobStore, EventBus, EventKind, HeaderList, TrafficRecord, TrafficScheme,
+    WorkspaceLayout, WorkspaceStore, init_workspace, load_manifest,
+};
+use lab::RunningLab;
+use policy::{
+    EgressPacer, NoiseProfile, SAVED_SCOPE_KEY, SavedScope, ScopePolicy, WorkspaceWriter,
+};
+use protect::AgentVaultBroker;
+use proxy::oast_dns::RunningDnsCatcher;
+use proxy::oast_smtp::RunningSmtpCatcher;
+use proxy::replay::{
+    ConnectionSlot, RedirectChain, RedirectHop, RedirectMode, RedirectStop, ReplayError,
+    ReplayInput, replay_following_redirects,
+};
+use proxy::{
+    AttackControl, InterceptController, InterceptRule, ListenerSettings, ProxyConfig,
+    ProxyPipelineControls, ProxyStartOptions, ReplayOptions, ReplayRequest, RunningOastCatcher,
+    RunningProxy, RunningSocks5Proxy, SecretChanges, SessionJarStore, WsInterceptController,
+    WsRepeaterSession, decode_body_for_text, default_intercept_rules, start_proxy_with_options,
+};
+use proxy::{LoginUse, SessionRegistry};
+use pty::PtySession;
+use serde::{Deserialize, Serialize};
+use tokio::runtime::Runtime;
+use tokio::sync::Mutex;
+
+const DESKTOP_CAPTURE_KV: &str = "desktop_capture";
+const INTERCEPT_RULES_FILE: &str = "intercept-rules.json";
+const CA_NAME: &str = "penta-desktop";
+const MAX_REDIRECT_HOPS: usize = 10;
+
+/// Summary of a role sealed inside the workspace credential vault.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VaultRoleSummary {
+    pub id: String,
+    pub role: String,
+    pub header_name: String,
+}
+
+/// The open workspace and the services the panes share.
+pub struct Host {
+    pub(crate) runtime: Runtime,
+    pub(crate) name: String,
+    pub(crate) folder: PathBuf,
+    pub(crate) workspace_dir: PathBuf,
+    /// Held while this app may write the workspace: one process does at a time.
+    pub(crate) writer: WorkspaceWriter,
+    pub(crate) store: WorkspaceStore,
+    pub(crate) blobs: BlobStore,
+    pub(crate) bus: EventBus,
+    pub(crate) scope: Arc<Mutex<ScopePolicy>>,
+    pub(crate) pacer: Arc<Mutex<EgressPacer>>,
+    pub(crate) vault: AgentVaultBroker,
+    pub(crate) vault_roles: Arc<Mutex<Vec<VaultRoleSummary>>>,
+    pub(crate) mentor: Arc<Mutex<MentorLens>>,
+    pub(crate) llm_breakers: BreakerRegistry,
+    pub(crate) proxy: Arc<Mutex<Option<RunningProxy>>>,
+    pub(crate) active_lab: Arc<Mutex<Option<RunningLab>>>,
+    pub(crate) active_socks5: Arc<Mutex<Option<RunningSocks5Proxy>>>,
+    pub(crate) active_oast: Arc<Mutex<Option<RunningOastCatcher>>>,
+    pub(crate) active_oast_dns: Arc<Mutex<Option<RunningDnsCatcher>>>,
+    pub(crate) active_oast_smtp: Arc<Mutex<Option<RunningSmtpCatcher>>>,
+    pub(crate) session_jar: SessionJarStore,
+    pub(crate) ws_sessions: Arc<StdMutex<HashMap<i64, Arc<WsRepeaterSession>>>>,
+    pub(crate) sequencer_stops: Arc<StdMutex<HashMap<u64, Arc<AtomicBool>>>>,
+    pub(crate) intruder_controls: Arc<StdMutex<HashMap<u64, Arc<AttackControl>>>>,
+    pub(crate) pty_sessions: Arc<Mutex<BTreeMap<String, PtySession>>>,
+    pub(crate) authz: Arc<LiveAuthz>,
+    /// Turns this workspace's live authorization checks off, and saves that, at a stop.
+    _stop: policy::stop::HookGuard,
+    /// This workspace's scan tasks: another workspace never lists or controls them.
+    pub(crate) scan_tasks: Arc<crate::panes::scans::ScanRegistry>,
+    /// The signed-in sessions of the workspace's logins.
+    pub(crate) sessions: Arc<SessionRegistry>,
+}
+
+/// One stored exchange, ready to show: the raw request and response rebuilt from the record,
+/// bodies decoded to text (a binary body is replaced by a note of its size).
+#[derive(Debug, Clone)]
+pub struct Detail {
+    pub record: TrafficRecord,
+    /// `scheme://host:port/path?query`.
+    pub url: String,
+    pub request_headers: HeaderList,
+    /// Request body bytes as stored.
+    pub request_body: Vec<u8>,
+    pub request_text: String,
+    /// Empty when the exchange has no response.
+    pub response_text: String,
+    pub request_binary: bool,
+    pub response_binary: bool,
+}
+
+/// The folder to open: `PENTA_WEFT_WORKSPACE` if set, else `current` of `~/.penta/desktop.json`,
+/// else the home folder (whose data lives in `~/.penta/workspace`). The catalog is only read.
+pub fn workspace_folder() -> PathBuf {
+    if let Some(folder) = std::env::var_os("PENTA_WEFT_WORKSPACE") {
+        return PathBuf::from(folder);
+    }
+    let catalog = desktop_config_path()
+        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|bytes| serde_json::from_slice::<Catalog>(&bytes).ok())
+        .map(|catalog| catalog.current)
+        .filter(|current| current.is_absolute());
+    catalog.unwrap_or_else(default_folder)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Catalog {
+    current: PathBuf,
+}
+
+fn default_folder() -> PathBuf {
+    if let Some(home) = desktop_config_path()
+        .as_deref()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+    {
+        return home.to_path_buf();
+    }
+    let fallback = std::env::temp_dir().join("penta-desktop-workspace");
+    let _ = std::fs::create_dir_all(&fallback);
+    fallback
+}
+
+pub(crate) fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// Where Settings keeps the workspace's noise profile.
+pub(crate) const NOISE_PROFILE_KV: &str = "noise_profile";
+
+/// The noise profile saved for the workspace; Balanced when none is.
+pub(crate) fn load_noise_profile(store: &WorkspaceStore) -> NoiseProfile {
+    store
+        .get_kv(NOISE_PROFILE_KV)
+        .ok()
+        .flatten()
+        .map_or(NoiseProfile::Balanced, |raw| {
+            NoiseProfile::from_str_lossy(&raw)
+        })
+}
+
+impl Host {
+    /// Open (creating its data if needed) the workspace of `folder`, as `DesktopWorkspace::open`.
+    pub fn open(folder: &Path) -> Result<Host, String> {
+        let (name, data_dir) = resolve_data_dir(folder)?;
+        let writer = policy::lock_workspace_writer(&data_dir, "the Penta desktop app", None)
+            .map_err(|e| e.to_string())?;
+        let layout = WorkspaceLayout::from_root(&data_dir);
+        let legacy_db = data_dir.join("workspace.db");
+        let db_file = if legacy_db.exists() || !layout.config_file.exists() {
+            legacy_db
+        } else {
+            layout.db_file.clone()
+        };
+        let store = WorkspaceStore::open(db_file)
+            .map_err(|err| format!("Cannot open workspace database: {err}"))?;
+        let _ = store.interrupt_pending_traffic();
+        let blobs = BlobStore::for_workspace(&layout)
+            .map_err(|err| format!("Cannot open workspace blob store: {err}"))?;
+        // Bodies deleted traffic left behind (kept while just written, or a removal the last
+        // session did not finish) go now; one that fails stays for the next deletion or clean-up.
+        let _ = store.finish_blob_removals(&blobs);
+        let store = store.with_body_reader(proxy::encoding::stored_body_reader(blobs.clone()));
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .thread_name("penta-weft")
+            .build()
+            .map_err(|e| format!("Cannot start the async runtime: {e}"))?;
+        let scope = load_desktop_scope(&data_dir, &store);
+        let session_jar =
+            SessionJarStore::with_cookies(store.list_session_cookies().unwrap_or_default());
+        let llm_breakers = BreakerRegistry::default();
+        llm_breakers.load_from_store(&store);
+        let noise = load_noise_profile(&store);
+        // Passwords a login saved before they were kept apart from its steps.
+        if let Err(e) = proxy::seal_stored_logins(&store) {
+            eprintln!("penta-weft: login passwords not sealed: {e}");
+        }
+        let authz = Arc::new(LiveAuthz::new(crate::panes::authz::saved_live(&store)));
+        let stop = pause_live_authz_at_stop(store.clone(), Arc::clone(&authz));
+        // Stand-ins of masked values read the same all session and differ between workspaces.
+        let mask_key = plugins::mask_key(&data_dir);
+        let host = Host {
+            _stop: stop,
+            runtime,
+            name,
+            folder: folder.to_path_buf(),
+            workspace_dir: data_dir,
+            writer,
+            store,
+            blobs,
+            bus: EventBus::new(),
+            scope: Arc::new(Mutex::new(scope)),
+            pacer: Arc::new(Mutex::new(EgressPacer::from_profile(noise))),
+            vault: AgentVaultBroker::ephemeral().with_mask_key(mask_key),
+            vault_roles: Arc::new(Mutex::new(Vec::new())),
+            mentor: Arc::new(Mutex::new(MentorLens::new())),
+            llm_breakers,
+            proxy: Arc::new(Mutex::new(None)),
+            active_lab: Arc::new(Mutex::new(None)),
+            active_socks5: Arc::new(Mutex::new(None)),
+            active_oast: Arc::new(Mutex::new(None)),
+            active_oast_dns: Arc::new(Mutex::new(None)),
+            active_oast_smtp: Arc::new(Mutex::new(None)),
+            session_jar,
+            ws_sessions: Arc::new(StdMutex::new(HashMap::new())),
+            sequencer_stops: Arc::new(StdMutex::new(HashMap::new())),
+            intruder_controls: Arc::new(StdMutex::new(HashMap::new())),
+            pty_sessions: Arc::new(Mutex::new(BTreeMap::new())),
+            authz,
+            scan_tasks: Arc::new(crate::panes::scans::ScanRegistry::new()),
+            sessions: Arc::new(SessionRegistry::new()),
+        };
+        host.start_live_authz();
+        Ok(host)
+    }
+
+    pub fn runtime(&self) -> &Runtime {
+        &self.runtime
+    }
+
+    /// The workspace's name (its manifest's, or its folder's).
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn bus(&self) -> &EventBus {
+        &self.bus
+    }
+
+    /// Start (or restart) the browser proxy on the saved listener address (default
+    /// `127.0.0.1:8788`); resolves to the address it listens on.
+    pub fn start_proxy(&self) -> impl Future<Output = Result<String, String>> + Send + 'static {
+        let store = self.store.clone();
+        let blobs = self.blobs.clone();
+        let bus = self.bus.clone();
+        let scope = Arc::clone(&self.scope);
+        let proxy = Arc::clone(&self.proxy);
+        let jar = self.session_jar.clone();
+        let workspace_dir = self.workspace_dir.clone();
+        async move {
+            let unapplied = unapplied_settings(&store)?;
+            if !unapplied.is_empty() {
+                return Err(format!(
+                    "the proxy does not apply these saved settings yet ({}); turn them off to \
+                     start it",
+                    unapplied.join(", ")
+                ));
+            }
+            let listen_addr = ListenerSettings::load(&store)?.listen_addr()?;
+            let policy = proxy_scope(&store, &*scope.lock().await);
+            let cfg = ProxyConfig {
+                listen_addr: listen_addr.to_string(),
+                ..ProxyConfig::default()
+            };
+            let mut guard = proxy.lock().await;
+            let pipeline = ProxyPipelineControls::default().with_saved_session_jar(Arc::new(jar));
+            if let Some(prev) = guard.take() {
+                prev.shutdown();
+            }
+            let running = start_proxy_with_options(
+                cfg,
+                policy,
+                store,
+                blobs,
+                bus,
+                CA_NAME,
+                ProxyStartOptions::default()
+                    .with_ca_dir(proxy_ca_dir(&workspace_dir))
+                    .with_passthrough_out_of_scope(true)
+                    .with_pipeline(pipeline),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            restore_intercept_rules(&workspace_dir, &running.intercept);
+            let addr = running.addr.to_string();
+            *guard = Some(running);
+            Ok(addr)
+        }
+    }
+
+    pub fn stop_proxy(&self) -> impl Future<Output = ()> + Send + 'static {
+        let proxy = Arc::clone(&self.proxy);
+        async move {
+            if let Some(running) = proxy.lock().await.take() {
+                running.shutdown();
+            }
+        }
+    }
+
+    /// Clients that would not take the running proxy's certificate.
+    pub fn tls_refusals(&self) -> impl Future<Output = Vec<proxy::TlsRefusal>> + Send + 'static {
+        let proxy = Arc::clone(&self.proxy);
+        async move {
+            proxy
+                .lock()
+                .await
+                .as_ref()
+                .map_or_else(Vec::new, RunningProxy::tls_refusals)
+        }
+    }
+
+    /// The address the proxy listens on; `None` while it is stopped.
+    pub fn proxy_addr(&self) -> impl Future<Output = Option<String>> + Send + 'static {
+        let proxy = Arc::clone(&self.proxy);
+        async move { proxy.lock().await.as_ref().map(|p| p.addr.to_string()) }
+    }
+
+    /// The running proxy's intercept controller; `None` while the proxy is stopped.
+    pub fn intercept(&self) -> impl Future<Output = Option<InterceptController>> + Send + 'static {
+        let proxy = Arc::clone(&self.proxy);
+        async move { proxy.lock().await.as_ref().map(|p| p.intercept.clone()) }
+    }
+
+    /// The running proxy's WebSocket intercept controller; `None` while the proxy is stopped.
+    pub fn ws_controller(
+        &self,
+    ) -> impl Future<Output = Option<WsInterceptController>> + Send + 'static {
+        let proxy = Arc::clone(&self.proxy);
+        async move { proxy.lock().await.as_ref().map(|p| p.ws.clone()) }
+    }
+
+    /// Filter, sort and page stored traffic; `in_scope_only` keeps exchanges whose full URL the
+    /// workspace scope allows.
+    pub fn query_traffic(
+        &self,
+        filter: TrafficQueryFilter,
+        in_scope_only: bool,
+        sort: TrafficSort,
+        page: TrafficPage,
+    ) -> impl Future<Output = Result<TrafficQueryResult, String>> + Send + 'static {
+        let store = self.store.clone();
+        let scope = Arc::clone(&self.scope);
+        async move {
+            let scope = if in_scope_only {
+                Some(scope.lock().await.clone())
+            } else {
+                None
+            };
+            tokio::task::spawn_blocking(move || match &scope {
+                Some(scope) => {
+                    let keep = |url: &str| scope.url_in_scope(url);
+                    store.query_traffic_where(&filter, sort, page, Some(&keep))
+                }
+                None => store.query_traffic(&filter, sort, page),
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())
+        }
+    }
+
+    pub fn traffic_detail(
+        &self,
+        id: i64,
+    ) -> impl Future<Output = Result<Detail, String>> + Send + 'static {
+        let store = self.store.clone();
+        let blobs = self.blobs.clone();
+        async move {
+            tokio::task::spawn_blocking(move || {
+                let record = store
+                    .get_traffic_by_id(id)
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| format!("Exchange #{id} is not in the workspace."))?;
+                Ok(detail_from(&blobs, record))
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        }
+    }
+
+    /// Set the highlight colour, note, bookmark or tags of exchanges, keeping what the patch
+    /// leaves out.
+    pub fn patch_annotations(
+        &self,
+        ids: Vec<i64>,
+        patch: TrafficAnnotationPatch,
+    ) -> impl Future<Output = Result<(), String>> + Send + 'static {
+        let store = self.store.clone();
+        async move {
+            let now = now_ms();
+            tokio::task::spawn_blocking(move || store.patch_traffic_annotations(&ids, &patch, now))
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())
+        }
+    }
+
+    pub fn scope_snapshot(&self) -> impl Future<Output = ScopePolicy> + Send + 'static {
+        let scope = Arc::clone(&self.scope);
+        async move { scope.lock().await.clone() }
+    }
+
+    /// Replace the scope's host lists (keeping its passive-only lock and rules), hand it to the
+    /// running proxy, save it, and tell the bus.
+    pub fn update_scope(
+        &self,
+        allow: Vec<String>,
+        deny: Vec<String>,
+        allow_loopback_lab: bool,
+    ) -> impl Future<Output = Result<(), String>> + Send + 'static {
+        let store = self.store.clone();
+        let bus = self.bus.clone();
+        let scope = Arc::clone(&self.scope);
+        let proxy = Arc::clone(&self.proxy);
+        async move {
+            {
+                let mut guard = scope.lock().await;
+                *guard = rebuild_scope_preserving_safety(&guard, allow, deny, allow_loopback_lab);
+                if let Some(running) = proxy.lock().await.as_ref() {
+                    running.update_scope(proxy_scope(&store, &guard));
+                }
+                save_desktop_scope(&store, &guard)?;
+            }
+            bus.publish(
+                Actor::Operator,
+                EventKind::AssetUpdated,
+                "Updated workspace scope policy",
+            );
+            Ok(())
+        }
+    }
+
+    /// The Proxy section of Settings: the saved listener address, the shared CA (created on first
+    /// use, as the Tauri host's `get_proxy_ca`) and whether out-of-scope traffic is recorded.
+    pub fn proxy_settings(
+        &self,
+    ) -> impl Future<Output = Result<ProxySettings, String>> + Send + 'static {
+        let store = self.store.clone();
+        let proxy = Arc::clone(&self.proxy);
+        let ca_dir = proxy_ca_dir(&self.workspace_dir);
+        let bus = self.bus.clone();
+        async move {
+            let running_spki = proxy
+                .lock()
+                .await
+                .as_ref()
+                .map(|p| p.ca_spki_sha256.clone());
+            tokio::task::spawn_blocking(move || {
+                let listener = ListenerSettings::load(&store)?;
+                let ca = proxy::WorkspaceCa::load_or_generate(&ca_dir, CA_NAME)
+                    .map_err(|e| e.to_string())?;
+                if let Some(why) = ca.recovery() {
+                    bus.publish(Actor::System, EventKind::AssetUpdated, why);
+                }
+                Ok(ProxySettings {
+                    bind_address: listener.bind_address,
+                    port: listener.port,
+                    record_out_of_scope: records_out_of_scope(&store),
+                    ca_file: ca_dir.join(proxy::CA_CERT_FILE),
+                    ca_dir,
+                    ca_pem: ca.ca_cert_pem().to_string(),
+                    ca_spki_sha256: running_spki.unwrap_or_else(|| ca.spki_sha256_base64()),
+                })
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        }
+    }
+
+    /// Start a SOCKS5 listener on loopback `port` with the saved upstream settings, in place
+    /// of the one running; resolves to the address it listens on.
+    pub fn start_socks5(
+        &self,
+        port: u16,
+    ) -> impl Future<Output = Result<String, String>> + Send + 'static {
+        let store = self.store.clone();
+        let scope = Arc::clone(&self.scope);
+        let bus = self.bus.clone();
+        let socks5 = Arc::clone(&self.active_socks5);
+        async move {
+            let scope = Arc::new(scope.lock().await.for_operator());
+            // Held from the load until the listener is stored, so no change falls between.
+            let mut guard = socks5.lock().await;
+            let upstream = proxy::Upstream::load(&store)?;
+            let running =
+                proxy::start_socks5_proxy(&format!("127.0.0.1:{port}"), scope, upstream, bus)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            let addr = running.listen_addr.to_string();
+            if let Some(mut prev) = guard.take() {
+                prev.shutdown();
+            }
+            *guard = Some(running);
+            Ok(addr)
+        }
+    }
+
+    /// Put the saved listener settings back to the defaults, for when they cannot be read.
+    pub fn reset_listener(&self) -> impl Future<Output = Result<(), String>> + Send + 'static {
+        let store = self.store.clone();
+        let task = self
+            .runtime
+            .spawn_blocking(move || ListenerSettings::reset(&store));
+        async move { task.await.map_err(|e| e.to_string())? }
+    }
+
+    /// Change the saved listener settings with `edit` and hand them to the running proxy and
+    /// SOCKS5 proxy at once; resolves to what is saved. A refused change saves and applies
+    /// nothing. `edit` runs off the async threads, so it may read files.
+    pub fn change_listener(
+        &self,
+        edit: impl FnOnce(&mut ListenerSettings) -> Result<SecretChanges, String> + Send + 'static,
+    ) -> impl Future<Output = Result<ListenerSettings, String>> + Send + 'static {
+        let store = self.store.clone();
+        let proxy = Arc::clone(&self.proxy);
+        let socks5 = Arc::clone(&self.active_socks5);
+        async move {
+            // Held across the read and the write: one change at a time, and no listener starts
+            // or stops between the check and the apply.
+            let proxy = proxy.lock().await;
+            let socks5 = socks5.lock().await;
+            let bound: Vec<SocketAddr> = proxy
+                .iter()
+                .map(|p| p.addr)
+                .chain(socks5.iter().map(|s| s.listen_addr))
+                .collect();
+            let (settings, upstream) = tokio::task::spawn_blocking(move || {
+                let mut settings = ListenerSettings::load(&store)?;
+                let secrets = edit(&mut settings)?;
+                for addr in bound {
+                    settings.check_listener(addr)?;
+                }
+                let upstream = settings.save(&store, secrets)?;
+                Ok::<_, String>((settings, upstream))
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            if let Some(running) = proxy.as_ref() {
+                running
+                    .update_upstream(upstream.clone())
+                    .map_err(|e| e.to_string())?;
+            }
+            if let Some(running) = socks5.as_ref() {
+                running
+                    .update_upstream(upstream)
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(settings)
+        }
+    }
+
+    /// Save the listener's bind address and port. Only loopback addresses pass. Applies on the
+    /// next proxy start.
+    pub fn save_listener(
+        &self,
+        bind_address: String,
+        port: u16,
+    ) -> impl Future<Output = Result<SocketAddr, String>> + Send + 'static {
+        let bind = bind_address.trim();
+        let joined = if bind.contains(':') {
+            format!("[{bind}]:{port}")
+        } else {
+            format!("{bind}:{port}")
+        };
+        let checked = validate_loopback_listen_addr(&joined).and_then(|addr| {
+            if addr.port() == 0 {
+                Err("proxy port must be between 1 and 65535".to_string())
+            } else {
+                Ok(addr)
+            }
+        });
+        let save = checked.map(|addr| {
+            let saved = self.change_listener(move |settings| {
+                settings.bind_address = addr.ip().to_string();
+                settings.port = addr.port();
+                Ok(SecretChanges::default())
+            });
+            (addr, saved)
+        });
+        async move {
+            let (addr, saved) = save?;
+            saved.await?;
+            Ok(addr)
+        }
+    }
+
+    /// Save whether the proxy records out-of-scope traffic and apply it to the running proxy,
+    /// as the Tauri host's `set_record_out_of_scope`.
+    pub fn set_record_out_of_scope(
+        &self,
+        record: bool,
+    ) -> impl Future<Output = Result<(), String>> + Send + 'static {
+        let store = self.store.clone();
+        let scope = Arc::clone(&self.scope);
+        let proxy = Arc::clone(&self.proxy);
+        async move {
+            let raw = serde_json::to_string(&CapturePrefs {
+                record_out_of_scope: Some(record),
+            })
+            .map_err(|e| e.to_string())?;
+            store
+                .set_kv(DESKTOP_CAPTURE_KV, &raw, now_ms())
+                .map_err(|e| e.to_string())?;
+            let scope = scope.lock().await;
+            if let Some(running) = proxy.lock().await.as_ref() {
+                running.update_scope(proxy_scope(&store, &scope));
+            }
+            Ok(())
+        }
+    }
+
+    /// Send a Repeater request under the operator policy, following redirects as `settings`
+    /// say. With `raw`, those exact bytes go to `request.url`'s origin (HTTP/1.x); otherwise
+    /// the request is framed from its body. Every hop is recorded as a traffic row.
+    pub fn replay(
+        &self,
+        request: ReplayRequest,
+        raw: Option<Vec<u8>>,
+        settings: SendSettings,
+    ) -> impl Future<Output = Result<RedirectChain, String>> + Send + 'static {
+        let store = self.store.clone();
+        let blobs = self.blobs.clone();
+        let bus = self.bus.clone();
+        let scope = Arc::clone(&self.scope);
+        let vault = self.vault.for_operator();
+        let sessions = Arc::clone(&self.sessions);
+        stoppable(policy::stop::WorkKind::Replay, async move {
+            let mut request = request;
+            if raw.is_none() {
+                let hook_store = store.clone();
+                request = tokio::task::spawn_blocking(move || {
+                    apply_request_luau_hooks(&hook_store, &mut request)?;
+                    Ok::<_, String>(request)
+                })
+                .await
+                .map_err(|e| e.to_string())??;
+            }
+            let policy = scope.lock().await.for_operator();
+            let sent = replay_following_redirects(
+                match &raw {
+                    Some(raw) => ReplayInput::Verbatim {
+                        url: &request.url,
+                        raw,
+                    },
+                    None => ReplayInput::Framed(&request),
+                },
+                &policy,
+                &store,
+                ReplayOptions {
+                    blobs: Some(&blobs),
+                    bus: Some(&bus),
+                    http2: settings.http2,
+                    redirect_cookies: settings.redirect_cookies,
+                    connection: settings.connection.as_deref(),
+                    // A recorded row names credentials by handle.
+                    vault_broker: Some(&vault),
+                    typed_target: true,
+                    sessions: Some(&sessions),
+                    login: LoginUse::Rules,
+                    keep_typed: true,
+                    ..ReplayOptions::default()
+                },
+                settings.redirect,
+                MAX_REDIRECT_HOPS,
+            )
+            .await;
+            match sent {
+                Ok(chain) => Ok(chain),
+                // The answer that failed the check is shown, with why no other could be had.
+                Err(
+                    ref e @ ReplayError::SignIn {
+                        answer: Some(ref answer),
+                        ..
+                    },
+                ) => Ok(RedirectChain {
+                    hops: vec![RedirectHop {
+                        method: request.method.clone(),
+                        url: request.url.clone(),
+                        response: (**answer).clone(),
+                    }],
+                    stop: RedirectStop::Failed,
+                    error: Some(e.to_string()),
+                }),
+                Err(e) => Err(e.to_string()),
+            }
+        })
+    }
+}
+
+/// What a Global Stop means for the saved live checks: off until a person turns them on.
+fn pause_live_authz_at_stop(
+    store: WorkspaceStore,
+    authz: Arc<LiveAuthz>,
+) -> policy::stop::HookGuard {
+    policy::stop::on_stop(move || {
+        authz.set(false);
+        match store.pause_live_authz(now_ms()) {
+            Ok(false) => Vec::new(),
+            Ok(true) => {
+                vec![policy::stop::NOTE_AUTHZ_OFF.to_string()]
+            }
+            Err(e) => vec![format!("{}{e}", policy::stop::NOTE_AUTHZ_UNSAVED)],
+        }
+    })
+}
+
+/// Run `job`, which sends or starts something, so that a Global Stop drops it. It counts as
+/// running from this call.
+pub(crate) fn stoppable<T>(
+    kind: policy::stop::WorkKind,
+    job: impl Future<Output = Result<T, String>>,
+) -> impl Future<Output = Result<T, String>> {
+    let job = policy::stop::run(kind, job);
+    async move { job.await.map_err(|stopped| stopped.to_string())? }
+}
+
+/// How [`Host::replay`] sends: which redirects it follows, whether cookies set on the way are
+/// sent on, whether it offers HTTP/2, and the Repeater tab's connection slot when the tab
+/// reuses its connection.
+#[derive(Debug, Clone)]
+pub struct SendSettings {
+    pub redirect: RedirectMode,
+    pub redirect_cookies: bool,
+    pub http2: bool,
+    pub connection: Option<Arc<ConnectionSlot>>,
+}
+
+impl Default for SendSettings {
+    fn default() -> Self {
+        SendSettings {
+            redirect: RedirectMode::Never,
+            redirect_cookies: true,
+            http2: false,
+            connection: None,
+        }
+    }
+}
+
+/// The workspace name and data dir for `folder`: the folder itself when it holds a `penta/v1`
+/// manifest, else `<folder>/.penta/workspace` (created on first open).
+fn resolve_data_dir(folder: &Path) -> Result<(String, PathBuf), String> {
+    if !folder.is_absolute() {
+        return Err("Enter an absolute folder path.".to_owned());
+    }
+    let folder = folder
+        .canonicalize()
+        .map_err(|err| format!("Cannot open '{}': {err}", folder.display()))?;
+    if !folder.is_dir() {
+        return Err(format!("'{}' is not a folder.", folder.display()));
+    }
+    if let Some(name) = workspace_name(&folder)? {
+        return Ok((name, folder));
+    }
+    let data = folder.join(".penta").join("workspace");
+    if let Some(name) = workspace_name(&data)? {
+        return Ok((name, data));
+    }
+    let name = folder.file_name().map_or_else(
+        || "Workspace".to_owned(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    init_workspace(&data, &name, &[]).map_err(|err| {
+        format!(
+            "Cannot create workspace data in '{}': {err}",
+            data.display()
+        )
+    })?;
+    // Captured traffic holds credentials; keep it out of the folder's git history.
+    let ignore = folder.join(".penta").join(".gitignore");
+    if !ignore.exists() {
+        std::fs::write(&ignore, "*\n").map_err(|err| err.to_string())?;
+    }
+    Ok((name, data))
+}
+
+/// The workspace name when `path` holds Penta data (a `penta/v1` manifest, or a legacy
+/// `workspace.db` without one), `None` when it holds none.
+fn workspace_name(path: &Path) -> Result<Option<String>, String> {
+    match load_manifest(&WorkspaceLayout::from_root(path)) {
+        Ok(manifest) if manifest.api_version == "penta/v1" => Ok(Some(manifest.name)),
+        Ok(_) => Err(format!(
+            "'{}' has an unsupported penta.yaml.",
+            path.display()
+        )),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            Ok(path.join("workspace.db").is_file().then(|| {
+                path.file_name()
+                    .unwrap_or(path.as_os_str())
+                    .to_string_lossy()
+                    .into_owned()
+            }))
+        }
+        Err(err) => Err(format!(
+            "Cannot read the workspace manifest in '{}': {err}",
+            path.display()
+        )),
+    }
+}
+
+fn yaml_requests_passive_only_lock(raw_yaml: &str) -> bool {
+    raw_yaml.lines().any(|line| {
+        let no_comment = line.split('#').next().unwrap_or("");
+        let Some((key, val)) = no_comment.split_once(':') else {
+            return false;
+        };
+        key.trim() == "passive_only_lock" && val.trim().eq_ignore_ascii_case("true")
+    })
+}
+
+fn load_startup_scope_policy(workspace_dir: &Path) -> ScopePolicy {
+    let layout = WorkspaceLayout::from_root(workspace_dir);
+    if !layout.config_file.is_file() {
+        return ScopePolicy::default();
+    }
+    let Ok(manifest) = load_manifest(&layout) else {
+        return ScopePolicy::default();
+    };
+    let passive_lock = std::fs::read_to_string(&layout.config_file)
+        .map(|raw| yaml_requests_passive_only_lock(&raw))
+        .unwrap_or(false);
+    ScopePolicy::new(
+        manifest.scope.allow,
+        manifest.scope.deny,
+        manifest.scope.allow_loopback_lab,
+    )
+    .with_passive_only_lock(passive_lock)
+}
+
+/// Scope saved from Settings wins over `penta.yaml`; the yaml's passive-only lock is kept.
+fn load_desktop_scope(workspace_dir: &Path, store: &WorkspaceStore) -> ScopePolicy {
+    let base = load_startup_scope_policy(workspace_dir);
+    match store
+        .get_kv(SAVED_SCOPE_KEY)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<SavedScope>(&raw).ok())
+    {
+        Some(saved) => {
+            let base = base.with_rules(saved.rules);
+            match saved.hosts {
+                Some(hosts) => rebuild_scope_preserving_safety(
+                    &base,
+                    hosts.allow,
+                    hosts.deny,
+                    hosts.allow_loopback_lab,
+                ),
+                None => base,
+            }
+        }
+        None => base,
+    }
+}
+
+fn save_desktop_scope(store: &WorkspaceStore, scope: &ScopePolicy) -> Result<(), String> {
+    let raw = serde_json::to_string(&SavedScope::of(scope)).map_err(|e| e.to_string())?;
+    store
+        .set_kv(SAVED_SCOPE_KEY, &raw, now_ms())
+        .map_err(|e| e.to_string())
+}
+
+/// Replace the host lists; the passive-only lock and rules of `current` are kept.
+fn rebuild_scope_preserving_safety(
+    current: &ScopePolicy,
+    allow: Vec<String>,
+    deny: Vec<String>,
+    allow_loopback_lab: bool,
+) -> ScopePolicy {
+    let clean = |hosts: Vec<String>| -> Vec<String> {
+        hosts
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+    ScopePolicy::new(clean(allow), clean(deny), allow_loopback_lab)
+        .with_passive_only_lock(current.passive_only_lock())
+        .with_rules(current.rules().to_vec())
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct CapturePrefs {
+    record_out_of_scope: Option<bool>,
+}
+
+/// Whether the operator chose to record out-of-scope traffic (`desktop_capture`).
+fn records_out_of_scope(store: &WorkspaceStore) -> bool {
+    store
+        .get_kv(DESKTOP_CAPTURE_KV)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<CapturePrefs>(&raw).ok())
+        .and_then(|prefs| prefs.record_out_of_scope)
+        == Some(true)
+}
+
+/// Scope handed to the proxy: out-of-scope traffic passes through unrecorded, unless the
+/// operator chose to record it, which opens the scope (denylist and passive lock still hold).
+fn proxy_scope(store: &WorkspaceStore, scope: &ScopePolicy) -> ScopePolicy {
+    if records_out_of_scope(store) {
+        ScopePolicy::new(
+            Vec::new(),
+            scope.deny_hosts().to_vec(),
+            scope.allow_loopback_lab(),
+        )
+        .with_passive_only_lock(scope.passive_only_lock())
+        .for_operator()
+    } else {
+        scope.for_operator()
+    }
+}
+
+/// The Proxy section's settings, read by [`Host::proxy_settings`].
+#[derive(Debug, Clone)]
+pub struct ProxySettings {
+    pub bind_address: String,
+    pub port: u16,
+    pub record_out_of_scope: bool,
+    /// The shared CA folder and its public certificate file in it.
+    pub ca_dir: PathBuf,
+    pub ca_file: PathBuf,
+    pub ca_pem: String,
+    /// SHA-256 of the CA's public key, base64 (Chromium's `--ignore-certificate-errors-spki-list`);
+    /// the running proxy's own value while it runs.
+    pub ca_spki_sha256: String,
+}
+
+/// The Tauri host's check of a proxy listen address: an `ip:port` on loopback only.
+fn validate_loopback_listen_addr(listen_addr: &str) -> Result<SocketAddr, String> {
+    let parsed: SocketAddr = listen_addr
+        .trim()
+        .parse()
+        .map_err(|e| format!("invalid loopback listen address '{listen_addr}': {e}"))?;
+    if !parsed.ip().is_loopback() {
+        return Err(format!(
+            "refused non-loopback proxy listen address '{listen_addr}': only loopback addresses are permitted"
+        ));
+    }
+    Ok(parsed)
+}
+
+/// The CA is shared by every workspace (`~/.penta/proxy-ca`) so a trusted certificate survives
+/// workspace switches. Unit tests keep theirs in the test workspace.
+fn proxy_ca_dir(workspace_dir: &Path) -> PathBuf {
+    if cfg!(test) {
+        return workspace_dir.join("proxy-ca");
+    }
+    desktop_config_path().map_or_else(
+        || workspace_dir.join("proxy-ca"),
+        |config| config.with_file_name("proxy-ca"),
+    )
+}
+
+#[derive(Deserialize)]
+struct SavedInterceptSettings {
+    rules: Vec<InterceptRule>,
+    #[serde(default = "default_true")]
+    in_scope_only: bool,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+/// Load the workspace's saved intercept rules into a freshly started proxy.
+fn restore_intercept_rules(workspace_dir: &Path, intercept: &InterceptController) {
+    let saved = match std::fs::read(workspace_dir.join(INTERCEPT_RULES_FILE)) {
+        Ok(bytes) => serde_json::from_slice::<SavedInterceptSettings>(&bytes)
+            .map_err(|e| format!("{INTERCEPT_RULES_FILE} is unreadable: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SavedInterceptSettings {
+            rules: default_intercept_rules(),
+            in_scope_only: true,
+        }),
+        Err(e) => Err(e.to_string()),
+    };
+    let restored = saved.and_then(|saved| {
+        intercept.set_in_scope_only(saved.in_scope_only);
+        intercept.set_rules(saved.rules).map_err(|e| e.to_string())
+    });
+    if let Err(err) = restored {
+        eprintln!("penta-weft: intercept rules not restored: {err}");
+    }
+}
+
+/// Recorded traffic with no scheme predates scheme capture; port 443 is the best evidence.
+pub fn record_url(record: &TrafficRecord) -> String {
+    let scheme = match record.scheme {
+        TrafficScheme::Https => "https",
+        TrafficScheme::Http => "http",
+        TrafficScheme::Unknown if record.host.ends_with(":443") => "https",
+        TrafficScheme::Unknown => "http",
+    };
+    format!("{scheme}://{}{}", record.host, record.path)
+}
+
+fn detail_from(blobs: &BlobStore, record: TrafficRecord) -> Detail {
+    let body = |hash: Option<&str>, headers: &HeaderList| {
+        let raw = hash.and_then(|h| blobs.get(h).ok()).unwrap_or_default();
+        let text = decode_body_for_text(headers.get_joined("content-encoding").as_deref(), &raw);
+        let binary = text.is_empty() && !raw.is_empty();
+        let shown = if binary {
+            format!("[Binary body, {} bytes]", raw.len())
+        } else {
+            text
+        };
+        (raw, shown, binary)
+    };
+    let request_headers = HeaderList::from_json(&record.request_headers_json).unwrap_or_default();
+    let response_headers = HeaderList::from_json(&record.response_headers_json).unwrap_or_default();
+    let (request_body, request_shown, request_binary) =
+        body(record.request_blob_hash.as_deref(), &request_headers);
+    let (response_raw, response_shown, response_binary) =
+        body(record.response_blob_hash.as_deref(), &response_headers);
+    let version = if record.http_version.is_empty() {
+        "HTTP/1.1"
+    } else {
+        record.http_version.as_str()
+    };
+    let path = if record.path.is_empty() {
+        "/"
+    } else {
+        record.path.as_str()
+    };
+    let mut head = vec![format!("{} {path} {version}", record.method)];
+    if !request_headers.contains("host") {
+        head.push(format!("Host: {}", record.host));
+    }
+    let request_text = message(head, &request_headers, &request_shown);
+    let has_response =
+        record.status_code > 0 || !response_headers.is_empty() || !response_raw.is_empty();
+    let response_text = if has_response {
+        let start = format!(
+            "{version} {} {}",
+            record.status_code,
+            reason_phrase(record.status_code)
+        );
+        message(
+            vec![start.trim_end().to_string()],
+            &response_headers,
+            &response_shown,
+        )
+    } else {
+        String::new()
+    };
+    Detail {
+        url: record_url(&record),
+        record,
+        request_headers,
+        request_body,
+        request_text,
+        response_text,
+        request_binary,
+        response_binary,
+    }
+}
+
+fn message(mut lines: Vec<String>, headers: &HeaderList, body: &str) -> String {
+    lines.extend(
+        headers
+            .iter()
+            .map(|(name, value)| format!("{name}: {value}")),
+    );
+    format!("{}\n\n{body}", lines.join("\n"))
+}
+
+pub fn reason_phrase(code: u16) -> &'static str {
+    match code {
+        100 => "Continue",
+        101 => "Switching Protocols",
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
+        206 => "Partial Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        304 => "Not Modified",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        422 => "Unprocessable Entity",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "",
+    }
+}
+
+/// Apply enabled workspace `"request"` Luau hooks to a framed [`ReplayRequest`].
+/// Enforces origin lock (scheme/host/port cannot change), 1 MiB body cap before and after
+/// every hook, control-character validation, and Penta's sandboxed Luau VM (zero OS/FS/net).
+pub(crate) fn apply_request_luau_hooks(
+    store: &WorkspaceStore,
+    request: &mut ReplayRequest,
+) -> Result<(), String> {
+    let hooks = store.list_luau_hooks().map_err(|e| e.to_string())?;
+    let active: Vec<_> = hooks
+        .into_iter()
+        .filter(|h| h.enabled && h.phase == "request")
+        .collect();
+    if active.is_empty() || request.body.len() > plugins::luau_runtime::MAX_HOOK_BODY_BYTES {
+        return Ok(());
+    }
+    let orig_url =
+        url::Url::parse(&request.url).map_err(|e| format!("invalid request URL: {e}"))?;
+    let orig_origin = (
+        orig_url.scheme().to_string(),
+        orig_url.host_str().map(str::to_ascii_lowercase),
+        orig_url.port_or_known_default(),
+    );
+
+    for hook in active {
+        let headers_json: Vec<[String; 2]> = request
+            .headers
+            .iter()
+            .map(|(k, v)| [k.to_string(), v.to_string()])
+            .collect();
+        let payload = serde_json::json!({
+            "method": request.method,
+            "url": request.url,
+            "headers": headers_json,
+            "body": String::from_utf8_lossy(&request.body),
+        });
+        let mutated = plugins::run_luau_http_hook(&hook.script, "on_request", &payload)
+            .map_err(|e| format!("Luau request hook `{}` failed: {e}", hook.name))?;
+        if let Some(m) = mutated.get("method").and_then(|v| v.as_str()) {
+            if m.is_empty() || m.chars().any(|c| !c.is_ascii_alphanumeric() && c != '-') {
+                return Err(format!(
+                    "Luau request hook `{}` produced an invalid HTTP method",
+                    hook.name
+                ));
+            }
+            request.method = m.to_string();
+        }
+        if let Some(u) = mutated.get("url").and_then(|v| v.as_str()) {
+            if u.chars().any(char::is_control) {
+                return Err(format!(
+                    "Luau request hook `{}` produced control characters in URL",
+                    hook.name
+                ));
+            }
+            let next_url = url::Url::parse(u).map_err(|e| {
+                format!(
+                    "Luau request hook `{}` produced an invalid URL: {e}",
+                    hook.name
+                )
+            })?;
+            let next_origin = (
+                next_url.scheme().to_string(),
+                next_url.host_str().map(str::to_ascii_lowercase),
+                next_url.port_or_known_default(),
+            );
+            if next_origin != orig_origin {
+                return Err(format!(
+                    "Luau request hook `{}` attempted to change request origin (blocked by policy)",
+                    hook.name
+                ));
+            }
+            request.url = next_url.to_string();
+        }
+        if let Some(b) = mutated.get("body").and_then(|v| v.as_str()) {
+            if b.len() > plugins::luau_runtime::MAX_HOOK_BODY_BYTES {
+                return Err(format!(
+                    "Luau request hook `{}` exceeded {} byte body limit",
+                    hook.name,
+                    plugins::luau_runtime::MAX_HOOK_BODY_BYTES
+                ));
+            }
+            request.body = b.as_bytes().to_vec();
+        }
+        if let Some(arr) = mutated.get("headers").and_then(|v| v.as_array()) {
+            let mut next = domain::HeaderList::default();
+            for pair in arr {
+                if let Some(items) = pair.as_array()
+                    && items.len() == 2
+                    && let (Some(k), Some(v)) = (items[0].as_str(), items[1].as_str())
+                {
+                    if k.is_empty()
+                        || k.chars().any(char::is_control)
+                        || v.chars().any(|c| matches!(c, '\r' | '\n' | '\0'))
+                    {
+                        return Err(format!(
+                            "Luau request hook `{}` emitted invalid header characters",
+                            hook.name
+                        ));
+                    }
+                    next.push(k, v);
+                }
+            }
+            request.headers = next;
+        }
+    }
+    Ok(())
+}
+
+/// Saved settings [`Host::start_proxy`] does not apply to the proxy (a hook would be skipped, a
+/// rule ignored); a non-empty answer refuses the start.
+fn unapplied_settings(store: &WorkspaceStore) -> Result<Vec<&'static str>, String> {
+    let mut found = Vec::new();
+    let hooks = store.list_luau_hooks().map_err(|e| e.to_string())?;
+    if hooks.iter().any(|h| h.enabled) {
+        found.push("Luau hooks");
+    }
+    let rules = store
+        .list_asset_intercept_rules()
+        .map_err(|e| e.to_string())?;
+    if rules.iter().any(|r| r.enabled) {
+        found.push("asset intercept rules");
+    }
+    if let Some(raw) = store
+        .get_kv("assessment_identity_json")
+        .map_err(|e| e.to_string())?
+    {
+        let identity: serde_json::Value = serde_json::from_str(&raw)
+            .map_err(|e| format!("saved Assessment User-Agent is unreadable: {e}"))?;
+        if identity.get("enabled").and_then(|e| e.as_bool()) == Some(true) {
+            found.push("Assessment User-Agent");
+        }
+    }
+    Ok(found)
+}
+
+#[cfg(test)]
+mod writer_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn a_workspace_another_process_writes_does_not_open() {
+        let folder = tempfile::tempdir().unwrap();
+        let data = folder.path().join(".penta").join("workspace");
+        std::fs::create_dir_all(&data).unwrap();
+        // A lock taken on its own handle is another process's lock to this one.
+        let held = std::fs::File::create(data.join(".penta-writer.lock")).unwrap();
+        held.lock().unwrap();
+        std::fs::write(
+            data.join(".penta-writer.holder"),
+            "penta import-har\n41\nt\n",
+        )
+        .unwrap();
+        let refused = Host::open(folder.path()).err().unwrap_or_default();
+        assert!(
+            refused.contains("already open for writing by penta import-har (pid 41)"),
+            "{refused}"
+        );
+        drop(held);
+        // The same app may open its own workspace again, as when switching back to it.
+        let first = Host::open(folder.path()).unwrap();
+        let again = Host::open(folder.path()).unwrap();
+        drop((first, again));
+    }
+}
+
+#[cfg(test)]
+mod saved_scope_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn rules_saved_without_hosts_leave_penta_yaml_in_effect() {
+        let temp = tempfile::tempdir().unwrap();
+        domain::init_workspace(temp.path(), "W", &["yaml.test".to_string()]).unwrap();
+        let store = WorkspaceStore::open_in_memory().unwrap();
+        // What `penta import-burp --apply-scope` stores when nothing was saved before.
+        store
+            .set_kv(
+                SAVED_SCOPE_KEY,
+                r#"{"rules":[{"kind":"include","host":"rule.test"}]}"#,
+                1,
+            )
+            .unwrap();
+        let scope = load_desktop_scope(temp.path(), &store);
+        assert!(scope.url_in_scope("https://yaml.test/"));
+        assert!(scope.url_in_scope("https://rule.test/"));
+    }
+}
+
+#[cfg(test)]
+mod upstream_tests {
+    #![allow(clippy::unwrap_used)]
+    use std::io::{Read as _, Write as _};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Mutex as StdMutex;
+
+    use proxy::{UpstreamKind, UpstreamRuleSetting};
+
+    use super::*;
+
+    /// A server that keeps each request head it reads and answers with `name`. It stands in
+    /// for a target and for an HTTP upstream proxy.
+    fn server(name: &'static str) -> (u16, Arc<StdMutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let kept = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut head = Vec::new();
+                let mut byte = [0u8];
+                while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                    head.push(byte[0]);
+                }
+                kept.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&head).into_owned());
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{name}",
+                    name.len()
+                );
+            }
+        });
+        (port, seen)
+    }
+
+    /// The host of a new workspace whose scope is this machine, listening on a free port.
+    fn lab() -> (tempfile::TempDir, Host) {
+        let folder = tempfile::tempdir().unwrap();
+        let host = Host::open(folder.path()).unwrap();
+        let free = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        host.runtime.block_on(async {
+            host.update_scope(vec!["127.0.0.1".to_string()], Vec::new(), true)
+                .await
+                .unwrap();
+            host.save_listener("127.0.0.1".to_string(), free)
+                .await
+                .unwrap();
+        });
+        (folder, host)
+    }
+
+    /// Save a `*` rule through the HTTP proxy on `port`, signed in as `alice`.
+    async fn save_rule(host: &Host, port: u16) -> Result<ListenerSettings, String> {
+        host.change_listener(move |settings| {
+            settings.upstream_rules = vec![UpstreamRuleSetting {
+                id: "rule-1".to_string(),
+                enabled: true,
+                destination: "*".to_string(),
+                kind: UpstreamKind::Http,
+                proxy_host: "127.0.0.1".to_string(),
+                proxy_port: port,
+                username: "alice".to_string(),
+            }];
+            let mut secrets = SecretChanges::default();
+            secrets
+                .passwords
+                .insert("rule-1".to_string(), "s3cret-pass".to_string());
+            Ok(secrets)
+        })
+        .await
+    }
+
+    /// The answer to a plain request for `port` sent through the proxy at `proxy`.
+    fn through(proxy: &str, port: u16) -> String {
+        let mut stream = TcpStream::connect(proxy).unwrap();
+        write!(
+            stream,
+            "GET http://127.0.0.1:{port}/x HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut answer = String::new();
+        let _ = stream.read_to_string(&mut answer);
+        answer
+    }
+
+    fn request(port: u16) -> ReplayRequest {
+        ReplayRequest {
+            method: "GET".to_string(),
+            url: format!("http://127.0.0.1:{port}/r"),
+            headers: Default::default(),
+            body: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_saved_rule_reaches_the_running_proxy_and_the_next_one() {
+        let (_folder, host) = lab();
+        let (origin, direct) = server("origin");
+        let (upstream, proxied) = server("upstream");
+        let addr = host.runtime.block_on(host.start_proxy()).unwrap();
+        assert!(through(&addr, origin).ends_with("origin"));
+        assert_eq!(direct.lock().unwrap().len(), 1);
+
+        host.runtime.block_on(save_rule(&host, upstream)).unwrap();
+        assert!(through(&addr, origin).ends_with("upstream"));
+        assert_eq!(
+            direct.lock().unwrap().len(),
+            1,
+            "no second direct connection"
+        );
+        assert!(
+            proxied.lock().unwrap()[0]
+                .to_ascii_lowercase()
+                .contains("proxy-authorization: basic "),
+            "signed in to the upstream proxy"
+        );
+
+        // A rule naming the proxy itself is refused, and nothing changes.
+        let own: u16 = addr.rsplit(':').next().unwrap().parse().unwrap();
+        let before = host.store.get_kv(proxy::LISTENER_SETTINGS_KEY).unwrap();
+        host.runtime.block_on(save_rule(&host, own)).unwrap_err();
+        assert_eq!(
+            host.store.get_kv(proxy::LISTENER_SETTINGS_KEY).unwrap(),
+            before
+        );
+        assert!(through(&addr, origin).ends_with("upstream"));
+        let saved = before.unwrap();
+        assert!(!saved.contains("s3cret-pass"), "{saved}");
+
+        // A new start loads the saved rule and passthrough host.
+        host.runtime.block_on(async {
+            host.stop_proxy().await;
+            host.change_listener(|settings| {
+                settings.tls_passthrough = vec!["pinned.example".to_string()];
+                settings.invisible_tls_port = 8443;
+                Ok(SecretChanges::default())
+            })
+            .await
+            .unwrap();
+        });
+        let addr = host.runtime.block_on(host.start_proxy()).unwrap();
+        assert!(through(&addr, origin).ends_with("upstream"));
+        assert_eq!(direct.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_rule_saved_while_socks5_starts_reaches_it() {
+        let (_folder, host) = lab();
+        let (origin, direct) = server("origin");
+        let (upstream, proxied) = server("upstream");
+        let addr = host.runtime.block_on(async {
+            // What `change_listener` holds while it saves.
+            let held = host.active_socks5.lock().await;
+            let start = tokio::spawn(host.start_socks5(0));
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            let mut settings = ListenerSettings::load(&host.store).unwrap();
+            settings.upstream_rules = vec![UpstreamRuleSetting {
+                id: "rule-1".to_string(),
+                enabled: true,
+                destination: "*".to_string(),
+                kind: UpstreamKind::Http,
+                proxy_host: "127.0.0.1".to_string(),
+                proxy_port: upstream,
+                username: String::new(),
+            }];
+            settings
+                .save(&host.store, SecretChanges::default())
+                .unwrap();
+            drop(held);
+            start.await.unwrap().unwrap()
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.write_all(&[5, 1, 0]).unwrap();
+        client.read_exact(&mut [0; 2]).unwrap();
+        client.write_all(&[5, 1, 0, 1, 127, 0, 0, 1]).unwrap();
+        client.write_all(&origin.to_be_bytes()).unwrap();
+        client.read_exact(&mut [0; 10]).unwrap();
+        assert_eq!(proxied.lock().unwrap().len(), 1, "sent direct");
+        assert!(direct.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_repeater_send_goes_through_the_saved_rule() {
+        let (_folder, host) = lab();
+        let (origin, direct) = server("origin");
+        let (upstream, proxied) = server("upstream");
+        host.runtime.block_on(async {
+            save_rule(&host, upstream).await.unwrap();
+            host.replay(request(origin), None, SendSettings::default())
+                .await
+                .unwrap();
+        });
+        assert_eq!(proxied.lock().unwrap().len(), 1);
+        assert!(direct.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn unreadable_settings_refuse_the_start_and_the_send() {
+        let (_folder, host) = lab();
+        let (origin, direct) = server("origin");
+        host.store
+            .set_kv(proxy::LISTENER_SETTINGS_KEY, "{", 1)
+            .unwrap();
+        host.runtime.block_on(async {
+            host.start_proxy().await.unwrap_err();
+            let refused = host
+                .replay(request(origin), None, SendSettings::default())
+                .await
+                .unwrap_err();
+            assert!(refused.contains("unreadable"), "{refused}");
+            assert!(direct.lock().unwrap().is_empty());
+            // The way out: back to the defaults, and requests go again.
+            host.reset_listener().await.unwrap();
+            host.replay(request(origin), None, SendSettings::default())
+                .await
+                .unwrap();
+        });
+        assert!(!direct.lock().unwrap().is_empty());
+    }
+}

@@ -1,0 +1,39 @@
+<?xml version="1.0"?>
+<items burpVersion="2026.1">
+  <item>
+    <time>Mon Mar 02 09:00:00 UTC 2026</time>
+    <url><![CDATA[http://127.0.0.1:3000/lab/api/v1/invoices/1001]]></url>
+    <host ip="127.0.0.1">127.0.0.1</host>
+    <port>3000</port>
+    <protocol>http</protocol>
+    <method><![CDATA[GET]]></method>
+    <path><![CDATA[/lab/api/v1/invoices/1001]]></path>
+    <request base64="true"><![CDATA[R0VUIC9sYWIvYXBpL3YxL2ludm9pY2VzLzEwMDEgSFRUUC8xLjENCkhvc3Q6IDEyNy4wLjAuMTozMDAwDQoNCg==]]></request>
+    <status>200</status>
+    <response base64="true"><![CDATA[SFRUUC8xLjEgMjAwIE9LDQpDb250ZW50LVR5cGU6IGFwcGxpY2F0aW9uL2pzb24NCkNvbnRlbnQtTGVuZ3RoOiAxMQ0KDQp7Im9rIjp0cnVlfQ==]]></response>
+  </item>
+  <item>
+    <time>Mon Mar 02 09:00:00 UTC 2026</time>
+    <url><![CDATA[http://127.0.0.1:3000/lab/api/v1/invoices/1002]]></url>
+    <host ip="127.0.0.1">127.0.0.1</host>
+    <port>3000</port>
+    <protocol>http</protocol>
+    <method><![CDATA[GET]]></method>
+    <path><![CDATA[/lab/api/v1/invoices/1002]]></path>
+    <request base64="true"><![CDATA[R0VUIC9sYWIvYXBpL3YxL2ludm9pY2VzLzEwMDIgSFRUUC8xLjENCkhvc3Q6IDEyNy4wLjAuMTozMDAwDQoNCg==]]></request>
+    <status>200</status>
+    <response base64="true"><![CDATA[SFRUUC8xLjEgMjAwIE9LDQpDb250ZW50LVR5cGU6IGFwcGxpY2F0aW9uL2pzb24NCkNvbnRlbnQtTGVuZ3RoOiAxMQ0KDQp7Im9rIjp0cnVlfQ==]]></response>
+  </item>
+  <item>
+    <time>Mon Mar 02 09:00:00 UTC 2026</time>
+    <url><![CDATA[http://127.0.0.1:3000/lab/api/v1/users]]></url>
+    <host ip="127.0.0.1">127.0.0.1</host>
+    <port>3000</port>
+    <protocol>http</protocol>
+    <method><![CDATA[POST]]></method>
+    <path><![CDATA[/lab/api/v1/users]]></path>
+    <request base64="true"><![CDATA[UE9TVCAvbGFiL2FwaS92MS91c2VycyBIVFRQLzEuMQ0KSG9zdDogMTI3LjAuMC4xOjMwMDANCkNvbnRlbnQtVHlwZTogYXBwbGljYXRpb24vanNvbg0KQ29udGVudC1MZW5ndGg6IDI5DQoNCnsibmFtZSI6ImxhYiIsInJvbGUiOiJhZG1pbiJ9]]></request>
+    <status>200</status>
+    <response base64="true"><![CDATA[SFRUUC8xLjEgMjAwIE9LDQpDb250ZW50LVR5cGU6IGFwcGxpY2F0aW9uL2pzb24NCkNvbnRlbnQtTGVuZ3RoOiAxMQ0KDQp7Im9rIjp0cnVlfQ==]]></response>
+  </item>
+</items>

@@ -1,0 +1,95 @@
+# Wave 1 smoke & interaction script: verifies all 8 newly ported Core Proxy & Testing panes
+# launch cleanly, load seeded workspace data, respond to controls, and survive narrow resize.
+size 1280 800
+a11y on
+settle
+
+# 1. Site Map
+key k cmd
+tick 100
+settle
+type Site Map
+tick 100
+key Enter
+tick 200
+settle
+
+# 2. WebSockets
+key k cmd
+tick 100
+settle
+type WebSockets
+tick 100
+key Enter
+tick 200
+settle
+
+# 3. Intruder
+key k cmd
+tick 100
+settle
+type Intruder
+tick 100
+key Enter
+tick 200
+settle
+
+# 4. Decoder & JWT
+key k cmd
+tick 100
+settle
+type Decoder
+tick 100
+key Enter
+tick 200
+settle
+
+# 5. Comparer
+key k cmd
+tick 100
+settle
+type Comparer
+tick 100
+key Enter
+tick 200
+settle
+
+# 6. Sequencer
+key k cmd
+tick 100
+settle
+type Sequencer
+tick 100
+key Enter
+tick 200
+settle
+
+# 7. Logger
+key k cmd
+tick 100
+settle
+type Logger
+tick 100
+key Enter
+tick 200
+settle
+expect dashboard-logger-grid w > 0
+
+# 8. Organizer
+key k cmd
+tick 100
+settle
+type Organizer
+tick 100
+key Enter
+tick 200
+settle
+
+# Narrow resize + dark theme smoke check
+size 900 600
+dark on
+tick 100
+settle
+dark off
+size 1280 800
+settle

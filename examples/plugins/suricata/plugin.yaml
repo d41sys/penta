@@ -1,0 +1,89 @@
+apiVersion: penta/v1
+id: suricata
+name: suricata
+version: 7.0.8
+summary: Suricata offline PCAP packet inspection, protocol metadata extraction, and IDS rule validation engine.
+suite: dfir-purple
+license: GPL-2.0-only
+
+capabilities:
+  - pcap-dissection
+  - ids-rules
+  - dfir-triage
+
+suggest_when:
+  tech:
+    - pcap
+    - pcapng
+    - suricata-rules
+    - ot-ics
+  asset_types:
+    - pcap_capture
+    - detection_rule
+
+risk: passive
+
+runtime:
+  tier: 2
+  ephemeral_supported: true
+  network: none
+  filesystem: workspace_ro
+  container:
+    # Third-party image (jasonish/suricata 7.0.8, maintained by a Suricata developer, not the
+    # Suricata project); digest is the multi-arch index of that tag.
+    # The image keeps /etc/suricata readable by uid 994 only, which root cannot read once
+    # capabilities are dropped, so the container runs as that user.
+    image: docker.io/jasonish/suricata@sha256:89b300fb5d00f182359a1305543e828a804ede7f1685e75b05f607f7372428c6
+    entrypoint: ["suricata"]
+    user: "994:994"
+
+actions:
+  - name: analyze_pcap
+    description: Replay an offline PCAP capture against Suricata rules and write eve.json to the run directory.
+    risk: passive
+    args_template:
+      - "-c"
+      - "/workspace/plugins/suricata/suricata.yaml"
+      - "-r"
+      - "{{pcap_path}}"
+      - "-S"
+      - "{{rules_path}}"
+      - "-l"
+      - "/out"
+      - "-k"
+      - "none"
+    params:
+      pcap_path:
+        type: string
+        required: true
+        scope_checked: false
+      rules_path:
+        type: string
+        required: true
+        scope_checked: false
+    output:
+      format: jsonl
+      ingest_as: network_alerts
+
+  - name: test_rules
+    description: Validate Suricata IDS signature files offline without opening network interfaces or live sockets.
+    risk: passive
+    args_template:
+      - "-c"
+      - "/workspace/plugins/suricata/suricata.yaml"
+      - "-T"
+      - "-S"
+      - "{{rules_path}}"
+      - "-l"
+      - "/out"
+    params:
+      rules_path:
+        type: string
+        required: true
+        scope_checked: false
+    output:
+      format: text
+      ingest_as: detection_validation
+
+guide: GUIDE.md
+files: [suricata.yaml]

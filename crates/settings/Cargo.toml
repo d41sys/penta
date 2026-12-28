@@ -1,0 +1,15 @@
+[package]
+name = "settings"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure-data typed settings models, defaults, validation, and catalog metadata shared across Penta CLI, desktop, and plugins."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+jsonc-parser.workspace = true
+
+[lints]
+workspace = true

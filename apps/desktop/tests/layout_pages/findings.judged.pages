@@ -1,0 +1,46 @@
+== use-hovered
+hover findings-use-new
+tick 200
+settle
+== keep-hovered
+hover findings-keep-mine
+tick 200
+settle
+== history
+scroll findings-detail-scroll 700
+tick 100
+settle
+== filter-open
+scroll findings-detail-scroll -700
+tick 100
+press findings-filter
+tick 100
+settle
+== filter-marked-only
+press findings-filter-new-unmarked
+tick 100
+settle
+== queue
+key Escape
+tick 100
+press findings-tabs:1
+tick 300
+press findings-queue-row-F-conf
+tick 300
+settle
+== queue-history
+scroll findings-plan-scroll 500
+tick 100
+settle
+== kept
+press findings-tabs:0
+tick 300
+press findings-filter
+tick 100
+press findings-filter-new-all
+tick 100
+key Escape
+tick 100
+press findings-keep-mine
+tick 400
+settle

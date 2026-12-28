@@ -1,0 +1,23 @@
+%YAML 1.1
+---
+# The smallest configuration for offline capture inspection. The image's own configuration is
+# readable only by its service user, which a container with every capability dropped cannot be.
+default-log-dir: /tmp/suricata-logs
+outputs:
+  - eve-log:
+      enabled: yes
+      filetype: regular
+      filename: eve.json
+      types:
+        - alert
+        - http
+        - dns
+        - tls
+app-layer:
+  protocols:
+    http:
+      enabled: yes
+    tls:
+      enabled: yes
+    dns:
+      enabled: yes

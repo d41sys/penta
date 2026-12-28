@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 8950f53aeaf9aa3375702a00a4ac528490bdabbfa4065c73d58dad7ff7a283a7 # shrinks to (policy, spelled, host) = (ScopePolicy { allow_hosts: [], deny_hosts: ["a.a"], allow_loopback_lab: false, passive_only_lock: false, rules: [], operator: false }, "a.a.:1", "a.a"), risk = Passive
+cc 1fa8f02271e736e1bd5f3dc574046a5548e9de382d92b1d3434af721a719325f # shrinks to (policy, spelled, host) = (ScopePolicy { allow_hosts: [], deny_hosts: ["a.a"], allow_loopback_lab: false, passive_only_lock: false, rules: [], operator: true }, "a.a.", "a.a"), scheme = "http", userinfo = "", path = "", risk = Passive

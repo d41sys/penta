@@ -1,0 +1,95 @@
+apiVersion: penta/v1
+id: ghidra
+name: ghidra
+version: 11.2.1
+summary: NSA Ghidra headless static binary decompiler and symbol/control-flow auditor for ELF, PE, and Mach-O artifacts.
+suite: client-binary
+license: Apache-2.0
+
+capabilities:
+  - static-decompile
+  - symbol-audit
+  - binary-re
+
+suggest_when:
+  tech:
+    - elf
+    - pe
+    - macho
+    - arm64
+    - x86_64
+  asset_types:
+    - binary_artifact
+
+risk: passive
+
+runtime:
+  tier: 2
+  ephemeral_supported: true
+  network: none
+  filesystem: workspace_ro
+  container:
+    # Third-party image (blacktop/ghidra 11.2.1, a build of the NSA release); the project publishes no image. Digest is the multi-arch index of that tag.
+    # Java does not follow HOME, so Ghidra gets its settings folder through `env`: the root filesystem is read-only.
+    image: docker.io/blacktop/ghidra@sha256:69577f0c170af70f9df2679bb80a36101ccc9ddf37ee74eec0355ca38990d84e
+    entrypoint: ["env", "XDG_CONFIG_HOME=/tmp"]
+
+actions:
+  - name: decompile_symbols
+    description: Run headless read-only static analysis and symbol extraction on an ELF, PE, or Mach-O binary.
+    risk: passive
+    args_template:
+      - "/ghidra/support/analyzeHeadless"
+      - "/out"
+      - "{{project_name}}"
+      - "-import"
+      - "{{artifact_path}}"
+      - "-readOnly"
+      - "-analysisTimeoutPerFile"
+      - "{{timeout_secs}}"
+      - "-log"
+      - "/out/ghidra-analysis.log"
+    params:
+      project_name:
+        type: string
+        required: true
+        scope_checked: false
+      artifact_path:
+        type: string
+        required: true
+        scope_checked: false
+      timeout_secs:
+        type: string
+        required: true
+        scope_checked: false
+    output:
+      format: json
+      ingest_as: binary_symbols
+
+  - name: audit_imports
+    description: Inspect imported libraries, sections, and entrypoints without running heavy decompiler passes.
+    risk: passive
+    args_template:
+      - "/ghidra/support/analyzeHeadless"
+      - "/out"
+      - "{{project_name}}"
+      - "-import"
+      - "{{artifact_path}}"
+      - "-readOnly"
+      - "-noanalysis"
+      - "-log"
+      - "/out/ghidra-imports.log"
+    params:
+      project_name:
+        type: string
+        required: true
+        scope_checked: false
+      artifact_path:
+        type: string
+        required: true
+        scope_checked: false
+    output:
+      format: json
+      ingest_as: binary_imports
+
+guide: GUIDE.md

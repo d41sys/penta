@@ -1,0 +1,90 @@
+apiVersion: penta/v1
+id: shannon
+name: Shannon
+version: 3.7.0
+summary: Keygraph's autonomous AI pentester for web apps; runs its own Docker workers and writes a report of proven exploits.
+suite: app-web
+license: AGPL-3.0-only
+
+capabilities:
+  - ai-pentest
+  - web-exploitation
+  - report
+
+suggest_when:
+  tech:
+    - web
+    - nodejs
+  asset_types:
+    - origin
+    - repository
+
+risk: active
+
+runtime:
+  tier: 3
+  ephemeral_supported: false
+  network: direct
+  filesystem: workspace_rw
+  host:
+    command: ["npx", "--yes", "@keygraph/shannon@3.7.0"]
+    requires: ["docker", "node>=22"]
+    cwd: run
+
+env:
+  ANTHROPIC_API_KEY:
+    from: vault
+    required: false
+    description: Anthropic API key used by Shannon's agents.
+  OPENAI_API_KEY:
+    from: vault
+    required: false
+    description: OpenAI API key, when Shannon is set up for OpenAI models.
+
+actions:
+  - name: start
+    description: Run a full Shannon assessment of an in-scope web app against its source code.
+    risk: active
+    long_running: true
+    args_template:
+      - "start"
+      - "-u"
+      - "{{target_url}}"
+      - "-r"
+      - "{{repo}}"
+      - "{{workspace_name}}"
+      - "-o"
+      - "out"
+    params:
+      target_url:
+        type: url
+        required: true
+        scope_checked: true
+        description: Base URL of the app under test. It must be in scope.
+      repo:
+        type: path
+        required: true
+        description: Absolute path of the app's source code.
+      workspace_name:
+        type: string
+        required: false
+        flag: "-w"
+        description: Name of the Shannon workspace, to resume an earlier run.
+    outputs:
+      - path_glob: "out/*.sarif"
+        format: sarif
+        ingest_as: sarif
+      - path_glob: "out/*.md"
+        format: md
+        ingest_as: artifact
+      - path_glob: "out/*.pdf"
+        format: pdf
+        ingest_as: artifact
+
+  - name: stop
+    description: Stop Shannon's running workers.
+    risk: passive
+    args_template:
+      - "stop"
+
+guide: GUIDE.md

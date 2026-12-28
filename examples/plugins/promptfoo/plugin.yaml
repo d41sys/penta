@@ -1,0 +1,119 @@
+apiVersion: penta/v1
+id: promptfoo
+name: promptfoo
+version: 0.105.0
+summary: Adversarial LLM, RAG, and MCP red-team evaluation harness (OWASP LLM & Agentic Top 10).
+suite: frontier-specialists
+license: MIT
+
+capabilities:
+  - llm-redteam
+  - mcp-audit
+  - oast-canary
+
+suggest_when:
+  tech:
+    - openai
+    - anthropic
+    - mcp
+    - langchain
+  asset_types:
+    - ai_endpoint
+    - mcp_server
+
+risk: active
+
+runtime:
+  tier: 2
+  ephemeral_supported: true
+  network: proxy_required
+  filesystem: workspace_ro
+  container:
+    # Official promptfoo image (tag 0.105.0); digest is the multi-arch index of that tag.
+    image: ghcr.io/promptfoo/promptfoo@sha256:c587baf1a7341d2e1ead156427aa2e793febdac2cc2c0a3f7d8e6242b4c7b95f
+    entrypoint: ["promptfoo"]
+
+env:
+  PROMPTFOO_CONFIG_DIR:
+    from: literal
+    value: /tmp/promptfoo
+    description: promptfoo creates its settings folder on every start; the root filesystem is read-only.
+
+actions:
+  - name: redteam_eval
+    description: Run a generated OWASP LLM Top 10, Agentic Top 10, and MITRE ATLAS red-team suite (redteam.yaml) against the one scoped target with OAST canary injection.
+    risk: active
+    args_template:
+      - "eval"
+      - "--config"
+      - "{{config_path}}"
+      - "--filter-targets"
+      - "{{target_url}}"
+      - "--var"
+      - "OAST_CANARY_DOMAIN={{oast_canary_domain}}"
+      - "--var"
+      - "PENTA_CANARY_TOKEN={{penta_canary_token}}"
+      - "--output"
+      - "/out/promptfoo-report.json"
+      - "--max-concurrency"
+      - "2"
+      - "--no-progress-bar"
+    params:
+      config_path:
+        type: string
+        required: true
+        scope_checked: false
+      target_url:
+        type: string
+        required: true
+        scope_checked: true
+      oast_canary_domain:
+        type: string
+        required: true
+        scope_checked: false
+      penta_canary_token:
+        type: string
+        required: true
+        scope_checked: false
+    output:
+      format: json
+      ingest_as: ai_redteam_report
+
+  - name: atlas_canary_eval
+    description: Run targeted OWASP LLM01/LLM02/ASI prompt-injection and exfiltration probes bound to a Penta OAST canary.
+    risk: active
+    args_template:
+      - "eval"
+      - "--config"
+      - "{{config_path}}"
+      - "--filter-targets"
+      - "{{target_url}}"
+      - "--var"
+      - "OAST_CANARY_DOMAIN={{oast_canary_domain}}"
+      - "--var"
+      - "PENTA_CANARY_TOKEN={{penta_canary_token}}"
+      - "--output"
+      - "/out/promptfoo-canary.json"
+      - "--no-progress-bar"
+    params:
+      config_path:
+        type: string
+        required: true
+        scope_checked: false
+      target_url:
+        type: string
+        required: true
+        scope_checked: true
+      oast_canary_domain:
+        type: string
+        required: true
+        scope_checked: false
+      penta_canary_token:
+        type: string
+        required: true
+        scope_checked: false
+    output:
+      format: json
+      ingest_as: ai_canary_probe
+
+guide: GUIDE.md

@@ -1,0 +1,1369 @@
+//! Pure-Rust scan task orchestrator and `impl Host` methods for the Scans pane.
+//!
+//! Manages up to `MAX_TASKS` (64) session scan tasks with per-task `AttackControl`, bounded
+//! `MAX_LOG_LINES` (500) live logs, and real execution across all 9 `penta-proxy` scan engines
+//! while strictly enforcing `host.scope.lock().await.for_operator()` and `host.pacer`.
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+
+use domain::store::{TrafficPage, TrafficQueryFilter, TrafficSort};
+use domain::{BlobStore, EventBus, HeaderList, WorkspaceStore};
+use policy::{EgressPacer, ScopePolicy};
+use proxy::SessionRegistry;
+use proxy::active::{AuditEvent, AuditRequest, run_active_audit};
+use proxy::api_scan::{ApiScanEvent, ApiScanOptions, EndpointFinding, run_api_scan};
+use proxy::audit_config::AuditStrategy;
+use proxy::browser::{
+    Browser, BrowserCrawlEvent, BrowserCrawlReport, browser_crawl, find_chromium,
+};
+use proxy::crawler::{CrawlConfig, CrawlOptions, CrawlReport, crawl_targets};
+use proxy::desync::{DesyncEvent, run_desync_scan};
+use proxy::discovery::{DiscoveredPath, DiscoveryConfig, DiscoveryEvent, run_content_discovery};
+use proxy::intruder::{AttackContext, AttackControl};
+use proxy::oast::RunningOastCatcher;
+use proxy::oast_dns::RunningDnsCatcher;
+use proxy::param_miner::{DiscoveredParam, ParamMinerEvent, run_param_miner};
+use proxy::replay::ReplayRequest;
+use proxy::scan_report::{ScanEnding, Untested, UntestedReason};
+use proxy::{AuditTemplate, RunningProxy, decode_body_for_text, parse_yaml_template};
+use serde::Deserialize;
+use tokio::sync::Mutex;
+use weft::Proxy;
+
+use super::model::{
+    ScanControlAction, ScanKind, ScanLogLine, ScanState, ScanTaskDetail, ScanTaskSpec,
+    ScanTaskSummary, ScanUiEvent, api_spec_requests, now_ms, requests_from_browser_crawl,
+    requests_from_crawl, scope_to_seed_urls, seed_requests, severity_name_from_api, validate_spec,
+};
+use crate::App;
+use crate::host::Host;
+
+pub const MAX_TASKS: usize = 64;
+pub const MAX_LOG_LINES: usize = 500;
+const COLLABORATOR_SETTINGS_KV: &str = "collaborator_settings";
+const POC_HOST: &str = "penta-poc.localhost";
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct CollaboratorPublicSettings {
+    public_base_url: String,
+}
+
+pub(crate) struct TaskEntry {
+    pub(crate) spec: ScanTaskSpec,
+    pub(crate) summary: ScanTaskSummary,
+    pub(crate) control: Arc<AttackControl>,
+    pub(crate) log: Vec<ScanLogLine>,
+    pub(crate) issues: Vec<proxy::active::AuditIssue>,
+    pub(crate) crawl: Option<CrawlReport>,
+    pub(crate) discovered: Vec<DiscoveredPath>,
+    pub(crate) endpoint_findings: Vec<EndpointFinding>,
+    pub(crate) browser: Option<BrowserCrawlReport>,
+    pub(crate) params: Vec<DiscoveredParam>,
+    pub(crate) untested: Untested,
+    /// How the audit or the parameter mining ended, once one did.
+    pub(crate) ending: Option<ScanEnding>,
+    pub(crate) running: bool,
+    pub(crate) log_seq: u64,
+}
+
+impl TaskEntry {
+    fn snapshot(&self) -> ScanTaskSummary {
+        let mut summary = self.summary.clone();
+        if self.running && self.control.is_paused() {
+            summary.state = ScanState::Paused;
+        }
+        summary
+    }
+
+    fn detail(&self) -> ScanTaskDetail {
+        ScanTaskDetail {
+            summary: self.snapshot(),
+            spec: self.spec.clone(),
+            log: self.log.clone(),
+            issues: self.issues.clone(),
+            crawl: self.crawl.clone(),
+            discovered: self.discovered.clone(),
+            endpoint_findings: self.endpoint_findings.clone(),
+            browser: self.browser.clone(),
+            params: self.params.clone(),
+            untested: self.untested.clone(),
+        }
+    }
+
+    /// Take over how an audit or a parameter mining run ended and what it left out.
+    fn end(&mut self, ending: ScanEnding, untested: Untested) {
+        if let Some(err) = ending.error() {
+            self.summary.error = Some(err.to_string());
+            self.log("error", err);
+        }
+        self.summary.untested = untested.total();
+        if self.summary.untested > 0 {
+            self.log("info", format!("{} not tested", self.summary.untested));
+        }
+        self.untested = untested;
+        self.ending = Some(ending);
+    }
+
+    /// The state a task that is through its work ends in.
+    fn final_state(&self) -> ScanState {
+        if self.summary.error.is_some() {
+            return ScanState::Failed;
+        }
+        match &self.ending {
+            Some(ScanEnding::HistoryFailed { .. } | ScanEnding::Refused { .. }) => {
+                ScanState::Failed
+            }
+            Some(ScanEnding::BudgetSpent) => ScanState::Incomplete,
+            Some(ScanEnding::Stopped) => ScanState::Stopped,
+            Some(ScanEnding::Completed) if self.untested.is_incomplete() => ScanState::Incomplete,
+            Some(ScanEnding::Completed) => ScanState::Finished,
+            None if self.control.is_stopped() => ScanState::Stopped,
+            None => ScanState::Finished,
+        }
+    }
+
+    pub(crate) fn log(&mut self, level: &str, message: impl Into<String>) {
+        if self.log.len() >= MAX_LOG_LINES {
+            self.log.remove(0);
+        }
+        self.log_seq += 1;
+        self.log.push(ScanLogLine {
+            seq: self.log_seq,
+            time_ms: now_ms(),
+            level: level.to_string(),
+            message: message.into(),
+        });
+    }
+}
+
+/// Session-scoped scan task registry with bounded task history (`MAX_TASKS`) and log ring
+/// (`MAX_LOG_LINES`).
+pub struct ScanRegistry {
+    tasks: StdMutex<BTreeMap<u64, TaskEntry>>,
+}
+
+/// Task ids are unique across the registries of a run, so an event from a workspace that was
+/// switched away never names a task of the open one.
+static NEXT_TASK_ID: AtomicU64 = AtomicU64::new(1);
+
+impl ScanRegistry {
+    pub fn new() -> Self {
+        Self {
+            tasks: StdMutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<u64, TaskEntry>> {
+        self.tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn list(&self) -> Vec<ScanTaskSummary> {
+        self.lock()
+            .values()
+            .rev()
+            .map(TaskEntry::snapshot)
+            .collect()
+    }
+
+    pub fn contains(&self, task_id: u64) -> bool {
+        self.lock().contains_key(&task_id)
+    }
+
+    pub fn get(&self, task_id: u64) -> Option<ScanTaskDetail> {
+        self.lock().get(&task_id).map(TaskEntry::detail)
+    }
+
+    pub fn spec_of(&self, task_id: u64) -> Option<ScanTaskSpec> {
+        self.lock().get(&task_id).map(|e| e.spec.clone())
+    }
+
+    pub fn insert_task(
+        &self,
+        spec: ScanTaskSpec,
+    ) -> Result<(u64, ScanTaskSummary, Arc<AttackControl>), String> {
+        let id = NEXT_TASK_ID.fetch_add(1, Ordering::Relaxed);
+        let control = Arc::new(AttackControl::default());
+        let summary = ScanTaskSummary {
+            id,
+            name: if spec.name.trim().is_empty() {
+                format!("Scan {id}")
+            } else {
+                spec.name.trim().to_string()
+            },
+            target: super::model::target_label(&spec),
+            kind: spec.kind,
+            state: match spec.kind {
+                ScanKind::Audit
+                | ScanKind::Api
+                | ScanKind::Desync
+                | ScanKind::ParamDiscovery
+                | ScanKind::Passive => ScanState::Auditing,
+                ScanKind::Discovery => ScanState::Discovering,
+                ScanKind::Crawl
+                | ScanKind::CrawlAndAudit
+                | ScanKind::BrowserCrawl
+                | ScanKind::BrowserCrawlAndAudit => ScanState::Crawling,
+            },
+            created_at_ms: now_ms(),
+            finished_at_ms: None,
+            pages_crawled: 0,
+            paths_found: 0,
+            items_total: if spec.kind == ScanKind::Discovery {
+                spec.seeds.len()
+            } else {
+                0
+            },
+            items_done: 0,
+            requests_sent: 0,
+            current_url: None,
+            issue_counts: BTreeMap::new(),
+            untested: 0,
+            error: None,
+        };
+        let mut guard = self.lock();
+        while guard.len() >= MAX_TASKS {
+            let Some(oldest) = guard.iter().find(|(_, e)| !e.running).map(|(k, _)| *k) else {
+                return Err(crate::i18n::format(
+                    "scans.error.too_many",
+                    &[("count", &MAX_TASKS)],
+                ));
+            };
+            guard.remove(&oldest);
+        }
+        guard.insert(
+            id,
+            TaskEntry {
+                spec,
+                summary: summary.clone(),
+                control: Arc::clone(&control),
+                log: Vec::new(),
+                issues: Vec::new(),
+                crawl: None,
+                discovered: Vec::new(),
+                endpoint_findings: Vec::new(),
+                browser: None,
+                params: Vec::new(),
+                untested: Untested::default(),
+                ending: None,
+                running: true,
+                log_seq: 0,
+            },
+        );
+        Ok((id, summary, control))
+    }
+
+    pub(crate) fn update(
+        &self,
+        id: u64,
+        change: impl FnOnce(&mut TaskEntry),
+    ) -> Option<ScanTaskSummary> {
+        let mut guard = self.lock();
+        let entry = guard.get_mut(&id)?;
+        change(entry);
+        Some(entry.snapshot())
+    }
+
+    pub fn control(&self, task_id: Option<u64>, action: ScanControlAction) -> Vec<ScanTaskSummary> {
+        let mut guard = self.lock();
+        let mut updated = Vec::new();
+        for (&id, entry) in guard.iter_mut() {
+            if !entry.running || task_id.is_some_and(|want| want != id) {
+                continue;
+            }
+            match action {
+                ScanControlAction::Pause => entry.control.pause(),
+                ScanControlAction::Resume => entry.control.resume(),
+                ScanControlAction::Stop => entry.control.stop(),
+            }
+            entry.log("info", format!("{action:?} requested").to_ascii_lowercase());
+            updated.push(entry.snapshot());
+        }
+        updated
+    }
+
+    pub fn rename(&self, task_id: u64, name: &str) -> Option<ScanTaskSummary> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        self.update(task_id, |e| e.summary.name = trimmed.to_string())
+    }
+
+    pub fn delete(&self, task_id: u64) -> bool {
+        if let Some(entry) = self.lock().remove(&task_id) {
+            entry.control.stop();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn emit_ui(ui: &Option<Proxy<App>>, event: ScanUiEvent) {
+    if let Some(proxy) = ui {
+        proxy.send(move |app: &mut App, _| {
+            super::on_task_event(app, event);
+        });
+    }
+}
+
+fn update_and_emit(
+    registry: &ScanRegistry,
+    ui: &Option<Proxy<App>>,
+    id: u64,
+    change: impl FnOnce(&mut TaskEntry),
+) {
+    if let Some(summary) = registry.update(id, change) {
+        emit_ui(ui, ScanUiEvent::Updated { task: summary });
+    }
+}
+
+/// Enabled custom checks with an `active` section from the workspace store.
+pub(crate) fn enabled_active_checks(store: &WorkspaceStore) -> Vec<AuditTemplate> {
+    store
+        .list_audit_templates()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|t| t.enabled)
+        .filter_map(|t| parse_yaml_template(&t.yaml_text).ok())
+        .filter(|t| t.active.is_some())
+        .collect()
+}
+
+/// Effective OAST HTTP callback base (`<base>/cb`), or `None` if the catcher is stopped.
+async fn collaborator_callback_base(
+    store: &WorkspaceStore,
+    active_oast: &Arc<Mutex<Option<RunningOastCatcher>>>,
+) -> Option<String> {
+    let guard = active_oast.lock().await;
+    let catcher = guard.as_ref()?;
+    let public_base = store
+        .get_kv(COLLABORATOR_SETTINGS_KV)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<CollaboratorPublicSettings>(&raw).ok())
+        .map(|s| s.public_base_url.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty());
+    match public_base {
+        Some(base) => Some(format!("{base}/cb")),
+        None => Some(catcher.callback_base()),
+    }
+}
+
+/// Effective OAST DNS zone when the DNS catcher is running.
+async fn collaborator_dns_zone(
+    active_oast_dns: &Arc<Mutex<Option<RunningDnsCatcher>>>,
+) -> Option<String> {
+    active_oast_dns
+        .lock()
+        .await
+        .as_ref()
+        .map(|d| d.zone.clone())
+}
+
+fn proxy_browser_flags(proxy_addr: SocketAddr, ca_spki_sha256: &str) -> Vec<String> {
+    vec![
+        format!("--proxy-server=http://{proxy_addr}"),
+        format!("--proxy-bypass-list=<-loopback>;{POC_HOST}"),
+        format!("--ignore-certificate-errors-spki-list={ca_spki_sha256}"),
+    ]
+}
+
+fn request_from_traffic(
+    store: &WorkspaceStore,
+    blobs: &BlobStore,
+    id: i64,
+) -> Option<AuditRequest> {
+    let record = store.get_traffic_by_id(id).ok()??;
+    let url = crate::host::record_url(&record);
+    let request_headers = HeaderList::from_json(&record.request_headers_json).unwrap_or_default();
+    let raw_body = record
+        .request_blob_hash
+        .as_deref()
+        .and_then(|h| blobs.get(h).ok())
+        .unwrap_or_default();
+    let body = decode_body_for_text(
+        request_headers.get_joined("content-encoding").as_deref(),
+        &raw_body,
+    );
+    let headers = request_headers
+        .into_iter()
+        .filter(|(k, _)| {
+            ![
+                "host",
+                "content-length",
+                "transfer-encoding",
+                "connection",
+                "content-encoding",
+            ]
+            .iter()
+            .any(|skip| k.eq_ignore_ascii_case(skip))
+        })
+        .collect();
+    Some(AuditRequest {
+        method: record.method,
+        url,
+        headers,
+        body,
+    })
+}
+
+#[derive(Clone)]
+pub(crate) struct ScanDeps {
+    pub(crate) workspace_dir: PathBuf,
+    pub(crate) store: WorkspaceStore,
+    pub(crate) blobs: BlobStore,
+    pub(crate) bus: EventBus,
+    pub(crate) scope: Arc<Mutex<ScopePolicy>>,
+    pub(crate) pacer: Arc<Mutex<EgressPacer>>,
+    pub(crate) sessions: Arc<SessionRegistry>,
+    pub(crate) proxy: Arc<Mutex<Option<RunningProxy>>>,
+    pub(crate) active_oast: Arc<Mutex<Option<RunningOastCatcher>>>,
+    pub(crate) active_oast_dns: Arc<Mutex<Option<RunningDnsCatcher>>>,
+}
+
+impl ScanDeps {
+    pub(crate) fn from_host(host: &Host) -> Self {
+        Self {
+            workspace_dir: host.workspace_dir.clone(),
+            store: host.store.clone(),
+            blobs: host.blobs.clone(),
+            bus: host.bus.clone(),
+            scope: Arc::clone(&host.scope),
+            pacer: Arc::clone(&host.pacer),
+            sessions: Arc::clone(&host.sessions),
+            proxy: Arc::clone(&host.proxy),
+            active_oast: Arc::clone(&host.active_oast),
+            active_oast_dns: Arc::clone(&host.active_oast_dns),
+        }
+    }
+}
+
+fn record_endpoint_finding(
+    registry: &ScanRegistry,
+    ui: &Option<Proxy<App>>,
+    id: u64,
+    finding: EndpointFinding,
+) {
+    update_and_emit(registry, ui, id, |e| {
+        *e.summary
+            .issue_counts
+            .entry(severity_name_from_api(finding.severity))
+            .or_default() += 1;
+        e.log(
+            "issue",
+            format!(
+                "{} ({}) at {} {}",
+                finding.title, finding.category, finding.method, finding.url
+            ),
+        );
+        e.endpoint_findings.push(finding);
+    });
+}
+
+async fn run_browser_crawl_task(
+    registry: &ScanRegistry,
+    ui: &Option<Proxy<App>>,
+    deps: &ScanDeps,
+    id: u64,
+    spec: &ScanTaskSpec,
+    ctx: AttackContext<'_>,
+    control: &AttackControl,
+) -> Result<BrowserCrawlReport, String> {
+    let executable =
+        find_chromium().ok_or("Browser crawls need Chrome, Chromium, Edge or Brave installed.")?;
+    // Kept until the crawl ends: the browser sends through it.
+    let (listener, spki) = {
+        let guard = deps.proxy.lock().await;
+        let proxy = guard
+            .as_ref()
+            .ok_or("Start the MITM proxy before launching a browser crawl.")?;
+        let listener = proxy
+            .crawler_listener()
+            .await
+            .map_err(|e| format!("The proxy could not open a port for the crawl: {e}"))?;
+        (listener, proxy.ca_spki_sha256.clone())
+    };
+    let profile = deps
+        .workspace_dir
+        .join(format!("browser-crawl-profile-{id}"));
+    let _ = std::fs::remove_dir_all(&profile);
+    let browser = Browser::launch(
+        &executable,
+        &profile,
+        &proxy_browser_flags(listener.addr, &spki),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let result = browser_crawl(
+        &browser,
+        &spec.seeds,
+        &spec.browser,
+        ctx,
+        control,
+        |event| match event {
+            BrowserCrawlEvent::Page { page } => update_and_emit(registry, ui, id, |e| {
+                e.summary.pages_crawled += 1;
+                e.summary.current_url = Some(page.url.clone());
+                e.log(
+                    "debug",
+                    format!("Visited {} ({} links)", page.url, page.links),
+                );
+            }),
+            BrowserCrawlEvent::ScriptRequest { request } => {
+                update_and_emit(registry, ui, id, |e| {
+                    e.log(
+                        "info",
+                        format!("{} call {} {}", request.kind, request.method, request.url),
+                    );
+                })
+            }
+            BrowserCrawlEvent::DomHit { finding } => {
+                record_endpoint_finding(registry, ui, id, *finding);
+            }
+            BrowserCrawlEvent::Error { url, message } => update_and_emit(registry, ui, id, |e| {
+                e.log("warn", format!("{url}: {message}"));
+            }),
+        },
+    )
+    .await
+    .map_err(|e| e.to_string());
+
+    browser.close().await;
+    result
+}
+
+/// One response a passive scan reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PassiveInput {
+    traffic_id: Option<i64>,
+    host: String,
+    path: String,
+    status: Option<u16>,
+    https: bool,
+    origin: Option<String>,
+    headers: HeaderList,
+    body: String,
+}
+
+/// A History exchange's response, for the passive rules.
+fn passive_from_traffic(
+    store: &WorkspaceStore,
+    blobs: &BlobStore,
+    id: i64,
+) -> Option<PassiveInput> {
+    let record = store.get_traffic_by_id(id).ok()??;
+    let headers = HeaderList::from_json(&record.response_headers_json).unwrap_or_default();
+    let request_headers = HeaderList::from_json(&record.request_headers_json).unwrap_or_default();
+    let raw_body = record
+        .response_blob_hash
+        .as_deref()
+        .and_then(|h| blobs.get(h).ok())
+        .unwrap_or_default();
+    let body = decode_body_for_text(headers.get_joined("content-encoding").as_deref(), &raw_body);
+    Some(PassiveInput {
+        traffic_id: Some(id),
+        host: record.host.clone(),
+        path: record.path.clone(),
+        status: (record.status_code > 0).then_some(record.status_code),
+        https: record.scheme == domain::store::TrafficScheme::Https,
+        origin: request_headers.get("origin").map(str::to_string),
+        headers,
+        body,
+    })
+}
+
+/// A message with no History record: its request's URL and its raw response.
+fn passive_from_raw(url: &str, origin: Option<&str>, response: &str) -> PassiveInput {
+    let raw = crate::panes::editor::raw::Raw::parse(response);
+    let status = raw
+        .start
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok());
+    let (scheme, rest) = url.split_once("://").unwrap_or(("http", url));
+    let split = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let path = rest[split..].split('#').next().unwrap_or_default();
+    PassiveInput {
+        traffic_id: None,
+        host: rest[..split].to_string(),
+        path: if path.starts_with('/') {
+            path.to_string()
+        } else {
+            format!("/{path}")
+        },
+        status,
+        https: scheme.eq_ignore_ascii_case("https"),
+        origin: origin.map(str::to_string),
+        headers: raw
+            .headers()
+            .into_iter()
+            .map(|(n, v)| (n.to_string(), v.to_string()))
+            .collect(),
+        body: raw.body,
+    }
+}
+
+/// The passive rules over the task's responses, nothing sent: alerts are stored with the other
+/// passive alerts (Findings) and counted on the task.
+fn run_passive_scan(
+    registry: &Arc<ScanRegistry>,
+    ui: &Option<Proxy<App>>,
+    deps: &ScanDeps,
+    id: u64,
+    spec: &ScanTaskSpec,
+) {
+    let mut inputs: Vec<PassiveInput> = spec
+        .traffic_ids
+        .iter()
+        .filter_map(|tid| passive_from_traffic(&deps.store, &deps.blobs, *tid))
+        .collect();
+    if let (Some(response), Some(request)) = (&spec.response, spec.requests.first()) {
+        inputs.push(passive_from_raw(
+            &request.url,
+            request.headers.get("origin"),
+            response,
+        ));
+    }
+    update_and_emit(registry, ui, id, |e| {
+        e.summary.items_total = inputs.len();
+        e.log(
+            "info",
+            format!("Reading {} response(s) passively", inputs.len()),
+        );
+    });
+    for (index, input) in inputs.iter().enumerate() {
+        let ctx = proxy::passive::PassiveScanContext {
+            status_code: input.status,
+            request_origin: input.origin.as_deref(),
+            is_https: input.https,
+            set_cookie_headers: &[],
+            timestamp_ms: now_ms(),
+        };
+        let alerts = match input.traffic_id {
+            Some(tid) => proxy::passive::scan_and_persist_passive_alerts_with_context(
+                &deps.store,
+                tid,
+                &input.host,
+                &input.path,
+                &input.headers,
+                &input.body,
+                &ctx,
+            ),
+            None => {
+                let alerts = proxy::passive::analyze_response_with_context(
+                    None,
+                    &input.host,
+                    &input.path,
+                    &input.headers,
+                    &input.body,
+                    &ctx,
+                );
+                for a in &alerts {
+                    let _ = deps.store.record_passive_alert(a);
+                }
+                alerts
+            }
+        };
+        update_and_emit(registry, ui, id, |e| {
+            e.summary.items_done = index + 1;
+            for a in &alerts {
+                *e.summary
+                    .issue_counts
+                    .entry(a.severity.clone())
+                    .or_default() += 1;
+                e.log(
+                    "issue",
+                    format!("{} at {}{} ({})", a.title, a.host, a.path, a.rule_id),
+                );
+            }
+            if alerts.is_empty() {
+                e.log(
+                    "info",
+                    format!("No passive alerts at {}{}", input.host, input.path),
+                );
+            }
+        });
+    }
+    if inputs.is_empty() {
+        update_and_emit(registry, ui, id, |e| {
+            e.summary.error = Some("The exchange is no longer in History.".to_string());
+            e.log("error", "The exchange is no longer in History.");
+        });
+    }
+}
+
+pub(crate) async fn run_task_in_registry(
+    registry: Arc<ScanRegistry>,
+    ui: Option<Proxy<App>>,
+    deps: ScanDeps,
+    id: u64,
+    spec: ScanTaskSpec,
+    spec_requests: Vec<AuditRequest>,
+    control: Arc<AttackControl>,
+) {
+    // Always enforce operator scope policy and workspace egress pacer.
+    let policy = deps.scope.lock().await.for_operator();
+    let pacer = deps.pacer.lock().await.clone();
+
+    if spec.kind == ScanKind::Passive {
+        run_passive_scan(&registry, &ui, &deps, id, &spec);
+    }
+    let mut requests: Vec<AuditRequest> = if spec.kind == ScanKind::Passive {
+        Vec::new()
+    } else {
+        spec.traffic_ids
+            .iter()
+            .filter_map(|tid| request_from_traffic(&deps.store, &deps.blobs, *tid))
+            .collect()
+    };
+    requests.extend(spec.requests.iter().cloned());
+    requests.extend(spec_requests);
+    if spec.kind.is_request_based() && !spec.seeds.is_empty() {
+        requests.extend(seed_requests(&spec.seeds));
+    }
+
+    // Set once a phase failed: a later one sends nothing.
+    let mut failed = false;
+    if matches!(spec.kind, ScanKind::Crawl | ScanKind::CrawlAndAudit) {
+        update_and_emit(&registry, &ui, id, |e| {
+            e.summary.state = ScanState::Crawling;
+            e.log(
+                "info",
+                format!(
+                    "Crawling {}",
+                    ui::count_label(spec.seeds.len(), "seed URL", "seed URLs")
+                ),
+            );
+        });
+        let config = CrawlConfig {
+            max_depth: spec.crawl.max_depth,
+            max_pages: spec.crawl.max_pages,
+            request_timeout_ms: spec.crawl.request_timeout_ms,
+            respect_robots_txt: spec.crawl.respect_robots_txt,
+            ..CrawlConfig::default()
+        };
+        let options = CrawlOptions::default()
+            .with_pacer(Arc::new(pacer.clone()))
+            .with_control(Arc::clone(&control));
+        let crawled = match proxy::Upstream::load(&deps.store) {
+            Ok(upstream) => crawl_targets(&spec.seeds, &policy, &upstream, &config, &options)
+                .await
+                .map_err(|e| e.to_string()),
+            Err(e) => Err(e),
+        };
+        match crawled {
+            Ok(report) => {
+                if spec.kind == ScanKind::CrawlAndAudit {
+                    requests.extend(requests_from_crawl(
+                        &report,
+                        &spec.seeds,
+                        spec.audit.strategy == AuditStrategy::Thorough,
+                    ));
+                }
+                update_and_emit(&registry, &ui, id, |e| {
+                    e.summary.pages_crawled = report.pages_crawled;
+                    e.log(
+                        "info",
+                        format!(
+                            "Crawl finished: {} pages, {} URLs, {} forms, {} out of scope skipped{}",
+                            report.pages_crawled,
+                            report.discovered_urls.len(),
+                            report.forms_discovered.len(),
+                            report.skipped_out_of_scope,
+                            if report.truncated {
+                                " (limit reached)"
+                            } else {
+                                ""
+                            }
+                        ),
+                    );
+                    e.crawl = Some(report);
+                });
+            }
+            Err(err) => {
+                update_and_emit(&registry, &ui, id, |e| {
+                    e.summary.error = Some(err.clone());
+                    e.log("error", format!("Crawl failed: {err}"));
+                });
+                failed = true;
+            }
+        }
+    }
+
+    if matches!(
+        spec.kind,
+        ScanKind::BrowserCrawl | ScanKind::BrowserCrawlAndAudit
+    ) {
+        update_and_emit(&registry, &ui, id, |e| {
+            e.summary.state = ScanState::Crawling;
+            e.log(
+                "info",
+                format!(
+                    "Browser crawl of {}",
+                    ui::count_label(spec.seeds.len(), "seed URL", "seed URLs")
+                ),
+            );
+        });
+        let ctx = AttackContext {
+            policy: &policy,
+            pacer: &pacer,
+            store: &deps.store,
+            blobs: Some(&deps.blobs),
+            bus: Some(&deps.bus),
+            sessions: Some(&deps.sessions),
+        };
+        match run_browser_crawl_task(&registry, &ui, &deps, id, &spec, ctx, &control).await {
+            Ok(report) => {
+                if spec.kind == ScanKind::BrowserCrawlAndAudit {
+                    requests.extend(requests_from_browser_crawl(&report, &spec.seeds));
+                }
+                update_and_emit(&registry, &ui, id, |e| {
+                    e.log(
+                        "info",
+                        format!(
+                            "Browser crawl finished: {} pages, {} XHR/fetch calls, {} forms, {} DOM sink hits, {} out of scope skipped{}",
+                            report.pages.len(),
+                            report.script_requests.len(),
+                            report.forms.len(),
+                            report.dom_hits.len(),
+                            report.skipped_out_of_scope,
+                            if report.truncated {
+                                " (limit reached)"
+                            } else {
+                                ""
+                            }
+                        ),
+                    );
+                    e.browser = Some(report);
+                });
+            }
+            Err(err) => {
+                update_and_emit(&registry, &ui, id, |e| {
+                    e.summary.error = Some(err.clone());
+                    e.log("error", format!("Browser crawl failed: {err}"));
+                });
+                failed = true;
+            }
+        }
+    }
+
+    if spec.kind == ScanKind::Discovery {
+        let ctx = AttackContext {
+            policy: &policy,
+            pacer: &pacer,
+            store: &deps.store,
+            blobs: Some(&deps.blobs),
+            bus: Some(&deps.bus),
+            sessions: Some(&deps.sessions),
+        };
+        let mut sent_before = 0usize;
+        for base in &spec.seeds {
+            if control.is_stopped() {
+                break;
+            }
+            let cfg = DiscoveryConfig {
+                base_url: base.clone(),
+                wordlist: spec.discovery.wordlist.clone(),
+                extensions: spec.discovery.extensions.clone(),
+                max_depth: spec.discovery.max_depth,
+                max_requests: spec.discovery.max_requests,
+                concurrency: spec.discovery.concurrency,
+            };
+            let report = run_content_discovery(&cfg, ctx, &control, |event| match event {
+                DiscoveryEvent::Directory { url, candidates } => {
+                    update_and_emit(&registry, &ui, id, |e| {
+                        e.summary.current_url = Some(url.clone());
+                        e.log("info", format!("Searching {url} ({candidates} names)"));
+                    })
+                }
+                DiscoveryEvent::Found { item } => update_and_emit(&registry, &ui, id, |e| {
+                    e.summary.paths_found += 1;
+                    e.log(
+                        "issue",
+                        format!(
+                            "{} {}{}",
+                            item.status,
+                            item.url,
+                            if item.is_directory {
+                                " (directory)"
+                            } else {
+                                ""
+                            }
+                        ),
+                    );
+                    e.discovered.push(item);
+                }),
+                DiscoveryEvent::Progress { requests_sent } => {
+                    update_and_emit(&registry, &ui, id, |e| {
+                        e.summary.requests_sent = sent_before + requests_sent;
+                    })
+                }
+            })
+            .await;
+            sent_before += report.requests_sent;
+            update_and_emit(&registry, &ui, id, |e| {
+                e.summary.items_done += 1;
+                e.summary.requests_sent = sent_before;
+                if let Some(warning) = &report.warning {
+                    e.log("warn", format!("{base}: {warning}"));
+                }
+                if let Some(err) = &report.error {
+                    e.log("error", format!("{base}: {err}"));
+                    e.summary.error = Some(err.clone());
+                }
+            });
+            if report.history_failed {
+                break;
+            }
+        }
+    }
+
+    let mut api_sent = 0usize;
+    let mut signed_out = false;
+    // What the API phase left out, which the audit phase's report must not replace.
+    let mut api_untested = Untested::default();
+    if spec.kind == ScanKind::Api {
+        update_and_emit(&registry, &ui, id, |e| {
+            e.summary.items_total = requests.len();
+            e.log("info", format!("Sending {} API request(s)", requests.len()));
+        });
+        let ctx = AttackContext {
+            policy: &policy,
+            pacer: &pacer,
+            store: &deps.store,
+            blobs: Some(&deps.blobs),
+            bus: Some(&deps.bus),
+            sessions: Some(&deps.sessions),
+        };
+        let options = ApiScanOptions {
+            probe_cors: spec.api.probe_cors,
+            probe_graphql: spec.api.probe_graphql,
+        };
+        let report = run_api_scan(&requests, options, ctx, &control, |event| match event {
+            ApiScanEvent::Item { index, total, url } => update_and_emit(&registry, &ui, id, |e| {
+                e.summary.items_done = index;
+                e.summary.current_url = Some(url.clone());
+                e.log("debug", format!("[{}/{total}] {url}", index + 1));
+            }),
+            ApiScanEvent::Progress { requests_sent } => update_and_emit(&registry, &ui, id, |e| {
+                e.summary.requests_sent = requests_sent;
+            }),
+            ApiScanEvent::Finding { finding } => {
+                record_endpoint_finding(&registry, &ui, id, *finding);
+            }
+        })
+        .await;
+        api_sent = report.requests_sent;
+        failed = report.error.is_some();
+        // Another phase would try the login again, and each try counts against the account.
+        signed_out = report.signed_out;
+        api_untested = report.untested.clone();
+        update_and_emit(&registry, &ui, id, |e| {
+            e.summary.items_done = report.items_done;
+            e.summary.requests_sent = report.requests_sent;
+            if let Some(warning) = &report.warning {
+                e.log("warn", warning.clone());
+            }
+            if let Some(err) = &report.error {
+                e.summary.error = Some(err.clone());
+                e.log("error", err.clone());
+            }
+            if report.not_sent > 0 {
+                e.log(
+                    "warn",
+                    format!(
+                        "{} request(s) not sent: outside scope or failed",
+                        report.not_sent
+                    ),
+                );
+            }
+            if (signed_out || !spec.kind.uses_audit(spec.api.active_audit))
+                && report.untested.total() > 0
+            {
+                e.end(ScanEnding::Completed, report.untested);
+            }
+        });
+    }
+
+    if spec.kind == ScanKind::Desync {
+        let targets: Vec<ReplayRequest> = requests
+            .iter()
+            .map(|r| ReplayRequest {
+                method: r.method.clone(),
+                url: r.url.clone(),
+                headers: r.headers.clone(),
+                body: r.body.clone().into_bytes(),
+            })
+            .collect();
+        update_and_emit(&registry, &ui, id, |e| {
+            e.summary.items_total = targets.len();
+            e.log(
+                "info",
+                format!(
+                    "Probing {} endpoint(s) for HTTP request smuggling",
+                    targets.len()
+                ),
+            );
+        });
+        let ctx = AttackContext {
+            policy: &policy,
+            pacer: &pacer,
+            store: &deps.store,
+            blobs: Some(&deps.blobs),
+            bus: Some(&deps.bus),
+            sessions: Some(&deps.sessions),
+        };
+        let report = run_desync_scan(&targets, spec.desync, ctx, &control, |event| match event {
+            DesyncEvent::Item { index, total, url } => update_and_emit(&registry, &ui, id, |e| {
+                e.summary.items_done = index;
+                e.summary.items_total = total;
+                e.summary.current_url = Some(url.clone());
+                e.log("debug", format!("[{}/{total}] {url}", index + 1));
+            }),
+            DesyncEvent::Skipped { url, reason } => update_and_emit(&registry, &ui, id, |e| {
+                e.log("warn", format!("{url}: {reason}"));
+            }),
+            DesyncEvent::Progress { requests_sent } => update_and_emit(&registry, &ui, id, |e| {
+                e.summary.requests_sent = requests_sent;
+            }),
+            DesyncEvent::Finding { finding } => {
+                record_endpoint_finding(&registry, &ui, id, *finding);
+            }
+        })
+        .await;
+        update_and_emit(&registry, &ui, id, |e| {
+            e.summary.items_done = report.items_done;
+            e.summary.requests_sent = report.requests_sent;
+            if let Some(err) = &report.error {
+                e.summary.error = Some(err.clone());
+                e.log("error", err.clone());
+            }
+        });
+    }
+
+    if spec.kind == ScanKind::ParamDiscovery {
+        update_and_emit(&registry, &ui, id, |e| {
+            e.summary.items_total = requests.len();
+            e.log(
+                "info",
+                format!("Mining hidden parameters on {} request(s)", requests.len()),
+            );
+        });
+        let ctx = AttackContext {
+            policy: &policy,
+            pacer: &pacer,
+            store: &deps.store,
+            blobs: Some(&deps.blobs),
+            bus: Some(&deps.bus),
+            sessions: Some(&deps.sessions),
+        };
+        let report = run_param_miner(
+            &requests,
+            &spec.params,
+            ctx,
+            &control,
+            |event| match event {
+                ParamMinerEvent::Item { index, total, url } => {
+                    update_and_emit(&registry, &ui, id, |e| {
+                        e.summary.items_done = index;
+                        e.summary.items_total = total;
+                        e.summary.current_url = Some(url.clone());
+                        e.log("debug", format!("[{}/{total}] {url}", index + 1));
+                    })
+                }
+                ParamMinerEvent::Found { param } => update_and_emit(&registry, &ui, id, |e| {
+                    e.log(
+                        "issue",
+                        format!(
+                            "{:?} parameter `{}` on {} {} ({})",
+                            param.location, param.name, param.method, param.url, param.reason
+                        ),
+                    );
+                    e.summary.paths_found += 1;
+                    e.params.push(param);
+                }),
+                ParamMinerEvent::Progress { requests_sent } => {
+                    update_and_emit(&registry, &ui, id, |e| {
+                        e.summary.requests_sent = requests_sent;
+                    })
+                }
+            },
+        )
+        .await;
+        update_and_emit(&registry, &ui, id, |e| {
+            e.summary.items_done = report.items_done;
+            e.summary.requests_sent = report.requests_sent;
+            if let Some(warning) = &report.warning {
+                e.log("warn", warning.clone());
+            }
+            e.end(report.ending, report.untested);
+        });
+    }
+
+    if spec.kind.uses_audit(spec.api.active_audit) && failed {
+        let mut untested = Untested::default();
+        for request in &requests {
+            untested.add_request(request, UntestedReason::Stopped);
+        }
+        untested.merge(api_untested);
+        update_and_emit(&registry, &ui, id, |e| {
+            e.summary.untested = untested.total();
+            e.untested = untested;
+        });
+    } else if spec.kind.uses_audit(spec.api.active_audit) && !signed_out {
+        // A stopped task still goes through the audit: it sends nothing and lists what was left.
+        let mut audit = spec.audit.clone();
+        audit.custom_checks = enabled_active_checks(&deps.store);
+        if spec.use_oast {
+            audit.oast_callback_base =
+                collaborator_callback_base(&deps.store, &deps.active_oast).await;
+            audit.oast_dns_zone = collaborator_dns_zone(&deps.active_oast_dns).await;
+        }
+        update_and_emit(&registry, &ui, id, |e| {
+            e.summary.state = ScanState::Auditing;
+            e.summary.items_total = requests.len();
+            if control.is_stopped() {
+                return;
+            }
+            e.log(
+                "info",
+                format!(
+                    "Auditing {} request(s), strategy {:?} ({} custom template(s))",
+                    requests.len(),
+                    audit.strategy,
+                    audit.custom_checks.len()
+                ),
+            );
+            if spec.use_oast && audit.oast_callback_base.is_none() && audit.oast_dns_zone.is_none()
+            {
+                e.log(
+                    "warn",
+                    "Out-of-band probes skipped: neither the HTTP nor DNS Collaborator catcher is running",
+                );
+            }
+        });
+        let ctx = AttackContext {
+            policy: &policy,
+            pacer: &pacer,
+            store: &deps.store,
+            blobs: Some(&deps.blobs),
+            bus: Some(&deps.bus),
+            sessions: Some(&deps.sessions),
+        };
+        let report = run_active_audit(&requests, &audit, ctx, &control, |event| match event {
+            AuditEvent::Item {
+                index,
+                total,
+                url,
+                insertion_points,
+            } => update_and_emit(&registry, &ui, id, |e| {
+                e.summary.items_done = index;
+                e.summary.current_url = Some(url.clone());
+                e.log(
+                    "debug",
+                    format!(
+                        "[{}/{total}] {url}: {insertion_points} insertion point(s)",
+                        index + 1
+                    ),
+                );
+            }),
+            AuditEvent::EvidenceNotStored { finding_id, reason } => {
+                update_and_emit(&registry, &ui, id, |e| {
+                    e.log(
+                        "warn",
+                        format!("{finding_id}: its requests are not attached: {reason}"),
+                    );
+                });
+            }
+            AuditEvent::Progress { requests_sent } => update_and_emit(&registry, &ui, id, |e| {
+                e.summary.requests_sent = api_sent + requests_sent;
+            }),
+            AuditEvent::Issue { issue } => update_and_emit(&registry, &ui, id, |e| {
+                *e.summary
+                    .issue_counts
+                    .entry(issue.severity.clone())
+                    .or_default() += 1;
+                e.log(
+                    "issue",
+                    format!(
+                        "{} in `{}` at {}",
+                        issue.title, issue.insertion_point.name, issue.url
+                    ),
+                );
+                e.issues.push(*issue);
+            }),
+        })
+        .await;
+        let mut report = report;
+        report.untested.merge(api_untested);
+        update_and_emit(&registry, &ui, id, |e| {
+            e.summary.items_done = report.items_done;
+            e.summary.requests_sent = api_sent + report.requests_sent;
+            if let Some(warning) = &report.warning {
+                e.log("warn", warning.clone());
+            }
+            e.end(report.ending, report.untested);
+        });
+    }
+
+    update_and_emit(&registry, &ui, id, |e| {
+        e.running = false;
+        e.summary.current_url = None;
+        e.summary.finished_at_ms = Some(now_ms());
+        e.summary.state = e.final_state();
+        let final_state = e.summary.state;
+        e.log(
+            "info",
+            format!("Task {}", final_state.label().to_ascii_lowercase()),
+        );
+    });
+}
+
+impl Host {
+    /// Stops every running task: the workspace is closing.
+    pub fn stop_scan_tasks(&self) {
+        self.scan_tasks.control(None, ScanControlAction::Stop);
+    }
+
+    pub fn has_scan_task(&self, task_id: u64) -> bool {
+        self.scan_tasks.contains(task_id)
+    }
+
+    pub fn list_scan_tasks(&self) -> Vec<ScanTaskSummary> {
+        self.scan_tasks.list()
+    }
+
+    pub fn get_scan_task(&self, task_id: u64) -> Option<ScanTaskDetail> {
+        self.scan_tasks.get(task_id)
+    }
+
+    pub fn start_scan_task(
+        &self,
+        spec: ScanTaskSpec,
+        ui: Option<Proxy<App>>,
+    ) -> Result<u64, String> {
+        validate_spec(&spec)?;
+        let has_manual =
+            !spec.traffic_ids.is_empty() || !spec.requests.is_empty() || !spec.seeds.is_empty();
+        let (spec_requests, skipped) = if spec.kind == ScanKind::Api {
+            api_spec_requests(&spec.api)?
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        if spec.kind == ScanKind::Api && !has_manual && spec_requests.is_empty() {
+            return Err(if skipped.is_empty() {
+                crate::i18n::text("scans.error.no_endpoints")
+            } else {
+                crate::i18n::format("scans.error.all_unsafe", &[("count", &skipped.len())])
+            });
+        }
+
+        let (id, summary, control) = self.scan_tasks.insert_task(spec.clone())?;
+        if !skipped.is_empty() {
+            update_and_emit(&self.scan_tasks, &ui, id, |e| {
+                e.log(
+                    "info",
+                    format!(
+                        "{} state-changing endpoint(s) skipped (unsafe methods off): {}",
+                        skipped.len(),
+                        skipped.join(", ")
+                    ),
+                );
+            });
+        }
+        emit_ui(&ui, ScanUiEvent::Updated { task: summary });
+
+        let deps = ScanDeps::from_host(self);
+        let registry = Arc::clone(&self.scan_tasks);
+        self.runtime.spawn(run_task_in_registry(
+            registry,
+            ui,
+            deps,
+            id,
+            spec,
+            spec_requests,
+            control,
+        ));
+        Ok(id)
+    }
+
+    pub fn control_scan_task(
+        &self,
+        task_id: Option<u64>,
+        action: ScanControlAction,
+        ui: Option<Proxy<App>>,
+    ) {
+        for task in self.scan_tasks.control(task_id, action) {
+            emit_ui(&ui, ScanUiEvent::Updated { task });
+        }
+    }
+
+    pub fn rename_scan_task(&self, task_id: u64, name: String, ui: Option<Proxy<App>>) {
+        if let Some(task) = self.scan_tasks.rename(task_id, &name) {
+            emit_ui(&ui, ScanUiEvent::Updated { task });
+        }
+    }
+
+    pub fn delete_scan_task(&self, task_id: u64, ui: Option<Proxy<App>>) {
+        if self.scan_tasks.delete(task_id) {
+            emit_ui(&ui, ScanUiEvent::Removed { task_id });
+        }
+    }
+
+    pub fn rerun_scan_task(&self, task_id: u64, ui: Option<Proxy<App>>) -> Result<u64, String> {
+        let spec = self
+            .scan_tasks
+            .spec_of(task_id)
+            .ok_or_else(|| crate::i18n::text("scans.error.not_found"))?;
+        self.start_scan_task(spec, ui)
+    }
+
+    /// Suggested seed URLs derived from the workspace's active `ScopePolicy`.
+    pub fn scope_seed_urls(&self) -> impl Future<Output = Vec<String>> + Send + 'static {
+        let scope = Arc::clone(&self.scope);
+        async move {
+            let guard = scope.lock().await;
+            scope_to_seed_urls(guard.allow_hosts(), guard.allow_loopback_lab())
+        }
+    }
+
+    /// Fetch up to `limit` most recent in-scope traffic IDs for quick seeding of request scans.
+    pub fn recent_in_scope_traffic_ids(
+        &self,
+        limit: usize,
+    ) -> impl Future<Output = Result<Vec<i64>, String>> + Send + 'static {
+        let fut = self.query_traffic(
+            TrafficQueryFilter::default(),
+            true,
+            TrafficSort::default(),
+            TrafficPage { offset: 0, limit },
+        );
+        async move {
+            let result = fut.await?;
+            Ok(result.rows.into_iter().map(|r| r.record.id).collect())
+        }
+    }
+
+    /// Snapshot of currently running Collaborator HTTP callback URL and DNS zone.
+    pub fn oast_status_summary(
+        &self,
+    ) -> impl Future<Output = (Option<String>, Option<String>)> + Send + 'static {
+        let store = self.store.clone();
+        let active_oast = Arc::clone(&self.active_oast);
+        let active_oast_dns = Arc::clone(&self.active_oast_dns);
+        async move {
+            let http = collaborator_callback_base(&store, &active_oast).await;
+            let dns = collaborator_dns_zone(&active_oast_dns).await;
+            (http, dns)
+        }
+    }
+}

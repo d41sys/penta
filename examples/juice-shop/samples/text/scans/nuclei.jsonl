@@ -1,0 +1,2 @@
+{"template-id": "exposed-metrics", "info": {"name": "Exposed Prometheus metrics", "severity": "medium", "classification": {"cwe-id": ["cwe-200"]}}, "matched-at": "http://127.0.0.1:3000/metrics", "host": "127.0.0.1:3000"}
+{"template-id": "directory-listing", "info": {"name": "Directory listing", "severity": "low", "classification": {"cwe-id": ["cwe-548"]}}, "matched-at": "http://127.0.0.1:3000/ftp", "host": "127.0.0.1:3000"}
