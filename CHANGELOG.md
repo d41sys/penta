@@ -49,6 +49,13 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 
 ### Fixed
 
+- An agent's question shows what the call does before you answer: the input is open and the line says the HTTP method. An outside agent's card offers one plain Deny or Reject first and Allow once last.
+- In a low window the buttons of a tall dialog stay in view, a request and its response sit side by side instead of squeezing each other, and notes and questions that open below the fold are scrolled to.
+- Stash and Apply sit at the foot of their panels, next to Cancel.
+- A redirect's status is no longer the colour of a warning, the chosen row stands out among highlighted rows, and the same notice does not pile up.
+- Restoring the bundled rules with none saved no longer warns that rules will be deleted, a list of one asset is counted as one, and "Fill in …" names a field as its label does.
+- Refresh says "Refreshed." when it is done, even when nothing changed, and says nothing of the kind when a read failed.
+- A plugin's source no longer runs out of the install dialog.
 - In Settings, Down moves from the search field to the first section listed under it.
 - The fields of Findings › Coverage and Export, Attack graph › Import, Protect › Incidents, and Policy › Checks and Evidence end where their box does in a wide window. The lists of Coverage and of saved Static RE reports have one header instead of two, with their count under the rows.
 - Stop all names the terminal command it ended, and waits for it, also while the disk is busy.
