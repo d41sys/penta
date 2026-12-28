@@ -144,6 +144,13 @@ pub fn check_evidence(
 
     let root = repo_root.map(WorkspaceRoot::open);
     for r in &claim.code_refs {
+        if repo_root.is_some_and(|root| domain::holds_penta_secrets(root, Path::new(&r.path))) {
+            errors.push(EvidenceError::CodeFile {
+                path: r.path.clone(),
+                reason: "it holds secrets that Penta keeps".to_string(),
+            });
+            continue;
+        }
         check_code_ref(root.as_ref(), r, &mut errors);
     }
 
@@ -349,6 +356,24 @@ mod tests {
             check_evidence(&store, None, None, &many),
             Err(e) if matches!(e[0], EvidenceError::TooMany { .. })
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_code_ref_does_not_confirm_a_guess_at_a_secret_penta_keeps() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let line = "{\"password\":\"hunter2-is-a-secret\"}";
+        std::fs::write(dir.path().join(".penta-vault-logins.json"), line)?;
+        let store = WorkspaceStore::open_in_memory()?;
+        let told = |guess| {
+            let claim = claim_with_code(".penta-vault-logins.json", 1, 1, guess);
+            check_evidence(&store, None, Some(dir.path()), &claim)
+        };
+
+        let right = told(line);
+
+        assert!(right.is_err());
+        assert_eq!(right, told("{\"password\":\"another-guess-at-it\"}"));
         Ok(())
     }
 
