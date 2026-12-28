@@ -346,7 +346,9 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
                     cx.text("bench.inspect.refresh_plugins"),
                     Builtin::Refresh,
                 )
-                .on_press(|s: &mut App, _| s.bench.inspect.plugins = load_genai_plugins_summary())
+                .on_press(|s: &mut App, _| {
+                    s.refreshing(|s| s.bench.inspect.plugins = load_genai_plugins_summary());
+                })
                 .build(cx)
                 .tooltip(cx.text("bench.inspect.refresh_plugins")),
             );

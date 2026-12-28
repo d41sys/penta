@@ -381,8 +381,10 @@ pub fn header_actions(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
         Builtin::Refresh,
         false,
         |app: &mut App, _| {
-            refresh_tasks(app);
-            wizard::refresh_oast_status(app);
+            app.refreshing(|app| {
+                refresh_tasks(app);
+                wizard::refresh_oast_status(app);
+            });
         },
     )
     .more(

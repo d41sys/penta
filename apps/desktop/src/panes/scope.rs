@@ -812,7 +812,7 @@ pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
     vec![
         ui::chrome_button("scope-reload", cx.text("scope.reload"), Builtin::Refresh)
             .disabled(app.target_scope.loading || app.target_scope.dirty())
-            .on_press(|app: &mut App, _| revert(app))
+            .on_press(|app: &mut App, _| app.refreshing(revert))
             .build(cx)
             .tooltip(if app.target_scope.dirty() {
                 cx.text("scope.edits_first")

@@ -620,9 +620,7 @@ fn permission_view(cx: &Cx, perm: &PendingPermissionView) -> El<App> {
             "agent-acp-perm-cancel",
             cx.text("agent.gate.deny"),
             Kind::Danger,
-            move |b| {
-                b.on_press(move |app: &mut App, _| respond_permission(app, key.clone(), None))
-            },
+            move |b| b.on_press(move |app: &mut App, _| respond_permission(app, key.clone(), None)),
         );
     }
     let option = |group: ui::ButtonRow<App>, idx: usize, kind: Kind| {

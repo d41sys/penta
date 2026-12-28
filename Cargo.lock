@@ -4553,6 +4553,7 @@ dependencies = [
  "re",
  "regex",
  "remote",
+ "rusqlite",
  "rustc-demangle",
  "rustls",
  "serde",

@@ -362,7 +362,7 @@ pub fn header_tools(app: &App) -> ui::HeaderTools<App> {
             &app.text("extensions.reload"),
             Builtin::Refresh,
             false,
-            |app: &mut App, _| refresh_workspace_data(app),
+            |app: &mut App, _| app.refreshing(refresh_workspace_data),
         )
     };
     let count = |shown: usize, total: usize| {

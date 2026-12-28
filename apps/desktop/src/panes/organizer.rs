@@ -846,7 +846,10 @@ fn reload_collections(app: &mut App) {
                 }
                 app.organizer.collections = cols;
             }
-            Err(e) => app.organizer.list_error = Some(ListError::Collections(e)),
+            Err(e) => {
+                app.organizer.list_error = Some(ListError::Collections(e));
+                app.read_failed();
+            }
         }
     });
 }
@@ -876,7 +879,10 @@ fn reload_items(app: &mut App) {
                     }
                 }
             }
-            Err(e) => app.organizer.list_error = Some(ListError::Items(e)),
+            Err(e) => {
+                app.organizer.list_error = Some(ListError::Items(e));
+                app.read_failed();
+            }
         }
     });
 }
@@ -896,6 +902,7 @@ fn load_detail(app: &mut App, id: i64) {
             Err(e) => {
                 app.organizer.detail = None;
                 app.organizer.detail_error = Some((id, e));
+                app.read_failed();
             }
         }
     });
@@ -1587,7 +1594,7 @@ pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
             cx.text("organizer.reload"),
             Builtin::Refresh,
             false,
-            |s, _| reload_all(s),
+            |s, _| s.refreshing(reload_all),
         )
         .more(
             MenuOption::new(cx.text("organizer.manual_more"))

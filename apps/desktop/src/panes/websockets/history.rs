@@ -99,10 +99,9 @@ pub fn refresh_connections(app: &mut App) {
         return;
     }
     s.reading_conns = true;
-    app.spawn(host.ws_unowned_count(), |app, _, res| {
-        if let Ok(n) = res {
-            app.websockets.history.unowned = n;
-        }
+    app.spawn(host.ws_unowned_count(), |app, _, res| match res {
+        Ok(n) => app.websockets.history.unowned = n,
+        Err(_) => app.read_failed(),
     });
     app.spawn(host.ws_connections(), |app, _, res| {
         app.websockets.history.reading_conns = false;
@@ -126,7 +125,10 @@ pub fn refresh_connections(app: &mut App) {
                     app.websockets.history.findings.clear();
                 }
             }
-            Err(e) => app.websockets.history.conns_error = Some(e),
+            Err(e) => {
+                app.websockets.history.conns_error = Some(e);
+                app.read_failed();
+            }
         }
         if std::mem::take(&mut app.websockets.history.again_conns) {
             refresh_connections(app);
@@ -184,7 +186,10 @@ pub fn refresh_frames(app: &mut App) {
                     app.websockets.history.frames = frames;
                     app.websockets.history.notes = notes;
                 }
-                Err(e) => app.websockets.history.frames_error = Some(e),
+                Err(e) => {
+                    app.websockets.history.frames_error = Some(e);
+                    app.read_failed();
+                }
             }
         }
         if std::mem::take(&mut app.websockets.history.again_frames) {
@@ -199,8 +204,9 @@ pub fn refresh_security(app: &mut App, conn_id: i64) {
         if app.websockets.history.selected_connection != Some(conn_id) {
             return;
         }
-        if let Ok(findings) = res {
-            app.websockets.history.findings = findings;
+        match res {
+            Ok(findings) => app.websockets.history.findings = findings,
+            Err(_) => app.read_failed(),
         }
     });
 }

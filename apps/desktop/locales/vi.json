@@ -2307,6 +2307,7 @@
   "shell.file_manager.explorer": "Mở trong Explorer",
   "shell.file_manager.files": "Mở trong Files",
   "shell.file_manager.folder": "Mở thư mục",
+  "shell.main.refreshed": "Đã làm mới.",
   "pane.history": "HTTP History",
   "pane.intercept": "Intercept",
   "pane.repeater": "Repeater",

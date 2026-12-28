@@ -377,6 +377,7 @@ pub fn load(app: &mut App) {
         Err(e) => {
             let s = &mut app.match_replace.http;
             s.problems = vec![RewriteProblem::Read(e)];
+            app.read_failed();
         }
     });
     if !app.match_replace.http.vars_dirty {

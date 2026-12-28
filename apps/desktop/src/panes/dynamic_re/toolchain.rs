@@ -98,7 +98,7 @@ fn plugins_part(app: &App, cx: &Cx, width: f32) -> El<App> {
         cx.text("dynamic_re.toolchain.refresh"),
         Builtin::Refresh,
     )
-    .on_press(|s: &mut App, _| refresh(s))
+    .on_press(|s: &mut App, _| s.refreshing(refresh))
     .build(cx);
     let open = ui::icon_button(
         cx,

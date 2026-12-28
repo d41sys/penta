@@ -34,7 +34,10 @@ pub fn load(app: &mut App) {
         s.read = true;
         match result {
             Ok(events) => s.events = events,
-            Err(e) => app.toast(Tone::Danger, e),
+            Err(e) => {
+                app.toast(Tone::Danger, e);
+                app.read_failed();
+            }
         }
         if std::mem::take(&mut app.websockets.sse.again) {
             load(app);

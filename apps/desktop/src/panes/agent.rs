@@ -75,6 +75,7 @@ pub fn load_agent_settings(app: &mut App) {
             Err(err) => {
                 let err = app.format("agent.settings_error", &[("error", &err)]);
                 app.toast(Tone::Danger, err);
+                app.read_failed();
             }
         },
     );
@@ -135,7 +136,7 @@ pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
         .more(
             MenuOption::new(app.text("agent.head.reload"))
                 .icon(Builtin::Refresh)
-                .on_press(|app: &mut App, _| reload_all(app)),
+                .on_press(|app: &mut App, _| app.refreshing(reload_all)),
         )
 }
 

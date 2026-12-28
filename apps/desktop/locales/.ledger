@@ -7883,6 +7883,7 @@
   "shell.main.proxy_failed": "371ee690a1b2",
   "shell.main.proxy_listening": "7f1ce2ae8d60",
   "shell.main.proxy_stopped": "ffc067670a31",
+  "shell.main.refreshed": "34aea8de37d4",
   "shell.main.rest_not_resumed": "8d0ee8204c64",
   "shell.main.stop_unreachable": "64ec33ceff7d",
   "shell.main.switched": "c63a6fc0859d",

@@ -20,6 +20,7 @@ mod testing;
 #[cfg(all(test, unix))]
 mod walkthrough;
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -56,6 +57,8 @@ pub struct App {
     pub shell: shell::State,
     pub palette: CommandModel,
     pub toasts: ToastQueue,
+    /// The Refresh that was pressed last (see [`App::refreshing`]).
+    refresh: Cell<Refresh>,
     /// The report of an earlier crash, while its notice is up.
     pub crash_report: Option<PathBuf>,
     /// `Some("127.0.0.1:8788")` while the proxy runs.
@@ -158,6 +161,7 @@ impl App {
             shell,
             palette: CommandModel::new(),
             toasts: ToastQueue::default(),
+            refresh: Cell::default(),
             crash_report: None,
             proxy_addr: None,
             proxy_busy: false,
@@ -407,6 +411,17 @@ impl App {
             return;
         };
         let epoch = self.workspace_epoch;
+        // A read a pressed Refresh started counts as one of its reads, and so do those it
+        // starts when it lands.
+        let mut refresh = self.refresh.get();
+        let of = refresh.here.then_some(refresh.id);
+        if of.is_some() {
+            refresh.open += 1;
+            self.refresh.set(refresh);
+        }
+        let done = move |app: &mut App, act: &mut Act, out: T| {
+            app.read_ended(of, |app| done(app, act, out));
+        };
         if self.inline {
             let out = host.runtime().block_on(fut);
             ui.send(move |app: &mut App, act| {
@@ -425,6 +440,58 @@ impl App {
                 }
             });
         });
+    }
+
+    /// Refresh was pressed: `read` starts the pane's reads. When the last of them has ended
+    /// a toast says so, unless one of them failed ([`App::read_failed`]): the data is often the
+    /// same as before, and a button after which nothing changes looks broken. The panes also
+    /// read on their own, which says nothing.
+    pub fn refreshing(&mut self, read: impl FnOnce(&mut App)) {
+        // Without a workspace there is nothing to read.
+        if self.host.is_none() {
+            return read(self);
+        }
+        let id = self.refresh.get().id.wrapping_add(1);
+        self.refresh.set(Refresh {
+            id,
+            here: true,
+            ..Refresh::default()
+        });
+        read(self);
+        self.answer_refresh();
+    }
+
+    /// A read failed: a Refresh that waits on it is not answered. The pane says what failed.
+    pub fn read_failed(&mut self) {
+        let mut refresh = self.refresh.get();
+        if refresh.here {
+            refresh.failed = true;
+            self.refresh.set(refresh);
+        }
+    }
+
+    /// Runs what a read does on landing, as part of the Refresh `of` when it is still the last.
+    fn read_ended(&mut self, of: Option<u64>, done: impl FnOnce(&mut App)) {
+        let mut refresh = self.refresh.get();
+        if of != Some(refresh.id) {
+            return done(self);
+        }
+        refresh.here = true;
+        self.refresh.set(refresh);
+        done(self);
+        let mut refresh = self.refresh.get();
+        refresh.open -= 1;
+        self.refresh.set(refresh);
+        self.answer_refresh();
+    }
+
+    fn answer_refresh(&mut self) {
+        let mut refresh = self.refresh.get();
+        refresh.here = false;
+        self.refresh.set(refresh);
+        if refresh.open == 0 && !refresh.failed {
+            self.toast(Tone::Neutral, self.text("shell.main.refreshed"));
+        }
     }
 
     /// Go to `pane` where it is open; else put it in its group's island, or in a new tab.
@@ -857,6 +924,17 @@ const TOAST_W: f32 = 360.0;
 /// screen runs no view, so this is the lateness of a toast that goes, not a redraw rate.
 const TOAST_TICK: f32 = 0.5;
 
+/// The pressed Refresh and what is left of it.
+#[derive(Clone, Copy, Debug, Default)]
+struct Refresh {
+    id: u64,
+    /// Its reads that have not ended.
+    open: u32,
+    failed: bool,
+    /// What runs now is part of it, so a read started now is one of its reads.
+    here: bool,
+}
+
 /// One notice in the corner.
 #[derive(Clone, Debug, PartialEq)]
 struct ToastItem {
@@ -1251,9 +1329,83 @@ fn main() -> Result<(), String> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
-    use super::{TOAST_STAY, ToastQueue};
+    use std::time::{Duration, Instant};
+
+    use super::{App, TOAST_STAY, ToastQueue};
+    use crate::panes::Pane;
+    use weft::Runtime;
     use weft::kit::Tone;
+
+    fn until(rt: &mut Runtime<App>, what: &str, done: impl Fn(&App) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done(rt.state()) {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            rt.run_proxied();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A pressed Refresh is answered when its reads have ended, and never after one failed;
+    /// the next read, which nobody pressed for, says nothing.
+    #[test]
+    fn a_refresh_answers_only_when_every_read_of_it_worked() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder =
+            crate::backend::workspace_catalog::create_workspace_dir(&temp.path().join("w"), "W")
+                .unwrap();
+        let mut rt = Runtime::new(
+            App::new(&folder, true),
+            crate::view,
+            (1280.0, 800.0),
+            1.0,
+            false,
+        );
+        crate::setup(&mut rt, true);
+        let dir = rt.state().host.as_ref().unwrap().workspace_dir.clone();
+        let db = rusqlite::Connection::open(dir.join("workspace.sqlite")).unwrap();
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        let panes = [
+            (Pane::Organizer, "organizer-refresh", "organizer_items"),
+            (
+                Pane::Organizer,
+                "organizer-refresh",
+                "organizer_collections",
+            ),
+            (Pane::Sessions, "sessions-reload", "session_rules"),
+            (Pane::SiteMap, "sitemap-refresh", "traffic_exchanges"),
+        ];
+        for (pane, refresh, table) in panes {
+            let said = |a: &App| a.toasts.shown().iter().any(|t| t.text == "Refreshed.");
+            let ended = |a: &App| a.refresh.get().open == 0;
+            rt.update(|app, act| app.open_pane(act, pane));
+            rt.run_proxied();
+            let rename = |from: &str, to: &str| {
+                db.execute_batch(&format!(
+                    "PRAGMA legacy_alter_table=ON; ALTER TABLE {from} RENAME TO {to};"
+                ))
+                .unwrap();
+            };
+            rename(table, "gone");
+            assert!(rt.press_key(refresh), "{refresh}");
+            until(&mut rt, "the failure", ended);
+            assert!(rt.state().refresh.get().failed, "{table}");
+            rename("gone", table);
+            assert!(!said(rt.state()), "{table}");
+            if pane == Pane::Organizer {
+                // Opening the pane reads it again with nobody pressing.
+                rt.update(crate::panes::organizer::opened);
+                let quiet = Instant::now() + Duration::from_millis(300);
+                until(&mut rt, "the next read", |_| Instant::now() > quiet);
+                assert!(!said(rt.state()), "nobody pressed Refresh");
+            }
+            // A press that works is answered.
+            assert!(rt.press_key(refresh), "{refresh}");
+            until(&mut rt, "the answer", said);
+            rt.update(|app, _| app.toasts = ToastQueue::default());
+        }
+    }
 
     #[test]
     fn a_toast_closed_under_the_pointer_lets_later_toasts_expire() {
@@ -1277,7 +1429,11 @@ mod tests {
         assert_eq!(q.items.len(), 1, "its time starts over");
         q.push(Tone::Danger, "Scope saved.".into());
         q.push(Tone::Success, "Rule saved.".into());
-        assert_eq!(q.items.len(), 3, "another tone or other words are other news");
+        assert_eq!(
+            q.items.len(),
+            3,
+            "another tone or other words are other news"
+        );
     }
 
     #[test]

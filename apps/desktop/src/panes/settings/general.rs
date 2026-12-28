@@ -120,13 +120,16 @@ pub(super) fn load_browsers(app: &mut App) {
     let Some(host) = app.host.clone() else { return };
     app.spawn(host.testing_browsers(), |app, _, result| match result {
         Ok(view) => app.scope.browsers = Some(view),
-        Err(e) => app.toast(
-            Tone::Danger,
-            app.format(
-                "settings.general.browsers_could_not_be_listed",
-                &[("e", &e)],
-            ),
-        ),
+        Err(e) => {
+            app.toast(
+                Tone::Danger,
+                app.format(
+                    "settings.general.browsers_could_not_be_listed",
+                    &[("e", &e)],
+                ),
+            );
+            app.read_failed();
+        }
     });
 }
 
@@ -236,7 +239,7 @@ fn browser_group(app: &App, cx: &Cx, size: Size) -> Group<App> {
                 cx.text("settings.general.look_for_browsers_again"),
                 weft::Builtin::Refresh,
             )
-            .on_press(|s: &mut App, _| load_browsers(s))
+            .on_press(|s: &mut App, _| s.refreshing(load_browsers))
             .build(cx),
         );
     let name = chosen.as_ref().map_or("browser", |b| b.name.as_str());

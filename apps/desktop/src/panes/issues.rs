@@ -414,7 +414,10 @@ fn reload(app: &mut App) {
                 s.detail = None;
                 s.error = None;
             }
-            Err(e) => s.error = Some(e),
+            Err(e) => {
+                s.error = Some(e);
+                app.read_failed();
+            }
         }
         read_exchange(app);
         if std::mem::take(&mut app.issues.pending_reload) {
@@ -552,7 +555,7 @@ pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
         cx.text("ui.refresh"),
         Builtin::Refresh,
         s.loading || app.host.is_none(),
-        |app: &mut App, _| reload(app),
+        |app: &mut App, _| app.refreshing(reload),
     )
 }
 
@@ -826,7 +829,10 @@ fn read_exchange(app: &mut App) {
                 app.issues.detail_rev += 1;
                 app.issues.detail = Some(detail);
             }
-            Err(e) => app.issues.detail_error = Some(e),
+            Err(e) => {
+                app.issues.detail_error = Some(e);
+                app.read_failed();
+            }
         }
     });
 }
@@ -1344,7 +1350,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
                 cx,
                 "issues-error",
                 &cx.format("issues.read_failed", &[("error", e)]),
-                |app: &mut App, _| reload(app),
+                |app: &mut App, _| app.refreshing(reload),
             ),
             None => found(app, cx),
         },

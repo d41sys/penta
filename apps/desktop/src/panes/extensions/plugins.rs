@@ -431,7 +431,10 @@ pub(super) fn refresh(app: &mut App) {
                         remove_leftover_containers(app);
                     }
                 }
-                Err(e) => st.list = Load::Failed(e),
+                Err(e) => {
+                    st.list = Load::Failed(e);
+                    app.read_failed();
+                }
             }
         },
     );

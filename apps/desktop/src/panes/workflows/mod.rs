@@ -446,10 +446,11 @@ fn reload_registry(app: &mut App) {
                 })
                 .await
             },
-            |app, _, res| {
-                if let Ok((reg, source, availability)) = res {
+            |app, _, res| match res {
+                Ok((reg, source, availability)) => {
                     apply_loaded_registry(app, reg, source, availability);
                 }
+                Err(_) => app.read_failed(),
             },
         );
     } else {
@@ -700,7 +701,7 @@ pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
             cx.text("workflows.refresh_registry"),
             Builtin::Refresh,
             false,
-            |s: &mut App, _| reload_registry(s),
+            |s: &mut App, _| s.refreshing(reload_registry),
         ),
         WorkflowsTab::Bench => regression::header_tools(app, tools),
         WorkflowsTab::Cbom => cbom::header_tools(app, cx, tools),
@@ -758,6 +759,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

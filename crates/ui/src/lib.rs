@@ -132,8 +132,8 @@ mod wells;
 
 pub use checks::{checkbox, radio_group, switch};
 pub use controls::{
-    ButtonRow, IconBtn, Kind, button, button_row, chip_toggle, chrome_button, controls, field, icon_button,
-    input_look, key_hint, pill_close_button, segmented, select, tag, wrap_toggle,
+    ButtonRow, IconBtn, Kind, button, button_row, chip_toggle, chrome_button, controls, field,
+    icon_button, input_look, key_hint, pill_close_button, segmented, select, tag, wrap_toggle,
 };
 pub use dialog::dialog;
 pub use header::{HeaderTools, header_tools};
