@@ -60,17 +60,22 @@ _penta_url_path() {
 }
 
 # git for the prompt, which runs in folders the user merely visits: a repository's own config
-# must not get to run commands (fsmonitor, hooks), and git takes no optional locks.
+# must not get to run commands, so no fsmonitor, no hooks, and nothing is fetched for a partial
+# clone (no protocol is allowed either, for a git that does not know GIT_NO_LAZY_FETCH). No
+# optional locks. LC_ALL: in a UTF-8 locale a pattern misses a name that is not UTF-8.
 _penta_run_git() {
-  GIT_OPTIONAL_LOCKS=0 command git -c core.fsmonitor=false -c core.hooksPath=/dev/null "$@"
+  command env LC_ALL=C GIT_OPTIONAL_LOCKS=0 GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL= \
+    git -c core.fsmonitor=false -c core.hooksPath=/dev/null "$@"
 }
 
 # REPLY = the git object for the prompt data, or null outside a repository. Git runs only
-# inside a work tree; `dirty` is computed only for Penta's native prompt, and stays null in a
-# repository whose config names commands `git status` would run (fsmonitor, clean filters).
+# inside a work tree; `dirty` is computed only for Penta's native prompt, and stays null unless
+# git said that the repository's own config, the work tree's part included, names no command
+# `git status` would run (fsmonitor, clean filters, extensions of git-lfs). An interrupted git
+# said nothing.
 _penta_git() {
   builtin emulate -L zsh
-  local d=$PWD branch dirty=null
+  local d=$PWD branch dirty=null named code changes
   until [[ -e $d/.git ]]; do
     if [[ $d == / || -z $d ]]; then
       REPLY=null
@@ -83,14 +88,20 @@ _penta_git() {
     REPLY=null
     return
   }
-  if [[ $PENTA_NATIVE_PROMPT == 1 ]] &&
-    ! _penta_run_git config --local --includes --get-regexp \
-      '^(core\.fsmonitor|filter\..*\.(clean|process))$' >/dev/null 2>&1; then
-    if [[ -n $(_penta_run_git status --porcelain --ignore-submodules=dirty 2>/dev/null) ]]; then
-      dirty=true
-    else
-      dirty=false
-    fi
+  if [[ $PENTA_NATIVE_PROMPT == 1 ]]; then
+    named=$(_penta_run_git config --show-scope --name-only --includes --get-regexp \
+      '^(core\.fsmonitor|(filter|lfs\.extension)\..*\.(clean|process))$' 2>/dev/null)
+    code=$?
+    # Always 0 when git answered: the fsmonitor setting above is listed too, as `command`. What
+    # is left may be the user's own (git-lfs).
+    case $code$'\n'$named in
+      0*$'\n'local$'\t'* | 0*$'\n'worktree$'\t'*) ;;
+      0$'\n'*)
+        if changes=$(_penta_run_git status --porcelain --ignore-submodules=dirty 2>/dev/null); then
+          if [[ -n $changes ]]; then dirty=true; else dirty=false; fi
+        fi
+        ;;
+    esac
   fi
   _penta_json_str $branch
   REPLY="{\"branch\":$REPLY,\"dirty\":$dirty}"
