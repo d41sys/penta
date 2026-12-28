@@ -18,7 +18,7 @@ use http_body_util::{BodyExt, Either, Full};
 use hyper::body::{Body, Frame, Incoming};
 use hyper::{Response, StatusCode, Version};
 use policy::ScopePolicy;
-use policy::stop::{self, WorkKind};
+use policy::stop::Work;
 use serde_json::json;
 use tokio::sync::{mpsc, oneshot};
 
@@ -422,9 +422,10 @@ impl Exchange {
     }
 }
 
-/// Answer with the event stream `upstream` as it arrives.
+/// Answer with the event stream `upstream` as it arrives; `work` is the request's.
 pub(crate) fn stream(
     exchange: Exchange,
+    work: Work,
     upstream: Incoming,
     checkin: Checkin,
     redactor: Option<protect::ResponseRedactor>,
@@ -435,7 +436,7 @@ pub(crate) fn stream(
     tokio::spawn(async move {
         // Held while the stream is open: it counts against its connection's window.
         let _checkin = checkin;
-        relay(exchange, upstream, redactor, client).await;
+        relay(exchange, work, upstream, redactor, client).await;
     });
     answer(status, client_headers, Either::Right(body))
 }
@@ -451,9 +452,10 @@ pub(crate) struct Download {
     pub checkin: Checkin,
 }
 
-/// Answer with `download` as it arrives and record its start.
+/// Answer with `download` as it arrives and record its start; `work` is the request's.
 pub(crate) fn pass_on(
     exchange: Exchange,
+    work: Work,
     download: Download,
     status: StatusCode,
     client_headers: &HeaderList,
@@ -467,7 +469,7 @@ pub(crate) fn pass_on(
         return answer(status, client_headers, full(Bytes::new()));
     }
     let (client, body) = outlet();
-    tokio::spawn(copy(exchange, download, client));
+    tokio::spawn(copy(exchange, work, download, client));
     answer(status, client_headers, Either::Right(body))
 }
 
@@ -496,7 +498,7 @@ enum Ending {
     Stopped,
 }
 
-async fn copy(mut exchange: Exchange, download: Download, client: Outlet) {
+async fn copy(mut exchange: Exchange, work: Work, download: Download, client: Outlet) {
     let Download {
         prefix,
         mut upstream,
@@ -504,7 +506,6 @@ async fn copy(mut exchange: Exchange, download: Download, client: Outlet) {
         capture_limit,
         checkin,
     } = download;
-    let work = stop::begin(WorkKind::Request);
     let expected = exchange
         .response_headers
         .get("content-length")
@@ -646,6 +647,8 @@ async fn copy(mut exchange: Exchange, download: Download, client: Outlet) {
         duration_ms,
     );
 
+    // The target is done with it: how soon the client reads the rest is nothing to stop.
+    drop(work);
     for frame in last {
         if client.frames.send(frame).await.is_err() {
             return;
@@ -719,11 +722,11 @@ fn left_stream() -> String {
 
 async fn relay(
     exchange: Exchange,
+    work: Work,
     mut upstream: Incoming,
     redactor: Option<protect::ResponseRedactor>,
     client: Outlet,
 ) {
-    let work = stop::begin(WorkKind::Request);
     let max_bytes = exchange.pipeline.sse_capture_max_bytes;
     let until = tokio::time::sleep(exchange.pipeline.sse_capture_duration);
     tokio::pin!(until);

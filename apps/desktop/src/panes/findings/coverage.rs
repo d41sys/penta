@@ -7,7 +7,7 @@ use weft::{Cx, El, col, row};
 use super::model::validate_coverage_entry;
 use super::{OpenMenu, issues_placeholder, outcome_label, reload};
 use crate::App;
-use ui::{self, Kind, Tokens, grid, space};
+use ui::{self, Kind, Tokens, grid};
 
 pub(super) fn add_coverage(app: &mut App) {
     let Some(host) = app.host.clone() else {
@@ -148,7 +148,7 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
     .on_press(|app: &mut App, _| add_coverage(app))
     .build(cx);
 
-    let inner = (width.min(ui::form::COLUMN_W) - 2.0 * tk.inset - 2.0 * space::LG).max(0.0);
+    let inner = ui::form::group_w(t, width);
     let grid = ui::form::grid(
         cx,
         inner,
@@ -220,65 +220,65 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
 fn ledger(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
     let f = &app.findings;
-    let bar = ui::part::title_strip(
-        t,
-        "findings-cov-strip",
-        Some(cx.text("findings.coverage.ledger")),
-        Some(&cx.plural(
-            "findings.count.surfaces",
-            f.coverage.len() as f64,
-            &[("count", &f.coverage.len())],
-        )),
-        None,
-        [],
+    if f.coverage.is_empty() {
+        return ui::part("findings-cov-ledger")
+            .title(cx.text("findings.coverage.ledger"))
+            .body([ui::empty_state(
+                cx,
+                "findings-cov-empty",
+                cx.text("findings.coverage.empty_title"),
+                Some(cx.text("findings.coverage.empty_help")),
+                None,
+            )])
+            .build(t);
+    }
+    let ink = grid::Ink::of(t);
+    let cols = cols(cx);
+    let table = grid::Table::new(&ink, &cols).fit(width);
+    let rows = f
+        .coverage
+        .iter()
+        .map(|c| {
+            // An imported row without a reason tells what the tool reported.
+            let note = if c.reason.trim().is_empty() {
+                &c.evidence
+            } else {
+                &c.reason
+            };
+            table
+                .row(
+                    false,
+                    [
+                        Some(ui::tag(
+                            cx,
+                            outcome_label(cx, &c.outcome),
+                            coverage_tone(&c.outcome),
+                        )),
+                        Some(
+                            grid::data(&ink, c.surface.clone(), ink.body)
+                                .tooltip(c.surface.clone()),
+                        ),
+                        Some(grid::words(&ink, c.risk_area.clone(), ink.body)),
+                        Some(grid::words(&ink, note.clone(), ink.body)),
+                        Some(grid::figure(&ink, ui::utc_stamp(c.updated_at_ms))),
+                    ],
+                )
+                .key(format!("findings-cov-row-{}", c.id))
+        })
+        .collect();
+    let count = cx.plural(
+        "findings.count.surfaces",
+        f.coverage.len() as f64,
+        &[("count", &f.coverage.len())],
     );
-    let body = if f.coverage.is_empty() {
-        ui::empty_state(
-            cx,
-            "findings-cov-empty",
-            cx.text("findings.coverage.empty_title"),
-            Some(cx.text("findings.coverage.empty_help")),
-            None,
-        )
-    } else {
-        let ink = grid::Ink::under_strip(t, ui::Surface::Island);
-        let cols = cols(cx);
-        let table = grid::Table::new(&ink, &cols).fit(width);
-        let rows = f
-            .coverage
-            .iter()
-            .map(|c| {
-                // An imported row without a reason tells what the tool reported.
-                let note = if c.reason.trim().is_empty() {
-                    &c.evidence
-                } else {
-                    &c.reason
-                };
-                table
-                    .row(
-                        false,
-                        [
-                            Some(ui::tag(
-                                cx,
-                                outcome_label(cx, &c.outcome),
-                                coverage_tone(&c.outcome),
-                            )),
-                            Some(
-                                grid::data(&ink, c.surface.clone(), ink.body)
-                                    .tooltip(c.surface.clone()),
-                            ),
-                            Some(grid::words(&ink, c.risk_area.clone(), ink.body)),
-                            Some(grid::words(&ink, note.clone(), ink.body)),
-                            Some(grid::figure(&ink, ui::utc_stamp(c.updated_at_ms))),
-                        ],
-                    )
-                    .key(format!("findings-cov-row-{}", c.id))
-            })
-            .collect();
-        table.list(cx, "findings-cov-table", "findings-cov-list", rows, None)
-    };
     ui::part("findings-cov-ledger")
-        .bar(bar)
-        .body([body])
+        .bar(table.strip(t, "findings-cov-strip"))
+        .body([table.body(
+            cx,
+            "findings-cov-table",
+            "findings-cov-list",
+            rows,
+            Some(count),
+        )])
         .build(t)
 }

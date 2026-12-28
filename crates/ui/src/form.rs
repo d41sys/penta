@@ -46,6 +46,13 @@ pub fn column<S: 'static>(key: &str, content: El<S>) -> El<S> {
         .child(content.w_full().max_w(COLUMN_W))
 }
 
+/// The room inside a [`group`] of a [`column`], what a [`grid`] in it is told: `width` is the
+/// pane's (or the part's), before the inset its view keeps on both sides.
+pub fn group_w(t: &Theme, width: f32) -> f32 {
+    let inset = Tokens::of(t).inset;
+    ((width - 2.0 * inset).min(COLUMN_W) - 2.0 * inset).max(0.0)
+}
+
 /// A row's label over its help.
 fn words<S: 'static>(cx: &Cx, label: &str, help: &str) -> El<S> {
     let t = cx.theme();

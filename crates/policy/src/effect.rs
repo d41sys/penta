@@ -13,7 +13,7 @@ use crate::approval_rules::{
     evaluate_tool_call_rules,
 };
 use crate::body::{self, Content, Field, Reading, Tree, is_name};
-use crate::scope::{ActionRisk, PolicyDecision, ScopePolicy};
+use crate::scope::{ActionRisk, PolicyDecision, ScopePolicy, reads_one_way};
 
 /// What a request can do to the target's data, least first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -271,7 +271,7 @@ fn tree_effect(tree: &Tree) -> Judged {
     }
 }
 
-fn field_effect(field: &Field) -> Judged {
+pub(crate) fn field_effect(field: &Field) -> Judged {
     let name = field.name.as_str();
     let named = is_override_field(name) || is_document(name);
     match &field.value {
@@ -340,10 +340,14 @@ pub fn request_effect<'a>(
         }
     }
     if let Ok(parsed) = url::Url::parse(url) {
-        for (name, value) in parsed.query_pairs() {
-            let judged = body::field(name.into_owned(), value.into_owned())
-                .and_then(|field| field_effect(&field));
-            effect = effect.max(judged.unwrap_or(Effect::Destroy));
+        let query = parsed.query().unwrap_or_default();
+        // Some servers split on `;` too.
+        for query in [query, &query.replace(';', "&")] {
+            for (name, value) in url::form_urlencoded::parse(query.as_bytes()) {
+                let judged = body::field(name.into_owned(), value.into_owned())
+                    .and_then(|field| field_effect(&field));
+                effect = effect.max(judged.unwrap_or(Effect::Destroy));
+            }
         }
     }
     let judged = reading_effect(&body::read(&headers, body));
@@ -448,7 +452,8 @@ impl AgentGrants {
 /// Whether an allow rule lets the request `method url` change data. The pattern has to fit
 /// the request from its start: the method if it names one, the scheme if it names one, the
 /// whole host, then the start of the path. The query, fragment and the rest of a call are text
-/// the model wrote, which can quote any pattern.
+/// the model wrote, which can quote any pattern. A path a server may resolve to another one
+/// fits only a rule that names the whole host.
 #[must_use]
 pub fn rule_grants_write(method: &str, url: &str, rules: &[ApprovalRule]) -> bool {
     let Ok(url) = url::Url::parse(url) else {
@@ -494,13 +499,16 @@ fn names_request(pattern: &str, method: &str, url: &url::Url) -> bool {
             .port_or_known_default()
             .is_some_and(|port| asked == format!("{host}|{port}"));
     same_host
-        && url.path().strip_prefix(path).is_some_and(|rest| {
-            path.is_empty() || path.ends_with('/') || rest.is_empty() || rest.starts_with('/')
-        })
+        && (matches!(path, "" | "/")
+            || (reads_one_way(url.path())
+                && url.path().strip_prefix(path).is_some_and(|rest| {
+                    path.ends_with('/') || rest.is_empty() || rest.starts_with('/')
+                })))
 }
 
 /// A regex has to match from the start of `METHOD url` or of the URL, over the whole host,
-/// and end where a part of the URL ends.
+/// and end where a part of the URL ends. A server decodes the path, so the regex has to match
+/// it [`unescaped`] too.
 fn matches_request(pattern: &str, method: &str, url: &url::Url) -> bool {
     let Ok(regex) = RegexBuilder::new(pattern)
         .size_limit(REGEX_SIZE_LIMIT_BYTES)
@@ -512,23 +520,54 @@ fn matches_request(pattern: &str, method: &str, url: &url::Url) -> bool {
     let Some(host) = url.host_str() else {
         return false;
     };
-    let Some(host_end) = url_shown.find(host).map(|at| at + host.len()) else {
+    // `shown` leaves no user between the scheme and the host.
+    let Some(host_end) = url_shown.find("://").map(|at| at + 3 + host.len()) else {
         return false;
     };
-    let with_method = format!("{method} {url_shown}");
-    let offset = with_method.len() - url_shown.len();
-    [(with_method.as_str(), offset), (url_shown.as_str(), 0)]
-        .iter()
-        .any(|&(text, offset)| {
-            regex.find(text).is_some_and(|found| {
-                let end = found.end();
-                found.start() == 0
-                    && end >= offset + host_end
-                    && (end == text.len()
-                        || text[..end].ends_with('/')
-                        || text[end..].starts_with(['/', '?']))
+    // Past this slash the regex names a path.
+    let root_end = url_shown.len() - url.path().len() + 1;
+    let one_way = reads_one_way(url.path());
+    let fits = |url_shown: &str| {
+        let with_method = format!("{method} {url_shown}");
+        let offset = with_method.len() - url_shown.len();
+        [(with_method.as_str(), offset), (url_shown, 0)]
+            .iter()
+            .any(|&(text, offset)| {
+                regex.find(text).is_some_and(|found| {
+                    let end = found.end();
+                    found.start() == 0
+                        && end >= offset + host_end
+                        && (one_way || end <= offset + root_end)
+                        && (end == text.len()
+                            || text[..end].ends_with('/')
+                            || text[end..].starts_with(['/', '?']))
+                })
             })
-        })
+    };
+    fits(&url_shown) && fits(&unescaped(&url_shown))
+}
+
+/// `url` without the escapes a URL has no need of, and with `\` as the `/` it is to some
+/// servers. What `Url` itself escapes stays, so that a rule written with it still fits.
+fn unescaped(url: &str) -> String {
+    let mut out = String::with_capacity(url.len());
+    let mut rest = url;
+    while let Some((before, after)) = rest.split_once('%') {
+        out.push_str(before);
+        let byte = after
+            .get(..2)
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+            .filter(|b| b.is_ascii_graphic() && !b"\"#%<>?^`{}".contains(b));
+        rest = if let Some(byte) = byte {
+            out.push(if byte == b'\\' { '/' } else { char::from(byte) });
+            &after[2..]
+        } else {
+            out.push('%');
+            after
+        };
+    }
+    out.push_str(rest);
+    out
 }
 
 /// What a refusal adds when an allow rule names `tool` and nothing about the request: such a
@@ -620,18 +659,34 @@ impl ScopePolicy {
         headers: impl IntoIterator<Item = (&'a str, &'a str)>,
         body: &[u8],
     ) -> Result<(), String> {
+        self.check_filled_agent_send(method, url, url, headers, body)
+    }
+
+    /// [`Self::check_agent_send`] for a request whose secrets are filled in: `filled_url`,
+    /// `headers` and `body` are what is sent and judged, `url` is what a refusal quotes.
+    pub fn check_filled_agent_send<'a>(
+        &self,
+        method: &str,
+        url: &str,
+        filled_url: &str,
+        headers: impl IntoIterator<Item = (&'a str, &'a str)>,
+        body: &[u8],
+    ) -> Result<(), String> {
         let Some(gate) = &self.agent else {
             return Ok(());
         };
         let method = method.trim().to_ascii_uppercase();
-        let subject = format!("{method} {url}");
-        if let Some(m) = evaluate_tool_call_rules(&gate.tool, &subject, &gate.rules)
-            && m.action == ApprovalRuleAction::Deny
-        {
-            return Err(format!("refused: {}. Nothing was sent.", m.reason));
+        let sent_url = url::Url::parse(filled_url).map_or_else(|_| filled_url.into(), String::from);
+        for url in [url, filled_url, &sent_url] {
+            let subject = format!("{method} {url}");
+            if let Some(m) = evaluate_tool_call_rules(&gate.tool, &subject, &gate.rules)
+                && m.action == ApprovalRuleAction::Deny
+            {
+                return Err(format!("refused: {}. Nothing was sent.", m.reason));
+            }
         }
         let headers: Vec<(&str, &str)> = headers.into_iter().collect();
-        let effect = request_effect(&method, url, headers.iter().copied(), body);
+        let effect = request_effect(&method, filled_url, headers.iter().copied(), body);
         if effect == Effect::Read {
             return Ok(());
         }
@@ -713,6 +768,32 @@ mod tests {
             effect("DELETE", url, &[("X-HTTP-Method-Override", "GET")], ""),
             Effect::Destroy
         );
+    }
+
+    #[test]
+    fn a_field_behind_a_semicolon_in_the_query_is_seen() {
+        for query in [
+            "a=1;_method=DELETE",
+            "a=1&b=2;%5Fmethod=PUT",
+            "a=1;query=mutation%7BdeleteX%7D",
+            "a=1;operations=%7B%22query%22:%22mutation%7BdeleteX%7D%22%7D",
+        ] {
+            let url = format!("http://a.test/x?{query}");
+            assert_ne!(effect("GET", &url, &[], ""), Effect::Read, "{query}");
+            let form = [("content-type", "application/x-www-form-urlencoded")];
+            let sent = effect("POST", "http://a.test/x", &form, query);
+            assert_eq!(sent, Effect::Destroy, "{query}");
+        }
+        for query in [
+            "",
+            "a=1&b=2",
+            "a=1;b=caf%E9",
+            "q=x;y&query=%7Ba%7D",
+            "a=%zz",
+        ] {
+            let url = format!("http://a.test/x?{query}");
+            assert_eq!(effect("GET", &url, &[], ""), Effect::Read, "{query}");
+        }
     }
 
     #[test]
@@ -1181,6 +1262,83 @@ mod tests {
                 rule.pattern
             );
         }
+    }
+
+    #[test]
+    fn an_allow_rule_for_a_path_does_not_fit_one_that_leaves_it() {
+        let grants = |match_kind, pattern: &str, url: &str| {
+            let rule = ApprovalRule {
+                id: "r".to_string(),
+                name: "r".to_string(),
+                enabled: true,
+                match_kind,
+                pattern: pattern.to_string(),
+                action: ApprovalRuleAction::Allow,
+            };
+            rule_grants_write("POST", url, &[rule])
+        };
+        let path_rules = [
+            (ApprovalMatchKind::String, "POST http://api.test/users/"),
+            (ApprovalMatchKind::String, "api.test/users"),
+            (ApprovalMatchKind::Regex, "^POST http://api\\.test/users/"),
+        ];
+        for (kind, pattern) in path_rules {
+            for path in [
+                "/users/..%2fadmin",
+                "/users/%2e%2e%2Fadmin",
+                "/users/x%2f..%2f..%2fadmin",
+                "/users/..%5cadmin",
+                "/users/..;/admin",
+                "/users/%252e%252e/admin",
+            ] {
+                let url = format!("http://api.test{path}");
+                assert!(!grants(kind, pattern, &url), "{pattern} on {path}");
+            }
+            for path in [
+                "/users/1",
+                "/users/a%20b;v=1",
+                "/users/a%2Fb",
+                "/users/a..b",
+            ] {
+                let url = format!("http://api.test{path}");
+                assert!(grants(kind, pattern, &url), "{pattern} on {path}");
+            }
+        }
+        // A rule for the whole host covers whatever the path turns out to be.
+        let climbs = "http://api.test/users/..%2fadmin";
+        assert!(grants(ApprovalMatchKind::String, "api.test", climbs));
+        assert!(grants(
+            ApprovalMatchKind::String,
+            "http://api.test/",
+            climbs
+        ));
+        assert!(grants(
+            ApprovalMatchKind::Regex,
+            "http://api\\.test",
+            climbs
+        ));
+        // One for a single segment does not cover what is below it.
+        let segment = "^POST http://api\\.test/users/[^/]+$";
+        let no_dot = "^POST http://api\\.test/users/[^/.]+$";
+        for (pattern, path, fits) in [
+            (segment, "a%20b", true),
+            (segment, "caf%C3%A9", true),
+            (segment, "1%2Fkeys", false),
+            (segment, "1%5ckeys", false),
+            (no_dot, "x%41", true),
+            (no_dot, "x%2Ephp", false),
+            ("^POST http://api\\.test/users/[^/|]+$", "x%7Cy", false),
+        ] {
+            let url = format!("http://api.test/users/{path}");
+            assert_eq!(
+                grants(ApprovalMatchKind::Regex, pattern, &url),
+                fits,
+                "{url}"
+            );
+        }
+        // A host whose name is part of the scheme is still named in full.
+        assert!(!grants(ApprovalMatchKind::Regex, "http:", "http://p/x"));
+        assert!(grants(ApprovalMatchKind::Regex, "http://p/", "http://p/x"));
     }
 
     #[test]
