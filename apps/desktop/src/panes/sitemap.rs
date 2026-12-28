@@ -80,6 +80,7 @@ fn tool_label<'c>(cx: &'c Cx, tool: TrafficTool) -> &'c str {
         TrafficTool::Import => "Import",
         TrafficTool::Agent => "Agent",
         TrafficTool::Authz => "Authz",
+        TrafficTool::Login => "Login",
         TrafficTool::Unknown => cx.text("sitemap.tool.unknown"),
     }
 }

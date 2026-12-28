@@ -25,6 +25,7 @@ impl Host {
         let store = self.store.clone();
         let blobs = self.blobs.clone();
         let bus = self.bus.clone();
+        let sessions = Arc::clone(&self.sessions);
         let controls = Arc::clone(&self.intruder_controls);
         {
             let mut guard = controls
@@ -41,6 +42,7 @@ impl Host {
                 store: &store,
                 blobs: Some(&blobs),
                 bus: Some(&bus),
+                sessions: Some(&sessions),
             };
             let result = run_intruder_attack(&attack, ctx, &control, |row| {
                 if let Some(proxy) = &ui {

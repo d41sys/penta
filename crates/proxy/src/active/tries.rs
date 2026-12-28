@@ -55,6 +55,7 @@ const fn reason_of(reason: UntestedReason) -> TryReason {
         UntestedReason::OverRequestLimit => TryReason::OverRequestLimit,
         UntestedReason::Repeated => TryReason::Repeated,
         UntestedReason::RarelyUseful => TryReason::RarelyUseful,
+        UntestedReason::SignInFailed => TryReason::SessionExpired,
     }
 }
 

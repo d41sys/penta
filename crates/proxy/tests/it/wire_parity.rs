@@ -231,6 +231,7 @@ async fn an_intruder_payload_in_the_path_reaches_the_server_as_written() -> Test
         store: &store,
         blobs: None,
         bus: None,
+        sessions: None,
     };
     let run = run_intruder_attack(&attack, ctx, &AttackControl::default(), |_| {}).await;
     assert_eq!(run.total_sent, payloads.len());
@@ -285,6 +286,7 @@ async fn an_attack_cut_by_its_limit_says_how_many_of_how_many() -> TestResult {
         store: &store,
         blobs: None,
         bus: None,
+        sessions: None,
     };
     let run = run_intruder_attack(&attack, ctx, &AttackControl::default(), |_| {}).await;
     assert_eq!((run.total_sent, run.asked.count), (5, 8));
@@ -848,6 +850,7 @@ async fn a_scan_and_an_authz_test_name_the_host_they_refuse() -> TestResult {
         store: &store,
         blobs: None,
         bus: None,
+        sessions: None,
     };
     let control = AttackControl::default();
     let audit = |host: &str| AuditRequest {
@@ -1008,6 +1011,7 @@ async fn one_excluded_path_warns_and_does_not_fail_a_scan() -> TestResult {
         store: &store,
         blobs: None,
         bus: None,
+        sessions: None,
     };
     let control = AttackControl::default();
     let requests = ["/logout", "/?q=1"].map(|path| AuditRequest {

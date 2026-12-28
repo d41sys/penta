@@ -150,6 +150,7 @@ async fn attack(
         store: &store,
         blobs: None,
         bus: None,
+        sessions: None,
     };
     run_intruder_attack(&attack, ctx, &AttackControl::default(), |_| {})
         .await
@@ -273,6 +274,7 @@ async fn run_with(
         store: &store,
         blobs: None,
         bus: None,
+        sessions: None,
     };
     let run = run_intruder_attack(attack, ctx, &AttackControl::default(), |_| {}).await;
     let taken = pacer

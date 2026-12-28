@@ -1462,6 +1462,7 @@ async fn scan_for_xss(h: &Harness, port: u16) -> Result<String, Box<dyn Error>> 
             store: &h.store,
             blobs: None,
             bus: None,
+            sessions: None,
         },
         &AttackControl::default(),
         |_| {},

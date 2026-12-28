@@ -184,6 +184,7 @@ fn run_attack(app: &mut App) {
                 store: &host.store,
                 blobs: Some(&host.blobs),
                 bus: Some(&host.bus),
+                sessions: Some(&host.sessions),
             };
             run_jwt_attack(&request, &token, &chosen, ctx, &AttackControl::default()).await
         },

@@ -666,6 +666,7 @@ pub(super) async fn run_active_bench_on_host(
         store: &host.store,
         blobs: Some(&host.blobs),
         bus: Some(&host.bus),
+        sessions: Some(&host.sessions),
     };
     let report =
         test_custom_check(&tpl, &req, &extra_headers, ctx, &AttackControl::default()).await;

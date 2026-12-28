@@ -32,7 +32,7 @@ fn a_rule_built_in_the_pane_is_saved_with_its_steps_in_order() {
         &rule.actions[1],
         SessionAction::SetHeader { name, value } if name == "X-Api-Version" && value == "2"
     ));
-    let SessionAction::LoginMacro { steps, check } = &rule.actions[2] else {
+    let SessionAction::LoginMacro { steps, check, .. } = &rule.actions[2] else {
         panic!("the third action is the login macro: {:?}", rule.actions);
     };
     assert_eq!(

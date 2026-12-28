@@ -2,9 +2,12 @@
 //! Scanner, Intruder, Repeater and Sequencer requests, persisted through
 //! `proxy::session_rules::{load_session_rules, save_session_rules}`. The header holds the
 //! tools; under it the rail of rules (`rules`) beside the chosen rule's editor (`editor`), whose
-//! login macro steps are a list of their own (`steps`) with a panel per step.
+//! login (`login`) has its steps as a list of their own (`steps`) with a panel per step.
 
 mod editor;
+mod login;
+#[cfg(test)]
+mod login_tests;
 mod rules;
 mod steps;
 
@@ -13,8 +16,8 @@ use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use proxy::session_rules::{
-    LoginStep, SessionAction, SessionCheck, SessionRule, SessionRuleTool, load_session_rules,
-    save_session_rules,
+    DEFAULT_LOGINS_PER_HOUR, LoginStep, SessionAction, SessionCheck, SessionRule, SessionRuleTool,
+    load_session_rules, save_session_rules,
 };
 use proxy::{MAX_AUTH_MACRO_STEPS, TokenExtractor};
 use weft::kit::{MenuOption, Tone};
@@ -72,11 +75,18 @@ pub struct State {
     search: String,
     /// Where the divider between the rail and the editor stands.
     split: ui::SplitState,
-    /// Uncommitted status-code input strings keyed by `(rule_id, action_idx)` so typing commas
-    /// or spaces is never eaten mid-edit.
-    statuses_draft: HashMap<(String, usize), String>,
-    /// Uncommitted login-step header text keyed by `(rule_id, action_idx, step_idx)`.
-    headers_draft: HashMap<(String, usize, usize), String>,
+    /// What was typed in the fields that are parsed (codes, hosts, headers, a number), keyed
+    /// by `rule_id/field`, so typing commas or spaces is never eaten mid-edit.
+    drafts: HashMap<String, String>,
+    /// What the store says of the saved rules' logins, by rule id.
+    logins: HashMap<String, login::LoginInfo>,
+    /// The identities and roles a login can sign in.
+    accounts: Vec<String>,
+    account_open: bool,
+    /// The login's Advanced part is open.
+    advanced_open: bool,
+    replace: Option<login::Replace>,
+    test: Option<login::Test>,
 }
 
 impl State {
@@ -84,11 +94,12 @@ impl State {
     fn close_step(&mut self) {
         self.step = None;
         self.extractor_open = false;
+        self.account_open = false;
+        self.replace = None;
     }
 
     fn clear_drafts(&mut self) {
-        self.statuses_draft.clear();
-        self.headers_draft.clear();
+        self.drafts.clear();
     }
 
     fn selected_index(&self) -> Option<usize> {
@@ -109,28 +120,21 @@ impl State {
 // ---- Host backend wiring -------------------------------------------------------------------
 
 impl Host {
-    /// Load workspace session rules in order.
-    pub fn load_session_rules(
+    /// The workspace's session rules in order, after saving `rules` in their place if given.
+    fn session_rules(
         &self,
-    ) -> impl Future<Output = Result<Vec<SessionRule>, String>> + Send + 'static {
+        rules: Option<Vec<SessionRule>>,
+    ) -> impl Future<Output = Result<login::Read, String>> + Send + 'static {
         let store = self.store.clone();
-        async move {
-            tokio::task::spawn_blocking(move || load_session_rules(&store))
-                .await
-                .map_err(|e| e.to_string())?
-        }
-    }
-
-    /// Validate and save ordered session rules to the workspace store, returning the saved list.
-    pub fn save_session_rules(
-        &self,
-        rules: Vec<SessionRule>,
-    ) -> impl Future<Output = Result<Vec<SessionRule>, String>> + Send + 'static {
-        let store = self.store.clone();
+        let vault = self.vault.clone();
+        let sessions = std::sync::Arc::clone(&self.sessions);
         async move {
             tokio::task::spawn_blocking(move || {
-                save_session_rules(&store, &rules)?;
-                load_session_rules(&store)
+                if let Some(rules) = rules {
+                    save_session_rules(&store, &rules)?;
+                }
+                let rules = load_session_rules(&store)?;
+                Ok(login::read_logins(&store, &vault, &sessions, rules))
             })
             .await
             .map_err(|e| e.to_string())?
@@ -192,6 +196,7 @@ pub fn new_login_step() -> LoginStep {
         headers: vec![("Content-Type".to_string(), "application/json".to_string())],
         body: String::new(),
         extractor: TokenExtractor::SetCookieOnly,
+        accept_statuses: Vec::new(),
     }
 }
 
@@ -211,7 +216,12 @@ pub fn new_action(kind: ActionKind) -> SessionAction {
             check: SessionCheck {
                 invalid_statuses: vec![401, 403],
                 invalid_body_regex: String::new(),
+                sign_in_redirect: true,
+                page: None,
             },
+            account: None,
+            hosts: Vec::new(),
+            max_per_hour: DEFAULT_LOGINS_PER_HOUR,
         },
     }
 }
@@ -361,9 +371,25 @@ fn switch_extractor(current: &TokenExtractor, kind_idx: usize) -> TokenExtractor
 // ---- Lifecycle & mutations -----------------------------------------------------------------
 
 pub fn opened(app: &mut App, _act: &mut Act) {
-    if !app.sessions.loaded && !app.sessions.busy {
+    if app.sessions.loaded {
+        refresh_logins(app);
+    } else if !app.sessions.busy {
         reload_rules(app);
     }
+}
+
+/// Reads again where the logins stand, leaving the rules in the editor as they are.
+fn refresh_logins(app: &mut App) {
+    let Some(host) = app.host.clone() else {
+        return;
+    };
+    app.spawn(host.session_rules(None), |app, _, result| match result {
+        Ok(read) => {
+            app.sessions.logins = read.logins;
+            app.sessions.accounts = read.accounts;
+        }
+        Err(err) => app.toast(Tone::Danger, err),
+    });
 }
 
 fn reload_rules(app: &mut App) {
@@ -372,10 +398,16 @@ fn reload_rules(app: &mut App) {
     };
     app.sessions.busy = true;
     app.sessions.last_error = None;
-    app.spawn(host.load_session_rules(), |app, _, result| {
+    app.spawn(host.session_rules(None), |app, _, result| {
         app.sessions.busy = false;
         match result {
-            Ok(loaded) => {
+            Ok(read) => {
+                let loaded = read.rules;
+                app.sessions.logins = read.logins;
+                app.sessions.accounts = read.accounts;
+                if app.sessions.test.as_ref().is_some_and(|t| !t.running) {
+                    app.sessions.test = None;
+                }
                 app.sessions.loaded = true;
                 let keep = app
                     .sessions
@@ -418,7 +450,8 @@ fn adopt_saved(
     }
 }
 
-fn save_rules(app: &mut App) {
+/// Saves the rules in the editor, then runs `then` if the editor matches what was stored.
+fn save_rules(app: &mut App, then: impl FnOnce(&mut App) + Send + 'static) {
     let Some(host) = app.host.clone() else {
         app.toast(Tone::Danger, app.text("sessions.no_workspace"));
         return;
@@ -437,10 +470,13 @@ fn save_rules(app: &mut App) {
     let sent = rules.clone();
     app.sessions.busy = true;
     app.sessions.last_error = None;
-    app.spawn(host.save_session_rules(rules), move |app, _, result| {
+    app.spawn(host.session_rules(Some(rules)), move |app, _, result| {
         app.sessions.busy = false;
         match result {
-            Ok(saved) => {
+            Ok(read) => {
+                let saved = read.rules;
+                app.sessions.logins = read.logins;
+                app.sessions.accounts = read.accounts;
                 let count = saved.len();
                 let keep = app
                     .sessions
@@ -449,14 +485,21 @@ fn save_rules(app: &mut App) {
                     .filter(|id| saved.iter().any(|r| &r.id == *id))
                     .cloned();
                 app.sessions.selected_id = keep.or_else(|| saved.first().map(|r| r.id.clone()));
+                let sealed = login::sealed_names(&sent, &saved);
+                let mut said =
+                    app.plural("sessions.saved_count", count as f64, &[("count", &count)]);
+                if !sealed.is_empty() {
+                    said.push(' ');
+                    said.push_str(
+                        &app.format("sessions.sealed_on_save", &[("names", &sealed.join(", "))]),
+                    );
+                }
+                app.toast(Tone::Success, said);
                 if adopt_saved(&sent, &mut app.sessions.rules, saved) {
                     app.sessions.dirty = false;
                     app.sessions.clear_drafts();
+                    then(app);
                 }
-                app.toast(
-                    Tone::Success,
-                    app.plural("sessions.saved_count", count as f64, &[("count", &count)]),
-                );
             }
             Err(err) => app.toast(Tone::Danger, err),
         }
@@ -525,10 +568,16 @@ fn set_rule_enabled(app: &mut App, idx: usize, enabled: bool) {
 }
 
 fn edit_selected(app: &mut App, f: impl FnOnce(&mut SessionRule)) {
-    if let Some(rule) = app.sessions.selected_rule_mut() {
+    let s = &mut app.sessions;
+    if let Some(rule) = s.selected_rule_mut() {
         f(rule);
-        app.sessions.dirty = true;
-        app.sessions.last_error = None;
+        let id = rule.id.clone();
+        s.dirty = true;
+        s.last_error = None;
+        // What a test shows is of the rule as it was; dropping one that runs ends it.
+        if s.test.as_ref().is_some_and(|t| t.rule_id == id) {
+            s.test = None;
+        }
     }
 }
 
@@ -548,7 +597,7 @@ fn edit_macro(
     f: impl FnOnce(&mut Vec<LoginStep>, &mut SessionCheck),
 ) {
     edit_action(app, action, |a| {
-        if let SessionAction::LoginMacro { steps, check } = a {
+        if let SessionAction::LoginMacro { steps, check, .. } = a {
             f(steps, check);
         }
     });
@@ -714,7 +763,7 @@ pub fn header_tools(app: &App) -> ui::HeaderTools<App> {
         }),
         None,
         !s.dirty || s.busy,
-        |app: &mut App, _| save_rules(app),
+        |app: &mut App, _| save_rules(app, |_| {}),
     )
 }
 
@@ -839,6 +888,7 @@ mod tests {
                                 header_name: "Authorization".to_string(),
                                 value_prefix: "Bearer ".to_string(),
                             },
+                            accept_statuses: Vec::new(),
                         },
                         LoginStep {
                             method: "GET".to_string(),
@@ -851,12 +901,18 @@ mod tests {
                                 header_name: "X-CSRF-Token".to_string(),
                                 value_prefix: String::new(),
                             },
+                            accept_statuses: Vec::new(),
                         },
                     ],
                     check: SessionCheck {
                         invalid_statuses: vec![401, 403],
                         invalid_body_regex: "session expired".to_string(),
+                        sign_in_redirect: true,
+                        page: None,
                     },
+                    account: None,
+                    hosts: Vec::new(),
+                    max_per_hour: DEFAULT_LOGINS_PER_HOUR,
                 },
             ],
         }

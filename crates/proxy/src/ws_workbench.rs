@@ -17,6 +17,7 @@
 //!   one shared wall-clock deadline across resolution, connect, TLS, handshake, send, and read.
 
 use crate::credential_names::{is_credential_name, is_secret_in_url};
+use std::borrow::Cow;
 use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
 use std::net::IpAddr;
@@ -1156,7 +1157,13 @@ async fn dial_ws_upgrade(
     resolver: &PinnedResolver,
     deadline: tokio::time::Instant,
 ) -> Result<WsUpgraded, WsWorkbenchError> {
-    let sanitized_url = sanitize_url_for_display(target.raw_url);
+    // A marker stands for a session and is never sent.
+    let raw_url = &*if crate::login::wire::text_has_marker(target.raw_url) {
+        Cow::Owned(crate::login::wire::without_markers(target.raw_url))
+    } else {
+        Cow::Borrowed(target.raw_url)
+    };
+    let sanitized_url = sanitize_url_for_display(raw_url);
     if contains_crlf_or_nul(target.raw_url) {
         return Err(WsWorkbenchError::ForbiddenControlChars);
     }
@@ -1165,7 +1172,7 @@ async fn dial_ws_upgrade(
         return Err(WsWorkbenchError::VaultHandle(NO_VAULT));
     }
 
-    let parsed = Url::parse(target.raw_url).map_err(|e| WsWorkbenchError::InvalidUrl {
+    let parsed = Url::parse(raw_url).map_err(|e| WsWorkbenchError::InvalidUrl {
         url: sanitized_url.clone(),
         reason: e.to_string(),
     })?;
@@ -1220,7 +1227,10 @@ async fn dial_ws_upgrade(
     if let Some(orig) = target.origin {
         validate_header_value("Origin", orig)?;
     }
-    let validated_headers = validate_ws_custom_headers(target.headers)?;
+    // A marker stands for a session and is never sent.
+    let mut unmarked = target.headers.clone();
+    crate::login::wire::strip_markers(&mut String::new(), &mut unmarked, &mut Vec::new());
+    let validated_headers = validate_ws_custom_headers(&unmarked)?;
 
     let route = tokio::time::timeout_at(
         deadline,

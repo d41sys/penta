@@ -266,6 +266,7 @@ async fn stops_engine(
                     store: &store,
                     blobs: None,
                     bus: None,
+                    sessions: None,
                 };
                 tokio::runtime::Handle::current().block_on(run(addr, ctx));
                 Ok::<_, domain::StoreError>(())

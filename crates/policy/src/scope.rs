@@ -767,6 +767,16 @@ impl ScopePolicy {
         }
     }
 
+    /// The policy the steps of a saved login go under: scope and the locks, without the write
+    /// approval asked of an agent, since a person saved the steps.
+    #[must_use]
+    pub fn for_login_step(&self) -> Self {
+        Self {
+            agent: None,
+            ..self.clone()
+        }
+    }
+
     /// Whether `host` (optionally `host:port`) matches the denylist. An IPv6 address that
     /// carries an IPv4 one (mapped, NAT64, 6to4, ...) is that IPv4 address here.
     #[must_use]

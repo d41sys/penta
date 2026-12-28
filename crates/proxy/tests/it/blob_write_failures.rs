@@ -140,6 +140,7 @@ impl Lab {
             store: &self.store,
             blobs: Some(&self.blobs),
             bus: None,
+            sessions: None,
         }
     }
 

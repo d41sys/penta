@@ -23,9 +23,11 @@ pub use attachments::{
     AttachmentError, FindingAttachment, MAX_ALT_TEXT_CHARS, MAX_CAPTION_CHARS, MAX_MASKS,
     NewAttachment,
 };
+mod logins;
 mod model_sends;
 mod verdicts;
 mod ws_history;
+pub use logins::{LOGIN_STOPS_AFTER, LoginGate, LoginOutcome, LoginRecord};
 pub use model_sends::{MODEL_SENDS_KEPT, ModelSend, SendOutcome, SentRefs};
 pub use verdicts::{
     FindingVerdict, MachineEffect, MachineResult, VerdictAnswer, VerdictEffect, VerdictSource,
@@ -804,6 +806,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ),
     (verdicts::MIGRATION_0037_NAME, verdicts::MIGRATION_0037_SQL),
     (verdicts::MIGRATION_0038_NAME, verdicts::MIGRATION_0038_SQL),
+    (logins::MIGRATION_0039_NAME, logins::MIGRATION_0039_SQL),
 ];
 
 const MIGRATION_LEDGER_SQL: &str = "CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -1145,6 +1148,8 @@ pub enum TrafficTool {
     Import,
     Agent,
     Authz,
+    /// A step of a session rule's login.
+    Login,
     #[default]
     Unknown,
 }
@@ -1162,6 +1167,7 @@ impl TrafficTool {
             Self::Import => "import",
             Self::Agent => "agent",
             Self::Authz => "authz",
+            Self::Login => "login",
             Self::Unknown => "",
         }
     }
@@ -1180,6 +1186,7 @@ impl rusqlite::types::FromSql for TrafficTool {
             "import" => Self::Import,
             "agent" => Self::Agent,
             "authz" => Self::Authz,
+            "login" => Self::Login,
             _ => Self::Unknown,
         })
     }
@@ -1412,6 +1419,8 @@ pub struct WorkspaceStore {
     purge_notice: Arc<std::sync::Mutex<Option<PurgedBackups>>>,
     /// Why the last backup found the database damaged.
     damage: Arc<std::sync::Mutex<Option<String>>>,
+    /// Stands in for the login secrets file of a workspace that is no file.
+    secrets: Arc<std::sync::Mutex<Vec<u8>>>,
 }
 
 /// `(query, traffic id)` to the hash of the row's columns and whether the row is kept.
@@ -1476,6 +1485,7 @@ impl WorkspaceStore {
             health: Arc::default(),
             purge_notice: Arc::default(),
             damage: Arc::default(),
+            secrets: Arc::default(),
         })
     }
 
@@ -1500,6 +1510,7 @@ impl WorkspaceStore {
             health: Arc::default(),
             purge_notice: Arc::default(),
             damage: Arc::default(),
+            secrets: Arc::default(),
         })
     }
 
@@ -1573,6 +1584,7 @@ impl WorkspaceStore {
             health: Arc::default(),
             purge_notice: Arc::default(),
             damage: Arc::default(),
+            secrets: Arc::default(),
         })
     }
 

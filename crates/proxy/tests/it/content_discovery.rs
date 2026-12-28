@@ -73,6 +73,7 @@ async fn finds_real_paths_recurses_into_directories_and_ignores_soft_404s()
         store: &store,
         blobs: None,
         bus: None,
+        sessions: None,
     };
     let cfg = DiscoveryConfig {
         base_url: format!("http://{addr}"),
@@ -128,6 +129,7 @@ async fn refuses_an_out_of_scope_base() -> Result<(), Box<dyn std::error::Error>
         store: &store,
         blobs: None,
         bus: None,
+        sessions: None,
     };
     let cfg = DiscoveryConfig {
         base_url: format!("http://{addr}/"),

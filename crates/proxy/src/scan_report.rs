@@ -55,10 +55,12 @@ pub enum UntestedReason {
     Repeated,
     /// Anti-CSRF tokens, framework state and analytics parameters.
     RarelyUseful,
+    /// The login the input's requests needed could not sign in.
+    SignInFailed,
 }
 
 impl UntestedReason {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::NoAnswer,
         Self::BudgetSpent,
         Self::Stopped,
@@ -66,6 +68,7 @@ impl UntestedReason {
         Self::OverRequestLimit,
         Self::Repeated,
         Self::RarelyUseful,
+        Self::SignInFailed,
     ];
 
     /// The strategy left the input out; the scan is whole without it.
@@ -116,6 +119,15 @@ impl Untested {
     #[must_use]
     pub fn is_incomplete(&self) -> bool {
         self.counts.keys().any(|reason| !reason.is_by_strategy())
+    }
+
+    /// Take in what another phase of the same run left out.
+    pub fn merge(&mut self, other: Self) {
+        for (reason, count) in other.counts {
+            *self.counts.entry(reason).or_default() += count;
+        }
+        let room = MAX_LISTED_UNTESTED.saturating_sub(self.listed.len());
+        self.listed.extend(other.listed.into_iter().take(room));
     }
 
     pub(crate) fn add(

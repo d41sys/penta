@@ -263,6 +263,7 @@ pub use store::{
     SendOutcome, SentRefs, adopt_used_workspaces, new_workspaces_local_only,
     set_new_workspaces_local_only, trust_problem,
 };
+pub use store::{LOGIN_STOPS_AFTER, LoginGate, LoginOutcome, LoginRecord};
 pub use store::{RecordingNotice, RecordingStatus, RecordingWatch};
 pub use triage::{
     EpssScore, Exploitation, ExposureFactor, IntakeSource, MAX_CVE_IDS_PER_ITEM,
@@ -382,6 +383,7 @@ mod tests {
                 "0036_model_sends",
                 "0037_finding_verdicts",
                 "0038_retest_applied",
+                "0039_session_logins",
             ]
         );
 

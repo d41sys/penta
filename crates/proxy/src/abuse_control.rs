@@ -652,7 +652,7 @@ fn map_replay_error(err: ReplayError) -> AceError {
         ReplayError::Transport(reason) => AceError::Transport(reason),
         ReplayError::Store(reason) => AceError::Store(reason),
         err @ ReplayError::Unrecorded { .. } => AceError::Store(err.to_string()),
-        err @ (ReplayError::Vault(_) | ReplayError::Upstream(_)) => {
+        err @ (ReplayError::Vault(_) | ReplayError::Upstream(_) | ReplayError::SignIn { .. }) => {
             AceError::PolicyDenied(err.to_string())
         }
     }

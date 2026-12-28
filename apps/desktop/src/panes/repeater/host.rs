@@ -157,6 +157,7 @@ impl Host {
         let bus = self.bus.clone();
         let scope = Arc::clone(&self.scope);
         let vault = self.vault.for_operator();
+        let sessions = Arc::clone(&self.sessions);
         // Worded here, on the UI thread.
         let hooks_refusal = crate::i18n::text("repeater.group.hooks_refused");
         crate::host::stoppable(policy::stop::WorkKind::Replay, async move {
@@ -181,6 +182,9 @@ impl Host {
                     blobs: Some(&blobs),
                     bus: Some(&bus),
                     vault_broker: Some(&vault),
+                    sessions: Some(&sessions),
+                    login: proxy::LoginUse::Rules,
+                    keep_typed: true,
                     ..ReplayOptions::default()
                 },
             )

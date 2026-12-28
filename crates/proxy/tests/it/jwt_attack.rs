@@ -118,6 +118,7 @@ async fn forged_tokens_the_server_accepts_are_reported() -> TestResult {
         store: &store,
         blobs: None,
         bus: None,
+        sessions: None,
     };
     let token = sign(&json!({"sub":"alice","role":"user"}));
     let forged = forge_jwt_variants(

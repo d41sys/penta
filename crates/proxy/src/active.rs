@@ -10,6 +10,7 @@ use tries::{RequestTries, Watch};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
+use std::sync::atomic::AtomicBool;
 
 use domain::{
     FindingEvidenceRecord, FindingRecord, HeaderList, MachineResult, Role, StoreError, TryReason,
@@ -27,6 +28,7 @@ use crate::audit_config::{
 };
 use crate::authz::{SavedIdentities, request_role};
 use crate::intruder::{AttackContext, AttackControl};
+use crate::login::{LoginUse, Slot};
 use crate::replay::{
     ForeignHost, Refusals, ReplayError, ReplayOptions, ReplayRequest, replay_with_options,
 };
@@ -792,6 +794,8 @@ pub(crate) struct Probe {
     pub(crate) body: String,
     pub(crate) duration_ms: u64,
     pub(crate) traffic_id: i64,
+    /// It failed the login's check and was not cleared: nothing is clean by it.
+    pub(crate) dead: bool,
 }
 
 impl Probe {
@@ -846,6 +850,14 @@ pub(crate) struct Scan<'a, 'c> {
     refused: Option<String>,
     /// What the check that is running sees, when its answer is to be recorded.
     watch: Option<tries::Watch>,
+    /// Why a login could not sign in; nothing more is sent after it.
+    pub(crate) signed_out: Option<String>,
+    /// The header or cookie the next request tests, which no session fills.
+    tested: Vec<Slot>,
+    /// The next request goes without the login: it stands for a visitor.
+    anonymous: bool,
+    /// An answer failed the login's check and was not cleared: nothing is clean from it.
+    pub(crate) dead: bool,
 }
 
 impl<'a, 'c> Scan<'a, 'c> {
@@ -865,6 +877,10 @@ impl<'a, 'c> Scan<'a, 'c> {
             missed: None,
             refused: None,
             watch: None,
+            signed_out: None,
+            tested: Vec::new(),
+            anonymous: false,
+            dead: false,
         }
     }
 }
@@ -875,6 +891,7 @@ impl Scan<'_, '_> {
         match &self.halted {
             Some(ScanEnding::Refused { .. }) => Some(UntestedReason::NotSent),
             Some(_) => Some(UntestedReason::Stopped),
+            None if self.signed_out.is_some() => Some(UntestedReason::SignInFailed),
             None if self.exhausted => Some(UntestedReason::BudgetSpent),
             None if self.control.is_stopped() => Some(UntestedReason::Stopped),
             None => None,
@@ -888,6 +905,19 @@ impl Scan<'_, '_> {
             None if self.control.is_stopped() => ScanEnding::Stopped,
             None => ScanEnding::Completed,
         }
+    }
+
+    /// [`Self::failure`] for a test whose report has no place to list a request as untested:
+    /// a dead session is said, not read as "nothing accepted".
+    pub(crate) fn dead_failure(&self) -> Option<String> {
+        if self.dead {
+            return Some(
+                "The session was dead: requests were answered as signed out, so the results say \
+                 nothing."
+                    .into(),
+            );
+        }
+        self.failure()
     }
 
     /// What went wrong, when History failed or the run was refused.
@@ -909,9 +939,12 @@ impl Scan<'_, '_> {
         match self.answer(req).await {
             Ok(probe) => {
                 self.answered += 1;
+                self.dead |= probe.dead;
                 if let Some(watch) = &mut self.watch {
                     watch.attacks.push(probe.traffic_id);
-                    if let Some(reason) = unanswered(
+                    if probe.dead {
+                        watch.unheard = Some(TryReason::SessionExpired);
+                    } else if let Some(reason) = unanswered(
                         &req.url,
                         probe.status,
                         probe.header("location").unwrap_or_default(),
@@ -962,11 +995,20 @@ impl Scan<'_, '_> {
             headers: req.headers.clone(),
             body: req.body.clone().into_bytes(),
         };
+        let dead = AtomicBool::new(false);
         let options = ReplayOptions {
             blobs: self.ctx.blobs,
             bus: self.ctx.bus,
             tool_source: ToolSource::Scanner,
             foreign_host: ForeignHost::IfInScope,
+            sessions: self.ctx.sessions,
+            login: if self.anonymous {
+                LoginUse::Off
+            } else {
+                LoginUse::Rules
+            },
+            tested: &self.tested,
+            dead_answer: Some(&dead),
             ..ReplayOptions::default()
         };
         let resp = match self
@@ -993,6 +1035,17 @@ impl Scan<'_, '_> {
                 return Err(UntestedReason::NotSent);
             }
             Err(_) if self.control.is_stopped() => return Err(UntestedReason::Stopped),
+            Err(ReplayError::SignIn {
+                account,
+                why,
+                answer,
+            }) => {
+                self.signed_out = Some(format!("cannot sign in as {account}: {why}"));
+                if let (Some(watch), Some(answer)) = (&mut self.watch, answer) {
+                    watch.attacks.push(answer.traffic_id);
+                }
+                return Err(UntestedReason::SignInFailed);
+            }
             Err(ReplayError::PolicyDenied(reason)) => {
                 self.refused = Some(reason);
                 return Err(UntestedReason::NotSent);
@@ -1026,6 +1079,7 @@ impl Scan<'_, '_> {
             body,
             duration_ms: resp.duration_ms,
             traffic_id: resp.traffic_id,
+            dead: dead.into_inner(),
         })
     }
 
@@ -1036,7 +1090,20 @@ impl Scan<'_, '_> {
         value: &str,
     ) -> Option<Probe> {
         let injected = inject(req, point, value)?;
-        self.send(&injected).await
+        self.send_testing(&injected, tested_slot(point.kind, &point.name))
+            .await
+    }
+
+    /// Send `req`, in which `tested` is under test.
+    pub(crate) async fn send_testing(
+        &mut self,
+        req: &AuditRequest,
+        tested: Vec<Slot>,
+    ) -> Option<Probe> {
+        self.tested = tested;
+        let probe = self.send(req).await;
+        self.tested.clear();
+        probe
     }
 
     async fn baseline(&mut self, req: &AuditRequest) -> Option<Baseline> {
@@ -1047,6 +1114,19 @@ impl Scan<'_, '_> {
             slowest_ms: first.duration_ms.max(second.duration_ms),
             probe: first,
         })
+    }
+}
+
+/// What a probe at this point must keep a session from filling.
+fn tested_slot(kind: InsertionKind, name: &str) -> Vec<Slot> {
+    match kind {
+        InsertionKind::Header => vec![Slot::Header(name.to_string())],
+        InsertionKind::Cookie => vec![Slot::Cookie(name.to_string())],
+        InsertionKind::Query
+        | InsertionKind::Form
+        | InsertionKind::Json
+        | InsertionKind::Xml
+        | InsertionKind::PathSegment => Vec::new(),
     }
 }
 
@@ -1728,7 +1808,9 @@ async fn cache_poisoning(
                 (host.clone(), busted(name, None)?)
             }
         };
-        let probe = scan.send(&poisoned).await?;
+        let probe = scan
+            .send_testing(&poisoned, tested_slot(kind, name))
+            .await?;
         let reflected = |p: &Probe| {
             p.body.contains(&token) || p.headers.iter().any(|(_, v)| v.contains(&token))
         };
@@ -1739,7 +1821,11 @@ async fn cache_poisoning(
             url: clean_url,
             ..req.clone()
         };
-        let hit = scan.send(&clean).await?;
+        // What a visitor gets from the cache, so without the login.
+        scan.anonymous = true;
+        let hit = scan.send(&clean).await;
+        scan.anonymous = false;
+        let hit = hit?;
         if !reflected(&hit) {
             continue;
         }
@@ -1898,7 +1984,16 @@ async fn custom_check(
         _ => return None,
     };
     for (probe_req, payload, random, point) in probes {
-        let probe = scan.send(&probe_req).await;
+        let tested = match active.scope {
+            ActiveScope::InsertionPoint => tested_slot(point.kind, &point.name),
+            ActiveScope::Request => probe_req
+                .headers
+                .iter()
+                .filter(|(name, value)| req.headers.get(name) != Some(*value))
+                .map(|(name, _)| Slot::Header(name.to_string()))
+                .collect(),
+        };
+        let probe = scan.send_testing(&probe_req, tested).await;
         let (matched, evidence) = probe.as_ref().map_or((false, String::new()), |p| {
             template_matches(tpl, &random, p)
         });
@@ -1994,7 +2089,7 @@ pub async fn test_custom_check(
         }
     }
     report.requests_sent = scan.sent;
-    report.error = scan.failure();
+    report.error = scan.dead_failure();
     report
 }
 
@@ -2266,6 +2361,12 @@ where
 
     // Once the scan is over, the requests left are still gone through, to list their inputs.
     for (index, req) in requests.iter().enumerate() {
+        // The request before this one had answers that say nothing: it was not tested to the end.
+        if std::mem::take(&mut scan.dead) {
+            report
+                .untested
+                .add_request(&requests[index - 1], UntestedReason::SignInFailed);
+        }
         let (mut points, mut over_limit) = limited_points(req, &cfg.test_headers);
         // Identical method + URL + body is audited once: only an input the earlier request did
         // not carry (another cookie) is left to test.
@@ -2378,11 +2479,15 @@ where
                 &identities,
             );
         }
-        ledger.refusal = baseline_refusal(
-            &req.url,
-            base.probe.status,
-            base.probe.header("location").unwrap_or_default(),
-        );
+        ledger.refusal = if base.probe.dead {
+            Some(TryReason::SessionExpired)
+        } else {
+            baseline_refusal(
+                &req.url,
+                base.probe.status,
+                base.probe.header("location").unwrap_or_default(),
+            )
+        };
         if checks.contains(&CheckId::CachePoisoning) {
             scan.watch = Some(Watch::default());
             let found = cache_poisoning(&mut scan, req).await;
@@ -2511,6 +2616,13 @@ where
         report.items_done += usize::from(done);
         write(&mut ledger, ctx.store, &mut unwritten);
     }
+    if std::mem::take(&mut scan.dead)
+        && let Some(last) = requests.last()
+    {
+        report
+            .untested
+            .add_request(last, UntestedReason::SignInFailed);
+    }
 
     // Out-of-band callbacks arrive asynchronously; give late ones a moment, then match tokens.
     if !oast.tokens.is_empty() {
@@ -2604,7 +2716,12 @@ where
 
     report.requests_sent = scan.sent;
     report.ending = scan.ending();
-    report.warning = match (unsent.warning(), unwritten) {
+    let unsent = match (unsent.warning(), &scan.signed_out) {
+        (warning, None) => warning,
+        (None, Some(why)) => Some(why.clone()),
+        (Some(warning), Some(why)) => Some(format!("{why}. {warning}")),
+    };
+    report.warning = match (unsent, unwritten) {
         (warning, None) => warning,
         (warning, Some(why)) => {
             let lost = format!("What was tried could not be recorded: {why}");

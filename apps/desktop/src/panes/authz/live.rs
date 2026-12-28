@@ -145,6 +145,7 @@ impl LiveChecker {
             store: &self.store,
             blobs: Some(&self.blobs),
             bus: Some(&self.bus),
+            sessions: None,
         };
         let result = check_authorization(
             AuthzOriginal {
