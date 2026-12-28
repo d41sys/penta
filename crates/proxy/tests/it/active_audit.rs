@@ -19,6 +19,7 @@ use proxy::discovery::{DiscoveryConfig, run_content_discovery};
 use proxy::intruder::{AttackContext, AttackControl};
 use proxy::param_miner::{ParamMinerConfig, run_param_miner};
 use proxy::scan_report::{ScanEnding, UntestedReason};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 fn query_value(query: &str, key: &str) -> String {
@@ -347,7 +348,7 @@ async fn start_recorder() -> Result<(SocketAddr, Arc<Mutex<Vec<String>>>), std::
 }
 
 #[tokio::test]
-async fn no_probe_is_marked_pnt() -> Result<(), Box<dyn std::error::Error>> {
+async fn no_probe_names_penta() -> Result<(), Box<dyn std::error::Error>> {
     let (addr, seen) = start_recorder().await?;
     let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
     let pacer = EgressPacer::from_profile(NoiseProfile::Off);
@@ -364,7 +365,7 @@ async fn no_probe_is_marked_pnt() -> Result<(), Box<dyn std::error::Error>> {
     xml.method = "POST".into();
     xml.headers.set("Content-Type", "application/xml");
     xml.body = "<a><b>hi</b></a>".into();
-    let requests = [get(format!("http://{addr}/item?id=7")), xml];
+    let requests = [get(format!("http://{addr}/item?id=7&next=/home")), xml];
     let audit = ActiveAuditConfig {
         strategy: AuditStrategy::Thorough,
         oast_callback_base: Some(format!("http://{addr}/cb")),
@@ -394,10 +395,20 @@ async fn no_probe_is_marked_pnt() -> Result<(), Box<dyn std::error::Error>> {
 
     let seen = seen.lock().map_err(|_| "poisoned")?;
     assert!(0 < audited && audited < mined && mined < seen.len());
-    for probe in ["$((7*191))", "<!ENTITY", "/cb/", ".example"] {
+    for probe in [
+        "$((7*191))",
+        "<!ENTITY",
+        "/cb/",
+        ".example",
+        ".invalid",
+        "%0D%0A",
+    ] {
         assert!(seen.iter().any(|r| r.contains(probe)), "not sent: {probe}");
     }
-    let marked: Vec<&String> = seen.iter().filter(|r| r.contains("pnt")).collect();
+    let marked: Vec<&String> = seen
+        .iter()
+        .filter(|r| r.contains("pnt") || r.to_ascii_lowercase().contains("penta"))
+        .collect();
     assert!(
         marked.is_empty(),
         "{} of {}: {:#?}",
@@ -405,5 +416,57 @@ async fn no_probe_is_marked_pnt() -> Result<(), Box<dyn std::error::Error>> {
         seen.len(),
         marked.first()
     );
+    Ok(())
+}
+
+/// Writes `lang` into a response header as it came, line breaks included.
+#[tokio::test]
+async fn a_line_break_that_makes_a_response_header_is_found()
+-> Result<(), Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    let Ok(byte) = stream.read_u8().await else {
+                        return;
+                    };
+                    head.push(byte);
+                }
+                let head = String::from_utf8_lossy(&head).into_owned();
+                let target = head.split(' ').nth(1).unwrap_or_default();
+                let query = target.split_once('?').map_or("", |(_, q)| q);
+                let lang = query_value(query, "lang");
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Language: {lang}\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi"
+                );
+                let _ = stream.write_all(answer.as_bytes()).await;
+            });
+        }
+    });
+    let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+    let pacer = EgressPacer::from_profile(NoiseProfile::Off);
+    let store = WorkspaceStore::open_in_memory()?;
+    let ctx = AttackContext {
+        policy: &policy,
+        pacer: &pacer,
+        store: &store,
+        blobs: None,
+        bus: None,
+    };
+    let cfg = ActiveAuditConfig {
+        checks: vec![CheckId::HeaderInjection],
+        ..ActiveAuditConfig::default()
+    };
+    let request = [get(format!("http://{addr}/?lang=en&other=1"))];
+    let report = run_active_audit(&request, &cfg, ctx, &AttackControl::default(), |_| {}).await;
+    let hits: Vec<&str> = report
+        .issues
+        .iter()
+        .map(|i| i.insertion_point.name.as_str())
+        .collect();
+    assert_eq!(hits, ["lang"]);
     Ok(())
 }

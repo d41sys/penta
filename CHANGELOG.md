@@ -44,7 +44,7 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 - Match and replace body rules apply to bodies that are not UTF-8 and to compressed request bodies.
 - Sequencer runs its bit tests on each bit position across all tokens.
 - Decoder reads every member of a gzip stream and every JSON string escape, and refuses a Base32 text of an impossible length.
-- Active audit, hidden-parameter discovery, content discovery, the JWT attacks and the proof of an XSS no longer send values that start with `pnt`. Markers in requests are random and differ each time Penta starts. Some requests still name Penta, among them the open-redirect and header-injection checks, the `kid` of a JWT forged with Penta's own key, the desync and GraphQL introspection probes, and the crawler's default User-Agent.
+- The probes of Active audit, hidden-parameter discovery, content discovery, the JWT attacks, the desync scan and the GraphQL introspection check, and the proof of an XSS, no longer name Penta or send values that start with `pnt`. Their markers are random and differ each time Penta starts. Penta is still named in the User-Agents it sets, the origin of a PoC page it serves, the greeting of its SMTP listener, MCP client info and the boundary of a body changed to multipart.
 - A finding of a custom check whose path has `{{random}}` is named by the path as the check writes it. One found before under its random name appears once more.
 
 ### Fixed

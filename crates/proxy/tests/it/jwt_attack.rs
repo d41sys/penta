@@ -124,14 +124,26 @@ async fn forged_tokens_the_server_accepts_are_reported() -> TestResult {
         &token,
         &JwtForgeOptions {
             claim_overrides: [("role".to_string(), json!("admin"))].into_iter().collect(),
+            callback_url: Some("https://keys.example/jwks".into()),
             ..JwtForgeOptions::default()
         },
     )?;
+    let jwks: Value = serde_json::from_str(&forged.jwks_json)?;
+    let mut fetched_keys = 0;
     for variant in &forged.variants {
         let header = variant.token.split('.').next().unwrap_or_default();
         let header = String::from_utf8(B64.decode(header)?)?;
-        assert!(!header.contains("pnt"), "{header}");
+        assert!(
+            !header.contains("pnt") && !header.contains("penta"),
+            "{header}"
+        );
+        let header: Value = serde_json::from_str(&header)?;
+        if header.get("jku").or(header.get("x5u")).is_some() {
+            assert_eq!(header["kid"], jwks["keys"][0]["kid"]);
+            fetched_keys += 1;
+        }
     }
+    assert_eq!(fetched_keys, 2);
     let request = |path: &str| AuditRequest {
         method: "GET".into(),
         url: format!("http://{addr}{path}"),

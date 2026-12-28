@@ -91,6 +91,10 @@ async fn serve(mut stream: TcpStream, framing: Framing, arrivals: Arrivals) {
             }
         };
         let head = String::from_utf8_lossy(&buf[..head_end]).to_ascii_lowercase();
+        // A filter that knows Penta by name would drop the connection.
+        if head.contains("penta") {
+            return;
+        }
         let path = head.split(' ').nth(1).unwrap_or("/").to_string();
         let header = |name: &str| {
             head.lines().find_map(|l| {
