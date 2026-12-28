@@ -664,6 +664,43 @@ impl Drop for PtyOutput {
     }
 }
 
+/// How long the shell itself holds the foreground before a stop takes its command as ended.
+#[cfg(unix)]
+const BETWEEN_JOBS: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// How long a command that follows is watched before a stop ends it: the prompt's own commands
+/// are done by then, or the mark that says the line has ended has been read.
+#[cfg(unix)]
+const LINE_GOES_ON: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// `read` of the process `pid`, when it is there.
+#[cfg(unix)]
+fn process<T>(pid: sysinfo::Pid, read: impl FnOnce(&sysinfo::Process) -> T) -> Option<T> {
+    let mut system = sysinfo::System::new();
+    system.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::Some(&[pid]),
+        false,
+        sysinfo::ProcessRefreshKind::nothing(),
+    );
+    system.process(pid).map(read)
+}
+
+#[cfg(unix)]
+fn leader_of(job: nix::unistd::Pid) -> Option<sysinfo::Pid> {
+    u32::try_from(job.as_raw()).ok().map(sysinfo::Pid::from_u32)
+}
+
+/// Whether `job` is still a copy of what started it: a shell's child that has not become its
+/// program yet, or a subshell.
+#[cfg(unix)]
+fn is_copy_of_its_parent(job: nix::unistd::Pid) -> bool {
+    let of = |pid| process(pid, |p| (p.name().to_os_string(), p.parent()));
+    leader_of(job)
+        .and_then(of)
+        .and_then(|(name, parent)| Some(name == of(parent?)?.0))
+        .unwrap_or(false)
+}
+
 impl PtyIo {
     /// Whether the shell itself holds the terminal's foreground, i.e. no job runs in it (the shell
     /// is a session leader, so its pid is its process group). `None` where the OS cannot say.
@@ -848,31 +885,55 @@ impl PtyIo {
         (leader != shell && leader > 1).then(|| nix::unistd::Pid::from_raw(leader))
     }
 
+    /// The job that follows when the shell is only between two commands of a loop or a list.
+    /// `None` once the line has ended, or the shell has kept the front for [`BETWEEN_JOBS`]. What
+    /// started before `stop` is no such job but a shell inside this one, back in front.
+    #[cfg(unix)]
+    fn next_job(&self, stop: std::time::SystemTime) -> Option<nix::unistd::Pid> {
+        // Linux adds up two rounded times for the start of a process: up to a second too early.
+        let stop = stop
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |t| t.as_secs())
+            .saturating_sub(u64::from(cfg!(target_os = "linux")));
+        let (mut first_seen, mut idle_since) = (None, std::time::Instant::now());
+        while !self.gate.between_lines() {
+            let job = self.foreground_job().filter(|job| {
+                let started = leader_of(*job).and_then(|pid| process(pid, |p| p.start_time()));
+                started.is_none_or(|at| at >= stop)
+            });
+            let now = std::time::Instant::now();
+            if job.is_some() {
+                idle_since = now;
+                if now - *first_seen.get_or_insert(now) >= LINE_GOES_ON {
+                    return job;
+                }
+            } else if now - idle_since >= BETWEEN_JOBS {
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        None
+    }
+
     /// What a Global Stop does to a terminal: end the foreground job and keep the shell and its
-    /// background jobs. The job is interrupted, which also breaks a shell loop around it, then
-    /// sent `TERM`, then `KILL`.
+    /// background jobs. A shell loop around the job ends with it: as long as the line goes on
+    /// with another command, that one is ended too.
     #[cfg(unix)]
     fn end_foreground_job(&self) {
-        use nix::sys::signal::{Signal, killpg};
-        // Only ever a group the terminal says is in front now, or one that still has members:
-        // neither can be a reused id.
-        let Some(job) = self.foreground_job() else {
+        let stop = std::time::SystemTime::now();
+        let Some(mut job) = self.foreground_job().or_else(|| self.next_job(stop)) else {
             return;
         };
-        let _ = killpg(job, Signal::SIGINT);
         let work = policy::stop::begin(policy::stop::WorkKind::Terminal);
         let io = self.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            if killpg(job, None).is_ok() {
-                let _ = killpg(job, Signal::SIGTERM);
-                std::thread::sleep(policy::stop::TERM_GRACE);
-                if killpg(job, None).is_ok() {
-                    let _ = killpg(job, Signal::SIGKILL);
+            let give_up = std::time::Instant::now() + policy::stop::STOP_WAIT;
+            loop {
+                io.end_job(job);
+                match io.next_job(stop) {
+                    Some(next) if std::time::Instant::now() < give_up => job = next,
+                    _ => break,
                 }
-            }
-            while io.foreground_job() == Some(job) {
-                std::thread::sleep(std::time::Duration::from_millis(20));
             }
             // A job that left at once waits for the stop to list it. Bounded: work begun after
             // the list was taken is never told.
@@ -882,6 +943,46 @@ impl PtyIo {
             }
             drop(work);
         });
+    }
+
+    /// Interrupts `job`, which also breaks a shell loop around it, then sends `TERM`, then `KILL`,
+    /// and returns once it has left the foreground.
+    #[cfg(unix)]
+    fn end_job(&self, job: nix::unistd::Pid) {
+        use nix::sys::signal::{Signal, killpg};
+        // Only ever a group the terminal said is in front, or one that still has members:
+        // neither can be a reused id.
+        let left_within = |wait: std::time::Duration| {
+            let since = std::time::Instant::now();
+            while killpg(job, None).is_ok() {
+                if since.elapsed() >= wait {
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            true
+        };
+        let starting = is_copy_of_its_parent(job);
+        let half = std::time::Duration::from_millis(50);
+        let _ = killpg(job, Signal::SIGINT);
+        let mut left = left_within(half);
+        if !left {
+            // The shell's copy of itself loses an interrupt before it has become the program.
+            // A program that runs gets one only: many take a second as "leave at once".
+            if starting {
+                let _ = killpg(job, Signal::SIGINT);
+            }
+            left = left_within(half);
+        }
+        if !left {
+            let _ = killpg(job, Signal::SIGTERM);
+            if !left_within(policy::stop::TERM_GRACE) {
+                let _ = killpg(job, Signal::SIGKILL);
+            }
+        }
+        while self.foreground_job() == Some(job) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 
     #[cfg(not(unix))]
@@ -1520,7 +1621,8 @@ mod tests {
         assert!(!io.interrupt_foreground(), "no job: nothing to interrupt");
         io.write_input(b"sleep 30\n")?;
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-        while io.shell_in_foreground() != Some(false) {
+        // By name: in front but not yet `sleep`, the shell's child loses an interrupt.
+        while io.foreground_process().as_deref() != Some("sleep") {
             assert!(
                 tokio::time::Instant::now() < deadline,
                 "sleep never started"
