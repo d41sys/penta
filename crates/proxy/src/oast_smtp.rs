@@ -12,8 +12,8 @@
 //! that says why before the connection closes.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use domain::{Actor, EventBus, EventKind, OastCallbackRecord, WorkspaceStore};
@@ -25,6 +25,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, oneshot, watch};
 use tokio::time::{Instant, timeout, timeout_at};
 
+use crate::active::canary;
 use crate::oast::reachable_callback_addr;
 
 /// `OastCallbackRecord.label` of an SMTP interaction.
@@ -34,8 +35,9 @@ pub const SMTP_LABEL: &str = "smtp";
 pub const MAX_SMTP_TRANSCRIPT_TURNS: usize = 64;
 /// Rejected commands a connection may send before it is closed.
 pub const MAX_SMTP_ERRORS: usize = 10;
-/// The name the catcher greets with.
-const SERVER_NAME: &str = "penta-collaborator";
+/// The name the catcher greets with: random, so it neither names Penta nor equals the client's
+/// own name, which a mail server takes for a loop.
+static SERVER_NAME: LazyLock<String> = LazyLock::new(|| canary("smtp"));
 /// After the last reply, unread input is read and dropped for at most this long and this
 /// much, so closing does not reset the connection before the client reads the reply.
 const DRAIN_TIME: Duration = Duration::from_secs(1);
@@ -555,7 +557,10 @@ impl Conn {
     }
 
     async fn serve(mut self) {
-        if self.reply(&format!("220 {SERVER_NAME} ESMTP ready")).await {
+        if self
+            .reply(&format!("220 {} ESMTP ready", *SERVER_NAME))
+            .await
+        {
             self.converse().await;
         }
         if self.flush().await {
@@ -598,7 +603,7 @@ impl Conn {
                     self.pending.conversation.helo = arg.to_string();
                     let size = self.limits.max_message_bytes;
                     // The client's name is not echoed: it may hold a bare CR.
-                    self.reply(&format!("250-{SERVER_NAME}")).await
+                    self.reply(&format!("250-{}", *SERVER_NAME)).await
                         && self.reply("250-PIPELINING").await
                         && self.reply(&format!("250-SIZE {size}")).await
                         && self.reply("250 8BITMIME").await
@@ -606,7 +611,7 @@ impl Conn {
                 "HELO" => {
                     self.restart(&text, kept);
                     self.pending.conversation.helo = arg.to_string();
-                    self.reply(&format!("250 {SERVER_NAME}")).await
+                    self.reply(&format!("250 {}", *SERVER_NAME)).await
                 }
                 "MAIL" => self.mail(arg).await,
                 "RCPT" => self.rcpt(arg).await,
@@ -948,6 +953,40 @@ mod tests {
         );
         assert_eq!(c.hits_total.load(Ordering::Relaxed), 1);
         c.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn no_reply_names_penta() -> TestResult {
+        let (_c, _store) = catcher(SmtpLimits::default()).await?;
+        let mut client = Client::connect(_c.listen_addr).await?;
+        let mut said = client.reply().await?;
+        for command in [
+            "EHLO",
+            "RCPT TO:<b@y>",
+            "AUTH PLAIN",
+            "EHLO x",
+            "HELO x",
+            "MAIL FROM:<a@x>",
+            "RCPT TO:<b@y>",
+            "DATA",
+            "hi\r\n.",
+            "VRFY b",
+            "NOPE",
+            "QUIT",
+        ] {
+            client.send(format!("{command}\r\n").as_bytes()).await?;
+            said.extend(client.reply().await?);
+        }
+        let named: Vec<&String> = said
+            .iter()
+            .filter(|line| line.to_ascii_lowercase().contains("penta"))
+            .collect();
+        assert!(named.is_empty(), "{named:?}");
+        // One server keeps one name.
+        let name = said[0].split(' ').nth(1).ok_or("no name")?;
+        assert!(said.contains(&format!("250-{name}")), "{said:?}");
+        assert!(said.contains(&format!("250 {name}")), "{said:?}");
         Ok(())
     }
 
