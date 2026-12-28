@@ -210,7 +210,7 @@ fn result_cols<'a>(
     let mut cols = vec![
         grid::Col::num("#", 56.0),
         grid::Col::fill("Payload", 160.0),
-        grid::Col::num(cx.text("ui.status"), 72.0),
+        grid::Col::num(cx.text("ui.status"), 88.0),
     ];
     let mut kinds = vec![Kind::Index, Kind::Payload, Kind::Status];
     let optional = [

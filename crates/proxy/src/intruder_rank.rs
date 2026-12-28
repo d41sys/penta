@@ -125,21 +125,76 @@ fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
-/// Where `needle` first stands as a whole word in `text`, from byte `from` on.
-fn find_word(text: &str, needle: &str, mut from: usize) -> Option<usize> {
-    let first = needle.chars().next()?;
-    let last = needle.chars().next_back()?;
-    loop {
-        let at = from + text.get(from..)?.find(needle)?;
-        let end = at + needle.len();
-        let before = text[..at].chars().next_back();
-        let after = text[end..].chars().next();
-        if !(is_word(first) && before.is_some_and(is_word)
-            || is_word(last) && after.is_some_and(is_word))
-        {
-            return Some(at);
+/// Where `needle` stands as a whole word in `text`, in order, also where two overlap. It reads
+/// `text` once (Knuth-Morris-Pratt): both come from outside, and a search begun again after each
+/// near miss takes minutes on a long run of one letter.
+struct Words<'a> {
+    text: &'a str,
+    needle: &'a str,
+    /// For each byte of `needle`: how much of its start also ends there.
+    back: Vec<usize>,
+    /// How much of `text` is read, and how much of `needle` its end matches.
+    read: usize,
+    matched: usize,
+}
+
+impl<'a> Words<'a> {
+    fn new(text: &'a str, needle: &'a str) -> Self {
+        let bytes = needle.as_bytes();
+        let mut back = vec![0; bytes.len()];
+        let mut matched = 0;
+        for at in 1..bytes.len() {
+            while matched > 0 && bytes[at] != bytes[matched] {
+                matched = back[matched - 1];
+            }
+            matched += usize::from(bytes[at] == bytes[matched]);
+            back[at] = matched;
         }
-        from = at + first.len_utf8();
+        Self {
+            text,
+            needle,
+            back,
+            read: 0,
+            matched: 0,
+        }
+    }
+
+    fn is_whole(&self, at: usize) -> bool {
+        let joined = |inside: Option<char>, outside: Option<char>| {
+            inside.is_some_and(is_word) && outside.is_some_and(is_word)
+        };
+        let end = at + self.needle.len();
+        !joined(
+            self.needle.chars().next(),
+            self.text[..at].chars().next_back(),
+        ) && !joined(
+            self.needle.chars().next_back(),
+            self.text[end..].chars().next(),
+        )
+    }
+}
+
+impl Iterator for Words<'_> {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<usize> {
+        let needle = self.needle.as_bytes();
+        let last = *self.back.last()?;
+        while let Some(&byte) = self.text.as_bytes().get(self.read) {
+            self.read += 1;
+            while self.matched > 0 && byte != needle[self.matched] {
+                self.matched = self.back[self.matched - 1];
+            }
+            self.matched += usize::from(byte == needle[self.matched]);
+            if self.matched == needle.len() {
+                self.matched = last;
+                let at = self.read - needle.len();
+                if self.is_whole(at) {
+                    return Some(at);
+                }
+            }
+        }
+        None
     }
 }
 
@@ -164,7 +219,8 @@ fn echo_forms(payloads: &[String]) -> Vec<String> {
 /// `body` with [`ECHO`] in place of each of `forms` that stands there as a whole word, and what
 /// was taken out, in order.
 fn strip<'a>(body: &str, forms: &'a [String]) -> (String, Vec<&'a str>) {
-    let mut next: Vec<Option<usize>> = forms.iter().map(|f| find_word(body, f, 0)).collect();
+    let mut found: Vec<Words> = forms.iter().map(|form| Words::new(body, form)).collect();
+    let mut next: Vec<Option<usize>> = found.iter_mut().map(Iterator::next).collect();
     let mut out = String::with_capacity(body.len());
     let mut taken = Vec::new();
     let mut done = 0;
@@ -178,9 +234,9 @@ fn strip<'a>(body: &str, forms: &'a [String]) -> (String, Vec<&'a str>) {
         out.push(ECHO);
         taken.push(form);
         done = at + form.len();
-        for (at, form) in next.iter_mut().zip(forms) {
-            if at.is_some_and(|at| at < done) {
-                *at = find_word(body, form, done);
+        for (at, found) in next.iter_mut().zip(&mut found) {
+            while at.is_some_and(|at| at < done) {
+                *at = found.next();
             }
         }
     }
@@ -321,7 +377,7 @@ impl Sample {
     /// Cut `text` into its parts; `taken` are the payloads that were at its marks.
     fn cut(&mut self, text: &str, taken: &[&str]) {
         let mut taken = taken.iter();
-        // How many parts had a label so far, by the label as it came.
+        // How many parts had a label so far, by the label.
         let mut before: HashMap<u64, u32> = HashMap::new();
         let mut around = (0, 0);
         let (mut start, mut tag) = (0, false);
@@ -383,10 +439,19 @@ impl Sample {
                 }
             }
             let label_came = named.map_or(shown, |_| label_of(&came, is_tag).unwrap_or(shown));
-            let nth = before.entry(hash64((kind, label_came))).or_insert(0);
-            let slot = hash64((kind, shown, *nth));
-            let slot_came = hash64((kind, label_came, *nth));
-            *nth += 1;
+            // Two labels that came can be one label without their payloads, so each is counted
+            // by itself: no two parts of an answer may have one slot.
+            let mut numbered = |label: &str| {
+                let nth = before.entry(hash64((kind, label))).or_insert(0);
+                *nth += 1;
+                hash64((kind, label, *nth - 1))
+            };
+            let slot = numbered(shown);
+            let slot_came = if label_came == shown {
+                slot
+            } else {
+                numbered(label_came)
+            };
             let value = hash32(part);
             self.parts.push(Part { slot, value, label });
             if self.echoes.len() < MAX_ECHOES {
@@ -1022,6 +1087,69 @@ mod tests {
             value: (hash64(value) as u32).max(1),
             label: (0, 40),
         }
+    }
+
+    fn answer(body: &str, payloads: &[&str]) -> Sample {
+        let forms = echo_forms(&payloads.iter().map(|p| p.to_string()).collect::<Vec<_>>());
+        let (text, taken) = strip(body, &forms);
+        let mut out = sample(0, Vec::new());
+        out.cut(&text, &taken);
+        out.text = text;
+        out
+    }
+
+    #[test]
+    fn two_labels_that_are_payloads_are_two_parts() {
+        let bodies = [
+            ("admin: no\nguest: no\n", &["admin", "guest"][..]),
+            // One payload, as sent and decoded.
+            ("a%62cd: no\nabcd: no\n", &["a%62cd"]),
+        ];
+        for (body, payloads) in bodies {
+            let mut slots: Vec<u64> = answer(body, payloads)
+                .parts
+                .iter()
+                .map(|p| p.slot)
+                .collect();
+            assert_eq!(slots.len(), 2, "{body}");
+            slots.dedup();
+            assert_eq!(slots.len(), 2, "{body}");
+            let mut ranker = Ranker::default();
+            for id in 0..6 {
+                ranker.add(id, answer(body, payloads));
+            }
+            let verdicts = ranker.finish(Some(200));
+            assert_eq!(verdicts.len(), 6);
+            assert!(verdicts.iter().all(|v| v.odd.score == 0), "{body}");
+        }
+    }
+
+    #[test]
+    fn payloads_are_found_as_whole_words_also_where_they_overlap() {
+        let at = |text, needle| Words::new(text, needle).collect::<Vec<_>>();
+        assert_eq!(at("id idx id", "id"), [0, 7]);
+        assert_eq!(at("a-a-a-a", "a-a"), [0, 2, 4]);
+        assert_eq!(at("aab aaab aab", "aab"), [0, 9]);
+        assert_eq!(at("xé é, éx", "é"), [4]);
+        assert_eq!(at("x../../..y", "../.."), [1, 4]);
+        assert_eq!(at("", "id"), [0; 0]);
+        assert_eq!(at("id", ""), [0; 0]);
+    }
+
+    #[test]
+    fn a_long_payload_against_a_body_that_nearly_has_it_everywhere_is_quick() {
+        let started = Instant::now();
+        for (payload, body) in [
+            ("a".repeat(5000), "a".repeat(4 << 20)),
+            ("ab ".repeat(2000) + "a", "ab ".repeat(1 << 20)),
+        ] {
+            let forms = [payload];
+            let (left, taken) = strip(&body, &forms);
+            assert!(taken.is_empty());
+            assert_eq!(left.len(), body.len());
+        }
+        // Begun again after each near miss, this takes minutes.
+        assert!(started.elapsed() < Duration::from_secs(20));
     }
 
     #[test]
