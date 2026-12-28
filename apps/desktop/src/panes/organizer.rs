@@ -18,7 +18,7 @@ use domain::store::{
 use domain::{BlobStore, HeaderList, TrafficTool, WorkspaceStore};
 use weft::kit::{ContextMenu, ContextMenuModel, MenuOption, Tone};
 use weft::{
-    Act, Builtin, ContextEvent, Cursor, Cx, El, SortOrder, TextAlign, col, el, icon, list, row,
+    Act, Builtin, ContextEvent, Cursor, Cx, El, SortOrder, TextAlign, col, icon, list, row,
 };
 
 use crate::App;
@@ -1719,17 +1719,10 @@ fn manual_stash_panel(app: &App, cx: &Cx, anchor: &str) -> El<App> {
         .on_change(|app: &mut App, _, v| app.organizer.manual_response = v)
         .build(cx),
     ))
-    .child(
-        row().w_full().child(el().grow(1.0)).child(
-            ui::button(
-                cx,
-                "organizer-manual-save",
-                cx.text("organizer.manual.stash"),
-                Kind::Primary,
-            )
-            .on_press(|app: &mut App, _| submit_manual_stash(app))
-            .build(cx),
-        ),
+    .primary(
+        "organizer-manual-save",
+        cx.text("organizer.manual.stash"),
+        |app: &mut App, _| submit_manual_stash(app),
     )
     .on_close(|s: &mut App, _| s.organizer.panel = None)
     .build(cx)

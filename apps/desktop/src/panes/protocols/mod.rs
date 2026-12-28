@@ -726,14 +726,6 @@ fn framing_panel(app: &App, cx: &Cx) -> El<App> {
                 .max_lines(3),
         );
     }
-    let apply = ui::button(
-        cx,
-        "protocols-form-apply",
-        cx.text("dynamic_re.protocols.apply"),
-        Kind::Quiet,
-    )
-    .on_press(|s: &mut App, _| apply_form(s))
-    .build(cx);
     let captured = ui::button(
         cx,
         "protocols-form-captured",
@@ -754,13 +746,18 @@ fn framing_panel(app: &App, cx: &Cx) -> El<App> {
             col()
                 .w_full()
                 .gap(tk.gap)
-                .child(row().gap(tk.gap).child(apply).child(captured))
+                .child(row().child(captured))
                 .child(ui::text::caption(t, cx.text("dynamic_re.protocols.tlv_help")).max_lines(3)),
         )
         .on_reset(!guessed, |s: &mut App, _| {
             s.dynamic_re.protocols.panel = Panel::None;
             reframe(s, Choice::Auto);
         })
+        .primary(
+            "protocols-form-apply",
+            cx.text("dynamic_re.protocols.apply"),
+            |s: &mut App, _| apply_form(s),
+        )
         .on_close(|s: &mut App, _| s.dynamic_re.protocols.panel = Panel::None)
         .build(cx)
 }
