@@ -54,6 +54,14 @@ const FOLD_ACTIONS: f32 = 240.0;
 const SIDE_MIN: f32 = 480.0;
 const SIDE_MIN_OWN: f32 = 520.0;
 
+/// Where the pane is too low for one half over the other, they sit side by side from this
+/// width each: the strips fold their views, and both messages are read whole.
+const SIDE_MIN_LOW: f32 = 320.0;
+
+/// The least a pair keeps under what else a detail shows: in a low window the detail scrolls
+/// to it instead of squeezing it.
+pub const MIN_H: f32 = 200.0;
+
 /// The request or the response.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Which {
@@ -476,7 +484,12 @@ impl<'a> Pair<'a> {
         let sep = if lines { 1.0 } else { ui::DIVIDER };
         let width = self.width;
         let side_by_side = (width - sep) / count.max(1) as f32;
+        let probe = format!("{}-pair-probe", self.key);
+        let least_each = stacked_h(t);
+        let least = count as f32 * least_each + sep;
+        let low = ui::probed(cx, &probe).is_some_and(|(_, h)| h < least);
         let stacked = count > 1
+            && !(low && side_by_side >= SIDE_MIN_LOW)
             && (ui::Size::of(self.width) == Size::Compact
                 || side_by_side < if own { SIDE_MIN_OWN } else { SIDE_MIN });
         let half_w = if stacked || count < 2 {
@@ -507,8 +520,6 @@ impl<'a> Pair<'a> {
             (true, Some(first), Some(second)) => {
                 // The halves share the pane's height with a divider the operator drags; under two
                 // halves' least they scroll. The height is the scroll view's of the last frame.
-                let least_each = stacked_h(t);
-                let least = count as f32 * least_each + sep;
                 let scroll = format!("{key}-pair-scroll");
                 let height = cx
                     .scroll(&scroll)
@@ -551,14 +562,19 @@ impl<'a> Pair<'a> {
         };
         // Flush with its region: the halves are parts (tinted strip, body; tiles in Surfaces)
         // and this holds them as one part for the split.
-        col().key(format!("{key}-pair")).w_full().h_full().child(
-            col()
-                .key(format!("{key}-pair-body"))
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .child(body),
-        )
+        col()
+            .key(format!("{key}-pair"))
+            .w_full()
+            .h_full()
+            .child(ui::probe(&probe))
+            .child(
+                col()
+                    .key(format!("{key}-pair-body"))
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .child(body),
+            )
     }
 }
 
@@ -1091,6 +1107,27 @@ mod tests {
                 .unwrap();
         let rt = Runtime::new(App::new(&dir, true), view, (width, 700.0), 1.0, false);
         (temp, rt)
+    }
+
+    /// Too narrow for two halves in a high window; in one too low to stack them they sit side
+    /// by side all the same.
+    #[test]
+    fn a_low_pane_puts_the_halves_side_by_side() {
+        let (_temp, mut rt) = window_at(false, 700.0);
+        for (height, beside) in [(700.0, false), (280.0, true), (700.0, false)] {
+            rt.resize((700.0, height), 1.0);
+            for _ in 0..4 {
+                rt.advance(0.1);
+                rt.frame();
+            }
+            let request = rt.rect_of("t-request-strip").unwrap();
+            let response = rt.rect_of("t-response-strip").unwrap();
+            assert_eq!(
+                (response.y - request.y).abs() < 1.0,
+                beside,
+                "{height}: {request:?} {response:?}"
+            );
+        }
     }
 
     #[test]

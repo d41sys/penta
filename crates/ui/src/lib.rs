@@ -151,7 +151,7 @@ pub use rail::{
     MasterDetail, RailRow, action_bar, action_bar_h, info, master_detail, rail_head, rail_list,
     rail_row,
 };
-pub use scroll::{FadeScroll, Surface, fades_over, track, wheel_for};
+pub use scroll::{FadeScroll, Surface, fades_over, probe, probed, track, wheel_for};
 pub use split::{Axis, DIVIDER, Split, SplitState, Splits, split};
 pub use tabs::{
     SubTab, subtab_bar, subtab_menu, subtab_menu_width, subtab_shows_active, subtabs_width,

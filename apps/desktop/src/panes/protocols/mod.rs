@@ -347,7 +347,7 @@ fn body(app: &App, cx: &Cx) -> El<App> {
         app.pane_width(cx, Pane::DynamicRe),
         app.body_box(cx, Pane::DynamicRe).1,
     );
-    if span.0 < SIDE_BY_SIDE_W {
+    if span.0 < SIDE_BY_SIDE_W || span.1 < SIDE_BY_SIDE_H {
         return compact_body(app, cx, a, span.0);
     }
     let bottom = place(app, cx, "protocols-bottom", compact, span).over(0.62);
@@ -378,6 +378,8 @@ fn body(app: &App, cx: &Cx) -> El<App> {
 const COMPACT_PART_H: f32 = 320.0;
 /// Under this pane width the list and its detail would stack, and five stacked parts have no room: they scroll.
 const SIDE_BY_SIDE_W: f32 = 780.0;
+/// Under this height the lower parts lose the buttons at their feet: they scroll.
+const SIDE_BY_SIDE_H: f32 = 560.0;
 
 fn compact_body(app: &App, cx: &Cx, a: &Rc<Held<Analysis>>, width: f32) -> El<App> {
     let part = |el: El<App>| {
