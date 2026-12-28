@@ -21,6 +21,7 @@ use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -65,7 +66,7 @@ use protect::{
     verify_audit_entries,
 };
 use proxy::{
-    ForeignHost, ProxyConfig, RaceConfig, ReplayOptions, ReplayRequest, Upstream,
+    ForeignHost, LoginBudget, ProxyConfig, RaceConfig, ReplayOptions, ReplayRequest, Upstream,
     replay_with_options, run_race_burst_with_config, start_proxy,
 };
 use serde_json::Value;
@@ -3876,6 +3877,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 ..AutonomousRunOptions::default()
             };
             let ctx = AutonomousContext {
+                logins: &agent::RunLogins::default(),
                 policy: &policy,
                 store: &store,
                 blobs: Some(&blobs),
@@ -4883,6 +4885,9 @@ async fn serve_mcp_stdio(
         grants,
         docker: None,
         view: plugins::workspace_view(&layout.root),
+        sessions: Arc::default(),
+        // A server has no run to end, so its sign-ins are counted by the hour.
+        budget: Arc::new(LoginBudget::hourly()),
     };
     let stdin = io::BufReader::new(io::stdin());
     let stdout = io::stdout();
@@ -5544,6 +5549,8 @@ mod tests {
             grants: Default::default(),
             docker: None,
             view: plugins::workspace_view(Path::new("")),
+            sessions: Default::default(),
+            budget: Default::default(),
         };
         let input = concat!(
             r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#,
@@ -5596,6 +5603,8 @@ mod tests {
             grants: Default::default(),
             docker: None,
             view: plugins::workspace_view(Path::new("")),
+            sessions: Default::default(),
+            budget: Default::default(),
         };
         serve_mcp_stream(reader, &mut output, &ctx, None)
             .await

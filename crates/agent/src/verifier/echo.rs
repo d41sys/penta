@@ -703,6 +703,7 @@ mod tests {
 
     fn get(path: &str) -> PocRequest {
         PocRequest {
+            account: None,
             method: "GET".to_string(),
             url: format!("http://127.0.0.1:3000{path}"),
             headers: BTreeMap::new(),

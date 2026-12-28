@@ -104,6 +104,8 @@ impl Harness {
         verifier: Option<&'a dyn PocVerifier>,
     ) -> Result<McpWriteContext<'a>, Box<dyn Error>> {
         Ok(McpWriteContext {
+            sessions: Default::default(),
+            budget: Default::default(),
             scope: Box::new(move || Ok(scope.clone())),
             store: &self.store,
             blobs: Some(&self.blobs),

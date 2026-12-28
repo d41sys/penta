@@ -1274,6 +1274,17 @@ impl TrafficRecord {
             .iter()
             .any(|reason| self.state_reason.contains(reason))
     }
+
+    /// Take from a login step's row what an agent is not shown: its headers and bodies. The
+    /// method, the address and the status stay.
+    pub fn hide_login_step(&mut self) {
+        if self.tool == TrafficTool::Login {
+            self.request_headers_json = "[]".to_string();
+            self.response_headers_json = "[]".to_string();
+            self.request_blob_hash = None;
+            self.response_blob_hash = None;
+        }
+    }
 }
 
 /// Persisted finding record anchored to an asset and captured HTTP exchange.

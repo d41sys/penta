@@ -950,6 +950,11 @@ async fn run_autonomous_task(req: RunRequest) {
         blobs: Some(&host.blobs),
         bus: &host.bus,
         vault: &host.vault,
+        // The workspace's own sessions, so the run and the person share one login.
+        logins: &agent::RunLogins {
+            sessions: Arc::clone(&host.sessions),
+            budget: Arc::default(),
+        },
         proxy: listener.as_ref().map(|(url, chained)| {
             if *chained {
                 ProxyRoute::External(url)

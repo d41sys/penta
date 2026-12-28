@@ -211,6 +211,7 @@ struct Env {
     store: WorkspaceStore,
     bus: EventBus,
     vault: AgentVaultBroker,
+    logins: agent::RunLogins,
 }
 
 impl Env {
@@ -224,11 +225,13 @@ impl Env {
             store,
             bus: EventBus::new(),
             vault: AgentVaultBroker::ephemeral(),
+            logins: agent::RunLogins::default(),
         })
     }
 
     fn ctx(&self) -> AutonomousContext<'_> {
         AutonomousContext {
+            logins: &self.logins,
             policy: &self.policy,
             store: &self.store,
             blobs: None,

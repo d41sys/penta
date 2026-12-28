@@ -7,6 +7,7 @@ use protect::AgentVaultBroker;
 use proxy::authz::{roles, saved_config};
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use domain::blobs::{BlobError, BlobStore};
 use domain::{
@@ -16,15 +17,17 @@ use domain::{
     compute_finding_fingerprint, severity_label,
 };
 use policy::ScopePolicy;
-use proxy::Upstream;
 use proxy::browser::find_chromium;
+use proxy::{AccountLogin, Caller, SentAs, Upstream, account_login, two_rules_named};
 use serde::Deserialize;
 use serde_json::Value;
 use thiserror::Error;
 use url::Position;
 
+use crate::auth_diff::RunLogins;
 use crate::evidence::{EvidenceClaim, check_evidence, check_traffic_matches_target};
 use crate::verifier::access::{Shown, is_access_control};
+use crate::verifier::acting::Acting;
 use crate::verifier::{
     DismissalReason, FindingStage, Oracle, PocProof, PocRequest, ProofLevel, ProofReport,
     ProxyRoute, RetestCheck, SavedAccounts, ScriptHistory, VerifyError, Victim, check_filled_in,
@@ -223,6 +226,10 @@ impl ParsedSubmission {
                     Role::Named(role.name)
                 };
             }
+            request.account = role
+                .account
+                .as_ref()
+                .map(|account| account.name().to_string());
             for (header, handle) in role.headers {
                 granted.push(handle.clone());
                 // The call's anti-forgery cookies, which the conflict check let through, stay.
@@ -262,6 +269,7 @@ impl ParsedSubmission {
             notes.push(format!("victim is {}{expired}", role.name));
             granted.extend(role.headers.iter().map(|(_, handle)| handle.clone()));
             victim.headers = role.headers.into_iter().collect();
+            victim.account = role.account.map(|account| account.name().to_string());
             victim.attacker = match &tried_as {
                 Role::Named(name) => Some(name.clone()),
                 Role::Anonymous | Role::Unknown => None,
@@ -287,6 +295,11 @@ fn request_part(
         return None;
     };
     let mut obj = obj.clone();
+    if obj.contains_key("account") {
+        problems.push(format!(
+            "{key}.account cannot be set; name the role to send as in 'role'"
+        ));
+    }
     let role = match obj.remove("role") {
         None | Some(Value::Null) => None,
         Some(Value::String(r)) => Some(r),
@@ -381,6 +394,7 @@ pub fn parse_submission(args: &Value) -> Result<ParsedSubmission, DraftError> {
                     .map(|role| Victim {
                         role,
                         headers: std::collections::BTreeMap::new(),
+                        account: None,
                         attacker: None,
                     }),
             },
@@ -618,6 +632,8 @@ pub struct GateContext<'a> {
     pub proxy: Option<ProxyRoute<'a>>,
     /// Fills in the `{{vault:...}}` handles of the proof's requests.
     pub vault: Option<&'a protect::AgentVaultBroker>,
+    /// Signs in the accounts the proof's requests are sent as, within one run's budget.
+    pub logins: &'a RunLogins,
     pub now_ms: i64,
 }
 
@@ -742,9 +758,16 @@ async fn submit_finding_in(
             None,
         )?);
     }
+    let mut untold = None;
     let refused = match &draft.counterevidence {
-        Some(c) => control_mismatch(ctx, c.control_traffic_id, proof, claim)?
-            .map(DismissalReason::ControlMismatch),
+        Some(c) => match control_mismatch(ctx, c.control_traffic_id, proof, claim)? {
+            Some(ControlDoubt::Mismatch(why)) => Some(DismissalReason::ControlMismatch(why)),
+            Some(ControlDoubt::Untold(why)) => {
+                untold = Some(why);
+                None
+            }
+            None => None,
+        },
         None => Some(DismissalReason::NoCounterevidence),
     };
     if let Some(reason) = refused {
@@ -794,6 +817,10 @@ async fn submit_finding_in(
         })
     };
 
+    if let Some(why) = untold {
+        return hold_open(why.into(), None, &[]);
+    }
+
     // The gate sends the attack twice. A second deletion finds nothing and would refute a
     // finding that is true, so none is sent.
     if proof.destroys() {
@@ -809,8 +836,31 @@ async fn submit_finding_in(
             ProxyRoute::Direct(&saved)
         }
     };
-    let ran = run_proof_in(browser, ctx.policy, proof, proxy, ctx.vault, ctx.scripts()).await;
+    let acting = Acting::new(
+        ctx.store,
+        ctx.blobs,
+        &ctx.logins.sessions,
+        Caller::Agent(Arc::clone(&ctx.logins.budget)),
+    );
+    let ran = run_proof_in(
+        browser,
+        ctx.policy,
+        proof,
+        proxy,
+        ctx.vault,
+        Some(&acting),
+        ctx.scripts(),
+    )
+    .await;
+    // Whatever was seen, it says nothing of the site if a session that gave it has ended.
+    let ran = match ran {
+        Ok(report) => acting.confirm_all(ctx.policy).await.map(|()| report),
+        failed => failed,
+    };
     let report = match ran {
+        Err(error @ VerifyError::NotSignedIn { .. }) => {
+            return hold_open(error.to_string().into(), None, &[]);
+        }
         Err(VerifyError::NoBrowser)
             if NeededProof::of(&draft.cwe) == Some(NeededProof::ScriptRan) =>
         {
@@ -833,7 +883,17 @@ async fn submit_finding_in(
     let mut others = Others::default();
     if is_access_control(&draft.cwe) {
         let saved = SavedAccounts::of(saved_config(ctx.store));
-        let looked = look_at_access(ctx, proof, &report, proxy, &saved).await?;
+        let looked = look_at_access(ctx, proof, &report, proxy, &saved, &acting).await;
+        let looked = match looked {
+            Ok(looked) => acting.confirm_all(ctx.policy).await.map(|()| looked),
+            failed => failed,
+        };
+        let looked = match looked {
+            Err(error @ VerifyError::NotSignedIn { .. }) => {
+                return hold_open(error.to_string().into(), Some(report.curl_command), &[]);
+            }
+            looked => looked?,
+        };
         others.exchanges = looked.exchanges;
         match looked.shown {
             Shown::Flaw(what) => others.seen = Some(what),
@@ -906,37 +966,79 @@ fn control_mismatch(
     id: i64,
     proof: &PocProof,
     claim: &EvidenceClaim,
-) -> Result<Option<String>, GateError> {
+) -> Result<Option<ControlDoubt>, GateError> {
+    let mismatch = |why: &str| Ok(Some(ControlDoubt::Mismatch(why.to_string())));
     let Some(row) = ctx.store.get_traffic_by_id(id)? else {
-        return Ok(Some("History has no exchange with that id".into()));
+        return mismatch("History has no exchange with that id");
     };
     if row.state != TrafficState::Complete || row.status_code == 0 || row.response_body_cut() {
-        return Ok(Some("it got no complete answer".into()));
+        return mismatch("it got no complete answer");
     }
-    let headers = HeaderList::from_json(&row.request_headers_json)?;
+    let mut headers = HeaderList::from_json(&row.request_headers_json)?;
     let body = match (&row.request_blob_hash, ctx.blobs) {
         (None, _) => Vec::new(),
         (Some(hash), Some(blobs)) => blobs.get(hash)?,
         // What was sent cannot be read, so nothing says it was the control.
-        (Some(_), None) => return Ok(Some("its request body cannot be read".into())),
+        (Some(_), None) => return mismatch("its request body cannot be read"),
     };
-    let sent = Sent {
+    let as_recorded = headers.clone();
+    // Which account a row was sent as, its headers no longer say: the login put its session on.
+    if let Some(name) = &proof.control.account {
+        let account = account_for(ctx, name, &proof.control.url);
+        let shared = account.as_ref().and_then(AccountLogin::shared_rule_name);
+        match account
+            .as_ref()
+            .map_or(SentAs::Untold, |account| account.sent_as(&mut headers))
+        {
+            SentAs::Same | SentAs::Nobody => {}
+            SentAs::Other => return mismatch("it was sent as somebody else"),
+            SentAs::Untold => {
+                let next = shared.map_or_else(
+                    || "Send the control again, then verify.".to_string(),
+                    two_rules_named,
+                );
+                return Ok(Some(ControlDoubt::Untold(format!(
+                    "Not verified: History cannot say whose session exchange {id} was sent \
+                     with, so it cannot stand as the control sent as {name}. {next}"
+                ))));
+            }
+        }
+    }
+    let mut sent = Sent {
         row: &row,
         headers,
         body: String::from_utf8_lossy(&body).into_owned(),
     };
     let differing = sent.differences(&proof.control, &proof.attack);
     if !differing.is_empty() {
-        return Ok(Some(format!(
-            "these parts differ: {}",
-            differing.join(", ")
-        )));
+        return mismatch(&format!("these parts differ: {}", differing.join(", ")));
     }
     // A redacted row can read as both requests; if it is cited as the attack's evidence, it
     // is the attack.
-    let attack = claim.traffic_ids.contains(&id)
-        && sent.differences(&proof.attack, &proof.control).is_empty();
-    Ok(attack.then(|| "it is the attack's own exchange".into()))
+    let mut may_be_attack = claim.traffic_ids.contains(&id);
+    if may_be_attack && let Some(name) = &proof.attack.account {
+        sent.headers = as_recorded;
+        may_be_attack = account_for(ctx, name, &proof.attack.url)
+            .is_none_or(|account| account.sent_as(&mut sent.headers) != SentAs::Other);
+    }
+    if may_be_attack && sent.differences(&proof.attack, &proof.control).is_empty() {
+        return mismatch("it is the attack's own exchange");
+    }
+    Ok(None)
+}
+
+/// Why a cited exchange does not stand as the control.
+enum ControlDoubt {
+    Mismatch(String),
+    /// History cannot say, so the finding is held rather than dismissed.
+    Untold(String),
+}
+
+/// The account `name` as its login is taken up for `url`, when it can be.
+fn account_for(ctx: &GateContext<'_>, name: &str, url: &str) -> Option<AccountLogin> {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|url| account_login(ctx.store, name, &url).ok().flatten())
 }
 
 /// Headers that say who is asking: a request that does not state one must not have carried it.
@@ -1302,6 +1404,9 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    static IDLE_LOGINS: std::sync::LazyLock<RunLogins> =
+        std::sync::LazyLock::new(RunLogins::default);
     use crate::test_support::{serve, serve_raw};
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -1397,6 +1502,7 @@ mod tests {
             repo_root: None,
             proxy: None,
             vault: None,
+            logins: &IDLE_LOGINS,
             now_ms: 5,
         };
         let good = args(&store, addr, traffic_id);
@@ -1455,6 +1561,7 @@ mod tests {
             repo_root: None,
             proxy: None,
             vault: None,
+            logins: &IDLE_LOGINS,
             now_ms: 5,
         };
         let good = args(&store, addr, traffic_id);
@@ -1531,6 +1638,7 @@ mod tests {
             repo_root: None,
             proxy: None,
             vault: None,
+            logins: &IDLE_LOGINS,
             now_ms: 5,
         };
         Ok(
@@ -1779,6 +1887,7 @@ mod tests {
             repo_root: None,
             proxy: None,
             vault: None,
+            logins: &IDLE_LOGINS,
             now_ms: 5,
         }
     }
@@ -1817,6 +1926,7 @@ mod tests {
             repo_root: None,
             proxy: None,
             vault: None,
+            logins: &IDLE_LOGINS,
             now_ms: 5,
         };
         let mut a = args(&store, addr, traffic_id);
@@ -2077,6 +2187,7 @@ mod tests {
             repo_root: None,
             proxy: None,
             vault: None,
+            logins: &IDLE_LOGINS,
             now_ms: 5,
         };
         let parsed = parse_submission(&args(&store, addr, traffic_id))?;
@@ -2135,6 +2246,7 @@ mod tests {
             repo_root: None,
             proxy: None,
             vault: None,
+            logins: &IDLE_LOGINS,
             now_ms: 5,
         };
         let parsed = parse_submission(&args(&store, addr, traffic_id))?;
@@ -2169,6 +2281,7 @@ mod tests {
             repo_root: None,
             proxy: None,
             vault: None,
+            logins: &IDLE_LOGINS,
             now_ms: 5,
         };
         let parsed = parse_submission(&args(&store, addr, 4_242))?;
@@ -2385,6 +2498,7 @@ mod tests {
             repo_root: None,
             proxy: None,
             vault: None,
+            logins: &IDLE_LOGINS,
             now_ms: 5,
         };
         for blank in [json!(null), json!("   ")] {
@@ -2420,6 +2534,7 @@ mod tests {
             repo_root: Some(&dir),
             proxy: None,
             vault: None,
+            logins: &IDLE_LOGINS,
             now_ms: 5,
         };
         let mut a = args(&store, addr, 0);
@@ -2516,6 +2631,7 @@ mod tests {
                 repo_root: None,
                 proxy: None,
                 vault: None,
+                logins: &IDLE_LOGINS,
                 now_ms,
             }
         }

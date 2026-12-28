@@ -129,6 +129,7 @@ async fn approved_calls_run_rejections_redirect_and_goal_mode_runs_to_finish() -
     let bus = EventBus::new();
     let vault = AgentVaultBroker::ephemeral();
     let ctx = AutonomousContext {
+        logins: &agent::RunLogins::default(),
         policy: &policy,
         store: &store,
         blobs: None,
@@ -256,6 +257,7 @@ async fn cancel_stops_a_run_waiting_for_approval() -> TestResult {
     let bus = EventBus::new();
     let vault = AgentVaultBroker::ephemeral();
     let ctx = AutonomousContext {
+        logins: &agent::RunLogins::default(),
         policy: &policy,
         store: &store,
         blobs: None,
@@ -311,6 +313,7 @@ async fn long_history_is_trimmed_without_losing_the_current_prompt() -> TestResu
     let bus = EventBus::new();
     let vault = AgentVaultBroker::ephemeral();
     let ctx = AutonomousContext {
+        logins: &agent::RunLogins::default(),
         policy: &policy,
         store: &store,
         blobs: None,

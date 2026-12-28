@@ -11,6 +11,7 @@ use tokio::net::TcpListener;
 
 fn get(url: &str) -> PocRequest {
     PocRequest {
+        account: None,
         method: "GET".to_string(),
         url: url.to_string(),
         headers: BTreeMap::new(),

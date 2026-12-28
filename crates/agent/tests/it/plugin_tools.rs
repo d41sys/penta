@@ -124,6 +124,7 @@ async fn run(
     let bus = EventBus::new();
     let vault = AgentVaultBroker::ephemeral();
     let ctx = AutonomousContext {
+        logins: &agent::RunLogins::default(),
         policy: &policy,
         store: &store,
         blobs: None,

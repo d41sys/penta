@@ -15,6 +15,7 @@ use domain::{
 };
 use policy::{Effect, ScopePolicy};
 use protect::AgentVaultBroker;
+use proxy::LoginUsers;
 use proxy::ReplayRequest;
 use proxy::authz::{
     AuthzConfig, AuthzIdentity, Reading, Visitor, counted, holds_token, owner_values, sent_text,
@@ -27,8 +28,8 @@ use url::{Position, Url};
 use crate::proof_gate::normalize_cwe;
 
 use super::{
-    CompiledOracle, Observation, PocProof, PocRequest, SendVia, VerifyError, Via, refuse_range,
-    send_recorded, send_vaulted, uncached,
+    Acting, CompiledOracle, Observation, PocProof, PocRequest, SendVia, Sending, VerifyError, Via,
+    account_behind_proxy, no_acting, refuse_range, send_recorded, send_vaulted, uncached,
 };
 
 /// The weaknesses of access control, which are shown only by whose data came back.
@@ -68,6 +69,7 @@ pub fn further_sends(arguments: &serde_json::Value) -> Vec<&'static str> {
     let attack = &arguments["attack"];
     let text = |key: &str| attack[key].as_str().map(str::to_string);
     let attack = PocRequest {
+        account: None,
         method: text("method").unwrap_or_else(|| "GET".to_string()),
         url: text("url").unwrap_or_default(),
         headers: attack["headers"]
@@ -96,6 +98,9 @@ pub struct Victim {
     /// The headers the role sends, as vault handles.
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
+    /// Set when the role is an account that signs in by itself: it has no `headers`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
     /// The role the attack is sent as, when one was named: its values are no sign of another's
     /// data.
     #[serde(default)]
@@ -154,6 +159,12 @@ impl SavedAccounts {
         self.values
             .get(account)
             .map_or_else(Vec::new, |values| counted(values))
+    }
+
+    /// Both accounts have values named for them, and none is the other's.
+    fn named_apart(&self, first: &str, second: &str) -> bool {
+        let (first, second) = (self.named(first), self.named(second));
+        !first.is_empty() && !second.is_empty() && first.iter().all(|v| !second.contains(v))
     }
 
     /// The values named for accounts other than `account`, without those named for it too.
@@ -266,6 +277,8 @@ pub(super) struct Held<'a> {
     pub attack: &'a Observation,
     pub control: &'a Observation,
     pub vault: Option<&'a AgentVaultBroker>,
+    /// Who sends what is sent as an account.
+    pub acting: Option<&'a Acting<'a>>,
     pub accounts: &'a SavedAccounts,
 }
 
@@ -402,15 +415,51 @@ fn on_the_wire(held: &Held<'_>, request: ReplayRequest) -> Result<ReplayRequest,
     })
 }
 
-/// Whether the victim's login is one the attack was sent with.
+/// Why the two accounts `attacker` and `victim` cannot show one reading the other's data, when
+/// their logins do not: they sign in one user, or nothing says they are two.
+fn not_two_users(
+    held: &Held<'_>,
+    attacker: &str,
+    victim: &str,
+) -> Result<Option<String>, VerifyError> {
+    let acting = held.acting.ok_or_else(|| no_acting(victim))?;
+    Ok(match acting.users(attacker, victim)? {
+        LoginUsers::Different => None,
+        LoginUsers::Same => Some(format!(
+            "Not verified: the logins of '{attacker}' and '{victim}' sign in the same user, so \
+             what '{victim}' can read is the attacker's own."
+        )),
+        LoginUsers::Unknown if held.accounts.named_apart(attacker, victim) => None,
+        LoginUsers::Unknown => Some(format!(
+            "Not verified: nothing shows that the logins of '{attacker}' and '{victim}' sign in \
+             different users. A person can name a value in Authorization that is each \
+             account's own."
+        )),
+    })
+}
+
+/// Why what the victim reads is not another's than the attacker's, `None` when it is.
 fn attacks_own(
     held: &Held<'_>,
     victim: &Victim,
     attack: &ReplayRequest,
     attack_login: &Visitor,
-) -> Result<bool, VerifyError> {
+) -> Result<Option<String>, VerifyError> {
+    let own = |own: bool| Ok(own.then(|| WHOSE.to_string()));
     if victim.attacker.as_deref() == Some(victim.role.as_str()) {
-        return Ok(true);
+        return own(true);
+    }
+    // An account is another's only when its login is another user's: two roles of one user
+    // would read its own data as the victim's.
+    if let Some(account) = &victim.account {
+        return match &held.proof.attack.account {
+            None => own(false),
+            Some(attacker) if attacker.eq_ignore_ascii_case(account) => own(true),
+            Some(attacker) => not_two_users(held, attacker, account),
+        };
+    }
+    if held.proof.attack.account.is_some() {
+        return own(false);
     }
     let mut theirs = on_the_wire(
         held,
@@ -440,7 +489,7 @@ fn attacks_own(
         && secrets
             .iter()
             .all(|secret| attack_login.sent.contains(secret));
-    Ok(same_headers || same_secrets)
+    own(same_headers || same_secrets)
 }
 
 /// Send one of the extra requests the way the proof's own went, and have it in History.
@@ -451,13 +500,32 @@ async fn send(
     keep: Option<Keep<'_>>,
 ) -> Result<(Observation, Option<i64>), VerifyError> {
     refuse_range(request)?;
+    if let Some(account) = &request.account {
+        let upstream = match via {
+            Via::Send(SendVia::Direct(upstream)) => Some(upstream),
+            Via::Send(SendVia::Proxy(_)) => return Err(account_behind_proxy()),
+            Via::Recorded(..) => None,
+        };
+        let acting = held.acting.ok_or_else(|| no_acting(account))?;
+        let (obs, id) = acting.send(held.policy, account, request, upstream).await?;
+        return Ok((obs, Some(id)));
+    }
     let (store, blobs, upstream) = match (via, keep) {
         (Via::Recorded(store, blobs), _) => (store, blobs, None),
         (Via::Send(SendVia::Direct(upstream)), Some(keep)) => {
             (keep.store, keep.blobs, Some(upstream))
         }
         (via, keep) => {
-            let obs = send_vaulted(held.policy, request, via, held.vault).await?;
+            let obs = send_vaulted(
+                held.policy,
+                request,
+                Sending {
+                    via,
+                    vault: held.vault,
+                    acting: held.acting,
+                },
+            )
+            .await?;
             let id = keep
                 .map(|keep| record(keep, request, &obs))
                 .transpose()
@@ -530,7 +598,8 @@ pub(super) async fn look(
     let control = held_proof.control.filled.apply(&proof.control);
     let control_wire = on_the_wire(&held_proof, replayed(&control))?;
     let own_login = accounts.credentials(&wire);
-    let one_login = !own_login.is_empty() && own_login == accounts.credentials(&control_wire);
+    let one_login = !own_login.is_empty() && own_login == accounts.credentials(&control_wire)
+        || attack.account.is_some() && attack.account == control.account;
     let names = if one_login {
         visitor.unknown_names_besides(&accounts.strip(&replayed(&control)))
     } else {
@@ -548,6 +617,7 @@ pub(super) async fn look(
     let exempted = visitor.unknown_names().is_some();
 
     let as_visitor = uncached(&PocRequest {
+        account: None,
         method: visitor.request.method.clone(),
         url: visitor.request.url.clone(),
         headers: visitor
@@ -592,13 +662,17 @@ pub(super) async fn look(
     let victim = proof
         .victim
         .as_ref()
-        .filter(|victim| !victim.headers.is_empty());
-    let other = match victim {
-        Some(victim) if !attacks_own(&held_proof, victim, &wire, &login)? => Some(victim),
-        _ => None,
+        .filter(|victim| !victim.headers.is_empty() || victim.account.is_some());
+    let (other, whose) = match victim {
+        Some(victim) => match attacks_own(&held_proof, victim, &wire, &login)? {
+            None => (Some(victim), None),
+            Some(why) => (None, Some(why)),
+        },
+        None => (None, None),
     };
     let theirs = if let Some(victim) = other {
         let mut request = as_visitor.clone();
+        request.account.clone_from(&victim.account);
         for (name, value) in &victim.headers {
             request
                 .headers
@@ -619,11 +693,11 @@ pub(super) async fn look(
         &held_proof,
         &sent_text(&wire.url, &wire.headers, &wire.body),
         Login {
-            had: visitor.had_login,
+            had: visitor.had_login || attack.account.is_some(),
             exempted,
         },
         &anyone,
-        other,
+        other.ok_or_else(|| whose.unwrap_or_else(|| WHOSE.to_string())),
         theirs.as_ref().map(|(_, seen)| seen),
     );
     Ok(Looked { shown, exchanges })
@@ -638,13 +712,13 @@ struct Login {
 }
 
 /// `anyone` is the visitor's answer. `victim` is the named account when its login is not the
-/// attack's, and `theirs` its answer.
+/// attack's, else why there is none, and `theirs` its answer.
 fn judge(
     held_proof: &Held<'_>,
     sent: &str,
     login: Login,
     anyone: &Seen,
-    victim: Option<&Victim>,
+    victim: Result<&Victim, String>,
     theirs: Option<&Seen>,
 ) -> Shown {
     let accounts = held_proof.accounts;
@@ -678,8 +752,9 @@ fn judge(
     if oracle.holds_on_one_send(&anyone.obs) || !login.had {
         return anyone_gets();
     }
-    let Some(victim) = victim else {
-        return whose();
+    let victim = match victim {
+        Ok(victim) => victim,
+        Err(why) => return Shown::Held(why.into()),
     };
     let own = victim
         .attacker
