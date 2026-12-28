@@ -238,7 +238,10 @@ pub fn refresh(app: &mut App) {
                 d.staged_lessons = snap.staged_lessons;
                 d.remediation = snap.remediation;
             }
-            Err(e) => app.dashboard.load_error = Some(e),
+            Err(e) => {
+                app.dashboard.load_error = Some(e);
+                app.read_failed();
+            }
         }
         if app.dashboard.pending_reload {
             app.dashboard.pending_reload = false;
@@ -670,7 +673,7 @@ pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
         cx.text("ui.refresh"),
         Builtin::Refresh,
         app.dashboard.loading,
-        |app: &mut App, _| refresh(app),
+        |app: &mut App, _| app.refreshing(refresh),
     );
     if app.dashboard.tab == DashboardTab::Logs {
         tools = logs::header_tools(app, cx, tools);

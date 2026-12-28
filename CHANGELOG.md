@@ -27,6 +27,7 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 - `just juice-score` runs seven of Penta's scanners on every page of that practice target and prints what each finds, misses and wrongly reports. It fails when the result is worse than the stored one.
 - `penta export-openapi` and the `api_map` tool read the data in Next.js pages. The schema of an HTML page that carries a `__NEXT_DATA__` element has the schema of its `props` under `x-next-data`, also when the page is over 256 KiB, and a name in the page's path that its route calls a parameter (`/users/[name]`) is one. Pages of the App Router carry no such element.
 - **The agent must show what it tested.** `record_coverage` takes `no_issue_found` and `ruled_out` only with the History ids of completed exchanges with the paths the entry names, `reported` only with a finding there that was not dismissed, and `not_applicable` only with a reason. The entry's evidence starts with the ids. Entries you add in Findings → Coverage are taken as before.
+- **Intruder puts the odd answers first.** When an attack ends or is stopped, every answer gets an Odd score from 0 to 100 for how unlike the others it is: its status, type, redirect, cookie names, size, time and the parts of its body, without the payload that came back. Results are sorted by it until you choose another order, and a chosen result says why in one line. An answer is flagged when its status is on at most 1 in 20 answers, or when it is among the oddest 1 in 100; with fewer than 20 answers, when its status is not the baseline's or not the one most have.
 - The agent can ask which captured endpoints it has not tested. `api_map` with `untested` lists the ones in scope that no coverage entry shows a test of. An entry counts for the endpoints of the exchanges it cites, and one you wrote for the method and path it names; `needs_followup`, `not_applicable` and what an import found do not count. One test, for any risk area, takes an endpoint off the list.
 
 ### Changed
@@ -56,11 +57,19 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 - Match and replace body rules apply to bodies that are not UTF-8 and to compressed request bodies.
 - Sequencer runs its bit tests on each bit position across all tokens.
 - Decoder reads every member of a gzip stream and every JSON string escape, and refuses a Base32 text of an impossible length.
-- Active audit, hidden-parameter discovery, content discovery, the JWT attacks and the proof of an XSS no longer send values that start with `pnt`. Markers in requests are random and differ each time Penta starts. Some requests still name Penta, among them the open-redirect and header-injection checks, the `kid` of a JWT forged with Penta's own key, the desync and GraphQL introspection probes, and the crawler's default User-Agent.
+- The probes of Active audit, hidden-parameter discovery, content discovery, the JWT attacks, the desync scan and the GraphQL introspection check, and the proof of an XSS, no longer name Penta or send values that start with `pnt`. Their markers are random and differ each time Penta starts. Penta is still named in the User-Agents it sets, the origin of a PoC page it serves, the greeting of its SMTP listener, MCP client info and the boundary of a body changed to multipart.
 - A finding of a custom check whose path has `{{random}}` is named by the path as the check writes it. One found before under its random name appears once more.
 
 ### Fixed
 
+- An agent's question shows what the call does before you answer: the input is open and the line says the HTTP method. An outside agent's card offers one plain Deny or Reject first and Allow once last.
+- In a low window the buttons of a tall dialog stay in view, a request and its response sit side by side instead of squeezing each other, and notes and questions that open below the fold are scrolled to.
+- The Intruder results keep the Error or stop column longest in a narrow window.
+- Stash and Apply sit at the foot of their panels, next to Cancel.
+- A redirect's status is no longer the colour of a warning, the chosen row stands out among highlighted rows, and the same notice does not pile up.
+- Restoring the bundled rules with none saved no longer warns that rules will be deleted, a list of one asset is counted as one, and "Fill in …" names a field as its label does.
+- Refresh says "Refreshed." when it is done, even when nothing changed, and says nothing of the kind when a read failed.
+- A plugin's source no longer runs out of the install dialog.
 - In the authorization matrix the results stand under the name of their identity, also when a name is long.
 - Whether an agent's request changes or deletes data is judged from what is sent, with its vault secrets filled in, and deny rules are held against that too. A `;` in the query separates fields as `&` does. An allow rule that names a path covers a request only when its path fits the rule as written and with needless escapes decoded; any other is asked for. A rule that names only the host covers every path on it, as before.
 - Stop all also ends a request that waits its turn at the proxy or for the server's answer, and one whose response is still being read whole; a request already in History says there that it was stopped. The last piece of a finished download, waiting for a slow browser, no longer counts as running.

@@ -545,7 +545,7 @@ pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
                 cx.text("protect.ht.refresh"),
                 Builtin::Refresh,
                 false,
-                |s, _| load_honeytokens(s),
+                |s, _| s.refreshing(load_honeytokens),
             );
             let tools = if st.ht_rows.is_empty() {
                 tools

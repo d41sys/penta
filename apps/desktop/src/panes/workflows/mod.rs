@@ -446,10 +446,11 @@ fn reload_registry(app: &mut App) {
                 })
                 .await
             },
-            |app, _, res| {
-                if let Ok((reg, source, availability)) = res {
+            |app, _, res| match res {
+                Ok((reg, source, availability)) => {
                     apply_loaded_registry(app, reg, source, availability);
                 }
+                Err(_) => app.read_failed(),
             },
         );
     } else {
@@ -521,8 +522,9 @@ fn run_cbom_analysis(app: &mut App) {
     let score = compute_quantum_readiness_score(&report);
     app.toast(
         Tone::Success,
-        app.format(
+        crate::i18n::plural(
             "workflows.cbom.analyzed",
+            report.total_crypto_assets as f64,
             &[("count", &report.total_crypto_assets), ("score", &score)],
         ),
     );
@@ -699,7 +701,7 @@ pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
             cx.text("workflows.refresh_registry"),
             Builtin::Refresh,
             false,
-            |s: &mut App, _| reload_registry(s),
+            |s: &mut App, _| s.refreshing(reload_registry),
         ),
         WorkflowsTab::Bench => regression::header_tools(app, tools),
         WorkflowsTab::Cbom => cbom::header_tools(app, cx, tools),
@@ -757,6 +759,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -814,5 +817,18 @@ mod tests {
         // Pure PQC input should score 100
         let pure_pqc = analyze_cbom_text("ML-KEM-768 ML-DSA-65", "editor");
         assert_eq!(compute_quantum_readiness_score(&pure_pqc), 100);
+    }
+
+    #[test]
+    fn a_cbom_of_one_asset_says_asset() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir =
+            crate::backend::workspace_catalog::create_workspace_dir(&temp.path().join("w"), "W")
+                .unwrap();
+        let mut app = App::new(&dir, true);
+        app.workflows.cbom_input = "ML-KEM-768".into();
+        run_cbom_analysis(&mut app);
+        let said = format!("{:?}", app.toasts);
+        assert!(said.contains("1 asset,"), "{said}");
     }
 }

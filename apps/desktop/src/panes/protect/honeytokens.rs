@@ -19,10 +19,13 @@ pub(super) fn load_honeytokens(app: &mut App) {
         },
         |app, _, res| match res {
             Ok(rows) => app.protect.ht_rows = rows,
-            Err(e) => app.toast(
-                Tone::Danger,
-                app.format("protect.ht.load_failed", &[("error", &e)]),
-            ),
+            Err(e) => {
+                app.toast(
+                    Tone::Danger,
+                    app.format("protect.ht.load_failed", &[("error", &e)]),
+                );
+                app.read_failed();
+            }
         },
     );
 }

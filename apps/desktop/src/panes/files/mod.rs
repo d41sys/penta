@@ -241,7 +241,12 @@ pub(super) fn refresh(app: &mut App) {
             .await
             .map_err(|e| e.to_string())?
         },
-        |app, _, res| apply_listing(&mut app.files, res),
+        |app, _, res| {
+            if res.is_err() {
+                app.read_failed();
+            }
+            apply_listing(&mut app.files, res);
+        },
     );
 }
 

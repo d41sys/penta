@@ -355,6 +355,7 @@ fn refresh_all(app: &mut App) {
                     Err(err) => {
                         let words = app.format("tools.load.custom_failed", &[("error", &err)]);
                         app.toast(Tone::Danger, words);
+                        app.read_failed();
                     }
                 }
                 match mcp_servers {
@@ -366,6 +367,7 @@ fn refresh_all(app: &mut App) {
                     Err(err) => {
                         app.tools.mcp_servers.clear();
                         app.tools.mcp_load_error = Some(err);
+                        app.read_failed();
                     }
                 }
                 if let Some((url, host_addr)) = lab_info {
@@ -403,6 +405,7 @@ fn refresh_all(app: &mut App) {
             Err(err) => {
                 let words = app.format("tools.load.failed", &[("error", &err)]);
                 app.toast(Tone::Danger, words);
+                app.read_failed();
             }
         },
     );
@@ -465,7 +468,7 @@ pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
             cx.text("ui.refresh"),
             Builtin::Refresh,
             false,
-            |app, _| refresh_all(app),
+            |app, _| app.refreshing(refresh_all),
         )
     };
     match st.tab {

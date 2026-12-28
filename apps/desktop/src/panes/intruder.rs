@@ -145,7 +145,8 @@ pub enum Panel {
 }
 
 /// The Results table's columns that can be hidden, in the table's order.
-pub const OPTIONAL_COLUMNS: [(&str, &str); 4] = [
+pub const OPTIONAL_COLUMNS: [(&str, &str); 5] = [
+    ("odd", "intruder.col.odd"),
     ("length", "intruder.col.length"),
     ("duration", "intruder.col.duration"),
     ("grep", "intruder.col.grep"),
@@ -173,6 +174,8 @@ pub struct Results {
     sent: usize,
     /// A row came in with an index below an earlier one's.
     unordered: bool,
+    /// The attack has ended and its answers have their scores.
+    ranked: bool,
     shown: RefCell<Option<(ShownKey, Shown)>>,
 }
 
@@ -202,6 +205,7 @@ impl Results {
     pub fn replace(&mut self, rows: Vec<IntruderRow>) {
         self.sent = rows.iter().filter(|r| r.index > 0).count();
         self.unordered = rows.windows(2).any(|w| w[1].index <= w[0].index);
+        self.ranked = rows.iter().any(|r| r.odd.is_some());
         self.rows = rows;
         self.rev += 1;
     }
@@ -225,6 +229,11 @@ impl Results {
         self.sent += usize::from(row.index > 0);
         self.rows.push(row);
         self.rev += 1;
+    }
+
+    /// Whether the answers have their scores: they come when the attack ends.
+    pub fn ranked(&self) -> bool {
+        self.ranked
     }
 
     /// Requests sent so far.
@@ -289,6 +298,7 @@ pub enum ResultSortKey {
     Index,
     Payload,
     Status,
+    Odd,
     Length,
     Duration,
 }
@@ -336,14 +346,14 @@ pub struct State {
     pub rows: Results,
     pub filter_text: String,
     pub flagged_only: bool,
-    pub sort_key: ResultSortKey,
-    pub sort_desc: bool,
+    /// The order the user chose, and whether it is descending; see [`State::order`].
+    pub sort: Option<(ResultSortKey, bool)>,
     pub panel: Panel,
     /// The result row whose message menu is open, and the menu.
     pub menu_row: Option<usize>,
     pub row_menu: ContextMenuModel,
     /// Whether each of [`OPTIONAL_COLUMNS`] is shown.
-    pub shown_columns: [bool; 4],
+    pub shown_columns: [bool; OPTIONAL_COLUMNS.len()],
     /// The table's share of the Results body over the selected result.
     pub results_split: ui::SplitState,
     /// The payload sets' share of the Payloads page beside the chosen set's settings.
@@ -419,12 +429,11 @@ impl Default for State {
             rows: Results::default(),
             filter_text: String::new(),
             flagged_only: false,
-            sort_key: ResultSortKey::Index,
-            sort_desc: false,
+            sort: None,
             panel: Panel::None,
             menu_row: None,
             row_menu: ContextMenuModel::default(),
-            shown_columns: [true; 4],
+            shown_columns: [true; OPTIONAL_COLUMNS.len()],
             results_split: ui::SplitState::new(0.5),
             sets_split: ui::SplitState::default(),
             marker_note: None,
@@ -453,6 +462,16 @@ impl State {
             self.status,
             Some(AttackStatus::Running | AttackStatus::Paused)
         )
+    }
+
+    /// The results' order and whether it is descending: the one the user chose, else the oddest
+    /// answers first once they have their scores.
+    pub fn order(&self) -> (ResultSortKey, bool) {
+        self.sort.unwrap_or(if self.rows.ranked() {
+            (ResultSortKey::Odd, true)
+        } else {
+            (ResultSortKey::Index, false)
+        })
     }
 
     /// Positions the engine finds in the template, also while Target URL does not parse.
@@ -1154,10 +1173,18 @@ pub fn filter_and_sort_rows(
 
     out.sort_by(|&a, &b| {
         let (a, b) = (&rows[a], &rows[b]);
+        let (at_a, at_b) = (a.index, b.index);
         let ord = match sort_key {
             ResultSortKey::Index => a.index.cmp(&b.index),
             ResultSortKey::Payload => a.payloads.cmp(&b.payloads),
             ResultSortKey::Status => a.status_code.cmp(&b.status_code),
+            // Many answers score the same: those stay in the order they were sent, both ways.
+            ResultSortKey::Odd => {
+                let score = |row: &IntruderRow| row.odd.as_ref().map(|odd| odd.score);
+                let (a, b) = (score(a), score(b));
+                let ord = if descending { b.cmp(&a) } else { a.cmp(&b) };
+                return ord.then_with(|| at_a.cmp(&at_b));
+            }
             ResultSortKey::Length => a.response_bytes.cmp(&b.response_bytes),
             ResultSortKey::Duration => a.duration_ms.cmp(&b.duration_ms),
         }
@@ -1523,6 +1550,7 @@ mod tests {
                 duration_ms: 40,
                 traffic_id: Some(1),
                 anomaly: true,
+                odd: None,
                 error: None,
                 matches: vec![true],
                 extracts: vec!["ok".into()],
@@ -1538,6 +1566,7 @@ mod tests {
                 duration_ms: 15,
                 traffic_id: Some(2),
                 anomaly: false,
+                odd: None,
                 error: None,
                 matches: vec![false],
                 extracts: vec![String::new()],
@@ -1569,6 +1598,7 @@ mod tests {
             duration_ms: index as u64,
             traffic_id: None,
             anomaly: false,
+            odd: None,
             error: None,
             matches: Vec::new(),
             extracts: Vec::new(),
@@ -1617,6 +1647,38 @@ mod tests {
         let newest_first = results.shown("", false, ResultSortKey::Index, true);
         let order: Vec<usize> = newest_first.iter().map(|&(index, _)| index).collect();
         assert_eq!(order, [4, 3, 2, 1]);
+    }
+
+    #[test]
+    fn the_oddest_come_first_once_scored_unless_the_user_chose_an_order() {
+        let shown = |s: &State| -> Vec<usize> {
+            let (key, descending) = s.order();
+            let shown = s.rows.shown("", false, key, descending);
+            shown.iter().map(|&(index, _)| index).collect()
+        };
+        let mut s = State::default();
+        for index in 0..5 {
+            s.rows.push(row_at(index));
+        }
+        assert_eq!(shown(&s), [0, 1, 2, 3, 4], "as sent while it runs");
+        let scored = |index: usize| {
+            let score = [None, Some(0), Some(20), Some(700), Some(20)][index];
+            let mut row = row_at(index);
+            row.odd = score.map(|score| proxy::Oddity {
+                score,
+                reasons: Vec::new(),
+            });
+            row
+        };
+        s.rows.replace((0..5).map(scored).collect());
+        assert_eq!(shown(&s), [3, 2, 4, 1, 0], "the baseline has no score");
+        s.sort = Some((ResultSortKey::Index, false));
+        assert_eq!(shown(&s), [0, 1, 2, 3, 4]);
+        s.sort = Some((ResultSortKey::Odd, false));
+        assert_eq!(shown(&s), [0, 1, 2, 4, 3]);
+        s.sort = None;
+        s.rows.clear();
+        assert_eq!(s.order(), (ResultSortKey::Index, false));
     }
 
     #[test]

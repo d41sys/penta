@@ -63,6 +63,8 @@ domain = { path = "../../crates/domain", features = ["samples"] }
 rcgen = { version = "0.13", default-features = false, features = ["pem", "ring"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "ring", "std", "tls12"] }
 tokio-rustls = "0.26"
+# Breaks a table under a pane, so that a read of it fails.
+rusqlite.workspace = true
 # Calls with something added to them, against the grant of the plain one.
 proptest.workspace = true
 os = { path = "../../crates/os", features = ["test-home"] }

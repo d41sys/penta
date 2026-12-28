@@ -1416,25 +1416,26 @@ async fn run_check(
             if !redirect_like {
                 return None;
             }
-            for payload in [
-                "https://penta-redirect.invalid/",
-                "//penta-redirect.invalid/",
-            ] {
-                let probe = scan.probe(req, point, payload).await?;
+            let host = format!(
+                "{}.invalid",
+                canary(&format!("redirect{}{}", req.url, point.name))
+            );
+            for payload in [format!("https://{host}/"), format!("//{host}/")] {
+                let probe = scan.probe(req, point, &payload).await?;
                 let location = probe.header("location").unwrap_or("");
-                let meta = probe.body.contains("penta-redirect.invalid")
+                let meta = probe.body.contains(&host)
                     && probe
                         .body
                         .to_ascii_lowercase()
                         .contains("http-equiv=\"refresh\"");
                 if ((300..400).contains(&probe.status)
-                    && location.trim_start().starts_with(payload))
+                    && location.trim_start().starts_with(&payload))
                     || meta
                 {
                     return Some(Found {
                         confidence: Confidence::Firm,
-                        payload: payload.to_string(),
-                        evidence: vec![if meta { "penta-redirect.invalid".into() } else { location.to_string() }],
+                        evidence: vec![if meta { host } else { location.to_string() }],
+                        payload,
                         detail: "The application redirects to an arbitrary external host taken from this parameter.".into(),
                         exchanges: vec![ProofExchange::attack(probe.traffic_id)],
                     });
@@ -1453,16 +1454,13 @@ async fn run_check(
                 return None;
             }
             let token = canary(&format!("crlf{}{}", req.url, point.name));
-            let payload = format!("{v}\r\nX-Penta-Probe: {token}");
+            let payload = format!("{v}\r\n{token}: {token}");
             let probe = scan.probe(req, point, &payload).await?;
-            if probe
-                .header("x-penta-probe")
-                .is_some_and(|h| h.contains(&token))
-            {
+            if probe.header(&token).is_some_and(|h| h.contains(&token)) {
                 return Some(Found {
                     confidence: Confidence::Certain,
                     payload,
-                    evidence: vec![format!("X-Penta-Probe: {token}")],
+                    evidence: vec![format!("{token}: {token}")],
                     detail: "Line breaks sent in this parameter create a new response header."
                         .into(),
                     exchanges: vec![ProofExchange::attack(probe.traffic_id)],

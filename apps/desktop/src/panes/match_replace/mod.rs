@@ -94,7 +94,7 @@ pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
         .more(
             MenuOption::new(cx.text("match_replace.menu.reload"))
                 .icon(Builtin::Refresh)
-                .on_press(|s: &mut App, _| load(s)),
+                .on_press(|s: &mut App, _| s.refreshing(load)),
         );
     if http_mode && any {
         tools = tools

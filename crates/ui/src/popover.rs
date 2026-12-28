@@ -132,6 +132,7 @@ pub struct PopoverPanel<S> {
     width: f32,
     body: Vec<El<S>>,
     foot: Vec<El<S>>,
+    primary: Option<(String, String, Press<S>)>,
     reset: Option<(bool, Press<S>)>,
     close: Option<Press<S>>,
 }
@@ -146,6 +147,7 @@ pub fn popover_panel<S: 'static>(key: &str, anchor: &str, title: &str) -> Popove
         width: PANEL_W,
         body: Vec::new(),
         foot: Vec::new(),
+        primary: None,
         reset: None,
         close: None,
     }
@@ -171,6 +173,18 @@ impl<S: 'static> PopoverPanel<S> {
     /// Reset in the footer, enabled while `enabled` (something differs from the default).
     pub fn on_reset(mut self, enabled: bool, f: impl Fn(&mut S, &mut Act) + 'static) -> Self {
         self.reset = Some((enabled, Rc::new(f)));
+        self
+    }
+
+    /// What the panel is for, when it is a form ("Stash", "Apply"): the last button of the
+    /// footer, keyed `key`, in view however long the body is. Done is then Cancel.
+    pub fn primary(
+        mut self,
+        key: impl Into<String>,
+        label: impl Into<String>,
+        f: impl Fn(&mut S, &mut Act) + 'static,
+    ) -> Self {
+        self.primary = Some((key.into(), label.into(), Rc::new(f)));
         self
     }
 
@@ -244,17 +258,23 @@ impl<S: 'static> PopoverPanel<S> {
         panel = floating(t, panel);
         if let Some(close) = self.close {
             let done = Rc::clone(&close);
+            let (label, kind) = match self.primary {
+                Some(_) => ("ui.cancel", Kind::Quiet),
+                None => ("ui.done", Kind::Primary),
+            };
             foot = foot.child(
-                button(
-                    cx,
-                    &format!("{key}-done"),
-                    cx.text("ui.done"),
-                    Kind::Primary,
-                )
-                .on_press(move |s: &mut S, a| done(s, a))
-                .build(cx),
+                button(cx, &format!("{key}-done"), cx.text(label), kind)
+                    .on_press(move |s: &mut S, a| done(s, a))
+                    .build(cx),
             );
             panel = panel.on_dismiss_with(move |s: &mut S, a| close(s, a));
+        }
+        if let Some((key, label, press)) = self.primary {
+            foot = foot.child(
+                button(cx, &key, &label, Kind::Primary)
+                    .on_press(move |s: &mut S, a| press(s, a))
+                    .build(cx),
+            );
         }
         // While the body runs under the foot its fade parts them; a rule there would double
         // the row rules of the body that scroll up to it.
@@ -376,6 +396,35 @@ mod tests {
             rt.rect_of("pop-panel-done").is_some(),
             "the foot stays on screen"
         );
+    }
+
+    fn form(_: &Demo, cx: &Cx) -> El<Demo> {
+        col()
+            .size(600.0, 400.0)
+            .child(
+                super::super::icon_button(cx, "form-anchor", "Open", weft::Builtin::Sliders)
+                    .build(cx),
+            )
+            .child(
+                popover_panel("form-panel", "form-anchor", "Form")
+                    .child(text::body(cx.theme(), "Words."))
+                    .primary("form-save", "Stash", |_, _| {})
+                    .on_close(|_, _| {})
+                    .build(cx),
+            )
+    }
+
+    #[test]
+    fn a_form_panel_ends_with_cancel_and_its_action() {
+        let mut rt = crate::testing::window(form, (600.0, 400.0), true, crate::Parts::Lines);
+        rt.advance(0.5);
+        rt.frame();
+        let cancel = crate::testing::node(&mut rt, "form-panel-done").expect("Cancel");
+        assert!(cancel.to_string().contains("Cancel"), "{cancel}");
+        let cancel = rt.rect_of("form-panel-done").unwrap();
+        let action = rt.rect_of("form-save").expect("the action");
+        assert!(action.x >= cancel.x + cancel.w, "{cancel:?} {action:?}");
+        assert!((action.y - cancel.y).abs() < 0.5, "{cancel:?} {action:?}");
     }
 
     #[test]

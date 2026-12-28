@@ -147,7 +147,10 @@ pub fn refresh_frames(app: &mut App) {
                 app.websockets.repeater.connected = is_open;
                 match frames_res {
                     Ok(frames) => app.websockets.repeater.frames = frames,
-                    Err(e) => app.toast(Tone::Danger, e),
+                    Err(e) => {
+                        app.toast(Tone::Danger, e);
+                        app.read_failed();
+                    }
                 }
             }
             if std::mem::take(&mut app.websockets.repeater.again) {

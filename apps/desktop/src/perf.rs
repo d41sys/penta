@@ -401,6 +401,7 @@ fn intruder_row(i: usize) -> proxy::IntruderRow {
         duration_ms: 10 + (i % 90) as u64,
         traffic_id: None,
         anomaly: i.is_multiple_of(40),
+        odd: None,
         error: None,
         matches: Vec::new(),
         extracts: Vec::new(),
@@ -725,7 +726,7 @@ fn intruder_results_are_ordered_once_per_change() {
         let s = &b.rt.state().intruder;
         std::rc::Rc::as_ptr(
             &s.rows
-                .shown(&s.filter_text, s.flagged_only, s.sort_key, s.sort_desc),
+                .shown(&s.filter_text, s.flagged_only, s.order().0, s.order().1),
         )
     };
     let first = order(&b);

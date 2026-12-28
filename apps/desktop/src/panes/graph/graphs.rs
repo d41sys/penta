@@ -77,7 +77,7 @@ pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
             cx.text("ui.refresh"),
             Builtin::Refresh,
             g.loading,
-            |app: &mut App, _| super::refresh(app),
+            |app: &mut App, _| app.refreshing(super::refresh),
         )
     };
     let asset = g.tab == GraphTab::AssetGraph;

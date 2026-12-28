@@ -109,7 +109,7 @@ fn options_menu(st: &State, cx: &Cx) -> El<App> {
             .on_press(|s: &mut App, _| s.files.creating = Some(String::new())),
         MenuOption::new(cx.text("files.refresh"))
             .icon(Builtin::Refresh)
-            .on_press(|s: &mut App, _| super::refresh(s)),
+            .on_press(|s: &mut App, _| s.refreshing(super::refresh)),
         MenuOption::new(cx.text("files.fold_all")).on_press(|s: &mut App, _| {
             let dirs: Vec<String> = s
                 .files

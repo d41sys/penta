@@ -390,8 +390,14 @@ fn reload_rules(app: &mut App) {
                 app.sessions.clear_drafts();
                 app.sessions.close_step();
             }
-            Err(err) if app.sessions.loaded => app.toast(Tone::Danger, err),
-            Err(err) => app.sessions.last_error = Some(err),
+            Err(err) => {
+                if app.sessions.loaded {
+                    app.toast(Tone::Danger, err);
+                } else {
+                    app.sessions.last_error = Some(err);
+                }
+                app.read_failed();
+            }
         }
     });
 }
@@ -645,7 +651,7 @@ pub fn header_tools(app: &App) -> ui::HeaderTools<App> {
         &app.text("sessions.reload"),
         Builtin::Refresh,
         s.busy,
-        |app: &mut App, _| reload_rules(app),
+        |app: &mut App, _| app.refreshing(reload_rules),
     );
     if !s.loaded || (s.rules.is_empty() && !s.dirty) {
         return tools;
@@ -722,7 +728,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
                 cx,
                 "sessions-load-error",
                 &cx.format("sessions.load_failed", &[("error", err)]),
-                |app: &mut App, _| reload_rules(app),
+                |app: &mut App, _| app.refreshing(reload_rules),
             ),
             None => ui::loading_state(cx, "sessions-loading", cx.text("sessions.loading")),
         });

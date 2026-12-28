@@ -2267,7 +2267,7 @@ fn preview_part(app: &App, cx: &Cx, parts: &Parts) -> El<App> {
 }
 
 /// The width of a fact's name in the preview.
-const FACT_W: f32 = 168.0;
+const FACT_W: f32 = 144.0;
 
 /// A byte count as the preview says it.
 fn format_size(bytes: usize) -> String {

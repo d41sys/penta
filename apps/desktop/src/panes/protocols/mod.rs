@@ -347,7 +347,7 @@ fn body(app: &App, cx: &Cx) -> El<App> {
         app.pane_width(cx, Pane::DynamicRe),
         app.body_box(cx, Pane::DynamicRe).1,
     );
-    if span.0 < SIDE_BY_SIDE_W {
+    if span.0 < SIDE_BY_SIDE_W || span.1 < SIDE_BY_SIDE_H {
         return compact_body(app, cx, a, span.0);
     }
     let bottom = place(app, cx, "protocols-bottom", compact, span).over(0.62);
@@ -378,6 +378,8 @@ fn body(app: &App, cx: &Cx) -> El<App> {
 const COMPACT_PART_H: f32 = 320.0;
 /// Under this pane width the list and its detail would stack, and five stacked parts have no room: they scroll.
 const SIDE_BY_SIDE_W: f32 = 780.0;
+/// Under this height the lower parts lose the buttons at their feet: they scroll.
+const SIDE_BY_SIDE_H: f32 = 560.0;
 
 fn compact_body(app: &App, cx: &Cx, a: &Rc<Held<Analysis>>, width: f32) -> El<App> {
     let part = |el: El<App>| {
@@ -724,14 +726,6 @@ fn framing_panel(app: &App, cx: &Cx) -> El<App> {
                 .max_lines(3),
         );
     }
-    let apply = ui::button(
-        cx,
-        "protocols-form-apply",
-        cx.text("dynamic_re.protocols.apply"),
-        Kind::Quiet,
-    )
-    .on_press(|s: &mut App, _| apply_form(s))
-    .build(cx);
     let captured = ui::button(
         cx,
         "protocols-form-captured",
@@ -752,13 +746,18 @@ fn framing_panel(app: &App, cx: &Cx) -> El<App> {
             col()
                 .w_full()
                 .gap(tk.gap)
-                .child(row().gap(tk.gap).child(apply).child(captured))
+                .child(row().child(captured))
                 .child(ui::text::caption(t, cx.text("dynamic_re.protocols.tlv_help")).max_lines(3)),
         )
         .on_reset(!guessed, |s: &mut App, _| {
             s.dynamic_re.protocols.panel = Panel::None;
             reframe(s, Choice::Auto);
         })
+        .primary(
+            "protocols-form-apply",
+            cx.text("dynamic_re.protocols.apply"),
+            |s: &mut App, _| apply_form(s),
+        )
         .on_close(|s: &mut App, _| s.dynamic_re.protocols.panel = Panel::None)
         .build(cx)
 }

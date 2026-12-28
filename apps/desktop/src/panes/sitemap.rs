@@ -1073,7 +1073,10 @@ fn reload(app: &mut App) {
                 s.apply_rows(rows);
                 load_chosen(app);
             }
-            Err(e) => app.sitemap.load_error = Some(e),
+            Err(e) => {
+                app.sitemap.load_error = Some(e);
+                app.read_failed();
+            }
         }
         if app.sitemap.pending_reload {
             app.sitemap.pending_reload = false;
@@ -1286,6 +1289,9 @@ fn load_chosen(app: &mut App) {
             return;
         }
         app.sitemap.exchange_rev = app.sitemap.exchange_rev.wrapping_add(1);
+        if result.is_err() {
+            app.read_failed();
+        }
         app.sitemap.exchange = Some(match result {
             Ok(d) => Exchange::Read(Box::new(d)),
             Err(e) => Exchange::Failed(id, e),
@@ -2045,7 +2051,7 @@ pub fn header_actions(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
             cx.text("sitemap.reload"),
             Builtin::Refresh,
             s.loading,
-            |app: &mut App, _| reload(app),
+            |app: &mut App, _| app.refreshing(reload),
         )
         .more(
             MenuOption::new(rules_label)
