@@ -360,7 +360,7 @@ fn secret_part(app: &App, cx: &Cx, width: f32) -> El<App> {
             )])
             .build(t);
     }
-    let inner = (width - 2.0 * tk.inset).min(form::COLUMN_W) - 2.0 * tk.inset;
+    let inner = form::group_w(cx.theme(), width);
     let shown = st.is_shown(&chosen.key);
     let (k_show, k_copy) = (chosen.key.clone(), chosen.key.clone());
     let value = match st.shown_value(&chosen.key) {

@@ -2146,6 +2146,11 @@ fn has_control(n: &Node) -> bool {
     !n.b.nothing() && (n.control() || n.kids.iter().any(has_control))
 }
 
+/// Whether `n` holds a heading: a title strip does, whatever its key.
+fn has_heading(n: &Node) -> bool {
+    !n.b.nothing() && (n.role == "heading" || n.kids.iter().any(has_heading))
+}
+
 /// Whether `n`, or the one thing it wraps, is keyed `key`.
 fn holds(n: &Node, key: &str) -> bool {
     n.key == key || matches!(n.kids.as_slice(), [only] if holds(only, key))
@@ -2307,9 +2312,11 @@ fn part_rules(lint: &mut Lint, scope: &Node, owner: &str) {
         // list: the columns' names are the strip (`grid::Table::part`). A strip with tools is
         // the part's bar and stays.
         if is_part(n)
-            && let Some(strip) = n.kids.iter().find(|k| k.key == format!("{}-strip", n.key))
+            && let Some(at) = n.kids.iter().position(|k| k.key == format!("{}-body", n.key))
+            && let Some(strip) = n.kids[..at].iter().rfind(|k| !k.b.nothing())
+            && has_heading(strip)
             && !has_control(strip)
-            && let Some(body) = n.kids.iter().find(|k| k.key == format!("{}-body", n.key))
+            && let body = &n.kids[at]
             && let Some(head) = opening_head(body)
             // Flush in Lines; a well's gap under the strip in Surfaces.
             && head.b.y <= strip.b.bottom() + 16.0 + EPS

@@ -592,7 +592,7 @@ pub(super) fn view_new_incident(app: &App, cx: &Cx) -> El<App> {
     let tk = Tokens::of(t);
     let st = &app.protect;
     let width = app.body_box(cx, Pane::Protect).0;
-    let inner = width.min(form::COLUMN_W) - 4.0 * tk.inset;
+    let inner = form::group_w(t, width);
     let fields = vec![
         (
             form::Width::Full,

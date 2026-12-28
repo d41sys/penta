@@ -20,7 +20,7 @@ pub fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let g = &app.graph;
-    let inner = (width.min(form::COLUMN_W) - 2.0 * tk.inset - 2.0 * space::LG).max(0.0);
+    let inner = form::group_w(t, width);
 
     let kind_idx = IngestKind::ALL
         .iter()

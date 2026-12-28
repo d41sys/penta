@@ -300,7 +300,7 @@ pub(super) fn view_static_re(app: &App, cx: &Cx, size: Size) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let st = &app.protect;
-    let ink = grid::Ink::under_strip(t, ui::Surface::Island);
+    let ink = grid::Ink::of(t);
     let split = ui::split(
         "protect-re-split",
         cx.text("protect.drag_resize"),
@@ -438,37 +438,19 @@ pub(super) fn view_static_re(app: &App, cx: &Cx, size: Size) -> El<App> {
                 })
         })
         .collect();
-    let saved_body = if rows.is_empty() {
-        ui::empty_state(
-            cx,
-            "protect-re-saved-empty",
-            cx.text("protect.re.saved_empty.title"),
-            Some(cx.text("protect.re.saved_empty.body")),
-            None,
-        )
-    } else {
-        table.list(
+    let saved = ui::part("protect-re-saved-part")
+        .bar(table.strip(t, "protect-re-saved-strip"))
+        .body([table.body(
             cx,
             "protect-re-saved-table",
             "protect-re-saved-scroll",
             rows,
-            None,
-        )
-    };
-    let saved = ui::part("protect-re-saved-part")
-        .bar(ui::part::title_strip(
-            t,
-            "protect-re-saved-strip",
-            Some(cx.text("protect.re.saved")),
-            Some(&cx.plural(
+            Some(cx.plural(
                 "protect.count.report",
                 st.re_saved_reports.len() as f64,
                 &[("count", &st.re_saved_reports.len())],
             )),
-            None,
-            [],
-        ))
-        .body([saved_body])
+        )])
         .build(t);
 
     // With nothing saved yet the paste box has the column to itself, and so has it while it

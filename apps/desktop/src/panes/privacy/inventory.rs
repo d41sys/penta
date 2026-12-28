@@ -318,7 +318,6 @@ fn annotate(app: &App, cx: &Cx, width: f32, r: &InvRow) -> El<App> {
             ),
         ),
     ];
-    let inset = ui::Tokens::of(t).inset;
     let form = ui::form::group(
         cx,
         "privacy-inv-form",
@@ -330,7 +329,7 @@ fn annotate(app: &App, cx: &Cx, width: f32, r: &InvRow) -> El<App> {
         )),
         [ui::form::grid(
             cx,
-            (width - 2.0 * inset).min(ui::form::COLUMN_W) - 2.0 * inset,
+            ui::form::group_w(cx.theme(), width),
             cells,
         )],
     );
