@@ -117,6 +117,7 @@ async fn a_poc_with_no_named_proxy_takes_the_saved_rule() -> TestResult {
     let upstream = chain.save(&WorkspaceStore::open_in_memory()?)?;
     let url = format!("http://{}/poc", chain.origin_addr()?);
     let request = PocRequest {
+        account: None,
         method: "GET".to_string(),
         url: url.clone(),
         headers: BTreeMap::new(),
@@ -176,6 +177,7 @@ async fn a_gated_proof_with_no_named_proxy_takes_the_saved_rule() -> TestResult 
         "counterevidence": { "control_traffic_id": recorded[1], "note": "n" }
     }))?;
     let ctx = GateContext {
+        logins: &agent::RunLogins::default(),
         policy: &policy,
         store: &store,
         blobs: Some(&blobs),
@@ -224,6 +226,7 @@ async fn a_poc_hands_a_name_only_the_named_proxy_knows_to_it() -> TestResult {
         false,
     );
     let get = |url: &str| PocRequest {
+        account: None,
         method: "GET".to_string(),
         url: url.to_string(),
         headers: BTreeMap::new(),

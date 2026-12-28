@@ -504,6 +504,7 @@ async fn stagnation_detector_triggers_and_resets_and_redirects_autonomous_loop()
     let vault = AgentVaultBroker::ephemeral();
     let cfg = AutonomousConfig::new("sess-stagnation").with_stagnation_threshold(4);
     let ctx = AutonomousContext {
+        logins: &agent::RunLogins::default(),
         policy: &policy,
         store: &store,
         blobs: None,
@@ -782,6 +783,7 @@ async fn coverage_and_hypothesis_tools_enforce_canonical_states_and_reopen_invar
     let vault = AgentVaultBroker::ephemeral();
     let cfg = AutonomousConfig::new("sess-invariants");
     let ctx = AutonomousContext {
+        logins: &agent::RunLogins::default(),
         policy: &policy,
         store: &store,
         blobs: None,
@@ -927,6 +929,7 @@ async fn workspace_skills_and_active_task_goals_injected_with_shared_pacer_and_s
     let vault = AgentVaultBroker::ephemeral();
     let cfg = AutonomousConfig::new("sess-skills-goals");
     let ctx = AutonomousContext {
+        logins: &agent::RunLogins::default(),
         policy: &policy,
         store: &store,
         blobs: None,

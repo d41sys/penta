@@ -164,6 +164,8 @@ async fn mcp_send_http_takes_the_saved_rule() -> TestResult {
     })?;
     let url = format!("http://{}/mcp", chain.origin_addr()?);
     let ctx = McpWriteContext {
+        sessions: Default::default(),
+        budget: Default::default(),
         scope: Box::new(|| Ok(lab())),
         store: &store,
         blobs: None,

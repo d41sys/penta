@@ -23,9 +23,10 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 pub use account::{
-    AccountAnswer, AccountLogin, AccountRule, AccountSend, Caller, LoginBudget, NotUsable,
-    SignInMode, Standing, account_login, account_rules, send_as, strip_all_sessions,
-    unsafe_to_follow,
+    AccountAnswer, AccountLogin, AccountRule, AccountSend, AnsweredBy, Caller, LoginBudget,
+    LoginUsers, NotUsable, SentAs, SignInMode, Standing, account_login, account_rules,
+    account_state, agent_send_error, confirm_standing, login_users, not_signed_in,
+    recorded_account, send_as, strip_all_sessions, two_rules_named, unsafe_to_follow,
 };
 pub(crate) use account::{login_headers, request_unsafe_to_follow};
 pub(crate) use engine::Session;
@@ -155,9 +156,9 @@ impl fmt::Display for SignInWhy {
             Self::NeedsVault => f.write_str(
                 "a login step takes a secret from your vault, which only your own sends have",
             ),
-            Self::RunLimit => {
-                f.write_str("this agent run has signed it in as often as one run may")
-            }
+            Self::RunLimit => f.write_str(
+                "it has been signed in as often as an agent run may, or a server in one hour",
+            ),
             Self::NotSignedIn => f.write_str("not signed in: run the batch check or Test login"),
         }
     }

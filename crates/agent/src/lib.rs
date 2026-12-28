@@ -48,6 +48,7 @@ pub use attack_chain::{
     MAX_CHAIN_RESULTS, MAX_CHAIN_SIGNALS, MAX_PIVOTS_PER_SIGNAL, PlaneSignal, SignalPlane,
     SignalSeverity, build_attack_path_chains, sanitize_evidence_text,
 };
+pub use auth_diff::RunLogins;
 pub use autonomous::{
     AgentEventCallback, AgentLoopError, AgentMessage, AgentRunEvent, AutonomousAgent,
     AutonomousConfig, AutonomousContext, AutonomousRunOptions, AutonomousRunSummary,

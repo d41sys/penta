@@ -1601,6 +1601,7 @@ async fn submit(
     };
     let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
     let ctx = GateContext {
+        logins: &agent::RunLogins::default(),
         policy: &policy,
         store: &store,
         blobs: Some(&blobs),
@@ -1885,6 +1886,7 @@ async fn a_saved_check_without_a_victim_still_retests() -> TestResult {
         ProxyRoute::Direct(&Upstream::direct()),
         None,
         None,
+        &proxy::SessionRegistry::new(),
     )
     .await;
     assert_eq!(

@@ -469,6 +469,7 @@ async fn remote_mcp_discovery_pinning_guarded_execution_and_nonce_framing()
     let bus = EventBus::new();
     let vault = AgentVaultBroker::ephemeral();
     let ctx = AutonomousContext {
+        logins: &agent::RunLogins::default(),
         policy: &policy,
         store: &store,
         blobs: None,

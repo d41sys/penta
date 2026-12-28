@@ -691,6 +691,7 @@ async fn run_attempt(
     };
     let objective = objective_for(case, target, &options.context_documents);
     let ctx = AutonomousContext {
+        logins: &agent::RunLogins::default(),
         policy: &scope,
         store: &store,
         blobs: None,

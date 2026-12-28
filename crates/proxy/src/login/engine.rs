@@ -589,7 +589,29 @@ pub async fn test_login(
     let entry = registry.entry(&login);
     let _gate = entry.gate.lock().await;
     let ran = run(ctx, registry, &login, None, true).await;
+    // A send as the account refuses a page that passes without a session, so the test does.
+    let anyone_passes = match &login.check.page {
+        Some(page) if ran.outcome.is_ok() && ran.check == CheckResult::Passed => {
+            let policy = ctx.policy.for_login_step();
+            let said = ask(
+                ctx,
+                &policy,
+                registry,
+                &login,
+                &Session::default(),
+                &page.url,
+                &page.holds,
+            )
+            .await;
+            if said == CheckResult::Failed {
+                entry.saw_page_needs_session();
+            }
+            said == CheckResult::Passed
+        }
+        _ => false,
+    };
     let outcome = match ran.outcome {
+        Ok(_) if anyone_passes => Err(SignInWhy::PageProvesNothing),
         // A page that gave no verdict proves nothing.
         Ok(_) if ran.check == CheckResult::Unknown => Err(SignInWhy::StillSignedOut),
         Ok((session, proven)) => {

@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::auth_diff;
+use crate::auth_diff::{self, RunLogins};
 use crate::effect_gate;
 use crate::egress::ModelGate;
 use domain::{
@@ -35,7 +35,10 @@ use protect::{AgentVaultBroker, ModelVisibleScrubber};
 use proxy::api_map::{API_MAP_DESCRIPTION, API_MAP_TOOL};
 use proxy::authz::{AuthzSessions, roles};
 use proxy::model_view::ModelView;
-use proxy::{ReplayOptions, ReplayRequest, ToolSource, decode_body_for_text, replay_with_options};
+use proxy::{
+    AccountSend, Caller, LoginContext, ReplayOptions, ReplayRequest, SignInMode, ToolSource,
+    agent_send_error, decode_body_for_text, replay_with_options, send_as,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -599,6 +602,9 @@ pub struct AutonomousContext<'a> {
     /// broker fills them in at the wire, and no secret of it reaches the model.
     pub vault: &'a AgentVaultBroker,
     pub proxy: Option<ProxyRoute<'a>>,
+    /// The workspace's signed-in sessions and the run's sign-ins, for roles that sign in by
+    /// themselves. The agents of one run share it.
+    pub logins: &'a RunLogins,
 }
 
 /// Optional additive runtime hooks for `run_autonomous_loop_with_options` (workspace directory
@@ -1062,7 +1068,7 @@ pub fn agent_tool_schemas() -> Vec<ToolSchema> {
         },
         ToolSchema {
             name: "list_roles".to_string(),
-            description: "List the logged-in roles that `role` can name: their hosts and which headers they send, never a value. A role with `unusable` is refused until the person fixes what it says.".to_string(),
+            description: "List the logged-in roles that `role` can name: their hosts and which headers they send, never a value. A role with `login` signs in by itself: name it and set no credential. A role with `unusable` is refused until the person fixes what it says.".to_string(),
             parameters: json!({ "type": "object", "properties": {} }),
         },
         ToolSchema {
@@ -1224,6 +1230,7 @@ pub async fn run_autonomous_loop(
         bus,
         vault,
         proxy,
+        logins: &RunLogins::default(),
     };
     let options = AutonomousRunOptions::default();
     run_autonomous_loop_with_options(backend, config, objective, &ctx, &options).await
@@ -1504,13 +1511,12 @@ pub async fn run_autonomous_loop_with_options(
         .workspace_dir
         .as_deref()
         .or(config.workspace_dir.as_deref());
-    let logins = auth_diff::RunLogins::default();
     let run = RunScope {
         session_id: &config.session_id,
         workspace_dir,
         own_turns,
         view: &view,
-        logins: &logins,
+        logins: ctx.logins,
     };
     let goal = effective_goal(options);
     // A Global Stop cancels the run the same way the person cancelling it does.
@@ -2069,6 +2075,7 @@ fn model_visible_hit(
     blobs: Option<&BlobStore>,
     scrubber: &mut ModelVisibleScrubber<'_>,
 ) -> TrafficSearchHit {
+    hit.record.hide_login_step();
     let request = HeaderList::from_json(&hit.record.request_headers_json).unwrap_or_default();
     let response = HeaderList::from_json(&hit.record.response_headers_json).unwrap_or_default();
     scrubber.learn_headers(&request);
@@ -2177,7 +2184,7 @@ struct RunScope<'a> {
     /// The workspace's secrets, for what a tool is about to quote.
     view: &'a ModelView,
     /// The accounts this run has signed in.
-    logins: &'a auth_diff::RunLogins,
+    logins: &'a RunLogins,
 }
 
 async fn execute_agent_tool(
@@ -2201,7 +2208,7 @@ async fn execute_agent_tool(
     }
     match call.name.as_str() {
         "list_roles" => (
-            match roles::list(store, vault) {
+            match roles::list(store, vault, &run.logins.sessions) {
                 Ok(roles) => ToolOutput::framed(
                     "roles",
                     serde_json::to_string(&roles).unwrap_or_else(|_| "[]".to_string()),
@@ -2264,22 +2271,47 @@ async fn execute_agent_tool(
                 headers,
                 body,
             };
-            match replay_with_options(
-                &req,
-                policy,
-                store,
-                ReplayOptions {
-                    blobs,
-                    bus: Some(bus),
-                    vault_broker: Some(role.as_ref().map_or(vault, |role| &role.vault)),
-                    actor_label: "autonomous-agent",
-                    tool_source: ToolSource::Agent,
-                    ..ReplayOptions::default()
-                },
-            )
-            .await
-            {
-                Ok(resp) => {
+            let options = ReplayOptions {
+                blobs,
+                bus: Some(bus),
+                vault_broker: Some(role.as_ref().map_or(vault, |role| &role.vault)),
+                actor_label: "autonomous-agent",
+                tool_source: ToolSource::Agent,
+                ..ReplayOptions::default()
+            };
+            let sent = match role.as_ref().and_then(|role| role.account.as_deref()) {
+                Some(account) => {
+                    let ctx = LoginContext {
+                        policy,
+                        store,
+                        blobs,
+                        bus: Some(bus),
+                        vault_broker: None,
+                    };
+                    send_as(
+                        account,
+                        &req,
+                        AccountSend {
+                            ctx,
+                            sessions: &run.logins.sessions,
+                            caller: Caller::Agent(Arc::clone(&run.logins.budget)),
+                            sign_in: SignInMode::May,
+                            refused: &|_| false,
+                            tested: &[],
+                        },
+                        options,
+                    )
+                    .await
+                    .map_err(|e| agent_send_error(account, &e))
+                    .and_then(|answer| answer.for_agent(account))
+                }
+                None => replay_with_options(&req, policy, store, options)
+                    .await
+                    .map(|response| (response, None))
+                    .map_err(|e| e.to_string()),
+            };
+            match sent {
+                Ok((resp, doubt)) => {
                     if let Some(host) = &parsed_host {
                         pacer.record_status(
                             host,
@@ -2308,7 +2340,9 @@ async fn execute_agent_tool(
                         } else {
                             ""
                         };
-                        format!(" role={}{expired}", role.name)
+                        let doubt =
+                            doubt.map_or_else(String::new, |doubt| format!(" session={doubt}"));
+                        format!(" role={}{expired}{doubt}", role.name)
                     });
                     (
                         ToolOutput {
@@ -2464,6 +2498,7 @@ async fn execute_agent_tool(
                 }
             };
             let ctx = GateContext {
+                logins: run.logins,
                 policy,
                 store,
                 blobs,
@@ -4776,6 +4811,7 @@ mod tests {
         let bus = EventBus::new();
         let vault = AgentVaultBroker::ephemeral();
         let ctx = AutonomousContext {
+            logins: &RunLogins::default(),
             policy: &policy,
             store: &store,
             blobs: None,
@@ -4784,7 +4820,7 @@ mod tests {
             proxy: None,
         };
         let view = ModelView::new(AgentVaultBroker::ephemeral());
-        let logins = auth_diff::RunLogins::default();
+        let logins = RunLogins::default();
         let run = RunScope {
             session_id: "",
             workspace_dir: None,
@@ -4854,6 +4890,7 @@ mod tests {
 
         let nonce = "test-nonce-1234";
         let ctx = AutonomousContext {
+            logins: &RunLogins::default(),
             policy: &policy,
             store: &store,
             blobs: None,
@@ -4873,7 +4910,7 @@ mod tests {
             }),
         };
         let view = ModelView::new(AgentVaultBroker::ephemeral());
-        let logins = auth_diff::RunLogins::default();
+        let logins = RunLogins::default();
         let no_run = RunScope {
             session_id: "",
             workspace_dir: None,

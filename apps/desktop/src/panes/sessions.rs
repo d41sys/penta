@@ -250,6 +250,30 @@ pub fn duplicate_rule(source: &SessionRule, new_id: String) -> SessionRule {
     copy
 }
 
+/// A new rule, under a name none of `rules` has: a login's marker is its rule's name.
+fn next_rule(rules: &[SessionRule], id: String) -> SessionRule {
+    let mut number = rules.len() + 1;
+    loop {
+        let rule = new_rule(number, id.clone());
+        if !rules.iter().any(|other| other.name == rule.name) {
+            return rule;
+        }
+        number += 1;
+    }
+}
+
+/// [`duplicate_rule`], under a name none of `rules` has.
+fn copy_among(rules: &[SessionRule], source: &SessionRule, id: String) -> SessionRule {
+    let mut copy = duplicate_rule(source, id);
+    let base = copy.name.clone();
+    let mut number = 1;
+    while rules.iter().any(|other| other.name == copy.name) {
+        number += 1;
+        copy.name = format!("{base} {number}");
+    }
+    copy
+}
+
 /// Move element at `idx` by `delta` (`-1` up, `+1` down), returning its new index if moved.
 pub fn move_item<T>(items: &mut [T], idx: usize, delta: isize) -> Option<usize> {
     if idx >= items.len() {
@@ -508,8 +532,7 @@ fn save_rules(app: &mut App, then: impl FnOnce(&mut App) + Send + 'static) {
 }
 
 fn add_rule(app: &mut App) {
-    let number = app.sessions.rules.len() + 1;
-    let rule = new_rule(number, next_rule_id());
+    let rule = next_rule(&app.sessions.rules, next_rule_id());
     let id = rule.id.clone();
     app.sessions.rules.push(rule);
     app.sessions.selected_id = Some(id);
@@ -539,7 +562,7 @@ fn duplicate_rule_at(app: &mut App, idx: usize) {
     let Some(source) = app.sessions.rules.get(idx).cloned() else {
         return;
     };
-    let copy = duplicate_rule(&source, next_rule_id());
+    let copy = copy_among(&app.sessions.rules, &source, next_rule_id());
     let id = copy.id.clone();
     let insert_at = (idx + 1).min(app.sessions.rules.len());
     app.sessions.rules.insert(insert_at, copy);
@@ -861,6 +884,17 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_two_rules_are_given_one_name() {
+        let mut rules = vec![new_rule(1, "a".into()), new_rule(2, "b".into())];
+        rules.remove(0);
+        let added = next_rule(&rules, "c".into());
+        assert_eq!(added.name, "Rule 3");
+        rules.push(copy_among(&rules, &added, "d".into()));
+        let again = copy_among(&rules, &added, "e".into());
+        assert_ne!(again.name, rules[1].name);
+    }
     use domain::WorkspaceStore;
 
     fn sample_macro_rule() -> SessionRule {

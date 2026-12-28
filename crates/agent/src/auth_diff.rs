@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::verifier::{ProxyRoute, has_password_field};
-use domain::{BlobStore, EventBus, HeaderList, WorkspaceStore};
+use domain::{BlobStore, EventBus, HeaderList, TryReason, WorkspaceStore};
 use policy::{EgressPacer, ScopePolicy};
 use protect::AgentVaultBroker;
 use proxy::authz::{
@@ -12,10 +12,11 @@ use proxy::authz::{
     check_authorization, roles, saved_config, turns_away,
 };
 use proxy::intruder::{AttackContext, AttackControl};
+use proxy::traffic_schema::unanswered;
 use proxy::{
-    AccountLogin, AccountSend, Caller, LoginBudget, LoginContext, NotUsable, ReplayError,
-    ReplayOptions, ReplayRequest, ReplayResponse, SessionRegistry, SignInMode, ToolSource,
-    account_login, replay_with_options, send_as,
+    AccountLogin, AccountSend, Caller, LoginBudget, LoginContext, ReplayError, ReplayOptions,
+    ReplayRequest, ReplayResponse, SessionRegistry, SignInMode, Standing, ToolSource,
+    confirm_standing, replay_with_options, send_as, strip_all_sessions,
 };
 use serde_json::{Value, json};
 
@@ -28,6 +29,14 @@ pub(crate) const DESCRIPTION: &str = "Send a URL as baseline_role, take that ans
     'no_answer' = the server gave none; 'uncertain' = NOT a finding: the reason says what could \
     not be told and what would settle it. Values and check pages are those the person saved in \
     Authorization under the role names.";
+
+/// The sessions of the accounts that sign in by themselves, one set for the workspace, and
+/// how often one run may still sign each in.
+#[derive(Debug, Default)]
+pub struct RunLogins {
+    pub sessions: Arc<SessionRegistry>,
+    pub budget: Arc<LoginBudget>,
+}
 
 /// The services a run sends with.
 pub(crate) struct Services<'a> {
@@ -42,18 +51,47 @@ pub(crate) struct Services<'a> {
     pub proxy: Option<ProxyRoute<'a>>,
 }
 
-/// The sessions of the accounts that sign in by themselves, and how often the run may still
-/// sign each in: one for all the calls of a run.
-#[derive(Debug, Default)]
-pub(crate) struct RunLogins {
-    pub sessions: SessionRegistry,
-    pub budget: Arc<LoginBudget>,
+/// Whether `request` sent with no session is turned away as one that needs a login: 401, 403
+/// or a redirect to sign in. Another refusal may be the server's trouble, not the visitor's.
+async fn visitor_refused(
+    request: &ReplayRequest,
+    policy: &ScopePolicy,
+    pacer: &EgressPacer,
+    store: &WorkspaceStore,
+    blobs: Option<&BlobStore>,
+    bus: &EventBus,
+) -> Result<bool, String> {
+    let mut visitor = request.clone();
+    strip_all_sessions(store, &mut visitor)?;
+    let options = ReplayOptions {
+        blobs,
+        bus: Some(bus),
+        actor_label: "autonomous-agent",
+        tool_source: ToolSource::Authz,
+        ..ReplayOptions::default()
+    };
+    let host = reqwest::Url::parse(&visitor.url)
+        .ok()
+        .and_then(|url| url.host_str().map(ToString::to_string));
+    if let Some(host) = &host {
+        pacer.acquire(host).await;
+    }
+    let answer = replay_with_options(&visitor, policy, store, options)
+        .await
+        .map_err(|e| e.to_string())?;
+    let status = answer.status_code;
+    if let Some(host) = &host {
+        pacer.record_status(host, status, answer.headers.get("retry-after"));
+    }
+    let location = answer.headers.get("location").unwrap_or_default();
+    Ok(status == 403
+        || unanswered(&visitor.url, status, location) == Some(TryReason::SessionExpired))
 }
 
 /// One side of the comparison: an account that signs in by itself, or a role whose stored
 /// credential is put on by hand.
 enum Side {
-    Account(AccountLogin),
+    Account(Arc<AccountLogin>),
     Stored(roles::Applied),
 }
 
@@ -64,22 +102,11 @@ impl Side {
         name: &str,
         url: &str,
     ) -> Result<Self, String> {
-        let parsed = reqwest::Url::parse(url).map_err(|e| format!("invalid url: {e}"))?;
-        // The visitor is never signed in, whatever a saved login says.
-        let account = if name.eq_ignore_ascii_case(roles::ANONYMOUS) {
-            Ok(None)
-        } else {
-            account_login(store, name, &parsed)
-        };
-        match account {
-            Ok(Some(account)) => Ok(Self::Account(account)),
-            Ok(None) => roles::apply(store, vault, name, url).map(Self::Stored),
-            Err(why @ (NotUsable::NeedsCheckPage | NotUsable::Host | NotUsable::Invalid(_))) => {
-                Err(format!(
-                    "role '{name}' cannot be used: {why}; nothing was sent"
-                ))
-            }
-        }
+        let mut applied = roles::apply(store, vault, name, url)?;
+        Ok(match applied.account.take() {
+            Some(account) => Self::Account(account),
+            None => Self::Stored(applied),
+        })
     }
 
     fn name(&self) -> &str {
@@ -187,7 +214,7 @@ pub(crate) async fn diff_auth_roles(
         ..ReplayOptions::default()
     };
     // Turned away: the account's check page was asked, so its answer is not one to compare.
-    let mut turned_away = false;
+    let mut turned_away = None;
     let original = match &baseline {
         Side::Account(account) => {
             // The access check's own reading; the baseline was answered well before.
@@ -195,7 +222,7 @@ pub(crate) async fn diff_auth_roles(
                 turns_away(url, answer, 200, &markers)
                     || has_password_field(answer.body_utf8.as_bytes())
             };
-            let send = AccountSend {
+            let send = || AccountSend {
                 ctx: LoginContext {
                     policy,
                     store,
@@ -209,17 +236,37 @@ pub(crate) async fn diff_auth_roles(
                 refused: &refused,
                 tested: &[],
             };
-            let answer = send_as(account, &request, send, options)
-                .await
-                .map_err(|e| match e {
-                    ReplayError::SignIn { .. } => format!(
-                        "{e} (sign-ins of '{}' left to this run: {})",
-                        account.name(),
-                        logins.budget.left(account)
-                    ),
-                    _ => e.to_string(),
-                })?;
-            turned_away = answer.standing.is_some();
+            let answer =
+                send_as(account, &request, send(), options)
+                    .await
+                    .map_err(|e| match e {
+                        ReplayError::SignIn { .. } => format!(
+                            "{e} (sign-ins of '{}' left to this run: {})",
+                            account.name(),
+                            logins.budget.left(account)
+                        ),
+                        _ => e.to_string(),
+                    })?;
+            // A session can die without a word, and then the answer is the one anyone gets.
+            turned_away = answer.standing.map(|standing| (standing, answer.doubt));
+            if turned_away.is_none() && (200..300).contains(&answer.response.status_code) {
+                let (standing, doubt) = match reqwest::Url::parse(url) {
+                    Ok(parsed) => confirm_standing(account, answer.by, &parsed, &send()).await,
+                    Err(_) => (Standing::Unknown, None),
+                };
+                // Not known is not signed out: an address that refuses a visitor was not
+                // answered as one.
+                // A write is not repeated without a login unless the person asked for that.
+                let shown_by_a_visitor = standing == Standing::Unknown
+                    && (saved.test_unauthenticated
+                        || ["GET", "HEAD", "OPTIONS"]
+                            .iter()
+                            .any(|read| method.eq_ignore_ascii_case(read)))
+                    && visitor_refused(&request, policy, pacer, store, blobs, bus).await?;
+                if standing != Standing::Alive && !shown_by_a_visitor {
+                    turned_away = Some((standing, doubt));
+                }
+            }
             answer.response
         }
         Side::Stored(applied) => {
@@ -264,8 +311,16 @@ pub(crate) async fn diff_auth_roles(
     }
 
     // A dead login is often answered with the sign-in page and 200.
+    if let Some((Standing::Unknown, doubt)) = turned_away {
+        answer["reason"] = json!(format!(
+            "whether the baseline role was still signed in is not known ({}), so nothing shows \
+             the answer is its own: no verdict",
+            doubt.unwrap_or("its check page did not say")
+        ));
+        return Ok(Compared { answer, shown });
+    }
     let signed_out = match &baseline {
-        Side::Account(_) => turned_away || has_password_field(&body),
+        Side::Account(_) => turned_away.is_some() || has_password_field(&body),
         Side::Stored(applied) => {
             applied.looks_expired(original.status_code, &original.headers)
                 || (!applied.headers.is_empty() && has_password_field(&body))
@@ -387,6 +442,55 @@ mod tests {
         Ok((addr, seen))
     }
 
+    #[tokio::test]
+    async fn only_a_visitor_that_is_turned_away_is_refused() -> TestResult {
+        // The path names the status, which is all the site answers.
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buffer = vec![0_u8; 4096];
+                let read = socket.read(&mut buffer).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buffer[..read]).into_owned();
+                let path = request.split_whitespace().nth(1).unwrap_or_default();
+                let (status, to) = match path {
+                    "/sign-in" => ("302 Found", "Location: /login\r\n"),
+                    "/language" => ("302 Found", "Location: /en/orders\r\n"),
+                    "/401" => ("401 Unauthorized", ""),
+                    "/403" => ("403 Forbidden", ""),
+                    "/429" => ("429 Too Many Requests", ""),
+                    _ => ("500 Internal Server Error", ""),
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\n{to}Content-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+        let store = WorkspaceStore::open_in_memory()?;
+        let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+        let pacer = EgressPacer::from_profile(policy::NoiseProfile::Balanced);
+        let bus = EventBus::new();
+        for (path, refused) in [
+            ("401", true),
+            ("403", true),
+            ("sign-in", true),
+            ("language", false),
+            ("500", false),
+            ("429", false),
+        ] {
+            let request = ReplayRequest {
+                method: "GET".to_string(),
+                url: format!("http://{addr}/{path}"),
+                headers: HeaderList::new(),
+                body: Vec::new(),
+            };
+            let said = visitor_refused(&request, &policy, &pacer, &store, None, &bus).await?;
+            assert_eq!(said, refused, "{path}");
+        }
+        Ok(())
+    }
+
     struct Rig {
         base: String,
         seen: Arc<Mutex<Vec<String>>>,
@@ -476,7 +580,10 @@ mod tests {
                     let last = log.iter().rposition(|r| r.starts_with("POST "));
                     let live = last > ended
                         && request.contains(&format!("Bearer acct-token-{logins}\r\n"));
-                    if request.starts_with("POST ") {
+                    // After "down", the check page gives no verdict.
+                    if request.starts_with("GET /me ") && log.iter().any(|r| r == "down") {
+                        ("500 Internal Server Error", String::new())
+                    } else if request.starts_with("POST ") {
                         ("200 OK", format!(r#"{{"token":"acct-token-{logins}"}}"#))
                     } else if !live && request.starts_with("GET /portal ") {
                         ("302 Found\r\nLocation: /login", String::new())
@@ -585,6 +692,44 @@ mod tests {
 
         assert_eq!(logins_sent(&rig), 2);
         assert_eq!(again.answer["baseline_status"], 200, "{}", again.answer);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_write_of_unknown_standing_is_not_repeated_without_a_login() -> TestResult {
+        let rig = account_rig().await?;
+        rig.store.set_kv(
+            domain::AUTHZ_SETTINGS_KEY,
+            &json!({ "config": {
+                "identities": [{ "name": "carol", "headers": {} }],
+                "roleHosts": { "user_a": [rig.base] },
+                "includeUnsafeMethods": true,
+                "testUnauthenticated": false,
+            }})
+            .to_string(),
+            3,
+        )?;
+        let arguments = |method: &str| {
+            json!({ "url": format!("{}/orders/7", rig.base), "method": method,
+                    "baseline_role": "carol", "test_role": "user_a" })
+        };
+        rig.run(arguments("GET")).await?;
+        rig.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push("down".to_string());
+
+        let said = rig.run(arguments("PUT")).await?;
+
+        let seen = rig.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        let writes: Vec<&String> = seen.iter().filter(|r| r.starts_with("PUT ")).collect();
+        assert!(!writes.is_empty(), "{}", said.answer);
+        assert!(
+            writes
+                .iter()
+                .all(|r| r.to_ascii_lowercase().contains("\nauthorization:")),
+            "{writes:?}"
+        );
         Ok(())
     }
 

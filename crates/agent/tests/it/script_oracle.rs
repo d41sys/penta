@@ -76,6 +76,7 @@ async fn app() -> Result<SocketAddr, Box<dyn std::error::Error>> {
 
 fn get(url: String) -> PocRequest {
     PocRequest {
+        account: None,
         method: "GET".to_string(),
         url,
         headers: BTreeMap::new(),
@@ -656,6 +657,7 @@ async fn a_retest_without_the_scripts_of_the_proof_is_inconclusive() -> TestResu
         ProxyRoute::Direct(&Upstream::direct()),
         None,
         empty.scripts(),
+        &proxy::SessionRegistry::new(),
     )
     .await;
     assert_eq!(
@@ -677,6 +679,7 @@ async fn a_retest_without_the_scripts_of_the_proof_is_inconclusive() -> TestResu
         ProxyRoute::Direct(&Upstream::direct()),
         None,
         history.scripts(),
+        &proxy::SessionRegistry::new(),
     )
     .await;
     assert_eq!(
@@ -698,6 +701,7 @@ async fn a_retest_without_the_scripts_of_the_proof_is_inconclusive() -> TestResu
         ProxyRoute::Direct(&Upstream::direct()),
         None,
         history.scripts(),
+        &proxy::SessionRegistry::new(),
     )
     .await;
     assert_eq!(
@@ -717,6 +721,7 @@ async fn a_retest_without_the_scripts_of_the_proof_is_inconclusive() -> TestResu
         ProxyRoute::Direct(&Upstream::direct()),
         None,
         history.scripts(),
+        &proxy::SessionRegistry::new(),
     )
     .await;
     assert_eq!(
@@ -734,6 +739,7 @@ async fn a_retest_without_the_scripts_of_the_proof_is_inconclusive() -> TestResu
         ProxyRoute::Direct(&Upstream::direct()),
         None,
         history.scripts(),
+        &proxy::SessionRegistry::new(),
     )
     .await;
     assert!(
@@ -784,6 +790,7 @@ async fn a_retest_of_an_inline_bug_does_not_call_a_new_unseen_script_a_fix() -> 
         ProxyRoute::Direct(&Upstream::direct()),
         None,
         empty.scripts(),
+        &proxy::SessionRegistry::new(),
     )
     .await;
     assert_eq!(
