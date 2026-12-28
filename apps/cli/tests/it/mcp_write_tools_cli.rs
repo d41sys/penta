@@ -775,7 +775,7 @@ fn an_outside_agent_checks_idor_between_two_roles_by_name() -> Result<(), Box<dy
         json!({
             "finding_id": "F-IDOR",
             "title": "Bob reads Alice's invoice",
-            "cwe": "CWE-639",
+            "cwe": "CWE-0639",
             "summary": "invoice 102 is served to any signed-in user",
             "cvss_metrics": {
                 "AV": "N", "AC": "L", "AT": "N", "PR": "L", "UI": "N",
@@ -784,7 +784,8 @@ fn an_outside_agent_checks_idor_between_two_roles_by_name() -> Result<(), Box<dy
             "attack": { "method": "GET", "url": url, "role": "bob" },
             "control": { "method": "GET", "url": url },
             "expected_control_status": 401,
-            "oracle": { "type": "body_regex", "pattern": "INV-102-ALICE" },
+            "oracle": { "type": "body_regex", "pattern": "\"owner\":\"alice\"" },
+            "victim_role": "alice",
             "evidence": { "traffic_ids": [own["traffic_id"], other["traffic_id"]] },
             "counterevidence": {
                 "control_traffic_id": anonymous["traffic_id"],
@@ -794,7 +795,9 @@ fn an_outside_agent_checks_idor_between_two_roles_by_name() -> Result<(), Box<dy
     )?;
     assert_eq!(verdict["stage"], "verified", "{verdict}");
     assert!(
-        verdict["roles"].as_str().is_some_and(|r| r.contains("bob")),
+        verdict["roles"]
+            .as_str()
+            .is_some_and(|r| r.contains("bob") && r.contains("victim is alice")),
         "{verdict}"
     );
 
@@ -803,6 +806,16 @@ fn an_outside_agent_checks_idor_between_two_roles_by_name() -> Result<(), Box<dy
     seen.push_str(&String::from_utf8_lossy(&out.stderr));
     for token in [ALICE_TOKEN, BOB_TOKEN] {
         assert!(!seen.contains(token), "{seen}");
+    }
+    let audit = domain::WorkspaceStore::open(domain::WorkspaceLayout::from_root(&ws).db_file)?
+        .list_approval_history(50)?;
+    for phase in ["[visitor]", "[victim]"] {
+        assert!(
+            audit
+                .iter()
+                .any(|a| a.decision == "allow" && a.action_summary.contains(phase)),
+            "{phase}: {audit:?}"
+        );
     }
     Ok(())
 }

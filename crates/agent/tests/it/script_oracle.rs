@@ -85,6 +85,7 @@ fn get(url: String) -> PocRequest {
 
 fn proof(addr: SocketAddr, path: &str) -> PocProof {
     PocProof {
+        victim: None,
         attack: get(format!(
             "http://{addr}{path}?q=%3Cimg%20src%3Dx%20onerror%3D{{{{xss_marker}}}}()%3E"
         )),

@@ -4,7 +4,8 @@
 //! an error and stores nothing.
 
 use protect::AgentVaultBroker;
-use proxy::authz::roles;
+use proxy::authz::{roles, saved_config};
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use domain::blobs::{BlobError, BlobStore};
@@ -22,10 +23,12 @@ use thiserror::Error;
 use url::Position;
 
 use crate::evidence::{EvidenceClaim, check_evidence, check_traffic_matches_target};
+use crate::verifier::access::{Shown, is_access_control};
 use crate::verifier::{
     DismissalReason, FindingStage, Oracle, PocProof, PocRequest, ProofLevel, ProofReport,
-    ProxyRoute, RetestCheck, ScriptHistory, VerifyError, check_filled_in, delay_not_refuted,
-    is_framing_header, run_proof_in, shown_beyond_echo, shown_beyond_status,
+    ProxyRoute, RetestCheck, SavedAccounts, ScriptHistory, VerifyError, Victim, check_filled_in,
+    delay_not_refuted, is_framing_header, look_at_access, run_proof_in, shown_beyond_echo,
+    shown_beyond_status,
 };
 
 const MAX_ID_CHARS: usize = 128;
@@ -61,7 +64,7 @@ pub struct Counterevidence {
     pub note: String,
 }
 
-fn normalize_cwe(raw: &str) -> Option<String> {
+pub(crate) fn normalize_cwe(raw: &str) -> Option<String> {
     let upper = raw.trim().to_ascii_uppercase();
     let digits = upper.strip_prefix("CWE-")?;
     let n: u32 = digits
@@ -240,6 +243,30 @@ impl ParsedSubmission {
                 request.headers.insert(header, value);
             }
         }
+        if let Some(victim) = &mut self.proof.victim {
+            if victim.role.trim().eq_ignore_ascii_case(roles::ANONYMOUS) {
+                return Err(format!(
+                    "victim_role names the account the data belongs to, and '{}' is none; \
+                     nothing was sent",
+                    roles::ANONYMOUS
+                ));
+            }
+            let role = roles::apply(store, vault, &victim.role, &self.proof.attack.url)
+                .map_err(|e| format!("victim_role: {e}"))?;
+            let expired = if role.expired() {
+                " (its session looks expired)"
+            } else {
+                ""
+            };
+            notes.push(format!("victim is {}{expired}", role.name));
+            granted.extend(role.headers.iter().map(|(_, handle)| handle.clone()));
+            victim.headers = role.headers.into_iter().collect();
+            victim.attacker = match &tried_as {
+                Role::Named(name) => Some(name.clone()),
+                Role::Anonymous | Role::Unknown => None,
+            };
+            victim.role = role.name;
+        }
         let handles: Vec<&str> = granted.iter().map(String::as_str).collect();
         Ok(ProofRoles {
             vault: vault.granting(&handles),
@@ -313,6 +340,14 @@ pub fn parse_submission(args: &Value) -> Result<ParsedSubmission, DraftError> {
             }
         },
     };
+    let victim = match args.get("victim_role") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(role)) if !role.trim().is_empty() => Some(role.trim().to_string()),
+        Some(_) => {
+            problems.push("'victim_role' must be a role's name".to_string());
+            None
+        }
+    };
     let evidence = match args.get("evidence") {
         None => {
             problems.push("missing 'evidence'".to_string());
@@ -334,13 +369,21 @@ pub fn parse_submission(args: &Value) -> Result<ParsedSubmission, DraftError> {
             Some(oracle),
             Some(evidence),
         ) if problems.is_empty() => Ok(ParsedSubmission {
-            draft,
             proof: PocProof {
                 expected_control_status,
                 attack,
                 control,
                 oracle,
+                // No other weakness is judged by whose data came back.
+                victim: victim
+                    .filter(|_| is_access_control(&draft.cwe))
+                    .map(|role| Victim {
+                        role,
+                        headers: std::collections::BTreeMap::new(),
+                        attacker: None,
+                    }),
             },
+            draft,
             evidence,
             attack_role,
             control_role,
@@ -365,10 +408,6 @@ const NEEDED_PROOF: [(&str, NeededProof); 12] = [
     ("CWE-917", NeededProof::ServerWork),
     ("CWE-1336", NeededProof::ServerWork),
 ];
-
-/// Weaknesses of access control, which a status code alone still verifies.
-pub(crate) const ACCESS_CONTROL: [&str; 5] =
-    ["CWE-284", "CWE-285", "CWE-639", "CWE-862", "CWE-863"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NeededProof {
@@ -441,11 +480,7 @@ fn missing(
         let shown = proof.oracle.reads_location() && shown_beyond_echo(proof, cwe, report)?;
         return Ok((!shown).then_some(REDIRECT_NOTE));
     }
-    if ACCESS_CONTROL.contains(&cwe) {
-        if proof.oracle.status_only() {
-            return Ok(None);
-        }
-    } else if !shown_beyond_status(proof, report)? {
+    if !shown_beyond_status(proof, report)? {
         return Ok(Some(STATUS_ONLY_NOTE));
     }
     Ok((!shown_beyond_echo(proof, cwe, report)?).then_some(ECHO_NOTE))
@@ -470,7 +505,7 @@ pub enum GateOutcome {
     Open {
         finding: FindingRecord,
         /// What is missing, as stored with the finding.
-        note: &'static str,
+        note: Cow<'static, str>,
     },
     /// A gate failed; the finding is stored as dismissed with `reason`.
     Dismissed {
@@ -693,7 +728,7 @@ async fn submit_finding_in(
         Ok(taken()? && existing_fingerprint.as_deref() != Some(fp.as_str()))
     };
     // `curl` is the attack as the proof sent it, numbers filled in; `None` when none was sent.
-    let hold_open = |note: &'static str, curl: Option<String>| {
+    let hold_open = |note: Cow<'static, str>, curl: Option<String>, exchanges: &[(String, i64)]| {
         if id_in_use()? {
             return Err(GateError::IdInUse(draft.id.clone()));
         }
@@ -714,14 +749,14 @@ async fn submit_finding_in(
             curl,
             ctx.now_ms,
         );
-        store_open(ctx, &fp, &finding, &score.vector, claim, note)?;
+        store_open(ctx, &fp, &finding, &score.vector, claim, &note, exchanges)?;
         Ok(GateOutcome::Open { finding, note })
     };
 
     // The gate sends the attack twice. A second deletion finds nothing and would refute a
     // finding that is true, so none is sent.
     if proof.destroys() {
-        return hold_open(DESTRUCTIVE_PROOF_NOTE, None);
+        return hold_open(DESTRUCTIVE_PROOF_NOTE.into(), None, &[]);
     }
 
     // With no proxy named, the proof leaves as the workspace saved.
@@ -738,18 +773,34 @@ async fn submit_finding_in(
         Err(VerifyError::NoBrowser)
             if NeededProof::of(&draft.cwe) == Some(NeededProof::ScriptRan) =>
         {
-            return hold_open(NO_BROWSER_NOTE, None);
+            return hold_open(NO_BROWSER_NOTE.into(), None, &[]);
         }
         ran => ran?,
     };
     if delay_not_refuted(proof, &report)? {
-        return hold_open(SLOW_UNDELAYED_NOTE, Some(report.curl_command));
+        return hold_open(SLOW_UNDELAYED_NOTE.into(), Some(report.curl_command), &[]);
     }
     if let Some(reason) = report.dismissal.clone() {
         return Ok(dismiss(reason, ProofLevel::L1Claim, Some(report))?);
     }
     if let Some(note) = missing(&draft.cwe, proof, &report)? {
-        return hold_open(note, Some(report.curl_command));
+        return hold_open(note.into(), Some(report.curl_command), &[]);
+    }
+    // Access control: the answer has to show whose data came back, and that somebody without a
+    // login does not get it.
+    let mut accounts = None;
+    let mut others = Others::default();
+    if is_access_control(&draft.cwe) {
+        let saved = SavedAccounts::of(saved_config(ctx.store));
+        let looked = look_at_access(ctx, proof, &report, proxy, &saved).await?;
+        others.exchanges = looked.exchanges;
+        match looked.shown {
+            Shown::Flaw(what) => others.seen = Some(what),
+            Shown::Held(note) => {
+                return hold_open(note, Some(report.curl_command), &others.exchanges);
+            }
+        }
+        accounts = Some(saved);
     }
     if id_in_use()? {
         return Err(GateError::IdInUse(draft.id.clone()));
@@ -765,27 +816,17 @@ async fn submit_finding_in(
         ctx.now_ms,
     );
     // What a retest runs later: the attack, control and oracle that proved it.
-    let check = report
+    others.check = report
         .control
         .as_ref()
         .map(|control| {
-            serde_json::to_string(&RetestCheck::new(
-                proof.clone(),
-                control,
-                &report.attack.scripts,
-            ))
+            let mut check = RetestCheck::new(proof.clone(), control, &report.attack.scripts);
+            check.accounts = accounts;
+            serde_json::to_string(&check)
         })
         .transpose()
         .map_err(StoreError::from)?;
-    store_verified(
-        ctx,
-        &fp,
-        &finding,
-        &score.vector,
-        claim,
-        &report,
-        check.as_deref(),
-    )?;
+    store_verified(ctx, &fp, &finding, &score.vector, claim, &report, &others)?;
     Ok(GateOutcome::Verified { finding, report })
 }
 
@@ -1038,7 +1079,15 @@ fn store_open(
     vector: &str,
     claim: &EvidenceClaim,
     note: &str,
+    exchanges: &[(String, i64)],
 ) -> Result<(), StoreError> {
+    let mut evidence = cited_evidence(ctx, finding, claim)?;
+    evidence.extend(exchange_evidence(
+        ctx,
+        finding,
+        ProofLevel::L2Evidence,
+        exchanges,
+    ));
     ctx.store.record_proven_finding(&ProvenFinding {
         finding,
         cvss4_vector: vector,
@@ -1051,10 +1100,40 @@ fn store_open(
             verification_note: note.to_string(),
             updated_at_ms: ctx.now_ms,
         },
-        evidence: &cited_evidence(ctx, finding, claim)?,
+        evidence: &evidence,
         replay: None,
         retest_check: None,
     })
+}
+
+/// What is stored with a verified finding besides the proof's own runs.
+#[derive(Default)]
+struct Others {
+    /// What a retest sends and judges by.
+    check: Option<String>,
+    /// Whose data the answer showed.
+    seen: Option<String>,
+    exchanges: Vec<(String, i64)>,
+}
+
+/// The requests the gate sent besides the proof's own, bound to `finding` with what each was.
+fn exchange_evidence<'a>(
+    ctx: &GateContext<'_>,
+    finding: &'a FindingRecord,
+    level: ProofLevel,
+    exchanges: &'a [(String, i64)],
+) -> impl Iterator<Item = FindingEvidenceRecord> + 'a {
+    let now_ms = ctx.now_ms;
+    exchanges
+        .iter()
+        .map(move |(what, traffic_id)| FindingEvidenceRecord {
+            id: 0,
+            finding_id: finding.id.clone(),
+            traffic_id: *traffic_id,
+            poe_level: level.as_str().to_string(),
+            note: what.clone(),
+            created_at_ms: now_ms,
+        })
 }
 
 /// The exchanges `claim` cites that are not bound to `finding` yet.
@@ -1090,7 +1169,7 @@ fn store_verified(
     vector: &str,
     claim: &EvidenceClaim,
     report: &ProofReport,
-    retest_check: Option<&str>,
+    others: &Others,
 ) -> Result<(), GateError> {
     // L3 keeps the observations as blobs; without a blob store there is nothing to point at.
     let Some(blobs) = ctx.blobs else {
@@ -1110,7 +1189,18 @@ fn store_verified(
     .map_err(StoreError::from)?;
     let manifest_hash = blobs.put(&manifest, &pin)?;
 
-    let evidence = cited_evidence(ctx, finding, claim)?;
+    let mut evidence = cited_evidence(ctx, finding, claim)?;
+    evidence.extend(exchange_evidence(
+        ctx,
+        finding,
+        report.level,
+        &others.exchanges,
+    ));
+    let mut note =
+        "Oracle held on the attack and on a fresh replay and failed on the control.".to_string();
+    if let Some(seen) = &others.seen {
+        note = format!("{note} {seen}");
+    }
     ctx.store.record_proven_finding(&ProvenFinding {
         finding,
         cvss4_vector: vector,
@@ -1120,9 +1210,7 @@ fn store_verified(
             fingerprint: fingerprint.to_string(),
             poe_level: report.level.as_str().to_string(),
             triage_status: "confirmed".to_string(),
-            verification_note:
-                "Oracle held on the attack and on a fresh replay and failed on the control."
-                    .to_string(),
+            verification_note: note,
             updated_at_ms: ctx.now_ms,
         },
         evidence: &evidence,
@@ -1134,7 +1222,7 @@ fn store_verified(
             exit_code: 0,
             evidence_blob_hash: Some(manifest_hash),
         }),
-        retest_check,
+        retest_check: others.check.as_deref(),
     })?;
     drop(pin);
     Ok(())
