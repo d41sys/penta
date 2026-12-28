@@ -118,30 +118,12 @@ impl<'a> Reading<'a> {
         original_status: u16,
         markers: &[String],
     ) -> Option<Self> {
-        let encoding = headers.get_joined("content-encoding");
-        let plain = encoding.as_deref().is_none_or(|e| {
-            e.split(',')
-                .all(|e| matches!(e.trim().to_ascii_lowercase().as_str(), "" | "identity"))
-        });
-        let body = if plain || body.is_empty() {
-            body
-        } else {
-            decode_http_body(encoding.as_deref(), &body, DEFAULT_MAX_DECODED_BYTES)
-                .ok()?
-                .bytes
+        let body = match decoded_body(headers, &body)? {
+            Cow::Borrowed(_) => body,
+            Cow::Owned(decoded) => decoded,
         };
         let location = headers.get("location").unwrap_or_default();
-        let marked = |text: &str| {
-            markers.iter().any(|m| {
-                let m = m.trim().to_ascii_lowercase();
-                !m.is_empty() && text.to_ascii_lowercase().contains(&m)
-            })
-        };
-        let redirected =
-            (300..400).contains(&status) && status != 304 && !(300..400).contains(&original_status);
-        let refused = matches!(status, 401 | 403)
-            || redirected
-            || (!markers.is_empty() && (marked(&compared(&body)) || marked(location)));
+        let refused = refuses(status, location, &body, original_status, markers);
         let mut in_headers: String = percent_encoding::percent_decode_str(location)
             .decode_utf8_lossy()
             .into_owned();
@@ -168,6 +150,43 @@ impl<'a> Reading<'a> {
         text.push_str(&self.in_headers.to_lowercase());
         text
     }
+}
+
+/// `body` as it reads: borrowed when it was not compressed, `None` when it cannot be decoded.
+pub(super) fn decoded_body<'a>(headers: &HeaderList, body: &'a [u8]) -> Option<Cow<'a, [u8]>> {
+    let encoding = headers.get_joined("content-encoding");
+    let plain = encoding.as_deref().is_none_or(|e| {
+        e.split(',')
+            .all(|e| matches!(e.trim().to_ascii_lowercase().as_str(), "" | "identity"))
+    });
+    if plain || body.is_empty() {
+        return Some(Cow::Borrowed(body));
+    }
+    decode_http_body(encoding.as_deref(), body, DEFAULT_MAX_DECODED_BYTES)
+        .ok()
+        .map(|decoded| Cow::Owned(decoded.bytes))
+}
+
+/// Whether an answer turns its sender away: 401, 403, a denial marker, or a redirect the
+/// original did not get. `body` is decoded.
+pub(super) fn refuses(
+    status: u16,
+    location: &str,
+    body: &[u8],
+    original_status: u16,
+    markers: &[String],
+) -> bool {
+    let marked = |text: &str| {
+        markers.iter().any(|m| {
+            let m = m.trim().to_ascii_lowercase();
+            !m.is_empty() && text.to_ascii_lowercase().contains(&m)
+        })
+    };
+    let redirected =
+        (300..400).contains(&status) && status != 304 && !(300..400).contains(&original_status);
+    matches!(status, 401 | 403)
+        || redirected
+        || (!markers.is_empty() && (marked(&compared(body)) || marked(location)))
 }
 
 fn compared(body: &[u8]) -> Cow<'_, str> {

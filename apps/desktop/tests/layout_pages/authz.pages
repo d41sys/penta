@@ -188,3 +188,126 @@ press authz-tab:0
 press authz-run-batch
 tick 500
 settle
+# Identities that a login in Sessions signs in: one whose login still lacks a check page, one
+# whose login is complete, and two whose logins type the same user name.
+== login-identity-added
+press authz-tab:1
+tick 100
+press authz-add-identity
+focus authz-id-1-name:input
+type Second
+focus authz-id-1-token:input
+type Bearer second
+press authz-save-settings
+tick 200
+settle
+== identity-login-needs-page
+key k cmd
+tick 100
+settle
+type Session rules
+tick 100
+key Enter
+tick 200
+settle
+press sessions-empty-add
+tick 100
+press sessions-add-action-login-macro
+tick 100
+press sessions-act-0-remove
+tick 100
+press sessions-act-0-step-0
+tick 100
+focus sessions-act-0-step-0-url:input
+type http://127.0.0.1:{echo}/json
+focus sessions-act-0-step-0-body:area
+type {"username":"jane","password":"s3cret"}
+key Escape
+tick 100
+focus sessions-act-0-hosts:input
+type http://127.0.0.1:{echo}
+press sessions-act-0-account
+tick 100
+press sessions-act-0-account:list:1
+tick 100
+press sessions-save
+tick 500
+settle
+key k cmd
+tick 100
+settle
+type Authorization
+tick 100
+key Enter
+tick 200
+settle
+press authz-tab:1
+press authz-id-row-0
+tick 200
+settle
+== identity-login-hovered
+hover authz-id-0-open-login
+tick 200
+settle
+== identity-login-unsent
+scroll authz-identity-scroll 4000
+tick 100
+settle
+== identity-login-opened
+scroll authz-identity-scroll -4000
+tick 100
+press authz-id-0-open-login
+tick 500
+settle
+== identity-login
+focus sessions-act-0-page-url:input
+type http://127.0.0.1:{echo}/account
+focus sessions-act-0-page-holds:input
+type you asked
+key Escape
+tick 100
+press sessions-save
+tick 500
+settle
+key k cmd
+tick 100
+settle
+type Authorization
+tick 100
+key Enter
+tick 200
+settle
+press authz-tab:1
+press authz-id-row-0
+tick 200
+settle
+== identity-login-same-user
+key k cmd
+tick 100
+settle
+type Session rules
+tick 100
+key Enter
+tick 200
+settle
+press sessions-edit-dup
+tick 100
+press sessions-act-0-account
+tick 100
+press sessions-act-0-account:list:2
+tick 100
+press sessions-save
+tick 500
+settle
+key k cmd
+tick 100
+settle
+type Authorization
+tick 100
+key Enter
+tick 200
+settle
+press authz-tab:1
+press authz-id-row-0
+tick 200
+settle

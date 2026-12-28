@@ -8,8 +8,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use domain::{BlobStore, EventBus, EventKind, TrafficRecord, TrafficTool, WorkspaceStore};
 use policy::{EgressPacer, ScopePolicy};
 use protect::AgentVaultBroker;
-use proxy::authz::{AuthzOriginal, AuthzResult, AuthzSessions, check_authorization};
+use proxy::authz::{AccountUse, AuthzOriginal, AuthzResult, AuthzSessions, check_authorization};
 use proxy::intruder::{AttackContext, AttackControl};
+use proxy::{Caller, SessionRegistry, SignInMode};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, mpsc};
 use weft::Proxy;
@@ -103,6 +104,7 @@ pub(crate) struct LiveChecker {
     pacer: Arc<tokio::sync::Mutex<EgressPacer>>,
     vault: AgentVaultBroker,
     authz: Arc<LiveAuthz>,
+    logins: Arc<SessionRegistry>,
 }
 
 impl LiveChecker {
@@ -145,7 +147,7 @@ impl LiveChecker {
             store: &self.store,
             blobs: Some(&self.blobs),
             bus: Some(&self.bus),
-            sessions: None,
+            sessions: Some(&self.logins),
         };
         let result = check_authorization(
             AuthzOriginal {
@@ -160,6 +162,11 @@ impl LiveChecker {
             &settings.config,
             ctx,
             control,
+            // Nobody asked for this check, so it signs nobody in.
+            AccountUse {
+                caller: Caller::Operator,
+                sign_in: SignInMode::HeldOnly,
+            },
         )
         .await
         .map_err(|err| err.to_string())?;
@@ -180,6 +187,7 @@ impl Host {
             pacer: Arc::clone(&self.pacer),
             vault: self.vault.clone(),
             authz: Arc::clone(&self.authz),
+            logins: Arc::clone(&self.sessions),
         }
     }
 

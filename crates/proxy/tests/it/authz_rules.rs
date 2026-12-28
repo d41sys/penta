@@ -294,6 +294,10 @@ impl Rig {
                 sessions: None,
             },
             control,
+            proxy::authz::AccountUse {
+                caller: proxy::Caller::Operator,
+                sign_in: proxy::SignInMode::May,
+            },
         )
         .await?)
     }

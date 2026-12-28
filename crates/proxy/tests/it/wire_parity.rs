@@ -891,6 +891,10 @@ async fn a_scan_and_an_authz_test_name_the_host_they_refuse() -> TestResult {
         &AuthzConfig::default(),
         ctx,
         &control,
+        proxy::authz::AccountUse {
+            caller: proxy::Caller::Operator,
+            sign_in: proxy::SignInMode::May,
+        },
     )
     .await?
     .ok_or("no result")?;

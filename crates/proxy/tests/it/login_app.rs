@@ -105,6 +105,8 @@ struct State {
     login: Login,
     /// Requests to this path wait for [`App::release`].
     hold: Option<(String, String)>,
+    /// Set by [`App::two_accounts`]: the app then answers as [`respond_accounts`] says.
+    accounts: Option<Accounts>,
 }
 
 struct Shared {
@@ -165,6 +167,7 @@ impl App {
                 page: Page::Normal,
                 login: Login::Normal,
                 hold: None,
+                accounts: None,
             }),
             arrived: Semaphore::new(0),
             release: Semaphore::new(0),
@@ -373,6 +376,9 @@ async fn serve(
 
 /// `None` closes the connection without an answer.
 fn respond(state: &mut State, seen: &Seen, body: &str, csrf: &str) -> Option<Reply> {
+    if state.accounts.is_some() {
+        return respond_accounts(state, seen, body, csrf);
+    }
     let path = seen.path();
     let query = seen.target.split_once('?').map_or("", |(_, q)| q);
     let param = |text: &str, name: &str| {
@@ -518,4 +524,261 @@ fn respond(state: &mut State, seen: &Seen, body: &str, csrf: &str) -> Option<Rep
             }
         }
     })
+}
+
+// ---------------------------------------------------------------------------------------------
+// The same app with two accounts, objects that belong to one of them, and an admin bearer
+// ---------------------------------------------------------------------------------------------
+
+pub const BOB_PASSWORD: &str = "Tr0mbone-Xk4-also-secret";
+
+/// A bearer the server takes over any cookie.
+pub const ADMIN_BEARER: &str = "Bearer AdminBearerNobodyElse77";
+
+/// The cookie `/set-admin-cookie` hands out, for a cookie jar to pick up.
+pub const JAR_COOKIE: &str = "AdminJarCookie5150";
+
+#[derive(Default)]
+struct Accounts {
+    /// Session cookie → who it signs in.
+    owner: HashMap<String, String>,
+    wrong: HashMap<String, u32>,
+    one_per_user: bool,
+    /// The session of the next requests to this path ends right after the answer: how many
+    /// times this still happens.
+    dies_after: Option<(String, usize)>,
+    /// The check page holds its text for any session cookie, as the page of another origin
+    /// that shares nothing but the cookie jar might.
+    trusts_any_cookie: bool,
+    /// The check page says signed out for this session cookie.
+    denied: Option<String>,
+    refreshed: usize,
+}
+
+impl App {
+    /// Users `alice` and `bob`; see [`respond_accounts`].
+    pub async fn two_accounts() -> std::io::Result<Self> {
+        let app = Self::start().await?;
+        app.shared.state().accounts = Some(Accounts::default());
+        Ok(app)
+    }
+
+    fn with_accounts(&self, change: impl FnOnce(&mut Accounts)) {
+        if let Some(accounts) = self.shared.state().accounts.as_mut() {
+            change(accounts);
+        }
+    }
+
+    /// A login ends the other sessions of that user.
+    pub fn one_session_per_user(&self) {
+        self.with_accounts(|a| a.one_per_user = true);
+    }
+
+    /// The next `times` answers to `path` end the session they were given to.
+    pub fn session_dies_after(&self, path: &str, times: usize) {
+        self.with_accounts(|a| a.dies_after = Some((path.to_string(), times)));
+    }
+
+    pub fn trusts_any_cookie(&self) {
+        self.with_accounts(|a| a.trusts_any_cookie = true);
+    }
+
+    pub fn check_page_denies(&self, sid: String) {
+        self.with_accounts(|a| a.denied = Some(sid));
+    }
+
+    /// How often a password for `user` reached the server.
+    pub fn logins_of(&self, user: &str) -> usize {
+        self.requests("POST", "/login")
+            .iter()
+            .filter(|seen| seen.raw.contains(&format!("user={user}&")))
+            .count()
+    }
+
+    /// The session cookies `user`'s logins were given.
+    pub fn sids_of(&self, user: &str) -> Vec<String> {
+        self.shared
+            .state()
+            .accounts
+            .iter()
+            .flat_map(|a| &a.owner)
+            .filter(|(_, owner)| *owner == user)
+            .map(|(sid, _)| sid.clone())
+            .collect()
+    }
+}
+
+/// `/objects/<user>-<n>` is that user's (403 for the other), `/leaky/…` is anybody's who is
+/// signed in, `/soft/<user>-<n>` answers others a sign-in page with 200, `/forbidden…` answers
+/// 403 to all, `/api/echo` prints the request, `/api/refresh` gives new tokens.
+fn respond_accounts(state: &mut State, seen: &Seen, body: &str, csrf: &str) -> Option<Reply> {
+    let path = seen.path();
+    let field = |name: &str| {
+        url::form_urlencoded::parse(body.as_bytes())
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.into_owned())
+    };
+    let sid = seen.cookie("sid").unwrap_or_default().to_string();
+    let accounts = state.accounts.as_mut()?;
+    let user = if seen.authorization == ADMIN_BEARER {
+        Some("admin".to_string())
+    } else if state
+        .live
+        .get(&sid)
+        .is_some_and(|used| *used < state.lifetime)
+    {
+        accounts.owner.get(&sid).cloned()
+    } else {
+        None
+    };
+    let dead = || match state.dead {
+        Dead::Unauthorized => reply(401, "no session"),
+        Dead::Forbidden => reply(403, "no session"),
+        Dead::SignInPage => reply(200, "<h1>Please sign in</h1>"),
+        Dead::Redirect => (302, vec![("location", "/login".to_string())], String::new()),
+    };
+    let answer = match (seen.method.as_str(), path) {
+        ("GET", "/login/form") => (
+            200,
+            vec![("set-cookie", "pre=PreCookie4410; Path=/".to_string())],
+            r#"<form><input name="csrf" value="CsrfValue881"></form>"#.to_string(),
+        ),
+        ("GET", "/login") => reply(200, "<h1>the sign-in form</h1>"),
+        ("POST", "/login") => {
+            if state.login == Login::Silent {
+                return None;
+            }
+            let name = field("user").unwrap_or_default();
+            let wrong = accounts.wrong.entry(name.clone()).or_default();
+            if *wrong >= 4 {
+                return Some(reply(423, "locked"));
+            }
+            if csrf != "CsrfValue881" {
+                return Some(reply(419, "bad form token"));
+            }
+            let right = match name.as_str() {
+                "alice" => state.password.clone(),
+                "bob" => BOB_PASSWORD.to_string(),
+                _ => return Some(reply(401, "no such user")),
+            };
+            if field("password") != Some(right) {
+                *wrong += 1;
+                state.locked |= *wrong >= 4;
+                return Some(reply(401, "wrong password"));
+            }
+            *wrong = 0;
+            state.sessions += 1;
+            let n = state.sessions;
+            let (sid, token) = (App::sid(n), App::token(n));
+            let refresh = format!("RefreshValue{n}zz9P");
+            if accounts.one_per_user {
+                for (old, owner) in &accounts.owner {
+                    if *owner == name {
+                        state.live.remove(old);
+                    }
+                }
+            }
+            state.live.insert(sid.clone(), 0);
+            accounts.owner.insert(sid.clone(), name);
+            state
+                .issued
+                .extend([sid.clone(), token.clone(), refresh.clone()]);
+            (
+                200,
+                vec![
+                    ("content-type", "application/json".to_string()),
+                    ("set-cookie", format!("sid={sid}; Path=/")),
+                ],
+                format!(r#"{{"token":"{token}","refresh_token":"{refresh}"}}"#),
+            )
+        }
+        (_, "/me") => match state.page {
+            Page::Silent => return None,
+            Page::Status(status) => reply(status, "busy"),
+            Page::NeverSignedIn => reply(200, "please sign in"),
+            Page::Normal if accounts.denied.as_deref() == Some(sid.as_str()) => {
+                reply(401, "Please sign in")
+            }
+            Page::Normal if accounts.trusts_any_cookie && !sid.is_empty() => {
+                reply(200, "you are signed in as alice")
+            }
+            Page::Normal => match &user {
+                Some(user) => reply(200, format!("you are signed in as {user}")),
+                None => reply(401, "Please sign in"),
+            },
+        },
+        (_, "/public") => reply(200, "welcome, visitor"),
+        ("GET", "/set-admin-cookie") => (
+            200,
+            vec![("set-cookie", format!("jarred={JAR_COOKIE}; Path=/"))],
+            "set".to_string(),
+        ),
+        (_, path) if path.starts_with("/forbidden") => reply(403, "not for you"),
+        (method, path) => match &user {
+            None if path.starts_with("/soft/") => reply(200, "<h1>Please sign in</h1>"),
+            None => {
+                state.live.remove(&sid);
+                dead()
+            }
+            Some(user) => {
+                if let Some(used) = state.live.get_mut(&sid) {
+                    *used += 1;
+                }
+                let object = |name: &str| {
+                    let owner = name.split('-').next().unwrap_or_default();
+                    format!(r#"{{"object":"{name}","email":"{owner}.lee@corp.test","total":975}}"#)
+                };
+                let owns =
+                    |name: &str| user == "admin" || name.split('-').next() == Some(user.as_str());
+                if let Some(name) = path.strip_prefix("/objects/") {
+                    if owns(name) {
+                        reply(200, object(name))
+                    } else {
+                        reply(403, "<h1>403 this is not yours</h1>")
+                    }
+                } else if let Some(name) = path.strip_prefix("/leaky/") {
+                    reply(200, object(name))
+                } else if let Some(name) = path.strip_prefix("/soft/") {
+                    if owns(name) {
+                        reply(200, object(name))
+                    } else {
+                        reply(200, "<h1>Please sign in</h1>")
+                    }
+                } else {
+                    match (method, path) {
+                        ("POST", "/api/create") => {
+                            state.created += 1;
+                            reply(201, "created")
+                        }
+                        (_, "/api/echo") => reply(200, seen.raw.clone()),
+                        ("POST", "/api/refresh") => {
+                            accounts.refreshed += 1;
+                            let n = accounts.refreshed;
+                            let token = format!("NewAccess{n}Qq7Lm2");
+                            let cookie = format!("NewCookie{n}Zt4Rw9");
+                            state.issued.extend([token.clone(), cookie.clone()]);
+                            (
+                                200,
+                                vec![
+                                    ("content-type", "application/json".to_string()),
+                                    ("set-cookie", format!("rt={cookie}; Path=/")),
+                                ],
+                                format!(r#"{{"access_token":"{token}"}}"#),
+                            )
+                        }
+                        _ => reply(200, format!("<p>page {path}</p>")),
+                    }
+                }
+            }
+        },
+    };
+    if let Some((doomed, times)) = accounts.dies_after.as_mut()
+        && doomed == path
+        && *times > 0
+        && user.is_some()
+    {
+        *times -= 1;
+        state.live.remove(&sid);
+    }
+    Some(answer)
 }

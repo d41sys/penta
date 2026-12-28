@@ -6,6 +6,7 @@
 
 mod editor;
 mod login;
+pub(crate) use login::login_words;
 #[cfg(test)]
 mod login_tests;
 mod rules;
@@ -519,6 +520,12 @@ fn add_rule(app: &mut App) {
 fn select_rule(app: &mut App, id: String) {
     app.sessions.selected_id = Some(id);
     app.sessions.close_step();
+}
+
+/// Go to the rule `id` in Sessions.
+pub(crate) fn show_rule(app: &mut App, act: &mut Act, id: String) {
+    select_rule(app, id);
+    app.open_pane(act, Pane::Sessions);
 }
 
 fn move_rule(app: &mut App, idx: usize, delta: isize) {

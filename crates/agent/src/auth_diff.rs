@@ -1,17 +1,22 @@
 //! The `diff_auth_roles` tool: Authorization's check, with one role's answer as the original.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
-use crate::verifier::has_password_field;
+use crate::verifier::{ProxyRoute, has_password_field};
 use domain::{BlobStore, EventBus, HeaderList, WorkspaceStore};
 use policy::{EgressPacer, ScopePolicy};
 use protect::AgentVaultBroker;
 use proxy::authz::{
-    AuthzAccount, AuthzConfig, AuthzIdentity, AuthzOriginal, AuthzSessions, check_authorization,
-    roles, saved_config,
+    AccountUse, AuthzAccount, AuthzConfig, AuthzIdentity, AuthzOriginal, AuthzSessions,
+    check_authorization, roles, saved_config, turns_away,
 };
 use proxy::intruder::{AttackContext, AttackControl};
-use proxy::{ReplayOptions, ReplayRequest, ToolSource, replay_with_options};
+use proxy::{
+    AccountLogin, AccountSend, Caller, LoginBudget, LoginContext, NotUsable, ReplayError,
+    ReplayOptions, ReplayRequest, ReplayResponse, SessionRegistry, SignInMode, ToolSource,
+    account_login, replay_with_options, send_as,
+};
 use serde_json::{Value, json};
 
 /// What the tool is told it does.
@@ -33,6 +38,64 @@ pub(crate) struct Services<'a> {
     pub bus: &'a EventBus,
     pub vault: &'a AgentVaultBroker,
     pub sessions: &'a AuthzSessions,
+    pub logins: &'a RunLogins,
+    pub proxy: Option<ProxyRoute<'a>>,
+}
+
+/// The sessions of the accounts that sign in by themselves, and how often the run may still
+/// sign each in: one for all the calls of a run.
+#[derive(Debug, Default)]
+pub(crate) struct RunLogins {
+    pub sessions: SessionRegistry,
+    pub budget: Arc<LoginBudget>,
+}
+
+/// One side of the comparison: an account that signs in by itself, or a role whose stored
+/// credential is put on by hand.
+enum Side {
+    Account(AccountLogin),
+    Stored(roles::Applied),
+}
+
+impl Side {
+    fn new(
+        store: &WorkspaceStore,
+        vault: &AgentVaultBroker,
+        name: &str,
+        url: &str,
+    ) -> Result<Self, String> {
+        let parsed = reqwest::Url::parse(url).map_err(|e| format!("invalid url: {e}"))?;
+        // The visitor is never signed in, whatever a saved login says.
+        let account = if name.eq_ignore_ascii_case(roles::ANONYMOUS) {
+            Ok(None)
+        } else {
+            account_login(store, name, &parsed)
+        };
+        match account {
+            Ok(Some(account)) => Ok(Self::Account(account)),
+            Ok(None) => roles::apply(store, vault, name, url).map(Self::Stored),
+            Err(why @ (NotUsable::NeedsCheckPage | NotUsable::Host | NotUsable::Invalid(_))) => {
+                Err(format!(
+                    "role '{name}' cannot be used: {why}; nothing was sent"
+                ))
+            }
+        }
+    }
+
+    fn name(&self) -> &str {
+        match self {
+            Self::Account(account) => account.name(),
+            Self::Stored(applied) => &applied.name,
+        }
+    }
+
+    /// The vault handles of its stored credential: an account has none.
+    fn headers(&self) -> &[(String, String)] {
+        match self {
+            Self::Account(_) => &[],
+            Self::Stored(applied) => &applied.headers,
+        }
+    }
 }
 
 /// What the call found, and the History records it shows.
@@ -61,6 +124,8 @@ pub(crate) async fn diff_auth_roles(
         bus,
         vault,
         sessions,
+        logins,
+        proxy,
     } = services;
     let url = arguments["url"].as_str().ok_or("missing 'url'")?;
     let method = arguments["method"].as_str().unwrap_or("GET");
@@ -79,12 +144,24 @@ pub(crate) async fn diff_auth_roles(
         ));
     }
     // Both are made ready before anything is sent.
-    let baseline = roles::apply(store, vault, baseline_role, url)?;
-    let test = roles::apply(store, vault, test_role, url)?;
+    let markers = saved.enforced_markers.clone();
+    let baseline = Side::new(store, vault, baseline_role, url)?;
+    let test = Side::new(store, vault, test_role, url)?;
+    if matches!(proxy, Some(ProxyRoute::External(_)))
+        && [&baseline, &test]
+            .iter()
+            .any(|side| matches!(side, Side::Account(_)))
+    {
+        return Err(
+            "a role that signs in by itself is not sent while this run goes through another \
+             proxy: its session is never given to one. Nothing was sent"
+                .to_string(),
+        );
+    }
     let handles: Vec<&str> = baseline
-        .headers
+        .headers()
         .iter()
-        .chain(&test.headers)
+        .chain(test.headers())
         .map(|(_, handle)| handle.as_str())
         .collect();
     let both = vault.granting(&handles);
@@ -95,29 +172,64 @@ pub(crate) async fn diff_auth_roles(
         headers: HeaderList::new(),
         body: Vec::new(),
     };
-    let mut as_baseline = request.clone();
-    baseline.put(&mut as_baseline.headers)?;
     let host = reqwest::Url::parse(url)
         .ok()
         .and_then(|u| u.host_str().map(ToString::to_string));
     if let Some(host) = &host {
         pacer.acquire(host).await;
     }
-    let original = replay_with_options(
-        &as_baseline,
-        policy,
-        store,
-        ReplayOptions {
-            blobs,
-            bus: Some(bus),
-            vault_broker: Some(&both),
-            actor_label: "autonomous-agent",
-            tool_source: ToolSource::Authz,
-            ..ReplayOptions::default()
-        },
-    )
-    .await
-    .map_err(|e| e.to_string())?;
+    let options = ReplayOptions {
+        blobs,
+        bus: Some(bus),
+        vault_broker: Some(&both),
+        actor_label: "autonomous-agent",
+        tool_source: ToolSource::Authz,
+        ..ReplayOptions::default()
+    };
+    // Turned away: the account's check page was asked, so its answer is not one to compare.
+    let mut turned_away = false;
+    let original = match &baseline {
+        Side::Account(account) => {
+            // The access check's own reading; the baseline was answered well before.
+            let refused = |answer: &ReplayResponse| {
+                turns_away(url, answer, 200, &markers)
+                    || has_password_field(answer.body_utf8.as_bytes())
+            };
+            let send = AccountSend {
+                ctx: LoginContext {
+                    policy,
+                    store,
+                    blobs,
+                    bus: Some(bus),
+                    vault_broker: None,
+                },
+                sessions: &logins.sessions,
+                caller: Caller::Agent(Arc::clone(&logins.budget)),
+                sign_in: SignInMode::May,
+                refused: &refused,
+                tested: &[],
+            };
+            let answer = send_as(account, &request, send, options)
+                .await
+                .map_err(|e| match e {
+                    ReplayError::SignIn { .. } => format!(
+                        "{e} (sign-ins of '{}' left to this run: {})",
+                        account.name(),
+                        logins.budget.left(account)
+                    ),
+                    _ => e.to_string(),
+                })?;
+            turned_away = answer.standing.is_some();
+            answer.response
+        }
+        Side::Stored(applied) => {
+            let mut as_baseline = request.clone();
+            applied.put(&mut as_baseline.headers)?;
+            replay_with_options(&as_baseline, policy, store, options)
+                .await
+                .map_err(|e| e.to_string())?
+        }
+    };
     if let Some(host) = &host {
         pacer.record_status(
             host,
@@ -125,7 +237,7 @@ pub(crate) async fn diff_auth_roles(
             original.headers.get("retry-after"),
         );
     }
-    if baseline.name == roles::ANONYMOUS {
+    if baseline.name() == roles::ANONYMOUS {
         vault.note_anonymous(original.traffic_id);
     }
     let body = proxy::decode_http_body(
@@ -136,11 +248,11 @@ pub(crate) async fn diff_auth_roles(
     .map(|decoded| decoded.bytes)
     .map_err(|e| format!("the baseline answer cannot be read: {e}"))?;
     let mut answer = json!({
-        "baseline_role": baseline.name,
+        "baseline_role": baseline.name(),
         "baseline_status": original.status_code,
         "baseline_len": body.len(),
         "baseline_traffic_id": original.traffic_id,
-        "test_role": test.name,
+        "test_role": test.name(),
     });
     let mut shown = vec![original.traffic_id];
     if !(200..300).contains(&original.status_code) {
@@ -152,9 +264,14 @@ pub(crate) async fn diff_auth_roles(
     }
 
     // A dead login is often answered with the sign-in page and 200.
-    if baseline.looks_expired(original.status_code, &original.headers)
-        || (!baseline.headers.is_empty() && has_password_field(&body))
-    {
+    let signed_out = match &baseline {
+        Side::Account(_) => turned_away || has_password_field(&body),
+        Side::Stored(applied) => {
+            applied.looks_expired(original.status_code, &original.headers)
+                || (!applied.headers.is_empty() && has_password_field(&body))
+        }
+    };
+    if signed_out {
         answer["reason"] = json!(
             "the baseline role's answer looks signed out (its login has expired, or the page asks \
              for a password), so there is nothing to compare: no verdict"
@@ -162,15 +279,15 @@ pub(crate) async fn diff_auth_roles(
         return Ok(Compared { answer, shown });
     }
 
-    let visitor_tests = test.name == roles::ANONYMOUS;
+    let visitor_tests = test.name() == roles::ANONYMOUS;
     let identity = (!visitor_tests).then(|| AuthzIdentity {
-        name: test.name.clone(),
-        headers: test.headers.iter().cloned().collect::<BTreeMap<_, _>>(),
+        name: test.name().to_string(),
+        headers: test.headers().iter().cloned().collect::<BTreeMap<_, _>>(),
     });
     let config = AuthzConfig {
         original_values: saved
             .accounts
-            .get(&baseline.name)
+            .get(baseline.name())
             .map(|account: &AuthzAccount| account.values.clone())
             .unwrap_or_default(),
         test_unauthenticated: visitor_tests || saved.test_unauthenticated,
@@ -194,9 +311,13 @@ pub(crate) async fn diff_auth_roles(
             store,
             blobs,
             bus: Some(bus),
-            sessions: None,
+            sessions: Some(&logins.sessions),
         },
         &AttackControl::default(),
+        AccountUse {
+            caller: Caller::Agent(Arc::clone(&logins.budget)),
+            sign_in: SignInMode::May,
+        },
     )
     .await
     .map_err(|e| e.to_string())?;
@@ -223,6 +344,7 @@ mod tests {
 
     use protect::AuthRole;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     use super::*;
 
@@ -274,6 +396,7 @@ mod tests {
         bus: EventBus,
         vault: AgentVaultBroker,
         sessions: AuthzSessions,
+        logins: RunLogins,
     }
 
     impl Rig {
@@ -303,6 +426,7 @@ mod tests {
                 bus: EventBus::new(),
                 vault,
                 sessions: AuthzSessions::default(),
+                logins: RunLogins::default(),
             })
         }
 
@@ -317,6 +441,8 @@ mod tests {
                     bus: &self.bus,
                     vault: &self.vault,
                     sessions: &self.sessions,
+                    logins: &self.logins,
+                    proxy: None,
                 },
             )
             .await
@@ -328,6 +454,163 @@ mod tests {
                 .unwrap_or_else(PoisonError::into_inner)
                 .len()
         }
+    }
+
+    /// An app whose login hands out a new token each time, and the tokens it still takes.
+    async fn account_app() -> std::io::Result<(std::net::SocketAddr, Arc<Mutex<Vec<String>>>)> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buffer = vec![0_u8; 8192];
+                let read = socket.read(&mut buffer).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buffer[..read]).into_owned();
+                let (status, body) = {
+                    let mut log = log.lock().unwrap_or_else(PoisonError::into_inner);
+                    log.push(request.clone());
+                    // Only the token of the last login since "end" is taken.
+                    let logins = log.iter().filter(|r| r.starts_with("POST ")).count();
+                    let ended = log.iter().rposition(|r| r == "end");
+                    let last = log.iter().rposition(|r| r.starts_with("POST "));
+                    let live = last > ended
+                        && request.contains(&format!("Bearer acct-token-{logins}\r\n"));
+                    if request.starts_with("POST ") {
+                        ("200 OK", format!(r#"{{"token":"acct-token-{logins}"}}"#))
+                    } else if !live && request.starts_with("GET /portal ") {
+                        ("302 Found\r\nLocation: /login", String::new())
+                    } else if !live {
+                        ("401 Unauthorized", "Please sign in".to_string())
+                    } else {
+                        ("200 OK", "signed in as carol".to_string())
+                    }
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+        Ok((addr, seen))
+    }
+
+    /// A rig where `carol` signs in by itself.
+    async fn account_rig() -> Result<Rig, Box<dyn std::error::Error>> {
+        let (addr, seen) = account_app().await?;
+        let mut rig = Rig::new(json!({})).await?;
+        rig.base = format!("http://{addr}");
+        rig.seen = seen;
+        rig.policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+        let hosts = [rig.base.clone()];
+        rig.store.set_kv(
+            domain::AUTHZ_SETTINGS_KEY,
+            &json!({ "config": { "identities": [{ "name": "carol", "headers": {} }] } })
+                .to_string(),
+            2,
+        )?;
+        let rule = serde_json::from_value(json!({
+            "id": "r-carol",
+            "name": "carol login",
+            "enabled": true,
+            "tools": ["scanner"],
+            "url_scope": "",
+            "actions": [{
+                "kind": "login_macro",
+                "steps": [{
+                    "method": "POST",
+                    "url": format!("{}/signin", rig.base),
+                    "headers": [],
+                    "body": "",
+                    "extractor": {
+                        "kind": "json_pointer",
+                        "pointer": "/token",
+                        "header_name": "Authorization",
+                        "value_prefix": "Bearer "
+                    }
+                }],
+                "check": {
+                    "invalid_statuses": [401],
+                    "page": { "url": format!("{}/me", rig.base), "holds": "signed in as carol" }
+                },
+                "account": "carol",
+                "hosts": hosts
+            }]
+        }))?;
+        proxy::session_rules::save_session_rules(&rig.store, &[rule])?;
+        Ok(rig)
+    }
+
+    fn logins_sent(rig: &Rig) -> usize {
+        rig.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|r| r.starts_with("POST "))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn the_calls_of_a_run_share_three_sign_ins_of_an_account() -> TestResult {
+        let rig = account_rig().await?;
+        let arguments = json!({ "url": format!("{}/orders/7", rig.base),
+                                "baseline_role": "carol", "test_role": "anon" });
+        for _ in 0..5 {
+            // The app ends every session between the calls.
+            rig.seen
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push("end".to_string());
+            // A call that may not sign in any more says so as its result.
+            let _ = rig.run(arguments.clone()).await;
+        }
+        assert_eq!(logins_sent(&rig), 3);
+        Ok(())
+    }
+
+    /// The login rule lists only 401, so only the access check's reading sees the redirect.
+    #[tokio::test]
+    async fn a_baseline_sent_to_sign_in_is_signed_in_again() -> TestResult {
+        let rig = account_rig().await?;
+        let arguments = json!({ "url": format!("{}/portal", rig.base),
+                                "baseline_role": "carol", "test_role": "anon" });
+        rig.run(arguments.clone()).await?;
+        rig.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push("end".to_string());
+
+        let again = rig.run(arguments).await?;
+
+        assert_eq!(logins_sent(&rig), 2);
+        assert_eq!(again.answer["baseline_status"], 200, "{}", again.answer);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_account_is_not_sent_through_another_proxy() -> TestResult {
+        let rig = account_rig().await?;
+        let said = diff_auth_roles(
+            &json!({ "url": format!("{}/orders/7", rig.base),
+                     "baseline_role": "carol", "test_role": "anon" }),
+            Services {
+                policy: &rig.policy,
+                pacer: &rig.pacer,
+                store: &rig.store,
+                blobs: None,
+                bus: &rig.bus,
+                vault: &rig.vault,
+                sessions: &rig.sessions,
+                logins: &rig.logins,
+                proxy: Some(ProxyRoute::External("http://127.0.0.1:1")),
+            },
+        )
+        .await
+        .map(|_| ());
+        assert!(said.is_err_and(|e| e.contains("proxy")));
+        assert_eq!(rig.sent(), 0);
+        Ok(())
     }
 
     #[tokio::test]

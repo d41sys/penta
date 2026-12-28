@@ -1,6 +1,9 @@
 //! The crate's integration tests build into this one binary: one link, not one per file.
 
 mod abuse_control_lab;
+mod account_cases;
+mod account_own;
+mod account_review;
 mod active_audit;
 mod alerts_import_enrich;
 #[path = "../../../policy/tests/it/alone.rs"]
