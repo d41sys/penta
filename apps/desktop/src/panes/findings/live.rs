@@ -359,7 +359,10 @@ fn a_save_result_closes_only_the_form_it_was_asked_from() {
     let mut w = window(|store| {
         for id in ["F-a", "F-b"] {
             store
-                .upsert_finding(&finding(id, "high", "CWE-79", None))
+                .upsert_finding(
+                    &finding(id, "high", "CWE-79", None),
+                    domain::VerdictSource::Scan,
+                )
                 .unwrap();
         }
     });
@@ -399,7 +402,10 @@ fn a_save_result_closes_only_the_form_it_was_asked_from() {
 fn a_save_result_leaves_a_new_findings_blank_form_alone() {
     let mut w = window(|store| {
         store
-            .upsert_finding(&finding("F-a", "high", "CWE-79", None))
+            .upsert_finding(
+                &finding("F-a", "high", "CWE-79", None),
+                domain::VerdictSource::Scan,
+            )
             .unwrap();
     });
     w.press("findings-edit");
@@ -432,7 +438,10 @@ fn a_reload_that_loses_the_chosen_finding_closes_its_form() {
     let mut w = window(|store| {
         for id in ["F-a", "F-b"] {
             store
-                .upsert_finding(&finding(id, "high", "CWE-79", None))
+                .upsert_finding(
+                    &finding(id, "high", "CWE-79", None),
+                    domain::VerdictSource::Scan,
+                )
                 .unwrap();
         }
     });
@@ -468,7 +477,10 @@ fn a_choice_among_exchanges_is_one_findings_and_goes_when_the_chosen_finding_doe
         let b = exchange(store, "shop.example", "/b");
         for (id, sev) in [("F-a", "critical"), ("F-b", "low")] {
             store
-                .upsert_finding(&finding(id, sev, "CWE-79", Some(a)))
+                .upsert_finding(
+                    &finding(id, sev, "CWE-79", Some(a)),
+                    domain::VerdictSource::Scan,
+                )
                 .unwrap();
             bind(store, id, b);
         }
@@ -507,7 +519,10 @@ fn a_reload_that_moves_the_choice_to_another_finding_shows_its_first_exchange() 
         let b = exchange(store, "shop.example", "/b");
         for id in ["F-a", "F-b"] {
             store
-                .upsert_finding(&finding(id, "high", "CWE-79", Some(a)))
+                .upsert_finding(
+                    &finding(id, "high", "CWE-79", Some(a)),
+                    domain::VerdictSource::Scan,
+                )
                 .unwrap();
             bind(store, id, b);
         }
@@ -567,7 +582,10 @@ fn queue_seed(store: &WorkspaceStore) {
         ("F-misc", "low", "not-a-class"),
     ] {
         store
-            .upsert_finding(&finding(id, sev, class, Some(a)))
+            .upsert_finding(
+                &finding(id, sev, class, Some(a)),
+                domain::VerdictSource::Scan,
+            )
             .unwrap();
         bind(store, id, a);
     }
@@ -666,7 +684,9 @@ fn copy_poc_says_the_copy_is_not_redacted() {
     let mut w = window(|store| {
         let mut rec = finding("F-a", "high", "CWE-79", None);
         rec.poc_script = Some("curl -H 'Authorization: Bearer x' https://shop.example/".into());
-        store.upsert_finding(&rec).unwrap();
+        store
+            .upsert_finding(&rec, domain::VerdictSource::Scan)
+            .unwrap();
     });
     w.press("findings-copy-poc");
     assert_eq!(w.last_note(), "Copied PoC (not redacted)");

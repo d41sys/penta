@@ -22,9 +22,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use base64::Engine as _;
 use domain::code_review::MAX_REPO_LIST_FILES;
 use domain::{
-    BlobStore, ConfinedRepo, FindingEvidenceRecord, FindingRecord, HeaderList, TrafficRecord,
-    TrafficScheme, WorkspaceStore, compute_finding_fingerprint, compute_source_fingerprint,
-    validate_confined_relative_path,
+    BlobStore, ConfinedRepo, FindingEvidenceRecord, FindingRecord, HeaderList, MachineResult,
+    TrafficRecord, TrafficScheme, VerdictSource, WorkspaceStore, compute_finding_fingerprint,
+    compute_source_fingerprint, validate_confined_relative_path,
 };
 use policy::{
     ActionRisk, AgentGrants, ApprovalMatchKind, ApprovalRule, ApprovalRuleAction, Effect,
@@ -1696,7 +1696,11 @@ fn record_finding(ctx: &McpWriteContext<'_>, args: &Value) -> Result<Value, Stri
         Some(id) if !dismissed_by_gate => (id, true),
         _ => ctx
             .store
-            .upsert_finding_dedup_with_fingerprint(&record, &place.fingerprint)
+            .upsert_finding_dedup_with_fingerprint(
+                &record,
+                &place.fingerprint,
+                VerdictSource::Agent,
+            )
             .map_err(|e| e.to_string())?,
     };
     let bound: Vec<i64> = ctx
@@ -1736,6 +1740,24 @@ fn record_finding(ctx: &McpWriteContext<'_>, args: &Value) -> Result<Value, Stri
         "deduplicated": deduplicated,
     });
     if deduplicated {
+        // A person's verdict stays, and the agent is told so.
+        let effect = ctx
+            .store
+            .note_machine_result(
+                &finding_id,
+                MachineResult::Found,
+                VerdictSource::Agent,
+                &stored.title,
+                now_ms(),
+            )
+            .map_err(|e| e.to_string())?;
+        if let Some(said) = ctx
+            .store
+            .judged_reply(&finding_id, effect)
+            .map_err(|e| e.to_string())?
+        {
+            reply["person_verdict"] = json!(said);
+        }
         // The caller sees which finding took its report, so it can tell a wrong match.
         let exchange = match stored.traffic_id {
             Some(id) => ctx.store.get_traffic_by_id(id).map_err(|e| e.to_string())?,

@@ -16,7 +16,7 @@ use super::words::{lane_key, severity_key, triage_key};
 use super::{
     IssueRow, Panel, bulk_delete, bulk_lane, bulk_triage, delete_issues, detail, due_words, edit,
     export, issues_placeholder, lane_tone, now_ms, retest_selected, select_issue, set_lane,
-    set_panel, set_triage, sla,
+    set_panel, set_triage, sla, verdict,
 };
 use crate::App;
 use crate::panes::Pane;
@@ -98,11 +98,40 @@ fn filter_panel(app: &App, cx: &Cx) -> El<App> {
         })
         .on_all(|app: &mut App, _, on| app.findings.lanes = [on; 3])
         .build(cx);
+    let marked = f.issues.iter().filter(|r| r.new_result.is_some()).count();
+    let mut new_results =
+        ui::option_list("findings-filter-new", cx.text("findings.filter.new_result"));
+    for (i, (key, name, n)) in [
+        (
+            "findings-filter-new-marked",
+            "findings.filter.disagrees",
+            marked,
+        ),
+        (
+            "findings-filter-new-unmarked",
+            "findings.filter.nothing_new",
+            f.issues.len() - marked,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        new_results = new_results.option(key, cx.text(name), count(n), f.new_results[i]);
+    }
+    let new_results = new_results
+        .on_toggle(|app: &mut App, _, i, on| {
+            if let Some(slot) = app.findings.new_results.get_mut(i) {
+                *slot = on;
+            }
+        })
+        .on_all(|app: &mut App, _, on| app.findings.new_results = [on; 2])
+        .build(cx);
     ui::popover_panel(
         "findings-filter-panel",
         "findings-filter",
         cx.text("ui.filter"),
     )
+    .child(new_results)
     .child(sev)
     .child(lanes)
     .child(states)
@@ -110,6 +139,7 @@ fn filter_panel(app: &App, cx: &Cx) -> El<App> {
         app.findings.severities = [true; 5];
         app.findings.states = [true; 5];
         app.findings.lanes = [true; 3];
+        app.findings.new_results = [true; 2];
     })
     .on_close(|app: &mut App, _| app.findings.panel = None)
     .build(cx)
@@ -357,7 +387,7 @@ fn issue_row(app: &App, cx: &Cx, issue: &IssueRow) -> El<App> {
         }),
     };
     let pick = id.clone();
-    let mut r = ui::rail_row(format!("findings-row-{id}"), issue.finding.title.clone())
+    let r = ui::rail_row(format!("findings-row-{id}"), issue.finding.title.clone())
         .detail(words)
         .lead(check)
         .selected(f.selected_id.as_deref() == Some(id.as_str()))
@@ -365,15 +395,13 @@ fn issue_row(app: &App, cx: &Cx, issue: &IssueRow) -> El<App> {
             act.focus(GRID_KEY);
             select_issue(app, pick.clone());
         });
-    if let Some(tag) = tag {
-        r = r.trail(tag);
-    }
-    r.build(cx)
-        .on_context_menu_with(move |app: &mut App, _, ev: ContextEvent| {
+    verdict::rail_row(cx, r, issue, tag).on_context_menu_with(
+        move |app: &mut App, _, ev: ContextEvent| {
             select_issue(app, id.clone());
             app.findings.issue_menu_row = Some(id.clone());
             app.findings.issue_menu.open_at(ev.at);
-        })
+        },
+    )
 }
 
 /// The segmented choice of what the rail groups by.

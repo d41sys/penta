@@ -81,18 +81,21 @@ fn seed_finding(
     severity: &str,
     status: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    store.upsert_finding(&FindingRecord {
-        id: id.to_string(),
-        title: format!("Synthetic {severity} finding {id}"),
-        severity: severity.to_string(),
-        vuln_class: "CWE-639".to_string(),
-        status: status.to_string(),
-        asset_id: Some("endpoint:/api/items/1".to_string()),
-        traffic_id: None,
-        summary: format!("Synthetic test finding {id}"),
-        poc_script: None,
-        created_at_ms: 1_700_000_000_000,
-    })?;
+    store.upsert_finding(
+        &FindingRecord {
+            id: id.to_string(),
+            title: format!("Synthetic {severity} finding {id}"),
+            severity: severity.to_string(),
+            vuln_class: "CWE-639".to_string(),
+            status: status.to_string(),
+            asset_id: Some("endpoint:/api/items/1".to_string()),
+            traffic_id: None,
+            summary: format!("Synthetic test finding {id}"),
+            poc_script: None,
+            created_at_ms: 1_700_000_000_000,
+        },
+        domain::VerdictSource::Scan,
+    )?;
     Ok(())
 }
 

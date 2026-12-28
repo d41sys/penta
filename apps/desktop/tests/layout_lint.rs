@@ -88,6 +88,8 @@ mod fill;
 mod net;
 #[path = "common/panes.rs"]
 mod pane_seed;
+#[path = "common/verdicts.rs"]
+mod verdicts;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -331,6 +333,9 @@ fn run(
         )
         .unwrap();
     }
+    if case.ends_with(".judged") {
+        verdicts::seed_verdicts(&folder);
+    }
     let dir = folder.parent().unwrap().join("trees");
     if dir.exists() {
         std::fs::remove_dir_all(&dir).unwrap();
@@ -523,7 +528,8 @@ fn pages_of(name: &str, pages: &mut Vec<(String, String)>) {
 /// Opens `title` from the command palette, walks the pages of `id` (a pane, or `shell` for the
 /// chrome's own menus, palette and tab strip) and lints them for what `id` draws. A pane with a
 /// `<id>.unreadable.pages` file is walked a second time, over a workspace whose stored lists do
-/// not parse, for the notices only that state shows.
+/// not parse, for the notices only that state shows; one with a `<id>.judged.pages` file over
+/// findings a person judged and a newer result disagrees on.
 fn pane_findings(id: &str, title: &str) -> Vec<Finding> {
     // Settings opens from its shortcut; a pane from the command palette.
     let setup = if id == "settings" {
@@ -541,9 +547,13 @@ fn pane_findings(id: &str, title: &str) -> Vec<Finding> {
     };
     for look in Look::wanted() {
         let mut cases = Vec::new();
-        for (name, unreadable) in [(id.to_string(), false), (format!("{id}.unreadable"), true)] {
+        for (name, unreadable) in [
+            (id.to_string(), false),
+            (format!("{id}.unreadable"), true),
+            (format!("{id}.judged"), false),
+        ] {
             let pages = pane_pages(&name);
-            if unreadable && pages.len() == 1 {
+            if name != id && pages.len() == 1 {
                 continue;
             }
             let pages: Vec<(&str, &str)> = pages.iter().map(|(n, s)| (&**n, &**s)).collect();

@@ -50,6 +50,7 @@ fn sample_triage(
 #[test]
 fn sarif_2_1_0_emits_taxonomies_relationships_taxa_metadata_rank_and_code_flows() -> TestResult {
     let f1 = EnrichedFinding {
+        verdict: Default::default(),
         screenshots: Vec::new(),
         finding: sample_finding(
             "F-1",
@@ -97,6 +98,7 @@ fn sarif_2_1_0_emits_taxonomies_relationships_taxa_metadata_rank_and_code_flows(
     };
 
     let f2 = EnrichedFinding {
+        verdict: Default::default(),
         screenshots: Vec::new(),
         finding: sample_finding(
             "F-2",
@@ -238,6 +240,7 @@ fn sarif_2_1_0_emits_suppressions_for_triaged_non_alert_statuses() -> TestResult
     let mut findings = Vec::new();
     for (idx, status) in statuses.iter().enumerate() {
         findings.push(EnrichedFinding {
+            verdict: Default::default(),
             screenshots: Vec::new(),
             finding: sample_finding(
                 &format!("F-SUP-{idx}"),
@@ -285,6 +288,7 @@ fn sarif_2_1_0_emits_suppressions_for_triaged_non_alert_statuses() -> TestResult
 #[test]
 fn sarif_2_1_0_deduplicates_case_insensitive_rules_and_keeps_max_security_severity() -> TestResult {
     let low_sqli = EnrichedFinding {
+        verdict: Default::default(),
         screenshots: Vec::new(),
         finding: sample_finding(
             "F-LOW",
@@ -302,6 +306,7 @@ fn sarif_2_1_0_deduplicates_case_insensitive_rules_and_keeps_max_security_severi
     .with_cvss4_vector("CVSS:4.0/AV:N/AC:H/AT:P/PR:H/UI:A/VC:L/VI:N/VA:N/SC:N/SI:N/SA:N")?;
 
     let crit_sqli = EnrichedFinding {
+        verdict: Default::default(),
         screenshots: Vec::new(),
         finding: sample_finding(
             "F-CRIT",
@@ -521,6 +526,7 @@ fn csv_escape_and_export_neutralize_owasp_cwe_1236_formula_injection() {
 
     // End-to-end export_findings_csv neutralization check
     let finding = EnrichedFinding {
+        verdict: Default::default(),
         screenshots: Vec::new(),
         finding: sample_finding(
             "F-CSV-1",
@@ -551,6 +557,7 @@ fn csv_escape_and_export_neutralize_owasp_cwe_1236_formula_injection() {
 
     // Validate JSON round-trip of SARIF still works for non-CWE / unclassified findings
     let unclassified = EnrichedFinding {
+        verdict: Default::default(),
         screenshots: Vec::new(),
         finding: sample_finding(
             "F-UNCL",

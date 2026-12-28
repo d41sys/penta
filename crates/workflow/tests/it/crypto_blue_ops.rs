@@ -253,18 +253,21 @@ async fn tls_inventory_cbom_and_sigma_work_end_to_end_on_seeded_data() -> Result
     )?;
     let look_alike_agent = exchange(&store, &blobs, "/admin/users", "Mozilla/5.0", None)?;
     let look_alike_path = exchange(&store, &blobs, "/static/app.js", "sqlmap/1.7.2", None)?;
-    store.upsert_finding(&FindingRecord {
-        id: "F-MD5".to_string(),
-        title: "Passwords hashed with MD5".to_string(),
-        severity: "high".to_string(),
-        vuln_class: "CWE-328".to_string(),
-        status: "open".to_string(),
-        asset_id: None,
-        traffic_id: None,
-        summary: "digest = md5(password)".to_string(),
-        poc_script: None,
-        created_at_ms: 0,
-    })?;
+    store.upsert_finding(
+        &FindingRecord {
+            id: "F-MD5".to_string(),
+            title: "Passwords hashed with MD5".to_string(),
+            severity: "high".to_string(),
+            vuln_class: "CWE-328".to_string(),
+            status: "open".to_string(),
+            asset_id: None,
+            traffic_id: None,
+            summary: "digest = md5(password)".to_string(),
+            poc_script: None,
+            created_at_ms: 0,
+        },
+        domain::VerdictSource::Scan,
+    )?;
 
     // ---- Sigma: the rule matches the exchange it describes and neither look-alike.
     let cases = vec![

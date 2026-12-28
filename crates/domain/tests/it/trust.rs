@@ -398,6 +398,7 @@ const TABLES: &[(&str, Result<&str, &str>)] = &[
     ("finding_evidence_l1", Err("findings data")),
     ("finding_retests", Err("results of past retests")),
     ("finding_triage", Err("findings data")),
+    ("finding_verdicts", Err("who said what of a finding")),
     (
         "findings",
         Err("findings data; a PoC script runs only when the person verifies it"),

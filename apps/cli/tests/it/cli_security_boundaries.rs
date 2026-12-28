@@ -302,18 +302,21 @@ fn export_and_protect_redact_mask_an_opaque_credential_header()
     assert!(init.status.success(), "{}", stderr_str(&init));
     let header = "Authorization: Bearer opaquecredentialvalue";
     let db = domain::WorkspaceLayout::from_root(&ws_dir).db_file;
-    domain::WorkspaceStore::open(&db)?.upsert_finding(&domain::FindingRecord {
-        id: "F-1".to_string(),
-        title: "Token accepted".to_string(),
-        severity: "high".to_string(),
-        vuln_class: "CWE-287".to_string(),
-        status: "verified".to_string(),
-        asset_id: None,
-        traffic_id: None,
-        summary: format!("Replayed with {header}"),
-        poc_script: None,
-        created_at_ms: 1,
-    })?;
+    domain::WorkspaceStore::open(&db)?.upsert_finding(
+        &domain::FindingRecord {
+            id: "F-1".to_string(),
+            title: "Token accepted".to_string(),
+            severity: "high".to_string(),
+            vuln_class: "CWE-287".to_string(),
+            status: "verified".to_string(),
+            asset_id: None,
+            traffic_id: None,
+            summary: format!("Replayed with {header}"),
+            poc_script: None,
+            created_at_ms: 1,
+        },
+        domain::VerdictSource::Scan,
+    )?;
     let input = ws_dir.join("raw.txt");
     fs::write(&input, header)?;
     let report = ws_dir.join("report.md");

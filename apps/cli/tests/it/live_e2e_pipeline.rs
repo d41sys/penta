@@ -218,18 +218,22 @@ fn live_e2e_cli_operator_pipeline_init_search_replay_archive_export_gate_doctor(
         )?;
 
         // 1 Low open
-        store.upsert_finding(&FindingRecord {
-            id: "F-E2E-LOW-1".to_string(),
-            title: "Verbose API version header exposed".to_string(),
-            severity: "low".to_string(),
-            vuln_class: "CWE-200".to_string(),
-            status: "verified".to_string(),
-            asset_id: Some(format!("http://{target_host}/api/v1/health")),
-            traffic_id: Some(traffic_id),
-            summary: "Target returns diagnostic build metadata in response headers.".to_string(),
-            poc_script: None,
-            created_at_ms: 1_700_000_001_100,
-        })?;
+        store.upsert_finding(
+            &FindingRecord {
+                id: "F-E2E-LOW-1".to_string(),
+                title: "Verbose API version header exposed".to_string(),
+                severity: "low".to_string(),
+                vuln_class: "CWE-200".to_string(),
+                status: "verified".to_string(),
+                asset_id: Some(format!("http://{target_host}/api/v1/health")),
+                traffic_id: Some(traffic_id),
+                summary: "Target returns diagnostic build metadata in response headers."
+                    .to_string(),
+                poc_script: None,
+                created_at_ms: 1_700_000_001_100,
+            },
+            domain::VerdictSource::Scan,
+        )?;
 
         // 1 High open containing the synthetic canary credential (must be redacted on export)
         store.upsert_finding(&FindingRecord {
@@ -247,21 +251,24 @@ fn live_e2e_cli_operator_pipeline_init_search_replay_archive_export_gate_doctor(
                 "curl -s http://{target_host}/api/v1/billing/invoices/99182 -H 'X-Canary: {synthetic_canary}'"
             )),
             created_at_ms: 1_700_000_001_200,
-        })?;
+        }, domain::VerdictSource::Scan)?;
 
         // 1 Critical fixed (must NOT breach `--fail-on critical` by default)
-        store.upsert_finding(&FindingRecord {
-            id: "F-E2E-CRIT-FIXED".to_string(),
-            title: "Legacy admin token bypass (remediated)".to_string(),
-            severity: "critical".to_string(),
-            vuln_class: "CWE-287".to_string(),
-            status: "fixed".to_string(),
-            asset_id: Some(format!("http://{target_host}/api/v1/admin")),
-            traffic_id: None,
-            summary: "Verified fixed after upstream token signature enforcement.".to_string(),
-            poc_script: None,
-            created_at_ms: 1_700_000_001_300,
-        })?;
+        store.upsert_finding(
+            &FindingRecord {
+                id: "F-E2E-CRIT-FIXED".to_string(),
+                title: "Legacy admin token bypass (remediated)".to_string(),
+                severity: "critical".to_string(),
+                vuln_class: "CWE-287".to_string(),
+                status: "fixed".to_string(),
+                asset_id: Some(format!("http://{target_host}/api/v1/admin")),
+                traffic_id: None,
+                summary: "Verified fixed after upstream token signature enforcement.".to_string(),
+                poc_script: None,
+                created_at_ms: 1_700_000_001_300,
+            },
+            domain::VerdictSource::Scan,
+        )?;
     }
 
     // Step 3: `penta search` queries FTS5 traffic index via compiled CLI binary

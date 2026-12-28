@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::hint::black_box;
 use std::time::Instant;
 
-use domain::{EventBus, FindingRecord, TrafficRecord, WorkspaceStore};
+use domain::{EventBus, FindingRecord, TrafficRecord, VerdictSource, WorkspaceStore};
 use policy::{ActionRisk, ScopePolicy};
 use protect::{AccessBundle, AgentVaultBroker, ScanSurface, SecretScanner, SecretVault};
 use serde::{Deserialize, Serialize};
@@ -1543,7 +1543,7 @@ pub fn run_core_perf_suite() -> PerfSuiteReport {
             )),
             created_at_ms: 1_700_000_000_000 + (iter as i64),
         };
-        let upserted = u64::from(store.upsert_finding(&finding).is_ok());
+        let upserted = u64::from(store.upsert_finding(&finding, VerdictSource::Scan).is_ok());
         let listed = store.list_findings().map_or(0, |rows| rows.len() as u64);
         let fts_hits = store
             .search_traffic_fts("idor_perf_token_0", 10)

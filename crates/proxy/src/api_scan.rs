@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use domain::{FindingRecord, HeaderList, compute_finding_fingerprint};
+use domain::{FindingRecord, HeaderList, VerdictSource, compute_finding_fingerprint};
 use policy::PolicyDecision;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -177,7 +177,7 @@ pub(crate) fn persist_endpoint_finding(
             .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX)),
     };
     ctx.store
-        .upsert_finding_dedup_with_fingerprint(&record, &fingerprint)
+        .upsert_finding_dedup_with_fingerprint(&record, &fingerprint, VerdictSource::Scan)
         .ok()
         .map(|(id, _)| id)
 }

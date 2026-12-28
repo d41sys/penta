@@ -91,6 +91,8 @@ pub(super) fn issue(id: &str, title: &str, severity: &str, state: &str) -> Issue
         lane: FindingLane::Candidate,
         closed_at_ms: None,
         reopened_at_ms: None,
+        verdicts: Vec::new(),
+        new_result: None,
     }
 }
 
@@ -280,7 +282,9 @@ fn a_finding_recorded_from_a_message_carries_its_url_host_and_exchange() {
     assert_eq!(rec.status, "candidate");
 
     let store = WorkspaceStore::open_in_memory().unwrap();
-    store.upsert_finding(&rec).unwrap();
+    store
+        .upsert_finding(&rec, domain::VerdictSource::Scan)
+        .unwrap();
     let rows = load_issue_rows(&store).unwrap();
     assert_eq!(rows[0].lane, FindingLane::Candidate);
 }
@@ -290,7 +294,9 @@ fn a_fixed_retest_closes_the_finding_and_a_still_vulnerable_one_proves_it() {
     let store = WorkspaceStore::open_in_memory().unwrap();
     let mut rec = issue("F-rt", "Retested", "high", "pending").finding;
     rec.created_at_ms = 10;
-    store.upsert_finding(&rec).unwrap();
+    store
+        .upsert_finding(&rec, domain::VerdictSource::Scan)
+        .unwrap();
     store
         .record_finding_retest(
             "F-rt",
@@ -422,16 +428,21 @@ fn findings_enrichment_joins_triage_evidence_retests_and_location() {
         poc_script: Some("curl -s http://127.0.0.1:3000/api/invoices/102".into()),
         created_at_ms: 1001,
     };
-    store.upsert_finding(&finding).unwrap();
     store
-        .upsert_finding_triage(&FindingTriageRecord {
-            finding_id: "F-IDOR-1".into(),
-            fingerprint: "fp-custom-123".into(),
-            poe_level: "L3".into(),
-            triage_status: "confirmed".into(),
-            verification_note: "Replayed with UserA token".into(),
-            updated_at_ms: 1002,
-        })
+        .upsert_finding(&finding, domain::VerdictSource::Scan)
+        .unwrap();
+    store
+        .upsert_finding_triage(
+            &FindingTriageRecord {
+                finding_id: "F-IDOR-1".into(),
+                fingerprint: "fp-custom-123".into(),
+                poe_level: "L3".into(),
+                triage_status: "confirmed".into(),
+                verification_note: "Replayed with UserA token".into(),
+                updated_at_ms: 1002,
+            },
+            domain::VerdictSource::Scan,
+        )
         .unwrap();
     store
         .bind_finding_evidence(&FindingEvidenceRecord {
@@ -484,18 +495,21 @@ fn issues_list_most_severe_first() {
         ("F-high", "high", 5),
     ] {
         store
-            .upsert_finding(&FindingRecord {
-                id: id.into(),
-                title: id.into(),
-                severity: sev.into(),
-                vuln_class: "CWE-1".into(),
-                status: "candidate".into(),
-                asset_id: None,
-                traffic_id: None,
-                summary: String::new(),
-                poc_script: None,
-                created_at_ms: at,
-            })
+            .upsert_finding(
+                &FindingRecord {
+                    id: id.into(),
+                    title: id.into(),
+                    severity: sev.into(),
+                    vuln_class: "CWE-1".into(),
+                    status: "candidate".into(),
+                    asset_id: None,
+                    traffic_id: None,
+                    summary: String::new(),
+                    poc_script: None,
+                    created_at_ms: at,
+                },
+                domain::VerdictSource::Scan,
+            )
             .unwrap();
     }
     let ids: Vec<String> = load_issue_rows(&store)
@@ -511,20 +525,23 @@ fn redacted_export_scrubs_secrets_across_all_formats() {
     let store = WorkspaceStore::open_in_memory().unwrap();
     let leaked_token = format!("ghp_{}", "a9K2mP7xQ4vR8wN1zB6cT3yF5hJ0dL9sE2uV");
     store
-        .upsert_finding(&FindingRecord {
-            id: "F-SEC-1".into(),
-            title: "Exposed GitHub Token".into(),
-            severity: "critical".into(),
-            vuln_class: "CWE-798".into(),
-            status: "verified".into(),
-            asset_id: Some("origin:api.example.test".into()),
-            traffic_id: None,
-            summary: format!("Response body leaked token {leaked_token} in JSON."),
-            poc_script: Some(format!(
-                "curl -H 'Authorization: Bearer {leaked_token}' https://api.example.test/me"
-            )),
-            created_at_ms: 2000,
-        })
+        .upsert_finding(
+            &FindingRecord {
+                id: "F-SEC-1".into(),
+                title: "Exposed GitHub Token".into(),
+                severity: "critical".into(),
+                vuln_class: "CWE-798".into(),
+                status: "verified".into(),
+                asset_id: Some("origin:api.example.test".into()),
+                traffic_id: None,
+                summary: format!("Response body leaked token {leaked_token} in JSON."),
+                poc_script: Some(format!(
+                    "curl -H 'Authorization: Bearer {leaked_token}' https://api.example.test/me"
+                )),
+                created_at_ms: 2000,
+            },
+            domain::VerdictSource::Scan,
+        )
         .unwrap();
 
     for fmt in ExportFormat::ALL {
@@ -594,24 +611,27 @@ fn a_clean_pdf_report_is_saved_unchanged_by_the_secret_gate() {
     let store = WorkspaceStore::open_in_memory().unwrap();
     for i in 0..8 {
         store
-            .upsert_finding(&FindingRecord {
-                id: format!("F-{i}"),
-                title: format!("IDOR on invoice {i}"),
-                severity: ["critical", "high", "medium", "low"][i % 4].into(),
-                vuln_class: "sql_injection_error".into(),
-                status: "candidate".into(),
-                asset_id: Some("origin:shop.example.test".into()),
-                traffic_id: Some(i as i64 + 1),
-                summary: "GET https://shop.example.test/api/invoices/102?id=7 returned \
+            .upsert_finding(
+                &FindingRecord {
+                    id: format!("F-{i}"),
+                    title: format!("IDOR on invoice {i}"),
+                    severity: ["critical", "high", "medium", "low"][i % 4].into(),
+                    vuln_class: "sql_injection_error".into(),
+                    status: "candidate".into(),
+                    asset_id: Some("origin:shop.example.test".into()),
+                    traffic_id: Some(i as i64 + 1),
+                    summary: "GET https://shop.example.test/api/invoices/102?id=7 returned \
                           another tenant's invoice (HTTP 200)."
-                    .into(),
-                poc_script: Some(
-                    "curl -i -H 'Accept: application/json' \
-                     https://shop.example.test/api/invoices/102"
                         .into(),
-                ),
-                created_at_ms: 1_700_000_000_000 + i as i64,
-            })
+                    poc_script: Some(
+                        "curl -i -H 'Accept: application/json' \
+                     https://shop.example.test/api/invoices/102"
+                            .into(),
+                    ),
+                    created_at_ms: 1_700_000_000_000 + i as i64,
+                },
+                domain::VerdictSource::Scan,
+            )
             .unwrap();
         store
             .record_finding_retest(
@@ -1001,18 +1021,21 @@ fn binding_evidence_needs_a_recorded_exchange_and_a_poe_level() {
     use super::model::bind_evidence_in_store;
     let store = WorkspaceStore::open_in_memory().unwrap();
     store
-        .upsert_finding(&FindingRecord {
-            id: "F-1".into(),
-            title: "t".into(),
-            severity: "high".into(),
-            vuln_class: "CWE-79".into(),
-            status: "candidate".into(),
-            asset_id: None,
-            traffic_id: None,
-            summary: String::new(),
-            poc_script: None,
-            created_at_ms: 1,
-        })
+        .upsert_finding(
+            &FindingRecord {
+                id: "F-1".into(),
+                title: "t".into(),
+                severity: "high".into(),
+                vuln_class: "CWE-79".into(),
+                status: "candidate".into(),
+                asset_id: None,
+                traffic_id: None,
+                summary: String::new(),
+                poc_script: None,
+                created_at_ms: 1,
+            },
+            domain::VerdictSource::Scan,
+        )
         .unwrap();
     let bind = |tid, level: &str| {
         bind_evidence_in_store(&store, "F-1".into(), tid, level.into(), "n".into())
@@ -1086,18 +1109,21 @@ fn every_report_export_masks_an_opaque_credential_header() {
     const HEADER: &str = "Authorization: Bearer opaquecredentialvalue";
     let store = WorkspaceStore::open_in_memory().unwrap();
     store
-        .upsert_finding(&FindingRecord {
-            id: "F-1".to_string(),
-            title: "Token accepted".to_string(),
-            severity: "high".to_string(),
-            vuln_class: "CWE-287".to_string(),
-            status: "verified".to_string(),
-            asset_id: None,
-            traffic_id: None,
-            summary: format!("Replayed with {HEADER}"),
-            poc_script: None,
-            created_at_ms: 1,
-        })
+        .upsert_finding(
+            &FindingRecord {
+                id: "F-1".to_string(),
+                title: "Token accepted".to_string(),
+                severity: "high".to_string(),
+                vuln_class: "CWE-287".to_string(),
+                status: "verified".to_string(),
+                asset_id: None,
+                traffic_id: None,
+                summary: format!("Replayed with {HEADER}"),
+                poc_script: None,
+                created_at_ms: 1,
+            },
+            domain::VerdictSource::Scan,
+        )
         .unwrap();
     let mut written: Vec<String> = [
         ExportFormat::Html,
@@ -1150,18 +1176,21 @@ fn a_finding_ending_in_a_credential_name_leaves_every_export_readable() {
         ("F-3", "cookie="),
     ] {
         store
-            .upsert_finding(&FindingRecord {
-                id: id.to_string(),
-                title: format!("Empty {ending}"),
-                severity: "high".to_string(),
-                vuln_class: format!("CWE-{}", id.len() + ending.len()),
-                status: "verified".to_string(),
-                asset_id: Some(format!("endpoint:/login?user=admin&{ending}")),
-                traffic_id: None,
-                summary: format!("POST /login with user=admin&{ending}"),
-                poc_script: Some(format!("curl 'http://t/?{ending}'")),
-                created_at_ms: 1,
-            })
+            .upsert_finding(
+                &FindingRecord {
+                    id: id.to_string(),
+                    title: format!("Empty {ending}"),
+                    severity: "high".to_string(),
+                    vuln_class: format!("CWE-{}", id.len() + ending.len()),
+                    status: "verified".to_string(),
+                    asset_id: Some(format!("endpoint:/login?user=admin&{ending}")),
+                    traffic_id: None,
+                    summary: format!("POST /login with user=admin&{ending}"),
+                    poc_script: Some(format!("curl 'http://t/?{ending}'")),
+                    created_at_ms: 1,
+                },
+                domain::VerdictSource::Scan,
+            )
             .unwrap();
     }
     let export = |format| {
@@ -1204,18 +1233,21 @@ fn saving_a_csv_report_keeps_its_columns() {
 fn an_apostrophe_before_a_password_leaves_none_of_it_in_csv_or_markdown() {
     let store = WorkspaceStore::open_in_memory().unwrap();
     store
-        .upsert_finding(&FindingRecord {
-            id: "F-1".to_string(),
-            title: "Login error".to_string(),
-            severity: "high".to_string(),
-            vuln_class: "CWE-532".to_string(),
-            status: "verified".to_string(),
-            asset_id: None,
-            traffic_id: None,
-            summary: "Couldn't log in with password='?Zq7Lm2Xa4Kp9' (401)".to_string(),
-            poc_script: Some("it's in config: api_key: '+Zq7Lm2Xa4Kp9'".to_string()),
-            created_at_ms: 1,
-        })
+        .upsert_finding(
+            &FindingRecord {
+                id: "F-1".to_string(),
+                title: "Login error".to_string(),
+                severity: "high".to_string(),
+                vuln_class: "CWE-532".to_string(),
+                status: "verified".to_string(),
+                asset_id: None,
+                traffic_id: None,
+                summary: "Couldn't log in with password='?Zq7Lm2Xa4Kp9' (401)".to_string(),
+                poc_script: Some("it's in config: api_key: '+Zq7Lm2Xa4Kp9'".to_string()),
+                created_at_ms: 1,
+            },
+            domain::VerdictSource::Scan,
+        )
         .unwrap();
     for format in [ExportFormat::Csv, ExportFormat::Markdown] {
         let out = render_redacted_export(&store, &no_blobs(), "lab", &[], format)
@@ -1292,18 +1324,21 @@ fn no_format_shows_a_credential_a_finding_quotes() {
     for (i, shape) in QUOTED.iter().enumerate() {
         let id = format!("F-{i}");
         store
-            .upsert_finding(&FindingRecord {
-                id: id.clone(),
-                title: format!("Leak {i}"),
-                severity: "high".into(),
-                vuln_class: "CWE-532".into(),
-                status: "verified".into(),
-                asset_id: Some(format!("origin:h{i}.example.test")),
-                traffic_id: Some(1),
-                summary: quote(shape),
-                poc_script: Some(quote(shape)),
-                created_at_ms: 1,
-            })
+            .upsert_finding(
+                &FindingRecord {
+                    id: id.clone(),
+                    title: format!("Leak {i}"),
+                    severity: "high".into(),
+                    vuln_class: "CWE-532".into(),
+                    status: "verified".into(),
+                    asset_id: Some(format!("origin:h{i}.example.test")),
+                    traffic_id: Some(1),
+                    summary: quote(shape),
+                    poc_script: Some(quote(shape)),
+                    created_at_ms: 1,
+                },
+                domain::VerdictSource::Scan,
+            )
             .unwrap();
         store
             .bind_finding_evidence(&FindingEvidenceRecord {
@@ -1381,18 +1416,21 @@ fn a_masked_pdf_saves_wherever_its_lines_wrap() {
             let store = WorkspaceStore::open_in_memory().unwrap();
             let text = format!("{} {phrase}", "a".repeat(filler));
             store
-                .upsert_finding(&FindingRecord {
-                    id: "F-1".into(),
-                    title: "Token".into(),
-                    severity: "high".into(),
-                    vuln_class: "CWE-532".into(),
-                    status: "verified".into(),
-                    asset_id: None,
-                    traffic_id: None,
-                    summary: text.clone(),
-                    poc_script: Some(text),
-                    created_at_ms: 1,
-                })
+                .upsert_finding(
+                    &FindingRecord {
+                        id: "F-1".into(),
+                        title: "Token".into(),
+                        severity: "high".into(),
+                        vuln_class: "CWE-532".into(),
+                        status: "verified".into(),
+                        asset_id: None,
+                        traffic_id: None,
+                        summary: text.clone(),
+                        poc_script: Some(text),
+                        created_at_ms: 1,
+                    },
+                    domain::VerdictSource::Scan,
+                )
                 .unwrap();
             let pdf =
                 render_redacted_export(&store, &no_blobs(), "lab", &[], ExportFormat::Pdf).unwrap();
@@ -1416,6 +1454,7 @@ fn a_pdf_that_was_not_masked_is_refused_however_its_lines_wrap() {
     for secret in secrets {
         for filler in 0..110 {
             let item = domain::EnrichedFinding {
+                verdict: Default::default(),
                 screenshots: Vec::new(),
                 finding: FindingRecord {
                     id: "F-1".into(),
@@ -1434,14 +1473,9 @@ fn a_pdf_that_was_not_masked_is_refused_however_its_lines_wrap() {
                 cvss4: None,
                 retests: Vec::new(),
             };
-            let pdf = domain::export_findings_pdf(
-                "lab",
-                &[item],
-                &Default::default(),
-                0,
-                &|text: &str| text.to_string(),
-            )
-            .unwrap();
+            let pdf =
+                domain::export_findings_pdf("lab", &[item], 0, &|text: &str| text.to_string())
+                    .unwrap();
             let pdf = ReportContent::Pdf(pdf);
             // Judged by what was drawn, whatever the file is called.
             for name in ["/tmp/ws/reports/r.pdf", "/tmp/ws/reports/r.md"] {
@@ -1534,7 +1568,7 @@ proptest! {
                 summary,
                 poc_script: Some(poc),
                 created_at_ms: 1,
-            })
+            }, domain::VerdictSource::Scan)
             .unwrap();
         store
             .bind_finding_evidence(&FindingEvidenceRecord {
@@ -1607,7 +1641,7 @@ proptest! {
     ) {
         const CANARY: &str = "Zq7Lm2Xa4Kp9";
         let store = WorkspaceStore::open_in_memory().unwrap();
-        store.upsert_finding(&issue("F-1", "IDOR", "high", "verified").finding).unwrap();
+        store.upsert_finding(&issue("F-1", "IDOR", "high", "verified").finding, domain::VerdictSource::Scan).unwrap();
         let dir = std::env::temp_dir().join("penta-findings-caption-blobs");
         let blobs = domain::BlobStore::open(dir).unwrap();
         let shot = store
@@ -1649,7 +1683,10 @@ fn a_report_saved_under_another_extension_still_writes_its_pictures() {
     let host = crate::host::Host::open(folder.path()).unwrap();
     let store = WorkspaceStore::open_in_memory().unwrap();
     store
-        .upsert_finding(&issue("F-1", "IDOR", "high", "verified").finding)
+        .upsert_finding(
+            &issue("F-1", "IDOR", "high", "verified").finding,
+            domain::VerdictSource::Scan,
+        )
         .unwrap();
     let blobs = domain::BlobStore::open(folder.path().join("blobs")).unwrap();
     store
@@ -1689,4 +1726,109 @@ fn a_report_saved_under_another_extension_still_writes_its_pictures() {
             );
         }
     }
+}
+
+#[test]
+fn an_edit_saves_only_what_the_person_changed_on_the_form() {
+    let mut row = issue("F-1", "IDOR on invoices", "high", "accepted_risk");
+    row.poe_level = "L2".to_string();
+    let mut draft = Draft::of(&row);
+    draft.title = "IDOR on every invoice".to_string();
+    assert_eq!(
+        draft.set_by_hand(),
+        edit::Set::default(),
+        "a new title only"
+    );
+    assert_eq!(draft.status, "accepted_risk", "shown as itself");
+
+    draft.status = "false_positive".to_string();
+    let set = draft.set_by_hand();
+    assert_eq!(set.triage.as_deref(), Some("false_positive"));
+    assert_eq!((set.poe, set.note), (None, None));
+
+    let new = Draft::new_finding().set_by_hand();
+    assert_eq!(
+        new.triage, None,
+        "a new finding is not judged by being saved"
+    );
+}
+
+#[test]
+fn every_verdict_word_is_said_as_the_domain_says_it() {
+    let words = english();
+    for lane in FindingLane::ALL {
+        for state in [
+            "pending",
+            "confirmed",
+            "false_positive",
+            "fixed",
+            "duplicate",
+            "ignored",
+            "wont_fix",
+            "accepted_risk",
+            "closed",
+            "dismissed",
+        ] {
+            let label = domain::finding_verdict_label(state, "pending", lane);
+            assert_eq!(words.get(super::words::verdict_key(label)), label);
+        }
+    }
+}
+
+#[test]
+fn a_retest_a_persons_verdict_held_off_says_the_finding_was_not_changed() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = crate::backend::workspace_catalog::create_workspace_dir(&temp.path().join("w"), "W")
+        .unwrap();
+    let app = crate::App::new(&dir, true);
+    let store = WorkspaceStore::open_in_memory().unwrap();
+    let told = |id: &str, judged: Option<&str>, verdict: &str| {
+        store
+            .upsert_finding(
+                &issue(id, id, "high", "pending").finding,
+                domain::VerdictSource::Scan,
+            )
+            .unwrap();
+        if let Some(state) = judged {
+            store
+                .set_findings_triage_state(&[id.to_string()], state)
+                .unwrap();
+        }
+        let recorded = store
+            .record_finding_retest_with_events(
+                &domain::FindingRetestInput {
+                    finding_id: id,
+                    timestamp_ms: 10,
+                    verdict,
+                    status_code: Some(200),
+                    summary: "Seen.",
+                    evidence_blob_hash: None,
+                    given_by: domain::VerdictBy::Run,
+                },
+                None,
+            )
+            .unwrap();
+        let run = store.list_finding_retests(Some(id)).unwrap().remove(0);
+        retest_toast(&app, &run, recorded.effect)
+    };
+
+    let (tone, words) = told("F-1", Some("fixed"), "still_vulnerable");
+    assert_eq!(tone, Tone::Warning);
+    assert!(words.contains("disagrees with your verdict"), "{words}");
+
+    // A duplicate hears nothing from a run, which is not a disagreement to answer.
+    let (tone, words) = told("F-2", Some("duplicate"), "fixed");
+    assert_eq!(tone, Tone::Warning);
+    assert!(words.contains("Your verdict stays"), "{words}");
+
+    // A run that could not tell held nothing off.
+    let (_, words) = told("F-3", Some("confirmed"), "inconclusive");
+    assert!(
+        !words.contains("your verdict") && !words.contains("Your verdict"),
+        "{words}"
+    );
+
+    let (tone, words) = told("F-4", None, "fixed");
+    assert_eq!(tone, Tone::Success);
+    assert_eq!(words, "Retest: Fixed. Seen.");
 }

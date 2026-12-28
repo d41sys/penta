@@ -24,8 +24,13 @@ pub use attachments::{
     NewAttachment,
 };
 mod model_sends;
+mod verdicts;
 mod ws_history;
 pub use model_sends::{MODEL_SENDS_KEPT, ModelSend, SendOutcome, SentRefs};
+pub use verdicts::{
+    FindingVerdict, MachineEffect, MachineResult, VerdictAnswer, VerdictEffect, VerdictSource,
+    VerdictStanding, finding_verdict_label,
+};
 pub use ws_history::{
     NewWsConnection, WebSocketFrameRecord, WsConnectionRecord, WsFrameAnnotation,
 };
@@ -82,7 +87,7 @@ pub use code_review::{
     MAX_CODE_REVIEW_ANNOTATION_BODY_BYTES, MAX_CODE_REVIEW_ANNOTATION_CATEGORY_BYTES,
 };
 pub use finding_priority::{
-    CatalogStatus, EPSS_CATALOG, FindingCvss4Record, KEV_CATALOG, ProvenFinding,
+    CatalogStatus, EPSS_CATALOG, FindingCvss4Record, KEV_CATALOG, ProvenFinding, ProvenWrite,
 };
 pub use issues::{
     FindingLane, FindingLifecycle, RESOLVED_FINDING_STATUSES, RESOLVED_TRIAGE_STATES, TestedSystem,
@@ -797,6 +802,8 @@ const MIGRATIONS: &[(&str, &str)] = &[
         model_sends::MIGRATION_0036_NAME,
         model_sends::MIGRATION_0036_SQL,
     ),
+    (verdicts::MIGRATION_0037_NAME, verdicts::MIGRATION_0037_SQL),
+    (verdicts::MIGRATION_0038_NAME, verdicts::MIGRATION_0038_SQL),
 ];
 
 const MIGRATION_LEDGER_SQL: &str = "CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -2404,31 +2411,79 @@ impl WorkspaceStore {
         Ok(out)
     }
 
-    pub fn upsert_finding(&self, finding: &FindingRecord) -> Result<(), StoreError> {
-        let conn = self
-            .conn
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        write_finding(&conn, finding)
-    }
-
-    /// [`WorkspaceStore::upsert_finding`] for what a person wrote: a status that changes what
-    /// stands for the finding settles the tries it was made of.
-    pub fn upsert_finding_by_hand(&self, finding: &FindingRecord) -> Result<(), StoreError> {
+    /// Store a machine's finding. `source` says whose result it is: `verified` shows the flaw,
+    /// any other status says it was seen. A finding a person judged is not written; the result
+    /// is noted on it.
+    ///
+    /// # Errors
+    /// For [`VerdictSource::Person`], whose writes are [`Self::upsert_finding_by_hand`], or
+    /// when the write fails.
+    pub fn upsert_finding(
+        &self,
+        finding: &FindingRecord,
+        source: VerdictSource,
+    ) -> Result<(), StoreError> {
+        verdicts::machine_only(source)?;
+        let result = reported_result(&finding.status);
         let mut conn = self
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let before = tries::finding_stand(&tx, &finding.id)?;
-        write_finding(&tx, finding)?;
-        tries::follow_finding(&tx, &finding.id, &TryActor::Person, before)?;
+        let now_ms = current_epoch_ms();
+        let title = &finding.title;
+        if verdicts::guard(&tx, &finding.id, Some(result), source, title, now_ms)?.is_none() {
+            let before = verdicts::State::read(&tx, &finding.id)?;
+            write_finding(&tx, finding)?;
+            verdicts::record_change(
+                &tx,
+                &finding.id,
+                before.as_ref(),
+                Some(result),
+                source,
+                title,
+                now_ms,
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
 
+    /// Store what a person wrote in a finding. The status and lane of an existing finding are
+    /// left alone: its verdict is given by triage, lane or retest.
+    pub fn upsert_finding_by_hand(&self, finding: &FindingRecord) -> Result<(), StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "INSERT INTO findings
+                (id, title, severity, vuln_class, status, asset_id, traffic_id, summary, poc_script, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(id) DO UPDATE SET
+                title = excluded.title,
+                severity = excluded.severity,
+                traffic_id = excluded.traffic_id,
+                summary = excluded.summary,
+                poc_script = excluded.poc_script",
+            params![
+                finding.id,
+                finding.title,
+                finding.severity,
+                finding.vuln_class,
+                finding.status,
+                finding.asset_id,
+                finding.traffic_id,
+                finding.summary,
+                finding.poc_script,
+                finding.created_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
     /// Whether the proof gate alone dismissed the finding: a proof of it did not hold, and
-    /// nobody has judged it since.
+    /// no person has judged it.
     pub fn dismissed_by_gate(&self, finding_id: &str) -> Result<bool, StoreError> {
         let conn = self
             .conn
@@ -2449,160 +2504,70 @@ impl WorkspaceStore {
     ///
     /// Otherwise inserts (or updates by primary key) the finding, records `fingerprint` in
     /// `finding_triage` when non-empty, and returns `(finding.id.clone(), false)`.
+    ///
+    /// A finding a person judged, matched by fingerprint or id, is not written: the result is
+    /// noted on it and `(its id, true)` returned. `source` is as in [`Self::upsert_finding`].
+    ///
+    /// # Errors
+    /// For an empty id, [`VerdictSource::Person`], or a failed write.
     pub fn upsert_finding_dedup_with_fingerprint(
         &self,
         finding: &FindingRecord,
         fingerprint: &str,
+        source: VerdictSource,
     ) -> Result<(String, bool), StoreError> {
+        verdicts::machine_only(source)?;
         if finding.id.trim().is_empty() {
             return Err(StoreError::InvalidInput(
                 "finding id must not be empty".to_string(),
             ));
         }
         let fp = fingerprint.trim();
+        let result = reported_result(&finding.status);
         let mut conn = self
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        if !fp.is_empty() {
-            let existing: Option<FindingRecord> = tx
+        let existing: Option<FindingRecord> = match known_by_fingerprint(&tx, fp)? {
+            Some(id) => tx
                 .query_row(
-                    &format!(
-                        "SELECT f.id, f.title, f.severity, f.vuln_class, f.status, f.asset_id, f.traffic_id, f.summary, f.poc_script, f.created_at_ms
-                         FROM finding_triage ft
-                         JOIN findings f ON f.id = ft.finding_id
-                         WHERE ft.fingerprint = ?1
-                         ORDER BY {DISMISSED_BY_GATE}, f.created_at_ms, f.id
-                         LIMIT 1"
-                    ),
-                    params![fp],
+                    "SELECT id, title, severity, vuln_class, status, asset_id, traffic_id, summary, poc_script, created_at_ms
+                     FROM findings WHERE id = ?1",
+                    params![id],
                     map_finding_row,
                 )
-                .optional()?;
-
-            if let Some(cur) = &existing
-                && is_dismissed_by_gate(&tx, &cur.id)?
-            {
+                .optional()?,
+            None => None,
+        };
+        let target = existing.as_ref().map_or(&finding.id, |cur| &cur.id).clone();
+        let now_ms = current_epoch_ms();
+        let note = &finding.title;
+        if verdicts::guard(&tx, &target, Some(result), source, note, now_ms)?.is_some() {
+            tx.commit()?;
+            return Ok((target, true));
+        }
+        let before = verdicts::State::read(&tx, &target)?;
+        let merged = existing.is_some();
+        match existing {
+            Some(cur) if is_dismissed_by_gate(&tx, &cur.id)? => {
                 reopen_dismissed(&tx, &cur.id, finding)?;
-                tx.commit()?;
-                return Ok((cur.id.clone(), true));
             }
-            if let Some(cur) = existing {
-                let merged_severity =
-                    if severity_rank(&finding.severity) > severity_rank(&cur.severity) {
-                        finding.severity.as_str()
-                    } else {
-                        cur.severity.as_str()
-                    };
-                // A resolved status (fixed, false positive, duplicate...) is only reopened by a
-                // retest or a triage change, never by a rescan finding the same issue again.
-                let cur_resolved = RESOLVED_FINDING_STATUSES
-                    .contains(&cur.status.trim().to_ascii_lowercase().as_str());
-                let merged_status = if !cur_resolved
-                    && finding_status_rank(&finding.status) > finding_status_rank(&cur.status)
-                {
-                    finding.status.as_str()
-                } else {
-                    cur.status.as_str()
-                };
-                let merged_summary = if !finding.summary.trim().is_empty() {
-                    finding.summary.as_str()
-                } else {
-                    cur.summary.as_str()
-                };
-                let merged_poc = finding
-                    .poc_script
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .or(cur.poc_script.as_deref());
-                let merged_traffic_id = finding.traffic_id.or(cur.traffic_id);
-                let merged_asset_id = cur.asset_id.as_deref().or(finding.asset_id.as_deref());
-                let merged_title = if cur.title.trim().is_empty() {
-                    finding.title.as_str()
-                } else {
-                    cur.title.as_str()
-                };
-
-                tx.execute(
-                    "UPDATE findings
-                     SET title = ?1,
-                         severity = ?2,
-                         status = ?3,
-                         asset_id = ?4,
-                         traffic_id = ?5,
-                         summary = ?6,
-                         poc_script = ?7
-                     WHERE id = ?8",
-                    params![
-                        merged_title,
-                        merged_severity,
-                        merged_status,
-                        merged_asset_id,
-                        merged_traffic_id,
-                        merged_summary,
-                        merged_poc,
-                        cur.id,
-                    ],
-                )?;
-
-                let updated_at = finding.created_at_ms.max(current_epoch_ms());
-                tx.execute(
-                    "UPDATE finding_triage
-                     SET updated_at_ms = ?1
-                     WHERE finding_id = ?2",
-                    params![updated_at, cur.id],
-                )?;
-
-                tx.commit()?;
-                return Ok((cur.id, true));
-            }
+            Some(cur) => merge_finding(&tx, &cur, finding)?,
+            None => insert_finding(&tx, finding, fp)?,
         }
-
-        tx.execute(
-            "INSERT INTO findings
-                (id, title, severity, vuln_class, status, asset_id, traffic_id, summary, poc_script, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-             ON CONFLICT(id) DO UPDATE SET
-                title = excluded.title,
-                severity = excluded.severity,
-                status = excluded.status,
-                asset_id = COALESCE(excluded.asset_id, findings.asset_id),
-                traffic_id = COALESCE(excluded.traffic_id, findings.traffic_id),
-                summary = excluded.summary,
-                poc_script = COALESCE(excluded.poc_script, findings.poc_script)",
-            params![
-                finding.id,
-                finding.title,
-                finding.severity,
-                finding.vuln_class,
-                finding.status,
-                finding.asset_id,
-                finding.traffic_id,
-                finding.summary,
-                finding.poc_script,
-                finding.created_at_ms,
-            ],
+        verdicts::record_change(
+            &tx,
+            &target,
+            before.as_ref(),
+            Some(result),
+            source,
+            note,
+            now_ms,
         )?;
-
-        if !fp.is_empty() {
-            tx.execute(
-                "INSERT INTO finding_triage
-                    (finding_id, fingerprint, poe_level, triage_status, verification_note, updated_at_ms)
-                 VALUES (?1, ?2, 'L1', 'pending', '', ?3)
-                 ON CONFLICT(finding_id) DO UPDATE SET
-                    fingerprint = CASE
-                        WHEN finding_triage.fingerprint = '' THEN excluded.fingerprint
-                        ELSE finding_triage.fingerprint
-                    END,
-                    updated_at_ms = excluded.updated_at_ms",
-                params![finding.id, fp, finding.created_at_ms],
-            )?;
-        }
-
         tx.commit()?;
-        Ok((finding.id.clone(), false))
+        Ok((target, merged))
     }
 
     pub fn get_finding(&self, finding_id: &str) -> Result<Option<FindingRecord>, StoreError> {
@@ -2637,29 +2602,7 @@ impl WorkspaceStore {
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut stmt = conn.prepare(
-            "SELECT id, title, severity, vuln_class, status, asset_id, traffic_id, summary, poc_script, created_at_ms
-             FROM findings ORDER BY created_at_ms DESC",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(FindingRecord {
-                id: row.get(0)?,
-                title: row.get(1)?,
-                severity: row.get(2)?,
-                vuln_class: row.get(3)?,
-                status: row.get(4)?,
-                asset_id: row.get(5)?,
-                traffic_id: row.get(6)?,
-                summary: row.get(7)?,
-                poc_script: row.get(8)?,
-                created_at_ms: row.get(9)?,
-            })
-        })?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        Ok(out)
+        read_findings(&conn)
     }
 
     pub fn record_event(&self, event: &WorkspaceEvent) -> Result<i64, StoreError> {
@@ -2899,30 +2842,7 @@ impl WorkspaceStore {
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut out = Vec::new();
-        if let Some(fid) = finding_id {
-            let mut stmt = conn.prepare(
-                "SELECT id, finding_id, timestamp_ms, verdict, status_code, summary, evidence_blob_hash, given_by
-                 FROM finding_retests WHERE finding_id = ?1 ORDER BY id DESC LIMIT ?2",
-            )?;
-            let rows = stmt.query_map(
-                params![fid, clamp_query_limit(MAX_QUERY_LIMIT)],
-                map_retest_row,
-            )?;
-            for r in rows {
-                out.push(r?);
-            }
-        } else {
-            let mut stmt = conn.prepare(
-                "SELECT id, finding_id, timestamp_ms, verdict, status_code, summary, evidence_blob_hash, given_by
-                 FROM finding_retests ORDER BY id DESC LIMIT 1000",
-            )?;
-            let rows = stmt.query_map([], map_retest_row)?;
-            for r in rows {
-                out.push(r?);
-            }
-        }
-        Ok(out)
+        read_retests(&conn, finding_id)
     }
 
     /// The folder holding the database, where owner-only secret files are kept; `None` for a
@@ -3458,134 +3378,128 @@ impl WorkspaceStore {
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let lim = clamp_query_limit(MAX_QUERY_LIMIT);
-        let mut out = Vec::new();
-        if let Some(fid) = finding_id {
-            let mut stmt = conn.prepare(
-                "SELECT id, finding_id, traffic_id, poe_level, note, created_at_ms
-                 FROM finding_evidence WHERE finding_id = ?1 ORDER BY id DESC LIMIT ?2",
-            )?;
-            let rows = stmt.query_map(params![fid, lim], map_evidence_row)?;
-            for r in rows {
-                out.push(r?);
-            }
-        } else {
-            let mut stmt = conn.prepare(
-                "SELECT id, finding_id, traffic_id, poe_level, note, created_at_ms
-                 FROM finding_evidence ORDER BY id DESC LIMIT ?1",
-            )?;
-            let rows = stmt.query_map(params![lim], map_evidence_row)?;
-            for r in rows {
-                out.push(r?);
-            }
-        }
-        Ok(out)
+        read_evidence(&conn, finding_id)
     }
 
-    pub fn upsert_finding_triage(&self, rec: &FindingTriageRecord) -> Result<(), StoreError> {
-        let mut conn = self
-            .conn
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let tx = conn.transaction()?;
-        let parent_exists: Option<i64> = tx
-            .query_row(
-                "SELECT 1 FROM findings WHERE id = ?1 LIMIT 1",
-                params![rec.finding_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if parent_exists.is_none() {
-            return Err(StoreError::FindingNotFound(rec.finding_id.clone()));
-        }
-        let before = tries::finding_stand(&tx, &rec.finding_id)?;
-        tx.execute(
-            "INSERT INTO finding_triage (finding_id, fingerprint, poe_level, triage_status, verification_note, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(finding_id) DO UPDATE SET
-               fingerprint = CASE WHEN excluded.fingerprint != '' THEN excluded.fingerprint ELSE finding_triage.fingerprint END,
-               poe_level = excluded.poe_level,
-               triage_status = excluded.triage_status,
-               verification_note = excluded.verification_note,
-               updated_at_ms = excluded.updated_at_ms",
-            params![
-                rec.finding_id,
-                rec.fingerprint,
-                rec.poe_level,
-                rec.triage_status,
-                rec.verification_note,
-                rec.updated_at_ms
-            ],
-        )?;
-        tries::follow_finding(&tx, &rec.finding_id, &TryActor::Person, before)?;
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// Update only triage fields (`triage_status`, `poe_level`, `verification_note`, `updated_at_ms`)
-    /// for `id` inside a `BEGIN IMMEDIATE` transaction without ever overwriting `fingerprint`.
+    /// Write a finding's triage row. From [`VerdictSource::Person`] the triage state is a
+    /// person's verdict, written with the lane and status that go with it. From a machine,
+    /// nothing is written to a finding a person judged.
     ///
-    /// Returns `Ok(false)` when no finding exists for `id`.
-    pub fn update_finding_triage_preserving_fingerprint(
+    /// # Errors
+    /// For an unknown finding or a failed write.
+    pub fn upsert_finding_triage(
         &self,
-        id: &str,
-        triage_state: &str,
-        poe_level: Option<&str>,
-        notes: Option<&str>,
-    ) -> Result<bool, StoreError> {
-        let state = triage_state.trim();
-        if state.is_empty() {
-            return Err(StoreError::InvalidInput(
-                "triage_state must not be empty".to_string(),
-            ));
-        }
+        rec: &FindingTriageRecord,
+        source: VerdictSource,
+    ) -> Result<(), StoreError> {
         let mut conn = self
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-
-        let parent_exists: Option<i64> = tx
-            .query_row(
-                "SELECT 1 FROM findings WHERE id = ?1 LIMIT 1",
-                params![id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if parent_exists.is_none() {
-            return Ok(false);
-        }
-
-        let before = tries::finding_stand(&tx, id)?;
+        let Some(before) = verdicts::State::read(&tx, &rec.finding_id)? else {
+            return Err(StoreError::FindingNotFound(rec.finding_id.clone()));
+        };
+        let id = &rec.finding_id;
+        let note = &rec.verification_note;
         let now_ms = current_epoch_ms();
-        let updated = tx.execute(
-            "UPDATE finding_triage
-             SET triage_status = ?1,
-                 poe_level = COALESCE(?2, poe_level),
-                 verification_note = COALESCE(?3, verification_note),
-                 updated_at_ms = ?4
-             WHERE finding_id = ?5",
-            params![state, poe_level, notes, now_ms, id],
-        )?;
-
-        if updated == 0 {
+        if source == VerdictSource::Person {
             tx.execute(
-                "INSERT INTO finding_triage
-                    (finding_id, fingerprint, poe_level, triage_status, verification_note, updated_at_ms)
-                 VALUES (?1, '', ?2, ?3, ?4, ?5)",
-                params![
+                "INSERT INTO finding_triage (finding_id, fingerprint, poe_level, triage_status, verification_note, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(finding_id) DO NOTHING",
+                params![id, rec.fingerprint, rec.poe_level, before.triage, note, rec.updated_at_ms],
+            )?;
+            // A row just inserted may have reopened the finding by its trigger.
+            tx.execute(
+                "UPDATE findings SET status = ?2 WHERE id = ?1",
+                params![id, before.status],
+            )?;
+            verdicts::person_triages(&tx, id, &rec.triage_status, note, rec.updated_at_ms)?;
+            tx.execute(
+                "UPDATE finding_triage SET
+                    fingerprint = CASE WHEN ?2 != '' THEN ?2 ELSE fingerprint END,
+                    poe_level = ?3, verification_note = ?4, updated_at_ms = ?5
+                 WHERE finding_id = ?1",
+                params![id, rec.fingerprint, rec.poe_level, note, rec.updated_at_ms],
+            )?;
+        } else {
+            let result = match rec.triage_status.as_str() {
+                "confirmed" => MachineResult::Shown,
+                "fixed" => MachineResult::Gone,
+                _ => MachineResult::Found,
+            };
+            if verdicts::guard(&tx, id, Some(result), source, note, now_ms)?.is_none() {
+                let stand = tries::finding_stand(&tx, id)?;
+                write_triage(&tx, rec)?;
+                verdicts::record_change(
+                    &tx,
                     id,
-                    poe_level.unwrap_or("L1"),
-                    state,
-                    notes.unwrap_or(""),
+                    Some(&before),
+                    Some(result),
+                    source,
+                    note,
                     now_ms,
-                ],
+                )?;
+                tries::follow_finding(&tx, id, &source.actor(), stand)?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Set a finding's proof level and verification note, those given. Neither is a verdict:
+    /// its status, lane and triage state stay.
+    ///
+    /// # Errors
+    /// For an unknown finding or a failed write.
+    pub fn set_finding_proof(
+        &self,
+        finding_id: &str,
+        poe_level: Option<&str>,
+        note: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(before) = verdicts::State::read(&tx, finding_id)? else {
+            return Err(StoreError::FindingNotFound(finding_id.to_string()));
+        };
+        let closed_at: Option<i64> = tx.query_row(
+            "SELECT closed_at_ms FROM findings WHERE id = ?1",
+            params![finding_id],
+            |row| row.get(0),
+        )?;
+        let now_ms = current_epoch_ms();
+        let inserted = tx.execute(
+            "INSERT INTO finding_triage (finding_id, fingerprint, poe_level, triage_status, verification_note, updated_at_ms)
+             VALUES (?1, '', 'L1', 'pending', '', ?2)
+             ON CONFLICT(finding_id) DO NOTHING",
+            params![finding_id, now_ms],
+        )?;
+        if inserted > 0 {
+            // The insert trigger reopens a resolved finding; this write is no verdict.
+            tx.execute(
+                "UPDATE findings SET status = ?2 WHERE id = ?1",
+                params![finding_id, before.status],
+            )?;
+            tx.execute(
+                "UPDATE findings SET closed_at_ms = ?2 WHERE id = ?1",
+                params![finding_id, closed_at],
             )?;
         }
-
-        tries::follow_finding(&tx, id, &TryActor::Person, before)?;
+        tx.execute(
+            "UPDATE finding_triage SET
+                poe_level = COALESCE(?2, poe_level),
+                verification_note = COALESCE(?3, verification_note),
+                updated_at_ms = ?4
+             WHERE finding_id = ?1",
+            params![finding_id, poe_level, note, now_ms],
+        )?;
         tx.commit()?;
-        Ok(true)
+        Ok(())
     }
 
     pub fn list_finding_triages(&self) -> Result<Vec<FindingTriageRecord>, StoreError> {
@@ -3593,48 +3507,17 @@ impl WorkspaceStore {
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut stmt = conn.prepare(
-            "SELECT finding_id, fingerprint, poe_level, triage_status, verification_note, updated_at_ms
-             FROM finding_triage ORDER BY updated_at_ms DESC",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(FindingTriageRecord {
-                finding_id: row.get(0)?,
-                fingerprint: row.get(1)?,
-                poe_level: row.get(2)?,
-                triage_status: row.get(3)?,
-                verification_note: row.get(4)?,
-                updated_at_ms: row.get(5)?,
-            })
-        })?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        Ok(out)
+        read_triages(&conn)
     }
 
-    /// The finding with this fingerprint. One the proof gate dismissed comes last: a failed
-    /// proof of an open finding is stored beside it under the same fingerprint.
+    /// The oldest finding with this fingerprint, one the proof gate dismissed last, since a
+    /// failed proof of an open finding is stored beside it under the same fingerprint.
     pub fn find_finding_by_fingerprint(&self, fp: &str) -> Result<Option<String>, StoreError> {
         let conn = self
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let res = conn
-            .query_row(
-                &format!(
-                    "SELECT ft.finding_id FROM finding_triage ft
-                     LEFT JOIN findings f ON f.id = ft.finding_id
-                     WHERE ft.fingerprint = ?1
-                     ORDER BY COALESCE({DISMISSED_BY_GATE}, 0), f.created_at_ms, ft.finding_id
-                     LIMIT 1"
-                ),
-                params![fp],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?;
-        Ok(res)
+        known_by_fingerprint(&conn, fp)
     }
 
     pub fn record_passive_alert(&self, alert: &PassiveAlertRecord) -> Result<(), StoreError> {
@@ -6105,6 +5988,312 @@ fn map_binary_triage_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredBina
 const DISMISSED_BY_GATE: &str =
     "(f.status = 'dismissed' AND f.lane = 'refuted' AND ft.triage_status = 'pending')";
 
+/// What a report of a finding with `status` says of it.
+fn reported_result(status: &str) -> MachineResult {
+    if status.eq_ignore_ascii_case("verified") {
+        MachineResult::Shown
+    } else {
+        MachineResult::Found
+    }
+}
+
+pub(super) fn read_findings(conn: &Connection) -> Result<Vec<FindingRecord>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, title, severity, vuln_class, status, asset_id, traffic_id, summary, poc_script, created_at_ms
+         FROM findings ORDER BY created_at_ms DESC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(FindingRecord {
+            id: row.get(0)?,
+            title: row.get(1)?,
+            severity: row.get(2)?,
+            vuln_class: row.get(3)?,
+            status: row.get(4)?,
+            asset_id: row.get(5)?,
+            traffic_id: row.get(6)?,
+            summary: row.get(7)?,
+            poc_script: row.get(8)?,
+            created_at_ms: row.get(9)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+pub(super) fn read_triages(conn: &Connection) -> Result<Vec<FindingTriageRecord>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT finding_id, fingerprint, poe_level, triage_status, verification_note, updated_at_ms
+         FROM finding_triage ORDER BY updated_at_ms DESC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(FindingTriageRecord {
+            finding_id: row.get(0)?,
+            fingerprint: row.get(1)?,
+            poe_level: row.get(2)?,
+            triage_status: row.get(3)?,
+            verification_note: row.get(4)?,
+            updated_at_ms: row.get(5)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+pub(super) fn read_retests(
+    conn: &Connection,
+    finding_id: Option<&str>,
+) -> Result<Vec<FindingRetestRecord>, StoreError> {
+    let mut out = Vec::new();
+    if let Some(fid) = finding_id {
+        let mut stmt = conn.prepare(
+            "SELECT id, finding_id, timestamp_ms, verdict, status_code, summary, evidence_blob_hash, given_by
+             FROM finding_retests WHERE finding_id = ?1 ORDER BY id DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(
+            params![fid, clamp_query_limit(MAX_QUERY_LIMIT)],
+            map_retest_row,
+        )?;
+        for r in rows {
+            out.push(r?);
+        }
+    } else {
+        let mut stmt = conn.prepare(
+            "SELECT id, finding_id, timestamp_ms, verdict, status_code, summary, evidence_blob_hash, given_by
+             FROM finding_retests ORDER BY id DESC LIMIT 1000",
+        )?;
+        let rows = stmt.query_map([], map_retest_row)?;
+        for r in rows {
+            out.push(r?);
+        }
+    }
+    Ok(out)
+}
+
+pub(super) fn read_evidence(
+    conn: &Connection,
+    finding_id: Option<&str>,
+) -> Result<Vec<FindingEvidenceRecord>, StoreError> {
+    let lim = clamp_query_limit(MAX_QUERY_LIMIT);
+    let mut out = Vec::new();
+    if let Some(fid) = finding_id {
+        let mut stmt = conn.prepare(
+            "SELECT id, finding_id, traffic_id, poe_level, note, created_at_ms
+             FROM finding_evidence WHERE finding_id = ?1 ORDER BY id DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![fid, lim], map_evidence_row)?;
+        for r in rows {
+            out.push(r?);
+        }
+    } else {
+        let mut stmt = conn.prepare(
+            "SELECT id, finding_id, traffic_id, poe_level, note, created_at_ms
+             FROM finding_evidence ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![lim], map_evidence_row)?;
+        for r in rows {
+            out.push(r?);
+        }
+    }
+    Ok(out)
+}
+
+/// What a report reads of the findings.
+pub(crate) struct ReportRows {
+    pub(crate) findings: Vec<FindingRecord>,
+    pub(crate) triages: Vec<FindingTriageRecord>,
+    pub(crate) evidence: Vec<FindingEvidenceRecord>,
+    pub(crate) retests: Vec<FindingRetestRecord>,
+    pub(crate) cvss4: Vec<FindingCvss4Record>,
+    pub(crate) standings: std::collections::HashMap<String, VerdictStanding>,
+    pub(crate) lifecycles: Vec<FindingLifecycle>,
+    /// The retests, by id, whose result was not applied.
+    pub(crate) not_applied: std::collections::HashSet<i64>,
+}
+
+impl WorkspaceStore {
+    /// All of [`ReportRows`] in one read transaction, so a write between two reads cannot put
+    /// one state of a finding beside another.
+    pub(crate) fn report_rows(&self) -> Result<ReportRows, StoreError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction()?;
+        Ok(ReportRows {
+            findings: read_findings(&tx)?,
+            triages: read_triages(&tx)?,
+            evidence: read_evidence(&tx, None)?,
+            retests: read_retests(&tx, None)?,
+            cvss4: finding_priority::read_cvss4_vectors(&tx)?,
+            standings: verdicts::read_standings(&tx, None)?,
+            lifecycles: issues::read_lifecycles(&tx)?,
+            not_applied: retest::read_not_applied(&tx)?,
+        })
+    }
+}
+
+/// [`WorkspaceStore::find_finding_by_fingerprint`], inside a transaction. An empty fingerprint
+/// matches nothing.
+fn known_by_fingerprint(conn: &Connection, fp: &str) -> Result<Option<String>, StoreError> {
+    if fp.is_empty() {
+        return Ok(None);
+    }
+    Ok(conn
+        .query_row(
+            &format!(
+                "SELECT ft.finding_id FROM finding_triage ft
+                 JOIN findings f ON f.id = ft.finding_id
+                 WHERE ft.fingerprint = ?1
+                 ORDER BY {DISMISSED_BY_GATE}, f.created_at_ms, f.id LIMIT 1"
+            ),
+            params![fp],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// Merge another report of the finding `cur` into it: severity and status only rise, and a
+/// resolved status stays.
+fn merge_finding(
+    conn: &Connection,
+    cur: &FindingRecord,
+    finding: &FindingRecord,
+) -> Result<(), StoreError> {
+    let merged_severity = if severity_rank(&finding.severity) > severity_rank(&cur.severity) {
+        finding.severity.as_str()
+    } else {
+        cur.severity.as_str()
+    };
+    // A resolved status (fixed, false positive, duplicate...) is only reopened by a
+    // retest or a triage change, never by a rescan finding the same issue again.
+    let cur_resolved =
+        RESOLVED_FINDING_STATUSES.contains(&cur.status.trim().to_ascii_lowercase().as_str());
+    let merged_status = if !cur_resolved
+        && finding_status_rank(&finding.status) > finding_status_rank(&cur.status)
+    {
+        finding.status.as_str()
+    } else {
+        cur.status.as_str()
+    };
+    let merged_summary = if !finding.summary.trim().is_empty() {
+        finding.summary.as_str()
+    } else {
+        cur.summary.as_str()
+    };
+    let merged_poc = finding
+        .poc_script
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or(cur.poc_script.as_deref());
+    let merged_traffic_id = finding.traffic_id.or(cur.traffic_id);
+    let merged_asset_id = cur.asset_id.as_deref().or(finding.asset_id.as_deref());
+    let merged_title = if cur.title.trim().is_empty() {
+        finding.title.as_str()
+    } else {
+        cur.title.as_str()
+    };
+
+    conn.execute(
+        "UPDATE findings
+         SET title = ?1,
+             severity = ?2,
+             status = ?3,
+             asset_id = ?4,
+             traffic_id = ?5,
+             summary = ?6,
+             poc_script = ?7
+         WHERE id = ?8",
+        params![
+            merged_title,
+            merged_severity,
+            merged_status,
+            merged_asset_id,
+            merged_traffic_id,
+            merged_summary,
+            merged_poc,
+            cur.id,
+        ],
+    )?;
+    conn.execute(
+        "UPDATE finding_triage SET updated_at_ms = ?1 WHERE finding_id = ?2",
+        params![finding.created_at_ms.max(current_epoch_ms()), cur.id],
+    )?;
+    Ok(())
+}
+
+/// Insert a finding no fingerprint matched, or update it by its id, with its `fp`.
+fn insert_finding(conn: &Connection, finding: &FindingRecord, fp: &str) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT INTO findings
+            (id, title, severity, vuln_class, status, asset_id, traffic_id, summary, poc_script, created_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+         ON CONFLICT(id) DO UPDATE SET
+            title = excluded.title,
+            severity = excluded.severity,
+            status = excluded.status,
+            asset_id = COALESCE(excluded.asset_id, findings.asset_id),
+            traffic_id = COALESCE(excluded.traffic_id, findings.traffic_id),
+            summary = excluded.summary,
+            poc_script = COALESCE(excluded.poc_script, findings.poc_script)",
+        params![
+            finding.id,
+            finding.title,
+            finding.severity,
+            finding.vuln_class,
+            finding.status,
+            finding.asset_id,
+            finding.traffic_id,
+            finding.summary,
+            finding.poc_script,
+            finding.created_at_ms,
+        ],
+    )?;
+    if !fp.is_empty() {
+        conn.execute(
+            "INSERT INTO finding_triage
+                (finding_id, fingerprint, poe_level, triage_status, verification_note, updated_at_ms)
+             VALUES (?1, ?2, 'L1', 'pending', '', ?3)
+             ON CONFLICT(finding_id) DO UPDATE SET
+                fingerprint = CASE
+                    WHEN finding_triage.fingerprint = '' THEN excluded.fingerprint
+                    ELSE finding_triage.fingerprint
+                END,
+                updated_at_ms = excluded.updated_at_ms",
+            params![finding.id, fp, finding.created_at_ms],
+        )?;
+    }
+    Ok(())
+}
+
+/// Write a triage row as given; an empty fingerprint keeps the stored one.
+fn write_triage(conn: &Connection, rec: &FindingTriageRecord) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT INTO finding_triage (finding_id, fingerprint, poe_level, triage_status, verification_note, updated_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(finding_id) DO UPDATE SET
+           fingerprint = CASE WHEN excluded.fingerprint != '' THEN excluded.fingerprint ELSE finding_triage.fingerprint END,
+           poe_level = excluded.poe_level,
+           triage_status = excluded.triage_status,
+           verification_note = excluded.verification_note,
+           updated_at_ms = excluded.updated_at_ms",
+        params![
+            rec.finding_id,
+            rec.fingerprint,
+            rec.poe_level,
+            rec.triage_status,
+            rec.verification_note,
+            rec.updated_at_ms
+        ],
+    )?;
+    Ok(())
+}
+
 fn write_finding(conn: &Connection, finding: &FindingRecord) -> Result<(), StoreError> {
     conn.execute(
             "INSERT INTO findings
@@ -6154,14 +6343,15 @@ fn check_purged_host(conn: &Connection, host: &str) -> Result<(), StoreError> {
 }
 
 fn is_dismissed_by_gate(conn: &Connection, finding_id: &str) -> Result<bool, StoreError> {
-    Ok(conn.query_row(
+    let by_state: bool = conn.query_row(
         &format!(
             "SELECT EXISTS (SELECT 1 FROM findings f JOIN finding_triage ft ON ft.finding_id = f.id
              WHERE f.id = ?1 AND {DISMISSED_BY_GATE})"
         ),
         params![finding_id],
         |row| row.get(0),
-    )?)
+    )?;
+    Ok(by_state && !verdicts::is_judged(conn, finding_id)?)
 }
 
 /// Make the dismissed finding `id` the one `report` tells of. The CVSS vector of the failed proof
@@ -6534,18 +6724,21 @@ mod retest_tests {
     use crate::events::EventBus;
 
     fn seed_finding(store: &WorkspaceStore, id: &str, status: &str) -> Result<(), StoreError> {
-        store.upsert_finding(&FindingRecord {
-            id: id.to_string(),
-            title: "IDOR on invoices".to_string(),
-            severity: "high".to_string(),
-            vuln_class: "CWE-639".to_string(),
-            status: status.to_string(),
-            asset_id: Some("endpoint:/api/invoices/101".to_string()),
-            traffic_id: None,
-            summary: "Cross-tenant read".to_string(),
-            poc_script: None,
-            created_at_ms: 1000,
-        })
+        store.upsert_finding(
+            &FindingRecord {
+                id: id.to_string(),
+                title: "IDOR on invoices".to_string(),
+                severity: "high".to_string(),
+                vuln_class: "CWE-639".to_string(),
+                status: status.to_string(),
+                asset_id: Some("endpoint:/api/invoices/101".to_string()),
+                traffic_id: None,
+                summary: "Cross-tenant read".to_string(),
+                poc_script: None,
+                created_at_ms: 1000,
+            },
+            crate::VerdictSource::Scan,
+        )
     }
 
     #[test]
@@ -6764,7 +6957,7 @@ mod retest_tests {
         conn.execute_batch(MIGRATION_LEDGER_SQL)?;
         for &(name, sql) in MIGRATIONS
             .iter()
-            .filter(|(name, _)| *name != retest::MIGRATION_0033_NAME)
+            .take_while(|(name, _)| *name < retest::MIGRATION_0033_NAME)
         {
             if name == MIGRATION_0017_NAME {
                 apply_migration_with(&mut conn, name, sql, convert_legacy_header_rows)?;

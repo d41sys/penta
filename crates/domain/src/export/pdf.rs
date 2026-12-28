@@ -9,7 +9,6 @@
 
 mod font;
 
-use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use self::font::{Faces, Glyph, Style, Used, deflated_stream, packed_stream};
@@ -520,10 +519,6 @@ pub fn utc_minute(ms: i64) -> String {
     )
 }
 
-fn lane_of(lanes: &HashMap<String, FindingLane>, id: &str) -> FindingLane {
-    lanes.get(id).copied().unwrap_or_default()
-}
-
 fn triage_of(item: &EnrichedFinding) -> &str {
     item.triage
         .as_ref()
@@ -541,7 +536,6 @@ fn triage_of(item: &EnrichedFinding) -> &str {
 pub fn export_findings_pdf<R: ExportRedactor + ?Sized>(
     workspace_name: &str,
     items: &[EnrichedFinding],
-    lanes: &HashMap<String, FindingLane>,
     generated_at_ms: i64,
     redactor: &R,
 ) -> Result<PdfReport, PdfError> {
@@ -565,14 +559,10 @@ pub fn export_findings_pdf<R: ExportRedactor + ?Sized>(
     for item in &deduped {
         let b = bucket(&item.finding.severity);
         counts[b][0] += 1;
-        if lane_of(lanes, &item.finding.id) == FindingLane::Exploited {
+        if item.verdict.lane == FindingLane::Exploited {
             counts[b][1] += 1;
         }
-        if crate::store::finding_is_open(
-            &item.finding.status,
-            triage_of(item),
-            lane_of(lanes, &item.finding.id),
-        ) {
+        if crate::store::finding_is_open(&item.finding.status, triage_of(item), item.verdict.lane) {
             counts[b][2] += 1;
         }
     }
@@ -617,7 +607,7 @@ pub fn export_findings_pdf<R: ExportRedactor + ?Sized>(
                     (i + 1).to_string(),
                     capitalised(&item.finding.severity),
                     item.finding.title.clone(),
-                    lane_of(lanes, &item.finding.id).label().to_string(),
+                    item.verdict.lane.label().to_string(),
                     triage_label(triage_of(item)).to_string(),
                     item.finding.vuln_class.clone(),
                 ]
@@ -631,9 +621,13 @@ pub fn export_findings_pdf<R: ExportRedactor + ?Sized>(
         let mut facts = format!(
             "Severity {}. State {}. Status {}.",
             capitalised(&f.severity),
-            lane_of(lanes, &f.id).label(),
+            item.verdict.lane.label(),
             triage_label(triage_of(item)),
         );
+        let _ = write!(facts, " Verdict {}.", item.verdict_words());
+        if item.verdict.new_result_disagrees {
+            let _ = write!(facts, " {}.", super::DISAGREES);
+        }
         if let Some(cvss) = &item.cvss4 {
             let _ = write!(facts, " CVSS v4.0 {:.1}.", cvss.score);
         }
@@ -686,9 +680,13 @@ pub fn export_findings_pdf<R: ExportRedactor + ?Sized>(
                     .map(|rt| {
                         vec![
                             utc_minute(rt.timestamp_ms),
-                            given_by_words(&rt.given_by).map_or_else(
-                                || rt.verdict.clone(),
-                                |by| format!("{}, {by}", rt.verdict),
+                            format!(
+                                "{}{}",
+                                given_by_words(&rt.given_by).map_or_else(
+                                    || rt.verdict.clone(),
+                                    |by| format!("{}, {by}", rt.verdict),
+                                ),
+                                item.kept_words(rt)
                             ),
                             rt.status_code.map_or_else(String::new, |c| c.to_string()),
                             rt.summary.clone(),
@@ -739,7 +737,6 @@ pub(super) fn capitalised(s: &str) -> String {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use std::collections::HashMap;
 
     use super::*;
     use crate::store::{FindingRecord, FindingRetestRecord};
@@ -791,6 +788,7 @@ mod tests {
 
     fn finding(id: &str, title: &str, severity: &str) -> EnrichedFinding {
         EnrichedFinding {
+            verdict: Default::default(),
             finding: FindingRecord {
                 id: id.to_string(),
                 title: title.to_string(),
@@ -823,7 +821,7 @@ mod tests {
 
     #[test]
     fn findings_pdf_parses_with_pages_numbered_and_every_title() -> Result<(), PdfError> {
-        let items: Vec<EnrichedFinding> = (0..14)
+        let mut items: Vec<EnrichedFinding> = (0..14)
             .map(|i| {
                 finding(
                     &format!("f{i:02}x"),
@@ -832,9 +830,8 @@ mod tests {
                 )
             })
             .collect();
-        let mut lanes = HashMap::new();
-        lanes.insert("f00x".to_string(), FindingLane::Exploited);
-        let report = export_findings_pdf("demo", &items, &lanes, 1_700_000_000_000, &unmasked)?;
+        items[0].verdict.lane = FindingLane::Exploited;
+        let report = export_findings_pdf("demo", &items, 1_700_000_000_000, &unmasked)?;
         assert!(report.pdf().is_ascii());
         assert_offsets(report.pdf());
         let total = pages(&report);
@@ -908,13 +905,13 @@ mod tests {
     fn refuted_and_resolved_findings_are_not_counted_open() -> Result<(), PdfError> {
         let mut fixed = finding("fx", "Fixed one", "high");
         fixed.finding.status = "fixed".to_string();
-        let items = [
+        let mut items = [
             finding("op", "Open one", "high"),
             finding("rf", "Refuted one", "high"),
             fixed,
         ];
-        let lanes = HashMap::from([("rf".to_string(), FindingLane::Refuted)]);
-        let report = export_findings_pdf("demo", &items, &lanes, 0, &unmasked)?;
+        items[1].verdict.lane = FindingLane::Refuted;
+        let report = export_findings_pdf("demo", &items, 0, &unmasked)?;
         // The summary's High row reads 3 findings, 0 exploited, 1 open.
         let drawn = report.paragraphs();
         let at = drawn.iter().position(|p| p == "High").unwrap_or(0);
@@ -924,7 +921,7 @@ mod tests {
 
     #[test]
     fn findings_pdf_of_an_empty_workspace_is_one_valid_page() -> Result<(), PdfError> {
-        let report = export_findings_pdf("empty", &[], &HashMap::new(), 0, &unmasked)?;
+        let report = export_findings_pdf("empty", &[], 0, &unmasked)?;
         assert_eq!(pages(&report), 1);
         assert!(page_texts(&report)[0].contains("Nofindingsarerecorded"));
         Ok(())

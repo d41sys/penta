@@ -9,8 +9,9 @@ use std::sync::Arc;
 use agent::{ProxyRoute, RetestCheck, ScriptHistory, run_retest};
 use domain::{
     CoverageEntryRecord, FindingEvidenceRecord, FindingLane, FindingRecord, FindingRetestInput,
-    FindingRetestRecord, HeaderList, LinkedReport, PassiveAlertRecord, ReportFormat, RetestVerdict,
-    SlaPolicy, TrafficRecord, TrafficScheme, VerdictBy,
+    FindingRetestRecord, HeaderList, LinkedReport, MachineEffect, PassiveAlertRecord, ReportFormat,
+    RetestVerdict, SlaPolicy, TrafficRecord, TrafficScheme, VerdictAnswer, VerdictBy,
+    finding_verdict_label,
 };
 use protect::SecretScanner;
 use protect::screenshot::write_markdown_report;
@@ -20,7 +21,7 @@ use super::model::{
     ExportFormat, IssueRow, RedactedExport, ReportContent, ScannerRedactor, TRIAGE_STATES,
     bind_evidence_in_store, build_retest_evidence_blob, judge_unchecked, load_issue_rows,
     origin_of, poc_request, promote_passive_alert_in_store, render_redacted_export, retest_request,
-    upsert_finding_triage_preserving_fingerprint, validated_report_path,
+    validated_report_path,
 };
 use crate::host::{Host, now_ms, stoppable};
 
@@ -129,6 +130,42 @@ impl Host {
         }
     }
 
+    /// Answer the newer result `seen` of a finding; the verdict in force afterwards, or `None`
+    /// when `seen` is no longer the result that disagrees, and nothing was done: the person
+    /// answers only what was on screen.
+    pub fn findings_answer_new_result(
+        &self,
+        finding_id: String,
+        seen: i64,
+        answer: VerdictAnswer,
+    ) -> impl Future<Output = Result<Option<&'static str>, String>> + Send + 'static {
+        let store = self.store.clone();
+        async move {
+            tokio::task::spawn_blocking(move || {
+                let open = store
+                    .verdict_standings()
+                    .map_err(|e| e.to_string())?
+                    .remove(&finding_id)
+                    .and_then(|s| s.disagrees);
+                if open.is_none_or(|row| row.id != seen)
+                    || !store
+                        .answer_new_result(&finding_id, answer)
+                        .map_err(|e| e.to_string())?
+                {
+                    return Ok(None);
+                }
+                let rows = store
+                    .finding_verdicts(&finding_id)
+                    .map_err(|e| e.to_string())?;
+                Ok(rows
+                    .last()
+                    .map(|row| finding_verdict_label(&row.status, &row.triage_status, row.lane)))
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        }
+    }
+
     /// Put a set of findings in `lane`.
     pub fn findings_set_lane(
         &self,
@@ -179,15 +216,16 @@ impl Host {
         }
     }
 
-    /// Save a finding written or edited by hand, with its triage state, PoE level and note. The
-    /// store has no transaction spanning both rows, so a triage write that fails after the
-    /// finding is stored comes back as [`SaveOutcome::TriageNotSaved`], not as an error.
+    /// Save a finding written or edited by hand, with what the person set on it: a triage state
+    /// only when picked, a PoE level and note only when written. The store has no transaction
+    /// spanning both rows, so a triage write that fails after the finding is stored comes back as
+    /// [`SaveOutcome::TriageNotSaved`], not as an error.
     pub fn findings_save(
         &self,
         finding: FindingRecord,
-        poe_level: String,
-        triage_status: String,
-        verification_note: String,
+        poe_level: Option<String>,
+        triage_status: Option<String>,
+        verification_note: Option<String>,
     ) -> impl Future<Output = Result<SaveOutcome, String>> + Send + 'static {
         let store = self.store.clone();
         async move {
@@ -195,18 +233,24 @@ impl Host {
                 store
                     .upsert_finding_by_hand(&finding)
                     .map_err(|e| e.to_string())?;
-                Ok(
-                    match upsert_finding_triage_preserving_fingerprint(
-                        &store,
-                        finding.id.clone(),
-                        poe_level,
-                        triage_status,
-                        verification_note,
-                    ) {
-                        Ok(_) => SaveOutcome::Saved(finding),
-                        Err(e) => SaveOutcome::TriageNotSaved(finding, e),
-                    },
-                )
+                let triaged = triage_status
+                    .map_or(Ok(0), |state| {
+                        store.set_findings_triage_state(std::slice::from_ref(&finding.id), &state)
+                    })
+                    .and_then(|_| {
+                        if poe_level.is_none() && verification_note.is_none() {
+                            return Ok(());
+                        }
+                        store.set_finding_proof(
+                            &finding.id,
+                            poe_level.as_deref(),
+                            verification_note.as_deref(),
+                        )
+                    });
+                Ok(match triaged {
+                    Ok(()) => SaveOutcome::Saved(finding),
+                    Err(e) => SaveOutcome::TriageNotSaved(finding, e.to_string()),
+                })
             })
             .await
             .map_err(|e| e.to_string())?
@@ -232,11 +276,12 @@ impl Host {
     }
 
     /// Replay a finding's PoC (or original traffic exchange) through `penta-proxy` under
-    /// `penta-policy` operator scope, record the retest verdict, and return the new retest record.
+    /// `penta-policy` operator scope, record the retest verdict, and return the new retest record with what it did to the finding.
     pub fn findings_retest(
         &self,
         finding_id: String,
-    ) -> impl Future<Output = Result<FindingRetestRecord, String>> + Send + 'static {
+    ) -> impl Future<Output = Result<(FindingRetestRecord, MachineEffect), String>> + Send + 'static
+    {
         let store = self.store.clone();
         let blobs = self.blobs.clone();
         let bus = self.bus.clone();
@@ -412,9 +457,9 @@ impl Host {
                 None,
             );
             drop(pin);
-            let row_id = recorded.map_err(|e| e.to_string())?.retest_id;
-            Ok(FindingRetestRecord {
-                id: row_id,
+            let recorded = recorded.map_err(|e| e.to_string())?;
+            let record = FindingRetestRecord {
+                id: recorded.retest_id,
                 finding_id,
                 timestamp_ms: ts,
                 verdict,
@@ -422,7 +467,8 @@ impl Host {
                 summary: run.summary,
                 evidence_blob_hash,
                 given_by: VerdictBy::Run.as_str().to_string(),
-            })
+            };
+            Ok((record, recorded.effect))
         })
     }
 

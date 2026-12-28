@@ -497,7 +497,7 @@ impl Workspace {
         let store = WorkspaceStore::open(dir.join("workspace.sqlite")).unwrap();
         let blobs = BlobStore::open(dir.join("blobs")).unwrap();
         store
-            .upsert_finding(&finding("F-1", "Invoice leak"))
+            .upsert_finding(&finding("F-1", "Invoice leak"), domain::VerdictSource::Scan)
             .unwrap();
         Self { dir, store, blobs }
     }
@@ -921,7 +921,9 @@ fn collect_garbage(ws: &Workspace) {
 #[test]
 fn active_screenshots_survive_clean_up_and_archive_and_removed_ones_are_reclaimed() {
     let ws = Workspace::new("gc");
-    ws.store.upsert_finding(&finding("F-2", "Another")).unwrap();
+    ws.store
+        .upsert_finding(&finding("F-2", "Another"), domain::VerdictSource::Scan)
+        .unwrap();
     let (kept, source) = planted(&ws);
     let removed = ws.attach("F-1", "removed.jpg", SECRET_A);
     let gone_with_finding = ws.attach("F-2", "finding.jpg", SECRET_B);
@@ -974,7 +976,9 @@ fn active_screenshots_survive_clean_up_and_archive_and_removed_ones_are_reclaime
 #[test]
 fn a_screenshot_file_something_else_names_stays() {
     let ws = Workspace::new("shared");
-    ws.store.upsert_finding(&finding("F-2", "Another")).unwrap();
+    ws.store
+        .upsert_finding(&finding("F-2", "Another"), domain::VerdictSource::Scan)
+        .unwrap();
     let one = ws.attach("F-1", "a.jpg", SECRET_A);
     let two = ws.attach("F-2", "a.jpg", SECRET_A);
     age(&ws.blob_path(&one.blob_hash));
@@ -1098,10 +1102,13 @@ fn findings_merged_as_duplicates_keep_all_their_screenshots() {
     // The same class at the same endpoint: one finding in a report.
     for id in ["F-2", "F-3"] {
         ws.store
-            .upsert_finding(&FindingRecord {
-                asset_id: Some("endpoint:https://shop.lab/api/invoices/1".into()),
-                ..finding(id, "Invoice leak")
-            })
+            .upsert_finding(
+                &FindingRecord {
+                    asset_id: Some("endpoint:https://shop.lab/api/invoices/1".into()),
+                    ..finding(id, "Invoice leak")
+                },
+                domain::VerdictSource::Scan,
+            )
             .unwrap();
     }
     ws.attach("F-2", "one.png", &planted_png());

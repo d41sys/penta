@@ -114,12 +114,11 @@ pub use export::{
 };
 pub use export::{
     CvssV4Error, CvssV4Score, EnrichedFinding, ExportRedactionGate, ExportRedactor,
-    LivingRemediation, deduplicate_enriched_findings, enrich_findings,
-    enrich_findings_with_retests, export_executive_report_html,
-    export_executive_report_html_linked, export_findings_csv, export_findings_json,
-    export_findings_markdown, export_findings_markdown_linked, export_findings_sarif,
-    export_findings_sarif_value, lookup_living_remediation, parse_and_score_cvss4,
-    redact_enriched_findings, redact_export_text,
+    LivingRemediation, ReportVerdict, VerdictAuthor, deduplicate_enriched_findings,
+    enrich_findings, export_executive_report_html, export_executive_report_html_linked,
+    export_findings_csv, export_findings_json, export_findings_markdown,
+    export_findings_markdown_linked, export_findings_sarif, export_findings_sarif_value,
+    lookup_living_remediation, parse_and_score_cvss4, redact_enriched_findings, redact_export_text,
 };
 pub use fingerprint::{
     compute_finding_fingerprint, compute_source_fingerprint, normalize_vuln_class,
@@ -234,13 +233,13 @@ pub use store::{
     MAX_CODE_REVIEW_ANNOTATION_CATEGORY_BYTES, MAX_LLM_TELEMETRY_LIMIT, NewWsConnection,
     OastCallbackRecord, PamDynamicLeaseRow, PamElevationRow, PamMachineIdentityRow,
     PassiveAlertRecord, PersistedRewriteRule, PkiCertificateRow, PocReplayRecord, ProofManifest,
-    ProtectionAuditRow, ProvenFinding, ProviderTelemetrySummary, RESOLVED_FINDING_STATUSES,
-    RUN_HISTORY_TURN_WINDOW, RetestTransitionOutcome, RetestVerdict, RsiLessonRecord,
-    RunHistoryHit, RunHistoryKind, SessionCookieRecord, SseEventRecord, StoreError,
-    StoredBinaryTriageRecord, TaskGoalRecord, TestedSystem, TrafficAnnotationRecord, TrafficRecord,
-    TrafficScheme, TrafficSearchHit, TrafficState, TrafficTool, VaultSecretRow, VerdictBy,
-    WebSocketFrameRecord, WorkflowRunRow, WorkspaceStore, WsConnectionRecord, finding_is_open,
-    finding_is_resolved, given_by_words, triage_label,
+    ProtectionAuditRow, ProvenFinding, ProvenWrite, ProviderTelemetrySummary,
+    RESOLVED_FINDING_STATUSES, RUN_HISTORY_TURN_WINDOW, RetestTransitionOutcome, RetestVerdict,
+    RsiLessonRecord, RunHistoryHit, RunHistoryKind, SessionCookieRecord, SseEventRecord,
+    StoreError, StoredBinaryTriageRecord, TaskGoalRecord, TestedSystem, TrafficAnnotationRecord,
+    TrafficRecord, TrafficScheme, TrafficSearchHit, TrafficState, TrafficTool, VaultSecretRow,
+    VerdictBy, WebSocketFrameRecord, WorkflowRunRow, WorkspaceStore, WsConnectionRecord,
+    finding_is_open, finding_is_resolved, given_by_words, triage_label,
 };
 pub use store::{
     AttachmentError, FindingAttachment, MAX_ALT_TEXT_CHARS, MAX_CAPTION_CHARS, MAX_MASKS,
@@ -254,6 +253,10 @@ pub use store::{
 pub use store::{
     Cell, Check, Declared, EndpointLedger, Evidence, EvidenceRole, LinkId, NewTry, ParamLocation,
     ParamRef, Role, SubjectKind, SubjectRecord, TryActor, TryId, TryReason, TryRecord, Verdict,
+};
+pub use store::{
+    FindingVerdict, MachineEffect, MachineResult, VerdictAnswer, VerdictEffect, VerdictSource,
+    VerdictStanding, finding_verdict_label,
 };
 pub use store::{
     InactiveGrant, LetThrough, LetThroughEntry, LocalOnly, MODEL_SENDS_KEPT, ModelSend,
@@ -377,6 +380,8 @@ mod tests {
                 "0034_ws_frame_compressed_len",
                 "0035_subjects_tries_links",
                 "0036_model_sends",
+                "0037_finding_verdicts",
+                "0038_retest_applied",
             ]
         );
 
@@ -441,7 +446,7 @@ mod tests {
             poc_script: Some("curl -s http://127.0.0.1:3000/api/invoices/102".to_string()),
             created_at_ms: 1003,
         };
-        store.upsert_finding(&finding)?;
+        store.upsert_finding(&finding, VerdictSource::Scan)?;
         let md_path = export_finding_markdown(&layout, &finding)?;
         assert!(md_path.exists());
         assert_eq!(store.list_findings()?.len(), 1);

@@ -27,4 +27,7 @@ mod store_integrity_hardening;
 mod traffic_import;
 mod triage_and_stride;
 mod trust;
+mod verdict_cases;
+mod verdict_races;
+mod verdict_review;
 mod wasm_re_security;

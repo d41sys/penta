@@ -1,7 +1,7 @@
 //! The attestation report: which systems were tested and when, how, and for each finding its
 //! proof of concept and whether a fix was verified. Built from workspace records only.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use super::EnrichedFinding;
@@ -20,7 +20,6 @@ pub struct AttestationInput<'a> {
     pub systems: &'a [TestedSystem],
     pub coverage: &'a [CoverageEntryRecord],
     pub findings: &'a [EnrichedFinding],
-    pub lanes: &'a HashMap<String, FindingLane>,
     pub generated_at_ms: i64,
 }
 
@@ -142,7 +141,7 @@ pub fn export_attestation_markdown(input: &AttestationInput<'_>) -> String {
         input
             .findings
             .iter()
-            .filter(|f| lane_of(input.lanes, &f.finding.id) == lane)
+            .filter(|f| f.verdict.lane == lane)
             .count()
     };
     let _ = writeln!(
@@ -165,8 +164,8 @@ pub fn export_attestation_markdown(input: &AttestationInput<'_>) -> String {
         return out;
     }
     out.push_str(
-        "| ID | Title | Severity | State | Proof of concept | Fix verification | Outcome |\n\
-         |---|---|---|---|---|---|---|\n",
+        "| ID | Title | Severity | State | Proof of concept | Fix verification | Outcome | Verdict |\n\
+         |---|---|---|---|---|---|---|---|\n",
     );
     for item in input.findings {
         let f = &item.finding;
@@ -191,9 +190,10 @@ pub fn export_attestation_markdown(input: &AttestationInput<'_>) -> String {
                     let by = given_by_words(&r.given_by)
                         .map_or_else(String::new, |by| format!(", {by}"));
                     format!(
-                        "{} on {}{by}",
+                        "{} on {}{by}{}",
                         capitalised(&r.verdict),
-                        utc_minute(r.timestamp_ms)
+                        utc_minute(r.timestamp_ms),
+                        item.kept_words(r)
                     )
                 },
             );
@@ -201,20 +201,24 @@ pub fn export_attestation_markdown(input: &AttestationInput<'_>) -> String {
             .triage
             .as_ref()
             .map_or("", |t| t.triage_status.as_str());
-        let state = if finding_is_open(&f.status, triage, lane_of(input.lanes, &f.id)) {
+        let state = if finding_is_open(&f.status, triage, item.verdict.lane) {
             "Open"
         } else if finding_is_resolved(&f.status, triage) {
             "Closed"
         } else {
             FindingLane::Refuted.label()
         };
+        let mut verdict = item.verdict_words();
+        if item.verdict.new_result_disagrees {
+            let _ = write!(verdict, ". {}", super::DISAGREES);
+        }
         let _ = writeln!(
             out,
-            "| `{}` | {} | {} | {} | {} | {} | {} |",
+            "| `{}` | {} | {} | {} | {} | {} | {} | {verdict} |",
             cell(&f.id),
             cell(&f.title),
             capitalised(&f.severity),
-            lane_of(input.lanes, &f.id).label(),
+            item.verdict.lane.label(),
             poc,
             fix,
             state
@@ -223,20 +227,15 @@ pub fn export_attestation_markdown(input: &AttestationInput<'_>) -> String {
     out
 }
 
-fn lane_of(lanes: &HashMap<String, FindingLane>, id: &str) -> FindingLane {
-    lanes.get(id).copied().unwrap_or_default()
-}
-
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
     use super::*;
     use crate::store::{FindingRecord, FindingRetestRecord};
 
     #[test]
     fn attestation_lists_systems_window_methodology_and_fix_status() {
-        let finding = EnrichedFinding {
+        let mut finding = EnrichedFinding {
+            verdict: Default::default(),
             screenshots: Vec::new(),
             finding: FindingRecord {
                 id: "F-1".to_string(),
@@ -270,15 +269,13 @@ mod tests {
             first_ms: 1_699_999_000_000,
             last_ms: 1_700_000_500_000,
         }];
-        let mut lanes = HashMap::new();
-        lanes.insert("F-1".to_string(), FindingLane::Exploited);
+        finding.verdict.lane = FindingLane::Exploited;
         let md = export_attestation_markdown(&AttestationInput {
             workspace_name: "shop",
             scope: &["shop.test".to_string()],
             systems: &systems,
             coverage: &[],
             findings: std::slice::from_ref(&finding),
-            lanes: &lanes,
             generated_at_ms: 1_700_001_000_000,
         });
         assert!(md.contains("| `shop.test` | 12 |"));
@@ -297,14 +294,13 @@ mod tests {
         let mut refuted = finding.clone();
         refuted.finding.status = "candidate".to_string();
         refuted.retests.clear();
-        lanes.insert("F-1".to_string(), FindingLane::Refuted);
+        refuted.verdict.lane = FindingLane::Refuted;
         let md = export_attestation_markdown(&AttestationInput {
             workspace_name: "shop",
             scope: &[],
             systems: &systems,
             coverage: &[],
             findings: &[refuted],
-            lanes: &lanes,
             generated_at_ms: 1_700_001_000_000,
         });
         assert!(md.contains("| Not exploitable |") && !md.contains("| Open |"));
@@ -318,7 +314,6 @@ mod tests {
             systems: &[],
             coverage: &[],
             findings: &[],
-            lanes: &HashMap::new(),
             generated_at_ms: 0,
         });
         assert!(md.contains("No testing activity is recorded"));

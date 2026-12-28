@@ -43,18 +43,21 @@ fn workspace(label: &str) -> PathBuf {
     let db = domain::WorkspaceLayout::from_root(&dir).db_file;
     domain::WorkspaceStore::open(&db)
         .expect("store")
-        .upsert_finding(&domain::FindingRecord {
-            id: "F-1".into(),
-            title: "Lỗ hổng lộ khoá".into(),
-            severity: "high".into(),
-            vuln_class: "CWE-798".into(),
-            status: "verified".into(),
-            asset_id: None,
-            traffic_id: None,
-            summary: format!("The page holds {}", token()),
-            poc_script: None,
-            created_at_ms: 1,
-        })
+        .upsert_finding(
+            &domain::FindingRecord {
+                id: "F-1".into(),
+                title: "Lỗ hổng lộ khoá".into(),
+                severity: "high".into(),
+                vuln_class: "CWE-798".into(),
+                status: "verified".into(),
+                asset_id: None,
+                traffic_id: None,
+                summary: format!("The page holds {}", token()),
+                poc_script: None,
+                created_at_ms: 1,
+            },
+            domain::VerdictSource::Scan,
+        )
         .expect("finding");
     dir
 }

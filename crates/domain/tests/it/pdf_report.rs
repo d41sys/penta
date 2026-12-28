@@ -2,7 +2,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use domain::{
@@ -109,6 +109,7 @@ fn unmasked(text: &str) -> String {
 
 fn finding(title: &str, summary: &str, poc: &str) -> EnrichedFinding {
     EnrichedFinding {
+        verdict: Default::default(),
         screenshots: Vec::new(),
         finding: FindingRecord {
             id: "F-1".into(),
@@ -130,8 +131,8 @@ fn finding(title: &str, summary: &str, poc: &str) -> EnrichedFinding {
 }
 
 fn report(workspace: &str, items: &[EnrichedFinding]) -> String {
-    let report = export_findings_pdf(workspace, items, &HashMap::new(), 0, &unmasked)
-        .expect("the report is written");
+    let report =
+        export_findings_pdf(workspace, items, 0, &unmasked).expect("the report is written");
     report.pdf().to_string()
 }
 
@@ -462,11 +463,11 @@ fn mask(text: &str) -> String {
 #[test]
 fn every_line_is_masked_as_laid_out_and_the_check_refuses_what_is_not() {
     let items = [finding("T hunter2", "S hunter2", "P hunter2")];
-    let masked = export_findings_pdf("lab", &items, &HashMap::new(), 0, &mask).expect("written");
+    let masked = export_findings_pdf("lab", &items, 0, &mask).expect("written");
     assert!(!text(masked.pdf()).contains("hunter2"));
     assert_eq!(masked.checked(&mask), Ok(masked.pdf()));
 
-    let open = export_findings_pdf("lab", &items, &HashMap::new(), 0, &unmasked).expect("written");
+    let open = export_findings_pdf("lab", &items, 0, &unmasked).expect("written");
     assert!(open.checked(&mask).is_err());
 }
 
@@ -474,7 +475,9 @@ fn store_with(summary: &str) -> WorkspaceStore {
     let store = WorkspaceStore::open_in_memory().expect("store");
     let mut record = finding("T", summary, "P").finding;
     record.asset_id = Some("origin:lab.local".into());
-    store.upsert_finding(&record).expect("finding");
+    store
+        .upsert_finding(&record, domain::VerdictSource::Scan)
+        .expect("finding");
     store
 }
 
@@ -518,7 +521,7 @@ fn the_text_of_a_report_has_no_footers_and_a_table_row_on_one_line() {
     let items: Vec<EnrichedFinding> = (0..20)
         .map(|_| finding("T", &"long summary ".repeat(60), "P"))
         .collect();
-    let out = export_findings_pdf("lab", &items, &HashMap::new(), 0, &unmasked).expect("written");
+    let out = export_findings_pdf("lab", &items, 0, &unmasked).expect("written");
     let shown = out.text();
     assert!(!shown.contains("Page 1 of"), "{shown}");
     assert_eq!(shown.matches("Penta findings report").count(), 1);

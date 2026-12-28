@@ -2473,27 +2473,45 @@ async fn execute_agent_tool(
                 ledger::record_proof(store, blobs, &parsed.draft, &outcome, &applied.tried_as)
                     .err();
             let (mut output, finding) = match outcome {
-                Ok(GateOutcome::Verified { finding, report }) => {
-                    bus.publish(Actor::Agent, EventKind::FindingVerified, &finding.title);
+                Ok(GateOutcome::Verified {
+                    finding,
+                    report,
+                    person,
+                }) => {
+                    // A proof of a finding a person judged is not a newly verified one.
+                    if person.is_none() {
+                        bus.publish(Actor::Agent, EventKind::FindingVerified, &finding.title);
+                    }
                     (
                         ToolOutput::plain(format!(
-                            "VERIFIED {}: attack HTTP {}, control HTTP {} did not satisfy the oracle, replay held. curl={}",
+                            "VERIFIED {}: attack HTTP {}, control HTTP {} did not satisfy the oracle, replay held. curl={}{}",
                             report.level.as_str(),
                             report.attack.status,
                             report.control.as_ref().map_or(0, |c| c.status),
-                            report.curl_command
+                            report.curl_command,
+                            after_verdict(person.as_deref())
                         )),
-                        Some(finding),
+                        person.is_none().then_some(finding),
                     )
                 }
-                Ok(GateOutcome::Open { note, .. }) => (
-                    ToolOutput::plain(format!("OPEN {}: {note}", ProofLevel::L2Evidence.as_str())),
+                Ok(GateOutcome::Open { note, person, .. }) => (
+                    ToolOutput::plain(format!(
+                        "OPEN {}: {note}{}",
+                        ProofLevel::L2Evidence.as_str(),
+                        after_verdict(person.as_deref())
+                    )),
                     None,
                 ),
-                Ok(GateOutcome::Dismissed { reason, report, .. }) => (
+                Ok(GateOutcome::Dismissed {
+                    reason,
+                    report,
+                    person,
+                    ..
+                }) => (
                     ToolOutput::plain(
                         std::iter::once(format!("DISMISSED: {}", reason.note()))
                             .chain(report.as_ref().and_then(ProofReport::scripts_note))
+                            .chain(person)
                             .collect::<Vec<_>>()
                             .join(" "),
                     ),
@@ -4518,6 +4536,11 @@ async fn list_remote_mcp_tools_in_session(
     }
 
     Ok(tools)
+}
+
+/// What a tool answer adds about a person's verdict.
+fn after_verdict(said: Option<&str>) -> String {
+    said.map_or_else(String::new, |said| format!(" {said}"))
 }
 
 #[cfg(test)]

@@ -353,18 +353,21 @@ mod tests {
         let store = WorkspaceStore::open_in_memory()?;
         let giant_title = "🔒".repeat(1_500); // 6,000 bytes per finding
         for i in 0..10 {
-            store.upsert_finding(&FindingRecord {
-                id: format!("F-{i}"),
-                title: giant_title.clone(),
-                severity: "high".to_string(),
-                vuln_class: "CWE-79".to_string(),
-                status: "verified".to_string(),
-                asset_id: None,
-                traffic_id: None,
-                summary: "summary".to_string(),
-                poc_script: None,
-                created_at_ms: i,
-            })?;
+            store.upsert_finding(
+                &FindingRecord {
+                    id: format!("F-{i}"),
+                    title: giant_title.clone(),
+                    severity: "high".to_string(),
+                    vuln_class: "CWE-79".to_string(),
+                    status: "verified".to_string(),
+                    asset_id: None,
+                    traffic_id: None,
+                    summary: "summary".to_string(),
+                    poc_script: None,
+                    created_at_ms: i,
+                },
+                domain::VerdictSource::Scan,
+            )?;
         }
         let scope = ScopePolicy::new(vec!["example.com".to_string()], vec![], false);
         let (snapshot, findings_count, _, _) =

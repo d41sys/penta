@@ -95,7 +95,11 @@ fn upsert_finding_dedup_collapses_matching_fingerprints_and_inserts_distinct()
         poc_script: None,
         created_at_ms: 1_000,
     };
-    let (id1, dedup1) = store.upsert_finding_dedup_with_fingerprint(&f1, &fingerprint_of(&f1))?;
+    let (id1, dedup1) = store.upsert_finding_dedup_with_fingerprint(
+        &f1,
+        &fingerprint_of(&f1),
+        domain::VerdictSource::Scan,
+    )?;
     assert_eq!(id1, "F-IDOR-1");
     assert!(!dedup1);
 
@@ -123,7 +127,11 @@ fn upsert_finding_dedup_collapses_matching_fingerprints_and_inserts_distinct()
         poc_script: Some("curl -s http://api.lab.local/api/invoices/999".to_string()),
         created_at_ms: 2_000,
     };
-    let (id2, dedup2) = store.upsert_finding_dedup_with_fingerprint(&f2, &fingerprint_of(&f2))?;
+    let (id2, dedup2) = store.upsert_finding_dedup_with_fingerprint(
+        &f2,
+        &fingerprint_of(&f2),
+        domain::VerdictSource::Scan,
+    )?;
     assert_eq!(id2, "F-IDOR-1");
     assert!(dedup2);
 
@@ -164,7 +172,11 @@ fn upsert_finding_dedup_collapses_matching_fingerprints_and_inserts_distinct()
         poc_script: None,
         created_at_ms: 3_000,
     };
-    let (id3, dedup3) = store.upsert_finding_dedup_with_fingerprint(&f3, &fingerprint_of(&f3))?;
+    let (id3, dedup3) = store.upsert_finding_dedup_with_fingerprint(
+        &f3,
+        &fingerprint_of(&f3),
+        domain::VerdictSource::Scan,
+    )?;
     assert_eq!(id3, "F-SQLI-1");
     assert!(!dedup3);
     assert_eq!(store.list_findings()?.len(), 2);
@@ -183,7 +195,8 @@ fn upsert_finding_dedup_collapses_matching_fingerprints_and_inserts_distinct()
         poc_script: None,
         created_at_ms: 4_000,
     };
-    let (id4, dedup4) = store.upsert_finding_dedup_with_fingerprint(&f4, custom_fp)?;
+    let (id4, dedup4) =
+        store.upsert_finding_dedup_with_fingerprint(&f4, custom_fp, domain::VerdictSource::Scan)?;
     assert_eq!(id4, "F-CUSTOM-1");
     assert!(!dedup4);
 
@@ -193,7 +206,8 @@ fn upsert_finding_dedup_collapses_matching_fingerprints_and_inserts_distinct()
         summary: "Elevated after credentialed CORS check".to_string(),
         ..f4
     };
-    let (id5, dedup5) = store.upsert_finding_dedup_with_fingerprint(&f5, custom_fp)?;
+    let (id5, dedup5) =
+        store.upsert_finding_dedup_with_fingerprint(&f5, custom_fp, domain::VerdictSource::Scan)?;
     assert_eq!(id5, "F-CUSTOM-1");
     assert!(dedup5);
     assert_eq!(store.list_findings()?.len(), 3);
@@ -205,7 +219,7 @@ fn upsert_finding_dedup_collapses_matching_fingerprints_and_inserts_distinct()
 }
 
 #[test]
-fn update_finding_triage_preserving_fingerprint_never_wipes_fingerprint()
+fn a_proof_or_note_write_never_wipes_the_fingerprint_or_the_verdict()
 -> Result<(), Box<dyn std::error::Error>> {
     let store = WorkspaceStore::open_in_memory()?;
 
@@ -221,8 +235,11 @@ fn update_finding_triage_preserving_fingerprint_never_wipes_fingerprint()
         poc_script: None,
         created_at_ms: 1_000,
     };
-    let (fid, deduped) =
-        store.upsert_finding_dedup_with_fingerprint(&finding, &fingerprint_of(&finding))?;
+    let (fid, deduped) = store.upsert_finding_dedup_with_fingerprint(
+        &finding,
+        &fingerprint_of(&finding),
+        domain::VerdictSource::Scan,
+    )?;
     assert_eq!(fid, "F-TRIAGE-1");
     assert!(!deduped);
 
@@ -234,63 +251,34 @@ fn update_finding_triage_preserving_fingerprint_never_wipes_fingerprint()
         .fingerprint;
     assert!(!original_fp.is_empty());
 
-    // Update all triage fields; fingerprint must remain untouched.
-    let updated = store.update_finding_triage_preserving_fingerprint(
+    store.set_finding_proof(
         "F-TRIAGE-1",
-        "confirmed",
         Some("L3"),
         Some("Verified DOM execution in headless browser"),
     )?;
-    assert!(updated);
+    // What is not given stays.
+    store.set_finding_proof("F-TRIAGE-1", None, None)?;
 
-    let after_first = store
+    let after = store
         .list_finding_triages()?
         .into_iter()
         .find(|t| t.finding_id == "F-TRIAGE-1")
-        .ok_or("triage row missing after first update")?;
-    assert_eq!(after_first.fingerprint, original_fp);
-    assert_eq!(after_first.triage_status, "confirmed");
-    assert_eq!(after_first.poe_level, "L3");
+        .ok_or("triage row missing after the update")?;
+    assert_eq!(after.fingerprint, original_fp);
+    assert_eq!(after.triage_status, "pending");
+    assert_eq!(after.poe_level, "L3");
     assert_eq!(
-        after_first.verification_note,
-        "Verified DOM execution in headless browser"
-    );
-
-    // Partial update (None for poe_level and notes) preserves existing poe_level, notes, and fingerprint.
-    let updated_partial =
-        store.update_finding_triage_preserving_fingerprint("F-TRIAGE-1", "triaged", None, None)?;
-    assert!(updated_partial);
-
-    let after_partial = store
-        .list_finding_triages()?
-        .into_iter()
-        .find(|t| t.finding_id == "F-TRIAGE-1")
-        .ok_or("triage row missing after partial update")?;
-    assert_eq!(after_partial.fingerprint, original_fp);
-    assert_eq!(after_partial.triage_status, "triaged");
-    assert_eq!(after_partial.poe_level, "L3");
-    assert_eq!(
-        after_partial.verification_note,
+        after.verification_note,
         "Verified DOM execution in headless browser"
     );
     assert_eq!(
         store.find_finding_by_fingerprint(&original_fp)?,
         Some("F-TRIAGE-1".to_string())
     );
-
-    // Nonexistent finding returns Ok(false) without creating an orphan triage row.
-    let missing = store.update_finding_triage_preserving_fingerprint(
-        "F-DOES-NOT-EXIST",
-        "confirmed",
-        Some("L2"),
-        Some("n/a"),
-    )?;
-    assert!(!missing);
-
-    // Empty triage state fails closed with InvalidInput.
-    let empty_state =
-        store.update_finding_triage_preserving_fingerprint("F-TRIAGE-1", "   ", None, None);
-    assert!(matches!(empty_state, Err(StoreError::InvalidInput(_))));
+    assert!(matches!(
+        store.set_finding_proof("F-DOES-NOT-EXIST", Some("L2"), None),
+        Err(StoreError::FindingNotFound(_))
+    ));
     Ok(())
 }
 

@@ -13,7 +13,8 @@ use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use domain::{
-    AssetKind, AssetNode, CoverageEntryRecord, FindingRecord, FindingTriageRecord, WorkspaceStore,
+    AssetKind, AssetNode, CoverageEntryRecord, FindingRecord, FindingTriageRecord, MachineResult,
+    VerdictSource, WorkspaceStore,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -193,6 +194,27 @@ static LIMIT_REASON: LazyLock<String> =
 
 /// Why a row is not the whole story when the import stopped at the limit: it is `partial`, or the
 /// thing was `not read`.
+/// Note that an import came to the known finding `id` again.
+fn seen_again(store: &WorkspaceStore, id: &str, format: &str, ts: i64) -> Result<(), String> {
+    let note = format!("Seen again in a {format} import.");
+    store
+        .note_machine_result(id, MachineResult::Found, VerdictSource::Import, &note, ts)
+        .map(drop)
+        .map_err(|e| e.to_string())
+}
+
+/// Whether the workspace has a finding with `fp`, noting on it that it was seen again.
+fn seen_before(store: &WorkspaceStore, fp: &str, format: &str, ts: i64) -> Result<bool, String> {
+    let Some(known) = store
+        .find_finding_by_fingerprint(fp)
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(false);
+    };
+    seen_again(store, &known, format, ts)?;
+    Ok(true)
+}
+
 fn limit_reason(state: &str) -> String {
     format!("{state}: {}", *LIMIT_REASON)
 }
@@ -570,7 +592,8 @@ fn ingest_nuclei_jsonl(
             .map_err(|e| e.to_string())?
         {
             Some(known) if store.dismissed_by_gate(&known).map_err(|e| e.to_string())? => true,
-            Some(_) => {
+            Some(known) => {
+                seen_again(store, &known, "nuclei", ts)?;
                 findings_deduplicated += 1;
                 continue;
             }
@@ -592,21 +615,24 @@ fn ingest_nuclei_jsonl(
         };
         if reopens {
             store
-                .upsert_finding_dedup_with_fingerprint(&rec, &fp)
+                .upsert_finding_dedup_with_fingerprint(&rec, &fp, VerdictSource::Import)
                 .map_err(|e| e.to_string())?;
             findings_reopened += 1;
             continue;
         }
-        if store.upsert_finding(&rec).is_ok() {
-            let _ = store.upsert_finding_triage(&FindingTriageRecord {
-                finding_id: fid,
-                fingerprint: fp,
-                poe_level: "L1".to_string(),
-                triage_status: "pending".to_string(),
-                verification_note: "Ingested from nuclei JSONL; awaiting PoC replay verification."
-                    .to_string(),
-                updated_at_ms: ts,
-            });
+        if store.upsert_finding(&rec, VerdictSource::Import).is_ok() {
+            let _ = store.upsert_finding_triage(
+                &FindingTriageRecord {
+                    finding_id: fid,
+                    fingerprint: fp,
+                    poe_level: "L1".to_string(),
+                    triage_status: "pending".to_string(),
+                    verification_note:
+                        "Ingested from nuclei JSONL; awaiting PoC replay verification.".to_string(),
+                    updated_at_ms: ts,
+                },
+                VerdictSource::Import,
+            );
             findings_added += 1;
         }
     }
@@ -896,12 +922,7 @@ fn ingest_capa_json(
                 &asset_id,
                 &format!("/capa/{namespace}/r-{}", short_digest(rule_name)),
             );
-            if store
-                .find_finding_by_fingerprint(&fp)
-                .ok()
-                .flatten()
-                .is_some()
-            {
+            if seen_before(store, &fp, "capa", ts)? {
                 findings_deduplicated += 1;
                 continue;
             }
@@ -945,16 +966,21 @@ fn ingest_capa_json(
                 poc_script: None,
                 created_at_ms: ts,
             };
-            if store.upsert_finding(&rec).is_ok() {
-                let _ = store.upsert_finding_triage(&FindingTriageRecord {
-                    finding_id: fid,
-                    fingerprint: fp,
-                    poe_level: "L1".to_string(),
-                    triage_status: "pending".to_string(),
-                    verification_note: "Ingested deterministically from Mandiant Capa JSON report."
-                        .to_string(),
-                    updated_at_ms: ts,
-                });
+            if store.upsert_finding(&rec, VerdictSource::Import).is_ok() {
+                let _ =
+                    store.upsert_finding_triage(
+                        &FindingTriageRecord {
+                            finding_id: fid,
+                            fingerprint: fp,
+                            poe_level: "L1".to_string(),
+                            triage_status: "pending".to_string(),
+                            verification_note:
+                                "Ingested deterministically from Mandiant Capa JSON report."
+                                    .to_string(),
+                            updated_at_ms: ts,
+                        },
+                        VerdictSource::Import,
+                    );
                 findings_added += 1;
             }
         }
@@ -1072,12 +1098,7 @@ fn ingest_floss_json(
                     &sample_asset_id,
                     &format!("/floss/{bucket_label}/pi-{digest}"),
                 );
-                if store
-                    .find_finding_by_fingerprint(&fp)
-                    .ok()
-                    .flatten()
-                    .is_some()
-                {
+                if seen_before(store, &fp, "FLOSS", ts)? {
                     findings_deduplicated += 1;
                 } else {
                     let fid = format!("floss-pi-{}", fp.get(..16).unwrap_or(&fp));
@@ -1097,8 +1118,9 @@ fn ingest_floss_json(
                         poc_script: None,
                         created_at_ms: ts,
                     };
-                    if store.upsert_finding(&rec).is_ok() {
-                        let _ = store.upsert_finding_triage(&FindingTriageRecord {
+                    if store.upsert_finding(&rec, VerdictSource::Import).is_ok() {
+                        let _ = store.upsert_finding_triage(
+                            &FindingTriageRecord {
                             finding_id: fid,
                             fingerprint: fp,
                             poe_level: "L1".to_string(),
@@ -1107,7 +1129,9 @@ fn ingest_floss_json(
                                 "Flagged deterministically as untrusted prompt-injection payload in binary string."
                                     .to_string(),
                             updated_at_ms: ts,
-                        });
+                            },
+                            VerdictSource::Import,
+                        );
                         findings_added += 1;
                     }
                 }
@@ -1145,12 +1169,7 @@ fn ingest_floss_json(
                     &sample_asset_id,
                     &format!("/floss/{bucket_label}/url-{digest}"),
                 );
-                if store
-                    .find_finding_by_fingerprint(&fp)
-                    .ok()
-                    .flatten()
-                    .is_some()
-                {
+                if seen_before(store, &fp, "FLOSS", ts)? {
                     findings_deduplicated += 1;
                 } else {
                     let fid = format!("floss-url-{}", fp.get(..16).unwrap_or(&fp));
@@ -1172,16 +1191,19 @@ fn ingest_floss_json(
                         poc_script: None,
                         created_at_ms: ts,
                     };
-                    if store.upsert_finding(&rec).is_ok() {
-                        let _ = store.upsert_finding_triage(&FindingTriageRecord {
-                            finding_id: fid,
-                            fingerprint: fp,
-                            poe_level: "L1".to_string(),
-                            triage_status: "pending".to_string(),
-                            verification_note: "Extracted deterministically from FLOSS JSON."
-                                .to_string(),
-                            updated_at_ms: ts,
-                        });
+                    if store.upsert_finding(&rec, VerdictSource::Import).is_ok() {
+                        let _ = store.upsert_finding_triage(
+                            &FindingTriageRecord {
+                                finding_id: fid,
+                                fingerprint: fp,
+                                poe_level: "L1".to_string(),
+                                triage_status: "pending".to_string(),
+                                verification_note: "Extracted deterministically from FLOSS JSON."
+                                    .to_string(),
+                                updated_at_ms: ts,
+                            },
+                            VerdictSource::Import,
+                        );
                         findings_added += 1;
                     }
                 }
@@ -1218,12 +1240,7 @@ fn ingest_floss_json(
                     &sample_asset_id,
                     &format!("/floss/{bucket_label}/ip-{digest}"),
                 );
-                if store
-                    .find_finding_by_fingerprint(&fp)
-                    .ok()
-                    .flatten()
-                    .is_some()
-                {
+                if seen_before(store, &fp, "FLOSS", ts)? {
                     findings_deduplicated += 1;
                 } else {
                     let fid = format!("floss-ip-{}", fp.get(..16).unwrap_or(&fp));
@@ -1241,16 +1258,19 @@ fn ingest_floss_json(
                         poc_script: None,
                         created_at_ms: ts,
                     };
-                    if store.upsert_finding(&rec).is_ok() {
-                        let _ = store.upsert_finding_triage(&FindingTriageRecord {
-                            finding_id: fid,
-                            fingerprint: fp,
-                            poe_level: "L1".to_string(),
-                            triage_status: "pending".to_string(),
-                            verification_note: "Extracted deterministically from FLOSS JSON."
-                                .to_string(),
-                            updated_at_ms: ts,
-                        });
+                    if store.upsert_finding(&rec, VerdictSource::Import).is_ok() {
+                        let _ = store.upsert_finding_triage(
+                            &FindingTriageRecord {
+                                finding_id: fid,
+                                fingerprint: fp,
+                                poe_level: "L1".to_string(),
+                                triage_status: "pending".to_string(),
+                                verification_note: "Extracted deterministically from FLOSS JSON."
+                                    .to_string(),
+                                updated_at_ms: ts,
+                            },
+                            VerdictSource::Import,
+                        );
                         findings_added += 1;
                     }
                 }
@@ -1263,12 +1283,7 @@ fn ingest_floss_json(
                     &sample_asset_id,
                     &format!("/floss/{bucket_label}/path-{digest}"),
                 );
-                if store
-                    .find_finding_by_fingerprint(&fp)
-                    .ok()
-                    .flatten()
-                    .is_some()
-                {
+                if seen_before(store, &fp, "FLOSS", ts)? {
                     findings_deduplicated += 1;
                 } else {
                     let safe_path = sanitize_untrusted_text(&ioc_path);
@@ -1287,16 +1302,19 @@ fn ingest_floss_json(
                         poc_script: None,
                         created_at_ms: ts,
                     };
-                    if store.upsert_finding(&rec).is_ok() {
-                        let _ = store.upsert_finding_triage(&FindingTriageRecord {
-                            finding_id: fid,
-                            fingerprint: fp,
-                            poe_level: "L1".to_string(),
-                            triage_status: "pending".to_string(),
-                            verification_note: "Extracted deterministically from FLOSS JSON."
-                                .to_string(),
-                            updated_at_ms: ts,
-                        });
+                    if store.upsert_finding(&rec, VerdictSource::Import).is_ok() {
+                        let _ = store.upsert_finding_triage(
+                            &FindingTriageRecord {
+                                finding_id: fid,
+                                fingerprint: fp,
+                                poe_level: "L1".to_string(),
+                                triage_status: "pending".to_string(),
+                                verification_note: "Extracted deterministically from FLOSS JSON."
+                                    .to_string(),
+                                updated_at_ms: ts,
+                            },
+                            VerdictSource::Import,
+                        );
                         findings_added += 1;
                     }
                 }
@@ -1449,12 +1467,7 @@ fn ingest_trivy_json(
                         target,
                         &format!("/trivy/vuln/{pkg_name}/v-{installed}"),
                     );
-                    if store
-                        .find_finding_by_fingerprint(&fp)
-                        .ok()
-                        .flatten()
-                        .is_some()
-                    {
+                    if seen_before(store, &fp, "Trivy", ts)? {
                         findings_deduplicated += 1;
                         continue;
                     }
@@ -1481,16 +1494,19 @@ fn ingest_trivy_json(
                         poc_script: None,
                         created_at_ms: ts,
                     };
-                    if store.upsert_finding(&rec).is_ok() {
-                        let _ = store.upsert_finding_triage(&FindingTriageRecord {
-                            finding_id: fid,
-                            fingerprint: fp,
-                            poe_level: "L1".to_string(),
-                            triage_status: "pending".to_string(),
-                            verification_note: "Ingested deterministically from Trivy JSON."
-                                .to_string(),
-                            updated_at_ms: ts,
-                        });
+                    if store.upsert_finding(&rec, VerdictSource::Import).is_ok() {
+                        let _ = store.upsert_finding_triage(
+                            &FindingTriageRecord {
+                                finding_id: fid,
+                                fingerprint: fp,
+                                poe_level: "L1".to_string(),
+                                triage_status: "pending".to_string(),
+                                verification_note: "Ingested deterministically from Trivy JSON."
+                                    .to_string(),
+                                updated_at_ms: ts,
+                            },
+                            VerdictSource::Import,
+                        );
                         findings_added += 1;
                     }
                 }
@@ -1523,12 +1539,7 @@ fn ingest_trivy_json(
                         target,
                         &format!("/trivy/misconfig/{avd_id}"),
                     );
-                    if store
-                        .find_finding_by_fingerprint(&fp)
-                        .ok()
-                        .flatten()
-                        .is_some()
-                    {
+                    if seen_before(store, &fp, "Trivy", ts)? {
                         findings_deduplicated += 1;
                         continue;
                     }
@@ -1560,16 +1571,19 @@ fn ingest_trivy_json(
                         poc_script: None,
                         created_at_ms: ts,
                     };
-                    if store.upsert_finding(&rec).is_ok() {
-                        let _ = store.upsert_finding_triage(&FindingTriageRecord {
-                            finding_id: fid,
-                            fingerprint: fp,
-                            poe_level: "L1".to_string(),
-                            triage_status: "pending".to_string(),
-                            verification_note: "Ingested deterministically from Trivy JSON."
-                                .to_string(),
-                            updated_at_ms: ts,
-                        });
+                    if store.upsert_finding(&rec, VerdictSource::Import).is_ok() {
+                        let _ = store.upsert_finding_triage(
+                            &FindingTriageRecord {
+                                finding_id: fid,
+                                fingerprint: fp,
+                                poe_level: "L1".to_string(),
+                                triage_status: "pending".to_string(),
+                                verification_note: "Ingested deterministically from Trivy JSON."
+                                    .to_string(),
+                                updated_at_ms: ts,
+                            },
+                            VerdictSource::Import,
+                        );
                         findings_added += 1;
                     }
                 }
@@ -1912,12 +1926,7 @@ fn ingest_sarif_json(
                 };
                 let fp =
                     compute_finding_fingerprint(rule_id, &format!("{tool_name}:{uri}"), &loc_path);
-                if store
-                    .find_finding_by_fingerprint(&fp)
-                    .ok()
-                    .flatten()
-                    .is_some()
-                {
+                if seen_before(store, &fp, "SARIF", ts)? {
                     findings_deduplicated += 1;
                     continue;
                 }
@@ -1942,17 +1951,20 @@ fn ingest_sarif_json(
                     poc_script: None,
                     created_at_ms: ts,
                 };
-                if store.upsert_finding(&rec).is_ok() {
-                    let _ = store.upsert_finding_triage(&FindingTriageRecord {
-                        finding_id: fid,
-                        fingerprint: fp,
-                        poe_level: "L1".to_string(),
-                        triage_status: "pending".to_string(),
-                        verification_note: format!(
-                            "Ingested deterministically from SARIF 2.1.0 ({tool_name})."
-                        ),
-                        updated_at_ms: ts,
-                    });
+                if store.upsert_finding(&rec, VerdictSource::Import).is_ok() {
+                    let _ = store.upsert_finding_triage(
+                        &FindingTriageRecord {
+                            finding_id: fid,
+                            fingerprint: fp,
+                            poe_level: "L1".to_string(),
+                            triage_status: "pending".to_string(),
+                            verification_note: format!(
+                                "Ingested deterministically from SARIF 2.1.0 ({tool_name})."
+                            ),
+                            updated_at_ms: ts,
+                        },
+                        VerdictSource::Import,
+                    );
                     findings_added += 1;
                 }
             }
@@ -2501,26 +2513,32 @@ mod tests {
             "shop.lab.local",
             "https://shop.lab.local:443/api/orders/101?sort=asc&q=1",
         );
-        store.upsert_finding(&FindingRecord {
-            id: "penta-sqli-1".to_string(),
-            title: "SQL Injection on /api/orders/{id}".to_string(),
-            severity: "critical".to_string(),
-            vuln_class: "CWE-89".to_string(),
-            status: "verified".to_string(),
-            asset_id: Some("origin:shop.lab.local".to_string()),
-            traffic_id: None,
-            summary: "Verified SQLi".to_string(),
-            poc_script: None,
-            created_at_ms: 1000,
-        })?;
-        store.upsert_finding_triage(&FindingTriageRecord {
-            finding_id: "penta-sqli-1".to_string(),
-            fingerprint: penta_fp,
-            poe_level: "L3".to_string(),
-            triage_status: "confirmed".to_string(),
-            verification_note: "Verified by PoC replay".to_string(),
-            updated_at_ms: 1000,
-        })?;
+        store.upsert_finding(
+            &FindingRecord {
+                id: "penta-sqli-1".to_string(),
+                title: "SQL Injection on /api/orders/{id}".to_string(),
+                severity: "critical".to_string(),
+                vuln_class: "CWE-89".to_string(),
+                status: "verified".to_string(),
+                asset_id: Some("origin:shop.lab.local".to_string()),
+                traffic_id: None,
+                summary: "Verified SQLi".to_string(),
+                poc_script: None,
+                created_at_ms: 1000,
+            },
+            domain::VerdictSource::Scan,
+        )?;
+        store.upsert_finding_triage(
+            &FindingTriageRecord {
+                finding_id: "penta-sqli-1".to_string(),
+                fingerprint: penta_fp,
+                poe_level: "L3".to_string(),
+                triage_status: "confirmed".to_string(),
+                verification_note: "Verified by PoC replay".to_string(),
+                updated_at_ms: 1000,
+            },
+            domain::VerdictSource::Scan,
+        )?;
 
         // Nuclei emits a different template-id, scheme, default port, numeric ID, query order, and fragment
         let nuclei = r#"{"template-id":"error-based-sqli","info":{"name":"Generic Error-Based SQLi","severity":"high"},"host":"http://shop.lab.local:80","matched-at":"http://shop.lab.local:80/api//orders/999/?q=test&sort=desc#row1"}"#;
@@ -2533,33 +2551,35 @@ mod tests {
 
     /// Stores the finding `id` as the proof gate leaves one whose proof did not hold.
     fn gate_dismissed(store: &WorkspaceStore, id: &str, url: &str) -> Result<(), StoreError> {
-        store.record_proven_finding(&ProvenFinding {
-            finding: &FindingRecord {
-                id: id.to_string(),
-                title: "First try".to_string(),
-                severity: "critical".to_string(),
-                vuln_class: "CWE-79".to_string(),
-                status: "dismissed".to_string(),
-                asset_id: None,
-                traffic_id: None,
-                summary: "a proof that did not hold".to_string(),
-                poc_script: None,
-                created_at_ms: 1,
-            },
-            cvss4_vector: "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N",
-            lane: FindingLane::Refuted,
-            triage: &FindingTriageRecord {
-                finding_id: id.to_string(),
-                fingerprint: compute_finding_fingerprint("CWE-79", "shop.lab.local", url),
-                poe_level: "L1".to_string(),
-                triage_status: "pending".to_string(),
-                verification_note: "Dismissed: the control matched too".to_string(),
-                updated_at_ms: 1,
-            },
-            evidence: &[],
-            replay: None,
-            retest_check: None,
-        })
+        store
+            .record_proven_finding(&ProvenFinding {
+                finding: &FindingRecord {
+                    id: id.to_string(),
+                    title: "First try".to_string(),
+                    severity: "critical".to_string(),
+                    vuln_class: "CWE-79".to_string(),
+                    status: "dismissed".to_string(),
+                    asset_id: None,
+                    traffic_id: None,
+                    summary: "a proof that did not hold".to_string(),
+                    poc_script: None,
+                    created_at_ms: 1,
+                },
+                cvss4_vector: "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N",
+                lane: FindingLane::Refuted,
+                triage: &FindingTriageRecord {
+                    finding_id: id.to_string(),
+                    fingerprint: compute_finding_fingerprint("CWE-79", "shop.lab.local", url),
+                    poe_level: "L1".to_string(),
+                    triage_status: "pending".to_string(),
+                    verification_note: "Dismissed: the control matched too".to_string(),
+                    updated_at_ms: 1,
+                },
+                evidence: &[],
+                replay: None,
+                retest_check: None,
+            })
+            .map(drop)
     }
 
     #[test]
@@ -2578,19 +2598,22 @@ mod tests {
         let mut open = store.get_finding("F-open-dismissed-1")?.ok_or("finding")?;
         open.id = "F-open".to_string();
         open.status = "candidate".to_string();
-        store.upsert_finding(&open)?;
-        store.upsert_finding_triage(&FindingTriageRecord {
-            finding_id: "F-open".to_string(),
-            fingerprint: compute_finding_fingerprint(
-                "CWE-79",
-                "shop.lab.local",
-                "https://shop.lab.local/cart?q=1",
-            ),
-            poe_level: "L1".to_string(),
-            triage_status: "pending".to_string(),
-            verification_note: String::new(),
-            updated_at_ms: 2,
-        })?;
+        store.upsert_finding(&open, domain::VerdictSource::Scan)?;
+        store.upsert_finding_triage(
+            &FindingTriageRecord {
+                finding_id: "F-open".to_string(),
+                fingerprint: compute_finding_fingerprint(
+                    "CWE-79",
+                    "shop.lab.local",
+                    "https://shop.lab.local/cart?q=1",
+                ),
+                poe_level: "L1".to_string(),
+                triage_status: "pending".to_string(),
+                verification_note: String::new(),
+                updated_at_ms: 2,
+            },
+            domain::VerdictSource::Scan,
+        )?;
         let others = |store: &WorkspaceStore| -> Result<Vec<FindingRecord>, StoreError> {
             let mut all = store.list_findings()?;
             all.retain(|f| f.id != "F-gate");

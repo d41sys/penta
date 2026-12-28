@@ -419,18 +419,21 @@ fn a_purge_takes_the_ledger_of_only_the_servers_that_lose_their_last_exchange() 
 #[test]
 fn a_verdict_on_the_finding_ends_the_issue_it_came_from_and_a_reopening_restores_it() -> Outcome {
     let store = WorkspaceStore::open_in_memory()?;
-    store.upsert_finding(&FindingRecord {
-        id: "f-1".into(),
-        title: "XSS".into(),
-        severity: "high".into(),
-        vuln_class: "CWE-79".into(),
-        status: "candidate".into(),
-        asset_id: None,
-        traffic_id: None,
-        summary: String::new(),
-        poc_script: None,
-        created_at_ms: 1,
-    })?;
+    store.upsert_finding(
+        &FindingRecord {
+            id: "f-1".into(),
+            title: "XSS".into(),
+            severity: "high".into(),
+            vuln_class: "CWE-79".into(),
+            status: "candidate".into(),
+            asset_id: None,
+            traffic_id: None,
+            summary: String::new(),
+            poc_script: None,
+            created_at_ms: 1,
+        },
+        crate::VerdictSource::Scan,
+    )?;
     let key = endpoint("GET", "https://a.test/x")?;
     let mut found = tried("", Verdict::Issue, 1, None);
     found.finding = Some("f-1".into());
@@ -457,7 +460,8 @@ fn a_verdict_on_the_finding_ends_the_issue_it_came_from_and_a_reopening_restores
     assert_eq!(stands(&store)?, ("no_issue".into(), TryActor::Person));
     store.record_finding_retest("f-1", 7, "still_vulnerable", Some(200), "back", None)?;
     assert_eq!(stands(&store)?.0, "issue");
-    // What a retest run shows, it says itself.
+    // What a retest run shows, it says itself, once the finding is the machine's again.
+    store.set_findings_triage_state(&ids, "pending")?;
     let run = FindingRetestInput {
         finding_id: "f-1",
         timestamp_ms: 8,
@@ -493,7 +497,7 @@ fn a_verdict_on_the_finding_ends_the_issue_it_came_from_and_a_reopening_restores
         retest_check: None,
     })?;
     triage.updated_at_ms = 11;
-    store.upsert_finding_triage(&triage)?;
+    store.upsert_finding_triage(&triage, crate::VerdictSource::Scan)?;
     assert_eq!(stands(&store)?.0, "issue");
     // The person who then calls it a false positive has judged it.
     store.set_findings_triage_state(&ids, "false_positive")?;
@@ -503,7 +507,7 @@ fn a_verdict_on_the_finding_ends_the_issue_it_came_from_and_a_reopening_restores
 
 /// A finding with an issue recorded on `https://a.test/x`, as the scanner leaves them.
 fn found_on_x(store: &WorkspaceStore, id: &str, at_ms: i64) -> Outcome {
-    store.upsert_finding(&finding(id, "candidate"))?;
+    store.upsert_finding(&finding(id, "candidate"), crate::VerdictSource::Scan)?;
     let mut found = tried("", Verdict::Issue, at_ms, None);
     found.finding = Some(id.into());
     store.record_tries(&endpoint("GET", "https://a.test/x")?, None, &[found])?;
@@ -547,7 +551,7 @@ fn a_write_that_changes_nothing_about_a_fixed_finding_leaves_what_was_found_sinc
     // A rescan finds it again; the finding stays fixed.
     found_on_x_again(&store)?;
     store.record_finding_retest("f-1", 2, "inconclusive", None, "?", None)?;
-    store.update_finding_triage_preserving_fingerprint("f-1", "fixed", None, Some("note"))?;
+    store.set_finding_proof("f-1", None, Some("note"))?;
     assert_eq!(standing(&store)?, "issue - scanner");
     Ok(())
 }
@@ -563,7 +567,7 @@ fn found_on_x_again(store: &WorkspaceStore) -> Outcome {
 fn a_status_a_person_writes_on_a_finding_settles_its_tries() -> Outcome {
     let store = WorkspaceStore::open_in_memory()?;
     found_on_x(&store, "f-1", 1)?;
-    store.upsert_finding_by_hand(&finding("f-1", "false_positive"))?;
+    store.set_findings_triage_state(&["f-1".to_string()], "false_positive")?;
     assert_eq!(standing(&store)?, "no_issue - person");
     Ok(())
 }
@@ -584,7 +588,7 @@ fn a_deleted_findings_issue_stands_as_unclear_over_older_clean_tries() -> Outcom
 fn a_lead_a_person_verifies_is_an_issue_by_that_person() -> Outcome {
     for verify in [true, false] {
         let store = WorkspaceStore::open_in_memory()?;
-        store.upsert_finding(&finding("f-1", "candidate"))?;
+        store.upsert_finding(&finding("f-1", "candidate"), crate::VerdictSource::Scan)?;
         let mut lead = tried("", Verdict::Unclear(TryReason::LeadOnly), 1, None);
         lead.finding = Some("f-1".into());
         store.record_tries(&endpoint("GET", "https://a.test/x")?, None, &[lead])?;
@@ -631,7 +635,16 @@ fn a_link_confirmed_again_takes_the_place_of_the_one_made_since() -> Outcome {
 fn a_proof_of_a_fixed_finding_brings_its_issue_back() -> Outcome {
     let store = WorkspaceStore::open_in_memory()?;
     found_on_x(&store, "f-1", 1)?;
-    store.set_findings_triage_state(&["f-1".to_string()], "fixed")?;
+    let run = FindingRetestInput {
+        finding_id: "f-1",
+        timestamp_ms: 2,
+        verdict: "fixed",
+        status_code: Some(403),
+        summary: "denied",
+        evidence_blob_hash: None,
+        given_by: VerdictBy::Run,
+    };
+    store.record_finding_retest_with_events(&run, None)?;
     store.record_proven_finding(&ProvenFinding {
         finding: &finding("f-1", "verified"),
         cvss4_vector: "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:N/VI:N/VA:N/SC:N/SI:N/SA:N",
@@ -670,7 +683,7 @@ fn what_is_tested_follows_what_stands() -> Outcome {
     let store = WorkspaceStore::open_in_memory()?;
     let id = exchange(&store, "GET", "a.test:443", "/x", 1)?;
     let key = endpoint("GET", "https://a.test/x")?;
-    store.upsert_finding(&finding("f-1", "candidate"))?;
+    store.upsert_finding(&finding("f-1", "candidate"), crate::VerdictSource::Scan)?;
     let mut lead = tried("", Verdict::Unclear(TryReason::LeadOnly), 1, Some(id));
     lead.finding = Some("f-1".into());
     store.record_tries(

@@ -9,6 +9,8 @@ mod common;
 #[path = "common/fill.rs"]
 mod fill;
 mod net;
+#[path = "common/verdicts.rs"]
+mod verdicts;
 
 use std::path::Path;
 
@@ -255,6 +257,7 @@ fn every_script_in_the_folder_is_run_by_a_test() {
 const TESTED_WITH_SETUP: &[&str] = &[
     "profile",
     "findings_screenshot_edits",
+    "findings_verdicts",
     "findings_evidence",
     "blocked_playbook",
     "mcp_tools",
@@ -541,18 +544,21 @@ fn findings_evidence() {
         ("F-bound", "Stored XSS in reviews", Some(1), T0 + 1),
     ] {
         store
-            .upsert_finding(&FindingRecord {
-                id: id.into(),
-                title: title.into(),
-                severity: "high".into(),
-                vuln_class: "CWE-79".into(),
-                status: "candidate".into(),
-                asset_id: None,
-                traffic_id,
-                summary: "Seeded for the evidence script.".into(),
-                poc_script: None,
-                created_at_ms: at,
-            })
+            .upsert_finding(
+                &FindingRecord {
+                    id: id.into(),
+                    title: title.into(),
+                    severity: "high".into(),
+                    vuln_class: "CWE-79".into(),
+                    status: "candidate".into(),
+                    asset_id: None,
+                    traffic_id,
+                    summary: "Seeded for the evidence script.".into(),
+                    poc_script: None,
+                    created_at_ms: at,
+                },
+                domain::VerdictSource::Scan,
+            )
             .unwrap();
     }
     drop(store);
@@ -574,18 +580,21 @@ fn findings() {
         ("F-idor", "IDOR on invoices", "medium", T0 + 1),
     ] {
         store
-            .upsert_finding(&FindingRecord {
-                id: id.into(),
-                title: title.into(),
-                severity: severity.into(),
-                vuln_class: "CWE-79".into(),
-                status: "candidate".into(),
-                asset_id: None,
-                traffic_id: Some(1),
-                summary: "Seeded for the queue script.".into(),
-                poc_script: None,
-                created_at_ms: at,
-            })
+            .upsert_finding(
+                &FindingRecord {
+                    id: id.into(),
+                    title: title.into(),
+                    severity: severity.into(),
+                    vuln_class: "CWE-79".into(),
+                    status: "candidate".into(),
+                    asset_id: None,
+                    traffic_id: Some(1),
+                    summary: "Seeded for the queue script.".into(),
+                    poc_script: None,
+                    created_at_ms: at,
+                },
+                domain::VerdictSource::Scan,
+            )
             .unwrap();
         store
             .bind_finding_evidence(&FindingEvidenceRecord {
@@ -643,6 +652,23 @@ fn findings() {
     );
 }
 
+/// The two answers to a newer result, pressed: afterwards no finding has one open, the kept
+/// verdict stands and the other finding is open again.
+#[test]
+fn findings_verdicts() {
+    let folder = seed("findings_verdicts");
+    verdicts::seed_verdicts(&folder);
+    run_over(&folder, "findings_verdicts");
+
+    let layout = domain::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
+    let store = WorkspaceStore::open(&layout.db_file).unwrap();
+    let standings = store.verdict_standings().unwrap();
+    assert!(standings.values().all(|s| s.disagrees.is_none()));
+    let last = |id: &str| store.finding_verdicts(id).unwrap().pop().unwrap();
+    assert_eq!(last("F-conf").triage_status, "confirmed");
+    assert_eq!(last("F-fixed").triage_status, "pending");
+}
+
 /// The screenshot editor: afterwards the store holds the attachment with the masks and words
 /// the script left, and the report it saved holds the picture masked.
 #[test]
@@ -652,18 +678,21 @@ fn findings_screenshots() {
     let layout = domain::WorkspaceLayout::from_root(&data);
     let store = WorkspaceStore::open(&layout.db_file).unwrap();
     store
-        .upsert_finding(&domain::FindingRecord {
-            id: "F-shot".into(),
-            title: "Sign-in form shows the password".into(),
-            severity: "high".into(),
-            vuln_class: "CWE-549".into(),
-            status: "verified".into(),
-            asset_id: None,
-            traffic_id: None,
-            summary: "Seeded for the screenshot script.".into(),
-            poc_script: None,
-            created_at_ms: T0,
-        })
+        .upsert_finding(
+            &domain::FindingRecord {
+                id: "F-shot".into(),
+                title: "Sign-in form shows the password".into(),
+                severity: "high".into(),
+                vuln_class: "CWE-549".into(),
+                status: "verified".into(),
+                asset_id: None,
+                traffic_id: None,
+                summary: "Seeded for the screenshot script.".into(),
+                poc_script: None,
+                created_at_ms: T0,
+            },
+            domain::VerdictSource::Scan,
+        )
         .unwrap();
     drop(store);
     run_over(&folder, "findings_screenshots");
@@ -731,18 +760,21 @@ fn findings_screenshot_edits() {
     let layout = domain::WorkspaceLayout::from_root(&data);
     let store = WorkspaceStore::open(&layout.db_file).unwrap();
     store
-        .upsert_finding(&domain::FindingRecord {
-            id: "F-tall".into(),
-            title: "A long page shows a key".into(),
-            severity: "high".into(),
-            vuln_class: "CWE-549".into(),
-            status: "verified".into(),
-            asset_id: None,
-            traffic_id: None,
-            summary: "Seeded for the screenshot script.".into(),
-            poc_script: None,
-            created_at_ms: T0,
-        })
+        .upsert_finding(
+            &domain::FindingRecord {
+                id: "F-tall".into(),
+                title: "A long page shows a key".into(),
+                severity: "high".into(),
+                vuln_class: "CWE-549".into(),
+                status: "verified".into(),
+                asset_id: None,
+                traffic_id: None,
+                summary: "Seeded for the screenshot script.".into(),
+                poc_script: None,
+                created_at_ms: T0,
+            },
+            domain::VerdictSource::Scan,
+        )
         .unwrap();
     let mut tall = Vec::new();
     let mut encoder = png::Encoder::new(&mut tall, 400, 2400);

@@ -766,18 +766,21 @@ mod tests {
             ("F-5", "info", "candidate"),
         ] {
             store
-                .upsert_finding(&FindingRecord {
-                    id: id.into(),
-                    title: format!("Finding {id}"),
-                    severity: sev.into(),
-                    vuln_class: "CWE-639".into(),
-                    status: status.into(),
-                    asset_id: None,
-                    traffic_id: None,
-                    summary: "Summary".into(),
-                    poc_script: None,
-                    created_at_ms: 1000,
-                })
+                .upsert_finding(
+                    &FindingRecord {
+                        id: id.into(),
+                        title: format!("Finding {id}"),
+                        severity: sev.into(),
+                        vuln_class: "CWE-639".into(),
+                        status: status.into(),
+                        asset_id: None,
+                        traffic_id: None,
+                        summary: "Summary".into(),
+                        poc_script: None,
+                        created_at_ms: 1000,
+                    },
+                    domain::VerdictSource::Scan,
+                )
                 .unwrap();
         }
 
@@ -1266,10 +1269,16 @@ mod tests {
         };
         // A critical raised 10 days ago is past its 7-day SLA; the high one is fixed by retest.
         store
-            .upsert_finding(&finding("F-crit", "critical", now - 10 * day))
+            .upsert_finding(
+                &finding("F-crit", "critical", now - 10 * day),
+                domain::VerdictSource::Scan,
+            )
             .unwrap();
         store
-            .upsert_finding(&finding("F-high", "high", now - 6 * day))
+            .upsert_finding(
+                &finding("F-high", "high", now - 6 * day),
+                domain::VerdictSource::Scan,
+            )
             .unwrap();
         store
             .record_finding_retest("F-high", now - 2 * day, "fixed", Some(403), "denied", None)
