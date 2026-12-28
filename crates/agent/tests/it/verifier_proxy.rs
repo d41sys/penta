@@ -66,3 +66,23 @@ async fn a_forbidden_proxy_or_target_is_refused_before_a_dial()
     assert_eq!(hits.load(Ordering::SeqCst), 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn a_session_marker_is_never_handed_to_a_proxy() -> Result<(), Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let proxy = format!("http://{}", listener.local_addr()?);
+    let policy = ScopePolicy::new(vec!["93.184.216.34".to_string()], vec![], false);
+    let mut request = get("http://93.184.216.34/");
+    request
+        .headers
+        .insert("Cookie".to_string(), "sid=[SESSION:alice]".to_string());
+
+    let sent = send_once(&policy, &request, SendVia::Proxy(&proxy)).await;
+
+    assert!(
+        matches!(&sent, Err(VerifyError::PolicyDenied(why)) if why.contains("SESSION")),
+        "{:?}",
+        sent.map(|o| o.status)
+    );
+    Ok(())
+}

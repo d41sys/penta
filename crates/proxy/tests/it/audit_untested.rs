@@ -100,6 +100,7 @@ async fn audit(
         store,
         blobs: None,
         bus: None,
+        sessions: None,
     };
     run_active_audit(requests, cfg, ctx, &AttackControl::default(), |_| {}).await
 }
@@ -247,6 +248,7 @@ async fn a_stopped_scan_lists_what_was_left() -> TestResult {
         store: &store,
         blobs: None,
         bus: None,
+        sessions: None,
     };
     let requests: Vec<_> = ["/?a=1", "/?b=1", "/?c=1"].map(|t| get(addr, t)).into();
     let control = AttackControl::default();

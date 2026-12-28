@@ -287,6 +287,7 @@ impl Host {
         let bus = self.bus.clone();
         let scope = Arc::clone(&self.scope);
         let vault = self.vault.for_operator();
+        let sessions = Arc::clone(&self.sessions);
         stoppable(policy::stop::WorkKind::Retest, async move {
             let finding = store
                 .list_findings()
@@ -405,6 +406,8 @@ impl Host {
                                 vault_broker: Some(&vault),
                                 actor_label: "operator",
                                 typed_target: true,
+                                sessions: Some(&sessions),
+                                login: proxy::LoginUse::Rules,
                                 ..ReplayOptions::default()
                             },
                         )

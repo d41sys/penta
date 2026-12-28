@@ -621,6 +621,17 @@ async fn send_limited_now(
                 .to_string(),
         ));
     }
+    // Nothing here holds a session, and the marker that stands for one is never sent.
+    if std::iter::once(&req.url)
+        .chain(req.headers.values())
+        .chain(req.body.iter())
+        .any(|text| proxy::holds_session_marker(text))
+    {
+        return Err(VerifyError::PolicyDenied(
+            "the request holds a [SESSION:…] marker that this sender cannot fill in; nothing was sent"
+                .to_string(),
+        ));
+    }
     let method = reqwest::Method::from_bytes(method_str.as_bytes()).map_err(|e| {
         VerifyError::InvalidSpec(format!("invalid HTTP method '{}': {e}", req.method))
     })?;

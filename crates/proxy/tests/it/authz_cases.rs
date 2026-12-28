@@ -368,6 +368,7 @@ impl Rig {
                 store: &self.store,
                 blobs: None,
                 bus: None,
+                sessions: None,
             },
             &AttackControl::default(),
         )

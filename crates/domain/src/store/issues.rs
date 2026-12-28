@@ -393,6 +393,14 @@ impl WorkspaceStore {
 
     /// Replace every session handling rule with `rules`, kept in the given order.
     pub fn replace_session_rules_json(&self, rules: &[String]) -> Result<(), StoreError> {
+        self.write_session_rules(rules.iter().map(String::as_str))?;
+        self.record_json_rules(JsonRule::Session, rules)
+    }
+
+    pub(super) fn write_session_rules<'a>(
+        &self,
+        rules: impl Iterator<Item = &'a str>,
+    ) -> Result<(), StoreError> {
         let mut conn = self
             .conn
             .lock()
@@ -407,8 +415,7 @@ impl WorkspaceStore {
             }
         }
         tx.commit()?;
-        drop(conn);
-        self.record_json_rules(JsonRule::Session, rules)
+        Ok(())
     }
 
     /// Raw `Set-Cookie` values recorded on responses from `hostname` (any port), oldest first,

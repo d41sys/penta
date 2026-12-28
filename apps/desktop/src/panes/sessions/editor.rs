@@ -7,9 +7,9 @@ use weft::kit::Tone;
 use weft::{Align, Builtin, Cx, El, col, el, row, wrap_row};
 
 use super::{
-    ALL_ACTION_KINDS, ALL_TOOLS, action_key, action_kind_id, action_kind_key, add_step,
-    delete_rule_at, duplicate_rule_at, edit_action, edit_macro, edit_selected, format_status_codes,
-    move_action, new_action, remove_action, steps, toggle_tool, tool_label,
+    ALL_ACTION_KINDS, ALL_TOOLS, action_key, action_kind_id, action_kind_key, delete_rule_at,
+    duplicate_rule_at, edit_action, edit_selected, login, move_action, new_action, remove_action,
+    toggle_tool, tool_label,
 };
 use crate::App;
 use ui::form::{self, Width};
@@ -387,95 +387,34 @@ fn action_block(
                 ],
             ));
         }
-        SessionAction::LoginMacro { steps, check } => {
-            let status_key = (rule.id.clone(), idx);
-            let status_text = app
-                .sessions
-                .statuses_draft
-                .get(&status_key)
-                .cloned()
-                .unwrap_or_else(|| format_status_codes(&check.invalid_statuses));
-            let rule_id = rule.id.clone();
+        SessionAction::LoginMacro {
+            steps,
+            check,
+            account,
+            hosts,
+            max_per_hour,
+        } => {
+            // Only the rule's first login runs, so only it has a state and a test.
+            let first = rule
+                .actions
+                .iter()
+                .position(|a| matches!(a, SessionAction::LoginMacro { .. }));
+            if first == Some(idx) {
+                block = block.child(login::status(app, cx, rule));
+            }
             block = block
-                .child(form::grid(
+                .child(login::who(
+                    app,
                     cx,
                     width,
-                    vec![
-                        (
-                            Width::Medium,
-                            text_field(
-                                cx,
-                                &format!("sessions-act-{idx}-statuses"),
-                                cx.text("sessions.lost_status"),
-                                &status_text,
-                                "401, 403",
-                                move |app, v| {
-                                    let parsed = super::parse_status_codes(&v);
-                                    app.sessions
-                                        .statuses_draft
-                                        .insert((rule_id.clone(), idx), v);
-                                    edit_macro(app, idx, |_, check| {
-                                        check.invalid_statuses = parsed
-                                    });
-                                },
-                            ),
-                        ),
-                        (
-                            Width::Medium,
-                            text_field(
-                                cx,
-                                &format!("sessions-act-{idx}-body-regex"),
-                                cx.text("sessions.body_matches"),
-                                &check.invalid_body_regex,
-                                "Please log in|session expired",
-                                move |app, v| {
-                                    edit_macro(app, idx, |_, check| check.invalid_body_regex = v)
-                                },
-                            ),
-                        ),
-                    ],
+                    rule,
+                    idx,
+                    account.as_deref(),
+                    hosts,
                 ))
-                .child(
-                    col()
-                        .key(format!("sessions-act-{idx}-steps"))
-                        .w_full()
-                        .gap(tk.gap)
-                        .child(
-                            row()
-                                .w_full()
-                                .gap(tk.gap)
-                                .align(Align::Center)
-                                .child(
-                                    col()
-                                        .grow(1.0)
-                                        .min_w(0.0)
-                                        .child(ui::text::body_strong(
-                                            t,
-                                            cx.text("sessions.login_steps"),
-                                        ))
-                                        .child(
-                                            ui::text::caption(t, cx.text("sessions.steps_help"))
-                                                .color(t.colors.text_muted)
-                                                .w_full()
-                                                .max_lines(3)
-                                                .wrap(true),
-                                        ),
-                                )
-                                .child(
-                                    ui::button(
-                                        cx,
-                                        &format!("sessions-act-{idx}-add-step"),
-                                        cx.text("sessions.add_step"),
-                                        Kind::Quiet,
-                                    )
-                                    .icon(Builtin::Plus)
-                                    .disabled(steps.len() >= proxy::MAX_AUTH_MACRO_STEPS)
-                                    .on_press(move |app: &mut App, _| add_step(app, idx))
-                                    .build(cx),
-                                ),
-                        )
-                        .child(steps::list(app, cx, idx, steps, width)),
-                );
+                .child(login::step_list(app, cx, width, idx, steps))
+                .child(login::lost(app, cx, width, rule, idx, check))
+                .child(login::advanced(app, cx, width, rule, idx, *max_per_hour));
         }
     }
     block

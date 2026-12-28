@@ -91,6 +91,7 @@ async fn spec_endpoints_are_sent_recorded_and_probed() -> TestResult {
         store: &store,
         blobs: None,
         bus: None,
+        sessions: None,
     };
     let mut rules = Vec::new();
     let report = run_api_scan(
@@ -149,6 +150,7 @@ async fn out_of_scope_endpoints_are_not_sent() -> TestResult {
         store: &store,
         blobs: None,
         bus: None,
+        sessions: None,
     };
     let report = run_api_scan(
         &requests,

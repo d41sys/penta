@@ -194,6 +194,7 @@ pub(crate) async fn diff_auth_roles(
             store,
             blobs,
             bus: Some(bus),
+            sessions: None,
         },
         &AttackControl::default(),
     )

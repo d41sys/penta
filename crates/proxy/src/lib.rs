@@ -37,6 +37,7 @@ mod intruder_rank;
 pub mod issue_defs;
 pub mod jwt_attack;
 pub mod linkfinder;
+mod login;
 pub mod model_view;
 mod next_data;
 pub mod oast;
@@ -55,6 +56,7 @@ pub mod rewrite;
 pub mod routing;
 pub mod sca;
 pub mod scan_report;
+mod secret_file;
 pub mod sequencer;
 pub mod session;
 pub mod session_rules;
@@ -125,15 +127,12 @@ pub use api_audit::{
 };
 pub use api_import::{ApiImportResult, ImportedApiEndpoint, import_api_schema};
 pub use audit_config::{
-    AuditConfigError, AuditExecutionConfig, AuditRoute, AuditStrategy, AuthMacroRefreshEngine,
-    AuthMacroStep, AuthRefreshedResponse, FrequentInsertionPointTracker,
-    MAX_AUDIT_CONSECUTIVE_TIMEOUTS_PER_HOST, MAX_AUDIT_FREQUENT_PARAM_OCCURRENCES,
-    MAX_AUDIT_INSERTION_POINTS_PER_REQUEST, MAX_AUDIT_PAYLOADS_PER_POINT,
-    MAX_AUTH_MACRO_RESPONSE_BYTES, MAX_AUTH_MACRO_STEPS, MAX_AUTH_MACRO_TIMEOUT_MS,
-    MAX_REFRESH_RETRIES, MAX_TRACKED_KEYS, MIN_AUTH_MACRO_TIMEOUT_MS, PayloadRelocationRule,
-    PayloadRelocationTarget, RefreshedAuthMaterial, RelocatableRequest, TokenExtractor,
-    action_risk_for_method, apply_payload_relocation, is_forbidden_hop_by_hop_header,
-    validate_custom_header_name,
+    AuditConfigError, AuditExecutionConfig, AuditRoute, AuditStrategy,
+    FrequentInsertionPointTracker, MAX_AUDIT_CONSECUTIVE_TIMEOUTS_PER_HOST,
+    MAX_AUDIT_FREQUENT_PARAM_OCCURRENCES, MAX_AUDIT_INSERTION_POINTS_PER_REQUEST,
+    MAX_AUDIT_PAYLOADS_PER_POINT, MAX_AUTH_MACRO_STEPS, MAX_TRACKED_KEYS, PayloadRelocationRule,
+    PayloadRelocationTarget, RelocatableRequest, TokenExtractor, action_risk_for_method,
+    apply_payload_relocation, is_forbidden_hop_by_hop_header, validate_custom_header_name,
 };
 pub use ca::{
     CA_CERT_FILE, CA_DOWNLOAD_HOST, CA_DOWNLOAD_URL, CaCertFormat, CaDownload, CaError,
@@ -199,6 +198,11 @@ pub use intruder::{
     run_intruder_batch,
 };
 pub use intruder_rank::{OddReason, Oddity};
+pub use login::{
+    CheckResult, Lease, LoginContext, LoginState, LoginUse, Next, Proof, SessionRegistry, SignIn,
+    SignInWhy, Slot, StepResult, TestReport, holds_session_marker, login_state,
+    missing_login_secrets, seal_stored_logins, set_login_secret, test_login,
+};
 pub use oast::{
     OAST_IDENTIFIER_LEN, RunningOastCatcher, attribute_oast_callback, generate_oast_identifier,
     reachable_callback_addr, start_loopback_oast_catcher,

@@ -87,6 +87,7 @@ impl Workspace {
             store: &self.store,
             blobs: Some(&self.blobs),
             bus: Some(&self.bus),
+            sessions: None,
         }
     }
 

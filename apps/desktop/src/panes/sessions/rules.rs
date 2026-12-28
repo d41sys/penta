@@ -4,7 +4,7 @@
 use weft::Cx;
 use weft::kit::SwitchSize;
 
-use super::{select_rule, set_rule_enabled, tool_label, visible_rules};
+use super::{login, select_rule, set_rule_enabled, tool_label, visible_rules};
 use crate::App;
 use ui::{self, RailRow};
 
@@ -42,9 +42,13 @@ pub(super) fn rows(app: &App, cx: &Cx) -> Vec<RailRow<App>> {
                     .join(", ")
             };
             let id = rule.id.clone();
-            ui::rail_row(format!("sessions-rule-row-{idx}"), name)
-                .detail(format!("{tools}; {scope}"))
-                .lead(toggle)
+            let row = ui::rail_row(format!("sessions-rule-row-{idx}"), name);
+            // A login's state has a line of its own, over what the rule covers.
+            let row = match login::rail_state(app, cx, rule) {
+                Some(state) => row.wrap_name().detail(format!("{state}\n{tools}; {scope}")),
+                None => row.detail(format!("{tools}; {scope}")),
+            };
+            row.lead(toggle)
                 .selected(s.selected_id.as_deref() == Some(rule.id.as_str()))
                 .dim(!rule.enabled)
                 .on_press(move |app: &mut App, _| select_rule(app, id.clone()))

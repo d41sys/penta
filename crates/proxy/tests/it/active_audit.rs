@@ -169,6 +169,7 @@ async fn active_audit_finds_each_flaw_and_stays_quiet_on_the_safe_endpoint()
         store: &store,
         blobs: None,
         bus: None,
+        sessions: None,
     };
     let requests: Vec<AuditRequest> = [
         "/item?id=7",
@@ -255,6 +256,7 @@ async fn out_of_scope_requests_are_never_sent() -> Result<(), Box<dyn std::error
         store: &store,
         blobs: None,
         bus: None,
+        sessions: None,
     };
     let report = run_active_audit(
         &[get(format!("http://{addr}/item?id=7"))],
@@ -288,6 +290,7 @@ async fn time_delay_is_confirmed_against_a_zero_delay_control()
         store: &store,
         blobs: None,
         bus: None,
+        sessions: None,
     };
     let cfg = ActiveAuditConfig {
         checks: vec![CheckId::SqlTime],
@@ -359,6 +362,7 @@ async fn no_probe_names_penta() -> Result<(), Box<dyn std::error::Error>> {
         store: &store,
         blobs: None,
         bus: None,
+        sessions: None,
     };
     let control = AttackControl::default();
     let mut xml = get(format!("http://{addr}/xml"));
@@ -455,6 +459,7 @@ async fn a_line_break_that_makes_a_response_header_is_found()
         store: &store,
         blobs: None,
         bus: None,
+        sessions: None,
     };
     let cfg = ActiveAuditConfig {
         checks: vec![CheckId::HeaderInjection],

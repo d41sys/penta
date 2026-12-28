@@ -15,6 +15,8 @@ use std::sync::Arc;
 
 use domain::WorkspaceStore;
 use policy::{FsConfinementError, WorkspaceRoot};
+
+use crate::secret_file::{remove_secret, secret_root, write_secret};
 use serde::{Deserialize, Serialize};
 
 use crate::ca::ClientIdentity;
@@ -668,14 +670,6 @@ fn write_kv(store: &WorkspaceStore, json: &str) -> Result<(), String> {
 }
 
 /// The folder beside the database; `None` for a workspace held in memory.
-fn secret_root(store: &WorkspaceStore) -> Result<Option<WorkspaceRoot>, String> {
-    store
-        .folder()
-        .map(WorkspaceRoot::open)
-        .transpose()
-        .map_err(|e| format!("cannot open the workspace folder: {e}"))
-}
-
 /// The saved passwords. An entry from before the proxy was recorded with it names no proxy, so
 /// it is left out and asked for again.
 fn read_passwords(root: &WorkspaceRoot) -> Result<BTreeMap<String, SavedPassword>, String> {
@@ -706,17 +700,4 @@ fn read_identity(root: Option<&WorkspaceRoot>, id: &str) -> Result<Arc<ClientIde
     ClientIdentity::from_combined_pem(&bytes)
         .map(Arc::new)
         .map_err(|_| format!("the saved client certificate '{id}' is unreadable"))
-}
-
-fn write_secret(root: &WorkspaceRoot, name: &str, data: &[u8]) -> Result<(), String> {
-    root.write_private_atomic(name, data)
-        .map_err(|e| format!("cannot write {name}: {e}"))
-}
-
-fn remove_secret(root: &WorkspaceRoot, name: &str) -> Result<(), String> {
-    match root.remove_file(name) {
-        Ok(()) => Ok(()),
-        Err(FsConfinementError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!("cannot remove {name}: {e}")),
-    }
 }

@@ -19,9 +19,8 @@ use proxy::replay::{
     RedirectMode, ReplayInput, ReplayOptions, ReplayRequest, replay_following_redirects,
 };
 use proxy::{
-    AttackContext, AttackControl, AuthMacroRefreshEngine, AuthMacroStep, BrowserTlsProfile,
-    CrawlConfig, CrawlOptions, ListenerSettings, ProxyConfig, ProxyStartOptions, SecretChanges,
-    SessionJarStore, TokenExtractor, Upstream, UpstreamKind, UpstreamRuleSetting,
+    AttackContext, AttackControl, BrowserTlsProfile, CrawlConfig, CrawlOptions, ListenerSettings,
+    ProxyConfig, ProxyStartOptions, SecretChanges, Upstream, UpstreamKind, UpstreamRuleSetting,
     WsRepeaterRecorder, WsRepeaterTarget, WsReplayRequest,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -170,7 +169,6 @@ const SENDERS: &[&str] = &[
     "socks5 listener",
     "crawler",
     "api probes",
-    "audit macro",
     "session macro",
     "enrich",
 ];
@@ -247,6 +245,7 @@ async fn send(
                 store,
                 blobs: None,
                 bus: None,
+                sessions: None,
             };
             let options = DesyncOptions {
                 timeout_ms: 500,
@@ -357,18 +356,6 @@ async fn send(
         "api probes" => {
             let _ =
                 proxy::run_api_active_probes(&http, &policy, &upstream, &Default::default()).await;
-        }
-        "audit macro" => {
-            let step = AuthMacroStep {
-                method: "GET".to_string(),
-                url: http,
-                headers: Vec::new(),
-                body: Vec::new(),
-                extractor: TokenExtractor::SetCookieOnly,
-            };
-            let _ = AuthMacroRefreshEngine::new()?
-                .run_macro(&[step], &SessionJarStore::new(), &policy, &upstream, 2_000)
-                .await;
         }
         "session macro" => {
             let record = AuthMacroRecord {

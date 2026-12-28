@@ -638,6 +638,8 @@ fn prepare(
     let path = typed_request_target(&req.url);
     let mut out = req.clone();
     out.headers.remove("connection");
+    // A marker stands for a session and is never sent.
+    crate::login::wire::strip_markers(&mut out.url, &mut out.headers, &mut out.body);
     if let Some(pipeline) = options.pipeline {
         let mut hook = HookHttpRequest {
             method: req.method.clone(),

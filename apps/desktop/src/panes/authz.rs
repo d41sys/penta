@@ -1261,6 +1261,7 @@ impl Host {
                     store: &store,
                     blobs: Some(&blobs),
                     bus: Some(&bus),
+                    sessions: None,
                 };
                 let outcome = check_authorization(
                     AuthzOriginal {

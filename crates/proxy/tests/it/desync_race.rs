@@ -260,6 +260,7 @@ async fn scan(
         store: &store,
         blobs: None,
         bus: None,
+        sessions: None,
     };
     let mut found = Vec::new();
     let report = run_desync_scan(

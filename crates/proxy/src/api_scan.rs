@@ -4,6 +4,7 @@
 //! Every request goes through the replay engine, so it is scope-checked, paced and recorded.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::AtomicBool;
 
 use domain::{FindingRecord, HeaderList, VerdictSource, compute_finding_fingerprint};
 use policy::PolicyDecision;
@@ -20,10 +21,12 @@ use crate::api_audit::{
 use crate::api_import::build_repeater_seeds_from_spec;
 use crate::audit_config::action_risk_for_method;
 use crate::intruder::{AttackContext, AttackControl};
+use crate::login::LoginUse;
 use crate::replay::{
     ForeignHost, Refusals, ReplayError, ReplayOptions, ReplayRequest, ReplayResponse,
     replay_with_options,
 };
+use crate::scan_report::{Untested, UntestedReason};
 use crate::suite::ToolSource;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,8 +90,15 @@ pub struct ApiScanReport {
     pub not_sent: usize,
     /// Why the scan ended early: a request was sent that History could not record.
     pub error: Option<String>,
-    /// How many requests scope or a `Host` rule refused, and why the first one was.
+    /// How many requests scope or a `Host` rule refused, and why the first one was; also why a
+    /// login could not sign in.
     pub warning: Option<String>,
+    /// Requests nothing can be said of, because of their login.
+    #[serde(default)]
+    pub untested: Untested,
+    /// A login could not sign in, so the rest was not sent.
+    #[serde(default)]
+    pub signed_out: bool,
 }
 
 /// Requests for every endpoint in `spec` (`base_url` overrides the spec's servers when set),
@@ -189,11 +199,14 @@ struct Sender<'a, 'c> {
     not_sent: usize,
     refused: Refusals,
     halted: Option<String>,
+    /// Why a login could not sign in; nothing more is sent after it.
+    signed_out: Option<String>,
+    untested: Untested,
 }
 
 impl Sender<'_, '_> {
     async fn send(&mut self, req: &AuditRequest) -> Option<ReplayResponse> {
-        if self.halted.is_some() || !self.control.proceed().await {
+        if self.halted.is_some() || self.signed_out.is_some() || !self.control.proceed().await {
             return None;
         }
         let risk = action_risk_for_method(&req.method);
@@ -218,7 +231,11 @@ impl Sender<'_, '_> {
             headers: req.headers.clone(),
             body: req.body.clone().into_bytes(),
         };
+        let dead = AtomicBool::new(false);
         let options = ReplayOptions {
+            sessions: self.ctx.sessions,
+            login: LoginUse::Rules,
+            dead_answer: Some(&dead),
             blobs: self.ctx.blobs,
             bus: self.ctx.bus,
             tool_source: ToolSource::Scanner,
@@ -241,6 +258,10 @@ impl Sender<'_, '_> {
                 self.halted = Some(err.to_string());
                 return None;
             }
+            Err(ReplayError::SignIn { account, why, .. }) => {
+                self.signed_out = Some(format!("cannot sign in as {account}: {why}"));
+                return None;
+            }
             Err(err) => {
                 if let ReplayError::PolicyDenied(reason) = err {
                     self.refused.note(reason);
@@ -253,6 +274,9 @@ impl Sender<'_, '_> {
             self.ctx
                 .pacer
                 .record_status(host, resp.status_code, resp.headers.get("retry-after"));
+        }
+        if dead.into_inner() {
+            self.untested.add_request(req, UntestedReason::SignInFailed);
         }
         Some(resp)
     }
@@ -308,13 +332,15 @@ where
         not_sent: 0,
         refused: Refusals::default(),
         halted: None,
+        signed_out: None,
+        untested: Untested::default(),
     };
     let mut report = ApiScanReport::default();
     let mut cors_targets: BTreeMap<String, &AuditRequest> = BTreeMap::new();
     let mut graphql_targets: BTreeSet<String> = BTreeSet::new();
     let limits = GraphQlAuditLimits::default();
     for (index, req) in requests.iter().enumerate() {
-        if control.is_stopped() || sender.halted.is_some() {
+        if control.is_stopped() || sender.halted.is_some() || sender.signed_out.is_some() {
             break;
         }
         on_event(ApiScanEvent::Item {
@@ -361,6 +387,9 @@ where
                 &mut report,
                 &mut on_event,
             );
+        }
+        if sender.signed_out.is_some() {
+            break;
         }
         report.items_done = index + 1;
         on_event(ApiScanEvent::Progress {
@@ -429,6 +458,19 @@ where
     report.requests_sent = sender.sent;
     report.not_sent = sender.not_sent;
     report.warning = sender.refused.warning();
+    if let Some(why) = sender.signed_out {
+        report.signed_out = true;
+        for req in &requests[report.items_done..] {
+            sender
+                .untested
+                .add_request(req, UntestedReason::SignInFailed);
+        }
+        report.warning = Some(match report.warning.take() {
+            Some(warning) => format!("{why}. {warning}"),
+            None => why,
+        });
+    }
+    report.untested = sender.untested;
     report.error = sender.halted;
     on_event(ApiScanEvent::Progress {
         requests_sent: sender.sent,

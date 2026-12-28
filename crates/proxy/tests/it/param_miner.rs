@@ -102,6 +102,7 @@ async fn hidden_query_header_and_json_names_are_found() -> TestResult {
         store: &store,
         blobs: None,
         bus: None,
+        sessions: None,
     };
     let requests = [
         AuditRequest {
@@ -177,6 +178,7 @@ async fn a_spent_budget_or_a_silent_server_leaves_mining_unfinished() -> TestRes
         store: &store,
         blobs: None,
         bus: None,
+        sessions: None,
     };
     let get = |addr: SocketAddr, path: &str| AuditRequest {
         method: "GET".into(),

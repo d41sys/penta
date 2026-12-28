@@ -136,6 +136,7 @@ async fn cache_poisoning_and_template_errors_and_delays_are_found() -> TestResul
         store: &store,
         blobs: None,
         bus: None,
+        sessions: None,
     };
     let cfg = ActiveAuditConfig {
         checks: vec![CheckId::CachePoisoning, CheckId::TemplateInjection],
