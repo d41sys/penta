@@ -1,6 +1,7 @@
 //! A replay that is signed in: the rules' actions, the session put on, the answer judged and,
 //! once, the request sent again.
 
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use domain::WorkspaceStore;
@@ -24,9 +25,15 @@ impl From<SignIn> for ReplayError {
 
 /// Whether a redirect hop to `url` keeps the login of `who`: by account, one its hosts do not
 /// cover goes without it.
-pub(crate) fn covers_hop(store: &WorkspaceStore, who: LoginUse<'_>, url: &str) -> bool {
+pub(crate) fn covers_hop(
+    store: &WorkspaceStore,
+    who: LoginUse<'_>,
+    method: &str,
+    url: &str,
+) -> bool {
     !matches!(who, LoginUse::Account(_))
-        || load_session_rules(store).is_ok_and(|rules| select(&rules, who, url, None).is_ok())
+        || load_session_rules(store)
+            .is_ok_and(|rules| select(&rules, who, Some(method), url, None).is_ok())
 }
 
 /// Send `req` with `options.login`.
@@ -66,7 +73,13 @@ pub(crate) async fn send(
     let login = if tool.is_none() && options.login == LoginUse::Rules {
         None
     } else {
-        select(&rules, options.login, &prepared.url, tool)?
+        select(
+            &rules,
+            options.login,
+            Some(&prepared.method),
+            &prepared.url,
+            tool,
+        )?
     };
     let Some(login) = login else {
         return replay_once(&prepared, policy, store, options, Wire::default())
@@ -99,7 +112,7 @@ pub(crate) async fn send(
                 .iter()
                 .any(|slot| matches!(slot, Slot::Header(_) | Slot::Cookie(_)));
     let mut lease = registry
-        .lease_for(&ctx, login, &prepared.url, sign_in)
+        .lease_for(&ctx, Arc::new(login), &prepared.url, sign_in)
         .await?;
     // The answer that failed the check, while the request is about to go again.
     let mut first = None;

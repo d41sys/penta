@@ -6,7 +6,7 @@
 //! (`limit` 1..=200) and every response is capped at [`MAX_RE_RESPONSE_BYTES`].
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use domain::re::{
     Binary, Control, MAX_RE_BINARY_BYTES, MAX_RE_PATTERN_BYTES, MAX_RE_PROJECT_BYTES,
@@ -558,6 +558,11 @@ impl ReSession {
 
     /// The bytes of a workspace file, as `re_load` reads them.
     pub(super) fn read(&self, path: &str) -> Result<Vec<u8>, (i64, String)> {
+        if domain::holds_penta_secrets(&self.root, Path::new(path)) {
+            return Err(invalid(format!(
+                "'{path}' holds secrets that Penta keeps and is not read"
+            )));
+        }
         self.workspace()?
             .read_bytes(path, MAX_RE_BINARY_BYTES as u64)
             .map_err(|e| map_fs(path, e))
@@ -568,9 +573,7 @@ fn re_load(s: &mut ReSession, args: Option<&Value>) -> ToolResult {
     let a = Args::new("re_load", args, &["path"])?;
     let path = a.str_req("path", MAX_RE_PATH_BYTES)?;
     let root = s.workspace()?;
-    let bytes = root
-        .read_bytes(path, MAX_RE_BINARY_BYTES as u64)
-        .map_err(|e| map_fs(path, e))?;
+    let bytes = s.read(path)?;
     let blake3 = content_hash(&bytes);
     let handle = blake3[..16].to_string();
     // The caps are checked before the analysis, which is the costly part.
@@ -1178,6 +1181,18 @@ mod tests {
             .ok_or("call")?;
         assert_eq!(call["operands"], "zero_eax");
         assert_eq!(call["comment"], "the only call");
+        Ok(())
+    }
+
+    #[test]
+    fn re_load_refuses_a_file_penta_keeps_secrets_in() -> TestResult {
+        let mut h = Harness::new("secrets")?;
+        std::fs::write(h.dir.join(".penta-vault-logins.json"), "hunter2")?;
+        let err = h
+            .call("re_load", json!({ "path": ".penta-vault-logins.json" }))
+            .err()
+            .ok_or("it was read")?;
+        assert!(err.contains("holds secrets"), "{err}");
         Ok(())
     }
 

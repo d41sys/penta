@@ -37,7 +37,7 @@ pub(super) fn hosts_of<'a>(
 /// What is saved of the roles.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
-struct Saved {
+pub(crate) struct Saved {
     config: SavedConfig,
     vault_roles: Vec<String>,
 }
@@ -47,9 +47,10 @@ struct Saved {
 struct SavedConfig {
     identities: Vec<AuthzIdentity>,
     role_hosts: BTreeMap<String, Vec<String>>,
+    session_headers: Vec<String>,
 }
 
-fn saved(store: &WorkspaceStore) -> Result<Saved, String> {
+pub(crate) fn saved(store: &WorkspaceStore) -> Result<Saved, String> {
     let raw = store
         .get_kv(AUTHZ_SETTINGS_KEY)
         .map_err(|e| format!("cannot read the saved roles: {e}"))?;
@@ -73,8 +74,17 @@ pub fn saved_headers(store: &WorkspaceStore) -> Result<Vec<HeaderList>, String> 
 }
 
 impl Saved {
-    fn hosts(&self, name: &str) -> &[String] {
+    pub(crate) fn hosts(&self, name: &str) -> &[String] {
         hosts_of(&self.config.role_hosts, name).unwrap_or_default()
+    }
+
+    pub(crate) fn identities(&self) -> &[AuthzIdentity] {
+        &self.config.identities
+    }
+
+    /// The headers listed as carrying a session.
+    pub(crate) fn session_headers(&self) -> &[String] {
+        &self.config.session_headers
     }
 }
 

@@ -5,6 +5,7 @@
 //! passwords are kept beside the workspace ([`secrets`]), the attempts in its database, so that
 //! the limits hold across processes.
 
+mod account;
 mod engine;
 mod registry;
 mod secrets;
@@ -21,6 +22,12 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+pub use account::{
+    AccountAnswer, AccountLogin, AccountRule, AccountSend, Caller, LoginBudget, NotUsable,
+    SignInMode, Standing, account_login, account_rules, send_as, strip_all_sessions,
+    unsafe_to_follow,
+};
+pub(crate) use account::{login_headers, request_unsafe_to_follow};
 pub(crate) use engine::Session;
 pub use engine::{CheckResult, Proof, StepResult, TestReport, test_login};
 pub use registry::{Lease, Next, SessionRegistry};
@@ -105,6 +112,14 @@ pub enum SignInWhy {
     },
     /// Every step passed and the check still says signed out.
     StillSignedOut,
+    /// An account's check page passes without a session.
+    PageProvesNothing,
+    /// A step takes a secret from the vault, which only the person's own sends have.
+    NeedsVault,
+    /// The agent run has signed the account in as often as it may.
+    RunLimit,
+    /// No session is held, and this send may not make one.
+    NotSignedIn,
 }
 
 impl fmt::Display for SignInWhy {
@@ -133,6 +148,17 @@ impl fmt::Display for SignInWhy {
                 "the login steps passed and the check still says signed out; a login without a \
                      check page stops signing in after refusals, so add one",
             ),
+            Self::PageProvesNothing => f.write_str(
+                "its check page passes without a session, so it proves nothing: choose a page \
+                 that only a signed-in user sees",
+            ),
+            Self::NeedsVault => f.write_str(
+                "a login step takes a secret from your vault, which only your own sends have",
+            ),
+            Self::RunLimit => {
+                f.write_str("this agent run has signed it in as often as one run may")
+            }
+            Self::NotSignedIn => f.write_str("not signed in: run the batch check or Test login"),
         }
     }
 }
@@ -174,6 +200,9 @@ pub(crate) struct Login {
     pub key: String,
     pub digest: blake3::Hash,
     pub hosts: Vec<String>,
+    /// The hosts an account's role is held to, whose certificate rule holds too; empty when
+    /// it is not sent as one.
+    pub role_hosts: Vec<String>,
     pub check: SessionCheck,
     body_check: Option<Regex>,
     pub max_per_hour: u32,
@@ -225,6 +254,7 @@ impl Login {
             key: login_key(rule).into_owned(),
             digest,
             hosts: hosts.clone(),
+            role_hosts: Vec::new(),
             check: check.clone(),
             body_check,
             max_per_hour: *max_per_hour,
@@ -241,17 +271,27 @@ impl Login {
         }
     }
 
-    /// Whether `url` is one of the login's own steps, which is never covered.
-    pub(crate) fn is_step(&self, url: &Url) -> bool {
+    /// Whether a `method` request to `url` is one of the login's own steps, which is never
+    /// covered. Without a method, the address alone says.
+    pub(crate) fn is_step(&self, method: Option<&str>, url: &Url) -> bool {
         self.steps.iter().any(|step| {
-            Url::parse(&step.url)
-                .is_ok_and(|step| step.origin() == url.origin() && step.path() == url.path())
+            method.is_none_or(|method| step.method.trim().eq_ignore_ascii_case(method.trim()))
+                && Url::parse(&step.url)
+                    .is_ok_and(|step| step.origin() == url.origin() && step.path() == url.path())
         })
     }
 
     /// What the certificate of `url` has to be before a secret goes to it.
     pub(crate) fn certificate(&self, url: &Url) -> HostCertificate {
-        fits(&self.hosts, url).unwrap_or(HostCertificate::MustVerify)
+        // The stricter of the two wins.
+        match fits(&self.hosts, url) {
+            Some(HostCertificate::Any)
+                if fits(&self.role_hosts, url) != Some(HostCertificate::MustVerify) =>
+            {
+                HostCertificate::Any
+            }
+            _ => HostCertificate::MustVerify,
+        }
     }
 
     /// Whether the session may go to `url`: the hosts decide, and without them the origins the
@@ -305,6 +345,7 @@ impl Login {
 pub(crate) fn select(
     rules: &[SessionRule],
     who: LoginUse<'_>,
+    method: Option<&str>,
     url: &str,
     tool: Option<SessionRuleTool>,
 ) -> Result<Option<Login>, SignIn> {
@@ -330,7 +371,7 @@ pub(crate) fn select(
                 .map_err(|_| refused(account))?
                 .ok_or_else(|| refused(account))?;
             let url = parsed.ok_or_else(|| refused(account))?;
-            if login.is_step(&url) {
+            if login.is_step(method, &url) {
                 return Ok(None);
             }
             if fits(&login.hosts, &url).is_none() {
@@ -355,7 +396,7 @@ pub(crate) fn select(
                     continue;
                 };
                 let covered = parsed.as_ref().is_some_and(|url| {
-                    !login.is_step(url)
+                    !login.is_step(method, url)
                         && (login.hosts.is_empty() || fits(&login.hosts, url).is_some())
                 });
                 return Ok(covered.then_some(login));

@@ -35,6 +35,8 @@ pub(crate) struct State {
     failed: Option<SignInWhy>,
     /// Neither a check page nor a resend has shown the session to work.
     unproven: bool,
+    /// The check page fails without a session, so passing it says something.
+    page_needs_session: bool,
     /// The failed login this session stands for is counted.
     counted: bool,
     /// The origins earlier sessions were made for.
@@ -67,6 +69,47 @@ pub(crate) struct Entry {
 }
 
 impl Entry {
+    /// Counts the logins that ran.
+    pub(super) fn epoch(&self) -> u64 {
+        locked(&self.state).epoch
+    }
+
+    /// Why a login that ran after `epoch` failed.
+    pub(super) fn failed_since(&self, epoch: u64) -> Option<SignInWhy> {
+        let state = locked(&self.state);
+        state.failed.clone().filter(|_| state.epoch != epoch)
+    }
+
+    /// There is a session, and it is not the one of `revision`.
+    pub(super) fn has_session_after(&self, revision: u64) -> bool {
+        let state = locked(&self.state);
+        state.session.is_some() && state.revision != revision
+    }
+
+    /// `request` failed again after a resend: it causes no more logins under this session.
+    pub(super) fn refuse(&self, request: blake3::Hash) {
+        locked(&self.state).refused.insert(request);
+    }
+
+    pub(super) fn is_refused(&self, request: &blake3::Hash) -> bool {
+        locked(&self.state).refused.contains(request)
+    }
+
+    /// The check page has been seen to fail without a session.
+    pub(super) fn page_needs_session(&self) -> bool {
+        locked(&self.state).page_needs_session
+    }
+
+    pub(super) fn saw_page_needs_session(&self) {
+        locked(&self.state).page_needs_session = true;
+    }
+
+    /// When the login that gave the session ran, by the registry's clock; `None` when `revision` is no longer the session held: how old it is, is not known.
+    pub(super) fn signed_in_at(&self, revision: u64) -> Option<i64> {
+        let state = locked(&self.state);
+        (state.revision == revision).then_some(state.signed_in_at)
+    }
+
     pub(crate) fn hold(&self, mut session: Session, now_ms: i64, proven: bool) {
         let mut state = locked(&self.state);
         // Another origin's login does not take the session from those signed in before.
@@ -110,13 +153,13 @@ impl Default for SessionRegistry {
 
 /// A request's hold on a login: the session it goes out with.
 pub struct Lease<'a> {
-    ctx: LoginContext<'a>,
-    login: Arc<Login>,
-    entry: Arc<Entry>,
+    pub(super) ctx: LoginContext<'a>,
+    pub(super) login: Arc<Login>,
+    pub(super) entry: Arc<Entry>,
     url: String,
-    session: Option<Arc<Session>>,
-    revision: u64,
-    epoch: u64,
+    pub(super) session: Option<Arc<Session>>,
+    pub(super) revision: u64,
+    pub(super) epoch: u64,
     /// The session was signed in for this request.
     fresh: bool,
     /// This is the second send of the request.
@@ -205,8 +248,17 @@ impl Lease<'_> {
         }
     }
 
+    /// A request sent again under this session passed: the session works.
+    pub(super) fn proven(&self) {
+        let mut state = locked(&self.entry.state);
+        if state.unproven && state.revision == self.revision {
+            state.unproven = false;
+            let _ = self.ctx.store.reset_login(&self.login.key);
+        }
+    }
+
     /// Whether `tested` names a part of the request the session fills.
-    fn tests_filled(&self, tested: &[Slot]) -> bool {
+    pub(super) fn tests_filled(&self, tested: &[Slot]) -> bool {
         tested.iter().any(|slot| {
             let session = self.session.as_deref();
             match slot {
@@ -234,7 +286,7 @@ impl Lease<'_> {
     }
 }
 
-fn digest_of(request: &ReplayRequest) -> blake3::Hash {
+pub(super) fn digest_of(request: &ReplayRequest) -> blake3::Hash {
     let mut hasher = blake3::Hasher::new();
     for part in [
         request.method.as_bytes(),
@@ -248,7 +300,7 @@ fn digest_of(request: &ReplayRequest) -> blake3::Hash {
     hasher.finalize()
 }
 
-fn reads(request: &ReplayRequest) -> bool {
+pub(super) fn reads(request: &ReplayRequest) -> bool {
     matches!(
         request_effect(
             &request.method,
@@ -335,22 +387,23 @@ impl SessionRegistry {
             why: SignInWhy::Policy,
             answer: None,
         })?;
-        let Some(login) = select(&rules, who, url, None)? else {
+        let Some(login) = select(&rules, who, None, url, None)? else {
             return Ok(None);
         };
         let first = matches!(who, LoginUse::Account(_));
-        self.lease_for(ctx, login, url, first).await.map(Some)
+        self.lease_for(ctx, Arc::new(login), url, first)
+            .await
+            .map(Some)
     }
 
     /// The lease of `login` for `url`; with `sign_in`, a session is there before it returns.
     pub(crate) async fn lease_for<'a>(
         &self,
         ctx: &LoginContext<'a>,
-        login: Login,
+        login: Arc<Login>,
         url: &str,
         sign_in: bool,
     ) -> Result<Lease<'a>, SignIn> {
-        let login = Arc::new(login);
         let entry = self.entry(&login);
         let (session, revision, epoch) = {
             let state = locked(&entry.state);
@@ -391,7 +444,7 @@ impl SessionRegistry {
         Ok(lease)
     }
 
-    fn refresh(&self, lease: &mut Lease<'_>) {
+    pub(super) fn refresh(&self, lease: &mut Lease<'_>) {
         let state = locked(&lease.entry.state);
         lease.session.clone_from(&state.session);
         lease.revision = state.revision;
@@ -399,7 +452,11 @@ impl SessionRegistry {
     }
 
     /// Run the login and keep what it gave. The caller holds the entry's gate.
-    async fn sign_in(&self, lease: &Lease<'_>, url: Option<&Url>) -> Result<(), SignInWhy> {
+    pub(super) async fn sign_in(
+        &self,
+        lease: &Lease<'_>,
+        url: Option<&Url>,
+    ) -> Result<(), SignInWhy> {
         // A session nothing has proven, about to be replaced, stands for a login that may have
         // failed: it is counted before the next one is made.
         let uncounted = {
@@ -621,6 +678,24 @@ mod tests {
     use super::*;
     use domain::WorkspaceStore;
     use policy::ScopePolicy;
+
+    #[test]
+    fn a_replaced_session_does_not_take_the_age_of_the_new_one() {
+        let entry = Entry {
+            digest: blake3::hash(b""),
+            gate: tokio::sync::Mutex::new(()),
+            state: Mutex::default(),
+        };
+        entry.hold(Session::default(), 1_000, true);
+        let old = locked(&entry.state).revision;
+        assert_eq!(entry.signed_in_at(old), Some(1_000));
+
+        entry.hold(Session::default(), 90_000, true);
+        let new = locked(&entry.state).revision;
+
+        assert_eq!(entry.signed_in_at(old), None);
+        assert_eq!(entry.signed_in_at(new), Some(90_000));
+    }
 
     #[tokio::test]
     async fn a_step_that_never_answers_ends_at_its_timeout()

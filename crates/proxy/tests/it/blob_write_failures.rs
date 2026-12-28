@@ -406,6 +406,10 @@ async fn authorization_check_says_history_failed() -> TestResult {
         &AuthzConfig::default(),
         lab.ctx(),
         &AttackControl::default(),
+        proxy::authz::AccountUse {
+            caller: proxy::Caller::Operator,
+            sign_in: proxy::SignInMode::May,
+        },
     )
     .await;
     assert!(format!("{result:?}").contains(UNSTORED), "{result:?}");

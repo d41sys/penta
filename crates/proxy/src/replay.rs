@@ -1604,7 +1604,7 @@ pub(crate) async fn follow_redirects_from(
         };
         // By account a hop its login does not cover goes as it is.
         let mut hop_options = options.clone();
-        if !crate::login::covers_hop(store, hop_options.login, &next.url) {
+        if !crate::login::covers_hop(store, hop_options.login, &next.method, &next.url) {
             hop_options.login = LoginUse::Off;
         }
         match replay_with_options(&next, policy, store, hop_options).await {

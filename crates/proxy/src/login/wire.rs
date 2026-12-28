@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 use std::sync::LazyLock;
 
-use domain::{HeaderList, is_credential_header};
+use domain::{HeaderList, is_credential_header, is_csrf_name};
 use regex::Regex;
 use serde_json::Value;
 use url::form_urlencoded;
@@ -271,7 +271,7 @@ pub(crate) fn mask_set_cookies(
 }
 
 fn is_secret_name(name: &str) -> bool {
-    is_secret_field(name) || is_password_field(name)
+    is_secret_field(name) || is_password_field(name) || is_csrf_name(name)
 }
 
 fn json_secrets(value: &Value, under_secret: bool, out: &mut Vec<Secret>) {
@@ -337,6 +337,7 @@ static HTML_ATTRIBUTE: LazyLock<Regex> = LazyLock::new(|| {
 fn html_secrets(page: &str, out: &mut Vec<Secret>) {
     let secret = |name: &str| {
         is_secret_field(name)
+            || is_csrf_name(name)
             || ["SAMLResponse", "code", "state"]
                 .iter()
                 .any(|field| name.eq_ignore_ascii_case(field))

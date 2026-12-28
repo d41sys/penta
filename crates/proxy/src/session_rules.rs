@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::audit_config::{MAX_AUTH_MACRO_STEPS, TokenExtractor, validate_custom_header_name};
-use crate::authz::roles::{fits, parse_binding};
+use crate::authz::roles::{ANONYMOUS, fits, parse_binding};
 use crate::login::{Slot, drop_unused, keep, login_key, seal_rule};
 use crate::replay::{ReplayError, ReplayRequest};
 use crate::session::{build_cookie_header_for_url, parse_set_cookie};
@@ -235,6 +235,14 @@ impl SessionRule {
                     }
                     if account.as_ref().is_some_and(|a| a.trim().is_empty()) {
                         return Err(fail("the account name must not be empty".to_string()));
+                    }
+                    if account
+                        .as_ref()
+                        .is_some_and(|a| a.trim().eq_ignore_ascii_case(ANONYMOUS))
+                    {
+                        return Err(fail(format!(
+                            "'{ANONYMOUS}' is no login, so no login may sign it in"
+                        )));
                     }
                     if account.is_some() && hosts.is_empty() {
                         return Err(fail(
