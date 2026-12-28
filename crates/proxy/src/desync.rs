@@ -19,6 +19,7 @@ use policy::ActionRisk;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+use crate::active::canary;
 use crate::api_audit::ApiAuditSeverity;
 use crate::api_scan::{EndpointFinding, persist_endpoint_finding};
 use crate::group_send::{NO_VAULT, holds_handle};
@@ -306,7 +307,7 @@ impl Prober<'_, '_> {
     /// The second request on the connection is answered as the smuggled canary, twice.
     async fn cl0_probe(&mut self, target: &RawTarget) -> Option<String> {
         let path = Url::parse(&self.base.url).ok()?.path().to_string();
-        let canary = format!("/penta-desync-{:08x}", rand_u32());
+        let canary = format!("/{}", canary(&format!("desync{}", rand_u32())));
         let normal = self.get_request(target, &path);
         let direct_canary = self.get_request(target, &canary);
         let Probe::Answered(normal_resp, _) = self.exchange(target, &normal, "").await else {
@@ -319,7 +320,7 @@ impl Prober<'_, '_> {
         if normal_resp.status == canary_resp.status {
             return None;
         }
-        let smuggled = format!("GET {canary} HTTP/1.1\r\nX-Penta-Ignore: x");
+        let smuggled = format!("GET {canary} HTTP/1.1\r\nX-Ignore: x");
         let mut attack = self.post_request(
             target,
             &[

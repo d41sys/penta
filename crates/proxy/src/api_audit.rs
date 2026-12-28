@@ -77,8 +77,10 @@ pub const MAX_API_PROBE_TIMEOUT_MS: u64 = 30_000;
 /// Benign reserved RFC 2606 origin sent during live CORS reflection probes.
 pub const UNTRUSTED_CORS_PROBE_ORIGIN: &str = "https://untrusted-origin.example";
 
-/// Body of the GraphQL introspection probe (a read-only `__schema` query).
-pub const GRAPHQL_INTROSPECTION_PROBE_BODY: &str = r#"{"query":"query PentaIntrospectionProbe { __schema { queryType { name } types { name } } }"}"#;
+/// Body of the GraphQL introspection probe (a read-only `__schema` query). Named, as some servers
+/// refuse an anonymous operation.
+pub const GRAPHQL_INTROSPECTION_PROBE_BODY: &str =
+    r#"{"query":"query Types { __schema { queryType { name } types { name } } }"}"#;
 
 const SENSITIVE_RESPONSE_JSON_KEYS: &[&str] = &[
     "passwordhash",

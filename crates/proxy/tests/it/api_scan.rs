@@ -33,7 +33,11 @@ async fn start_api() -> Result<SocketAddr, Box<dyn std::error::Error>> {
                         .map(str::to_string);
                     let path = req.uri().path().to_string();
                     let body = req.into_body().collect().await?.to_bytes();
-                    let text = if path == "/graphql" && body.windows(8).any(|w| w == b"__schema") {
+                    let text = if path == "/graphql"
+                        && body.windows(8).any(|w| w == b"__schema")
+                        // A filter that knows Penta by name would stop the probe.
+                        && !String::from_utf8_lossy(&body).contains("Penta")
+                    {
                         SCHEMA.to_string()
                     } else if path == "/graphql" {
                         r#"{"data":{"me":{"id":1}}}"#.to_string()

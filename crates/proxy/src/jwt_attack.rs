@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256, Sha384, Sha512};
 
-use crate::active::{AuditRequest, Probe, Scan};
+use crate::active::{AuditRequest, Probe, Scan, canary};
 use crate::api_audit::ApiAuditSeverity;
 use crate::api_scan::{EndpointFinding, persist_endpoint_finding};
 use crate::intruder::{AttackContext, AttackControl};
@@ -141,7 +141,8 @@ static FORGE_KEY: LazyLock<Option<(EcdsaKeyPair, SystemRandom)>> = LazyLock::new
     Some((key, rng))
 });
 
-const FORGE_KID: &str = "penta-forged";
+/// Names [`FORGE_KEY`] in the tokens and in the key set to host for them.
+static FORGE_KID: LazyLock<String> = LazyLock::new(|| canary("kid"));
 
 fn hmac<D: Digest>(block: usize, key: &[u8], msg: &[u8]) -> Vec<u8> {
     let mut k = if key.len() > block {
@@ -343,7 +344,7 @@ pub fn forge_jwt_variants(token: &str, opts: &JwtForgeOptions) -> Result<JwtForg
             "crv": "P-256",
             "x": B64.encode(&point[1..33]),
             "y": B64.encode(&point[33..65]),
-            "kid": FORGE_KID,
+            "kid": *FORGE_KID,
             "use": "sig",
             "alg": "ES256",
         });
@@ -359,7 +360,7 @@ pub fn forge_jwt_variants(token: &str, opts: &JwtForgeOptions) -> Result<JwtForg
                 .into(),
             &with(&[
                 ("alg", json!("ES256")),
-                ("kid", json!(FORGE_KID)),
+                ("kid", json!(*FORGE_KID)),
                 ("jwk", jwk),
             ]),
             &es256,
@@ -377,7 +378,7 @@ pub fn forge_jwt_variants(token: &str, opts: &JwtForgeOptions) -> Result<JwtForg
                 ),
                 &with(&[
                     ("alg", json!("ES256")),
-                    ("kid", json!(FORGE_KID)),
+                    ("kid", json!(*FORGE_KID)),
                     ("jku", json!(url)),
                 ]),
                 &es256,
@@ -389,7 +390,7 @@ pub fn forge_jwt_variants(token: &str, opts: &JwtForgeOptions) -> Result<JwtForg
                 ),
                 &with(&[
                     ("alg", json!("ES256")),
-                    ("kid", json!(FORGE_KID)),
+                    ("kid", json!(*FORGE_KID)),
                     ("x5u", json!(url)),
                 ]),
                 &es256,
