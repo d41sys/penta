@@ -2436,10 +2436,11 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                 &[("name", &m.name), ("version", &m.version)],
             );
             let mut rows = vec![
-                form::row(
+                // Across the row: an address or a command is longer than a value's place at
+                // the end of one.
+                form::stacked(
                     cx,
                     "extensions-install-source",
-                    size,
                     cx.text("extensions.detail.source"),
                     "",
                     value(source_words(m)),

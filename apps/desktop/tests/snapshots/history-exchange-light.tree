@@ -887,6 +887,7 @@ generic #shell @0,0,1512,949 hov
          generic @742,453,28,1
         generic @0,454,1512,473 hov
          generic #history-pair @0,454,1512,473 hov
+          generic #history-pair-probe @0,454,1512,473 sc=0,0,0,0 end
           generic #history-pair-body @0,454,1512,473 hov
            generic #history-halves @0,454,1512,473 hov
             generic #history-request @0,454,755.5,473 hov
