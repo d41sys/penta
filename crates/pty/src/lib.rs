@@ -668,10 +668,14 @@ impl Drop for PtyOutput {
 #[cfg(unix)]
 const BETWEEN_JOBS: std::time::Duration = std::time::Duration::from_millis(100);
 
-/// How long a command that follows is watched before a stop ends it: the prompt's own commands
-/// are done by then, or the mark that says the line has ended has been read.
+/// How long commands go on coming before a stop takes them for the line's and not the prompt's.
 #[cfg(unix)]
 const LINE_GOES_ON: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// The same right after the first job was ended. That nearly always ends the line too, so what
+/// follows is most likely the prompt's: a zsh `precmd` runs before the mark that says so.
+#[cfg(unix)]
+const LINE_GOES_ON_AFTER_THE_FIRST: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// `read` of the process `pid`, when it is there.
 #[cfg(unix)]
@@ -887,9 +891,14 @@ impl PtyIo {
 
     /// The job that follows when the shell is only between two commands of a loop or a list.
     /// `None` once the line has ended, or the shell has kept the front for [`BETWEEN_JOBS`]. What
-    /// started before `stop` is no such job but a shell inside this one, back in front.
+    /// started before `stop` is no such job but a shell inside this one, back in front. Jobs have
+    /// to come for as long as `watch`.
     #[cfg(unix)]
-    fn next_job(&self, stop: std::time::SystemTime) -> Option<nix::unistd::Pid> {
+    fn next_job(
+        &self,
+        stop: std::time::SystemTime,
+        watch: std::time::Duration,
+    ) -> Option<nix::unistd::Pid> {
         // Linux adds up two rounded times for the start of a process: up to a second too early.
         let stop = stop
             .duration_since(std::time::UNIX_EPOCH)
@@ -904,7 +913,7 @@ impl PtyIo {
             let now = std::time::Instant::now();
             if job.is_some() {
                 idle_since = now;
-                if now - *first_seen.get_or_insert(now) >= LINE_GOES_ON {
+                if now - *first_seen.get_or_insert(now) >= watch {
                     return job;
                 }
             } else if now - idle_since >= BETWEEN_JOBS {
@@ -921,19 +930,24 @@ impl PtyIo {
     #[cfg(unix)]
     fn end_foreground_job(&self) {
         let stop = std::time::SystemTime::now();
-        let Some(mut job) = self.foreground_job().or_else(|| self.next_job(stop)) else {
+        let Some(mut job) = self
+            .foreground_job()
+            .or_else(|| self.next_job(stop, LINE_GOES_ON))
+        else {
             return;
         };
         let work = policy::stop::begin(policy::stop::WorkKind::Terminal);
         let io = self.clone();
         std::thread::spawn(move || {
             let give_up = std::time::Instant::now() + policy::stop::STOP_WAIT;
+            let mut watch = LINE_GOES_ON_AFTER_THE_FIRST;
             loop {
                 io.end_job(job);
-                match io.next_job(stop) {
+                match io.next_job(stop, watch) {
                     Some(next) if std::time::Instant::now() < give_up => job = next,
                     _ => break,
                 }
+                watch = LINE_GOES_ON;
             }
             // A job that left at once waits for the stop to list it. Bounded: work begun after
             // the list was taken is never told.

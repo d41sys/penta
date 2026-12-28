@@ -1145,7 +1145,7 @@ async fn a_global_stop_leaves_the_commands_of_the_prompt_alone() -> TestResult {
         (
             ".zshrc",
             "mine() { /bin/sleep 0.2; echo $? >> $HOME/prompt; }\nprecmd_functions+=(mine)\n\
-             precmd() { /bin/sleep 0.05; echo $? >> $HOME/prompt; }\n",
+             precmd() { /bin/sleep 0.4; echo $? >> $HOME/prompt; }\n",
         ),
         (
             ".bash_profile",
