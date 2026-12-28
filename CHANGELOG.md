@@ -56,6 +56,9 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 ### Fixed
 
 - In the authorization matrix the results stand under the name of their identity, also when a name is long.
+- Whether an agent's request changes or deletes data is judged from what is sent, with its vault secrets filled in, and deny rules are held against that too. A `;` in the query separates fields as `&` does. An allow rule that names a path covers a request only when its path fits the rule as written and with needless escapes decoded; any other is asked for. A rule that names only the host covers every path on it, as before.
+- Stop all also ends a request that waits its turn at the proxy or for the server's answer, and one whose response is still being read whole; a request already in History says there that it was stopped. The last piece of a finished download, waiting for a slow browser, no longer counts as running.
+- When a kept connection closes under a request, the proxy sends it again only when nothing in it asks for a change: a method override or a GraphQL mutation in a GET is sent once.
 - Stop all names the terminal command it ended, and waits for it, also while the disk is busy.
 - A row in HTTP History whose request body was too large to keep still says so when Penta quits, or cannot record the rest, while its response arrives.
 - A nuclei import opens a finding again that only the proof gate had dismissed, with the scanner's title and severity. It was counted as a duplicate and dropped. The import says how many it reopened, and a finding a person closed stays closed.
