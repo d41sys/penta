@@ -17,8 +17,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::ValueEnum;
 use domain::{
-    FindingLane, FindingRecord, RESOLVED_FINDING_STATUSES, WorkspaceLayout, WorkspaceStore,
-    load_manifest,
+    FindingLane, FindingRecord, WorkspaceLayout, WorkspaceStore, finding_is_open, load_manifest,
 };
 use protect::{ScanSurface, SecretScanner};
 use serde_json::{Value, json};
@@ -314,7 +313,7 @@ impl FromStr for SeverityThreshold {
 /// Which findings the CI gate counts by lane.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, ValueEnum)]
 pub enum GateLane {
-    /// Every finding, whatever its lane (the gate's behaviour before lanes existed).
+    /// Every open finding, whatever its lane; a refuted one is not open.
     #[default]
     Any,
     /// Only findings proven exploitable ("no exploit, no report").
@@ -343,6 +342,8 @@ impl GateLane {
 pub struct GateFinding {
     pub record: FindingRecord,
     pub lane: FindingLane,
+    /// The triage state; `pending` when the finding has none.
+    pub triage: String,
 }
 
 /// Every finding in `store` with its lane.
@@ -353,12 +354,21 @@ pub fn gate_findings_from_store(store: &WorkspaceStore) -> Result<Vec<GateFindin
         .into_iter()
         .map(|l| (l.finding_id, l.lane))
         .collect();
+    let mut triages: HashMap<String, String> = store
+        .list_finding_triages()
+        .map_err(|err| DoctorError::StoreError(err.to_string()))?
+        .into_iter()
+        .map(|t| (t.finding_id, t.triage_status))
+        .collect();
     Ok(store
         .list_findings()
         .map_err(|err| DoctorError::StoreError(err.to_string()))?
         .into_iter()
         .map(|record| GateFinding {
             lane: lanes.get(&record.id).copied().unwrap_or_default(),
+            triage: triages
+                .remove(&record.id)
+                .unwrap_or_else(|| "pending".to_string()),
             record,
         })
         .collect())
@@ -453,17 +463,10 @@ impl SeverityGateReport {
     }
 }
 
-/// Returns `true` when a `FindingRecord.status` represents a resolved or suppressed finding.
-#[must_use]
-pub fn is_resolved_status(status: &str) -> bool {
-    RESOLVED_FINDING_STATUSES.contains(&status.trim().to_ascii_lowercase().as_str())
-}
-
 /// Evaluate workspace findings against a CI severity gate threshold.
 ///
-/// Findings outside `lane` are left out first. Resolved findings (`fixed`, `false_positive`,
-/// `accepted_risk`, `closed`, `resolved`, `duplicate`, `ignored`) are excluded unless
-/// `include_resolved` is `true`. Returns `exit_code == 0` when clean and `exit_code == 2` when
+/// Findings outside `lane` are left out first. Findings that are not open (a resolved status or
+/// triage state, or refuted) are excluded unless `include_resolved` is `true`. Returns `exit_code == 0` when clean and `exit_code == 2` when
 /// breached.
 #[must_use]
 pub fn evaluate_severity_gate(
@@ -485,7 +488,9 @@ pub fn evaluate_severity_gate(
             continue;
         }
         let finding = &gate_finding.record;
-        if !include_resolved && is_resolved_status(&finding.status) {
+        if !include_resolved
+            && !finding_is_open(&finding.status, &gate_finding.triage, gate_finding.lane)
+        {
             excluded_resolved += 1;
             continue;
         }
@@ -2054,6 +2059,7 @@ mod tests {
         .map(|record| GateFinding {
             record,
             lane: FindingLane::Candidate,
+            triage: "pending".to_string(),
         })
         .collect();
 
@@ -2081,6 +2087,7 @@ mod tests {
         let gf = |id: &str, sev: &str, status: &str, lane: FindingLane| GateFinding {
             record: make_finding(id, sev, status),
             lane,
+            triage: "pending".to_string(),
         };
         let findings = vec![
             gf("F-cand", "critical", "candidate", FindingLane::Candidate),
@@ -2089,9 +2096,10 @@ mod tests {
             gf("F-fixed", "critical", "fixed", FindingLane::Exploited),
         ];
         let any = evaluate_severity_gate(&findings, SeverityThreshold::High, false, GateLane::Any);
-        assert!(
-            any.breached,
-            "today's behaviour: the critical candidate breaches"
+        assert_eq!(
+            any.breaching_finding_ids,
+            ["F-cand"],
+            "a refuted finding is not open"
         );
         assert_eq!(any.excluded_by_lane, 0);
 
@@ -2169,7 +2177,10 @@ mod tests {
         let layout = init_workspace(&ws, "wal-ws", &["127.0.0.1".to_string()])?;
         // Keep store open so WAL sidecar stays live while doctor inspects read-only!
         let store = WorkspaceStore::open(&layout.db_file)?;
-        store.upsert_finding(&make_finding("F-WAL", "high", "verified"))?;
+        store.upsert_finding(
+            &make_finding("F-WAL", "high", "verified"),
+            domain::VerdictSource::Scan,
+        )?;
 
         let tables = read_sqlite_schema_tables_readonly(&layout.db_file)?;
         for required in REQUIRED_PENTA_TABLES {

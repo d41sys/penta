@@ -2314,23 +2314,26 @@ mod tests {
             ("F-checked", None),
         ] {
             host.store
-                .upsert_finding(&domain::store::FindingRecord {
-                    id: id.into(),
-                    title: "IDOR".into(),
-                    severity: "high".into(),
-                    vuln_class: "idor".into(),
-                    status: "verified".into(),
-                    asset_id: None,
-                    traffic_id,
-                    summary: String::new(),
-                    poc_script: None,
-                    created_at_ms: 1,
-                })
+                .upsert_finding(
+                    &domain::store::FindingRecord {
+                        id: id.into(),
+                        title: "IDOR".into(),
+                        severity: "high".into(),
+                        vuln_class: "idor".into(),
+                        status: "verified".into(),
+                        asset_id: None,
+                        traffic_id,
+                        summary: String::new(),
+                        poc_script: None,
+                        created_at_ms: 1,
+                    },
+                    domain::VerdictSource::Scan,
+                )
                 .unwrap();
         }
 
         for id in ["F-lost", "F-unmarked", "F-gone"] {
-            let lost = host.findings_retest(id.into()).await.unwrap();
+            let lost = host.findings_retest(id.into()).await.unwrap().0;
             assert_eq!(lost.verdict, "execution_failed", "{lost:?}");
             assert!(wire.try_recv().is_err(), "a request left without its body");
         }
@@ -2347,7 +2350,7 @@ mod tests {
         host.store
             .set_finding_retest_check("F-checked", &check.to_string(), 1)
             .unwrap();
-        let fixed = host.findings_retest("F-checked".into()).await.unwrap();
+        let fixed = host.findings_retest("F-checked".into()).await.unwrap().0;
         assert_eq!(fixed.verdict, "fixed", "{fixed:?}");
         assert!(fixed.evidence_blob_hash.is_some());
         let status = host
@@ -2427,18 +2430,21 @@ mod tests {
             })
             .unwrap();
         host.store
-            .upsert_finding(&domain::store::FindingRecord {
-                id: "F-handle".into(),
-                title: "IDOR".into(),
-                severity: "high".into(),
-                vuln_class: "idor".into(),
-                status: "open".into(),
-                asset_id: None,
-                traffic_id: Some(traffic_id),
-                summary: String::new(),
-                poc_script: None,
-                created_at_ms: 1,
-            })
+            .upsert_finding(
+                &domain::store::FindingRecord {
+                    id: "F-handle".into(),
+                    title: "IDOR".into(),
+                    severity: "high".into(),
+                    vuln_class: "idor".into(),
+                    status: "open".into(),
+                    asset_id: None,
+                    traffic_id: Some(traffic_id),
+                    summary: String::new(),
+                    poc_script: None,
+                    created_at_ms: 1,
+                },
+                domain::VerdictSource::Scan,
+            )
             .unwrap();
         let request = proxy::ReplayRequest {
             method: "GET".into(),
@@ -2447,7 +2453,7 @@ mod tests {
             body: Vec::new(),
         };
 
-        let retest = host.findings_retest("F-handle".into()).await.unwrap();
+        let retest = host.findings_retest("F-handle".into()).await.unwrap().0;
         assert_eq!(retest.status_code, Some(200), "{retest:?}");
         assert_ne!(retest.verdict, "fixed");
         assert!(wire.try_recv().unwrap().contains(TOKEN));
@@ -3105,18 +3111,21 @@ mod tests {
             "control_then": {"status": 200, "body": "ok"},
         });
         host.store
-            .upsert_finding(&domain::store::FindingRecord {
-                id: "F-held".into(),
-                title: "IDOR".into(),
-                severity: "high".into(),
-                vuln_class: "idor".into(),
-                status: "verified".into(),
-                asset_id: None,
-                traffic_id: None,
-                summary: String::new(),
-                poc_script: None,
-                created_at_ms: 1,
-            })
+            .upsert_finding(
+                &domain::store::FindingRecord {
+                    id: "F-held".into(),
+                    title: "IDOR".into(),
+                    severity: "high".into(),
+                    vuln_class: "idor".into(),
+                    status: "verified".into(),
+                    asset_id: None,
+                    traffic_id: None,
+                    summary: String::new(),
+                    poc_script: None,
+                    created_at_ms: 1,
+                },
+                domain::VerdictSource::Scan,
+            )
             .unwrap();
         host.store
             .set_finding_retest_check("F-held", &check.to_string(), 1)

@@ -311,7 +311,7 @@ async fn a_rescan_leaves_the_text_an_agent_gave_a_scans_finding() -> TestResult 
             status: status.into(),
             ..scanned.clone()
         };
-        store.upsert_finding(&told)?;
+        store.upsert_finding(&told, domain::VerdictSource::Scan)?;
         audit(&store, addr, &["/string?id=7"], cfg.clone()).await;
         let kept = finding(&store)?;
         assert_eq!(kept.title, told.title);

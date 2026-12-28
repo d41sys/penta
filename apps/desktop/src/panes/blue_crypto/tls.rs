@@ -6,7 +6,7 @@
 
 use std::rc::Rc;
 
-use domain::FindingRecord;
+use domain::{FindingRecord, VerdictSource};
 use proxy::{CryptoAuditSeverity, GRADING_RULES, Probe, TlsAssessment, TlsFinding};
 use weft::kit::{MenuOption, Tone};
 use weft::{Cx, El, col, row, wrap_row};
@@ -300,10 +300,11 @@ pub(super) fn create_findings(app: &mut App) {
             poc_script: None,
             created_at_ms: now,
         };
-        match host
-            .store
-            .upsert_finding_dedup_with_fingerprint(&record, &format!("tls:{target}:{}", f.id))
-        {
+        match host.store.upsert_finding_dedup_with_fingerprint(
+            &record,
+            &format!("tls:{target}:{}", f.id),
+            VerdictSource::Scan,
+        ) {
             Ok(_) => made += 1,
             Err(e) => {
                 failed = Some(e.to_string());

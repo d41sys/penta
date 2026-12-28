@@ -31,3 +31,4 @@ pub fn bind_vault_roles(store: &WorkspaceStore, host: &str) -> Result<(), domain
     }});
     store.set_kv(domain::AUTHZ_SETTINGS_KEY, &settings.to_string(), 1)
 }
+mod verdict_cases;

@@ -10,6 +10,7 @@ use weft::{Align, Builtin, Cx, El, row, wrap_row};
 use super::due_words;
 use super::issues::move_items;
 use super::model::{extract_request_from_poc, owasp_class_of};
+use super::verdict;
 use super::words::{lane_key, severity_key, triage_key};
 use super::{
     IssueRow, OpenMenu, delete_issues, edit, evidence, lane_tone, now_ms, retest_selected,
@@ -102,6 +103,12 @@ pub(super) fn part(app: &App, cx: &Cx, width: f32) -> El<App> {
         .h(0.0)
         .fade_scroll_y(cx, "findings-detail-scroll", ui::Surface::Island)
         .child(meta(cx, issue, &f.sla))
+        .children(verdict::new_result(
+            app,
+            cx,
+            "findings-sec-new-result",
+            issue,
+        ))
         .child(location(cx, issue))
         .child(description)
         .children(bound)
@@ -109,6 +116,7 @@ pub(super) fn part(app: &App, cx: &Cx, width: f32) -> El<App> {
         .child(reproduction(cx, issue))
         .child(remediation(cx, issue))
         .child(retests_section(cx, "findings-sec-retests", issue))
+        .child(verdict::history(cx, "findings-sec-verdicts", issue))
         .child(screenshots::view(app, cx, issue, width))
         .child(notes(cx, issue))
         .child(details(cx, issue, &f.sla));
@@ -316,7 +324,7 @@ pub(super) fn retests_section(cx: &Cx, key: &str, issue: &IssueRow) -> El<App> {
                 .map_or_else(String::new, |h| {
                     cx.format("findings.detail.evidence_blob", &[("hash", &h)])
                 });
-            let head = row()
+            let head = wrap_row()
                 .w_full()
                 .gap(space::SM)
                 .align(Align::Center)

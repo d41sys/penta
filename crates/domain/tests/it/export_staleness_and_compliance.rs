@@ -209,6 +209,7 @@ fn staleness_classification_covers_fresh_aging_stale_unverified_and_retest_prece
 fn staleness_renders_consistently_across_markdown_json_sarif21_and_html() -> TestResult {
     let items = vec![
         EnrichedFinding {
+            verdict: Default::default(),
             screenshots: Vec::new(),
             finding: mk_finding(
                 "F-FRESH",
@@ -230,6 +231,7 @@ fn staleness_renders_consistently_across_markdown_json_sarif21_and_html() -> Tes
             )],
         },
         EnrichedFinding {
+            verdict: Default::default(),
             screenshots: Vec::new(),
             finding: mk_finding(
                 "F-AGING",
@@ -246,6 +248,7 @@ fn staleness_renders_consistently_across_markdown_json_sarif21_and_html() -> Tes
             retests: Vec::new(),
         },
         EnrichedFinding {
+            verdict: Default::default(),
             screenshots: Vec::new(),
             finding: mk_finding(
                 "F-STALE",
@@ -267,6 +270,7 @@ fn staleness_renders_consistently_across_markdown_json_sarif21_and_html() -> Tes
             )],
         },
         EnrichedFinding {
+            verdict: Default::default(),
             screenshots: Vec::new(),
             finding: mk_finding(
                 "F-UNV",

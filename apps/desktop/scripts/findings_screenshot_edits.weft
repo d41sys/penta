@@ -17,8 +17,8 @@ settle
 focus findings-shot-mask-0
 key ArrowRight shift
 key ArrowRight shift
-press-at 1233 708
-press-at 1233 708
+press findings-shot-open-{id}
+press findings-shot-open-{id}
 tick 800
 settle
 expect findings-shot-mask-0 label = Mask 1 of 1: 133 by 800 at 153, 800
@@ -44,10 +44,10 @@ tick 400
 settle
 expect findings-shot-canvas w = 400
 expect findings-shot-canvas h = 2400
-wheel 650 950 0 -2040
+wheel 650 1032 0 -2040
 tick 400
 settle
-drag 337 1038 537 1078
+drag 337 1120 537 1160
 tick 500
 settle
 expect findings-shot-mask-1 label = Mask 2 of 2: 200 by 40 at 40, 2200

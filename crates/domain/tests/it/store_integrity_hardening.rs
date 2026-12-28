@@ -175,7 +175,7 @@ fn referenced_blob_hashes_propagates_sqlite_errors_instead_of_returning_empty()
         Some("hash_req_1".to_string()),
         Some("hash_resp_1".to_string()),
     ))?;
-    store.upsert_finding(&sample_finding("F-1"))?;
+    store.upsert_finding(&sample_finding("F-1"), domain::VerdictSource::Scan)?;
     store.record_poc_replay(&PocReplayRecord {
         id: 0,
         finding_id: "F-1".to_string(),
@@ -351,7 +351,7 @@ fn verify_workspace_integrity_checks_all_four_evidence_tables_and_pragmas()
         Some(req_hash),
         Some(resp_hash),
     ))?;
-    store.upsert_finding(&sample_finding("F-INT-1"))?;
+    store.upsert_finding(&sample_finding("F-INT-1"), domain::VerdictSource::Scan)?;
     store.record_poc_replay(&PocReplayRecord {
         id: 0,
         finding_id: "F-INT-1".to_string(),
@@ -477,7 +477,7 @@ fn fts5_dos_bounds_and_query_limit_clamping() -> Result<(), Box<dyn std::error::
     );
 
     // 4. MAX_QUERY_LIMIT clamping proven against > 10,000 rows in traffic_exchanges and finding_evidence
-    store.upsert_finding(&sample_finding("F-BULK"))?;
+    store.upsert_finding(&sample_finding("F-BULK"), domain::VerdictSource::Scan)?;
     {
         let mut raw = Connection::open(&db_path)?;
         let tx = raw.transaction()?;
@@ -550,14 +550,17 @@ fn referential_integrity_parent_checks_and_migration_0009_cascade_triggers()
     });
     assert!(matches!(bad_ev, Err(StoreError::FindingNotFound(_))));
 
-    let bad_triage = store.upsert_finding_triage(&FindingTriageRecord {
-        finding_id: "F-MISSING".to_string(),
-        fingerprint: "fp".to_string(),
-        poe_level: "L2".to_string(),
-        triage_status: "confirmed".to_string(),
-        verification_note: "orphan".to_string(),
-        updated_at_ms: 1000,
-    });
+    let bad_triage = store.upsert_finding_triage(
+        &FindingTriageRecord {
+            finding_id: "F-MISSING".to_string(),
+            fingerprint: "fp".to_string(),
+            poe_level: "L2".to_string(),
+            triage_status: "confirmed".to_string(),
+            verification_note: "orphan".to_string(),
+            updated_at_ms: 1000,
+        },
+        domain::VerdictSource::Scan,
+    );
     assert!(matches!(bad_triage, Err(StoreError::FindingNotFound(_))));
 
     let bad_ann = store.upsert_traffic_annotation(&TrafficAnnotationRecord {
@@ -571,8 +574,8 @@ fn referential_integrity_parent_checks_and_migration_0009_cascade_triggers()
     assert!(matches!(bad_ann, Err(StoreError::TrafficNotFound(999_999))));
 
     // 2. Valid parent rows allow child inserts, and deleting parents triggers MIGRATION_0009 cleanup
-    store.upsert_finding(&sample_finding("F-DEL"))?;
-    store.upsert_finding(&sample_finding("F-KEEP"))?;
+    store.upsert_finding(&sample_finding("F-DEL"), domain::VerdictSource::Scan)?;
+    store.upsert_finding(&sample_finding("F-KEEP"), domain::VerdictSource::Scan)?;
     let tid_del = store.record_traffic(&sample_traffic("del.local", "/a", None, None))?;
     let tid_keep = store.record_traffic(&sample_traffic("keep.local", "/b", None, None))?;
 
@@ -586,14 +589,17 @@ fn referential_integrity_parent_checks_and_migration_0009_cascade_triggers()
             note: "bound".to_string(),
             created_at_ms: 1001,
         })?;
-        store.upsert_finding_triage(&FindingTriageRecord {
-            finding_id: fid.to_string(),
-            fingerprint: format!("fp-{fid}"),
-            poe_level: "L2".to_string(),
-            triage_status: "confirmed".to_string(),
-            verification_note: "ok".to_string(),
-            updated_at_ms: 1001,
-        })?;
+        store.upsert_finding_triage(
+            &FindingTriageRecord {
+                finding_id: fid.to_string(),
+                fingerprint: format!("fp-{fid}"),
+                poe_level: "L2".to_string(),
+                triage_status: "confirmed".to_string(),
+                verification_note: "ok".to_string(),
+                updated_at_ms: 1001,
+            },
+            domain::VerdictSource::Scan,
+        )?;
     }
 
     for tid in [tid_del, tid_keep] {
@@ -752,18 +758,21 @@ fn run_history_search_is_bounded_and_takes_query_syntax_as_words() -> Result<(),
     assert!(search("newer", 0)?.is_empty());
 
     // Many replies do not push out the one finding.
-    store.upsert_finding(&FindingRecord {
-        id: "F-1".to_string(),
-        title: "newer than none".to_string(),
-        severity: "low".to_string(),
-        vuln_class: "CWE-200".to_string(),
-        status: "candidate".to_string(),
-        asset_id: None,
-        traffic_id: None,
-        summary: String::new(),
-        poc_script: None,
-        created_at_ms: 0,
-    })?;
+    store.upsert_finding(
+        &FindingRecord {
+            id: "F-1".to_string(),
+            title: "newer than none".to_string(),
+            severity: "low".to_string(),
+            vuln_class: "CWE-200".to_string(),
+            status: "candidate".to_string(),
+            asset_id: None,
+            traffic_id: None,
+            summary: String::new(),
+            poc_script: None,
+            created_at_ms: 0,
+        },
+        domain::VerdictSource::Scan,
+    )?;
     let mixed = search("newer", 2)?;
     assert_eq!(mixed[0].kind, domain::RunHistoryKind::Finding);
     assert_eq!(mixed[1].kind, domain::RunHistoryKind::Reply);

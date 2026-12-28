@@ -426,18 +426,21 @@ fn sqlite_code_review_ledger_crud_validation_and_migration_idempotency()
         ));
 
         // Seed a finding so we can link an annotation and test deletion unlink trigger.
-        store.upsert_finding(&FindingRecord {
-            id: "F-CR-1".to_string(),
-            title: "SQLi in invoice lookup".to_string(),
-            severity: "critical".to_string(),
-            vuln_class: "CWE-89".to_string(),
-            status: "candidate".to_string(),
-            asset_id: None,
-            traffic_id: None,
-            summary: "Unparameterized SQL query".to_string(),
-            poc_script: None,
-            created_at_ms: 105,
-        })?;
+        store.upsert_finding(
+            &FindingRecord {
+                id: "F-CR-1".to_string(),
+                title: "SQLi in invoice lookup".to_string(),
+                severity: "critical".to_string(),
+                vuln_class: "CWE-89".to_string(),
+                status: "candidate".to_string(),
+                asset_id: None,
+                traffic_id: None,
+                summary: "Unparameterized SQL query".to_string(),
+                poc_script: None,
+                created_at_ms: 105,
+            },
+            domain::VerdictSource::Scan,
+        )?;
 
         // Invalid annotation inputs rejected cleanly.
         assert!(matches!(

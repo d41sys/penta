@@ -762,18 +762,21 @@ async fn coverage_and_hypothesis_tools_enforce_canonical_states_and_reopen_invar
             ..domain::TrafficRecord::default()
         })?;
     }
-    store.upsert_finding(&domain::FindingRecord {
-        id: "F-1".to_string(),
-        title: "IDOR".to_string(),
-        severity: "high".to_string(),
-        vuln_class: "CWE-639".to_string(),
-        status: "verified".to_string(),
-        asset_id: None,
-        traffic_id: Some(1),
-        summary: String::new(),
-        poc_script: None,
-        created_at_ms: 1,
-    })?;
+    store.upsert_finding(
+        &domain::FindingRecord {
+            id: "F-1".to_string(),
+            title: "IDOR".to_string(),
+            severity: "high".to_string(),
+            vuln_class: "CWE-639".to_string(),
+            status: "verified".to_string(),
+            asset_id: None,
+            traffic_id: Some(1),
+            summary: String::new(),
+            poc_script: None,
+            created_at_ms: 1,
+        },
+        domain::VerdictSource::Scan,
+    )?;
     let bus = EventBus::new();
     let policy = ScopePolicy::new(vec!["127.0.0.1:3000".to_string()], vec![], true);
     let vault = AgentVaultBroker::ephemeral();

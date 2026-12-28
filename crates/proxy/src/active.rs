@@ -12,8 +12,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
 use domain::{
-    FindingEvidenceRecord, FindingRecord, HeaderList, Role, StoreError, TryReason, WorkspaceStore,
-    compute_finding_fingerprint,
+    FindingEvidenceRecord, FindingRecord, HeaderList, MachineResult, Role, StoreError, TryReason,
+    VerdictSource, WorkspaceStore, compute_finding_fingerprint,
 };
 use policy::{ActionRisk, PolicyDecision};
 use regex::{Regex, RegexBuilder};
@@ -2067,7 +2067,8 @@ fn persist(ctx: AttackContext<'_>, issue: &AuditIssue) -> Option<(String, Result
             || known.status == "verified")
         && !ctx.store.dismissed_by_gate(&known.id).ok()?
     {
-        let stored = attach_evidence(ctx.store, &known.id, issue, now_ms);
+        let stored = seen_again(ctx.store, &known.id, issue, now_ms)
+            .and(attach_evidence(ctx.store, &known.id, issue, now_ms));
         return Some((known.id.clone(), stored));
     }
     let known_is_lead = known
@@ -2077,7 +2078,8 @@ fn persist(ctx: AttackContext<'_>, issue: &AuditIssue) -> Option<(String, Result
         && !known_is_lead
         && let Some(proven) = known
     {
-        return Some((proven.id, Ok(())));
+        let noted = seen_again(ctx.store, &proven.id, issue, now_ms);
+        return Some((proven.id, noted));
     }
     let summary = format!(
         "{}\n\nURL: {} {}{SCAN_SUMMARY}{:?} `{}`\nPayload: {}\nConfidence: {:?}\nEvidence: {}\nProof traffic: {}",
@@ -2114,15 +2116,18 @@ fn persist(ctx: AttackContext<'_>, issue: &AuditIssue) -> Option<(String, Result
     };
     let (id, _) = ctx
         .store
-        .upsert_finding_dedup_with_fingerprint(&record, &fingerprint)
+        .upsert_finding_dedup_with_fingerprint(&record, &fingerprint, VerdictSource::Scan)
         .ok()?;
     let retitled = if known_is_lead && !issue.is_sql_lead() {
         ctx.store.get_finding(&id).and_then(|merged| {
             merged.map_or(Ok(()), |merged| {
-                ctx.store.upsert_finding(&FindingRecord {
-                    title: record.title,
-                    ..merged
-                })
+                ctx.store.upsert_finding(
+                    &FindingRecord {
+                        title: record.title,
+                        ..merged
+                    },
+                    VerdictSource::Scan,
+                )
             })
         })
     } else {
@@ -2130,6 +2135,25 @@ fn persist(ctx: AttackContext<'_>, issue: &AuditIssue) -> Option<(String, Result
     };
     let stored = attach_evidence(ctx.store, &id, issue, now_ms).and(retitled);
     Some((id, stored))
+}
+
+/// Note that the scan came to the known finding `finding_id` again: a person who called it fixed
+/// is shown that.
+fn seen_again(
+    store: &WorkspaceStore,
+    finding_id: &str,
+    issue: &AuditIssue,
+    now_ms: i64,
+) -> Result<(), StoreError> {
+    store
+        .note_machine_result(
+            finding_id,
+            MachineResult::Found,
+            VerdictSource::Scan,
+            &issue.title,
+            now_ms,
+        )
+        .map(drop)
 }
 
 /// Attach the issue's exchanges to the finding as claims (L1), unless the same check did before.

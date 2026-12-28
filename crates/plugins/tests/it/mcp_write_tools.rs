@@ -983,7 +983,8 @@ async fn record_finding_never_rewrites_a_finding_it_matches() -> TestResult {
     let id = out["finding_id"].as_str().ok_or("id")?.to_string();
     let mut confirmed = h.store.get_finding(&id)?.ok_or("finding")?;
     confirmed.status = "confirmed".to_string();
-    h.store.upsert_finding(&confirmed)?;
+    h.store
+        .upsert_finding(&confirmed, domain::VerdictSource::Scan)?;
 
     let (err, again) = call(
         &ctx,
@@ -1512,7 +1513,8 @@ async fn a_scan_adds_its_evidence_to_an_agents_finding_and_keeps_its_words() -> 
     // The tester thinks less of it than the scanner will.
     let mut reported = h.store.get_finding(&id)?.ok_or("finding")?;
     reported.severity = "low".into();
-    h.store.upsert_finding(&reported)?;
+    h.store
+        .upsert_finding(&reported, domain::VerdictSource::Scan)?;
 
     assert_eq!(scan_for_xss(&h, port).await?, id);
     assert_eq!(h.store.get_finding(&id)?.ok_or("finding")?, reported);
@@ -1622,9 +1624,9 @@ async fn a_new_report_reopens_what_only_the_gate_dismissed() -> TestResult {
         .ok_or("finding")?;
     open.id = "F-open".into();
     open.status = "candidate".into();
-    h.store.upsert_finding(&open)?;
-    h.store
-        .upsert_finding_triage(&domain::FindingTriageRecord {
+    h.store.upsert_finding(&open, domain::VerdictSource::Scan)?;
+    h.store.upsert_finding_triage(
+        &domain::FindingTriageRecord {
             finding_id: "F-open".into(),
             fingerprint: proxy::active::parameter_fingerprint(
                 "CWE-79",
@@ -1636,7 +1638,9 @@ async fn a_new_report_reopens_what_only_the_gate_dismissed() -> TestResult {
             triage_status: "pending".into(),
             verification_note: String::new(),
             updated_at_ms: 2,
-        })?;
+        },
+        domain::VerdictSource::Scan,
+    )?;
     let out = report_xss(&ctx, at, Some("page")).await?;
     assert_eq!(out["finding_id"], "F-open");
     assert_eq!(

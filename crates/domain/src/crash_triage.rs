@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::store::{FindingRecord, StoreError, WorkspaceStore};
+use crate::store::{FindingRecord, StoreError, VerdictSource, WorkspaceStore};
 
 /// Maximum accepted crash trace input size (2 MiB).
 pub const MAX_CRASH_TRACE_BYTES: usize = 2 * 1024 * 1024;
@@ -176,8 +176,11 @@ pub fn promote_crash_to_finding(
         created_at_ms: current_epoch_ms(),
     };
 
-    let (persisted_id, _deduped) =
-        store.upsert_finding_dedup_with_fingerprint(&finding, &effective_fp)?;
+    let (persisted_id, _deduped) = store.upsert_finding_dedup_with_fingerprint(
+        &finding,
+        &effective_fp,
+        VerdictSource::Scan,
+    )?;
 
     match store.get_finding(&persisted_id)? {
         Some(record) => Ok(record),
