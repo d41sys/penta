@@ -68,6 +68,8 @@ pub(crate) struct GateShared {
     ready_since_command: AtomicBool,
     /// The allowed line's command started (its output-start mark came).
     output_started: AtomicBool,
+    /// The line's end mark came: what runs until the prompt is the prompt's own.
+    line_ended: AtomicBool,
 }
 
 impl GateShared {
@@ -82,7 +84,14 @@ impl GateShared {
             sourced: AtomicBool::new(false),
             ready_since_command: AtomicBool::new(false),
             output_started: AtomicBool::new(false),
+            line_ended: AtomicBool::new(false),
         }
+    }
+
+    /// The hook says that no line of the user's runs: the shell is at its prompt or on its way.
+    pub(crate) fn between_lines(&self) -> bool {
+        matches!(self.phase(), Phase::Starting | Phase::AtPrompt)
+            || self.line_ended.load(Ordering::Acquire)
     }
 
     fn phase(&self) -> Phase {
@@ -648,12 +657,14 @@ impl GateSession {
                 }
             }
             Mark::CommandEnd { duration_ms, .. } => {
+                self.shared.line_ended.store(true, Ordering::Release);
                 if let Some(started) = self.started.take() {
                     *duration_ms =
                         Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
                 }
             }
             Mark::OutputStart => {
+                self.shared.line_ended.store(false, Ordering::Release);
                 self.started = Some(std::time::Instant::now());
                 if self.shared.phase() == Phase::AtPrompt {
                     // A command starts and Penta allowed none: whatever the hook did or did not
@@ -718,6 +729,7 @@ impl GateSession {
         match verdict {
             Verdict::Allow if wrote => {
                 self.allowed_since_ready += 1;
+                self.shared.line_ended.store(false, Ordering::Release);
                 self.shared.set(Phase::Running);
                 self.shared
                     .ready_since_command

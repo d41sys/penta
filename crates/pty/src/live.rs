@@ -1072,6 +1072,134 @@ async fn a_global_stop_names_the_command_it_ended_while_another_hook_is_slow() -
     Ok(())
 }
 
+/// Each command of the loop is a job of its own. A stop can come between two of them, or while one
+/// is starting, when the shell loses the interrupt that would end the loop.
+#[tokio::test]
+async fn a_global_stop_ends_a_shell_loop_of_short_commands() -> TestResult {
+    for shell in shells() {
+        let mut t = Term::start(Start::new("stop-loop", shell)).await?;
+        t.next_prompt().await?;
+        let mut went_on = Vec::new();
+        for round in 0..30_u64 {
+            let seen = t.prompts();
+            let command = ["/bin/sleep 0.01", "/usr/bin/true"][usize::from(round % 3 == 2)];
+            t.send(format!("while true; do {command}; done\r").as_bytes())?;
+            t.until("the loop", |t| t.io().shell_in_foreground() == Some(false))
+                .await?;
+            tokio::time::sleep(Duration::from_millis(200 + round)).await;
+            let report = policy::stop::stop_all(Duration::from_secs(10)).await;
+            assert_eq!(
+                report.stopped.get(&policy::stop::WorkKind::Terminal),
+                Some(&1),
+                "{shell}: {report:?}"
+            );
+            let back = t.until("the prompt", |t| t.prompts() > seen);
+            if tokio::time::timeout(Duration::from_secs(2), back)
+                .await
+                .is_err()
+            {
+                went_on.push(round);
+                t.send(b"\x03")?;
+                t.until("the prompt", |t| t.prompts() > seen).await?;
+            }
+        }
+        assert!(went_on.is_empty(), "{shell}: went on in rounds {went_on:?}");
+    }
+    Ok(())
+}
+
+/// `sh` has no hook to say that its prompt is back.
+#[tokio::test]
+async fn a_global_stop_ends_a_loop_in_a_shell_without_the_hook() -> TestResult {
+    let mut t = Term::start(Start::new("stop-sh", "/bin/sh")).await?;
+    t.until("the shell", |t| t.io().shell_in_foreground() == Some(true))
+        .await?;
+    let idle = policy::stop::stop_all(Duration::from_secs(10)).await;
+    assert!(idle.stopped.is_empty(), "nothing ran: {idle:?}");
+    let count = t.home.join("count");
+    for round in 0..20_u64 {
+        t.send(
+            format!(
+                "while true; do /bin/sleep 0.01; echo x >> {}; done\r",
+                count.display()
+            )
+            .as_bytes(),
+        )?;
+        t.until("the loop", |_| {
+            std::fs::metadata(&count).is_ok_and(|m| m.len() > 10)
+        })
+        .await?;
+        tokio::time::sleep(Duration::from_millis(round)).await;
+        policy::stop::stop_all(Duration::from_secs(10)).await;
+        std::fs::write(&count, "")?;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(std::fs::read_to_string(&count)?, "", "round {round}");
+    }
+    Ok(())
+}
+
+/// What the prompt runs comes in front right after the command that was ended.
+#[tokio::test]
+async fn a_global_stop_leaves_the_commands_of_the_prompt_alone() -> TestResult {
+    let files: &[(&str, &str)] = &[
+        (
+            ".zshrc",
+            "mine() { /bin/sleep 0.2; echo $? >> $HOME/prompt; }\nprecmd_functions+=(mine)\n\
+             precmd() { /bin/sleep 0.4; echo $? >> $HOME/prompt; }\n",
+        ),
+        (
+            ".bash_profile",
+            "mine() { /bin/sleep 0.2; echo $? >> $HOME/prompt; }\nPROMPT_COMMAND=mine\n",
+        ),
+    ];
+    for shell in shells() {
+        let mut t = Term::start(Start::new("stop-prompt", shell).files(files)).await?;
+        t.next_prompt().await?;
+        for _ in 0..5 {
+            let seen = t.prompts();
+            t.send(b"sleep 600\r")?;
+            t.until("the job", |t| {
+                t.io().foreground_process().as_deref() == Some("sleep")
+            })
+            .await?;
+            policy::stop::stop_all(Duration::from_secs(10)).await;
+            t.until("the prompt", |t| t.prompts() > seen).await?;
+            assert_eq!(t.io().checking(), Checking::Checked, "{shell}");
+        }
+        let codes = std::fs::read_to_string(t.home.join("prompt"))?;
+        assert!(codes.lines().count() >= 6, "{shell}: {codes:?}");
+        assert!(codes.lines().all(|c| c == "0"), "{shell}: {codes:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_global_stop_keeps_a_shell_started_in_the_terminal() -> TestResult {
+    for shell in shells() {
+        let mut t = Term::start(Start::new("stop-nested", shell)).await?;
+        t.next_prompt().await?;
+        t.send(b"/bin/sh\r")?;
+        t.until("the shell inside", |t| t.screen.contains("sh-3.2$ "))
+            .await?;
+        // The second one's leader is gone when the stop comes.
+        for (n, line) in ["sleep 600", "/usr/bin/true | sleep 600"]
+            .iter()
+            .enumerate()
+        {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            t.send(format!("{line}\r").as_bytes())?;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            policy::stop::stop_all(Duration::from_secs(10)).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            t.send(format!("echo IN_{n}_$((1+1))_$0\r").as_bytes())?;
+            let answer = format!("IN_{n}_2_/bin/sh");
+            t.until("the shell inside", |t| t.screen.contains(&answer))
+                .await?;
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn typeahead_typed_while_a_command_runs_is_dropped_by_the_hook() -> TestResult {
     for shell in shells() {
