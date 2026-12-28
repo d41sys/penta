@@ -49,6 +49,7 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 
 ### Fixed
 
+- A name whose DNS server does not answer now fails after 10 seconds and says so. Before, one lookup could take a minute or more, and a run over several such names looked stuck.
 - Stop all names the terminal command it ended, and waits for it, also while the disk is busy.
 - A row in HTTP History whose request body was too large to keep still says so when Penta quits, or cannot record the rest, while its response arrives.
 - A nuclei import opens a finding again that only the proof gate had dismissed, with the scanner's title and severity. It was counted as a duplicate and dropped. The import says how many it reopened, and a finding a person closed stays closed.
