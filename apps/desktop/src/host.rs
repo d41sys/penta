@@ -29,7 +29,8 @@ use protect::AgentVaultBroker;
 use proxy::oast_dns::RunningDnsCatcher;
 use proxy::oast_smtp::RunningSmtpCatcher;
 use proxy::replay::{
-    ConnectionSlot, RedirectChain, RedirectMode, ReplayInput, replay_following_redirects,
+    ConnectionSlot, RedirectChain, RedirectHop, RedirectMode, RedirectStop, ReplayError,
+    ReplayInput, replay_following_redirects,
 };
 use proxy::{
     AttackControl, InterceptController, InterceptRule, ListenerSettings, ProxyConfig,
@@ -37,6 +38,7 @@ use proxy::{
     RunningProxy, RunningSocks5Proxy, SecretChanges, SessionJarStore, WsInterceptController,
     WsRepeaterSession, decode_body_for_text, default_intercept_rules, start_proxy_with_options,
 };
+use proxy::{LoginUse, SessionRegistry};
 use pty::PtySession;
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Runtime;
@@ -88,6 +90,8 @@ pub struct Host {
     _stop: policy::stop::HookGuard,
     /// This workspace's scan tasks: another workspace never lists or controls them.
     pub(crate) scan_tasks: Arc<crate::panes::scans::ScanRegistry>,
+    /// The signed-in sessions of the workspace's logins.
+    pub(crate) sessions: Arc<SessionRegistry>,
 }
 
 /// One stored exchange, ready to show: the raw request and response rebuilt from the record,
@@ -193,6 +197,10 @@ impl Host {
         let llm_breakers = BreakerRegistry::default();
         llm_breakers.load_from_store(&store);
         let noise = load_noise_profile(&store);
+        // Passwords a login saved before they were kept apart from its steps.
+        if let Err(e) = proxy::seal_stored_logins(&store) {
+            eprintln!("penta-weft: login passwords not sealed: {e}");
+        }
         let authz = Arc::new(LiveAuthz::new(crate::panes::authz::saved_live(&store)));
         let stop = pause_live_authz_at_stop(store.clone(), Arc::clone(&authz));
         // Stand-ins of masked values read the same all session and differ between workspaces.
@@ -226,6 +234,7 @@ impl Host {
             pty_sessions: Arc::new(Mutex::new(BTreeMap::new())),
             authz,
             scan_tasks: Arc::new(crate::panes::scans::ScanRegistry::new()),
+            sessions: Arc::new(SessionRegistry::new()),
         };
         host.start_live_authz();
         Ok(host)
@@ -630,6 +639,7 @@ impl Host {
         let bus = self.bus.clone();
         let scope = Arc::clone(&self.scope);
         let vault = self.vault.for_operator();
+        let sessions = Arc::clone(&self.sessions);
         stoppable(policy::stop::WorkKind::Replay, async move {
             let mut request = request;
             if raw.is_none() {
@@ -642,7 +652,7 @@ impl Host {
                 .map_err(|e| e.to_string())??;
             }
             let policy = scope.lock().await.for_operator();
-            replay_following_redirects(
+            let sent = replay_following_redirects(
                 match &raw {
                     Some(raw) => ReplayInput::Verbatim {
                         url: &request.url,
@@ -661,13 +671,34 @@ impl Host {
                     // A recorded row names credentials by handle.
                     vault_broker: Some(&vault),
                     typed_target: true,
+                    sessions: Some(&sessions),
+                    login: LoginUse::Rules,
+                    keep_typed: true,
                     ..ReplayOptions::default()
                 },
                 settings.redirect,
                 MAX_REDIRECT_HOPS,
             )
-            .await
-            .map_err(|e| e.to_string())
+            .await;
+            match sent {
+                Ok(chain) => Ok(chain),
+                // The answer that failed the check is shown, with why no other could be had.
+                Err(
+                    ref e @ ReplayError::SignIn {
+                        answer: Some(ref answer),
+                        ..
+                    },
+                ) => Ok(RedirectChain {
+                    hops: vec![RedirectHop {
+                        method: request.method.clone(),
+                        url: request.url.clone(),
+                        response: (**answer).clone(),
+                    }],
+                    stop: RedirectStop::Failed,
+                    error: Some(e.to_string()),
+                }),
+                Err(e) => Err(e.to_string()),
+            }
         })
     }
 }

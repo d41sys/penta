@@ -119,6 +119,7 @@ async fn dns_lookups_confirm_blind_ssrf_and_command_injection() -> TestResult {
         store: &store,
         blobs: None,
         bus: None,
+        sessions: None,
     };
     let cfg = ActiveAuditConfig {
         checks: vec![CheckId::OutOfBand],

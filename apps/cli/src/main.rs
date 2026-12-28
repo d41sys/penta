@@ -3798,8 +3798,11 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 blobs: Some(&blobs),
                 bus: Some(&bus),
                 foreign_host: ForeignHost::Typed,
+                login: proxy::LoginUse::Rules,
                 ..ReplayOptions::default()
             };
+            // Passwords a login saved before they were kept apart from its steps.
+            proxy::seal_stored_logins(&store)?;
             let resp = replay_with_options(&req, &policy, &store, options)
                 .await
                 .map_err(|e| e.to_string())?;
@@ -4823,6 +4826,7 @@ fn trust_command(workspace: &Path, accept: &[String], all: bool) -> Result<(), S
         }
         println!("Allowed {token}");
     }
+    proxy::seal_stored_logins(&store)?;
     Ok(())
 }
 

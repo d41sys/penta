@@ -141,6 +141,7 @@ async fn audit(
         store,
         blobs: None,
         bus: None,
+        sessions: None,
     };
     let requests: Vec<AuditRequest> = targets
         .iter()
@@ -432,6 +433,7 @@ async fn evidence_that_cannot_be_stored_is_told_and_the_finding_stays() -> TestR
         store: &store,
         blobs: None,
         bus: None,
+        sessions: None,
     };
     let request = AuditRequest {
         method: "GET".into(),

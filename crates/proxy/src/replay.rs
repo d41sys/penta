@@ -3,7 +3,7 @@
 //! Enforces `ScopePolicy` + `PinnedResolver` dial-time DNS pinning on every replay and persists
 //! replayed exchanges directly into SQLite + BLAKE3 blobs + FTS5.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -23,12 +23,15 @@ use serde_json::json;
 use thiserror::Error;
 use url::Url;
 
+use crate::audit_config::TokenExtractor;
 use crate::dial::{self, RouteError};
 use crate::egress::{
     self, HookHttpRequest, HookHttpResponse, MAX_SSE_CAPTURE_BYTES, MAX_SSE_CAPTURE_DURATION,
     ProxyPipelineControls,
 };
 use crate::group_send::{NO_VAULT, holds_handle};
+use crate::login::wire::{self, Overlay, Secret};
+use crate::login::{LoginUse, SessionRegistry, SignInWhy, Slot};
 use crate::raw_http::{MAX_RAW_RESPONSE_BYTES, RawConn, RawIo};
 use crate::routing::UpstreamProxy;
 use crate::suite::{HttpExchange, ToolSource};
@@ -65,6 +68,15 @@ pub enum ReplayError {
          holds (to send the text itself, URL-encode a brace)"
     )]
     Vault(String),
+    /// The send needed a login that could not sign in. A caller's own retry must not repeat
+    /// it: every attempt counts towards locking the account.
+    #[error("cannot sign in as {account}: {why}")]
+    SignIn {
+        account: String,
+        why: SignInWhy,
+        /// The answer that failed the check, when the request was sent.
+        answer: Option<Box<ReplayResponse>>,
+    },
 }
 
 impl From<RouteError> for ReplayError {
@@ -188,6 +200,19 @@ pub struct ReplayOptions<'a> {
     /// What becomes of a `Host` header that names another host than the URL. A
     /// `typed_target` send is a person's own, whatever this says.
     pub foreign_host: ForeignHost,
+    /// Where logins keep their sessions. `None`: a login lives for this one send.
+    pub sessions: Option<&'a SessionRegistry>,
+    /// Whether the send is signed in. The session rules' cookie and header actions apply only
+    /// when it is not [`LoginUse::Off`].
+    pub login: LoginUse<'a>,
+    /// The parts of the request under test, which neither a rule nor a session fills.
+    pub tested: &'a [Slot],
+    /// A person typed this request in the Repeater: a credential of theirs that the session
+    /// never had stays as typed.
+    pub keep_typed: bool,
+    /// Set when the answer returned failed the login's check and was not cleared: nothing is
+    /// to be judged clean from it.
+    pub dead_answer: Option<&'a AtomicBool>,
 }
 
 impl Default for ReplayOptions<'_> {
@@ -205,6 +230,11 @@ impl Default for ReplayOptions<'_> {
             connection: None,
             typed_target: false,
             foreign_host: ForeignHost::Refused,
+            sessions: None,
+            login: LoginUse::Off,
+            tested: &[],
+            keep_typed: false,
+            dead_answer: None,
         }
     }
 }
@@ -279,7 +309,8 @@ pub async fn replay_request_with_vault(
 }
 
 /// Execute an HTTP/HTTPS replay with combined vault broker and [`ProxyPipelineControls`] options.
-/// The workspace's session handling rules for `options.tool_source` apply to the send.
+/// With `options.login`, the workspace's session handling rules for `options.tool_source` and
+/// their login apply to the send.
 ///
 /// Every replay goes through here, so here it is work a Global Stop drops and reports.
 pub async fn replay_with_options(
@@ -294,11 +325,13 @@ pub async fn replay_with_options(
         {
             return Err(ReplayError::PolicyDenied(why.to_string()));
         }
-        let rules = crate::session_rules::rules_for(store, &options.tool_source, &req.url)?;
-        if rules.is_empty() {
-            return replay_once(req, policy, store, options).await;
+        if options.login != LoginUse::Off {
+            // Boxed: signing in sends requests of its own, and most senders never come here.
+            return Box::pin(crate::login::send(req, policy, store, options)).await;
         }
-        crate::session_rules::replay_with_session_rules(req, policy, store, options, &rules).await
+        replay_once(req, policy, store, options, Wire::default())
+            .await
+            .map(|(response, _)| response)
     })
     .await
 }
@@ -312,13 +345,36 @@ pub(crate) async fn stoppable<T>(
         .unwrap_or_else(|stopped| Err(ReplayError::Transport(stopped.to_string())))
 }
 
+/// What one send puts on the wire that is not recorded, and takes out of the answer before
+/// anything is written.
+#[derive(Default)]
+pub(crate) struct Wire<'a> {
+    /// A login's session: on the wire, a marker on record.
+    pub session: Option<&'a Overlay>,
+    /// What fills each `{{secret:name}}` of a login step.
+    pub secrets: &'a [(String, Secret)],
+    /// The answer is a login step's: every cookie, token and secret field of it is masked.
+    pub seal: Option<&'a TokenExtractor>,
+    /// Nothing of the session or the secrets goes to a certificate that does not verify.
+    pub must_verify: bool,
+}
+
+/// The answer as it came, for whoever keeps the session.
+#[derive(Default)]
+pub(crate) struct Received {
+    pub headers: HeaderList,
+    /// Decoded; empty unless the answer was sealed.
+    pub body: Vec<u8>,
+}
+
 /// One send, without session handling rules.
 pub(crate) async fn replay_once(
     req: &ReplayRequest,
     policy: &ScopePolicy,
     store: &WorkspaceStore,
     options: ReplayOptions<'_>,
-) -> Result<ReplayResponse, ReplayError> {
+    wire: Wire<'_>,
+) -> Result<(ReplayResponse, Option<Received>), ReplayError> {
     let orig_parsed = Url::parse(&req.url)
         .map_err(|e| ReplayError::InvalidUrl(req.url.clone(), e.to_string()))?;
     let orig_scheme = orig_parsed.scheme().to_string();
@@ -401,6 +457,11 @@ pub(crate) async fn replay_once(
         }
     }
 
+    // A marker stands for a session and is never sent.
+    if wire::holds_marker(&working_url, &working_headers, &working_body) {
+        wire::strip_markers(&mut working_url, &mut working_headers, &mut working_body);
+    }
+
     let injected = match options.vault_broker {
         Some(broker) => Some(
             broker
@@ -421,13 +482,27 @@ pub(crate) async fn replay_once(
         None => None,
     };
 
-    let wire_url = injected
-        .as_ref()
-        .map_or(working_url.as_str(), |i| i.url.as_str());
-    let wire_headers = injected.as_ref().map_or(&working_headers, |i| &i.headers);
-    let wire_body = injected
-        .as_ref()
-        .map_or(working_body.as_slice(), |i| i.body.as_slice());
+    // Secrets and the session go on a copy: the working request is what is recorded.
+    let own = (!wire.secrets.is_empty() || wire.session.is_some_and(Overlay::sends)).then(|| {
+        let (mut url, mut headers, mut body) = match &injected {
+            Some(i) => (i.url.clone(), i.headers.clone(), i.body.clone()),
+            None => (
+                working_url.clone(),
+                working_headers.clone(),
+                working_body.clone(),
+            ),
+        };
+        wire::fill(&mut url, &mut headers, &mut body, wire.secrets);
+        if let Some(session) = wire.session {
+            session.put(&mut working_headers, &mut headers);
+        }
+        (url, headers, body)
+    });
+    let (wire_url, wire_headers, wire_body): (&str, &HeaderList, &[u8]) = match (&own, &injected) {
+        (Some((url, headers, body)), _) => (url, headers, body),
+        (None, Some(i)) => (&i.url, &i.headers, &i.body),
+        (None, None) => (&working_url, &working_headers, &working_body),
+    };
 
     let parsed = Url::parse(wire_url)
         .map_err(|e| ReplayError::InvalidUrl(working_url.clone(), e.to_string()))?;
@@ -446,7 +521,7 @@ pub(crate) async fn replay_once(
         .port_or_known_default()
         .ok_or_else(|| ReplayError::InvalidUrl(working_url.clone(), "missing port".to_string()))?;
     let host_port = format!("{host}:{port}");
-    let url_filled = injected.as_ref().is_some_and(|i| i.url != working_url);
+    let url_filled = wire_url != working_url;
     // A secret filled into the URL is encoded by `Url`, never sent as written.
     let path_and_query = if url_filled {
         match parsed.query() {
@@ -474,6 +549,7 @@ pub(crate) async fn replay_once(
     if url_filled {
         stored_path_and_query = stored_path_and_query
             .replace("%7B%7Bvault:", "{{vault:")
+            .replace("%7B%7Bsecret:", "{{secret:")
             .replace("%7D%7D", "}}");
     }
 
@@ -628,6 +704,15 @@ pub(crate) async fn replay_once(
                     .is_some_and(|v| v.trim().parse() != Ok(wire_body.len())));
     let offer_h2 = options.http2 && !absolute_form && !odd_target;
     let guard_tls = |cert_error: Option<&str>| {
+        if wire.must_verify
+            && let Some(why) = cert_error
+        {
+            return Err(ReplayError::PolicyDenied(format!(
+                "the certificate of {host_port} did not verify ({why}), so no session or password \
+                 is sent to it. To send them anyway, list the host of the login as \
+                 https+insecure://{host_port}"
+            )));
+        }
         crate::upstream_tls::guard_secrets_on_unverified_tls(
             cert_error,
             injected
@@ -829,6 +914,40 @@ pub(crate) async fn replay_once(
         pipeline.record_egress_status(&host_port, status_code, resp_headers.get("retry-after"));
     }
 
+    let received = (wire.session.is_some() || wire.seal.is_some()).then(|| Received {
+        headers: resp_headers.clone(),
+        body: if wire.seal.is_some() {
+            crate::encoding::decode_body_for_text(
+                resp_headers.get_joined("content-encoding").as_deref(),
+                &resp_bytes,
+            )
+            .into_bytes()
+        } else {
+            Vec::new()
+        },
+    });
+    // What the session and the step secrets leave in the answer goes before anything is kept.
+    let session_redactor = received.as_ref().map(|received| {
+        let mut scrub: Vec<Secret> = wire
+            .session
+            .map_or_else(Vec::new, |session| session.scrub.clone());
+        let marker = wire.session.map_or("", |session| session.marker.as_str());
+        if let Some(extractor) = wire.seal {
+            scrub.extend(wire::answer_secrets(
+                &received.headers,
+                &received.body,
+                extractor,
+            ));
+            scrub.extend(wire::mask_set_cookies(&mut resp_headers, marker, |_| true));
+            scrub.extend(wire.secrets.iter().map(|(_, value)| value.clone()));
+        } else if let Some(session) = wire.session {
+            scrub.extend(wire::mask_set_cookies(&mut resp_headers, marker, |name| {
+                session.cookie_names.iter().any(|held| held == name)
+            }));
+        }
+        protect::ResponseRedactor::from_secrets(scrub)
+    });
+
     // Zero-Leak boundary redaction: scrub echoed injected secrets from headers (names + values),
     // compressed/decompressed payloads, binary-prefixed raw bytes, and UTF-8 body before hooks/storage/return.
     let withheld = injected
@@ -837,6 +956,12 @@ pub(crate) async fn replay_once(
             crate::redact_response_with_vault(&inj.redactor, &mut resp_headers, &mut resp_bytes)
         })
         .or(cut_note);
+    let withheld = session_redactor
+        .as_ref()
+        .and_then(|redactor| {
+            crate::redact_response_with_vault(redactor, &mut resp_headers, &mut resp_bytes)
+        })
+        .or(withheld);
 
     let ts_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -868,6 +993,9 @@ pub(crate) async fn replay_once(
         && !inj.injected_handles.is_empty()
     {
         body_utf8 = inj.redactor.redact_text(&body_utf8);
+    }
+    if let Some(redactor) = &session_redactor {
+        body_utf8 = redactor.redact_text(&body_utf8);
     }
 
     // Store ONLY the un-injected (placeholder-preserving) request headers & body in blobs/SQLite
@@ -981,7 +1109,7 @@ pub(crate) async fn replay_once(
         });
     }
 
-    Ok(ReplayResponse {
+    let response = ReplayResponse {
         traffic_id,
         status_code,
         headers: resp_headers,
@@ -991,7 +1119,8 @@ pub(crate) async fn replay_once(
         http_version,
         connection_reused,
         withheld,
-    })
+    };
+    Ok((response, received))
 }
 
 const REPLAY_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
@@ -1473,7 +1602,12 @@ pub(crate) async fn follow_redirects_from(
             }
             NextHop::Follow(request) => request,
         };
-        match replay_with_options(&next, policy, store, options.clone()).await {
+        // By account a hop its login does not cover goes as it is.
+        let mut hop_options = options.clone();
+        if !crate::login::covers_hop(store, hop_options.login, &next.url) {
+            hop_options.login = LoginUse::Off;
+        }
+        match replay_with_options(&next, policy, store, hop_options).await {
             Ok(next_response) => {
                 current = next;
                 response = next_response;

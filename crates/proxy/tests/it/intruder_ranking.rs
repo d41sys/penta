@@ -111,6 +111,7 @@ async fn run(
         store: &store,
         blobs: None,
         bus: None,
+        sessions: None,
     };
     run_intruder_attack(attack, ctx, control, on_row).await
 }

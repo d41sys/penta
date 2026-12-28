@@ -11,7 +11,7 @@ use url::Url;
 
 use crate::active::{AuditRequest, Probe, Scan, canary};
 use crate::intruder::{AttackContext, AttackControl};
-use crate::scan_report::{ScanEnding, Untested};
+use crate::scan_report::{ScanEnding, Untested, UntestedReason};
 
 const MAX_MINER_REQUESTS: usize = 20_000;
 
@@ -89,6 +89,9 @@ pub struct ParamMinerReport {
     /// The requests that were not mined, or not to the end.
     pub untested: Untested,
     pub ending: ScanEnding,
+    /// Why a login could not sign in.
+    #[serde(default)]
+    pub warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -572,6 +575,7 @@ pub async fn run_param_miner(
         items_done: 0,
         untested: Untested::default(),
         ending: ScanEnding::Completed,
+        warning: None,
     };
     let mut scan = Scan::new(ctx, control, cfg.max_requests.clamp(1, MAX_MINER_REQUESTS));
     if let PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } = ctx
@@ -586,6 +590,7 @@ pub async fn run_param_miner(
         .map(|w| w.trim().to_string())
         .filter(|w| !w.is_empty() && w.len() <= 64)
         .collect();
+    let mut unheard = false;
     for (index, req) in requests.iter().enumerate() {
         if let Some(reason) = scan.over() {
             report.untested.add_request(req, reason);
@@ -634,9 +639,21 @@ pub async fn run_param_miner(
             Some(reason) => report.untested.add_request(req, reason),
             None => report.items_done += 1,
         }
+        // A dead baseline and dead guesses look alike: nothing found says nothing.
+        if std::mem::take(&mut scan.dead) {
+            unheard = true;
+            report
+                .untested
+                .add_request(req, UntestedReason::SignInFailed);
+        }
     }
     report.requests_sent = scan.sent;
     report.ending = scan.ending();
+    report.warning = scan.signed_out.take().or_else(|| {
+        unheard.then(|| {
+            "Answers failed the login's check, so hidden parameters may be missed".to_string()
+        })
+    });
     report
 }
 

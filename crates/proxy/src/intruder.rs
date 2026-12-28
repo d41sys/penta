@@ -22,6 +22,7 @@ use tokio::sync::Notify;
 use url::Url;
 
 use crate::intruder_rank::{Oddity, Ranker, Sample};
+use crate::login::{LoginUse, SessionRegistry, Slot};
 use crate::payloads::{
     GrepMiss, MAX_RECURSIVE_GREP_BYTES, PayloadProcessor, PayloadSet, PayloadSource,
     RecursiveGrepRule, build_payload_lists, build_payloads, count_payloads, uses_base,
@@ -58,6 +59,9 @@ pub struct ExpandedIntruderRequest {
     pub url: String,
     pub headers: HeaderList,
     pub body: String,
+    /// The parts of the request a position marks, which no session fills.
+    #[serde(default)]
+    pub tested: Vec<Slot>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,6 +160,16 @@ pub struct IntruderRunResult {
     /// The operator stopped the attack before every request was sent.
     #[serde(default)]
     pub stopped: bool,
+    /// The attack stopped because a login could not sign in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in: Option<SignInFailure>,
+}
+
+/// The account that could not sign in, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignInFailure {
+    pub account: String,
+    pub why: String,
 }
 
 /// Response checks applied to every attack result.
@@ -372,6 +386,9 @@ pub struct AttackContext<'a> {
     pub store: &'a WorkspaceStore,
     pub blobs: Option<&'a BlobStore>,
     pub bus: Option<&'a EventBus>,
+    /// Where the logins of the workspace keep their sessions. `None`: every send that needs a
+    /// login signs in for itself.
+    pub sessions: Option<&'a SessionRegistry>,
 }
 
 impl std::fmt::Debug for AttackContext<'_> {
@@ -492,7 +509,39 @@ impl CompiledTemplates {
             url,
             headers,
             body,
+            tested: self.tested_slots(),
         })
+    }
+
+    /// Every part a position marks, whether or not this request changes it.
+    fn tested_slots(&self) -> Vec<Slot> {
+        let marked = |text: &str| text.contains('§');
+        let mut tested = Vec::new();
+        for (name, name_markers, value, value_markers) in &self.header_templates {
+            if name_markers.is_empty() && value_markers.is_empty() {
+                continue;
+            }
+            if !name.eq_ignore_ascii_case("cookie") {
+                tested.push(Slot::Header(name.clone()));
+                continue;
+            }
+            for pair in value.split(';').filter(|pair| marked(pair)) {
+                match pair.split_once('=') {
+                    Some((cookie, _)) if !marked(cookie) => {
+                        tested.push(Slot::Cookie(cookie.trim().to_string()));
+                    }
+                    // A position over a whole pair or name: the header as a whole.
+                    _ => tested.push(Slot::Header(name.clone())),
+                }
+            }
+        }
+        if !self.url_markers.is_empty() {
+            tested.push(Slot::Query(String::new()));
+        }
+        if !self.body_markers.is_empty() {
+            tested.push(Slot::Body(String::new()));
+        }
+        tested
     }
 }
 
@@ -633,6 +682,7 @@ pub fn try_expand_intruder_requests(
             url: cfg.url_template.clone(),
             headers: cfg.headers.clone(),
             body: cfg.body_template.clone(),
+            tested: Vec::new(),
         }]);
     }
 
@@ -884,6 +934,7 @@ pub async fn run_intruder_batch(
         store,
         blobs,
         bus,
+        sessions: None,
     };
     run_intruder_attack(&attack, ctx, &AttackControl::default(), |_| {}).await
 }
@@ -1434,6 +1485,29 @@ struct AttackShared<'a> {
     /// at a time and is held to `ceiling` through `sent` alone.
     hop_cap: usize,
     hops: AtomicUsize,
+    /// Set once a login could not sign in: nothing more is sent.
+    sign_in: Mutex<Option<SignInFailure>>,
+}
+
+impl AttackShared<'_> {
+    fn signed_out(&self) -> bool {
+        self.sign_in
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+
+    fn note_sign_in(&self, error: &ReplayError) {
+        if let ReplayError::SignIn { account, why, .. } = error {
+            self.sign_in
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get_or_insert_with(|| SignInFailure {
+                    account: account.clone(),
+                    why: why.to_string(),
+                });
+        }
+    }
 }
 
 fn jitter_ms(max: u64) -> u64 {
@@ -1491,6 +1565,7 @@ async fn follow_redirects(
     shared: &AttackShared<'_>,
     req: &ReplayRequest,
     first: ReplayResponse,
+    tested: &[Slot],
 ) -> (ReplayResponse, Option<String>) {
     let ctx = shared.ctx;
     let rules = FollowRules {
@@ -1550,13 +1625,7 @@ async fn follow_redirects(
             let note = "Redirect not followed: the attack was stopped.";
             return (response, Some(note.to_string()));
         }
-        let options = ReplayOptions {
-            blobs: ctx.blobs,
-            bus: ctx.bus,
-            tool_source: ToolSource::Intruder,
-            typed_target: true,
-            ..ReplayOptions::default()
-        };
+        let options = send_options(ctx, tested);
         match shared
             .control
             .in_flight(replay_with_options(&next, ctx.policy, ctx.store, options))
@@ -1574,10 +1643,25 @@ async fn follow_redirects(
                 response = answer;
             }
             Err(err) => {
+                shared.note_sign_in(&err);
                 let note = format!("Redirect to {} failed: {err}", next.url);
                 return (response, Some(note));
             }
         }
+    }
+}
+
+/// How every request of an attack is sent.
+fn send_options<'a>(ctx: AttackContext<'a>, tested: &'a [Slot]) -> ReplayOptions<'a> {
+    ReplayOptions {
+        blobs: ctx.blobs,
+        bus: ctx.bus,
+        tool_source: ToolSource::Intruder,
+        typed_target: true,
+        sessions: ctx.sessions,
+        login: LoginUse::Rules,
+        tested,
+        ..ReplayOptions::default()
     }
 }
 
@@ -1606,6 +1690,7 @@ async fn send_one(shared: &AttackShared<'_>, index: usize, item: ExpandedIntrude
         url,
         headers,
         body,
+        tested,
     } = item;
     let ctx = shared.ctx;
     if let PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } =
@@ -1627,21 +1712,17 @@ async fn send_one(shared: &AttackShared<'_>, index: usize, item: ExpandedIntrude
     };
     let mut attempt = 0u8;
     let outcome = loop {
-        let options = ReplayOptions {
-            blobs: ctx.blobs,
-            bus: ctx.bus,
-            tool_source: ToolSource::Intruder,
-            typed_target: true,
-            ..ReplayOptions::default()
-        };
+        let options = send_options(ctx, &tested);
         match shared
             .control
             .in_flight(replay_with_options(&req, ctx.policy, ctx.store, options))
             .await
         {
             Ok(resp) => break Ok(resp),
-            // Sent already: a retry would send it twice.
-            Err(err @ ReplayError::Unrecorded { .. }) => break Err(err),
+            // Sent already: a retry would send it twice. A login is never retried.
+            Err(err @ (ReplayError::Unrecorded { .. } | ReplayError::SignIn { .. })) => {
+                break Err(err);
+            }
             Err(err) if attempt < shared.pool.retries => {
                 attempt += 1;
                 if !shared
@@ -1657,7 +1738,17 @@ async fn send_one(shared: &AttackShared<'_>, index: usize, item: ExpandedIntrude
     let resp = match outcome {
         Ok(resp) => resp,
         Err(err) => {
+            shared.note_sign_in(&err);
             let mut row = IntruderRow::failed(index, payloads, url, err.to_string());
+            if let ReplayError::SignIn {
+                answer: Some(answer),
+                ..
+            } = &err
+            {
+                row.status_code = Some(answer.status_code);
+                row.response_bytes = answer.body.len();
+                row.traffic_id = Some(answer.traffic_id);
+            }
             if let ReplayError::Unrecorded {
                 status_code,
                 traffic_id,
@@ -1686,7 +1777,7 @@ async fn send_one(shared: &AttackShared<'_>, index: usize, item: ExpandedIntrude
     let (resp, chain_note) = if shared.pool.redirects == RedirectMode::Never {
         (resp, None)
     } else {
-        follow_redirects(shared, &req, resp).await
+        follow_redirects(shared, &req, resp, &tested).await
     };
     let throttled = shared.pool.throttle_statuses.contains(&resp.status_code);
     let current = shared.throttle_ms.load(Ordering::Relaxed);
@@ -1765,6 +1856,7 @@ where
         baseline_bytes: 0,
         rows,
         stopped: false,
+        sign_in: None,
     };
     let prepared = resolve_payload_lists(attack).and_then(|cfg| {
         let chain = chain_plan(attack, &cfg)?;
@@ -1824,6 +1916,7 @@ where
             ceiling.saturating_sub(items.len() + usize::from(attack.send_baseline))
         },
         hops: AtomicUsize::new(0),
+        sign_in: Mutex::new(None),
     };
     let mut rows = Vec::with_capacity(items.len() + 1);
     let mut ranker = Ranker::default();
@@ -1859,7 +1952,7 @@ where
             seen.insert(plan.rule.initial());
             seen.insert(&payload);
             for step in 0..run.limit {
-                if !control.proceed().await {
+                if shared.signed_out() || !control.proceed().await {
                     break 'runs;
                 }
                 index += 1;
@@ -1937,6 +2030,7 @@ where
     // alone before fanning out.
     if !attack.send_baseline
         && let Some((idx, item)) = queue.next()
+        && !shared.signed_out()
         && control.proceed().await
     {
         let sent = send_one(&shared, idx + 1, item).await;
@@ -1945,7 +2039,7 @@ where
     let concurrency = attack.pool.concurrency.clamp(1, MAX_INTRUDER_CONCURRENCY);
     let shared_ref = &shared;
     let mut in_flight = futures_util::stream::iter(queue.map(|(idx, item)| async move {
-        if control.proceed().await {
+        if !shared_ref.signed_out() && control.proceed().await {
             let sent = send_one(shared_ref, idx + 1, item).await;
             Some((sent.row, sent.sample))
         } else {
@@ -1994,6 +2088,11 @@ async fn finish_run(
         baseline_bytes: baseline.map_or(0, |(_, bytes)| bytes),
         rows,
         stopped: control.is_stopped(),
+        sign_in: shared
+            .sign_in
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone(),
     }
 }
 
@@ -2135,6 +2234,7 @@ mod tests {
             store: &store,
             blobs: None,
             bus: None,
+            sessions: None,
         };
         let result = run_intruder_attack(attack, ctx, &AttackControl::default(), |_| {}).await;
         let sent = seen

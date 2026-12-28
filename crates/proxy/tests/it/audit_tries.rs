@@ -112,6 +112,7 @@ async fn a_dead_host_a_lost_session_and_a_live_flaw_are_told_apart() -> TestResu
         store: &store,
         blobs: None,
         bus: None,
+        sessions: None,
     };
     let report = run_active_audit(&requests, &cfg, ctx, &AttackControl::default(), |_| {}).await;
     assert_eq!(report.warning, None);
@@ -207,6 +208,7 @@ async fn a_gateway_that_answers_the_probes_leaves_nothing_clean() -> TestResult 
         store: &store,
         blobs: None,
         bus: None,
+        sessions: None,
     };
     run_active_audit(&requests, &cfg, ctx, &AttackControl::default(), |_| {}).await;
     let mut query = Vec::new();
@@ -317,6 +319,7 @@ async fn out_of_band(
         store,
         blobs: None,
         bus: None,
+        sessions: None,
     };
     run_active_audit(&requests, &cfg, ctx, &AttackControl::default(), |_| {}).await;
     let mut tried: Vec<String> = store

@@ -81,6 +81,9 @@ fn accept(app: &mut App, digest: &str) {
     match host.store.accept_grant(digest) {
         Ok(found) => {
             if found {
+                if let Err(e) = proxy::seal_stored_logins(&host.store) {
+                    app.toast(Tone::Danger, e);
+                }
                 app.toast(Tone::Success, app.text("settings.trust.allowed"));
             } else {
                 app.toast(Tone::Warning, app.text("settings.trust.changed"));

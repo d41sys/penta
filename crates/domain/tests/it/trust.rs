@@ -438,6 +438,14 @@ const TABLES: &[(&str, Result<&str, &str>)] = &[
     ("try_exchanges", Err("which exchanges a try cites")),
     ("links", Err("which things belong together")),
     ("ledger_purge", Err("empty outside a purge")),
+    (
+        "login_attempts",
+        Err("a count of sign-ins already made: a row only holds one back"),
+    ),
+    (
+        "login_state",
+        Err("failures in a row: a row only stops a login"),
+    ),
 ];
 
 /// Each key-value entry: a value of it that would grant something, or why none can. A key

@@ -85,6 +85,7 @@ async fn idor_is_flagged_and_role_checks_count_as_enforced() -> TestResult {
         store: &store,
         blobs: None,
         bus: None,
+        sessions: None,
     };
     let bob = AuthzIdentity {
         name: "bob".into(),
@@ -228,6 +229,7 @@ async fn results_are_returned_when_the_ledger_refuses_what_was_tried() -> TestRe
         store: &store,
         blobs: None,
         bus: None,
+        sessions: None,
     };
     let request = ReplayRequest {
         method: "GET".into(),
@@ -386,6 +388,7 @@ async fn an_identity_turned_away_for_too_many_requests_is_no_answer_on_access() 
             store: &rig.store,
             blobs: None,
             bus: None,
+            sessions: None,
         },
         &AttackControl::default(),
     )
@@ -440,6 +443,7 @@ impl Rig {
             store: &self.store,
             blobs: None,
             bus: None,
+            sessions: None,
         };
         Ok(check_authorization(
             AuthzOriginal {
