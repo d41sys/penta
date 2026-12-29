@@ -213,13 +213,9 @@ pub struct ActiveAuditConfig {
     #[serde(default)]
     pub relocations: Vec<RelocationPlace>,
     /// How many times one unproven low or info alert is reported per origin; the rest are
-    /// counted in [`AuditReport::folded`]. 0 reports all.
-    #[serde(default = "default_max_repeats")]
+    /// counted in [`AuditReport::folded`]. 0, the default, reports all.
+    #[serde(default)]
     pub max_repeats: usize,
-}
-
-const fn default_max_repeats() -> usize {
-    5
 }
 
 fn default_test_headers() -> Vec<String> {
@@ -246,7 +242,7 @@ impl Default for ActiveAuditConfig {
             time_delay_secs: default_delay_secs(),
             max_requests: default_max_requests(),
             relocations: Vec::new(),
-            max_repeats: default_max_repeats(),
+            max_repeats: 0,
         }
     }
 }

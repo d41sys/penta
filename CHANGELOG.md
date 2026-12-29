@@ -39,6 +39,11 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 - **The agent must show what it tested.** `record_coverage` takes `no_issue_found` and `ruled_out` only with the History ids of completed exchanges with the paths the entry names, `reported` only with a finding there that was not dismissed, and `not_applicable` only with a reason. The entry's evidence starts with the ids. Entries you add in Findings → Coverage are taken as before.
 - **Intruder puts the odd answers first.** When an attack ends or is stopped, every answer gets an Odd score from 0 to 100 for how unlike the others it is: its status, type, redirect, cookie names, size, time and the parts of its body, without the payload that came back. Results are sorted by it until you choose another order, and a chosen result says why in one line. An answer is flagged when its status is on at most 1 in 20 answers, or when it is among the oddest 1 in 100; with fewer than 20 answers, when its status is not the baseline's or not the one most have.
 - The agent can ask which captured endpoints it has not tested. `api_map` with `untested` lists the ones in scope that no coverage entry shows a test of. An entry counts for the endpoints of the exchanges it cites, and one you wrote for the method and path it names; `needs_followup`, `not_applicable` and what an import found do not count. One test, for any risk area, takes an endpoint off the list.
+- Upstream proxies can be reached over HTTPS, with an optional CA certificate for a company proxy.
+- Saved honeytokens raise an alarm when the Collaborator's HTTP listener receives them, and can be deleted from Protect.
+- Session login steps can take the token with a regex or from a response header.
+- Active scans can also try parameters in the query string, a form body, JSON or headers you name, and can count repeats of a low alert instead of listing them all.
+- The attack graph can enrich new in-scope hosts in the background (off by default). Enriching a host keeps what was already recorded about it.
 
 ### Changed
 

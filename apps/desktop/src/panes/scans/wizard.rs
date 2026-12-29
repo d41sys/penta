@@ -277,7 +277,7 @@ impl WizardState {
                 .unwrap_or(5_000)
                 .clamp(1, 50_000),
             relocations,
-            max_repeats: self.audit_max_repeats.trim().parse().unwrap_or(5),
+            max_repeats: self.audit_max_repeats.trim().parse().unwrap_or(0),
         };
 
         let spec = ScanTaskSpec {

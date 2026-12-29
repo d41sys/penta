@@ -159,7 +159,7 @@ pub(super) fn view_honeytokens(app: &App, cx: &Cx) -> El<App> {
         Col::text(cx.text("ui.kind"), 140.0).drops(2),
         Col::text(cx.text("protect.ht.col.placement"), 160.0).drops(1),
         Col::num(cx.text("protect.ht.col.triggers"), 80.0),
-        Col::text(cx.text("ui.value"), 160.0),
+        Col::text(cx.text("ui.value"), 140.0),
         Col::text("", act_w),
     ];
     let table = grid::Table::new(&ink, &cols).fit(app.pane_width(cx, Pane::Protect));

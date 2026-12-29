@@ -70,6 +70,7 @@ pub struct UpstreamRuleSetting {
     pub username: String,
     /// PEM certificate authorities trusted for an HTTPS proxy's own certificate, beside the
     /// public ones. Not a secret.
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub proxy_ca: String,
 }
 

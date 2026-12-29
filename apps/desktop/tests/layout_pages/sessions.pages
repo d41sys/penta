@@ -153,6 +153,18 @@ tick 100
 press sessions-act-3-step-0-ext:list:2
 tick 100
 settle
+== step-regex
+press sessions-act-3-step-0-ext
+tick 100
+press sessions-act-3-step-0-ext:list:3
+tick 100
+settle
+== step-header
+press sessions-act-3-step-0-ext
+tick 100
+press sessions-act-3-step-0-ext:list:4
+tick 100
+settle
 == step-added
 key Escape
 tick 100
