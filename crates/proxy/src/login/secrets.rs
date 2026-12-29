@@ -4,7 +4,6 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::time::Duration;
 
 use domain::{WorkspaceStore, is_credential_header};
 use url::form_urlencoded;
@@ -12,14 +11,10 @@ use zeroize::{Zeroize, Zeroizing};
 
 use super::wire::{Secret, is_form, looks_like_json};
 use crate::credential_names::{is_password_field, is_secret_field};
-use crate::secret_file::{secret_root, write_secret};
+use crate::secret_file::{LOGINS, Secrets};
 use crate::session_rules::{LoginStep, SessionAction, SessionRule};
 
-const FILE: &str = ".penta-vault-logins.json";
-const LOCK: &str = ".penta-vault-logins.lock";
-const MAX_FILE_BYTES: u64 = 1 << 20;
-
-/// The format of [`FILE`]; a file of another one is left as it is.
+/// The format of [`LOGINS`]; a file of another one is left as it is.
 const VERSION: u64 = 1;
 
 /// Rule id, then step digest, then name, then value.
@@ -279,7 +274,7 @@ fn parse(bytes: &[u8]) -> Result<Saved, String> {
     let mut file: serde_json::Value = serde_json::from_slice(bytes).map_err(unreadable)?;
     if file["version"].as_u64() != Some(VERSION) {
         return Err(format!(
-            "{FILE} is not of a format this version of Penta knows, so the saved login \
+            "{LOGINS} is not of a format this version of Penta knows, so the saved login \
              passwords cannot be used and the file is left as it is"
         ));
     }
@@ -287,14 +282,8 @@ fn parse(bytes: &[u8]) -> Result<Saved, String> {
 }
 
 fn read(store: &WorkspaceStore) -> Result<Saved, String> {
-    let bytes: Zeroizing<Vec<u8>> = match secret_root(store)? {
-        Some(root) => match root.read_bytes(FILE, MAX_FILE_BYTES) {
-            Ok(bytes) => Zeroizing::new(bytes),
-            Err(policy::FsConfinementError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-                Zeroizing::default()
-            }
-            Err(e) => return Err(format!("cannot read the saved login passwords: {e}")),
-        },
+    let bytes = match Secrets::of(store)? {
+        Some(files) => files.read(LOGINS)?.unwrap_or_default(),
         None => Zeroizing::new(
             store
                 .secrets_in_memory()
@@ -308,14 +297,8 @@ fn read(store: &WorkspaceStore) -> Result<Saved, String> {
 
 /// Change the saved values under the file's lock.
 fn update(store: &WorkspaceStore, change: impl FnOnce(&mut Saved)) -> Result<(), String> {
-    let root = secret_root(store)?;
-    let _lock = match &root {
-        Some(root) => Some(
-            root.lock_exclusive(LOCK, Duration::from_secs(5))
-                .map_err(|e| format!("cannot lock the saved login passwords: {e}"))?,
-        ),
-        None => None,
-    };
+    let files = Secrets::of(store)?;
+    let _lock = files.as_ref().map(|files| files.lock(LOGINS)).transpose()?;
     let mut saved = read(store)?;
     let before = saved.clone();
     change(&mut saved);
@@ -328,8 +311,8 @@ fn update(store: &WorkspaceStore, change: impl FnOnce(&mut Saved)) -> Result<(),
     }
     let file = serde_json::json!({ "version": VERSION, "rules": saved });
     let bytes = Zeroizing::new(serde_json::to_vec(&file).map_err(|e| e.to_string())?);
-    match &root {
-        Some(root) => write_secret(root, FILE, &bytes),
+    match &files {
+        Some(files) => files.write(LOGINS, &bytes),
         None => {
             let mut held = store
                 .secrets_in_memory()

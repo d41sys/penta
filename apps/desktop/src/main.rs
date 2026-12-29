@@ -215,6 +215,7 @@ impl App {
             app.write_settings();
         }
         app.load_profile();
+        app.tell_secrets_left();
         app
     }
 
@@ -573,6 +574,27 @@ impl App {
         }
     }
 
+    /// Tells, once, of old secret files that stayed in the workspace folder.
+    fn tell_secrets_left(&mut self) {
+        let left = self
+            .host
+            .as_ref()
+            .map(|host| host.secrets_left.clone())
+            .unwrap_or_default();
+        for proxy::LeftBehind { path, why } in left {
+            let path = path.display().to_string();
+            let (key, why) = match why {
+                proxy::Left::Differs => ("shell.main.secrets_left", String::new()),
+                proxy::Left::UnnamedCertificate => ("shell.main.secrets_unnamed", String::new()),
+                proxy::Left::Unreadable(why) => ("shell.main.secrets_unread", why),
+                proxy::Left::OtherOwner => ("shell.main.secrets_other_owner", String::new()),
+                proxy::Left::OtherHome => ("shell.main.secrets_other_home", String::new()),
+            };
+            let words = self.format(key, &[("path", &path), ("why", &why)]);
+            self.toast(Tone::Warning, words);
+        }
+    }
+
     pub fn switch_workspace(&mut self, act: &mut Act, folder: PathBuf) {
         if !panes::extensions::confirm_switch(self, act, &folder) {
             return;
@@ -653,6 +675,7 @@ impl App {
         let new_name = new_host.name().to_owned();
         self.workspace_epoch = self.workspace_epoch.wrapping_add(1);
         self.host = Some(Arc::clone(&new_host));
+        self.tell_secrets_left();
         self.open_error = None;
         self.proxy_addr = None;
         self.proxy_busy = false;

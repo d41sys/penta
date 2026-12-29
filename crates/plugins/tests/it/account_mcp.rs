@@ -562,29 +562,44 @@ async fn no_file_tool_gives_out_the_login_secrets() -> TestResult {
     let mcp = Mcp::new().await?;
     let (failed, text) = mcp.get("/data/1", "alice").await?;
     assert!(!failed, "{text}");
-    let held = std::fs::read_to_string(mcp.dir.0.join(SECRETS_FILE))?;
+    let saved = proxy::secret_folder(&mcp.dir.0).ok_or("no home")?;
+    let held = std::fs::read_to_string(saved.join(SECRETS_FILE))?;
     assert!(held.contains(PASSWORD), "the file under test holds it");
+    // A source folder with a file not yet moved, and one that holds Penta's own `secrets/`.
+    std::fs::write(mcp.dir.0.join(SECRETS_FILE), &held)?;
+    let secrets = saved.parent().ok_or("no secrets folder")?;
+    let home = secrets.parent().ok_or("no home")?;
+    let own = saved.strip_prefix(home)?.join(SECRETS_FILE);
+    let own = own.to_str().ok_or("a path that is not text")?;
 
-    let read = mcp
-        .tool("source_read", json!({ "path": SECRETS_FILE }))
-        .await?;
-    let dotted = mcp
-        .tool(
-            "source_read",
-            json!({ "path": format!("./{SECRETS_FILE}") }),
-        )
-        .await?;
-    let list = mcp.tool("source_list", json!({})).await?;
-    let grep = mcp
-        .tool("source_grep", json!({ "pattern": "Hunter2" }))
-        .await?;
+    for (source, path) in [(mcp.dir.0.as_path(), SECRETS_FILE), (home, own)] {
+        let mut ctx = mcp.ctx(None)?;
+        ctx.repo = Some(ConfinedRepo::open(source)?);
+        let mut answers = Vec::new();
+        for (name, arguments) in [
+            ("source_read", json!({ "path": path })),
+            ("source_read", json!({ "path": format!("./{path}") })),
+            ("source_list", json!({})),
+            ("source_grep", json!({ "pattern": "Hunter2" })),
+        ] {
+            let req = JsonRpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id: json!(1),
+                method: "tools/call".to_string(),
+                params: json!({ "name": name, "arguments": arguments }),
+            };
+            let resp = handle_mcp_server_request_with_ctx(&req, None, &ctx).await;
+            answers.push(outcome(&serde_json::to_value(resp)?));
+        }
+        let [read, dotted, list, grep] = <[_; 4]>::try_from(answers).map_err(|_| "four")?;
 
-    assert!(read.0, "{}", read.1);
-    assert!(dotted.0, "{}", dotted.1);
-    assert!(!list.1.contains(SECRETS_FILE), "{}", list.1);
-    assert!(!grep.1.contains(SECRETS_FILE), "{}", grep.1);
-    for (_, text) in [read, dotted, list, grep] {
-        assert!(!text.contains(PASSWORD), "{text}");
+        assert!(read.0, "{}", read.1);
+        assert!(dotted.0, "{}", dotted.1);
+        assert!(!list.1.contains(SECRETS_FILE), "{}", list.1);
+        assert!(!grep.1.contains(SECRETS_FILE), "{}", grep.1);
+        for (_, text) in [read, dotted, list, grep] {
+            assert!(!text.contains(PASSWORD), "{text}");
+        }
     }
     Ok(())
 }

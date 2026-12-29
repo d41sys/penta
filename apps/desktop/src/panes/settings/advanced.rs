@@ -104,14 +104,16 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             cx.text("settings.advanced.open_workspace_its_database_evidence"),
             host.folder.clone(),
         ));
-        folders.push(folder_row(
-            app,
-            cx,
-            "data-folder",
-            cx.text("settings.advanced.penta_data_folder"),
-            cx.text("settings.advanced.agent_settings_and_hooks_penta"),
-            crate::panes::agent::settings::config_dir(host),
-        ));
+        folders.extend(crate::panes::agent::settings::config_dir(host).map(|dir| {
+            folder_row(
+                app,
+                cx,
+                "data-folder",
+                cx.text("settings.advanced.penta_data_folder"),
+                cx.text("settings.advanced.agent_settings_and_hooks_penta"),
+                dir,
+            )
+        }));
     }
     let mut groups = vec![
         Group::new(

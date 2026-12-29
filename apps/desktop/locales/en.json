@@ -2190,6 +2190,11 @@
   "shell.file_manager.files": "Show in Files",
   "shell.file_manager.folder": "Show folder",
   "shell.main.refreshed": "Refreshed.",
+  "shell.main.secrets_left": "{path} differs from the saved secrets and was left in the workspace. Check it, then delete it.",
+  "shell.main.secrets_unread": "{path} was left in the workspace: it cannot be read safely ({why}). Make it a plain file of the workspace that you can read, and open the workspace again.",
+  "shell.main.secrets_unnamed": "{path} holds a client certificate that no setting in effect uses, so it stays. Allow this workspace’s proxy settings and open it again; delete it only if no setting uses it.",
+  "shell.main.secrets_other_owner": "{path} belongs to another user and was not moved or read. Run Penta as that user, or type the secret again.",
+  "shell.main.secrets_other_home": "{path} was not moved: Penta’s folder belongs to another user. Run Penta as that user, or give PENTA_HOME a folder of your own.",
   "menu.file": "File",
   "menu.edit": "Edit",
   "menu.view": "View",
@@ -9038,5 +9043,6 @@
   "http_text.error.status_line": "Use a status line like HTTP/1.1 200 OK.",
   "http_text.error.request_line": "Use a request line like GET / HTTP/1.1.",
   "http_text.error.header": "Line {line}: use Name: value for each header, then a blank line before the body.",
-  "http_text.error.header_name": "Line {line}: \"{name}\" is not a header name."
+  "http_text.error.header_name": "Line {line}: \"{name}\" is not a header name.",
+  "secrets.elsewhere": "Saved for a workspace at another place: type it again"
 }
