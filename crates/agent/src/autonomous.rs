@@ -2220,9 +2220,10 @@ async fn execute_agent_tool(
             let parsed_host = reqwest::Url::parse(url)
                 .ok()
                 .and_then(|u| u.host_str().map(ToString::to_string));
-            if let Some(host) = &parsed_host {
-                pacer.acquire(host).await;
-            }
+            let _slot = match &parsed_host {
+                Some(host) => Some(pacer.acquire(host).await),
+                None => None,
+            };
             let mut headers = call
                 .arguments
                 .get("headers")

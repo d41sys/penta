@@ -214,6 +214,61 @@ pub struct AssetInterceptRule {
     pub action: AssetInterceptAction,
 }
 
+impl AssetInterceptRule {
+    /// A rule from its saved words: kind `host`, `domain_suffix`, `ip` or `cidr`, action
+    /// `allow`, `ask` or `block`.
+    ///
+    /// # Errors
+    /// A kind or action that is not one of those, or a pattern that can never match its kind.
+    pub fn parse(
+        id: &str,
+        name: &str,
+        enabled: bool,
+        kind: &str,
+        pattern: &str,
+        action: &str,
+    ) -> Result<Self, String> {
+        let match_kind = match kind {
+            "host" => AssetMatchKind::Host,
+            "domain_suffix" => AssetMatchKind::DomainSuffix,
+            "ip" => AssetMatchKind::Ip,
+            "cidr" => AssetMatchKind::Cidr,
+            other => return Err(format!("unknown rule kind '{other}'")),
+        };
+        let action = match action {
+            "allow" => AssetInterceptAction::Allow,
+            "ask" => AssetInterceptAction::Ask,
+            "block" => AssetInterceptAction::Block,
+            other => return Err(format!("unknown rule action '{other}'")),
+        };
+        let pattern = pattern.trim();
+        let address = |text: &str| text.trim_matches(['[', ']']).parse::<IpAddr>().ok();
+        let fits = match match_kind {
+            AssetMatchKind::Host => !normalize_host_or_ip(pattern).is_empty(),
+            AssetMatchKind::DomainSuffix => !pattern.trim_matches('.').is_empty(),
+            AssetMatchKind::Ip => address(pattern).is_some(),
+            AssetMatchKind::Cidr => pattern.split_once('/').is_some_and(|(net, prefix)| {
+                address(net.trim()).is_some_and(|ip| {
+                    prefix
+                        .parse::<u32>()
+                        .is_ok_and(|p| p <= if ip.is_ipv4() { 32 } else { 128 })
+                })
+            }),
+        };
+        if !fits || pattern.contains(char::is_whitespace) {
+            return Err(format!("'{pattern}' is not a {} pattern", kind.replace('_', " ")));
+        }
+        Ok(Self {
+            id: id.to_string(),
+            name: name.to_string(),
+            enabled,
+            match_kind,
+            pattern: pattern.to_string(),
+            action,
+        })
+    }
+}
+
 /// Evaluate asset interception rules against a target host and optional resolved IP.
 /// Block takes precedence over Ask, which takes precedence over Allow.
 #[must_use]
@@ -368,6 +423,8 @@ fn ipv6_match(addr: Ipv6Addr, net: Ipv6Addr, prefix: u32) -> bool {
 struct LeaseEntry {
     owner: String,
     expires_at: Instant,
+    /// How many of the owner's requests hold it.
+    held: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -402,29 +459,36 @@ impl StatefulLeaseRegistry {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.retain(|_, entry| entry.expires_at > now);
-        if let Some(existing) = guard.get(&key)
-            && existing.owner != owner
-        {
-            return false;
-        }
+        let held = match guard.get(&key) {
+            Some(existing) if existing.owner != owner => return false,
+            Some(existing) => existing.held.saturating_add(1),
+            None => 1,
+        };
         guard.insert(
             key,
             LeaseEntry {
                 owner: owner.to_string(),
                 expires_at,
+                held,
             },
         );
         true
     }
 
+    /// Give up one of `owner`'s holds; the host is free after the last.
     pub fn release(&self, host: &str, owner: &str) {
         let key = normalize_host_or_ip(host);
         let mut guard = self
             .leases
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.get(&key).is_some_and(|e| e.owner == owner) {
-            guard.remove(&key);
+        if let Some(entry) = guard.get_mut(&key)
+            && entry.owner == owner
+        {
+            entry.held = entry.held.saturating_sub(1);
+            if entry.held == 0 {
+                guard.remove(&key);
+            }
         }
     }
 

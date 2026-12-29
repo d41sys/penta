@@ -127,7 +127,8 @@ async fn connect(egress: &Egress, target: &Target, risk: ActionRisk) -> Result<T
     )
     .await
     .map_err(|e| e.to_string())?;
-    egress
+    // Room is held only while connecting: the session that follows may stay open.
+    let _slot = egress
         .pacer
         .acquire_checked(&target.host_port())
         .await
@@ -238,13 +239,16 @@ pub async fn replay(
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        if i > 0 {
-            egress
-                .pacer
-                .acquire_checked(&target.host_port())
-                .await
-                .map_err(|e| e.to_string())?;
-        }
+        let _slot = match i {
+            0 => None,
+            _ => Some(
+                egress
+                    .pacer
+                    .acquire_checked(&target.host_port())
+                    .await
+                    .map_err(|e| e.to_string())?,
+            ),
+        };
         let (reply, outcome, ms) =
             exchange(&mut stream, payload, wait, EXCHANGE_DEADLINE, cancel).await;
         let status = if outcome.failed() { 503 } else { 200 };

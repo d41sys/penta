@@ -207,11 +207,10 @@ impl Sender<'_, '_> {
         let host = Url::parse(&req.url)
             .ok()
             .and_then(|u| u.host_str().map(str::to_string));
-        if let Some(host) = &host
-            && !self.control.paced(self.ctx.pacer, host).await
-        {
-            return None;
-        }
+        let _slot = self
+            .control
+            .paced(self.ctx.pacer, host.as_deref().unwrap_or_default())
+            .await?;
         let replay = ReplayRequest {
             method: req.method.clone(),
             url: req.url.clone(),

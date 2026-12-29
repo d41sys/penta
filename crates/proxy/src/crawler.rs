@@ -796,16 +796,16 @@ impl<'a> CrawlState<'a> {
             Err(_) => return FetchOutcome::Failed,
         };
 
-        if let Some(ref pacer) = self.options.pacer {
-            match &self.options.control {
-                Some(control) => {
-                    if !control.paced(pacer, &host_key).await {
-                        return FetchOutcome::Failed;
-                    }
-                }
-                None => pacer.acquire(&host_key).await,
+        let _slot = match (&self.options.pacer, &self.options.control) {
+            (Some(pacer), Some(control)) => {
+                let Some(slot) = control.paced(pacer, &host_key).await else {
+                    return FetchOutcome::Failed;
+                };
+                Some(slot)
             }
-        }
+            (Some(pacer), None) => Some(pacer.acquire(&host_key).await),
+            (None, _) => None,
+        };
 
         let mut req_headers: HeaderList = [("User-Agent", DEFAULT_CRAWLER_USER_AGENT)]
             .into_iter()

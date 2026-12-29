@@ -14,7 +14,7 @@ use std::time::Duration;
 use domain::{BlobStore, EventBus, HeaderList, WorkspaceStore};
 use futures_util::StreamExt as _;
 use hyper::header::{HeaderName, HeaderValue};
-use policy::{ActionRisk, EgressPacer, PolicyDecision, ScopePolicy};
+use policy::{ActionRisk, EgressPacer, PaceSlot, PolicyDecision, ScopePolicy};
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -334,13 +334,13 @@ impl AttackControl {
             .unwrap_or_else(|| Err(ReplayError::Transport(policy::stop::Stopped.to_string())))
     }
 
-    /// Wait for the pacer's leave to send to `host`; `false` once stopped, and then nothing is
-    /// to be sent.
-    pub(crate) async fn paced(&self, pacer: &EgressPacer, host: &str) -> bool {
+    /// Wait for the pacer's leave to send to `host`, to be held until the answer is in; `None`
+    /// once stopped, and then nothing is to be sent.
+    pub(crate) async fn paced(&self, pacer: &EgressPacer, host: &str) -> Option<PaceSlot> {
         tokio::select! {
             biased;
-            () = self.stopped() => false,
-            () = pacer.acquire(host) => !self.is_stopped(),
+            () = self.stopped() => None,
+            slot = pacer.acquire(host) => (!self.is_stopped()).then_some(slot),
         }
     }
 
@@ -1456,16 +1456,16 @@ fn host_of(url: &str) -> String {
 }
 
 /// What every request on the wire waits for first: the pool's delay, jitter and throttle, then
-/// the egress pacer's token for the request's host. `false` once the attack is stopped.
-async fn pace(shared: &AttackShared<'_>, host: &str) -> bool {
+/// the egress pacer's leave for the request's host. `None` once the attack is stopped.
+async fn pace(shared: &AttackShared<'_>, host: &str) -> Option<PaceSlot> {
     let wait = shared.pool.delay_ms
         + jitter_ms(shared.pool.jitter_ms)
         + shared.throttle_ms.load(Ordering::Relaxed);
     if wait > 0 && !shared.sleep(Duration::from_millis(wait)).await {
-        return false;
+        return None;
     }
     if host.is_empty() {
-        !shared.control.is_stopped()
+        (!shared.control.is_stopped()).then(PaceSlot::default)
     } else {
         shared.control.paced(shared.ctx.pacer, host).await
     }
@@ -1546,10 +1546,10 @@ async fn follow_redirects(
             return (response, Some(note.to_string()));
         }
         let host = host_of(&next.url);
-        if !pace(shared, &host).await {
+        let Some(_slot) = pace(shared, &host).await else {
             let note = "Redirect not followed: the attack was stopped.";
             return (response, Some(note.to_string()));
-        }
+        };
         let options = ReplayOptions {
             blobs: ctx.blobs,
             bus: ctx.bus,
@@ -1614,10 +1614,10 @@ async fn send_one(shared: &AttackShared<'_>, index: usize, item: ExpandedIntrude
         return Sent::unsent(IntruderRow::failed(index, payloads, url, reason));
     }
     let host = host_of(&url);
-    if !pace(shared, &host).await {
+    let Some(slot) = pace(shared, &host).await else {
         let why = "Stopped before it was sent.".to_string();
         return Sent::unsent(IntruderRow::failed(index, payloads, url, why));
-    }
+    };
     shared.sent.fetch_add(1, Ordering::Relaxed);
     let req = ReplayRequest {
         method,
@@ -1682,6 +1682,8 @@ async fn send_one(shared: &AttackShared<'_>, index: usize, item: ExpandedIntrude
         ctx.pacer
             .record_status(&host, resp.status_code, resp.headers.get("retry-after"));
     }
+    // Each redirect hop takes its own room on its host.
+    drop(slot);
     // Only the first request is retried: a retry would send the whole chain again.
     let (resp, chain_note) = if shared.pool.redirects == RedirectMode::Never {
         (resp, None)

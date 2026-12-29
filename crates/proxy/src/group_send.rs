@@ -338,9 +338,10 @@ async fn exchange(
         Ok(b) => b,
         Err(e) => return (Err(e.to_string()), ConnAfter::Open),
     };
-    if let Some(pipeline) = options.pipeline {
-        pipeline.pace_egress(&target.host_port).await;
-    }
+    let _slot = match options.pipeline {
+        Some(pipeline) => Some(pipeline.pace_egress(&target.host_port).await),
+        None => None,
+    };
     let started = Instant::now();
     if let Err(e) = conn.write(&bytes).await {
         return (Err(e.to_string()), ConnAfter::Closed { sent: false });
@@ -460,7 +461,16 @@ async fn single_connection(
         };
     // One lease for the connection's life, as a single send holds one for its request.
     let _lease = match options.pipeline {
-        Some(pipeline) => match pipeline.acquire_lease(&target.host_port, options.actor_label) {
+        Some(pipeline) => match pipeline.acquire_lease(
+            &target.host_port,
+            options.actor_label,
+            // The most any of them may change.
+            requests
+                .iter()
+                .map(|r| r.request.method.as_str())
+                .find(|m| ActionRisk::from_http_method(m) != ActionRisk::Passive)
+                .unwrap_or("GET"),
+        ) {
             Ok(guard) => guard,
             Err(reason) => return all_failed(reason),
         },
@@ -472,10 +482,10 @@ async fn single_connection(
     };
     // Every request is prepared first, so each response can be scrubbed of the secrets of
     // the whole group: a server may echo request 1's secret in response 3.
-    let prepared: Vec<Result<Prepared, String>> = requests
-        .iter()
-        .map(|r| prepare(&r.request, policy, options))
-        .collect();
+    let mut prepared: Vec<Result<Prepared, String>> = Vec::with_capacity(requests.len());
+    for r in requests {
+        prepared.push(prepare(&r.request, policy, options).await);
+    }
     let redactors: Vec<&protect::ResponseRedactor> = prepared
         .iter()
         .filter_map(|p| p.as_ref().ok()?.injected.as_ref())
@@ -611,7 +621,7 @@ impl Chains<'_, '_> {
         if let Some(n) = *closed_after {
             return Err(not_sent(n));
         }
-        let p = prepare(next, self.policy, self.options)?;
+        let p = prepare(next, self.policy, self.options).await?;
         let mut redactors = self.redactors.to_vec();
         redactors.extend(p.injected.as_ref().map(|i| &i.redactor));
         let (result, after) =
@@ -628,7 +638,7 @@ impl Chains<'_, '_> {
 /// origin-form target checked, then its vault placeholders filled in. Gives the request to
 /// record (placeholders kept, as a single send records it) and the one to send, which must
 /// stay on the connection's origin.
-fn prepare(
+async fn prepare(
     req: &ReplayRequest,
     policy: &ScopePolicy,
     options: &ReplayOptions<'_>,
@@ -639,8 +649,9 @@ fn prepare(
     let mut out = req.clone();
     out.headers.remove("connection");
     if let Some(pipeline) = options.pipeline {
-        let mut hook = HookHttpRequest {
+        let hook = HookHttpRequest {
             method: req.method.clone(),
+            scheme: url.scheme().to_string(),
             host: url.host_str().map_or_else(String::new, |h| {
                 url.port_or_known_default()
                     .map_or_else(|| h.to_string(), |p| format!("{h}:{p}"))
@@ -649,8 +660,9 @@ fn prepare(
             headers: req.headers.clone(),
             body: req.body.clone(),
         };
-        pipeline
-            .prepare_outgoing_request(&req.url, &mut hook)
+        let hook = pipeline
+            .prepare_request(req.url.clone(), hook)
+            .await
             .map_err(|e| format!("request hook error: {e}"))?;
         validate_request_target_path(&hook.path)?;
         if hook.path != path {

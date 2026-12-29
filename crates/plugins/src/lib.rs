@@ -10,6 +10,7 @@ pub mod installer;
 mod invisible;
 pub mod lenses;
 pub mod luau;
+mod traffic_hooks;
 pub mod luau_runtime;
 pub mod manifest;
 pub mod mcp;
@@ -48,6 +49,10 @@ pub use installer::{
     install_artifact_from_url_with_progress, installed_program, verify_and_load_signed_registry,
 };
 pub use luau::{LuauError, run_luau_http_hook, run_sandboxed_parser, validate_luau_http_hook};
+pub use traffic_hooks::{
+    ASSESSMENT_IDENTITY_KEY, HOOK_PHASES, SavedHooks, hook_function, run_request_hook,
+    run_response_hook, save_hook, saved_asset_rules, saved_pipeline,
+};
 pub use manifest::{
     ActionOutputFile, ActionParam, EnvSource, EnvVar, GitSource, HostCwd, HostRuntime,
     IngestTarget, LicenseClass, ManifestError, OutputFormat, ParamKind, PluginAction,

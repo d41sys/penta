@@ -355,7 +355,7 @@ async fn run_abuse_control_test_with_pacer_now(
         if idx > 0 && config.min_delay_ms > 0 {
             tokio::time::sleep(Duration::from_millis(config.min_delay_ms)).await;
         }
-        pacer
+        let _slot = pacer
             .acquire_checked(&validated.host_port)
             .await
             .map_err(|err| AceError::CircuitOpen(err.to_string()))?;

@@ -103,11 +103,8 @@ impl Sender<'_> {
         identity: Option<&AuthzIdentity>,
     ) -> Option<Result<ReplayResponse, ReplayError>> {
         let url = Url::parse(&request.url).ok();
-        if let Some(host) = url.as_ref().and_then(Url::host_str)
-            && !self.control.paced(self.ctx.pacer, host).await
-        {
-            return None;
-        }
+        let host = url.as_ref().and_then(Url::host_str).unwrap_or_default();
+        let _slot = self.control.paced(self.ctx.pacer, host).await?;
         let options = ReplayOptions {
             blobs: self.ctx.blobs,
             bus: self.ctx.bus,

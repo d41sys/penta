@@ -498,7 +498,8 @@ impl Prober {
 
     /// One paced connection and handshake.
     async fn attempt(&self, config: Arc<ClientConfig>) -> Result<Attempt, TlsAssessError> {
-        self.pacer
+        let _slot = self
+            .pacer
             .acquire_checked(&self.pace_host)
             .await
             .map_err(|e| TlsAssessError::Pacer(e.to_string()))?;

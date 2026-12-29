@@ -382,15 +382,20 @@ pub(crate) async fn replay_once(
     let mut working_url = req.url.clone();
 
     if let Some(pipeline) = options.pipeline {
-        let mut hook_req = HookHttpRequest {
+        let hook_req = HookHttpRequest {
             method: working_method,
+            scheme: working_url
+                .split_once("://")
+                .map_or("http", |(scheme, _)| scheme)
+                .to_ascii_lowercase(),
             host: orig_host_port.clone(),
             path: working_path_and_query,
             headers: working_headers,
             body: working_body,
         };
-        pipeline
-            .prepare_outgoing_request(&working_url, &mut hook_req)
+        let hook_req = pipeline
+            .prepare_request(working_url.clone(), hook_req)
+            .await
             .map_err(|e| ReplayError::Transport(format!("request hook error: {e}")))?;
         working_method = hook_req.method;
         working_path_and_query = hook_req.path;
@@ -514,15 +519,16 @@ pub(crate) async fn replay_once(
 
     let _lease_guard = if let Some(pipeline) = options.pipeline {
         pipeline
-            .acquire_lease(&host_port, options.actor_label)
+            .acquire_lease(&host_port, options.actor_label, &working_method)
             .map_err(ReplayError::PolicyDenied)?
     } else {
         None
     };
 
-    if let Some(pipeline) = options.pipeline {
-        pipeline.pace_egress(&host_port).await;
-    }
+    let _slot = match options.pipeline {
+        Some(pipeline) => Some(pipeline.pace_egress(&host_port).await),
+        None => None,
+    };
 
     egress::validate_request_target_path(&path_and_query)
         .map_err(|e| ReplayError::InvalidUrl(working_url.clone(), e))?;
@@ -844,7 +850,7 @@ pub(crate) async fn replay_once(
         .unwrap_or(0);
 
     if let Some(pipeline) = options.pipeline {
-        let mut hook_resp = HookHttpResponse {
+        let hook_resp = HookHttpResponse {
             method: working_method.clone(),
             host: host_port.clone(),
             path: stored_path_and_query.clone(),
@@ -852,8 +858,9 @@ pub(crate) async fn replay_once(
             headers: resp_headers,
             body: resp_bytes,
         };
-        pipeline
-            .process_incoming_response(&host, &mut hook_resp, ts_ms)
+        let hook_resp = pipeline
+            .process_response(&host, hook_resp, ts_ms)
+            .await
             .map_err(|e| ReplayError::Transport(format!("response hook error: {e}")))?;
         status_code = hook_resp.status_code;
         resp_headers = hook_resp.headers;

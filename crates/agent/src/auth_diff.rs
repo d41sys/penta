@@ -100,9 +100,10 @@ pub(crate) async fn diff_auth_roles(
     let host = reqwest::Url::parse(url)
         .ok()
         .and_then(|u| u.host_str().map(ToString::to_string));
-    if let Some(host) = &host {
-        pacer.acquire(host).await;
-    }
+    let slot = match &host {
+        Some(host) => Some(pacer.acquire(host).await),
+        None => None,
+    };
     let original = replay_with_options(
         &as_baseline,
         policy,
@@ -118,6 +119,8 @@ pub(crate) async fn diff_auth_roles(
     )
     .await
     .map_err(|e| e.to_string())?;
+    // The comparison below takes its own room on the host.
+    drop(slot);
     if let Some(host) = &host {
         pacer.record_status(
             host,

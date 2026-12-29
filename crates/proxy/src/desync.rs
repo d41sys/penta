@@ -334,9 +334,7 @@ impl Prober<'_, '_> {
             if self.halted.is_some() {
                 return None;
             }
-            if !self.control.paced(self.ctx.pacer, &target.host).await {
-                return None;
-            }
+            let _slot = self.control.paced(self.ctx.pacer, &target.host).await?;
             let Ok(mut conn) = target.connect().await else {
                 return None;
             };
@@ -416,9 +414,9 @@ impl Prober<'_, '_> {
         if self.halted.is_some() {
             return Probe::Closed;
         }
-        if !self.control.paced(self.ctx.pacer, &target.host).await {
+        let Some(_slot) = self.control.paced(self.ctx.pacer, &target.host).await else {
             return Probe::Closed;
-        }
+        };
         let Ok(mut conn): Result<RawConn, ReplayError> = target.connect().await else {
             return Probe::Closed;
         };
