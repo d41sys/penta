@@ -16,9 +16,11 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use domain::WorkspaceStore;
-use policy::{AssetInterceptRule, FsConfinementError, WorkspaceRoot, check_asset_intercept_rules};
+use policy::{AssetInterceptRule, check_asset_intercept_rules};
 
-use crate::secret_file::{remove_secret, secret_root, write_secret};
+use crate::secret_file::{
+    BINDING_SUFFIX, CERT_PREFIX, PROXY_PASSWORDS, SAVED_ELSEWHERE, Secrets, secrets_saved_elsewhere,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::ca::ClientIdentity;
@@ -29,10 +31,6 @@ use crate::routing::{
 
 /// The workspace key the listener settings are saved under.
 pub const LISTENER_SETTINGS_KEY: &str = "proxy_listener_json";
-/// Rule id to proxy password.
-const CERT_PREFIX: &str = ".penta-vault-client-cert-";
-const PASSWORDS_FILE: &str = ".penta-vault-proxy-auth.json";
-const MAX_SECRET_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -131,10 +129,13 @@ fn proxy_host_key(host: &str) -> String {
     host.trim().trim_matches(['[', ']']).to_ascii_lowercase()
 }
 
-fn type_password_again(rule: &UpstreamRuleSetting) -> String {
+fn type_password_again(rule: &UpstreamRuleSetting, elsewhere: bool) -> String {
+    let why = match elsewhere {
+        true => SAVED_ELSEWHERE,
+        false => "none is saved for this host and port",
+    };
     format!(
-        "type the password for the upstream proxy {}:{} of rule '{}' again: none is saved for \
-         this host and port",
+        "type the password for the upstream proxy {}:{} of rule '{}' again: {why}",
         rule.proxy_host.trim(),
         rule.proxy_port,
         rule.destination
@@ -208,11 +209,13 @@ impl ListenerSettings {
         }
     }
 
-    /// What the enabled rules and certificates need that the workspace folder `root` does not
-    /// hold, as after restoring an archive, which never carries secrets.
+    /// What the enabled rules and certificates need that no saved secret holds for the
+    /// workspace folder `root`, as after restoring an archive, which never carries secrets.
     #[must_use]
     pub fn missing_secrets(&self, root: &std::path::Path) -> Vec<String> {
-        let no_passwords = !root.join(PASSWORDS_FILE).is_file();
+        let secrets = Secrets::at(os::penta_home().as_deref(), root).ok();
+        let saved = |name: &str| secrets.as_ref().is_some_and(|secrets| secrets.exists(name));
+        let no_passwords = !saved(PROXY_PASSWORDS);
         let passwords = self
             .upstream_rules
             .iter()
@@ -226,7 +229,7 @@ impl ListenerSettings {
         let certificates = self
             .client_certs
             .iter()
-            .filter(|cert| cert.enabled && !root.join(cert_file(&cert.id)).is_file())
+            .filter(|cert| cert.enabled && !saved(&cert_file(&cert.id)))
             .map(|cert| format!("the client certificate for {}", cert.destination));
         passwords.chain(certificates).collect()
     }
@@ -300,8 +303,8 @@ impl ListenerSettings {
         // What is saved now; unreadable settings make every item a new one.
         let before = Self::load(store).unwrap_or_default();
         let retyped: HashSet<String> = secrets.passwords.keys().cloned().collect();
-        let root = secret_root(store)?;
-        let old_passwords = root.as_ref().map(read_passwords).transpose();
+        let files = Secrets::of(store)?;
+        let old_passwords = files.as_ref().map(read_passwords).transpose();
         let mut passwords = old_passwords.unwrap_or_default().unwrap_or_default();
         let changed_passwords = !secrets.passwords.is_empty();
         for (id, password) in secrets.passwords {
@@ -333,7 +336,7 @@ impl ListenerSettings {
                         && proxy_host_key(&old.proxy_host) == proxy_host_key(&r.proxy_host)
                 })
         }) {
-            return Err(type_password_again(moved));
+            return Err(type_password_again(moved, false));
         }
 
         let mut imported: BTreeMap<String, Arc<ClientIdentity>> = secrets
@@ -344,71 +347,104 @@ impl ListenerSettings {
         imported.retain(|id, _| self.client_certs.iter().any(|c| &c.id == id));
         let upstream = self.build(
             || Ok(passwords.clone()),
-            |id| match imported.get(id) {
+            |cert| match imported.get(&cert.id) {
                 Some(identity) => Ok(Arc::clone(identity)),
-                None => read_identity(root.as_ref(), id),
+                // Saved again below for the destination it now names.
+                None if before.certificate_moved(cert) => {
+                    read_identity(files.as_ref(), &before.certificate(&cert.id))
+                }
+                None => read_identity(files.as_ref(), cert),
             },
             |rule| retyped.contains(&rule.id) || !before.upstream_rules.contains(rule),
             |cert| !before.client_certs.contains(cert),
+            false,
         )?;
         let upstream = Upstream {
             host_rules: saved_host_rules(store)?,
             ..upstream
         };
 
-        let Some(root) = root else {
+        let Some(files) = files else {
             if !passwords.is_empty() || !imported.is_empty() {
                 return Err("this workspace has no folder to keep secrets in".to_string());
             }
             write_kv(store, &json)?;
             return Ok(upstream);
         };
+        // Refused before anything is removed.
+        if (changed_passwords && !passwords.is_empty()) || !imported.is_empty() {
+            files.can_save()?;
+        }
         // The order keeps a save cut short from sending anything to the wrong place. A password
         // names its proxy, so it may be written first. A certificate being replaced is removed
         // first and written last: until then the settings, old or new, refuse.
         for id in imported.keys() {
-            remove_secret(&root, &cert_file(id))?;
+            files.remove(&cert_file(id))?;
         }
         if changed_passwords {
             if passwords.is_empty() {
-                remove_secret(&root, PASSWORDS_FILE)?;
+                files.remove(PROXY_PASSWORDS)?;
             } else {
                 let json = serde_json::to_vec(&passwords)
                     .map_err(|_| "cannot write the proxy passwords".to_string())?;
-                write_secret(&root, PASSWORDS_FILE, &json)?;
+                files.write(PROXY_PASSWORDS, &json)?;
             }
         }
         write_kv(store, &json)?;
         for (id, identity) in &imported {
-            write_secret(&root, &cert_file(id), identity.to_combined_pem().as_bytes())?;
+            files.write(&cert_file(id), identity.to_combined_pem().as_bytes())?;
+        }
+        // A certificate goes to the destination it was saved for; a person who changes that
+        // here has said so.
+        for cert in &self.client_certs {
+            let chosen = imported.contains_key(&cert.id)
+                || before.certificate_moved(cert)
+                    && bound_to(&files, &cert.id)?
+                        == Some(before.certificate(&cert.id).destination);
+            if chosen {
+                files.write(&binding_file(&cert.id), cert.destination.as_bytes())?;
+            }
         }
         if !some_off {
-            self.remove_unlisted_secrets(&root);
+            self.remove_unlisted_secrets(&files);
         }
         Ok(upstream)
+    }
+
+    /// The certificate `id` as these settings list it.
+    fn certificate(&self, id: &str) -> ClientCertSetting {
+        self.client_certs
+            .iter()
+            .find(|cert| cert.id == id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Whether `cert` is one of these that now names another destination.
+    fn certificate_moved(&self, cert: &ClientCertSetting) -> bool {
+        self.client_certs
+            .iter()
+            .any(|old| old.id == cert.id && old.destination != cert.destination)
     }
 
     /// Remove every certificate file, and every unfinished secret file, that these settings do
     /// not list: what an earlier save that was cut short, or a removed certificate, left behind.
     /// Best effort, since the settings are saved by now: the next save tries again.
-    fn remove_unlisted_secrets(&self, root: &WorkspaceRoot) {
+    fn remove_unlisted_secrets(&self, files: &Secrets<'_>) {
         let listed: HashSet<String> = self
             .client_certs
             .iter()
-            .map(|c| cert_file(&c.id).to_ascii_lowercase())
+            .flat_map(|c| [cert_file(&c.id), binding_file(&c.id)])
+            .map(|name| name.to_ascii_lowercase())
             .collect();
-        let unfinished_passwords = format!("{PASSWORDS_FILE}.tmp-");
-        let Ok(entries) = root.read_dir(None, usize::MAX) else {
-            return;
-        };
-        for entry in entries {
-            let name = entry.name;
+        let unfinished_passwords = format!("{PROXY_PASSWORDS}.tmp-");
+        for name in files.names() {
             let left_over = (name.starts_with(CERT_PREFIX)
                 && !listed.contains(&name.to_ascii_lowercase()))
                 || name.starts_with(&unfinished_passwords);
             if left_over {
                 // The crate keeps no log to report a failure in.
-                let _ = root.remove_file(&name);
+                let _ = files.remove(&name);
             }
         }
     }
@@ -434,9 +470,10 @@ impl ListenerSettings {
     fn build(
         &self,
         passwords: impl Fn() -> Result<BTreeMap<String, SavedPassword>, String>,
-        identity: impl Fn(&str) -> Result<Arc<ClientIdentity>, String>,
+        identity: impl Fn(&ClientCertSetting) -> Result<Arc<ClientIdentity>, String>,
         rule_needed: impl Fn(&UpstreamRuleSetting) -> bool,
         cert_needed: impl Fn(&ClientCertSetting) -> bool,
+        elsewhere: bool,
     ) -> Result<Upstream, String> {
         if self.invisible_tls_port == 0 {
             return Err("the invisible TLS port must be between 1 and 65535".to_string());
@@ -463,7 +500,7 @@ impl ListenerSettings {
                             Ok(all) => all
                                 .get(&rule.id)
                                 .filter(|saved| saved.is_for(rule))
-                                .ok_or_else(|| type_password_again(rule))
+                                .ok_or_else(|| type_password_again(rule, elsewhere))
                                 .and_then(|saved| {
                                     proxy.with_credentials(&rule.username, &saved.password)
                                 }),
@@ -485,7 +522,7 @@ impl ListenerSettings {
         for cert in self.client_certs.iter().filter(|c| c.enabled) {
             check_id(&cert.id)?;
             let pattern = HostPattern::parse(&cert.destination)?;
-            let identity = identity(&cert.id);
+            let identity = identity(cert);
             match &identity {
                 Err(reason) if cert_needed(cert) => return Err(reason.clone()),
                 _ => upstream.client_certs.push((pattern, identity)),
@@ -577,13 +614,21 @@ impl Upstream {
         let settings = ListenerSettings::load(store)?;
         let host_rules = saved_host_rules(store)?;
         let upstream = settings.build(
-            || match secret_root(store)? {
-                Some(root) => read_passwords(&root),
+            || match Secrets::of(store)? {
+                Some(files) => read_passwords(&files),
                 None => Ok(BTreeMap::new()),
             },
-            |id| read_identity(secret_root(store)?.as_ref(), id),
+            |cert| {
+                read_identity(Secrets::of(store)?.as_ref(), cert).map_err(|why| {
+                    match secrets_saved_elsewhere(store) {
+                        true => format!("{why}; {SAVED_ELSEWHERE}"),
+                        false => why,
+                    }
+                })
+            },
             |_| false,
             |_| false,
+            secrets_saved_elsewhere(store),
         )?;
         Ok(Self {
             host_rules,
@@ -726,6 +771,37 @@ fn cert_file(id: &str) -> String {
     format!("{CERT_PREFIX}{id}.pem")
 }
 
+/// The file naming the destination a certificate was saved for.
+fn binding_file(id: &str) -> String {
+    format!("{}{BINDING_SUFFIX}", cert_file(id))
+}
+
+fn bound_to(files: &Secrets<'_>, id: &str) -> Result<Option<String>, String> {
+    Ok(files
+        .read(&binding_file(id))?
+        .map(|held| String::from_utf8_lossy(&held).into_owned()))
+}
+
+/// The file names of the certificates the settings in effect list, on or off.
+pub(crate) fn certificate_files(store: &WorkspaceStore) -> Vec<String> {
+    let settings = ListenerSettings::load(store).unwrap_or_default();
+    let certs = settings.client_certs.iter();
+    certs
+        .filter(|cert| check_id(&cert.id).is_ok())
+        .map(|cert| cert_file(&cert.id))
+        .collect()
+}
+
+/// The destination the settings in effect name for the certificate `id`, on or off.
+pub(crate) fn certificate_destination(store: &WorkspaceStore, id: &str) -> Option<String> {
+    ListenerSettings::load(store)
+        .ok()?
+        .client_certs
+        .into_iter()
+        .find(|cert| cert.id == id)
+        .map(|cert| cert.destination)
+}
+
 fn save_failed(e: impl std::fmt::Display) -> String {
     format!("cannot save the proxy listener settings: {e}")
 }
@@ -736,13 +812,12 @@ fn write_kv(store: &WorkspaceStore, json: &str) -> Result<(), String> {
         .map_err(save_failed)
 }
 
-/// The folder beside the database; `None` for a workspace held in memory.
 /// The saved passwords. An entry from before the proxy was recorded with it names no proxy, so
 /// it is left out and asked for again.
-fn read_passwords(root: &WorkspaceRoot) -> Result<BTreeMap<String, SavedPassword>, String> {
-    match root.read_bytes(PASSWORDS_FILE, MAX_SECRET_BYTES) {
+fn read_passwords(files: &Secrets<'_>) -> Result<BTreeMap<String, SavedPassword>, String> {
+    match files.read(PROXY_PASSWORDS)? {
         // The parser's message could quote a password, so it is not passed on.
-        Ok(bytes) => serde_json::from_slice::<BTreeMap<String, serde_json::Value>>(&bytes)
+        Some(bytes) => serde_json::from_slice::<BTreeMap<String, serde_json::Value>>(&bytes)
             .map(|entries| {
                 entries
                     .into_iter()
@@ -750,20 +825,31 @@ fn read_passwords(root: &WorkspaceRoot) -> Result<BTreeMap<String, SavedPassword
                     .collect()
             })
             .map_err(|_| "the saved proxy passwords are unreadable".to_string()),
-        Err(FsConfinementError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-            Ok(BTreeMap::new())
-        }
-        Err(e) => Err(format!("cannot read the saved proxy passwords: {e}")),
+        None => Ok(BTreeMap::new()),
     }
 }
 
-fn read_identity(root: Option<&WorkspaceRoot>, id: &str) -> Result<Arc<ClientIdentity>, String> {
+fn read_identity(
+    files: Option<&Secrets<'_>>,
+    cert: &ClientCertSetting,
+) -> Result<Arc<ClientIdentity>, String> {
+    let id = &cert.id;
     let missing = || format!("no client certificate is saved for '{id}'");
-    let bytes = zeroize::Zeroizing::new(
-        root.ok_or_else(missing)?
-            .read_bytes(cert_file(id), MAX_SECRET_BYTES)
-            .map_err(|e| format!("{}: {e}", missing()))?,
-    );
+    let files = files.ok_or_else(missing)?;
+    let bytes = files.read(&cert_file(id))?.ok_or_else(missing)?;
+    match bound_to(files, id)? {
+        Some(bound) if bound == cert.destination => {}
+        bound => {
+            let saved = bound.map_or_else(
+                || "without a destination".to_string(),
+                |bound| format!("for {bound}"),
+            );
+            return Err(format!(
+                "the client certificate '{id}' was saved {saved}: import it again for {}",
+                cert.destination
+            ));
+        }
+    }
     ClientIdentity::from_combined_pem(&bytes)
         .map(Arc::new)
         .map_err(|_| format!("the saved client certificate '{id}' is unreadable"))
