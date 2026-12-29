@@ -89,6 +89,7 @@ impl GateShared {
     }
 
     /// The hook says that no line of the user's runs: the shell is at its prompt or on its way.
+    #[cfg(unix)]
     pub(crate) fn between_lines(&self) -> bool {
         matches!(self.phase(), Phase::Starting | Phase::AtPrompt)
             || self.line_ended.load(Ordering::Acquire)

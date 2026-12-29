@@ -5,8 +5,9 @@ use std::io::{self, Read};
 use std::path::{Component, Path};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use cap_fs_ext::MetadataExt;
 use cap_std::ambient_authority;
-use cap_std::fs::{Dir, MetadataExt};
+use cap_std::fs::Dir;
 use thiserror::Error;
 
 /// Maximum byte size permitted when reading a workspace file into memory (16 MiB).
@@ -312,7 +313,7 @@ impl WorkspaceRoot {
         };
         let file = open_named(parent, name, rel, || {})?;
         #[cfg(unix)]
-        let owner = Some(file.metadata()?.uid());
+        let owner = Some(cap_std::fs::MetadataExt::uid(&file.metadata()?));
         #[cfg(not(unix))]
         let owner = None;
         Ok((read_capped(file, rel, max_bytes)?, owner))

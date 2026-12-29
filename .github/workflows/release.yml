@@ -185,7 +185,11 @@ jobs:
               --sign "${APPLE_SIGNING_IDENTITY}" "${APP_DIR}"
             codesign --verify --deep --strict --verbose=2 "${APP_DIR}"
           else
-            echo "APPLE_SIGNING_IDENTITY not set; staging unsigned Penta.app bundle."
+            # The linker signs the bare binary only. A bundle whose resources that signature does
+            # not cover is "damaged" to Gatekeeper, which offers no way to open it.
+            codesign --force --deep --sign - "${APP_DIR}"
+            codesign --verify --deep --strict --verbose=2 "${APP_DIR}"
+            echo "APPLE_SIGNING_IDENTITY not set; Penta.app is signed ad hoc."
           fi
 
           ln -s /Applications dist/dmg-root/Applications
