@@ -10,7 +10,7 @@ use policy::ScopePolicy;
 use proxy::ProxyPipelineControls;
 use proxy::alerts::{AlertRetryPolicy, deliver_alert_with_retry, retry_alert_delivery};
 use proxy::api_import::{MAX_REPEATER_SEEDS, build_repeater_seeds_from_spec, import_api_schema};
-use proxy::enrich::{AutoEnricher, AutoEnricherConfig};
+use proxy::enrich::{AutoEnricher, AutoEnricherConfig, enrich_asset_target};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -717,5 +717,33 @@ async fn stop_all_ends_the_send_under_way_and_what_waits_behind_it()
     policy::stop::stop_all(Duration::from_secs(3)).await;
     tokio::time::timeout(Duration::from_secs(5), watching).await??;
     assert_eq!(waiting_hits.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unanswered_probe_keeps_what_an_earlier_one_found()
+-> Result<(), Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    drop(listener);
+    let store = WorkspaceStore::open_in_memory()?;
+    let id = format!("origin:127.0.0.1:{port}");
+    let mut known = origin(id.clone());
+    known.metadata = json!({ "title": "Shop", "missing_security_headers": ["x-frame-options"] });
+    store.upsert_asset(&known, 1)?;
+    let policy = ScopePolicy::new(vec!["127.0.0.1".into()], vec![], true);
+    enrich_asset_target(
+        &format!("http://127.0.0.1:{port}"),
+        &policy,
+        &store,
+        None,
+        None,
+    )
+    .await?;
+    let kept = store.asset(&id)?.ok_or("the asset")?.metadata;
+    assert_eq!(kept["title"], "Shop");
+    assert_eq!(kept["missing_security_headers"], json!(["x-frame-options"]));
+    assert!(kept.get("status_code").is_none(), "{kept}");
+    assert_eq!(kept["resolved_ips"], json!(["127.0.0.1"]));
     Ok(())
 }

@@ -214,10 +214,10 @@ async fn an_https_target_is_reached_by_connect_inside_tls() -> TestResult {
 
 #[tokio::test]
 async fn a_plain_http_target_goes_in_absolute_form_inside_tls() -> TestResult {
-    let proxy = https_proxy("127.0.0.1").await?;
+    let proxy = https_proxy("localhost").await?;
     let dir = tempfile::tempdir()?;
     let store = workspace(&dir)?;
-    let upstream = saved(&store, "127.0.0.1", proxy.addr.port(), &proxy.ca)?;
+    let upstream = saved(&store, "localhost", proxy.addr.port(), &proxy.ca)?;
     // Nothing listens there: only the proxy can have answered.
     let target: SocketAddr = "127.0.0.1:9".parse()?;
     let url = format!("http://{target}/x");
@@ -282,16 +282,16 @@ async fn a_relayed_tunnel_crosses_an_https_proxy() -> TestResult {
 
 #[tokio::test]
 async fn an_unverifiable_proxy_certificate_gets_nothing() -> TestResult {
-    let proxy = https_proxy("127.0.0.1").await?;
+    let proxy = https_proxy("localhost").await?;
     let other = WorkspaceCa::generate("not the proxy's")?;
     let (origin, at_origin) = https_origin(&other).await?;
     let dir = tempfile::tempdir()?;
     let store = workspace(&dir)?;
-    let named = format!("https://127.0.0.1:{}", proxy.addr.port());
+    let named = format!("https://localhost:{}", proxy.addr.port());
     // Unknown issuer, with and without a CA of the person's own; the targets' certificates are
     // not verified in this workspace, which changes nothing for the proxy's.
     for ca in ["", other.ca_cert_pem()] {
-        let upstream = saved(&store, "127.0.0.1", proxy.addr.port(), ca)?;
+        let upstream = saved(&store, "localhost", proxy.addr.port(), ca)?;
         for url in [format!("http://{origin}/x"), format!("https://{origin}/x")] {
             let error = replayed(url, &origin.to_string(), &store)
                 .await
@@ -376,5 +376,35 @@ fn https_rules_are_checked_and_older_settings_still_load() -> TestResult {
         .proxy_for("a.test", 443)?
         .map(ToString::to_string);
     assert_eq!(shown.as_deref(), Some("https://proxy.test:443"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_proxy_ca_is_refused_for_a_target_named_like_the_proxy() -> TestResult {
+    let ca = WorkspaceCa::generate("company")?;
+    let (origin, at_origin) = https_origin(&ca).await?;
+    let dir = tempfile::tempdir()?;
+    let store = workspace(&dir)?;
+    let upstream = saved(&store, "127.0.0.1", 9, ca.ca_cert_pem())?;
+    let refused = client(&upstream, origin).await.err().ok_or("refused")?;
+    assert!(refused.to_string().contains("must not"), "{refused}");
+    assert_eq!(logged(&at_origin), Vec::<String>::new());
+    Ok(())
+}
+
+#[test]
+fn a_password_typed_for_https_does_not_go_to_a_plain_proxy() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let store = workspace(&dir)?;
+    saved(&store, "proxy.test", 443, "")?;
+    let mut settings = ListenerSettings::load(&store)?;
+    for kind in [UpstreamKind::Http, UpstreamKind::Socks5] {
+        settings.upstream_rules[0].kind = kind;
+        let refused = settings.save(&store, SecretChanges::default());
+        let refused = refused.err().ok_or("refused")?;
+        assert!(refused.contains("again"), "{refused}");
+    }
+    settings.upstream_rules[0].kind = UpstreamKind::Https;
+    settings.save(&store, SecretChanges::default())?;
     Ok(())
 }

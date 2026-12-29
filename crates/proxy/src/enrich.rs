@@ -463,6 +463,7 @@ pub async fn enrich_asset_target(
         Some(pipeline) => replay_with_pipeline(&req, policy, store, None, bus, pipeline).await,
         None => replay_request(&req, policy, store, None, bus).await,
     };
+    let answered = sent.is_ok();
     let (status_code, title, server_header, missing_security_headers) = match sent {
         Ok(resp) => {
             let server = resp
@@ -492,16 +493,19 @@ pub async fn enrich_asset_target(
     let mut nodes_added = 0;
     let mut edges_added = 0;
 
-    let found = json!({
+    let mut found = json!({
         "host": host,
         "port": port,
         "resolved_ips": resolved_ips,
-        "status_code": status_code,
-        "title": title,
-        "server": server_header,
-        "missing_security_headers": missing_security_headers,
         "enriched_at_ms": now,
     });
+    // No answer says nothing about the page: what an earlier one said stays.
+    if answered {
+        found["status_code"] = json!(status_code);
+        found["title"] = json!(title);
+        found["server"] = json!(server_header);
+        found["missing_security_headers"] = json!(missing_security_headers);
+    }
     // What an import or a tool wrote about the origin stays; only what was looked up is renewed.
     let mut origin = match store.asset(&origin_id).map_err(|e| e.to_string())? {
         Some(known) => known,

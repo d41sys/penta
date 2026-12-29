@@ -795,6 +795,13 @@ fn relocate(
         headers: out.headers,
         body: String::from_utf8(out.body).ok()?,
     };
+    // A field inside an array cannot be taken out: that would be a copy, not a move.
+    if point.kind == InsertionKind::Json
+        && serde_json::from_str::<Value>(&out.body)
+            .is_ok_and(|body| body.pointer(&point.name).is_some())
+    {
+        return None;
+    }
     let (kind, name, position) = match rule.target {
         PayloadRelocationTarget::QueryParam(name) => {
             let url = Url::parse(&out.url).ok()?;
@@ -1264,6 +1271,13 @@ struct OastToken {
     traffic_id: i64,
     point: InsertionPoint,
     payload: String,
+    moved: Option<MovedFrom>,
+}
+
+/// The request a moved input makes, and what an issue says of the move.
+#[derive(Clone)]
+struct MovedFrom {
+    req: AuditRequest,
     note: String,
 }
 
@@ -1274,8 +1288,8 @@ struct OastWatch {
     /// Index of the request being probed.
     request: usize,
     tokens: Vec<OastToken>,
-    /// How the input being probed was moved, when it was.
-    note: String,
+    /// The input being probed, when it was moved.
+    moved: Option<MovedFrom>,
 }
 
 impl OastWatch {
@@ -1284,7 +1298,7 @@ impl OastWatch {
             run: run_id(),
             request: 0,
             tokens: Vec::new(),
-            note: String::new(),
+            moved: None,
         }
     }
 
@@ -1303,7 +1317,7 @@ impl OastWatch {
             traffic_id,
             point: point.clone(),
             payload,
-            note: self.note.clone(),
+            moved: self.moved.clone(),
         });
     }
 }
@@ -2805,7 +2819,10 @@ where
                 None => (at, req, &points[at]),
             };
             let note = relocated.map_or("", |m| m.note.as_str());
-            oast.note = note.to_string();
+            oast.moved = relocated.map(|m| MovedFrom {
+                req: m.req.clone(),
+                note: m.note.clone(),
+            });
             // A moved parameter makes another request, compared with its own unchanged answer.
             let moved_base;
             let base = if relocated.is_some() {
@@ -2981,7 +2998,7 @@ where
                         "The server made a {} request for {} to the callback catcher from {}.",
                         hit.method, hit.path, hit.remote_addr
                     )
-                } + &expected.note;
+                } + expected.moved.as_ref().map_or("", |m| m.note.as_str());
                 late.found(emit_issue(
                     ctx,
                     &mut on_event,
@@ -2989,7 +3006,10 @@ where
                     &mut noise,
                     AuditIssue::new(
                         expected.check,
-                        &requests[expected.request],
+                        expected
+                            .moved
+                            .as_ref()
+                            .map_or(&requests[expected.request], |m| &m.req),
                         expected.point,
                         Found {
                             confidence: Confidence::Certain,
@@ -3049,6 +3069,29 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_json_field_is_moved_only_when_it_can_be_taken_out() {
+        let json = &[("Content-Type", "application/json")];
+        let request = req(
+            "POST",
+            "http://a.test/x",
+            json,
+            r#"{"a":[{"b":"1"}],"c":"2"}"#,
+        );
+        let place = RelocationPlace::Header("X-Term".into());
+        let moved = |name: &str| {
+            let point = InsertionPoint {
+                kind: InsertionKind::Json,
+                name: name.into(),
+                base_value: "1".into(),
+                position: 0,
+            };
+            relocate(&request, &point, &place)
+        };
+        assert!(moved("/a/0/b").is_none());
+        assert!(moved("/c").is_some_and(|(out, _)| !out.body.contains("\"c\"")));
+    }
 
     #[test]
     fn only_unproven_low_alerts_are_folded() -> Result<(), Box<dyn std::error::Error>> {

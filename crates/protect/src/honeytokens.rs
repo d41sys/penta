@@ -178,8 +178,8 @@ impl HoneytokenRegistry {
 pub struct StoredHoneytokens {
     store: WorkspaceStore,
     bus: EventBus,
-    /// When each canary last raised an alarm.
-    alarmed: Mutex<HashMap<String, Instant>>,
+    /// When each canary last raised an alarm, and whether its audit entry was written.
+    alarmed: Mutex<HashMap<String, (Instant, bool)>>,
 }
 
 impl StoredHoneytokens {
@@ -194,9 +194,15 @@ impl StoredHoneytokens {
 
     /// The labels of the saved canaries found in `parts`, each masked there so that the value is
     /// not kept or shown. Every call with a canary counts one hit; the event and the audit entry
-    /// are written at most once per canary in [`ALARM_QUIET`].
+    /// are written at most once per canary in [`ALARM_QUIET`]. When the canaries cannot be read,
+    /// every part is blanked, since any of them may hold one.
     pub fn catch(&self, parts: &mut [&mut String], surface: &str) -> Vec<String> {
-        let rows = self.store.list_honeytoken_rows().unwrap_or_default();
+        let Ok(rows) = self.store.list_honeytoken_rows() else {
+            for part in parts.iter_mut().filter(|part| !part.is_empty()) {
+                **part = "[not kept: the honeytokens could not be read]".to_string();
+            }
+            return Vec::new();
+        };
         let mut labels = Vec::new();
         for row in rows {
             let mut forms = canary_forms(&row.decoy_value);
@@ -225,13 +231,13 @@ impl StoredHoneytokens {
             .alarmed
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if alarmed
+        let raised = alarmed
             .get(&row.id)
-            .is_some_and(|at| at.elapsed() < ALARM_QUIET)
-        {
+            .copied()
+            .filter(|(at, _)| at.elapsed() < ALARM_QUIET);
+        if matches!(raised, Some((_, true))) {
             return;
         }
-        alarmed.insert(row.id.clone(), Instant::now());
         let audited = self.store.append_protection_audit_row(|last| {
             let tip = last.map(|r| {
                 (
@@ -260,11 +266,13 @@ impl StoredHoneytokens {
                 entry_hash: entry.entry_hash,
             }
         });
-        if audited.is_err() {
-            // Try the entry again on the next hit.
-            alarmed.remove(&row.id);
+        // An entry that could not be written is tried again on the next hit; the event is not
+        // raised again.
+        let at = raised.map_or_else(Instant::now, |(at, _)| at);
+        alarmed.insert(row.id.clone(), (at, audited.is_ok()));
+        if raised.is_none() {
+            publish_trigger(&self.bus, &row.id, &row.label, &row.placement, surface);
         }
-        publish_trigger(&self.bus, &row.id, &row.label, &row.placement, surface);
     }
 }
 
@@ -340,6 +348,50 @@ fn percent_encode_canary(s: &str, uppercase: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A store that cannot be written or read neither floods the alarm nor keeps the canary.
+    #[test]
+    fn a_failing_store_keeps_the_alarm_limit_and_the_mask() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("workspace.db");
+        let store = WorkspaceStore::open(&path)?;
+        store.upsert_honeytoken_row(&HoneytokenRow {
+            id: "ht-1".to_string(),
+            label: "staging".to_string(),
+            kind: "generic_canary".to_string(),
+            decoy_value: "decoy-value-123".to_string(),
+            placement: ".env".to_string(),
+            created_at_ms: 1,
+            trigger_count: 0,
+        })?;
+        let bus = EventBus::new();
+        let saved = StoredHoneytokens::new(store, bus.clone());
+        let breaker = rusqlite::Connection::open(&path)?;
+
+        breaker.execute_batch("ALTER TABLE protection_audit_log RENAME TO gone")?;
+        for _ in 0..3 {
+            let mut body = "x=decoy-value-123".to_string();
+            assert_eq!(saved.catch(&mut [&mut body], "test"), ["staging"]);
+            assert_eq!(body, "x=[canary]");
+        }
+        assert_eq!(bus.snapshot().len(), 1);
+
+        breaker.execute_batch("ALTER TABLE gone RENAME TO protection_audit_log")?;
+        let mut body = "decoy-value-123".to_string();
+        saved.catch(&mut [&mut body], "test");
+        let audited: i64 =
+            breaker.query_row("SELECT count(*) FROM protection_audit_log", [], |r| {
+                r.get(0)
+            })?;
+        assert_eq!((audited, bus.snapshot().len()), (1, 1));
+
+        breaker.execute_batch("DROP TABLE honeytokens")?;
+        let mut body = "decoy-value-123".to_string();
+        assert!(saved.catch(&mut [&mut body], "test").is_empty());
+        assert!(!body.contains("decoy"), "{body}");
+        Ok(())
+    }
 
     #[test]
     fn mints_and_detects_oast_and_canary_triggers() {

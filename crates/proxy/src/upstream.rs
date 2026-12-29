@@ -109,6 +109,9 @@ pub struct ClientCertSetting {
 struct SavedPassword {
     host: String,
     port: u16,
+    /// Typed for a proxy reached over TLS: it is not sent to one in the clear.
+    #[serde(default)]
+    tls: bool,
     password: String,
 }
 
@@ -117,12 +120,15 @@ impl SavedPassword {
         Self {
             host: proxy_host_key(&rule.proxy_host),
             port: rule.proxy_port,
+            tls: rule.kind == UpstreamKind::Https,
             password,
         }
     }
 
     fn is_for(&self, rule: &UpstreamRuleSetting) -> bool {
-        self.port == rule.proxy_port && self.host == proxy_host_key(&rule.proxy_host)
+        self.port == rule.proxy_port
+            && self.host == proxy_host_key(&rule.proxy_host)
+            && (!self.tls || rule.kind == UpstreamKind::Https)
     }
 }
 
@@ -133,7 +139,7 @@ fn proxy_host_key(host: &str) -> String {
 fn type_password_again(rule: &UpstreamRuleSetting, elsewhere: bool) -> String {
     let why = match elsewhere {
         true => SAVED_ELSEWHERE,
-        false => "none is saved for this host and port",
+        false => "none is saved for this type, host and port",
     };
     format!(
         "type the password for the upstream proxy {}:{} of rule '{}' again: {why}",

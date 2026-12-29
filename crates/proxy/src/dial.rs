@@ -403,6 +403,20 @@ impl Route {
                     ));
                 }
                 if !proxy.ca().is_empty() {
+                    // The verifier knows the proxy by name only, so its CA would vouch for a
+                    // target of the same name too.
+                    let name = |host: &str| {
+                        host.trim_matches(['[', ']'])
+                            .trim_end_matches('.')
+                            .to_ascii_lowercase()
+                    };
+                    if name(&self.host) == name(host) {
+                        return Err(format!(
+                            "{} is also the upstream proxy {proxy}, whose CA certificate must not \
+                             vouch for a target",
+                            self.host
+                        ));
+                    }
                     let tls = config_trusting_proxy_ca(host, proxy.ca())
                         .map_err(|e| format!("upstream proxy {proxy} cannot be used: {e}"))?;
                     client = client.use_preconfigured_tls(tls);
