@@ -4,6 +4,8 @@
 mod detail;
 mod host;
 pub(crate) use host::ScanRegistry;
+#[cfg(test)]
+mod account_tests;
 mod model;
 mod wizard;
 
@@ -65,6 +67,7 @@ pub fn opened(app: &mut App, _act: &mut Act) {
     pair::load_wrap(app, |app| &mut app.scans.pair);
     refresh_tasks(app);
     wizard::refresh_oast_status(app);
+    wizard::refresh_accounts(app);
 }
 
 pub fn refresh_tasks(app: &mut App) {
@@ -145,6 +148,7 @@ pub fn open_wizard(app: &mut App) {
     app.scans.wizard_open = true;
     app.scans.renaming = None;
     wizard::refresh_oast_status(app);
+    wizard::refresh_accounts(app);
 }
 
 pub fn start_from_wizard(app: &mut App) {
@@ -555,10 +559,13 @@ mod tests {
     use super::wizard::WizardState;
 
     fn test_deps(policy: ScopePolicy) -> (ScanDeps, std::path::PathBuf) {
+        // Two tests can start in one millisecond, and one of them locks its blobs.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
-            "penta-weft-scans-test-{}-{}",
+            "penta-weft-scans-test-{}-{}-{}",
             std::process::id(),
-            super::model::now_ms()
+            super::model::now_ms(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -575,6 +582,7 @@ mod tests {
             ))),
             proxy: Arc::new(Mutex::new(None)),
             sessions: Arc::new(proxy::SessionRegistry::new()),
+            vault: protect::AgentVaultBroker::ephemeral(),
             active_oast: Arc::new(Mutex::new(None)),
             active_oast_dns: Arc::new(Mutex::new(None)),
         };
@@ -895,12 +903,14 @@ mod tests {
             ],
             ..CrawlReport::default()
         };
-        let fast = requests_from_crawl(&crawl, &["http://t/".into()], false);
+        let fast = requests_from_crawl(&crawl, &["http://t/".into()], false, false).0;
         assert_eq!(fast.len(), 4);
         assert_eq!(fast[2].method, "POST");
         assert_eq!(fast[2].body, "user=1&pass%20word=1");
         assert_eq!(
-            requests_from_crawl(&crawl, &["http://t/".into()], true).len(),
+            requests_from_crawl(&crawl, &["http://t/".into()], true, false)
+                .0
+                .len(),
             5
         );
 
@@ -1276,6 +1286,276 @@ mod tests {
                 .iter()
                 .all(|a| a.host == "shop.test" && a.path == "/cart?x=1")
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A server that answers each request with `answer(request line, whole request)`, and keeps
+    /// the request lines.
+    async fn lab(
+        mut answer: impl FnMut(&str, &str) -> (u16, String, String) + Send + 'static,
+    ) -> (std::net::SocketAddr, Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let line = raw.lines().next().unwrap_or_default().to_string();
+                let (status, headers, body) = answer(&line, &raw);
+                kept.lock().unwrap().push(line);
+                let _ = stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 {status} X\r\n{headers}content-length: {}\r\nconnection: \
+                             close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            }
+        });
+        (addr, seen)
+    }
+
+    fn times(seen: &std::sync::Mutex<Vec<String>>, start: &str) -> usize {
+        let seen = seen.lock().unwrap();
+        seen.iter().filter(|line| line.starts_with(start)).count()
+    }
+
+    /// Whether the check page turns this request away: it wants the session.
+    fn turned_away(line: &str, raw: &str) -> bool {
+        line.starts_with("GET /me") && !raw.contains("sid=1")
+    }
+
+    /// The login "alice" of the server at `addr`.
+    fn save_login(deps: &ScanDeps, addr: std::net::SocketAddr) {
+        let rule: proxy::session_rules::SessionRule = serde_json::from_value(serde_json::json!({
+            "id": "r-lab",
+            "name": "lab login",
+            "enabled": true,
+            "tools": ["scanner"],
+            "url_scope": "",
+            "actions": [{
+                "kind": "login_macro",
+                "steps": [{
+                    "method": "POST",
+                    "url": format!("http://{addr}/login"),
+                    "headers": [["Content-Type", "application/x-www-form-urlencoded"]],
+                    "body": "user=alice&password=pw",
+                    "extractor": { "kind": "set_cookie_only" }
+                }],
+                "check": {
+                    "invalid_statuses": [401],
+                    "invalid_body_regex": "",
+                    "sign_in_redirect": true,
+                    "page": { "url": format!("http://{addr}/me"), "holds": "signed in" }
+                },
+                "account": "alice",
+                "hosts": [format!("http://{addr}")]
+            }]
+        }))
+        .unwrap();
+        proxy::session_rules::save_session_rules(&deps.store, &[rule]).unwrap();
+    }
+
+    /// A task of `kind` as "alice" from `/`, with one request a person chose.
+    fn as_alice(
+        kind: ScanKind,
+        addr: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+    ) -> ScanTaskSpec {
+        let mut spec = ScanTaskSpec {
+            seeds: vec![format!("http://{addr}/")],
+            requests: vec![proxy::active::AuditRequest {
+                method: method.into(),
+                url: format!("http://{addr}{path}"),
+                headers: domain::HeaderList::new(),
+                body: String::new(),
+            }],
+            account: Some("alice".into()),
+            ..ScanTaskSpec::default_for(kind)
+        };
+        spec.audit.checks = vec![proxy::active::CheckId::XssReflected];
+        spec.audit.test_headers = Vec::new();
+        spec
+    }
+
+    async fn run(deps: ScanDeps, spec: ScanTaskSpec) -> super::model::ScanTaskDetail {
+        let reg = Arc::new(ScanRegistry::new());
+        let (id, _, control) = reg.insert_task(spec.clone()).unwrap();
+        run_task_in_registry(Arc::clone(&reg), None, deps, id, spec, Vec::new(), control).await;
+        reg.get(id).unwrap()
+    }
+
+    fn local_deps(addr: std::net::SocketAddr) -> (ScanDeps, std::path::PathBuf) {
+        let (deps, dir) = test_deps(ScopePolicy::new(vec![addr.to_string()], vec![], true));
+        save_login(&deps, addr);
+        (deps, dir)
+    }
+
+    #[tokio::test]
+    async fn a_crawl_that_ends_signed_out_is_incomplete_and_no_audit_follows() {
+        for kind in [ScanKind::Crawl, ScanKind::CrawlAndAudit] {
+            // Every password is wrong, and nothing is public.
+            let (addr, seen) = lab(|_, _| (401, String::new(), String::new())).await;
+            let (deps, dir) = local_deps(addr);
+            let spec = as_alice(kind, addr, "GET", "/item?q=1");
+            // Another kind of scan would send as nobody.
+            let other = ScanTaskSpec {
+                kind: ScanKind::Discovery,
+                ..spec.clone()
+            };
+            assert!(validate_spec(&other).is_err());
+            assert!(validate_spec(&spec).is_ok());
+
+            let detail = run(deps, spec).await;
+
+            assert_eq!(detail.summary.state, ScanState::Incomplete, "{detail:?}");
+            // The audit would have asked for the login again.
+            assert_eq!(times(&seen, "POST /login"), 1);
+            assert!(!seen.lock().unwrap().iter().any(|l| l.contains("/item")));
+            // The requests the audit would have sent are listed; a crawl alone has none.
+            let listed = detail
+                .untested
+                .count(proxy::scan_report::UntestedReason::SignInFailed);
+            assert_eq!(listed > 0, kind == ScanKind::CrawlAndAudit, "{detail:?}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_form_the_crawl_found_is_not_submitted_as_an_account() {
+        let (addr, seen) = lab(|line, raw| {
+            if turned_away(line, raw) {
+                return (401, String::new(), String::new());
+            }
+            let body = if line.starts_with("GET / ") {
+                "<form method=post action=/settings/password>\
+                 <input name=password><input name=confirm></form>\
+                 <form method=delete action=/address><input name=id></form>\
+                 <form action=/search><input name=q></form>"
+            } else {
+                "signed in"
+            };
+            let headers = "content-type: text/html\r\nset-cookie: sid=1; Path=/\r\n";
+            (200, headers.to_string(), body.to_string())
+        })
+        .await;
+        let (deps, dir) = local_deps(addr);
+
+        // A POST a person chose is theirs to send.
+        let spec = as_alice(ScanKind::CrawlAndAudit, addr, "POST", "/chosen?x=1");
+        let detail = run(deps, spec).await;
+
+        assert_eq!(times(&seen, "POST /settings/password"), 0, "{seen:?}");
+        assert_eq!(times(&seen, "GET /address?"), 0, "{seen:?}");
+        assert!(times(&seen, "GET /search?q=") > 0, "{seen:?}");
+        assert!(times(&seen, "POST /chosen") > 0, "{seen:?}");
+        assert_eq!(
+            detail
+                .untested
+                .count(proxy::scan_report::UntestedReason::FormAsAccount),
+            2,
+            "{detail:?}"
+        );
+        assert_eq!(detail.summary.state, ScanState::Incomplete);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_crawl_that_history_cannot_record_fails_the_task_and_no_audit_follows() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (deps, dir) = test_deps(ScopePolicy::new(vec![], vec![], true));
+        let blobs = dir.join("blobs");
+        let locked = blobs.clone();
+        // History takes no body from the first page on.
+        let (addr, seen) = lab(move |line, raw| {
+            if turned_away(line, raw) {
+                return (401, String::new(), String::new());
+            }
+            if line.starts_with("GET / ") {
+                std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+            }
+            let headers = "set-cookie: sid=1; Path=/\r\n".to_string();
+            (200, headers, format!("signed in: {line}"))
+        })
+        .await;
+        save_login(&deps, addr);
+        let deps = ScanDeps {
+            scope: Arc::new(Mutex::new(ScopePolicy::new(
+                vec![addr.to_string()],
+                vec![],
+                true,
+            ))),
+            ..deps
+        };
+
+        let detail = run(
+            deps,
+            as_alice(ScanKind::CrawlAndAudit, addr, "GET", "/item?q=1"),
+        )
+        .await;
+
+        assert_eq!(detail.summary.state, ScanState::Failed, "{detail:?}");
+        let error = detail.summary.error.clone().unwrap_or_default();
+        assert!(error.contains("History could not record"), "{error}");
+        assert_eq!(times(&seen, "GET /item"), 0, "{seen:?}");
+        assert!(
+            detail
+                .untested
+                .count(proxy::scan_report::UntestedReason::Stopped)
+                > 0,
+            "{detail:?}"
+        );
+        std::fs::set_permissions(&blobs, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_crawl_and_its_audit_share_one_limit_of_sign_ins() {
+        // The session ends once on /a, and on every request for /b.
+        let (mut sessions, mut live, mut ended) = (0, 0, false);
+        let (addr, seen) = lab(move |line, raw| {
+            if line.starts_with("POST /login") {
+                sessions += 1;
+                live = sessions;
+                let cookie = format!("set-cookie: sid={live}; Path=/\r\n");
+                return (200, cookie, String::new());
+            }
+            let ends = line.starts_with("GET /b") || (line.starts_with("GET /a ") && !ended);
+            if ends {
+                ended |= line.starts_with("GET /a ");
+                live = 0;
+            }
+            if live > 0 && raw.contains(&format!("sid={live}")) {
+                let body = if line.starts_with("GET / ") {
+                    "signed in <a href=/a>a</a>"
+                } else {
+                    "signed in"
+                };
+                (200, "content-type: text/html\r\n".into(), body.into())
+            } else {
+                (401, String::new(), String::new())
+            }
+        })
+        .await;
+        let (deps, dir) = local_deps(addr);
+
+        run(
+            deps,
+            as_alice(ScanKind::CrawlAndAudit, addr, "GET", "/b?q=1"),
+        )
+        .await;
+
+        assert!(times(&seen, "GET /b") > 0, "{seen:?}");
+        assert_eq!(times(&seen, "POST /login"), 3, "{seen:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

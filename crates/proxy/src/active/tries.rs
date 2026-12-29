@@ -51,7 +51,9 @@ const fn reason_of(reason: UntestedReason) -> TryReason {
         UntestedReason::NoAnswer => TryReason::NoAnswer,
         UntestedReason::BudgetSpent => TryReason::BudgetSpent,
         UntestedReason::Stopped => TryReason::Stopped,
-        UntestedReason::NotSent => TryReason::Blocked,
+        UntestedReason::NotSent
+        | UntestedReason::UnsafeAsAccount
+        | UntestedReason::FormAsAccount => TryReason::Blocked,
         UntestedReason::OverRequestLimit => TryReason::OverRequestLimit,
         UntestedReason::Repeated => TryReason::Repeated,
         UntestedReason::RarelyUseful => TryReason::RarelyUseful,

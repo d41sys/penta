@@ -237,6 +237,8 @@ pub struct Select<S> {
     key: String,
     label: String,
     options: Vec<String>,
+    /// The options that cannot be chosen, each with why.
+    off: Vec<(usize, String)>,
     selected: Option<usize>,
     open: bool,
     on_open: Option<Open<S>>,
@@ -251,6 +253,7 @@ pub fn select<S: 'static>(key: &str, label: &str) -> Select<S> {
         key: key.to_string(),
         label: label.to_string(),
         options: Vec::new(),
+        off: Vec::new(),
         selected: None,
         open: false,
         on_open: None,
@@ -272,6 +275,13 @@ impl<S: 'static> Select<S> {
 
     pub fn options<T: Into<String>>(mut self, labels: impl IntoIterator<Item = T>) -> Self {
         self.options.extend(labels.into_iter().map(Into::into));
+        self
+    }
+
+    /// An option that stays in the list, dimmed, with `why` under it, and cannot be chosen.
+    pub fn unavailable(mut self, label: impl Into<String>, why: impl Into<String>) -> Self {
+        self.off.push((self.options.len(), why.into()));
+        self.options.push(label.into());
         self
     }
 
@@ -321,8 +331,12 @@ impl<S: 'static> Select<S> {
         // scrolled, so the list is built here ([`options_list`]).
         let mut kit =
             KitSelect::new(self.key.as_str(), self.label.as_str()).selected(self.selected);
-        for o in &self.options {
-            kit = kit.option(o.as_str());
+        for (i, o) in self.options.iter().enumerate() {
+            kit = if self.off.iter().any(|(at, _)| *at == i) {
+                kit.disabled_option(o.as_str())
+            } else {
+                kit.option(o.as_str())
+            };
         }
         let open = self.open;
         super::popover::settle_open(cx, &self.key, open);
@@ -338,6 +352,7 @@ impl<S: 'static> Select<S> {
                 cx,
                 &self.key,
                 &self.options,
+                &self.off,
                 self.selected,
                 on_open,
                 self.on_choose,
@@ -389,6 +404,7 @@ fn options_list<S: 'static>(
     cx: &Cx,
     key: &str,
     options: &[String],
+    off: &[(usize, String)],
     selected: Option<usize>,
     on_open: Option<Open<S>>,
     on_choose: Option<Choose<S>>,
@@ -409,31 +425,39 @@ fn options_list<S: 'static>(
         let chosen = selected == Some(i);
         let row_key = format!("{list_key}:{i}");
         let (hover_key, choose, close) = (row_key.clone(), on_choose.clone(), on_open.clone());
-        rows = rows.child(
-            OptionRow::new(row_key, label.as_str())
-                .selected(chosen)
-                .check(chosen)
-                .lead_slot(true)
-                .in_menu(true)
-                .highlighted(chosen)
-                .focusable(true)
-                .on_hover(move |_, a, over| {
-                    // The arrow keys go on from the row the pointer is on.
-                    if over {
-                        a.focus(hover_key.as_str());
-                    }
-                    a.view_unchanged();
-                })
-                .on_press(move |s: &mut S, a| {
-                    if let Some(f) = &close {
-                        f(s, false);
-                    }
-                    if let Some(f) = &choose {
-                        f(s, a, i);
-                    }
-                })
-                .build(cx),
-        );
+        let why = off.iter().find(|(at, _)| *at == i).map(|(_, why)| why);
+        let mut option = OptionRow::new(row_key, label.as_str()).disabled(why.is_some());
+        if let Some(why) = why {
+            option = option.description(why.as_str());
+        }
+        let mut built = option
+            .selected(chosen)
+            .check(chosen)
+            .lead_slot(true)
+            .in_menu(true)
+            .highlighted(chosen)
+            .focusable(why.is_none())
+            .on_hover(move |_, a, over| {
+                // The arrow keys go on from the row the pointer is on.
+                if over {
+                    a.focus(hover_key.as_str());
+                }
+                a.view_unchanged();
+            })
+            .on_press(move |s: &mut S, a| {
+                if let Some(f) = &close {
+                    f(s, false);
+                }
+                if let Some(f) = &choose {
+                    f(s, a, i);
+                }
+            })
+            .build(cx);
+        // A tool hears why with the name, as the eye reads it under it.
+        if let Some(why) = why {
+            built = built.label(format!("{label}, {why}"));
+        }
+        rows = rows.child(built);
     }
     let mut place = Placement::default()
         .side(Side::Bottom)
@@ -755,6 +779,33 @@ mod tests {
 
     thread_local! {
         static CHOSEN: Cell<usize> = const { Cell::new(0) };
+        static PICKED: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    fn with_one_off(_: &Demo, cx: &Cx) -> El<Demo> {
+        col().child(
+            select("pick", "Pick")
+                .option("First")
+                .unavailable("Second", "Needs its password again")
+                .open(true)
+                .on_choose(|_, i| PICKED.set(Some(i)))
+                .build(cx),
+        )
+    }
+
+    #[test]
+    fn an_option_that_is_unavailable_says_why_and_is_not_chosen() {
+        let mut rt = Runtime::new(Demo::default(), with_one_off, (600.0, 400.0), 1.0, false);
+        crate::testing::english(&mut rt);
+        rt.set_fonts(crate::fonts());
+        rt.a11y_tree_update();
+        rt.advance(0.3);
+        let said = rt.a11y_json().expect("the tree").to_string();
+        assert!(said.contains("Needs its password again"), "{said}");
+        rt.press_key("pick:list:1");
+        assert_eq!(PICKED.get(), None);
+        assert!(rt.press_key("pick:list:0"));
+        assert_eq!(PICKED.get(), Some(0));
     }
 
     fn view(_: &Demo, cx: &Cx) -> El<Demo> {

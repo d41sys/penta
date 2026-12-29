@@ -17,15 +17,17 @@ pub fn echo_server() -> u16 {
                     return;
                 }
                 let mut length = 0;
+                let mut signed_in = false;
                 loop {
                     let mut header = String::new();
                     if reader.read_line(&mut header).unwrap_or(0) == 0 || header.trim().is_empty() {
                         break;
                     }
-                    if let Some((name, value)) = header.split_once(':')
-                        && name.eq_ignore_ascii_case("content-length")
-                    {
-                        length = value.trim().parse().unwrap_or(0);
+                    if let Some((name, value)) = header.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            length = value.trim().parse().unwrap_or(0);
+                        }
+                        signed_in |= name.eq_ignore_ascii_case("cookie") && value.contains("sid=1");
                     }
                 }
                 let mut body = vec![0; length];
@@ -33,7 +35,23 @@ pub fn echo_server() -> u16 {
                 let mut parts = line.split_whitespace();
                 let method = parts.next().unwrap_or("").to_string();
                 let target = parts.next().unwrap_or("").to_string();
-                let reply = if target.starts_with("/json") {
+                // A site with a login: `/session/new` signs in, `/session/me` wants it.
+                let reply = if target.starts_with("/session/new") {
+                    "HTTP/1.1 200 OK\r\nSet-Cookie: sid=1; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                } else if target.starts_with("/session/me") {
+                    let (status, page) = if signed_in {
+                        (
+                            "200 OK",
+                            "signed in <a href=\"/session/logout\">Sign out</a> <a href=\"http://elsewhere.example/\">Docs</a>",
+                        )
+                    } else {
+                        ("401 Unauthorized", "sign in first")
+                    };
+                    format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+                        page.len()
+                    )
+                } else if target.starts_with("/json") {
                     let json = format!(
                         r#"{{"asked":{{"method":"{method}","target":"{target}"}},"ok":true,"count":3,"tags":["scope","replay"],"note":null}}"#
                     );
