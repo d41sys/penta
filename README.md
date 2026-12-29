@@ -31,7 +31,7 @@ To use a different browser, set its HTTP proxy to `127.0.0.1:8788`. Then choose 
 | Operating system | Release builds | Tested in CI | Browsers that **Open browser** finds |
 | --- | --- | --- | --- |
 | macOS 13 or later, arm64 | Desktop app and CLI | Yes | Chrome for Testing, Chromium, Google Chrome, Chrome Canary, Microsoft Edge, Brave |
-| Linux, x86_64 | Desktop app and CLI | No | Chrome for Testing, Chromium, Google Chrome, Microsoft Edge, Brave (on `PATH`) |
+| Linux with glibc 2.39 or later (Ubuntu 24.04, Debian 13), x86_64 | Desktop app and CLI | No | Chrome for Testing, Chromium, Google Chrome, Microsoft Edge, Brave (on `PATH`) |
 | Windows, x86_64 | Desktop app and CLI | No | Chrome for Testing, Chromium, Google Chrome, Microsoft Edge, Brave |
 
 | Browser | Setup |
