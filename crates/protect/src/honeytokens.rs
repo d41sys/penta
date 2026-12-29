@@ -4,17 +4,23 @@
 //! 1. Defensive honeytokens planted in `.env`, staging configs, or repos (wired to OAST callback URLs).
 //! 2. Deterministic AI red-team canary proofs (Suite 5: OWASP LLM01/LLM02/ASI prompt-injection exfil).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
-use domain::{Actor, EventBus, EventKind};
+use domain::{
+    Actor, EventBus, EventKind, HoneytokenRow, ProtectionAuditRow, StoreError, WorkspaceStore,
+};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::audit::{AuditDecision, ProtectionAuditLog, now_ms};
+use crate::audit::{AuditDecision, ProtectionAuditEntry, ProtectionAuditLog, now_ms};
+
+/// How long after an alarm further hits on the same canary are only counted.
+const ALARM_QUIET: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -141,7 +147,7 @@ impl HoneytokenRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         for rec in guard.values_mut() {
-            if text_matches_canary(text, rec) {
+            if carries(text, &canary_forms(&rec.decoy_value)) {
                 rec.trigger_count = rec.trigger_count.saturating_add(1);
                 let trig = HoneytokenTrigger {
                     honeytoken_id: rec.id.clone(),
@@ -155,21 +161,11 @@ impl HoneytokenRegistry {
                         "canary_triggered",
                         &rec.id,
                         AuditDecision::Detected,
-                        format!("Canary '{}' seen on surface '{surface}'", rec.label),
+                        trigger_detail(&rec.label, surface),
                     );
                 }
                 if let Some(bus) = bus {
-                    bus.publish_with_payload(
-                        Actor::System,
-                        EventKind::HoneytokenTriggered,
-                        format!("Honeytoken '{}' triggered on {surface}", rec.label),
-                        json!({
-                            "honeytoken_id": rec.id,
-                            "label": rec.label,
-                            "surface": surface,
-                            "placement": rec.placement,
-                        }),
-                    );
+                    publish_trigger(bus, &rec.id, &rec.label, &rec.placement, surface);
                 }
                 triggers.push(trig);
             }
@@ -178,50 +174,157 @@ impl HoneytokenRegistry {
     }
 }
 
-fn text_matches_canary(text: &str, rec: &HoneytokenRecord) -> bool {
-    let mut base_needles = Vec::with_capacity(2);
-    base_needles.push(rec.decoy_value.as_str());
-    if let Some(canary_token) = extract_canary_path_token(&rec.decoy_value) {
-        base_needles.push(canary_token);
+/// The canaries saved in a workspace, as a listener checks them: read afresh on every call, so
+/// one minted meanwhile counts and a deleted one no longer does. Hits are kept in the store.
+#[derive(Debug)]
+pub struct StoredHoneytokens {
+    store: WorkspaceStore,
+    bus: EventBus,
+    /// When each canary last raised an alarm, and whether its audit entry was written.
+    alarmed: Mutex<HashMap<String, (Instant, bool)>>,
+}
+
+impl StoredHoneytokens {
+    #[must_use]
+    pub fn new(store: WorkspaceStore, bus: EventBus) -> Self {
+        Self {
+            store,
+            bus,
+            alarmed: Mutex::default(),
+        }
     }
 
-    for needle in base_needles {
-        if needle.is_empty() {
-            continue;
+    /// The labels of the saved canaries found in `parts`, each masked there so that the value is
+    /// not kept or shown. Every call with a canary counts one hit; the event and the audit entry
+    /// are written at most once per canary in [`ALARM_QUIET`].
+    ///
+    /// # Errors
+    /// The canaries cannot be read: nothing was masked, and any part may hold one.
+    pub fn catch(
+        &self,
+        parts: &mut [&mut String],
+        surface: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        let rows = self.store.list_honeytoken_rows()?;
+        let mut labels = Vec::new();
+        for row in rows {
+            let mut forms = canary_forms(&row.decoy_value);
+            if !parts.iter().any(|part| carries(part, &forms)) {
+                continue;
+            }
+            // Longest first: the whole URL before the path token inside it.
+            forms.sort_by_key(|form| std::cmp::Reverse(form.len()));
+            for part in parts.iter_mut() {
+                for form in &forms {
+                    if part.contains(form.as_str()) {
+                        **part = part.replace(form.as_str(), "[canary]");
+                    }
+                }
+            }
+            // A store that cannot be written must not hide the hit: the alarm is still raised.
+            let _ = self.store.count_honeytoken_hit(&row.id);
+            self.alarm(&row, surface);
+            labels.push(row.label);
         }
-        if text.contains(needle) {
-            return true;
+        Ok(labels)
+    }
+
+    fn alarm(&self, row: &HoneytokenRow, surface: &str) {
+        let mut alarmed = self
+            .alarmed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let raised = alarmed
+            .get(&row.id)
+            .copied()
+            .filter(|(at, _)| at.elapsed() < ALARM_QUIET);
+        if matches!(raised, Some((_, true))) {
+            return;
         }
-        let url_upper = percent_encode_canary(needle, true);
-        if url_upper != needle && text.contains(&url_upper) {
-            return true;
-        }
-        let url_lower = percent_encode_canary(needle, false);
-        if url_lower != needle && text.contains(&url_lower) {
-            return true;
-        }
-        let b64_std = STANDARD.encode(needle.as_bytes());
-        if text.contains(&b64_std) {
-            return true;
-        }
-        let b64_std_np = STANDARD_NO_PAD.encode(needle.as_bytes());
-        if text.contains(&b64_std_np) {
-            return true;
-        }
-        let b64_url = URL_SAFE.encode(needle.as_bytes());
-        if text.contains(&b64_url) {
-            return true;
-        }
-        let b64_url_np = URL_SAFE_NO_PAD.encode(needle.as_bytes());
-        if text.contains(&b64_url_np) {
-            return true;
+        let audited = self.store.append_protection_audit_row(|last| {
+            let tip = last.map(|r| {
+                (
+                    u64::try_from(r.seq).unwrap_or(0),
+                    u64::try_from(r.timestamp_ms).unwrap_or(0),
+                    r.entry_hash.as_str(),
+                )
+            });
+            let entry = ProtectionAuditEntry::after(
+                tip,
+                "honeytoken".to_string(),
+                "canary_triggered".to_string(),
+                row.id.clone(),
+                AuditDecision::Detected,
+                trigger_detail(&row.label, surface),
+            );
+            ProtectionAuditRow {
+                seq: i64::try_from(entry.seq).unwrap_or(i64::MAX),
+                timestamp_ms: i64::try_from(entry.timestamp_ms).unwrap_or(i64::MAX),
+                actor: entry.actor,
+                action: entry.action,
+                resource: entry.resource,
+                decision: entry.decision.as_canonical_str().to_string(),
+                detail: entry.detail,
+                prev_hash: entry.prev_hash,
+                entry_hash: entry.entry_hash,
+            }
+        });
+        // An entry that could not be written is tried again on the next hit; the event is not
+        // raised again.
+        let at = raised.map_or_else(Instant::now, |(at, _)| at);
+        alarmed.insert(row.id.clone(), (at, audited.is_ok()));
+        if raised.is_none() {
+            publish_trigger(&self.bus, &row.id, &row.label, &row.placement, surface);
         }
     }
-    false
+}
+
+fn trigger_detail(label: &str, surface: &str) -> String {
+    format!("Canary '{label}' seen on surface '{surface}'")
+}
+
+fn publish_trigger(bus: &EventBus, id: &str, label: &str, placement: &str, surface: &str) {
+    bus.publish_with_payload(
+        Actor::System,
+        EventKind::HoneytokenTriggered,
+        format!("Honeytoken '{label}' triggered on {surface}"),
+        json!({
+            "honeytoken_id": id,
+            "label": label,
+            "surface": surface,
+            "placement": placement,
+        }),
+    );
+}
+
+/// The forms `decoy_value` may arrive in: itself and its `canary-<suffix>` path token, each raw,
+/// URL-encoded and Base64-encoded.
+fn canary_forms(decoy_value: &str) -> Vec<String> {
+    let mut forms = Vec::new();
+    for needle in [Some(decoy_value), extract_canary_path_token(decoy_value)]
+        .into_iter()
+        .flatten()
+        .filter(|needle| !needle.is_empty())
+    {
+        forms.extend([
+            needle.to_string(),
+            percent_encode_canary(needle, true),
+            percent_encode_canary(needle, false),
+            STANDARD.encode(needle),
+            STANDARD_NO_PAD.encode(needle),
+            URL_SAFE.encode(needle),
+            URL_SAFE_NO_PAD.encode(needle),
+        ]);
+    }
+    forms
+}
+
+fn carries(text: &str, forms: &[String]) -> bool {
+    forms.iter().any(|form| text.contains(form.as_str()))
 }
 
 fn extract_canary_path_token(decoy_value: &str) -> Option<&str> {
-    let idx = decoy_value.find("canary-")?;
+    let idx = decoy_value.rfind("canary-")?;
     let rest = &decoy_value[idx..];
     let token = rest.split(['/', '?', '#', ' ']).next()?;
     if token.len() > "canary-".len() {
@@ -248,6 +351,48 @@ fn percent_encode_canary(s: &str, uppercase: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A store that cannot be written or read neither floods the alarm nor passes for one without canaries.
+    #[test]
+    fn a_failing_store_keeps_the_alarm_limit_and_is_told() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("workspace.db");
+        let store = WorkspaceStore::open(&path)?;
+        store.upsert_honeytoken_row(&HoneytokenRow {
+            id: "ht-1".to_string(),
+            label: "staging".to_string(),
+            kind: "generic_canary".to_string(),
+            decoy_value: "decoy-value-123".to_string(),
+            placement: ".env".to_string(),
+            created_at_ms: 1,
+            trigger_count: 0,
+        })?;
+        let bus = EventBus::new();
+        let saved = StoredHoneytokens::new(store, bus.clone());
+        let breaker = rusqlite::Connection::open(&path)?;
+
+        breaker.execute_batch("ALTER TABLE protection_audit_log RENAME TO gone")?;
+        for _ in 0..3 {
+            let mut body = "x=decoy-value-123".to_string();
+            assert_eq!(saved.catch(&mut [&mut body], "test")?, ["staging"]);
+            assert_eq!(body, "x=[canary]");
+        }
+        assert_eq!(bus.snapshot().len(), 1);
+
+        breaker.execute_batch("ALTER TABLE gone RENAME TO protection_audit_log")?;
+        let mut body = "decoy-value-123".to_string();
+        saved.catch(&mut [&mut body], "test")?;
+        let audited: i64 =
+            breaker.query_row("SELECT count(*) FROM protection_audit_log", [], |r| {
+                r.get(0)
+            })?;
+        assert_eq!((audited, bus.snapshot().len()), (1, 1));
+
+        breaker.execute_batch("DROP TABLE honeytokens")?;
+        assert!(saved.catch(&mut [], "test").is_err());
+        Ok(())
+    }
 
     #[test]
     fn mints_and_detects_oast_and_canary_triggers() {

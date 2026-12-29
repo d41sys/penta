@@ -7,7 +7,7 @@ use std::io::Read as _;
 
 use proxy::{
     ClientCertSetting, ClientIdentity, ListenerSettings, MAX_CLIENT_CERT_INPUT_BYTES,
-    SecretChanges, UpstreamKind, UpstreamProxy, UpstreamProxyKind, UpstreamRuleSetting,
+    SecretChanges, UpstreamKind, UpstreamRuleSetting,
 };
 use settings_ui::page::{Group, Row};
 use weft::{Align, Builtin, Cx, El, FileChoice, OpenOptions, col, row};
@@ -20,8 +20,10 @@ use ui::{self, Kind, Size, Tokens, form, space};
 
 const CERT_FILE: &str = "settings-upstream-cert-file";
 const KEY_FILE: &str = "settings-upstream-key-file";
-const KINDS: [UpstreamKind; 3] = [
+const PROXY_CA_FILE: &str = "settings-upstream-proxy-ca-file";
+const KINDS: [UpstreamKind; 4] = [
     UpstreamKind::Http,
+    UpstreamKind::Https,
     UpstreamKind::Socks5,
     UpstreamKind::Direct,
 ];
@@ -60,6 +62,10 @@ struct RuleForm {
     password: Secret,
     /// The proxy host and port the saved password was typed for.
     password_for: Option<(String, String)>,
+    /// The saved CA certificate of an HTTPS proxy, as PEM.
+    ca: String,
+    /// A file to take the CA certificate from; empty keeps the saved one.
+    ca_path: String,
     /// Why the last Save was refused.
     error: Option<String>,
 }
@@ -167,6 +173,8 @@ fn edit_rule(app: &mut App, rule: &UpstreamRuleSetting) {
         port,
         username: rule.username.clone(),
         password: Secret::default(),
+        ca: rule.proxy_ca.clone(),
+        ca_path: String::new(),
         error: None,
     });
 }
@@ -204,21 +212,28 @@ fn submit_rule(app: &mut App) {
         } else {
             form.username.trim().to_string()
         },
+        proxy_ca: if form.kind == UpstreamKind::Https {
+            form.ca.clone()
+        } else {
+            String::new()
+        },
     };
+    let ca_path = if form.kind == UpstreamKind::Https {
+        form.ca_path.trim().to_string()
+    } else {
+        String::new()
+    };
+    let words = crate::i18n::words();
     let gone = app.text("settings.upstream.rule_gone");
     let password = Zeroizing::new(form.password.0.clone());
     save(
         app,
         move |settings| {
-            // Checked here too: the engine leaves a rule that is off unchecked.
-            let kind = match rule.kind {
-                UpstreamKind::Direct => None,
-                UpstreamKind::Http => Some(UpstreamProxyKind::Http),
-                UpstreamKind::Socks5 => Some(UpstreamProxyKind::Socks5),
-            };
-            if let Some(kind) = kind {
-                UpstreamProxy::new(kind, &rule.proxy_host, rule.proxy_port)?;
+            if !ca_path.is_empty() {
+                rule.proxy_ca = String::from_utf8_lossy(&read_file(&ca_path, &words)?).into_owned();
             }
+            // Checked here too: the engine leaves a rule that is off unchecked.
+            rule.proxy()?;
             let at = match &id {
                 Some(id) => Some(
                     settings
@@ -275,6 +290,7 @@ fn rule_words(cx: &Cx, rule: &UpstreamRuleSetting) -> String {
     let kind = match rule.kind {
         UpstreamKind::Direct => return cx.text("settings.upstream.direct_words").to_string(),
         UpstreamKind::Http => "HTTP",
+        UpstreamKind::Https => "HTTPS",
         UpstreamKind::Socks5 => "SOCKS5",
     };
     let hop = format!("{kind} {}:{}", rule.proxy_host, rule.proxy_port);
@@ -458,11 +474,53 @@ fn plain_field(
     )
 }
 
+/// The CA certificate an HTTPS proxy is checked against, beside the public ones.
+fn ca_field(cx: &Cx, f: &RuleForm) -> El<App> {
+    let label = cx.text("settings.upstream.ca_file");
+    let saved = !f.ca.is_empty() && f.ca_path.is_empty();
+    let hint = if saved {
+        cx.text("settings.upstream.ca_saved")
+    } else {
+        cx.text("settings.upstream.ca_hint")
+    };
+    let input = ui::field(cx, PROXY_CA_FILE, label, f.ca_path.clone())
+        .placeholder(hint)
+        .on_change(|s: &mut App, _, v| {
+            if let Some(form) = &mut s.scope.upstream.rule {
+                form.ca_path = v;
+                form.error = None;
+            }
+        })
+        .on_submit(|s: &mut App, _| submit_rule(s))
+        .build(cx);
+    let remove = saved.then(|| {
+        ui::button(
+            cx,
+            "settings-upstream-proxy-ca-remove",
+            cx.text("settings.upstream.remove"),
+            Kind::Quiet,
+        )
+        .on_press(|s: &mut App, _| {
+            if let Some(form) = &mut s.scope.upstream.rule {
+                form.ca.clear();
+                form.error = None;
+            }
+        })
+        .build(cx)
+    });
+    file_line(cx, PROXY_CA_FILE, label, input, remove)
+}
+
 fn rule_dialog(app: &App, cx: &Cx, f: &RuleForm) -> Vec<El<App>> {
     let kinds = ui::segmented(
         "settings-upstream-kind",
         cx.text("settings.upstream.type"),
-        ["HTTP", "SOCKS5", cx.text("settings.upstream.direct")],
+        [
+            "HTTP",
+            "HTTPS",
+            "SOCKS5",
+            cx.text("settings.upstream.direct"),
+        ],
     )
     .selected(KINDS.iter().position(|k| *k == f.kind))
     .on_select(|s: &mut App, _, i| {
@@ -551,6 +609,9 @@ fn rule_dialog(app: &App, cx: &Cx, f: &RuleForm) -> Vec<El<App>> {
                 |f, v| f.username = v,
             ))
             .field(password);
+        if f.kind == UpstreamKind::Https {
+            dialog = dialog.field(ca_field(cx, f));
+        }
     }
     if let Some(error) = &f.error {
         let t = cx.theme();
@@ -733,24 +794,19 @@ fn cert_field(
 }
 
 /// A path to type, and the button that picks it in the file panel.
-fn file_field(
+fn file_line(
     cx: &Cx,
     tag: &'static str,
     label: &str,
-    value: &str,
-    hint: &str,
-    set: fn(&mut CertForm, String),
+    input: El<App>,
+    after: Option<El<App>>,
 ) -> El<App> {
     let title = label.to_string();
-    let line = row()
+    let mut line = row()
         .w_full()
         .gap(Tokens::of(cx.theme()).gap)
         .align(Align::Center)
-        .child(
-            cert_field(cx, tag, label, value, hint, false, set)
-                .grow(1.0)
-                .min_w(0.0),
-        )
+        .child(input.grow(1.0).min_w(0.0))
         .child(
             ui::button(
                 cx,
@@ -767,11 +823,35 @@ fn file_field(
             })
             .build(cx),
         );
+    if let Some(after) = after {
+        line = line.child(after);
+    }
     form::field(cx, &format!("{tag}-field"), label, line)
 }
 
-/// The file panel's answer for the certificate dialog; false when it was not asked from here.
+/// A file of the certificate dialog.
+fn file_field(
+    cx: &Cx,
+    tag: &'static str,
+    label: &str,
+    value: &str,
+    hint: &str,
+    set: fn(&mut CertForm, String),
+) -> El<App> {
+    let input = cert_field(cx, tag, label, value, hint, false, set);
+    file_line(cx, tag, label, input, None)
+}
+
+/// The file panel's answer for the certificate or rule dialog; false when it was not asked from
+/// here.
 pub(super) fn on_file_choice(app: &mut App, choice: &FileChoice) -> bool {
+    if choice.tag.as_str() == PROXY_CA_FILE {
+        if let (Some(form), Some(path)) = (&mut app.scope.upstream.rule, choice.paths.first()) {
+            form.ca_path = path.display().to_string();
+            form.error = None;
+        }
+        return true;
+    }
     let key = match choice.tag.as_str() {
         CERT_FILE => false,
         KEY_FILE => true,

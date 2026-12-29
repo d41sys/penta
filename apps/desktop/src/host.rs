@@ -45,7 +45,10 @@ use serde::{Deserialize, Serialize};
 use tokio::runtime::Runtime;
 use tokio::sync::Mutex;
 
+mod enrich;
 mod traffic;
+
+pub(crate) use traffic::Traffic;
 
 const DESKTOP_CAPTURE_KV: &str = "desktop_capture";
 const INTERCEPT_RULES_FILE: &str = "intercept-rules.json";
@@ -93,6 +96,10 @@ pub struct Host {
     pub(crate) authz: Arc<LiveAuthz>,
     /// Turns this workspace's live authorization checks off, and saves that, at a stop.
     _stop: policy::stop::HookGuard,
+    /// The saved switch that enriches new hosts, and its task.
+    auto_enrich: enrich::AutoEnrich,
+    /// Turns that switch off at a stop.
+    _enrich_stop: policy::stop::HookGuard,
     /// This workspace's scan tasks: another workspace never lists or controls them.
     pub(crate) scan_tasks: Arc<crate::panes::scans::ScanRegistry>,
     /// The signed-in sessions of the workspace's logins.
@@ -217,8 +224,32 @@ impl Host {
         let stop = pause_live_authz_at_stop(store.clone(), Arc::clone(&authz));
         // Stand-ins of masked values read the same all session and differ between workspaces.
         let mask_key = plugins::mask_key(&data_dir);
+        let bus = EventBus::new();
+        let scope = Arc::new(Mutex::new(scope));
+        let pacer = Arc::new(Mutex::new(EgressPacer::from_profile(noise)));
+        let leases = Arc::new(StatefulLeaseRegistry::new());
+        let proxy = Arc::new(Mutex::new(None));
+        let active_socks5 = Arc::new(Mutex::new(None));
+        let auto_enrich = enrich::AutoEnrich::open(
+            store.clone(),
+            bus.clone(),
+            Arc::clone(&scope),
+            Traffic::new(
+                store.clone(),
+                bus.clone(),
+                Arc::clone(&pacer),
+                Arc::clone(&leases),
+                session_jar.clone(),
+                Arc::clone(&proxy),
+                Arc::clone(&active_socks5),
+            ),
+            runtime.handle(),
+        );
+        let enrich_stop = auto_enrich.off_at_stop();
         let host = Host {
             _stop: stop,
+            auto_enrich,
+            _enrich_stop: enrich_stop,
             runtime,
             name,
             folder: folder.to_path_buf(),
@@ -226,17 +257,17 @@ impl Host {
             writer,
             store,
             blobs,
-            bus: EventBus::new(),
-            scope: Arc::new(Mutex::new(scope)),
-            pacer: Arc::new(Mutex::new(EgressPacer::from_profile(noise))),
-            leases: Arc::new(StatefulLeaseRegistry::new()),
+            bus,
+            scope,
+            pacer,
+            leases,
             vault: AgentVaultBroker::ephemeral().with_mask_key(mask_key),
             vault_roles: Arc::new(Mutex::new(Vec::new())),
             mentor: Arc::new(Mutex::new(MentorLens::new())),
             llm_breakers,
-            proxy: Arc::new(Mutex::new(None)),
+            proxy,
             active_lab: Arc::new(Mutex::new(None)),
-            active_socks5: Arc::new(Mutex::new(None)),
+            active_socks5,
             active_oast: Arc::new(Mutex::new(None)),
             active_oast_dns: Arc::new(Mutex::new(None)),
             active_oast_smtp: Arc::new(Mutex::new(None)),
@@ -1240,6 +1271,7 @@ mod upstream_tests {
                 proxy_host: "127.0.0.1".to_string(),
                 proxy_port: port,
                 username: "alice".to_string(),
+                proxy_ca: String::new(),
             }];
             let mut secrets = SecretChanges::default();
             secrets
@@ -1342,6 +1374,7 @@ mod upstream_tests {
                 proxy_host: "127.0.0.1".to_string(),
                 proxy_port: upstream,
                 username: String::new(),
+                proxy_ca: String::new(),
             }];
             settings
                 .save(&host.store, SecretChanges::default())

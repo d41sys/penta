@@ -2,11 +2,18 @@
 
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use base64::Engine as _;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use rustls::pki_types::CertificateDer;
+use rustls::pki_types::pem::PemObject as _;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
+use tokio_rustls::client::TlsStream;
+
+use crate::upstream_tls::{connect_proxy_tls, proxy_roots};
 
 const UPSTREAM_DIAL_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_CONNECT_RESPONSE_HEAD: usize = 8 * 1024;
@@ -124,6 +131,8 @@ fn check_host_chars(raw: &str, host: &str) -> Result<(), String> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpstreamProxyKind {
     Http,
+    /// An HTTP proxy reached over TLS; its certificate is always verified.
+    Https,
     Socks5,
 }
 
@@ -134,6 +143,8 @@ pub struct UpstreamProxy {
     host: String,
     port: u16,
     credentials: Option<(String, String)>,
+    /// Certificate authorities trusted for this proxy's own certificate, beside the public ones.
+    ca: Vec<CertificateDer<'static>>,
 }
 
 impl fmt::Debug for UpstreamProxy {
@@ -151,6 +162,7 @@ impl fmt::Display for UpstreamProxy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let scheme = match self.kind {
             UpstreamProxyKind::Http => "http",
+            UpstreamProxyKind::Https => "https",
             UpstreamProxyKind::Socks5 => "socks5",
         };
         if self.host.contains(':') {
@@ -179,7 +191,38 @@ impl UpstreamProxy {
             host: host.to_string(),
             port,
             credentials: None,
+            ca: Vec::new(),
         })
+    }
+
+    /// Also trust the certificate authorities in `pem` for this proxy's own certificate, as for a
+    /// company proxy that signs with a private one. Only an HTTPS proxy has a certificate.
+    pub fn with_ca_pem(mut self, pem: &str) -> Result<Self, String> {
+        let unusable = |why: &str| {
+            format!("the CA certificate of upstream proxy {self} cannot be used: {why}")
+        };
+        if self.kind != UpstreamProxyKind::Https {
+            return Err(unusable("only an HTTPS proxy takes one"));
+        }
+        // What is given here is saved in the settings, which hold no secrets.
+        if pem.contains("PRIVATE KEY") {
+            return Err(unusable(
+                "it holds a private key; give the certificate alone",
+            ));
+        }
+        let ca = CertificateDer::pem_slice_iter(pem.as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| unusable(&e.to_string()))?;
+        if ca.is_empty() {
+            return Err(unusable("no PEM certificate in it"));
+        }
+        proxy_roots(&ca).map_err(|e| unusable(&e.to_string()))?;
+        self.ca = ca;
+        Ok(self)
+    }
+
+    pub(crate) fn ca(&self) -> &[CertificateDer<'static>] {
+        &self.ca
     }
 
     /// Attach username/password authentication (HTTP Basic, or SOCKS5 RFC 1929).
@@ -199,7 +242,7 @@ impl UpstreamProxy {
     /// Plain HTTP through an HTTP proxy uses an absolute-form request on the proxy connection;
     /// everything else gets a tunnel to the destination first.
     pub(crate) fn forwards_absolute_form(&self, tunnel: bool) -> bool {
-        self.kind == UpstreamProxyKind::Http && !tunnel
+        self.kind != UpstreamProxyKind::Socks5 && !tunnel
     }
 
     pub(crate) fn proxy_authorization(&self) -> Option<String> {
@@ -221,11 +264,11 @@ impl UpstreamProxy {
 
     async fn handshake(
         &self,
-        mut stream: TcpStream,
+        tcp: TcpStream,
         host: &str,
         port: u16,
         tunnel: bool,
-    ) -> std::io::Result<TcpStream> {
+    ) -> std::io::Result<RouteStream> {
         let host = host.trim_matches(['[', ']']);
         // The host goes into the request as written: nothing but a name or an address.
         if !is_host_name(host) && host.parse::<std::net::Ipv6Addr>().is_err() {
@@ -233,9 +276,18 @@ impl UpstreamProxy {
                 "{host:?} is not a host name or address to ask an upstream proxy for"
             )));
         }
+        // TLS comes first: the sign-in below goes only to a proxy whose certificate verified.
+        let mut stream = match self.kind {
+            UpstreamProxyKind::Https => RouteStream::Tls(Box::new(
+                connect_proxy_tls(tcp, &self.host, &self.ca).await?,
+            )),
+            UpstreamProxyKind::Http | UpstreamProxyKind::Socks5 => RouteStream::Plain(tcp),
+        };
         match self.kind {
-            UpstreamProxyKind::Http if tunnel => self.http_connect(&mut stream, host, port).await?,
-            UpstreamProxyKind::Http => {}
+            UpstreamProxyKind::Http | UpstreamProxyKind::Https if tunnel => {
+                self.http_connect(&mut stream, host, port).await?;
+            }
+            UpstreamProxyKind::Http | UpstreamProxyKind::Https => {}
             UpstreamProxyKind::Socks5 => self.socks5_connect(&mut stream, host, port).await?,
         }
         Ok(stream)
@@ -243,7 +295,7 @@ impl UpstreamProxy {
 
     async fn http_connect(
         &self,
-        stream: &mut TcpStream,
+        stream: &mut RouteStream,
         host: &str,
         port: u16,
     ) -> std::io::Result<()> {
@@ -258,6 +310,7 @@ impl UpstreamProxy {
         }
         head.push_str("\r\n");
         stream.write_all(head.as_bytes()).await?;
+        stream.flush().await?;
 
         // Byte-at-a-time so nothing after the header (the destination's first bytes) is consumed.
         let mut response = Vec::with_capacity(256);
@@ -283,7 +336,7 @@ impl UpstreamProxy {
 
     async fn socks5_connect(
         &self,
-        stream: &mut TcpStream,
+        stream: &mut RouteStream,
         host: &str,
         port: u16,
     ) -> std::io::Result<()> {
@@ -366,6 +419,65 @@ impl UpstreamProxy {
     }
 }
 
+/// The connection a [`crate::Route`] gives: the socket itself, or TLS to an HTTPS proxy around
+/// it. What goes over it reaches the destination or the proxy.
+#[derive(Debug)]
+pub enum RouteStream {
+    Plain(TcpStream),
+    Tls(Box<TlsStream<TcpStream>>),
+}
+
+impl RouteStream {
+    /// The socket underneath.
+    #[must_use]
+    pub fn tcp(&self) -> &TcpStream {
+        match self {
+            Self::Plain(tcp) => tcp,
+            Self::Tls(tls) => tls.get_ref().0,
+        }
+    }
+}
+
+impl AsyncRead for RouteStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(tcp) => Pin::new(tcp).poll_read(cx, buf),
+            Self::Tls(tls) => Pin::new(tls).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for RouteStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(tcp) => Pin::new(tcp).poll_write(cx, buf),
+            Self::Tls(tls) => Pin::new(tls).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(tcp) => Pin::new(tcp).poll_flush(cx),
+            Self::Tls(tls) => Pin::new(tls).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(tcp) => Pin::new(tcp).poll_shutdown(cx),
+            Self::Tls(tls) => Pin::new(tls).poll_shutdown(cx),
+        }
+    }
+}
+
 /// An upstream proxy whose own address was resolved and passed the SSRF rules; the only way
 /// to dial one. Built by `ProxyPipelineControls::pin_routed_proxy`.
 #[derive(Debug, Clone)]
@@ -395,7 +507,7 @@ impl PinnedProxy {
         host: &str,
         port: u16,
         tunnel: bool,
-    ) -> std::io::Result<TcpStream> {
+    ) -> std::io::Result<RouteStream> {
         tokio::time::timeout(UPSTREAM_DIAL_TIMEOUT, async {
             let stream = TcpStream::connect(self.addrs.as_slice()).await?;
             self.proxy.handshake(stream, host, port, tunnel).await

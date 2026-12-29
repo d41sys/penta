@@ -351,7 +351,8 @@ async fn pacer_and_stateful_leases_track_enforce_and_release_via_raii()
 
     // 3. Even on transport error (dead port), RAII guard releases lease cleanly
     let dead_req = ReplayRequest {
-        method: "GET".to_string(),
+        // Only a request that may change something takes a lease.
+        method: "POST".to_string(),
         url: format!("http://{dead_addr}/unreachable"),
         headers: HeaderList::new(),
         body: Vec::new(),

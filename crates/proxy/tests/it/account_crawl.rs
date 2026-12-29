@@ -37,6 +37,7 @@ use policy::{EgressPacer, NoiseProfile, ScopePolicy};
 use proxy::active::{
     ActiveAuditConfig, AuditAccount, AuditReport, AuditRequest, CheckId, run_active_audit,
 };
+use proxy::audit_config::RelocationPlace;
 use proxy::crawler::{CrawlAccount, CrawlConfig, CrawlOptions, CrawlReport, Crawler, LeftOutWhy};
 use proxy::intruder::{AttackContext, AttackControl};
 use proxy::scan_report::UntestedReason;
@@ -1410,6 +1411,37 @@ async fn an_unsafe_request_is_never_sent_as_the_account_and_is_listed_as_such() 
         "{:?}",
         report.untested
     );
+    Ok(())
+}
+
+/// Moved out of sight of the name check, `action=delete` must not go out either.
+#[tokio::test]
+async fn a_moved_parameter_does_not_carry_an_unsafe_action_past_the_account_check() -> TestResult {
+    let rig = Rig::new().await?;
+    rig.lab.route("/echo", 200, "", Kind::Reflect);
+    let cfg = ActiveAuditConfig {
+        account: rig.audit_account(NAME),
+        relocations: vec![
+            RelocationPlace::Query,
+            RelocationPlace::Form,
+            RelocationPlace::Json,
+            RelocationPlace::Header("X-Term".into()),
+        ],
+        ..only(CheckId::XssReflected)
+    };
+    let requests = [rig.get("/items?action=delete"), rig.get("/echo?q=1")];
+
+    let report = rig.audit_with(&requests, &cfg).await;
+
+    assert_eq!(rig.lab.to("/items").len(), 0, "{:?}", rig.lab.to("/items"));
+    let echoed = rig.lab.to("/echo");
+    let moved: Vec<_> = echoed
+        .iter()
+        .filter(|s| s.headers.iter().any(|(name, _)| name == "x-term"))
+        .collect();
+    assert!(!moved.is_empty(), "{echoed:?}");
+    assert!(moved.iter().all(|s| s.method == "GET"), "{moved:?}");
+    assert!(report.untested.count(UntestedReason::UnsafeAsAccount) >= 1);
     Ok(())
 }
 

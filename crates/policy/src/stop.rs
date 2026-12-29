@@ -245,6 +245,7 @@ pub const NOTE_UNSEEN: &str = "A step of the stop was not seen to finish.";
 pub const NOTE_AUTHZ_OFF: &str = "Live authorization checks are off until you turn them on again.";
 /// Followed by the error.
 pub const NOTE_AUTHZ_UNSAVED: &str = "Live authorization checks could not be saved as off: ";
+pub const NOTE_ENRICH_OFF: &str = "Enriching new hosts is off until you turn it on again.";
 pub const NOTE_WINDOWS_TERMINALS: &str = "Terminal commands are not stopped on Windows.";
 
 tokio::task_local! {

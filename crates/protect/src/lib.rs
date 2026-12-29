@@ -46,7 +46,9 @@ pub use audit::{
     AuditDecision, ProtectionAuditEntry, ProtectionAuditLog, verify_audit_entries,
     verify_audit_entries_with_anchor,
 };
-pub use honeytokens::{HoneytokenKind, HoneytokenRecord, HoneytokenRegistry, HoneytokenTrigger};
+pub use honeytokens::{
+    HoneytokenKind, HoneytokenRecord, HoneytokenRegistry, HoneytokenTrigger, StoredHoneytokens,
+};
 pub use keychain::{InMemoryKeySealer, KeychainError, MasterKeySealer, OsKeychainSealer};
 pub use kms::{EnvelopeCiphertext, KmsError, KmsKeyMetadata, LocalKms};
 pub use known::{KnownSecrets, SecretMatcher};

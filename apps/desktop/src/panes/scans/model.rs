@@ -3,7 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use domain::HeaderList;
-use proxy::active::{ActiveAuditConfig, AuditIssue, AuditRequest, CheckId, InsertionKind};
+use proxy::active::{
+    ActiveAuditConfig, AuditIssue, AuditRequest, CheckId, FoldedAlert, InsertionKind,
+};
 use proxy::api_audit::ApiAuditSeverity;
 use proxy::api_scan::{EndpointFinding, requests_from_spec};
 use proxy::audit_config::AuditStrategy;
@@ -382,6 +384,8 @@ pub struct ScanTaskDetail {
     #[serde(default)]
     pub audit_signed_out: Option<String>,
     pub untested: Untested,
+    /// Low alerts counted and not listed one by one.
+    pub folded: Vec<FoldedAlert>,
 }
 
 /// Live events pushed from the scan orchestrator to the UI via `Proxy<App>`.

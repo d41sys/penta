@@ -26,6 +26,10 @@ settle
 press settings-upstream-rule-1-edit
 tick 300
 settle
+== proxy-rule-https
+press settings-upstream-kind:1
+tick 300
+settle
 == proxy-certificate
 key Escape
 tick 300

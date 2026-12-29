@@ -99,6 +99,33 @@ pub(super) fn mint_and_persist_honeytoken(app: &mut App) {
     );
 }
 
+fn delete_honeytoken(app: &mut App, id: String) {
+    let Some(host) = app.host.clone() else { return };
+    let store = host.store.clone();
+    app.spawn(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                store
+                    .delete_honeytoken_row(&id)
+                    .and_then(|()| store.list_honeytoken_rows())
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        },
+        |app, _, res| match res {
+            Ok(rows) => {
+                app.protect.ht_rows = rows;
+                app.toast(Tone::Neutral, app.text("protect.ht.deleted"));
+            }
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format("protect.ht.delete_failed", &[("error", &e)]),
+            ),
+        },
+    );
+}
+
 pub(super) fn honeytoken_kind_str(kind: HoneytokenKind) -> &'static str {
     match kind {
         HoneytokenKind::GenericCanary => "generic_canary",
@@ -126,13 +153,13 @@ pub(super) fn view_honeytokens(app: &App, cx: &Cx) -> El<App> {
     let tk = Tokens::of(t);
     let st = &app.protect;
     let ink = grid::Ink::under_strip(t, ui::Surface::Island);
-    let act_w = 2.0 * tk.control_h + 3.0 * tk.gap;
+    let act_w = 3.0 * tk.control_h + 4.0 * tk.gap;
     let cols = [
         Col::fill(cx.text("protect.ht.col.label"), 120.0),
         Col::text(cx.text("ui.kind"), 140.0).drops(2),
         Col::text(cx.text("protect.ht.col.placement"), 160.0).drops(1),
         Col::num(cx.text("protect.ht.col.triggers"), 80.0),
-        Col::text(cx.text("ui.value"), 160.0),
+        Col::text(cx.text("ui.value"), 140.0),
         Col::text("", act_w),
     ];
     let table = grid::Table::new(&ink, &cols).fit(app.pane_width(cx, Pane::Protect));
@@ -142,6 +169,7 @@ pub(super) fn view_honeytokens(app: &App, cx: &Cx) -> El<App> {
         .map(|ht| {
             let shown = st.ht_revealed.contains(&ht.id);
             let (id_reveal, val_copy) = (ht.id.clone(), ht.decoy_value.clone());
+            let id_delete = ht.id.clone();
             let actions = row()
                 .gap(tk.gap)
                 .child(
@@ -174,6 +202,17 @@ pub(super) fn view_honeytokens(app: &App, cx: &Cx) -> El<App> {
                         s.toast(Tone::Success, s.text("protect.ht.copied"));
                     })
                     .build(cx),
+                )
+                .child(
+                    ui::icon_button(
+                        cx,
+                        &format!("protect-ht-delete-{}", ht.id),
+                        cx.text("protect.ht.delete"),
+                        Builtin::Trash,
+                    )
+                    .on_press(move |s: &mut App, _| s.protect.ht_delete = Some(id_delete.clone()))
+                    .build(cx)
+                    .tooltip(cx.text("protect.ht.delete")),
                 );
             table
                 .row(
@@ -247,6 +286,38 @@ pub(super) fn view_honeytokens(app: &App, cx: &Cx) -> El<App> {
         .w_full()
         .grow(1.0)
         .h(0.0)
+}
+
+/// The confirmation before a canary is deleted.
+pub(super) fn honeytoken_delete_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
+    let st = &app.protect;
+    let row = st
+        .ht_delete
+        .as_ref()
+        .filter(|_| st.tab == ProtectTab::Honeytokens)
+        .and_then(|id| st.ht_rows.iter().find(|r| &r.id == id));
+    let Some(row) = row else {
+        return Vec::new();
+    };
+    let id = row.id.clone();
+    ui::dialog(
+        "protect-ht-delete-dialog",
+        cx.text("protect.ht.delete.title"),
+    )
+    .field(
+        ui::text::body(
+            cx.theme(),
+            cx.format("protect.ht.delete.body", &[("label", &row.label)]),
+        )
+        .w_full(),
+    )
+    .danger(true)
+    .primary(cx.text("ui.delete"), move |s: &mut App, _| {
+        s.protect.ht_delete = None;
+        delete_honeytoken(s, id.clone());
+    })
+    .on_dismiss(|s: &mut App, _| s.protect.ht_delete = None)
+    .build(cx)
 }
 
 /// The New canary dialog: what the decoy is called, its shape and where it goes.

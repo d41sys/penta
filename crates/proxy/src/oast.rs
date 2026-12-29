@@ -14,7 +14,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use protect::{HoneytokenRegistry, ProtectionAuditLog};
+use protect::StoredHoneytokens;
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, oneshot};
 
@@ -68,19 +68,7 @@ pub async fn start_loopback_oast_catcher(
     store: WorkspaceStore,
     bus: EventBus,
 ) -> Result<RunningOastCatcher, String> {
-    start_oast_catcher(bind_addr, false, store, bus, None, None).await
-}
-
-/// Start a loopback-only HTTP callback catcher wired to an optional [`HoneytokenRegistry`] and
-/// [`ProtectionAuditLog`]. See [`start_oast_catcher`].
-pub async fn start_loopback_oast_catcher_with_honeytokens(
-    bind_addr: &str,
-    store: WorkspaceStore,
-    bus: EventBus,
-    honeytokens: Option<Arc<HoneytokenRegistry>>,
-    audit: Option<Arc<ProtectionAuditLog>>,
-) -> Result<RunningOastCatcher, String> {
-    start_oast_catcher(bind_addr, false, store, bus, honeytokens, audit).await
+    start_oast_catcher(bind_addr, false, store, bus).await
 }
 
 /// Start the HTTP callback catcher. Every request is stored as an [`OastCallbackRecord`]; the
@@ -89,17 +77,13 @@ pub async fn start_loopback_oast_catcher_with_honeytokens(
 /// A non-loopback `bind_addr` is refused unless `allow_non_loopback` is set, because it lets any
 /// host that can reach this machine write callback records.
 ///
-/// Any incoming callback matching a registered canary token (raw URL, `canary-<suffix>` path
-/// component, URL-encoded, or Base64-encoded form in path, headers, or body) increments the
-/// canary's `trigger_count`, tags the persisted `OastCallbackRecord.label`, emits
-/// `EventKind::HoneytokenTriggered` onto `bus`, and appends a hash-chained audit entry.
+/// A callback carrying a canary saved in `store` (see [`StoredHoneytokens`]) is labelled with it,
+/// counted and alarmed, and the canary's value is masked in everything kept of the callback.
 pub async fn start_oast_catcher(
     bind_addr: &str,
     allow_non_loopback: bool,
     store: WorkspaceStore,
     bus: EventBus,
-    honeytokens: Option<Arc<HoneytokenRegistry>>,
-    audit: Option<Arc<ProtectionAuditLog>>,
 ) -> Result<RunningOastCatcher, String> {
     let parsed: SocketAddr = bind_addr
         .parse()
@@ -121,6 +105,7 @@ pub async fn start_oast_catcher(
     let hits_clone = Arc::clone(&hits_total);
     let conn_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_OAST_CONNECTIONS));
     let (tx, mut rx) = oneshot::channel::<()>();
+    let honeytokens = Arc::new(StoredHoneytokens::new(store.clone(), bus.clone()));
 
     tokio::spawn(async move {
         loop {
@@ -139,8 +124,7 @@ pub async fn start_oast_catcher(
                     let st = store.clone();
                     let ev_bus = bus.clone();
                     let hits = Arc::clone(&hits_clone);
-                    let ht_reg = honeytokens.clone();
-                    let audit_log = audit.clone();
+                    let canaries = Arc::clone(&honeytokens);
                     tokio::spawn(async move {
                         let _permit = permit;
                         let io = TokioIo::new(stream);
@@ -148,20 +132,19 @@ pub async fn start_oast_catcher(
                             let st = st.clone();
                             let ev_bus = ev_bus.clone();
                             let hits = Arc::clone(&hits);
-                            let ht_reg = ht_reg.clone();
-                            let audit_log = audit_log.clone();
+                            let canaries = Arc::clone(&canaries);
                             async move {
                                 let method = req.method().to_string();
-                                let path = req
+                                let mut path = req
                                     .uri()
                                     .path_and_query()
                                     .map_or_else(|| "/".to_string(), ToString::to_string);
-                                let token = path
+                                let mut token = path
                                     .strip_prefix("/cb/")
                                     .and_then(|rest| rest.split(['/', '?']).next())
                                     .unwrap_or("root")
                                     .to_string();
-                                let headers_json =
+                                let mut headers_json =
                                     crate::capture_headers(req.headers()).to_json();
                                 let (parts, mut body) = req.into_parts();
                                 let body_bytes = match crate::read_incoming_body_bounded(
@@ -197,25 +180,36 @@ pub async fn start_oast_catcher(
                                         );
                                     }
                                 };
-                                let body_text = String::from_utf8_lossy(&body_bytes);
-                                let preview: String = body_text.chars().take(240).collect();
-
-                                let callback_label = if let Some(ref reg) = ht_reg {
-                                    let inspect_surface =
-                                        format!("{path}\n{headers_json}\n{body_text}");
-                                    let triggers = reg.inspect_text(
-                                        &inspect_surface,
-                                        "oast_callback",
-                                        Some(&ev_bus),
-                                        audit_log.as_deref(),
-                                    );
-                                    triggers
-                                        .first()
-                                        .map(|t| t.label.clone())
-                                        .unwrap_or_default()
-                                } else {
-                                    String::new()
+                                let mut body_text =
+                                    String::from_utf8_lossy(&body_bytes).into_owned();
+                                let caught = canaries.catch(
+                                    &mut [
+                                        &mut path,
+                                        &mut token,
+                                        &mut headers_json,
+                                        &mut body_text,
+                                    ],
+                                    "oast_callback",
+                                );
+                                let callback_label = match caught {
+                                    Ok(labels) => labels.into_iter().next().unwrap_or_default(),
+                                    // Any part may hold a canary: only the marker of a scan,
+                                    // which its finding waits for, is kept.
+                                    Err(_) => {
+                                        const NOT_KEPT: &str =
+                                            "[not kept: the honeytokens could not be read]";
+                                        if crate::active::is_canary(&token) {
+                                            path = format!("/cb/{token}");
+                                        } else {
+                                            path = NOT_KEPT.to_string();
+                                            token = NOT_KEPT.to_string();
+                                        }
+                                        headers_json = "[]".to_string();
+                                        body_text = NOT_KEPT.to_string();
+                                        String::new()
+                                    }
                                 };
+                                let preview: String = body_text.chars().take(240).collect();
 
                                 let ts = SystemTime::now()
                                     .duration_since(UNIX_EPOCH)
@@ -345,7 +339,9 @@ pub fn attribute_oast_callback<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use protect::HoneytokenKind;
+    use base64::Engine;
+    use domain::HoneytokenRow;
+    use protect::{HoneytokenKind, HoneytokenRecord, HoneytokenRegistry};
 
     #[tokio::test]
     async fn loopback_oast_records_callback_and_refuses_non_loopback()
@@ -370,52 +366,129 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn loopback_oast_triggers_honeytoken_event_and_audit_entry()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let store = WorkspaceStore::open_in_memory()?;
-        let bus = EventBus::new();
-        let registry = Arc::new(HoneytokenRegistry::new());
-        let audit = Arc::new(ProtectionAuditLog::new());
-
-        let mut catcher = start_loopback_oast_catcher_with_honeytokens(
-            "127.0.0.1:0",
-            store.clone(),
-            bus.clone(),
-            Some(Arc::clone(&registry)),
-            Some(Arc::clone(&audit)),
-        )
-        .await?;
-
-        let base_url = format!("http://{}", catcher.listen_addr);
-        let canary = registry.mint_shared(
-            "staging-env-oast-canary",
+    /// A canary saved the way the Protect pane saves one.
+    fn save_canary(
+        store: &WorkspaceStore,
+        label: &str,
+        base: &str,
+    ) -> Result<HoneytokenRecord, domain::StoreError> {
+        let minted = HoneytokenRegistry::new().mint_shared(
+            label,
             HoneytokenKind::OastCallbackUrl,
             ".env.staging",
-            Some(&base_url),
+            Some(base),
         );
+        let row = HoneytokenRow {
+            id: minted.id.clone(),
+            label: minted.label.clone(),
+            kind: "oast_callback_url".to_string(),
+            decoy_value: minted.decoy_value.clone(),
+            placement: minted.placement.clone(),
+            created_at_ms: 1,
+            trigger_count: 0,
+        };
+        store.upsert_honeytoken_row(&row)?;
+        Ok(minted)
+    }
 
-        let resp = reqwest::get(&canary.decoy_value).await?;
-        assert_eq!(resp.status().as_u16(), 200);
+    fn count(store: &WorkspaceStore, id: &str) -> Result<Option<i64>, domain::StoreError> {
+        Ok(store
+            .list_honeytoken_rows()?
+            .into_iter()
+            .find(|row| row.id == id)
+            .map(|row| row.trigger_count))
+    }
 
-        let listed = registry.list();
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].trigger_count, 1);
-
-        let callbacks = store.list_oast_callbacks(10)?;
-        assert_eq!(callbacks.len(), 1);
-        assert_eq!(callbacks[0].label, "staging-env-oast-canary");
-
-        let events = bus.snapshot();
-        assert!(
-            events
-                .iter()
-                .any(|e| e.kind == EventKind::HoneytokenTriggered)
-        );
-        assert_eq!(audit.snapshot().len(), 1);
-        assert!(audit.verify_chain());
-
+    #[tokio::test]
+    async fn unreadable_canaries_keep_only_the_marker_of_a_scan()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("workspace.db");
+        let store = WorkspaceStore::open(&path)?;
+        let mut catcher =
+            start_loopback_oast_catcher("127.0.0.1:0", store.clone(), EventBus::new()).await?;
+        rusqlite::Connection::open(&path)?.execute_batch("DROP TABLE honeytokens")?;
+        let marker = crate::active::canary("probe");
+        for asked in [marker.as_str(), "canary-abc123"] {
+            reqwest::Client::new()
+                .post(format!("{}?k=canary-abc123", catcher.callback_url(asked)))
+                .header("X-Key", "canary-abc123")
+                .body("canary-abc123")
+                .send()
+                .await?;
+        }
+        let hits = store.list_oast_callbacks(10)?;
+        assert_eq!(hits.len(), 2);
+        assert!(hits.iter().any(|hit| hit.token == marker));
+        assert!(!format!("{hits:?}").contains("canary-abc123"), "{hits:?}");
         catcher.shutdown();
+        Ok(())
+    }
+
+    fn alarms(bus: &EventBus) -> usize {
+        bus.snapshot()
+            .iter()
+            .filter(|e| e.kind == EventKind::HoneytokenTriggered)
+            .count()
+    }
+
+    #[tokio::test]
+    async fn saved_canaries_alarm_once_and_stay_triggered() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("workspace.db");
+        let store = WorkspaceStore::open(&path)?;
+        let bus = EventBus::new();
+        let saved = save_canary(&store, "saved-before", "http://canary-host.invalid")?;
+        let mut catcher =
+            start_loopback_oast_catcher("127.0.0.1:0", store.clone(), bus.clone()).await?;
+        let base = format!("http://{}", catcher.listen_addr);
+        let client = reqwest::Client::new();
+        let token = |value: &str| value.rsplit('/').next().unwrap_or_default().to_string();
+
+        for _ in 0..3 {
+            client
+                .get(format!("{base}/cb/{}", token(&saved.decoy_value)))
+                .send()
+                .await?;
+        }
+        assert_eq!(count(&store, &saved.id)?, Some(3));
+        assert_eq!(alarms(&bus), 1, "repeated hits do not flood");
+
+        let later = save_canary(&store, "minted-after-start", &base)?;
+        client
+            .post(format!("{base}/cb/exfil"))
+            .body(base64::engine::general_purpose::STANDARD.encode(&later.decoy_value))
+            .send()
+            .await?;
+        assert_eq!(count(&store, &later.id)?, Some(1));
+        assert_eq!(alarms(&bus), 2);
+
+        client
+            .get(format!("{base}/cb/canary-000000"))
+            .send()
+            .await?;
+        assert_eq!(alarms(&bus), 2, "an unknown canary is no hit");
+
+        store.delete_honeytoken_row(&later.id)?;
+        client.get(&later.decoy_value).send().await?;
+        assert_eq!(alarms(&bus), 2);
+        catcher.shutdown();
+
+        // Neither the token nor its URL is kept or published for a saved canary.
+        let callbacks = store.list_oast_callbacks(10)?;
+        let caught: Vec<_> = callbacks.iter().filter(|c| !c.label.is_empty()).collect();
+        assert_eq!(caught.len(), 4);
+        let kept = format!("{caught:?}{:?}", bus.snapshot());
+        assert!(!kept.contains(&token(&saved.decoy_value)), "{kept}");
+
+        drop(store);
+        let reopened = WorkspaceStore::open(&path)?;
+        assert_eq!(count(&reopened, &saved.id)?, Some(3));
+        let audit = reopened.list_protection_audit_rows(10)?;
+        assert_eq!(audit.len(), 2);
+        assert_eq!(audit[0].resource, saved.id);
+        assert_eq!(audit[1].prev_hash, audit[0].entry_hash);
         Ok(())
     }
 
@@ -423,14 +496,13 @@ mod tests {
     async fn non_loopback_bind_needs_explicit_opt_in() -> Result<(), Box<dyn std::error::Error>> {
         let store = WorkspaceStore::open_in_memory()?;
         let bus = EventBus::new();
-        let refused =
-            start_oast_catcher("0.0.0.0:0", false, store.clone(), bus.clone(), None, None)
-                .await
-                .err()
-                .ok_or("non-loopback bind accepted without opt-in")?;
+        let refused = start_oast_catcher("0.0.0.0:0", false, store.clone(), bus.clone())
+            .await
+            .err()
+            .ok_or("non-loopback bind accepted without opt-in")?;
         assert!(refused.contains("confirm network access"), "{refused}");
 
-        let mut catcher = start_oast_catcher("0.0.0.0:0", true, store, bus, None, None).await?;
+        let mut catcher = start_oast_catcher("0.0.0.0:0", true, store, bus).await?;
         assert!(catcher.listen_addr.ip().is_unspecified());
         assert!(!catcher.reachable_addr.ip().is_unspecified());
         assert_eq!(catcher.reachable_addr.port(), catcher.listen_addr.port());
@@ -447,15 +519,8 @@ mod tests {
     async fn callbacks_are_attributed_to_generated_identifiers()
     -> Result<(), Box<dyn std::error::Error>> {
         let store = WorkspaceStore::open_in_memory()?;
-        let mut catcher = start_oast_catcher(
-            "127.0.0.1:0",
-            false,
-            store.clone(),
-            EventBus::new(),
-            None,
-            None,
-        )
-        .await?;
+        let mut catcher =
+            start_oast_catcher("127.0.0.1:0", false, store.clone(), EventBus::new()).await?;
         let ids: Vec<String> = (0..3).map(|_| generate_oast_identifier()).collect();
         assert_ne!(ids[0], ids[1]);
         assert_ne!(ids[1], ids[2]);

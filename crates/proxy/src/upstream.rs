@@ -38,7 +38,21 @@ pub enum UpstreamKind {
     #[default]
     Direct,
     Http,
+    Https,
     Socks5,
+}
+
+impl UpstreamKind {
+    /// The kind of proxy a rule dials; `None` to go direct.
+    #[must_use]
+    pub const fn proxy_kind(self) -> Option<UpstreamProxyKind> {
+        match self {
+            Self::Direct => None,
+            Self::Http => Some(UpstreamProxyKind::Http),
+            Self::Https => Some(UpstreamProxyKind::Https),
+            Self::Socks5 => Some(UpstreamProxyKind::Socks5),
+        }
+    }
 }
 
 /// One upstream rule as saved; the first enabled rule that matches a destination wins.
@@ -54,6 +68,28 @@ pub struct UpstreamRuleSetting {
     pub proxy_port: u16,
     /// Empty for a proxy that asks for no sign-in.
     pub username: String,
+    /// PEM certificate authorities trusted for an HTTPS proxy's own certificate, beside the
+    /// public ones. Not a secret.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub proxy_ca: String,
+}
+
+impl UpstreamRuleSetting {
+    /// The proxy this rule dials, without its sign-in; `None` to go direct.
+    ///
+    /// # Errors
+    /// The host, the port or the CA certificate cannot be used.
+    pub fn proxy(&self) -> Result<Option<UpstreamProxy>, String> {
+        let Some(kind) = self.kind.proxy_kind() else {
+            return Ok(None);
+        };
+        let proxy = UpstreamProxy::new(kind, &self.proxy_host, self.proxy_port)?;
+        if kind == UpstreamProxyKind::Https && !self.proxy_ca.is_empty() {
+            proxy.with_ca_pem(&self.proxy_ca).map(Some)
+        } else {
+            Ok(Some(proxy))
+        }
+    }
 }
 
 /// A client certificate presented to the hosts `destination` matches.
@@ -73,6 +109,9 @@ pub struct ClientCertSetting {
 struct SavedPassword {
     host: String,
     port: u16,
+    /// Typed for a proxy reached over TLS: it is not sent to one in the clear.
+    #[serde(default)]
+    tls: bool,
     password: String,
 }
 
@@ -81,12 +120,15 @@ impl SavedPassword {
         Self {
             host: proxy_host_key(&rule.proxy_host),
             port: rule.proxy_port,
+            tls: rule.kind == UpstreamKind::Https,
             password,
         }
     }
 
     fn is_for(&self, rule: &UpstreamRuleSetting) -> bool {
-        self.port == rule.proxy_port && self.host == proxy_host_key(&rule.proxy_host)
+        self.port == rule.proxy_port
+            && self.host == proxy_host_key(&rule.proxy_host)
+            && (!self.tls || rule.kind == UpstreamKind::Https)
     }
 }
 
@@ -97,7 +139,7 @@ fn proxy_host_key(host: &str) -> String {
 fn type_password_again(rule: &UpstreamRuleSetting, elsewhere: bool) -> String {
     let why = match elsewhere {
         true => SAVED_ELSEWHERE,
-        false => "none is saved for this host and port",
+        false => "none is saved for this type, host and port",
     };
     format!(
         "type the password for the upstream proxy {}:{} of rule '{}' again: {why}",
@@ -454,15 +496,9 @@ impl ListenerSettings {
         let mut saved_passwords = None;
         for rule in self.upstream_rules.iter().filter(|r| r.enabled) {
             let destination = HostPattern::parse(&rule.destination)?;
-            let kind = match rule.kind {
-                UpstreamKind::Direct => None,
-                UpstreamKind::Http => Some(UpstreamProxyKind::Http),
-                UpstreamKind::Socks5 => Some(UpstreamProxyKind::Socks5),
-            };
-            let hop = match kind {
+            let hop = match rule.proxy()? {
                 None => UpstreamHop::Direct,
-                Some(kind) => {
-                    let proxy = UpstreamProxy::new(kind, &rule.proxy_host, rule.proxy_port)?;
+                Some(proxy) => {
                     if rule.username.is_empty() {
                         UpstreamHop::Proxy(proxy)
                     } else {

@@ -761,15 +761,9 @@ impl Host {
                 if let Some(mut previous) = http_guard.take() {
                     previous.shutdown();
                 }
-                let catcher = start_oast_catcher(
-                    &addr.to_string(),
-                    allow_network,
-                    store.clone(),
-                    bus,
-                    None,
-                    None,
-                )
-                .await?;
+                let catcher =
+                    start_oast_catcher(&addr.to_string(), allow_network, store.clone(), bus)
+                        .await?;
                 save_json(&store, SETTINGS_KV, &settings)?;
                 *http_guard = Some(catcher);
             }

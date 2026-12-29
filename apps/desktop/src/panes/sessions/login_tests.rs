@@ -405,3 +405,77 @@ fn the_account_and_hosts_chosen_are_saved_and_read_back() {
         "{seen}"
     );
 }
+
+#[test]
+fn what_is_typed_in_a_login_step_is_what_is_saved_and_read_back() {
+    let base = server();
+    let (temp, mut rt) = workspace();
+    add_login(&mut rt, &base, "/login", String::new());
+    rt.update(|app, _| {
+        edit_step(app, 0, 0, |step| {
+            step.method.clear();
+            step.url.clear();
+            step.headers.clear();
+        });
+    });
+    let url = format!("{base}/login");
+    let pattern = r#""token":"([^"]+)""#;
+    press(&mut rt, "sessions-act-0-step-0");
+    let type_in = |rt: &mut Runtime<App>, field: &str, text: &str| {
+        let part = if matches!(field, "headers" | "body") {
+            "area"
+        } else {
+            "input"
+        };
+        assert!(
+            rt.focus(&format!("sessions-act-0-step-0-{field}:{part}")),
+            "{field}"
+        );
+        assert!(rt.type_text(text), "{field}");
+    };
+    type_in(&mut rt, "method", "PUT");
+    type_in(&mut rt, "url", &url);
+    type_in(&mut rt, "headers", "X-Client: penta");
+    type_in(&mut rt, "body", &typed(PASSWORD));
+    for (choice, field, value) in [(3, "re", pattern), (4, "res-hdr", "X-Token")] {
+        press(&mut rt, "sessions-act-0-step-0-ext");
+        press(&mut rt, &format!("sessions-act-0-step-0-ext:list:{choice}"));
+        type_in(&mut rt, field, value);
+        press(&mut rt, "sessions-save");
+        until(&mut rt, "the save", |a| {
+            !a.sessions.dirty && !a.sessions.busy
+        });
+
+        let again = open(&temp.path().join("w"));
+        let rules = stored(&again);
+        let SessionAction::LoginMacro { steps, .. } = &rules[0].actions[0] else {
+            panic!("a login: {rules:?}");
+        };
+        let step = &steps[0];
+        assert_eq!((step.method.as_str(), &step.url), ("PUT", &url));
+        assert_eq!(
+            step.headers,
+            [("X-Client".to_string(), "penta".to_string())]
+        );
+        assert!(step.body.contains("{{secret:password}}"), "{}", step.body);
+        assert!(!step.body.contains(PASSWORD));
+        let header_name = "Authorization".to_string();
+        let value_prefix = "Bearer ".to_string();
+        assert_eq!(
+            step.extractor,
+            if choice == 3 {
+                TokenExtractor::Regex {
+                    pattern: value.to_string(),
+                    header_name,
+                    value_prefix,
+                }
+            } else {
+                TokenExtractor::Header {
+                    name: value.to_string(),
+                    header_name,
+                    value_prefix,
+                }
+            }
+        );
+    }
+}

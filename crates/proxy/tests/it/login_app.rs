@@ -48,6 +48,8 @@ pub enum Login {
     Silent,
     /// 200, no token, no cookie.
     NoToken,
+    /// As `Normal`, with the token also in the `X-Auth-Token` response header.
+    TokenInHeader,
     /// A right password is answered 401 with the token and the cookie all the same.
     Status401,
     /// 200 and the cookie that was already there is now signed in; no new cookie.
@@ -454,15 +456,19 @@ fn respond(state: &mut State, seen: &Seen, body: &str, csrf: &str) -> Option<Rep
             } else {
                 200
             };
+            let mut headers = vec![
+                ("content-type", "application/json".to_string()),
+                (
+                    "set-cookie",
+                    format!("sid={sid}; Path={}", state.cookie_path),
+                ),
+            ];
+            if state.login == Login::TokenInHeader {
+                headers.push(("x-auth-token", token.clone()));
+            }
             (
                 status,
-                vec![
-                    ("content-type", "application/json".to_string()),
-                    (
-                        "set-cookie",
-                        format!("sid={sid}; Path={}", state.cookie_path),
-                    ),
-                ],
+                headers,
                 format!(r#"{{"token":"{token}","refresh_token":"{refresh}"}}"#),
             )
         }

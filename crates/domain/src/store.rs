@@ -1432,6 +1432,15 @@ pub struct WorkspaceStore {
     damage: Arc<std::sync::Mutex<Option<String>>>,
     /// Stands in for the login secrets file of a workspace that is no file.
     secrets: Arc<std::sync::Mutex<Vec<u8>>>,
+    /// Tells [`Self::watch_assets`] of each asset written; shared by every clone.
+    new_assets: tokio::sync::broadcast::Sender<AssetNode>,
+}
+
+/// How many written assets a watcher may be behind before the oldest are dropped.
+const ASSET_FEED_CAPACITY: usize = 1024;
+
+fn asset_feed() -> tokio::sync::broadcast::Sender<AssetNode> {
+    tokio::sync::broadcast::Sender::new(ASSET_FEED_CAPACITY)
 }
 
 /// `(query, traffic id)` to the hash of the row's columns and whether the row is kept.
@@ -1497,6 +1506,7 @@ impl WorkspaceStore {
             purge_notice: Arc::default(),
             damage: Arc::default(),
             secrets: Arc::default(),
+            new_assets: asset_feed(),
         })
     }
 
@@ -1522,6 +1532,7 @@ impl WorkspaceStore {
             purge_notice: Arc::default(),
             damage: Arc::default(),
             secrets: Arc::default(),
+            new_assets: asset_feed(),
         })
     }
 
@@ -1596,6 +1607,7 @@ impl WorkspaceStore {
             purge_notice: Arc::default(),
             damage: Arc::default(),
             secrets: Arc::default(),
+            new_assets: asset_feed(),
         })
     }
 
@@ -1636,7 +1648,48 @@ impl WorkspaceStore {
              ON CONFLICT(id) DO UPDATE SET kind = excluded.kind, label = excluded.label, metadata_json = excluded.metadata_json",
             params![asset.id, kind, asset.label, meta, timestamp_ms],
         )?;
+        if self.new_assets.receiver_count() > 0 {
+            // Fails only when the last watcher has just left.
+            let _ = self.new_assets.send(asset.clone());
+        }
         Ok(())
+    }
+
+    /// Every asset written from now on through this store or a clone of it, inserts and updates
+    /// alike. A watcher that falls behind loses the oldest.
+    #[must_use]
+    pub fn watch_assets(&self) -> tokio::sync::broadcast::Receiver<AssetNode> {
+        self.new_assets.subscribe()
+    }
+
+    /// The asset `id`, when the graph holds it.
+    pub fn asset(&self, id: &str) -> Result<Option<AssetNode>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let row = conn
+            .query_row(
+                "SELECT kind, label, metadata_json FROM assets WHERE id = ?1",
+                params![id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((kind, label, metadata)) = row else {
+            return Ok(None);
+        };
+        Ok(Some(AssetNode {
+            id: id.to_string(),
+            kind: serde_json::from_str(&kind)?,
+            label,
+            metadata: serde_json::from_str(&metadata)?,
+        }))
     }
 
     pub fn add_asset_edge(
@@ -5195,13 +5248,27 @@ impl WorkspaceStore {
         Ok(rows)
     }
 
-    pub fn append_protection_audit_row(&self, row: &ProtectionAuditRow) -> Result<(), StoreError> {
+    /// Append the protection audit row `next` builds from the last one, under one lock so two
+    /// writers cannot chain from the same row.
+    pub fn append_protection_audit_row(
+        &self,
+        next: impl FnOnce(Option<&ProtectionAuditRow>) -> ProtectionAuditRow,
+    ) -> Result<(), StoreError> {
         let conn = self
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let last = conn
+            .query_row(
+                "SELECT seq, timestamp_ms, actor, action, resource, decision, detail, prev_hash, entry_hash
+                 FROM protection_audit_log ORDER BY seq DESC LIMIT 1",
+                [],
+                protection_audit_row,
+            )
+            .optional()?;
+        let row = next(last.as_ref());
         conn.execute(
-            "INSERT OR REPLACE INTO protection_audit_log
+            "INSERT INTO protection_audit_log
              (seq, timestamp_ms, actor, action, resource, decision, detail, prev_hash, entry_hash)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
@@ -5232,19 +5299,7 @@ impl WorkspaceStore {
              FROM protection_audit_log ORDER BY seq ASC LIMIT ?1",
         )?;
         let rows = stmt
-            .query_map(params![clamp_query_limit(limit)], |r| {
-                Ok(ProtectionAuditRow {
-                    seq: r.get(0)?,
-                    timestamp_ms: r.get(1)?,
-                    actor: r.get(2)?,
-                    action: r.get(3)?,
-                    resource: r.get(4)?,
-                    decision: r.get(5)?,
-                    detail: r.get(6)?,
-                    prev_hash: r.get(7)?,
-                    entry_hash: r.get(8)?,
-                })
-            })?
+            .query_map(params![clamp_query_limit(limit)], protection_audit_row)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
@@ -5294,6 +5349,28 @@ impl WorkspaceStore {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    /// Add one hit to a honeytoken's count.
+    pub fn count_honeytoken_hit(&self, id: &str) -> Result<(), StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "UPDATE honeytokens SET trigger_count = trigger_count + 1 WHERE id = ?1",
+            params![id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_honeytoken_row(&self, id: &str) -> Result<(), StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute("DELETE FROM honeytokens WHERE id = ?1", params![id])?;
+        Ok(())
     }
 
     pub fn upsert_pki_cert_row(&self, row: &PkiCertificateRow) -> Result<(), StoreError> {
@@ -6514,6 +6591,20 @@ fn ensure_private_db_file(path: &Path) -> Result<(), StoreError> {
         }
     }
     Ok(())
+}
+
+fn protection_audit_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProtectionAuditRow> {
+    Ok(ProtectionAuditRow {
+        seq: r.get(0)?,
+        timestamp_ms: r.get(1)?,
+        actor: r.get(2)?,
+        action: r.get(3)?,
+        resource: r.get(4)?,
+        decision: r.get(5)?,
+        detail: r.get(6)?,
+        prev_hash: r.get(7)?,
+        entry_hash: r.get(8)?,
+    })
 }
 
 fn clamp_query_limit(limit: usize) -> i64 {

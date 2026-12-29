@@ -426,7 +426,7 @@ impl Pool {
         let remote_ip = route.remote_ip(&tcp);
         let addr = match route.proxy() {
             Some(_) => route.addr(),
-            None => tcp.peer_addr().ok(),
+            None => tcp.tcp().peer_addr().ok(),
         };
         let received = Arc::new(AtomicU64::new(0));
         let (sender, cert_error) = if target.https {

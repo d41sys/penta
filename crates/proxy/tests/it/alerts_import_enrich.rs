@@ -2,11 +2,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use domain::{AlertChannelConfig, AlertChannelKind, AlertSnapshot, EventBus, WorkspaceStore};
+use domain::{
+    AlertChannelConfig, AlertChannelKind, AlertSnapshot, AssetInterceptRuleRecord, AssetKind,
+    AssetNode, EventBus, WorkspaceStore,
+};
 use policy::ScopePolicy;
+use proxy::ProxyPipelineControls;
 use proxy::alerts::{AlertRetryPolicy, deliver_alert_with_retry, retry_alert_delivery};
 use proxy::api_import::{MAX_REPEATER_SEEDS, build_repeater_seeds_from_spec, import_api_schema};
-use proxy::enrich::{AutoEnricher, AutoEnricherConfig};
+use proxy::enrich::{AutoEnricher, AutoEnricherConfig, enrich_asset_target};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -504,22 +508,16 @@ async fn auto_enricher_deduplicates_within_ttl_blocks_out_of_scope_and_re_enrich
         Some(bus),
     );
 
-    // 1. In-scope host is eligible; out-of-scope and denied hosts are rejected
-    assert!(enricher.should_enrich(&host_port, &scope));
-    assert!(!enricher.should_enrich("outside.example.com", &scope));
-    assert!(!enricher.should_enrich("denied.lab.local", &scope));
-    assert!(!enricher.should_enrich("169.254.169.254", &scope));
-
-    // Out-of-scope and denied URLs return None without making requests
+    // 1. Out-of-scope and denied URLs return None without making requests
     assert!(
         enricher
-            .enrich_if_needed("http://outside.example.com/", &scope)
+            .enrich_if_needed("http://outside.example.com/", &scope, None)
             .await
             .is_none()
     );
     assert!(
         enricher
-            .enrich_if_needed("http://denied.lab.local/", &scope)
+            .enrich_if_needed("http://denied.lab.local/", &scope, None)
             .await
             .is_none()
     );
@@ -527,7 +525,7 @@ async fn auto_enricher_deduplicates_within_ttl_blocks_out_of_scope_and_re_enrich
 
     // 2. First enrichment of allowed loopback host succeeds
     let first = enricher
-        .enrich_if_needed(&target_url, &scope)
+        .enrich_if_needed(&target_url, &scope, None)
         .await
         .ok_or("expected first enrichment to execute")??;
     assert_eq!(first.status_code, Some(200));
@@ -537,18 +535,16 @@ async fn auto_enricher_deduplicates_within_ttl_blocks_out_of_scope_and_re_enrich
     assert_eq!(enricher.cached_host_count(), 1);
 
     // 3. Duplicate call within TTL is skipped
-    assert!(!enricher.should_enrich(&host_port, &scope));
     let duplicate = enricher
-        .enrich_if_needed(&format!("http://{host_port}/other-path"), &scope)
+        .enrich_if_needed(&format!("http://{host_port}/other-path"), &scope, None)
         .await;
     assert!(duplicate.is_none());
     assert_eq!(request_hits.load(Ordering::SeqCst), 1);
 
     // 4. After TTL expires, host is eligible again and re-enriches cleanly
     tokio::time::sleep(Duration::from_millis(1_100)).await;
-    assert!(enricher.should_enrich(&host_port, &scope));
     let second = enricher
-        .enrich_if_needed(&target_url, &scope)
+        .enrich_if_needed(&target_url, &scope, None)
         .await
         .ok_or("expected enrichment after TTL expiry")??;
     assert_eq!(second.status_code, Some(200));
@@ -556,13 +552,198 @@ async fn auto_enricher_deduplicates_within_ttl_blocks_out_of_scope_and_re_enrich
 
     // 5. Loopback host is blocked when allow_loopback_lab = false
     let non_lab_scope = ScopePolicy::new(vec![host_port.clone()], vec![], false);
-    assert!(!enricher.should_enrich(&host_port, &non_lab_scope));
     assert!(
         enricher
-            .enrich_if_needed(&target_url, &non_lab_scope)
+            .enrich_if_needed(&target_url, &non_lab_scope, None)
             .await
             .is_none()
     );
 
+    Ok(())
+}
+
+/// A loopback page that counts the requests it was sent; with `answer` off it never replies.
+async fn counted_server(
+    answer: bool,
+) -> Result<(u16, Arc<AtomicUsize>), Box<dyn std::error::Error>> {
+    counted_server_on("127.0.0.1:0", answer).await
+}
+
+async fn counted_server_on(
+    at: &str,
+    answer: bool,
+) -> Result<(u16, Arc<AtomicUsize>), Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind(at).await?;
+    let port = listener.local_addr()?.port();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&hits);
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let counted = Arc::clone(&counted);
+            tokio::spawn(async move {
+                let mut buf = vec![0_u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                counted.fetch_add(1, Ordering::SeqCst);
+                if answer {
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            });
+        }
+    });
+    Ok((port, hits))
+}
+
+fn origin(url: String) -> AssetNode {
+    AssetNode {
+        id: url.clone(),
+        kind: AssetKind::Origin,
+        label: url,
+        metadata: json!({}),
+    }
+}
+
+/// Watches `store` one host at a time, so hosts are done in the order they were written.
+fn watch(store: &WorkspaceStore, scope: ScopePolicy) -> tokio::task::JoinHandle<()> {
+    let enricher = AutoEnricher::new(
+        AutoEnricherConfig {
+            max_concurrency: 1,
+            ..AutoEnricherConfig::default()
+        },
+        store.clone(),
+        None,
+    );
+    tokio::spawn(enricher.watch(store.watch_assets(), move || {
+        std::future::ready(Some((scope.clone(), ProxyPipelineControls::default())))
+    }))
+}
+
+async fn until(what: &str, done: impl Fn() -> bool) -> Result<(), String> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .map_err(|_| format!("{what}: not within 10 s"))
+}
+
+#[tokio::test]
+async fn new_assets_are_enriched_once_and_only_where_scope_and_rules_allow()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (new, new_hits) = counted_server(true).await?;
+    // A host the scope does not name, on the other loopback address.
+    let (other, other_hits) = counted_server_on("[::1]:0", true).await?;
+    let (blocked, blocked_hits) = counted_server(true).await?;
+    let (last, last_hits) = counted_server(true).await?;
+    let store = WorkspaceStore::open_in_memory()?;
+    store.upsert_asset_intercept_rule(&AssetInterceptRuleRecord {
+        id: "r".to_string(),
+        name: "r".to_string(),
+        enabled: true,
+        match_kind: "host".to_string(),
+        pattern: "localhost".to_string(),
+        action: "block".to_string(),
+        created_at_ms: 1,
+    })?;
+    let allow = vec!["127.0.0.1".to_string(), "localhost".to_string()];
+    let watching = watch(&store, ScopePolicy::new(allow, vec![], true));
+
+    for url in [
+        format!("http://127.0.0.1:{new}/a"),
+        format!("http://127.0.0.1:{new}/b"),
+        format!("http://[::1]:{other}/"),
+        format!("http://localhost:{blocked}/"),
+        format!("http://127.0.0.1:{last}/"),
+    ] {
+        store.upsert_asset(&origin(url), 1)?;
+    }
+    until("the last host", || last_hits.load(Ordering::SeqCst) == 1).await?;
+    // The same host again, behind everything the enricher wrote itself.
+    let (end, end_hits) = counted_server(true).await?;
+    store.upsert_asset(&origin(format!("http://127.0.0.1:{new}/c")), 1)?;
+    store.upsert_asset(&origin(format!("http://127.0.0.1:{end}/")), 1)?;
+    until("the end marker", || end_hits.load(Ordering::SeqCst) == 1).await?;
+
+    assert_eq!(new_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(other_hits.load(Ordering::SeqCst), 0, "out of scope");
+    assert_eq!(blocked_hits.load(Ordering::SeqCst), 0, "blocked host");
+    assert_eq!(last_hits.load(Ordering::SeqCst), 1);
+    watching.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_passive_only_lock_holds_back_the_unasked_send()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (port, hits) = counted_server(true).await?;
+    let enricher = AutoEnricher::new(
+        AutoEnricherConfig::default(),
+        WorkspaceStore::open_in_memory()?,
+        None,
+    );
+    let locked =
+        ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true).with_passive_only_lock(true);
+    let url = format!("http://127.0.0.1:{port}/");
+    assert!(
+        enricher
+            .enrich_if_needed(&url, &locked, None)
+            .await
+            .is_none()
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn stop_all_ends_the_send_under_way_and_what_waits_behind_it()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (hung, hung_hits) = counted_server(false).await?;
+    let (waiting, waiting_hits) = counted_server(true).await?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let watching = watch(
+        &store,
+        ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true),
+    );
+    store.upsert_asset(&origin(format!("http://127.0.0.1:{hung}/")), 1)?;
+    store.upsert_asset(&origin(format!("http://127.0.0.1:{waiting}/")), 1)?;
+    until("the first send", || hung_hits.load(Ordering::SeqCst) == 1).await?;
+
+    policy::stop::stop_all(Duration::from_secs(3)).await;
+    tokio::time::timeout(Duration::from_secs(5), watching).await??;
+    assert_eq!(waiting_hits.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unanswered_probe_keeps_what_an_earlier_one_found()
+-> Result<(), Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    drop(listener);
+    let store = WorkspaceStore::open_in_memory()?;
+    let id = format!("origin:127.0.0.1:{port}");
+    let mut known = origin(id.clone());
+    known.metadata = json!({ "title": "Shop", "missing_security_headers": ["x-frame-options"] });
+    store.upsert_asset(&known, 1)?;
+    let policy = ScopePolicy::new(vec!["127.0.0.1".into()], vec![], true);
+    enrich_asset_target(
+        &format!("http://127.0.0.1:{port}"),
+        &policy,
+        &store,
+        None,
+        None,
+    )
+    .await?;
+    let kept = store.asset(&id)?.ok_or("the asset")?.metadata;
+    assert_eq!(kept["title"], "Shop");
+    assert_eq!(kept["missing_security_headers"], json!(["x-frame-options"]));
+    assert!(kept.get("status_code").is_none(), "{kept}");
+    assert_eq!(kept["resolved_ips"], json!(["127.0.0.1"]));
     Ok(())
 }

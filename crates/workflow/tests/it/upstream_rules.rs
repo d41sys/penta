@@ -78,6 +78,7 @@ impl Chain {
                 proxy_host: "127.0.0.1".to_string(),
                 proxy_port: self.proxy_port,
                 username: String::new(),
+                proxy_ca: String::new(),
             }],
             ..ListenerSettings::default()
         };

@@ -3,7 +3,9 @@
 use weft::{Align, Builtin, ContextEvent, Cx, El, col, el, row};
 
 use super::OpenMenu;
-use super::actions::{endpoint_message, enrich_host, open_menu, run_ingest, send_to_repeater};
+use super::actions::{
+    endpoint_message, enrich_host, open_menu, run_ingest, send_to_repeater, set_auto_enrich,
+};
 use super::model::IngestKind;
 use crate::App;
 use ui::{self, FadeScroll, Kind, Surface, Tokens, form, space, text as role};
@@ -115,6 +117,17 @@ pub fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
             .on_press(|app: &mut App, _| run_ingest(app))
             .build(cx),
         );
+    let auto = form::inline(
+        cx,
+        "graph-ingest-auto-row",
+        cx.text("graph.enrich.auto"),
+        cx.text("graph.enrich.auto_help"),
+        ui::switch("graph-ingest-auto", cx.text("graph.enrich.auto"))
+            .on(app.host.as_ref().is_some_and(|h| h.auto_enriching()))
+            .hide_label()
+            .on_change(|app: &mut App, _, on| set_auto_enrich(app, on))
+            .build(cx),
+    );
     let mut parts = vec![form::group(
         cx,
         "graph-ingest-import",
@@ -124,7 +137,7 @@ pub fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
             "graph-ingest-help",
             cx.text("graph.ingest.help"),
         )),
-        [form::grid(cx, inner, cells), actions],
+        [form::grid(cx, inner, cells), actions, auto],
     )];
 
     if let Some(rep) = &g.last_ingest_report {
