@@ -18,6 +18,7 @@ pub mod mobile_wizard;
 pub mod provenance;
 pub mod registry;
 pub mod runner;
+mod traffic_hooks;
 
 pub use admission::{
     AdmissionError, AdmissionRecords, AdmissionStoreError, Admissions, ScreenFinding, Severity,
@@ -88,6 +89,10 @@ pub use runner::{
     quote_command, read_output_file, remove_leftover_containers, render_action_argv,
     render_and_gate_action_args, render_tier1_argv, resolve_plugin_env, run_host_plan,
     run_tier0_http_probe, run_tier2_job, sandbox_read_rules, workspace_readable,
+};
+pub use traffic_hooks::{
+    HOOK_PHASES, HookTrial, SavedHooks, hook_function, run_request_hook, run_response_hook,
+    save_asset_rule, save_hook, saved_pipeline, switch_asset_rule, switch_hook, try_hook,
 };
 
 #[cfg(test)]

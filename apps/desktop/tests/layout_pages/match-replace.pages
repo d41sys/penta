@@ -101,3 +101,20 @@ settle
 press match-replace-mode:2
 tick 300
 settle
+== script-new
+press match-replace-add
+tick 100
+settle
+== script-tried
+press intercept-hook-try
+tick 300
+settle
+scroll-to-end intercept-hook-editor-scroll
+tick 100
+settle
+== script-saved
+focus intercept-hook-name:input
+type Tag every request with the job
+press intercept-hook-save
+tick 200
+settle

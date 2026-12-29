@@ -559,9 +559,10 @@ async fn a_race_spends_the_open_voucher_twice() -> TestResult {
             &vec![request; 8],
             &ws.policy,
             &ws.store,
-            Some(&ws.blobs),
-            None,
-            None,
+            &proxy::ReplayOptions {
+                blobs: Some(&ws.blobs),
+                ..proxy::ReplayOptions::default()
+            },
             Duration::from_secs(5),
         )
         .await?;

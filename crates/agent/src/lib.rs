@@ -52,15 +52,15 @@ pub use auth_diff::RunLogins;
 pub use autonomous::{
     AgentEventCallback, AgentLoopError, AgentMessage, AgentRunEvent, AutonomousAgent,
     AutonomousConfig, AutonomousContext, AutonomousRunOptions, AutonomousRunSummary,
-    CANONICAL_COVERAGE_OUTCOMES, ContextDocument, CoverageOutcome, DEFAULT_REMOTE_MCP_TIMEOUT_SECS,
-    FINISH_GOAL_TOOL, FinishReason, HttpLlmBackend, LlmBackend, LlmTurnResponse,
-    MAX_REMOTE_MCP_ARGS_BYTES, MAX_REMOTE_MCP_RESPONSE_BYTES, MAX_REMOTE_MCP_TOOLS,
-    RemoteMcpEndpointConfig, RemoteMcpError, RemoteMcpInvocationResult, RemoteMcpRegistry,
-    RemoteMcpToolPin, ReplayLlmBackend, RequestPreview, RunMode, StopReason, TokenUsage,
-    ToolApprover, ToolCall, ToolDecision, ToolSchema, agent_tool_schemas, estimate_request_tokens,
-    frame_untrusted_mcp_output, preview_request, qualified_remote_mcp_tool_name, request_body,
-    run_autonomous_loop, run_autonomous_loop_with_options, tool_reaches_target,
-    verify_poc_input_schema,
+    CANONICAL_COVERAGE_OUTCOMES, ContextDocument, ControlsSource, CoverageOutcome,
+    DEFAULT_REMOTE_MCP_TIMEOUT_SECS, FINISH_GOAL_TOOL, FinishReason, HttpLlmBackend, LlmBackend,
+    LlmTurnResponse, MAX_REMOTE_MCP_ARGS_BYTES, MAX_REMOTE_MCP_RESPONSE_BYTES,
+    MAX_REMOTE_MCP_TOOLS, RemoteMcpEndpointConfig, RemoteMcpError, RemoteMcpInvocationResult,
+    RemoteMcpRegistry, RemoteMcpToolPin, ReplayLlmBackend, RequestPreview, RunMode, StopReason,
+    TokenUsage, ToolApprover, ToolCall, ToolDecision, ToolSchema, agent_tool_schemas,
+    estimate_request_tokens, frame_untrusted_mcp_output, preview_request,
+    qualified_remote_mcp_tool_name, request_body, run_autonomous_loop,
+    run_autonomous_loop_with_options, tool_reaches_target, verify_poc_input_schema,
 };
 pub use budget::{BudgetError, BudgetLedger, Pricing, Reservation, Spend, Usage};
 pub use compaction::CompactionReport;

@@ -1,6 +1,8 @@
 //! How a workspace reaches its targets: the upstream proxy rules, client certificates, TLS
 //! passthrough hosts and upstream certificate checking saved in the workspace.
 //!
+//! It also carries the hosts and addresses the person blocked, so that no sender reaches them.
+//!
 //! Every sender takes an [`Upstream`] or loads one from its [`WorkspaceStore`]. Settings that
 //! cannot be read, or are invalid, are an error. A rule or certificate that misses its secret
 //! refuses the destinations it matches: a send never falls back to going direct, or without its
@@ -14,6 +16,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use domain::WorkspaceStore;
+use policy::{AssetInterceptRule, check_asset_intercept_rules};
 
 use crate::secret_file::{
     BINDING_SUFFIX, CERT_PREFIX, PROXY_PASSWORDS, SAVED_ELSEWHERE, Secrets, secrets_saved_elsewhere,
@@ -321,6 +324,10 @@ impl ListenerSettings {
             |cert| !before.client_certs.contains(cert),
             false,
         )?;
+        let upstream = Upstream {
+            host_rules: saved_host_rules(store)?,
+            ..upstream
+        };
 
         let Some(files) = files else {
             if !passwords.is_empty() || !imported.is_empty() {
@@ -505,6 +512,25 @@ pub struct Upstream {
     /// The identity to present, or why the destinations it matches are refused.
     client_certs: Vec<(HostPattern, Result<Arc<ClientIdentity>, String>)>,
     strict_tls: bool,
+    /// Hosts and addresses nothing is sent to.
+    pub(crate) host_rules: Vec<AssetInterceptRule>,
+}
+
+/// The host rules the workspace has on.
+///
+/// # Errors
+/// The store could not be read, or a saved rule cannot be: nothing is to be sent then.
+pub fn saved_host_rules(store: &WorkspaceStore) -> Result<Vec<AssetInterceptRule>, String> {
+    store
+        .list_asset_intercept_rules()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .filter(|r| r.enabled)
+        .map(|r| {
+            AssetInterceptRule::parse(&r.id, &r.name, true, &r.match_kind, &r.pattern, &r.action)
+                .map_err(|e| format!("saved host rule '{}' cannot be applied: {e}", r.name))
+        })
+        .collect()
 }
 
 impl Upstream {
@@ -557,7 +583,8 @@ impl Upstream {
     /// The settings are unreadable or invalid. Send nothing then.
     pub fn load(store: &WorkspaceStore) -> Result<Self, String> {
         let settings = ListenerSettings::load(store)?;
-        settings.build(
+        let host_rules = saved_host_rules(store)?;
+        let upstream = settings.build(
             || match Secrets::of(store)? {
                 Some(files) => read_passwords(&files),
                 None => Ok(BTreeMap::new()),
@@ -573,7 +600,19 @@ impl Upstream {
             |_| false,
             |_| false,
             secrets_saved_elsewhere(store),
-        )
+        )?;
+        Ok(Self {
+            host_rules,
+            ..upstream
+        })
+    }
+
+    /// Whether a send may go to, or name, `host`, reached at `ip` when that is known.
+    ///
+    /// # Errors
+    /// The person blocked it.
+    pub fn check_host(&self, host: &str, ip: Option<IpAddr>) -> Result<(), String> {
+        check_asset_intercept_rules(&self.host_rules, host, ip)
     }
 
     /// `given`, or what the workspace saved when the caller gave none.

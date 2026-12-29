@@ -14,6 +14,7 @@ mod external_tools;
 mod external_tools_hardening;
 mod genai_plugins_conformance;
 mod installer_supply_chain;
+mod live_traffic;
 mod manifest_security;
 mod mcp_admission;
 mod mcp_write_tools;

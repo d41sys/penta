@@ -1124,7 +1124,8 @@ pub async fn browser_crawl(
             crawl.report.skipped_out_of_scope += 1;
             continue;
         };
-        if !control.paced(ctx.pacer, &host).await {
+        // Only the rate: the page's requests take their own room in flight at the proxy.
+        if control.paced(ctx.pacer, &host).await.is_none() {
             break;
         }
         let target_url = if config.dom_hooks {
@@ -1196,7 +1197,7 @@ pub async fn browser_crawl(
             }
         }
         if let Some(taint) = crawl.taint() {
-            if !control.proceed().await || !control.paced(ctx.pacer, &host).await {
+            if !control.proceed().await || control.paced(ctx.pacer, &host).await.is_none() {
                 break;
             }
             if let Err(message) = crawl

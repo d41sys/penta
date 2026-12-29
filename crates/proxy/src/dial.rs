@@ -1,11 +1,16 @@
 //! The one way out to a target: [`route`] checks and pins where a send goes, [`Route`] connects
 //! it. Both apply the workspace's [`Upstream`].
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, PoisonError, RwLock};
 
-use policy::{ActionRisk, DnsPinError, PinnedResolver, ScopePolicy, is_denied_metadata_hostname};
+use domain::HeaderList;
+use policy::{
+    ActionRisk, AssetInterceptRule, DnsPinError, PinnedResolver, ScopePolicy,
+    check_asset_intercept_rules, is_denied_metadata_hostname,
+};
 use thiserror::Error;
 use tokio::net::TcpStream;
 
@@ -87,6 +92,23 @@ pub struct Route {
     via: Option<PinnedProxy>,
     identity: Option<Arc<ClientIdentity>>,
     strict_tls: bool,
+    /// Hosts nothing may name, though this route goes elsewhere.
+    host_rules: Vec<AssetInterceptRule>,
+}
+
+/// `pipeline` with the host rules `upstream` carries added to its own.
+fn with_host_rules<'a>(
+    pipeline: Option<&'a ProxyPipelineControls>,
+    upstream: &Upstream,
+) -> Cow<'a, ProxyPipelineControls> {
+    let mut pipeline = pipeline.map_or_else(Cow::default, Cow::Borrowed);
+    if !upstream.host_rules.is_empty() {
+        pipeline
+            .to_mut()
+            .intercept_rules
+            .extend_from_slice(&upstream.host_rules);
+    }
+    pipeline
 }
 
 /// Where a send to `host:port` goes under `policy`, `pipeline`'s asset rules and `upstream`.
@@ -107,14 +129,7 @@ pub async fn route(
 ) -> Result<Route, RouteError> {
     let bare = host.trim_matches(['[', ']']);
     let host_port = host_port(bare, port);
-    let default_pipeline;
-    let pipeline = match pipeline {
-        Some(pipeline) => pipeline,
-        None => {
-            default_pipeline = ProxyPipelineControls::default();
-            &default_pipeline
-        }
-    };
+    let pipeline = &*with_host_rules(pipeline, upstream);
     let asset = |ip: Option<IpAddr>| {
         pipeline
             .check_asset_intercept(&host_port, ip)
@@ -151,6 +166,7 @@ pub(crate) async fn browse(
 ) -> Result<Route, RouteError> {
     let bare = host.trim_matches(['[', ']']);
     let host_port = host_port(bare, port);
+    let pipeline = &*with_host_rules(Some(pipeline), upstream);
     let way = Way::to(upstream, bare, port)?;
     let addrs = resolver
         .resolve_for_authorized_browsing(policy, &pipeline.intercept_rules, host, port)
@@ -216,6 +232,7 @@ async fn finish(
         via,
         identity: way.identity.cloned(),
         strict_tls: way.strict_tls,
+        host_rules: pipeline.intercept_rules.clone(),
     })
 }
 
@@ -232,6 +249,20 @@ pub fn proxy_may_resolve(host: &str) -> bool {
 }
 
 impl Route {
+    /// Whether a request on this route may carry `headers`: the server may answer for the host
+    /// its `Host` names instead of the one connected to.
+    pub(crate) fn check_asked_host(&self, headers: &HeaderList) -> Result<(), RouteError> {
+        headers
+            .get_all("host")
+            .try_for_each(|named| self.check_named(named))
+    }
+
+    /// Whether a request on this route may name `host`.
+    pub(crate) fn check_named(&self, host: &str) -> Result<(), RouteError> {
+        check_asset_intercept_rules(&self.host_rules, host.trim(), None)
+            .map_err(RouteError::Refused)
+    }
+
     /// The destination's host (unbracketed) and port.
     /// Read from this route and nothing else, so a connection is reused only by a request that
     /// would have opened it the same way.

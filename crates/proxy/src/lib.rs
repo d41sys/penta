@@ -171,10 +171,11 @@ pub use decoder::{
     JwtInspectionResult, SmartDecodeResult, inspect_jwt, run_decoder_pipeline, smart_decode,
 };
 pub use egress::{
-    DEFAULT_LEASE_TTL, HookChain, HookHttpRequest, HookHttpResponse, HostLeaseGuard,
-    MAX_SESSION_COOKIES, MAX_SSE_CAPTURE_BYTES, MAX_SSE_CAPTURE_DURATION, ProxyPipelineControls,
-    RequestResponseHook, SessionJarStore, SseCaptureResult, apply_assessment_identity_ua,
-    is_sse_response, read_sse_body_bounded, validate_request_target_path,
+    ASSESSMENT_IDENTITY_KEY, DEFAULT_LEASE_TTL, HookChain, HookHttpRequest, HookHttpResponse,
+    HostLeaseGuard, MAX_SESSION_COOKIES, MAX_SSE_CAPTURE_BYTES, MAX_SSE_CAPTURE_DURATION,
+    ProxyPipelineControls, RequestResponseHook, SessionJarStore, SseCaptureResult,
+    apply_assessment_identity_ua, is_sse_response, read_sse_body_bounded, saved_identity,
+    validate_request_target_path,
 };
 pub use encoding::{
     DEFAULT_MAX_DECODED_BYTES, DecodedBody, EncodingError, decode_body_for_text,
@@ -363,7 +364,7 @@ pub use secret_file::{
 };
 pub use upstream::{
     ClientCertSetting, LISTENER_SETTINGS_KEY, ListenerSettings, SecretChanges, Upstream,
-    UpstreamKind, UpstreamRuleSetting,
+    UpstreamKind, UpstreamRuleSetting, saved_host_rules,
 };
 pub use upstream_tls::{TLS_UNVERIFIED_TAG, UpstreamTls, note_unverified_tls};
 
@@ -1104,6 +1105,27 @@ async fn forward_http_exchange(
         if !asked.is_empty() {
             route = route.without_identity();
         }
+        // Held for the handshake only: the socket stays open as long as both ends want.
+        let _slot = match untouched {
+            true => None,
+            false => {
+                let pacing = pipeline.pace_egress(&host_port);
+                match policy::stop::run(policy::stop::WorkKind::Request, pacing).await {
+                    Ok(slot) => Some(slot),
+                    Err(stop) => {
+                        return error_response(StatusCode::BAD_GATEWAY, &stop.to_string());
+                    }
+                }
+            }
+        };
+        if !untouched {
+            let target = format!("http://{host_port}{path_and_query}");
+            let target = match upstream_tls {
+                true => target.replacen("http", "https", 1),
+                false => target,
+            };
+            apply_identity_to_upgrade(&mut req, &pipeline, &target);
+        }
         return handle_websocket_upgrade(
             &mut req,
             state,
@@ -1113,15 +1135,6 @@ async fn forward_http_exchange(
             upstream_tls,
         )
         .await;
-    }
-
-    let _lease_guard = match pipeline.acquire_lease(&host_port, "proxy") {
-        Ok(guard) => guard,
-        Err(reason) => return error_response(StatusCode::LOCKED, &reason),
-    };
-    let pacing = pipeline.pace_egress(&host_port);
-    if let Err(stop) = policy::stop::run(policy::stop::WorkKind::Request, pacing).await {
-        return error_response(StatusCode::BAD_GATEWAY, &stop.to_string());
     }
 
     let (parts, mut body) = req.into_parts();
@@ -1228,22 +1241,28 @@ async fn forward_http_exchange(
 
     // 2. Pipeline request controls: AssessmentIdentity UA, SessionJar cookies, and request hooks.
     // They run before the breakpoint, so the operator sees and forwards exactly what goes upstream.
-    let mut hook_req = HookHttpRequest {
+    let hook_req = HookHttpRequest {
         method: method_str.clone(),
+        scheme: scheme_str.to_string(),
         host: host_port.clone(),
         path: path_and_query.clone(),
         headers: req_headers,
         body: req_bytes,
     };
-    if let Err(err) = pipeline.prepare_outgoing_request(
-        &format!("{scheme_str}://{host_port}{path_and_query}"),
-        &mut hook_req,
-    ) {
-        return error_response(
-            StatusCode::BAD_GATEWAY,
-            &format!("request hook error: {err}"),
-        );
-    }
+    let preparing = pipeline.prepare_request(
+        format!("{scheme_str}://{host_port}{path_and_query}"),
+        hook_req,
+    );
+    let hook_req = match policy::stop::run(policy::stop::WorkKind::Request, preparing).await {
+        Ok(Ok(prepared)) => prepared,
+        Ok(Err(err)) => {
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                &format!("request hook error: {err}"),
+            );
+        }
+        Err(stop) => return error_response(StatusCode::BAD_GATEWAY, &stop.to_string()),
+    };
     method_str = hook_req.method;
     path_and_query = hook_req.path;
     req_headers = hook_req.headers;
@@ -1514,6 +1533,20 @@ async fn forward_http_exchange(
     let work = policy::stop::begin(policy::stop::WorkKind::Request);
     let stopped =
         |stop: policy::stop::Stopped| error_response(StatusCode::BAD_GATEWAY, &stop.to_string());
+    // Before the pacer: a request refused here is not one the host got.
+    let _lease = match pipeline.acquire_lease(&host_port, "operator", &method_str) {
+        Ok(guard) => guard,
+        Err(reason) => return error_response(StatusCode::LOCKED, &reason),
+    };
+    // What only passes through is not paced: it is not part of the engagement.
+    let paced = !(state.passthrough_out_of_scope && asked.any_outside(&policy));
+    let mut slot = None;
+    if paced {
+        slot = match work.unless_stopped(pipeline.pace_egress(&host_port)).await {
+            Ok(slot) => Some(slot),
+            Err(stop) => return stopped(stop),
+        };
+    }
     let mut conn = match work.unless_stopped(pool.connect(&target)).await {
         Ok(Ok(conn)) => conn,
         Ok(Err(reason)) => return error_response(StatusCode::BAD_GATEWAY, &reason),
@@ -1588,8 +1621,12 @@ async fn forward_http_exchange(
             return error_response(StatusCode::BAD_GATEWAY, &format!("upstream {failure}"));
         }
         sent_again = true;
+        // The first attempt's room is given back before another is waited for.
+        drop(slot.take());
         let again = async {
-            pipeline.pace_egress(&host_port).await;
+            if paced {
+                slot = Some(pipeline.pace_egress(&host_port).await);
+            }
             pool.connect_new(&target).await
         };
         conn = match work.unless_stopped(again).await {
@@ -1627,7 +1664,7 @@ async fn forward_http_exchange(
     if stream && !withheld_stream {
         pipeline.record_egress_status(&host_port, status_code, resp_headers.get("retry-after"));
         let ts_ms = now_ms();
-        let mut head = HookHttpResponse {
+        let head = HookHttpResponse {
             method: method_str.clone(),
             host: host_port.clone(),
             path: path_and_query.clone(),
@@ -1638,12 +1675,10 @@ async fn forward_http_exchange(
             },
             body: Vec::new(),
         };
-        if let Err(err) = pipeline.process_incoming_response(&host, &mut head, ts_ms) {
-            return error_response(
-                StatusCode::BAD_GATEWAY,
-                &format!("response hook error: {err}"),
-            );
-        }
+        let head = match hooked_response(&pipeline, &host, head, ts_ms).await {
+            Ok(head) => head,
+            Err(refusal) => return refusal,
+        };
         status_code = head.status_code;
         let mut resp_headers = head.headers;
         let resp_trace = rewrite.apply_response_head(
@@ -1862,7 +1897,7 @@ async fn forward_http_exchange(
             }
             pipeline.learn_cookies(&host, &resp_headers, ts_ms);
         } else {
-            let mut head = HookHttpResponse {
+            let head = HookHttpResponse {
                 method: method_str.clone(),
                 host: host_port.clone(),
                 path: path_and_query.clone(),
@@ -1870,12 +1905,10 @@ async fn forward_http_exchange(
                 headers: resp_headers,
                 body: Vec::new(),
             };
-            if let Err(err) = pipeline.process_incoming_response(&host, &mut head, ts_ms) {
-                return error_response(
-                    StatusCode::BAD_GATEWAY,
-                    &format!("response hook error: {err}"),
-                );
-            }
+            let head = match hooked_response(&pipeline, &host, head, ts_ms).await {
+                Ok(head) => head,
+                Err(refusal) => return refusal,
+            };
             status_code = head.status_code;
             resp_headers = head.headers;
         }
@@ -1937,6 +1970,7 @@ async fn forward_http_exchange(
     }
     // Read whole: it may now be held at Intercept, which a stop has nothing to do with.
     drop(work);
+    drop(slot);
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
     pipeline.record_egress_status(&host_port, status_code, resp_headers.get("retry-after"));
 
@@ -1989,7 +2023,7 @@ async fn forward_http_exchange(
 
     // 2d. Pipeline response controls: response hooks and Set-Cookie ingestion into SessionJar
     let ts_ms = now_ms();
-    let mut hook_resp = HookHttpResponse {
+    let hook_resp = HookHttpResponse {
         method: method_str.clone(),
         host: host_port.clone(),
         path: path_and_query.clone(),
@@ -1997,12 +2031,10 @@ async fn forward_http_exchange(
         headers: resp_headers,
         body: resp_bytes,
     };
-    if let Err(err) = pipeline.process_incoming_response(&host, &mut hook_resp, ts_ms) {
-        return error_response(
-            StatusCode::BAD_GATEWAY,
-            &format!("response hook error: {err}"),
-        );
-    }
+    let hook_resp = match hooked_response(&pipeline, &host, hook_resp, ts_ms).await {
+        Ok(response) => response,
+        Err(refusal) => return refusal,
+    };
     status_code = hook_resp.status_code;
     resp_headers = hook_resp.headers;
     resp_bytes = hook_resp.body;
@@ -2131,6 +2163,37 @@ async fn forward_http_exchange(
     client_resp.body(full(resp_bytes_obj)).unwrap_or_else(|_| {
         error_response(StatusCode::INTERNAL_SERVER_ERROR, "response build failed")
     })
+}
+
+/// The assessment User-Agent, when one is set for the upgrade's origin.
+fn apply_identity_to_upgrade(
+    req: &mut Request<Incoming>,
+    pipeline: &ProxyPipelineControls,
+    target_url: &str,
+) {
+    let mut identity = HeaderList::default();
+    if let Some(agent) =
+        apply_assessment_identity_ua(&mut identity, target_url, &pipeline.identity_rules)
+        && let Ok(value) = hyper::header::HeaderValue::from_str(&agent)
+    {
+        req.headers_mut().insert(hyper::header::USER_AGENT, value);
+    }
+}
+
+/// The response after the pipeline's hooks and cookie jar; the answer to give instead when a
+/// hook failed or a stop came.
+async fn hooked_response(
+    pipeline: &ProxyPipelineControls,
+    origin: &str,
+    response: HookHttpResponse,
+    now_ms: i64,
+) -> Result<HookHttpResponse, Response<ProxyBody>> {
+    let running = pipeline.process_response(origin, response, now_ms);
+    let refusal = |why: String| error_response(StatusCode::BAD_GATEWAY, &why);
+    policy::stop::run(policy::stop::WorkKind::Request, running)
+        .await
+        .map_err(|stop| refusal(stop.to_string()))?
+        .map_err(|err| refusal(format!("response hook error: {err}")))
 }
 
 async fn handle_websocket_upgrade(

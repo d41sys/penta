@@ -26,12 +26,15 @@ impl PocVerifier for ProofGateVerifier {
         Box::pin(async move {
             let mut parsed = parse_submission(submission.arguments).map_err(|e| e.to_string())?;
             let applied = parsed.apply_roles(submission.store, &submission.view.vault)?;
+            let saved = proxy::Upstream::load(submission.store)?;
             let ctx = GateContext {
                 policy: submission.policy,
                 store: submission.store,
                 blobs: submission.blobs,
                 repo_root: submission.repo_root,
-                proxy: submission.proxy_url.map(ProxyRoute::External),
+                proxy: submission
+                    .proxy_url
+                    .map(|url| ProxyRoute::External(url, &saved)),
                 vault: Some(&applied.vault),
                 logins: &RunLogins {
                     sessions: Arc::clone(submission.sessions),

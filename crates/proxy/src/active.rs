@@ -1029,13 +1029,13 @@ impl<'a> Scan<'a, '_> {
             self.refused = Some(reason);
             return Err(UntestedReason::NotSent);
         }
-        if let Some(host) = Url::parse(&req.url)
+        let host = Url::parse(&req.url)
             .ok()
             .and_then(|u| u.host_str().map(str::to_string))
-            && !self.control.paced(self.ctx.pacer, &host).await
-        {
+            .unwrap_or_default();
+        let Some(_slot) = self.control.paced(self.ctx.pacer, &host).await else {
             return Err(UntestedReason::Stopped);
-        }
+        };
         let acting = match self.account.filter(|_| !self.anonymous) {
             Some(account) => Some((account, self.login_of(account, &req.url)?)),
             None => None,

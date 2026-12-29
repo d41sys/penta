@@ -47,7 +47,7 @@ async fn a_forbidden_proxy_or_target_is_refused_before_a_dial()
         // A private target, which the proxy would otherwise be asked to reach.
         ("http://10.0.0.1/", proxy.as_str()),
     ] {
-        let sent = send_once(&policy, &get(url), SendVia::Proxy(proxy)).await;
+        let sent = send_once(&policy, &get(url), SendVia::Proxy(proxy, None)).await;
         assert!(
             matches!(sent, Err(VerifyError::PolicyDenied(_))),
             "{url} via {proxy}: {:?}",
@@ -60,7 +60,7 @@ async fn a_forbidden_proxy_or_target_is_refused_before_a_dial()
     let seen = send_once(
         &policy,
         &get("http://93.184.216.34/"),
-        SendVia::Proxy(&proxy),
+        SendVia::Proxy(&proxy, None),
     )
     .await?;
     assert_eq!(seen.body, b"ok");
@@ -78,10 +78,39 @@ async fn a_session_marker_is_never_handed_to_a_proxy() -> Result<(), Box<dyn std
         .headers
         .insert("Cookie".to_string(), "sid=[SESSION:alice]".to_string());
 
-    let sent = send_once(&policy, &request, SendVia::Proxy(&proxy)).await;
+    let sent = send_once(&policy, &request, SendVia::Proxy(&proxy, None)).await;
 
     assert!(
         matches!(&sent, Err(VerifyError::PolicyDenied(why)) if why.contains("SESSION")),
+        "{:?}",
+        sent.map(|o| o.status)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_proxy_that_is_not_pentas_is_not_asked_for_a_blocked_host()
+-> Result<(), Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let proxy = format!("http://{}", listener.local_addr()?);
+    let policy = ScopePolicy::new(vec!["93.184.216.34".to_string()], vec![], false);
+    let store = domain::WorkspaceStore::open_in_memory()?;
+    store.upsert_asset_intercept_rule(&domain::AssetInterceptRuleRecord {
+        id: "r".to_string(),
+        name: "r".to_string(),
+        enabled: true,
+        match_kind: "cidr".to_string(),
+        pattern: "93.184.216.0/24".to_string(),
+        action: "block".to_string(),
+        created_at_ms: 1,
+    })?;
+    let saved = proxy::Upstream::load(&store)?;
+
+    let request = get("http://93.184.216.34/");
+    let sent = send_once(&policy, &request, SendVia::Proxy(&proxy, Some(&saved))).await;
+
+    assert!(
+        matches!(sent, Err(VerifyError::PolicyDenied(_))),
         "{:?}",
         sent.map(|o| o.status)
     );

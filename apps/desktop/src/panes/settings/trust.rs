@@ -85,6 +85,12 @@ fn accept(app: &mut App, digest: &str) {
                     app.toast(Tone::Danger, e);
                 }
                 app.toast(Tone::Success, app.text("settings.trust.allowed"));
+                let traffic = host.traffic();
+                app.spawn(async move { traffic.reapply().await }, |app, _, res| {
+                    if let Err(e) = res {
+                        app.toast(Tone::Danger, e);
+                    }
+                });
             } else {
                 app.toast(Tone::Warning, app.text("settings.trust.changed"));
             }

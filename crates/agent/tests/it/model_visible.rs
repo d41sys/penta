@@ -837,7 +837,9 @@ async fn verify_poc_with_a_role_never_goes_around_the_configured_proxy() -> Test
     let (addr, wire) = server("a=b", "ok".into()).await?;
     let (proxy, proxied) = server("a=b", "ok".into()).await?;
     let env = Env::new(addr, "route")?;
-    let result = poc_with_a_role(&env, addr, proxy, |_, url| ProxyRoute::External(url)).await?;
+    let saved: &Upstream = Box::leak(Box::default());
+    let result =
+        poc_with_a_role(&env, addr, proxy, |_, url| ProxyRoute::External(url, saved)).await?;
     assert!(result.contains("proxy"), "{result}");
     assert!(wire.lock().map_err(|_| "poisoned")?.is_empty(), "{result}");
     assert!(

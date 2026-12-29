@@ -249,7 +249,10 @@ async fn an_account_is_not_used_through_an_external_proxy() -> TestResult {
     let proxy = format!("http://{proxy}");
 
     let told = env
-        .run_through(proof(&env, |_| {}), Some(ProxyRoute::External(&proxy)))
+        .run_through(
+            proof(&env, |_| {}),
+            Some(ProxyRoute::External(&proxy, &proxy::Upstream::direct())),
+        )
         .await?;
 
     let result = told.result(3)?;

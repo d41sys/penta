@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc2822;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 // The runtime's clock, so tests can pause and advance it.
 use tokio::time::Instant;
 
@@ -366,6 +367,8 @@ struct Bucket {
     consecutive_trips: u32,
     half_open_in_flight: bool,
     half_open_since: Option<Instant>,
+    /// Requests in flight, when the profile bounds them.
+    slots: Option<Arc<Semaphore>>,
 }
 
 impl Bucket {
@@ -382,6 +385,7 @@ impl Bucket {
             consecutive_trips: 0,
             half_open_in_flight: false,
             half_open_since: None,
+            slots: None,
         }
     }
 }
@@ -397,6 +401,14 @@ enum AcquireDecision {
     },
 }
 
+/// The room one request in flight takes on its host. Held until the answer is read; dropping it
+/// lets the next request of that host go.
+#[derive(Debug, Default)]
+#[must_use = "the host has room for the next request as soon as this is dropped"]
+pub struct PaceSlot {
+    _permit: Option<OwnedSemaphorePermit>,
+}
+
 /// Thread-safe per-host token-bucket rate limiter with Adaptive Target Noise Governor circuit breaking.
 #[derive(Debug, Clone)]
 pub struct EgressPacer {
@@ -404,6 +416,10 @@ pub struct EgressPacer {
     config: PaceConfig,
     governor: GovernorConfig,
     backoff_on_429: Duration,
+    /// Requests in flight allowed per host; 0 is no bound.
+    max_concurrency: usize,
+    /// The most a send is held back at random.
+    jitter_ms: u64,
     max_buckets: usize,
     buckets: Arc<Mutex<HashMap<String, Bucket>>>,
 }
@@ -416,6 +432,8 @@ impl EgressPacer {
             config: sanitize_pace_config(config),
             governor: GovernorConfig::for_profile(NoiseProfile::Balanced),
             backoff_on_429: Duration::from_millis(1500),
+            max_concurrency: 0,
+            jitter_ms: 0,
             max_buckets: MAX_HOST_BUCKETS,
             buckets: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -424,6 +442,7 @@ impl EgressPacer {
     #[must_use]
     pub fn from_profile(profile: NoiseProfile) -> Self {
         let spec = profile.spec();
+        let governed = profile != NoiseProfile::Off;
         Self {
             profile,
             config: sanitize_pace_config(PaceConfig {
@@ -432,6 +451,12 @@ impl EgressPacer {
             }),
             governor: GovernorConfig::for_profile(profile),
             backoff_on_429: Duration::from_millis(spec.backoff_on_429_ms),
+            max_concurrency: if governed {
+                spec.max_concurrency as usize
+            } else {
+                0
+            },
+            jitter_ms: spec.jitter_ms,
             max_buckets: MAX_HOST_BUCKETS,
             buckets: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -632,13 +657,53 @@ impl EgressPacer {
         matches!(self.evaluate_acquire(host), AcquireDecision::Granted)
     }
 
-    /// Asynchronously wait until one request token is available for `host`, failing closed with
-    /// [`PacerError::CircuitOpen`] if the host's adaptive circuit breaker is open (or a single
-    /// `HalfOpen` probe is already in flight).
-    pub async fn acquire_checked(&self, host: &str) -> Result<(), PacerError> {
+    /// Wait for `host` to have room for one more request in flight.
+    async fn room(&self, host: &str) -> PaceSlot {
+        if self.max_concurrency == 0 {
+            return PaceSlot::default();
+        }
+        let key = normalize_host_key(host);
+        let slots = {
+            let now = Instant::now();
+            let mut map = self
+                .buckets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !map.contains_key(&key) {
+                prune_buckets(&mut map, now, self.max_buckets);
+            }
+            let bucket = map
+                .entry(key)
+                .or_insert_with(|| Bucket::new(self.config.burst, now));
+            Arc::clone(
+                bucket
+                    .slots
+                    .get_or_insert_with(|| Arc::new(Semaphore::new(self.max_concurrency))),
+            )
+        };
+        // Never closed, so this only waits.
+        PaceSlot {
+            _permit: slots.acquire_owned().await.ok(),
+        }
+    }
+
+    async fn jitter(&self) {
+        if self.jitter_ms > 0 {
+            let ms = rand::random::<u64>() % (self.jitter_ms + 1);
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+        }
+    }
+
+    /// [`Self::acquire`], failing closed with [`PacerError::CircuitOpen`] if the host's adaptive
+    /// circuit breaker is open (or a single `HalfOpen` probe is already in flight).
+    pub async fn acquire_checked(&self, host: &str) -> Result<PaceSlot, PacerError> {
+        let slot = self.room(host).await;
         loop {
             match self.evaluate_acquire(host) {
-                AcquireDecision::Granted => return Ok(()),
+                AcquireDecision::Granted => {
+                    self.jitter().await;
+                    return Ok(slot);
+                }
                 AcquireDecision::Wait(wait) => tokio::time::sleep(wait).await,
                 AcquireDecision::CircuitOpen {
                     host,
@@ -657,11 +722,17 @@ impl EgressPacer {
         }
     }
 
-    /// Backward-compatible async token acquisition; waits through pacing and bounded circuit backoff.
-    pub async fn acquire(&self, host: &str) {
+    /// Wait for the profile's leave to send one request to `host`: room among those in flight,
+    /// a token of the rate (through any backoff), then the jitter. Hold the slot until the
+    /// answer is in.
+    pub async fn acquire(&self, host: &str) -> PaceSlot {
+        let slot = self.room(host).await;
         loop {
             match self.evaluate_acquire(host) {
-                AcquireDecision::Granted => return,
+                AcquireDecision::Granted => {
+                    self.jitter().await;
+                    return slot;
+                }
                 AcquireDecision::Wait(wait) => tokio::time::sleep(wait).await,
                 AcquireDecision::CircuitOpen { retry_after_ms, .. } => {
                     let wait = Duration::from_millis(retry_after_ms.clamp(1, MAX_BACKOFF_MS));
@@ -878,8 +949,18 @@ fn sanitize_pace_config(config: PaceConfig) -> PaceConfig {
     }
 }
 
+/// One bucket per host whichever port is asked: some senders name `host:port`, others `host`,
+/// and it is the same machine that answers.
 fn normalize_host_key(host: &str) -> String {
-    host.trim().trim_end_matches('.').to_ascii_lowercase()
+    let host = host.trim();
+    let bare = match host.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or(rest),
+        None => match host.split_once(':') {
+            Some((name, port)) if !port.contains(':') => name,
+            _ => host,
+        },
+    };
+    bare.trim_end_matches('.').to_ascii_lowercase()
 }
 
 fn prune_buckets(map: &mut HashMap<String, Bucket>, now: Instant, max_buckets: usize) {
@@ -1267,7 +1348,7 @@ mod tests {
         let mut rejected = 0usize;
         for h in handles {
             match h.await? {
-                Ok(()) => granted += 1,
+                Ok(_) => granted += 1,
                 Err(PacerError::CircuitOpen { .. }) => rejected += 1,
                 Err(other) => return Err(format!("unexpected error: {other}").into()),
             }
@@ -1296,7 +1377,7 @@ mod tests {
 
         // Wait past second backoff (~80ms) -> HalfOpen again, probe succeeds with 404 (valid 4xx != 429)
         tokio::time::sleep(Duration::from_millis(95)).await;
-        pacer.acquire_checked("recover.lab.local").await?;
+        let _ = pacer.acquire_checked("recover.lab.local").await?;
         pacer.record_outcome("recover.lab.local", 404, 15);
 
         let closed = pacer.host_health("recover.lab.local");
@@ -1323,7 +1404,7 @@ mod tests {
             pacer.record_outcome("off.lab.local", 503, 99_999);
             pacer.record_outcome("off.lab.local", 429, 99_999);
         }
-        pacer.acquire_checked("off.lab.local").await?;
+        let _ = pacer.acquire_checked("off.lab.local").await?;
         let health = pacer.host_health("off.lab.local");
         assert_eq!(health.circuit_state, CircuitState::Closed);
         assert_eq!(health.retry_after_ms, 0);
@@ -1355,7 +1436,7 @@ mod tests {
             CircuitState::Open
         );
 
-        pacer.acquire("compat.lab.local").await;
+        let _ = pacer.acquire("compat.lab.local").await;
         assert!(started.elapsed() >= Duration::from_millis(25));
         assert_eq!(
             pacer.host_health("compat.lab.local").circuit_state,

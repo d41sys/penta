@@ -547,9 +547,10 @@ async fn execute_custom_tool_on_host(
 
         let pacer = host.pacer.lock().await.clone();
         let paced_host = extract_host_from_url(&dry_run.rendered_target);
-        if let Some(host_part) = paced_host {
-            pacer.acquire(host_part).await;
-        }
+        let _slot = match paced_host {
+            Some(host_part) => Some(pacer.acquire(host_part).await),
+            None => None,
+        };
         let started = Instant::now();
         let req = ReplayRequest {
             method: template.method,

@@ -1,7 +1,7 @@
 //! Match and replace: the rules of the chosen kind (HTTP | WebSocket | Script) in a rail on the
 //! left, the selected rule's form on the right (one over the other when the pane is narrow).
 //! Search, Add rule and More are in the island's header. HTTP rules rewrite proxied messages,
-//! WebSocket rules rewrite frame payloads, and Script lists the saved Luau hooks read-only.
+//! WebSocket rules rewrite frame payloads, and Script runs Luau hooks.
 
 mod http;
 mod script;
@@ -59,7 +59,10 @@ fn add_rule(app: &mut App, act: &mut Act) {
             ws::add_rule(app);
             act.focus("websockets-rule-pattern");
         }
-        Mode::Script => {}
+        Mode::Script => {
+            script::add(app);
+            act.focus("intercept-hook-name");
+        }
     }
 }
 
@@ -74,11 +77,10 @@ fn set_mode(app: &mut App, i: usize) {
 /// The header's tools: search and count while there are rules, More, and Add rule.
 pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     let s = &app.match_replace;
-    let script = s.mode == Mode::Script;
     let (count, any) = match s.mode {
         Mode::Http => (s.http.rules.len(), !http::nothing(app)),
         Mode::WebSocket => (s.ws.rules.len(), !ws::nothing(app)),
-        Mode::Script => (0, script::has_hooks(app)),
+        Mode::Script => (script::count(app), !script::nothing(app)),
     };
     let http_mode = s.mode == Mode::Http;
     let mut tools = ui::header_tools("match-replace-toolbar")
@@ -117,7 +119,7 @@ pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
         }
     }
     // While the page is empty its empty state holds the primary.
-    if !script && any {
+    if any {
         tools = tools.primary(
             "match-replace-add",
             cx.text("match_replace.add_rule"),
@@ -202,7 +204,7 @@ fn nothing(app: &App, cx: &Cx) -> El<App> {
             "intercept-hooks-empty",
             cx.text("match_replace.empty.script"),
             Some(cx.text("match_replace.empty.script_body")),
-            None,
+            Some(add()),
         ),
     }
 }
@@ -224,7 +226,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
             http::problems(app, cx),
         ),
         Mode::WebSocket => ("match-replace-ws", ws::nothing(app), ws::problems(app, cx)),
-        Mode::Script => ("match-replace-script", !script::has_hooks(app), None),
+        Mode::Script => ("match-replace-script", script::nothing(app), None),
     };
     let problems = problems.map(|p| col().w_full().pad_xy(space::LG, space::XS).child(p));
     let body = if empty {
@@ -238,7 +240,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         let (list_key, rows) = match s.mode {
             Mode::Http => ("intercept-rewrite-rows", http::rows(app, cx, q)),
             Mode::WebSocket => ("websockets-rules-rows", ws::rows(app, cx, q)),
-            Mode::Script => ("intercept-hooks-list", script::rows(app, q)),
+            Mode::Script => ("intercept-hooks-list", script::rows(app, cx, q)),
         };
         let list = if rows.is_empty() && !q.is_empty() {
             ui::empty_scene(
@@ -266,7 +268,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
             .child(match s.mode {
                 Mode::Http => http::editor(app, cx, form_w),
                 Mode::WebSocket => ws::editor(app, cx, form_w),
-                Mode::Script => script::editor(app, cx),
+                Mode::Script => script::editor(app, cx, form_w),
             });
         split.build(cx, rail, detail, |s| &mut s.match_replace.split)
     };

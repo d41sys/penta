@@ -32,6 +32,9 @@ pub fn seed_panes(folder: &Path) {
     store
         .set_kv("repeater_tabs_v2", &tabs.to_string(), T0)
         .unwrap();
+    // A script moves the clock itself, but the pacer's random delay passes in real time: with it,
+    // whether a page's scan has ended by the next step is luck.
+    store.set_kv("noise_profile", "off", T0).unwrap();
 }
 
 /// One last exchange (the highest id, so the other rows keep their place) whose request body

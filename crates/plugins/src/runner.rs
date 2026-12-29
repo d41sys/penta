@@ -177,11 +177,21 @@ async fn run_tier0_http_probe_now(
         PinnedResolver::from_system().map_err(|e| RunnerError::PolicyDenied(e.to_string()))?;
     let builder = if let Some(proxy) = proxy_url {
         // The target is resolved and checked even though the proxy carries the request.
+        let allowed = |ip| {
+            upstream
+                .check_host(host, ip)
+                .map_err(RunnerError::PolicyDenied)
+        };
+        allowed(None)?;
         match resolver
             .resolve_and_pin(policy, host, port, ActionRisk::Passive)
             .await
         {
-            Ok(_) => {}
+            Ok(addrs) => {
+                for addr in addrs {
+                    allowed(Some(addr.ip()))?;
+                }
+            }
             // The proxy decides again, and may hand the name to an upstream proxy that knows it.
             Err(DnsPinError::ResolveFailed { .. } | DnsPinError::NoAddresses { .. })
                 if proxy::proxy_may_resolve(host) => {}

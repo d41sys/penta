@@ -158,13 +158,9 @@ impl Host {
         let scope = Arc::clone(&self.scope);
         let vault = self.vault.for_operator();
         let sessions = Arc::clone(&self.sessions);
-        // Worded here, on the UI thread.
-        let hooks_refusal = crate::i18n::text("repeater.group.hooks_refused");
+        let traffic = self.traffic();
         crate::host::stoppable(policy::stop::WorkKind::Replay, async move {
-            let hooks = store.list_luau_hooks().map_err(|e| e.to_string())?;
-            if hooks.iter().any(|h| h.enabled && h.phase == "request") {
-                return Err(hooks_refusal);
-            }
+            let controls = traffic.controls().await?;
             let policy = scope.lock().await.for_operator();
             let requests: Vec<GroupRequest> = requests
                 .into_iter()
@@ -182,6 +178,7 @@ impl Host {
                     blobs: Some(&blobs),
                     bus: Some(&bus),
                     vault_broker: Some(&vault),
+                    pipeline: Some(&controls),
                     sessions: Some(&sessions),
                     login: proxy::LoginUse::Rules,
                     keep_typed: true,
@@ -202,7 +199,9 @@ impl Host {
         let blobs = self.blobs.clone();
         let bus = self.bus.clone();
         let scope = Arc::clone(&self.scope);
+        let traffic = self.traffic();
         crate::host::stoppable(policy::stop::WorkKind::Replay, async move {
+            let controls = traffic.controls().await?;
             let policy = scope.lock().await.for_operator();
             let requests: Vec<ReplayRequest> = requests
                 .into_iter()
@@ -215,9 +214,12 @@ impl Host {
                 &requests,
                 &policy,
                 &store,
-                Some(&blobs),
-                Some(&bus),
-                None,
+                &ReplayOptions {
+                    blobs: Some(&blobs),
+                    bus: Some(&bus),
+                    pipeline: Some(&controls),
+                    ..ReplayOptions::default()
+                },
                 Duration::from_millis(15_000),
             )
             .await

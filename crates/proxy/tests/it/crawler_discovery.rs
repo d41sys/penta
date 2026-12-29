@@ -362,7 +362,7 @@ async fn crawls_multi_page_app_with_robots_sitemap_js_fragments_and_blocks_metad
     assert!(
         pace_stats
             .iter()
-            .any(|s| s.host == addr.to_string() && s.requests_total >= 5)
+            .any(|s| s.host == addr.ip().to_string() && s.requests_total >= 5)
     );
 
     Ok(())

@@ -38,6 +38,20 @@ tick 300
 scroll-to-end settings-scroll
 tick 100
 settle
+== proxy-blocked
+scroll settings-scroll 6000
+tick 100
+settle
+focus settings-host-rule-name:input
+type Staging
+focus settings-host-rule-pattern:input
+type staging.example.com
+press settings-host-rule-add
+tick 200
+settle
+scroll settings-scroll 6000
+tick 100
+settle
 == scope
 press settings-nav-scope
 tick 100

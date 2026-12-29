@@ -21,6 +21,7 @@ use crate::audit_config::TokenExtractor;
 use crate::authz::roles::{self, ANONYMOUS, fits};
 use crate::authz::says_token_invalid;
 use crate::credential_names::{is_credential_name, normalized_name};
+use crate::egress::ProxyPipelineControls;
 use crate::group_send::holds_handle;
 use crate::intercept::STATIC_FILE_EXTENSIONS;
 use crate::replay::{
@@ -1078,12 +1079,13 @@ async fn act(
     for (name, value) in &account.headers {
         prepared.headers.set(name.as_str(), value.as_str());
     }
+    // A session jar, hooks and a connection some other login was made on could put another
+    // login beside this one.
+    let controls = options.pipeline.map(ProxyPipelineControls::for_account);
     let options = ReplayOptions {
         // A handle left in the request names a credential that is not the account's.
         vault_broker: None,
-        // A pipeline's session jar and hooks, and a connection some other login was made on,
-        // could put another login beside this one.
-        pipeline: None,
+        pipeline: controls.as_ref(),
         connection: None,
         ..options
     };

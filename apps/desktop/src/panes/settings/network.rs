@@ -519,6 +519,10 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             cx.text("settings.network.assessment_identity"),
             vec![workspace_page::identity_row(app, cx)],
         ),
+        Group::new(
+            cx.text("settings.host_rules.title"),
+            vec![super::host_rules::rules_row(app, cx)],
+        ),
     ];
     if let Some(page) = &s.proxy {
         groups.insert(

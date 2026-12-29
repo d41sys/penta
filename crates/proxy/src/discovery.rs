@@ -288,9 +288,9 @@ async fn fetch(
     else {
         return Ok(None);
     };
-    if !control.paced(ctx.pacer, &host).await {
+    let Some(_slot) = control.paced(ctx.pacer, &host).await else {
         return Ok(None);
-    }
+    };
     let req = ReplayRequest {
         method: "GET".into(),
         url: url.to_string(),
