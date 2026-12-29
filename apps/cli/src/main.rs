@@ -21,6 +21,7 @@ use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -39,14 +40,13 @@ use domain::protocols::{CaptureFormat, MAX_CAPTURE_BYTES, dissect_capture};
 use domain::{
     AssetGraph, BlobStore, ConfinedRepo, EventBus, ExportRedactionGate, ExportRedactor,
     FindingRecord, FindingRetestInput, HeaderList, ImportLimits, LinkedReport, ReportFormat,
-    Screenshots, TrafficRecord, VerdictBy, WorkspaceLayout, WorkspaceManifest, WorkspaceStore,
-    enrich_findings_with_retests, export_executive_report_html_linked, export_findings_csv,
-    export_findings_json, export_findings_markdown_linked, export_findings_sarif,
-    export_traffic_har, export_traffic_har_redacted, export_workspace_archive,
-    export_workspace_attestation, export_workspace_pdf, import_burp_items, import_traffic_har,
-    is_xml_file, load_manifest, open_import_file, redact_enriched_findings,
-    restore_workspace_archive, save_traffic_har, sha256_hex, verify_workspace_archive,
-    write_traffic_har,
+    Screenshots, TrafficRecord, VerdictBy, VerdictSource, WorkspaceLayout, WorkspaceManifest,
+    WorkspaceStore, export_executive_report_html_linked, export_findings_csv, export_findings_json,
+    export_findings_markdown_linked, export_findings_sarif, export_traffic_har,
+    export_traffic_har_redacted, export_workspace_archive, export_workspace_attestation,
+    export_workspace_pdf, import_burp_items, import_traffic_har, is_xml_file, load_manifest,
+    open_import_file, redact_enriched_findings, restore_workspace_archive, save_traffic_har,
+    sha256_hex, verify_workspace_archive, write_traffic_har,
 };
 use lab::{STARTER_LABS, start_practice_lab};
 use plugins::{
@@ -66,7 +66,7 @@ use protect::{
     verify_audit_entries,
 };
 use proxy::{
-    ForeignHost, ProxyConfig, RaceConfig, ReplayOptions, ReplayRequest, Upstream,
+    ForeignHost, LoginBudget, ProxyConfig, RaceConfig, ReplayOptions, ReplayRequest, Upstream,
     replay_with_options, run_race_burst_with_config, start_proxy,
 };
 use serde_json::Value;
@@ -2718,7 +2718,11 @@ fn execute_ingest_capture_cmd(opts: &IngestCaptureOptions<'_>) -> Result<(), Str
                     created_at_ms,
                 };
                 let (persisted_id, was_dedup) = store
-                    .upsert_finding_dedup_with_fingerprint(&finding, &fingerprint)
+                    .upsert_finding_dedup_with_fingerprint(
+                        &finding,
+                        &fingerprint,
+                        VerdictSource::Import,
+                    )
                     .map_err(|e| e.to_string())?;
                 if was_dedup {
                     deduplicated_findings += 1;
@@ -2969,19 +2973,7 @@ fn render_workspace_export(
         | ExportFormat::Html
         | ExportFormat::Json
         | ExportFormat::Csv => {
-            let findings = store.list_findings().map_err(|e| e.to_string())?;
-            let triages = store.list_finding_triages().map_err(|e| e.to_string())?;
-            let evidence = store
-                .list_finding_evidence(None)
-                .map_err(|e| e.to_string())?;
-            let retests = store
-                .list_finding_retests(None)
-                .map_err(|e| e.to_string())?;
-            let cvss4 = store
-                .list_finding_cvss4_vectors()
-                .map_err(|e| e.to_string())?;
-            let mut enriched =
-                enrich_findings_with_retests(&findings, &triages, &evidence, &retests, &cvss4);
+            let mut enriched = store.enriched_findings().map_err(|e| e.to_string())?;
             if matches!(format, ExportFormat::Md | ExportFormat::Html) {
                 Screenshots {
                     blobs: &blobs()?,
@@ -3752,6 +3744,10 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 if let Some(step) = outcome.verdict.next_step() {
                     println!("{step}");
                 }
+                // A person's retest applies to everything but a duplicate.
+                if outcome.previous_status == "duplicate" && outcome.verdict.next_step().is_none() {
+                    println!("Nothing was applied: the finding is a duplicate and stays one.");
+                }
             }
             Ok(())
         }
@@ -3803,8 +3799,11 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 blobs: Some(&blobs),
                 bus: Some(&bus),
                 foreign_host: ForeignHost::Typed,
+                login: proxy::LoginUse::Rules,
                 ..ReplayOptions::default()
             };
+            // Passwords a login saved before they were kept apart from its steps.
+            proxy::seal_stored_logins(&store)?;
             let resp = replay_with_options(&req, &policy, &store, options)
                 .await
                 .map_err(|e| e.to_string())?;
@@ -3878,6 +3877,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 ..AutonomousRunOptions::default()
             };
             let ctx = AutonomousContext {
+                logins: &agent::RunLogins::default(),
                 policy: &policy,
                 store: &store,
                 blobs: Some(&blobs),
@@ -4828,6 +4828,7 @@ fn trust_command(workspace: &Path, accept: &[String], all: bool) -> Result<(), S
         }
         println!("Allowed {token}");
     }
+    proxy::seal_stored_logins(&store)?;
     Ok(())
 }
 
@@ -4884,6 +4885,9 @@ async fn serve_mcp_stdio(
         grants,
         docker: None,
         view: plugins::workspace_view(&layout.root),
+        sessions: Arc::default(),
+        // A server has no run to end, so its sign-ins are counted by the hour.
+        budget: Arc::new(LoginBudget::hourly()),
     };
     let stdin = io::BufReader::new(io::stdin());
     let stdout = io::stdout();
@@ -5206,8 +5210,8 @@ mod tests {
             poc_script: None,
             created_at_ms: 1,
         };
-        store.upsert_finding(&finding("F-cand", "critical"))?;
-        store.upsert_finding(&finding("F-proven", "low"))?;
+        store.upsert_finding(&finding("F-cand", "critical"), domain::VerdictSource::Scan)?;
+        store.upsert_finding(&finding("F-proven", "low"), domain::VerdictSource::Scan)?;
         store.set_findings_lane(&["F-proven".to_string()], domain::FindingLane::Exploited)?;
         drop(store);
         let ws = dir.to_string_lossy().into_owned();
@@ -5257,30 +5261,36 @@ mod tests {
         let iban = format!("DE89{}", "370400440532013000");
 
         // Seed two duplicate findings (different vuln_class aliases + URL normalization) with secrets/PII
-        store.upsert_finding(&FindingRecord {
-            id: "F-DUP-1".to_string(),
-            title: "SQLi in Orders".to_string(),
-            severity: "medium".to_string(),
-            vuln_class: "sqli".to_string(),
-            status: "candidate".to_string(),
-            asset_id: Some("http://shop.lab.local:80/api/orders/10?b=2&a=1".to_string()),
-            traffic_id: None,
-            summary: format!("Leaked {vault_secret} and {aws_key}"),
-            poc_script: None,
-            created_at_ms: 1000,
-        })?;
-        store.upsert_finding(&FindingRecord {
-            id: "F-DUP-2".to_string(),
-            title: "SQLi in Orders (Verified)".to_string(),
-            severity: "critical".to_string(),
-            vuln_class: "CWE-89".to_string(),
-            status: "verified".to_string(),
-            asset_id: Some("https://shop.lab.local:443/api//orders/999/?a=9&b=0".to_string()),
-            traffic_id: None,
-            summary: format!("Confirmed with PAN {pan}, SSN {ssn}, IBAN {iban}"),
-            poc_script: None,
-            created_at_ms: 1001,
-        })?;
+        store.upsert_finding(
+            &FindingRecord {
+                id: "F-DUP-1".to_string(),
+                title: "SQLi in Orders".to_string(),
+                severity: "medium".to_string(),
+                vuln_class: "sqli".to_string(),
+                status: "candidate".to_string(),
+                asset_id: Some("http://shop.lab.local:80/api/orders/10?b=2&a=1".to_string()),
+                traffic_id: None,
+                summary: format!("Leaked {vault_secret} and {aws_key}"),
+                poc_script: None,
+                created_at_ms: 1000,
+            },
+            domain::VerdictSource::Scan,
+        )?;
+        store.upsert_finding(
+            &FindingRecord {
+                id: "F-DUP-2".to_string(),
+                title: "SQLi in Orders (Verified)".to_string(),
+                severity: "critical".to_string(),
+                vuln_class: "CWE-89".to_string(),
+                status: "verified".to_string(),
+                asset_id: Some("https://shop.lab.local:443/api//orders/999/?a=9&b=0".to_string()),
+                traffic_id: None,
+                summary: format!("Confirmed with PAN {pan}, SSN {ssn}, IBAN {iban}"),
+                poc_script: None,
+                created_at_ms: 1001,
+            },
+            domain::VerdictSource::Scan,
+        )?;
 
         let dir_str = dir.to_string_lossy().into_owned();
         // 1. CLI `penta retest` transitions status verified -> fixed -> verified and rejects invalid verdicts
@@ -5406,10 +5416,17 @@ mod tests {
             }
             if matches!(fmt, ExportFormat::Json) {
                 let val: Value = serde_json::from_str(out)?;
-                assert_eq!(val["count"], 1, "JSON export must deduplicate");
+                assert_eq!(
+                    val["count"], 2,
+                    "a person judged both: neither is merged away"
+                );
             }
             if matches!(fmt, ExportFormat::Csv) {
-                assert_eq!(out.lines().count(), 2, "CSV export must deduplicate");
+                assert_eq!(
+                    out.lines().count(),
+                    3,
+                    "a person judged both: neither is merged away"
+                );
             }
         }
 
@@ -5532,6 +5549,8 @@ mod tests {
             grants: Default::default(),
             docker: None,
             view: plugins::workspace_view(Path::new("")),
+            sessions: Default::default(),
+            budget: Default::default(),
         };
         let input = concat!(
             r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#,
@@ -5584,6 +5603,8 @@ mod tests {
             grants: Default::default(),
             docker: None,
             view: plugins::workspace_view(Path::new("")),
+            sessions: Default::default(),
+            budget: Default::default(),
         };
         serve_mcp_stream(reader, &mut output, &ctx, None)
             .await
@@ -5695,18 +5716,21 @@ mod tests {
         let layout = init_workspace(&dir, "lab", &[]).unwrap();
         let store = WorkspaceStore::open(&layout.db_file).unwrap();
         store
-            .upsert_finding(&FindingRecord {
-                id: "F-1".to_string(),
-                title: "Login takes an empty password=".to_string(),
-                severity: "high".to_string(),
-                vuln_class: "CWE-287".to_string(),
-                status: "verified".to_string(),
-                asset_id: None,
-                traffic_id: None,
-                summary: "Sent refresh_token=opaquecredentialvalue".to_string(),
-                poc_script: Some("POST /login with user=admin&password=".to_string()),
-                created_at_ms: 1,
-            })
+            .upsert_finding(
+                &FindingRecord {
+                    id: "F-1".to_string(),
+                    title: "Login takes an empty password=".to_string(),
+                    severity: "high".to_string(),
+                    vuln_class: "CWE-287".to_string(),
+                    status: "verified".to_string(),
+                    asset_id: None,
+                    traffic_id: None,
+                    summary: "Sent refresh_token=opaquecredentialvalue".to_string(),
+                    poc_script: Some("POST /login with user=admin&password=".to_string()),
+                    created_at_ms: 1,
+                },
+                domain::VerdictSource::Scan,
+            )
             .unwrap();
         let export = |format| {
             render_workspace_export(&layout, "lab", &[], &store, format, false, Vec::new())
@@ -5753,18 +5777,21 @@ mod tests {
         for (i, shape) in shapes.iter().enumerate() {
             let id = format!("F-{i}");
             store
-                .upsert_finding(&FindingRecord {
-                    id: id.clone(),
-                    title: format!("Leak {i}"),
-                    severity: "high".into(),
-                    vuln_class: "CWE-532".into(),
-                    status: "verified".into(),
-                    asset_id: Some(format!("origin:h{i}.lab.local")),
-                    traffic_id: None,
-                    summary: quote(shape),
-                    poc_script: Some(quote(shape)),
-                    created_at_ms: 1,
-                })
+                .upsert_finding(
+                    &FindingRecord {
+                        id: id.clone(),
+                        title: format!("Leak {i}"),
+                        severity: "high".into(),
+                        vuln_class: "CWE-532".into(),
+                        status: "verified".into(),
+                        asset_id: Some(format!("origin:h{i}.lab.local")),
+                        traffic_id: None,
+                        summary: quote(shape),
+                        poc_script: Some(quote(shape)),
+                        created_at_ms: 1,
+                    },
+                    domain::VerdictSource::Scan,
+                )
                 .unwrap();
             store
                 .record_finding_retest(&id, 2, "still_vulnerable", Some(200), &quote(shape), None)
@@ -5894,18 +5921,21 @@ mod tests {
         let layout = WorkspaceLayout::from_root(&dir);
         std::fs::create_dir_all(dir.join("out"))?;
         let store = WorkspaceStore::open_in_memory()?;
-        store.upsert_finding(&FindingRecord {
-            id: "F-1".into(),
-            title: "IDOR".into(),
-            severity: "high".into(),
-            vuln_class: "CWE-639".into(),
-            status: "verified".into(),
-            asset_id: None,
-            traffic_id: None,
-            summary: String::new(),
-            poc_script: None,
-            created_at_ms: 1,
-        })?;
+        store.upsert_finding(
+            &FindingRecord {
+                id: "F-1".into(),
+                title: "IDOR".into(),
+                severity: "high".into(),
+                vuln_class: "CWE-639".into(),
+                status: "verified".into(),
+                asset_id: None,
+                traffic_id: None,
+                summary: String::new(),
+                poc_script: None,
+                created_at_ms: 1,
+            },
+            domain::VerdictSource::Scan,
+        )?;
         let shot = store.add_finding_attachment(
             domain::NewAttachment {
                 finding_id: "F-1",

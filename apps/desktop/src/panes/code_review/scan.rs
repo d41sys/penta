@@ -11,7 +11,7 @@ use std::sync::atomic::AtomicBool;
 use domain::review::{
     self as engine, DismissReason, MAX_SARIF_BYTES, ReviewFinding, Triage, TriageState,
 };
-use domain::{FileChangeKind, FindingRecord};
+use domain::{FileChangeKind, FindingRecord, VerdictSource};
 use policy::WorkspaceRoot;
 
 use super::state::{Item, Job, Load, Modal, Source, Summary};
@@ -560,7 +560,9 @@ pub(super) fn create_penta_finding(app: &mut App, fingerprint: &str) {
                     .map_err(|e| e.to_string())?
                     .is_none()
                 {
-                    store.upsert_finding(&record).map_err(|e| e.to_string())?;
+                    store
+                        .upsert_finding(&record, VerdictSource::Scan)
+                        .map_err(|e| e.to_string())?;
                 }
                 Ok::<_, String>(record.id)
             })

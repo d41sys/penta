@@ -13,9 +13,12 @@
 //! still holds what was removed (in any common encoding), a credential field in its body, or a
 //! token of a known format is not sent at all and is left uncertain. A credential under a name
 //! the rule does not know is sent on, so a bypass lists the unknown names it was sent with.
-//! There is no way to sign an identity in again, so one
-//! whose credential is missing or no longer valid is reported as **expired**, never replayed
-//! with another's ([`AuthzSessions`]).
+//! An identity whose credential is stored and is missing or no longer valid is reported as
+//! **expired**, never replayed with another's ([`AuthzSessions`]).
+//!
+//! An identity that a login names signs in by itself and is sent by
+//! [`crate::login::send_as`]: what it says of its session after a refusal decides between
+//! enforced, expired and uncertain.
 
 use domain::{is_csrf_name, is_ordinary_value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,12 +39,13 @@ pub use judge::{
     MIN_VALUE_LEN, Reading, Value as OwnerValue, counted, holds_token, owner_values, sent_text,
     shown,
 };
-pub use run::check_authorization;
+pub use run::{check_authorization, turns_away};
 pub use sessions::AuthzSessions;
 
 use crate::credential_names::{
     is_credential_name, is_password_field, is_secret_field, normalized_name,
 };
+use crate::login::{Caller, SignInMode};
 use crate::replay::ReplayRequest;
 use crate::traffic_schema::{is_sensitive_header_name, is_standard_transport_header};
 
@@ -186,6 +190,15 @@ impl AuthzResult {
     }
 }
 
+/// How a check acts as the identities that have a login.
+#[derive(Debug, Clone)]
+pub struct AccountUse {
+    pub caller: Caller,
+    /// A check nobody asked for is [`SignInMode::HeldOnly`], so that it never fights the
+    /// person's own browser over a session.
+    pub sign_in: SignInMode,
+}
+
 /// A captured exchange to test.
 #[derive(Debug, Clone)]
 pub struct AuthzOriginal<'a> {
@@ -196,7 +209,7 @@ pub struct AuthzOriginal<'a> {
 }
 
 /// Whether a response says the credential it was sent is no good (RFC 6750 `invalid_token`).
-fn says_token_invalid(status: u16, headers: &HeaderList) -> bool {
+pub(crate) fn says_token_invalid(status: u16, headers: &HeaderList) -> bool {
     status == 401
         && headers
             .get_all("www-authenticate")

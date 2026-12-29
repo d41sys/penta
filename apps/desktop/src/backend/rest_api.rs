@@ -731,18 +731,21 @@ mod tests {
                 .expect("record traffic");
         }
         store
-            .upsert_finding(&FindingRecord {
-                id: "F-1".into(),
-                title: "Reflected input".into(),
-                severity: "medium".into(),
-                vuln_class: "xss-reflected".into(),
-                status: "candidate".into(),
-                asset_id: None,
-                traffic_id: Some(1),
-                summary: "Evidence: q".into(),
-                poc_script: None,
-                created_at_ms: 1,
-            })
+            .upsert_finding(
+                &FindingRecord {
+                    id: "F-1".into(),
+                    title: "Reflected input".into(),
+                    severity: "medium".into(),
+                    vuln_class: "xss-reflected".into(),
+                    status: "candidate".into(),
+                    asset_id: None,
+                    traffic_id: Some(1),
+                    summary: "Evidence: q".into(),
+                    poc_script: None,
+                    created_at_ms: 1,
+                },
+                domain::VerdictSource::Scan,
+            )
             .expect("finding");
         let backend = Arc::new(TestBackend {
             store,

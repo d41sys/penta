@@ -581,6 +581,7 @@ pub const fn untested_key(reason: UntestedReason) -> &'static str {
         UntestedReason::OverRequestLimit => "scans.untested.over_limit",
         UntestedReason::Repeated => "scans.untested.repeated",
         UntestedReason::RarelyUseful => "scans.untested.rarely",
+        UntestedReason::SignInFailed => "scans.untested.sign_in",
     }
 }
 

@@ -138,8 +138,8 @@ fn finding(id: &str) -> FindingRecord {
 #[test]
 fn stored_vector_drives_score_and_unscored_findings_have_none() -> TestResult {
     let store = WorkspaceStore::open_in_memory()?;
-    store.upsert_finding(&finding("F-1"))?;
-    store.upsert_finding(&finding("F-2"))?;
+    store.upsert_finding(&finding("F-1"), domain::VerdictSource::Scan)?;
+    store.upsert_finding(&finding("F-2"), domain::VerdictSource::Scan)?;
     store.set_finding_cvss4_vector("F-1", VECTOR, 10)?;
     assert!(
         store
@@ -222,7 +222,7 @@ fn kev_replace_is_wholesale_epss_merges_and_staleness_is_flagged() -> TestResult
 #[test]
 fn deleting_a_finding_removes_its_stored_vector() -> TestResult {
     let store = WorkspaceStore::open_in_memory()?;
-    store.upsert_finding(&finding("F-1"))?;
+    store.upsert_finding(&finding("F-1"), domain::VerdictSource::Scan)?;
     store.set_finding_cvss4_vector("F-1", VECTOR, 10)?;
     store.delete_findings(&["F-1".to_string()])?;
     assert!(store.list_finding_cvss4_vectors()?.is_empty());

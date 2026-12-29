@@ -574,6 +574,7 @@ mod tests {
                 NoiseProfile::default(),
             ))),
             proxy: Arc::new(Mutex::new(None)),
+            sessions: Arc::new(proxy::SessionRegistry::new()),
             active_oast: Arc::new(Mutex::new(None)),
             active_oast_dns: Arc::new(Mutex::new(None)),
         };

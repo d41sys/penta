@@ -1,3 +1,128 @@
+# The login's part of the editor, over the echo server: a rule added here and removed again, so
+# that the pages below start from an empty pane.
+== login-new
+press sessions-empty-add
+tick 100
+press sessions-add-action-login-macro
+tick 100
+press sessions-act-0-remove
+tick 100
+settle
+== login-step
+press sessions-act-0-step-0
+tick 100
+settle
+focus sessions-act-0-step-0-url:input
+type http://127.0.0.1:{echo}/json
+focus sessions-act-0-step-0-body:area
+type {"username":"admin","password":"s3cret"}
+press sessions-act-0-step-0-ext
+tick 100
+press sessions-act-0-step-0-ext:list:1
+tick 100
+settle
+focus sessions-act-0-step-0-ptr:input
+key a cmd
+type /asked/method
+== login-check
+key Escape
+tick 100
+focus sessions-act-0-page-url:input
+type http://127.0.0.1:{echo}/account
+focus sessions-act-0-page-holds:input
+type you asked
+tick 100
+settle
+== test-passed
+press sessions-test
+tick 500
+settle
+tick 500
+settle
+== test-not-proven
+focus sessions-act-0-page-url:input
+key a cmd
+key Backspace
+focus sessions-act-0-page-holds:input
+key a cmd
+key Backspace
+tick 100
+press sessions-test
+tick 500
+settle
+tick 500
+settle
+== step-sealed
+focus sessions-act-0-page-url:input
+type http://127.0.0.1:{echo}/account
+focus sessions-act-0-page-holds:input
+type you asked
+key Escape
+tick 100
+press sessions-act-0-step-0
+tick 100
+settle
+== secret-replace
+press sessions-secret-0-replace
+tick 100
+settle
+== test-failed
+press sessions-secret-0-cancel
+tick 100
+focus sessions-act-0-step-0-accept:input
+type 201
+key Escape
+tick 100
+press sessions-test
+tick 500
+settle
+tick 500
+settle
+== test-stopped
+press sessions-test
+tick 500
+settle
+press sessions-test
+tick 500
+settle
+tick 500
+settle
+== needs-password
+press sessions-act-0-step-0
+tick 100
+focus sessions-act-0-step-0-url:input
+type ?again=1
+key Escape
+tick 100
+press sessions-save
+tick 500
+settle
+== needs-password-step
+press sessions-act-0-step-0
+tick 100
+settle
+== login-advanced
+key Escape
+tick 100
+press sessions-advanced
+tick 500
+settle
+scroll-to-end sessions-editor-scroll
+tick 100
+settle
+== login-account-open
+scroll sessions-editor-scroll -4000
+tick 100
+press sessions-act-0-account
+tick 100
+settle
+== login-removed
+key Escape
+tick 100
+press sessions-edit-del
+press sessions-save
+tick 500
+settle
 == one-rule
 press sessions-empty-add
 tick 100

@@ -18,6 +18,7 @@ use crate::active::{AuditRequest, Probe, Scan, canary};
 use crate::api_audit::ApiAuditSeverity;
 use crate::api_scan::{EndpointFinding, persist_endpoint_finding};
 use crate::intruder::{AttackContext, AttackControl};
+use crate::login::Slot;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -461,6 +462,26 @@ fn replace_token(req: &AuditRequest, from: &str, to: &str) -> AuditRequest {
     }
 }
 
+/// The headers and cookies that carry `token`: what a session must not fill while forgeries
+/// of it are under test.
+fn token_slots(req: &AuditRequest, token: &str) -> Vec<Slot> {
+    let mut slots = Vec::new();
+    for (name, value) in req.headers.iter().filter(|(_, v)| v.contains(token)) {
+        if !name.eq_ignore_ascii_case("cookie") {
+            slots.push(Slot::Header(name.to_string()));
+            continue;
+        }
+        slots.extend(
+            value
+                .split(';')
+                .filter(|pair| pair.contains(token))
+                .filter_map(|pair| pair.split_once('='))
+                .map(|(cookie, _)| Slot::Cookie(cookie.trim().to_string())),
+        );
+    }
+    slots
+}
+
 /// Tampered copy of `token`: first signature character changed. The last one may hold only
 /// padding bits, which lenient decoders ignore, so changing it can leave the signature valid.
 fn tampered(token: &str) -> String {
@@ -500,10 +521,14 @@ pub async fn run_jwt_attack(
         return report;
     }
     let mut scan = Scan::new(ctx, control, variants.len() + 2);
+    let tested = token_slots(request, token);
     let (Some(base), Some(ctrl)) = (
-        scan.send(request).await,
-        scan.send(&replace_token(request, token, &tampered(token)))
-            .await,
+        scan.send_testing(request, tested.clone()).await,
+        scan.send_testing(
+            &replace_token(request, token, &tampered(token)),
+            tested.clone(),
+        )
+        .await,
     ) else {
         report.error = Some(scan.no_baseline());
         return report;
@@ -516,8 +541,15 @@ pub async fn run_jwt_attack(
             break;
         }
         let probe = scan
-            .send(&replace_token(request, token, &variant.token))
+            .send_testing(
+                &replace_token(request, token, &variant.token),
+                tested.clone(),
+            )
             .await;
+        if let Some(why) = &scan.signed_out {
+            report.error = Some(why.clone());
+            break;
+        }
         if scan.halted.is_some() {
             break;
         }
@@ -563,7 +595,7 @@ pub async fn run_jwt_attack(
             accepted,
         });
     }
-    report.error = scan.failure();
+    report.error = scan.dead_failure();
     report
 }
 

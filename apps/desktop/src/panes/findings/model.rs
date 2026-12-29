@@ -16,10 +16,11 @@ use agent::{
 use domain::{
     AttackCheck, BlobStore, ControlCheck, CoverageEntryRecord, ExportRedactor, FindingAttachment,
     FindingEvidenceRecord, FindingLane, FindingRecord, FindingRetestRecord, FindingTriageRecord,
-    HeaderList, LinkedReport, PassiveAlertRecord, PdfReport, RetestVerdict, Screenshots, SlaPolicy,
-    WorkspaceStore, enrich_findings, export_executive_report_html_linked, export_findings_csv,
-    export_findings_json, export_findings_markdown_linked, export_findings_sarif,
-    export_workspace_attestation, export_workspace_pdf, finding_is_open, redact_enriched_findings,
+    FindingVerdict, HeaderList, LinkedReport, MachineResult, PassiveAlertRecord, PdfReport,
+    RetestVerdict, Screenshots, SlaPolicy, VerdictSource, WorkspaceStore,
+    export_executive_report_html_linked, export_findings_csv, export_findings_json,
+    export_findings_markdown_linked, export_findings_sarif, export_workspace_attestation,
+    export_workspace_pdf, finding_is_open, redact_enriched_findings,
 };
 use protect::SecretScanner;
 use protect::screenshot::ScreenshotSanitizer;
@@ -240,6 +241,10 @@ pub struct IssueRow {
     pub closed_at_ms: Option<i64>,
     /// When a retest last brought it back from closed.
     pub reopened_at_ms: Option<i64>,
+    /// Who said what of it and when, oldest first.
+    pub verdicts: Vec<FindingVerdict>,
+    /// The newer result that disagrees with the person's verdict, while nobody has answered it.
+    pub new_result: Option<FindingVerdict>,
 }
 
 impl IssueRow {
@@ -580,6 +585,7 @@ pub fn load_issue_rows(store: &WorkspaceStore) -> Result<Vec<IssueRow>, String> 
                 .map(|s| (r.finding_id, s))
         })
         .collect();
+    let mut standings = store.verdict_standings().map_err(|e| e.to_string())?;
     let mut locations: BTreeMap<i64, Option<(String, String)>> = BTreeMap::new();
 
     let mut rows = findings
@@ -651,7 +657,18 @@ pub fn load_issue_rows(store: &WorkspaceStore) -> Result<Vec<IssueRow>, String> 
                 .chain(triage_updated)
                 .fold(finding.created_at_ms, i64::max);
             let (lane, closed_at_ms) = lifecycles.remove(&finding.id).unwrap_or_default();
+            let (verdicts, new_result) = match standings.remove(&finding.id) {
+                Some(standing) => (
+                    store
+                        .finding_verdicts(&finding.id)
+                        .map_err(|e| e.to_string())?,
+                    standing.disagrees,
+                ),
+                None => (Vec::new(), None),
+            };
             Ok(IssueRow {
+                verdicts,
+                new_result,
                 screenshots: screenshots.remove(&finding.id).unwrap_or_default(),
                 lane,
                 closed_at_ms,
@@ -1066,6 +1083,15 @@ pub fn promote_passive_alert_in_store(
             .find(|f| f.id == existing_fid)
     {
         store
+            .note_machine_result(
+                &existing_finding.id,
+                MachineResult::Found,
+                VerdictSource::Scan,
+                &alert.title,
+                now_ms(),
+            )
+            .map_err(|e| e.to_string())?;
+        store
             .mark_passive_alert_promoted(alert_id, &existing_finding.id)
             .map_err(|e| e.to_string())?;
         return Ok((existing_finding, false));
@@ -1089,16 +1115,21 @@ pub fn promote_passive_alert_in_store(
         poc_script: None,
         created_at_ms: ts,
     };
-    store.upsert_finding(&rec).map_err(|e| e.to_string())?;
     store
-        .upsert_finding_triage(&FindingTriageRecord {
-            finding_id: fid.clone(),
-            fingerprint: fp,
-            poe_level: "L1".to_string(),
-            triage_status: "pending".to_string(),
-            verification_note: "Promoted from live Passive Security Scanner.".to_string(),
-            updated_at_ms: ts,
-        })
+        .upsert_finding(&rec, VerdictSource::Scan)
+        .map_err(|e| e.to_string())?;
+    store
+        .upsert_finding_triage(
+            &FindingTriageRecord {
+                finding_id: fid.clone(),
+                fingerprint: fp,
+                poe_level: "L1".to_string(),
+                triage_status: "pending".to_string(),
+                verification_note: "Promoted from live Passive Security Scanner.".to_string(),
+                updated_at_ms: ts,
+            },
+            VerdictSource::Scan,
+        )
         .map_err(|e| e.to_string())?;
     if let Some(tid) = alert.traffic_id {
         store
@@ -1155,39 +1186,6 @@ pub fn validate_coverage_entry(
     })
 }
 
-/// Upsert finding triage while preserving any existing fingerprint.
-pub fn upsert_finding_triage_preserving_fingerprint(
-    store: &WorkspaceStore,
-    finding_id: String,
-    poe_level: String,
-    triage_status: String,
-    verification_note: String,
-) -> Result<FindingTriageRecord, String> {
-    if !TRIAGE_STATES.contains(&triage_status.as_str()) {
-        return Err(format!("unknown triage state '{triage_status}'"));
-    }
-    let existing_fp = store
-        .list_finding_triages()
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .find(|t| t.finding_id == finding_id)
-        .map(|t| t.fingerprint)
-        .filter(|fp| !fp.is_empty())
-        .unwrap_or_default();
-    let rec = FindingTriageRecord {
-        finding_id,
-        fingerprint: existing_fp,
-        poe_level,
-        triage_status,
-        verification_note,
-        updated_at_ms: now_ms(),
-    };
-    store
-        .upsert_finding_triage(&rec)
-        .map_err(|e| e.to_string())?;
-    Ok(rec)
-}
-
 /// [`SecretScanner`] as the redactor of structured finding fields.
 pub(super) struct ScannerRedactor(pub(super) SecretScanner);
 
@@ -1211,15 +1209,7 @@ pub fn render_redacted_export(
     scope: &[String],
     format: ExportFormat,
 ) -> Result<RedactedExport, String> {
-    let findings = store.list_findings().map_err(|e| e.to_string())?;
-    let triages = store.list_finding_triages().map_err(|e| e.to_string())?;
-    let evidence = store
-        .list_finding_evidence(None)
-        .map_err(|e| e.to_string())?;
-    let cvss4 = store
-        .list_finding_cvss4_vectors()
-        .map_err(|e| e.to_string())?;
-    let mut enriched = enrich_findings(&findings, &triages, &evidence, &cvss4);
+    let mut enriched = store.enriched_findings().map_err(|e| e.to_string())?;
     let screenshots = Screenshots {
         blobs,
         sanitizer: &ScreenshotSanitizer,
@@ -1280,7 +1270,7 @@ pub fn render_redacted_export(
         format,
         content,
         secrets_redacted,
-        findings_count: findings.len(),
+        findings_count: enriched.len(),
     })
 }
 

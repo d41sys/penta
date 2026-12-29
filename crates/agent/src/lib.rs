@@ -48,6 +48,7 @@ pub use attack_chain::{
     MAX_CHAIN_RESULTS, MAX_CHAIN_SIGNALS, MAX_PIVOTS_PER_SIGNAL, PlaneSignal, SignalPlane,
     SignalSeverity, build_attack_path_chains, sanitize_evidence_text,
 };
+pub use auth_diff::RunLogins;
 pub use autonomous::{
     AgentEventCallback, AgentLoopError, AgentMessage, AgentRunEvent, AutonomousAgent,
     AutonomousConfig, AutonomousContext, AutonomousRunOptions, AutonomousRunSummary,
@@ -441,10 +442,28 @@ mod tests {
             None,
         )
         .await?;
-        std::fs::remove_dir_all(&blob_dir)?;
         assert_eq!(replayed.turns_executed, 3);
         assert_eq!(replayed.verified_findings.len(), 1);
         assert_eq!(replayed.verified_findings[0].id, "F-AUTO-IDOR");
+
+        // Once a person judged it, proving it again is no newly verified finding.
+        replay_store.set_findings_triage_state(&["F-AUTO-IDOR".to_string()], "confirmed")?;
+        replay_cfg.session_id = "sess-idor-judged".to_string();
+        let judged = run_autonomous_loop(
+            &ReplayLlmBackend::from_store(&store, "sess-idor-live")?,
+            &replay_cfg,
+            "Replay assessment",
+            &policy,
+            &replay_store,
+            Some(&replay_blobs),
+            &bus,
+            &vault,
+            None,
+        )
+        .await?;
+        std::fs::remove_dir_all(&blob_dir)?;
+        assert_eq!(judged.tool_calls_executed, 2);
+        assert!(judged.verified_findings.is_empty());
 
         lab.shutdown();
         Ok(())

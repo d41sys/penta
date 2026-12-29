@@ -91,6 +91,7 @@ async fn crawl_runs_scripts_captures_fetch_and_reports_dom_sinks() -> TestResult
         store: &store,
         blobs: None,
         bus: None,
+        sessions: None,
     };
     let mut dom_events = 0;
     let report = browser_crawl(
@@ -176,6 +177,7 @@ async fn clicking_reaches_interaction_calls_but_skips_destructive_buttons() -> T
         store: &store,
         blobs: None,
         bus: None,
+        sessions: None,
     };
     let config = BrowserCrawlConfig {
         max_depth: 0,
@@ -247,6 +249,7 @@ async fn crawl_through_the_proxy_is_recorded_as_crawler_and_never_intercepted() 
         store: &crawl_store,
         blobs: None,
         bus: None,
+        sessions: None,
     };
     let report = browser_crawl(
         &browser,
@@ -358,6 +361,7 @@ async fn what_a_crawled_page_loads_is_requested_without_a_mark_of_penta() -> Tes
         store: &crawl_store,
         blobs: None,
         bus: None,
+        sessions: None,
     };
     browser_crawl(
         &browser,
@@ -600,6 +604,7 @@ async fn a_crawl_that_drops_events_says_so() -> TestResult {
         store: &store,
         blobs: None,
         bus: None,
+        sessions: None,
     };
     let config = BrowserCrawlConfig {
         max_depth: 0,
@@ -860,6 +865,7 @@ async fn crawl_seeds_with(
             store: &store,
             blobs: None,
             bus: None,
+            sessions: None,
         },
         &AttackControl::default(),
         on_event,

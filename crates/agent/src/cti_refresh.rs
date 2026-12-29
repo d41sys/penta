@@ -49,6 +49,7 @@ async fn fetch(policy: &ScopePolicy, url: &str, via: SendVia<'_>) -> Result<Stri
     let obs = send_limited(
         policy,
         &PocRequest {
+            account: None,
             method: "GET".to_string(),
             url: url.to_string(),
             headers: BTreeMap::new(),

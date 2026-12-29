@@ -104,6 +104,8 @@ impl Harness {
         verifier: Option<&'a dyn PocVerifier>,
     ) -> Result<McpWriteContext<'a>, Box<dyn Error>> {
         Ok(McpWriteContext {
+            sessions: Default::default(),
+            budget: Default::default(),
             scope: Box::new(move || Ok(scope.clone())),
             store: &self.store,
             blobs: Some(&self.blobs),
@@ -302,6 +304,54 @@ async fn a_repeat_of_a_cut_answer_reports_no_size_difference() -> TestResult {
     assert!(!err, "{out}");
     assert!(out["original"]["response_bytes"].is_null(), "{out}");
     assert!(out["diff"]["response_bytes_delta"].is_null(), "{out}");
+    Ok(())
+}
+
+/// The workspace is often inside the source folder, so its secret files are within reach.
+#[tokio::test]
+async fn no_source_tool_gives_out_a_file_penta_keeps_secrets_in() -> TestResult {
+    let h = Harness::new("source-secrets")?;
+    let data = h.source.join(".penta/workspace");
+    std::fs::create_dir_all(&data)?;
+    let secret = "hunter2-is-a-secret";
+    let names = [
+        ".penta-vault-logins.json",
+        ".penta-vault-logins.json.tmp-1",
+        ".penta-vault-proxy-auth.json",
+        ".penta-vault-jwt-keys.json",
+        ".penta-vault-agent-secrets.json",
+        "penta-proxy-ca.key.pem",
+    ];
+    for name in names {
+        std::fs::write(data.join(name), secret)?;
+    }
+    let mut paths: Vec<String> = names
+        .iter()
+        .map(|name| format!(".penta/workspace/{name}"))
+        .collect();
+    paths.push(".penta/workspace/.PENTA-Vault-Logins.JSON".to_string());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(".penta/workspace", h.source.join("data"))?;
+        std::os::unix::fs::symlink(
+            ".penta/workspace/.penta-vault-logins.json",
+            h.source.join("plain.txt"),
+        )?;
+        paths.push("data/.penta-vault-logins.json".to_string());
+        paths.push("plain.txt".to_string());
+    }
+    let ctx = h.ctx(lab_scope(), None)?;
+
+    for path in paths {
+        let (err, out) = call(&ctx, "source_read", json!({ "path": path })).await;
+        assert!(err && !out.to_string().contains(secret), "{path}: {out}");
+    }
+    let (_, list) = call(&ctx, "source_list", json!({})).await;
+    let list = list.to_string();
+    assert!(list.contains("app/main.rs"), "{list}");
+    assert!(!names.iter().any(|name| list.contains(name)), "{list}");
+    let (err, grep) = call(&ctx, "source_grep", json!({ "pattern": "hunter2" })).await;
+    assert!(!err && !grep.to_string().contains(secret), "{grep}");
     Ok(())
 }
 
@@ -983,7 +1033,8 @@ async fn record_finding_never_rewrites_a_finding_it_matches() -> TestResult {
     let id = out["finding_id"].as_str().ok_or("id")?.to_string();
     let mut confirmed = h.store.get_finding(&id)?.ok_or("finding")?;
     confirmed.status = "confirmed".to_string();
-    h.store.upsert_finding(&confirmed)?;
+    h.store
+        .upsert_finding(&confirmed, domain::VerdictSource::Scan)?;
 
     let (err, again) = call(
         &ctx,
@@ -1461,6 +1512,7 @@ async fn scan_for_xss(h: &Harness, port: u16) -> Result<String, Box<dyn Error>> 
             store: &h.store,
             blobs: None,
             bus: None,
+            sessions: None,
         },
         &AttackControl::default(),
         |_| {},
@@ -1512,7 +1564,8 @@ async fn a_scan_adds_its_evidence_to_an_agents_finding_and_keeps_its_words() -> 
     // The tester thinks less of it than the scanner will.
     let mut reported = h.store.get_finding(&id)?.ok_or("finding")?;
     reported.severity = "low".into();
-    h.store.upsert_finding(&reported)?;
+    h.store
+        .upsert_finding(&reported, domain::VerdictSource::Scan)?;
 
     assert_eq!(scan_for_xss(&h, port).await?, id);
     assert_eq!(h.store.get_finding(&id)?.ok_or("finding")?, reported);
@@ -1622,9 +1675,9 @@ async fn a_new_report_reopens_what_only_the_gate_dismissed() -> TestResult {
         .ok_or("finding")?;
     open.id = "F-open".into();
     open.status = "candidate".into();
-    h.store.upsert_finding(&open)?;
-    h.store
-        .upsert_finding_triage(&domain::FindingTriageRecord {
+    h.store.upsert_finding(&open, domain::VerdictSource::Scan)?;
+    h.store.upsert_finding_triage(
+        &domain::FindingTriageRecord {
             finding_id: "F-open".into(),
             fingerprint: proxy::active::parameter_fingerprint(
                 "CWE-79",
@@ -1636,7 +1689,9 @@ async fn a_new_report_reopens_what_only_the_gate_dismissed() -> TestResult {
             triage_status: "pending".into(),
             verification_note: String::new(),
             updated_at_ms: 2,
-        })?;
+        },
+        domain::VerdictSource::Scan,
+    )?;
     let out = report_xss(&ctx, at, Some("page")).await?;
     assert_eq!(out["finding_id"], "F-open");
     assert_eq!(

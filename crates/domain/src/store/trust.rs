@@ -12,6 +12,7 @@
 //! strictly, handed back re-serialised from what was parsed, and otherwise reads as
 //! [`UNREADABLE`].
 
+use rusqlite::{TransactionBehavior, params};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Write as _};
@@ -651,12 +652,16 @@ impl Trusted {
             let Some(mut rule) = strict_object(json) else {
                 return false;
             };
-            if kind.grant(json).is_some_and(|g| !self.holds(&g))
+            // A grant is over the canonical text, which the stored one need not be.
+            let canonical = rule.to_string();
+            *json = if kind.grant(&canonical).is_some_and(|g| !self.holds(&g))
                 && let Some(entries) = rule.as_object_mut()
             {
                 entries.insert("enabled".to_string(), Value::Bool(false));
-            }
-            *json = rule.to_string();
+                rule.to_string()
+            } else {
+                canonical
+            };
             true
         });
     }
@@ -700,6 +705,55 @@ pub struct InactiveGrant {
 }
 
 impl WorkspaceStore {
+    /// Session rules as stored, not as they read: each with whether what it allows was given on
+    /// this machine. To rewrite them without giving or taking away anything.
+    pub fn stored_session_rules_with_trust(&self) -> Result<Vec<(String, bool)>, StoreError> {
+        let rules = self.stored_session_rules()?;
+        let trusted = self.trusted();
+        Ok(rules
+            .into_iter()
+            .map(|json| {
+                // One that does not parse strictly is never held, so nothing rewrites it.
+                let held = strict_object(&json).is_some_and(|rule| {
+                    JsonRule::Session
+                        .grant(&rule.to_string())
+                        .is_none_or(|grant| trusted.holds(&grant))
+                });
+                (json, held)
+            })
+            .collect())
+    }
+
+    /// Replace the text of each stored rule that still is `old` with `new`, in one transaction:
+    /// a rule saved, switched off or deleted since it was read is left as it is now. What is
+    /// replaced stays given on this machine. Returns how many were replaced.
+    pub fn replace_session_rules_text(
+        &self,
+        rules: &[(String, String)],
+    ) -> Result<usize, StoreError> {
+        let replaced = {
+            let mut conn = self
+                .conn
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut replaced = Vec::new();
+            for (old, new) in rules {
+                let changed = tx.execute(
+                    "UPDATE session_rules SET rule_json = ?2 WHERE rule_json = ?1",
+                    params![old, new],
+                )?;
+                if changed > 0 {
+                    replaced.push(new.clone());
+                }
+            }
+            tx.commit()?;
+            replaced
+        };
+        self.record_json_rules(JsonRule::Session, &replaced)?;
+        Ok(replaced.len())
+    }
+
     /// The database's canonical path; `None` for one that is not a file.
     fn trust_key(&self) -> Option<String> {
         let conn = self

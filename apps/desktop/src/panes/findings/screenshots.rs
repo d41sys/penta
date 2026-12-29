@@ -989,6 +989,7 @@ mod tests {
         host.store
             .upsert_finding(
                 &crate::panes::findings::tests::issue("F-1", "IDOR", "high", "verified").finding,
+                domain::VerdictSource::Scan,
             )
             .unwrap();
         let shot = host

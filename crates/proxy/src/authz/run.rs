@@ -9,13 +9,18 @@ use url::Url;
 use super::judge::{self, Finding, Judge, Judged, Reading};
 use super::sessions::{Checked, PageAnswer, REFUSED};
 use super::{
-    AuthzConfig, AuthzIdentity, AuthzOriginal, AuthzResult, AuthzSessions, AuthzVariant,
-    AuthzVerdict, SENT_WITHOUT, Visitor, is_login_redirect, listed, roles, says_token_invalid,
-    tries, unknown_note, with_identity, without_login,
+    AccountUse, AuthzConfig, AuthzIdentity, AuthzOriginal, AuthzResult, AuthzSessions,
+    AuthzVariant, AuthzVerdict, SENT_WITHOUT, Visitor, is_login_redirect, listed, roles,
+    says_token_invalid, tries, unknown_note, with_identity, without_login,
 };
 use crate::audit_config::action_risk_for_method;
 use crate::intruder::{AttackContext, AttackControl};
 use crate::is_withheld_body;
+use crate::login::{
+    AccountLogin, AccountRule, AccountSend, LoginContext, NotUsable, SignInMode, SignInWhy,
+    Standing, account_login, account_rules, login_headers, request_unsafe_to_follow, send_as,
+    strip_all_sessions,
+};
 use crate::replay::{
     ForeignHost, ReplayError, ReplayOptions, ReplayRequest, ReplayResponse, replay_with_options,
 };
@@ -24,6 +29,30 @@ use crate::traffic_schema::{baseline_refusal, unanswered};
 
 /// How a zstd frame begins.
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
+
+/// Whether `answer`, to a request for `url` that was answered `original_status` before, turns
+/// its sender away or says its session is gone: 401, 403, a denial marker, an invalid token or
+/// a redirect to sign-in.
+#[must_use]
+pub fn turns_away(
+    url: &str,
+    answer: &ReplayResponse,
+    original_status: u16,
+    enforced_markers: &[String],
+) -> bool {
+    let location = answer.headers.get("location").unwrap_or_default();
+    unanswered(url, answer.status_code, location) == Some(TryReason::SessionExpired)
+        || says_token_invalid(answer.status_code, &answer.headers)
+        || judge::decoded_body(&answer.headers, &answer.body).is_some_and(|body| {
+            judge::refuses(
+                answer.status_code,
+                location,
+                &body,
+                original_status,
+                enforced_markers,
+            )
+        })
+}
 
 fn not_sent(identity: String, verdict: AuthzVerdict, why: &str) -> AuthzVariant {
     AuthzVariant {
@@ -53,7 +82,14 @@ struct Got {
     signs_in: bool,
     /// Too many requests, or a gateway's page: no answer of the server's.
     not_the_server: Option<TryReason>,
+    /// For an account that was turned away: what is known of its session after that.
+    standing: Option<Standing>,
+    /// Why a check page that passed leaves that unknown.
+    doubt: Option<&'static str>,
 }
+
+/// An identity that a login names, or why that login cannot be used.
+type Account = Result<AccountLogin, NotUsable>;
 
 /// What became of one identity, or of the visitor.
 enum Outcome {
@@ -92,6 +128,7 @@ struct Sender<'a> {
     config: &'a AuthzConfig,
     ctx: AttackContext<'a>,
     control: &'a AttackControl,
+    accounts: AccountUse,
 }
 
 impl Sender<'_> {
@@ -134,6 +171,177 @@ impl Sender<'_> {
         Some(sent)
     }
 
+    /// What a replay's answer holds. `url` is the one it was sent to.
+    fn read(&self, url: &str, response: ReplayResponse, standing: Option<Standing>) -> Got {
+        let token_invalid = says_token_invalid(response.status_code, &response.headers);
+        let location = response.headers.get("location").unwrap_or_default();
+        let signs_in =
+            unanswered(url, response.status_code, location) == Some(TryReason::SessionExpired);
+        let not_the_server = unanswered(url, response.status_code, "")
+            .filter(|reason| matches!(reason, TryReason::RateLimited | TryReason::GatewayError));
+        let length = response.body.len();
+        let withheld = is_withheld_body(&response.body);
+        let reading = (!withheld)
+            .then(|| {
+                Reading::replayed(
+                    response.status_code,
+                    &response.headers,
+                    response.body,
+                    self.original_status,
+                    &self.config.enforced_markers,
+                )
+            })
+            .flatten();
+        Got {
+            status: response.status_code,
+            length: reading.as_ref().map_or(length, |r| r.body.len()),
+            traffic_id: response.traffic_id,
+            reading,
+            withheld,
+            token_invalid,
+            signs_in,
+            not_the_server,
+            standing,
+            doubt: None,
+        }
+    }
+
+    /// Send `request` as the account of `identity`, which signs in by itself.
+    async fn ask_as(
+        &self,
+        identity: &AuthzIdentity,
+        account: &Account,
+    ) -> Result<Option<Outcome>, ReplayError> {
+        let expired = |why: &str| {
+            Ok(Some(Outcome::not_run(
+                TryReason::SessionExpired,
+                AuthzVerdict::Expired,
+                why,
+            )))
+        };
+        let may_sign_in = self.accounts.sign_in == SignInMode::May;
+        // Trying a held session costs nothing, so only a run that may sign in remembers.
+        if may_sign_in && let Some(why) = self.sessions.down(&identity.name) {
+            return expired(&why);
+        }
+        let account = match account {
+            Ok(account) => account,
+            // As a role bound elsewhere: there is nothing to test here.
+            Err(NotUsable::Host) => {
+                return Ok(Some(Outcome::not_run(
+                    TryReason::Blocked,
+                    AuthzVerdict::Uncertain,
+                    "left out: its login is not for this host",
+                )));
+            }
+            Err(why) => return expired(&why.to_string()),
+        };
+        let url = Url::parse(&self.stripped.url).ok();
+        if url.as_ref().is_some_and(|url| {
+            request_unsafe_to_follow(
+                &self.stripped.method,
+                url,
+                &self.stripped.headers,
+                &self.stripped.body,
+            )
+        }) {
+            return Ok(Some(Outcome::not_run(
+                TryReason::UnsafeMethod,
+                AuthzVerdict::Uncertain,
+                "not tried as an account: it looks like signing out or deleting",
+            )));
+        }
+        let Some(registry) = self.ctx.sessions else {
+            return Err(no_registry());
+        };
+        // Signing in again on the way takes no room of its own, so this is held over it.
+        let _slot = match &self.host {
+            Some(host) => match self.control.paced(self.ctx.pacer, host).await {
+                Some(slot) => Some(slot),
+                None => return Ok(None),
+            },
+            None => None,
+        };
+        let mut request = self.stripped.clone();
+        // What the identity sends besides a credential. A sealed value is read where it is
+        // saved.
+        for (name, value) in &identity.headers {
+            if !value.contains("{{vault:") {
+                request.headers.set(name.as_str(), value.as_str());
+            }
+        }
+        let refused = |answer: &ReplayResponse| {
+            turns_away(
+                &self.stripped.url,
+                answer,
+                self.original_status,
+                &self.config.enforced_markers,
+            )
+        };
+        let send = AccountSend {
+            ctx: LoginContext {
+                policy: self.ctx.policy,
+                store: self.ctx.store,
+                blobs: self.ctx.blobs,
+                bus: self.ctx.bus,
+                vault_broker: self.vault,
+            },
+            sessions: registry,
+            caller: self.accounts.caller.clone(),
+            sign_in: self.accounts.sign_in,
+            refused: &refused,
+            tested: &[],
+        };
+        let options = ReplayOptions {
+            blobs: self.ctx.blobs,
+            bus: self.ctx.bus,
+            tool_source: ToolSource::Authz,
+            actor_label: "authz",
+            foreign_host: ForeignHost::IfInScope,
+            ..ReplayOptions::default()
+        };
+        let sent = self
+            .control
+            .in_flight(send_as(account, &request, send, options))
+            .await;
+        let answer = match sent {
+            Ok(answer) => answer,
+            Err(ReplayError::SignIn { why, .. }) => {
+                let said = match why {
+                    SignInWhy::NotSignedIn => why.to_string(),
+                    _ => format!("it cannot sign in: {why}"),
+                };
+                if may_sign_in && !matches!(why, SignInWhy::NoAnswer { .. }) {
+                    self.sessions.mark_down(&identity.name, &said);
+                }
+                return expired(&said);
+            }
+            Err(
+                err @ (ReplayError::Unrecorded { .. }
+                | ReplayError::Vault(_)
+                | ReplayError::Store(_)),
+            ) => return Err(err),
+            Err(ReplayError::PolicyDenied(reason)) => {
+                return Ok(Some(Outcome::not_run(
+                    TryReason::Blocked,
+                    AuthzVerdict::Uncertain,
+                    &reason,
+                )));
+            }
+            Err(_) => return Ok(Some(unanswered_outcome())),
+        };
+        if let Some(host) = &self.host {
+            self.ctx.pacer.record_status(
+                host,
+                answer.response.status_code,
+                answer.response.headers.get("retry-after"),
+            );
+        }
+        let mut got = self.read(&self.stripped.url, answer.response, answer.standing);
+        got.doubt = answer.doubt;
+        Ok(Some(Outcome::Answered(Box::new(got))))
+    }
+
     fn bound_elsewhere(&self, identity: &AuthzIdentity, url: &str) -> bool {
         roles::hosts_of(&self.config.role_hosts, &identity.name).is_some_and(|hosts| {
             !Url::parse(url).is_ok_and(|url| roles::fits(hosts, &url).is_some())
@@ -141,9 +349,14 @@ impl Sender<'_> {
     }
 
     /// Send the request as `identity`, or with no login. `None` when the run was stopped.
-    async fn ask(&self, identity: Option<&AuthzIdentity>) -> Result<Option<Outcome>, ReplayError> {
-        if let Some(why) = identity.and_then(|i| self.sessions.expired(&self.origin, i, self.vault))
-        {
+    async fn ask(
+        &self,
+        identity: Option<&AuthzIdentity>,
+        account: Option<&Account>,
+    ) -> Result<Option<Outcome>, ReplayError> {
+        // An account's session is not the headers stored for it.
+        let stored = identity.filter(|_| account.is_none());
+        if let Some(why) = stored.and_then(|i| self.sessions.expired(&self.origin, i, self.vault)) {
             return Ok(Some(Outcome::not_run(
                 TryReason::SessionExpired,
                 AuthzVerdict::Expired,
@@ -169,6 +382,9 @@ impl Sender<'_> {
                 "left out: this role is not bound to this host",
             )));
         }
+        if let (Some(identity), Some(account)) = (identity, account) {
+            return self.ask_as(identity, account).await;
+        }
         let mut request = self.stripped.clone();
         if let Some(identity) = identity {
             with_identity(&mut request, identity);
@@ -193,48 +409,15 @@ impl Sender<'_> {
                     &reason,
                 )));
             }
-            Err(_) => {
-                return Ok(Some(Outcome::Settled {
-                    verdict: AuthzVerdict::NoAnswer,
-                    why: "no answer came back".to_string(),
-                    tried: Verdict::Unclear(TryReason::NoAnswer),
-                }));
-            }
+            Err(_) => return Ok(Some(unanswered_outcome())),
         };
-        let token_invalid = says_token_invalid(response.status_code, &response.headers);
+        let got = self.read(&request.url, response, None);
         if let Some(identity) = identity
-            && token_invalid
+            && got.token_invalid
         {
             self.sessions.refuse(&self.origin, identity);
         }
-        let location = response.headers.get("location").unwrap_or_default();
-        let signs_in = unanswered(&request.url, response.status_code, location)
-            == Some(TryReason::SessionExpired);
-        let not_the_server = unanswered(&request.url, response.status_code, "")
-            .filter(|reason| matches!(reason, TryReason::RateLimited | TryReason::GatewayError));
-        let length = response.body.len();
-        let withheld = is_withheld_body(&response.body);
-        let reading = (!withheld)
-            .then(|| {
-                Reading::replayed(
-                    response.status_code,
-                    &response.headers,
-                    response.body,
-                    self.original_status,
-                    &self.config.enforced_markers,
-                )
-            })
-            .flatten();
-        Ok(Some(Outcome::Answered(Box::new(Got {
-            status: response.status_code,
-            length: reading.as_ref().map_or(length, |r| r.body.len()),
-            traffic_id: response.traffic_id,
-            reading,
-            withheld,
-            token_invalid,
-            signs_in,
-            not_the_server,
-        }))))
+        Ok(Some(Outcome::Answered(Box::new(got))))
     }
 
     /// Ask `identity`'s check page whether its login works.
@@ -404,6 +587,88 @@ impl Sender<'_> {
     }
 }
 
+fn unanswered_outcome() -> Outcome {
+    Outcome::Settled {
+        verdict: AuthzVerdict::NoAnswer,
+        why: "no answer came back".to_string(),
+        tried: Verdict::Unclear(TryReason::NoAnswer),
+    }
+}
+
+fn no_registry() -> ReplayError {
+    ReplayError::Store(
+        "an identity has a login, and this check has nowhere to keep its session".to_string(),
+    )
+}
+
+/// What an account's refused answer says, by what is known of its session after it. `judged`
+/// is what the answer's own content says; `csrf_lost` that the request went without an
+/// anti-forgery token the captured one had.
+fn account_refusal(
+    standing: Standing,
+    doubt: Option<&str>,
+    judged: Option<Judged>,
+    csrf_lost: bool,
+    sign_in: SignInMode,
+) -> Finding {
+    match standing {
+        Standing::Dead => Finding {
+            verdict: AuthzVerdict::Expired,
+            reason: if sign_in == SignInMode::HeldOnly {
+                "its session has ended: run the batch check or Test login".to_string()
+            } else {
+                "it is turned away, and its check page turns it away too, so its session no \
+                 longer works"
+                    .to_string()
+            },
+            open: None,
+        },
+        Standing::Unknown => Finding::uncertain(
+            TryReason::NeedsFollowup,
+            match doubt {
+                Some(doubt) => format!("it is turned away, but {doubt}"),
+                None => "it is turned away, and its check page did not say whether its session \
+                         still works"
+                    .to_string(),
+            },
+        ),
+        Standing::Alive => match judged {
+            // What the answer itself holds of the original stands.
+            Some(Judged::Said(finding))
+                if finding.verdict == AuthzVerdict::Bypassed
+                    || finding.open == Some(TryReason::LeadOnly) =>
+            {
+                finding
+            }
+            _ if csrf_lost => Finding::uncertain(TryReason::CsrfRemoved, CSRF_REMOVED),
+            _ => Finding {
+                verdict: AuthzVerdict::Enforced,
+                reason: "it is turned away, and its check page showed its session working after \
+                         that answer"
+                    .to_string(),
+                open: None,
+            },
+        },
+    }
+}
+
+const CSRF_REMOVED: &str =
+    "the captured CSRF token was removed, so the refusal may be only of that";
+
+/// What is added to the row of an account whose login types the user another one does.
+fn shared_user_note(accounts: &[AccountRule], name: &str) -> Option<String> {
+    accounts
+        .iter()
+        .find(|rule| rule.account.eq_ignore_ascii_case(name) && !rule.same_user_as.is_empty())
+        .map(|rule| {
+            format!(
+                "it signs in as the same user as the login of {}, so they may end each other's \
+                 session",
+                rule.same_user_as.join(", ")
+            )
+        })
+}
+
 fn time_ago(ago: Duration) -> String {
     match ago.as_secs() {
         0..5 => "just now".to_string(),
@@ -426,6 +691,8 @@ fn tried_as(verdict: AuthzVerdict, open: Option<TryReason>) -> Verdict {
 
 /// Replay `original` once per identity, and once with no login (first for a read, also when
 /// that row is not asked for; for other methods only when it is), and say of each what was seen.
+/// An identity that a login names is sent as that account, signing in by `accounts`, with the
+/// sessions of `ctx.sessions`.
 /// An identity `sessions` or the vault knows to be expired is not sent. Returns `None` when the
 /// original is not a successful response, its method is not allowed, nothing is configured to
 /// test, or the run was stopped before any variant was sent.
@@ -435,7 +702,9 @@ fn tried_as(verdict: AuthzVerdict, open: Option<TryReason>) -> Verdict {
 /// # Errors
 /// [`ReplayError::Unrecorded`] when a variant was sent but History could not record it, and
 /// [`ReplayError::Vault`] when a handle names no credential; the variants after it are not sent.
+/// [`ReplayError::Store`] when an identity has a login and `ctx.sessions` is `None`.
 /// `vault` fills in the `{{vault:...}}` handles that identity headers carry.
+#[allow(clippy::too_many_arguments)]
 pub async fn check_authorization(
     original: AuthzOriginal<'_>,
     identities: &[AuthzIdentity],
@@ -444,6 +713,7 @@ pub async fn check_authorization(
     config: &AuthzConfig,
     ctx: AttackContext<'_>,
     control: &AttackControl,
+    accounts: AccountUse,
 ) -> Result<Option<AuthzResult>, ReplayError> {
     let _work = policy::stop::begin(policy::stop::WorkKind::Authz);
     let refusal = if (200..300).contains(&original.status) {
@@ -459,14 +729,19 @@ pub async fn check_authorization(
         tries::refused(ctx.store, &original, identities, config, reason)?;
         return Ok(None);
     }
+    // What a login fills is a session, whatever its header is called.
+    let mut session_headers = config.session_headers.clone();
+    session_headers.extend(login_headers(ctx.store).map_err(ReplayError::Store)?);
     let Visitor {
-        request: stripped,
+        request: mut stripped,
         unsendable,
         lost_csrf,
         unknown,
         removed,
         ..
-    } = without_login(original.request, &config.session_headers, identities);
+    } = without_login(original.request, &session_headers, identities);
+    // Nor any session a login makes, whatever its header is called.
+    strip_all_sessions(ctx.store, &mut stripped).map_err(ReplayError::Store)?;
     let unknown = unknown_note(&unknown);
     // Said of every verdict: an ordinary parameter such as `?sid=17` may be what was taken off.
     let removed = listed(&removed).map(|names| format!("{SENT_WITHOUT}{names}"));
@@ -487,6 +762,21 @@ pub async fn check_authorization(
         return Ok(None);
     }
     let url = Url::parse(&original.request.url).ok();
+    let signed: Vec<Option<Account>> = identities
+        .iter()
+        .map(|identity| {
+            url.as_ref()
+                .and_then(|url| account_login(ctx.store, &identity.name, url).transpose())
+        })
+        .collect();
+    let shared = if signed.iter().any(Option::is_some) {
+        if ctx.sessions.is_none() {
+            return Err(no_registry());
+        }
+        account_rules(ctx.store).map_err(ReplayError::Store)?
+    } else {
+        Vec::new()
+    };
     let names_handle = [
         stripped.url.as_str(),
         &String::from_utf8_lossy(&stripped.body),
@@ -506,6 +796,7 @@ pub async fn check_authorization(
         config,
         ctx,
         control,
+        accounts,
     };
     let reads = matches!(
         original.request.method.to_ascii_uppercase().as_str(),
@@ -524,7 +815,8 @@ pub async fn check_authorization(
         if !control.proceed().await {
             break;
         }
-        match sender.ask(identities.get(slot)).await? {
+        let account = signed.get(slot).and_then(Option::as_ref);
+        match sender.ask(identities.get(slot), account).await? {
             Some(outcome) => outcomes[slot] = Some(outcome),
             None => break,
         }
@@ -583,7 +875,11 @@ pub async fn check_authorization(
         .iter()
         .map(|outcome| match (outcome, visitor) {
             (Some(Outcome::Answered(got)), Ok(visitor))
-                if unread.is_none() && got.not_the_server.is_none() && !got.token_invalid =>
+                if unread.is_none()
+                    && got.not_the_server.is_none()
+                    && !got.token_invalid
+                    // A refused account's sign-in page is nothing it was given.
+                    && got.standing.is_none() =>
             {
                 got.reading.as_ref().map_or((false, false), |reading| {
                     (
@@ -616,6 +912,12 @@ pub async fn check_authorization(
             continue;
         }
         let name = identity.map_or(VISITOR, |i| i.name.as_str()).to_string();
+        let account = signed.get(slot).and_then(Option::as_ref);
+        let same_user = account.and_then(|_| shared_user_note(&shared, &name));
+        let with_same_user = |reason: String| match &same_user {
+            Some(said) => format!("{reason}; {said}"),
+            None => reason,
+        };
         let Some(outcome) = outcome.as_ref() else {
             tried.add(identity, Verdict::NotRun(TryReason::Stopped), None);
             continue;
@@ -627,7 +929,7 @@ pub async fn check_authorization(
                 tried: recorded,
             } => {
                 tried.add(identity, recorded.clone(), None);
-                variants.push(not_sent(name, *verdict, why));
+                variants.push(not_sent(name, *verdict, &with_same_user(why.clone())));
                 continue;
             }
             Outcome::Answered(got) => got,
@@ -637,9 +939,22 @@ pub async fn check_authorization(
             .as_ref()
             .filter(|_| unread.is_none())
             .map_or(0.0, |reading| judge.likeness(reading));
+        // A refusal of a request sent without the token it needs may be only of that.
+        let csrf_lost = lost_csrf
+            && !reads
+            && !identity.is_some_and(|i| i.headers.keys().any(|n| is_csrf_name(n)))
+            && !account.is_some_and(|a| a.as_ref().is_ok_and(AccountLogin::fills_anti_forgery));
         let finding = if let Some(reason) = &got.not_the_server {
             Finding::uncertain(reason.clone(), reason.words())
-        } else if identity.is_some() && got.token_invalid {
+        } else if let Some(standing @ (Standing::Dead | Standing::Unknown)) = got.standing {
+            account_refusal(
+                standing,
+                got.doubt,
+                None,
+                csrf_lost,
+                sender.accounts.sign_in,
+            )
+        } else if identity.is_some() && account.is_none() && got.token_invalid {
             // The refusal is of the credential, not of the access it was to test.
             Finding {
                 verdict: AuthzVerdict::Expired,
@@ -658,27 +973,35 @@ pub async fn check_authorization(
                 },
                 Some(identity) => {
                     let own = &values[slot];
-                    if visitor_refused && judge.shows_login(reading, own) {
+                    if account.is_none() && visitor_refused && judge.shows_login(reading, own) {
                         sessions.saw_working(&sender.origin, identity, Instant::now());
                     }
                     let open = same_for[slot] || (open_to_all && !held_back[slot]);
-                    match judge.account(reading, own, visitor, open) {
-                        Judged::Said(finding) => finding,
-                        Judged::Refused
-                            if lost_csrf
-                                && !reads
-                                && !identity.headers.keys().any(|n| is_csrf_name(n)) =>
-                        {
-                            Finding::uncertain(
-                                TryReason::CsrfRemoved,
-                                "the captured CSRF token was removed, so the refusal may be only \
-                                 of that",
-                            )
-                        }
-                        Judged::Refused => {
-                            sender
-                                .turned_away(identity, own, got.signs_in, got.status)
-                                .await?
+                    let judged = judge.account(reading, own, visitor, open);
+                    if let Some(standing) = got.standing {
+                        account_refusal(
+                            standing,
+                            got.doubt,
+                            Some(judged),
+                            csrf_lost,
+                            sender.accounts.sign_in,
+                        )
+                    } else {
+                        match judged {
+                            Judged::Said(finding) => finding,
+                            Judged::Refused if csrf_lost => {
+                                Finding::uncertain(TryReason::CsrfRemoved, CSRF_REMOVED)
+                            }
+                            // Every refusal of an account comes with its standing.
+                            Judged::Refused if account.is_some() => Finding::uncertain(
+                                TryReason::NeedsFollowup,
+                                "it is turned away, and whether its session works is not known",
+                            ),
+                            Judged::Refused => {
+                                sender
+                                    .turned_away(identity, own, got.signs_in, got.status)
+                                    .await?
+                            }
                         }
                     }
                 }
@@ -690,6 +1013,7 @@ pub async fn check_authorization(
             Some(removed) => format!("{}; {removed}", finding.reason),
             None => finding.reason,
         };
+        let note = with_same_user(note);
         tried.add(
             identity,
             tried_as(finding.verdict, finding.open),

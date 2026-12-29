@@ -8,8 +8,8 @@ use weft::{Builtin, Cx, El, Strings, row};
 
 use super::editor::{labelled, text_field};
 use super::{
-    EXTRACTOR_KEYS, edit_step, extractor_index, format_step_headers, move_step, parse_step_headers,
-    remove_step, switch_extractor,
+    EXTRACTOR_KEYS, edit_step, extractor_index, format_status_codes, format_step_headers, login,
+    move_step, parse_status_codes, parse_step_headers, remove_step, switch_extractor,
 };
 use crate::App;
 use ui::form::{self, Width};
@@ -136,9 +136,9 @@ pub(super) fn panel(app: &App, cx: &Cx) -> Option<El<App>> {
     let form_w = panel_w - 2.0 * tk.inset - 2.0;
     let key = |id: &str| format!("sessions-act-{action}-step-{i}-{id}");
 
-    let headers_key = (rule.id.clone(), action, i);
+    let headers_key = format!("{}/{}", rule.id, key("headers"));
     let headers_text = s
-        .headers_draft
+        .drafts
         .get(&headers_key)
         .cloned()
         .unwrap_or_else(|| format_step_headers(&step.headers));
@@ -151,7 +151,7 @@ pub(super) fn panel(app: &App, cx: &Cx) -> Option<El<App>> {
     .min_height(72.0)
     .on_change(move |app: &mut App, _, v: String| {
         let parsed = parse_step_headers(&v);
-        app.sessions.headers_draft.insert(headers_key.clone(), v);
+        app.sessions.drafts.insert(headers_key.clone(), v);
         edit_step(app, action, i, |step| step.headers = parsed);
     })
     .build(cx);
@@ -162,6 +162,24 @@ pub(super) fn panel(app: &App, cx: &Cx) -> Option<El<App>> {
             edit_step(app, action, i, |step| step.body = v);
         })
         .build(cx);
+    let accept_draft = format!("{}/{}", rule.id, key("accept"));
+    let accept_text = s
+        .drafts
+        .get(&accept_draft)
+        .cloned()
+        .unwrap_or_else(|| format_status_codes(&step.accept_statuses));
+    let accept = text_field(
+        cx,
+        &key("accept"),
+        cx.text("sessions.accept_statuses"),
+        &accept_text,
+        cx.text("sessions.accept_statuses_hint"),
+        move |app, v| {
+            let parsed = parse_status_codes(&v);
+            app.sessions.drafts.insert(accept_draft.clone(), v);
+            edit_step(app, action, i, |step| step.accept_statuses = parsed);
+        },
+    );
     let source = row().w_full().child(
         ui::select(&key("ext"), cx.text("sessions.token_from_response"))
             .options(EXTRACTOR_KEYS.map(|k| cx.text(k)))
@@ -221,6 +239,8 @@ pub(super) fn panel(app: &App, cx: &Cx) -> Option<El<App>> {
             ),
         ),
         (Width::Full, labelled(cx, &key("body"), "Body", "", body)),
+        (Width::Full, login::secrets(app, cx, rule, i, step)),
+        (Width::Medium, accept),
         (
             Width::Full,
             labelled(cx, &key("ext"), cx.text("sessions.token_from"), "", source),

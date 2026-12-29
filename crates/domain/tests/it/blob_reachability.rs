@@ -44,18 +44,21 @@ fn proof(tag: &str) -> Result<Proof, Box<dyn std::error::Error>> {
             .as_bytes(),
         &pin,
     )?;
-    store.upsert_finding(&FindingRecord {
-        id: "F-1".to_string(),
-        title: "XSS".to_string(),
-        severity: "medium".to_string(),
-        vuln_class: "CWE-79".to_string(),
-        status: "verified".to_string(),
-        asset_id: None,
-        traffic_id: None,
-        summary: String::new(),
-        poc_script: None,
-        created_at_ms: 1,
-    })?;
+    store.upsert_finding(
+        &FindingRecord {
+            id: "F-1".to_string(),
+            title: "XSS".to_string(),
+            severity: "medium".to_string(),
+            vuln_class: "CWE-79".to_string(),
+            status: "verified".to_string(),
+            asset_id: None,
+            traffic_id: None,
+            summary: String::new(),
+            poc_script: None,
+            created_at_ms: 1,
+        },
+        domain::VerdictSource::Scan,
+    )?;
     store.record_poc_replay(&PocReplayRecord {
         id: 0,
         finding_id: "F-1".to_string(),

@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use super::AuthzIdentity;
+use crate::login::{AccountLogin, SessionRegistry, account_login, account_rules, account_state};
 use crate::routing::HostPattern;
 
 /// The role that carries no credential.
@@ -37,7 +38,7 @@ pub(super) fn hosts_of<'a>(
 /// What is saved of the roles.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
-struct Saved {
+pub(crate) struct Saved {
     config: SavedConfig,
     vault_roles: Vec<String>,
 }
@@ -47,9 +48,10 @@ struct Saved {
 struct SavedConfig {
     identities: Vec<AuthzIdentity>,
     role_hosts: BTreeMap<String, Vec<String>>,
+    session_headers: Vec<String>,
 }
 
-fn saved(store: &WorkspaceStore) -> Result<Saved, String> {
+pub(crate) fn saved(store: &WorkspaceStore) -> Result<Saved, String> {
     let raw = store
         .get_kv(AUTHZ_SETTINGS_KEY)
         .map_err(|e| format!("cannot read the saved roles: {e}"))?;
@@ -73,8 +75,17 @@ pub fn saved_headers(store: &WorkspaceStore) -> Result<Vec<HeaderList>, String> 
 }
 
 impl Saved {
-    fn hosts(&self, name: &str) -> &[String] {
+    pub(crate) fn hosts(&self, name: &str) -> &[String] {
         hosts_of(&self.config.role_hosts, name).unwrap_or_default()
+    }
+
+    pub(crate) fn identities(&self) -> &[AuthzIdentity] {
+        &self.config.identities
+    }
+
+    /// The headers listed as carrying a session.
+    pub(crate) fn session_headers(&self) -> &[String] {
+        &self.config.session_headers
     }
 }
 
@@ -174,6 +185,9 @@ pub struct RoleSummary {
     /// Why it cannot be used, when it cannot.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unusable: Option<String>,
+    /// Set for an account that signs in by itself and can be used.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub login: Option<&'static str>,
 }
 
 /// The header names and values a role sends, the values as stored or as vault handles.
@@ -223,36 +237,81 @@ fn unusable(hosts: &[String], headers: &[(String, String)]) -> Option<String> {
     }
 }
 
-/// Every role of the workspace.
+/// Every role of the workspace. One a login names signs in by itself: its stored credential
+/// is not what it sends, and `sessions` says where its login stands.
 ///
 /// # Errors
-/// The saved roles cannot be read.
-pub fn list(store: &WorkspaceStore, vault: &AgentVaultBroker) -> Result<Vec<RoleSummary>, String> {
+/// The saved roles or session rules cannot be read.
+pub fn list(
+    store: &WorkspaceStore,
+    vault: &AgentVaultBroker,
+    sessions: &SessionRegistry,
+) -> Result<Vec<RoleSummary>, String> {
     let saved = saved(store)?;
+    let accounts = account_rules(store)?;
     let mut names: Vec<&str> = saved
         .config
         .identities
         .iter()
         .map(|identity| identity.name.as_str())
         .collect();
-    for role in [AuthRole::UserA, AuthRole::UserB, AuthRole::Admin] {
-        if !names.iter().any(|n| n.eq_ignore_ascii_case(role.as_str())) {
-            names.push(role.as_str());
+    let others = [AuthRole::UserA, AuthRole::UserB, AuthRole::Admin]
+        .map(|role| role.as_str())
+        .into_iter()
+        .chain(accounts.iter().map(|rule| rule.account.as_str()));
+    for name in others {
+        if !names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+            names.push(name);
         }
     }
-    Ok(names
-        .into_iter()
-        .filter_map(|name| {
-            let (name, headers) = credentials(&saved, vault, name)?;
-            let hosts = saved.hosts(&name).to_vec();
-            Some(RoleSummary {
-                unusable: unusable(&hosts, &headers),
-                headers: headers.into_iter().map(|(header, _)| header).collect(),
-                name,
-                hosts,
-            })
+    let mut roles = Vec::new();
+    for name in names {
+        let Some(state) = account_state(store, sessions, name)? else {
+            if let Some((name, headers)) = credentials(&saved, vault, name) {
+                let hosts = saved.hosts(&name).to_vec();
+                roles.push(RoleSummary {
+                    unusable: unusable(&hosts, &headers),
+                    headers: headers.into_iter().map(|(header, _)| header).collect(),
+                    name,
+                    hosts,
+                    login: None,
+                });
+            }
+            continue;
+        };
+        let name = credentials(&saved, vault, name).map_or_else(|| name.to_string(), |(n, _)| n);
+        let mut hosts = saved.hosts(&name).to_vec();
+        let mut headers = Vec::new();
+        // Its own headers and hosts are read from a URL it reaches, when it can be taken up.
+        if let Some(account) = hosts_url(store, &name) {
+            hosts = account.hosts().to_vec();
+            headers = account.header_names();
+        }
+        roles.push(RoleSummary {
+            login: state.is_ok().then_some("signs in by itself"),
+            unusable: state.err(),
+            name,
+            hosts,
+            headers,
+        });
+    }
+    Ok(roles)
+}
+
+/// The account `name`, taken up for its login's check page.
+fn hosts_url(store: &WorkspaceStore, name: &str) -> Option<AccountLogin> {
+    let rules = crate::session_rules::load_session_rules(store).ok()?;
+    let page = rules.iter().find_map(|rule| {
+        rule.actions.iter().find_map(|action| match action {
+            crate::session_rules::SessionAction::LoginMacro {
+                account: Some(held),
+                check,
+                ..
+            } if held.eq_ignore_ascii_case(name) => Url::parse(&check.page.as_ref()?.url).ok(),
+            _ => None,
         })
-        .collect())
+    })?;
+    account_login(store, name, &page).ok().flatten()
 }
 
 /// A role ready to be put on a request.
@@ -265,6 +324,9 @@ pub struct Applied {
     /// The vault that fills those handles in: the call that named the role sends with this
     /// one, and every other copy refuses them.
     pub vault: AgentVaultBroker,
+    /// Set when a login names the role: it has no `headers`, and is sent by
+    /// [`crate::send_as`].
+    pub account: Option<Arc<AccountLogin>>,
 }
 
 /// Whether any text or name in `value` passes `test`.
@@ -401,6 +463,16 @@ impl Applied {
         headers: impl IntoIterator<Item = (&'h str, &'h str)>,
     ) -> Result<(), String> {
         for (name, value) in headers {
+            if let Some(account) = &self.account {
+                if account.refuses_header(name, value) {
+                    return Err(format!(
+                        "role '{}' signs in by itself, and this call also sets '{name}'; leave \
+                         it out. Nothing was sent",
+                        self.name
+                    ));
+                }
+                continue;
+            }
             if name.eq_ignore_ascii_case("cookie") && only_csrf_cookies(value) {
                 continue;
             }
@@ -456,15 +528,19 @@ impl Applied {
     /// Whether the server's answer, or the token itself, says the session is over.
     #[must_use]
     pub fn looks_expired(&self, status: u16, response: &HeaderList) -> bool {
-        self.signs_in() && (super::says_token_invalid(status, response) || self.expired())
+        // What an account's answers say of its session, [`crate::send_as`] reads.
+        self.account.is_none()
+            && self.signs_in()
+            && (super::says_token_invalid(status, response) || self.expired())
     }
 }
 
 /// The role `name`, to be sent to `url`. [`ANONYMOUS`] puts nothing on the request.
 ///
 /// # Errors
-/// The role is unknown, has no credential, is bound to no host, or not to this one. Nothing may
-/// be sent then: a request without the role would answer another question.
+/// The role is unknown, has no credential, is bound to no host, or not to this one, or its
+/// login cannot be used. Nothing may be sent then: a request without the role would answer
+/// another question.
 pub fn apply(
     store: &WorkspaceStore,
     vault: &AgentVaultBroker,
@@ -477,16 +553,29 @@ pub fn apply(
             name: ANONYMOUS.to_string(),
             headers: Vec::new(),
             vault: vault.granting(&[]),
+            account: None,
         });
     }
     let saved = saved(store)?;
+    let parsed = Url::parse(url).map_err(|e| format!("invalid url: {e}"))?;
+    let account = account_login(store, name, &parsed)
+        .map_err(|why| format!("role '{name}' cannot be used: {why}; nothing was sent"))?;
+    if let Some(account) = account {
+        let name = credentials(&saved, vault, name)
+            .map_or_else(|| account.name().to_string(), |(name, _)| name);
+        return Ok(Applied {
+            name,
+            headers: Vec::new(),
+            vault: vault.granting(&[]),
+            account: Some(Arc::new(account)),
+        });
+    }
     let (name, headers) = credentials(&saved, vault, name)
         .ok_or_else(|| format!("unknown role '{name}'; list_roles names them"))?;
     let hosts = saved.hosts(&name);
     if let Some(why) = unusable(hosts, &headers) {
         return Err(format!("role '{name}' cannot be used: {why}"));
     }
-    let parsed = Url::parse(url).map_err(|e| format!("invalid url: {e}"))?;
     if fits(hosts, &parsed).is_none() {
         return Err(format!(
             "role '{name}' is bound to {}, not to {}; nothing was sent",
@@ -519,6 +608,7 @@ pub fn apply(
         name,
         headers,
         vault,
+        account: None,
     })
 }
 

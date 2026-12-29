@@ -225,6 +225,7 @@ fn prove(app: &App, lab: SocketAddr, attack_id: i64, control_id: i64) {
     let outcome = host.runtime.block_on(async {
         let policy = host.scope.lock().await.for_operator();
         let ctx = agent::GateContext {
+            logins: &agent::RunLogins::default(),
             policy: &policy,
             store: &host.store,
             blobs: Some(&host.blobs),

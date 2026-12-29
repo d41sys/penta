@@ -368,8 +368,13 @@ impl Rig {
                 store: &self.store,
                 blobs: None,
                 bus: None,
+                sessions: None,
             },
             &AttackControl::default(),
+            proxy::authz::AccountUse {
+                caller: proxy::Caller::Operator,
+                sign_in: proxy::SignInMode::May,
+            },
         )
         .await?
         .ok_or("the check produced no result")?)

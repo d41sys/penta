@@ -1133,18 +1133,21 @@ mod tests {
         let vault = AgentVaultBroker::ephemeral();
         let policy = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true);
 
-        store.upsert_finding(&domain::FindingRecord {
-            id: "F-1".to_string(),
-            title: "Token accepted".to_string(),
-            severity: "high".to_string(),
-            vuln_class: "CWE-287".to_string(),
-            status: "verified".to_string(),
-            asset_id: None,
-            traffic_id: None,
-            summary: "Sent Authorization: Bearer opaquecredentialvalue".to_string(),
-            poc_script: None,
-            created_at_ms: 1,
-        })?;
+        store.upsert_finding(
+            &domain::FindingRecord {
+                id: "F-1".to_string(),
+                title: "Token accepted".to_string(),
+                severity: "high".to_string(),
+                vuln_class: "CWE-287".to_string(),
+                status: "verified".to_string(),
+                asset_id: None,
+                traffic_id: None,
+                summary: "Sent Authorization: Bearer opaquecredentialvalue".to_string(),
+                poc_script: None,
+                created_at_ms: 1,
+            },
+            domain::VerdictSource::Scan,
+        )?;
 
         // First run pauses at ApprovalGate
         let ctx1 = WorkflowRunContext::default();

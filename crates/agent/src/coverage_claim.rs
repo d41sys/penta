@@ -566,18 +566,21 @@ mod tests {
             TrafficState::Complete,
         ))?;
         for (finding, traffic_id) in [("F-1", Some(id)), ("F-import", None)] {
-            store.upsert_finding(&FindingRecord {
-                id: finding.into(),
-                title: "IDOR".into(),
-                severity: "high".into(),
-                vuln_class: "CWE-639".into(),
-                status: "verified".into(),
-                asset_id: None,
-                traffic_id,
-                summary: String::new(),
-                poc_script: None,
-                created_at_ms: 1,
-            })?;
+            store.upsert_finding(
+                &FindingRecord {
+                    id: finding.into(),
+                    title: "IDOR".into(),
+                    severity: "high".into(),
+                    vuln_class: "CWE-639".into(),
+                    status: "verified".into(),
+                    asset_id: None,
+                    traffic_id,
+                    summary: String::new(),
+                    poc_script: None,
+                    created_at_ms: 1,
+                },
+                domain::VerdictSource::Scan,
+            )?;
         }
         let ask = |surface: &str, finding_id: &str| {
             check_coverage(
@@ -785,18 +788,21 @@ mod tests {
     fn a_reported_finding_is_an_issue_only_once_proven_and_a_verdict_ends_it() -> TestResult {
         let store = WorkspaceStore::open_in_memory()?;
         let id = sent(&store, "/search", TrafficTool::Agent)?;
-        store.upsert_finding(&FindingRecord {
-            id: "F-1".into(),
-            title: "XSS".into(),
-            severity: "high".into(),
-            vuln_class: "CWE-79".into(),
-            status: "candidate".into(),
-            asset_id: None,
-            traffic_id: Some(id),
-            summary: String::new(),
-            poc_script: None,
-            created_at_ms: 1,
-        })?;
+        store.upsert_finding(
+            &FindingRecord {
+                id: "F-1".into(),
+                title: "XSS".into(),
+                severity: "high".into(),
+                vuln_class: "CWE-79".into(),
+                status: "candidate".into(),
+                asset_id: None,
+                traffic_id: Some(id),
+                summary: String::new(),
+                poc_script: None,
+                created_at_ms: 1,
+            },
+            domain::VerdictSource::Scan,
+        )?;
         let reported = CoverageClaim {
             finding_id: "F-1",
             ..claim("/search", CoverageOutcome::Reported, Vec::new())

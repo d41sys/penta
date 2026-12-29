@@ -81,6 +81,7 @@ async fn custom_active_checks_run_in_audits_and_on_the_test_bench() -> TestResul
         store: &store,
         blobs: None,
         bus: None,
+        sessions: None,
     };
     let reflect = parse_yaml_template(sample_active_template_yaml())?;
     let git = parse_yaml_template(GIT_CONFIG)?;
@@ -181,6 +182,7 @@ async fn a_finding_is_named_by_the_checks_path_not_by_its_random_value() -> Test
         store: &store,
         blobs: None,
         bus: None,
+        sessions: None,
     };
     let cfg = ActiveAuditConfig {
         checks: vec![CheckId::Custom],

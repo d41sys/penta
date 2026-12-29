@@ -77,6 +77,7 @@ impl Run {
             ProxyRoute::Direct(&Upstream::direct()),
             Some(&AgentVaultBroker::ephemeral()),
             None,
+            &proxy::SessionRegistry::new(),
         )
         .await;
         assert_eq!(report.verdict, verdict, "{}", report.summary);
@@ -191,6 +192,7 @@ impl Setup {
         let applied = parsed.apply_roles(&store, &vault)?;
         let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
         let ctx = GateContext {
+            logins: &agent::RunLogins::default(),
             policy: &policy,
             store: &store,
             blobs: Some(&blobs),

@@ -22,6 +22,7 @@ mod untried;
 
 pub use attestation::{AttestationInput, export_attestation_markdown};
 pub use linked::{LinkedReport, ReportFormat, is_screenshot_asset};
+pub(crate) use pdf::utc_minute;
 pub use pdf::{PdfBlock, PdfError, PdfReport, export_findings_pdf, render_pdf};
 pub use report::{
     Exported, ReportError, Screenshots, export_workspace_attestation, export_workspace_pdf,
@@ -30,8 +31,9 @@ pub use report::{
 use crate::fingerprint::{compute_finding_fingerprint, names_a_place, normalize_vuln_class};
 use crate::screenshot::Screenshot;
 use crate::store::{
-    CoverageEntryRecord, FindingCvss4Record, FindingEvidenceRecord, FindingRecord,
-    FindingRetestRecord, FindingTriageRecord, PassiveAlertRecord, given_by_words, triage_label,
+    CoverageEntryRecord, FindingCvss4Record, FindingEvidenceRecord, FindingLane, FindingRecord,
+    FindingRetestRecord, FindingTriageRecord, PassiveAlertRecord, finding_verdict_label,
+    given_by_words, triage_label,
 };
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -167,6 +169,56 @@ pub fn parse_and_score_cvss4(vector_str: &str) -> Result<CvssV4Score, CvssV4Erro
     validate_cvss4_vector(vector_str)
 }
 
+/// Who a report says gave a finding's verdict.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerdictAuthor {
+    Person,
+    #[default]
+    Machine,
+}
+
+impl VerdictAuthor {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Person => "person",
+            Self::Machine => "machine",
+        }
+    }
+
+    /// As the reports for people say it.
+    #[must_use]
+    pub const fn words(self) -> &'static str {
+        match self {
+            Self::Person => "given by a person",
+            Self::Machine => "given by Penta",
+        }
+    }
+}
+
+/// What a report says of a finding's verdict. One made without a store was given by a machine
+/// and has no mark.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportVerdict {
+    #[serde(default)]
+    pub lane: FindingLane,
+    #[serde(default, rename = "verdict_by")]
+    pub by: VerdictAuthor,
+    /// A newer result disagrees with the person's verdict, and nobody has answered it.
+    #[serde(default)]
+    pub new_result_disagrees: bool,
+    /// A person decided it: it is never merged with another finding.
+    #[serde(skip)]
+    pub judged: bool,
+    /// The retests, by id, whose result was not applied to the finding.
+    #[serde(skip)]
+    pub not_applied: Vec<i64>,
+}
+
+/// The words for an open mark, the same in every report for people.
+const DISAGREES: &str = "A newer result disagrees";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EnrichedFinding {
     pub finding: FindingRecord,
@@ -179,9 +231,64 @@ pub struct EnrichedFinding {
     /// Sanitized screenshots, which only the HTML, Markdown and PDF reports carry.
     #[serde(skip)]
     pub screenshots: Vec<Screenshot>,
+    #[serde(flatten)]
+    pub verdict: ReportVerdict,
 }
 
 impl EnrichedFinding {
+    /// The verdict in one word, as the screen has it.
+    #[must_use]
+    pub fn verdict_label(&self) -> &'static str {
+        let triage = self
+            .triage
+            .as_ref()
+            .map_or("pending", |t| t.triage_status.as_str());
+        finding_verdict_label(&self.finding.status, triage, self.verdict.lane)
+    }
+
+    /// What a list of retests adds to one whose result was not applied.
+    fn kept_words(&self, retest: &FindingRetestRecord) -> &'static str {
+        if self.verdict.not_applied.contains(&retest.id) {
+            ", not applied"
+        } else {
+            ""
+        }
+    }
+
+    /// The retests as the machine formats list them; `outcome` is set on one not applied.
+    fn listed_retests(&self) -> Value {
+        let mut listed = json!(self.retests);
+        if let Some(rows) = listed.as_array_mut() {
+            for (row, retest) in rows.iter_mut().zip(&self.retests) {
+                if self.verdict.not_applied.contains(&retest.id) {
+                    row["outcome"] = json!("not applied");
+                }
+            }
+        }
+        listed
+    }
+
+    /// The verdict and who gave it.
+    fn verdict_words(&self) -> String {
+        format!("{}, {}", self.verdict_label(), self.verdict.by.words())
+    }
+
+    /// The label as a machine reads it: `not_exploitable`, `wont_fix`.
+    fn verdict_code(&self) -> String {
+        self.verdict_label()
+            .replace('\'', "")
+            .replace(' ', "_")
+            .to_ascii_lowercase()
+    }
+
+    /// Whether a report may say how fresh the proof is: what a person said was exploited or
+    /// confirmed is never called unverified.
+    fn says_staleness(&self, staleness: &FindingStaleness) -> bool {
+        staleness.status != StalenessStatus::Unverified
+            || self.verdict.by != VerdictAuthor::Person
+            || !matches!(self.verdict_label(), "Exploited" | "Confirmed")
+    }
+
     /// Validate and attach an explicit FIRST CVSS v4.0 vector and computed score to this finding.
     pub fn with_cvss4_vector(mut self, vector_str: &str) -> Result<Self, CvssV4Error> {
         self.cvss4 = Some(parse_and_score_cvss4(vector_str)?);
@@ -196,12 +303,15 @@ impl EnrichedFinding {
     }
 
     /// Compute the staleness classification for this enriched finding using its attached retest
-    /// history (including any retests merged by cross-tool deduplication).
+    /// history (including any retests merged by cross-tool deduplication). A retest that was not
+    /// applied says nothing of how fresh the finding is.
     #[must_use]
     pub fn staleness(&self, now_ms: i64, stale_after_days: u64) -> FindingStaleness {
         compute_finding_staleness_inner(
             &self.finding,
-            &self.retests,
+            self.retests
+                .iter()
+                .filter(|rt| !self.verdict.not_applied.contains(&rt.id)),
             false,
             now_ms,
             stale_after_days,
@@ -278,18 +388,17 @@ pub fn compute_finding_staleness(
     now_ms: i64,
     stale_after_days: u64,
 ) -> FindingStaleness {
-    compute_finding_staleness_inner(finding, retests, true, now_ms, stale_after_days)
+    compute_finding_staleness_inner(finding, retests.iter(), true, now_ms, stale_after_days)
 }
 
-fn compute_finding_staleness_inner(
+fn compute_finding_staleness_inner<'a>(
     finding: &FindingRecord,
-    retests: &[FindingRetestRecord],
+    retests: impl Iterator<Item = &'a FindingRetestRecord>,
     filter_by_finding_id: bool,
     now_ms: i64,
     stale_after_days: u64,
 ) -> FindingStaleness {
     let newest_verified_retest_ms = retests
-        .iter()
         .filter(|rt| !filter_by_finding_id || rt.finding_id == finding.id)
         .filter(|rt| is_verified_retest_verdict(&rt.verdict))
         .map(|rt| rt.timestamp_ms)
@@ -364,7 +473,7 @@ pub fn enrich_findings(
 
 /// Merge raw findings with triage metadata, bound traffic evidence links, retest history, and CVSS v4.0 scores.
 #[must_use]
-pub fn enrich_findings_with_retests(
+pub(crate) fn enrich_findings_with_retests(
     findings: &[FindingRecord],
     triages: &[FindingTriageRecord],
     evidence: &[FindingEvidenceRecord],
@@ -404,6 +513,7 @@ pub fn enrich_findings_with_retests(
             cvss4: cvss_map.get(f.id.as_str()).cloned(),
             retests: retest_map.remove(f.id.as_str()).unwrap_or_default(),
             screenshots: Vec::new(),
+            verdict: ReportVerdict::default(),
         })
         .collect()
 }
@@ -413,7 +523,7 @@ pub fn enrich_findings_with_retests(
 pub fn export_findings_csv(items: &[EnrichedFinding]) -> String {
     let deduped = deduplicate_enriched_findings(items);
     let mut out = String::from(
-        "id,title,severity,vuln_class,status,triage_status,poe_level,asset_id,traffic_id,evidence_count,fingerprint,cvss4_score,cvss4_vector,summary\n",
+        "id,title,severity,vuln_class,status,triage_status,poe_level,asset_id,traffic_id,evidence_count,fingerprint,cvss4_score,cvss4_vector,summary,lane,verdict,verdict_by,new_result_disagrees\n",
     );
     for item in &deduped {
         let f = &item.finding;
@@ -439,6 +549,10 @@ pub fn export_findings_csv(items: &[EnrichedFinding]) -> String {
             cvss.map_or_else(String::new, |c| format!("{:.1}", c.score)),
             csv_escape(cvss.map_or("", |c| c.vector.as_str())),
             csv_escape(&f.summary),
+            item.verdict.lane.as_str().to_string(),
+            item.verdict_code(),
+            item.verdict.by.as_str().to_string(),
+            item.verdict.new_result_disagrees.to_string(),
         ]
         .join(",");
         out.push_str(&row);
@@ -451,7 +565,9 @@ pub fn export_findings_csv(items: &[EnrichedFinding]) -> String {
 struct JsonExportFinding {
     #[serde(flatten)]
     enriched: EnrichedFinding,
-    staleness: FindingStaleness,
+    verdict: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    staleness: Option<FindingStaleness>,
 }
 
 /// Export enriched findings as structured pretty JSON (automatically deduplicated) with finding
@@ -466,19 +582,26 @@ pub fn export_findings_json_with_staleness(
     let enriched: Vec<JsonExportFinding> = deduped
         .into_iter()
         .map(|item| {
-            let staleness = item.staleness(now_ms, stale_after_days);
+            let staleness = Some(item.staleness(now_ms, stale_after_days))
+                .filter(|staleness| item.says_staleness(staleness));
             JsonExportFinding {
+                verdict: item.verdict_code(),
                 enriched: item,
                 staleness,
             }
         })
         .collect();
-    serde_json::to_string_pretty(&json!({
+    let mut report = json!({
         "schema": "penta.findings.v1",
         "count": enriched.len(),
         "findings": enriched,
-    }))
-    .unwrap_or_else(|_| "{}".to_string())
+    });
+    if let Some(rows) = report["findings"].as_array_mut() {
+        for (row, found) in rows.iter_mut().zip(&enriched) {
+            row["retests"] = found.enriched.listed_retests();
+        }
+    }
+    serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())
 }
 
 /// Export enriched findings as structured pretty JSON (automatically deduplicated).
@@ -525,13 +648,17 @@ fn markdown_marked(items: &[EnrichedFinding], now_ms: i64, stale_after_days: u64
             triage_label(triage),
             poe
         ));
+        out.push_str(&format!("- **Verdict:** {}\n", item.verdict_words()));
+        if item.verdict.new_result_disagrees {
+            out.push_str(&format!("- **{DISAGREES}** with this verdict.\n"));
+        }
         if let Some(days) = staleness.age_days {
             out.push_str(&format!(
                 "- **Staleness:** {} ({days}d since last verification; stale after {}d)\n",
                 staleness.status.label(),
                 staleness.stale_after_days
             ));
-        } else {
+        } else if item.says_staleness(&staleness) {
             out.push_str(&format!(
                 "- **Staleness:** {} (never verified; stale after {}d)\n",
                 staleness.status.label(),
@@ -596,8 +723,13 @@ fn markdown_marked(items: &[EnrichedFinding], now_ms: i64, stale_after_days: u64
                 let by =
                     given_by_words(&rt.given_by).map_or_else(String::new, |by| format!(", {by}"));
                 out.push_str(&format!(
-                    "- **{}**{}{} @ `{}`{}\n",
-                    rt.verdict, status_str, by, rt.timestamp_ms, summary_str
+                    "- **{}**{}{}{} @ `{}`{}\n",
+                    rt.verdict,
+                    status_str,
+                    by,
+                    item.kept_words(rt),
+                    rt.timestamp_ms,
+                    summary_str
                 ));
             }
             out.push('\n');
@@ -738,17 +870,33 @@ pub fn export_findings_sarif_value_with_staleness(
                 "finding_id": f.id,
                 "status": f.status,
                 "triage_status": triage,
+                "lane": item.verdict.lane.as_str(),
+                "verdict": item.verdict_code(),
+                "verdict_by": item.verdict.by.as_str(),
+                "new_result_disagrees": item.verdict.new_result_disagrees,
                 "poe_level": poe,
                 "evidence_count": item.evidence.len(),
                 "retest_count": item.retests.len(),
-                "retests": item.retests,
+                "retests": item.listed_retests(),
                 "poc": f.poc_script,
-                "staleness": staleness.status.as_str(),
-                "stalenessAgeDays": staleness.age_days,
-                "stalenessLastVerifiedAtMs": staleness.last_verified_at_ms,
-                "stalenessThresholdDays": staleness.stale_after_days
             }
         });
+        if item.says_staleness(&staleness)
+            && let Some(props) = result_obj
+                .get_mut("properties")
+                .and_then(Value::as_object_mut)
+        {
+            props.insert("staleness".into(), json!(staleness.status.as_str()));
+            props.insert("stalenessAgeDays".into(), json!(staleness.age_days));
+            props.insert(
+                "stalenessLastVerifiedAtMs".into(),
+                json!(staleness.last_verified_at_ms),
+            );
+            props.insert(
+                "stalenessThresholdDays".into(),
+                json!(staleness.stale_after_days),
+            );
+        }
 
         if let Some(cvss) = cvss
             && let Some(props) = result_obj
@@ -1025,8 +1173,13 @@ fn build_sarif_code_flows(item: &EnrichedFinding, artifact_uri: &str) -> Option<
         };
         let by = given_by_words(&rt.given_by).map_or_else(String::new, |by| format!(", {by}"));
         let message = format!(
-            "Retest verdict '{}'{}{} @ {}ms{}",
-            rt.verdict, status_part, by, rt.timestamp_ms, summary_part
+            "Retest verdict '{}'{}{}{} @ {}ms{}",
+            rt.verdict,
+            status_part,
+            by,
+            item.kept_words(rt),
+            rt.timestamp_ms,
+            summary_part
         );
         steps.push(TraceStep {
             timestamp_ms: rt.timestamp_ms,
@@ -1386,6 +1539,29 @@ fn html_marked(
     let max_bar = c_crit.max(c_high).max(c_med).max(c_low).max(1);
     let bar_w = |c: usize| -> usize { (c * 220) / max_bar };
 
+    // Left out of the counts, but a report still says what became of them and who said so.
+    let excluded_rows: String = deduped
+        .iter()
+        .filter(|i| !active_findings.iter().any(|a| a.finding.id == i.finding.id))
+        .map(|item| {
+            let mark = if item.verdict.new_result_disagrees {
+                format!(". {DISAGREES}")
+            } else {
+                String::new()
+            };
+            format!(
+                "<li>{title} &mdash; {verdict}{mark}</li>",
+                title = html_escape(&item.finding.title),
+                verdict = html_escape(&item.verdict_words()),
+            )
+        })
+        .collect();
+    let excluded_block = if excluded_rows.is_empty() {
+        String::new()
+    } else {
+        format!("<h2>Excluded from the counts</h2><ul>{excluded_rows}</ul>")
+    };
+
     let mut finding_rows = String::new();
     for item in &active_findings {
         let f = &item.finding;
@@ -1404,12 +1580,19 @@ fn html_marked(
                 cls = staleness.status.as_str(),
                 label = staleness.status.label(),
             )
-        } else {
+        } else if item.says_staleness(&staleness) {
             format!(
                 "<span class=\"badge stale-{cls}\">Staleness: {label}</span>",
                 cls = staleness.status.as_str(),
                 label = staleness.status.label(),
             )
+        } else {
+            String::new()
+        };
+        let disagrees = if item.verdict.new_result_disagrees {
+            format!("<span class=\"badge stale-stale\">{DISAGREES}</span>")
+        } else {
+            String::new()
         };
         let rem = lookup_living_remediation(&f.vuln_class).plain();
         let ev_ids: Vec<String> = item
@@ -1435,8 +1618,9 @@ fn html_marked(
                     let by = given_by_words(&rt.given_by)
                         .map_or_else(String::new, |by| format!(", {by}"));
                     format!(
-                        "<li><strong>{verdict}</strong>{code}{by} @ <code>{ts}</code>{note}</li>",
+                        "<li><strong>{verdict}</strong>{code}{by}{kept} @ <code>{ts}</code>{note}</li>",
                         verdict = html_escape(&rt.verdict),
+                        kept = item.kept_words(rt),
                         ts = rt.timestamp_ms,
                     )
                 })
@@ -1453,6 +1637,8 @@ fn html_marked(
                 {cvss_badge}
                 <span class=\"badge\">{vuln}</span>
                 <span class=\"badge\">PoE {poe}</span>
+                <span class=\"badge\">Verdict: {verdict}</span>
+                {disagrees}
                 <span class=\"badge\">{triage}</span>
                 <span class=\"badge\">{status}</span>
                 {staleness_badge}
@@ -1472,6 +1658,8 @@ fn html_marked(
             cvss_badge = cvss_badge,
             vuln = html_escape(&f.vuln_class),
             poe = html_escape(poe),
+            verdict = html_escape(&item.verdict_words()),
+            disagrees = disagrees,
             triage = html_escape(triage_label(triage)),
             status = html_escape(&f.status),
             staleness_badge = staleness_badge,
@@ -1544,6 +1732,7 @@ fn html_marked(
   </svg>
   <h2>Findings Ledger</h2>
   {rows}
+  {excluded_block}
 </body>
 </html>",
         ws = html_escape(workspace_name),
@@ -1798,7 +1987,9 @@ pub fn deduplicate_enriched_findings(items: &[EnrichedFinding]) -> Vec<EnrichedF
                     None => compute_finding_fingerprint(&finding.vuln_class, "", &finding.title),
                 }
             });
-        let key = if failed_its_proof(item) {
+        let key = if item.verdict.judged {
+            format!("judged:{}", item.finding.id)
+        } else if failed_its_proof(item) {
             format!("dismissed:{key}")
         } else {
             key
@@ -1821,6 +2012,9 @@ pub fn deduplicate_enriched_findings(items: &[EnrichedFinding]) -> Vec<EnrichedF
                 > finding_status_rank(&existing.finding.status)
             {
                 existing.finding.status = item.finding.status.clone();
+            }
+            if lane_rank(item.verdict.lane) > lane_rank(existing.verdict.lane) {
+                existing.verdict.lane = item.verdict.lane;
             }
             if existing.finding.poc_script.is_none() && item.finding.poc_script.is_some() {
                 existing.finding.poc_script = item.finding.poc_script.clone();
@@ -1862,6 +2056,9 @@ pub fn deduplicate_enriched_findings(items: &[EnrichedFinding]) -> Vec<EnrichedF
                         && r.verdict == rt.verdict
                         && r.summary == rt.summary
                 }) {
+                    if item.verdict.not_applied.contains(&rt.id) {
+                        existing.verdict.not_applied.push(rt.id);
+                    }
                     existing.retests.push(rt.clone());
                 }
             }
@@ -1884,6 +2081,14 @@ pub fn deduplicate_enriched_findings(items: &[EnrichedFinding]) -> Vec<EnrichedF
         .into_iter()
         .filter_map(|k| merged.remove(&k))
         .collect()
+}
+
+fn lane_rank(lane: FindingLane) -> u8 {
+    match lane {
+        FindingLane::Exploited => 2,
+        FindingLane::Candidate => 1,
+        FindingLane::Refuted => 0,
+    }
 }
 
 fn sev_weight(sev: &str) -> u8 {
@@ -3559,6 +3764,7 @@ mod tests {
     #[test]
     fn a_failed_proof_does_not_take_the_place_of_an_open_or_verified_finding() {
         let mk = |id: &str, status: &str, triage_status: &str| EnrichedFinding {
+            verdict: Default::default(),
             screenshots: Vec::new(),
             finding: FindingRecord {
                 id: id.to_string(),
@@ -3612,6 +3818,7 @@ mod tests {
     #[test]
     fn findings_without_a_fingerprint_merge_only_where_they_name_one_place() {
         let mk = |id: &str, title: &str, asset: Option<&str>| EnrichedFinding {
+            verdict: Default::default(),
             screenshots: Vec::new(),
             finding: FindingRecord {
                 id: id.to_string(),
@@ -3654,6 +3861,7 @@ mod tests {
     #[test]
     fn deduplicates_cross_tool_findings_and_resolves_living_remediation() {
         let mk = |id: &str, sev: &str, traffic_id: i64| EnrichedFinding {
+            verdict: Default::default(),
             screenshots: Vec::new(),
             finding: FindingRecord {
                 id: id.to_string(),
@@ -3701,6 +3909,7 @@ mod tests {
     fn deduplication_upgrades_poe_triage_notes_and_uses_canonical_fallback_across_all_exporters()
     -> Result<(), Box<dyn std::error::Error>> {
         let nuclei_candidate = EnrichedFinding {
+            verdict: Default::default(),
             screenshots: Vec::new(),
             finding: FindingRecord {
                 id: "nuclei-sqli-1".to_string(),
@@ -3735,6 +3944,7 @@ mod tests {
         };
 
         let penta_verified = EnrichedFinding {
+            verdict: Default::default(),
             screenshots: Vec::new(),
             finding: FindingRecord {
                 id: "penta-sqli-1".to_string(),
@@ -3878,6 +4088,7 @@ mod tests {
         );
 
         let enriched = vec![EnrichedFinding {
+            verdict: Default::default(),
             screenshots: Vec::new(),
             finding: FindingRecord {
                 id: "F-LEAK".to_string(),
@@ -3990,6 +4201,7 @@ mod tests {
 
         // Also verify `deduplicate_enriched_findings` with `asset_id: None` and em-dash title
         let finding_emdash = EnrichedFinding {
+            verdict: Default::default(),
             screenshots: Vec::new(),
             finding: FindingRecord {
                 id: "F-UTF8".to_string(),
@@ -4027,6 +4239,7 @@ mod tests {
             created_at_ms: 1000,
         };
         let enriched = vec![EnrichedFinding {
+            verdict: Default::default(),
             screenshots: Vec::new(),
             finding,
             triage: Some(FindingTriageRecord {

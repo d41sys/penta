@@ -20,7 +20,7 @@ use domain::static_re::{
     MAX_FILE_BYTES as MAX_RE_BLOB_BYTES, MAX_RE_PAGE_LIMIT, MAX_RE_SLICE_BYTES, PagedReQuery,
     ReQueryError, query_byte_slice, query_sections_paged, query_strings_paged,
 };
-use domain::{BlobError, BlobStore, WorkspaceStore};
+use domain::{BlobError, BlobStore, TrafficRecord, WorkspaceStore};
 use policy::{ActionRisk, PolicyDecision, ScopePolicy, frame_untrusted_output};
 use proxy::api_map::{
     API_MAP_DESCRIPTION, API_MAP_TOOL, ApiMapQuery, api_map, api_map_input_schema,
@@ -1058,7 +1058,8 @@ fn dispatch(
                         });
                     store
                         .list_traffic(limit)
-                        .map(|rows| {
+                        .map(|mut rows| {
+                            rows.iter_mut().for_each(TrafficRecord::hide_login_step);
                             json!({ "content": [{ "type": "text", "text": serde_json::to_string(&rows).unwrap_or_default() }] })
                         })
                         .map_err(|e| (JSONRPC_SERVER_ERROR, e.to_string()))
@@ -1953,20 +1954,23 @@ done
                 ..domain::TrafficRecord::default()
             })?;
         }
-        store.upsert_finding(&domain::FindingRecord {
-            id: "F-1".to_string(),
-            title: "Leaked token in response".to_string(),
-            severity: "high".to_string(),
-            vuln_class: "CWE-200".to_string(),
-            status: "verified".to_string(),
-            asset_id: None,
-            traffic_id: None,
-            summary: format!("Observed Authorization: Bearer {test_bearer} and {test_gh_pat}"),
-            poc_script: Some(format!(
-                "curl -H 'X-Api-Key: {test_poc_key}' http://target.local"
-            )),
-            created_at_ms: 1_700_000_000_000,
-        })?;
+        store.upsert_finding(
+            &domain::FindingRecord {
+                id: "F-1".to_string(),
+                title: "Leaked token in response".to_string(),
+                severity: "high".to_string(),
+                vuln_class: "CWE-200".to_string(),
+                status: "verified".to_string(),
+                asset_id: None,
+                traffic_id: None,
+                summary: format!("Observed Authorization: Bearer {test_bearer} and {test_gh_pat}"),
+                poc_script: Some(format!(
+                    "curl -H 'X-Api-Key: {test_poc_key}' http://target.local"
+                )),
+                created_at_ms: 1_700_000_000_000,
+            },
+            domain::VerdictSource::Scan,
+        )?;
 
         // Oversized limit must clamp to 100
         let req_huge = JsonRpcRequest {
@@ -2117,18 +2121,21 @@ done
         let _ = std::fs::remove_dir_all(&dir);
         let blobs = BlobStore::open(&dir)?;
         let store = WorkspaceStore::open_in_memory()?;
-        store.upsert_finding(&domain::FindingRecord {
-            id: "F-1".into(),
-            title: "t".into(),
-            severity: "high".into(),
-            vuln_class: "CWE-639".into(),
-            status: "verified".into(),
-            asset_id: None,
-            traffic_id: None,
-            summary: "s".into(),
-            poc_script: None,
-            created_at_ms: 1,
-        })?;
+        store.upsert_finding(
+            &domain::FindingRecord {
+                id: "F-1".into(),
+                title: "t".into(),
+                severity: "high".into(),
+                vuln_class: "CWE-639".into(),
+                status: "verified".into(),
+                asset_id: None,
+                traffic_id: None,
+                summary: "s".into(),
+                poc_script: None,
+                created_at_ms: 1,
+            },
+            domain::VerdictSource::Scan,
+        )?;
         let shot = store.add_finding_attachment(
             domain::NewAttachment {
                 finding_id: "F-1",
@@ -2653,18 +2660,21 @@ done
             ("F-5", "high", "false_positive"),
         ];
         for (id, severity, status) in findings {
-            store.upsert_finding(&domain::FindingRecord {
-                id: id.to_string(),
-                title: secret_finding_title.to_string(),
-                severity: severity.to_string(),
-                vuln_class: "CWE-200".to_string(),
-                status: status.to_string(),
-                asset_id: Some("endpoint:/private/vault/export".to_string()),
-                traffic_id: None,
-                summary: format!("Observed {secret_cookie} at {secret_url}"),
-                poc_script: Some(format!("curl {secret_url}")),
-                created_at_ms: 1_700_000_001_000,
-            })?;
+            store.upsert_finding(
+                &domain::FindingRecord {
+                    id: id.to_string(),
+                    title: secret_finding_title.to_string(),
+                    severity: severity.to_string(),
+                    vuln_class: "CWE-200".to_string(),
+                    status: status.to_string(),
+                    asset_id: Some("endpoint:/private/vault/export".to_string()),
+                    traffic_id: None,
+                    summary: format!("Observed {secret_cookie} at {secret_url}"),
+                    poc_script: Some(format!("curl {secret_url}")),
+                    created_at_ms: 1_700_000_001_000,
+                },
+                domain::VerdictSource::Scan,
+            )?;
         }
 
         let req = JsonRpcRequest {

@@ -3,6 +3,7 @@
 //! Inspired by PortSwigger Research (James Kettle's Single-Packet / Limit-Overrun race testing)
 //! and Jason Haddix's "Two-Eye" baseline application workflow methodology.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -15,6 +16,7 @@ use url::Url;
 
 use crate::dial;
 use crate::group_send::{NO_VAULT, holds_handle};
+use crate::login::{LoginUse, SessionRegistry};
 use crate::raw_http::{RawReadError, RawTarget, record_exchange, serialize_request};
 use crate::replay::{
     ForeignHost, ReplayError, ReplayOptions, ReplayRequest, replay_request, replay_with_options,
@@ -185,6 +187,8 @@ async fn run_race_burst_with_config_now(
     let barrier = Arc::new(Barrier::new(concurrency));
     let started = Instant::now();
 
+    // One session for the whole burst: its copies must not each sign in.
+    let sessions = Arc::new(SessionRegistry::new());
     let mut handles = Vec::with_capacity(concurrency);
     for idx in 0..concurrency {
         let b = Arc::clone(&barrier);
@@ -194,6 +198,7 @@ async fn run_race_burst_with_config_now(
         let blobs_clone = blobs.cloned();
         let bus_clone = bus.cloned();
         let upstream = Arc::clone(&upstream);
+        let sessions = Arc::clone(&sessions);
         handles.push(tokio::spawn(async move {
             b.wait().await;
             let attempt_started = Instant::now();
@@ -208,6 +213,8 @@ async fn run_race_burst_with_config_now(
                         bus: bus_clone.as_ref(),
                         foreign_host,
                         upstream: Some(&upstream),
+                        sessions: Some(&sessions),
+                        login: LoginUse::Rules,
                         ..ReplayOptions::default()
                     },
                 ),
@@ -444,6 +451,17 @@ async fn run_last_byte_race_now(
         )));
     }
     let upstream = Upstream::given_or_saved(upstream, store).map_err(ReplayError::Upstream)?;
+    // A marker stands for a session and is never sent.
+    let mut requests = Cow::Borrowed(requests);
+    if requests
+        .iter()
+        .any(|r| crate::login::wire::holds_marker(&r.url, &r.headers, &r.body))
+    {
+        for r in requests.to_mut() {
+            crate::login::wire::strip_markers(&mut r.url, &mut r.headers, &mut r.body);
+        }
+    }
+    let requests = &*requests;
     let mut prepared = Vec::with_capacity(requests.len());
     for req in requests {
         if holds_handle(&req.url, &req.headers, &req.body) {

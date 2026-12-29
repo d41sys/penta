@@ -22,9 +22,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use base64::Engine as _;
 use domain::code_review::MAX_REPO_LIST_FILES;
 use domain::{
-    BlobStore, ConfinedRepo, FindingEvidenceRecord, FindingRecord, HeaderList, TrafficRecord,
-    TrafficScheme, WorkspaceStore, compute_finding_fingerprint, compute_source_fingerprint,
-    validate_confined_relative_path,
+    BlobStore, ConfinedRepo, FindingEvidenceRecord, FindingRecord, HeaderList, MachineResult,
+    TrafficRecord, TrafficScheme, TrafficTool, VerdictSource, WorkspaceStore,
+    compute_finding_fingerprint, compute_source_fingerprint, validate_confined_relative_path,
 };
 use policy::{
     ActionRisk, AgentGrants, ApprovalMatchKind, ApprovalRule, ApprovalRuleAction, Effect,
@@ -36,6 +36,10 @@ use proxy::api_map::API_MAP_TOOL;
 use proxy::authz::roles::{self, Applied};
 use proxy::replay::{ReplayOptions, ReplayRequest, ReplayResponse, replay_with_options};
 use proxy::suite::ToolSource;
+use proxy::{
+    AccountLogin, AccountSend, Caller, LoginBudget, LoginContext, SessionRegistry, SignInMode,
+    agent_send_error, holds_session_marker, send_as, strip_all_sessions,
+};
 use regex::RegexBuilder;
 use serde_json::{Value, json};
 
@@ -86,6 +90,10 @@ pub struct PocSubmission<'a> {
     pub proxy_url: Option<&'a str>,
     /// The vault that holds the credentials of the roles a proof names.
     pub view: &'a ModelView,
+    /// The workspace's signed-in sessions, for roles that sign in by themselves.
+    pub sessions: &'a Arc<SessionRegistry>,
+    /// The server's sign-ins of those roles.
+    pub budget: &'a Arc<LoginBudget>,
 }
 
 /// Future of one verification; `Ok` is the verdict the caller reads, `Err` means nothing was
@@ -125,6 +133,10 @@ pub struct McpWriteContext<'a> {
     pub docker: Option<DockerClient>,
     /// The vault roles are sent from, and what has been learned of the workspace's secrets.
     pub view: ModelView,
+    /// The workspace's signed-in sessions, for roles that sign in by themselves.
+    pub sessions: Arc<SessionRegistry>,
+    /// How often this server may still sign each of them in ([`LoginBudget::hourly`]).
+    pub budget: Arc<LoginBudget>,
 }
 
 impl std::fmt::Debug for McpWriteContext<'_> {
@@ -171,7 +183,8 @@ static WRITE_TOOLS: &[WriteTool] = &[
     WriteTool {
         name: "list_roles",
         description: "List the logged-in roles of this workspace that `role` can name: their \
-                      hosts and which headers they send, never a value. A role with `unusable` \
+                      hosts and which headers they send, never a value. A role with `login` signs in \
+                      by itself: name it and set no credential. A role with `unusable` \
                       is refused until a person fixes what it says.",
         schema: list_roles_schema,
         mutating: false,
@@ -179,7 +192,8 @@ static WRITE_TOOLS: &[WriteTool] = &[
         intent: list_roles_intent,
         call: |ctx, _, _| {
             Box::pin(async move {
-                roles::list(ctx.store, &ctx.view.vault).map(|roles| json!({ "roles": roles }))
+                roles::list(ctx.store, &ctx.view.vault, &ctx.sessions)
+                    .map(|roles| json!({ "roles": roles }))
             })
         },
     },
@@ -895,6 +909,9 @@ async fn send_http(
     let sent = send_recorded(ctx, policy, &req, follow, role.as_ref()).await?;
     let mut out = response_json(ctx, &sent.last, &sent.ids)?;
     name_role(&mut out, role.as_ref(), &sent.last, sent.left_origin);
+    if let Some(doubt) = sent.doubt {
+        out["session"] = json!(doubt);
+    }
     Ok(out)
 }
 
@@ -919,10 +936,9 @@ async fn send_recorded(
         vault_broker: role.map(|role| &role.vault),
         ..ReplayOptions::default()
     };
+    let account = role.and_then(|role| role.account.as_deref());
     let mut current = req.clone();
-    let mut last = replay_with_options(&current, policy, ctx.store, options())
-        .await
-        .map_err(|e| e.to_string())?;
+    let (mut last, mut doubt) = send_hop(ctx, policy, &current, account, options()).await?;
     let mut ids = vec![last.traffic_id];
     let send_tool = WRITE_TOOLS.iter().find(|t| t.name == "send_http");
     let mut left_origin = false;
@@ -935,18 +951,54 @@ async fn send_recorded(
         if authorize(ctx, tool.name, &request_intent(next.clone())).is_err() {
             break;
         }
-        last = replay_with_options(&next, policy, ctx.store, options())
-            .await
-            .map_err(|e| e.to_string())?;
-        ids.push(last.traffic_id);
         left_origin |= origin(&current.url) != origin(&next.url);
+        // Nothing of an account goes on to another origin, nor comes back with a later hop.
+        let account = account.filter(|_| !left_origin);
+        (last, doubt) = send_hop(ctx, policy, &next, account, options()).await?;
+        ids.push(last.traffic_id);
         current = next;
     }
     Ok(Sent {
         last,
         ids,
         left_origin,
+        doubt,
     })
+}
+
+/// One hop, as `account` when the call named a role that signs in by itself. With what is not
+/// known of that account's session.
+async fn send_hop(
+    ctx: &McpWriteContext<'_>,
+    policy: &ScopePolicy,
+    req: &ReplayRequest,
+    account: Option<&AccountLogin>,
+    options: ReplayOptions<'_>,
+) -> Result<(ReplayResponse, Option<String>), String> {
+    let Some(account) = account else {
+        return replay_with_options(req, policy, ctx.store, options)
+            .await
+            .map(|response| (response, None))
+            .map_err(|e| e.to_string());
+    };
+    let send = AccountSend {
+        ctx: LoginContext {
+            policy,
+            store: ctx.store,
+            blobs: ctx.blobs,
+            bus: None,
+            vault_broker: None,
+        },
+        sessions: &ctx.sessions,
+        caller: Caller::Agent(Arc::clone(&ctx.budget)),
+        sign_in: SignInMode::May,
+        refused: &|_| false,
+        tested: &[],
+    };
+    send_as(account, req, send, options)
+        .await
+        .map_err(|e| agent_send_error(account, &e))?
+        .for_agent(account)
 }
 
 /// What [`send_recorded`] did.
@@ -955,6 +1007,8 @@ struct Sent {
     /// The History ids of all hops.
     ids: Vec<i64>,
     left_origin: bool,
+    /// What is not known of the account's session the last answer came from.
+    doubt: Option<String>,
 }
 
 fn origin(url: &str) -> Option<url::Origin> {
@@ -1093,6 +1147,12 @@ fn build_repeat(
     if !edits.is_object() {
         return Err("'edits' must be an object".to_string());
     }
+    if record.tool == TrafficTool::Login {
+        return Err(format!(
+            "History id {id} is a step of a login, which holds its password; it is not \
+             repeated. Send as the account with `role` instead"
+        ));
+    }
     let mut headers = HeaderList::from_json(&record.request_headers_json).unwrap_or_default();
     let raw_body = match (&record.request_blob_hash, ctx.blobs) {
         (Some(hash), Some(blobs)) => blobs.get(hash).map_err(|e| e.to_string())?,
@@ -1125,7 +1185,17 @@ fn build_repeat(
     if args.get("role").is_some_and(|role| !role.is_null()) {
         // The role named now replaces whoever sent the recorded request.
         roles::strip_credentials(ctx.store, &mut headers)?;
-    } else if roles::strip_role_handles(&mut headers) {
+        let mut stripped = ReplayRequest {
+            method: record.method.clone(),
+            url: record_url(&record),
+            headers,
+            body: Vec::new(),
+        };
+        strip_all_sessions(ctx.store, &mut stripped)?;
+        headers = stripped.headers;
+    } else if roles::strip_role_handles(&mut headers)
+        || headers.iter().any(|(_, value)| holds_session_marker(value))
+    {
         return Err(
             "this request was sent as a role; name the role to send it as in `role` ('anon' \
              for none)"
@@ -1180,9 +1250,13 @@ async fn repeat_request(
         last,
         ids,
         left_origin,
+        doubt,
     } = send_recorded(ctx, policy, &req, follow, role.as_ref()).await?;
     let mut out = response_json(ctx, &last, &ids)?;
     name_role(&mut out, role.as_ref(), &last, left_origin);
+    if let Some(doubt) = doubt {
+        out["session"] = json!(doubt);
+    }
     out["original"] = json!({
         "traffic_id": original.id,
         "status_code": original.status_code,
@@ -1696,7 +1770,11 @@ fn record_finding(ctx: &McpWriteContext<'_>, args: &Value) -> Result<Value, Stri
         Some(id) if !dismissed_by_gate => (id, true),
         _ => ctx
             .store
-            .upsert_finding_dedup_with_fingerprint(&record, &place.fingerprint)
+            .upsert_finding_dedup_with_fingerprint(
+                &record,
+                &place.fingerprint,
+                VerdictSource::Agent,
+            )
             .map_err(|e| e.to_string())?,
     };
     let bound: Vec<i64> = ctx
@@ -1736,6 +1814,24 @@ fn record_finding(ctx: &McpWriteContext<'_>, args: &Value) -> Result<Value, Stri
         "deduplicated": deduplicated,
     });
     if deduplicated {
+        // A person's verdict stays, and the agent is told so.
+        let effect = ctx
+            .store
+            .note_machine_result(
+                &finding_id,
+                MachineResult::Found,
+                VerdictSource::Agent,
+                &stored.title,
+                now_ms(),
+            )
+            .map_err(|e| e.to_string())?;
+        if let Some(said) = ctx
+            .store
+            .judged_reply(&finding_id, effect)
+            .map_err(|e| e.to_string())?
+        {
+            reply["person_verdict"] = json!(said);
+        }
         // The caller sees which finding took its report, so it can tell a wrong match.
         let exchange = match stored.traffic_id {
             Some(id) => ctx.store.get_traffic_by_id(id).map_err(|e| e.to_string())?,
@@ -1882,6 +1978,8 @@ async fn verify_poc(
             repo_root: ctx.repo.as_ref().map(ConfinedRepo::root_path),
             proxy_url: ctx.proxy_url.as_deref(),
             view: &ctx.view,
+            sessions: &ctx.sessions,
+            budget: &ctx.budget,
         })
         .await
 }

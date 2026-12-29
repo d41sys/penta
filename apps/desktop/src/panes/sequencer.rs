@@ -9,8 +9,8 @@ use domain::HeaderList;
 use proxy::replay::{ReplayOptions, replay_with_options};
 use proxy::sequencer::{AnalysisOptions, Padding, analyze_token_samples_with};
 use proxy::{
-    CompiledTokenLocation, EntropyReport, FipsStatus, FipsTestResult, ReplayError, ReplayRequest,
-    TokenLocation, ToolSource,
+    CompiledTokenLocation, EntropyReport, FipsStatus, FipsTestResult, LoginUse, ReplayError,
+    ReplayRequest, Slot, TokenLocation, ToolSource,
 };
 use weft::kit::{ProgressBar, Tone};
 use weft::{Act, Align, Builtin, Cx, El, Strings, col, el, row};
@@ -808,6 +808,13 @@ fn start_capture(app: &mut App) {
                 return;
             }
         };
+    // The slot the token is sampled from gets no session of the workspace's login.
+    let sampled = app.sequencer.location_value.trim().to_string();
+    let tested = match app.sequencer.location_kind {
+        LocationKind::Cookie => vec![Slot::Cookie(sampled)],
+        LocationKind::Header => vec![Slot::Header(sampled)],
+        LocationKind::BodyRegex => Vec::new(),
+    };
     let count: usize = match app.sequencer.count_text.trim().parse::<usize>() {
         Ok(n) if (1..=MAX_CAPTURE_REQUESTS).contains(&n) => n,
         _ => {
@@ -903,6 +910,9 @@ fn start_capture(app: &mut App) {
                     tool_source: ToolSource::Sequencer,
                     // The headers box is the operator's, `Host` included.
                     foreign_host: proxy::ForeignHost::Typed,
+                    sessions: Some(&host.sessions),
+                    login: LoginUse::Rules,
+                    tested: &tested,
                     ..ReplayOptions::default()
                 },
             )
@@ -939,6 +949,8 @@ fn start_capture(app: &mut App) {
                             | ReplayError::PolicyDenied(_)
                             | ReplayError::Unrecorded { .. }
                             | ReplayError::Vault(_)
+                            // Another try counts towards locking the account.
+                            | ReplayError::SignIn { .. }
                     ) || consecutive_errors >= MAX_CONSECUTIVE_CAPTURE_ERRORS;
                     err_msg = Some(CaptureError::Other(err.to_string()));
                 }

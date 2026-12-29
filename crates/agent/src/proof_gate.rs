@@ -7,23 +7,27 @@ use protect::AgentVaultBroker;
 use proxy::authz::{roles, saved_config};
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use domain::blobs::{BlobError, BlobStore};
 use domain::{
     CvssV4Metrics, FindingEvidenceRecord, FindingLane, FindingRecord, FindingTriageRecord,
-    HeaderList, PocReplayRecord, ProofManifest, ProvenFinding, Role, StoreError, TrafficRecord,
-    TrafficScheme, TrafficState, WorkspaceStore, compute_finding_fingerprint, severity_label,
+    HeaderList, MachineResult, PocReplayRecord, ProofManifest, ProvenFinding, ProvenWrite, Role,
+    StoreError, TrafficRecord, TrafficScheme, TrafficState, VerdictSource, WorkspaceStore,
+    compute_finding_fingerprint, severity_label,
 };
 use policy::ScopePolicy;
-use proxy::Upstream;
 use proxy::browser::find_chromium;
+use proxy::{AccountLogin, Caller, SentAs, Upstream, account_login, two_rules_named};
 use serde::Deserialize;
 use serde_json::Value;
 use thiserror::Error;
 use url::Position;
 
+use crate::auth_diff::RunLogins;
 use crate::evidence::{EvidenceClaim, check_evidence, check_traffic_matches_target};
 use crate::verifier::access::{Shown, is_access_control};
+use crate::verifier::acting::Acting;
 use crate::verifier::{
     DismissalReason, FindingStage, Oracle, PocProof, PocRequest, ProofLevel, ProofReport,
     ProxyRoute, RetestCheck, SavedAccounts, ScriptHistory, VerifyError, Victim, check_filled_in,
@@ -222,6 +226,10 @@ impl ParsedSubmission {
                     Role::Named(role.name)
                 };
             }
+            request.account = role
+                .account
+                .as_ref()
+                .map(|account| account.name().to_string());
             for (header, handle) in role.headers {
                 granted.push(handle.clone());
                 // The call's anti-forgery cookies, which the conflict check let through, stay.
@@ -261,6 +269,7 @@ impl ParsedSubmission {
             notes.push(format!("victim is {}{expired}", role.name));
             granted.extend(role.headers.iter().map(|(_, handle)| handle.clone()));
             victim.headers = role.headers.into_iter().collect();
+            victim.account = role.account.map(|account| account.name().to_string());
             victim.attacker = match &tried_as {
                 Role::Named(name) => Some(name.clone()),
                 Role::Anonymous | Role::Unknown => None,
@@ -286,6 +295,11 @@ fn request_part(
         return None;
     };
     let mut obj = obj.clone();
+    if obj.contains_key("account") {
+        problems.push(format!(
+            "{key}.account cannot be set; name the role to send as in 'role'"
+        ));
+    }
     let role = match obj.remove("role") {
         None | Some(Value::Null) => None,
         Some(Value::String(r)) => Some(r),
@@ -380,6 +394,7 @@ pub fn parse_submission(args: &Value) -> Result<ParsedSubmission, DraftError> {
                     .map(|role| Victim {
                         role,
                         headers: std::collections::BTreeMap::new(),
+                        account: None,
                         attacker: None,
                     }),
             },
@@ -498,6 +513,8 @@ pub enum GateOutcome {
     Verified {
         finding: FindingRecord,
         report: ProofReport,
+        /// What to say when a person judged the finding: nothing of it was changed.
+        person: Option<String>,
     },
     /// The proof held but is not of the kind this weakness needs, or that kind could not be run
     /// here. The finding is stored open at L2, or left as it is when it was already verified or
@@ -506,6 +523,7 @@ pub enum GateOutcome {
         finding: FindingRecord,
         /// What is missing, as stored with the finding.
         note: Cow<'static, str>,
+        person: Option<String>,
     },
     /// A gate failed; the finding is stored as dismissed with `reason`.
     Dismissed {
@@ -513,6 +531,7 @@ pub enum GateOutcome {
         reason: DismissalReason,
         /// The proof report when the PoC ran, `None` when an earlier gate stopped it.
         report: Option<ProofReport>,
+        person: Option<String>,
     },
 }
 
@@ -530,8 +549,28 @@ impl GateOutcome {
     /// A short, serializable verdict for a tool result.
     #[must_use]
     pub fn to_json(&self) -> Value {
+        let mut verdict = self.result_json();
+        if let Some(said) = self.person() {
+            verdict["person_verdict"] = Value::String(said.to_string());
+        }
+        verdict
+    }
+
+    /// What to say when a person judged the finding.
+    #[must_use]
+    pub fn person(&self) -> Option<&str> {
         match self {
-            Self::Verified { finding, report } => serde_json::json!({
+            Self::Verified { person, .. }
+            | Self::Open { person, .. }
+            | Self::Dismissed { person, .. } => person.as_deref(),
+        }
+    }
+
+    fn result_json(&self) -> Value {
+        match self {
+            Self::Verified {
+                finding, report, ..
+            } => serde_json::json!({
                 "stage": FindingStage::Verified.as_str(),
                 "finding_id": finding.id,
                 "poe_level": report.level.as_str(),
@@ -540,7 +579,7 @@ impl GateOutcome {
                 "control_status": report.control.as_ref().map(|c| c.status),
                 "curl": report.curl_command,
             }),
-            Self::Open { finding, note } => serde_json::json!({
+            Self::Open { finding, note, .. } => serde_json::json!({
                 "stage": FindingStage::Candidate.as_str(),
                 "finding_id": finding.id,
                 "poe_level": ProofLevel::L2Evidence.as_str(),
@@ -550,6 +589,7 @@ impl GateOutcome {
                 finding,
                 reason,
                 report,
+                ..
             } => serde_json::json!({
                 "stage": FindingStage::Dismissed.as_str(),
                 "finding_id": finding.id,
@@ -592,6 +632,8 @@ pub struct GateContext<'a> {
     pub proxy: Option<ProxyRoute<'a>>,
     /// Fills in the `{{vault:...}}` handles of the proof's requests.
     pub vault: Option<&'a protect::AgentVaultBroker>,
+    /// Signs in the accounts the proof's requests are sent as, within one run's budget.
+    pub logins: &'a RunLogins,
     pub now_ms: i64,
 }
 
@@ -687,12 +729,13 @@ async fn submit_finding_in(
         if taken()? {
             finding.id = format!("{}-dismissed-{}", draft.id, ctx.now_ms);
         }
-        store_dismissed(ctx, &fp, &finding, &score.vector, &reason, level).map(|()| {
-            GateOutcome::Dismissed {
-                finding,
-                reason,
-                report,
-            }
+        let write = store_dismissed(ctx, &fp, &finding, &score.vector, &reason, level)?;
+        let (finding, person) = stored(ctx, &write, finding)?;
+        Ok::<_, StoreError>(GateOutcome::Dismissed {
+            finding,
+            reason,
+            report,
+            person,
         })
     };
 
@@ -715,9 +758,16 @@ async fn submit_finding_in(
             None,
         )?);
     }
+    let mut untold = None;
     let refused = match &draft.counterevidence {
-        Some(c) => control_mismatch(ctx, c.control_traffic_id, proof, claim)?
-            .map(DismissalReason::ControlMismatch),
+        Some(c) => match control_mismatch(ctx, c.control_traffic_id, proof, claim)? {
+            Some(ControlDoubt::Mismatch(why)) => Some(DismissalReason::ControlMismatch(why)),
+            Some(ControlDoubt::Untold(why)) => {
+                untold = Some(why);
+                None
+            }
+            None => None,
+        },
         None => Some(DismissalReason::NoCounterevidence),
     };
     if let Some(reason) = refused {
@@ -735,9 +785,18 @@ async fn submit_finding_in(
         if let Some(finding) = &existing
             && settled(ctx.store, finding)?
         {
+            // Seen again, not proven; a person who called it fixed is shown that.
+            let effect = ctx.store.note_machine_result(
+                &finding.id,
+                MachineResult::Found,
+                VerdictSource::Proof,
+                &note,
+                ctx.now_ms,
+            )?;
             return Ok(GateOutcome::Open {
                 finding: finding.clone(),
                 note,
+                person: ctx.store.judged_reply(&finding.id, effect)?,
             });
         }
         let finding = record(
@@ -749,9 +808,18 @@ async fn submit_finding_in(
             curl,
             ctx.now_ms,
         );
-        store_open(ctx, &fp, &finding, &score.vector, claim, &note, exchanges)?;
-        Ok(GateOutcome::Open { finding, note })
+        let write = store_open(ctx, &fp, &finding, &score.vector, claim, &note, exchanges)?;
+        let (finding, person) = stored(ctx, &write, finding)?;
+        Ok(GateOutcome::Open {
+            finding,
+            note,
+            person,
+        })
     };
+
+    if let Some(why) = untold {
+        return hold_open(why.into(), None, &[]);
+    }
 
     // The gate sends the attack twice. A second deletion finds nothing and would refute a
     // finding that is true, so none is sent.
@@ -768,8 +836,31 @@ async fn submit_finding_in(
             ProxyRoute::Direct(&saved)
         }
     };
-    let ran = run_proof_in(browser, ctx.policy, proof, proxy, ctx.vault, ctx.scripts()).await;
+    let acting = Acting::new(
+        ctx.store,
+        ctx.blobs,
+        &ctx.logins.sessions,
+        Caller::Agent(Arc::clone(&ctx.logins.budget)),
+    );
+    let ran = run_proof_in(
+        browser,
+        ctx.policy,
+        proof,
+        proxy,
+        ctx.vault,
+        Some(&acting),
+        ctx.scripts(),
+    )
+    .await;
+    // Whatever was seen, it says nothing of the site if a session that gave it has ended.
+    let ran = match ran {
+        Ok(report) => acting.confirm_all(ctx.policy).await.map(|()| report),
+        failed => failed,
+    };
     let report = match ran {
+        Err(error @ VerifyError::NotSignedIn { .. }) => {
+            return hold_open(error.to_string().into(), None, &[]);
+        }
         Err(VerifyError::NoBrowser)
             if NeededProof::of(&draft.cwe) == Some(NeededProof::ScriptRan) =>
         {
@@ -792,7 +883,17 @@ async fn submit_finding_in(
     let mut others = Others::default();
     if is_access_control(&draft.cwe) {
         let saved = SavedAccounts::of(saved_config(ctx.store));
-        let looked = look_at_access(ctx, proof, &report, proxy, &saved).await?;
+        let looked = look_at_access(ctx, proof, &report, proxy, &saved, &acting).await;
+        let looked = match looked {
+            Ok(looked) => acting.confirm_all(ctx.policy).await.map(|()| looked),
+            failed => failed,
+        };
+        let looked = match looked {
+            Err(error @ VerifyError::NotSignedIn { .. }) => {
+                return hold_open(error.to_string().into(), Some(report.curl_command), &[]);
+            }
+            looked => looked?,
+        };
         others.exchanges = looked.exchanges;
         match looked.shown {
             Shown::Flaw(what) => others.seen = Some(what),
@@ -826,8 +927,13 @@ async fn submit_finding_in(
         })
         .transpose()
         .map_err(StoreError::from)?;
-    store_verified(ctx, &fp, &finding, &score.vector, claim, &report, &others)?;
-    Ok(GateOutcome::Verified { finding, report })
+    let write = store_verified(ctx, &fp, &finding, &score.vector, claim, &report, &others)?;
+    let (finding, person) = stored(ctx, &write, finding)?;
+    Ok(GateOutcome::Verified {
+        finding,
+        report,
+        person,
+    })
 }
 
 /// Whether a finding held open with `note` had its proof sent.
@@ -860,37 +966,79 @@ fn control_mismatch(
     id: i64,
     proof: &PocProof,
     claim: &EvidenceClaim,
-) -> Result<Option<String>, GateError> {
+) -> Result<Option<ControlDoubt>, GateError> {
+    let mismatch = |why: &str| Ok(Some(ControlDoubt::Mismatch(why.to_string())));
     let Some(row) = ctx.store.get_traffic_by_id(id)? else {
-        return Ok(Some("History has no exchange with that id".into()));
+        return mismatch("History has no exchange with that id");
     };
     if row.state != TrafficState::Complete || row.status_code == 0 || row.response_body_cut() {
-        return Ok(Some("it got no complete answer".into()));
+        return mismatch("it got no complete answer");
     }
-    let headers = HeaderList::from_json(&row.request_headers_json)?;
+    let mut headers = HeaderList::from_json(&row.request_headers_json)?;
     let body = match (&row.request_blob_hash, ctx.blobs) {
         (None, _) => Vec::new(),
         (Some(hash), Some(blobs)) => blobs.get(hash)?,
         // What was sent cannot be read, so nothing says it was the control.
-        (Some(_), None) => return Ok(Some("its request body cannot be read".into())),
+        (Some(_), None) => return mismatch("its request body cannot be read"),
     };
-    let sent = Sent {
+    let as_recorded = headers.clone();
+    // Which account a row was sent as, its headers no longer say: the login put its session on.
+    if let Some(name) = &proof.control.account {
+        let account = account_for(ctx, name, &proof.control.url);
+        let shared = account.as_ref().and_then(AccountLogin::shared_rule_name);
+        match account
+            .as_ref()
+            .map_or(SentAs::Untold, |account| account.sent_as(&mut headers))
+        {
+            SentAs::Same | SentAs::Nobody => {}
+            SentAs::Other => return mismatch("it was sent as somebody else"),
+            SentAs::Untold => {
+                let next = shared.map_or_else(
+                    || "Send the control again, then verify.".to_string(),
+                    two_rules_named,
+                );
+                return Ok(Some(ControlDoubt::Untold(format!(
+                    "Not verified: History cannot say whose session exchange {id} was sent \
+                     with, so it cannot stand as the control sent as {name}. {next}"
+                ))));
+            }
+        }
+    }
+    let mut sent = Sent {
         row: &row,
         headers,
         body: String::from_utf8_lossy(&body).into_owned(),
     };
     let differing = sent.differences(&proof.control, &proof.attack);
     if !differing.is_empty() {
-        return Ok(Some(format!(
-            "these parts differ: {}",
-            differing.join(", ")
-        )));
+        return mismatch(&format!("these parts differ: {}", differing.join(", ")));
     }
     // A redacted row can read as both requests; if it is cited as the attack's evidence, it
     // is the attack.
-    let attack = claim.traffic_ids.contains(&id)
-        && sent.differences(&proof.attack, &proof.control).is_empty();
-    Ok(attack.then(|| "it is the attack's own exchange".into()))
+    let mut may_be_attack = claim.traffic_ids.contains(&id);
+    if may_be_attack && let Some(name) = &proof.attack.account {
+        sent.headers = as_recorded;
+        may_be_attack = account_for(ctx, name, &proof.attack.url)
+            .is_none_or(|account| account.sent_as(&mut sent.headers) != SentAs::Other);
+    }
+    if may_be_attack && sent.differences(&proof.attack, &proof.control).is_empty() {
+        return mismatch("it is the attack's own exchange");
+    }
+    Ok(None)
+}
+
+/// Why a cited exchange does not stand as the control.
+enum ControlDoubt {
+    Mismatch(String),
+    /// History cannot say, so the finding is held rather than dismissed.
+    Untold(String),
+}
+
+/// The account `name` as its login is taken up for `url`, when it can be.
+fn account_for(ctx: &GateContext<'_>, name: &str, url: &str) -> Option<AccountLogin> {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|url| account_login(ctx.store, name, &url).ok().flatten())
 }
 
 /// Headers that say who is asking: a request that does not state one must not have carried it.
@@ -1036,7 +1184,7 @@ fn store_dismissed(
     vector: &str,
     reason: &DismissalReason,
     level: ProofLevel,
-) -> Result<(), StoreError> {
+) -> Result<ProvenWrite, StoreError> {
     ctx.store.record_proven_finding(&ProvenFinding {
         finding,
         cvss4_vector: vector,
@@ -1053,6 +1201,24 @@ fn store_dismissed(
         replay: None,
         retest_check: None,
     })
+}
+
+/// The record the gate answers with, and what to tell about a person's verdict: for a finding
+/// a person judged, the stored one, which the proof did not change.
+fn stored(
+    ctx: &GateContext<'_>,
+    write: &ProvenWrite,
+    finding: FindingRecord,
+) -> Result<(FindingRecord, Option<String>), StoreError> {
+    Ok(
+        match ctx.store.judged_reply(&write.finding_id, write.effect)? {
+            Some(said) => (
+                ctx.store.get_finding(&write.finding_id)?.unwrap_or(finding),
+                Some(said),
+            ),
+            None => (finding, None),
+        },
+    )
 }
 
 /// Whether `finding` was verified, or judged by a person, so that a proof which verifies
@@ -1080,7 +1246,7 @@ fn store_open(
     claim: &EvidenceClaim,
     note: &str,
     exchanges: &[(String, i64)],
-) -> Result<(), StoreError> {
+) -> Result<ProvenWrite, StoreError> {
     let mut evidence = cited_evidence(ctx, finding, claim)?;
     evidence.extend(exchange_evidence(
         ctx,
@@ -1170,7 +1336,7 @@ fn store_verified(
     claim: &EvidenceClaim,
     report: &ProofReport,
     others: &Others,
-) -> Result<(), GateError> {
+) -> Result<ProvenWrite, GateError> {
     // L3 keeps the observations as blobs; without a blob store there is nothing to point at.
     let Some(blobs) = ctx.blobs else {
         return Err(GateError::NoBlobStore);
@@ -1201,7 +1367,7 @@ fn store_verified(
     if let Some(seen) = &others.seen {
         note = format!("{note} {seen}");
     }
-    ctx.store.record_proven_finding(&ProvenFinding {
+    let write = ctx.store.record_proven_finding(&ProvenFinding {
         finding,
         cvss4_vector: vector,
         lane: FindingLane::Exploited,
@@ -1225,7 +1391,7 @@ fn store_verified(
         retest_check: others.check.as_deref(),
     })?;
     drop(pin);
-    Ok(())
+    Ok(write)
 }
 
 #[cfg(test)]
@@ -1238,6 +1404,9 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    static IDLE_LOGINS: std::sync::LazyLock<RunLogins> =
+        std::sync::LazyLock::new(RunLogins::default);
     use crate::test_support::{serve, serve_raw};
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -1333,6 +1502,7 @@ mod tests {
             repo_root: None,
             proxy: None,
             vault: None,
+            logins: &IDLE_LOGINS,
             now_ms: 5,
         };
         let good = args(&store, addr, traffic_id);
@@ -1391,6 +1561,7 @@ mod tests {
             repo_root: None,
             proxy: None,
             vault: None,
+            logins: &IDLE_LOGINS,
             now_ms: 5,
         };
         let good = args(&store, addr, traffic_id);
@@ -1467,6 +1638,7 @@ mod tests {
             repo_root: None,
             proxy: None,
             vault: None,
+            logins: &IDLE_LOGINS,
             now_ms: 5,
         };
         Ok(
@@ -1715,6 +1887,7 @@ mod tests {
             repo_root: None,
             proxy: None,
             vault: None,
+            logins: &IDLE_LOGINS,
             now_ms: 5,
         }
     }
@@ -1753,6 +1926,7 @@ mod tests {
             repo_root: None,
             proxy: None,
             vault: None,
+            logins: &IDLE_LOGINS,
             now_ms: 5,
         };
         let mut a = args(&store, addr, traffic_id);
@@ -2013,12 +2187,16 @@ mod tests {
             repo_root: None,
             proxy: None,
             vault: None,
+            logins: &IDLE_LOGINS,
             now_ms: 5,
         };
         let parsed = parse_submission(&args(&store, addr, traffic_id))?;
         let outcome = submit_finding(&ctx, &parsed.draft, &parsed.proof, &parsed.evidence).await?;
 
-        let GateOutcome::Verified { finding, report } = &outcome else {
+        let GateOutcome::Verified {
+            finding, report, ..
+        } = &outcome
+        else {
             return Err(format!("expected Verified, got {:?}", outcome.to_json()).into());
         };
         assert_eq!(report.level, ProofLevel::L3Replayed);
@@ -2068,6 +2246,7 @@ mod tests {
             repo_root: None,
             proxy: None,
             vault: None,
+            logins: &IDLE_LOGINS,
             now_ms: 5,
         };
         let parsed = parse_submission(&args(&store, addr, traffic_id))?;
@@ -2102,6 +2281,7 @@ mod tests {
             repo_root: None,
             proxy: None,
             vault: None,
+            logins: &IDLE_LOGINS,
             now_ms: 5,
         };
         let parsed = parse_submission(&args(&store, addr, 4_242))?;
@@ -2318,6 +2498,7 @@ mod tests {
             repo_root: None,
             proxy: None,
             vault: None,
+            logins: &IDLE_LOGINS,
             now_ms: 5,
         };
         for blank in [json!(null), json!("   ")] {
@@ -2353,6 +2534,7 @@ mod tests {
             repo_root: Some(&dir),
             proxy: None,
             vault: None,
+            logins: &IDLE_LOGINS,
             now_ms: 5,
         };
         let mut a = args(&store, addr, 0);
@@ -2449,6 +2631,7 @@ mod tests {
                 repo_root: None,
                 proxy: None,
                 vault: None,
+                logins: &IDLE_LOGINS,
                 now_ms,
             }
         }

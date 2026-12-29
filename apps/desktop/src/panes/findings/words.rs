@@ -16,6 +16,24 @@ pub fn severity_key(severity: &str) -> &'static str {
     }
 }
 
+/// The word for a verdict, as `domain::finding_verdict_label` says it in English.
+pub fn verdict_key(label: &str) -> &'static str {
+    match label {
+        "Duplicate" => "findings.state.duplicate",
+        "Fixed" => "findings.state.fixed",
+        "False positive" => "findings.state.false_positive",
+        "Accepted risk" => "findings.state.accepted_risk",
+        "Ignored" => "findings.state.ignored",
+        "Won't fix" => "findings.state.wont_fix",
+        "Closed" => "findings.state.closed",
+        "Not exploitable" => "findings.lane.refuted",
+        "Exploited" => "findings.lane.exploited",
+        "Confirmed" => "findings.state.confirmed",
+        "Dismissed" => "findings.state.dismissed",
+        _ => "findings.state.new",
+    }
+}
+
 /// The word for a lane, as [`FindingLane::label`] says it in English.
 pub const fn lane_key(lane: FindingLane) -> &'static str {
     match lane {
@@ -34,6 +52,7 @@ pub fn triage_key(status: &str) -> &'static str {
         "duplicate" => "findings.state.duplicate",
         "ignored" => "findings.state.ignored",
         "wont_fix" => "findings.state.wont_fix",
+        "accepted_risk" => "findings.state.accepted_risk",
         _ => "findings.state.new",
     }
 }

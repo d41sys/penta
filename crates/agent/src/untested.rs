@@ -270,18 +270,21 @@ mod tests {
         capture(&store, "GET", "a.example/login", 200)?;
         capture(&store, "POST", "a.example/pay", 200)?;
         for (id, traffic_id) in [("F-1", Some(login)), ("F-import", None)] {
-            store.upsert_finding(&FindingRecord {
-                id: id.into(),
-                title: "SQL injection".into(),
-                severity: "high".into(),
-                vuln_class: "CWE-89".into(),
-                status: "verified".into(),
-                asset_id: None,
-                traffic_id,
-                summary: String::new(),
-                poc_script: None,
-                created_at_ms: 1,
-            })?;
+            store.upsert_finding(
+                &FindingRecord {
+                    id: id.into(),
+                    title: "SQL injection".into(),
+                    severity: "high".into(),
+                    vuln_class: "CWE-89".into(),
+                    status: "verified".into(),
+                    asset_id: None,
+                    traffic_id,
+                    summary: String::new(),
+                    poc_script: None,
+                    created_at_ms: 1,
+                },
+                domain::VerdictSource::Scan,
+            )?;
         }
         cover(
             &store,

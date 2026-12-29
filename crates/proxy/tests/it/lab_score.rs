@@ -785,6 +785,10 @@ impl Lab<'_> {
                 &config,
                 ws.ctx(),
                 &AttackControl::default(),
+                proxy::authz::AccountUse {
+                    caller: proxy::Caller::Operator,
+                    sign_in: proxy::SignInMode::May,
+                },
             )
             .await?;
             let Some(result) = result else {

@@ -17,6 +17,7 @@ use serde_json::Value;
 use url::Url;
 
 use crate::replay::{ForeignHost, ReplayOptions, ReplayRequest, replay_with_options};
+use crate::session_rules::SessionRuleTool;
 use crate::tls_profile::{BrowserTlsProfile, PinnedTlsConnector, TlsProfileError, TlsProfileSpec};
 
 /// Session-scoped browser TLS and HTTP identity configuration composing a selectable
@@ -425,12 +426,25 @@ pub async fn execute_auth_macro_with_headers(
     }
 
     let headers = build_macro_request_headers(&m.login_body, custom_headers)?;
-    let req = ReplayRequest {
+    let mut req = ReplayRequest {
         method: m.login_method.clone(),
         url: m.login_url.clone(),
         headers,
         body: m.login_body.as_bytes().to_vec(),
     };
+    // The Repeater's cookie and header rules, which a login request may need (a CSRF cookie
+    // from the jar), never its login.
+    let mut rules = Vec::new();
+    for rule in crate::session_rules::load_session_rules(store)? {
+        if rule
+            .applies_to(SessionRuleTool::Repeater, &req.url)
+            .map_err(|e| format!("session rule '{}': {e}", rule.name))?
+        {
+            rules.push(rule);
+        }
+    }
+    crate::session_rules::apply_pre_send(store, &rules, &mut req, &[])
+        .map_err(|e| e.to_string())?;
     let options = ReplayOptions {
         blobs,
         bus,

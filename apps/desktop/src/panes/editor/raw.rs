@@ -1046,13 +1046,13 @@ fn form_body(params: &[(String, String)]) -> String {
         .join("&")
 }
 
-/// A boundary that appears nowhere in `content`.
+/// A boundary in the form Chrome writes, that appears nowhere in `content`.
 fn fresh_boundary(content: &str) -> String {
     let mut n: u64 = content.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
         (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
     });
     loop {
-        let b = format!("----PentaBoundary{n:016x}");
+        let b = format!("----WebKitFormBoundary{n:016x}");
         if !content.contains(&b) {
             return b;
         }
@@ -1466,7 +1466,7 @@ mod tests {
         let multi = change_body_encoding(&json, BodyKind::Multipart).unwrap();
         let ct = multi.header("content-type").unwrap().to_string();
         assert!(
-            ct.starts_with("multipart/form-data; boundary=----PentaBoundary"),
+            ct.starts_with("multipart/form-data; boundary=----WebKitFormBoundary"),
             "{ct}"
         );
         let back = change_body_encoding(&multi, BodyKind::Form).unwrap();

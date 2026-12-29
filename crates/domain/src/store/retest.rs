@@ -1,13 +1,15 @@
 //! Retesting a finding: what a run observed, the verdict that follows, and the one transaction
 //! that records it and moves the finding.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::str::FromStr;
 
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use super::tries::{TryActor, end_fixed_finding, finding_stand, follow_finding};
+use super::verdicts::{self, MachineEffect, MachineResult, State, VerdictSource};
 use super::{StoreError, WorkspaceStore};
 use crate::events::{Actor, EventBus, EventKind};
 
@@ -248,6 +250,8 @@ pub struct RetestTransitionOutcome {
     pub verdict: RetestVerdict,
     pub previous_status: String,
     pub new_status: String,
+    /// `Unjudged` for a person's retest and for a finding nobody judged.
+    pub effect: MachineEffect,
 }
 
 pub(super) fn put_retest_check(
@@ -297,7 +301,8 @@ impl WorkspaceStore {
     /// Record a retest and move the finding, its triage and its times in one transaction:
     /// `still_vulnerable` reopens it as verified and confirmed, `fixed` closes it, and every
     /// other verdict leaves it as it was. A finding marked a duplicate stays one: the finding
-    /// it duplicates carries the state.
+    /// it duplicates carries the state. A run's retest of a finding a person judged is recorded
+    /// and moves nothing.
     ///
     /// # Errors
     /// For an unknown verdict or finding, or when the database refuses the write; then nothing
@@ -313,7 +318,7 @@ impl WorkspaceStore {
                 .conn
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let tx = conn.transaction()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let (previous_status, closed_at, triage): (String, Option<i64>, Option<String>) = tx
                 .query_row(
                     "SELECT f.status, f.closed_at_ms, t.triage_status
@@ -325,12 +330,39 @@ impl WorkspaceStore {
                 .optional()?
                 .ok_or_else(|| StoreError::FindingNotFound(input.finding_id.to_string()))?;
             let before = finding_stand(&tx, input.finding_id)?;
+            let state_before = State::read(&tx, input.finding_id)?;
+            let result = match verdict {
+                RetestVerdict::StillVulnerable => Some(MachineResult::Shown),
+                RetestVerdict::Fixed => Some(MachineResult::Gone),
+                RetestVerdict::Inconclusive
+                | RetestVerdict::AuthFailed
+                | RetestVerdict::ExecutionFailed => None,
+            };
+            // What a run saw is noted on a finding a person judged, and changes nothing of it.
+            let judged = match input.given_by {
+                VerdictBy::Person => None,
+                VerdictBy::Run => verdicts::guard(
+                    &tx,
+                    input.finding_id,
+                    result,
+                    VerdictSource::Retest,
+                    input.summary,
+                    input.timestamp_ms,
+                )?,
+            };
+            let duplicate =
+                previous_status == "duplicate" || triage.as_deref() == Some("duplicate");
+            let applies = result.filter(|_| judged.is_none() && !duplicate);
+            let written =
+                input.given_by == VerdictBy::Person || result.is_none() || applies.is_some();
+            // A run that agrees with the person counts as applied, though it writes nothing.
+            let applied = written || judged == Some(MachineEffect::Agrees);
 
             tx.execute(
                 "INSERT INTO finding_retests
                     (finding_id, timestamp_ms, verdict, status_code, summary, evidence_blob_hash,
-                     recorded_as, given_by)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?3, ?7)",
+                     recorded_as, given_by, applied)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?3, ?7, ?8)",
                 params![
                     input.finding_id,
                     input.timestamp_ms,
@@ -338,15 +370,14 @@ impl WorkspaceStore {
                     input.status_code.map(i64::from),
                     input.summary,
                     input.evidence_blob_hash,
-                    input.given_by.as_str()
+                    input.given_by.as_str(),
+                    applied
                 ],
             )?;
             let retest_id = tx.last_insert_rowid();
 
             let was_closed = closed_at.is_some()
                 || super::RESOLVED_FINDING_STATUSES.contains(&previous_status.as_str());
-            let duplicate =
-                previous_status == "duplicate" || triage.as_deref() == Some("duplicate");
             let set_triage = |state: &str| {
                 tx.execute(
                     "INSERT INTO finding_triage
@@ -359,8 +390,8 @@ impl WorkspaceStore {
                     params![input.finding_id, state, input.timestamp_ms],
                 )
             };
-            let new_status = match verdict {
-                RetestVerdict::Fixed if !duplicate => {
+            let new_status = match applies {
+                Some(MachineResult::Gone) => {
                     tx.execute(
                         "UPDATE findings
                          SET closed_at_ms = COALESCE(closed_at_ms, ?2), status = 'fixed'
@@ -376,7 +407,7 @@ impl WorkspaceStore {
                     }
                     "fixed".to_string()
                 }
-                RetestVerdict::StillVulnerable if !duplicate => {
+                Some(MachineResult::Shown) => {
                     set_triage("confirmed")?;
                     // A fix that did not hold is no longer a verified one.
                     tx.execute(
@@ -398,20 +429,39 @@ impl WorkspaceStore {
                     )?;
                     "verified".to_string()
                 }
-                RetestVerdict::Fixed
-                | RetestVerdict::StillVulnerable
-                | RetestVerdict::Inconclusive
-                | RetestVerdict::AuthFailed
-                | RetestVerdict::ExecutionFailed => previous_status.clone(),
+                Some(MachineResult::Found) | None => previous_status.clone(),
             };
 
             let actor = match input.given_by {
                 VerdictBy::Person => TryActor::Person,
                 VerdictBy::Run => TryActor::Retest,
             };
+            match input.given_by {
+                VerdictBy::Person => {
+                    if result.is_some() {
+                        verdicts::person_row(
+                            &tx,
+                            input.finding_id,
+                            None,
+                            input.summary,
+                            input.timestamp_ms,
+                        )?;
+                    }
+                }
+                VerdictBy::Run if judged.is_none() => verdicts::record_change(
+                    &tx,
+                    input.finding_id,
+                    state_before.as_ref(),
+                    result,
+                    VerdictSource::Retest,
+                    input.summary,
+                    input.timestamp_ms,
+                )?,
+                VerdictBy::Run => {}
+            }
             follow_finding(&tx, input.finding_id, &actor, before)?;
             // A fix that was shown ends what was found again since the finding was closed.
-            if verdict == RetestVerdict::Fixed {
+            if verdict == RetestVerdict::Fixed && written {
                 end_fixed_finding(&tx, input.finding_id, &actor)?;
             }
             tx.commit()?;
@@ -421,6 +471,7 @@ impl WorkspaceStore {
                 verdict,
                 previous_status,
                 new_status,
+                effect: judged.unwrap_or(MachineEffect::Unjudged),
             }
         };
 
@@ -522,4 +573,11 @@ impl WorkspaceStore {
             .optional()?
             .flatten())
     }
+}
+
+/// The retest runs whose result was not applied to their finding.
+pub(super) fn read_not_applied(conn: &Connection) -> Result<HashSet<i64>, StoreError> {
+    let mut stmt = conn.prepare("SELECT id FROM finding_retests WHERE applied = 0")?;
+    let rows = stmt.query_map([], |row| row.get(0))?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }

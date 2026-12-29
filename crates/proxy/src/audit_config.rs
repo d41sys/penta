@@ -1,50 +1,29 @@
-//! Open-Suite-inspired Audit Strategy, Frequent Insertion Point Limiter, Safe Payload Relocation
-//! (`OT-SCAN-AUDIT-*` / `OT-SCAN-POINTS-*`), and Live Session Auth-Macro 401/403
-//! Auto-Refresh State Machine (`#56`).
+//! Open-Suite-inspired Audit Strategy, Frequent Insertion Point Limiter and Safe Payload
+//! Relocation (`OT-SCAN-AUDIT-*` / `OT-SCAN-POINTS-*`), and the token extractors login steps use.
 //!
-//! All state trackers enforce hard memory bounds (`CWE-400`), all payload and header mutations
-//! enforce strict RFC 9110 header-name validation plus CR/LF/NUL and hop-by-hop/framing header
-//! rejection, and every outbound request in [`AuthMacroRefreshEngine`] enforces fail-closed
-//! [`ScopePolicy::evaluate_url`], dial-time [`PinnedResolver::resolve_and_pin`], disabled proxy
-//! and redirect following, bounded 256 KiB response reads, and at most one 401/403 refresh retry.
+//! All state trackers enforce hard memory bounds (`CWE-400`), and all payload and header
+//! mutations enforce strict RFC 9110 header-name validation plus CR/LF/NUL and
+//! hop-by-hop/framing header rejection.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::collections::BTreeMap;
 
-use crate::dial::{self, RouteError};
-use crate::upstream::Upstream;
 use domain::HeaderList;
 use hyper::header::{HeaderName, HeaderValue};
-use policy::{ActionRisk, DnsPinError, PinnedResolver, PolicyDecision, ScopePolicy};
-use reqwest::Method;
+use policy::ActionRisk;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use thiserror::Error;
 use url::Url;
 
 use crate::active::{InsertionKind, InsertionPoint};
-use crate::egress::SessionJarStore;
 use crate::scan_report::UntestedReason;
 use domain::fold_path_template;
 
 /// Maximum inputs [`FrequentInsertionPointTracker`] counts; an input past it is always tested.
 pub const MAX_TRACKED_KEYS: usize = 8_192;
 
-/// Maximum sequential steps allowed in a single [`AuthMacroRefreshEngine::run_macro`] invocation.
+/// Most steps one login may have.
 pub const MAX_AUTH_MACRO_STEPS: usize = 8;
-
-/// Maximum response body bytes read per HTTP exchange in [`AuthMacroRefreshEngine`] (256 KiB).
-pub const MAX_AUTH_MACRO_RESPONSE_BYTES: usize = 256 * 1024;
-
-/// Maximum auth-macro refresh attempts performed on a `401`/`403` response (prevents infinite loops).
-pub const MAX_REFRESH_RETRIES: usize = 1;
-
-/// Minimum per-request timeout in milliseconds for [`AuthMacroRefreshEngine`].
-pub const MIN_AUTH_MACRO_TIMEOUT_MS: u64 = 100;
-
-/// Maximum per-request timeout in milliseconds for [`AuthMacroRefreshEngine`].
-pub const MAX_AUTH_MACRO_TIMEOUT_MS: u64 = 30_000;
 
 /// Hard upper bound for `max_insertion_points_per_request` in [`AuditExecutionConfig`].
 pub const MAX_AUDIT_INSERTION_POINTS_PER_REQUEST: usize = 512;
@@ -104,7 +83,7 @@ const COMMON_FREQUENT_PARAMS: &[&str] = &[
     "_cb",
 ];
 
-/// Errors returned by payload relocation, header validation, and live auth-macro execution.
+/// Errors returned by payload relocation, header validation and token extraction.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum AuditConfigError {
     #[error("invalid relocation target name '{name}': {reason}")]
@@ -119,24 +98,8 @@ pub enum AuditConfigError {
     ForbiddenHeader(String),
     #[error("invalid URL '{url}': {reason}")]
     InvalidUrl { url: String, reason: String },
-    #[error("invalid HTTP method '{0}'")]
-    InvalidMethod(String),
     #[error("invalid request body for relocation: {0}")]
     InvalidBody(String),
-    #[error("auth macro must contain at least one step")]
-    EmptyAuthMacro,
-    #[error("auth macro exceeds maximum step limit ({count} > {max})")]
-    TooManyMacroSteps { count: usize, max: usize },
-    #[error("DNS resolver initialization failed: {0}")]
-    ResolverInit(String),
-    #[error("scope policy denied '{url}': {reason}")]
-    ScopeDenied { url: String, reason: String },
-    #[error("DNS pinning blocked '{host}': {reason}")]
-    DnsPinFailed { host: String, reason: String },
-    #[error("HTTP transport error for '{url}': {reason}")]
-    Transport { url: String, reason: String },
-    #[error("HTTP request timed out for '{url}'")]
-    Timeout { url: String },
     #[error("auth macro token extraction failed: {0}")]
     TokenExtractionFailed(String),
 }
@@ -390,8 +353,7 @@ impl PayloadRelocationRule {
     }
 }
 
-/// Editable HTTP request envelope shared by [`apply_payload_relocation`] and
-/// [`AuthMacroRefreshEngine::execute_with_auth_refresh`].
+/// Editable HTTP request envelope of [`apply_payload_relocation`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelocatableRequest {
     pub method: String,
@@ -944,70 +906,6 @@ fn validate_extracted_token(token: &str) -> Result<(), AuditConfigError> {
     Ok(())
 }
 
-/// Single HTTP step inside a multi-step authentication refresh macro.
-///
-/// Header values and raw request body bytes are masked in [`fmt::Debug`] output to prevent
-/// accidental credential leakage in logs.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AuthMacroStep {
-    pub method: String,
-    pub url: String,
-    #[serde(default)]
-    pub headers: Vec<(String, String)>,
-    #[serde(default)]
-    pub body: Vec<u8>,
-    pub extractor: TokenExtractor,
-}
-
-impl fmt::Debug for AuthMacroStep {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let header_names: Vec<&str> = self.headers.iter().map(|(k, _)| k.as_str()).collect();
-        f.debug_struct("AuthMacroStep")
-            .field("method", &self.method)
-            .field("url", &self.url)
-            .field("header_names", &header_names)
-            .field("body_len", &self.body.len())
-            .field("extractor", &self.extractor)
-            .finish()
-    }
-}
-
-/// Refreshed authentication headers and cookie ingestion counts produced by
-/// [`AuthMacroRefreshEngine::run_macro`].
-///
-/// Header values are strictly masked as `"[REDACTED]"` in [`fmt::Debug`] output.
-#[derive(Clone, Default, PartialEq, Eq)]
-pub struct RefreshedAuthMaterial {
-    pub auth_headers: HeaderList,
-    pub cookies_ingested: usize,
-    pub steps_executed: usize,
-}
-
-impl fmt::Debug for RefreshedAuthMaterial {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let masked_headers: Vec<(&str, &str)> = self
-            .auth_headers
-            .iter()
-            .map(|(k, _)| (k, "[REDACTED]"))
-            .collect();
-        f.debug_struct("RefreshedAuthMaterial")
-            .field("auth_headers", &masked_headers)
-            .field("cookies_ingested", &self.cookies_ingested)
-            .field("steps_executed", &self.steps_executed)
-            .finish()
-    }
-}
-
-/// Response returned by [`AuthMacroRefreshEngine::execute_with_auth_refresh`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AuthRefreshedResponse {
-    pub status: u16,
-    pub headers: HeaderList,
-    pub body: Vec<u8>,
-    pub refreshed: bool,
-    pub refresh_attempts: usize,
-}
-
 /// Map an HTTP method to [`ActionRisk`] (`GET`, `HEAD`, `OPTIONS` -> `Passive`, all others ->
 /// `Active`), matching `ScopePolicy::passive_only_lock` semantics.
 #[must_use]
@@ -1016,417 +914,6 @@ pub fn action_risk_for_method(method: &str) -> ActionRisk {
         "GET" | "HEAD" | "OPTIONS" => ActionRisk::Passive,
         _ => ActionRisk::Active,
     }
-}
-
-/// Live session auth-macro executor and `401`/`403` single-retry auto-refresh state machine.
-#[derive(Debug, Clone)]
-pub struct AuthMacroRefreshEngine {
-    resolver: PinnedResolver,
-}
-
-impl AuthMacroRefreshEngine {
-    /// Create a new engine backed by the system [`PinnedResolver`].
-    pub fn new() -> Result<Self, AuditConfigError> {
-        let resolver = PinnedResolver::from_system()
-            .map_err(|e| AuditConfigError::ResolverInit(e.to_string()))?;
-        Ok(Self { resolver })
-    }
-
-    /// Create an engine using an explicit [`PinnedResolver`].
-    #[must_use]
-    pub const fn with_resolver(resolver: PinnedResolver) -> Self {
-        Self { resolver }
-    }
-
-    /// Execute a bounded sequence (`1..=MAX_AUTH_MACRO_STEPS`) of scope-gated, DNS-pinned HTTP
-    /// auth macro steps, ingesting `Set-Cookie` headers into `jar` and extracting configured auth
-    /// headers.
-    pub async fn run_macro(
-        &self,
-        steps: &[AuthMacroStep],
-        jar: &SessionJarStore,
-        scope: &ScopePolicy,
-        upstream: &Upstream,
-        timeout_ms: u64,
-    ) -> Result<RefreshedAuthMaterial, AuditConfigError> {
-        if steps.is_empty() {
-            return Err(AuditConfigError::EmptyAuthMacro);
-        }
-        if steps.len() > MAX_AUTH_MACRO_STEPS {
-            return Err(AuditConfigError::TooManyMacroSteps {
-                count: steps.len(),
-                max: MAX_AUTH_MACRO_STEPS,
-            });
-        }
-
-        let bounded_timeout = Duration::from_millis(
-            timeout_ms.clamp(MIN_AUTH_MACRO_TIMEOUT_MS, MAX_AUTH_MACRO_TIMEOUT_MS),
-        );
-
-        let mut extracted_headers = HeaderList::new();
-        let mut cookies_ingested = 0usize;
-        let mut steps_executed = 0usize;
-
-        for step in steps {
-            let mut step_headers = extracted_headers.clone();
-            for (k, v) in &step.headers {
-                validate_custom_header_name(k)?;
-                validate_header_value(k, v)?;
-                set_header_ci(&mut step_headers, k, v);
-            }
-            jar.inject_cookie_header(&step.url, &mut step_headers);
-
-            let resp = self
-                .send_scoped_pinned_request(
-                    &step.method,
-                    &step.url,
-                    &step_headers,
-                    &step.body,
-                    scope,
-                    upstream,
-                    bounded_timeout,
-                )
-                .await?;
-
-            if let Ok(parsed) = Url::parse(&step.url)
-                && let Some(host) = parsed.host_str()
-            {
-                let added = jar.ingest_set_cookie_headers(host, &resp.headers, now_ms());
-                cookies_ingested = cookies_ingested.saturating_add(added);
-            }
-
-            if let Some((hdr_name, hdr_value)) = step.extractor.extract(&resp.body)? {
-                set_header_ci(&mut extracted_headers, &hdr_name, &hdr_value);
-            }
-
-            steps_executed = steps_executed.saturating_add(1);
-        }
-
-        Ok(RefreshedAuthMaterial {
-            auth_headers: extracted_headers,
-            cookies_ingested,
-            steps_executed,
-        })
-    }
-
-    /// Execute `req` with scoped cookies from `jar`, `ScopePolicy`, and `PinnedResolver`.
-    ///
-    /// If the target responds with `401 Unauthorized` or `403 Forbidden` and `macro_steps` is
-    /// non-empty, executes [`Self::run_macro`] **at most once** (`MAX_REFRESH_RETRIES == 1`),
-    /// injects refreshed cookies and extracted auth headers, and retries `req` once.
-    pub async fn execute_with_auth_refresh(
-        &self,
-        req: &RelocatableRequest,
-        macro_steps: &[AuthMacroStep],
-        jar: &SessionJarStore,
-        scope: &ScopePolicy,
-        upstream: &Upstream,
-        timeout_ms: u64,
-    ) -> Result<AuthRefreshedResponse, AuditConfigError> {
-        let bounded_timeout = Duration::from_millis(
-            timeout_ms.clamp(MIN_AUTH_MACRO_TIMEOUT_MS, MAX_AUTH_MACRO_TIMEOUT_MS),
-        );
-
-        let mut initial_headers = validate_request_headers(&req.headers)?;
-        jar.inject_cookie_header(&req.url, &mut initial_headers);
-
-        let initial_resp = self
-            .send_scoped_pinned_request(
-                &req.method,
-                &req.url,
-                &initial_headers,
-                &req.body,
-                scope,
-                upstream,
-                bounded_timeout,
-            )
-            .await?;
-
-        if let Ok(parsed) = Url::parse(&req.url)
-            && let Some(host) = parsed.host_str()
-        {
-            let _ = jar.ingest_set_cookie_headers(host, &initial_resp.headers, now_ms());
-        }
-
-        if !matches!(initial_resp.status, 401 | 403) || macro_steps.is_empty() {
-            return Ok(AuthRefreshedResponse {
-                status: initial_resp.status,
-                headers: initial_resp.headers,
-                body: initial_resp.body,
-                refreshed: false,
-                refresh_attempts: 0,
-            });
-        }
-
-        // At most MAX_REFRESH_RETRIES (1) macro refresh + retry cycle.
-        let mut last_resp = initial_resp;
-        let mut refresh_attempts = 0usize;
-
-        while refresh_attempts < MAX_REFRESH_RETRIES {
-            let material = self
-                .run_macro(macro_steps, jar, scope, upstream, timeout_ms)
-                .await?;
-            refresh_attempts = refresh_attempts.saturating_add(1);
-
-            let mut retry_headers = validate_request_headers(&req.headers)?;
-            for (hdr_name, hdr_value) in material.auth_headers.iter() {
-                set_header_ci(&mut retry_headers, hdr_name, hdr_value);
-            }
-            inject_refreshed_jar_cookies(jar, &req.url, &mut retry_headers);
-
-            let retry_resp = self
-                .send_scoped_pinned_request(
-                    &req.method,
-                    &req.url,
-                    &retry_headers,
-                    &req.body,
-                    scope,
-                    upstream,
-                    bounded_timeout,
-                )
-                .await?;
-
-            if let Ok(parsed) = Url::parse(&req.url)
-                && let Some(host) = parsed.host_str()
-            {
-                let _ = jar.ingest_set_cookie_headers(host, &retry_resp.headers, now_ms());
-            }
-
-            last_resp = retry_resp;
-            if !matches!(last_resp.status, 401 | 403) {
-                break;
-            }
-        }
-
-        Ok(AuthRefreshedResponse {
-            status: last_resp.status,
-            headers: last_resp.headers,
-            body: last_resp.body,
-            refreshed: refresh_attempts > 0,
-            refresh_attempts,
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn send_scoped_pinned_request(
-        &self,
-        raw_method: &str,
-        raw_url: &str,
-        headers: &HeaderList,
-        body: &[u8],
-        scope: &ScopePolicy,
-        upstream: &Upstream,
-        timeout: Duration,
-    ) -> Result<RawHttpResponse, AuditConfigError> {
-        let method_trimmed = raw_method.trim();
-        if method_trimmed.is_empty() || method_trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
-            return Err(AuditConfigError::InvalidMethod(raw_method.to_string()));
-        }
-        let method = Method::from_bytes(method_trimmed.as_bytes())
-            .map_err(|_| AuditConfigError::InvalidMethod(raw_method.to_string()))?;
-
-        let parsed = Url::parse(raw_url).map_err(|e| AuditConfigError::InvalidUrl {
-            url: raw_url.to_string(),
-            reason: e.to_string(),
-        })?;
-        if !matches!(parsed.scheme(), "http" | "https") {
-            return Err(AuditConfigError::InvalidUrl {
-                url: raw_url.to_string(),
-                reason: format!("unsupported URL scheme '{}'", parsed.scheme()),
-            });
-        }
-        let host = parsed
-            .host_str()
-            .ok_or_else(|| AuditConfigError::InvalidUrl {
-                url: raw_url.to_string(),
-                reason: "URL missing host".to_string(),
-            })?
-            .to_string();
-        let port = parsed
-            .port_or_known_default()
-            .ok_or_else(|| AuditConfigError::InvalidUrl {
-                url: raw_url.to_string(),
-                reason: "URL missing port".to_string(),
-            })?;
-
-        let risk = action_risk_for_method(method.as_str());
-        match scope.evaluate_url(raw_url, risk) {
-            PolicyDecision::Allow => {}
-            PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } => {
-                return Err(AuditConfigError::ScopeDenied {
-                    url: raw_url.to_string(),
-                    reason,
-                });
-            }
-        }
-
-        let route = dial::route(scope, &self.resolver, None, upstream, &host, port, risk)
-            .await
-            .map_err(|err| match err {
-                RouteError::Refused(reason)
-                | RouteError::Target(DnsPinError::ScopeDenied { reason, .. }) => {
-                    AuditConfigError::ScopeDenied {
-                        url: raw_url.to_string(),
-                        reason,
-                    }
-                }
-                RouteError::Target(DnsPinError::ForbiddenIp { host, ip }) => {
-                    AuditConfigError::DnsPinFailed {
-                        host,
-                        reason: format!("resolved IP {ip} is forbidden by SSRF/egress policy"),
-                    }
-                }
-                RouteError::Target(other) => AuditConfigError::DnsPinFailed {
-                    host: host.clone(),
-                    reason: other.to_string(),
-                },
-            })?;
-
-        let transport = |reason: String| AuditConfigError::Transport {
-            url: raw_url.to_string(),
-            reason,
-        };
-        let client = route
-            .http_client()
-            .map_err(transport)?
-            .timeout(timeout)
-            .build()
-            .map_err(|e| transport(e.to_string()))?;
-
-        let mut builder = client.request(method, raw_url);
-        for (k, v) in headers.iter() {
-            builder = builder.header(k, v);
-        }
-        if !body.is_empty() {
-            builder = builder.body(body.to_vec());
-        }
-
-        let deadline = tokio::time::Instant::now() + timeout;
-        let mut resp = match tokio::time::timeout_at(deadline, builder.send()).await {
-            Ok(Ok(r)) => r,
-            Ok(Err(err)) if err.is_timeout() => {
-                return Err(AuditConfigError::Timeout {
-                    url: raw_url.to_string(),
-                });
-            }
-            Err(_) => {
-                return Err(AuditConfigError::Timeout {
-                    url: raw_url.to_string(),
-                });
-            }
-            Ok(Err(err)) => {
-                return Err(AuditConfigError::Transport {
-                    url: raw_url.to_string(),
-                    reason: err.to_string(),
-                });
-            }
-        };
-
-        let status = resp.status().as_u16();
-        let resp_headers = crate::capture_headers(resp.headers());
-
-        let mut resp_body = Vec::new();
-        loop {
-            match tokio::time::timeout_at(deadline, resp.chunk()).await {
-                Ok(Ok(Some(chunk))) => {
-                    let remaining = MAX_AUTH_MACRO_RESPONSE_BYTES.saturating_sub(resp_body.len());
-                    if remaining == 0 {
-                        break;
-                    }
-                    if chunk.len() > remaining {
-                        resp_body.extend_from_slice(&chunk[..remaining]);
-                        break;
-                    }
-                    resp_body.extend_from_slice(&chunk);
-                }
-                Ok(Ok(None)) => break,
-                Ok(Err(err)) if err.is_timeout() => {
-                    return Err(AuditConfigError::Timeout {
-                        url: raw_url.to_string(),
-                    });
-                }
-                Err(_) => {
-                    return Err(AuditConfigError::Timeout {
-                        url: raw_url.to_string(),
-                    });
-                }
-                Ok(Err(err)) => {
-                    return Err(AuditConfigError::Transport {
-                        url: raw_url.to_string(),
-                        reason: err.to_string(),
-                    });
-                }
-            }
-        }
-
-        Ok(RawHttpResponse {
-            status,
-            headers: resp_headers,
-            body: resp_body,
-        })
-    }
-}
-
-struct RawHttpResponse {
-    status: u16,
-    headers: HeaderList,
-    body: Vec<u8>,
-}
-
-// ============================================================================
-// Internal Helpers
-// ============================================================================
-
-fn validate_request_headers(headers: &HeaderList) -> Result<HeaderList, AuditConfigError> {
-    for (k, v) in headers.iter() {
-        validate_custom_header_name(k)?;
-        validate_header_value(k, v)?;
-    }
-    Ok(headers.clone())
-}
-
-/// Inject fresh jar cookies on a retry request, giving refreshed jar cookies precedence over
-/// stale cookies of the same name while retaining any unrelated explicit cookies.
-fn inject_refreshed_jar_cookies(jar: &SessionJarStore, target_url: &str, headers: &mut HeaderList) {
-    let Some(jar_header) = jar.cookie_header_for_url(target_url) else {
-        return;
-    };
-    match headers.get("cookie") {
-        Some(existing) => {
-            let merged = merge_cookies_with_jar_precedence(&jar_header, existing);
-            headers.set("cookie", merged);
-        }
-        None => headers.push("Cookie", jar_header),
-    }
-}
-
-fn merge_cookies_with_jar_precedence(jar: &str, existing: &str) -> String {
-    let mut parts = Vec::new();
-    let mut seen_names = BTreeSet::new();
-
-    for raw in jar.split(';') {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let name = trimmed.split_once('=').map_or(trimmed, |(n, _)| n.trim());
-        if seen_names.insert(name.to_string()) {
-            parts.push(trimmed.to_string());
-        }
-    }
-
-    for raw in existing.split(';') {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let name = trimmed.split_once('=').map_or(trimmed, |(n, _)| n.trim());
-        if seen_names.insert(name.to_string()) {
-            parts.push(trimmed.to_string());
-        }
-    }
-
-    parts.join("; ")
 }
 
 fn contains_crlf_or_nul(s: &str) -> bool {
@@ -1463,12 +950,4 @@ fn sync_content_length_if_present(headers: &mut HeaderList, len: usize) {
     if headers.contains("content-length") {
         headers.set("content-length", len.to_string());
     }
-}
-
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|d| i64::try_from(d.as_millis()).ok())
-        .unwrap_or(0)
 }

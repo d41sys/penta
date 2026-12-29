@@ -29,14 +29,15 @@ mod screenshots;
 mod sla;
 #[cfg(test)]
 mod tests;
+mod verdict;
 pub mod words;
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use domain::{
-    CoverageEntryRecord, EventKind, FindingLane, PassiveAlertRecord, RetestVerdict, SlaPolicy,
-    TrafficRecord, WorkspaceEvent,
+    CoverageEntryRecord, EventKind, FindingLane, FindingRetestRecord, MachineEffect,
+    PassiveAlertRecord, RetestVerdict, SlaPolicy, TrafficRecord, WorkspaceEvent,
 };
 use weft::kit::{ContextMenuModel, Tone};
 use weft::{Act, Builtin, Cx, El, Strings, col};
@@ -132,6 +133,8 @@ pub struct State {
     severities: [bool; 5],
     states: [bool; 5],
     lanes: [bool; 3],
+    /// Whether the list shows findings a newer result disagrees on, and the others.
+    new_results: [bool; 2],
     columns: [bool; NCOLS],
     /// The workspace's remediation SLA, as stored.
     sla: SlaPolicy,
@@ -174,6 +177,8 @@ pub struct State {
     bind_poe_level: String,
     bind_note: String,
     pub(crate) retest_busy: bool,
+    /// An answer to a newer result is on its way to the store.
+    answer_busy: bool,
     // The row menus
     issue_menu: ContextMenuModel,
     issue_menu_row: Option<String>,
@@ -231,6 +236,7 @@ impl Default for State {
             severities: [true; 5],
             states: [true; 5],
             lanes: [true; 3],
+            new_results: [true; 2],
             columns: DEFAULT_COLS,
             sla: SlaPolicy::default(),
             sla_fields: Default::default(),
@@ -259,6 +265,7 @@ impl Default for State {
             bind_poe_level: "L1".to_string(),
             bind_note: String::new(),
             retest_busy: false,
+            answer_busy: false,
             issue_menu: ContextMenuModel::new(),
             issue_menu_row: None,
             message_menu: ContextMenuModel::new(),
@@ -366,19 +373,20 @@ impl State {
             self.severities,
             self.states,
             self.lanes,
+            self.new_results,
             &self.issues_search,
         ));
         self.issue_list.get(stamp, || {
-            Listing::new(
-                model::filter_issues(
-                    &self.issues,
-                    &self.severities,
-                    &self.states,
-                    &self.lanes,
-                    &self.issues_search,
-                ),
-                |&at| self.issues[at].finding.id.clone(),
-            )
+            let mut places = model::filter_issues(
+                &self.issues,
+                &self.severities,
+                &self.states,
+                &self.lanes,
+                &self.issues_search,
+            );
+            places
+                .retain(|&at| self.new_results[usize::from(self.issues[at].new_result.is_none())]);
+            Listing::new(places, |&at| self.issues[at].finding.id.clone())
         })
     }
 
@@ -404,6 +412,7 @@ impl State {
             self.severities,
             self.states,
             self.lanes,
+            self.new_results,
             &self.issues_search,
             self.group_by,
         ));
@@ -476,6 +485,7 @@ impl State {
         usize::from(self.severities.contains(&false))
             + usize::from(self.states.contains(&false))
             + usize::from(self.lanes.contains(&false))
+            + usize::from(self.new_results.contains(&false))
     }
 
     fn next_id(&mut self, prefix: &str) -> String {
@@ -771,6 +781,7 @@ fn show_issue(app: &mut App, id: String) {
     f.severities = [true; 5];
     f.states = [true; 5];
     f.lanes = [true; 3];
+    f.new_results = [true; 2];
     f.issues_search.clear();
     select_issue(app, id);
 }
@@ -950,21 +961,9 @@ fn retest(app: &mut App, finding_id: String) {
     app.spawn(host.findings_retest(finding_id), |app, _, result| {
         app.findings.retest_busy = false;
         match result {
-            Ok(rt) => {
-                let tone = match rt.verdict.as_str() {
-                    "fixed" => Tone::Success,
-                    "still_vulnerable" => Tone::Danger,
-                    _ => Tone::Warning,
-                };
-                let verdict = verdict_key(&rt.verdict)
-                    .map_or_else(|| rt.verdict.clone(), |key| app.text(key));
-                app.toast(
-                    tone,
-                    app.format(
-                        "findings.toast.retest",
-                        &[("verdict", &verdict), ("summary", &rt.summary)],
-                    ),
-                );
+            Ok((rt, effect)) => {
+                let (tone, words) = retest_toast(app, &rt, effect);
+                app.toast(tone, words);
                 reload(app);
             }
             Err(e) => app.toast(
@@ -973,6 +972,23 @@ fn retest(app: &mut App, finding_id: String) {
             ),
         }
     });
+}
+
+/// What a retest is told as: its verdict and what it saw, and, when a person's verdict stayed,
+/// that the finding was not changed.
+fn retest_toast(app: &App, rt: &FindingRetestRecord, effect: MachineEffect) -> (Tone, String) {
+    // A run that could not tell has no result a person's verdict could have held off.
+    let told = matches!(rt.verdict.as_str(), "fixed" | "still_vulnerable");
+    let (key, tone) = match effect {
+        MachineEffect::Disagrees => ("findings.toast.retest_disagrees", Tone::Warning),
+        MachineEffect::Silent if told => ("findings.toast.retest_stays", Tone::Warning),
+        MachineEffect::Unjudged | MachineEffect::Silent | MachineEffect::Agrees => {
+            ("findings.toast.retest", verdict_tone(&rt.verdict))
+        }
+    };
+    let verdict = verdict_key(&rt.verdict).map_or_else(|| rt.verdict.clone(), |key| app.text(key));
+    let words = app.format(key, &[("verdict", &verdict), ("summary", &rt.summary)]);
+    (tone, words)
 }
 
 // ---- Helpers -----------------------------------------------------------------------------

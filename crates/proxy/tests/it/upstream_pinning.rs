@@ -313,6 +313,7 @@ async fn retry_after_seen_by_the_desync_scan_reaches_the_pacer() -> TestResult {
                 store: &store,
                 blobs: None,
                 bus: None,
+                sessions: None,
             },
             &AttackControl::default(),
             |_| {},

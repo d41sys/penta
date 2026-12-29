@@ -141,6 +141,7 @@ async fn audit(
         store,
         blobs: None,
         bus: None,
+        sessions: None,
     };
     let requests: Vec<AuditRequest> = targets
         .iter()
@@ -311,7 +312,7 @@ async fn a_rescan_leaves_the_text_an_agent_gave_a_scans_finding() -> TestResult 
             status: status.into(),
             ..scanned.clone()
         };
-        store.upsert_finding(&told)?;
+        store.upsert_finding(&told, domain::VerdictSource::Scan)?;
         audit(&store, addr, &["/string?id=7"], cfg.clone()).await;
         let kept = finding(&store)?;
         assert_eq!(kept.title, told.title);
@@ -432,6 +433,7 @@ async fn evidence_that_cannot_be_stored_is_told_and_the_finding_stays() -> TestR
         store: &store,
         blobs: None,
         bus: None,
+        sessions: None,
     };
     let request = AuditRequest {
         method: "GET".into(),

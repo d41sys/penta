@@ -7,6 +7,7 @@
 //! failing control and a fresh replay, L4 the PoC fails after a patch while the control behaves
 //! as before, L5 formal proof (reserved, never produced).
 
+use self::acting::Acting;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -24,7 +25,8 @@ use proxy::Upstream;
 use proxy::authz::roles::refused_range;
 use proxy::browser::{OfflineRenderer, RecordedPage, ScriptSource, find_chromium};
 use proxy::{
-    ReplayOptions, ReplayRequest, ToolSource, redact_response_with_vault, replay_with_options,
+    ReplayOptions, ReplayRequest, ReplayResponse, ToolSource, redact_response_with_vault,
+    replay_with_options,
 };
 use regex::{Regex, RegexBuilder};
 use reqwest::header::{HeaderName, HeaderValue};
@@ -33,6 +35,7 @@ use thiserror::Error;
 use url::Url;
 
 pub(crate) mod access;
+pub(crate) mod acting;
 mod echo;
 mod fill;
 mod retest;
@@ -78,6 +81,8 @@ pub enum VerifyError {
     Browser(String),
     #[error("a script_executed oracle needs Chrome, Chromium, Edge or Brave installed")]
     NoBrowser,
+    #[error("{}", proxy::not_signed_in(account, why))]
+    NotSignedIn { account: String, why: String },
 }
 
 /// Lifecycle of a finding in the store (`findings.status`).
@@ -134,6 +139,10 @@ pub struct PocRequest {
     pub headers: BTreeMap<String, String>,
     #[serde(default)]
     pub body: Option<String>,
+    /// The account that signs in by itself and sends this request, when its role is one. The
+    /// gate sets it from `role`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 impl PocRequest {
@@ -621,6 +630,17 @@ async fn send_limited_now(
                 .to_string(),
         ));
     }
+    // Nothing here holds a session, and the marker that stands for one is never sent.
+    if std::iter::once(&req.url)
+        .chain(req.headers.values())
+        .chain(req.body.iter())
+        .any(|text| proxy::holds_session_marker(text))
+    {
+        return Err(VerifyError::PolicyDenied(
+            "the request holds a [SESSION:…] marker that this sender cannot fill in; nothing was sent"
+                .to_string(),
+        ));
+    }
     let method = reqwest::Method::from_bytes(method_str.as_bytes()).map_err(|e| {
         VerifyError::InvalidSpec(format!("invalid HTTP method '{}': {e}", req.method))
     })?;
@@ -1058,8 +1078,7 @@ enum Via<'a> {
 async fn send_vaulted(
     policy: &ScopePolicy,
     req: &PocRequest,
-    via: Via<'_>,
-    vault: Option<&AgentVaultBroker>,
+    Sending { via, vault, acting }: Sending<'_>,
 ) -> Result<Observation, VerifyError> {
     let headers: HeaderList = req
         .headers
@@ -1067,6 +1086,18 @@ async fn send_vaulted(
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     refuse_range(req)?;
+    if let Some(account) = &req.account {
+        let upstream = match via {
+            Via::Send(SendVia::Direct(upstream)) => Some(upstream),
+            Via::Send(SendVia::Proxy(_)) => return Err(account_behind_proxy()),
+            Via::Recorded(..) => None,
+        };
+        let acting = acting.ok_or_else(|| no_acting(account))?;
+        return acting
+            .send(policy, account, req, upstream)
+            .await
+            .map(|(obs, _)| obs);
+    }
     let via = match via {
         Via::Send(via) => via,
         Via::Recorded(store, blobs) => {
@@ -1096,6 +1127,7 @@ async fn send_vaulted(
         return Err(exposes_secret());
     }
     let wire = PocRequest {
+        account: None,
         method: req.method.clone(),
         url: injected.url.clone(),
         headers: injected
@@ -1154,17 +1186,7 @@ async fn send_recorded(
     blobs: Option<&BlobStore>,
     upstream: Option<&Upstream>,
 ) -> Result<(Observation, i64), VerifyError> {
-    let request = ReplayRequest {
-        method: req.method.trim().to_ascii_uppercase(),
-        url: req.url.clone(),
-        headers: req
-            .headers
-            .iter()
-            .filter(|(name, _)| !is_framing_header(name))
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect(),
-        body: req.body.clone().unwrap_or_default().into_bytes(),
-    };
+    let request = wire_request(req);
     let options = ReplayOptions {
         blobs,
         vault_broker: vault,
@@ -1180,6 +1202,26 @@ async fn send_recorded(
     .await
     .map_err(|_| VerifyError::Replay("the request timed out".to_string()))?
     .map_err(|e| VerifyError::Replay(e.to_string()))?;
+    observed(resp)
+}
+
+/// `req` as the replay engine sends it.
+fn wire_request(req: &PocRequest) -> ReplayRequest {
+    ReplayRequest {
+        method: req.method.trim().to_ascii_uppercase(),
+        url: req.url.clone(),
+        headers: req
+            .headers
+            .iter()
+            .filter(|(name, _)| !is_framing_header(name))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+        body: req.body.clone().unwrap_or_default().into_bytes(),
+    }
+}
+
+/// What an oracle reads of an answer the replay engine got, with its History row.
+fn observed(resp: ReplayResponse) -> Result<(Observation, i64), VerifyError> {
     if let Some(reason) = resp.withheld {
         return Err(unverifiable(&reason));
     }
@@ -1202,6 +1244,21 @@ async fn send_recorded(
         filled: Filled::default(),
     };
     Ok((observation, resp.traffic_id))
+}
+
+fn no_acting(account: &str) -> VerifyError {
+    VerifyError::NotSignedIn {
+        account: account.to_string(),
+        why: "this run cannot sign accounts in".to_string(),
+    }
+}
+
+fn account_behind_proxy() -> VerifyError {
+    VerifyError::PolicyDenied(
+        "a role that signs in by itself is not sent through the configured proxy: its session \
+         is never given to one. Stop the proxy, then verify again. Nothing was sent"
+            .to_string(),
+    )
 }
 
 /// An oracle run on the placeholder would prove or clear a finding on nothing.
@@ -1229,14 +1286,28 @@ fn route<'a>(proof: &PocProof, proxy: ProxyRoute<'a>) -> Result<Via<'a>, VerifyE
                 .values()
                 .any(|value| !extract_vault_handles(value).is_empty())
         });
+    let account = acting::acts(proof);
     match proxy {
         ProxyRoute::Direct(upstream) => Ok(Via::Send(SendVia::Direct(upstream))),
         ProxyRoute::History { store, blobs } => Ok(Via::Recorded(store, blobs)),
-        ProxyRoute::Listener { store, blobs, .. } if secret => Ok(Via::Recorded(store, blobs)),
+        ProxyRoute::Listener { store, blobs, .. } if secret || account => {
+            Ok(Via::Recorded(store, blobs))
+        }
         ProxyRoute::Listener { url, .. } => Ok(Via::Send(SendVia::Proxy(url))),
+        ProxyRoute::External(_) if account => Err(account_behind_proxy()),
         ProxyRoute::External(_) if secret => Err(exposes_secret()),
         ProxyRoute::External(url) => Ok(Via::Send(SendVia::Proxy(url))),
     }
+}
+
+/// How the requests of a proof leave.
+#[derive(Clone, Copy)]
+struct Sending<'a> {
+    via: Via<'a>,
+    /// Fills in the `{{vault:...}}` handles of the requests.
+    vault: Option<&'a AgentVaultBroker>,
+    /// Sends the requests made as an account.
+    acting: Option<&'a Acting<'a>>,
 }
 
 /// Send `req` once, or [`TIMING_SAMPLES`] times for a timing oracle and keep the response with
@@ -1247,8 +1318,7 @@ fn route<'a>(proof: &PocProof, proxy: ProxyRoute<'a>) -> Result<Via<'a>, VerifyE
 async fn sample(
     policy: &ScopePolicy,
     req: &PocRequest,
-    via: Via<'_>,
-    vault: Option<&AgentVaultBroker>,
+    sending: Sending<'_>,
     oracle: &CompiledOracle,
     scripts: &mut ScriptCheck<'_>,
     delays: [u32; 2],
@@ -1269,7 +1339,7 @@ async fn sample(
         ..Filled::default()
     };
     let mut kept = if fill::holds(req, fill::DELAY_S) {
-        timed_run(policy, req, via, vault, filled, delays).await?
+        timed_run(policy, req, sending, filled, delays).await?
     } else {
         let wire = filled.apply(req);
         let n = if oracle.is_timing() {
@@ -1279,7 +1349,7 @@ async fn sample(
         };
         let mut all = Vec::with_capacity(n);
         for _ in 0..n {
-            all.push(send_vaulted(policy, &wire, via, vault).await?);
+            all.push(send_vaulted(policy, &wire, sending).await?);
         }
         all.sort_by_key(|o| o.elapsed);
         let mut kept = all.swap_remove(n / 2);
@@ -1302,8 +1372,7 @@ async fn sample(
 async fn timed_run(
     policy: &ScopePolicy,
     req: &PocRequest,
-    via: Via<'_>,
-    vault: Option<&AgentVaultBroker>,
+    sending: Sending<'_>,
     mut filled: Filled,
     [first, second]: [u32; 2],
 ) -> Result<Observation, VerifyError> {
@@ -1311,7 +1380,7 @@ async fn timed_run(
     loop {
         let mut send = async |delay: u32| {
             filled.delay_s = Some(delay);
-            send_vaulted(policy, &filled.apply(req), via, vault).await
+            send_vaulted(policy, &filled.apply(req), sending).await
         };
         let mut kept = send(first).await?;
         let undelayed = send(0).await?;
@@ -1391,6 +1460,7 @@ pub(crate) async fn look_at_access(
     report: &ProofReport,
     proxy: ProxyRoute<'_>,
     accounts: &SavedAccounts,
+    acting: &Acting<'_>,
 ) -> Result<access::Looked, VerifyError> {
     let oracle = proof.oracle.compile(0)?;
     let Some(control) = &report.control else {
@@ -1407,6 +1477,7 @@ pub(crate) async fn look_at_access(
         oracle: &oracle,
         attack: &report.attack,
         control,
+        acting: Some(acting),
         vault: ctx.vault,
         accounts,
     };
@@ -1431,7 +1502,7 @@ pub async fn run_proof(
     vault: Option<&AgentVaultBroker>,
     history: Option<ScriptHistory<'_>>,
 ) -> Result<ProofReport, VerifyError> {
-    run_proof_in(find_chromium(), policy, proof, proxy, vault, history).await
+    run_proof_in(find_chromium(), policy, proof, proxy, vault, None, history).await
 }
 
 /// [`run_proof`] with the script oracle's browser given: [`VerifyError::NoBrowser`] when the
@@ -1442,13 +1513,18 @@ pub(crate) async fn run_proof_in(
     proof: &PocProof,
     proxy: ProxyRoute<'_>,
     vault: Option<&AgentVaultBroker>,
+    acting: Option<&Acting<'_>>,
     history: Option<ScriptHistory<'_>>,
 ) -> Result<ProofReport, VerifyError> {
     let oracle = check_proof(proof)?;
     // Both take the same route: neither is sent when one could not be.
     let via = route(proof, proxy)?;
     let mut scripts = ScriptCheck::new(browser, history);
-    let report = prove(policy, proof, via, vault, &oracle, &mut scripts).await;
+    if let Some(acting) = acting {
+        acting.check(proof)?;
+    }
+    let sending = Sending { via, vault, acting };
+    let report = prove(policy, proof, sending, &oracle, &mut scripts).await;
     scripts.close().await;
     report
 }
@@ -1456,13 +1532,12 @@ pub(crate) async fn run_proof_in(
 async fn prove(
     policy: &ScopePolicy,
     proof: &PocProof,
-    via: Via<'_>,
-    vault: Option<&AgentVaultBroker>,
+    sending: Sending<'_>,
     oracle: &CompiledOracle,
     scripts: &mut ScriptCheck<'_>,
 ) -> Result<ProofReport, VerifyError> {
     let (delays, replay_delays) = fill::delays();
-    let attack = sample(policy, &proof.attack, via, vault, oracle, scripts, delays).await?;
+    let attack = sample(policy, &proof.attack, sending, oracle, scripts, delays).await?;
     if !oracle.holds(&attack) {
         return Ok(dismissed(
             attack,
@@ -1484,7 +1559,7 @@ async fn prove(
             proof,
         ));
     }
-    let mut control = sample(policy, &proof.control, via, vault, oracle, scripts, delays).await?;
+    let mut control = sample(policy, &proof.control, sending, oracle, scripts, delays).await?;
     if !control_is_valid(attack.status, control.status, proof.expected_control_status) {
         let status = control.status;
         return Ok(dismissed(
@@ -1513,8 +1588,7 @@ async fn prove(
     let replay = sample(
         policy,
         &uncached(&proof.attack),
-        via,
-        vault,
+        sending,
         oracle,
         scripts,
         replay_delays,
@@ -1591,6 +1665,7 @@ mod tests {
 
     fn get(url: String) -> PocRequest {
         PocRequest {
+            account: None,
             method: "GET".to_string(),
             url,
             headers: BTreeMap::new(),
@@ -1627,6 +1702,7 @@ mod tests {
         );
 
         let req = PocRequest {
+            account: None,
             method: "POST; $(id)".to_string(),
             url: "-K/etc/passwd'$(whoami)".to_string(),
             headers,
@@ -2061,6 +2137,7 @@ mod tests {
         assert!(route(&proof, external).is_ok());
         let handle = "{{vault:bob-session}}";
         proof.victim = Some(Victim {
+            account: None,
             role: "bob".to_string(),
             headers: std::iter::once(("Authorization".to_string(), handle.to_string())).collect(),
             attacker: None,
@@ -2128,6 +2205,7 @@ mod tests {
             ProxyRoute::Direct(&Upstream::direct()),
             None,
             None,
+            &proxy::SessionRegistry::new(),
         )
         .await)
     }
@@ -2205,6 +2283,7 @@ mod tests {
                 ProxyRoute::Direct(&Upstream::direct()),
                 None,
                 None,
+                &proxy::SessionRegistry::new(),
             )
             .await;
             assert_eq!(report.verdict, expected, "{attack}: {report:?}");
@@ -2262,6 +2341,7 @@ mod tests {
             ProxyRoute::Direct(&Upstream::direct()),
             None,
             None,
+            &proxy::SessionRegistry::new(),
         )
         .await)
     }
@@ -2307,6 +2387,7 @@ mod tests {
             ProxyRoute::Direct(&Upstream::direct()),
             None,
             None,
+            &proxy::SessionRegistry::new(),
         )
         .await;
         assert_eq!(report.control_check, ControlCheck::Ambiguous, "{report:?}");
@@ -2388,6 +2469,7 @@ mod tests {
                 ProxyRoute::Direct(&Upstream::direct()),
                 None,
                 None,
+                &proxy::SessionRegistry::new(),
             )
             .await;
             assert_eq!(report.verdict, expected, "{now}: {report:?}");
@@ -2419,6 +2501,7 @@ mod tests {
             ProxyRoute::Direct(&Upstream::direct()),
             None,
             None,
+            &proxy::SessionRegistry::new(),
         )
         .await;
         assert_eq!(report.control_check, ControlCheck::Passed, "{report:?}");
@@ -2457,6 +2540,7 @@ mod tests {
             ProxyRoute::Direct(&Upstream::direct()),
             None,
             None,
+            &proxy::SessionRegistry::new(),
         )
         .await;
         assert_eq!(report.verdict, RetestVerdict::StillVulnerable, "{report:?}");
@@ -2475,6 +2559,7 @@ mod tests {
             ProxyRoute::Direct(&Upstream::direct()),
             None,
             None,
+            &proxy::SessionRegistry::new(),
         )
         .await;
         assert_eq!(report.control_check, ControlCheck::Ambiguous, "{report:?}");
@@ -2500,6 +2585,7 @@ mod tests {
             ProxyRoute::Direct(&Upstream::direct()),
             Some(&vault),
             None,
+            &proxy::SessionRegistry::new(),
         )
         .await;
         assert_eq!(report.verdict, RetestVerdict::AuthFailed, "{report:?}");
@@ -2579,6 +2665,7 @@ mod tests {
                     ProxyRoute::Direct(&Upstream::direct()),
                     None,
                     None,
+                    &proxy::SessionRegistry::new(),
                 )
                 .await;
                 if report.verdict != expected {
@@ -2725,6 +2812,7 @@ mod tests {
                 ProxyRoute::Direct(&Upstream::direct()),
                 None,
                 None,
+                &proxy::SessionRegistry::new(),
             )
             .await;
             assert_eq!(report.verdict, expected, "{then} now {now}: {report:?}");
@@ -2788,6 +2876,7 @@ mod tests {
                 ProxyRoute::Direct(&Upstream::direct()),
                 None,
                 None,
+                &proxy::SessionRegistry::new(),
             )
             .await;
             assert_eq!(
@@ -2824,6 +2913,7 @@ mod tests {
             ProxyRoute::Direct(&Upstream::direct()),
             None,
             None,
+            &proxy::SessionRegistry::new(),
         )
         .await;
         assert_eq!(report.verdict, RetestVerdict::Fixed, "{report:?}");
@@ -2856,6 +2946,7 @@ mod tests {
             ProxyRoute::Direct(&Upstream::direct()),
             None,
             None,
+            &proxy::SessionRegistry::new(),
         )
         .await;
         assert_eq!(report.control_check, ControlCheck::Passed, "{report:?}");
@@ -3246,7 +3337,15 @@ mod tests {
         let check = RetestCheck::new(proof, control, &report.attack.scripts);
         for expected in [RetestVerdict::StillVulnerable, RetestVerdict::Fixed] {
             fixed.store(expected == RetestVerdict::Fixed, Ordering::SeqCst);
-            let retest = run_retest(&policy, &check, ProxyRoute::Direct(&direct), None, None).await;
+            let retest = run_retest(
+                &policy,
+                &check,
+                ProxyRoute::Direct(&direct),
+                None,
+                None,
+                &proxy::SessionRegistry::new(),
+            )
+            .await;
             assert_eq!(retest.verdict, expected, "{retest:?}");
         }
         // Attack, replay and both retests.
@@ -3270,8 +3369,11 @@ mod tests {
         Ok(timed_run(
             &local_policy(addr),
             &get(format!("http://{addr}/?q=1;{{{{delay_s}}}}")),
-            Via::Send(SendVia::Direct(&direct)),
-            None,
+            Sending {
+                via: Via::Send(SendVia::Direct(&direct)),
+                vault: None,
+                acting: None,
+            },
             Filled::default(),
             [2, 4],
         )
@@ -3344,7 +3446,15 @@ mod tests {
         let check = RetestCheck::new(proof, &control, &PageScripts::default());
         let direct = Upstream::direct();
         let policy = local_policy(addr);
-        let retest = run_retest(&policy, &check, ProxyRoute::Direct(&direct), None, None).await;
+        let retest = run_retest(
+            &policy,
+            &check,
+            ProxyRoute::Direct(&direct),
+            None,
+            None,
+            &proxy::SessionRegistry::new(),
+        )
+        .await;
         assert_eq!(retest.verdict, RetestVerdict::Fixed, "{retest:?}");
         Ok(())
     }
@@ -3370,7 +3480,15 @@ mod tests {
         let check = RetestCheck::new(timed_proof(addr), &control, &PageScripts::default());
         let direct = Upstream::direct();
         let policy = local_policy(addr);
-        let retest = run_retest(&policy, &check, ProxyRoute::Direct(&direct), None, None).await;
+        let retest = run_retest(
+            &policy,
+            &check,
+            ProxyRoute::Direct(&direct),
+            None,
+            None,
+            &proxy::SessionRegistry::new(),
+        )
+        .await;
         assert_eq!(retest.verdict, RetestVerdict::Inconclusive, "{retest:?}");
         Ok(())
     }
@@ -3405,6 +3523,7 @@ mod tests {
             ProxyRoute::Direct(&Upstream::direct()),
             None,
             None,
+            &proxy::SessionRegistry::new(),
         )
         .await;
         assert_eq!(retest.verdict, RetestVerdict::Inconclusive, "{retest:?}");

@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use domain::store::{TrafficPage, TrafficQueryFilter, TrafficSort};
 use domain::{BlobStore, EventBus, HeaderList, WorkspaceStore};
 use policy::{EgressPacer, ScopePolicy};
+use proxy::SessionRegistry;
 use proxy::active::{AuditEvent, AuditRequest, run_active_audit};
 use proxy::api_scan::{ApiScanEvent, ApiScanOptions, EndpointFinding, run_api_scan};
 use proxy::audit_config::AuditStrategy;
@@ -422,6 +423,7 @@ pub(crate) struct ScanDeps {
     pub(crate) bus: EventBus,
     pub(crate) scope: Arc<Mutex<ScopePolicy>>,
     pub(crate) pacer: Arc<Mutex<EgressPacer>>,
+    pub(crate) sessions: Arc<SessionRegistry>,
     pub(crate) proxy: Arc<Mutex<Option<RunningProxy>>>,
     pub(crate) active_oast: Arc<Mutex<Option<RunningOastCatcher>>>,
     pub(crate) active_oast_dns: Arc<Mutex<Option<RunningDnsCatcher>>>,
@@ -436,6 +438,7 @@ impl ScanDeps {
             bus: host.bus.clone(),
             scope: Arc::clone(&host.scope),
             pacer: Arc::clone(&host.pacer),
+            sessions: Arc::clone(&host.sessions),
             proxy: Arc::clone(&host.proxy),
             active_oast: Arc::clone(&host.active_oast),
             active_oast_dns: Arc::clone(&host.active_oast_dns),
@@ -816,6 +819,7 @@ pub(crate) async fn run_task_in_registry(
             store: &deps.store,
             blobs: Some(&deps.blobs),
             bus: Some(&deps.bus),
+            sessions: Some(&deps.sessions),
         };
         match run_browser_crawl_task(&registry, &ui, &deps, id, &spec, ctx, &control).await {
             Ok(report) => {
@@ -859,6 +863,7 @@ pub(crate) async fn run_task_in_registry(
             store: &deps.store,
             blobs: Some(&deps.blobs),
             bus: Some(&deps.bus),
+            sessions: Some(&deps.sessions),
         };
         let mut sent_before = 0usize;
         for base in &spec.seeds {
@@ -923,6 +928,9 @@ pub(crate) async fn run_task_in_registry(
     }
 
     let mut api_sent = 0usize;
+    let mut signed_out = false;
+    // What the API phase left out, which the audit phase's report must not replace.
+    let mut api_untested = Untested::default();
     if spec.kind == ScanKind::Api {
         update_and_emit(&registry, &ui, id, |e| {
             e.summary.items_total = requests.len();
@@ -934,6 +942,7 @@ pub(crate) async fn run_task_in_registry(
             store: &deps.store,
             blobs: Some(&deps.blobs),
             bus: Some(&deps.bus),
+            sessions: Some(&deps.sessions),
         };
         let options = ApiScanOptions {
             probe_cors: spec.api.probe_cors,
@@ -955,6 +964,9 @@ pub(crate) async fn run_task_in_registry(
         .await;
         api_sent = report.requests_sent;
         failed = report.error.is_some();
+        // Another phase would try the login again, and each try counts against the account.
+        signed_out = report.signed_out;
+        api_untested = report.untested.clone();
         update_and_emit(&registry, &ui, id, |e| {
             e.summary.items_done = report.items_done;
             e.summary.requests_sent = report.requests_sent;
@@ -973,6 +985,11 @@ pub(crate) async fn run_task_in_registry(
                         report.not_sent
                     ),
                 );
+            }
+            if (signed_out || !spec.kind.uses_audit(spec.api.active_audit))
+                && report.untested.total() > 0
+            {
+                e.end(ScanEnding::Completed, report.untested);
             }
         });
     }
@@ -1003,6 +1020,7 @@ pub(crate) async fn run_task_in_registry(
             store: &deps.store,
             blobs: Some(&deps.blobs),
             bus: Some(&deps.bus),
+            sessions: Some(&deps.sessions),
         };
         let report = run_desync_scan(&targets, spec.desync, ctx, &control, |event| match event {
             DesyncEvent::Item { index, total, url } => update_and_emit(&registry, &ui, id, |e| {
@@ -1046,6 +1064,7 @@ pub(crate) async fn run_task_in_registry(
             store: &deps.store,
             blobs: Some(&deps.blobs),
             bus: Some(&deps.bus),
+            sessions: Some(&deps.sessions),
         };
         let report = run_param_miner(
             &requests,
@@ -1083,6 +1102,9 @@ pub(crate) async fn run_task_in_registry(
         update_and_emit(&registry, &ui, id, |e| {
             e.summary.items_done = report.items_done;
             e.summary.requests_sent = report.requests_sent;
+            if let Some(warning) = &report.warning {
+                e.log("warn", warning.clone());
+            }
             e.end(report.ending, report.untested);
         });
     }
@@ -1092,11 +1114,12 @@ pub(crate) async fn run_task_in_registry(
         for request in &requests {
             untested.add_request(request, UntestedReason::Stopped);
         }
+        untested.merge(api_untested);
         update_and_emit(&registry, &ui, id, |e| {
             e.summary.untested = untested.total();
             e.untested = untested;
         });
-    } else if spec.kind.uses_audit(spec.api.active_audit) {
+    } else if spec.kind.uses_audit(spec.api.active_audit) && !signed_out {
         // A stopped task still goes through the audit: it sends nothing and lists what was left.
         let mut audit = spec.audit.clone();
         audit.custom_checks = enabled_active_checks(&deps.store);
@@ -1134,6 +1157,7 @@ pub(crate) async fn run_task_in_registry(
             store: &deps.store,
             blobs: Some(&deps.blobs),
             bus: Some(&deps.bus),
+            sessions: Some(&deps.sessions),
         };
         let report = run_active_audit(&requests, &audit, ctx, &control, |event| match event {
             AuditEvent::Item {
@@ -1179,6 +1203,8 @@ pub(crate) async fn run_task_in_registry(
             }),
         })
         .await;
+        let mut report = report;
+        report.untested.merge(api_untested);
         update_and_emit(&registry, &ui, id, |e| {
             e.summary.items_done = report.items_done;
             e.summary.requests_sent = api_sent + report.requests_sent;

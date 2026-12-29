@@ -3,21 +3,21 @@
 //!
 //! A rule applies to the tools it names (scanner, intruder, repeater, sequencer) and to URLs
 //! matching its scope regex. Before a send its actions add cookies seen on recorded traffic of
-//! the same host, set header or cookie values, and arm login macros. After the send, a login
-//! macro whose session check fails on the response runs its steps, and the request is retried
-//! once carrying the refreshed cookies and extracted token.
+//! the same host and set header or cookie values. Its login macro is the rule's login, which
+//! [`crate::SessionRegistry`] runs and keeps signed in.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use domain::{HeaderList, SessionCookieRecord, WorkspaceStore};
 use hyper::header::HeaderValue;
-use policy::ScopePolicy;
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::audit_config::{MAX_AUTH_MACRO_STEPS, TokenExtractor, validate_custom_header_name};
-use crate::replay::{ReplayError, ReplayOptions, ReplayRequest, ReplayResponse, replay_once};
+use crate::authz::roles::{ANONYMOUS, fits, parse_binding};
+use crate::login::{Slot, drop_unused, keep, login_key, seal_rule};
+use crate::replay::{ReplayError, ReplayRequest};
 use crate::session::{build_cookie_header_for_url, parse_set_cookie};
 use crate::suite::ToolSource;
 
@@ -56,6 +56,29 @@ pub struct SessionCheck {
     /// The session is lost when the response body matches this regex (empty: not checked).
     #[serde(default)]
     pub invalid_body_regex: String,
+    /// The session is lost when the response redirects to signing in.
+    #[serde(default)]
+    pub sign_in_redirect: bool,
+    /// A page that shows whether the session still works.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<CheckPage>,
+}
+
+/// A page on a host the login covers, and the text it holds only while signed in.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckPage {
+    pub url: String,
+    #[serde(default)]
+    pub holds: String,
+}
+
+/// Logins an hour a rule allows unless it says otherwise.
+pub const DEFAULT_LOGINS_PER_HOUR: u32 = 10;
+/// The most logins an hour a rule may allow.
+pub const MAX_LOGINS_PER_HOUR: u32 = 60;
+
+const fn default_logins_per_hour() -> u32 {
+    DEFAULT_LOGINS_PER_HOUR
 }
 
 /// One request of a login macro.
@@ -69,6 +92,9 @@ pub struct LoginStep {
     #[serde(default)]
     pub body: String,
     pub extractor: TokenExtractor,
+    /// The statuses that accept the step; empty means any below 400.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accept_statuses: Vec<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,10 +110,20 @@ pub enum SessionAction {
         name: String,
         value: String,
     },
-    /// When `check` fails on the response, run `steps`, then retry the request once.
+    /// The rule's login: `steps` sign in, `check` says when the session is gone.
     LoginMacro {
         steps: Vec<LoginStep>,
         check: SessionCheck,
+        /// The identity or role it signs in; one enabled login per account.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
+        /// Where the session may go, written as a role's hosts are. Required with an account;
+        /// empty means the origin that asks and the steps' own.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        hosts: Vec<String>,
+        /// Logins an hour at most.
+        #[serde(default = "default_logins_per_hour")]
+        max_per_hour: u32,
     },
 }
 
@@ -108,7 +144,7 @@ const fn enabled_by_default() -> bool {
     true
 }
 
-fn build_regex(pattern: &str) -> Result<Regex, String> {
+pub(crate) fn build_regex(pattern: &str) -> Result<Regex, String> {
     RegexBuilder::new(pattern)
         .size_limit(REGEX_SIZE_LIMIT)
         .build()
@@ -167,17 +203,68 @@ impl SessionRule {
                     validate_cookie_part(name, "name").map_err(fail)?;
                     validate_cookie_part(value, "value").map_err(fail)?;
                 }
-                SessionAction::LoginMacro { steps, check } => {
+                SessionAction::LoginMacro {
+                    steps,
+                    check,
+                    account,
+                    hosts,
+                    max_per_hour,
+                } => {
                     if steps.is_empty() || steps.len() > MAX_AUTH_MACRO_STEPS {
                         return Err(fail(format!(
                             "a login macro needs 1 to {MAX_AUTH_MACRO_STEPS} steps"
                         )));
                     }
-                    if check.invalid_statuses.is_empty() && check.invalid_body_regex.is_empty() {
+                    if check.invalid_statuses.is_empty()
+                        && check.invalid_body_regex.is_empty()
+                        && !check.sign_in_redirect
+                    {
                         return Err(fail(
-                            "a login macro needs a session check (status codes or body regex)"
+                            "a login macro needs a session check (status codes, body regex or a \
+                             redirect to sign-in)"
                                 .to_string(),
                         ));
+                    }
+                    if !(1..=MAX_LOGINS_PER_HOUR).contains(max_per_hour) {
+                        return Err(fail(format!(
+                            "logins per hour must be 1 to {MAX_LOGINS_PER_HOUR}"
+                        )));
+                    }
+                    for entry in hosts {
+                        parse_binding(entry).map_err(fail)?;
+                    }
+                    if account.as_ref().is_some_and(|a| a.trim().is_empty()) {
+                        return Err(fail("the account name must not be empty".to_string()));
+                    }
+                    if account
+                        .as_ref()
+                        .is_some_and(|a| a.trim().eq_ignore_ascii_case(ANONYMOUS))
+                    {
+                        return Err(fail(format!(
+                            "'{ANONYMOUS}' is no login, so no login may sign it in"
+                        )));
+                    }
+                    if account.is_some() && hosts.is_empty() {
+                        return Err(fail(
+                            "a login for an account needs the hosts it may go to".to_string(),
+                        ));
+                    }
+                    if let Some(page) = &check.page {
+                        let url = Url::parse(&page.url)
+                            .map_err(|e| fail(format!("check page '{}': {e}", page.url)))?;
+                        let covered = if hosts.is_empty() {
+                            steps.iter().any(|step| {
+                                Url::parse(&step.url).is_ok_and(|s| s.origin() == url.origin())
+                            })
+                        } else {
+                            fits(hosts, &url).is_some()
+                        };
+                        if !covered {
+                            return Err(fail(format!(
+                                "the check page '{}' must be on a host the login covers",
+                                page.url
+                            )));
+                        }
                     }
                     if !check.invalid_body_regex.is_empty() {
                         build_regex(&check.invalid_body_regex).map_err(fail)?;
@@ -206,8 +293,16 @@ impl SessionRule {
         Ok(())
     }
 
-    fn applies_to(&self, tool: SessionRuleTool, url: &str) -> Result<bool, String> {
-        if !self.enabled || !self.tools.contains(&tool) {
+    pub(crate) fn applies_to(&self, tool: SessionRuleTool, url: &str) -> Result<bool, String> {
+        if !self.tools.contains(&tool) {
+            return Ok(false);
+        }
+        self.matches(url)
+    }
+
+    /// Whether the rule is on and its scope matches `url`.
+    pub(crate) fn matches(&self, url: &str) -> Result<bool, String> {
+        if !self.enabled {
             return Ok(false);
         }
         Ok(self.url_scope.is_empty() || build_regex(&self.url_scope)?.is_match(url))
@@ -224,11 +319,34 @@ pub fn load_session_rules(store: &WorkspaceStore) -> Result<Vec<SessionRule>, St
         .collect()
 }
 
-/// Validate and persist `rules`, replacing the stored ones and keeping their order.
+/// Validate and persist `rules`, replacing the stored ones and keeping their order. Secrets
+/// typed into login steps are moved beside the workspace first, and a changed login starts
+/// with no failures.
 pub fn save_session_rules(store: &WorkspaceStore, rules: &[SessionRule]) -> Result<(), String> {
+    let mut accounts = BTreeSet::new();
     for rule in rules {
         rule.validate()?;
+        if rule.enabled
+            && let Some(account) = rule.actions.iter().find_map(|action| match action {
+                SessionAction::LoginMacro { account, .. } => account.as_deref(),
+                _ => None,
+            })
+            && !accounts.insert(account.trim().to_lowercase())
+        {
+            return Err(format!(
+                "session rule '{}': another enabled rule already signs in '{account}'",
+                rule.name
+            ));
+        }
     }
+    let mut rules = rules.to_vec();
+    let sealed: Vec<_> = rules
+        .iter_mut()
+        .map(|rule| (rule.id.clone(), seal_rule(rule)))
+        .filter(|(_, taken)| !taken.is_empty())
+        .collect();
+    let old = load_session_rules(store).unwrap_or_default();
+    keep(store, &sealed)?;
     let json = rules
         .iter()
         .map(serde_json::to_string)
@@ -236,7 +354,29 @@ pub fn save_session_rules(store: &WorkspaceStore, rules: &[SessionRule]) -> Resu
         .map_err(|e| e.to_string())?;
     store
         .replace_session_rules_json(&json)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    drop_unused(store, &rules)?;
+    let login = |rule: &SessionRule| {
+        rule.actions
+            .iter()
+            .find(|action| matches!(action, SessionAction::LoginMacro { .. }))
+            .cloned()
+    };
+    for rule in &rules {
+        let Some(new) = login(rule) else {
+            continue;
+        };
+        let before = old.iter().find(|r| r.id == rule.id).and_then(login);
+        if before.as_ref() != Some(&new) || sealed.iter().any(|(id, _)| *id == rule.id) {
+            store
+                .reset_login(&login_key(rule))
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    if !sealed.is_empty() {
+        store.empty_log().map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 /// Enabled rules bound to `source` whose URL scope matches `url`, in order. Sources that
@@ -267,7 +407,7 @@ fn set_header_ci(headers: &mut HeaderList, name: &str, value: &str) {
 }
 
 /// Set cookie `name` in the request's `Cookie` header, replacing a cookie of the same name.
-fn set_request_cookie(headers: &mut HeaderList, name: &str, value: &str) {
+pub(crate) fn set_request_cookie(headers: &mut HeaderList, name: &str, value: &str) {
     let existing = headers.get("cookie").unwrap_or_default().to_string();
     let mut pairs: Vec<String> = existing
         .split(';')
@@ -279,22 +419,23 @@ fn set_request_cookie(headers: &mut HeaderList, name: &str, value: &str) {
     set_header_ci(headers, "Cookie", &pairs.join("; "));
 }
 
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-}
-
 /// Fold raw `Set-Cookie` values (oldest first) into the latest cookie per domain/path/name.
-/// A cookie the server expired or that no longer parses removes earlier values of its name.
+/// A cookie the server expired, that no longer parses or whose value was masked removes earlier
+/// values of its name.
 fn fold_set_cookies<'a>(
     host: &str,
     raw: impl IntoIterator<Item = &'a str>,
     jar: &mut BTreeMap<String, SessionCookieRecord>,
 ) {
-    let now = now_ms();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
     for value in raw {
-        match parse_set_cookie(host, value, now) {
+        let masked = value
+            .split(';')
+            .next()
+            .is_some_and(|pair| pair.contains("[SESSION:"));
+        match parse_set_cookie(host, value, now).filter(|_| !masked) {
             Some(cookie) => {
                 jar.insert(cookie.id.clone(), cookie);
             }
@@ -315,7 +456,11 @@ fn cookie_pairs(header: &str) -> impl Iterator<Item = (&str, &str)> {
         .map(|(n, v)| (n.trim(), v.trim()))
 }
 
-fn apply_cookie_jar(store: &WorkspaceStore, req: &mut ReplayRequest) -> Result<(), ReplayError> {
+fn apply_cookie_jar(
+    store: &WorkspaceStore,
+    req: &mut ReplayRequest,
+    tested: &[Slot],
+) -> Result<(), ReplayError> {
     let Some(host) = Url::parse(&req.url)
         .ok()
         .and_then(|u| u.host_str().map(str::to_string))
@@ -330,26 +475,45 @@ fn apply_cookie_jar(store: &WorkspaceStore, req: &mut ReplayRequest) -> Result<(
     let cookies: Vec<SessionCookieRecord> = jar.into_values().collect();
     if let Some(header) = build_cookie_header_for_url(&cookies, &req.url) {
         for (name, value) in cookie_pairs(&header) {
-            set_request_cookie(&mut req.headers, name, value);
+            if !cookie_tested(tested, name) {
+                set_request_cookie(&mut req.headers, name, value);
+            }
         }
     }
     Ok(())
 }
 
-/// Apply the pre-send actions of `rules` to `req`, in rule and action order.
-fn apply_pre_send(
+fn cookie_tested(tested: &[Slot], cookie: &str) -> bool {
+    tested.iter().any(|slot| match slot {
+        Slot::Cookie(name) => name == cookie,
+        Slot::Header(name) => name.eq_ignore_ascii_case("cookie"),
+        Slot::Query(_) | Slot::Body(_) => false,
+    })
+}
+
+/// Apply the pre-send actions of `rules` to `req`, in rule and action order, leaving what is
+/// tested as it is.
+pub(crate) fn apply_pre_send(
     store: &WorkspaceStore,
     rules: &[SessionRule],
     req: &mut ReplayRequest,
+    tested: &[Slot],
 ) -> Result<(), ReplayError> {
     for action in rules.iter().flat_map(|r| &r.actions) {
         match action {
-            SessionAction::UseCookieJar => apply_cookie_jar(store, req)?,
+            SessionAction::UseCookieJar => apply_cookie_jar(store, req, tested)?,
             SessionAction::SetHeader { name, value } => {
-                set_header_ci(&mut req.headers, name, value)
+                if !tested
+                    .iter()
+                    .any(|slot| matches!(slot, Slot::Header(t) if t.eq_ignore_ascii_case(name)))
+                {
+                    set_header_ci(&mut req.headers, name, value);
+                }
             }
             SessionAction::SetCookie { name, value } => {
-                set_request_cookie(&mut req.headers, name, value);
+                if !cookie_tested(tested, name) {
+                    set_request_cookie(&mut req.headers, name, value);
+                }
             }
             SessionAction::LoginMacro { .. } => {}
         }
@@ -357,113 +521,13 @@ fn apply_pre_send(
     Ok(())
 }
 
-fn session_lost(check: &SessionCheck, resp: &ReplayResponse) -> Result<bool, ReplayError> {
-    if check.invalid_statuses.contains(&resp.status_code) {
-        return Ok(true);
-    }
-    if check.invalid_body_regex.is_empty() {
-        return Ok(false);
-    }
-    let re = build_regex(&check.invalid_body_regex).map_err(ReplayError::Store)?;
-    Ok(re.is_match(&resp.body_utf8))
-}
-
-/// Material a login macro produced: headers from its token extractors and the cookies its
-/// responses set.
-#[derive(Default)]
-struct LoginMaterial {
-    headers: HeaderList,
-    cookies: BTreeMap<String, SessionCookieRecord>,
-}
-
-fn macro_error(msg: impl std::fmt::Display) -> ReplayError {
-    ReplayError::Transport(format!("session rule login macro failed: {msg}"))
-}
-
-async fn run_login_macro(
-    steps: &[LoginStep],
-    policy: &ScopePolicy,
-    store: &WorkspaceStore,
-    options: &ReplayOptions<'_>,
-) -> Result<LoginMaterial, ReplayError> {
-    let mut material = LoginMaterial::default();
-    for step in steps {
-        let mut headers = material.headers.clone();
-        for (name, value) in &step.headers {
-            set_header_ci(&mut headers, name, value);
-        }
-        let cookies: Vec<SessionCookieRecord> = material.cookies.values().cloned().collect();
-        if let Some(cookie_header) = build_cookie_header_for_url(&cookies, &step.url) {
-            for (name, value) in cookie_pairs(&cookie_header) {
-                set_request_cookie(&mut headers, name, value);
-            }
-        }
-        let req = ReplayRequest {
-            method: step.method.trim().to_ascii_uppercase(),
-            url: step.url.clone(),
-            headers,
-            body: step.body.as_bytes().to_vec(),
-        };
-        let resp = replay_once(&req, policy, store, options.clone()).await?;
-        if let Some(host) = Url::parse(&step.url)
-            .ok()
-            .and_then(|u| u.host_str().map(str::to_string))
-        {
-            fold_set_cookies(
-                &host,
-                resp.headers.get_all("set-cookie"),
-                &mut material.cookies,
-            );
-        }
-        if let Some((name, value)) = step.extractor.extract(&resp.body).map_err(macro_error)? {
-            set_header_ci(&mut material.headers, &name, &value);
-        }
-    }
-    Ok(material)
-}
-
-/// Send `req` under `rules`: apply their pre-send actions, send, and when a login macro's
-/// session check fails on the response, run that macro and retry the request once.
-pub(crate) async fn replay_with_session_rules(
-    req: &ReplayRequest,
-    policy: &ScopePolicy,
-    store: &WorkspaceStore,
-    options: ReplayOptions<'_>,
-    rules: &[SessionRule],
-) -> Result<ReplayResponse, ReplayError> {
-    let mut prepared = req.clone();
-    apply_pre_send(store, rules, &mut prepared)?;
-    let resp = replay_once(&prepared, policy, store, options.clone()).await?;
-
-    for action in rules.iter().flat_map(|r| &r.actions) {
-        let SessionAction::LoginMacro { steps, check } = action else {
-            continue;
-        };
-        if !session_lost(check, &resp)? {
-            continue;
-        }
-        let material = run_login_macro(steps, policy, store, &options).await?;
-        let mut retry = req.clone();
-        apply_pre_send(store, rules, &mut retry)?;
-        for (name, value) in &material.headers {
-            set_header_ci(&mut retry.headers, name, value);
-        }
-        let cookies: Vec<SessionCookieRecord> = material.cookies.into_values().collect();
-        if let Some(header) = build_cookie_header_for_url(&cookies, &retry.url) {
-            for (name, value) in cookie_pairs(&header) {
-                set_request_cookie(&mut retry.headers, name, value);
-            }
-        }
-        return replay_once(&retry, policy, store, options).await;
-    }
-    Ok(resp)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::replay::replay_with_options;
+    use crate::login::LoginUse;
+    use crate::replay::{ReplayOptions, ReplayResponse, replay_with_options};
     use domain::TrafficRecord;
+    use policy::ScopePolicy;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -530,6 +594,7 @@ mod tests {
         };
         let options = ReplayOptions {
             tool_source: tool,
+            login: LoginUse::Rules,
             ..ReplayOptions::default()
         };
         replay_with_options(&req, &policy, store, options).await
@@ -605,11 +670,15 @@ mod tests {
                             header_name: "Authorization".to_string(),
                             value_prefix: "Bearer ".to_string(),
                         },
+                        accept_statuses: Vec::new(),
                     }],
                     check: SessionCheck {
                         invalid_statuses: vec![401],
-                        invalid_body_regex: String::new(),
+                        ..SessionCheck::default()
                     },
+                    account: None,
+                    hosts: Vec::new(),
+                    max_per_hour: DEFAULT_LOGINS_PER_HOUR,
                 }],
             )],
         )?;
@@ -629,11 +698,9 @@ mod tests {
             .find(|r| r.path == "/api" && r.status_code == 200)
             .ok_or("no successful retry recorded")?;
         let headers = HeaderList::from_json(&retry.request_headers_json)?;
-        assert_eq!(
-            headers.get("Authorization"),
-            Some(format!("Bearer {TOKEN}").as_str())
-        );
-        assert_eq!(headers.get("Cookie"), Some("sid=after-login"));
+        // The server took the token; History holds the marker in its place.
+        assert_eq!(headers.get("Authorization"), Some("[SESSION:test rule]"));
+        assert_eq!(headers.get("Cookie"), Some("sid=[SESSION:test rule]"));
         Ok(())
     }
 
@@ -714,8 +781,12 @@ mod tests {
                     headers: Vec::new(),
                     body: String::new(),
                     extractor: TokenExtractor::SetCookieOnly,
+                    accept_statuses: Vec::new(),
                 }],
                 check: SessionCheck::default(),
+                account: None,
+                hosts: Vec::new(),
+                max_per_hour: DEFAULT_LOGINS_PER_HOUR,
             }],
         );
         assert!(no_check.validate().is_err());

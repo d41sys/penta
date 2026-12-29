@@ -592,6 +592,8 @@ pub(crate) async fn send_verbatim(
     if holds_handle(url, &HeaderList::new(), raw) {
         return Err(ReplayError::Vault(NO_VAULT.to_string()));
     }
+    // A marker stands for a session and is never sent.
+    let raw = &*crate::login::wire::strip_raw(raw);
     let req = parse_verbatim(url, raw)?;
     let risk = match req.method.to_ascii_uppercase().as_str() {
         "GET" | "HEAD" | "OPTIONS" => ActionRisk::Passive,

@@ -113,18 +113,22 @@ fn real_workspace_sqlite_exports_verifies_and_restores_all_rows_intact()
         std::str::from_utf8(req_body)?,
         std::str::from_utf8(resp_body)?,
     )?;
-    store.upsert_finding(&FindingRecord {
-        id: "F-147".to_string(),
-        title: "Broken Object Level Authorization on /api/v1/accounts/{id}".to_string(),
-        severity: "high".to_string(),
-        vuln_class: "CWE-639".to_string(),
-        status: "verified".to_string(),
-        asset_id: Some("origin:api.lab.internal".to_string()),
-        traffic_id: Some(traffic_id),
-        summary: "Unauthenticated read of account 42 persisted in workspace.sqlite.".to_string(),
-        poc_script: Some("curl -s https://api.lab.internal/api/v1/accounts/42".to_string()),
-        created_at_ms: 1_700_000_000_003,
-    })?;
+    store.upsert_finding(
+        &FindingRecord {
+            id: "F-147".to_string(),
+            title: "Broken Object Level Authorization on /api/v1/accounts/{id}".to_string(),
+            severity: "high".to_string(),
+            vuln_class: "CWE-639".to_string(),
+            status: "verified".to_string(),
+            asset_id: Some("origin:api.lab.internal".to_string()),
+            traffic_id: Some(traffic_id),
+            summary: "Unauthenticated read of account 42 persisted in workspace.sqlite."
+                .to_string(),
+            poc_script: Some("curl -s https://api.lab.internal/api/v1/accounts/42".to_string()),
+            created_at_ms: 1_700_000_000_003,
+        },
+        domain::VerdictSource::Scan,
+    )?;
 
     // Export while `store` is still live (proves WAL checkpointing + `workspace.sqlite` inclusion).
     let summary = export_workspace_archive(&src_dir, &archive_path, 1_700_000_000_500)?;

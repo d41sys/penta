@@ -198,7 +198,11 @@ fn synthetic(n: usize) -> Catalogue {
 
 #[test]
 fn a_catalogue_to_a_gap_list_to_an_export_that_reads_back() {
-    let mut w = window(|store| store.upsert_finding(&finding("F-1")).unwrap());
+    let mut w = window(|store| {
+        store
+            .upsert_finding(&finding("F-1"), domain::VerdictSource::Scan)
+            .unwrap()
+    });
     assert!(w.g().open.is_none(), "nothing is chosen on a new workspace");
     assert!(w.on_screen("policy-grc-no-framework"));
 
@@ -430,7 +434,11 @@ fn finding_ids_in(text: &str) -> bool {
 
 #[test]
 fn the_export_is_built_from_the_links_as_they_are_when_it_opens() {
-    let mut w = window(|store| store.upsert_finding(&finding("F-1")).unwrap());
+    let mut w = window(|store| {
+        store
+            .upsert_finding(&finding("F-1"), domain::VerdictSource::Scan)
+            .unwrap()
+    });
     w.choose("nist_csf_2");
     let id = w.open().cat.controls[0].id.clone();
     w.act(|app| {

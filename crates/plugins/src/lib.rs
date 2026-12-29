@@ -10,7 +10,6 @@ pub mod installer;
 mod invisible;
 pub mod lenses;
 pub mod luau;
-mod traffic_hooks;
 pub mod luau_runtime;
 pub mod manifest;
 pub mod mcp;
@@ -19,6 +18,7 @@ pub mod mobile_wizard;
 pub mod provenance;
 pub mod registry;
 pub mod runner;
+mod traffic_hooks;
 
 pub use admission::{
     AdmissionError, AdmissionRecords, AdmissionStoreError, Admissions, ScreenFinding, Severity,
@@ -49,10 +49,6 @@ pub use installer::{
     install_artifact_from_url_with_progress, installed_program, verify_and_load_signed_registry,
 };
 pub use luau::{LuauError, run_luau_http_hook, run_sandboxed_parser, validate_luau_http_hook};
-pub use traffic_hooks::{
-    ASSESSMENT_IDENTITY_KEY, HOOK_PHASES, SavedHooks, hook_function, run_request_hook,
-    run_response_hook, save_hook, saved_asset_rules, saved_pipeline,
-};
 pub use manifest::{
     ActionOutputFile, ActionParam, EnvSource, EnvVar, GitSource, HostCwd, HostRuntime,
     IngestTarget, LicenseClass, ManifestError, OutputFormat, ParamKind, PluginAction,
@@ -93,6 +89,10 @@ pub use runner::{
     quote_command, read_output_file, remove_leftover_containers, render_action_argv,
     render_and_gate_action_args, render_tier1_argv, resolve_plugin_env, run_host_plan,
     run_tier0_http_probe, run_tier2_job, sandbox_read_rules, workspace_readable,
+};
+pub use traffic_hooks::{
+    ASSESSMENT_IDENTITY_KEY, HOOK_PHASES, SavedHooks, hook_function, run_request_hook,
+    run_response_hook, save_hook, saved_asset_rules, saved_pipeline,
 };
 
 #[cfg(test)]

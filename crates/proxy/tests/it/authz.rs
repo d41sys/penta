@@ -85,6 +85,7 @@ async fn idor_is_flagged_and_role_checks_count_as_enforced() -> TestResult {
         store: &store,
         blobs: None,
         bus: None,
+        sessions: None,
     };
     let bob = AuthzIdentity {
         name: "bob".into(),
@@ -115,6 +116,10 @@ async fn idor_is_flagged_and_role_checks_count_as_enforced() -> TestResult {
         &config,
         ctx,
         &control,
+        proxy::authz::AccountUse {
+            caller: proxy::Caller::Operator,
+            sign_in: proxy::SignInMode::May,
+        },
     )
     .await?
     .ok_or("order check produced no result")?;
@@ -146,6 +151,10 @@ async fn idor_is_flagged_and_role_checks_count_as_enforced() -> TestResult {
         &config,
         ctx,
         &control,
+        proxy::authz::AccountUse {
+            caller: proxy::Caller::Operator,
+            sign_in: proxy::SignInMode::May,
+        },
     )
     .await?
     .ok_or("stats check produced no result")?;
@@ -175,6 +184,10 @@ async fn idor_is_flagged_and_role_checks_count_as_enforced() -> TestResult {
         &config,
         ctx,
         &control,
+        proxy::authz::AccountUse {
+            caller: proxy::Caller::Operator,
+            sign_in: proxy::SignInMode::May,
+        },
     )
     .await?;
     assert!(skipped.is_none(), "unsafe methods are skipped by default");
@@ -228,6 +241,7 @@ async fn results_are_returned_when_the_ledger_refuses_what_was_tried() -> TestRe
         store: &store,
         blobs: None,
         bus: None,
+        sessions: None,
     };
     let request = ReplayRequest {
         method: "GET".into(),
@@ -248,6 +262,10 @@ async fn results_are_returned_when_the_ledger_refuses_what_was_tried() -> TestRe
         &AuthzConfig::default(),
         ctx,
         &AttackControl::default(),
+        proxy::authz::AccountUse {
+            caller: proxy::Caller::Operator,
+            sign_in: proxy::SignInMode::May,
+        },
     )
     .await?
     .ok_or("no result")?;
@@ -386,8 +404,13 @@ async fn an_identity_turned_away_for_too_many_requests_is_no_answer_on_access() 
             store: &rig.store,
             blobs: None,
             bus: None,
+            sessions: None,
         },
         &AttackControl::default(),
+        proxy::authz::AccountUse {
+            caller: proxy::Caller::Operator,
+            sign_in: proxy::SignInMode::May,
+        },
     )
     .await?
     .ok_or("no result")?;
@@ -440,6 +463,7 @@ impl Rig {
             store: &self.store,
             blobs: None,
             bus: None,
+            sessions: None,
         };
         Ok(check_authorization(
             AuthzOriginal {
@@ -455,6 +479,10 @@ impl Rig {
             config,
             ctx,
             &AttackControl::default(),
+            proxy::authz::AccountUse {
+                caller: proxy::Caller::Operator,
+                sign_in: proxy::SignInMode::May,
+            },
         )
         .await?
         .ok_or("the check produced no result")?)

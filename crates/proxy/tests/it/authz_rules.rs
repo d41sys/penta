@@ -291,8 +291,13 @@ impl Rig {
                 store: &self.store,
                 blobs: None,
                 bus: None,
+                sessions: None,
             },
             control,
+            proxy::authz::AccountUse {
+                caller: proxy::Caller::Operator,
+                sign_in: proxy::SignInMode::May,
+            },
         )
         .await?)
     }

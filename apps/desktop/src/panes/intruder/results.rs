@@ -95,6 +95,17 @@ pub fn start_attack(app: &mut App) {
             };
             let mut words = app.format(key, &[("requests", &requests), ("failed", &failed)]);
             let mut tone = tone;
+            if let Some(stopped) = &result.sign_in {
+                words = app.format(
+                    "intruder.toast.sign_in",
+                    &[
+                        ("account", &stopped.account),
+                        ("why", &stopped.why),
+                        ("requests", &requests),
+                    ],
+                );
+                tone = Tone::Danger;
+            }
             if let Some(requests) = cut_requests(app, app.intruder.planned_for_run, result.asked) {
                 words.push(' ');
                 words.push_str(&app.format("intruder.limit_cut", &[("requests", &requests)]));

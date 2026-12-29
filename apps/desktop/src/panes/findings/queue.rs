@@ -17,7 +17,7 @@ use super::rail::{self, GroupBy};
 use super::words::{lane_key, severity_key, triage_key};
 use super::{
     IssueRow, OpenMenu, Panel, evidence, issues_placeholder, lane_tone, move_queue_item, retest,
-    select_queue_item, set_panel, set_queue_class, set_queue_lane, show_issue, sla,
+    select_queue_item, set_panel, set_queue_class, set_queue_lane, show_issue, sla, verdict,
 };
 use crate::App;
 use crate::panes::Pane;
@@ -254,20 +254,19 @@ fn queue_row(app: &App, cx: &Cx, issue: &IssueRow) -> El<App> {
         ),
     };
     let (pick, open) = (id.clone(), id.clone());
-    ui::rail_row(
+    let r = ui::rail_row(
         format!("findings-queue-row-{id}"),
         issue.finding.title.clone(),
     )
     .detail(words)
-    .trail(tag)
     .selected(chosen)
     .on_press(move |app: &mut App, act| {
         act.focus(GRID_KEY);
         select_queue_item(app, pick.clone());
-    })
-    .build(cx)
-    // A double press opens the finding, as the Open finding button does.
-    .on_double_click_with(move |app: &mut App, _| show_issue(app, open.clone()))
+    });
+    verdict::rail_row(cx, r, issue, Some(tag))
+        // A double press opens the finding, as the Open finding button does.
+        .on_double_click_with(move |app: &mut App, _| show_issue(app, open.clone()))
 }
 
 /// The chosen item's plan, `width` wide, over its actions.
@@ -313,6 +312,12 @@ fn plan(app: &App, cx: &Cx, width: f32, chosen: Option<&IssueRow>) -> El<App> {
         .h(0.0)
         .fade_scroll_y(cx, "findings-plan-scroll", ui::Surface::Island)
         .child(head)
+        .children(verdict::new_result(
+            app,
+            cx,
+            "findings-plan-new-result",
+            issue,
+        ))
         .child(target(cx, issue))
         .child(poc_section(
             cx,
@@ -321,6 +326,7 @@ fn plan(app: &App, cx: &Cx, width: f32, chosen: Option<&IssueRow>) -> El<App> {
             issue,
         ))
         .child(retests_section(cx, "findings-plan-retests", issue))
+        .child(verdict::history(cx, "findings-plan-verdicts", issue))
         .child(verify(cx, issue))
         .children(bound)
         .children(evidence::empty(cx, issue, false));

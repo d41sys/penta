@@ -17,8 +17,7 @@ use crate::luau_runtime::MAX_HOOK_BODY_BYTES;
 pub const ASSESSMENT_IDENTITY_KEY: &str = "assessment_identity_json";
 
 /// The phases a hook runs in, each with the function its script defines.
-pub const HOOK_PHASES: [(&str, &str); 2] =
-    [("request", "on_request"), ("response", "on_response")];
+pub const HOOK_PHASES: [(&str, &str); 2] = [("request", "on_request"), ("response", "on_response")];
 
 /// The function a `phase` hook's script has to define.
 ///
@@ -67,8 +66,7 @@ impl SavedHooks {
         }
         // Listed newest first.
         all.reverse();
-        let (request, rest): (Vec<_>, Vec<_>) =
-            all.into_iter().partition(|h| h.phase == "request");
+        let (request, rest): (Vec<_>, Vec<_>) = all.into_iter().partition(|h| h.phase == "request");
         Ok(Some(Self {
             request,
             response: rest.into_iter().filter(|h| h.phase == "response").collect(),
@@ -161,7 +159,9 @@ fn returned_body(out: &Value, handed: &str) -> Result<Option<Vec<u8>>, String> {
     match out.get("body").and_then(Value::as_str) {
         Some(body) if body != handed => {
             if body.len() > MAX_HOOK_BODY_BYTES {
-                return Err(format!("exceeded the {MAX_HOOK_BODY_BYTES} byte body limit"));
+                return Err(format!(
+                    "exceeded the {MAX_HOOK_BODY_BYTES} byte body limit"
+                ));
             }
             Ok(Some(body.as_bytes().to_vec()))
         }
@@ -186,8 +186,8 @@ pub fn run_request_hook(script: &str, req: &mut HookHttpRequest) -> Result<(), S
         "headers": header_pairs(&req.headers),
         "body": body,
     });
-    let out = run_luau_http_hook(script, "on_request", &message)
-        .map_err(|e| format!("failed: {e}"))?;
+    let out =
+        run_luau_http_hook(script, "on_request", &message).map_err(|e| format!("failed: {e}"))?;
     let body = returned_body(&out, &body)?;
     let headers = returned_headers(&out)?;
     let changed = |key: &str, was: &str| {
@@ -213,7 +213,11 @@ pub fn run_request_hook(script: &str, req: &mut HookHttpRequest) -> Result<(), S
         req.path = path;
     }
     if let Some(method) = changed("method", &req.method) {
-        if method.is_empty() || method.chars().any(|c| !c.is_ascii_alphanumeric() && c != '-') {
+        if method.is_empty()
+            || method
+                .chars()
+                .any(|c| !c.is_ascii_alphanumeric() && c != '-')
+        {
             return Err("produced an invalid HTTP method".to_string());
         }
         req.method = method;
@@ -241,8 +245,8 @@ pub fn run_response_hook(script: &str, resp: &mut HookHttpResponse) -> Result<()
         "headers": header_pairs(&resp.headers),
         "body": body,
     });
-    let out = run_luau_http_hook(script, "on_response", &message)
-        .map_err(|e| format!("failed: {e}"))?;
+    let out =
+        run_luau_http_hook(script, "on_response", &message).map_err(|e| format!("failed: {e}"))?;
     let body = returned_body(&out, &body)?;
     let headers = returned_headers(&out)?;
     if let Some(status) = out.get("status").and_then(Value::as_f64) {

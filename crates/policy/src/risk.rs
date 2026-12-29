@@ -256,7 +256,10 @@ impl AssetInterceptRule {
             }),
         };
         if !fits || pattern.contains(char::is_whitespace) {
-            return Err(format!("'{pattern}' is not a {} pattern", kind.replace('_', " ")));
+            return Err(format!(
+                "'{pattern}' is not a {} pattern",
+                kind.replace('_', " ")
+            ));
         }
         Ok(Self {
             id: id.to_string(),

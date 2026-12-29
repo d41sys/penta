@@ -594,6 +594,7 @@ async fn attack_generates_sets_sends_baseline_and_greps_responses_concurrently()
         store: &store,
         blobs: None,
         bus: None,
+        sessions: None,
     };
     let mut streamed = 0usize;
     let result =
@@ -675,6 +676,7 @@ async fn attack_pauses_on_grep_match_and_stops_without_sending_the_rest()
         store: &store,
         blobs: None,
         bus: None,
+        sessions: None,
     };
     let control = AttackControl::default();
     let watcher = async {
@@ -759,6 +761,7 @@ async fn recursive_grep_sends_one_request_at_a_time_and_feeds_each_response_forw
         store: &store,
         blobs: None,
         bus: None,
+        sessions: None,
     };
 
     assert_eq!(preview_intruder_attack(&attack(50)).planned_requests, 50);

@@ -566,6 +566,8 @@ async fn execute_custom_tool_on_host(
             ReplayOptions {
                 blobs: Some(&host.blobs),
                 bus: Some(&host.bus),
+                sessions: Some(&host.sessions),
+                login: proxy::LoginUse::Rules,
                 ..ReplayOptions::default()
             },
         )

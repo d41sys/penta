@@ -371,8 +371,13 @@ async fn a_withheld_body_is_not_evidence_of_a_bypass() -> TestResult {
             store: &env.store,
             blobs: Some(&env.blobs),
             bus: None,
+            sessions: None,
         },
         &AttackControl::default(),
+        proxy::authz::AccountUse {
+            caller: proxy::Caller::Operator,
+            sign_in: proxy::SignInMode::May,
+        },
     )
     .await?
     .ok_or("no result")?;

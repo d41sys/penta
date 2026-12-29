@@ -17,11 +17,15 @@ use domain::store::{TrafficPage, TrafficQueryFilter, TrafficSort};
 use domain::{BlobStore, HeaderList, TrafficRecord, TrafficTool, WorkspaceStore};
 use protect::{AgentVaultBroker, AuthRole};
 use proxy::authz::{
-    AuthzAccount, AuthzConfig, AuthzIdentity, AuthzOriginal, AuthzResult, AuthzVariant,
+    AccountUse, AuthzAccount, AuthzConfig, AuthzIdentity, AuthzOriginal, AuthzResult, AuthzVariant,
     AuthzVerdict, DEFAULT_SIMILARITY_THRESHOLD, check_authorization,
 };
 use proxy::intruder::{AttackContext, AttackControl};
-use proxy::{DEFAULT_MAX_DECODED_BYTES, ReplayError, ReplayRequest, decode_http_body};
+use proxy::session_rules::load_session_rules;
+use proxy::{
+    AccountRule, Caller, DEFAULT_MAX_DECODED_BYTES, LoginState, ReplayError, ReplayRequest,
+    SignInMode, account_rules, decode_http_body, login_state,
+};
 use serde::{Deserialize, Serialize};
 use weft::kit::{ContextMenuModel, Tone};
 use weft::{Act, Builtin, Color, ContextEvent, Cx, El, Proxy, Theme, col};
@@ -208,6 +212,22 @@ pub struct AuthzLoaded {
     pub settings: AuthzSettings,
     pub results: Vec<AuthzResult>,
     pub stored_roles: Vec<String>,
+    pub(crate) signs_in: Vec<SignsIn>,
+}
+
+/// An account that a login in Sessions signs in, as the pane shows it.
+#[derive(Debug, Clone)]
+pub(crate) struct SignsIn {
+    pub rule: AccountRule,
+    pub state: Option<LoginState>,
+}
+
+/// The login among `signs_in` that names `name`.
+pub(crate) fn login_of<'a>(signs_in: &'a [SignsIn], name: &str) -> Option<&'a SignsIn> {
+    let name = name.trim();
+    signs_in
+        .iter()
+        .find(|login| login.rule.account.eq_ignore_ascii_case(name))
 }
 
 // ---- Filtering, sorting, validation & matrix row model ------------------------------------
@@ -608,6 +628,16 @@ pub struct AuthzForm {
     pub original_values_text: String,
     /// The accounts of the names that are no typed identity: the Vault roles.
     pub role_accounts: BTreeMap<String, AccountDraft>,
+    /// The names a login signs in: their identities need no credential here.
+    pub own_login: Vec<String>,
+}
+
+impl AuthzForm {
+    fn signs_itself_in(&self, name: &str) -> bool {
+        self.own_login
+            .iter()
+            .any(|held| held.eq_ignore_ascii_case(name))
+    }
 }
 
 impl Default for AuthzForm {
@@ -694,6 +724,7 @@ impl AuthzForm {
             })
             .collect();
         Self {
+            own_login: Vec::new(),
             identities,
             vault_roles: settings.vault_roles.clone(),
             test_unauthenticated: settings.config.test_unauthenticated,
@@ -805,7 +836,7 @@ impl AuthzForm {
             if !cookies.is_empty() {
                 headers.insert("Cookie".to_string(), cookies.join("; "));
             }
-            if headers.is_empty() {
+            if headers.is_empty() && !self.signs_itself_in(trimmed_name) {
                 errors.push(FormError::new(
                     FormField::IdentityAuth(index),
                     said("authz.form.needs_auth"),
@@ -1105,6 +1136,7 @@ impl Host {
     pub(crate) fn load_authz(&self) -> impl Future<Output = AuthzLoaded> + Send + 'static {
         let store = self.store.clone();
         let vault = self.vault.clone();
+        let logins = self.load_signs_in();
         async move {
             let settings = load_settings(&store);
             let results = load_results(&store);
@@ -1113,7 +1145,29 @@ impl Host {
                 settings,
                 results,
                 stored_roles,
+                signs_in: logins.await,
             }
+        }
+    }
+
+    /// The accounts that sign in by themselves, and where each login stands. Rules that cannot
+    /// be read give none: Sessions says why, and a run fails.
+    fn load_signs_in(&self) -> impl Future<Output = Vec<SignsIn>> + Send + 'static {
+        let store = self.store.clone();
+        let sessions = Arc::clone(&self.sessions);
+        async move {
+            let rules = load_session_rules(&store).unwrap_or_default();
+            account_rules(&store)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|rule| SignsIn {
+                    state: rules
+                        .iter()
+                        .find(|held| held.id == rule.rule_id)
+                        .map(|held| login_state(&store, &sessions, held)),
+                    rule,
+                })
+                .collect()
         }
     }
 
@@ -1205,6 +1259,7 @@ impl Host {
         let pacer = Arc::clone(&self.pacer);
         let vault = self.vault.clone();
         let authz = Arc::clone(&self.authz);
+        let logins = Arc::clone(&self.sessions);
         async move {
             let settings = load_settings(&store);
             let identities = resolve_identities(&vault, &settings)?;
@@ -1261,6 +1316,7 @@ impl Host {
                     store: &store,
                     blobs: Some(&blobs),
                     bus: Some(&bus),
+                    sessions: Some(&logins),
                 };
                 let outcome = check_authorization(
                     AuthzOriginal {
@@ -1275,6 +1331,10 @@ impl Host {
                     &settings.config,
                     ctx,
                     &control,
+                    AccountUse {
+                        caller: Caller::Operator,
+                        sign_in: SignInMode::May,
+                    },
                 )
                 .await;
                 summary.done += 1;
@@ -1379,6 +1439,8 @@ pub struct State {
     /// Set once a save found problems: the form then marks them in place, as it is edited.
     show_errors: bool,
     stored_roles: Vec<String>,
+    /// The accounts that sign in by themselves.
+    signs_in: Vec<SignsIn>,
     saving: bool,
     // Inline vault secret store helper
     vault_role_idx: usize,
@@ -1436,6 +1498,7 @@ impl Default for State {
             form,
             show_errors: false,
             stored_roles: Vec::new(),
+            signs_in: Vec::new(),
             saving: false,
             vault_role_idx: 0,
             vault_header_name: "Authorization".to_string(),
@@ -1466,6 +1529,24 @@ impl Default for State {
 }
 
 impl State {
+    /// Replace the form with what `settings` hold.
+    fn reset_form(&mut self, settings: &AuthzSettings) {
+        self.form = AuthzForm::from_settings(settings);
+        self.form.own_login = self
+            .signs_in
+            .iter()
+            .map(|login| login.rule.account.clone())
+            .collect();
+    }
+
+    fn set_signs_in(&mut self, signs_in: Vec<SignsIn>) {
+        self.form.own_login = signs_in
+            .iter()
+            .map(|login| login.rule.account.clone())
+            .collect();
+        self.signs_in = signs_in;
+    }
+
     fn configured(&self) -> bool {
         let has_stored_vault = self
             .saved
@@ -1518,8 +1599,17 @@ fn reload(app: &mut App) {
     });
 }
 
+/// Read again where the logins stand: Sessions may have changed, or a run signed one in.
+fn refresh_signs_in(app: &mut App) {
+    let Some(host) = app.host.clone() else { return };
+    app.spawn(host.load_signs_in(), |app, _, signs_in| {
+        app.authz.set_signs_in(signs_in);
+    });
+}
+
 pub fn opened(app: &mut App, _act: &mut Act) {
     if app.authz.loaded {
+        refresh_signs_in(app);
         return;
     }
     let Some(host) = app.host.clone() else { return };
@@ -1527,7 +1617,8 @@ pub fn opened(app: &mut App, _act: &mut Act) {
         let configured = !loaded.settings.config.identities.is_empty()
             || !loaded.settings.vault_roles.is_empty()
             || loaded.settings.config.test_unauthenticated;
-        app.authz.form = AuthzForm::from_settings(&loaded.settings);
+        app.authz.reset_form(&loaded.settings);
+        app.authz.set_signs_in(loaded.signs_in);
         app.authz.saved = loaded.settings;
         app.authz.results = loaded.results;
         app.authz.stored_roles = loaded.stored_roles;
@@ -1623,7 +1714,7 @@ fn save_settings(app: &mut App) {
             Ok(stored) => {
                 // Edits made while the save ran stay in the form, unsaved.
                 if app.authz.form == sent {
-                    app.authz.form = AuthzForm::from_settings(&stored);
+                    app.authz.reset_form(&stored);
                     app.authz.show_errors = false;
                 }
                 app.authz.saved = stored;
@@ -1696,6 +1787,7 @@ fn start_batch_check(app: &mut App) {
     let ui = app.ui.clone();
     app.spawn(host.run_authz_batch(spec, control, ui), |app, _, res| {
         app.authz.active_control = None;
+        refresh_signs_in(app);
         match res {
             Ok(summary) => {
                 let tested = summary.tested;
@@ -1814,7 +1906,7 @@ fn load_detail(app: &mut App) {
 
 /// Back to the saved settings: the edits of the form are dropped.
 fn revert_settings(app: &mut App) {
-    app.authz.form = AuthzForm::from_settings(&app.authz.saved);
+    app.authz.reset_form(&app.authz.saved.clone());
     app.authz.show_errors = false;
     app.authz.selected_identity = None;
 }
@@ -2314,23 +2406,26 @@ mod tests {
             ("F-checked", None),
         ] {
             host.store
-                .upsert_finding(&domain::store::FindingRecord {
-                    id: id.into(),
-                    title: "IDOR".into(),
-                    severity: "high".into(),
-                    vuln_class: "idor".into(),
-                    status: "verified".into(),
-                    asset_id: None,
-                    traffic_id,
-                    summary: String::new(),
-                    poc_script: None,
-                    created_at_ms: 1,
-                })
+                .upsert_finding(
+                    &domain::store::FindingRecord {
+                        id: id.into(),
+                        title: "IDOR".into(),
+                        severity: "high".into(),
+                        vuln_class: "idor".into(),
+                        status: "verified".into(),
+                        asset_id: None,
+                        traffic_id,
+                        summary: String::new(),
+                        poc_script: None,
+                        created_at_ms: 1,
+                    },
+                    domain::VerdictSource::Scan,
+                )
                 .unwrap();
         }
 
         for id in ["F-lost", "F-unmarked", "F-gone"] {
-            let lost = host.findings_retest(id.into()).await.unwrap();
+            let lost = host.findings_retest(id.into()).await.unwrap().0;
             assert_eq!(lost.verdict, "execution_failed", "{lost:?}");
             assert!(wire.try_recv().is_err(), "a request left without its body");
         }
@@ -2347,7 +2442,7 @@ mod tests {
         host.store
             .set_finding_retest_check("F-checked", &check.to_string(), 1)
             .unwrap();
-        let fixed = host.findings_retest("F-checked".into()).await.unwrap();
+        let fixed = host.findings_retest("F-checked".into()).await.unwrap().0;
         assert_eq!(fixed.verdict, "fixed", "{fixed:?}");
         assert!(fixed.evidence_blob_hash.is_some());
         let status = host
@@ -2363,6 +2458,185 @@ mod tests {
         assert!(wire.try_recv().unwrap().contains("v=attack"));
         // The three rows the findings came from, and the control and attack sent now.
         assert_eq!(host.store.list_traffic(10).unwrap().len(), 5);
+        tokio::task::spawn_blocking(move || drop(host))
+            .await
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A row an account sent is resent by signing that account in, and says nothing once the
+    /// account cannot sign in.
+    #[tokio::test]
+    async fn the_plain_retest_signs_in_as_the_account_that_sent_the_row() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // The session that works, and whether the password no longer does.
+        let live = Arc::new(AtomicUsize::new(0));
+        let locked = Arc::new(AtomicBool::new(false));
+        let (served_live, served_locked) = (Arc::clone(&live), Arc::clone(&locked));
+        let (tx, mut wire) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let mut issued = 0;
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0_u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let mut cookie = String::new();
+                let held = served_live.load(Ordering::SeqCst);
+                let status = if request.starts_with("POST /login") {
+                    if served_locked.load(Ordering::SeqCst) {
+                        "401 Unauthorized"
+                    } else {
+                        issued += 1;
+                        served_live.store(issued, Ordering::SeqCst);
+                        cookie = format!("Set-Cookie: sid=pane{issued}x7Qm; Path=/\r\n");
+                        "200 OK"
+                    }
+                } else if request.contains(&format!("sid=pane{held}x7Qm")) {
+                    "200 OK"
+                } else {
+                    "401 Unauthorized"
+                };
+                // The address the row is of answers with a token, as a session's refresh does.
+                let body = if request.starts_with("GET /orders/") {
+                    r#"{"refresh_token":"paneRotated7Kq9"}"#
+                } else {
+                    "ok"
+                };
+                let _ = tx.send(request);
+                let response = format!(
+                    "HTTP/1.1 {status}\r\n{cookie}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(response.as_bytes()).await;
+            }
+        });
+        let dir = temp_workspace("account-retest");
+        let host = open_host(&dir).await;
+        host.update_scope(vec![addr.to_string()], vec![], true)
+            .await
+            .unwrap();
+        let server = format!("http://{addr}");
+        proxy::session_rules::save_session_rules(
+            &host.store,
+            &[serde_json::from_value(serde_json::json!({
+                "id": "r-alice", "name": "alice login", "enabled": true,
+                "tools": ["scanner"], "url_scope": "",
+                "actions": [{
+                    "kind": "login_macro",
+                    "steps": [{
+                        "method": "POST", "url": format!("{server}/login"), "headers": [],
+                        "body": "user=alice",
+                        "extractor": { "kind": "set_cookie_only" }
+                    }],
+                    "check": {
+                        "invalid_statuses": [401],
+                        "page": { "url": format!("{server}/me"), "holds": "ok" }
+                    },
+                    "account": "alice",
+                    "hosts": [server]
+                }]
+            }))
+            .unwrap()],
+        )
+        .unwrap();
+        // The row, sent as alice with a login of its own.
+        let account = proxy::account_login(
+            &host.store,
+            "alice",
+            &url::Url::parse(&format!("{server}/orders/1")).unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        let request = proxy::ReplayRequest {
+            method: "GET".into(),
+            url: format!("{server}/orders/1"),
+            headers: domain::HeaderList::new(),
+            body: Vec::new(),
+        };
+        let policy = host.scope.lock().await.for_operator();
+        let earlier = proxy::SessionRegistry::new();
+        let send = proxy::AccountSend {
+            ctx: proxy::LoginContext {
+                policy: &policy,
+                store: &host.store,
+                blobs: Some(&host.blobs),
+                bus: None,
+                vault_broker: None,
+            },
+            sessions: &earlier,
+            // Sealed, so nothing but the retest could store the token.
+            caller: proxy::Caller::Retest,
+            sign_in: proxy::SignInMode::May,
+            refused: &|_| false,
+            tested: &[],
+        };
+        let row = proxy::send_as(&account, &request, send, Default::default())
+            .await
+            .unwrap()
+            .response
+            .traffic_id;
+        host.store
+            .upsert_finding(
+                &domain::store::FindingRecord {
+                    id: "F-account".into(),
+                    title: "IDOR".into(),
+                    severity: "high".into(),
+                    vuln_class: "idor".into(),
+                    status: "open".into(),
+                    asset_id: None,
+                    traffic_id: Some(row),
+                    summary: String::new(),
+                    poc_script: None,
+                    created_at_ms: 1,
+                },
+                domain::VerdictSource::Scan,
+            )
+            .unwrap();
+
+        let retest = host.findings_retest("F-account".into()).await.unwrap().0;
+        assert_eq!(retest.status_code, Some(200), "{retest:?}");
+        // No token the answers held is kept: not in History, the evidence or an export.
+        let hash = retest.evidence_blob_hash.clone().unwrap();
+        let mut kept = vec![
+            host.blobs.get(&hash).unwrap(),
+            domain::export_findings_json(&host.store.enriched_findings().unwrap()).into_bytes(),
+        ];
+        let mut folders = vec![dir.clone()];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else {
+                    kept.push(std::fs::read(path).unwrap());
+                }
+            }
+        }
+        for bytes in kept {
+            assert!(
+                !bytes.windows(15).any(|held| held == b"paneRotated7Kq9"),
+                "{}",
+                String::from_utf8_lossy(&bytes)
+            );
+        }
+
+        // Its session ends and the password no longer works.
+        locked.store(true, Ordering::SeqCst);
+        live.store(0, Ordering::SeqCst);
+        while wire.try_recv().is_ok() {}
+        let retest = host.findings_retest("F-account".into()).await.unwrap().0;
+        assert_eq!(retest.verdict, "auth_failed", "{retest:?}");
+        assert!(retest.summary.contains("alice"), "{retest:?}");
+
+        // With no login for the account any more, the recorded request is not sent at all.
+        proxy::session_rules::save_session_rules(&host.store, &[]).unwrap();
+        while wire.try_recv().is_ok() {}
+        let retest = host.findings_retest("F-account".into()).await.unwrap().0;
+        assert_eq!(retest.verdict, "auth_failed", "{retest:?}");
+        assert!(wire.try_recv().is_err(), "the request was sent");
         tokio::task::spawn_blocking(move || drop(host))
             .await
             .unwrap();
@@ -2427,18 +2701,21 @@ mod tests {
             })
             .unwrap();
         host.store
-            .upsert_finding(&domain::store::FindingRecord {
-                id: "F-handle".into(),
-                title: "IDOR".into(),
-                severity: "high".into(),
-                vuln_class: "idor".into(),
-                status: "open".into(),
-                asset_id: None,
-                traffic_id: Some(traffic_id),
-                summary: String::new(),
-                poc_script: None,
-                created_at_ms: 1,
-            })
+            .upsert_finding(
+                &domain::store::FindingRecord {
+                    id: "F-handle".into(),
+                    title: "IDOR".into(),
+                    severity: "high".into(),
+                    vuln_class: "idor".into(),
+                    status: "open".into(),
+                    asset_id: None,
+                    traffic_id: Some(traffic_id),
+                    summary: String::new(),
+                    poc_script: None,
+                    created_at_ms: 1,
+                },
+                domain::VerdictSource::Scan,
+            )
             .unwrap();
         let request = proxy::ReplayRequest {
             method: "GET".into(),
@@ -2447,7 +2724,7 @@ mod tests {
             body: Vec::new(),
         };
 
-        let retest = host.findings_retest("F-handle".into()).await.unwrap();
+        let retest = host.findings_retest("F-handle".into()).await.unwrap().0;
         assert_eq!(retest.status_code, Some(200), "{retest:?}");
         assert_ne!(retest.verdict, "fixed");
         assert!(wire.try_recv().unwrap().contains(TOKEN));
@@ -3105,18 +3382,21 @@ mod tests {
             "control_then": {"status": 200, "body": "ok"},
         });
         host.store
-            .upsert_finding(&domain::store::FindingRecord {
-                id: "F-held".into(),
-                title: "IDOR".into(),
-                severity: "high".into(),
-                vuln_class: "idor".into(),
-                status: "verified".into(),
-                asset_id: None,
-                traffic_id: None,
-                summary: String::new(),
-                poc_script: None,
-                created_at_ms: 1,
-            })
+            .upsert_finding(
+                &domain::store::FindingRecord {
+                    id: "F-held".into(),
+                    title: "IDOR".into(),
+                    severity: "high".into(),
+                    vuln_class: "idor".into(),
+                    status: "verified".into(),
+                    asset_id: None,
+                    traffic_id: None,
+                    summary: String::new(),
+                    poc_script: None,
+                    created_at_ms: 1,
+                },
+                domain::VerdictSource::Scan,
+            )
             .unwrap();
         host.store
             .set_finding_retest_check("F-held", &check.to_string(), 1)

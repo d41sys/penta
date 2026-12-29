@@ -4,12 +4,12 @@
 
 use std::fmt;
 
-use rusqlite::{TransactionBehavior, params};
+use rusqlite::{Connection, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
-use super::tries::{TryActor, end_deleted_finding, finding_stand, follow_finding};
+use super::tries::end_deleted_finding;
 use super::trust::JsonRule;
-use super::{StoreError, WorkspaceStore, current_epoch_ms};
+use super::{StoreError, WorkspaceStore, current_epoch_ms, verdicts};
 use crate::{SlaPolicy, TrafficTool};
 
 pub(super) const MIGRATION_0016_NAME: &str = "0016_session_rules";
@@ -244,6 +244,13 @@ pub struct TestedSystem {
     pub last_ms: i64,
 }
 
+/// Whether there is a finding `id`: the bulk writes skip ids without one.
+fn finding_exists(conn: &rusqlite::Connection, id: &str) -> Result<bool, StoreError> {
+    Ok(conn
+        .prepare_cached("SELECT EXISTS (SELECT 1 FROM findings WHERE id = ?1)")?
+        .query_row([id], |row| row.get(0))?)
+}
+
 impl WorkspaceStore {
     /// Put every finding in `ids` in `lane`. Ids without a finding row are skipped. Returns how
     /// many findings exist among `ids`.
@@ -257,13 +264,12 @@ impl WorkspaceStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now_ms = current_epoch_ms();
         let mut changed = 0;
-        {
-            let mut update = tx.prepare("UPDATE findings SET lane = ?2 WHERE id = ?1")?;
-            for id in ids {
-                let before = finding_stand(&tx, id)?;
-                changed += update.execute(params![id, lane.as_str()])?;
-                follow_finding(&tx, id, &TryActor::Person, before)?;
+        for id in ids {
+            if finding_exists(&tx, id)? {
+                verdicts::person_moves(&tx, id, lane, now_ms)?;
+                changed += 1;
             }
         }
         tx.commit()?;
@@ -276,24 +282,7 @@ impl WorkspaceStore {
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut stmt = conn.prepare("SELECT id, lane, closed_at_ms FROM findings ORDER BY id")?;
-        let rows = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<i64>>(2)?,
-            ))
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (finding_id, lane, closed_at_ms) = row?;
-            out.push(FindingLifecycle {
-                finding_id,
-                lane: FindingLane::parse(&lane)?,
-                closed_at_ms,
-            });
-        }
-        Ok(out)
+        read_lifecycles(&conn)
     }
 
     /// The workspace's remediation SLA, or [`SlaPolicy::default`] when none was saved.
@@ -353,19 +342,10 @@ impl WorkspaceStore {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now_ms = current_epoch_ms();
         let mut changed = 0;
-        {
-            let mut upsert = tx.prepare(
-                "INSERT INTO finding_triage
-                    (finding_id, fingerprint, poe_level, triage_status, verification_note, updated_at_ms)
-                 SELECT id, '', 'L1', ?2, '', ?3 FROM findings WHERE id = ?1
-                 ON CONFLICT(finding_id) DO UPDATE SET
-                    triage_status = excluded.triage_status,
-                    updated_at_ms = excluded.updated_at_ms",
-            )?;
-            for id in ids {
-                let before = finding_stand(&tx, id)?;
-                changed += upsert.execute(params![id, state, now_ms])?;
-                follow_finding(&tx, id, &TryActor::Person, before)?;
+        for id in ids {
+            if finding_exists(&tx, id)? {
+                verdicts::person_triages(&tx, id, state, "", now_ms)?;
+                changed += 1;
             }
         }
         tx.commit()?;
@@ -413,6 +393,14 @@ impl WorkspaceStore {
 
     /// Replace every session handling rule with `rules`, kept in the given order.
     pub fn replace_session_rules_json(&self, rules: &[String]) -> Result<(), StoreError> {
+        self.write_session_rules(rules.iter().map(String::as_str))?;
+        self.record_json_rules(JsonRule::Session, rules)
+    }
+
+    pub(super) fn write_session_rules<'a>(
+        &self,
+        rules: impl Iterator<Item = &'a str>,
+    ) -> Result<(), StoreError> {
         let mut conn = self
             .conn
             .lock()
@@ -427,8 +415,7 @@ impl WorkspaceStore {
             }
         }
         tx.commit()?;
-        drop(conn);
-        self.record_json_rules(JsonRule::Session, rules)
+        Ok(())
     }
 
     /// Raw `Set-Cookie` values recorded on responses from `hostname` (any port), oldest first,
@@ -477,6 +464,27 @@ impl WorkspaceStore {
         newest_first.reverse();
         Ok(newest_first)
     }
+}
+
+pub(super) fn read_lifecycles(conn: &Connection) -> Result<Vec<FindingLifecycle>, StoreError> {
+    let mut stmt = conn.prepare("SELECT id, lane, closed_at_ms FROM findings ORDER BY id")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<i64>>(2)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (finding_id, lane, closed_at_ms) = row?;
+        out.push(FindingLifecycle {
+            finding_id,
+            lane: FindingLane::parse(&lane)?,
+            closed_at_ms,
+        });
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -577,7 +585,7 @@ mod tests {
     fn findings_lane_is_set_by_hand_and_rejects_unknown_names()
     -> Result<(), Box<dyn std::error::Error>> {
         let store = WorkspaceStore::open_in_memory()?;
-        store.upsert_finding(&finding("a"))?;
+        store.upsert_finding(&finding("a"), crate::VerdictSource::Scan)?;
         assert_eq!(lane_of(&store, "a")?.0, FindingLane::Candidate);
         let ids = ["a".to_string(), "missing".to_string()];
         assert_eq!(store.set_findings_lane(&ids, FindingLane::Refuted)?, 1);
@@ -591,15 +599,18 @@ mod tests {
     fn findings_triage_close_and_reopen_keep_status_and_close_time_in_step()
     -> Result<(), Box<dyn std::error::Error>> {
         let store = WorkspaceStore::open_in_memory()?;
-        store.upsert_finding(&finding("a"))?;
-        store.upsert_finding_triage(&FindingTriageRecord {
-            finding_id: "a".to_string(),
-            fingerprint: String::new(),
-            poe_level: "L1".to_string(),
-            triage_status: "fixed".to_string(),
-            verification_note: String::new(),
-            updated_at_ms: 5_000,
-        })?;
+        store.upsert_finding(&finding("a"), crate::VerdictSource::Scan)?;
+        store.upsert_finding_triage(
+            &FindingTriageRecord {
+                finding_id: "a".to_string(),
+                fingerprint: String::new(),
+                poe_level: "L1".to_string(),
+                triage_status: "fixed".to_string(),
+                verification_note: String::new(),
+                updated_at_ms: 5_000,
+            },
+            crate::VerdictSource::Scan,
+        )?;
         assert_eq!(lane_of(&store, "a")?.1, Some(5_000));
         assert_eq!(store.get_finding("a")?.ok_or("a")?.status, "fixed");
 
@@ -613,7 +624,7 @@ mod tests {
     fn a_finding_reopened_by_triage_after_a_rescan_loses_its_close_time()
     -> Result<(), Box<dyn std::error::Error>> {
         let store = WorkspaceStore::open_in_memory()?;
-        store.upsert_finding(&finding("a"))?;
+        store.upsert_finding(&finding("a"), crate::VerdictSource::Scan)?;
         let triage = |state: &str, at: i64| FindingTriageRecord {
             finding_id: "a".to_string(),
             fingerprint: String::new(),
@@ -622,20 +633,20 @@ mod tests {
             verification_note: String::new(),
             updated_at_ms: at,
         };
-        store.upsert_finding_triage(&triage("fixed", 5_000))?;
+        store.upsert_finding_triage(&triage("fixed", 5_000), crate::VerdictSource::Scan)?;
         // A scan re-ingest writes the status back to candidate while triage still says fixed.
-        store.upsert_finding(&finding("a"))?;
+        store.upsert_finding(&finding("a"), crate::VerdictSource::Scan)?;
         assert_eq!(store.get_finding("a")?.ok_or("a")?.status, "candidate");
         assert_eq!(lane_of(&store, "a")?.1, Some(5_000));
         // Triage reopens it: the status was already open, so only the triage trigger runs.
-        store.upsert_finding_triage(&triage("pending", 6_000))?;
+        store.upsert_finding_triage(&triage("pending", 6_000), crate::VerdictSource::Scan)?;
         assert_eq!(
             lane_of(&store, "a")?.1,
             None,
             "an open finding has no close time"
         );
         // Closing it again records the new time, not the stale one.
-        store.upsert_finding_triage(&triage("fixed", 9_000))?;
+        store.upsert_finding_triage(&triage("fixed", 9_000), crate::VerdictSource::Scan)?;
         assert_eq!(lane_of(&store, "a")?.1, Some(9_000));
         Ok(())
     }
@@ -644,12 +655,16 @@ mod tests {
     fn a_rescan_does_not_reopen_a_false_positive_for_the_gate()
     -> Result<(), Box<dyn std::error::Error>> {
         let store = WorkspaceStore::open_in_memory()?;
-        let (id, _) = store.upsert_finding_dedup_with_fingerprint(&finding("a"), "fp-a")?;
+        let (id, _) = store.upsert_finding_dedup_with_fingerprint(
+            &finding("a"),
+            "fp-a",
+            crate::VerdictSource::Scan,
+        )?;
         store.set_findings_triage_state(std::slice::from_ref(&id), "false_positive")?;
         assert_eq!(store.get_finding(&id)?.ok_or("a")?.status, "false_positive");
         let mut again = finding("a-rescan");
         again.status = "verified".to_string();
-        store.upsert_finding_dedup_with_fingerprint(&again, "fp-a")?;
+        store.upsert_finding_dedup_with_fingerprint(&again, "fp-a", crate::VerdictSource::Scan)?;
         let stored = store.get_finding(&id)?.ok_or("a")?;
         assert_eq!(stored.status, "false_positive");
         assert_eq!(store.list_findings()?.len(), 1);
@@ -660,7 +675,7 @@ mod tests {
     fn findings_retest_verdicts_set_lane_and_close_with_the_retest_time()
     -> Result<(), Box<dyn std::error::Error>> {
         let store = WorkspaceStore::open_in_memory()?;
-        store.upsert_finding(&finding("a"))?;
+        store.upsert_finding(&finding("a"), crate::VerdictSource::Scan)?;
         store.record_finding_retest(
             "a",
             1_000,
@@ -756,8 +771,12 @@ mod tests {
     fn bulk_triage_and_delete_touch_only_existing_findings()
     -> Result<(), Box<dyn std::error::Error>> {
         let store = WorkspaceStore::open_in_memory()?;
-        store.upsert_finding_dedup_with_fingerprint(&finding("a"), "fp-a")?;
-        store.upsert_finding(&finding("b"))?;
+        store.upsert_finding_dedup_with_fingerprint(
+            &finding("a"),
+            "fp-a",
+            crate::VerdictSource::Scan,
+        )?;
+        store.upsert_finding(&finding("b"), crate::VerdictSource::Scan)?;
         let ids = ["a".to_string(), "b".to_string(), "missing".to_string()];
         assert_eq!(store.set_findings_triage_state(&ids, "false_positive")?, 2);
         let triages = store.list_finding_triages()?;

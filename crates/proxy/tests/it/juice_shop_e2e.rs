@@ -87,6 +87,7 @@ impl Workspace {
             store: &self.store,
             blobs: Some(&self.blobs),
             bus: Some(&self.bus),
+            sessions: None,
         }
     }
 
@@ -1217,6 +1218,10 @@ async fn authz_compares_admin_jim_and_anonymous() -> TestResult {
         &config,
         ws.ctx(),
         &AttackControl::default(),
+        proxy::authz::AccountUse {
+            caller: proxy::Caller::Operator,
+            sign_in: proxy::SignInMode::May,
+        },
     )
     .await?
     .ok_or("no authz result")?;
@@ -1245,6 +1250,10 @@ async fn authz_compares_admin_jim_and_anonymous() -> TestResult {
         &config,
         ws.ctx(),
         &AttackControl::default(),
+        proxy::authz::AccountUse {
+            caller: proxy::Caller::Operator,
+            sign_in: proxy::SignInMode::May,
+        },
     )
     .await?
     .ok_or("no authz result")?;

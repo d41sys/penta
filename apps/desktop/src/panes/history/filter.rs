@@ -50,7 +50,7 @@ pub fn mime_text<'a>(cx: &'a weft::Cx, m: MimeClass) -> &'a str {
     }
 }
 
-pub const FILTER_TOOLS: [TrafficTool; 10] = [
+pub const FILTER_TOOLS: [TrafficTool; 11] = [
     TrafficTool::Proxy,
     TrafficTool::Repeater,
     TrafficTool::Intruder,
@@ -61,6 +61,7 @@ pub const FILTER_TOOLS: [TrafficTool; 10] = [
     TrafficTool::Import,
     TrafficTool::Agent,
     TrafficTool::Authz,
+    TrafficTool::Login,
 ];
 
 pub fn tool_name(tool: TrafficTool) -> &'static str {
@@ -75,6 +76,7 @@ pub fn tool_name(tool: TrafficTool) -> &'static str {
         TrafficTool::Import => "import",
         TrafficTool::Agent => "agent",
         TrafficTool::Authz => "authz",
+        TrafficTool::Login => "login",
         TrafficTool::Unknown => "unknown",
     }
 }

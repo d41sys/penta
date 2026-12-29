@@ -70,18 +70,21 @@ async fn whitebox_plus_blackbox_workflow_runs_end_to_end_against_live_lab()
         ("F-2", "verified"),
         ("F-3", "candidate"),
     ] {
-        store.upsert_finding(&FindingRecord {
-            id: id.to_string(),
-            title: format!("Finding {id}"),
-            severity: "high".to_string(),
-            vuln_class: "CWE-639".to_string(),
-            status: status.to_string(),
-            asset_id: None,
-            traffic_id: None,
-            summary: "Replayed with Authorization: Bearer opaquecredentialvalue".to_string(),
-            poc_script: None,
-            created_at_ms: 0,
-        })?;
+        store.upsert_finding(
+            &FindingRecord {
+                id: id.to_string(),
+                title: format!("Finding {id}"),
+                severity: "high".to_string(),
+                vuln_class: "CWE-639".to_string(),
+                status: status.to_string(),
+                asset_id: None,
+                traffic_id: None,
+                summary: "Replayed with Authorization: Bearer opaquecredentialvalue".to_string(),
+                poc_script: None,
+                created_at_ms: 0,
+            },
+            domain::VerdictSource::Scan,
+        )?;
     }
 
     let vault = AgentVaultBroker::ephemeral();

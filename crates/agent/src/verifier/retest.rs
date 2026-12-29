@@ -7,12 +7,14 @@ use std::collections::BTreeSet;
 use domain::{AttackCheck, ControlCheck, RetestVerdict};
 use policy::ScopePolicy;
 use protect::AgentVaultBroker;
+use proxy::{Caller, SessionRegistry};
 use serde::{Deserialize, Serialize};
 
 use super::access::{self, Held, SavedAccounts, Shown};
+use super::acting::{self, Acting};
 use super::{
     CompiledOracle, Observation, PageScripts, PocProof, PocRequest, ProxyRoute, ScriptCheck,
-    ScriptHistory, VerifyError, Via, check_proof, extract_vault_handles, holds_handle,
+    ScriptHistory, Sending, VerifyError, Via, check_proof, extract_vault_handles, holds_handle,
     is_sensitive_header, is_success, route, sample, served_from_cache, uncached,
 };
 
@@ -203,8 +205,18 @@ pub async fn run_retest(
     proxy: ProxyRoute<'_>,
     vault: Option<&AgentVaultBroker>,
     history: Option<ScriptHistory<'_>>,
+    sessions: &SessionRegistry,
 ) -> RetestReport {
     let proof = &check.proof;
+    // Logins and the record of their attempts are in History.
+    let kept = match proxy {
+        ProxyRoute::History { store, blobs } | ProxyRoute::Listener { store, blobs, .. } => {
+            Some((store, blobs))
+        }
+        ProxyRoute::External(_) | ProxyRoute::Direct(_) => {
+            history.map(|history| (history.store, Some(history.blobs)))
+        }
+    };
     let oracle = match check_proof(proof) {
         Ok(oracle) => oracle,
         Err(err) => {
@@ -256,9 +268,48 @@ pub async fn run_retest(
             "The saved sign-in has expired, so nothing was sent.".to_string(),
         );
     }
+    let not_used = |why: String| {
+        RetestReport::new(
+            ControlCheck::AuthFailed,
+            None,
+            None,
+            format!("Nothing was concluded. {why}"),
+        )
+    };
+    let acting = match (acting::acts(proof), kept) {
+        (false, _) => None,
+        (true, Some((store, blobs))) => Some(Acting::new(store, blobs, sessions, Caller::Retest)),
+        (true, None) => {
+            return not_used(
+                "The saved check signs an account in, and there is no History to do it from, \
+                 so nothing was sent."
+                    .to_string(),
+            );
+        }
+    };
+    if let Some(Err(error)) = acting.as_ref().map(|acting| acting.check(proof)) {
+        return not_used(format!("Nothing was sent: {error}"));
+    }
     let mut scripts = ScriptCheck::new(proxy::browser::find_chromium(), history);
-    let report = retest(policy, check, via, vault, &oracle, &mut scripts).await;
+    let report = retest(
+        policy,
+        check,
+        via,
+        vault,
+        acting.as_ref(),
+        &oracle,
+        &mut scripts,
+    )
+    .await;
     scripts.close().await;
+    if let Some(acting) = &acting {
+        if let Some(why) = acting.refusal() {
+            return not_used(why);
+        }
+        if let Err(error) = acting.confirm_all(policy).await {
+            return not_used(error.to_string());
+        }
+    }
     report
 }
 
@@ -267,12 +318,14 @@ async fn retest(
     saved: &RetestCheck,
     via: Via<'_>,
     vault: Option<&AgentVaultBroker>,
+    acting: Option<&Acting<'_>>,
     oracle: &CompiledOracle,
     scripts: &mut ScriptCheck<'_>,
 ) -> RetestReport {
     let proof = &saved.proof;
     let (delays, _) = super::fill::delays();
-    let sent = sample(policy, &proof.control, via, vault, oracle, scripts, delays).await;
+    let sending = Sending { via, vault, acting };
+    let sent = sample(policy, &proof.control, sending, oracle, scripts, delays).await;
     let control_as_sent;
     let (control, readable) = match sent {
         Ok(control) => {
@@ -295,8 +348,7 @@ async fn retest(
     let sent = sample(
         policy,
         &uncached(&proof.attack),
-        via,
-        vault,
+        sending,
         oracle,
         scripts,
         delays,
@@ -318,6 +370,7 @@ async fn retest(
                     attack: &raw,
                     control: control_as_sent.as_ref().unwrap_or(&control),
                     vault,
+                    acting,
                     accounts,
                 };
                 match access::look(held, via, None)
