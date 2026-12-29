@@ -158,7 +158,7 @@ fn ledger_json(ledger: &[EndpointLedger]) -> Value {
 
 /// A person's word on the link `link`: it holds, or the endpoint is not a case of that route.
 pub(crate) fn judge(layout: &WorkspaceLayout, link: i64, holds: bool) -> Result<(), String> {
-    let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+    let store = crate::open_store(&layout.db_file)?;
     store
         .judge_link(LinkId(link), holds)
         .map_err(|e| e.to_string())

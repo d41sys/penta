@@ -927,3 +927,85 @@ fn the_fingerprint_covers_the_skill_folder_and_files_behind_outside_links() -> T
     let _ = std::fs::remove_dir_all(&ws);
     Ok(())
 }
+
+/// The folder holding Penta's own folder, taken as a workspace: `PENTA_HOME` inside one.
+#[cfg(unix)]
+fn workspace_around_penta_home() -> Result<(PathBuf, PathBuf, String), Box<dyn Error>> {
+    let home = os::penta_home().ok_or("no home")?;
+    std::fs::create_dir_all(&home)?;
+    let home = std::fs::canonicalize(home)?;
+    let ws = home.parent().ok_or("no parent")?.to_path_buf();
+    let name = home.file_name().and_then(|n| n.to_str()).ok_or("name")?;
+    Ok((ws, home.clone(), name.to_string()))
+}
+
+/// A `workspace_ro` run reads the workspace and nothing of Penta's own folder in it, where
+/// saved secrets are; a container gets an empty folder in that place.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_workspace_reader_has_no_way_to_the_saved_secrets() -> TestResult {
+    let (ws, home, name) = workspace_around_penta_home()?;
+    let saved = home.join("secrets/plugin-probe");
+    std::fs::create_dir_all(&saved)?;
+    std::fs::write(saved.join("secret"), "Hunter2-saved")?;
+    let open = ws.join(format!("penta-probe-{}", std::process::id()));
+    std::fs::write(&open, "plain-workspace-file")?;
+
+    let ro = manifest(&TIER2.replace("filesystem: none", "filesystem: workspace_ro"))?;
+    let argv = build_tier2_run_argv(&ro, &[], &ws, &ws, "penta-fake-scan-1")?;
+    let hidden = format!("/workspace/{name}:ro");
+    assert!(
+        argv.windows(2).any(|w| w[0] == "--tmpfs" && w[1] == hidden),
+        "{argv:?}"
+    );
+    assert!(
+        build_tier2_run_argv(&ro, &[], &home, &home, "penta-fake-scan-2").is_err(),
+        "Penta's own folder is not a workspace to mount"
+    );
+
+    if detect_sandbox_backend(true) != SandboxBackend::RestrictedSubprocess {
+        let cat = HOST_SH
+            .replace("[\"{{plugin_dir}}/poke\"]", "[\"cat\"]")
+            .replace(
+                "[\"{{plugin_dir}}/plugin.yaml\"]",
+                &format!(
+                    "[\"{}\", \"{}\"]",
+                    open.display(),
+                    saved.join("secret").display()
+                ),
+            )
+            .replace(
+                "  network: direct\n",
+                "  network: direct\n  filesystem: workspace_ro\n",
+            );
+        let m = install(&ws, &cat)?;
+        let dirs = RunDirs::prepare(&ws, &m, "poke-9")?;
+        let plan = plan_host_action(&m, "poke", &BTreeMap::new(), &dirs, &open_policy(), false)?;
+        let said = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let sink = std::sync::Arc::clone(&said);
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        plugins::run_host_plan(
+            &plan,
+            BTreeMap::new(),
+            None,
+            RunLimits {
+                timeout_secs: 20,
+                max_output_bytes: 4096,
+            },
+            std::sync::Arc::new(move |_, line: &str| {
+                if let Ok(mut said) = sink.lock() {
+                    said.push_str(line);
+                }
+            }),
+            rx,
+        )
+        .await?;
+        let said = said.lock().map_err(|_| "poisoned")?.clone();
+        assert!(said.contains("plain-workspace-file"), "{said}");
+        assert!(!said.contains("Hunter2-saved"), "{said}");
+    }
+    let _ = std::fs::remove_dir_all(ws.join("plugins/fake"));
+    let _ = std::fs::remove_dir_all(&saved);
+    let _ = std::fs::remove_file(&open);
+    Ok(())
+}

@@ -2112,9 +2112,17 @@ async fn the_values_are_in_a_file_only_the_owner_reads() -> TestResult {
     use std::os::unix::fs::PermissionsExt as _;
     let rig = Rig::new().await?;
 
-    let file = rig.dir.path().join(SECRETS_FILE);
+    let saved = proxy::secret_folder(rig.dir.path()).ok_or("no home")?;
+    let file = saved.join(SECRETS_FILE);
 
     assert_eq!(std::fs::metadata(file)?.permissions().mode() & 0o777, 0o600);
+    for entry in std::fs::read_dir(rig.dir.path())? {
+        let name = entry?.file_name();
+        assert!(
+            !name.to_string_lossy().starts_with(".penta-vault-logins"),
+            "{name:?} in the workspace folder"
+        );
+    }
     Ok(())
 }
 

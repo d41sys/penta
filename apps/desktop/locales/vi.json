@@ -2319,6 +2319,11 @@
   "shell.file_manager.files": "Mở trong Files",
   "shell.file_manager.folder": "Mở thư mục",
   "shell.main.refreshed": "Đã làm mới.",
+  "shell.main.secrets_left": "{path} khác với bí mật đã lưu nên vẫn còn trong workspace. Hãy kiểm tra rồi xóa nó.",
+  "shell.main.secrets_unread": "{path} vẫn còn trong workspace: không đọc được một cách an toàn ({why}). Hãy để nó là một tệp thường của workspace mà bạn đọc được, rồi mở lại workspace.",
+  "shell.main.secrets_unnamed": "{path} chứa một chứng chỉ client mà không cài đặt nào đang có hiệu lực dùng tới, nên nó được giữ nguyên. Hãy cho phép cài đặt proxy của workspace này rồi mở lại; chỉ xóa khi không cài đặt nào dùng nó.",
+  "shell.main.secrets_other_owner": "{path} thuộc về người dùng khác nên không được chuyển hay đọc. Hãy chạy Penta bằng người dùng đó, hoặc nhập lại bí mật.",
+  "shell.main.secrets_other_home": "{path} chưa được chuyển: thư mục của Penta thuộc về người dùng khác. Hãy chạy Penta bằng người dùng đó, hoặc đặt PENTA_HOME vào một thư mục của bạn.",
   "pane.history": "HTTP History",
   "pane.intercept": "Intercept",
   "pane.repeater": "Repeater",
@@ -9086,5 +9091,6 @@
   "http_text.error.status_line": "Dùng dòng status kiểu HTTP/1.1 200 OK.",
   "http_text.error.request_line": "Dùng dòng request kiểu GET / HTTP/1.1.",
   "http_text.error.header": "Dòng {line}: mỗi header viết dạng Name: value, rồi một dòng trống trước body.",
-  "http_text.error.header_name": "Dòng {line}: \"{name}\" không phải tên header."
+  "http_text.error.header_name": "Dòng {line}: \"{name}\" không phải tên header.",
+  "secrets.elsewhere": "Đã lưu cho workspace ở chỗ khác: hãy nhập lại"
 }

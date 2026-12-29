@@ -24,6 +24,7 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 md-5 = "0.10"
 p12-keystore = "0.4"
 domain = { path = "../domain" }
+os = { path = "../os" }
 policy = { path = "../policy" }
 protect = { path = "../protect" }
 rcgen = { workspace = true, features = ["x509-parser"] }

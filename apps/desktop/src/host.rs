@@ -97,6 +97,8 @@ pub struct Host {
     pub(crate) scan_tasks: Arc<crate::panes::scans::ScanRegistry>,
     /// The signed-in sessions of the workspace's logins.
     pub(crate) sessions: Arc<SessionRegistry>,
+    /// Old secret files that stay in the workspace folder.
+    pub(crate) secrets_left: Vec<proxy::LeftBehind>,
 }
 
 /// One stored exchange, ready to show: the raw request and response rebuilt from the record,
@@ -202,7 +204,12 @@ impl Host {
         let llm_breakers = BreakerRegistry::default();
         llm_breakers.load_from_store(&store);
         let noise = load_noise_profile(&store);
-        // Passwords a login saved before they were kept apart from its steps.
+        // Secrets an older version left in the workspace folder, then passwords a login saved
+        // before they were kept apart from its steps.
+        let secrets_left = proxy::migrate_secrets(&store).unwrap_or_else(|e| {
+            eprintln!("penta-weft: secrets not moved out of the workspace: {e}");
+            Vec::new()
+        });
         if let Err(e) = proxy::seal_stored_logins(&store) {
             eprintln!("penta-weft: login passwords not sealed: {e}");
         }
@@ -241,6 +248,7 @@ impl Host {
             authz,
             scan_tasks: Arc::new(crate::panes::scans::ScanRegistry::new()),
             sessions: Arc::new(SessionRegistry::new()),
+            secrets_left,
         };
         host.start_live_authz();
         Ok(host)

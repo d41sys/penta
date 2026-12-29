@@ -54,7 +54,7 @@ const ALLOWED_INTERNAL: &[(&str, &[&str])] = &[
     ("policy", &["os"]),
     ("domain", &["os"]),
     ("protect", &["domain", "policy"]),
-    ("proxy", &["domain", "policy", "protect"]),
+    ("proxy", &["domain", "os", "policy", "protect"]),
     (
         "plugins",
         &["domain", "os", "policy", "proxy", "protocol", "settings"],

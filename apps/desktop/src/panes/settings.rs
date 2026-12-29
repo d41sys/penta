@@ -1161,7 +1161,9 @@ mod tests {
             saved.contains("alice") && !saved.contains(PASSWORD),
             "{saved}"
         );
-        let kept = store.folder().unwrap().join(".penta-vault-proxy-auth.json");
+        let kept = proxy::secret_folder(&store.folder().unwrap())
+            .unwrap()
+            .join(".penta-vault-proxy-auth.json");
         assert!(std::fs::read_to_string(kept).unwrap().contains(PASSWORD));
         let upstream = proxy::Upstream::load(&store).unwrap();
         assert!(matches!(

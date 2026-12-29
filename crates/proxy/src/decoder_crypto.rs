@@ -5,20 +5,23 @@
 //! Key material never appears in an error or a `Debug` string.
 
 use std::fmt;
-use std::io;
 
 use aes::cipher::generic_array::GenericArray;
 use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
 use aes_gcm::aead::Aead;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64_URL;
-use policy::{FsConfinementError, WorkspaceRoot};
+use domain::WorkspaceStore;
 use ring::rand::SystemRandom;
 use ring::signature::{self, EcdsaKeyPair, KeyPair as _, RsaKeyPair, UnparsedPublicKey};
 use ring::{hmac, rsa};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha384};
+use zeroize::Zeroizing;
+
+pub use crate::secret_file::JWT_KEYS_FILE;
+use crate::secret_file::Secrets;
 
 const AES_BLOCK: usize = 16;
 const GCM_IV: usize = 12;
@@ -407,25 +410,25 @@ impl fmt::Debug for JwtKey {
     }
 }
 
-/// Where the key list lives in the workspace. The `.penta-vault` prefix keeps it out of the
-/// Notes file list and its editors.
-pub const JWT_KEYS_FILE: &str = ".penta-vault-jwt-keys.json";
-
-/// The workspace's JWT keys; none when the file is not there yet.
-pub fn load_jwt_keys(root: &WorkspaceRoot) -> Result<Vec<JwtKey>, String> {
-    match root.read_to_string(JWT_KEYS_FILE) {
-        Ok(text) => serde_json::from_str(&text)
+/// The workspace's JWT keys, kept outside it; none when none are saved.
+pub fn load_jwt_keys(store: &WorkspaceStore) -> Result<Vec<JwtKey>, String> {
+    let held = match Secrets::of(store)? {
+        Some(files) => files.read(JWT_KEYS_FILE)?,
+        None => None,
+    };
+    match held {
+        Some(text) => serde_json::from_slice(&text)
             .map_err(|e| format!("the JWT key list is not valid JSON (line {})", e.line())),
-        Err(FsConfinementError::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(e) => Err(format!("could not read the JWT key list: {e}")),
+        None => Ok(Vec::new()),
     }
 }
 
 /// Replace the workspace's JWT keys.
-pub fn save_jwt_keys(root: &WorkspaceRoot, keys: &[JwtKey]) -> Result<(), String> {
-    let text = serde_json::to_vec_pretty(keys).map_err(|e| e.to_string())?;
-    root.write_private_atomic(JWT_KEYS_FILE, &text)
-        .map_err(|e| format!("could not save the JWT key list: {e}"))
+pub fn save_jwt_keys(store: &WorkspaceStore, keys: &[JwtKey]) -> Result<(), String> {
+    let text = Zeroizing::new(serde_json::to_vec_pretty(keys).map_err(|e| e.to_string())?);
+    Secrets::of(store)?
+        .ok_or("this workspace has no folder to keep keys for")?
+        .write(JWT_KEYS_FILE, &text)
 }
 
 /// The outcome of [`jwt_verify`].
@@ -959,17 +962,19 @@ mod tests {
     fn key_list_round_trips_in_the_workspace_and_never_prints_material()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
-        let root = WorkspaceRoot::open(dir.path())?;
-        assert!(load_jwt_keys(&root)?.is_empty());
+        let store = WorkspaceStore::open(dir.path().join("workspace.sqlite"))?;
+        assert!(load_jwt_keys(&store)?.is_empty());
         let keys = vec![JwtKey {
             name: "staging".into(),
             material: "top-secret-value".into(),
         }];
-        save_jwt_keys(&root, &keys)?;
-        assert_eq!(load_jwt_keys(&root)?, keys);
+        save_jwt_keys(&store, &keys)?;
+        assert_eq!(load_jwt_keys(&store)?, keys);
         assert!(!format!("{keys:?}").contains("top-secret-value"));
-        std::fs::write(dir.path().join(JWT_KEYS_FILE), "{not json top-secret-value")?;
-        let err = load_jwt_keys(&root).err().unwrap_or_default();
+        assert!(!dir.path().join(JWT_KEYS_FILE).exists());
+        let saved = crate::secret_file::secret_folder(dir.path()).ok_or("no home")?;
+        std::fs::write(saved.join(JWT_KEYS_FILE), "{not json top-secret-value")?;
+        let err = load_jwt_keys(&store).err().unwrap_or_default();
         assert!(!err.is_empty() && !err.contains("top-secret-value"));
         Ok(())
     }

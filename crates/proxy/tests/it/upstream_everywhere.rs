@@ -724,7 +724,7 @@ fn secrets_stay_in_owner_only_files() -> TestResult {
             ".penta-vault-proxy-auth.json",
             ".penta-vault-client-cert-lab.pem",
         ] {
-            let mode = std::fs::metadata(dir.path().join(name))?
+            let mode = std::fs::metadata(saved_in(dir.path())?.join(name))?
                 .permissions()
                 .mode();
             assert_eq!(mode & 0o777, 0o600, "{name}");
@@ -879,7 +879,7 @@ async fn a_password_is_only_sent_to_the_proxy_it_was_typed_for() -> TestResult {
     }
     // A password file from before the proxy was recorded with it.
     std::fs::write(
-        dir.path().join(".penta-vault-proxy-auth.json"),
+        saved_in(dir.path())?.join(".penta-vault-proxy-auth.json"),
         r#"{"corp":"first-secret"}"#,
     )?;
     let old = refused(&store).await?;
@@ -907,13 +907,17 @@ fn saving_removes_keys_no_certificate_setting_lists() -> TestResult {
         ".penta-vault-proxy-auth.json.tmp-1-1",
     ];
     for name in leftovers {
-        std::fs::write(dir.path().join(name), "key")?;
+        std::fs::write(saved_in(dir.path())?.join(name), "key")?;
     }
     settings.save(&store, SecretChanges::default())?;
     for name in leftovers {
-        assert!(!dir.path().join(name).exists(), "{name} is left");
+        assert!(!saved_in(dir.path())?.join(name).exists(), "{name} is left");
     }
-    assert!(dir.path().join(".penta-vault-proxy-auth.json").exists());
+    assert!(
+        saved_in(dir.path())?
+            .join(".penta-vault-proxy-auth.json")
+            .exists()
+    );
     Ok(())
 }
 
@@ -1095,14 +1099,21 @@ fn spaces_around_the_listener_address_do_not_hide_it() {
     }
 }
 
-/// The proxy password and client certificate files in `dir`.
-fn secret_files(dir: &std::path::Path) -> std::io::Result<BTreeMap<String, Vec<u8>>> {
-    std::fs::read_dir(dir)?
+/// The folder the secrets of the workspace in `dir` are saved in.
+fn saved_in(dir: &std::path::Path) -> Result<std::path::PathBuf, &'static str> {
+    proxy::secret_folder(dir).ok_or("no home")
+}
+
+/// The proxy password and client certificate files saved for the workspace in `dir`.
+fn secret_files(
+    dir: &std::path::Path,
+) -> Result<BTreeMap<String, Vec<u8>>, Box<dyn std::error::Error>> {
+    Ok(std::fs::read_dir(saved_in(dir)?)?
         .filter_map(Result::ok)
         .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
         .filter(|(name, _)| name.starts_with(".penta-vault-"))
         .map(|(name, path)| Ok((name, std::fs::read(path)?)))
-        .collect()
+        .collect::<std::io::Result<_>>()?)
 }
 
 /// A workspace moved to another folder has its proxy settings off until they are allowed.
@@ -1129,9 +1140,13 @@ fn a_save_keeps_the_secrets_of_settings_that_are_off() -> TestResult {
     drop(store);
     let elsewhere = tempfile::tempdir()?;
     let dir = elsewhere.path().join("moved");
+    let before = saved_in(old.path())?;
     std::fs::rename(&old, &dir)?;
+    // The secrets are put where the moved workspace's are, so that a save has some to keep.
+    std::fs::rename(before, saved_in(&dir)?)?;
     let secrets = secret_files(&dir)?;
-    assert_eq!(secrets.len(), 2, "{:?}", secrets.keys());
+    // The passwords, the certificate and the destination it was saved for.
+    assert_eq!(secrets.len(), 3, "{:?}", secrets.keys());
 
     let store = WorkspaceStore::open(dir.join("workspace.db"))?;
     let mut shown = ListenerSettings::load(&store)?;
@@ -1162,9 +1177,105 @@ fn a_save_keeps_the_secrets_of_settings_that_are_off() -> TestResult {
 #[test]
 fn a_leftover_that_cannot_be_removed_does_not_fail_a_saved_change() -> TestResult {
     let (dir, store, mut settings) = with_saved_password()?;
-    std::fs::create_dir(dir.path().join(".penta-vault-client-cert-stuck.pem"))?;
+    std::fs::create_dir(saved_in(dir.path())?.join(".penta-vault-client-cert-stuck.pem"))?;
     settings.tls_passthrough = vec!["pinned.example".to_string()];
     settings.save(&store, SecretChanges::default())?;
     assert_eq!(ListenerSettings::load(&store)?, settings);
+    Ok(())
+}
+
+/// Whether the workspace's settings give `host` a certificate.
+fn presented(store: &WorkspaceStore, host: &str) -> Result<bool, String> {
+    Upstream::load(store)?
+        .client_identity_for(host, 443)
+        .map(|identity| identity.is_some())
+        .map_err(str::to_string)
+}
+
+#[test]
+fn a_certificate_is_not_presented_to_a_destination_it_was_not_saved_for() -> TestResult {
+    let key = rcgen::KeyPair::generate()?;
+    let cert = rcgen::CertificateParams::new(vec!["client".to_string()])?.self_signed(&key)?;
+    let identity =
+        proxy::ClientIdentity::from_pem(cert.pem().as_bytes(), key.serialize_pem().as_bytes())?;
+    let dir = tempfile::tempdir()?;
+    let store = WorkspaceStore::open(dir.path().join("workspace.db"))?;
+    let mut settings = ListenerSettings {
+        client_certs: vec![proxy::ClientCertSetting {
+            id: "lab".to_string(),
+            enabled: true,
+            destination: "a.example".to_string(),
+            subject: "client".to_string(),
+        }],
+        ..ListenerSettings::default()
+    };
+    settings.save(
+        &store,
+        SecretChanges {
+            passwords: BTreeMap::new(),
+            client_certs: BTreeMap::from([("lab".to_string(), identity)]),
+        },
+    )?;
+    // Settings that did not come through `save`, as another workspace at this path brings.
+    let mut wider = settings.clone();
+    wider.client_certs[0].destination = "*".to_string();
+    let put = |settings: &ListenerSettings| -> TestResult {
+        let json = serde_json::to_string(settings)?;
+        Ok(store.set_kv(proxy::LISTENER_SETTINGS_KEY, &json, 1)?)
+    };
+    put(&wider)?;
+    let loaded = Upstream::load(&store)?;
+    let refused = loaded
+        .client_identity_for("any.host", 443)
+        .err()
+        .ok_or("presented")?;
+    assert!(refused.contains("import it again"), "{refused}");
+
+    // One in the new place with no destination recorded goes nowhere.
+    let binding = saved_in(dir.path())?.join(".penta-vault-client-cert-lab.pem.for");
+    std::fs::remove_file(&binding)?;
+    // Nor is one taken from the workspace, where no version wrote it.
+    std::fs::write(
+        dir.path().join(".penta-vault-client-cert-lab.pem.for"),
+        "a.example",
+    )?;
+    put(&settings)?;
+    assert!(presented(&store, "a.example").is_err_and(|why| why.contains("import it again")));
+
+    // One an older version left is bound as it moves, to the destination its row names; a
+    // destination file beside it is not believed.
+    let old = dir.path().join(".penta-vault-client-cert-lab.pem");
+    std::fs::rename(
+        saved_in(dir.path())?.join(".penta-vault-client-cert-lab.pem"),
+        &old,
+    )?;
+    std::fs::write(dir.path().join(".penta-vault-client-cert-lab.pem.for"), "*")?;
+    assert_eq!(presented(&store, "a.example"), Ok(true));
+    assert!(!old.exists());
+    assert_eq!(std::fs::read_to_string(&binding)?, "a.example");
+    put(&wider)?;
+    assert!(presented(&store, "any.host").is_err());
+
+    // One no setting names stays where it is, and is told of.
+    std::fs::rename(
+        saved_in(dir.path())?.join(".penta-vault-client-cert-lab.pem"),
+        &old,
+    )?;
+    put(&ListenerSettings::default())?;
+    let left = proxy::migrate_secrets(&store)?;
+    assert!(
+        matches!(&left[..], [one] if one.why == proxy::Left::UnnamedCertificate),
+        "{left:?}"
+    );
+    assert!(old.exists());
+
+    // A person who changes the destination here has said so.
+    put(&settings)?;
+    settings.client_certs[0].destination = "b.example".to_string();
+    settings.save(&store, SecretChanges::default())?;
+    assert!(matches!(
+        Upstream::load(&store)?.client_identity_for("b.example", 443),
+        Ok(Some(_))
+    ));
     Ok(())
 }

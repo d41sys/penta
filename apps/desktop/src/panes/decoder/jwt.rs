@@ -74,7 +74,7 @@ impl Default for Workbench {
     }
 }
 
-/// The workspace's JWT key list (`.penta-vault-jwt-keys.json`, through `WorkspaceRoot`).
+/// The workspace's JWT key list, kept outside the workspace.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Keys {
     Idle,
@@ -565,22 +565,16 @@ pub(crate) fn set_jwt_input(app: &mut App, value: &str) {
     app.decoder.jwt.set_input(value);
 }
 
-fn workspace_dir(app: &App) -> Option<std::path::PathBuf> {
-    app.host.as_ref().map(|h| h.workspace_dir.clone())
+fn store_of(app: &App) -> Option<domain::WorkspaceStore> {
+    app.host.as_ref().map(|h| h.store.clone())
 }
 
 fn load_keys(app: &mut App) {
-    let Some(dir) = workspace_dir(app) else {
+    let Some(store) = store_of(app) else {
         return;
     };
     app.decoder.jwt.keys = Keys::Loading;
-    let read = async move {
-        tokio::task::spawn_blocking(move || {
-            let root = policy::WorkspaceRoot::open(&dir).map_err(|e| e.to_string())?;
-            load_jwt_keys(&root)
-        })
-        .await
-    };
+    let read = async move { tokio::task::spawn_blocking(move || load_jwt_keys(&store)).await };
     app.spawn(read, |app, _, result| {
         app.decoder.jwt.keys = match result.map_err(|e| e.to_string()).and_then(|r| r) {
             Ok(keys) => Keys::Loaded(keys),
@@ -596,18 +590,13 @@ fn store_keys(
     keys: Vec<JwtKey>,
     choose: impl FnOnce(Option<usize>) -> Option<usize> + Send + 'static,
 ) {
-    let Some(dir) = workspace_dir(app) else {
+    let Some(store) = store_of(app) else {
         return;
     };
     app.decoder.jwt.keys_saving = true;
     let shown = keys.clone();
-    let write = async move {
-        tokio::task::spawn_blocking(move || {
-            let root = policy::WorkspaceRoot::open(&dir).map_err(|e| e.to_string())?;
-            save_jwt_keys(&root, &keys)
-        })
-        .await
-    };
+    let write =
+        async move { tokio::task::spawn_blocking(move || save_jwt_keys(&store, &keys)).await };
     app.spawn(write, move |app, _, result| {
         app.decoder.jwt.keys_saving = false;
         match result.map_err(|e| e.to_string()).and_then(|r| r) {

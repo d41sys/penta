@@ -19,6 +19,7 @@ mod mcp_write_tools_cli;
 mod operator_controls_cli;
 mod plugin_install_cli;
 mod protect_adversarial;
+mod secrets_cli;
 mod smoke;
 mod traffic_cmds;
 mod tries_cli;

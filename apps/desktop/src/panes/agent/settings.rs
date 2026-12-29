@@ -187,12 +187,15 @@ fn home_dir() -> Option<PathBuf> {
         .filter(|p| p.is_absolute())
 }
 
-pub(crate) fn config_dir(host: &Host) -> PathBuf {
+pub(crate) fn config_dir(host: &Host) -> Option<PathBuf> {
     if cfg!(test) {
-        return host.workspace_dir.clone();
+        return Some(host.workspace_dir.clone());
     }
-    os::penta_home().unwrap_or_else(|| host.workspace_dir.clone())
+    os::penta_home()
 }
+
+const NO_HOME: &str = "There is no home folder, so Penta has nowhere to keep agent settings; set \
+                       HOME or PENTA_HOME.";
 
 /// Resolve an agent command line through `penta-policy`: split without a shell, executable on
 /// login `PATH` (or absolute / `~/`).
@@ -340,32 +343,41 @@ fn lock_settings_files() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn load_settings_locked(dir: &Path, store: &WorkspaceStore) -> Result<AgentSettings, String> {
-    let path = dir.join(SETTINGS_FILE);
-    if let Some(saved) = read_json(&path)? {
+/// The saved settings; without a folder of Penta's own, the ones a first launch starts with.
+fn load_settings_locked(
+    dir: Option<&Path>,
+    store: &WorkspaceStore,
+) -> Result<AgentSettings, String> {
+    let path = dir.map(|dir| dir.join(SETTINGS_FILE));
+    if let Some(path) = &path
+        && let Some(saved) = read_json(path)?
+    {
         return Ok(saved);
     }
     let seeded = seeded_settings(store, &detect_acp_agents());
-    write_json(&path, &seeded)?;
+    if let Some(path) = &path {
+        write_json(path, &seeded)?;
+    }
     Ok(seeded)
 }
 
-fn load_secrets_in(dir: &Path) -> Result<Secrets, String> {
-    Ok(read_json(&dir.join(SECRETS_FILE))?.unwrap_or_default())
+fn load_secrets_in(dir: Option<&Path>) -> Result<Secrets, String> {
+    let saved = dir.map(|dir| read_json(&dir.join(SECRETS_FILE)));
+    Ok(saved.transpose()?.flatten().unwrap_or_default())
 }
 
 /// Load the per-user agent settings (seeding defaults on first launch).
 pub(crate) fn load_settings(host: &Host) -> Result<AgentSettings, String> {
     let _files = lock_settings_files();
-    load_settings_locked(&config_dir(host), &host.store)
+    load_settings_locked(config_dir(host).as_deref(), &host.store)
 }
 
 /// Load settings together with populated secret slot names and detected local ACP agents.
 pub(crate) fn get_settings_view(host: &Host) -> Result<AgentSettingsView, String> {
     let dir = config_dir(host);
     let _files = lock_settings_files();
-    let settings = load_settings_locked(&dir, &host.store)?;
-    let secrets_set = load_secrets_in(&dir)?.into_keys().collect();
+    let settings = load_settings_locked(dir.as_deref(), &host.store)?;
+    let secrets_set = load_secrets_in(dir.as_deref())?.into_keys().collect();
     Ok(AgentSettingsView {
         settings,
         secrets_set,
@@ -513,8 +525,8 @@ pub(super) fn save_settings_in(
 ) -> Result<AgentSettingsView, String> {
     validate(&settings)?;
     let _files = lock_settings_files();
-    let previous = load_settings_locked(dir, store)?;
-    let stored = load_secrets_in(dir)?;
+    let previous = load_settings_locked(Some(dir), store)?;
+    let stored = load_secrets_in(Some(dir))?;
     let secrets = merge_secrets(&previous, &settings, stored.clone(), secret_updates);
     write_json(&dir.join(SECRETS_FILE), &secrets)?;
     if let Err(err) = write_json(&dir.join(SETTINGS_FILE), &settings) {
@@ -534,7 +546,8 @@ pub(crate) fn save_settings(
     settings: AgentSettings,
     secret_updates: BTreeMap<String, String>,
 ) -> Result<AgentSettingsView, String> {
-    save_settings_in(&config_dir(host), &host.store, settings, secret_updates)
+    let dir = config_dir(host).ok_or(NO_HOME)?;
+    save_settings_in(&dir, &host.store, settings, secret_updates)
 }
 
 /// Resolve the provider `id` (the default one for `None`) and its secret API key.
@@ -544,7 +557,7 @@ pub(crate) fn llm_config(
 ) -> Result<Option<LlmConfigPayload>, String> {
     let dir = config_dir(host);
     let _files = lock_settings_files();
-    let settings = load_settings_locked(&dir, &host.store)?;
+    let settings = load_settings_locked(dir.as_deref(), &host.store)?;
     let provider = match id {
         Some(id) => settings.providers.iter().find(|p| p.id == id),
         None => settings.default_llm(),
@@ -552,7 +565,7 @@ pub(crate) fn llm_config(
     let Some(provider) = provider else {
         return Ok(None);
     };
-    let api_key = load_secrets_in(&dir)?
+    let api_key = load_secrets_in(dir.as_deref())?
         .remove(&provider_key_slot(&provider.id))
         .unwrap_or_default();
     Ok(Some(LlmConfigPayload {
@@ -571,8 +584,8 @@ pub(crate) fn llm_pool_entries(host: &Host, mut primary: LlmPoolEntry) -> Vec<Ll
     let dir = config_dir(host);
     let _files = lock_settings_files();
     let (Ok(settings), Ok(secrets)) = (
-        load_settings_locked(&dir, &host.store),
-        load_secrets_in(&dir),
+        load_settings_locked(dir.as_deref(), &host.store),
+        load_secrets_in(dir.as_deref()),
     ) else {
         return vec![primary];
     };
@@ -606,7 +619,7 @@ pub(crate) fn agent_env(
     host: &Host,
     agent: &AcpAgentConfig,
 ) -> Result<BTreeMap<String, String>, String> {
-    let secrets = load_secrets_in(&config_dir(host))?;
+    let secrets = load_secrets_in(config_dir(host).as_deref())?;
     Ok(agent
         .env_names
         .iter()
@@ -622,10 +635,10 @@ pub(crate) fn agent_env(
 pub(crate) fn remember_agent_model(host: &Host, agent_id: &str, model: &str) -> Result<(), String> {
     let dir = config_dir(host);
     let _files = lock_settings_files();
-    let mut settings = load_settings_locked(&dir, &host.store)?;
+    let mut settings = load_settings_locked(dir.as_deref(), &host.store)?;
     if let Some(agent) = settings.acp_agents.iter_mut().find(|a| a.id == agent_id) {
         agent.model = model.to_string();
-        write_json(&dir.join(SETTINGS_FILE), &settings)?;
+        write_json(&dir.ok_or(NO_HOME)?.join(SETTINGS_FILE), &settings)?;
     }
     Ok(())
 }
@@ -634,6 +647,14 @@ pub(crate) fn remember_agent_model(host: &Host, agent_id: &str, model: &str) -> 
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn without_a_folder_of_pentas_own_nothing_is_read_or_written() {
+        let store = WorkspaceStore::open_in_memory().unwrap();
+        let settings = load_settings_locked(None, &store).unwrap();
+        assert!(!settings.providers.is_empty());
+        assert!(load_secrets_in(None).unwrap().is_empty());
+    }
 
     fn sample_settings() -> AgentSettings {
         AgentSettings {
@@ -694,7 +715,7 @@ mod tests {
         assert!(moved_view.secrets_set.is_empty());
 
         // Reloading returns persisted settings.
-        let reloaded = load_settings_locked(dir.path(), &store).expect("reload");
+        let reloaded = load_settings_locked(Some(dir.path()), &store).expect("reload");
         assert_eq!(reloaded.providers[0].base_url, "https://other.example/v1");
     }
 

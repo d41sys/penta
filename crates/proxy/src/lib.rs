@@ -359,6 +359,9 @@ pub fn check_proxy_target(policy: &ScopePolicy, host: &str, method: &str) -> Pol
 }
 
 pub use dial::{Route, RouteError, proxy_may_resolve, route};
+pub use secret_file::{
+    Left, LeftBehind, SAVED_ELSEWHERE, migrate_secrets, secret_folder, secrets_saved_elsewhere,
+};
 pub use upstream::{
     ClientCertSetting, LISTENER_SETTINGS_KEY, ListenerSettings, SecretChanges, Upstream,
     UpstreamKind, UpstreamRuleSetting, saved_host_rules,

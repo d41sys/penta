@@ -1901,6 +1901,27 @@ fn resolve_vault_workspace_id(layout: &WorkspaceLayout) -> String {
         .to_string()
 }
 
+/// Open the workspace database at `db` to work in it: secrets an older version left in the
+/// workspace folder are moved out first, before anything that reads the folder runs.
+fn open_store(db: &Path) -> Result<WorkspaceStore, String> {
+    let store = WorkspaceStore::open(db).map_err(|e| e.to_string())?;
+    move_secrets_out(&store);
+    Ok(store)
+}
+
+/// Move old secret files out of the workspace of `store`. What stays, and why, goes to stderr:
+/// stdout may be a protocol or a document. A command goes on where nothing can be written.
+fn move_secrets_out(store: &WorkspaceStore) {
+    match proxy::migrate_secrets(store) {
+        Ok(left) => {
+            for left in left {
+                eprintln!("warning: {left}");
+            }
+        }
+        Err(e) => eprintln!("warning: secrets not moved out of the workspace: {e}"),
+    }
+}
+
 fn open_workspace_vault(
     layout: &WorkspaceLayout,
     store: &WorkspaceStore,
@@ -1985,7 +2006,7 @@ fn execute_vault_cmd(
             max_uses,
         } => {
             let layout = WorkspaceLayout::from_root(&workspace);
-            let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+            let store = open_store(&layout.db_file)?;
             let mut vault = open_workspace_vault(&layout, &store, keyfile_passphrase_env)?;
             let plaintext: Zeroizing<String> =
                 resolve_cli_secret_value(value_env.as_deref(), value)?;
@@ -2022,7 +2043,7 @@ fn execute_vault_cmd(
             value,
         } => {
             let layout = WorkspaceLayout::from_root(&workspace);
-            let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+            let store = open_store(&layout.db_file)?;
             let mut vault = open_workspace_vault(&layout, &store, keyfile_passphrase_env)?;
             let key = canonical_vault_key(&env, &folder, &name);
             let existing_bundle = vault
@@ -2059,7 +2080,7 @@ fn execute_vault_cmd(
             version,
         } => {
             let layout = WorkspaceLayout::from_root(&workspace);
-            let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+            let store = open_store(&layout.db_file)?;
             let mut vault = open_workspace_vault(&layout, &store, keyfile_passphrase_env)?;
             let key = canonical_vault_key(&env, &folder, &name);
             let summary = vault
@@ -2087,7 +2108,7 @@ fn execute_vault_cmd(
             name,
         } => {
             let layout = WorkspaceLayout::from_root(&workspace);
-            let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+            let store = open_store(&layout.db_file)?;
             let mut vault = open_workspace_vault(&layout, &store, keyfile_passphrase_env)?;
             let key = canonical_vault_key(&env, &folder, &name);
             let summary = vault.revoke_secret(&key).map_err(|e| e.to_string())?;
@@ -2106,7 +2127,7 @@ fn execute_vault_cmd(
         }
         VaultCommands::List { workspace, env } => {
             let layout = WorkspaceLayout::from_root(&workspace);
-            let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+            let store = open_store(&layout.db_file)?;
             let vault = open_workspace_vault(&layout, &store, keyfile_passphrase_env)?;
             let items: Vec<Value> = vault
                 .list_metadata(env.as_deref())
@@ -2266,7 +2287,7 @@ fn execute_storage_cmd(action: StorageCommands) -> Result<(), String> {
             };
 
             let layout = WorkspaceLayout::from_root(&workspace);
-            let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+            let store = open_store(&layout.db_file)?;
             let blobs = BlobStore::for_workspace(&layout).map_err(|e| e.to_string())?;
             let (purged, scope_label) = match scope {
                 Some(target_host) => (
@@ -2331,7 +2352,7 @@ fn execute_storage_cmd(action: StorageCommands) -> Result<(), String> {
             json: as_json,
         } => {
             let layout = WorkspaceLayout::from_root(&workspace);
-            let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+            let store = open_store(&layout.db_file)?;
             let blobs = BlobStore::for_workspace(&layout).map_err(|e| e.to_string())?;
             // Before the gate: it takes the gate itself.
             store
@@ -2519,7 +2540,7 @@ fn execute_import_cmd(
     source: Source,
 ) -> Result<(), String> {
     let layout = WorkspaceLayout::from_root(workspace);
-    let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+    let store = open_store(&layout.db_file)?;
     let blobs = BlobStore::for_workspace(&layout).map_err(|e| e.to_string())?;
     let limits = ImportLimits::default();
     let reader = open_import_file(file, &limits)
@@ -2587,7 +2608,7 @@ fn execute_import_burp_cmd(
         return Ok(());
     }
     let layout = WorkspaceLayout::from_root(workspace);
-    let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+    let store = open_store(&layout.db_file)?;
     // With nothing saved yet only the rules are: penta.yaml stays the source of the hosts.
     let mut scope = saved_scope(&store)?.unwrap_or_default();
     let added = scope.add_rules(&found.rules);
@@ -2663,7 +2684,7 @@ fn execute_ingest_cmd(
 ) -> Result<(), String> {
     let raw = read_bounded_utf8_file(input, MAX_INGEST_FILE_BYTES)?;
     let layout = WorkspaceLayout::from_root(workspace);
-    let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+    let store = open_store(&layout.db_file)?;
     let report = ingest_scan_output(format.into(), &raw, &store)?;
     if as_json {
         let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
@@ -2710,7 +2731,7 @@ fn execute_ingest_capture_cmd(opts: &IngestCaptureOptions<'_>) -> Result<(), Str
 
         if opts.promote_findings {
             let layout = WorkspaceLayout::from_root(opts.workspace);
-            let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+            let store = open_store(&layout.db_file)?;
             let format_slug = opts.format.as_str();
             let asset_id = match target_clean {
                 Some(label) => format!("target:{label}"),
@@ -2816,7 +2837,7 @@ fn execute_ingest_capture_cmd(opts: &IngestCaptureOptions<'_>) -> Result<(), Str
 
     let promoted_finding = if opts.promote_findings {
         let layout = WorkspaceLayout::from_root(opts.workspace);
-        let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+        let store = open_store(&layout.db_file)?;
         let record = promote_crash_to_finding(&store, &report, target_clean.unwrap_or(""))
             .map_err(|e| e.to_string())?;
         Some(record)
@@ -3364,7 +3385,7 @@ fn allow_blocked_skill(id: &str, workspace: &Path) -> Result<(), String> {
         .into_iter()
         .find(|(skill, _)| skill == id)
         .ok_or_else(|| format!("no blocked playbook or plugin '{id}'"))?;
-    let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+    let store = open_store(&layout.db_file)?;
     agent::admission_records()
         .ok_or("no home folder to keep the override in")?
         .allow_blocked(workspace, &store, &reason)
@@ -3404,7 +3425,9 @@ fn open_reader(layout: &WorkspaceLayout) -> Result<WorkspaceStore, String> {
     if layout.db_file.is_file() {
         match WorkspaceStore::open_read_only(&layout.db_file) {
             Err(domain::StoreError::NeedsUpgrade) => {}
-            opened => return opened.map_err(|e| e.to_string()),
+            opened => {
+                return opened.inspect(move_secrets_out).map_err(|e| e.to_string());
+            }
         }
     } else if !layout.root.is_dir() {
         return Err(format!(
@@ -3413,7 +3436,7 @@ fn open_reader(layout: &WorkspaceLayout) -> Result<WorkspaceStore, String> {
         ));
     }
     let _writer = writer(&layout.root, None)?;
-    drop(WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?);
+    drop(open_store(&layout.db_file)?);
     WorkspaceStore::open_read_only(&layout.db_file).map_err(|e| e.to_string())
 }
 
@@ -3469,7 +3492,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 passive_only,
             )
             .map_err(|e| e.to_string())?;
-            let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+            let store = open_store(&layout.db_file)?;
             if local_only {
                 store.set_local_only(true).map_err(|e| e.to_string())?;
             }
@@ -3528,7 +3551,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             if reset_settings {
                 let layout = WorkspaceLayout::from_root(&workspace);
                 load_manifest(&layout).map_err(|e| e.to_string())?;
-                let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+                let store = open_store(&layout.db_file)?;
                 proxy::ListenerSettings::reset(&store)?;
                 println!(
                     "Proxy settings reset to the defaults: no upstream proxy and no client \
@@ -3539,7 +3562,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             let listen_addr = validate_loopback_listen_addr(&listen)?;
             let layout = WorkspaceLayout::from_root(&workspace);
             let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
-            let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+            let store = open_store(&layout.db_file)?;
             let blobs = BlobStore::for_workspace(&layout).map_err(|e| e.to_string())?;
             let bus = EventBus::new();
             let mut events = bus.subscribe();
@@ -3747,7 +3770,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             json: as_json,
         } => {
             let layout = WorkspaceLayout::from_root(&workspace);
-            let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+            let store = open_store(&layout.db_file)?;
             let bus = EventBus::new();
             let outcome = store
                 .record_finding_retest_with_events(
@@ -3820,7 +3843,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             let hdr_map = parse_cli_headers(&headers)?;
             let layout = WorkspaceLayout::from_root(&workspace);
             let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
-            let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+            let store = open_store(&layout.db_file)?;
             let blobs = BlobStore::for_workspace(&layout).map_err(|e| e.to_string())?;
             let bus = EventBus::new();
             let policy = scope_policy(&manifest, &store)?;
@@ -3901,7 +3924,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
         } => {
             let layout = WorkspaceLayout::from_root(&workspace);
             let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
-            let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+            let store = open_store(&layout.db_file)?;
             let blobs = BlobStore::for_workspace(&layout).map_err(|e| e.to_string())?;
             let bus = EventBus::new();
             let vault = AgentVaultBroker::ephemeral().with_mask_key(plugins::mask_key(&workspace));
@@ -4132,7 +4155,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 };
                 let layout = WorkspaceLayout::from_root(&workspace);
                 let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
-                let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+                let store = open_store(&layout.db_file)?;
                 let blobs = BlobStore::for_workspace(&layout).ok();
                 let bus = EventBus::new();
                 let vault =
@@ -4218,7 +4241,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             } => {
                 let layout = WorkspaceLayout::from_root(&workspace);
                 let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
-                let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+                let store = open_store(&layout.db_file)?;
                 let blobs = BlobStore::for_workspace(&layout).ok();
                 let bus = EventBus::new();
                 let policy = scope_policy(&manifest, &store)?;
@@ -4867,6 +4890,8 @@ fn trust_command(workspace: &Path, accept: &[String], all: bool) -> Result<(), S
         }
         println!("Allowed {token}");
     }
+    // A client certificate waits for its setting to be allowed before it can move.
+    move_secrets_out(&store);
     proxy::seal_stored_logins(&store)?;
     Ok(())
 }
@@ -4878,7 +4903,7 @@ async fn serve_mcp_stdio(
     allowed: &AllowFlags,
 ) -> Result<(), String> {
     let layout = WorkspaceLayout::from_root(workspace);
-    let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+    let store = open_store(&layout.db_file)?;
     warn_inactive_grants(&store, workspace);
     agent::ModelGate::admit_outside_agent(&store, "mcp serve", "").map_err(|e| e.to_string())?;
     let blobs = match fs::symlink_metadata(&layout.blobs_dir) {
@@ -5131,7 +5156,7 @@ fn pause_saved_live_authz(workspace: &Path) -> Result<(), String> {
             return Ok(());
         }
     };
-    let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+    let store = open_store(&layout.db_file)?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
