@@ -542,6 +542,7 @@ async fn a_request_that_asks_for_another_host_is_judged_by_that_name() -> TestRe
     for raw in [
         "GET / HTTP/1.1\r\nHost: blocked.example\r\n\r\n",
         "GET / HTTP/1.1\nHost: blocked.example\n\n",
+        "\n\nGET / HTTP/1.1\nHost: blocked.example\n\n",
         "GET / HTTP/1.1\r\nHost: 127.0.0.1\nHost : BLOCKED.example.\r\n\r\n",
         "GET http://blocked.example/ HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
     ] {

@@ -566,7 +566,9 @@ pub(crate) fn parse_verbatim(url: &str, raw: &[u8]) -> Result<ReplayRequest, Rep
 }
 
 /// Every `Host` value in the head of `raw`, for a server that ends lines at a bare LF too.
+/// Blank lines before the request line are skipped, as servers may.
 fn typed_hosts(raw: &[u8]) -> Vec<String> {
+    let raw = raw.trim_ascii_start();
     let end = find(raw, b"\r\n\r\n").or_else(|| find(raw, b"\n\n"));
     raw[..end.unwrap_or(raw.len())]
         .split(|&b| b == b'\n')
