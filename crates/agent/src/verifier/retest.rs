@@ -213,7 +213,7 @@ pub async fn run_retest(
         ProxyRoute::History { store, blobs } | ProxyRoute::Listener { store, blobs, .. } => {
             Some((store, blobs))
         }
-        ProxyRoute::External(_) | ProxyRoute::Direct(_) => {
+        ProxyRoute::External(..) | ProxyRoute::Direct(_) => {
             history.map(|history| (history.store, Some(history.blobs)))
         }
     };

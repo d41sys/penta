@@ -6,7 +6,11 @@ use std::collections::BTreeSet;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, PoisonError, RwLock};
 
-use policy::{ActionRisk, DnsPinError, PinnedResolver, ScopePolicy, is_denied_metadata_hostname};
+use domain::HeaderList;
+use policy::{
+    ActionRisk, AssetInterceptRule, DnsPinError, PinnedResolver, ScopePolicy,
+    check_asset_intercept_rules, is_denied_metadata_hostname,
+};
 use thiserror::Error;
 use tokio::net::TcpStream;
 
@@ -88,6 +92,8 @@ pub struct Route {
     via: Option<PinnedProxy>,
     identity: Option<Arc<ClientIdentity>>,
     strict_tls: bool,
+    /// Hosts nothing may name, though this route goes elsewhere.
+    host_rules: Vec<AssetInterceptRule>,
 }
 
 /// `pipeline` with the host rules `upstream` carries added to its own.
@@ -226,6 +232,7 @@ async fn finish(
         via,
         identity: way.identity.cloned(),
         strict_tls: way.strict_tls,
+        host_rules: pipeline.intercept_rules.clone(),
     })
 }
 
@@ -242,6 +249,15 @@ pub fn proxy_may_resolve(host: &str) -> bool {
 }
 
 impl Route {
+    /// Whether a request on this route may carry `headers`: the server may answer for the host
+    /// its `Host` names instead of the one connected to.
+    pub(crate) fn check_asked_host(&self, headers: &HeaderList) -> Result<(), RouteError> {
+        headers.get_all("host").try_for_each(|named| {
+            check_asset_intercept_rules(&self.host_rules, named.trim(), None)
+                .map_err(RouteError::Refused)
+        })
+    }
+
     /// The destination's host (unbracketed) and port.
     /// Read from this route and nothing else, so a connection is reused only by a request that
     /// would have opened it the same way.

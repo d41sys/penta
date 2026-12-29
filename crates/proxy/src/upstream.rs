@@ -16,7 +16,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use domain::WorkspaceStore;
-use policy::{AssetInterceptRule, FsConfinementError, WorkspaceRoot};
+use policy::{AssetInterceptRule, FsConfinementError, WorkspaceRoot, check_asset_intercept_rules};
 
 use crate::secret_file::{remove_secret, secret_root, write_secret};
 use serde::{Deserialize, Serialize};
@@ -560,6 +560,14 @@ impl Upstream {
             host_rules,
             ..upstream
         })
+    }
+
+    /// Whether a send may go to, or name, `host`, reached at `ip` when that is known.
+    ///
+    /// # Errors
+    /// The person blocked it.
+    pub fn check_host(&self, host: &str, ip: Option<IpAddr>) -> Result<(), String> {
+        check_asset_intercept_rules(&self.host_rules, host, ip)
     }
 
     /// `given`, or what the workspace saved when the caller gave none.

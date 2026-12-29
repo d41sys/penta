@@ -243,41 +243,63 @@ impl AssetInterceptRule {
         };
         let pattern = pattern.trim();
         let address = |text: &str| text.trim_matches(['[', ']']).parse::<IpAddr>().ok();
-        let fits = match match_kind {
+        let as_is = |fits: bool| fits.then(|| pattern.to_string());
+        let matched = match match_kind {
             // A URL or a wildcard would be saved, shown as on, and match nothing.
-            AssetMatchKind::Host => address(pattern).is_some() || is_host_name(pattern),
-            AssetMatchKind::DomainSuffix => is_host_name(pattern.trim_matches('.')),
-            AssetMatchKind::Ip => address(pattern).is_some(),
-            AssetMatchKind::Cidr => pattern.split_once('/').is_some_and(|(net, prefix)| {
+            AssetMatchKind::Host => host_pattern(pattern),
+            AssetMatchKind::DomainSuffix => host_name(pattern),
+            AssetMatchKind::Ip => as_is(address(pattern).is_some()),
+            AssetMatchKind::Cidr => as_is(pattern.split_once('/').is_some_and(|(net, prefix)| {
                 address(net.trim()).is_some_and(|ip| {
                     prefix
                         .parse::<u32>()
                         .is_ok_and(|p| p <= if ip.is_ipv4() { 32 } else { 128 })
                 })
-            }),
+            })),
         };
-        if !fits || pattern.contains(char::is_whitespace) {
+        let Some(matched) = matched.filter(|_| !pattern.contains(char::is_whitespace)) else {
             return Err(format!(
                 "'{pattern}' is not a {} pattern",
                 kind.replace('_', " ")
             ));
-        }
+        };
         Ok(Self {
             id: id.to_string(),
             name: name.to_string(),
             enabled,
             match_kind,
-            pattern: pattern.to_string(),
+            pattern: matched,
             action,
         })
     }
 }
 
-fn is_host_name(text: &str) -> bool {
-    !text.is_empty()
-        && text
-            .chars()
-            .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'))
+/// The host a `host` rule names. A port after it is dropped: the rule is for the host.
+fn host_pattern(text: &str) -> Option<String> {
+    let bare = normalize_host_or_ip(text);
+    if bare.parse::<IpAddr>().is_ok() {
+        return Some(bare);
+    }
+    match text.split_once(':') {
+        Some((name, port)) => port.parse::<u16>().ok().and_then(|_| host_name(name)),
+        None => host_name(text),
+    }
+}
+
+/// `text` as requests spell it (`xn--` for a name in another script), when it is a host name.
+fn host_name(text: &str) -> Option<String> {
+    let name = text.trim_matches('.');
+    let plain = |c: char| c.is_alphanumeric() || matches!(c, '.' | '-' | '_');
+    if name.is_empty() || !name.chars().all(plain) {
+        return None;
+    }
+    if name.is_ascii() {
+        return Some(name.to_ascii_lowercase());
+    }
+    match url::Host::parse(name) {
+        Ok(url::Host::Domain(ascii)) => Some(ascii),
+        _ => None,
+    }
 }
 
 /// Evaluate asset interception rules against a target host and optional resolved IP.

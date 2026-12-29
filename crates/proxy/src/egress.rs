@@ -24,6 +24,7 @@ use policy::{
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+use crate::replay::asks_for_host;
 use crate::routing::{PinnedProxy, UpstreamProxy};
 use crate::session::{build_cookie_header_for_url, parse_set_cookie};
 use crate::suite::{HttpExchange, SiteMapTree, SuiteLogger, ToolSource};
@@ -761,7 +762,15 @@ impl ProxyPipelineControls {
         req: &mut HookHttpRequest,
     ) -> Result<(), String> {
         self.check_url_scope(target_url, &req.method)?;
-        apply_assessment_identity_ua(&mut req.headers, target_url, &self.identity_rules);
+        // It names the job to the origins that asked for it, not to a neighbour on the server.
+        let asked = Url::parse(target_url).is_ok_and(|url| {
+            url.host_str()
+                .zip(url.port_or_known_default())
+                .is_some_and(|(host, port)| asks_for_host(&req.headers, host, port))
+        });
+        if asked {
+            apply_assessment_identity_ua(&mut req.headers, target_url, &self.identity_rules);
+        }
         if let Some(ref jar) = self.session_jar {
             jar.inject_cookie_header(target_url, &mut req.headers);
         }

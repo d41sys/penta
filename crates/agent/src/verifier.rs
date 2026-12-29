@@ -575,8 +575,9 @@ impl ProofReport {
 pub enum SendVia<'a> {
     /// To its target, as the workspace saved: upstream proxy rules and client certificates.
     Direct(&'a Upstream),
-    /// To a proxy URL the caller named, which applies the settings itself (Penta's listener).
-    Proxy(&'a str),
+    /// To a proxy URL the caller named. Penta's own listener applies the settings itself; for
+    /// any other, what the workspace saved says which hosts are blocked.
+    Proxy(&'a str, Option<&'a Upstream>),
 }
 
 /// Send one request through the scope policy (dial-time DNS pinning, or a validated proxy)
@@ -704,11 +705,26 @@ async fn send_limited_now(
                 .http_client()
                 .map_err(VerifyError::ProxyInvalid)?
         }
-        SendVia::Proxy(proxy) => {
+        SendVia::Proxy(proxy, saved) => {
+            let blocked = |name: &str, ip| {
+                saved
+                    .map_or(Ok(()), |s| s.check_host(name, ip))
+                    .map_err(VerifyError::PolicyDenied)
+            };
+            blocked(host, None)?;
+            for (name, value) in &req.headers {
+                if name.trim().eq_ignore_ascii_case("host") {
+                    blocked(value.trim(), None)?;
+                }
+            }
             // The target is resolved and checked here too: a proxy must not be asked to reach
             // what Penta may not.
             match resolver.resolve_and_pin(policy, host, port, risk).await {
-                Ok(_) => {}
+                Ok(addrs) => {
+                    for addr in addrs {
+                        blocked(host, Some(addr.ip()))?;
+                    }
+                }
                 // The proxy decides again, and may hand the name to an upstream proxy that
                 // knows it.
                 Err(DnsPinError::ResolveFailed { .. } | DnsPinError::NoAddresses { .. })
@@ -1055,8 +1071,8 @@ pub enum ProxyRoute<'a> {
         blobs: Option<&'a BlobStore>,
     },
     /// Any other proxy, and Penta's listener while it forwards to an upstream proxy: never gone
-    /// around, and never given a secret.
-    External(&'a str),
+    /// around, and never given a secret. The hosts the workspace blocked are not asked of it.
+    External(&'a str, &'a Upstream),
     /// No proxy and no History: to the target as the workspace saved.
     Direct(&'a Upstream),
     /// No proxy: to the target as Repeater sends, with the exchange kept in History.
@@ -1089,7 +1105,7 @@ async fn send_vaulted(
     if let Some(account) = &req.account {
         let upstream = match via {
             Via::Send(SendVia::Direct(upstream)) => Some(upstream),
-            Via::Send(SendVia::Proxy(_)) => return Err(account_behind_proxy()),
+            Via::Send(SendVia::Proxy(..)) => return Err(account_behind_proxy()),
             Via::Recorded(..) => None,
         };
         let acting = acting.ok_or_else(|| no_acting(account))?;
@@ -1123,7 +1139,7 @@ async fn send_vaulted(
     if injected.injected_handles.is_empty() {
         return send_once(policy, req, via).await;
     }
-    if matches!(via, SendVia::Proxy(_)) {
+    if matches!(via, SendVia::Proxy(..)) {
         return Err(exposes_secret());
     }
     let wire = PocRequest {
@@ -1293,10 +1309,10 @@ fn route<'a>(proof: &PocProof, proxy: ProxyRoute<'a>) -> Result<Via<'a>, VerifyE
         ProxyRoute::Listener { store, blobs, .. } if secret || account => {
             Ok(Via::Recorded(store, blobs))
         }
-        ProxyRoute::Listener { url, .. } => Ok(Via::Send(SendVia::Proxy(url))),
-        ProxyRoute::External(_) if account => Err(account_behind_proxy()),
-        ProxyRoute::External(_) if secret => Err(exposes_secret()),
-        ProxyRoute::External(url) => Ok(Via::Send(SendVia::Proxy(url))),
+        ProxyRoute::Listener { url, .. } => Ok(Via::Send(SendVia::Proxy(url, None))),
+        ProxyRoute::External(..) if account => Err(account_behind_proxy()),
+        ProxyRoute::External(..) if secret => Err(exposes_secret()),
+        ProxyRoute::External(url, saved) => Ok(Via::Send(SendVia::Proxy(url, Some(saved)))),
     }
 }
 
@@ -1830,7 +1846,7 @@ mod tests {
             run_proof(
                 &policy,
                 &proof(body_has("ok")),
-                ProxyRoute::External("http://127.0.0.1:8080/badpath"),
+                ProxyRoute::External("http://127.0.0.1:8080/badpath", &Upstream::direct()),
                 None,
                 None,
             )
@@ -2133,7 +2149,8 @@ mod tests {
                 pattern: "x".to_string(),
             },
         );
-        let external = ProxyRoute::External("http://127.0.0.1:8080");
+        let saved = Upstream::direct();
+        let external = ProxyRoute::External("http://127.0.0.1:8080", &saved);
         assert!(route(&proof, external).is_ok());
         let handle = "{{vault:bob-session}}";
         proof.victim = Some(Victim {

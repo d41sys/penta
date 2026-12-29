@@ -480,6 +480,75 @@ async fn exact_bytes_wait_for_the_pacer_and_the_host() -> TestResult {
 }
 
 #[test]
+fn a_host_rule_matches_a_name_in_another_script() -> TestResult {
+    for (kind, pattern) in [
+        ("host", "bücher.example"),
+        ("domain_suffix", "Bücher.example"),
+    ] {
+        let rule = policy::AssetInterceptRule::parse("r", "r", true, kind, pattern, "block")?;
+        let hit =
+            policy::evaluate_asset_intercept_rules(&[rule], "xn--bcher-kva.example:443", None);
+        assert!(hit.is_some(), "{kind}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_request_that_asks_for_another_host_is_judged_by_that_name() -> TestResult {
+    let origin = Origin::new().await?;
+    let identity = AssessmentIdentity {
+        enabled: true,
+        engagement_ref: "job-7".to_string(),
+        allowed_origins: vec![format!("http://{}", origin.addr)],
+    };
+    let (store, policy) = engine(|store| {
+        let json = serde_json::to_string(&identity).map_err(|e| e.to_string())?;
+        store
+            .set_kv(proxy::ASSESSMENT_IDENTITY_KEY, &json, 1)
+            .map_err(|e| e.to_string())?;
+        plugins::save_asset_rule(
+            store,
+            &AssetInterceptRuleRecord {
+                id: "r".to_string(),
+                name: "blocked".to_string(),
+                enabled: true,
+                match_kind: "host".to_string(),
+                pattern: "blocked.example".to_string(),
+                action: "block".to_string(),
+                created_at_ms: 1,
+            },
+        )
+    })?;
+    let typed = |host: &str| {
+        let mut req = request(origin.addr, "GET", "");
+        req.headers.set("Host", host.to_string());
+        req
+    };
+    let send = |req: ReplayRequest| {
+        let options = ReplayOptions {
+            typed_target: true,
+            ..ReplayOptions::default()
+        };
+        let (policy, store) = (&policy, &store);
+        async move { replay_with_options(&req, policy, store, options).await }
+    };
+    assert!(send(typed("blocked.example")).await.is_err());
+    let url = format!("http://{}/", origin.addr);
+    let raw = b"GET / HTTP/1.1\r\nHost: blocked.example\r\n\r\n";
+    let input = ReplayInput::Verbatim { url: &url, raw };
+    let options = ReplayOptions::default();
+    let sent =
+        replay_following_redirects(input, &policy, &store, options, RedirectMode::Never, 0).await;
+    assert!(sent.is_err());
+    assert_eq!(origin.seen(), Vec::<String>::new());
+
+    send(typed("other.example")).await?;
+    let seen = origin.seen();
+    assert!(!seen[0].contains("job-7"), "{seen:?}");
+    Ok(())
+}
+
+#[test]
 fn a_host_rule_that_would_match_nothing_is_refused() {
     let parse = |kind: &str, pattern: &str| {
         policy::AssetInterceptRule::parse("r", "r", true, kind, pattern, "block").is_ok()
@@ -490,10 +559,13 @@ fn a_host_rule_that_would_match_nothing_is_refused() {
         ("host", "admin.example.com/login"),
         ("domain_suffix", "*.example.com"),
         ("domain_suffix", "example.com:443"),
+        ("host", "a:b"),
     ] {
         assert!(!parse(kind, pattern), "{kind} {pattern}");
     }
     assert!(parse("host", "admin.example.com"));
+    assert!(parse("host", "admin.example.com:8443"));
+    assert!(parse("host", "[::1]:8443"));
     assert!(parse("host", "::1"));
     assert!(parse("domain_suffix", ".example.com"));
 }

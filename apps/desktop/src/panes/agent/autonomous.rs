@@ -945,6 +945,8 @@ async fn run_autonomous_task(req: RunRequest) {
         ..plan.options(&host.workspace_dir)
     };
 
+    // The proxy is Penta's own listener, which applies the saved settings itself.
+    let no_rules = proxy::Upstream::direct();
     let ctx = AutonomousContext {
         policy: &policy,
         store: &host.store,
@@ -958,7 +960,7 @@ async fn run_autonomous_task(req: RunRequest) {
         },
         proxy: listener.as_ref().map(|(url, chained)| {
             if *chained {
-                ProxyRoute::External(url)
+                ProxyRoute::External(url, &no_rules)
             } else {
                 ProxyRoute::Listener {
                     url,

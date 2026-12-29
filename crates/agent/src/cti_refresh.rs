@@ -74,7 +74,9 @@ pub async fn refresh_kev(
     now_ms: i64,
 ) -> Result<RefreshReport, RefreshError> {
     let upstream = Upstream::load(store).map_err(VerifyError::PolicyDenied)?;
-    let via = proxy_url.map_or(SendVia::Direct(&upstream), SendVia::Proxy);
+    let via = proxy_url.map_or(SendVia::Direct(&upstream), |url| {
+        SendVia::Proxy(url, Some(&upstream))
+    });
     let body = fetch(policy, feed_url, via).await?;
     let entries = parse_kev_catalog(&body).map_err(|e| RefreshError::Parse(e.to_string()))?;
     if entries.is_empty() {
@@ -100,7 +102,9 @@ pub async fn refresh_epss(
         .map(|id| normalize_cve_id(id).map_err(|_| RefreshError::BadCveId(id.clone())))
         .collect::<Result<Vec<_>, _>>()?;
     let upstream = Upstream::load(store).map_err(VerifyError::PolicyDenied)?;
-    let via = proxy_url.map_or(SendVia::Direct(&upstream), SendVia::Proxy);
+    let via = proxy_url.map_or(SendVia::Direct(&upstream), |url| {
+        SendVia::Proxy(url, Some(&upstream))
+    });
     let mut all = Vec::new();
     for batch in ids.chunks(EPSS_BATCH) {
         let url = format!("{feed_url}?cve={}", batch.join(","));

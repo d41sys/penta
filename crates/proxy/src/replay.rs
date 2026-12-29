@@ -660,6 +660,7 @@ pub(crate) async fn replay_once(
         _ => (path_and_query.clone(), None),
     };
 
+    route.check_asked_host(wire_headers)?;
     let foreign_host = if typed {
         ForeignHost::Typed
     } else {

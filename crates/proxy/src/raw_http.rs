@@ -112,6 +112,7 @@ pub(crate) fn serialize_request(
     req: &ReplayRequest,
     target: &RawTarget,
 ) -> Result<Vec<u8>, ReplayError> {
+    target.route.check_asked_host(&req.headers)?;
     let path = typed_request_target(&req.url);
     // `req` holds any secret the vault filled in, so no error here repeats what it says.
     validate_request_target_path(&path)
@@ -637,6 +638,7 @@ pub(crate) async fn send_verbatim(
     let upstream =
         Upstream::given_or_saved(options.upstream, store).map_err(ReplayError::Upstream)?;
     let target = RawTarget::resolve(url, policy, &upstream, options.pipeline, risk).await?;
+    target.route.check_asked_host(&req.headers)?;
     let _held = crate::replay::hold(
         options.pipeline,
         &target.host_port,

@@ -175,7 +175,7 @@ pub(crate) async fn diff_auth_roles(
     let markers = saved.enforced_markers.clone();
     let baseline = Side::new(store, vault, baseline_role, url)?;
     let test = Side::new(store, vault, test_role, url)?;
-    if matches!(proxy, Some(ProxyRoute::External(_)))
+    if matches!(proxy, Some(ProxyRoute::External(..)))
         && [&baseline, &test]
             .iter()
             .any(|side| matches!(side, Side::Account(_)))
@@ -753,7 +753,10 @@ mod tests {
                 vault: &rig.vault,
                 sessions: &rig.sessions,
                 logins: &rig.logins,
-                proxy: Some(ProxyRoute::External("http://127.0.0.1:1")),
+                proxy: Some(ProxyRoute::External(
+                    "http://127.0.0.1:1",
+                    &proxy::Upstream::direct(),
+                )),
             },
         )
         .await
