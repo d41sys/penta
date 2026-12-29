@@ -13,14 +13,15 @@ use std::sync::{Arc, Mutex as StdMutex};
 use domain::store::{TrafficPage, TrafficQueryFilter, TrafficSort};
 use domain::{BlobStore, EventBus, HeaderList, WorkspaceStore};
 use policy::{EgressPacer, ScopePolicy};
+use proxy::LoginBudget;
 use proxy::SessionRegistry;
-use proxy::active::{AuditEvent, AuditRequest, FoldedAlert, run_active_audit};
+use proxy::active::{AuditAccount, AuditEvent, AuditRequest, FoldedAlert, run_active_audit};
 use proxy::api_scan::{ApiScanEvent, ApiScanOptions, EndpointFinding, run_api_scan};
 use proxy::audit_config::AuditStrategy;
 use proxy::browser::{
     Browser, BrowserCrawlEvent, BrowserCrawlReport, browser_crawl, find_chromium,
 };
-use proxy::crawler::{CrawlConfig, CrawlOptions, CrawlReport, crawl_targets};
+use proxy::crawler::{CrawlAccount, CrawlConfig, CrawlOptions, CrawlReport, crawl_targets};
 use proxy::desync::{DesyncEvent, run_desync_scan};
 use proxy::discovery::{DiscoveredPath, DiscoveryConfig, DiscoveryEvent, run_content_discovery};
 use proxy::intruder::{AttackContext, AttackControl};
@@ -40,6 +41,8 @@ use super::model::{
     requests_from_crawl, scope_to_seed_urls, seed_requests, severity_name_from_api, validate_spec,
 };
 use crate::App;
+use protect::AgentVaultBroker;
+
 use crate::host::Host;
 
 pub const MAX_TASKS: usize = 64;
@@ -68,6 +71,10 @@ pub(crate) struct TaskEntry {
     pub(crate) folded: Vec<FoldedAlert>,
     /// How the audit or the parameter mining ended, once one did.
     pub(crate) ending: Option<ScanEnding>,
+    /// A crawl as an account could not stay signed in.
+    pub(crate) signed_out: bool,
+    /// Why the audit of an account could not.
+    pub(crate) audit_signed_out: Option<String>,
     pub(crate) running: bool,
     pub(crate) log_seq: u64,
 }
@@ -92,6 +99,7 @@ impl TaskEntry {
             endpoint_findings: self.endpoint_findings.clone(),
             browser: self.browser.clone(),
             params: self.params.clone(),
+            audit_signed_out: self.audit_signed_out.clone(),
             untested: self.untested.clone(),
             folded: self.folded.clone(),
         }
@@ -115,6 +123,9 @@ impl TaskEntry {
     fn final_state(&self) -> ScanState {
         if self.summary.error.is_some() {
             return ScanState::Failed;
+        }
+        if self.signed_out && !self.control.is_stopped() {
+            return ScanState::Incomplete;
         }
         match &self.ending {
             Some(ScanEnding::HistoryFailed { .. } | ScanEnding::Refused { .. }) => {
@@ -255,6 +266,8 @@ impl ScanRegistry {
                 untested: Untested::default(),
                 folded: Vec::new(),
                 ending: None,
+                signed_out: false,
+                audit_signed_out: None,
                 running: true,
                 log_seq: 0,
             },
@@ -427,6 +440,8 @@ pub(crate) struct ScanDeps {
     pub(crate) scope: Arc<Mutex<ScopePolicy>>,
     pub(crate) pacer: Arc<Mutex<EgressPacer>>,
     pub(crate) sessions: Arc<SessionRegistry>,
+    /// The person's vault, for a login step of an account a crawl acts as.
+    pub(crate) vault: AgentVaultBroker,
     pub(crate) proxy: Arc<Mutex<Option<RunningProxy>>>,
     pub(crate) active_oast: Arc<Mutex<Option<RunningOastCatcher>>>,
     pub(crate) active_oast_dns: Arc<Mutex<Option<RunningDnsCatcher>>>,
@@ -442,6 +457,7 @@ impl ScanDeps {
             scope: Arc::clone(&host.scope),
             pacer: Arc::clone(&host.pacer),
             sessions: Arc::clone(&host.sessions),
+            vault: host.vault.for_operator(),
             proxy: Arc::clone(&host.proxy),
             active_oast: Arc::clone(&host.active_oast),
             active_oast_dns: Arc::clone(&host.active_oast_dns),
@@ -736,6 +752,13 @@ pub(crate) async fn run_task_in_registry(
 
     // Set once a phase failed: a later one sends nothing.
     let mut failed = false;
+    // Set once a login could not sign in: another phase would try it again, and each try
+    // counts against the account.
+    let mut signed_out = false;
+    // One limit of sign-ins for the crawl and the audit after it.
+    let budget = Arc::new(LoginBudget::default());
+    // What the phases before the audit left out, listed with what the audit leaves.
+    let mut held_back = Untested::default();
     if matches!(spec.kind, ScanKind::Crawl | ScanKind::CrawlAndAudit) {
         update_and_emit(&registry, &ui, id, |e| {
             e.summary.state = ScanState::Crawling;
@@ -754,9 +777,18 @@ pub(crate) async fn run_task_in_registry(
             respect_robots_txt: spec.crawl.respect_robots_txt,
             ..CrawlConfig::default()
         };
-        let options = CrawlOptions::default()
+        let mut options = CrawlOptions::default()
             .with_pacer(Arc::new(pacer.clone()))
             .with_control(Arc::clone(&control));
+        options.account = spec.account.as_ref().map(|name| CrawlAccount {
+            name: name.clone(),
+            store: deps.store.clone(),
+            sessions: Arc::clone(&deps.sessions),
+            blobs: Some(deps.blobs.clone()),
+            bus: Some(deps.bus.clone()),
+            budget: Arc::clone(&budget),
+            vault_broker: Some(deps.vault.clone()),
+        });
         let crawled = match proxy::Upstream::load(&deps.store) {
             Ok(upstream) => crawl_targets(&spec.seeds, &policy, &upstream, &config, &options)
                 .await
@@ -766,14 +798,55 @@ pub(crate) async fn run_task_in_registry(
         match crawled {
             Ok(report) => {
                 if spec.kind == ScanKind::CrawlAndAudit {
-                    requests.extend(requests_from_crawl(
+                    let (found, forms) = requests_from_crawl(
                         &report,
                         &spec.seeds,
                         spec.audit.strategy == AuditStrategy::Thorough,
-                    ));
+                        spec.account.is_some(),
+                    );
+                    requests.extend(found);
+                    for form in &forms {
+                        held_back.add_request(form, UntestedReason::FormAsAccount);
+                    }
                 }
                 update_and_emit(&registry, &ui, id, |e| {
                     e.summary.pages_crawled = report.pages_crawled;
+                    if let Some(out) = &report.signed_out {
+                        e.signed_out = true;
+                        e.log(
+                            "error",
+                            format!(
+                                "Signed out as {}: {}. {} address(es) not visited; nothing more \
+                                 is sent",
+                                out.account, out.why, report.not_visited_count
+                            ),
+                        );
+                    }
+                    if let Some(reason) = &report.history_failed {
+                        let error = format!("History could not record a request: {reason}");
+                        e.summary.error = Some(error.clone());
+                        e.log("error", error);
+                    }
+                    let forms = held_back.count(UntestedReason::FormAsAccount);
+                    if forms > 0 {
+                        e.log(
+                            "info",
+                            format!(
+                                "{forms} form(s) not audited: a form that is not a GET is not \
+                                 sent as an account"
+                            ),
+                        );
+                    }
+                    if report.left_out_count > 0 {
+                        e.log(
+                            "info",
+                            format!(
+                                "{} address(es) left out: another host, or they \
+                                 may sign out or delete",
+                                report.left_out_count
+                            ),
+                        );
+                    }
                     e.log(
                         "info",
                         format!(
@@ -789,6 +862,16 @@ pub(crate) async fn run_task_in_registry(
                             }
                         ),
                     );
+                    if report.signed_out.is_some() && spec.kind == ScanKind::CrawlAndAudit {
+                        let mut untested = Untested::default();
+                        for request in &requests {
+                            untested.add_request(request, UntestedReason::SignInFailed);
+                        }
+                        untested.merge(held_back.clone());
+                        e.end(ScanEnding::Completed, untested);
+                    }
+                    signed_out = report.signed_out.is_some();
+                    failed = report.history_failed.is_some();
                     e.crawl = Some(report);
                 });
             }
@@ -931,9 +1014,7 @@ pub(crate) async fn run_task_in_registry(
     }
 
     let mut api_sent = 0usize;
-    let mut signed_out = false;
     // What the API phase left out, which the audit phase's report must not replace.
-    let mut api_untested = Untested::default();
     if spec.kind == ScanKind::Api {
         update_and_emit(&registry, &ui, id, |e| {
             e.summary.items_total = requests.len();
@@ -967,9 +1048,8 @@ pub(crate) async fn run_task_in_registry(
         .await;
         api_sent = report.requests_sent;
         failed = report.error.is_some();
-        // Another phase would try the login again, and each try counts against the account.
         signed_out = report.signed_out;
-        api_untested = report.untested.clone();
+        held_back = report.untested.clone();
         update_and_emit(&registry, &ui, id, |e| {
             e.summary.items_done = report.items_done;
             e.summary.requests_sent = report.requests_sent;
@@ -1117,7 +1197,7 @@ pub(crate) async fn run_task_in_registry(
         for request in &requests {
             untested.add_request(request, UntestedReason::Stopped);
         }
-        untested.merge(api_untested);
+        untested.merge(held_back);
         update_and_emit(&registry, &ui, id, |e| {
             e.summary.untested = untested.total();
             e.untested = untested;
@@ -1125,6 +1205,10 @@ pub(crate) async fn run_task_in_registry(
     } else if spec.kind.uses_audit(spec.api.active_audit) && !signed_out {
         // A stopped task still goes through the audit: it sends nothing and lists what was left.
         let mut audit = spec.audit.clone();
+        audit.account = spec.account.as_ref().map(|name| AuditAccount {
+            name: name.clone(),
+            budget: Arc::clone(&budget),
+        });
         audit.custom_checks = enabled_active_checks(&deps.store);
         if spec.use_oast {
             audit.oast_callback_base =
@@ -1207,8 +1291,11 @@ pub(crate) async fn run_task_in_registry(
         })
         .await;
         let mut report = report;
-        report.untested.merge(api_untested);
+        report.untested.merge(held_back);
         update_and_emit(&registry, &ui, id, |e| {
+            if spec.account.is_some() && report.untested.count(UntestedReason::SignInFailed) > 0 {
+                e.audit_signed_out.clone_from(&report.warning);
+            }
             e.summary.items_done = report.items_done;
             e.summary.requests_sent = api_sent + report.requests_sent;
             if let Some(warning) = &report.warning {

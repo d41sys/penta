@@ -181,3 +181,186 @@ tick 8000
 press scans-detail-tabs:0
 tick 200
 settle
+# Send as: a login without a check page (cannot be used) and a whole one.
+== account-logins
+key k cmd
+tick 100
+settle
+type Authorization
+tick 100
+key Enter
+tick 300
+settle
+press authz-add-identity
+tick 100
+settle
+focus authz-id-0-name:input
+type jane
+focus authz-id-0-token:input
+type Bearer jane
+tick 100
+press authz-add-identity
+tick 100
+settle
+focus authz-id-1-name:input
+type kim
+focus authz-id-1-token:input
+type Bearer kim
+tick 100
+press authz-save-settings
+tick 100
+settle
+tick 300
+settle
+key k cmd
+tick 100
+settle
+type Session rules
+tick 100
+key Enter
+tick 300
+settle
+press sessions-empty-add
+tick 100
+settle
+press sessions-add-action-login-macro
+tick 100
+settle
+press sessions-act-0-remove
+tick 100
+settle
+press sessions-act-0-step-0
+tick 100
+settle
+focus sessions-act-0-step-0-url:input
+key a cmd
+type http://127.0.0.1:{echo}/session/new
+focus sessions-act-0-step-0-body:area
+key a cmd
+type {"username":"jane","password":"s3cret"}
+key Escape
+tick 100
+focus sessions-act-0-hosts:input
+key a cmd
+type http://127.0.0.1:{echo}
+press sessions-act-0-account
+tick 100
+settle
+press sessions-act-0-account:list:1
+tick 100
+settle
+press sessions-save
+tick 100
+settle
+tick 500
+settle
+press sessions-edit-dup
+tick 100
+settle
+press sessions-act-0-account
+tick 100
+settle
+press sessions-act-0-account:list:2
+tick 100
+settle
+press sessions-act-0-step-0
+tick 100
+settle
+focus sessions-act-0-step-0-body:area
+key a cmd
+type {"username":"kim","password":"s3cret"}
+key Escape
+tick 100
+focus sessions-act-0-page-url:input
+key a cmd
+type http://127.0.0.1:{echo}/session/me
+focus sessions-act-0-page-holds:input
+key a cmd
+type signed in
+key Escape
+tick 100
+press sessions-save
+tick 100
+settle
+tick 500
+settle
+== wizard-account
+key k cmd
+tick 100
+settle
+type Scans
+tick 100
+key Enter
+tick 300
+settle
+press scans-new
+tick 100
+settle
+press scans-wizard-kind
+tick 100
+settle
+press scans-wizard-kind:list:0
+tick 100
+settle
+focus scans-wizard-seeds:area
+key a cmd
+type http://127.0.0.1:{echo}/session/me
+tick 100
+settle
+== wizard-account-open
+press scans-wizard-account
+tick 100
+settle
+== result-as-account
+press scans-wizard-account:list:2
+tick 100
+settle
+press scans-wizard-start
+tick 100
+settle
+tick 3000
+settle
+press scans-refresh
+tick 500
+settle
+press scans-detail-tabs:0
+tick 100
+settle
+== result-signed-out
+key k cmd
+tick 100
+settle
+type Session rules
+tick 100
+key Enter
+tick 300
+settle
+press sessions-act-0-step-0
+tick 100
+settle
+focus sessions-act-0-step-0-url:input
+key a cmd
+type http://127.0.0.1:{free1}/login
+key Escape
+tick 100
+press sessions-save
+tick 100
+settle
+tick 500
+settle
+key k cmd
+tick 100
+settle
+type Scans
+tick 100
+key Enter
+tick 300
+settle
+press scans-task-rerun
+tick 100
+settle
+tick 3000
+settle
+press scans-refresh
+tick 500
+settle

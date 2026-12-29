@@ -269,6 +269,10 @@ pub enum Caller {
     /// An agent run: it has no vault of the person's, sends nothing that looks like signing out or deleting,
     /// is shown no secret, and signs in only as often as its budget allows.
     Agent(Arc<LoginBudget>),
+    /// A crawl or a scan the person started: theirs, with their vault, and by itself: it
+    /// sends nothing that looks like signing out or deleting, stores no secret of an answer,
+    /// and signs in only as often as its budget allows.
+    Run(Arc<LoginBudget>),
     /// A retest the person asked for: theirs as [`Self::Operator`] is, but what it is answered
     /// is kept as evidence, so no secret of it is stored.
     Retest,
@@ -1024,6 +1028,7 @@ async fn act(
 ) -> Result<AccountAnswer, ReplayError> {
     let login = &account.login;
     let agent = matches!(send.caller, Caller::Agent(_));
+    let by_itself = matches!(send.caller, Caller::Agent(_) | Caller::Run(_));
     let url = Url::parse(&request.url)
         .map_err(|e| ReplayError::InvalidUrl(request.url.clone(), e.to_string()))?;
     let method = request.method.trim();
@@ -1048,7 +1053,7 @@ async fn act(
             ));
         }
     }
-    if agent {
+    if by_itself {
         if ["range", "if-range", "request-range"]
             .iter()
             .any(|header| request.headers.contains(header))
@@ -1389,9 +1394,10 @@ async fn sign_in(
 ) -> Result<(), SignInWhy> {
     let budget = match caller {
         Caller::Operator | Caller::Retest => None,
-        Caller::Agent(budget) => Some(budget),
+        Caller::Agent(budget) | Caller::Run(budget) => Some(budget),
     };
-    if let Some(budget) = budget {
+    // Refused before the first step: a try that cannot fill its secret is no failed login.
+    if lease.ctx.vault_broker.is_none() {
         let vault = lease.login.steps.iter().any(|step| {
             holds_handle(
                 &step.url,
@@ -1402,9 +1408,11 @@ async fn sign_in(
         if vault {
             return Err(SignInWhy::NeedsVault);
         }
-        if !budget.take(&lease.login.key, registry.now()) {
-            return Err(SignInWhy::RunLimit);
-        }
+    }
+    if let Some(budget) = budget
+        && !budget.take(&lease.login.key, registry.now())
+    {
+        return Err(SignInWhy::RunLimit);
     }
     let ran = registry.sign_in(lease, Some(url)).await;
     if let (

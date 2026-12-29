@@ -48,6 +48,14 @@ impl ScanKind {
         ScanKind::ParamDiscovery,
     ];
 
+    /// Whether this kind can run as a saved account.
+    pub const fn takes_account(self) -> bool {
+        matches!(
+            self,
+            ScanKind::Crawl | ScanKind::CrawlAndAudit | ScanKind::Audit
+        )
+    }
+
     pub const fn label(self) -> &'static str {
         match self {
             ScanKind::Crawl => "Crawl",
@@ -235,6 +243,9 @@ pub struct ScanTaskSpec {
     pub browser: BrowserCrawlConfig,
     #[serde(default)]
     pub params: ParamMinerConfig,
+    /// Crawl and audit as this saved account, signed in by its login.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 impl Default for ScanTaskSpec {
@@ -260,6 +271,7 @@ impl ScanTaskSpec {
             desync: DesyncOptions::default(),
             browser: BrowserCrawlConfig::default(),
             params: ParamMinerConfig::default(),
+            account: None,
         }
     }
 }
@@ -368,6 +380,9 @@ pub struct ScanTaskDetail {
     pub endpoint_findings: Vec<EndpointFinding>,
     pub browser: Option<BrowserCrawlReport>,
     pub params: Vec<DiscoveredParam>,
+    /// Why an audit as an account could not stay signed in.
+    #[serde(default)]
+    pub audit_signed_out: Option<String>,
     pub untested: Untested,
     /// Low alerts counted and not listed one by one.
     pub folded: Vec<FoldedAlert>,
@@ -586,6 +601,8 @@ pub const fn untested_key(reason: UntestedReason) -> &'static str {
         UntestedReason::Repeated => "scans.untested.repeated",
         UntestedReason::RarelyUseful => "scans.untested.rarely",
         UntestedReason::SignInFailed => "scans.untested.sign_in",
+        UntestedReason::UnsafeAsAccount => "scans.untested.unsafe",
+        UntestedReason::FormAsAccount => "scans.untested.form_as_account",
     }
 }
 
@@ -866,6 +883,10 @@ pub fn api_spec_requests(api: &ApiOptions) -> Result<(Vec<AuditRequest>, Vec<Str
 
 /// Validate a `ScanTaskSpec` before spawning; returns `Err(reason)` if something is missing/invalid.
 pub fn validate_spec(spec: &ScanTaskSpec) -> Result<(), String> {
+    // Another kind would send as nobody while saying it ran as the account.
+    if spec.account.is_some() && !spec.kind.takes_account() {
+        return Err(crate::i18n::text("scans.error.account_kind"));
+    }
     let has_requests =
         !spec.traffic_ids.is_empty() || !spec.requests.is_empty() || !spec.seeds.is_empty();
     match spec.kind {
@@ -944,8 +965,11 @@ pub fn requests_from_crawl(
     report: &CrawlReport,
     seeds: &[String],
     thorough: bool,
-) -> Vec<AuditRequest> {
+    signed_in: bool,
+) -> (Vec<AuditRequest>, Vec<AuditRequest>) {
     let mut out = Vec::new();
+    // Forms not to submit, each by its method and action.
+    let mut held: Vec<AuditRequest> = Vec::new();
     let mut seen = BTreeSet::new();
     let mut push = |req: AuditRequest| {
         if seen.insert((req.method.clone(), req.url.clone(), req.body.clone())) {
@@ -964,6 +988,19 @@ pub fn requests_from_crawl(
         }
     }
     for form in &report.forms_discovered {
+        // Signed in, submitting a form nobody chose can change the account.
+        if signed_in && !form.method.eq_ignore_ascii_case("get") {
+            let form = AuditRequest {
+                method: form.method.clone(),
+                url: form.action_url.clone(),
+                headers: HeaderList::new(),
+                body: String::new(),
+            };
+            if !held.contains(&form) {
+                held.push(form);
+            }
+            continue;
+        }
         let fields: Vec<String> = form
             .field_names
             .iter()
@@ -989,7 +1026,7 @@ pub fn requests_from_crawl(
             push(get(&format!("{}{sep}{query}", form.action_url)));
         }
     }
-    out
+    (out, held)
 }
 
 /// Audit targets from a browser crawl: seeds, pages with parameters, forms and XHR/fetch calls.

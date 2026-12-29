@@ -16,6 +16,9 @@ use super::model::{
     parse_lines, parse_seeds, parse_traffic_ids, strategy_help_key, validate_spec,
 };
 use crate::App;
+use crate::panes::authz::{SignsIn, login_of};
+use crate::panes::sessions::login_words;
+use proxy::LoginState;
 use ui::{self, FadeScroll, Kind, Size, Tokens, form, space, text as role};
 
 /// Editable state backing the New Scan Wizard form.
@@ -24,6 +27,11 @@ pub struct WizardState {
     pub name: String,
     pub kind: ScanKind,
     pub kind_open: bool,
+    /// The account to send as; kept while a kind that has none is chosen.
+    pub account: Option<String>,
+    pub account_open: bool,
+    /// The accounts a login signs in, as Authorization reads them.
+    pub(crate) accounts: Vec<SignsIn>,
     pub seeds_text: String,
     pub traffic_ids_text: String,
     // Crawl options
@@ -88,6 +96,9 @@ impl Default for WizardState {
             name: String::new(),
             kind: base.kind,
             kind_open: false,
+            account: None,
+            account_open: false,
+            accounts: Vec::new(),
             seeds_text: String::new(),
             traffic_ids_text: String::new(),
             crawl_max_depth: base.crawl.max_depth.to_string(),
@@ -278,6 +289,8 @@ impl WizardState {
                 .clamp(1, 50_000),
             relocations,
             max_repeats: self.audit_max_repeats.trim().parse().unwrap_or(0),
+            // The task's account is put on the audit where it runs.
+            account: None,
         };
 
         let spec = ScanTaskSpec {
@@ -299,10 +312,34 @@ impl WizardState {
             desync,
             browser,
             params,
+            account: self.account_sent(),
         };
 
         validate_spec(&spec)?;
         Ok(spec)
+    }
+
+    /// The logins to choose from, each account once.
+    fn account_logins(&self) -> Vec<&SignsIn> {
+        let mut found: Vec<&SignsIn> = Vec::new();
+        for login in &self.accounts {
+            if !found
+                .iter()
+                .any(|held| held.rule.account.eq_ignore_ascii_case(&login.rule.account))
+            {
+                found.push(login);
+            }
+        }
+        found
+    }
+
+    /// The account a scan of this kind is sent as.
+    fn account_sent(&self) -> Option<String> {
+        if !self.kind.takes_account() {
+            return None;
+        }
+        let chosen = self.account.as_deref()?;
+        login_of(&self.accounts, chosen).map(|login| login.rule.account.clone())
     }
 
     pub fn validation_error(&self) -> Option<String> {
@@ -506,6 +543,79 @@ fn load_recent_history(app: &mut App) {
     );
 }
 
+/// Reads who can be sent as, and where each login stands.
+pub fn refresh_accounts(app: &mut App) {
+    let Some(host) = app.host.clone() else { return };
+    app.spawn(host.load_signs_in(), |app, _, accounts| {
+        let w = &mut app.scans.wizard;
+        w.accounts = accounts;
+        // A login that is gone takes the choice with it.
+        if let Some(chosen) = &w.account
+            && login_of(&w.accounts, chosen).is_none()
+        {
+            w.account = None;
+        }
+    });
+}
+
+/// Why `login`'s account cannot be used now, in the words Authorization uses.
+fn unusable(cx: &Cx, login: &SignsIn) -> Option<String> {
+    if login.rule.needs_check_page {
+        return Some(cx.text("authz.identity.login_needs_page").to_string());
+    }
+    matches!(
+        login.state,
+        Some(LoginState::Stopped | LoginState::Waiting { .. } | LoginState::NeedsSecret)
+    )
+    .then(|| login_words(cx, login.state).0)
+}
+
+/// "Send as": shown for a kind that takes an account, once a login names one.
+fn account_row(cx: &Cx, w: &WizardState) -> Option<El<App>> {
+    if !w.kind.takes_account() {
+        return None;
+    }
+    let logins = w.account_logins();
+    if logins.is_empty() {
+        return None;
+    }
+    let mut select = ui::select("scans-wizard-account", cx.text("scans.wizard.send_as"))
+        .option(cx.text("scans.wizard.no_account"));
+    for login in &logins {
+        let name = login.rule.account.as_str();
+        select = match unusable(cx, login) {
+            Some(why) => select.unavailable(name, why),
+            None => select.option(name),
+        };
+    }
+    let names: Vec<String> = logins.iter().map(|l| l.rule.account.clone()).collect();
+    let chosen = w.account.as_deref().and_then(|chosen| {
+        names
+            .iter()
+            .position(|name| name.eq_ignore_ascii_case(chosen))
+    });
+    let select = select
+        .selected(Some(chosen.map_or(0, |at| at + 1)))
+        .open(w.account_open)
+        .on_open(|app: &mut App, open| {
+            app.scans.wizard.account_open = open;
+            if open {
+                refresh_accounts(app);
+            }
+        })
+        .on_choose(move |app: &mut App, i| {
+            app.scans.wizard.account = i.checked_sub(1).and_then(|at| names.get(at).cloned());
+        })
+        .build(cx);
+    Some(form::inline(
+        cx,
+        "scans-wizard-account-row",
+        cx.text("scans.wizard.send_as"),
+        cx.text("scans.wizard.send_as_help"),
+        select,
+    ))
+}
+
 pub fn refresh_oast_status(app: &mut App) {
     let Some(host) = app.host.clone() else { return };
     app.spawn(host.oast_status_summary(), |app, _, (http, dns)| {
@@ -646,6 +756,9 @@ fn target_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
             .w(WIDE_W),
         ),
     ];
+    if let Some(row) = account_row(cx, w) {
+        rows.insert(1, row);
+    }
 
     let (parsed, rejected) = parse_seeds(&w.seeds_text);
     let help = cx.text(match w.kind {

@@ -5,6 +5,7 @@ use std::rc::Rc;
 
 use proxy::active::{AuditIssue, Confidence, InsertionKind};
 use proxy::api_scan::EndpointFinding;
+use proxy::crawler::LeftOutWhy;
 use proxy::scan_report::UntestedReason;
 use weft::kit::{ContextMenu, MenuOption, ProgressBar, Tone};
 use weft::{Act, Align, Builtin, ContextEvent, Cx, El, ScrollState, col, list, row};
@@ -276,6 +277,35 @@ fn request_rows(cx: &Cx, detail: &ScanTaskDetail) -> (Vec<RequestRow>, String) {
     (rows, summary)
 }
 
+/// Which account a run could not stay signed in as, why, and what that left undone.
+fn signed_out_words(cx: &Cx, detail: &ScanTaskDetail) -> Option<String> {
+    if let Some(report) = &detail.crawl
+        && let Some(out) = &report.signed_out
+    {
+        let count = report.not_visited_count;
+        let why = cx.format(
+            "scans.signed_out",
+            &[("account", &out.account), ("why", &out.why)],
+        );
+        let rest = cx.plural(
+            "scans.signed_out.visits",
+            count as f64,
+            &[("count", &count)],
+        );
+        return Some(format!("{why}. {rest}"));
+    }
+    let why = detail.audit_signed_out.as_ref()?;
+    let count = detail.untested.count(UntestedReason::SignInFailed);
+    let account = detail.spec.account.as_deref()?;
+    let why = cx.format("scans.signed_out", &[("account", &account), ("why", why)]);
+    let rest = cx.plural(
+        "scans.signed_out.requests",
+        count as f64,
+        &[("count", &count)],
+    );
+    Some(format!("{why}. {rest}"))
+}
+
 /// The lower area: the chosen scan as a part, and under it the chosen issue when one is.
 pub fn view(app: &App, cx: &Cx, size: Size, span: (f32, f32)) -> El<App> {
     let t = cx.theme();
@@ -488,6 +518,28 @@ fn scan_part(
                 ),
         );
     }
+    if let Some(account) = detail.and_then(|d| d.spec.account.as_deref()) {
+        top = top.child(
+            row().key("scans-sent-as").w_full().pad_edges(edges).child(
+                role::label(t, cx.format("scans.sent_as", &[("account", &account)]))
+                    .color(t.colors.text_muted)
+                    .min_w(0.0),
+            ),
+        );
+    }
+    if let Some(words) = detail.and_then(|d| signed_out_words(cx, d)) {
+        top = top.child(
+            col()
+                .w_full()
+                .pad_edges(edges)
+                // An alert with no name of its own is said without its words.
+                .child(
+                    ui::form::error(t, "scans-signed-out", &words)
+                        .label(words.clone())
+                        .w_full(),
+                ),
+        );
+    }
     if let Some(err) = &summary.error {
         top = top.child(
             col()
@@ -623,6 +675,7 @@ fn issues_view(cx: &Cx, detail: Option<&ScanTaskDetail>, width: f32) -> El<App> 
     if detail.issues.is_empty()
         && detail.endpoint_findings.is_empty()
         && detail.untested.total() == 0
+        && skipped_count(detail) == 0
     {
         let (title, words) = if detail.summary.state.is_running() {
             (
@@ -640,7 +693,12 @@ fn issues_view(cx: &Cx, detail: Option<&ScanTaskDetail>, width: f32) -> El<App> 
     let count = lines.len();
     // Each table's head stays over its own rows.
     let heads: Vec<usize> = (0..count)
-        .filter(|&i| matches!(lines[i], Line::IssuesHead | Line::UntestedHead))
+        .filter(|&i| {
+            matches!(
+                lines[i],
+                Line::IssuesHead | Line::UntestedHead | Line::SkippedHead(_)
+            )
+        })
         .collect();
     let fade_from = if heads.is_empty() { 0.0 } else { row_h };
     let keys = Rc::clone(&lines);
@@ -697,6 +755,27 @@ enum Line {
     Untested(usize),
     /// How many inputs of the reason above the list does not hold.
     Unlisted(UntestedReason, usize),
+    SkippedTitle(Skipped, usize),
+    SkippedHead(Skipped),
+    Skipped(Skipped, usize),
+    /// How many addresses of the list above it does not hold.
+    SkippedMore(Skipped, usize),
+}
+
+/// The addresses a crawl as an account did not read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Skipped {
+    /// It was never going to ask for them.
+    LeftOut,
+    /// It meant to and did not.
+    NotVisited,
+}
+
+fn skipped_count(detail: &ScanTaskDetail) -> usize {
+    detail
+        .crawl
+        .as_ref()
+        .map_or(0, |r| r.left_out_count + r.not_visited_count)
 }
 
 impl Line {
@@ -712,6 +791,10 @@ impl Line {
             Line::Reason(reason) => format!("scans-untested-{reason:?}"),
             Line::Untested(at) => format!("scans-untested-{at}"),
             Line::Unlisted(reason, _) => format!("scans-untested-more-{reason:?}"),
+            Line::SkippedTitle(list, _) => format!("scans-skipped-{list:?}-title"),
+            Line::SkippedHead(list) => format!("scans-skipped-{list:?}-head"),
+            Line::Skipped(list, at) => format!("scans-skipped-{list:?}-{at}"),
+            Line::SkippedMore(list, _) => format!("scans-skipped-{list:?}-more"),
         }
     }
 }
@@ -727,6 +810,29 @@ fn lines_of(detail: &ScanTaskDetail) -> Vec<Line> {
         lines.extend((0..endpoints).map(Line::Endpoint));
     }
     lines.extend((0..detail.folded.len()).map(Line::Folded));
+    if let Some(report) = &detail.crawl {
+        for (list, listed, count) in [
+            (
+                Skipped::NotVisited,
+                report.not_visited.len(),
+                report.not_visited_count,
+            ),
+            (
+                Skipped::LeftOut,
+                report.left_out.len(),
+                report.left_out_count,
+            ),
+        ] {
+            if count == 0 {
+                continue;
+            }
+            lines.extend([Line::SkippedTitle(list, count), Line::SkippedHead(list)]);
+            lines.extend((0..listed).map(|at| Line::Skipped(list, at)));
+            if count > listed {
+                lines.push(Line::SkippedMore(list, count - listed));
+            }
+        }
+    }
     let untested = &detail.untested;
     if untested.total() == 0 {
         return lines;
@@ -772,6 +878,13 @@ fn untested_cols<'c>(cx: &'c Cx) -> [grid::Col<'c>; 3] {
     ]
 }
 
+fn skipped_cols<'c>(cx: &'c Cx) -> [grid::Col<'c>; 2] {
+    [
+        grid::Col::fill(cx.text("scans.col.address"), 200.0),
+        grid::Col::fill(cx.text("scans.col.reason"), 160.0),
+    ]
+}
+
 fn line_view(app: &App, cx: &Cx, detail: &ScanTaskDetail, line: Line, width: f32) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
@@ -779,6 +892,8 @@ fn line_view(app: &App, cx: &Cx, detail: &ScanTaskDetail, line: Line, width: f32
     let (issue_cols, untested_cols) = (issue_cols(cx), untested_cols(cx));
     let issues = || grid::Table::new(&ink, &issue_cols).fit(width);
     let untested = || grid::Table::new(&ink, &untested_cols).fit(width);
+    let skipped_cols = skipped_cols(cx);
+    let skipped = || grid::Table::new(&ink, &skipped_cols).fit(width);
     let severity = |sev: &str| {
         let color = match sev.to_ascii_lowercase().as_str() {
             "critical" | "high" => t.colors.danger,
@@ -897,7 +1012,45 @@ fn line_view(app: &App, cx: &Cx, detail: &ScanTaskDetail, line: Line, width: f32
             let row = untested().row(false, cells.into_iter().map(Some));
             row_menu(row, &left.method, &left.url, None)
         }
-        Line::Unlisted(_, more) => grid::note(cx, cx.format("scans.and_more", &[("count", &more)])),
+        Line::Unlisted(_, more) | Line::SkippedMore(_, more) => {
+            grid::note(cx, cx.format("scans.and_more", &[("count", &more)]))
+        }
+        Line::SkippedTitle(list, count) => {
+            let (key, title) = match list {
+                Skipped::LeftOut => ("scans-left-out-title", "scans.left_out"),
+                Skipped::NotVisited => ("scans-not-visited-title", "scans.not_visited"),
+            };
+            ui::section_header(
+                cx,
+                key,
+                &cx.format(title, &[("count", &count)]),
+                std::iter::empty::<El<App>>(),
+            )
+        }
+        Line::SkippedHead(_) => skipped().head(),
+        Line::Skipped(list, at) => {
+            let Some((url, why)) = detail.crawl.as_ref().and_then(|report| match list {
+                Skipped::LeftOut => report.left_out.get(at).map(|left| {
+                    let why = match left.why {
+                        LeftOutWhy::AnotherHost => "scans.left_out.another_host",
+                        LeftOutWhy::MaySignOutOrDelete => "scans.left_out.unsafe",
+                    };
+                    (&left.url, cx.text(why).to_string())
+                }),
+                Skipped::NotVisited => report
+                    .not_visited
+                    .get(at)
+                    .map(|left| (&left.url, left.why.clone())),
+            }) else {
+                return col();
+            };
+            let cells = [
+                grid::mono(&ink, url.clone(), ink.body),
+                grid::words(&ink, why, ink.muted),
+            ];
+            let row = skipped().row(false, cells.into_iter().map(Some));
+            row_menu(row, "GET", url, None)
+        }
     }
 }
 
