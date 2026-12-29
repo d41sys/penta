@@ -82,9 +82,17 @@ type nothing secret in this line
 press protect-scan-btn
 tick 200
 settle
-== honeytokens-empty
+== honeytokens-saved
 press protect-tabs:2
 tick 300
+settle
+== honeytokens-delete
+press protect-ht-delete-ht-saved
+tick 300
+settle
+== honeytokens-empty
+press protect-ht-delete-dialog-primary
+tick 600
 settle
 == honeytokens-new
 press protect-ht-mint
