@@ -9,8 +9,8 @@ mod tries;
 use tries::{RequestTries, Watch};
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::LazyLock;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, LazyLock};
 
 use domain::{
     FindingEvidenceRecord, FindingRecord, HeaderList, MachineResult, Role, StoreError, TryReason,
@@ -28,7 +28,11 @@ use crate::audit_config::{
 };
 use crate::authz::{SavedIdentities, request_role};
 use crate::intruder::{AttackContext, AttackControl};
-use crate::login::{LoginUse, Slot};
+use crate::login::{
+    AccountLogin, AccountSend, Caller, LoginBudget, LoginContext, LoginUse, NotUsable,
+    SessionRegistry, SignInMode, Slot, Standing, account_login, request_unsafe_to_follow, send_as,
+    strip_all_sessions,
+};
 use crate::replay::{
     ForeignHost, Refusals, ReplayError, ReplayOptions, ReplayRequest, replay_with_options,
 };
@@ -207,7 +211,27 @@ pub struct ActiveAuditConfig {
     pub time_delay_secs: u64,
     #[serde(default = "default_max_requests")]
     pub max_requests: usize,
+    /// Send as this account; without one, by the session rules. Not part of a saved config.
+    #[serde(skip)]
+    pub account: Option<AuditAccount>,
 }
+
+/// The account an audit acts as, by [`send_as`], with the store, blobs, bus and sessions of
+/// its [`AttackContext`].
+#[derive(Debug, Clone)]
+pub struct AuditAccount {
+    pub name: String,
+    /// The sign-ins of this run, shared with the crawl before it.
+    pub budget: Arc<LoginBudget>,
+}
+
+impl PartialEq for AuditAccount {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name && Arc::ptr_eq(&self.budget, &other.budget)
+    }
+}
+
+impl Eq for AuditAccount {}
 
 fn default_test_headers() -> Vec<String> {
     vec!["User-Agent".into(), "Referer".into()]
@@ -232,6 +256,7 @@ impl Default for ActiveAuditConfig {
             custom_checks: Vec::new(),
             time_delay_secs: default_delay_secs(),
             max_requests: default_max_requests(),
+            account: None,
         }
     }
 }
@@ -796,6 +821,8 @@ pub(crate) struct Probe {
     pub(crate) traffic_id: i64,
     /// It failed the login's check and was not cleared: nothing is clean by it.
     pub(crate) dead: bool,
+    /// `duration_ms` is that of this one request: not so when it signed in or was sent twice.
+    timed: bool,
 }
 
 impl Probe {
@@ -834,6 +861,8 @@ fn similar(a: &Probe, a_payload: &str, b: &Probe, b_payload: &str) -> bool {
 /// Budgeted, scope-checked, paced sender shared by the audit-style engines.
 pub(crate) struct Scan<'a, 'c> {
     ctx: AttackContext<'a>,
+    /// Every request but the visitor's goes as this account.
+    account: Option<&'a AuditAccount>,
     control: &'c AttackControl,
     budget: usize,
     pub(crate) sent: usize,
@@ -868,6 +897,7 @@ impl<'a, 'c> Scan<'a, 'c> {
     ) -> Self {
         Self {
             ctx,
+            account: None,
             control,
             budget,
             sent: 0,
@@ -885,7 +915,7 @@ impl<'a, 'c> Scan<'a, 'c> {
     }
 }
 
-impl Scan<'_, '_> {
+impl<'a> Scan<'a, '_> {
     /// Why no further request goes out, once none does.
     pub(crate) fn over(&self) -> Option<UntestedReason> {
         match &self.halted {
@@ -934,6 +964,16 @@ impl Scan<'_, '_> {
         }
     }
 
+    /// Whether one of `probes` took a time that is not its request's own, because a sign-in
+    /// came in between. Such a time proves nothing, so the check is not a clean one.
+    fn untimed(&mut self, probes: &[&Probe]) -> bool {
+        let untimed = probes.iter().any(|probe| !probe.timed);
+        if untimed && let Some(watch) = &mut self.watch {
+            watch.unstable = true;
+        }
+        untimed
+    }
+
     /// Send `req`; without a response, `missed` says why.
     pub(crate) async fn send(&mut self, req: &AuditRequest) -> Option<Probe> {
         match self.answer(req).await {
@@ -968,6 +1008,14 @@ impl Scan<'_, '_> {
         if let Some(reason) = self.over() {
             return Err(reason);
         }
+        if self.account.is_some()
+            && !self.anonymous
+            && Url::parse(&req.url).is_ok_and(|url| {
+                request_unsafe_to_follow(&req.method, &url, &req.headers, req.body.as_bytes())
+            })
+        {
+            return Err(UntestedReason::UnsafeAsAccount);
+        }
         if self.sent >= self.budget {
             self.exhausted = true;
             return Err(UntestedReason::BudgetSpent);
@@ -988,13 +1036,25 @@ impl Scan<'_, '_> {
         {
             return Err(UntestedReason::Stopped);
         }
-        self.sent += 1;
-        let replay = ReplayRequest {
+        let acting = match self.account.filter(|_| !self.anonymous) {
+            Some(account) => Some((account, self.login_of(account, &req.url)?)),
+            None => None,
+        };
+        let mut replay = ReplayRequest {
             method: req.method.clone(),
             url: req.url.clone(),
             headers: req.headers.clone(),
             body: req.body.clone().into_bytes(),
         };
+        // The visitor beside an account carries nobody's session.
+        if self.anonymous
+            && self.account.is_some()
+            && let Err(why) = strip_all_sessions(self.ctx.store, &mut replay)
+        {
+            self.refused = Some(why);
+            return Err(UntestedReason::NotSent);
+        }
+        self.sent += 1;
         let dead = AtomicBool::new(false);
         let options = ReplayOptions {
             blobs: self.ctx.blobs,
@@ -1011,16 +1071,53 @@ impl Scan<'_, '_> {
             dead_answer: Some(&dead),
             ..ReplayOptions::default()
         };
-        let resp = match self
-            .control
-            .in_flight(replay_with_options(
-                &replay,
-                self.ctx.policy,
-                self.ctx.store,
-                options,
-            ))
-            .await
-        {
+        let mut timed = true;
+        let sent = match acting {
+            None => {
+                self.control
+                    .in_flight(replay_with_options(
+                        &replay,
+                        self.ctx.policy,
+                        self.ctx.store,
+                        options,
+                    ))
+                    .await
+            }
+            Some((account, (sessions, login))) => {
+                let send = AccountSend {
+                    ctx: LoginContext {
+                        policy: self.ctx.policy,
+                        store: self.ctx.store,
+                        blobs: self.ctx.blobs,
+                        bus: self.ctx.bus,
+                        vault_broker: None,
+                    },
+                    sessions,
+                    caller: Caller::Run(Arc::clone(&account.budget)),
+                    sign_in: SignInMode::May,
+                    refused: &|_| false,
+                    tested: &self.tested,
+                };
+                let answer = self
+                    .control
+                    .in_flight(send_as(&login, &replay, send, options))
+                    .await;
+                match answer {
+                    Ok(answer)
+                        if matches!(answer.standing, Some(Standing::Dead | Standing::Unknown)) =>
+                    {
+                        // A refusal that may be the session's says nothing of the input.
+                        return Err(UntestedReason::SignInFailed);
+                    }
+                    Ok(answer) => {
+                        timed = !(answer.signed_in_again || answer.sent_twice);
+                        Ok(answer.response)
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+        };
+        let resp = match sent {
             Ok(resp) => resp,
             Err(err @ ReplayError::Unrecorded { .. }) => {
                 self.halted = Some(ScanEnding::HistoryFailed {
@@ -1080,7 +1177,33 @@ impl Scan<'_, '_> {
             duration_ms: resp.duration_ms,
             traffic_id: resp.traffic_id,
             dead: dead.into_inner(),
+            timed,
         })
+    }
+
+    /// The account's login for `url`, and where its session is kept. An account that cannot
+    /// be used ends the audit.
+    fn login_of(
+        &mut self,
+        account: &AuditAccount,
+        url: &str,
+    ) -> Result<(&'a SessionRegistry, AccountLogin), UntestedReason> {
+        let parsed = Url::parse(url).map_err(|_| UntestedReason::NotSent)?;
+        let why = match (
+            self.ctx.sessions,
+            account_login(self.ctx.store, &account.name, &parsed),
+        ) {
+            (Some(sessions), Ok(Some(login))) => return Ok((sessions, login)),
+            (_, Err(why @ NotUsable::Host)) => {
+                self.refused = Some(format!("cannot act as {}: {why}", account.name));
+                return Err(UntestedReason::NotSent);
+            }
+            (_, Err(why)) => why.to_string(),
+            (_, Ok(None)) => "no enabled login names it".to_string(),
+            (None, Ok(Some(_))) => "nothing keeps its session here".to_string(),
+        };
+        self.signed_out = Some(format!("cannot act as {}: {why}", account.name));
+        Err(UntestedReason::SignInFailed)
     }
 
     async fn probe(
@@ -1397,10 +1520,16 @@ async fn run_check(
                 };
                 let slow = format!("{v}{}", render(delay));
                 let probe = scan.probe(req, point, &slow).await?;
+                if scan.untimed(&[&probe]) {
+                    return None;
+                }
                 if probe.duration_ms < threshold {
                     continue;
                 }
                 let control = scan.probe(req, point, &format!("{v}{}", render(0))).await?;
+                if scan.untimed(&[&control]) {
+                    return None;
+                }
                 if control.duration_ms < threshold {
                     return Some(Found {
                         confidence: Confidence::Firm,
@@ -1719,12 +1848,18 @@ async fn confirmed_delay(
     for template in templates {
         let slow = format!("{v}{}", template.replace("{d}", &delay.to_string()));
         let probe = scan.probe(req, point, &slow).await?;
+        if scan.untimed(&[&probe]) {
+            return None;
+        }
         if probe.duration_ms < threshold {
             continue;
         }
         let quick = format!("{v}{}", template.replace("{d}", "0"));
         let control = scan.probe(req, point, &quick).await?;
         let again = scan.probe(req, point, &slow).await?;
+        if scan.untimed(&[&control, &again]) {
+            return None;
+        }
         if control.duration_ms < threshold && again.duration_ms >= threshold {
             return Some(Found {
                 confidence: Confidence::Firm,
@@ -1872,7 +2007,13 @@ fn emit_issue(
     on_event: &mut impl FnMut(AuditEvent),
     report: &mut AuditReport,
     mut issue: AuditIssue,
+    account: Option<&AuditAccount>,
 ) -> Option<String> {
+    if let Some(account) = account {
+        issue
+            .detail
+            .push_str(&format!(" Found signed in as {}.", account.name));
+    }
     let stored = persist(ctx, &issue);
     issue.finding_id = stored.as_ref().map(|(id, _)| id.clone());
     on_event(AuditEvent::Issue {
@@ -2339,6 +2480,7 @@ where
         .filter(|c| !(c.is_timing() && cfg.strategy == AuditStrategy::Fast))
         .collect();
     let mut scan = Scan::new(ctx, control, cfg.max_requests.clamp(1, MAX_AUDIT_REQUESTS));
+    scan.account = cfg.account.as_ref();
     if let PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } = ctx
         .policy
         .evaluate_action_risk(ActionRisk::Active, "active_audit")
@@ -2501,6 +2643,7 @@ where
                         &mut on_event,
                         &mut report,
                         AuditIssue::new(CheckId::CachePoisoning, req, point, found),
+                        cfg.account.as_ref(),
                     ));
                 }
                 None => ledger.clean(None, name, &watch),
@@ -2518,6 +2661,7 @@ where
                         &mut on_event,
                         &mut report,
                         AuditIssue::custom(tpl, req, point, found),
+                        cfg.account.as_ref(),
                     ));
                 }
                 None => ledger.clean(None, &tpl.id, &watch),
@@ -2571,11 +2715,17 @@ where
                     if matches!(check, CheckId::SqlBoolean | CheckId::SqlTime) {
                         lead = None;
                     }
-                    ledger.found(emit_issue(ctx, &mut on_event, &mut report, issue));
+                    ledger.found(emit_issue(
+                        ctx,
+                        &mut on_event,
+                        &mut report,
+                        issue,
+                        cfg.account.as_ref(),
+                    ));
                 }
             }
             if let Some(lead) = lead {
-                emit_issue(ctx, &mut on_event, &mut report, lead);
+                emit_issue(ctx, &mut on_event, &mut report, lead, cfg.account.as_ref());
             }
             for tpl in &point_checks {
                 scan.watch = Some(Watch::default());
@@ -2590,6 +2740,7 @@ where
                             &mut on_event,
                             &mut report,
                             AuditIssue::custom(tpl, req, at, found),
+                            cfg.account.as_ref(),
                         ));
                     }
                     None => ledger.clean(Some(point), &tpl.id, &watch),
@@ -2694,6 +2845,7 @@ where
                             exchanges: vec![ProofExchange::attack(expected.traffic_id)],
                         },
                     ),
+                    cfg.account.as_ref(),
                 ));
                 write(&mut late, ctx.store, &mut unwritten);
             }
