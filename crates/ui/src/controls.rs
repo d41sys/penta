@@ -265,7 +265,7 @@ pub fn select<S: 'static>(key: &str, label: &str) -> Select<S> {
 
 /// What the kit's select draws round its words: the room before them, the chevron's box and
 /// the room after it.
-const SELECT_CHROME: (f32, f32) = (14.0, 36.0);
+pub(crate) const SELECT_CHROME: (f32, f32) = (11.0, 36.0);
 
 impl<S: 'static> Select<S> {
     pub fn option(mut self, label: impl Into<String>) -> Self {
@@ -358,6 +358,8 @@ impl<S: 'static> Select<S> {
                 self.on_choose,
             )
         });
+        let words = self.selected.and_then(|i| self.options.get(i));
+        let words = words.unwrap_or(&self.label).clone();
         // An invisible column of every option sets the width: as wide as the longest.
         let mut sizer = col()
             .h(0.0)
@@ -381,6 +383,8 @@ impl<S: 'static> Select<S> {
             .child(
                 kit.build(cx)
                     .expanded(open)
+                    // The kit tells cut words in a tooltip too, but the tree does not say so.
+                    .tooltip(words)
                     .h(if self.chrome {
                         tk.chrome_h
                     } else {
@@ -953,5 +957,32 @@ mod tests {
         );
         let reset = crate::testing::node(&mut rt, "act-delete").expect("the button");
         assert_eq!(reset["tooltip"], "Back to the saved values");
+    }
+
+    #[test]
+    fn a_select_fits_its_longest_option_and_fields_start_on_one_edge() {
+        fn view(_: &Demo, cx: &Cx) -> El<Demo> {
+            col().w(400.0).align(Align::Start).children([
+                select("sel", "Format")
+                    .options(CHOICES)
+                    .selected(Some(1))
+                    .build(cx),
+                field(cx, "one", "One", "a").build(cx),
+            ])
+        }
+        let mut rt = Runtime::new(Demo::default(), view, (600.0, 400.0), 1.0, false);
+        crate::testing::english(&mut rt);
+        rt.set_fonts(crate::fonts());
+        let (light, dark) = penta_pair(Look::default());
+        rt.set_themes(light, dark);
+        rt.advance(0.1);
+        let mut rect = |key: &str| rt.rect_of(key).unwrap();
+        // No room is left over beside the longest option, nor is it cut.
+        let (sel, words) = (rect("sel"), rect("sel:body"));
+        assert_eq!(words.x - sel.x, SELECT_CHROME.0);
+        assert_eq!(sel.right() - words.right(), SELECT_CHROME.1);
+        // The words of one line and of many start as far in.
+        let one = rect("one:input").x - rect("one").x;
+        assert_eq!(one, crate::wells::WELL_PAD);
     }
 }

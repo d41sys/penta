@@ -59,7 +59,7 @@ generic #shell @0,0,1512,949
       text #shell-island-repeater-name @40,52,57.2,18 t="Repeater" tip="Repeater"
       generic @105.2,61,991.82,0
       generic #repeater-target @1105.02,47,180,28 tip="Origin a request line with a path is sent to"
-       textbox #repeater-target:input @1115.02,48,160,26 lb="Replay target URL" v="http://blocked.example" ph="https://example.com:8443" sel=[22,22] caret=22 tab sc=0,0,0,0 end
+       textbox #repeater-target:input @1112.02,48,166,26 lb="Replay target URL" v="http://blocked.example" ph="https://example.com:8443" sel=[22,22] caret=22 tab sc=0,0,0,0 end
       button #repeater-settings @1293.02,47,28,28 lb="Request settings" ck=false tab tip="Redirects, connection, Content-Length, race, probe, session cookies and macros"
        image @1300.02,54,14,14 deco
       button #repeater-new @1329.02,47,28,28 lb="New tab" tab tip="New tab"
@@ -122,7 +122,7 @@ generic #shell @0,0,1512,949
                text @532.62,135,50.76,16 t="Headers"
               radio #repeater-request-mode:2 @598.5,131,53,24 lb="Raw" ck tab
                generic #repeater-request-mode:pill:2 @598.5,131,53,24
-               text @611.76,135,26.48,16 t="Raw"
+               text @612.41,135,25.19,16 t="Raw"
               radio #repeater-request-mode:3 @652.5,131,51,24 lb="Hex" ck=false tab
                text @666.29,135,23.41,16 t="Hex"
             button #repeater-request-copy @715.5,127,32,32 lb="Copy request" tab tip="Copy request"
@@ -140,7 +140,7 @@ generic #shell @0,0,1512,949
              radiogroup #repeater-response-mode @1205,127,259,32 lb="Response view"
               radio #repeater-response-mode:0 @1209,131,65,24 lb="Pretty" ck tab
                generic #repeater-response-mode:pill:0 @1209,131,65,24
-               text @1222.09,135,38.82,16 t="Pretty"
+               text @1223.25,135,36.49,16 t="Pretty"
               radio #repeater-response-mode:1 @1275,131,79,24 lb="Headers" ck=false tab
                text @1289.12,135,50.76,16 t="Headers"
               radio #repeater-response-mode:2 @1355,131,53,24 lb="Raw" ck=false tab

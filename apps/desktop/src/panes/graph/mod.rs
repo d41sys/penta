@@ -142,8 +142,8 @@ pub struct State {
     legend_open: Option<bool>,
     /// Whether the node list stands in the side part while no node is chosen.
     list_open: bool,
-    /// Where the pointer last was over a canvas, and the canvas's box: a pinch is anchored there.
-    pointer: Option<((f32, f32), (f32, f32))>,
+    /// The box of the canvas the pointer was last over.
+    canvas_size: Option<(f32, f32)>,
     /// Which of [`ASSET_GROUPS`] the asset canvas shows.
     asset_groups: [bool; 7],
     /// Which of [`model::EXPLORATION_GROUPS`] the exploration canvas shows.
@@ -214,7 +214,7 @@ impl Default for State {
             exploration_view: Viewport::default(),
             legend_open: None,
             list_open: false,
-            pointer: None,
+            canvas_size: None,
             asset_groups: [true; 7],
             exploration_kinds: [true; 5],
             exploration_statuses: [true; 5],

@@ -87,7 +87,7 @@ generic #shell @0,0,1280,800
        radiogroup #intercept-mode @854.67,47,144,28 lb="Queue view"
         radio #intercept-mode:0 @858.67,51,56,20 lb="Held" ck tab
          generic #intercept-mode:pill:0 @858.67,51,56,20
-         text @872.03,53,29.28,16 t="Held"
+         text @872.64,53,28.04,16 t="Held"
         radio #intercept-mode:1 @915.67,51,79,20 lb="Handled" ck=false tab
          text @929.89,53,50.56,16 t="Handled"
       button #intercept-rules-open @1006.67,47,28,28 lb="Intercept rules" ck=false tab tip="Intercept rules"
