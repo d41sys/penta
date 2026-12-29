@@ -565,7 +565,12 @@ async fn nick_login(site: std::net::SocketAddr) -> std::io::Result<std::net::Soc
 
 #[tokio::test]
 async fn logins_that_cannot_be_read_need_a_named_value_each() -> TestResult {
-    for named in [false, true] {
+    // Nothing named; values the answer holds, under names in another case; values it does not.
+    for named in [
+        None,
+        Some(("Alice", "Bob", ".lee@corp.test")),
+        Some(("alice", "bob", "-only")),
+    ] {
         let mut env = Env::new().await?;
         // Everything goes through the front, which the run's scope then names.
         env.addr = nick_login(env.addr).await?;
@@ -580,10 +585,10 @@ async fn logins_that_cannot_be_read_need_a_named_value_each() -> TestResult {
         let alice = login_rule(env.addr, "alice", "alice", true)?;
         save_session_rules(&env.store, &[alice, serde_json::from_value(bob)?])?;
         settings(&env, |config| {
-            if named {
+            if let Some((alice, bob, value)) = named {
                 config["accounts"] = json!({
-                    "alice": { "values": ["alice.lee@corp.test"] },
-                    "bob": { "values": ["bob.lee@corp.test"] },
+                    alice: { "values": [format!("alice{value}")] },
+                    bob: { "values": [format!("bob{value}")] },
                 });
             }
         })?;
@@ -595,10 +600,18 @@ async fn logins_that_cannot_be_read_need_a_named_value_each() -> TestResult {
         let told = proof_citing(&env, env.get(CONTROL, "alice")).await?;
 
         let result = told.result(3)?;
-        if named {
+        if named.is_some_and(|(_, _, value)| value == ".lee@corp.test") {
             assert_eq!(status(&env)?, ["verified"], "{result}");
+            continue;
+        }
+        // The owner and e-mail of the victim's answer prove nothing here.
+        assert_ne!(status(&env)?, ["verified"], "{result}");
+        if named.is_some() {
+            assert!(
+                result.to_string().contains("Only the values named"),
+                "{result}"
+            );
         } else {
-            assert_ne!(status(&env)?, ["verified"], "{result}");
             assert!(
                 result.contains("'alice' and 'bob' sign in different users"),
                 "{result}"

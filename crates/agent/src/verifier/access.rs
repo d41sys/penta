@@ -155,10 +155,13 @@ impl SavedAccounts {
         without_login(request, &self.session_headers, &identities)
     }
 
+    /// The values named for `account`, whose name is compared without case, as roles are.
     fn named(&self, account: &str) -> Vec<String> {
         self.values
-            .get(account)
-            .map_or_else(Vec::new, |values| counted(values))
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(account))
+            .flat_map(|(_, values)| counted(values))
+            .collect()
     }
 
     /// Both accounts have values named for them, and none is the other's.
@@ -172,7 +175,7 @@ impl SavedAccounts {
         let own = self.named(account);
         self.values
             .keys()
-            .filter(|name| *name != account)
+            .filter(|name| !name.eq_ignore_ascii_case(account))
             .flat_map(|name| self.named(name))
             .filter(|value| !own.contains(value))
             .collect()
@@ -242,6 +245,9 @@ const WHOSE: &str = "Not verified: whose data came back is not shown. Name the a
     to in victim_role, and match a value of that account: one a person named for it in \
     Authorization, or its e-mail address or owner field. A value the request itself sends does \
     not count.";
+const WHOSE_NAMED: &str = "Not verified: whose data came back is not shown. Only the values \
+    named in Authorization tell these two accounts apart, so the match has to hold one named there \
+    for the account in victim_role.";
 const CHANGES: &str = "Not verified: a request that changes data is not repeated as others. If \
     the change can be read back, submit that GET.";
 
@@ -415,22 +421,28 @@ fn on_the_wire(held: &Held<'_>, request: ReplayRequest) -> Result<ReplayRequest,
     })
 }
 
-/// Why the two accounts `attacker` and `victim` cannot show one reading the other's data, when
-/// their logins do not: they sign in one user, or nothing says they are two.
-fn not_two_users(
-    held: &Held<'_>,
-    attacker: &str,
-    victim: &str,
-) -> Result<Option<String>, VerifyError> {
+/// What the victim's answer can show of the attacker having read another's data.
+enum Whose {
+    /// The victim is another user than the attacker.
+    Another,
+    /// Only the values a person named say the two are two users, so only a match of the
+    /// victim's named value proves it.
+    NamedApart,
+    /// Nothing: why.
+    Own(String),
+}
+
+/// What the logins of the accounts `attacker` and `victim` say of the two being two users.
+fn not_two_users(held: &Held<'_>, attacker: &str, victim: &str) -> Result<Whose, VerifyError> {
     let acting = held.acting.ok_or_else(|| no_acting(victim))?;
     Ok(match acting.users(attacker, victim)? {
-        LoginUsers::Different => None,
-        LoginUsers::Same => Some(format!(
+        LoginUsers::Different => Whose::Another,
+        LoginUsers::Same => Whose::Own(format!(
             "Not verified: the logins of '{attacker}' and '{victim}' sign in the same user, so \
              what '{victim}' can read is the attacker's own."
         )),
-        LoginUsers::Unknown if held.accounts.named_apart(attacker, victim) => None,
-        LoginUsers::Unknown => Some(format!(
+        LoginUsers::Unknown if held.accounts.named_apart(attacker, victim) => Whose::NamedApart,
+        LoginUsers::Unknown => Whose::Own(format!(
             "Not verified: nothing shows that the logins of '{attacker}' and '{victim}' sign in \
              different users. A person can name a value in Authorization that is each \
              account's own."
@@ -438,14 +450,20 @@ fn not_two_users(
     })
 }
 
-/// Why what the victim reads is not another's than the attacker's, `None` when it is.
+/// Whose the victim's answer is beside the attack's.
 fn attacks_own(
     held: &Held<'_>,
     victim: &Victim,
     attack: &ReplayRequest,
     attack_login: &Visitor,
-) -> Result<Option<String>, VerifyError> {
-    let own = |own: bool| Ok(own.then(|| WHOSE.to_string()));
+) -> Result<Whose, VerifyError> {
+    let own = |own: bool| {
+        Ok(if own {
+            Whose::Own(WHOSE.to_string())
+        } else {
+            Whose::Another
+        })
+    };
     if victim.attacker.as_deref() == Some(victim.role.as_str()) {
         return own(true);
     }
@@ -663,10 +681,15 @@ pub(super) async fn look(
         .victim
         .as_ref()
         .filter(|victim| !victim.headers.is_empty() || victim.account.is_some());
+    let mut named_only = false;
     let (other, whose) = match victim {
         Some(victim) => match attacks_own(&held_proof, victim, &wire, &login)? {
-            None => (Some(victim), None),
-            Some(why) => (None, Some(why)),
+            Whose::Another => (Some(victim), None),
+            Whose::NamedApart => {
+                named_only = true;
+                (Some(victim), None)
+            }
+            Whose::Own(why) => (None, Some(why)),
         },
         None => (None, None),
     };
@@ -695,6 +718,7 @@ pub(super) async fn look(
         Login {
             had: visitor.had_login || attack.account.is_some(),
             exempted,
+            named_only,
         },
         &anyone,
         other.ok_or_else(|| whose.unwrap_or_else(|| WHOSE.to_string())),
@@ -709,6 +733,8 @@ struct Login {
     had: bool,
     /// A field was sent on to the visitor as the thing asked for.
     exempted: bool,
+    /// Only a match of the victim's named value shows whose data came back.
+    named_only: bool,
 }
 
 /// `anyone` is the visitor's answer. `victim` is the named account when its login is not the
@@ -772,6 +798,9 @@ fn judge(
     };
     if let Some(value) = accounts.named(&victim.role).iter().find(|v| tells(v)) {
         return flaw(shown(value));
+    }
+    if login.named_only {
+        return Shown::Held(WHOSE_NAMED.into());
     }
     let (Some(theirs), Some(control)) = (
         theirs.filter(|seen| seen.success()),

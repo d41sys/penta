@@ -14,7 +14,8 @@ use super::engine::{self, CheckResult, Session};
 use super::registry::{Lease, digest_of, reads};
 use super::wire::{is_form, marker, strip_markers, text_has_marker as holds_marker_text};
 use super::{
-    Login, LoginContext, LoginState, SessionRegistry, SignInWhy, Slot, action_of, login_state,
+    Login, LoginContext, LoginState, SessionRegistry, SignInWhy, Slot, action_of, can_prove,
+    login_state,
 };
 use crate::audit_config::TokenExtractor;
 use crate::authz::roles::{self, ANONYMOUS, fits};
@@ -653,7 +654,12 @@ pub fn account_state(
         Some(SignInWhy::NeedsVault)
     } else {
         match login_state(store, sessions, rule) {
-            LoginState::Stopped => Some(SignInWhy::Stopped),
+            // A session still held is used; only signing in again is stopped.
+            LoginState::Stopped => Login::of(rule)
+                .ok()
+                .flatten()
+                .is_none_or(|login| sessions.signed_in_at(&login).is_none())
+                .then_some(SignInWhy::Stopped),
             LoginState::Waiting { until_ms } => Some(SignInWhy::HourlyLimit { until_ms }),
             LoginState::NeedsSecret => Some(SignInWhy::NeedsSecret),
             LoginState::Never | LoginState::SignedIn { .. } => None,
@@ -1153,7 +1159,7 @@ async fn act(
         if !login.fails(response.status_code, &response.headers, &response.body_utf8)
             && !(send.refused)(&response)
         {
-            if sent_twice {
+            if sent_twice && can_prove(response.status_code) {
                 lease.proven();
             }
             return Ok(answer(response, None, signed_in_again, sent_twice));
@@ -1162,6 +1168,9 @@ async fn act(
         let invalid = says_token_invalid(response.status_code, &response.headers);
         let page = ask_page(registry, &lease).await;
         let passed = page == CheckResult::Passed;
+        if passed && lease.entry.page_needs_session() {
+            lease.proven();
+        }
         let may_try_again = !sent_twice && send.sign_in == SignInMode::May;
         let standing = match page {
             CheckResult::Passed if invalid => {
@@ -1295,18 +1304,16 @@ pub async fn confirm_standing(
     }
     match page {
         CheckResult::Passed => {
+            if lease.entry.page_needs_session() {
+                lease.proven();
+            }
             match doubt_of_a_passing_page(registry, &lease, url, by.status, signed_in_at) {
                 None => (Standing::Alive, None),
                 doubt => (Standing::Unknown, doubt),
             }
         }
         CheckResult::Failed => {
-            if lease.entry.expire(lease.revision) {
-                let _ = lease
-                    .ctx
-                    .store
-                    .count_failed_login(&lease.login.key, registry.now());
-            }
+            lease.entry.expire(lease.revision);
             (Standing::Dead, None)
         }
         _ => (Standing::Unknown, None),
