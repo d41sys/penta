@@ -44,6 +44,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build release CLI binary
         run: cargo build --release --locked -p cli
+      - name: Start it and make a workspace
+        shell: bash
+        env:
+          BIN_NAME: ${{ matrix.bin }}
+        run: |
+          set -euo pipefail
+          "target/release/${BIN_NAME}" version
+          "target/release/${BIN_NAME}" init --scope shop.example "${RUNNER_TEMP}/ws"
+          "target/release/${BIN_NAME}" doctor --workspace "${RUNNER_TEMP}/ws"
       # Every archive carries Penta's licence and those of the fonts built into its binary.
       - name: Gather licence files
         shell: bash
