@@ -763,12 +763,16 @@ impl ProxyPipelineControls {
     ) -> Result<(), String> {
         self.check_url_scope(target_url, &req.method)?;
         // It names the job to the origins that asked for it, not to a neighbour on the server.
-        let asked = Url::parse(target_url).is_ok_and(|url| {
-            url.host_str()
-                .zip(url.port_or_known_default())
-                .is_some_and(|(host, port)| asks_for_host(&req.headers, host, port))
-        });
-        if asked {
+        let url = Url::parse(target_url).ok();
+        let origin = url
+            .as_ref()
+            .and_then(|url| url.host_str().zip(url.port_or_known_default()));
+        let asked = |headers: &HeaderList| {
+            origin.is_some_and(|(host, port)| asks_for_host(headers, host, port))
+        };
+        let user_agent = |headers: &HeaderList| headers.get("user-agent").map(str::to_string);
+        let typed = user_agent(&req.headers);
+        if asked(&req.headers) {
             apply_assessment_identity_ua(&mut req.headers, target_url, &self.identity_rules);
         }
         if let Some(ref jar) = self.session_jar {
@@ -776,7 +780,16 @@ impl ProxyPipelineControls {
         }
         if let Some(ref hook) = self.hooks {
             let was = req.body.len();
+            let sent = user_agent(&req.headers);
             hook.on_request(req)?;
+            if sent != typed && user_agent(&req.headers) == sent && !asked(&req.headers) {
+                match typed {
+                    Some(own) => req.headers.set("user-agent", own),
+                    None => {
+                        req.headers.remove("user-agent");
+                    }
+                }
+            }
             // A length that was right stays right; one typed wrong is the person's.
             if req.body.len() != was
                 && req.headers.get("content-length").map(str::trim) == Some(&was.to_string())

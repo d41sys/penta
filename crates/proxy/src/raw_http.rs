@@ -565,6 +565,21 @@ pub(crate) fn parse_verbatim(url: &str, raw: &[u8]) -> Result<ReplayRequest, Rep
     })
 }
 
+/// Every `Host` value in the head of `raw`, for a server that ends lines at a bare LF too.
+fn typed_hosts(raw: &[u8]) -> Vec<String> {
+    let end = find(raw, b"\r\n\r\n").or_else(|| find(raw, b"\n\n"));
+    raw[..end.unwrap_or(raw.len())]
+        .split(|&b| b == b'\n')
+        .filter_map(|line| {
+            let line = String::from_utf8_lossy(line);
+            let (name, value) = line.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case("host")
+                .then(|| value.trim().to_string())
+        })
+        .collect()
+}
+
 /// Extract the exact raw request-target token from a verbatim HTTP request line without fallback.
 fn extract_verbatim_request_target(raw: &[u8]) -> Option<String> {
     let head = match find(raw, b"\r\n\r\n") {
@@ -638,7 +653,12 @@ pub(crate) async fn send_verbatim(
     let upstream =
         Upstream::given_or_saved(options.upstream, store).map_err(ReplayError::Upstream)?;
     let target = RawTarget::resolve(url, policy, &upstream, options.pipeline, risk).await?;
-    target.route.check_asked_host(&req.headers)?;
+    if let Some(host) = Url::parse(&req.url).ok().as_ref().and_then(Url::host_str) {
+        target.route.check_named(host)?;
+    }
+    for host in typed_hosts(raw) {
+        target.route.check_named(&host)?;
+    }
     let _held = crate::replay::hold(
         options.pipeline,
         &target.host_port,

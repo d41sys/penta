@@ -252,10 +252,15 @@ impl Route {
     /// Whether a request on this route may carry `headers`: the server may answer for the host
     /// its `Host` names instead of the one connected to.
     pub(crate) fn check_asked_host(&self, headers: &HeaderList) -> Result<(), RouteError> {
-        headers.get_all("host").try_for_each(|named| {
-            check_asset_intercept_rules(&self.host_rules, named.trim(), None)
-                .map_err(RouteError::Refused)
-        })
+        headers
+            .get_all("host")
+            .try_for_each(|named| self.check_named(named))
+    }
+
+    /// Whether a request on this route may name `host`.
+    pub(crate) fn check_named(&self, host: &str) -> Result<(), RouteError> {
+        check_asset_intercept_rules(&self.host_rules, host.trim(), None)
+            .map_err(RouteError::Refused)
     }
 
     /// The destination's host (unbracketed) and port.

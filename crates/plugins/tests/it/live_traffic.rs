@@ -501,7 +501,7 @@ async fn a_request_that_asks_for_another_host_is_judged_by_that_name() -> TestRe
         engagement_ref: "job-7".to_string(),
         allowed_origins: vec![format!("http://{}", origin.addr)],
     };
-    let (store, policy) = engine(|store| {
+    let (store, _) = engine(|store| {
         let json = serde_json::to_string(&identity).map_err(|e| e.to_string())?;
         store
             .set_kv(proxy::ASSESSMENT_IDENTITY_KEY, &json, 1)
@@ -519,6 +519,11 @@ async fn a_request_that_asks_for_another_host_is_judged_by_that_name() -> TestRe
             },
         )
     })?;
+    // The blocked name is in scope: only the host rule stands in the way.
+    let scope = ["127.0.0.1", "blocked.example"]
+        .map(str::to_string)
+        .to_vec();
+    let policy = ScopePolicy::new(scope, vec![], true);
     let typed = |host: &str| {
         let mut req = request(origin.addr, "GET", "");
         req.headers.set("Host", host.to_string());
@@ -534,17 +539,45 @@ async fn a_request_that_asks_for_another_host_is_judged_by_that_name() -> TestRe
     };
     assert!(send(typed("blocked.example")).await.is_err());
     let url = format!("http://{}/", origin.addr);
-    let raw = b"GET / HTTP/1.1\r\nHost: blocked.example\r\n\r\n";
-    let input = ReplayInput::Verbatim { url: &url, raw };
-    let options = ReplayOptions::default();
-    let sent =
-        replay_following_redirects(input, &policy, &store, options, RedirectMode::Never, 0).await;
-    assert!(sent.is_err());
+    for raw in [
+        "GET / HTTP/1.1\r\nHost: blocked.example\r\n\r\n",
+        "GET / HTTP/1.1\nHost: blocked.example\n\n",
+        "GET / HTTP/1.1\r\nHost: 127.0.0.1\nHost : BLOCKED.example.\r\n\r\n",
+        "GET http://blocked.example/ HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+    ] {
+        let input = ReplayInput::Verbatim {
+            url: &url,
+            raw: raw.as_bytes(),
+        };
+        let options = ReplayOptions::default();
+        let sent =
+            replay_following_redirects(input, &policy, &store, options, RedirectMode::Never, 0)
+                .await;
+        assert!(sent.is_err(), "{raw:?}");
+    }
     assert_eq!(origin.seen(), Vec::<String>::new());
 
     send(typed("other.example")).await?;
+    hook(
+        &store,
+        "request",
+        "function on_request(req) req.headers[\"Host\"] = \"other.example\" return req end",
+    )?;
+    let pipeline = plugins::saved_pipeline(
+        &store,
+        &EventBus::new(),
+        None,
+        Arc::new(StatefulLeaseRegistry::new()),
+    )?;
+    let options = ReplayOptions {
+        pipeline: Some(&pipeline),
+        typed_target: true,
+        ..ReplayOptions::default()
+    };
+    replay_with_options(&request(origin.addr, "GET", ""), &policy, &store, options).await?;
     let seen = origin.seen();
-    assert!(!seen[0].contains("job-7"), "{seen:?}");
+    assert_eq!(seen.len(), 2);
+    assert!(seen.iter().all(|s| !s.contains("job-7")), "{seen:?}");
     Ok(())
 }
 
