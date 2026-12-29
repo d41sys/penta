@@ -10,8 +10,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use weft::{
-    Act, Align, Builtin, Cap, ContextEvent, Cursor, Cx, DragEvent, El, GestureEvent, GestureKind,
-    KeyEvent, Path, Point, Rect, Role, WheelEvent, col, el, path, row,
+    Act, Align, Builtin, Cap, ContextEvent, Cursor, Cx, DragEvent, El, GestureStep, KeyEvent, Path,
+    Point, Rect, Role, WheelEvent, col, el, path, row,
 };
 
 use super::model::{Group, NODE_H, NODE_W};
@@ -343,11 +343,6 @@ pub fn canvas(app: &App, cx: &Cx, c: Canvas<'_>) -> El<App> {
 
     let click_scene = Rc::clone(&scene);
     let click_select = c.select;
-    let pinch_at = |app: &App, view: (f32, f32)| {
-        app.graph
-            .pointer
-            .map_or((view.0 * 0.5, view.1 * 0.5), |(at, _)| at)
-    };
     let mut canvas = el()
         .key(c.key)
         .role(Role::Group)
@@ -372,17 +367,16 @@ pub fn canvas(app: &App, cx: &Cx, c: Canvas<'_>) -> El<App> {
             }
         })
         .on_wheel_with(move |app: &mut App, _, ev: WheelEvent| get(app).wheel(&ev, content))
-        .on_pointer_move_with(move |app: &mut App, act: &mut Act, at: Point| {
+        .on_pointer_move_with(move |app: &mut App, act: &mut Act, _| {
             if let Some(size) = act.box_size() {
-                app.graph.pointer = Some(((at.x, at.y), (size.w, size.h)));
+                app.graph.canvas_size = Some((size.w, size.h));
             }
             act.view_unchanged();
         })
-        .on_gesture_with(move |app: &mut App, _, ev: &GestureEvent| {
-            if ev.kind == GestureKind::Pinch && ev.scale.is_finite() && ev.scale > 0.0 {
-                let size = app.graph.pointer.map_or(view, |(_, size)| size);
-                let at = pinch_at(app, size);
-                get(app).zoom_at(ev.scale, at, content, size);
+        .on_gesture(move |app: &mut App, ev: &GestureStep| {
+            if let Some(factor) = ev.pinch() {
+                let (at, size) = ((ev.at.x, ev.at.y), (ev.size.w, ev.size.h));
+                get(app).zoom_at(factor, at, content, size);
             }
         })
         .on_key_with(keys(get, content, view, true));
