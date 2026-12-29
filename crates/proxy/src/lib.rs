@@ -210,8 +210,7 @@ pub use login::{
 };
 pub use oast::{
     OAST_IDENTIFIER_LEN, RunningOastCatcher, attribute_oast_callback, generate_oast_identifier,
-    reachable_callback_addr, start_loopback_oast_catcher,
-    start_loopback_oast_catcher_with_honeytokens, start_oast_catcher,
+    reachable_callback_addr, start_loopback_oast_catcher, start_oast_catcher,
 };
 pub use passive::{
     PassiveScanContext, analyze_response, analyze_response_with_context,
@@ -243,8 +242,8 @@ pub use rewrite::{
     RewriteTraceEntry, load_rewrite_variables, save_rewrite_variables, validate_rewrite_rule,
 };
 pub use routing::{
-    DEFAULT_INVISIBLE_TLS_PORT, HostPattern, ListenerRouting, UpstreamHop, UpstreamProxy,
-    UpstreamProxyKind, UpstreamRule,
+    DEFAULT_INVISIBLE_TLS_PORT, HostPattern, ListenerRouting, RouteStream, UpstreamHop,
+    UpstreamProxy, UpstreamProxyKind, UpstreamRule,
 };
 pub use sequencer::{
     BitPositionStat, CharPositionStat, CompiledTokenLocation, EntropyReport, FipsStatus,
@@ -853,7 +852,7 @@ async fn serve_invisible_tls(mut stream: TcpStream, peer: SocketAddr, state: Arc
     let port = state.upstream_snapshot().invisible_tls_port();
     match plan_tls_target(&state, &host, port).await {
         Ok(TlsPlan::Tunnel(mut upstream)) => {
-            if upstream.write_all(&hello).await.is_ok() {
+            if upstream.write_all(&hello).await.is_ok() && upstream.flush().await.is_ok() {
                 let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
             }
         }
@@ -2305,7 +2304,9 @@ where
     {
         return error_response(StatusCode::SERVICE_UNAVAILABLE, &why);
     }
-    if upstream.write_all(raw_handshake.as_bytes()).await.is_err() {
+    if upstream.write_all(raw_handshake.as_bytes()).await.is_err()
+        || upstream.flush().await.is_err()
+    {
         return pending
             .fail_with_response(error_response(
                 StatusCode::BAD_GATEWAY,
@@ -2498,7 +2499,7 @@ async fn handle_connect(
 /// What the proxy does with a TLS connection to `host:port` (CONNECT or invisible TLS).
 enum TlsPlan {
     /// Blind tunnel to this upstream connection: TLS stays end to end and nothing is recorded.
-    Tunnel(TcpStream),
+    Tunnel(RouteStream),
     /// Decrypt with this leaf config and serve the requests inside.
     Mitm(Arc<rustls::ServerConfig>),
 }
@@ -2612,7 +2613,7 @@ async fn connect_passthrough(
     host: &str,
     port: u16,
     host_port: &str,
-) -> Result<TcpStream, Refusal> {
+) -> Result<RouteStream, Refusal> {
     let pipeline = state.pipeline_snapshot();
     if policy.denies(host_port) {
         return Err(Refusal::Denied(format!(
@@ -2655,7 +2656,7 @@ async fn connect_passthrough(
 /// Relay an out-of-scope plain-HTTP request untouched: no recording, intercept, or rewrite.
 async fn passthrough_http(
     req: Request<Incoming>,
-    stream: TcpStream,
+    stream: RouteStream,
     host_port: &str,
     path_and_query: &str,
 ) -> Response<ProxyBody> {

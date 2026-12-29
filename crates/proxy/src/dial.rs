@@ -16,9 +16,9 @@ use tokio::net::TcpStream;
 
 use crate::ca::ClientIdentity;
 use crate::egress::ProxyPipelineControls;
-use crate::routing::{PinnedProxy, UpstreamProxy, UpstreamProxyKind};
+use crate::routing::{PinnedProxy, RouteStream, UpstreamProxy, UpstreamProxyKind};
 use crate::upstream::Upstream;
-use crate::upstream_tls::{UpstreamTls, connect_upstream_tls};
+use crate::upstream_tls::{UpstreamTls, config_trusting_proxy_ca, connect_upstream_tls};
 
 #[derive(Debug, Error)]
 pub enum RouteError {
@@ -313,10 +313,10 @@ impl Route {
     /// The address of the destination `stream` reaches, as History records it: empty when only
     /// the upstream proxy knows it.
     #[must_use]
-    pub fn remote_ip(&self, stream: &TcpStream) -> String {
+    pub fn remote_ip(&self, stream: &RouteStream) -> String {
         let addr = match &self.via {
             Some(_) => self.addr(),
-            None => stream.peer_addr().ok(),
+            None => stream.tcp().peer_addr().ok(),
         };
         addr.map(|a| a.ip().to_string()).unwrap_or_default()
     }
@@ -326,7 +326,7 @@ impl Route {
     ///
     /// # Errors
     /// The connection failed; a proxy failure names the proxy.
-    pub async fn connect(&self, tunnel: bool) -> std::io::Result<TcpStream> {
+    pub async fn connect(&self, tunnel: bool) -> std::io::Result<RouteStream> {
         // Again: a crawl may have opened its port since this route was made.
         check_not_crawl_port(&self.addrs)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
@@ -337,12 +337,18 @@ impl Route {
                     format!("upstream proxy {} failed: {e}", via.proxy()),
                 )
             }),
-            None => TcpStream::connect(self.addrs.as_slice()).await,
+            None => TcpStream::connect(self.addrs.as_slice())
+                .await
+                .map(RouteStream::Plain),
         }
     }
 
     /// TLS over `tcp` with the workspace's client certificate and certificate checking.
-    pub(crate) async fn tls(&self, tcp: TcpStream, alpn: &[&[u8]]) -> std::io::Result<UpstreamTls> {
+    pub(crate) async fn tls(
+        &self,
+        tcp: RouteStream,
+        alpn: &[&[u8]],
+    ) -> std::io::Result<UpstreamTls> {
         connect_upstream_tls(
             tcp,
             &self.host,
@@ -355,7 +361,7 @@ impl Route {
 
     /// An HTTP client that can only reach this route: pinned addresses, the upstream proxy and
     /// its sign-in, the client certificate, no redirects and no proxy from the environment. It
-    /// verifies the server certificate, whatever the workspace setting says.
+    /// verifies the server certificate, whatever the workspace setting says, and an HTTPS proxy's.
     ///
     /// # Errors
     /// The proxy or the client certificate cannot be used.
@@ -373,6 +379,7 @@ impl Route {
             // `socks5h` hands the proxy the name, never an address resolved here.
             let scheme = match proxy.kind() {
                 UpstreamProxyKind::Http => "http",
+                UpstreamProxyKind::Https => "https",
                 UpstreamProxyKind::Socks5 => "socks5h",
             };
             let authority = if host.contains(':') {
@@ -386,6 +393,21 @@ impl Route {
                 hop = hop.basic_auth(user, password);
             }
             client = client.resolve_to_addrs(host, via.addrs()).proxy(hop);
+            if proxy.kind() == UpstreamProxyKind::Https {
+                // reqwest has one TLS config for the proxy and the target.
+                if self.identity.is_some() {
+                    return Err(format!(
+                        "the client certificate for {} would also be shown to the upstream proxy \
+                         {proxy}",
+                        self.host
+                    ));
+                }
+                if !proxy.ca().is_empty() {
+                    let tls = config_trusting_proxy_ca(host, proxy.ca())
+                        .map_err(|e| format!("upstream proxy {proxy} cannot be used: {e}"))?;
+                    client = client.use_preconfigured_tls(tls);
+                }
+            }
         }
         if let Some(identity) = &self.identity {
             let identity = reqwest::Identity::from_pem(identity.to_combined_pem().as_bytes())

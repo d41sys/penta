@@ -286,6 +286,7 @@ impl SessionRule {
                         for (name, value) in &step.headers {
                             validate_header(name, value).map_err(fail)?;
                         }
+                        step.extractor.validate().map_err(|e| fail(e.to_string()))?;
                     }
                 }
             }

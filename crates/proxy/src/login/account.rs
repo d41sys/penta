@@ -399,11 +399,7 @@ fn named_account(rule: &SessionRule) -> Option<&str> {
 }
 
 fn header_filled(step: &LoginStep) -> Option<&str> {
-    match &step.extractor {
-        TokenExtractor::SetCookieOnly => None,
-        TokenExtractor::JsonPointer { header_name, .. }
-        | TokenExtractor::PrefixSuffix { header_name, .. } => Some(header_name),
-    }
+    step.extractor.injects().map(|(header_name, _)| header_name)
 }
 
 /// The headers that the logins among `rules` fill.

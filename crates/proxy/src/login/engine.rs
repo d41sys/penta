@@ -489,14 +489,10 @@ async fn run_steps(
         );
         let token = step
             .extractor
-            .extract(&received.body)
+            .extract(&received.headers, &received.body)
             .map_err(|_| SignInWhy::NoToken { step: number })?;
         if let Some((name, value)) = token {
-            let prefix = match &step.extractor {
-                TokenExtractor::SetCookieOnly => "",
-                TokenExtractor::JsonPointer { value_prefix, .. }
-                | TokenExtractor::PrefixSuffix { value_prefix, .. } => value_prefix,
-            };
+            let prefix = step.extractor.injects().map_or("", |(_, prefix)| prefix);
             let bare = value.strip_prefix(prefix).unwrap_or(&value);
             session.extracted.push(Zeroizing::new(bare.to_string()));
             session

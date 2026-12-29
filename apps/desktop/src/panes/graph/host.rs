@@ -72,9 +72,11 @@ impl Host {
         let store = self.store.clone();
         let bus = self.bus.clone();
         let scope = Arc::clone(&self.scope);
+        let traffic = self.traffic();
         async move {
             let policy = scope.lock().await.for_operator();
-            enrich_asset_target(&target, &policy, &store, Some(&bus)).await
+            let pipeline = traffic.controls().await?;
+            enrich_asset_target(&target, &policy, &store, Some(&bus), Some(&pipeline)).await
         }
     }
 

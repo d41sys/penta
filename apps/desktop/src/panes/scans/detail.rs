@@ -688,6 +688,8 @@ enum Line {
     IssuesHead,
     Issue(usize),
     Endpoint(usize),
+    /// The repeats of one alert that are counted only.
+    Folded(usize),
     NoIssues,
     UntestedTitle,
     UntestedHead,
@@ -703,6 +705,7 @@ impl Line {
             Line::IssuesHead => "scans-issues-head".to_string(),
             Line::Issue(at) => format!("scans-issue-{at}"),
             Line::Endpoint(at) => format!("scans-ep-finding-{at}"),
+            Line::Folded(at) => format!("scans-issue-folded-{at}"),
             Line::NoIssues => "scans-issues-none".to_string(),
             Line::UntestedTitle => "scans-untested-title".to_string(),
             Line::UntestedHead => "scans-untested-head".to_string(),
@@ -723,6 +726,7 @@ fn lines_of(detail: &ScanTaskDetail) -> Vec<Line> {
         lines.extend((0..issues).map(Line::Issue));
         lines.extend((0..endpoints).map(Line::Endpoint));
     }
+    lines.extend((0..detail.folded.len()).map(Line::Folded));
     let untested = &detail.untested;
     if untested.total() == 0 {
         return lines;
@@ -830,6 +834,23 @@ fn line_view(app: &App, cx: &Cx, detail: &ScanTaskDetail, line: Line, width: f32
                 .row(selected(sel), cells.into_iter().map(Some))
                 .on_press(move |app: &mut App| select_finding(app, sel, proof));
             row_menu(row, &finding.method, &finding.url, proof)
+        }
+        Line::Folded(at) => {
+            let Some(folded) = detail.folded.get(at) else {
+                return col();
+            };
+            grid::note(
+                cx,
+                cx.format(
+                    "scans.folded",
+                    &[
+                        ("count", &folded.count),
+                        ("title", &folded.title),
+                        ("input", &folded.parameter),
+                        ("origin", &folded.origin),
+                    ],
+                ),
+            )
         }
         Line::NoIssues => grid::note(cx, cx.text("scans.none_found")),
         Line::UntestedTitle => ui::section_header(

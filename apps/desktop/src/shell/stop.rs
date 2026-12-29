@@ -139,6 +139,7 @@ fn note(app: &App, note: &str) -> String {
     match note {
         policy::stop::NOTE_UNSEEN => app.text("toast.stop.note.unseen"),
         policy::stop::NOTE_AUTHZ_OFF => app.text("toast.stop.note.authz_off"),
+        policy::stop::NOTE_ENRICH_OFF => app.text("toast.stop.note.enrich_off"),
         policy::stop::NOTE_WINDOWS_TERMINALS => app.text("toast.stop.note.windows_terminals"),
         other => match other.strip_prefix(policy::stop::NOTE_AUTHZ_UNSAVED) {
             Some(error) => app.format("toast.stop.note.authz_unsaved", &[("error", &error)]),

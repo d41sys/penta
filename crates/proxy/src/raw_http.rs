@@ -90,7 +90,8 @@ impl RawTarget {
             .await
             .map_err(|_| ReplayError::Transport("connect timed out".into()))?
             .map_err(|e| ReplayError::Transport(format!("connect failed: {e}")))?;
-        tcp.set_nodelay(true)
+        tcp.tcp()
+            .set_nodelay(true)
             .map_err(|e| ReplayError::Transport(e.to_string()))?;
         let (io, cert_error): (Box<dyn RawIo>, _) = if self.https {
             let tls = self

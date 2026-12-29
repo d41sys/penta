@@ -38,10 +38,12 @@ pub const ALL_TOOLS: [SessionRuleTool; 4] = [
     SessionRuleTool::Sequencer,
 ];
 
-const EXTRACTOR_KEYS: [&str; 3] = [
+const EXTRACTOR_KEYS: [&str; 5] = [
     "sessions.extractor.cookies",
     "sessions.extractor.json",
     "sessions.extractor.delimiters",
+    "sessions.extractor.regex",
+    "sessions.extractor.header",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -360,23 +362,16 @@ fn extractor_index(extractor: &TokenExtractor) -> usize {
         TokenExtractor::SetCookieOnly => 0,
         TokenExtractor::JsonPointer { .. } => 1,
         TokenExtractor::PrefixSuffix { .. } => 2,
+        TokenExtractor::Regex { .. } => 3,
+        TokenExtractor::Header { .. } => 4,
     }
 }
 
 fn switch_extractor(current: &TokenExtractor, kind_idx: usize) -> TokenExtractor {
-    let (header_name, value_prefix) = match current {
-        TokenExtractor::SetCookieOnly => ("Authorization".to_string(), "Bearer ".to_string()),
-        TokenExtractor::JsonPointer {
-            header_name,
-            value_prefix,
-            ..
-        }
-        | TokenExtractor::PrefixSuffix {
-            header_name,
-            value_prefix,
-            ..
-        } => (header_name.clone(), value_prefix.clone()),
-    };
+    let (header_name, value_prefix) = current.injects().map_or_else(
+        || ("Authorization".to_string(), "Bearer ".to_string()),
+        |(name, prefix)| (name.to_string(), prefix.to_string()),
+    );
     match kind_idx {
         1 => TokenExtractor::JsonPointer {
             pointer: "/token".to_string(),
@@ -386,6 +381,16 @@ fn switch_extractor(current: &TokenExtractor, kind_idx: usize) -> TokenExtractor
         2 => TokenExtractor::PrefixSuffix {
             prefix: String::new(),
             suffix: String::new(),
+            header_name,
+            value_prefix,
+        },
+        3 => TokenExtractor::Regex {
+            pattern: String::new(),
+            header_name,
+            value_prefix,
+        },
+        4 => TokenExtractor::Header {
+            name: String::new(),
             header_name,
             value_prefix,
         },

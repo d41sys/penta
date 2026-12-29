@@ -881,6 +881,50 @@ mod window {
     }
 
     #[test]
+    fn a_new_host_is_enriched_only_while_the_switch_is_on_and_stop_all_turns_it_off() {
+        let (earlier, stop_earlier) = serve_page();
+        let (later, stop_later) = serve_page();
+        let mut w = window("lines", 3);
+        w.press("graph-tabs:3");
+        let host = w.rt.state().host.clone().unwrap();
+        // An unscoped workspace sends nothing nobody asked for.
+        *host.scope.blocking_lock() =
+            policy::ScopePolicy::new(vec!["127.0.0.1".into()], vec![], true);
+        let add = |port: u16| {
+            host.store
+                .upsert_asset(
+                    &asset(&format!("http://127.0.0.1:{port}"), AssetKind::Origin),
+                    1,
+                )
+                .unwrap();
+        };
+        let enriched = |port: u16| {
+            host.store
+                .asset(&format!("origin:127.0.0.1:{port}"))
+                .unwrap()
+                .is_some()
+        };
+        assert!(!host.auto_enriching(), "off until the person turns it on");
+        add(earlier);
+        w.press("graph-ingest-auto");
+        assert!(host.auto_enriching());
+        add(later);
+        w.until("the new host enriched", |_| enriched(later));
+        assert!(!enriched(earlier), "added while off: nothing was sent");
+
+        let report = host
+            .runtime()
+            .block_on(policy::stop::stop_all(std::time::Duration::from_secs(3)));
+        assert_eq!(report.notes, [policy::stop::NOTE_ENRICH_OFF]);
+        assert!(!host.auto_enriching());
+
+        for (port, stop) in [(earlier, stop_earlier), (later, stop_later)] {
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+        }
+    }
+
+    #[test]
     fn a_second_press_of_add_waits_for_the_first_and_makes_one_hypothesis() {
         let mut w = window("lines", 3);
         w.press("graph-tabs:2");

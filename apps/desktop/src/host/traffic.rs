@@ -28,6 +28,26 @@ pub(crate) struct Traffic {
 }
 
 impl Traffic {
+    pub(super) fn new(
+        store: WorkspaceStore,
+        bus: domain::EventBus,
+        pacer: Arc<Mutex<EgressPacer>>,
+        leases: Arc<StatefulLeaseRegistry>,
+        jar: SessionJarStore,
+        proxy: Arc<Mutex<Option<RunningProxy>>>,
+        socks5: Arc<Mutex<Option<proxy::RunningSocks5Proxy>>>,
+    ) -> Self {
+        Self {
+            store,
+            bus,
+            pacer,
+            leases,
+            jar,
+            proxy,
+            socks5,
+        }
+    }
+
     /// The controls of a send that leaves its pacing to them.
     pub(crate) async fn controls(&self) -> Result<ProxyPipelineControls, String> {
         let pacer = self.pacer.lock().await.clone();
@@ -106,15 +126,15 @@ impl Traffic {
 
 impl Host {
     pub(crate) fn traffic(&self) -> Traffic {
-        Traffic {
-            store: self.store.clone(),
-            bus: self.bus.clone(),
-            pacer: Arc::clone(&self.pacer),
-            leases: Arc::clone(&self.leases),
-            jar: self.session_jar.clone(),
-            proxy: Arc::clone(&self.proxy),
-            socks5: Arc::clone(&self.active_socks5),
-        }
+        Traffic::new(
+            self.store.clone(),
+            self.bus.clone(),
+            Arc::clone(&self.pacer),
+            Arc::clone(&self.leases),
+            self.session_jar.clone(),
+            Arc::clone(&self.proxy),
+            Arc::clone(&self.active_socks5),
+        )
     }
 
     pub(crate) fn luau_hooks(

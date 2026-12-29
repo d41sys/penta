@@ -25,6 +25,8 @@ use url::Url;
 
 use crate::audit_config::{
     AuditExecutionConfig, AuditRoute, AuditStrategy, FrequentInsertionPointTracker,
+    PayloadRelocationTarget, RelocatableRequest, RelocationPlace, apply_payload_relocation,
+    validate_custom_header_name,
 };
 use crate::authz::{SavedIdentities, request_role};
 use crate::intruder::{AttackContext, AttackControl};
@@ -207,6 +209,17 @@ pub struct ActiveAuditConfig {
     pub time_delay_secs: u64,
     #[serde(default = "default_max_requests")]
     pub max_requests: usize,
+    /// Places each query, form and JSON parameter is also tried in.
+    #[serde(default)]
+    pub relocations: Vec<RelocationPlace>,
+    /// How many times one unproven low or info alert is reported per origin; the rest are
+    /// counted in [`AuditReport::folded`]. 0 reports all.
+    #[serde(default = "default_max_repeats")]
+    pub max_repeats: usize,
+}
+
+const fn default_max_repeats() -> usize {
+    5
 }
 
 fn default_test_headers() -> Vec<String> {
@@ -232,6 +245,8 @@ impl Default for ActiveAuditConfig {
             custom_checks: Vec::new(),
             time_delay_secs: default_delay_secs(),
             max_requests: default_max_requests(),
+            relocations: Vec::new(),
+            max_repeats: default_max_repeats(),
         }
     }
 }
@@ -439,6 +454,18 @@ pub struct AuditReport {
     pub ending: ScanEnding,
     /// Requests left unscanned because they were refused; the scan itself finished.
     pub warning: Option<String>,
+    /// Alerts past [`ActiveAuditConfig::max_repeats`], counted and not reported one by one.
+    pub folded: Vec<FoldedAlert>,
+}
+
+/// Repeats of one unproven low or info alert that were counted only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FoldedAlert {
+    pub title: String,
+    pub origin: String,
+    /// The input it repeats in; a request-level check's probe path.
+    pub parameter: String,
+    pub count: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -739,6 +766,84 @@ pub fn inject(req: &AuditRequest, point: &InsertionPoint, value: &str) -> Option
     Some(out)
 }
 
+/// `req` with the parameter at `point` moved to `place`, and where it then is. `None` when
+/// `place` cannot carry it: not a parameter, a body of another kind, or a value or header name
+/// the relocation refuses.
+fn relocate(
+    req: &AuditRequest,
+    point: &InsertionPoint,
+    place: &RelocationPlace,
+) -> Option<(AuditRequest, InsertionPoint)> {
+    let rule = place.rule(point)?;
+    // A form body takes the place of a JSON object only, and of no other body.
+    if matches!(rule.target, PayloadRelocationTarget::FormField(_)) && !req.body.is_empty() {
+        let fits = if point.kind == InsertionKind::Json {
+            serde_json::from_str::<Value>(&req.body).is_ok_and(|body| body.is_object())
+        } else {
+            body_kind(req) == Some(InsertionKind::Form)
+        };
+        if !fits {
+            return None;
+        }
+    }
+    let mut out = RelocatableRequest {
+        method: req.method.clone(),
+        url: req.url.clone(),
+        headers: req.headers.clone(),
+        body: req.body.clone().into_bytes(),
+    };
+    apply_payload_relocation(&mut out, &rule, &point.base_value).ok()?;
+    let out = AuditRequest {
+        method: out.method,
+        url: out.url,
+        headers: out.headers,
+        body: String::from_utf8(out.body).ok()?,
+    };
+    let (kind, name, position) = match rule.target {
+        PayloadRelocationTarget::QueryParam(name) => {
+            let url = Url::parse(&out.url).ok()?;
+            let at = url.query_pairs().position(|(k, _)| k == name.as_str())?;
+            (InsertionKind::Query, name, at)
+        }
+        PayloadRelocationTarget::FormField(name) => {
+            let at = url::form_urlencoded::parse(out.body.as_bytes())
+                .position(|(k, _)| k == name.as_str())?;
+            (InsertionKind::Form, name, at)
+        }
+        PayloadRelocationTarget::JsonField(name) => (InsertionKind::Json, name, 0),
+        PayloadRelocationTarget::Header(name) => (InsertionKind::Header, name, 0),
+    };
+    let point = InsertionPoint {
+        kind,
+        name,
+        base_value: point.base_value.clone(),
+        position,
+    };
+    Some((out, point))
+}
+
+/// A parameter moved to another place, tested as an input of its own.
+struct Moved {
+    req: AuditRequest,
+    point: InsertionPoint,
+    /// Index of the point it was moved from.
+    source: usize,
+    /// Says in an issue which move reached it.
+    note: String,
+}
+
+const fn place_name(kind: InsertionKind) -> &'static str {
+    match kind {
+        InsertionKind::Query => "the query string",
+        InsertionKind::Form => "the form body",
+        InsertionKind::Json => "the JSON body",
+        InsertionKind::Header => "a header",
+        InsertionKind::Xml => "the XML body",
+        InsertionKind::Cookie => "a cookie",
+        InsertionKind::PathSegment => "the path",
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Detection rules (Penta-authored signatures)
 // ---------------------------------------------------------------------------
@@ -936,7 +1041,8 @@ impl Scan<'_, '_> {
 
     /// Send `req`; without a response, `missed` says why.
     pub(crate) async fn send(&mut self, req: &AuditRequest) -> Option<Probe> {
-        match self.answer(req).await {
+        // Boxed: every probe of every check is a copy of this future in its caller's frame.
+        match Box::pin(self.answer(req)).await {
             Ok(probe) => {
                 self.answered += 1;
                 self.dead |= probe.dead;
@@ -1162,6 +1268,7 @@ struct OastToken {
     traffic_id: i64,
     point: InsertionPoint,
     payload: String,
+    note: String,
 }
 
 /// The callbacks an audit waits for.
@@ -1171,6 +1278,8 @@ struct OastWatch {
     /// Index of the request being probed.
     request: usize,
     tokens: Vec<OastToken>,
+    /// How the input being probed was moved, when it was.
+    note: String,
 }
 
 impl OastWatch {
@@ -1179,6 +1288,7 @@ impl OastWatch {
             run: run_id(),
             request: 0,
             tokens: Vec::new(),
+            note: String::new(),
         }
     }
 
@@ -1197,6 +1307,7 @@ impl OastWatch {
             traffic_id,
             point: point.clone(),
             payload,
+            note: self.note.clone(),
         });
     }
 }
@@ -1866,13 +1977,108 @@ async fn cache_poisoning(
     None
 }
 
-/// Store and announce `issue`.
+/// Counts the unproven low and info alerts of a run by what makes two of them the same: the
+/// origin, the check, the input's name whatever the page, and a custom check's evidence.
+struct Noise {
+    max: usize,
+    seen: BTreeMap<Alert, usize>,
+}
+
+/// What two alerts of one kind share.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Alert {
+    origin: String,
+    class: String,
+    severity: String,
+    kind: InsertionKind,
+    parameter: String,
+    evidence: Vec<String>,
+}
+
+impl Noise {
+    /// The origin and input `issue` repeats past the limit, when it is only to be counted.
+    fn folds(&mut self, store: &WorkspaceStore, issue: &AuditIssue) -> Option<(String, String)> {
+        // A proven or a graver issue is always reported.
+        if self.max == 0
+            || issue.confidence == Confidence::Certain
+            || !["low", "info"]
+                .iter()
+                .any(|low| issue.severity.eq_ignore_ascii_case(low))
+        {
+            return None;
+        }
+        let url = Url::parse(&issue.url).ok()?;
+        let origin = url.origin().ascii_serialization();
+        // A request-level check names its input after the page.
+        let parameter = if url.path() == "/" {
+            issue.insertion_point.name.clone()
+        } else {
+            issue.insertion_point.name.replace(url.path(), "{path}")
+        };
+        // A built-in check's evidence carries a marker of its own on every page.
+        let evidence = if issue.custom_id.is_some() {
+            issue.evidence.clone()
+        } else {
+            Vec::new()
+        };
+        let seen = self
+            .seen
+            .entry(Alert {
+                origin: origin.clone(),
+                class: issue.class(),
+                severity: issue.severity.clone(),
+                kind: issue.insertion_point.kind,
+                parameter: parameter.clone(),
+                evidence,
+            })
+            .or_default();
+        *seen += 1;
+        // One the workspace already holds is told it was seen again.
+        let known = || {
+            let (_, fingerprint) = fingerprint_of(issue)?;
+            store.find_finding_by_fingerprint(&fingerprint).ok()?
+        };
+        (*seen > self.max && known().is_none()).then_some((origin, parameter))
+    }
+}
+
+/// The asset and fingerprint `issue` is stored under.
+fn fingerprint_of(issue: &AuditIssue) -> Option<(String, String)> {
+    let parsed = Url::parse(&issue.url).ok()?;
+    let asset = parsed.host_str().unwrap_or_default().to_string();
+    let fingerprint = parameter_fingerprint(
+        &issue.class(),
+        &asset,
+        parsed.path(),
+        &issue.insertion_point.name,
+    );
+    Some((asset, fingerprint))
+}
+
+/// Store and announce `issue`, or count it when it is one repeat too many.
 fn emit_issue(
     ctx: AttackContext<'_>,
     on_event: &mut impl FnMut(AuditEvent),
     report: &mut AuditReport,
+    noise: &mut Noise,
     mut issue: AuditIssue,
 ) -> Option<String> {
+    if let Some((origin, parameter)) = noise.folds(ctx.store, &issue) {
+        match report
+            .folded
+            .iter_mut()
+            .find(|f| f.title == issue.title && f.origin == origin && f.parameter == parameter)
+        {
+            Some(folded) => folded.count += 1,
+            None => report.folded.push(FoldedAlert {
+                title: issue.title,
+                origin,
+                parameter,
+                count: 1,
+            }),
+        }
+        return None;
+    }
     let stored = persist(ctx, &issue);
     issue.finding_id = stored.as_ref().map(|(id, _)| id.clone());
     on_event(AuditEvent::Issue {
@@ -2134,11 +2340,8 @@ const SCAN_SUMMARY: &str = "\nInsertion point: ";
 /// Store `issue` as a finding, or as one more sighting of the finding it repeats, and attach its
 /// exchanges. The finding's id, and whether its evidence could be stored.
 fn persist(ctx: AttackContext<'_>, issue: &AuditIssue) -> Option<(String, Result<(), StoreError>)> {
-    let parsed = Url::parse(&issue.url).ok()?;
-    let asset = parsed.host_str().unwrap_or_default().to_string();
+    let (asset, fingerprint) = fingerprint_of(issue)?;
     let class = issue.class();
-    let fingerprint =
-        parameter_fingerprint(&class, &asset, parsed.path(), &issue.insertion_point.name);
     let id = format!("scan-{}", fingerprint.chars().take(16).collect::<String>());
     let title = format!("{} in `{}`", issue.title, issue.insertion_point.name);
     let lead_title = format!("{SQL_LEAD_TITLE} in `{}`", issue.insertion_point.name);
@@ -2330,7 +2533,22 @@ where
         untested: Untested::default(),
         ending: ScanEnding::Completed,
         warning: None,
+        folded: Vec::new(),
     };
+    let mut noise = Noise {
+        max: cfg.max_repeats,
+        seen: BTreeMap::new(),
+    };
+    // A header the relocation would refuse on every request is said once.
+    let refused_places: Vec<String> = cfg
+        .relocations
+        .iter()
+        .filter_map(|place| match place {
+            RelocationPlace::Header(name) => validate_custom_header_name(name).err(),
+            RelocationPlace::Query | RelocationPlace::Form | RelocationPlace::Json => None,
+        })
+        .map(|why| format!("Parameters were not moved: {why}."))
+        .collect();
     let exec = AuditExecutionConfig::for_strategy(cfg.strategy).clamped();
     let mut frequent = FrequentInsertionPointTracker::new(exec.max_frequent_param_occurrences);
     let checks: Vec<CheckId> = CheckId::ALL
@@ -2418,6 +2636,37 @@ where
                 None => true,
             });
         }
+        let mut moved: Vec<Moved> = Vec::new();
+        for (source, point) in points.iter().enumerate() {
+            for place in &cfg.relocations {
+                if let Some((to, at)) = relocate(req, point, place)
+                    && !moved.iter().any(|m| m.req == to && m.point == at)
+                {
+                    let note = format!(
+                        " Reached by moving `{}` from {} to {} (`{}`).",
+                        point.name,
+                        place_name(point.kind),
+                        place_name(at.kind),
+                        at.name
+                    );
+                    moved.push(Moved {
+                        req: to,
+                        point: at,
+                        source,
+                        note,
+                    });
+                }
+            }
+        }
+        // Moved parameters share the strategy's limit of inputs in one request.
+        let room = exec.max_insertion_points_per_request - points.len();
+        for over in moved.drain(room.min(moved.len())..) {
+            report.untested.add(
+                &over.req,
+                std::slice::from_ref(&over.point),
+                UntestedReason::OverRequestLimit,
+            );
+        }
         let whole_request = !request_checks.is_empty()
             || (checks.contains(&CheckId::CachePoisoning)
                 && req.method.eq_ignore_ascii_case("GET"));
@@ -2434,6 +2683,11 @@ where
             }
             report.untested.add(req, &points, reason);
             ledger.not_run(&points, reason);
+            for m in &moved {
+                report
+                    .untested
+                    .add(&m.req, std::slice::from_ref(&m.point), reason);
+            }
             write(&mut ledger, ctx.store, &mut unwritten);
             continue;
         }
@@ -2443,7 +2697,7 @@ where
             index,
             total: requests.len(),
             url: req.url.clone(),
-            insertion_points: points.len(),
+            insertion_points: points.len() + moved.len(),
         });
         scan.missed = None;
         scan.refused = None;
@@ -2458,6 +2712,11 @@ where
             }
             report.untested.add(req, &points, reason);
             ledger.not_run(&points, reason);
+            for m in &moved {
+                report
+                    .untested
+                    .add(&m.req, std::slice::from_ref(&m.point), reason);
+            }
             write(&mut ledger, ctx.store, &mut unwritten);
             for point in &points {
                 if let Some(route) = &route {
@@ -2500,6 +2759,7 @@ where
                         ctx,
                         &mut on_event,
                         &mut report,
+                        &mut noise,
                         AuditIssue::new(CheckId::CachePoisoning, req, point, found),
                     ));
                 }
@@ -2517,6 +2777,7 @@ where
                         ctx,
                         &mut on_event,
                         &mut report,
+                        &mut noise,
                         AuditIssue::custom(tpl, req, point, found),
                     ));
                 }
@@ -2527,21 +2788,56 @@ where
             done = false;
             report.untested.add_request(req, reason);
         }
-        for (at, point) in points.iter().enumerate() {
+        // A check proven on a parameter is not tried again where it was moved to.
+        let mut proven: Vec<(usize, &str)> = Vec::new();
+        for at in 0..points.len() + moved.len() {
+            let relocated = at.checked_sub(points.len()).map(|i| &moved[i]);
             if let Some(reason) = scan.over() {
                 done = false;
-                report.untested.add(req, &points[at..], reason);
-                ledger.not_run(&points[at..], reason);
+                let rest = &points[at.min(points.len())..];
+                report.untested.add(req, rest, reason);
+                ledger.not_run(rest, reason);
+                for m in &moved[at.saturating_sub(points.len())..] {
+                    report
+                        .untested
+                        .add(&m.req, std::slice::from_ref(&m.point), reason);
+                }
                 break;
             }
+            let (source, req, point) = match relocated {
+                Some(m) => (m.source, &m.req, &m.point),
+                None => (at, req, &points[at]),
+            };
+            let note = relocated.map_or("", |m| m.note.as_str());
+            oast.note = note.to_string();
+            // A moved parameter makes another request, compared with its own unchanged answer.
+            let moved_base;
+            let base = if relocated.is_some() {
+                let Some(answer) = scan.baseline(req).await else {
+                    done = false;
+                    let reason = scan.missed.take().unwrap_or(UntestedReason::NoAnswer);
+                    report
+                        .untested
+                        .add(req, std::slice::from_ref(point), reason);
+                    continue;
+                };
+                moved_base = answer;
+                &moved_base
+            } else {
+                &base
+            };
             let answered = scan.answered;
             // A lead waits for the checks that may prove it.
             let mut lead = None;
             for &check in &checks {
+                if relocated.is_some() && proven.contains(&(source, check.slug())) {
+                    continue;
+                }
                 scan.watch = Some(Watch::default());
-                let found = run_check(&mut scan, check, cfg, req, point, &base, &mut oast).await;
+                let found = run_check(&mut scan, check, cfg, req, point, base, &mut oast).await;
                 let watch = scan.watch.take().unwrap_or_default();
-                if found.is_none() {
+                // Coverage is kept for the inputs the request has, not the places tried.
+                if found.is_none() && relocated.is_none() {
                     if check == CheckId::OutOfBand && !watch.attacks.is_empty() {
                         waiting.push(Waiting {
                             request: index,
@@ -2556,43 +2852,54 @@ where
                         ledger.clean(Some(point), check.slug(), &watch);
                     }
                 }
-                if let Some(found) = found {
-                    ledger.issue(
-                        Some(point),
-                        check.slug(),
-                        is_sql_lead(check, found.confidence),
-                        &found.exchanges,
-                    );
+                if let Some(mut found) = found {
+                    found.detail.push_str(note);
+                    let is_lead = is_sql_lead(check, found.confidence);
+                    ledger.issue(Some(point), check.slug(), is_lead, &found.exchanges);
                     let issue = AuditIssue::new(check, req, point.clone(), found);
-                    if issue.is_sql_lead() {
+                    if is_lead {
                         lead = Some(issue);
                         continue;
                     }
                     if matches!(check, CheckId::SqlBoolean | CheckId::SqlTime) {
                         lead = None;
                     }
-                    ledger.found(emit_issue(ctx, &mut on_event, &mut report, issue));
+                    proven.push((source, check.slug()));
+                    ledger.found(emit_issue(
+                        ctx,
+                        &mut on_event,
+                        &mut report,
+                        &mut noise,
+                        issue,
+                    ));
                 }
             }
             if let Some(lead) = lead {
-                emit_issue(ctx, &mut on_event, &mut report, lead);
+                emit_issue(ctx, &mut on_event, &mut report, &mut noise, lead);
             }
             for tpl in &point_checks {
+                if relocated.is_some() && proven.contains(&(source, tpl.id.as_str())) {
+                    continue;
+                }
                 scan.watch = Some(Watch::default());
                 let found =
-                    custom_check(&mut scan, tpl, req, Some(point), &base, &mut Vec::new()).await;
+                    custom_check(&mut scan, tpl, req, Some(point), base, &mut Vec::new()).await;
                 let watch = scan.watch.take().unwrap_or_default();
                 match found {
-                    Some((found, at)) => {
+                    Some((mut found, at)) => {
+                        found.detail.push_str(note);
+                        proven.push((source, tpl.id.as_str()));
                         ledger.issue(Some(point), &tpl.id, false, &found.exchanges);
                         ledger.found(emit_issue(
                             ctx,
                             &mut on_event,
                             &mut report,
+                            &mut noise,
                             AuditIssue::custom(tpl, req, at, found),
                         ));
                     }
-                    None => ledger.clean(Some(point), &tpl.id, &watch),
+                    None if relocated.is_none() => ledger.clean(Some(point), &tpl.id, &watch),
+                    None => {}
                 }
             }
             if let Some(reason) = scan.missed.take() {
@@ -2603,6 +2910,7 @@ where
                 // One answered in part was a try, or a target that drops some probes would lift
                 // the limit.
                 if scan.answered == answered
+                    && relocated.is_none()
                     && let Some(route) = &route
                 {
                     frequent.not_tested(route, point);
@@ -2677,11 +2985,12 @@ where
                         "The server made a {} request for {} to the callback catcher from {}.",
                         hit.method, hit.path, hit.remote_addr
                     )
-                };
+                } + &expected.note;
                 late.found(emit_issue(
                     ctx,
                     &mut on_event,
                     &mut report,
+                    &mut noise,
                     AuditIssue::new(
                         expected.check,
                         &requests[expected.request],
@@ -2728,6 +3037,13 @@ where
             Some(warning.map_or_else(|| lost.clone(), |w| format!("{w} {lost}")))
         }
     };
+    if !refused_places.is_empty() {
+        let refused = refused_places.join(" ");
+        report.warning = Some(match report.warning.take() {
+            Some(warning) => format!("{refused} {warning}"),
+            None => refused,
+        });
+    }
     on_event(AuditEvent::Progress {
         requests_sent: scan.sent,
     });
@@ -2737,6 +3053,46 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_unproven_low_alerts_are_folded() -> Result<(), Box<dyn std::error::Error>> {
+        let store = WorkspaceStore::open_in_memory()?;
+        let mut noise = Noise {
+            max: 1,
+            seen: BTreeMap::new(),
+        };
+        let issue = |confidence, path: &str| {
+            let request = req("GET", &format!("http://a.test/{path}?next=x"), &[], "");
+            AuditIssue::new(
+                CheckId::OpenRedirect,
+                &request,
+                InsertionPoint {
+                    kind: InsertionKind::Query,
+                    name: "next".into(),
+                    base_value: "x".into(),
+                    position: 0,
+                },
+                Found {
+                    confidence,
+                    payload: String::new(),
+                    evidence: Vec::new(),
+                    detail: String::new(),
+                    exchanges: Vec::new(),
+                },
+            )
+        };
+        assert!(noise.folds(&store, &issue(Confidence::Firm, "a")).is_none());
+        assert!(noise.folds(&store, &issue(Confidence::Firm, "b")).is_some());
+        assert!(
+            noise
+                .folds(&store, &issue(Confidence::Certain, "c"))
+                .is_none()
+        );
+        let mut graver = issue(Confidence::Firm, "d");
+        graver.severity = "medium".into();
+        assert!(noise.folds(&store, &graver).is_none());
+        Ok(())
+    }
 
     fn req(method: &str, url: &str, headers: &[(&str, &str)], body: &str) -> AuditRequest {
         AuditRequest {

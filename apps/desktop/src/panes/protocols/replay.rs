@@ -13,8 +13,7 @@ use std::time::{Duration, Instant};
 use super::run::FuzzApproval;
 use policy::{ActionRisk, EgressPacer, PinnedResolver, ScopePolicy};
 use proxy::Upstream;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use weft::Cx;
 
 /// How long a connect may take.
@@ -114,7 +113,11 @@ pub struct Row {
 
 /// Scope, then pacer, then connect. A host outside the scope is refused before any lookup or
 /// dial.
-async fn connect(egress: &Egress, target: &Target, risk: ActionRisk) -> Result<TcpStream, String> {
+async fn connect(
+    egress: &Egress,
+    target: &Target,
+    risk: ActionRisk,
+) -> Result<proxy::RouteStream, String> {
     let resolver = PinnedResolver::from_system().map_err(|e| e.to_string())?;
     let route = proxy::route(
         &egress.policy,
@@ -162,8 +165,8 @@ const STOP_POLL: Duration = Duration::from_millis(100);
 
 /// Writes `payload` and collects the reply: waits up to `wait` for the first bytes, then
 /// until the line is quiet, the reply cap or the hard deadline is reached, or `cancel` is set.
-async fn exchange(
-    stream: &mut TcpStream,
+async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
     payload: &[u8],
     wait: Duration,
     deadline: Duration,
@@ -171,7 +174,11 @@ async fn exchange(
 ) -> (Vec<u8>, Outcome, u64) {
     let started = Instant::now();
     let ms = |t: Instant| u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX);
-    match tokio::time::timeout(WRITE_WAIT, stream.write_all(payload)).await {
+    let write = async {
+        stream.write_all(payload).await?;
+        stream.flush().await
+    };
+    match tokio::time::timeout(WRITE_WAIT, write).await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => return (Vec::new(), Outcome::Failed(e.to_string()), ms(started)),
         Err(_) => {
@@ -349,7 +356,7 @@ mod tests {
 
     use super::*;
     use policy::PaceConfig;
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpStream};
 
     /// An echo server on a free port: each connection gets its bytes back; every connection's
     /// first bytes are recorded.

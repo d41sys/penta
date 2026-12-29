@@ -24,7 +24,7 @@ pub enum AuditDecision {
 }
 
 impl AuditDecision {
-    const fn as_canonical_str(self) -> &'static str {
+    pub(crate) const fn as_canonical_str(self) -> &'static str {
         match self {
             Self::Allowed => "allowed",
             Self::Blocked => "blocked",
@@ -46,6 +46,44 @@ pub struct ProtectionAuditEntry {
     pub detail: String,
     pub prev_hash: String,
     pub entry_hash: String,
+}
+
+impl ProtectionAuditEntry {
+    /// The entry that follows `tip` (seq, timestamp, hash of the last one; `None` starts a chain).
+    pub(crate) fn after(
+        tip: Option<(u64, u64, &str)>,
+        actor: String,
+        action: String,
+        resource: String,
+        decision: AuditDecision,
+        detail: String,
+    ) -> Self {
+        let (prev_seq, prev_ts, prev_hash) = tip.unwrap_or((0, 0, GENESIS_HASH));
+        let seq = prev_seq + 1;
+        let prev_hash = prev_hash.to_string();
+        let timestamp_ms = now_ms().max(prev_ts);
+        let entry_hash = compute_entry_hash(&EntryHashFields {
+            seq,
+            timestamp_ms,
+            actor: &actor,
+            action: &action,
+            resource: &resource,
+            decision,
+            detail: &detail,
+            prev_hash: &prev_hash,
+        });
+        Self {
+            seq,
+            timestamp_ms,
+            actor,
+            action,
+            resource,
+            decision,
+            detail,
+            prev_hash,
+            entry_hash,
+        }
+    }
 }
 
 /// Thread-safe in-memory BLAKE3 hash-chained protection audit log.
@@ -72,37 +110,17 @@ impl ProtectionAuditLog {
             .entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let seq = (guard.len() as u64) + 1;
-        let (prev_hash, prev_ts) = guard.last().map_or_else(
-            || (GENESIS_HASH.to_string(), 0_u64),
-            |e| (e.entry_hash.clone(), e.timestamp_ms),
+        let tip = guard
+            .last()
+            .map(|e| (e.seq, e.timestamp_ms, e.entry_hash.as_str()));
+        let entry = ProtectionAuditEntry::after(
+            tip,
+            actor.into(),
+            action.into(),
+            resource.into(),
+            decision,
+            detail.into(),
         );
-        let timestamp_ms = now_ms().max(prev_ts);
-        let actor = actor.into();
-        let action = action.into();
-        let resource = resource.into();
-        let detail = detail.into();
-        let entry_hash = compute_entry_hash(&EntryHashFields {
-            seq,
-            timestamp_ms,
-            actor: &actor,
-            action: &action,
-            resource: &resource,
-            decision,
-            detail: &detail,
-            prev_hash: &prev_hash,
-        });
-        let entry = ProtectionAuditEntry {
-            seq,
-            timestamp_ms,
-            actor,
-            action,
-            resource,
-            decision,
-            detail,
-            prev_hash,
-            entry_hash,
-        };
         guard.push(entry.clone());
         entry
     }

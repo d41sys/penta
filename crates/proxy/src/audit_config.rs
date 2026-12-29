@@ -17,6 +17,7 @@ use url::Url;
 
 use crate::active::{InsertionKind, InsertionPoint};
 use crate::scan_report::UntestedReason;
+use crate::session_rules::build_regex;
 use domain::fold_path_template;
 
 /// Maximum inputs [`FrequentInsertionPointTracker`] counts; an input past it is always tested.
@@ -350,6 +351,64 @@ impl PayloadRelocationRule {
             target,
             remove_source: true,
         }
+    }
+}
+
+/// A place a scan also tries each parameter in, besides the one the request carries it in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "name", rename_all = "snake_case")]
+pub enum RelocationPlace {
+    Query,
+    Form,
+    Json,
+    /// A custom header of this name.
+    Header(String),
+}
+
+impl RelocationPlace {
+    /// The rule that moves the parameter at `point` here, under the same name. `None` when
+    /// `point` is no query, form or JSON parameter, or is here already.
+    #[must_use]
+    pub fn rule(&self, point: &InsertionPoint) -> Option<PayloadRelocationRule> {
+        let (source, name) = match point.kind {
+            InsertionKind::Query => (
+                PayloadRelocationTarget::QueryParam(point.name.clone()),
+                point.name.clone(),
+            ),
+            InsertionKind::Form => (
+                PayloadRelocationTarget::FormField(point.name.clone()),
+                point.name.clone(),
+            ),
+            // A JSON point is named by its pointer; an array item goes by the array's name.
+            InsertionKind::Json => (
+                PayloadRelocationTarget::JsonField(point.name.clone()),
+                point
+                    .name
+                    .rsplit('/')
+                    .find(|segment| segment.parse::<usize>().is_err())
+                    .unwrap_or_default()
+                    .replace("~1", "/")
+                    .replace("~0", "~"),
+            ),
+            InsertionKind::Xml
+            | InsertionKind::Cookie
+            | InsertionKind::Header
+            | InsertionKind::PathSegment => return None,
+        };
+        let target = match self {
+            Self::Query if point.kind != InsertionKind::Query => {
+                PayloadRelocationTarget::QueryParam(name)
+            }
+            Self::Form if point.kind != InsertionKind::Form => {
+                PayloadRelocationTarget::FormField(name)
+            }
+            Self::Json if point.kind != InsertionKind::Json => PayloadRelocationTarget::JsonField(
+                format!("/{}", name.replace('~', "~0").replace('/', "~1")),
+            ),
+            Self::Header(header) => PayloadRelocationTarget::Header(header.clone()),
+            Self::Query | Self::Form | Self::Json => return None,
+        };
+        Some(PayloadRelocationRule::relocate(source, target))
     }
 }
 
@@ -810,81 +869,169 @@ pub enum TokenExtractor {
         header_name: String,
         value_prefix: String,
     },
+    /// Extract what `pattern` finds in the body (its first capture group, or the whole match when
+    /// it has none). The `regex` crate runs in linear time and the compiled size is capped.
+    Regex {
+        pattern: String,
+        header_name: String,
+        value_prefix: String,
+    },
+    /// Extract the value of the response header `name`.
+    Header {
+        name: String,
+        header_name: String,
+        value_prefix: String,
+    },
 }
 
 impl TokenExtractor {
-    /// Extract an optional `(header_name, full_header_value)` pair from a bounded response body,
-    /// validating RFC 9110 header name rules and rejecting CR/LF/NUL or hop-by-hop headers.
-    pub fn extract(&self, body: &[u8]) -> Result<Option<(String, String)>, AuditConfigError> {
+    /// The request header the token goes in and what is written before it; `None` when the
+    /// session is the answer's cookies alone.
+    #[must_use]
+    pub fn injects(&self) -> Option<(&str, &str)> {
         match self {
-            Self::SetCookieOnly => Ok(None),
+            Self::SetCookieOnly => None,
             Self::JsonPointer {
-                pointer,
                 header_name,
                 value_prefix,
-            } => {
-                validate_custom_header_name(header_name)?;
-                validate_header_value(header_name, value_prefix)?;
-                if !pointer.is_empty() && !pointer.starts_with('/') {
-                    return Err(AuditConfigError::TokenExtractionFailed(format!(
-                        "RFC 6901 JSON pointer must start with '/': '{pointer}'"
-                    )));
-                }
-                let parsed: Value = serde_json::from_slice(body).map_err(|e| {
-                    AuditConfigError::TokenExtractionFailed(format!(
-                        "response body is not valid JSON: {e}"
-                    ))
-                })?;
+                ..
+            }
+            | Self::PrefixSuffix {
+                header_name,
+                value_prefix,
+                ..
+            }
+            | Self::Regex {
+                header_name,
+                value_prefix,
+                ..
+            }
+            | Self::Header {
+                header_name,
+                value_prefix,
+                ..
+            } => Some((header_name, value_prefix)),
+        }
+    }
+
+    /// [`Self::injects`], to change.
+    pub fn injects_mut(&mut self) -> Option<(&mut String, &mut String)> {
+        match self {
+            Self::SetCookieOnly => None,
+            Self::JsonPointer {
+                header_name,
+                value_prefix,
+                ..
+            }
+            | Self::PrefixSuffix {
+                header_name,
+                value_prefix,
+                ..
+            }
+            | Self::Regex {
+                header_name,
+                value_prefix,
+                ..
+            }
+            | Self::Header {
+                header_name,
+                value_prefix,
+                ..
+            } => Some((header_name, value_prefix)),
+        }
+    }
+
+    /// Check that the extractor can run: the headers are well-formed and what it looks for is
+    /// written so it can be found.
+    pub fn validate(&self) -> Result<(), AuditConfigError> {
+        let Some((header_name, value_prefix)) = self.injects() else {
+            return Ok(());
+        };
+        validate_custom_header_name(header_name)?;
+        validate_header_value(header_name, value_prefix)?;
+        let wrong = |why: String| Err(AuditConfigError::TokenExtractionFailed(why));
+        match self {
+            Self::SetCookieOnly => Ok(()),
+            Self::JsonPointer { pointer, .. }
+                if !pointer.is_empty() && !pointer.starts_with('/') =>
+            {
+                wrong(format!(
+                    "RFC 6901 JSON pointer must start with '/': '{pointer}'"
+                ))
+            }
+            Self::PrefixSuffix { prefix, suffix, .. } if prefix.is_empty() || suffix.is_empty() => {
+                wrong("prefix and suffix must both be non-empty".to_string())
+            }
+            Self::Regex { pattern, .. } if pattern.is_empty() => {
+                wrong("the regex must not be empty".to_string())
+            }
+            Self::Regex { pattern, .. } => build_regex(pattern).map(|_| ()).or_else(wrong),
+            Self::Header { name, .. } if HeaderName::from_bytes(name.as_bytes()).is_err() => {
+                wrong(format!("'{name}' is not a response header name"))
+            }
+            Self::JsonPointer { .. } | Self::PrefixSuffix { .. } | Self::Header { .. } => Ok(()),
+        }
+    }
+
+    /// Extract an optional `(header_name, full_header_value)` pair from a response's headers and
+    /// bounded body, rejecting CR/LF/NUL and over-long tokens.
+    pub fn extract(
+        &self,
+        headers: &HeaderList,
+        body: &[u8],
+    ) -> Result<Option<(String, String)>, AuditConfigError> {
+        self.validate()?;
+        let Some((header_name, value_prefix)) = self.injects() else {
+            return Ok(None);
+        };
+        let missing = |why: String| AuditConfigError::TokenExtractionFailed(why);
+        let parsed: Value;
+        let text;
+        let token = match self {
+            Self::SetCookieOnly => return Ok(None),
+            Self::JsonPointer { pointer, .. } => {
+                parsed = serde_json::from_slice(body)
+                    .map_err(|e| missing(format!("response body is not valid JSON: {e}")))?;
                 let target = parsed.pointer(pointer).ok_or_else(|| {
-                    AuditConfigError::TokenExtractionFailed(format!(
-                        "JSON pointer '{pointer}' did not match any value"
-                    ))
+                    missing(format!("JSON pointer '{pointer}' did not match any value"))
                 })?;
-                let token = target.as_str().ok_or_else(|| {
-                    AuditConfigError::TokenExtractionFailed(format!(
+                target.as_str().ok_or_else(|| {
+                    missing(format!(
                         "JSON pointer '{pointer}' did not resolve to a string token"
                     ))
-                })?;
-                validate_extracted_token(token)?;
-                let full_value = format!("{value_prefix}{token}");
-                validate_header_value(header_name, &full_value)?;
-                Ok(Some((header_name.clone(), full_value)))
+                })?
             }
-            Self::PrefixSuffix {
-                prefix,
-                suffix,
-                header_name,
-                value_prefix,
-            } => {
-                validate_custom_header_name(header_name)?;
-                validate_header_value(header_name, value_prefix)?;
-                if prefix.is_empty() || suffix.is_empty() {
-                    return Err(AuditConfigError::TokenExtractionFailed(
-                        "prefix and suffix must both be non-empty".to_string(),
-                    ));
-                }
-                let text = String::from_utf8_lossy(body);
-                let after_prefix = text
-                    .find(prefix.as_str())
-                    .map(|idx| idx + prefix.len())
+            Self::PrefixSuffix { prefix, suffix, .. } => {
+                text = String::from_utf8_lossy(body);
+                let (_, rest) = text.split_once(prefix.as_str()).ok_or_else(|| {
+                    missing("prefix delimiter not found in response body".to_string())
+                })?;
+                let (token, _) = rest.split_once(suffix.as_str()).ok_or_else(|| {
+                    missing("suffix delimiter not found after prefix in response body".to_string())
+                })?;
+                token.trim()
+            }
+            Self::Regex { pattern, .. } => {
+                text = String::from_utf8_lossy(body);
+                let regex = build_regex(pattern).map_err(missing)?;
+                let group = usize::from(regex.captures_len() > 1);
+                regex
+                    .captures(&text)
+                    .and_then(|found| found.get(group))
                     .ok_or_else(|| {
-                        AuditConfigError::TokenExtractionFailed(
-                            "prefix delimiter not found in response body".to_string(),
-                        )
-                    })?;
-                let remainder = &text[after_prefix..];
-                let end_offset = remainder.find(suffix.as_str()).ok_or_else(|| {
-                    AuditConfigError::TokenExtractionFailed(
-                        "suffix delimiter not found after prefix in response body".to_string(),
-                    )
-                })?;
-                let token = remainder[..end_offset].trim();
-                validate_extracted_token(token)?;
-                let full_value = format!("{value_prefix}{token}");
-                validate_header_value(header_name, &full_value)?;
-                Ok(Some((header_name.clone(), full_value)))
+                        missing("the regex did not match the response body".to_string())
+                    })?
+                    .as_str()
             }
-        }
+            Self::Header { name, .. } => headers
+                .get(name)
+                .ok_or_else(|| missing(format!("the response has no '{name}' header")))?
+                .trim(),
+        };
+        validate_extracted_token(token)?;
+        let full_value = format!("{value_prefix}{token}");
+        validate_header_value(header_name, &full_value)?;
+        Ok(Some((header_name.to_string(), full_value)))
     }
 }
 

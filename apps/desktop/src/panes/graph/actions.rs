@@ -223,6 +223,17 @@ pub fn toggle_hypothesis(app: &mut App, hyp_id: String) {
     });
 }
 
+/// The switch that enriches new hosts.
+pub fn set_auto_enrich(app: &mut App, on: bool) {
+    let Some(host) = app.host.clone() else {
+        return;
+    };
+    if let Err(error) = host.set_auto_enrich(on) {
+        let message = app.format("graph.enrich.auto_unsaved", &[("error", &error)]);
+        app.toast(Tone::Danger, message);
+    }
+}
+
 pub fn run_ingest(app: &mut App) {
     let Some(host) = app.host.clone() else {
         return;

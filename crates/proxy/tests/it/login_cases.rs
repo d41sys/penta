@@ -2478,3 +2478,113 @@ async fn an_intruder_that_cannot_sign_in_stops_keeps_its_rows_and_names_the_acco
     assert!(told.contains("alice"), "{told}");
     Ok(())
 }
+
+// ---------------------------------------------------------------------------------------------
+// Ways to take the token
+// ---------------------------------------------------------------------------------------------
+
+/// Alice's two steps with `extractor` on the password step, signing in on a 401 and nothing else.
+fn taking(app: &App, extractor: Value) -> Value {
+    let mut rule = without_page(app);
+    let login = macro_of(&mut rule);
+    login["account"] = Value::Null;
+    login["check"] = json!({ "invalid_statuses": [401] });
+    login["steps"][1]["extractor"] = extractor;
+    rule
+}
+
+fn bearer(mut extractor: Value) -> Value {
+    extractor["header_name"] = json!("Authorization");
+    extractor["value_prefix"] = json!("Bearer ");
+    extractor
+}
+
+#[tokio::test]
+async fn every_way_of_taking_the_token_signs_in_once_after_a_401() -> TestResult {
+    for (extractor, login, needs_bearer) in [
+        (
+            bearer(json!({ "kind": "json_pointer", "pointer": "/token" })),
+            Login::Normal,
+            true,
+        ),
+        (
+            bearer(json!({ "kind": "regex", "pattern": "\"token\":\"([^\"]+)\"" })),
+            Login::Normal,
+            true,
+        ),
+        (
+            bearer(json!({ "kind": "header", "name": "X-Auth-Token" })),
+            Login::TokenInHeader,
+            true,
+        ),
+        (json!({ "kind": "set_cookie_only" }), Login::Normal, false),
+    ] {
+        let app = App::start().await?;
+        let rule = taking(&app, extractor.clone());
+        let rig = Rig::bare(app)?;
+        rig.save(&[rule])?;
+        rig.app.login(login);
+        if needs_bearer {
+            rig.app.needs_bearer();
+        }
+
+        let answered = rig.get("/api/echo").await?;
+        assert_eq!(answered.status_code, 200, "{extractor}");
+        assert_eq!(rig.app.logins(), 1, "{extractor}");
+        assert_eq!(rig.app.count("GET", "/api/echo"), 2, "{extractor}");
+        let sent = last(&rig.app, "/api/echo")?;
+        assert_eq!(
+            sent.cookie("sid"),
+            Some(App::sid(1).as_str()),
+            "{extractor}"
+        );
+        if needs_bearer {
+            assert_eq!(sent.authorization, format!("Bearer {}", App::token(1)));
+        }
+        // The token is in no recorded answer, the header one included.
+        for row in rig.store.list_traffic(100)? {
+            assert!(
+                !row.response_headers_json.contains(&App::token(1)),
+                "{row:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_pattern_that_finds_nothing_says_which_step_and_does_not_loop() -> TestResult {
+    for extractor in [
+        bearer(json!({ "kind": "json_pointer", "pointer": "/nope" })),
+        bearer(json!({ "kind": "regex", "pattern": "nope=([a-z]+)" })),
+        bearer(json!({ "kind": "header", "name": "X-Nope" })),
+    ] {
+        let app = App::start().await?;
+        let rule = taking(&app, extractor.clone());
+        let rig = Rig::bare(app)?;
+        rig.save(&[rule])?;
+        rig.app.needs_bearer();
+
+        let why = why(rig.get("/api/items").await)?;
+        assert!(matches!(why, SignInWhy::NoToken { step: 2 }), "{why:?}");
+        assert_eq!(rig.app.logins(), 1, "{extractor}");
+        assert_eq!(rig.app.count("GET", "/api/items"), 1, "{extractor}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_extractor_that_cannot_run_is_refused_when_saved() -> TestResult {
+    let rig = Rig::new().await?;
+    for extractor in [
+        bearer(json!({ "kind": "json_pointer", "pointer": "token" })),
+        bearer(json!({ "kind": "regex", "pattern": "(" })),
+        bearer(json!({ "kind": "regex", "pattern": "" })),
+        bearer(json!({ "kind": "regex", "pattern": "a{1000}{1000}" })),
+        bearer(json!({ "kind": "header", "name": "" })),
+    ] {
+        let rule = taking(&rig.app, extractor.clone());
+        assert!(rig.save(&[rule]).is_err(), "{extractor}");
+    }
+    Ok(())
+}

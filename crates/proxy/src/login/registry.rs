@@ -294,16 +294,10 @@ impl Lease<'_> {
                 }
                 Slot::Header(name) => {
                     session.is_some_and(|s| s.has_header(name))
-                        || self.login.steps.iter().any(|step| match &step.extractor {
-                            crate::audit_config::TokenExtractor::SetCookieOnly => false,
-                            crate::audit_config::TokenExtractor::JsonPointer {
-                                header_name,
-                                ..
-                            }
-                            | crate::audit_config::TokenExtractor::PrefixSuffix {
-                                header_name,
-                                ..
-                            } => header_name.eq_ignore_ascii_case(name),
+                        || self.login.steps.iter().any(|step| {
+                            step.extractor
+                                .injects()
+                                .is_some_and(|(filled, _)| filled.eq_ignore_ascii_case(name))
                         })
                 }
                 Slot::Query(_) | Slot::Body(_) => false,

@@ -24,7 +24,8 @@ use domain::static_re::{
     TriageAnomaly, YaraCartItem, generate_yara_x_rule, triage_binary,
 };
 use domain::{
-    HoneytokenRow, LivingRemediation, StoredBinaryTriageRecord, lookup_living_remediation,
+    EventKind, HoneytokenRow, LivingRemediation, StoredBinaryTriageRecord, WorkspaceEvent,
+    lookup_living_remediation,
 };
 use protect::{HoneytokenKind, HoneytokenRegistry, ScanSurface, SecretScanHit, SecretScanner};
 use serde::{Deserialize, Serialize};
@@ -221,6 +222,8 @@ pub struct State {
     incidents_discard_confirm: bool,
     /// The incident the operator pressed Delete on and has not yet confirmed.
     incident_delete: Option<String>,
+    /// The honeytoken the operator pressed Delete on and has not yet confirmed.
+    ht_delete: Option<String>,
     /// Number of the last edit sent to the store, and of the last one written.
     incidents_seq: u64,
     incidents_written: Arc<Mutex<u64>>,
@@ -284,6 +287,7 @@ impl Default for State {
             incidents_error: None,
             incidents_discard_confirm: false,
             incident_delete: None,
+            ht_delete: None,
             incidents_seq: 0,
             incidents_written: Arc::new(Mutex::new(0)),
             incident_filter_sev: None,
@@ -368,6 +372,13 @@ pub fn opened(app: &mut App, _act: &mut Act) {
     load_honeytokens(app);
     load_blue_incidents(app);
     load_saved_re_reports(app);
+}
+
+/// A canary caught while the app runs: show its new hit count.
+pub fn on_event(app: &mut App, _act: &mut Act, ev: &WorkspaceEvent) {
+    if app.protect.loaded && ev.kind == EventKind::HoneytokenTriggered {
+        load_honeytokens(app);
+    }
 }
 
 /// The vault's clock, for the shell to keep in its view while a vault is unlocked.
@@ -646,6 +657,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         .child(body)
         .children(vault::dialogs(app, cx))
         .children(honeytoken_dialog(app, cx))
+        .children(honeytoken_delete_dialog(app, cx))
 }
 
 #[cfg(test)]
