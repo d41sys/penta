@@ -98,7 +98,8 @@ pub fn select_w(t: &Theme, options: &[&str], max: f32) -> f32 {
         .iter()
         .map(|o| super::text_w(size, o))
         .fold(0.0, f32::max);
-    (words + 50.0).min(max)
+    let (start, end) = super::controls::SELECT_CHROME;
+    (words + start + end).min(max)
 }
 
 /// The ink of a tone in running words and table cells.

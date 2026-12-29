@@ -81,8 +81,8 @@ generic #shell @0,0,900,600
        generic #history-search @520.6,47,142,28
         generic #history-search:leading @524.6,49,24,24
          image @529.6,54,14,14 deco
-        generic #history-search:body @550.6,48,102,26
-         textbox #history-search:input @550.6,48,102,26 lb="Search traffic" v="" ph="Search traffic" tab sc=0,0,0,0 end
+        generic #history-search:body @550.6,48,105,26
+         textbox #history-search:input @550.6,48,105,26 lb="Search traffic" v="" ph="Search traffic" tab sc=0,0,0,0 end
       text #history-search-row-count @670.6,53,77.4,16 lb="6 exchanges" t="6 exchanges"
       button #history-chip-filter @756,47,28,28 lb="Filter" ck=false tab tip="Filter"
        image @763,54,14,14 deco
@@ -264,7 +264,7 @@ generic #shell @0,0,900,600
         navigation #settings-nav @57,96.75,280,446.5 lb="Settings sections"
          generic @57,96.75,280,56
           generic #settings-search @65,108.75,264,32
-           textbox #settings-search:input @75,109.75,244,30 lb="Search settings" v="" ph="Search settings" tab sc=0,0,0,0 end
+           textbox #settings-search:input @72,109.75,250,30 lb="Search settings" v="" ph="Search settings" tab sc=0,0,0,0 end
          generic #settings-nav-list-scroll @57,152.75,280,390.5 sc=0,0,0,57.5
           generic #settings-nav-list-scroll-fades @57,152.75,0,0
            generic #settings-nav-list-scroll-fade-bottom @57,521.75,0,0
@@ -399,14 +399,14 @@ generic #shell @0,0,900,600
                  text @370,348.75,418.35,16 t="Comma-separated hosts, ports, or wildcards authorized for active testing."
                 generic @370,376.75,443,32
                  generic #settings-scope-allow @370,376.75,443,32
-                  textbox #settings-scope-allow:input @380,377.75,423,30 lb="Allowed hosts" v="api.example, new.example" ph="127.0.0.1:3000, *.target.local" sel=[24,24] caret=24 tab sc=0,0,0,0 end
+                  textbox #settings-scope-allow:input @377,377.75,429,30 lb="Allowed hosts" v="api.example, new.example" ph="127.0.0.1:3000, *.target.local" sel=[24,24] caret=24 tab sc=0,0,0,0 end
                generic #settings-row-deny @370,420.75,443,104
                 generic @370,432.75,443,36
                  text @370,432.75,82.52,18 t="Denied hosts"
                  text @370,452.75,379.18,16 t="Never contacted, even from your browser. Overrides allowlist rules."
                 generic @370,480.75,443,32
                  generic #settings-scope-deny @370,480.75,443,32
-                  textbox #settings-scope-deny:input @380,481.75,423,30 lb="Denied hosts" v="ads.example, tracker.example, cdn.example" ph="prod.example.com, billing.target.local" sel=[41,41] caret=41 tab sc=0,0,0,0 end
+                  textbox #settings-scope-deny:input @377,481.75,429,30 lb="Denied hosts" v="ads.example, tracker.example, cdn.example" ph="prod.example.com, billing.target.local" sel=[41,41] caret=41 tab sc=0,0,0,0 end
             generic #settings-scope-1 @354,564.75,475,232
              generic #settings-scope-1-group @354,564.75,475,232
               generic @370,580.75,443,20
@@ -469,5 +469,6 @@ generic #shell @0,0,900,600
             button #settings-scope-revert @662.4,499.25,65.17,32 lb="Revert" dis
              text @675.4,507.25,39.17,16 t="Revert" dis
             button #settings-scope-save @735.56,499.25,93.44,32 lb="Save scope" tab
-             text @747.56,507.25,69.44,16 t="Save scope"
+             generic #settings-scope-save:words @747.56,507.25,69.44,16
+              text @747.56,507.25,69.44,16 t="Save scope"
       generic #settings-split:grab @333,96.75,9,446.5

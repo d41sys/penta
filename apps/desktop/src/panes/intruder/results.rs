@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use proxy::{AttackControl, IntruderRow, OddReason};
 use weft::kit::{ContextMenu, Tone};
-use weft::{Act, Builtin, ContextEvent, Cx, El, col, el, list};
+use weft::{Act, Align, Builtin, ContextEvent, Cx, El, col, el, list};
 
 use super::host::ControlAction;
 use super::{AttackStatus, OPTIONAL_COLUMNS, Panel, ResultSortKey, Tab, cut_requests, row_flagged};
@@ -604,12 +604,12 @@ const SORTS: [(ResultSortKey, &str, Option<&str>); 6] = [
     ),
 ];
 
-const SCROLL_KEY: &str = "intruder-results-scroll";
+const ROWS_KEY: &str = "intruder-results-rows";
 
 /// Go to the first row of a new order: the list would stay at the row it was at, wherever that
 /// has gone.
 fn show_first(act: &mut Act) {
-    act.scroll_to(SCROLL_KEY, 0.0, 0.0);
+    act.scroll_to_row(ROWS_KEY, 0, Align::Start);
 }
 
 fn sort_by(app: &mut App, act: &mut Act, key: ResultSortKey) {
@@ -886,10 +886,10 @@ pub fn view(app: &App, cx: &Cx, (width, height): (f32, f32)) -> El<App> {
                     .w_full()
                     .grow(1.0)
                     .h(0.0)
-                    .fade_scroll_y(cx, SCROLL_KEY, ui::Surface::Island)
+                    .fade_scroll_y(cx, "intruder-results-scroll", ui::Surface::Island)
                     .child(
                         list(
-                            "intruder-results-rows",
+                            ROWS_KEY,
                             shown.len(),
                             move |i| {
                                 format!(
@@ -943,4 +943,47 @@ pub fn view(app: &App, cx: &Cx, (width, height): (f32, f32)) -> El<App> {
         None => table.w_full().h_full(),
     };
     col().key("intruder-results").w_full().h_full().child(body)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use weft::Runtime;
+
+    use super::*;
+    use crate::backend::workspace_catalog::create_workspace_dir;
+
+    const SIZE: (f32, f32) = (900.0, 600.0);
+
+    #[test]
+    fn a_new_order_shows_its_first_row() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut app = App::new(
+            &create_workspace_dir(&temp.path().join("w"), "W").unwrap(),
+            true,
+        );
+        let rows = (1..=500).map(crate::panes::intruder::tests::row_at);
+        app.intruder.rows.replace(rows.collect());
+        let mut rt = Runtime::new(app, |a, cx| view(a, cx, SIZE), SIZE, 1.0, false);
+        let settle = |rt: &mut Runtime<App>| {
+            for _ in 0..20 {
+                rt.advance(0.05);
+                rt.finish_rows();
+                rt.frame();
+            }
+        };
+        let top = |rt: &mut Runtime<App>| rt.scroll_offset("intruder-results-scroll").unwrap().1;
+        settle(&mut rt);
+        rt.scroll_by("intruder-results-scroll", 0.0, 5000.0);
+        settle(&mut rt);
+        assert!(top(&mut rt) > 1000.0);
+        // Time first goes up from row 1, then down from row 500.
+        for first in ["intruder-row-1", "intruder-row-500"] {
+            rt.scroll_by("intruder-results-scroll", 0.0, 3000.0);
+            rt.update(|app, act| sort_by(app, act, ResultSortKey::Duration));
+            settle(&mut rt);
+            assert_eq!(top(&mut rt), 0.0, "{first}");
+            assert!(rt.rect_of(first).is_some(), "{first} is built");
+        }
+    }
 }

@@ -414,10 +414,8 @@ pub fn choose_node(app: &mut App, id: String) {
     let content = scene.content();
     let view = app
         .graph
-        .pointer
-        .map_or((content.0.min(900.0), content.1.min(600.0)), |(_, size)| {
-            size
-        });
+        .canvas_size
+        .unwrap_or((content.0.min(900.0), content.1.min(600.0)));
     match app.graph.tab {
         GraphTab::AssetGraph => {
             app.graph.selected_asset_id = Some(id);

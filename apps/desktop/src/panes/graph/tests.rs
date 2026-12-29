@@ -298,7 +298,7 @@ mod window {
     use std::rc::Rc;
 
     use domain::{GraphSnapshot, WorkspaceLayout};
-    use weft::{KeyEvent, Mods, Point, Runtime, WheelDelta};
+    use weft::{GestureEvent, GesturePhase, KeyEvent, Mods, Point, Runtime, WheelDelta};
 
     use super::super::canvas::DETAIL_MIN;
     use super::super::model::{ASSET_GROUPS, asset_group};
@@ -509,6 +509,31 @@ mod window {
         );
         w.wheel(rel, 60.0, true);
         assert!(w.frame().scale < after.scale, "the wheel zoomed out");
+    }
+
+    #[test]
+    fn a_pinch_keeps_the_point_between_the_fingers_still() {
+        let mut w = window("lines", 12);
+        let c = w.canvas();
+        let rel = (c.w * 0.3, c.h * 0.6);
+        let at = Point::new(c.x + rel.0, c.y + rel.1);
+        let before = w.frame();
+        let under = before.to_content(rel, (c.w, c.h));
+        for (phase, factor) in [
+            (GesturePhase::Begin, 1.0),
+            (GesturePhase::Update, 1.5),
+            (GesturePhase::End, 1.0),
+        ] {
+            w.rt.gesture(&GestureEvent::pinch(phase, at, factor));
+            w.rt.frame();
+        }
+        let after = w.frame();
+        assert!(after.scale > before.scale * 1.2, "zoomed in: {after:?}");
+        let now = after.to_content(rel, (c.w, c.h));
+        assert!(
+            (now.0 - under.0).abs() < 0.5 && (now.1 - under.1).abs() < 0.5,
+            "the point between the fingers moved from {under:?} to {now:?}"
+        );
     }
 
     #[test]
