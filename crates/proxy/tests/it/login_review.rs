@@ -19,10 +19,11 @@ use proxy::session_rules::{SessionRule, load_session_rules, save_session_rules};
 use proxy::suite::ToolSource;
 use proxy::templates::{parse_yaml_template, sample_active_template_yaml};
 use proxy::{
-    HookHttpRequest, HookHttpResponse, LoginContext, LoginState, LoginUse, Proof,
-    ProxyPipelineControls, ReplayError, ReplayOptions, ReplayRequest, ReplayResponse,
-    RequestResponseHook, SessionRegistry, SignInWhy, login_state, replay_with_options,
-    seal_stored_logins, test_login,
+    AccountSend, Caller, HookHttpRequest, HookHttpResponse, LoginContext, LoginState, LoginUse,
+    Proof, ProxyPipelineControls, ReplayError, ReplayOptions, ReplayRequest, ReplayResponse,
+    RequestResponseHook, SessionRegistry, SignInMode, SignInWhy, Standing, account_login,
+    account_state, confirm_standing, login_state, replay_with_options, seal_stored_logins, send_as,
+    test_login,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -41,6 +42,13 @@ struct State {
     /// A wrong password is answered 200 with an error page and a cookie.
     error_page: bool,
     wrong: bool,
+    /// The check page answers 503.
+    page_down: bool,
+    /// The check page answers 503 to a live session only, or to a request without one only.
+    page_down_signed_in: bool,
+    page_down_anonymous: bool,
+    /// A live session is answered 429, except on the check page.
+    api_busy: bool,
     /// The login sets a second cookie beside the session's.
     second_cookie: bool,
     /// The login answers with a redirect that carries a token.
@@ -139,6 +147,16 @@ impl Server {
             // Refuses this account, however good its session.
             _ if path.starts_with("/forbidden") => {
                 ("401 Unauthorized", String::new(), "not for you")
+            }
+            (_, "/me")
+                if state.page_down
+                    || (signed_in && state.page_down_signed_in)
+                    || (!signed_in && state.page_down_anonymous) =>
+            {
+                ("503 Service Unavailable", String::new(), "down")
+            }
+            _ if signed_in && state.api_busy && path == "/api" => {
+                ("429 Too Many Requests", String::new(), "slow down")
             }
             _ if signed_in && path == "/me" => ("200 OK", String::new(), "signed in"),
             _ if signed_in => ("200 OK", String::new(), "items"),
@@ -857,5 +875,223 @@ async fn senders_that_are_off_sign_in_for_nobody() -> TestResult {
 
     assert!(rig.server.seen("GET /api").len() >= 5, "the senders sent");
     assert_eq!(rig.server.passwords(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_wrong_password_the_page_never_judged_is_sent_three_times_in_all() -> TestResult {
+    let mut rig = Rig::new(true, true).await?;
+    {
+        let mut state = rig.server.state();
+        (state.wrong, state.error_page, state.page_down) = (true, true, true);
+    }
+    // Four runs of Penta on one workspace, by the rules and as the account.
+    for (run, sent) in [1, 2, 3, 3].into_iter().enumerate() {
+        rig.registry = SessionRegistry::new();
+        if run % 2 == 0 {
+            let options = rig.options(LoginUse::Rules);
+            let _ = rig.send("GET", rig.url("/api"), options).await;
+        } else {
+            let _ = rig.as_alice("/api").await;
+        }
+        assert_eq!(
+            (rig.server.passwords(), rig.failures()?),
+            (sent, sent as u32)
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_live_session_of_a_stopped_login_is_still_used() -> TestResult {
+    let rig = Rig::new(true, true).await?;
+    rig.server.state().page_down = true;
+    for _ in 0..2 {
+        rig.store.count_failed_login("account:alice", 1)?;
+    }
+    // Right password, no verdict from the page: the third count, and the session works.
+    rig.as_alice("/api").await?;
+    assert_eq!(rig.failures()?, 3);
+
+    assert_eq!(rig.as_alice("/api").await?.status_code, 200);
+    assert_eq!(rig.server.passwords(), 1);
+    assert_eq!(
+        account_state(&rig.store, &rig.registry, "alice")?,
+        Some(Ok(()))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_resend_that_passes_clears_the_count_of_the_sign_in() -> TestResult {
+    let rig = Rig::new(true, true).await?;
+    rig.server.state().page_down = true;
+    let options = rig.options(LoginUse::Rules);
+    let answer = rig.send("GET", rig.url("/api"), options).await?;
+    assert_eq!((answer.status_code, rig.failures()?), (200, 0));
+    Ok(())
+}
+
+/// Alice signed in while the page was down, one failure counted, and the page is up again.
+async fn signed_in_unconfirmed(rig: &Rig) -> TestResult {
+    rig.server.state().page_down = true;
+    rig.as_alice("/api").await?;
+    assert_eq!(rig.failures()?, 1);
+    rig.server.state().page_down = false;
+    Ok(())
+}
+
+fn as_alice_get(rig: &Rig, path: &str) -> Result<ReplayRequest, url::ParseError> {
+    Ok(ReplayRequest {
+        method: "GET".to_string(),
+        url: url::Url::parse(&rig.url(path))?.to_string(),
+        headers: HeaderList::new(),
+        body: Vec::new(),
+    })
+}
+
+#[tokio::test]
+async fn a_check_page_that_passes_after_a_refusal_clears_the_count() -> TestResult {
+    // A replay, and a send as the account.
+    for as_account in [false, true] {
+        let rig = Rig::new(true, true).await?;
+        signed_in_unconfirmed(&rig).await?;
+        if as_account {
+            let url = url::Url::parse(&rig.url("/forbidden"))?;
+            let account = account_login(&rig.store, "alice", &url)
+                .map_err(|why| why.to_string())?
+                .ok_or("no login")?;
+            let send = AccountSend {
+                ctx: rig.context(),
+                sessions: &rig.registry,
+                caller: Caller::Operator,
+                sign_in: SignInMode::May,
+                refused: &|_| false,
+                tested: &[],
+            };
+            let request = as_alice_get(&rig, "/forbidden")?;
+            send_as(&account, &request, send, ReplayOptions::default()).await?;
+        } else {
+            let _ = rig.as_alice("/forbidden").await;
+        }
+        assert_eq!(
+            (rig.failures()?, rig.server.passwords()),
+            (0, 1),
+            "as the account: {as_account}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_standing_confirmed_later_clears_the_count() -> TestResult {
+    let rig = Rig::new(true, true).await?;
+    signed_in_unconfirmed(&rig).await?;
+    let url = url::Url::parse(&rig.url("/api"))?;
+    let account = account_login(&rig.store, "alice", &url)
+        .map_err(|why| why.to_string())?
+        .ok_or("no login")?;
+    let request = as_alice_get(&rig, "/api")?;
+    let send = || AccountSend {
+        ctx: rig.context(),
+        sessions: &rig.registry,
+        caller: Caller::Operator,
+        sign_in: SignInMode::May,
+        refused: &|_| false,
+        tested: &[],
+    };
+    let answer = send_as(&account, &request, send(), ReplayOptions::default()).await?;
+    assert_eq!(rig.failures()?, 1);
+
+    let (standing, _) = confirm_standing(&account, answer.by, &url, &send()).await;
+
+    assert_eq!((standing, rig.failures()?), (Standing::Alive, 0));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_test_login_the_page_does_not_judge_adds_no_failure() -> TestResult {
+    let rig = Rig::new(true, true).await?;
+    rig.server.state().page_down = true;
+    let report = test_login(&rig.context(), &rig.registry, "r-review").await;
+    assert!(report.outcome.is_err(), "{:?}", report.outcome);
+    assert_eq!(rig.failures()?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_resend_answered_429_clears_no_count() -> TestResult {
+    // By the rules: refused, signed in, the page gave no verdict, sent again.
+    let rig = Rig::new(true, true).await?;
+    {
+        let mut state = rig.server.state();
+        (state.page_down, state.api_busy) = (true, true);
+    }
+    let options = rig.options(LoginUse::Rules);
+    let answer = rig.send("GET", rig.url("/api"), options).await?;
+    assert_eq!((answer.status_code, rig.failures()?), (429, 1));
+
+    // As the account: a session ends, and the next one is answered 429 when sent again.
+    let rig = Rig::new(true, true).await?;
+    rig.server.state().page_down_signed_in = true;
+    let url = url::Url::parse(&rig.url("/api"))?;
+    let account = account_login(&rig.store, "alice", &url)
+        .map_err(|why| why.to_string())?
+        .ok_or("no login")?;
+    let send = || AccountSend {
+        ctx: rig.context(),
+        sessions: &rig.registry,
+        caller: Caller::Operator,
+        sign_in: SignInMode::May,
+        refused: &|_| false,
+        tested: &[],
+    };
+    let request = as_alice_get(&rig, "/api")?;
+    send_as(&account, &request, send(), ReplayOptions::default()).await?;
+    {
+        let mut state = rig.server.state();
+        state.live.clear();
+        state.api_busy = true;
+    }
+    let answer = send_as(&account, &request, send(), ReplayOptions::default()).await?;
+    assert_eq!((answer.sent_twice, rig.failures()?), (true, 2));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_page_not_seen_to_need_a_session_clears_no_count_after_a_refusal() -> TestResult {
+    let rig = Rig::new(true, true).await?;
+    signed_in_unconfirmed(&rig).await?;
+    rig.server.state().page_down_anonymous = true;
+    // A new run does not know yet what the page answers without a session.
+    let url = url::Url::parse(&rig.url("/forbidden"))?;
+    let account = account_login(&rig.store, "alice", &url)
+        .map_err(|why| why.to_string())?
+        .ok_or("no login")?;
+    let sessions = SessionRegistry::new();
+    let send = AccountSend {
+        ctx: rig.context(),
+        sessions: &sessions,
+        caller: Caller::Operator,
+        sign_in: SignInMode::May,
+        refused: &|_| false,
+        tested: &[],
+    };
+    rig.server.state().page_down_signed_in = true;
+    let request = as_alice_get(&rig, "/api")?;
+    send_as(&account, &request, send, ReplayOptions::default()).await?;
+    assert_eq!(rig.failures()?, 2);
+    rig.server.state().page_down_signed_in = false;
+    let send = AccountSend {
+        ctx: rig.context(),
+        sessions: &sessions,
+        caller: Caller::Operator,
+        sign_in: SignInMode::May,
+        refused: &|_| false,
+        tested: &[],
+    };
+    let request = as_alice_get(&rig, "/forbidden")?;
+    send_as(&account, &request, send, ReplayOptions::default()).await?;
+    assert_eq!(rig.failures()?, 2);
     Ok(())
 }
