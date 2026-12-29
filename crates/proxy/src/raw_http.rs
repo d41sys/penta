@@ -579,7 +579,8 @@ fn extract_verbatim_request_target(raw: &[u8]) -> Option<String> {
 }
 
 /// Write `raw` unchanged to `url`'s origin (through the upstream proxy `options.routing`
-/// picks) and read one response. Scope, DNS pinning and asset-intercept rules apply; the
+/// picks) and read one response. Scope, DNS pinning, host rules, pacing and leases apply, and
+/// nothing that would change the bytes: no hook and no Assessment User-Agent. The
 /// exchange is recorded as `options.tool_source`. Returns the request as parsed from `raw`.
 pub(crate) async fn send_verbatim(
     url: &str,
@@ -636,6 +637,13 @@ pub(crate) async fn send_verbatim(
     let upstream =
         Upstream::given_or_saved(options.upstream, store).map_err(ReplayError::Upstream)?;
     let target = RawTarget::resolve(url, policy, &upstream, options.pipeline, risk).await?;
+    let _held = crate::replay::hold(
+        options.pipeline,
+        &target.host_port,
+        options.actor_label,
+        &req.method,
+    )
+    .await?;
     let started = Instant::now();
     let mut conn = target.connect().await?;
     conn.write(raw).await?;
@@ -644,6 +652,13 @@ pub(crate) async fn send_verbatim(
         .read_response(VERBATIM_RESPONSE_TIMEOUT, head_only)
         .await
         .map_err(|e| ReplayError::Transport(e.to_string()))?;
+    if let Some(pipeline) = options.pipeline {
+        pipeline.record_egress_status(
+            &target.host_port,
+            resp.status,
+            resp.headers.get("retry-after"),
+        );
+    }
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let traffic_id = record_exchange(
         store,

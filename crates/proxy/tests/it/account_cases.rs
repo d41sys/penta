@@ -817,6 +817,52 @@ async fn no_cookie_jar_or_header_rule_adds_to_an_account_send() -> TestResult {
 }
 
 #[tokio::test]
+async fn an_account_send_keeps_the_identity_and_waits_for_the_host() -> TestResult {
+    let rig = Rig::new().await?;
+    let req = request("POST", &rig.app.url("/objects/alice-1"), &[], "a=1");
+    let url = Url::parse(&req.url)?;
+    let account = account_login(&rig.store, "alice", &url)
+        .map_err(|e| format!("{e:?}"))?
+        .ok_or("no login names alice")?;
+    let leases = Arc::new(policy::StatefulLeaseRegistry::new());
+    let pipeline = proxy::ProxyPipelineControls::default()
+        .with_leases(Arc::clone(&leases))
+        .with_identity_rules(vec![policy::AssessmentIdentity {
+            enabled: true,
+            engagement_ref: "job-7".to_string(),
+            allowed_origins: vec![url.origin().ascii_serialization()],
+        }]);
+    let send = || {
+        let send = AccountSend {
+            ctx: rig.login_context(None),
+            sessions: &rig.registry,
+            caller: Caller::Operator,
+            sign_in: SignInMode::May,
+            refused: &forbidden,
+            tested: &[],
+        };
+        let options = ReplayOptions {
+            blobs: Some(&rig.blobs),
+            tool_source: ToolSource::Scanner,
+            pipeline: Some(&pipeline),
+            ..ReplayOptions::default()
+        };
+        send_as(&account, &req, send, options)
+    };
+
+    send().await?;
+    let seen = last(&rig.app, "/objects/alice-1")?;
+    assert!(seen.raw.contains("job-7"), "{}", seen.raw);
+
+    let before = sent_as(&rig.app, "alice", "/objects/alice-1").len();
+    let host = url.host_str().ok_or("no host")?;
+    assert!(leases.acquire(host, "someone else", std::time::Duration::from_secs(60)));
+    assert!(send().await.is_err(), "sent while another held the host");
+    assert_eq!(sent_as(&rig.app, "alice", "/objects/alice-1").len(), before);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_login_step_is_never_sent_as_the_account() -> TestResult {
     let rig = Rig::new().await?;
     let step = request(

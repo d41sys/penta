@@ -4,7 +4,7 @@
 //! Every request is scope-checked, DNS-pinned and recorded in history, as a single send is,
 //! and follows redirects as its tab's single send would ([`GroupRequest`]).
 
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use domain::{HeaderList, WorkspaceStore};
 use policy::{ActionRisk, PolicyDecision, ScopePolicy};
@@ -12,11 +12,11 @@ use serde::{Deserialize, Serialize};
 use url::{Origin, Url};
 
 use crate::egress::{
-    HookHttpRequest, ProxyPipelineControls, evaluate_typed_url, typed_request_target,
-    validate_request_target_path,
+    HookHttpRequest, HookHttpResponse, ProxyPipelineControls, evaluate_typed_url,
+    typed_request_target, validate_request_target_path,
 };
 use crate::race::run_last_byte_race;
-use crate::raw_http::{RawConn, RawTarget, record_exchange, serialize_request};
+use crate::raw_http::{RawConn, RawResponse, RawTarget, record_exchange, serialize_request};
 use crate::replay::{
     FollowRules, HttpVersion, MAX_REDIRECT_HOPS, NextHop, RedirectChain, RedirectMode,
     RedirectStop, ReplayError, ReplayInput, ReplayOptions, ReplayRequest, ReplayResponse,
@@ -371,6 +371,11 @@ async fn exchange(
     } else {
         ConnAfter::Open
     };
+    if let Some(pipeline) = options.pipeline
+        && let Err(e) = answer_through_pipeline(pipeline, target, &p.record, &mut resp).await
+    {
+        return (Err(e), after);
+    }
     let recorded = record_exchange(
         store,
         options.blobs,
@@ -453,15 +458,21 @@ async fn single_connection(
             Ok(target) => target,
             Err(e) => return all_failed(e.to_string()),
         };
+    // Every request is prepared first, so each response can be scrubbed of the secrets of
+    // the whole group: a server may echo request 1's secret in response 3.
+    let mut prepared: Vec<Result<Prepared, String>> = Vec::with_capacity(requests.len());
+    for r in requests {
+        prepared.push(prepare(&r.request, policy, options).await);
+    }
     // One lease for the connection's life, as a single send holds one for its request.
     let _lease = match options.pipeline {
         Some(pipeline) => match pipeline.acquire_lease(
             &target.host_port,
             options.actor_label,
-            // The most any of them may change.
-            requests
+            // The most any of them may change, as the hooks left them.
+            prepared
                 .iter()
-                .map(|r| r.request.method.as_str())
+                .filter_map(|p| p.as_ref().ok().map(|p| p.wire.method.as_str()))
                 .find(|m| ActionRisk::from_http_method(m) != ActionRisk::Passive)
                 .unwrap_or("GET"),
         ) {
@@ -474,12 +485,6 @@ async fn single_connection(
         Ok(c) => c,
         Err(e) => return all_failed(e.to_string()),
     };
-    // Every request is prepared first, so each response can be scrubbed of the secrets of
-    // the whole group: a server may echo request 1's secret in response 3.
-    let mut prepared: Vec<Result<Prepared, String>> = Vec::with_capacity(requests.len());
-    for r in requests {
-        prepared.push(prepare(&r.request, policy, options).await);
-    }
     let redactors: Vec<&protect::ResponseRedactor> = prepared
         .iter()
         .filter_map(|p| p.as_ref().ok()?.injected.as_ref())
@@ -661,6 +666,34 @@ pub(crate) async fn through_pipeline(
         headers: hook.headers,
         body: hook.body,
     })
+}
+
+/// `resp`, already scrubbed of secrets, after the pipeline's response hooks and session jar.
+pub(crate) async fn answer_through_pipeline(
+    pipeline: &ProxyPipelineControls,
+    target: &RawTarget,
+    req: &ReplayRequest,
+    resp: &mut RawResponse,
+) -> Result<(), String> {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(0));
+    let hook = HookHttpResponse {
+        method: req.method.clone(),
+        host: target.host_port.clone(),
+        path: typed_request_target(&req.url),
+        status_code: resp.status,
+        headers: std::mem::take(&mut resp.headers),
+        body: std::mem::take(&mut resp.body),
+    };
+    let hook = pipeline
+        .process_response(&target.host, hook, now_ms)
+        .await
+        .map_err(|e| format!("response hook error: {e}"))?;
+    resp.status = hook.status_code;
+    resp.headers = hook.headers;
+    resp.body = hook.body;
+    Ok(())
 }
 
 /// `req` as a single send would put it on the wire: through the pipeline's scope, identity,

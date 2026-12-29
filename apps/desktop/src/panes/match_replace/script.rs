@@ -30,8 +30,8 @@ const CODE_H: f32 = 240.0;
 
 #[derive(Clone, Debug, Default)]
 struct Form {
-    /// The hook being edited; `None` for a new one.
-    editing: Option<String>,
+    /// The hook being written; not in the list yet when it is new.
+    id: String,
     name: String,
     phase: usize,
     enabled: bool,
@@ -100,6 +100,8 @@ fn saved(app: &mut App, result: Result<Vec<LuauHookRecord>, String>, done: Optio
         }
         Err(e) => {
             app.toast(Tone::Danger, e);
+            // It may be saved all the same.
+            load(app);
             false
         }
     }
@@ -115,7 +117,7 @@ fn switch(app: &mut App, id: String, on: bool) {
         move |app, _, result| {
             if saved(app, result, None) {
                 let form = &mut app.match_replace.script.form;
-                if form.editing.as_ref() == Some(&id) {
+                if form.id == id {
                     form.enabled = on;
                 }
             }
@@ -128,9 +130,13 @@ fn delete(app: &mut App, id: String) {
     if std::mem::replace(&mut app.match_replace.script.busy, true) {
         return;
     }
-    app.spawn(host.delete_luau_hook(id), |app, _, result| {
+    let gone = id.clone();
+    app.spawn(host.delete_luau_hook(id), move |app, _, result| {
         if saved(app, result, Some("match_replace.script.deleted")) {
-            app.match_replace.script.form = Form::default();
+            let form = &mut app.match_replace.script.form;
+            if form.id == gone {
+                *form = Form::default();
+            }
         }
     });
 }
@@ -148,13 +154,8 @@ fn submit(app: &mut App) {
     }
     s.form.error = None;
     let now = crate::host::now_ms();
-    let id = s
-        .form
-        .editing
-        .clone()
-        .unwrap_or_else(|| format!("hook-{now}"));
     let hook = LuauHookRecord {
-        id: id.clone(),
+        id: s.form.id.clone(),
         name,
         phase: PHASES[s.form.phase].0.to_string(),
         enabled: s.form.enabled,
@@ -163,10 +164,8 @@ fn submit(app: &mut App) {
         updated_at_ms: now,
     };
     s.busy = true;
-    app.spawn(host.save_luau_hook(hook), move |app, _, result| {
-        if saved(app, result, Some("match_replace.script.saved")) {
-            app.match_replace.script.form.editing = Some(id);
-        }
+    app.spawn(host.save_luau_hook(hook), |app, _, result| {
+        saved(app, result, Some("match_replace.script.saved"));
     });
 }
 
@@ -180,12 +179,17 @@ fn try_it(app: &mut App) {
         return;
     }
     s.busy = true;
-    let phase = PHASES[s.form.phase].0.to_string();
-    let trial = host.try_luau_hook(phase, s.form.script.clone(), *id);
-    app.spawn(trial, |app, _, result| {
+    let phase = s.form.phase;
+    let (id, script) = (*id, s.form.script.clone());
+    let trial = host.try_luau_hook(PHASES[phase].0.to_string(), script.clone(), id);
+    app.spawn(trial, move |app, _, result| {
         let s = &mut app.match_replace.script;
         s.busy = false;
-        s.form.trial = Some(result);
+        // The answer is about what was tried, which may be changed or closed by now.
+        let shown = s.exchanges.get(s.form.exchange).map(|(id, _)| *id);
+        if s.form.phase == phase && s.form.script == script && shown == Some(id) {
+            s.form.trial = Some(result);
+        }
     });
 }
 
@@ -195,7 +199,7 @@ fn edit(app: &mut App, id: &str) {
         return;
     };
     s.form = Form {
-        editing: Some(hook.id.clone()),
+        id: hook.id.clone(),
         name: hook.name.clone(),
         phase: PHASES
             .iter()
@@ -213,6 +217,7 @@ fn edit(app: &mut App, id: &str) {
 pub fn add(app: &mut App) {
     let s = &mut app.match_replace.script;
     s.form = Form {
+        id: format!("hook-{}", crate::host::now_ms()),
         script: PHASES[0].2.to_string(),
         enabled: true,
         open: true,
@@ -231,7 +236,7 @@ fn choose_phase(form: &mut Form, next: usize) {
 }
 
 fn hook_row(app: &App, cx: &Cx, hook: &LuauHookRecord) -> ui::RailRow<App> {
-    let chosen = app.match_replace.script.form.editing.as_ref() == Some(&hook.id);
+    let chosen = app.match_replace.script.form.id == hook.id;
     let phase = PHASES
         .iter()
         .find(|(p, _, _)| *p == hook.phase)
@@ -442,7 +447,9 @@ pub fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
             s.match_replace.script.form.trial = None;
         }),
     );
-    let start = f.editing.clone().map(|id| {
+    let is_saved = s.hooks.iter().any(|h| h.id == f.id);
+    let start = is_saved.then(|| {
+        let id = f.id.clone();
         ui::icon_button(
             cx,
             "intercept-hook-delete",
@@ -454,7 +461,7 @@ pub fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
         .build(cx)
     });
     let busy = s.busy;
-    let submit_label = cx.text(if f.editing.is_some() {
+    let submit_label = cx.text(if is_saved {
         "match_replace.save_rule"
     } else {
         "match_replace.add_rule"
@@ -473,7 +480,7 @@ pub fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
             move |b| b.disabled(busy).on_press(|s: &mut App, _| submit(s)),
         )
         .build(cx);
-    let title = cx.text(if f.editing.is_some() {
+    let title = cx.text(if is_saved {
         "match_replace.edit_rule"
     } else {
         "match_replace.new_rule"

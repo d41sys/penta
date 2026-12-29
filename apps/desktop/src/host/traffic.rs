@@ -24,6 +24,7 @@ pub(crate) struct Traffic {
     leases: Arc<StatefulLeaseRegistry>,
     jar: SessionJarStore,
     proxy: Arc<Mutex<Option<RunningProxy>>>,
+    socks5: Arc<Mutex<Option<proxy::RunningSocks5Proxy>>>,
 }
 
 impl Traffic {
@@ -46,11 +47,37 @@ impl Traffic {
             .with_saved_session_jar(Arc::new(self.jar.clone())))
     }
 
-    /// Hand the settings as they are saved now to the proxy, when it runs.
+    /// Hand the settings as they are saved now to the proxy and the SOCKS5 proxy that run.
     pub(crate) async fn reapply(&self) -> Result<(), String> {
+        self.hand_over().await.map_err(|e| {
+            format!("Saved, but the running proxy keeps its earlier settings; restart it: {e}")
+        })
+    }
+
+    async fn hand_over(&self) -> Result<(), String> {
+        // The order `Host::change_listener` takes them in.
         let proxy = self.proxy.lock().await;
+        let socks5 = self.socks5.lock().await;
+        if proxy.is_none() && socks5.is_none() {
+            return Ok(());
+        }
+        // First: a network setting that cannot be read does not hold these back.
         if let Some(running) = proxy.as_ref() {
             running.update_pipeline(self.proxy_controls().await?);
+        }
+        let store = self.store.clone();
+        let upstream = tokio::task::spawn_blocking(move || proxy::Upstream::load(&store))
+            .await
+            .map_err(|e| e.to_string())??;
+        if let Some(running) = socks5.as_ref() {
+            running
+                .update_upstream(upstream.clone())
+                .map_err(|e| e.to_string())?;
+        }
+        if let Some(running) = proxy.as_ref() {
+            running
+                .update_upstream(upstream)
+                .map_err(|e| e.to_string())?;
         }
         Ok(())
     }
@@ -86,6 +113,7 @@ impl Host {
             leases: Arc::clone(&self.leases),
             jar: self.session_jar.clone(),
             proxy: Arc::clone(&self.proxy),
+            socks5: Arc::clone(&self.active_socks5),
         }
     }
 

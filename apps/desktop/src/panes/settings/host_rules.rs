@@ -58,7 +58,11 @@ fn change(
                     app.toast(Tone::Success, app.text(key));
                 }
             }
-            Err(e) => app.toast(Tone::Danger, e),
+            Err(e) => {
+                app.toast(Tone::Danger, e);
+                // It may be saved all the same.
+                load(app);
+            }
         }
     });
 }

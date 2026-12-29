@@ -1683,7 +1683,7 @@
   "settings.workspace_page.sent_per_host": "Request theo từng host",
   "settings.workspace_page.host_figures": "đã gửi {sent}, {slowed} lần bị yêu cầu chậm lại",
   "settings.host_rules.title": "Host bị chặn",
-  "settings.host_rules.hint": "Proxy, Repeater và agent không gửi gì tới những nơi này, kể cả khi chúng nằm trong phạm vi. Để chặn cả quét và Intruder, hãy từ chối host đó ở Scope mục tiêu.",
+  "settings.host_rules.hint": "Proxy, các lượt quét, Repeater, Intruder và agent không gửi gì tới những nơi này, kể cả khi chúng nằm trong phạm vi.",
   "settings.host_rules.none": "Chưa chặn host nào.",
   "settings.host_rules.saved": "Đã lưu quy tắc host",
   "settings.host_rules.deleted": "Đã xoá quy tắc host",

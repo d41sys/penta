@@ -19,14 +19,14 @@ pub(super) fn validate_shell_setting(line: &str) -> Result<Option<String>, Strin
 pub(super) fn load_assessment_identity(
     store: &WorkspaceStore,
 ) -> Result<AssessmentIdentity, String> {
-    load_kv_json(store, plugins::ASSESSMENT_IDENTITY_KEY)
+    load_kv_json(store, proxy::ASSESSMENT_IDENTITY_KEY)
 }
 
 pub(super) fn save_assessment_identity(
     store: &WorkspaceStore,
     identity: &AssessmentIdentity,
 ) -> Result<(), String> {
-    save_kv_json(store, plugins::ASSESSMENT_IDENTITY_KEY, identity)
+    save_kv_json(store, proxy::ASSESSMENT_IDENTITY_KEY, identity)
 }
 
 /// Origins typed apart by commas or spaces, each once.

@@ -244,8 +244,9 @@ impl AssetInterceptRule {
         let pattern = pattern.trim();
         let address = |text: &str| text.trim_matches(['[', ']']).parse::<IpAddr>().ok();
         let fits = match match_kind {
-            AssetMatchKind::Host => !normalize_host_or_ip(pattern).is_empty(),
-            AssetMatchKind::DomainSuffix => !pattern.trim_matches('.').is_empty(),
+            // A URL or a wildcard would be saved, shown as on, and match nothing.
+            AssetMatchKind::Host => address(pattern).is_some() || is_host_name(pattern),
+            AssetMatchKind::DomainSuffix => is_host_name(pattern.trim_matches('.')),
             AssetMatchKind::Ip => address(pattern).is_some(),
             AssetMatchKind::Cidr => pattern.split_once('/').is_some_and(|(net, prefix)| {
                 address(net.trim()).is_some_and(|ip| {
@@ -270,6 +271,13 @@ impl AssetInterceptRule {
             action,
         })
     }
+}
+
+fn is_host_name(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'))
 }
 
 /// Evaluate asset interception rules against a target host and optional resolved IP.

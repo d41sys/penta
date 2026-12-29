@@ -6,9 +6,16 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use domain::{AssetInterceptRuleRecord, BlobStore, EventBus, LuauHookRecord, WorkspaceStore};
+use domain::{
+    AssetInterceptRuleRecord, BlobStore, EventBus, HeaderList, LuauHookRecord, WorkspaceStore,
+};
 use policy::{AssessmentIdentity, EgressPacer, PaceConfig, ScopePolicy, StatefulLeaseRegistry};
-use proxy::{ProxyConfig, RunningProxy, start_proxy_with_pipeline};
+use proxy::group_send::{GroupRequest, GroupSendMode, send_group};
+use proxy::replay::{RedirectMode, ReplayInput, replay_following_redirects};
+use proxy::{
+    ProxyConfig, ReplayOptions, ReplayRequest, RunningProxy, replay_with_options,
+    start_proxy_with_pipeline,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -232,7 +239,7 @@ async fn the_proxy_runs_with_every_saved_setting_on() -> TestResult {
             };
             store
                 .set_kv(
-                    plugins::ASSESSMENT_IDENTITY_KEY,
+                    proxy::ASSESSMENT_IDENTITY_KEY,
                     &serde_json::to_string(&identity).map_err(|e| e.to_string())?,
                     1,
                 )
@@ -304,4 +311,189 @@ async fn stop_all_ends_a_request_the_pacer_holds() -> TestResult {
     tokio::time::timeout(Duration::from_secs(1), held).await??;
     assert_eq!(live.origin.seen().len(), 1);
     Ok(())
+}
+
+/// A store with `save` done, and the policy that has loopback in scope.
+fn engine(
+    save: impl FnOnce(&WorkspaceStore) -> Result<(), String>,
+) -> Result<(WorkspaceStore, ScopePolicy), Box<dyn Error>> {
+    let store = WorkspaceStore::open_in_memory()?;
+    save(&store)?;
+    let policy = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true);
+    Ok((store, policy))
+}
+
+fn request(origin: SocketAddr, method: &str, body: &str) -> ReplayRequest {
+    let mut headers = HeaderList::new();
+    if !body.is_empty() {
+        headers.set("Content-Length", body.len().to_string());
+    }
+    ReplayRequest {
+        method: method.to_string(),
+        url: format!("http://{origin}/"),
+        headers,
+        body: body.as_bytes().to_vec(),
+    }
+}
+
+#[tokio::test]
+async fn an_engine_send_obeys_the_saved_host_rules_and_names_the_job() -> TestResult {
+    let origin = Origin::new().await?;
+    let identity = AssessmentIdentity {
+        enabled: true,
+        engagement_ref: "job-7".to_string(),
+        allowed_origins: vec![format!("http://{}", origin.addr)],
+    };
+    let (store, policy) = engine(|store| {
+        let json = serde_json::to_string(&identity).map_err(|e| e.to_string())?;
+        store
+            .set_kv(proxy::ASSESSMENT_IDENTITY_KEY, &json, 1)
+            .map_err(|e| e.to_string())
+    })?;
+    let req = request(origin.addr, "GET", "");
+    replay_with_options(&req, &policy, &store, ReplayOptions::default()).await?;
+    assert!(origin.seen()[0].contains("job-7"), "{:?}", origin.seen());
+
+    plugins::save_asset_rule(
+        &store,
+        &AssetInterceptRuleRecord {
+            id: "r".to_string(),
+            name: "loopback".to_string(),
+            enabled: true,
+            match_kind: "ip".to_string(),
+            pattern: "127.0.0.1".to_string(),
+            action: "block".to_string(),
+            created_at_ms: 1,
+        },
+    )?;
+    let refused = replay_with_options(&req, &policy, &store, ReplayOptions::default()).await;
+    assert!(refused.is_err(), "a blocked host was reached");
+    assert_eq!(origin.seen().len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_body_a_hook_changed_goes_out_whole() -> TestResult {
+    let origin = Origin::new().await?;
+    let (store, policy) = engine(|store| {
+        hook(
+            store,
+            "request",
+            "function on_request(req) req.body = req.body .. \"-and-more\" return req end",
+        )
+    })?;
+    let pipeline = plugins::saved_pipeline(
+        &store,
+        &EventBus::new(),
+        None,
+        Arc::new(StatefulLeaseRegistry::new()),
+    )?;
+    let options = ReplayOptions {
+        pipeline: Some(&pipeline),
+        ..ReplayOptions::default()
+    };
+    let req = request(origin.addr, "POST", "a=1");
+    replay_with_options(&req, &policy, &store, options).await?;
+    let seen = origin.seen();
+    assert!(seen[0].contains("content-length: 12\r\n"), "{seen:?}");
+    assert!(seen[0].ends_with("a=1-and-more"), "{seen:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn response_hooks_run_in_every_group_mode() -> TestResult {
+    let origin = Origin::new().await?;
+    let (store, policy) = engine(|store| {
+        hook(
+            store,
+            "response",
+            "function on_response(resp) resp.status = 299 return resp end",
+        )
+    })?;
+    let pipeline = plugins::saved_pipeline(
+        &store,
+        &EventBus::new(),
+        None,
+        Arc::new(StatefulLeaseRegistry::new()),
+    )?;
+    let group = [GroupRequest {
+        request: request(origin.addr, "GET", ""),
+        redirect: RedirectMode::Never,
+        redirect_cookies: false,
+    }];
+    let two = [group[0].clone(), group[0].clone()];
+    for (mode, requests) in [
+        (GroupSendMode::SingleConnection, &group[..]),
+        (GroupSendMode::SeparateConnections, &group[..]),
+        (GroupSendMode::Parallel, &two[..]),
+    ] {
+        let options = ReplayOptions {
+            pipeline: Some(&pipeline),
+            ..ReplayOptions::default()
+        };
+        for outcome in send_group(requests, mode, &policy, &store, options).await {
+            let status = outcome.hops.first().map(|h| h.status_code);
+            assert_eq!(status, Some(299), "{mode:?}: {:?}", outcome.error);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn exact_bytes_wait_for_the_pacer_and_the_host() -> TestResult {
+    let origin = Origin::new().await?;
+    let (store, policy) = engine(|_| Ok(()))?;
+    let leases = Arc::new(StatefulLeaseRegistry::new());
+    let pacer = Arc::new(EgressPacer::new(PaceConfig {
+        requests_per_second: 5.0,
+        burst: 1.0,
+    }));
+    let pipeline =
+        plugins::saved_pipeline(&store, &EventBus::new(), Some(pacer), Arc::clone(&leases))?;
+    let url = format!("http://{}/", origin.addr);
+    let raw = format!(
+        "POST / HTTP/1.1\r\nHost: {}\r\nContent-Length: 0\r\n\r\n",
+        origin.addr
+    );
+    let send = || async {
+        let options = ReplayOptions {
+            pipeline: Some(&pipeline),
+            ..ReplayOptions::default()
+        };
+        let input = ReplayInput::Verbatim {
+            url: &url,
+            raw: raw.as_bytes(),
+        };
+        replay_following_redirects(input, &policy, &store, options, RedirectMode::Never, 0).await
+    };
+    let started = Instant::now();
+    send().await?;
+    send().await?;
+    assert_eq!(origin.seen().len(), 2);
+    assert!(started.elapsed() >= Duration::from_millis(150), "not paced");
+
+    let host = origin.addr.to_string();
+    assert!(leases.acquire(&host, "someone else", Duration::from_secs(60)));
+    assert!(send().await.is_err());
+    assert_eq!(origin.seen().len(), 2, "sent while another held the host");
+    Ok(())
+}
+
+#[test]
+fn a_host_rule_that_would_match_nothing_is_refused() {
+    let parse = |kind: &str, pattern: &str| {
+        policy::AssetInterceptRule::parse("r", "r", true, kind, pattern, "block").is_ok()
+    };
+    for (kind, pattern) in [
+        ("host", "https://admin.example.com"),
+        ("host", "*.example.com"),
+        ("host", "admin.example.com/login"),
+        ("domain_suffix", "*.example.com"),
+        ("domain_suffix", "example.com:443"),
+    ] {
+        assert!(!parse(kind, pattern), "{kind} {pattern}");
+    }
+    assert!(parse("host", "admin.example.com"));
+    assert!(parse("host", "::1"));
+    assert!(parse("domain_suffix", ".example.com"));
 }

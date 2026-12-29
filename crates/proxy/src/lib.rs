@@ -171,10 +171,11 @@ pub use decoder::{
     JwtInspectionResult, SmartDecodeResult, inspect_jwt, run_decoder_pipeline, smart_decode,
 };
 pub use egress::{
-    DEFAULT_LEASE_TTL, HookChain, HookHttpRequest, HookHttpResponse, HostLeaseGuard,
-    MAX_SESSION_COOKIES, MAX_SSE_CAPTURE_BYTES, MAX_SSE_CAPTURE_DURATION, ProxyPipelineControls,
-    RequestResponseHook, SessionJarStore, SseCaptureResult, apply_assessment_identity_ua,
-    is_sse_response, read_sse_body_bounded, validate_request_target_path,
+    ASSESSMENT_IDENTITY_KEY, DEFAULT_LEASE_TTL, HookChain, HookHttpRequest, HookHttpResponse,
+    HostLeaseGuard, MAX_SESSION_COOKIES, MAX_SSE_CAPTURE_BYTES, MAX_SSE_CAPTURE_DURATION,
+    ProxyPipelineControls, RequestResponseHook, SessionJarStore, SseCaptureResult,
+    apply_assessment_identity_ua, is_sse_response, read_sse_body_bounded, saved_identity,
+    validate_request_target_path,
 };
 pub use encoding::{
     DEFAULT_MAX_DECODED_BYTES, DecodedBody, EncodingError, decode_body_for_text,
@@ -360,7 +361,7 @@ pub fn check_proxy_target(policy: &ScopePolicy, host: &str, method: &str) -> Pol
 pub use dial::{Route, RouteError, proxy_may_resolve, route};
 pub use upstream::{
     ClientCertSetting, LISTENER_SETTINGS_KEY, ListenerSettings, SecretChanges, Upstream,
-    UpstreamKind, UpstreamRuleSetting,
+    UpstreamKind, UpstreamRuleSetting, saved_host_rules,
 };
 pub use upstream_tls::{TLS_UNVERIFIED_TAG, UpstreamTls, note_unverified_tls};
 
@@ -1529,6 +1530,7 @@ async fn forward_http_exchange(
     let work = policy::stop::begin(policy::stop::WorkKind::Request);
     let stopped =
         |stop: policy::stop::Stopped| error_response(StatusCode::BAD_GATEWAY, &stop.to_string());
+    // Before the pacer: a request refused here is not one the host got.
     let _lease = match pipeline.acquire_lease(&host_port, "operator", &method_str) {
         Ok(guard) => guard,
         Err(reason) => return error_response(StatusCode::LOCKED, &reason),

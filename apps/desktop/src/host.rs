@@ -273,14 +273,15 @@ impl Host {
         let vault = self.vault.clone();
         let workspace_dir = self.workspace_dir.clone();
         async move {
-            let pipeline = traffic.proxy_controls().await?;
             let listen_addr = ListenerSettings::load(&store)?.listen_addr()?;
             let policy = proxy_scope(&store, &*scope.lock().await);
             let cfg = ProxyConfig {
                 listen_addr: listen_addr.to_string(),
                 ..ProxyConfig::default()
             };
+            // Read under the lock: a setting saved from here on waits for this proxy.
             let mut guard = proxy.lock().await;
+            let pipeline = traffic.proxy_controls().await?;
             if let Some(prev) = guard.take() {
                 prev.shutdown();
             }

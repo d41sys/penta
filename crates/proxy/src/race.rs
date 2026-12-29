@@ -15,7 +15,7 @@ use tokio::sync::Barrier;
 use url::Url;
 
 use crate::dial;
-use crate::group_send::{NO_VAULT, holds_handle, through_pipeline};
+use crate::group_send::{NO_VAULT, answer_through_pipeline, holds_handle, through_pipeline};
 use crate::login::{LoginUse, SessionRegistry};
 use crate::raw_http::{RawReadError, RawTarget, record_exchange, serialize_request};
 use crate::replay::{
@@ -547,8 +547,7 @@ async fn run_last_byte_race_now(
         .enumerate()
     {
         let outcome = match resp {
-            Ok(resp) => {
-                *status_histogram.entry(resp.status).or_default() += 1;
+            Ok(mut resp) => {
                 if let Some(pipeline) = options.pipeline {
                     pipeline.record_egress_status(
                         &target.host_port,
@@ -556,6 +555,24 @@ async fn run_last_byte_race_now(
                         resp.headers.get("retry-after"),
                     );
                 }
+                let hooked = match options.pipeline {
+                    Some(pipeline) => {
+                        answer_through_pipeline(pipeline, target, req, &mut resp).await
+                    }
+                    None => Ok(()),
+                };
+                if let Err(why) = hooked {
+                    outcomes.push(LastByteOutcome {
+                        index,
+                        status_code: None,
+                        body_len: 0,
+                        traffic_id: None,
+                        response_ms,
+                        error: Some(why),
+                    });
+                    continue;
+                }
+                *status_histogram.entry(resp.status).or_default() += 1;
                 let recorded = record_exchange(
                     store,
                     options.blobs,

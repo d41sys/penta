@@ -8,17 +8,17 @@ use domain::{
     Actor, AssetInterceptRuleRecord, BlobStore, EventBus, EventKind, HeaderList, LuauHookRecord,
     TrafficRecord, WorkspaceStore,
 };
-use policy::{AssessmentIdentity, AssetInterceptRule, EgressPacer, StatefulLeaseRegistry};
+use policy::{AssetInterceptRule, EgressPacer, StatefulLeaseRegistry};
 use proxy::encoding::{DEFAULT_MAX_DECODED_BYTES, unpack_body};
-use proxy::{HookHttpRequest, HookHttpResponse, ProxyPipelineControls, RequestResponseHook};
+use proxy::{
+    HookHttpRequest, HookHttpResponse, ProxyPipelineControls, RequestResponseHook,
+    saved_host_rules, saved_identity,
+};
 use serde_json::{Value, json};
 use url::Url;
 
 use crate::luau::{run_luau_http_hook, validate_luau_http_hook};
 use crate::luau_runtime::MAX_HOOK_BODY_BYTES;
-
-/// The workspace setting that holds the [`AssessmentIdentity`].
-pub const ASSESSMENT_IDENTITY_KEY: &str = "assessment_identity_json";
 
 /// The phases a hook runs in, each with the function its script defines.
 pub const HOOK_PHASES: [(&str, &str); 2] = [("request", "on_request"), ("response", "on_response")];
@@ -52,8 +52,25 @@ pub fn save_hook(store: &WorkspaceStore, hook: &LuauHookRecord) -> Result<(), St
 /// Turn a saved hook on or off. Off always works, also for a script that no longer compiles.
 ///
 /// # Errors
-/// There is no such hook, it cannot run, or the store refused.
+/// There is no such hook, it cannot run, it came with the workspace and was not allowed on this
+/// computer, or the store refused.
 pub fn switch_hook(store: &WorkspaceStore, id: &str, on: bool) -> Result<(), String> {
+    let grant = format!("hook:{id}");
+    // Grants are listed with such characters written out, so the id cannot be compared.
+    let plain = id.chars().all(|c| c.is_ascii_graphic() || c == ' ');
+    if on
+        && store
+            .inactive_grants()
+            .map_err(|e| e.to_string())?
+            .iter()
+            .any(|g| g.id == grant || (!plain && g.id.starts_with("hook:")))
+    {
+        return Err(
+            "this hook came with the workspace: read it and allow it in Settings › Agents, or \
+             with `penta trust`"
+                .to_string(),
+        );
+    }
     let mut hook = store
         .list_luau_hooks()
         .map_err(|e| e.to_string())?
@@ -332,23 +349,6 @@ pub fn switch_asset_rule(store: &WorkspaceStore, id: &str, on: bool) -> Result<(
     }
 }
 
-/// The saved asset rules.
-///
-/// # Errors
-/// The store could not be read, or a saved rule cannot be: nothing is to be sent then.
-pub fn saved_asset_rules(store: &WorkspaceStore) -> Result<Vec<AssetInterceptRule>, String> {
-    store
-        .list_asset_intercept_rules()
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .filter(|r| r.enabled)
-        .map(|r| {
-            AssetInterceptRule::parse(&r.id, &r.name, true, &r.match_kind, &r.pattern, &r.action)
-                .map_err(|e| format!("saved asset rule '{}' cannot be applied: {e}", r.name))
-        })
-        .collect()
-}
-
 /// The controls the saved settings ask of every send, with `pacer` and `leases` shared by all
 /// of them. A sender that takes its own room on the host gives no `pacer`.
 ///
@@ -360,21 +360,13 @@ pub fn saved_pipeline(
     pacer: Option<Arc<EgressPacer>>,
     leases: Arc<StatefulLeaseRegistry>,
 ) -> Result<ProxyPipelineControls, String> {
-    let identity = match store
-        .get_kv(ASSESSMENT_IDENTITY_KEY)
-        .map_err(|e| e.to_string())?
-    {
-        Some(raw) => serde_json::from_str::<AssessmentIdentity>(&raw)
-            .map_err(|e| format!("saved Assessment User-Agent is unreadable: {e}"))?,
-        None => AssessmentIdentity::default(),
-    };
     let mut pipeline = ProxyPipelineControls {
         pacer,
         ..ProxyPipelineControls::default()
     }
     .with_leases(leases)
-    .with_intercept_rules(saved_asset_rules(store)?)
-    .with_identity_rules(vec![identity]);
+    .with_intercept_rules(saved_host_rules(store)?)
+    .with_identity_rules(vec![saved_identity(store)?]);
     if let Some(hooks) = SavedHooks::load(store, bus.clone())? {
         pipeline = pipeline.with_hooks(Arc::new(hooks));
     }

@@ -12,6 +12,8 @@ use domain::{
 use policy::{EgressPacer, NoiseProfile, StatefulLeaseRegistry};
 use proxy::ProxyPipelineControls;
 
+use crate::printable;
+
 #[derive(Debug, Args)]
 pub struct In {
     #[arg(long)]
@@ -108,6 +110,13 @@ fn open(workspace: &Path) -> Result<WorkspaceStore, String> {
     WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())
 }
 
+/// For a command that only reads: it may run beside the one that holds the workspace.
+fn read(workspace: &Path) -> Result<WorkspaceStore, String> {
+    let layout = WorkspaceLayout::from_root(workspace);
+    domain::load_manifest(&layout).map_err(|e| e.to_string())?;
+    WorkspaceStore::open_read_only(&layout.db_file).map_err(|e| e.to_string())
+}
+
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -154,7 +163,7 @@ const fn on_off(on: bool) -> &'static str {
 pub fn hook(action: HookAction) -> Result<(), String> {
     match action {
         HookAction::List(In { workspace }) => {
-            let hooks = open(&workspace)?
+            let hooks = read(&workspace)?
                 .list_luau_hooks()
                 .map_err(|e| e.to_string())?;
             if hooks.is_empty() {
@@ -165,8 +174,8 @@ pub fn hook(action: HookAction) -> Result<(), String> {
                     "{:<4} {:<9} {} ({}, version {})",
                     on_off(h.enabled),
                     h.phase,
-                    h.name,
-                    h.id,
+                    printable(&h.name),
+                    printable(&h.id),
                     h.version
                 );
             }
@@ -210,7 +219,7 @@ pub fn hook(action: HookAction) -> Result<(), String> {
             );
         }
         HookAction::Test { hook, exchange } => {
-            let store = open(&hook.workspace)?;
+            let store = read(&hook.workspace)?;
             let h = hook_named(&store, &hook.name)?;
             let blobs = BlobStore::for_workspace(&WorkspaceLayout::from_root(&hook.workspace))
                 .map_err(|e| e.to_string())?;
@@ -222,7 +231,7 @@ pub fn hook(action: HookAction) -> Result<(), String> {
             for (title, text) in [("before", trial.before), ("after", trial.after)] {
                 println!("--- {title}");
                 for line in text.lines() {
-                    println!("{}", crate::printable(line));
+                    println!("{}", printable(line));
                 }
             }
         }
@@ -232,7 +241,7 @@ pub fn hook(action: HookAction) -> Result<(), String> {
             let store = open(&n.workspace)?;
             let h = hook_named(&store, &n.name)?;
             store.delete_luau_hook(&h.id).map_err(|e| e.to_string())?;
-            println!("Deleted '{}'.", h.name);
+            println!("Deleted '{}'.", printable(&h.name));
         }
     }
     Ok(())
@@ -242,14 +251,19 @@ fn switch_hook(n: &Named, on: bool) -> Result<(), String> {
     let store = open(&n.workspace)?;
     let h = hook_named(&store, &n.name)?;
     plugins::switch_hook(&store, &h.id, on)?;
-    println!("'{}' is {}.", h.name, on_off(on));
+    println!("'{}' is {}.", printable(&h.name), on_off(on));
+    if on {
+        for line in h.script.lines() {
+            println!("    | {}", printable(line));
+        }
+    }
     Ok(())
 }
 
 pub fn host_rule(action: HostRuleAction) -> Result<(), String> {
     match action {
         HostRuleAction::List(In { workspace }) => {
-            let rules = open(&workspace)?
+            let rules = read(&workspace)?
                 .list_asset_intercept_rules()
                 .map_err(|e| e.to_string())?;
             if rules.is_empty() {
@@ -260,9 +274,9 @@ pub fn host_rule(action: HostRuleAction) -> Result<(), String> {
                     "{:<4} {} {}  {} ({})",
                     on_off(r.enabled),
                     r.match_kind,
-                    r.pattern,
-                    r.name,
-                    r.id
+                    printable(&r.pattern),
+                    printable(&r.name),
+                    printable(&r.id)
                 );
             }
         }
@@ -294,7 +308,7 @@ pub fn host_rule(action: HostRuleAction) -> Result<(), String> {
             store
                 .delete_asset_intercept_rule(&r.id)
                 .map_err(|e| e.to_string())?;
-            println!("Deleted '{}'.", r.name);
+            println!("Deleted '{}'.", printable(&r.name));
         }
     }
     Ok(())
@@ -304,7 +318,7 @@ fn switch_rule(n: &Named, on: bool) -> Result<(), String> {
     let store = open(&n.workspace)?;
     let r = rule_named(&store, &n.name)?;
     plugins::switch_asset_rule(&store, &r.id, on)?;
-    println!("'{}' is {}.", r.name, on_off(on));
+    println!("'{}' is {}.", printable(&r.name), on_off(on));
     Ok(())
 }
 

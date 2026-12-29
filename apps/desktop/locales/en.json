@@ -1409,7 +1409,7 @@
   "settings.workspace_page.sent_per_host": "Requests per host",
   "settings.workspace_page.host_figures": "{sent} sent, {slowed} told to slow down",
   "settings.host_rules.title": "Blocked hosts",
-  "settings.host_rules.hint": "The proxy, Repeater and the agent send nothing to these, also when they are in scope. To stop the scans and Intruder too, deny the host in Target scope.",
+  "settings.host_rules.hint": "The proxy, scans, Repeater, Intruder and the agent send nothing to these, also when they are in scope.",
   "settings.host_rules.none": "No host is blocked.",
   "settings.host_rules.saved": "Host rule saved",
   "settings.host_rules.deleted": "Host rule deleted",

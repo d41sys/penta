@@ -1,6 +1,7 @@
 //! The one way out to a target: [`route`] checks and pins where a send goes, [`Route`] connects
 //! it. Both apply the workspace's [`Upstream`].
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, PoisonError, RwLock};
@@ -89,6 +90,21 @@ pub struct Route {
     strict_tls: bool,
 }
 
+/// `pipeline` with the host rules `upstream` carries added to its own.
+fn with_host_rules<'a>(
+    pipeline: Option<&'a ProxyPipelineControls>,
+    upstream: &Upstream,
+) -> Cow<'a, ProxyPipelineControls> {
+    let mut pipeline = pipeline.map_or_else(Cow::default, Cow::Borrowed);
+    if !upstream.host_rules.is_empty() {
+        pipeline
+            .to_mut()
+            .intercept_rules
+            .extend_from_slice(&upstream.host_rules);
+    }
+    pipeline
+}
+
 /// Where a send to `host:port` goes under `policy`, `pipeline`'s asset rules and `upstream`.
 ///
 /// A name the policy allows that does not resolve here is still sent to an upstream proxy, which
@@ -107,14 +123,7 @@ pub async fn route(
 ) -> Result<Route, RouteError> {
     let bare = host.trim_matches(['[', ']']);
     let host_port = host_port(bare, port);
-    let default_pipeline;
-    let pipeline = match pipeline {
-        Some(pipeline) => pipeline,
-        None => {
-            default_pipeline = ProxyPipelineControls::default();
-            &default_pipeline
-        }
-    };
+    let pipeline = &*with_host_rules(pipeline, upstream);
     let asset = |ip: Option<IpAddr>| {
         pipeline
             .check_asset_intercept(&host_port, ip)
@@ -151,6 +160,7 @@ pub(crate) async fn browse(
 ) -> Result<Route, RouteError> {
     let bare = host.trim_matches(['[', ']']);
     let host_port = host_port(bare, port);
+    let pipeline = &*with_host_rules(Some(pipeline), upstream);
     let way = Way::to(upstream, bare, port)?;
     let addrs = resolver
         .resolve_for_authorized_browsing(policy, &pipeline.intercept_rules, host, port)

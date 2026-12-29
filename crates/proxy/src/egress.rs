@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Buf;
-use domain::{HeaderList, SessionCookieRecord};
+use domain::{HeaderList, SessionCookieRecord, WorkspaceStore};
 use http_body_util::BodyExt;
 use hyper::Method;
 use hyper::body::Body;
@@ -34,8 +34,27 @@ pub const MAX_SSE_CAPTURE_BYTES: usize = 1024 * 1024;
 /// Default wall-clock cap for incremental `text/event-stream` response capture (2 seconds).
 pub const MAX_SSE_CAPTURE_DURATION: Duration = Duration::from_secs(2);
 
-/// Default TTL used when acquiring per-host leases in [`StatefulLeaseRegistry`].
-pub const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(30);
+/// How long a per-host lease in [`StatefulLeaseRegistry`] outlives a holder that never gives it
+/// back; longer than any request takes.
+pub const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(600);
+
+/// Where the workspace keeps the Assessment User-Agent.
+pub const ASSESSMENT_IDENTITY_KEY: &str = "assessment_identity_json";
+
+/// The Assessment User-Agent the workspace saved.
+///
+/// # Errors
+/// It cannot be read. Send nothing then.
+pub fn saved_identity(store: &WorkspaceStore) -> Result<AssessmentIdentity, String> {
+    match store
+        .get_kv(ASSESSMENT_IDENTITY_KEY)
+        .map_err(|e| e.to_string())?
+    {
+        Some(raw) => serde_json::from_str(&raw)
+            .map_err(|e| format!("saved Assessment User-Agent is unreadable: {e}")),
+        None => Ok(AssessmentIdentity::default()),
+    }
+}
 
 /// Maximum cookies retained in an in-memory [`SessionJarStore`].
 pub const MAX_SESSION_COOKIES: usize = 4096;
@@ -747,7 +766,15 @@ impl ProxyPipelineControls {
             jar.inject_cookie_header(target_url, &mut req.headers);
         }
         if let Some(ref hook) = self.hooks {
+            let was = req.body.len();
             hook.on_request(req)?;
+            // A length that was right stays right; one typed wrong is the person's.
+            if req.body.len() != was
+                && req.headers.get("content-length").map(str::trim) == Some(&was.to_string())
+            {
+                req.headers
+                    .set("content-length", req.body.len().to_string());
+            }
         }
         validate_hook_request(req)?;
         if self.scope_policy.is_some() {
@@ -764,6 +791,16 @@ impl ProxyPipelineControls {
             identity_rules: Vec::new(),
             session_jar: None,
             hooks: self.hooks.clone().filter(|_| hooks),
+            ..self.clone()
+        }
+    }
+
+    /// These controls for a request sent as an account: without the session cookies and the
+    /// hooks, which could put another login beside the account's.
+    pub(crate) fn for_account(&self) -> Self {
+        Self {
+            session_jar: None,
+            hooks: None,
             ..self.clone()
         }
     }

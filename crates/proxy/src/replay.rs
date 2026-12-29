@@ -16,7 +16,7 @@ use http_body_util::Full;
 use hyper::Request;
 use hyper::client::conn::http1;
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use policy::{ActionRisk, PinnedResolver, PolicyDecision, ScopePolicy};
+use policy::{ActionRisk, PaceSlot, PinnedResolver, PolicyDecision, ScopePolicy};
 use protect::{AgentVaultBroker, AgentVaultError};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -26,8 +26,8 @@ use url::Url;
 use crate::audit_config::TokenExtractor;
 use crate::dial::{self, RouteError};
 use crate::egress::{
-    self, HookHttpRequest, HookHttpResponse, MAX_SSE_CAPTURE_BYTES, MAX_SSE_CAPTURE_DURATION,
-    ProxyPipelineControls,
+    self, HookHttpRequest, HookHttpResponse, HostLeaseGuard, MAX_SSE_CAPTURE_BYTES,
+    MAX_SSE_CAPTURE_DURATION, ProxyPipelineControls, saved_identity,
 };
 use crate::group_send::{NO_VAULT, holds_handle};
 use crate::login::wire::{self, Overlay, Secret};
@@ -367,6 +367,34 @@ pub(crate) struct Received {
     pub body: Vec<u8>,
 }
 
+/// What a send holds until its answer is in: room on the host, and the host itself while it
+/// may change something there.
+pub(crate) struct Held {
+    _slot: PaceSlot,
+    _lease: Option<HostLeaseGuard>,
+}
+
+/// Take the host, then wait for the pacer's leave. In that order: a request that is refused is
+/// not one the host got, and [`egress::DEFAULT_LEASE_TTL`] outlasts the wait.
+pub(crate) async fn hold(
+    pipeline: Option<&ProxyPipelineControls>,
+    host_port: &str,
+    actor: &str,
+    method: &str,
+) -> Result<Option<Held>, ReplayError> {
+    let Some(pipeline) = pipeline else {
+        return Ok(None);
+    };
+    let lease = pipeline
+        .acquire_lease(host_port, actor, method)
+        .map_err(ReplayError::PolicyDenied)?;
+    let slot = pipeline.pace_egress(host_port).await;
+    Ok(Some(Held {
+        _slot: slot,
+        _lease: lease,
+    }))
+}
+
 /// One send, without session handling rules.
 pub(crate) async fn replay_once(
     req: &ReplayRequest,
@@ -375,6 +403,18 @@ pub(crate) async fn replay_once(
     options: ReplayOptions<'_>,
     wire: Wire<'_>,
 ) -> Result<(ReplayResponse, Option<Received>), ReplayError> {
+    let saved;
+    let options = if options.pipeline.is_some() {
+        options
+    } else {
+        // Every sender names the job to the origins that asked for it.
+        saved = ProxyPipelineControls::default()
+            .with_identity_rules(vec![saved_identity(store).map_err(ReplayError::Upstream)?]);
+        ReplayOptions {
+            pipeline: Some(&saved),
+            ..options
+        }
+    };
     let orig_parsed = Url::parse(&req.url)
         .map_err(|e| ReplayError::InvalidUrl(req.url.clone(), e.to_string()))?;
     let orig_scheme = orig_parsed.scheme().to_string();
@@ -593,18 +633,13 @@ pub(crate) async fn replay_once(
     )
     .await?;
 
-    let _lease_guard = if let Some(pipeline) = options.pipeline {
-        pipeline
-            .acquire_lease(&host_port, options.actor_label, &working_method)
-            .map_err(ReplayError::PolicyDenied)?
-    } else {
-        None
-    };
-
-    let _slot = match options.pipeline {
-        Some(pipeline) => Some(pipeline.pace_egress(&host_port).await),
-        None => None,
-    };
+    let _held = hold(
+        options.pipeline,
+        &host_port,
+        options.actor_label,
+        &working_method,
+    )
+    .await?;
 
     egress::validate_request_target_path(&path_and_query)
         .map_err(|e| ReplayError::InvalidUrl(working_url.clone(), e))?;
