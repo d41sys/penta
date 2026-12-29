@@ -257,7 +257,8 @@ _penta_integrity() {
   [[ -n $_penta_start_ran ]] || _penta_tamper 'the first prompt command did not run'
   _penta_start_ran=
   current=$(builtin trap -p DEBUG)
-  [[ $current == *_penta_dbg* ]] || _penta_tamper 'the DEBUG trap was removed or replaced'
+  [[ $current == *_penta_dbg* || -n $_penta_rested && $current == "trap -- '' DEBUG" ]] ||
+    _penta_tamper 'the DEBUG trap was removed or replaced'
   builtin shopt -q extdebug || { _penta_tamper 'extdebug was turned off'; builtin shopt -s extdebug; }
   for fn in _penta_dbg _penta_gate_check _penta_read_line _penta_hist_last _penta_random _penta_json_str _penta_drain _penta_precmd_start _penta_precmd_end _penta_install_trap _penta_arm _penta_preexec; do
     builtin declare -F "$fn" >/dev/null || _penta_tamper "the function $fn was removed"
@@ -266,10 +267,18 @@ _penta_integrity() {
 
 _penta_precmd_end() {
   local ret=$?
+  # The prompt calls this from the top: how deep that is. An interrupt that hits a function
+  # leaves its name in FUNCNAME for good in bash 3.2, so the top is not always at 1.
+  _penta_depth=${#FUNCNAME[@]}
   _penta_integrity
   _penta_drain
   _penta_pc_rotate
   _penta_install_trap
+  # Interrupted while it runs a trap, bash never runs that trap again (see _penta_preexec).
+  _penta_live=
+  builtin :
+  [[ -z $_penta_secret || -n $_penta_live ]] ||
+    _penta_tamper 'bash stopped running the check after an interrupt; open a new terminal'
   PS1=${PS1//"$_penta_ps1_a"/}
   PS1=${PS1//"$_penta_ps1_b"/}
   PS1=$_penta_ps1_a$PS1$_penta_ps1_b
@@ -459,6 +468,7 @@ _penta_read_line() {
 # the user entered is where the line is checked; a refused line skips every command of it
 # (functions and subshells included, as the trap is inherited) until the next prompt.
 _penta_dbg() {
+  _penta_live=1
   # The prompt is back: the first PROMPT_COMMAND entry carries a cookie made at the previous
   # prompt, which no line typed since could know, so a line cannot pass for it.
   if [[ -n $_penta_cookie && $BASH_COMMAND == "_penta_precmd_start $_penta_cookie" ]]; then
@@ -477,14 +487,14 @@ _penta_dbg() {
     return 0
   fi
   if [[ -z $_penta_secret ]]; then
-    [[ -n $_penta_armed && -z ${FUNCNAME[1]-} ]] || return 0
+    [[ -n $_penta_armed && ${#FUNCNAME[@]} -le $_penta_depth ]] || return 0
     _penta_armed=
     _penta_preexec
     return 0
   fi
   # The rest of a refused line: nothing of it runs, up to the prompt.
   [[ -z $_penta_deny ]] || return 1
-  [[ -n $_penta_armed && -z ${FUNCNAME[1]-} ]] || return 0
+  [[ -n $_penta_armed && ${#FUNCNAME[@]} -le $_penta_depth ]] || return 0
   _penta_armed=
   local line
   if _penta_read_line; then
@@ -506,22 +516,37 @@ _penta_dbg() {
   return 1
 }
 
-# Puts the check on the DEBUG trap, in front of any trap the user (or bash-preexec) set.
+# Puts the check on the DEBUG trap, in front of any trap the user (or bash-preexec) set. Also of
+# one made out of ours: in `ours; theirs` it is their status that decides if the command runs.
+_penta_alone=
+_penta_rested=
+_penta_trap=
 _penta_install_trap() {
   local current
+  _penta_rested=
   current=$(builtin trap -p DEBUG)
-  [[ $current == *_penta_dbg* ]] && return 0
-  if [[ -n $current ]]; then
-    eval "set -- $current"
+  [[ -n $current && $current == "$_penta_trap" ]] && return 0
+  eval "set -- $current"
+  if [[ -n ${3-} && $3 != _penta_dbg ]]; then
+    _penta_alone=
     builtin trap "_penta_dbg && { $3
 }" DEBUG
   else
+    _penta_alone=1
     builtin trap '_penta_dbg' DEBUG
   fi
+  _penta_trap=$(builtin trap -p DEBUG)
 }
 
 _penta_preexec() {
   _penta_at_prompt=
+  # The line may run, so the trap has nothing left to do until the prompt puts it back. An
+  # interrupt that hits a running trap would leave bash without it for good, and the next line
+  # unchecked: a loop runs the trap before each of its commands.
+  if [[ -n $_penta_alone ]]; then
+    _penta_rested=1
+    builtin trap '' DEBUG
+  fi
   _penta_running=1
   _penta_now_ms
   _penta_started=$REPLY
@@ -539,6 +564,7 @@ _penta_hello_sent=
 _penta_armed=
 _penta_deny=
 _penta_cleanup=
+_penta_depth=1
 _penta_fns=
 _penta_lifted=
 _penta_lnum=0

@@ -664,9 +664,13 @@ impl Drop for PtyOutput {
     }
 }
 
-/// How long the shell itself holds the foreground before a stop takes its command as ended.
+/// How long no job comes before a stop takes the shell as working on the line by itself.
 #[cfg(unix)]
 const BETWEEN_JOBS: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// The same once something was ended: a prompt that is slow to come is not the line.
+#[cfg(unix)]
+const PROMPT_COMES: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// How long commands go on coming before a stop takes them for the line's and not the prompt's.
 #[cfg(unix)]
@@ -877,46 +881,79 @@ impl PtyIo {
         }
     }
 
-    /// The process group in the foreground, when it is a job and not the shell.
+    /// The shell's own process group: it leads its session.
     #[cfg(unix)]
-    fn foreground_job(&self) -> Option<nix::unistd::Pid> {
+    fn shell_group(&self) -> Option<nix::unistd::Pid> {
         let shell = i32::try_from(self.child_pid?).ok()?;
+        (shell > 1).then(|| nix::unistd::Pid::from_raw(shell))
+    }
+
+    /// The process group in the foreground, a job or the shell.
+    #[cfg(unix)]
+    fn foreground_group(&self) -> Option<nix::unistd::Pid> {
         let leader = self
             .master
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .process_group_leader()?;
-        (leader != shell && leader > 1).then(|| nix::unistd::Pid::from_raw(leader))
+        (leader > 1).then(|| nix::unistd::Pid::from_raw(leader))
     }
 
-    /// The job that follows when the shell is only between two commands of a loop or a list.
-    /// `None` once the line has ended, or the shell has kept the front for [`BETWEEN_JOBS`]. What
-    /// started before `stop` is no such job but a shell inside this one, back in front. Jobs have
-    /// to come for as long as `watch`.
+    /// The process group in the foreground, when it is a job and not the shell.
     #[cfg(unix)]
-    fn next_job(
+    fn foreground_job(&self) -> Option<nix::unistd::Pid> {
+        let shell = self.shell_group()?;
+        self.foreground_group().filter(|group| *group != shell)
+    }
+
+    /// Whether no line of the user's runs: the hook knows, and without one the shell reads keys.
+    /// One without a line editor (`dash`) does not show that, and is taken to run a line.
+    #[cfg(unix)]
+    fn line_is_over(&self) -> bool {
+        self.gate.between_lines().unwrap_or_else(|| {
+            self.shell_in_foreground() == Some(true)
+                && self.foreground_in_line_mode() == Some(false)
+        })
+    }
+
+    /// The process group a stop has to end next, or `None` once the line is over: a job, when
+    /// jobs come for as long as `watch`, or the shell, when it works on the line by itself for
+    /// as long as `alone`. What started before `stop` is no such job but a shell inside this one,
+    /// back in front, which is left alone.
+    #[cfg(unix)]
+    fn next_group(
         &self,
         stop: std::time::SystemTime,
         watch: std::time::Duration,
+        alone: std::time::Duration,
     ) -> Option<nix::unistd::Pid> {
         // Linux adds up two rounded times for the start of a process: up to a second too early.
         let stop = stop
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |t| t.as_secs())
             .saturating_sub(u64::from(cfg!(target_os = "linux")));
+        let shell = self.shell_group()?;
         let (mut first_seen, mut idle_since) = (None, std::time::Instant::now());
-        while !self.gate.between_lines() {
-            let job = self.foreground_job().filter(|job| {
-                let started = leader_of(*job).and_then(|pid| process(pid, |p| p.start_time()));
-                started.is_none_or(|at| at >= stop)
+        while !self.line_is_over() {
+            let front = self.foreground_group();
+            let job = front.filter(|group| {
+                *group != shell
+                    && leader_of(*group)
+                        .and_then(|pid| process(pid, |p| p.start_time()))
+                        .is_none_or(|at| at >= stop)
             });
             let now = std::time::Instant::now();
+            let idle = now - idle_since;
             if job.is_some() {
                 idle_since = now;
                 if now - *first_seen.get_or_insert(now) >= watch {
                     return job;
                 }
-            } else if now - idle_since >= BETWEEN_JOBS {
+            } else if front == Some(shell) {
+                if idle >= alone {
+                    return front;
+                }
+            } else if idle >= BETWEEN_JOBS {
                 return None;
             }
             std::thread::sleep(std::time::Duration::from_millis(2));
@@ -924,15 +961,15 @@ impl PtyIo {
         None
     }
 
-    /// What a Global Stop does to a terminal: end the foreground job and keep the shell and its
-    /// background jobs. A shell loop around the job ends with it: as long as the line goes on
-    /// with another command, that one is ended too.
+    /// What a Global Stop does to a terminal: end the line that runs and keep the shell and its
+    /// background jobs. An interrupt can be lost, so as long as the line goes on, with another
+    /// command or in the shell itself, that is ended too.
     #[cfg(unix)]
     fn end_foreground_job(&self) {
         let stop = std::time::SystemTime::now();
-        let Some(mut job) = self
+        let Some(mut group) = self
             .foreground_job()
-            .or_else(|| self.next_job(stop, LINE_GOES_ON))
+            .or_else(|| self.next_group(stop, LINE_GOES_ON, BETWEEN_JOBS))
         else {
             return;
         };
@@ -942,9 +979,14 @@ impl PtyIo {
             let give_up = std::time::Instant::now() + policy::stop::STOP_WAIT;
             let mut watch = LINE_GOES_ON_AFTER_THE_FIRST;
             loop {
-                io.end_job(job);
-                match io.next_job(stop, watch) {
-                    Some(next) if std::time::Instant::now() < give_up => job = next,
+                if io.shell_group() == Some(group) {
+                    // As Ctrl-C would. An interactive shell drops its line and lives on.
+                    let _ = nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGINT);
+                } else {
+                    io.end_job(group);
+                }
+                match io.next_group(stop, watch, PROMPT_COMES) {
+                    Some(next) if std::time::Instant::now() < give_up => group = next,
                     _ => break,
                 }
                 watch = LINE_GOES_ON;
