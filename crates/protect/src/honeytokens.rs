@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
-use domain::{Actor, EventBus, EventKind, HoneytokenRow, ProtectionAuditRow, WorkspaceStore};
+use domain::{
+    Actor, EventBus, EventKind, HoneytokenRow, ProtectionAuditRow, StoreError, WorkspaceStore,
+};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -194,15 +196,16 @@ impl StoredHoneytokens {
 
     /// The labels of the saved canaries found in `parts`, each masked there so that the value is
     /// not kept or shown. Every call with a canary counts one hit; the event and the audit entry
-    /// are written at most once per canary in [`ALARM_QUIET`]. When the canaries cannot be read,
-    /// every part is blanked, since any of them may hold one.
-    pub fn catch(&self, parts: &mut [&mut String], surface: &str) -> Vec<String> {
-        let Ok(rows) = self.store.list_honeytoken_rows() else {
-            for part in parts.iter_mut().filter(|part| !part.is_empty()) {
-                **part = "[not kept: the honeytokens could not be read]".to_string();
-            }
-            return Vec::new();
-        };
+    /// are written at most once per canary in [`ALARM_QUIET`].
+    ///
+    /// # Errors
+    /// The canaries cannot be read: nothing was masked, and any part may hold one.
+    pub fn catch(
+        &self,
+        parts: &mut [&mut String],
+        surface: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        let rows = self.store.list_honeytoken_rows()?;
         let mut labels = Vec::new();
         for row in rows {
             let mut forms = canary_forms(&row.decoy_value);
@@ -223,7 +226,7 @@ impl StoredHoneytokens {
             self.alarm(&row, surface);
             labels.push(row.label);
         }
-        labels
+        Ok(labels)
     }
 
     fn alarm(&self, row: &HoneytokenRow, surface: &str) {
@@ -349,9 +352,9 @@ fn percent_encode_canary(s: &str, uppercase: bool) -> String {
 mod tests {
     use super::*;
 
-    /// A store that cannot be written or read neither floods the alarm nor keeps the canary.
+    /// A store that cannot be written or read neither floods the alarm nor passes for one without canaries.
     #[test]
-    fn a_failing_store_keeps_the_alarm_limit_and_the_mask() -> Result<(), Box<dyn std::error::Error>>
+    fn a_failing_store_keeps_the_alarm_limit_and_is_told() -> Result<(), Box<dyn std::error::Error>>
     {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("workspace.db");
@@ -372,14 +375,14 @@ mod tests {
         breaker.execute_batch("ALTER TABLE protection_audit_log RENAME TO gone")?;
         for _ in 0..3 {
             let mut body = "x=decoy-value-123".to_string();
-            assert_eq!(saved.catch(&mut [&mut body], "test"), ["staging"]);
+            assert_eq!(saved.catch(&mut [&mut body], "test")?, ["staging"]);
             assert_eq!(body, "x=[canary]");
         }
         assert_eq!(bus.snapshot().len(), 1);
 
         breaker.execute_batch("ALTER TABLE gone RENAME TO protection_audit_log")?;
         let mut body = "decoy-value-123".to_string();
-        saved.catch(&mut [&mut body], "test");
+        saved.catch(&mut [&mut body], "test")?;
         let audited: i64 =
             breaker.query_row("SELECT count(*) FROM protection_audit_log", [], |r| {
                 r.get(0)
@@ -387,9 +390,7 @@ mod tests {
         assert_eq!((audited, bus.snapshot().len()), (1, 1));
 
         breaker.execute_batch("DROP TABLE honeytokens")?;
-        let mut body = "decoy-value-123".to_string();
-        assert!(saved.catch(&mut [&mut body], "test").is_empty());
-        assert!(!body.contains("decoy"), "{body}");
+        assert!(saved.catch(&mut [], "test").is_err());
         Ok(())
     }
 

@@ -182,19 +182,33 @@ pub async fn start_oast_catcher(
                                 };
                                 let mut body_text =
                                     String::from_utf8_lossy(&body_bytes).into_owned();
-                                let callback_label = canaries
-                                    .catch(
-                                        &mut [
-                                            &mut path,
-                                            &mut token,
-                                            &mut headers_json,
-                                            &mut body_text,
-                                        ],
-                                        "oast_callback",
-                                    )
-                                    .into_iter()
-                                    .next()
-                                    .unwrap_or_default();
+                                let caught = canaries.catch(
+                                    &mut [
+                                        &mut path,
+                                        &mut token,
+                                        &mut headers_json,
+                                        &mut body_text,
+                                    ],
+                                    "oast_callback",
+                                );
+                                let callback_label = match caught {
+                                    Ok(labels) => labels.into_iter().next().unwrap_or_default(),
+                                    // Any part may hold a canary: only the marker of a scan,
+                                    // which its finding waits for, is kept.
+                                    Err(_) => {
+                                        const NOT_KEPT: &str =
+                                            "[not kept: the honeytokens could not be read]";
+                                        if crate::active::is_canary(&token) {
+                                            path = format!("/cb/{token}");
+                                        } else {
+                                            path = NOT_KEPT.to_string();
+                                            token = NOT_KEPT.to_string();
+                                        }
+                                        headers_json = "[]".to_string();
+                                        body_text = NOT_KEPT.to_string();
+                                        String::new()
+                                    }
+                                };
                                 let preview: String = body_text.chars().take(240).collect();
 
                                 let ts = SystemTime::now()
@@ -383,6 +397,32 @@ mod tests {
             .into_iter()
             .find(|row| row.id == id)
             .map(|row| row.trigger_count))
+    }
+
+    #[tokio::test]
+    async fn unreadable_canaries_keep_only_the_marker_of_a_scan()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("workspace.db");
+        let store = WorkspaceStore::open(&path)?;
+        let mut catcher =
+            start_loopback_oast_catcher("127.0.0.1:0", store.clone(), EventBus::new()).await?;
+        rusqlite::Connection::open(&path)?.execute_batch("DROP TABLE honeytokens")?;
+        let marker = crate::active::canary("probe");
+        for asked in [marker.as_str(), "canary-abc123"] {
+            reqwest::Client::new()
+                .post(format!("{}?k=canary-abc123", catcher.callback_url(asked)))
+                .header("X-Key", "canary-abc123")
+                .body("canary-abc123")
+                .send()
+                .await?;
+        }
+        let hits = store.list_oast_callbacks(10)?;
+        assert_eq!(hits.len(), 2);
+        assert!(hits.iter().any(|hit| hit.token == marker));
+        assert!(!format!("{hits:?}").contains("canary-abc123"), "{hits:?}");
+        catcher.shutdown();
+        Ok(())
     }
 
     fn alarms(bus: &EventBus) -> usize {

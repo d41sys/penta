@@ -127,11 +127,21 @@ pub(crate) async fn connect_proxy_tls(
 }
 
 /// A client config that verifies every server, and trusts `ca` for the name `proxy_host` alone:
-/// for an HTTP client that shares one config between the proxy and the targets behind it.
+/// for an HTTP client that shares one config between the proxy and `target` behind it.
+///
+/// # Errors
+/// `target` has the proxy's own name: the CA would vouch for it too.
 pub(crate) fn config_trusting_proxy_ca(
     proxy_host: &str,
     ca: &[CertificateDer<'static>],
+    target: &str,
 ) -> std::io::Result<rustls::ClientConfig> {
+    let name = |host: &str| server_name(host.trim_end_matches('.'));
+    if name(proxy_host)? == name(target)? {
+        return Err(std::io::Error::other(format!(
+            "its CA certificate must not vouch for {target}, which has the proxy's own name"
+        )));
+    }
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let checks = ProxyCaVerifier {
         proxy: server_name(proxy_host)?,

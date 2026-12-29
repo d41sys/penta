@@ -385,9 +385,22 @@ async fn a_proxy_ca_is_refused_for_a_target_named_like_the_proxy() -> TestResult
     let (origin, at_origin) = https_origin(&ca).await?;
     let dir = tempfile::tempdir()?;
     let store = workspace(&dir)?;
-    let upstream = saved(&store, "127.0.0.1", 9, ca.ca_cert_pem())?;
-    let refused = client(&upstream, origin).await.err().ok_or("refused")?;
-    assert!(refused.to_string().contains("must not"), "{refused}");
+    for host in ["127.0.0.1", "0:0:0:0:0:0:0:1"] {
+        let upstream = saved(&store, host, 9, ca.ca_cert_pem())?;
+        let target = if host.contains(':') { "::1" } else { host };
+        let route = proxy::route(
+            &ScopePolicy::new(vec![target.to_string()], vec![], true),
+            &PinnedResolver::from_system()?,
+            None,
+            &upstream,
+            target,
+            origin.port(),
+            ActionRisk::Passive,
+        )
+        .await?;
+        let refused = route.http_client().err().ok_or("refused")?;
+        assert!(refused.contains("must not"), "{refused}");
+    }
     assert_eq!(logged(&at_origin), Vec::<String>::new());
     Ok(())
 }

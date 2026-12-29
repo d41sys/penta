@@ -771,6 +771,16 @@ fn relocate(
     place: &RelocationPlace,
 ) -> Option<(AuditRequest, InsertionPoint)> {
     let rule = place.rule(point)?;
+    // A field inside an array cannot be taken out: that would be a copy, not a move.
+    if point.kind == InsertionKind::Json
+        && let Ok(body) = serde_json::from_str::<Value>(&req.body)
+        && point
+            .name
+            .match_indices('/')
+            .any(|(at, _)| body.pointer(&point.name[..at]).is_some_and(Value::is_array))
+    {
+        return None;
+    }
     // A form body takes the place of a JSON object only, and of no other body.
     if matches!(rule.target, PayloadRelocationTarget::FormField(_)) && !req.body.is_empty() {
         let fits = if point.kind == InsertionKind::Json {
@@ -795,13 +805,6 @@ fn relocate(
         headers: out.headers,
         body: String::from_utf8(out.body).ok()?,
     };
-    // A field inside an array cannot be taken out: that would be a copy, not a move.
-    if point.kind == InsertionKind::Json
-        && serde_json::from_str::<Value>(&out.body)
-            .is_ok_and(|body| body.pointer(&point.name).is_some())
-    {
-        return None;
-    }
     let (kind, name, position) = match rule.target {
         PayloadRelocationTarget::QueryParam(name) => {
             let url = Url::parse(&out.url).ok()?;
@@ -1252,6 +1255,12 @@ pub(crate) fn canary(seed: &str) -> String {
     static KEY: LazyLock<String> = LazyLock::new(policy::generate_run_nonce);
     let digest = Sha256::digest(format!("{}{seed}", *KEY));
     format!("x{}", &hex::encode(digest)[..10])
+}
+
+/// Whether `text` has the shape [`canary`] gives.
+pub(crate) fn is_canary(text: &str) -> bool {
+    text.strip_prefix('x')
+        .is_some_and(|hex| hex.len() == 10 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// Different for every run.
@@ -3079,18 +3088,20 @@ mod tests {
             json,
             r#"{"a":[{"b":"1"}],"c":"2"}"#,
         );
-        let place = RelocationPlace::Header("X-Term".into());
-        let moved = |name: &str| {
+        let moved = |name: &str, place: &RelocationPlace| {
             let point = InsertionPoint {
                 kind: InsertionKind::Json,
                 name: name.into(),
                 base_value: "1".into(),
                 position: 0,
             };
-            relocate(&request, &point, &place)
+            relocate(&request, &point, place)
         };
-        assert!(moved("/a/0/b").is_none());
-        assert!(moved("/c").is_some_and(|(out, _)| !out.body.contains("\"c\"")));
+        let header = RelocationPlace::Header("X-Term".into());
+        for place in [&header, &RelocationPlace::Form, &RelocationPlace::Query] {
+            assert!(moved("/a/0/b", place).is_none(), "{place:?}");
+        }
+        assert!(moved("/c", &header).is_some_and(|(out, _)| !out.body.contains("\"c\"")));
     }
 
     #[test]
