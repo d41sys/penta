@@ -28,9 +28,17 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
 
+use domain::{BlobStore, EventBus, WorkspaceStore};
+use protect::AgentVaultBroker;
+
 use crate::dial::{self, RouteError};
 use crate::egress::{ProxyPipelineControls, apply_assessment_identity_ua};
 use crate::intruder::AttackControl;
+use crate::login::{
+    AccountLogin, AccountSend, Caller, LoginBudget, LoginContext, NotUsable, SessionRegistry,
+    SignInMode, Standing, account_login, send_as, unsafe_to_follow,
+};
+use crate::replay::{ReplayError, ReplayOptions, ReplayRequest};
 use crate::suite::{HttpExchange, SiteMapTree, SuiteLogger, ToolSource};
 use crate::upstream::Upstream;
 
@@ -168,6 +176,73 @@ pub struct CrawlReport {
     pub skipped_by_robots: usize,
     pub timed_out_hosts: Vec<String>,
     pub truncated: bool,
+    /// A crawl as an account that could not stay signed in: it ended there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_out: Option<SignedOut>,
+    /// Addresses a crawl as an account did not read, the first [`MAX_LISTED_ADDRESSES`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_visited: Vec<NotVisited>,
+    #[serde(default)]
+    pub not_visited_count: usize,
+    /// Addresses a crawl as an account never asks for, the first [`MAX_LISTED_ADDRESSES`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<LeftOut>,
+    #[serde(default)]
+    pub left_out_count: usize,
+    /// Why History could not record a send; nothing was sent after it.
+    #[serde(default)]
+    pub history_failed: Option<String>,
+}
+
+/// Entries [`CrawlReport::not_visited`] and [`CrawlReport::left_out`] list.
+pub const MAX_LISTED_ADDRESSES: usize = 100;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedOut {
+    pub account: String,
+    pub why: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotVisited {
+    pub url: String,
+    pub why: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeftOut {
+    pub url: String,
+    pub why: LeftOutWhy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeftOutWhy {
+    /// The account's login, or its role, does not reach the host.
+    AnotherHost,
+    MaySignOutOrDelete,
+}
+
+/// The account a crawl acts as ([`send_as`]), and what signing it in takes.
+#[derive(Clone)]
+pub struct CrawlAccount {
+    pub name: String,
+    pub store: WorkspaceStore,
+    pub sessions: Arc<SessionRegistry>,
+    pub blobs: Option<BlobStore>,
+    pub bus: Option<EventBus>,
+    /// The sign-ins of this run; an audit that follows shares it.
+    pub budget: Arc<LoginBudget>,
+    /// Fills `{{vault:}}` handles in the login's steps.
+    pub vault_broker: Option<AgentVaultBroker>,
+}
+
+impl std::fmt::Debug for CrawlAccount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CrawlAccount")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Fatal crawler initialization error.
@@ -186,6 +261,8 @@ pub struct CrawlOptions {
     pub suite_logger: Option<Arc<Mutex<SuiteLogger>>>,
     /// Pause/stop control shared with the owning scan task; checked before each page.
     pub control: Option<Arc<AttackControl>>,
+    /// Fetch as this account; without one, as a visitor.
+    pub account: Option<CrawlAccount>,
 }
 
 impl CrawlOptions {
@@ -198,6 +275,7 @@ impl CrawlOptions {
             site_map: pipeline.site_map.clone(),
             suite_logger: pipeline.suite_logger.clone(),
             control: None,
+            account: None,
         }
     }
 
@@ -356,7 +434,9 @@ pub async fn crawl_targets(
         state.enqueue(parsed, 0);
     }
 
-    while let Some((url, depth)) = state.pop_next() {
+    while !state.ended()
+        && let Some((url, depth)) = state.pop_next()
+    {
         if let Some(control) = &options.control
             && !control.proceed().await
         {
@@ -383,7 +463,17 @@ pub async fn crawl_targets(
             continue;
         }
 
+        // Before robots and the sitemap: a host the account may not go to is not asked at all.
+        if !state.admits(&url) {
+            state.miss_if_ended(&url);
+            continue;
+        }
+
         state.bootstrap_origin(&url, depth).await;
+        if state.ended() {
+            state.miss_if_ended(&url);
+            continue;
+        }
 
         if state.timed_out_hosts.contains(&host_key) {
             continue;
@@ -404,7 +494,18 @@ pub async fn crawl_targets(
                 }
                 state.process_response(&resp, depth);
             }
-            FetchOutcome::RedirectBlocked | FetchOutcome::Failed | FetchOutcome::TimedOut => {}
+            FetchOutcome::RedirectBlocked | FetchOutcome::Failed | FetchOutcome::TimedOut => {
+                state.miss_if_ended(&url);
+            }
+        }
+    }
+    // What was still queued when the account was signed out.
+    if state.ended() {
+        state.truncated = true;
+        while let Some((url, _)) = state.pop_next() {
+            if !state.discovered_urls.contains(url.as_str()) {
+                state.miss_if_ended(&url);
+            }
         }
     }
 
@@ -433,6 +534,15 @@ struct CrawlState<'a> {
     skipped_out_of_scope: usize,
     skipped_by_robots: usize,
     truncated: bool,
+    /// The account's login for each origin asked about; `None`: it does not reach it.
+    logins: HashMap<String, Option<Arc<AccountLogin>>>,
+    signed_out: Option<SignedOut>,
+    /// Why History could not record a send as the account: nothing more is sent.
+    history_failed: Option<String>,
+    not_visited: Vec<NotVisited>,
+    not_visited_urls: HashSet<String>,
+    left_out: Vec<LeftOut>,
+    left_out_urls: HashSet<String>,
 }
 
 impl<'a> CrawlState<'a> {
@@ -465,7 +575,94 @@ impl<'a> CrawlState<'a> {
             skipped_out_of_scope: 0,
             skipped_by_robots: 0,
             truncated: false,
+            logins: HashMap::new(),
+            signed_out: None,
+            history_failed: None,
+            not_visited: Vec::new(),
+            not_visited_urls: HashSet::new(),
+            left_out: Vec::new(),
+            left_out_urls: HashSet::new(),
         }
+    }
+
+    /// Nothing more is sent: not as the account, and not without it.
+    const fn ended(&self) -> bool {
+        self.signed_out.is_some() || self.history_failed.is_some()
+    }
+
+    fn sign_out(&mut self, why: String) {
+        if let Some(account) = &self.options.account {
+            self.signed_out.get_or_insert_with(|| SignedOut {
+                account: account.name.clone(),
+                why,
+            });
+        }
+    }
+
+    fn miss(&mut self, url: &Url, why: &str) {
+        if self.not_visited_urls.insert(url.to_string())
+            && self.not_visited.len() < MAX_LISTED_ADDRESSES
+        {
+            self.not_visited.push(NotVisited {
+                url: url.to_string(),
+                why: why.to_string(),
+            });
+        }
+    }
+
+    fn miss_if_ended(&mut self, url: &Url) {
+        if self.signed_out.is_some() {
+            self.miss(url, "the crawl ended signed out");
+        } else if self.history_failed.is_some() {
+            self.miss(url, "History could not record a request");
+        }
+    }
+
+    fn leave_out(&mut self, url: &Url, why: LeftOutWhy) {
+        if self.left_out_urls.insert(url.to_string()) && self.left_out.len() < MAX_LISTED_ADDRESSES
+        {
+            self.left_out.push(LeftOut {
+                url: url.to_string(),
+                why,
+            });
+        }
+    }
+
+    /// Whether `url` may be asked for. As an account: only where its login goes, and only
+    /// what does not look like signing out or deleting; what is left out is listed. An
+    /// account that cannot be used ends the crawl here, before anything goes out.
+    fn admits(&mut self, url: &Url) -> bool {
+        let Some(account) = &self.options.account else {
+            return true;
+        };
+        if self.ended() {
+            return false;
+        }
+        if unsafe_to_follow("GET", url) {
+            self.leave_out(url, LeftOutWhy::MaySignOutOrDelete);
+            return false;
+        }
+        let origin = url.origin().ascii_serialization();
+        if !self.logins.contains_key(&origin) {
+            let login = match account_login(&account.store, &account.name, url) {
+                Ok(Some(login)) => Some(Arc::new(login)),
+                Err(NotUsable::Host) => None,
+                Ok(None) => {
+                    self.sign_out("no enabled login names it".to_string());
+                    return false;
+                }
+                Err(why) => {
+                    self.sign_out(why.to_string());
+                    return false;
+                }
+            };
+            self.logins.insert(origin.clone(), login);
+        }
+        let reached = self.logins.get(&origin).is_some_and(Option::is_some);
+        if !reached {
+            self.leave_out(url, LeftOutWhy::AnotherHost);
+        }
+        reached
     }
 
     fn record_out_of_scope(&mut self, key: &str) {
@@ -735,6 +932,9 @@ impl<'a> CrawlState<'a> {
                         else {
                             return FetchOutcome::RedirectBlocked;
                         };
+                        if !self.admits(&next_url) {
+                            return FetchOutcome::RedirectBlocked;
+                        }
                         if self.cfg.respect_robots_txt {
                             self.ensure_robots_loaded(&next_url).await;
                             if !self.is_allowed_by_robots(&next_url) {
@@ -773,6 +973,10 @@ impl<'a> CrawlState<'a> {
         let host_key = format!("{}:{port}", host.to_ascii_lowercase());
         if self.timed_out_hosts.contains(&host_key) {
             return FetchOutcome::TimedOut;
+        }
+
+        if !self.admits(current_url) {
+            return FetchOutcome::RedirectBlocked;
         }
 
         let routed = dial::route(
@@ -816,83 +1020,32 @@ impl<'a> CrawlState<'a> {
             &self.options.identity_rules,
         );
 
-        let Ok(Ok(client)) = route
-            .http_client()
-            .map(|client| client.timeout(timeout).build())
-        else {
-            return FetchOutcome::Failed;
-        };
-
-        let mut req_builder = client.get(current_url.as_str());
-        for (k, v) in &req_headers {
-            req_builder = req_builder.header(k, v);
-        }
-
+        // The one place that says how a hop is sent.
         let started = Instant::now();
-        let deadline = tokio::time::Instant::now() + timeout;
-        let control = self.options.control.clone();
-        let stopped = async {
-            match &control {
-                Some(control) => control.stopped().await,
-                None => std::future::pending().await,
+        let account = self.options.account.as_ref();
+        let sent = match account {
+            None => {
+                self.send_as_visitor(&route, current_url, &req_headers, timeout)
+                    .await
+            }
+            Some(account) => {
+                self.send_as_account(account, current_url, &req_headers, timeout)
+                    .await
             }
         };
-        let send_result = tokio::select! {
-            biased;
-            () = stopped => return FetchOutcome::Failed,
-            sent = tokio::time::timeout_at(deadline, req_builder.send()) => sent,
-        };
-
-        let mut resp = match send_result {
-            Ok(Ok(r)) => r,
-            Ok(Err(err)) if err.is_timeout() => {
+        let Fetched {
+            status_code,
+            headers: resp_headers,
+            body,
+            body_truncated,
+        } = match sent {
+            Ok(fetched) => fetched,
+            Err(Missed::TimedOut) => {
                 self.record_host_timeout(&host_key);
                 return FetchOutcome::TimedOut;
             }
-            Err(_) => {
-                self.record_host_timeout(&host_key);
-                return FetchOutcome::TimedOut;
-            }
-            Ok(Err(_)) => return FetchOutcome::Failed,
+            Err(Missed::Failed) => return FetchOutcome::Failed,
         };
-
-        let status_code = resp.status().as_u16();
-        let resp_headers = crate::capture_headers(resp.headers());
-
-        let mut body = Vec::new();
-        let mut body_truncated = false;
-        loop {
-            match tokio::time::timeout_at(deadline, resp.chunk()).await {
-                Ok(Ok(Some(chunk))) => {
-                    let remaining = self.cfg.max_body_bytes.saturating_sub(body.len());
-                    if remaining == 0 {
-                        body_truncated = true;
-                        break;
-                    }
-                    if chunk.len() > remaining {
-                        body.extend_from_slice(&chunk[..remaining]);
-                        body_truncated = true;
-                        break;
-                    }
-                    body.extend_from_slice(&chunk);
-                }
-                Ok(Ok(None)) => break,
-                Ok(Err(err)) if err.is_timeout() => {
-                    self.record_host_timeout(&host_key);
-                    return FetchOutcome::TimedOut;
-                }
-                Err(_) => {
-                    self.record_host_timeout(&host_key);
-                    return FetchOutcome::TimedOut;
-                }
-                Ok(Err(_)) => {
-                    if body.is_empty() {
-                        return FetchOutcome::Failed;
-                    }
-                    break;
-                }
-            }
-        }
 
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
         self.consecutive_timeouts.insert(host_key.clone(), 0);
@@ -926,6 +1079,196 @@ impl<'a> CrawlState<'a> {
             final_url: current_url.clone(),
             status_code,
             headers: resp_headers,
+            body,
+            body_truncated,
+        })
+    }
+
+    async fn send_as_visitor(
+        &self,
+        route: &dial::Route,
+        url: &Url,
+        req_headers: &HeaderList,
+        timeout: Duration,
+    ) -> Result<Fetched, Missed> {
+        let Ok(Ok(client)) = route
+            .http_client()
+            .map(|client| client.timeout(timeout).build())
+        else {
+            return Err(Missed::Failed);
+        };
+
+        let mut req_builder = client.get(url.as_str());
+        for (k, v) in req_headers {
+            req_builder = req_builder.header(k, v);
+        }
+
+        let deadline = tokio::time::Instant::now() + timeout;
+        let control = self.options.control.clone();
+        let stopped = async {
+            match &control {
+                Some(control) => control.stopped().await,
+                None => std::future::pending().await,
+            }
+        };
+        let send_result = tokio::select! {
+            biased;
+            () = stopped => return Err(Missed::Failed),
+            sent = tokio::time::timeout_at(deadline, req_builder.send()) => sent,
+        };
+
+        let mut resp = match send_result {
+            Ok(Ok(r)) => r,
+            Ok(Err(err)) if err.is_timeout() => {
+                return Err(Missed::TimedOut);
+            }
+            Err(_) => {
+                return Err(Missed::TimedOut);
+            }
+            Ok(Err(_)) => return Err(Missed::Failed),
+        };
+
+        let status_code = resp.status().as_u16();
+        let resp_headers = crate::capture_headers(resp.headers());
+
+        let mut body = Vec::new();
+        let mut body_truncated = false;
+        loop {
+            match tokio::time::timeout_at(deadline, resp.chunk()).await {
+                Ok(Ok(Some(chunk))) => {
+                    let remaining = self.cfg.max_body_bytes.saturating_sub(body.len());
+                    if remaining == 0 {
+                        body_truncated = true;
+                        break;
+                    }
+                    if chunk.len() > remaining {
+                        body.extend_from_slice(&chunk[..remaining]);
+                        body_truncated = true;
+                        break;
+                    }
+                    body.extend_from_slice(&chunk);
+                }
+                Ok(Ok(None)) => break,
+                Ok(Err(err)) if err.is_timeout() => {
+                    return Err(Missed::TimedOut);
+                }
+                Err(_) => {
+                    return Err(Missed::TimedOut);
+                }
+                Ok(Err(_)) => {
+                    if body.is_empty() {
+                        return Err(Missed::Failed);
+                    }
+                    break;
+                }
+            }
+        }
+
+        Ok(Fetched {
+            status_code,
+            headers: resp_headers,
+            body,
+            body_truncated,
+        })
+    }
+
+    /// One hop as the account, by [`send_as`]: it puts the session on, signs in again where
+    /// that is called for, writes the History row and masks the answer.
+    async fn send_as_account(
+        &mut self,
+        account: &CrawlAccount,
+        url: &Url,
+        req_headers: &HeaderList,
+        timeout: Duration,
+    ) -> Result<Fetched, Missed> {
+        let origin = url.origin().ascii_serialization();
+        let Some(login) = self.logins.get(&origin).cloned().flatten() else {
+            return Err(Missed::Failed);
+        };
+        let request = ReplayRequest {
+            method: "GET".to_string(),
+            url: url.to_string(),
+            headers: req_headers.clone(),
+            body: Vec::new(),
+        };
+        let send = AccountSend {
+            ctx: LoginContext {
+                policy: self.policy,
+                store: &account.store,
+                blobs: account.blobs.as_ref(),
+                bus: account.bus.as_ref(),
+                vault_broker: account.vault_broker.as_ref(),
+            },
+            sessions: &account.sessions,
+            caller: Caller::Run(Arc::clone(&account.budget)),
+            sign_in: SignInMode::May,
+            refused: &|_| false,
+            tested: &[],
+        };
+        let options = ReplayOptions {
+            blobs: account.blobs.as_ref(),
+            bus: account.bus.as_ref(),
+            tool_source: ToolSource::Crawler,
+            upstream: Some(self.upstream),
+            timeout: Some(timeout),
+            ..ReplayOptions::default()
+        };
+        let control = self.options.control.clone();
+        let stopped = async {
+            match &control {
+                Some(control) => control.stopped().await,
+                None => std::future::pending().await,
+            }
+        };
+        let started = Instant::now();
+        let answer = tokio::select! {
+            biased;
+            () = stopped => return Err(Missed::Failed),
+            answer = send_as(&login, &request, send, options) => answer,
+        };
+        let answer = match answer {
+            Ok(answer) => answer,
+            Err(ReplayError::SignIn { why, .. }) => {
+                self.sign_out(why.to_string());
+                return Err(Missed::Failed);
+            }
+            Err(ReplayError::Unrecorded { reason, .. }) => {
+                self.history_failed = Some(reason);
+                return Err(Missed::Failed);
+            }
+            Err(ReplayError::PolicyDenied(why)) => {
+                self.miss(url, &why);
+                return Err(Missed::Failed);
+            }
+            Err(ReplayError::Transport(_)) if started.elapsed() >= timeout => {
+                return Err(Missed::TimedOut);
+            }
+            Err(_) => return Err(Missed::Failed),
+        };
+        // An answer from a session that is gone, or may be, is not a page of the account's.
+        match answer.standing {
+            Some(Standing::Dead) => {
+                self.miss(url, "the account's session ends on this address");
+                return Err(Missed::Failed);
+            }
+            Some(Standing::Unknown) => {
+                self.miss(
+                    url,
+                    answer
+                        .doubt
+                        .unwrap_or("refused, and not known to be signed in"),
+                );
+                return Err(Missed::Failed);
+            }
+            Some(Standing::Alive) | None => {}
+        }
+        let response = answer.response;
+        let mut body = response.body_utf8.into_bytes();
+        let body_truncated = body.len() > self.cfg.max_body_bytes;
+        body.truncate(self.cfg.max_body_bytes);
+        Ok(Fetched {
+            status_code: response.status_code,
+            headers: response.headers,
             body,
             body_truncated,
         })
@@ -1014,8 +1357,28 @@ impl<'a> CrawlState<'a> {
             skipped_by_robots: self.skipped_by_robots,
             timed_out_hosts: self.timed_out_hosts.into_iter().collect(),
             truncated: self.truncated,
+            signed_out: self.signed_out,
+            not_visited_count: self.not_visited_urls.len(),
+            not_visited: self.not_visited,
+            left_out_count: self.left_out_urls.len(),
+            left_out: self.left_out,
+            history_failed: self.history_failed,
         }
     }
+}
+
+/// The answer of one hop.
+struct Fetched {
+    status_code: u16,
+    headers: HeaderList,
+    body: Vec<u8>,
+    body_truncated: bool,
+}
+
+/// Why a hop has no answer to read.
+enum Missed {
+    TimedOut,
+    Failed,
 }
 
 struct FetchedResponse {

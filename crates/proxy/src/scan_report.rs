@@ -57,10 +57,15 @@ pub enum UntestedReason {
     RarelyUseful,
     /// The login the input's requests needed could not sign in.
     SignInFailed,
+    /// As an account nothing is sent that looks like signing out or deleting.
+    UnsafeAsAccount,
+    /// A form a crawl found that is not a GET is not sent as an account: it may change what
+    /// the account holds. GET forms and links are tested as the account.
+    FormAsAccount,
 }
 
 impl UntestedReason {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 10] = [
         Self::NoAnswer,
         Self::BudgetSpent,
         Self::Stopped,
@@ -69,6 +74,8 @@ impl UntestedReason {
         Self::Repeated,
         Self::RarelyUseful,
         Self::SignInFailed,
+        Self::UnsafeAsAccount,
+        Self::FormAsAccount,
     ];
 
     /// The strategy left the input out; the scan is whole without it.

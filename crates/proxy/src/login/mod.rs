@@ -155,7 +155,7 @@ impl fmt::Display for SignInWhy {
                  that only a signed-in user sees",
             ),
             Self::NeedsVault => f.write_str(
-                "a login step takes a secret from your vault, which only your own sends have",
+                "a login step takes a secret from your vault, which this send does not have",
             ),
             Self::RunLimit => f.write_str(
                 "it has been signed in as often as an agent run may, or a server in one hour",

@@ -1152,7 +1152,7 @@ impl Host {
 
     /// The accounts that sign in by themselves, and where each login stands. Rules that cannot
     /// be read give none: Sessions says why, and a run fails.
-    fn load_signs_in(&self) -> impl Future<Output = Vec<SignsIn>> + Send + 'static {
+    pub(crate) fn load_signs_in(&self) -> impl Future<Output = Vec<SignsIn>> + Send + 'static {
         let store = self.store.clone();
         let sessions = Arc::clone(&self.sessions);
         async move {

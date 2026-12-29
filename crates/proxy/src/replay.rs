@@ -213,6 +213,8 @@ pub struct ReplayOptions<'a> {
     /// Set when the answer returned failed the login's check and was not cleared: nothing is
     /// to be judged clean from it.
     pub dead_answer: Option<&'a AtomicBool>,
+    /// A limit on the whole of one send, under the client's own. `None`: that one only.
+    pub timeout: Option<Duration>,
 }
 
 impl Default for ReplayOptions<'_> {
@@ -235,6 +237,7 @@ impl Default for ReplayOptions<'_> {
             tested: &[],
             keep_typed: false,
             dead_answer: None,
+            timeout: None,
         }
     }
 }
@@ -397,6 +400,23 @@ pub(crate) async fn hold(
 
 /// One send, without session handling rules.
 pub(crate) async fn replay_once(
+    req: &ReplayRequest,
+    policy: &ScopePolicy,
+    store: &WorkspaceStore,
+    options: ReplayOptions<'_>,
+    wire: Wire<'_>,
+) -> Result<(ReplayResponse, Option<Received>), ReplayError> {
+    let limit = options.timeout;
+    let send = Box::pin(exchange(req, policy, store, options, wire));
+    match limit {
+        Some(limit) => tokio::time::timeout(limit, send)
+            .await
+            .unwrap_or_else(|_| Err(ReplayError::Transport("the answer took too long".into()))),
+        None => send.await,
+    }
+}
+
+async fn exchange(
     req: &ReplayRequest,
     policy: &ScopePolicy,
     store: &WorkspaceStore,
