@@ -398,7 +398,10 @@ pub(crate) async fn run(
             outcome = Err(SignInWhy::StillSignedOut);
         }
     }
-    attempt.close(outcome.is_ok());
+    // Written with the attempt's end, so that a process that ends has not forgotten it. A
+    // person's test adds no failure.
+    let unconfirmed = !test && login.counts_at_sign_in() && check != CheckResult::Passed;
+    attempt.close(outcome.is_ok() && !unconfirmed);
     Run {
         steps,
         check,

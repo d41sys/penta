@@ -5,14 +5,14 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use domain::HeaderList;
+use domain::{HeaderList, WorkspaceStore};
 use policy::{Effect, request_effect};
 use protect::ResponseRedactor;
 use url::{Origin, Url};
 
 use super::engine::{self, CheckResult, Session};
 use super::wire::Overlay;
-use super::{Login, LoginContext, LoginUse, SignIn, SignInWhy, Slot, select};
+use super::{Login, LoginContext, LoginUse, SignIn, SignInWhy, Slot, can_prove, select};
 use crate::replay::{ReplayRequest, ReplayResponse};
 
 /// Longest wait for the answer to one step or check of a login.
@@ -37,7 +37,7 @@ pub(crate) struct State {
     unproven: bool,
     /// The check page fails without a session, so passing it says something.
     page_needs_session: bool,
-    /// The failed login this session stands for is counted.
+    /// The failed login this session stands for is counted, when it was not at sign-in.
     counted: bool,
     /// The origins earlier sessions were made for.
     origins: Vec<Origin>,
@@ -52,10 +52,17 @@ pub(crate) struct State {
 }
 
 impl State {
-    /// The session held is one nothing has proven, about to be dropped: it stands for a login
-    /// that may have failed. `true` the first time, when the caller counts that failure.
-    fn end_unproven(&mut self) -> bool {
-        self.session.is_some() && self.unproven && !std::mem::replace(&mut self.counted, true)
+    /// The session held is one nothing has proven, and is about to be dropped or was refused:
+    /// count the failed login it stands for, once. One counted when it signed in is not
+    /// counted again ([`Login::counts_at_sign_in`]).
+    fn count_unproven(&mut self, store: &WorkspaceStore, login: &Login, now_ms: i64) {
+        if !login.counts_at_sign_in()
+            && self.session.is_some()
+            && self.unproven
+            && !std::mem::replace(&mut self.counted, true)
+        {
+            let _ = store.count_failed_login(&login.key, now_ms);
+        }
     }
 
     fn remember(&mut self) {
@@ -102,21 +109,13 @@ impl Entry {
     }
 
     /// The check page turned the session of `revision` away: it is not sent again, and the
-    /// next request signs in. `true` when the caller counts a failed login for it.
-    pub(super) fn expire(&self, revision: u64) -> bool {
+    /// next request signs in.
+    pub(super) fn expire(&self, revision: u64) {
         let mut state = locked(&self.state);
-        if state.revision != revision {
-            return false;
+        if state.revision == revision {
+            state.session = None;
+            state.revision += 1;
         }
-        let uncounted = state.end_unproven();
-        state.session = None;
-        state.revision += 1;
-        uncounted
-    }
-
-    /// [`State::end_unproven`], of a session about to be replaced.
-    fn end_unproven(&self) -> bool {
-        locked(&self.state).end_unproven()
     }
 
     /// The check page has been seen to fail without a session.
@@ -261,8 +260,8 @@ impl Lease<'_> {
         let mut next = Session::clone(held);
         if next.absorb(&url, set_cookies.get_all("set-cookie"), now_ms, true) {
             let same = state.revision == self.revision;
-            if next.is_empty() && state.end_unproven() {
-                let _ = self.ctx.store.count_failed_login(&self.login.key, now_ms);
+            if next.is_empty() {
+                state.count_unproven(self.ctx.store, &self.login, now_ms);
             }
             state.session = (!next.is_empty()).then(|| Arc::new(next));
             state.revision += 1;
@@ -275,7 +274,7 @@ impl Lease<'_> {
         }
     }
 
-    /// A request sent again under this session passed: the session works.
+    /// The session has been seen to work: it counts for no failed login.
     pub(super) fn proven(&self) {
         let mut state = locked(&self.entry.state);
         if state.unproven && state.revision == self.revision {
@@ -485,12 +484,7 @@ impl SessionRegistry {
         url: Option<&Url>,
     ) -> Result<(), SignInWhy> {
         // Counted before the next one is made.
-        if lease.entry.end_unproven() {
-            let _ = lease
-                .ctx
-                .store
-                .count_failed_login(&lease.login.key, self.now());
-        }
+        locked(&lease.entry.state).count_unproven(lease.ctx.store, &lease.login, self.now());
         let ran = Box::pin(engine::run(
             &lease.ctx,
             self,
@@ -554,7 +548,11 @@ impl SessionRegistry {
             // Only the request that failed, sent again, shows anything about the session.
             if lease.resent && !lease.typed && lease.session.is_some() {
                 let mut state = locked(&entry.state);
-                if lease.fresh && state.unproven && state.revision == lease.revision {
+                if lease.fresh
+                    && state.unproven
+                    && state.revision == lease.revision
+                    && can_prove(answer.status_code)
+                {
                     state.unproven = false;
                     let _ = lease.ctx.store.reset_login(&login.key);
                 }
@@ -571,11 +569,8 @@ impl SessionRegistry {
             // login failed. Counted once a session, and no second login for this request.
             if (lease.fresh || lease.resent) && state.unproven && lease.session.is_some() {
                 state.refused.insert(digest);
-                if !lease.typed
-                    && state.epoch == lease.epoch
-                    && !std::mem::replace(&mut state.counted, true)
-                {
-                    let _ = lease.ctx.store.count_failed_login(&login.key, self.now());
+                if !lease.typed && state.epoch == lease.epoch {
+                    state.count_unproven(lease.ctx.store, &login, self.now());
                 }
                 return Ok(Judged::Dead);
             }
@@ -650,7 +645,14 @@ impl SessionRegistry {
                             engine::ask(&next.ctx, &policy, self, &login, session, page, holds)
                                 .await;
                         match said {
-                            CheckResult::Passed => return Ok(Judged::Clean),
+                            CheckResult::Passed => {
+                                // Without a check page a passed request was asked, which
+                                // is not what counts such a login.
+                                if login.counts_at_sign_in() {
+                                    next.proven();
+                                }
+                                return Ok(Judged::Clean);
+                            }
                             CheckResult::Failed => {}
                             _ => return Ok(Judged::Dead),
                         }

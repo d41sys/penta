@@ -127,8 +127,9 @@ impl fmt::Display for SignInWhy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Stopped => f.write_str(
-                "the login is stopped after three failures in a row: run Test login, or save a \
-                 changed login",
+                "the login is stopped: three sign-ins in a row failed, or its check page did not \
+                 confirm them. Check the password, and the check page if it has one, then run Test \
+                 login or save a changed login",
             ),
             Self::HourlyLimit { .. } => {
                 f.write_str("the login has signed in as often as its hourly limit allows")
@@ -210,6 +211,21 @@ pub(crate) struct Login {
     /// Sealed, whatever the stored rule holds.
     pub steps: Vec<LoginStep>,
     pub literals: Vec<secrets::Literals>,
+}
+
+/// Whether an answer with this status says anything about the session: a rate limit or a
+/// server error is no proof that it works.
+pub(crate) fn can_prove(status: u16) -> bool {
+    status != 429 && status < 500
+}
+
+impl Login {
+    /// Whether a sign-in that nothing confirmed is counted as failed when it is made. With a
+    /// check page that gave no verdict it is; without one, only the session being replaced,
+    /// cleared or refused says so, and it is counted then. The one place that decides.
+    pub(crate) fn counts_at_sign_in(&self) -> bool {
+        self.check.page.is_some()
+    }
 }
 
 fn action_of(rule: &SessionRule) -> Option<&SessionAction> {
