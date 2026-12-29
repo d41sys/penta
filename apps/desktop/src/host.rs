@@ -23,7 +23,8 @@ use domain::{
 };
 use lab::RunningLab;
 use policy::{
-    EgressPacer, NoiseProfile, SAVED_SCOPE_KEY, SavedScope, ScopePolicy, WorkspaceWriter,
+    EgressPacer, NoiseProfile, SAVED_SCOPE_KEY, SavedScope, ScopePolicy, StatefulLeaseRegistry,
+    WorkspaceWriter,
 };
 use protect::AgentVaultBroker;
 use proxy::oast_dns::RunningDnsCatcher;
@@ -34,15 +35,17 @@ use proxy::replay::{
 };
 use proxy::{
     AttackControl, InterceptController, InterceptRule, ListenerSettings, ProxyConfig,
-    ProxyPipelineControls, ProxyStartOptions, ReplayOptions, ReplayRequest, RunningOastCatcher,
-    RunningProxy, RunningSocks5Proxy, SecretChanges, SessionJarStore, WsInterceptController,
-    WsRepeaterSession, decode_body_for_text, default_intercept_rules, start_proxy_with_options,
+    ProxyStartOptions, ReplayOptions, ReplayRequest, RunningOastCatcher, RunningProxy,
+    RunningSocks5Proxy, SecretChanges, SessionJarStore, WsInterceptController, WsRepeaterSession,
+    decode_body_for_text, default_intercept_rules, start_proxy_with_options,
 };
 use proxy::{LoginUse, SessionRegistry};
 use pty::PtySession;
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Runtime;
 use tokio::sync::Mutex;
+
+mod traffic;
 
 const DESKTOP_CAPTURE_KV: &str = "desktop_capture";
 const INTERCEPT_RULES_FILE: &str = "intercept-rules.json";
@@ -70,6 +73,8 @@ pub struct Host {
     pub(crate) bus: EventBus,
     pub(crate) scope: Arc<Mutex<ScopePolicy>>,
     pub(crate) pacer: Arc<Mutex<EgressPacer>>,
+    /// Which sender is changing things on a host right now.
+    pub(crate) leases: Arc<StatefulLeaseRegistry>,
     pub(crate) vault: AgentVaultBroker,
     pub(crate) vault_roles: Arc<Mutex<Vec<VaultRoleSummary>>>,
     pub(crate) mentor: Arc<Mutex<MentorLens>>,
@@ -217,6 +222,7 @@ impl Host {
             bus: EventBus::new(),
             scope: Arc::new(Mutex::new(scope)),
             pacer: Arc::new(Mutex::new(EgressPacer::from_profile(noise))),
+            leases: Arc::new(StatefulLeaseRegistry::new()),
             vault: AgentVaultBroker::ephemeral().with_mask_key(mask_key),
             vault_roles: Arc::new(Mutex::new(Vec::new())),
             mentor: Arc::new(Mutex::new(MentorLens::new())),
@@ -261,17 +267,13 @@ impl Host {
         let bus = self.bus.clone();
         let scope = Arc::clone(&self.scope);
         let proxy = Arc::clone(&self.proxy);
-        let jar = self.session_jar.clone();
+        let traffic = self.traffic();
+        // Not the operator's copy: agents send through this proxy too, and may not spend a
+        // credential by writing its handle.
+        let vault = self.vault.clone();
         let workspace_dir = self.workspace_dir.clone();
         async move {
-            let unapplied = unapplied_settings(&store)?;
-            if !unapplied.is_empty() {
-                return Err(format!(
-                    "the proxy does not apply these saved settings yet ({}); turn them off to \
-                     start it",
-                    unapplied.join(", ")
-                ));
-            }
+            let pipeline = traffic.proxy_controls().await?;
             let listen_addr = ListenerSettings::load(&store)?.listen_addr()?;
             let policy = proxy_scope(&store, &*scope.lock().await);
             let cfg = ProxyConfig {
@@ -279,7 +281,6 @@ impl Host {
                 ..ProxyConfig::default()
             };
             let mut guard = proxy.lock().await;
-            let pipeline = ProxyPipelineControls::default().with_saved_session_jar(Arc::new(jar));
             if let Some(prev) = guard.take() {
                 prev.shutdown();
             }
@@ -293,6 +294,7 @@ impl Host {
                 ProxyStartOptions::default()
                     .with_ca_dir(proxy_ca_dir(&workspace_dir))
                     .with_passthrough_out_of_scope(true)
+                    .with_vault(vault)
                     .with_pipeline(pipeline),
             )
             .await
@@ -640,17 +642,9 @@ impl Host {
         let scope = Arc::clone(&self.scope);
         let vault = self.vault.for_operator();
         let sessions = Arc::clone(&self.sessions);
+        let traffic = self.traffic();
         stoppable(policy::stop::WorkKind::Replay, async move {
-            let mut request = request;
-            if raw.is_none() {
-                let hook_store = store.clone();
-                request = tokio::task::spawn_blocking(move || {
-                    apply_request_luau_hooks(&hook_store, &mut request)?;
-                    Ok::<_, String>(request)
-                })
-                .await
-                .map_err(|e| e.to_string())??;
-            }
+            let controls = traffic.controls().await?;
             let policy = scope.lock().await.for_operator();
             let sent = replay_following_redirects(
                 match &raw {
@@ -665,6 +659,7 @@ impl Host {
                 ReplayOptions {
                     blobs: Some(&blobs),
                     bus: Some(&bus),
+                    pipeline: Some(&controls),
                     http2: settings.http2,
                     redirect_cookies: settings.redirect_cookies,
                     connection: settings.connection.as_deref(),
@@ -1110,140 +1105,6 @@ pub fn reason_phrase(code: u16) -> &'static str {
         504 => "Gateway Timeout",
         _ => "",
     }
-}
-
-/// Apply enabled workspace `"request"` Luau hooks to a framed [`ReplayRequest`].
-/// Enforces origin lock (scheme/host/port cannot change), 1 MiB body cap before and after
-/// every hook, control-character validation, and Penta's sandboxed Luau VM (zero OS/FS/net).
-pub(crate) fn apply_request_luau_hooks(
-    store: &WorkspaceStore,
-    request: &mut ReplayRequest,
-) -> Result<(), String> {
-    let hooks = store.list_luau_hooks().map_err(|e| e.to_string())?;
-    let active: Vec<_> = hooks
-        .into_iter()
-        .filter(|h| h.enabled && h.phase == "request")
-        .collect();
-    if active.is_empty() || request.body.len() > plugins::luau_runtime::MAX_HOOK_BODY_BYTES {
-        return Ok(());
-    }
-    let orig_url =
-        url::Url::parse(&request.url).map_err(|e| format!("invalid request URL: {e}"))?;
-    let orig_origin = (
-        orig_url.scheme().to_string(),
-        orig_url.host_str().map(str::to_ascii_lowercase),
-        orig_url.port_or_known_default(),
-    );
-
-    for hook in active {
-        let headers_json: Vec<[String; 2]> = request
-            .headers
-            .iter()
-            .map(|(k, v)| [k.to_string(), v.to_string()])
-            .collect();
-        let payload = serde_json::json!({
-            "method": request.method,
-            "url": request.url,
-            "headers": headers_json,
-            "body": String::from_utf8_lossy(&request.body),
-        });
-        let mutated = plugins::run_luau_http_hook(&hook.script, "on_request", &payload)
-            .map_err(|e| format!("Luau request hook `{}` failed: {e}", hook.name))?;
-        if let Some(m) = mutated.get("method").and_then(|v| v.as_str()) {
-            if m.is_empty() || m.chars().any(|c| !c.is_ascii_alphanumeric() && c != '-') {
-                return Err(format!(
-                    "Luau request hook `{}` produced an invalid HTTP method",
-                    hook.name
-                ));
-            }
-            request.method = m.to_string();
-        }
-        if let Some(u) = mutated.get("url").and_then(|v| v.as_str()) {
-            if u.chars().any(char::is_control) {
-                return Err(format!(
-                    "Luau request hook `{}` produced control characters in URL",
-                    hook.name
-                ));
-            }
-            let next_url = url::Url::parse(u).map_err(|e| {
-                format!(
-                    "Luau request hook `{}` produced an invalid URL: {e}",
-                    hook.name
-                )
-            })?;
-            let next_origin = (
-                next_url.scheme().to_string(),
-                next_url.host_str().map(str::to_ascii_lowercase),
-                next_url.port_or_known_default(),
-            );
-            if next_origin != orig_origin {
-                return Err(format!(
-                    "Luau request hook `{}` attempted to change request origin (blocked by policy)",
-                    hook.name
-                ));
-            }
-            request.url = next_url.to_string();
-        }
-        if let Some(b) = mutated.get("body").and_then(|v| v.as_str()) {
-            if b.len() > plugins::luau_runtime::MAX_HOOK_BODY_BYTES {
-                return Err(format!(
-                    "Luau request hook `{}` exceeded {} byte body limit",
-                    hook.name,
-                    plugins::luau_runtime::MAX_HOOK_BODY_BYTES
-                ));
-            }
-            request.body = b.as_bytes().to_vec();
-        }
-        if let Some(arr) = mutated.get("headers").and_then(|v| v.as_array()) {
-            let mut next = domain::HeaderList::default();
-            for pair in arr {
-                if let Some(items) = pair.as_array()
-                    && items.len() == 2
-                    && let (Some(k), Some(v)) = (items[0].as_str(), items[1].as_str())
-                {
-                    if k.is_empty()
-                        || k.chars().any(char::is_control)
-                        || v.chars().any(|c| matches!(c, '\r' | '\n' | '\0'))
-                    {
-                        return Err(format!(
-                            "Luau request hook `{}` emitted invalid header characters",
-                            hook.name
-                        ));
-                    }
-                    next.push(k, v);
-                }
-            }
-            request.headers = next;
-        }
-    }
-    Ok(())
-}
-
-/// Saved settings [`Host::start_proxy`] does not apply to the proxy (a hook would be skipped, a
-/// rule ignored); a non-empty answer refuses the start.
-fn unapplied_settings(store: &WorkspaceStore) -> Result<Vec<&'static str>, String> {
-    let mut found = Vec::new();
-    let hooks = store.list_luau_hooks().map_err(|e| e.to_string())?;
-    if hooks.iter().any(|h| h.enabled) {
-        found.push("Luau hooks");
-    }
-    let rules = store
-        .list_asset_intercept_rules()
-        .map_err(|e| e.to_string())?;
-    if rules.iter().any(|r| r.enabled) {
-        found.push("asset intercept rules");
-    }
-    if let Some(raw) = store
-        .get_kv("assessment_identity_json")
-        .map_err(|e| e.to_string())?
-    {
-        let identity: serde_json::Value = serde_json::from_str(&raw)
-            .map_err(|e| format!("saved Assessment User-Agent is unreadable: {e}"))?;
-        if identity.get("enabled").and_then(|e| e.as_bool()) == Some(true) {
-            found.push("Assessment User-Agent");
-        }
-    }
-    Ok(found)
 }
 
 #[cfg(test)]

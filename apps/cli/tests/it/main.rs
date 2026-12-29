@@ -20,6 +20,7 @@ mod operator_controls_cli;
 mod plugin_install_cli;
 mod protect_adversarial;
 mod smoke;
+mod traffic_cmds;
 mod tries_cli;
 mod upstream_rules;
 mod workbench_cli_parity;

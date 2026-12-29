@@ -326,9 +326,7 @@ async fn a_handle_no_vault_fills_in_never_reaches_the_server() -> TestResult {
         &[request.clone(), request],
         &env.policy,
         &env.store,
-        None,
-        None,
-        None,
+        &proxy::ReplayOptions::default(),
         std::time::Duration::from_secs(2),
     )
     .await;

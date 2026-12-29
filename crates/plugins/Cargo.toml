@@ -34,6 +34,7 @@ os = { path = "../os" }
 
 [dev-dependencies]
 proptest.workspace = true
+tempfile = "3"
 protect = { path = "../protect", default-features = false }
 os = { path = "../os", features = ["test-home"] }
 

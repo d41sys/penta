@@ -231,9 +231,7 @@ async fn send(
                 &[request.clone(), request],
                 &policy,
                 store,
-                None,
-                None,
-                None,
+                &proxy::ReplayOptions::default(),
                 Duration::from_secs(2),
             )
             .await;

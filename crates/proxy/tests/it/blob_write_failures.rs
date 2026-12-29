@@ -199,9 +199,10 @@ async fn last_byte_race_reports_bodies_it_cannot_store() -> TestResult {
         &[get(lab.addr, "/a"), get(lab.addr, "/b")],
         &lab.policy,
         &lab.store,
-        Some(&lab.blobs),
-        None,
-        None,
+        &proxy::ReplayOptions {
+            blobs: Some(&lab.blobs),
+            ..proxy::ReplayOptions::default()
+        },
         Duration::from_secs(5),
     )
     .await?;

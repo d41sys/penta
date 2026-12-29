@@ -21,6 +21,7 @@ mod appearance;
 mod assistant;
 mod backups;
 mod general;
+mod host_rules;
 mod hosts;
 mod keyboard;
 mod layout;

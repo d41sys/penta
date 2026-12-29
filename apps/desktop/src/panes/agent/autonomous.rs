@@ -871,6 +871,7 @@ async fn run_autonomous_task(req: RunRequest) {
 
     let options = AutonomousRunOptions {
         pacer: Some(pacer),
+        controls: Some(host.traffic().unpaced()),
         cancel: Some(cancel),
         approver: Some(build_approver(
             Arc::clone(&host),

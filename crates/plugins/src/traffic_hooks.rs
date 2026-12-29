@@ -4,8 +4,12 @@
 
 use std::sync::Arc;
 
-use domain::{Actor, EventBus, EventKind, HeaderList, LuauHookRecord, WorkspaceStore};
+use domain::{
+    Actor, AssetInterceptRuleRecord, BlobStore, EventBus, EventKind, HeaderList, LuauHookRecord,
+    TrafficRecord, WorkspaceStore,
+};
 use policy::{AssessmentIdentity, AssetInterceptRule, EgressPacer, StatefulLeaseRegistry};
+use proxy::encoding::{DEFAULT_MAX_DECODED_BYTES, unpack_body};
 use proxy::{HookHttpRequest, HookHttpResponse, ProxyPipelineControls, RequestResponseHook};
 use serde_json::{Value, json};
 use url::Url;
@@ -43,6 +47,25 @@ pub fn save_hook(store: &WorkspaceStore, hook: &LuauHookRecord) -> Result<(), St
     validate_luau_http_hook(&hook.script, &[hook_function(&hook.phase)?])
         .map_err(|e| e.to_string())?;
     store.upsert_luau_hook(hook).map_err(|e| e.to_string())
+}
+
+/// Turn a saved hook on or off. Off always works, also for a script that no longer compiles.
+///
+/// # Errors
+/// There is no such hook, it cannot run, or the store refused.
+pub fn switch_hook(store: &WorkspaceStore, id: &str, on: bool) -> Result<(), String> {
+    let mut hook = store
+        .list_luau_hooks()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|h| h.id == id)
+        .ok_or("this hook is no longer saved")?;
+    hook.enabled = on;
+    if on {
+        save_hook(store, &hook)
+    } else {
+        store.upsert_luau_hook(&hook).map_err(|e| e.to_string())
+    }
 }
 
 /// The enabled hooks, run in the order saved, oldest change first.
@@ -264,6 +287,51 @@ pub fn run_response_hook(script: &str, resp: &mut HookHttpResponse) -> Result<()
     Ok(())
 }
 
+/// Check `rule` and save it, as a new one or over the one with its id.
+///
+/// # Errors
+/// No name, a kind, pattern or action that cannot be applied, or the store refused.
+pub fn save_asset_rule(
+    store: &WorkspaceStore,
+    rule: &AssetInterceptRuleRecord,
+) -> Result<(), String> {
+    if rule.name.trim().is_empty() {
+        return Err("a host rule needs a name".to_string());
+    }
+    AssetInterceptRule::parse(
+        &rule.id,
+        &rule.name,
+        rule.enabled,
+        &rule.match_kind,
+        &rule.pattern,
+        &rule.action,
+    )?;
+    store
+        .upsert_asset_intercept_rule(rule)
+        .map_err(|e| e.to_string())
+}
+
+/// Turn a saved host rule on or off. Off always works, also for a rule that cannot be applied.
+///
+/// # Errors
+/// There is no such rule, it cannot be applied, or the store refused.
+pub fn switch_asset_rule(store: &WorkspaceStore, id: &str, on: bool) -> Result<(), String> {
+    let mut rule = store
+        .list_asset_intercept_rules()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|r| r.id == id)
+        .ok_or("this host rule is no longer saved")?;
+    rule.enabled = on;
+    if on {
+        save_asset_rule(store, &rule)
+    } else {
+        store
+            .upsert_asset_intercept_rule(&rule)
+            .map_err(|e| e.to_string())
+    }
+}
+
 /// The saved asset rules.
 ///
 /// # Errors
@@ -282,14 +350,14 @@ pub fn saved_asset_rules(store: &WorkspaceStore) -> Result<Vec<AssetInterceptRul
 }
 
 /// The controls the saved settings ask of every send, with `pacer` and `leases` shared by all
-/// of them.
+/// of them. A sender that takes its own room on the host gives no `pacer`.
 ///
 /// # Errors
 /// A saved setting cannot be read: sending without it is not the same as not having it.
 pub fn saved_pipeline(
     store: &WorkspaceStore,
     bus: &EventBus,
-    pacer: Arc<EgressPacer>,
+    pacer: Option<Arc<EgressPacer>>,
     leases: Arc<StatefulLeaseRegistry>,
 ) -> Result<ProxyPipelineControls, String> {
     let identity = match store
@@ -300,13 +368,95 @@ pub fn saved_pipeline(
             .map_err(|e| format!("saved Assessment User-Agent is unreadable: {e}"))?,
         None => AssessmentIdentity::default(),
     };
-    let mut pipeline = ProxyPipelineControls::default()
-        .with_pacer(pacer)
-        .with_leases(leases)
-        .with_intercept_rules(saved_asset_rules(store)?)
-        .with_identity_rules(vec![identity]);
+    let mut pipeline = ProxyPipelineControls {
+        pacer,
+        ..ProxyPipelineControls::default()
+    }
+    .with_leases(leases)
+    .with_intercept_rules(saved_asset_rules(store)?)
+    .with_identity_rules(vec![identity]);
     if let Some(hooks) = SavedHooks::load(store, bus.clone())? {
         pipeline = pipeline.with_hooks(Arc::new(hooks));
     }
     Ok(pipeline)
+}
+
+/// A stored message before and after a hook, as text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookTrial {
+    pub before: String,
+    pub after: String,
+}
+
+/// Run `script` over a stored exchange, sending nothing.
+///
+/// # Errors
+/// The exchange lacks the message `phase` names, its body cannot be read, or the script failed.
+pub fn try_hook(
+    phase: &str,
+    script: &str,
+    record: &TrafficRecord,
+    blobs: &BlobStore,
+) -> Result<HookTrial, String> {
+    let read = |hash: &Option<String>| match hash {
+        Some(hash) => blobs.get(hash).map_err(|e| e.to_string()),
+        None => Ok(Vec::new()),
+    };
+    let headers = |json: &str| {
+        serde_json::from_str::<HeaderList>(json).map_err(|e| format!("its headers: {e}"))
+    };
+    if hook_function(phase)? == "on_request" {
+        let mut req = HookHttpRequest {
+            method: record.method.clone(),
+            scheme: record.scheme.as_http_str().unwrap_or("http").to_string(),
+            host: record.host.clone(),
+            path: record.path.clone(),
+            headers: headers(&record.request_headers_json)?,
+            body: read(&record.request_blob_hash)?,
+        };
+        let text = |r: &HookHttpRequest| {
+            message_text(&format!("{} {}", r.method, r.path), &r.headers, &r.body)
+        };
+        let before = text(&req);
+        run_request_hook(script, &mut req)?;
+        return Ok(HookTrial {
+            before,
+            after: text(&req),
+        });
+    }
+    if record.status_code == 0 {
+        return Err("this exchange has no response".to_string());
+    }
+    let mut resp = HookHttpResponse {
+        method: record.method.clone(),
+        host: record.host.clone(),
+        path: record.path.clone(),
+        status_code: record.status_code,
+        headers: headers(&record.response_headers_json)?,
+        body: read(&record.response_blob_hash)?,
+    };
+    // As on the wire: a hook sees the plain body.
+    unpack_body(&mut resp.headers, &mut resp.body, DEFAULT_MAX_DECODED_BYTES);
+    let text = |r: &HookHttpResponse| {
+        message_text(&format!("HTTP {}", r.status_code), &r.headers, &r.body)
+    };
+    let before = text(&resp);
+    run_response_hook(script, &mut resp)?;
+    Ok(HookTrial {
+        before,
+        after: text(&resp),
+    })
+}
+
+fn message_text(first: &str, headers: &HeaderList, body: &[u8]) -> String {
+    let mut out = first.to_string();
+    for (name, value) in headers.iter() {
+        out.push('\n');
+        out.push_str(name);
+        out.push_str(": ");
+        out.push_str(value);
+    }
+    out.push_str("\n\n");
+    out.push_str(&String::from_utf8_lossy(body));
+    out
 }

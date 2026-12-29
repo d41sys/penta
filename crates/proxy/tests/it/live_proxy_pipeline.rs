@@ -312,7 +312,7 @@ async fn pacer_and_stateful_leases_track_enforce_and_release_via_raii()
     let host_key = upstream_addr.to_string();
     assert!(leases.acquire(&host_key, "foreign-worker", Duration::from_secs(30)));
     let raw_req = format!(
-        "GET http://{upstream_addr}/paced HTTP/1.1\r\nHost: {upstream_addr}\r\nConnection: close\r\n\r\n"
+        "POST http://{upstream_addr}/paced HTTP/1.1\r\nHost: {upstream_addr}\r\nConnection: close\r\n\r\n"
     );
     let locked_resp = send_raw_http_via_proxy(running.addr, &raw_req).await?;
     assert!(locked_resp.contains("423 Locked"));
@@ -343,7 +343,7 @@ async fn pacer_and_stateful_leases_track_enforce_and_release_via_raii()
     let stats = pacer.host_stats();
     let host_stat = stats
         .iter()
-        .find(|s| s.host == host_key)
+        .find(|s| s.host == normalized_host)
         .ok_or("expected pacer stats for upstream host")?;
     assert_eq!(host_stat.requests_total, 1);
     assert_eq!(host_stat.throttle_events, 1);

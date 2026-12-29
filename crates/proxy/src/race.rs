@@ -4,7 +4,7 @@
 //! and Jason Haddix's "Two-Eye" baseline application workflow methodology.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -15,7 +15,7 @@ use tokio::sync::Barrier;
 use url::Url;
 
 use crate::dial;
-use crate::group_send::{NO_VAULT, holds_handle};
+use crate::group_send::{NO_VAULT, holds_handle, through_pipeline};
 use crate::login::{LoginUse, SessionRegistry};
 use crate::raw_http::{RawReadError, RawTarget, record_exchange, serialize_request};
 use crate::replay::{
@@ -423,14 +423,12 @@ pub async fn run_last_byte_race(
     requests: &[ReplayRequest],
     policy: &ScopePolicy,
     store: &WorkspaceStore,
-    blobs: Option<&BlobStore>,
-    bus: Option<&EventBus>,
-    upstream: Option<&Upstream>,
+    options: &ReplayOptions<'_>,
     timeout: Duration,
 ) -> Result<LastByteRaceReport, ReplayError> {
     policy::stop::run(
         policy::stop::WorkKind::Request,
-        run_last_byte_race_now(requests, policy, store, blobs, bus, upstream, timeout),
+        run_last_byte_race_now(requests, policy, store, options, timeout),
     )
     .await
     .unwrap_or_else(|stopped| Err(ReplayError::Transport(stopped.to_string())))
@@ -440,9 +438,7 @@ async fn run_last_byte_race_now(
     requests: &[ReplayRequest],
     policy: &ScopePolicy,
     store: &WorkspaceStore,
-    blobs: Option<&BlobStore>,
-    bus: Option<&EventBus>,
-    upstream: Option<&Upstream>,
+    options: &ReplayOptions<'_>,
     timeout: Duration,
 ) -> Result<LastByteRaceReport, ReplayError> {
     if !(2..=MAX_RACE_CONCURRENCY).contains(&requests.len()) {
@@ -450,7 +446,8 @@ async fn run_last_byte_race_now(
             "a race needs 2 to {MAX_RACE_CONCURRENCY} requests"
         )));
     }
-    let upstream = Upstream::given_or_saved(upstream, store).map_err(ReplayError::Upstream)?;
+    let upstream =
+        Upstream::given_or_saved(options.upstream, store).map_err(ReplayError::Upstream)?;
     // A marker stands for a session and is never sent.
     let mut requests = Cow::Borrowed(requests);
     if requests
@@ -459,6 +456,13 @@ async fn run_last_byte_race_now(
     {
         for r in requests.to_mut() {
             crate::login::wire::strip_markers(&mut r.url, &mut r.headers, &mut r.body);
+        }
+    }
+    if let Some(pipeline) = options.pipeline {
+        for r in requests.to_mut() {
+            *r = through_pipeline(r, pipeline)
+                .await
+                .map_err(ReplayError::Transport)?;
         }
     }
     let requests = &*requests;
@@ -473,10 +477,32 @@ async fn run_last_byte_race_now(
                 return Err(ReplayError::PolicyDenied(reason));
             }
         }
-        let target =
-            RawTarget::resolve(&req.url, policy, &upstream, None, ActionRisk::Active).await?;
+        let target = RawTarget::resolve(
+            &req.url,
+            policy,
+            &upstream,
+            options.pipeline,
+            ActionRisk::Active,
+        )
+        .await?;
         let bytes = serialize_request(req, &target)?;
         prepared.push((target, bytes));
+    }
+    let mut leases = Vec::new();
+    let mut slots = Vec::new();
+    if let Some(pipeline) = options.pipeline {
+        for (req, (target, _)) in requests.iter().zip(&prepared) {
+            leases.extend(
+                pipeline
+                    .acquire_lease(&target.host_port, options.actor_label, &req.method)
+                    .map_err(ReplayError::PolicyDenied)?,
+            );
+        }
+        // The point of a race is that its requests go together: it takes one place on a host.
+        let hosts: BTreeSet<&str> = prepared.iter().map(|(t, _)| t.host.as_str()).collect();
+        for host in hosts {
+            slots.push(pipeline.pace_egress(host).await);
+        }
     }
     let mut conns =
         futures_util::future::join_all(prepared.iter().map(|(target, _)| target.connect()))
@@ -523,10 +549,17 @@ async fn run_last_byte_race_now(
         let outcome = match resp {
             Ok(resp) => {
                 *status_histogram.entry(resp.status).or_default() += 1;
+                if let Some(pipeline) = options.pipeline {
+                    pipeline.record_egress_status(
+                        &target.host_port,
+                        resp.status,
+                        resp.headers.get("retry-after"),
+                    );
+                }
                 let recorded = record_exchange(
                     store,
-                    blobs,
-                    bus,
+                    options.blobs,
+                    options.bus,
                     ToolSource::Repeater,
                     target,
                     req,

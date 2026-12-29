@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 use url::{Origin, Url};
 
 use crate::egress::{
-    HookHttpRequest, evaluate_typed_url, typed_request_target, validate_request_target_path,
+    HookHttpRequest, ProxyPipelineControls, evaluate_typed_url, typed_request_target,
+    validate_request_target_path,
 };
 use crate::race::run_last_byte_race;
 use crate::raw_http::{RawConn, RawTarget, record_exchange, serialize_request};
@@ -227,24 +228,17 @@ pub async fn send_group(
                 .await;
             }
             let race: Vec<ReplayRequest> = requests.iter().map(|r| r.request.clone()).collect();
-            let report = match run_last_byte_race(
-                &race,
-                policy,
-                store,
-                options.blobs,
-                options.bus,
-                options.upstream,
-                GROUP_RESPONSE_TIMEOUT,
-            )
-            .await
-            {
-                Ok(report) => report,
-                Err(e) => {
-                    return (0..requests.len())
-                        .map(|i| GroupSendOutcome::failed(i, e.to_string()))
-                        .collect();
-                }
-            };
+            let report =
+                match run_last_byte_race(&race, policy, store, &options, GROUP_RESPONSE_TIMEOUT)
+                    .await
+                {
+                    Ok(report) => report,
+                    Err(e) => {
+                        return (0..requests.len())
+                            .map(|i| GroupSendOutcome::failed(i, e.to_string()))
+                            .collect();
+                    }
+                };
             let mut raced = report.outcomes;
             raced.sort_by_key(|o| o.index);
             let mut out = Vec::with_capacity(raced.len());
@@ -633,6 +627,42 @@ impl Chains<'_, '_> {
     }
 }
 
+/// `req` after the pipeline's identity, session and request hooks, on the same origin and with
+/// a target that can be sent. What the hooks made of it is still to be checked against scope.
+pub(crate) async fn through_pipeline(
+    req: &ReplayRequest,
+    pipeline: &ProxyPipelineControls,
+) -> Result<ReplayRequest, String> {
+    let url = Url::parse(&req.url).map_err(|e| format!("'{}' is not a URL: {e}", req.url))?;
+    let path = typed_request_target(&req.url);
+    let hook = HookHttpRequest {
+        method: req.method.clone(),
+        scheme: url.scheme().to_string(),
+        host: url.host_str().map_or_else(String::new, |h| {
+            url.port_or_known_default()
+                .map_or_else(|| h.to_string(), |p| format!("{h}:{p}"))
+        }),
+        path: path.clone(),
+        headers: req.headers.clone(),
+        body: req.body.clone(),
+    };
+    let hook = pipeline
+        .prepare_request(req.url.clone(), hook)
+        .await
+        .map_err(|e| format!("request hook error: {e}"))?;
+    validate_request_target_path(&hook.path)?;
+    Ok(ReplayRequest {
+        method: hook.method,
+        url: if hook.path == path {
+            req.url.clone()
+        } else {
+            format!("{}{}", url.origin().ascii_serialization(), hook.path)
+        },
+        headers: hook.headers,
+        body: hook.body,
+    })
+}
+
 /// `req` as a single send would put it on the wire: through the pipeline's scope, identity,
 /// session and request hooks, scope-checked again with the method the hooks left, its
 /// origin-form target checked, then its vault placeholders filled in. Gives the request to
@@ -645,37 +675,15 @@ async fn prepare(
 ) -> Result<Prepared, String> {
     let url = Url::parse(&req.url).map_err(|e| format!("'{}' is not a URL: {e}", req.url))?;
     let origin = url.origin();
-    let path = typed_request_target(&req.url);
     let mut out = req.clone();
     out.headers.remove("connection");
     // A marker stands for a session and is never sent.
     crate::login::wire::strip_markers(&mut out.url, &mut out.headers, &mut out.body);
     if let Some(pipeline) = options.pipeline {
-        let hook = HookHttpRequest {
-            method: req.method.clone(),
-            scheme: url.scheme().to_string(),
-            host: url.host_str().map_or_else(String::new, |h| {
-                url.port_or_known_default()
-                    .map_or_else(|| h.to_string(), |p| format!("{h}:{p}"))
-            }),
-            path: path.clone(),
-            headers: req.headers.clone(),
-            body: req.body.clone(),
-        };
-        let hook = pipeline
-            .prepare_request(req.url.clone(), hook)
-            .await
-            .map_err(|e| format!("request hook error: {e}"))?;
-        validate_request_target_path(&hook.path)?;
-        if hook.path != path {
-            out.url = format!("{}{}", origin.ascii_serialization(), hook.path);
-        }
-        out.method = hook.method;
-        out.headers = hook.headers;
+        out = through_pipeline(&out, pipeline).await?;
         out.headers.remove("connection");
-        out.body = hook.body;
     } else {
-        validate_request_target_path(&path)?;
+        validate_request_target_path(&typed_request_target(&out.url))?;
     }
     if let PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } =
         evaluate_typed_url(policy, &out.url, risk_of(&out))

@@ -949,8 +949,18 @@ fn sanitize_pace_config(config: PaceConfig) -> PaceConfig {
     }
 }
 
+/// One bucket per host whichever port is asked: some senders name `host:port`, others `host`,
+/// and it is the same machine that answers.
 fn normalize_host_key(host: &str) -> String {
-    host.trim().trim_end_matches('.').to_ascii_lowercase()
+    let host = host.trim();
+    let bare = match host.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or(rest),
+        None => match host.split_once(':') {
+            Some((name, port)) if !port.contains(':') => name,
+            _ => host,
+        },
+    };
+    bare.trim_end_matches('.').to_ascii_lowercase()
 }
 
 fn prune_buckets(map: &mut HashMap<String, Bucket>, now: Instant, max_buckets: usize) {

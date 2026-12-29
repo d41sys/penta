@@ -91,8 +91,9 @@ pub use runner::{
     run_tier0_http_probe, run_tier2_job, sandbox_read_rules, workspace_readable,
 };
 pub use traffic_hooks::{
-    ASSESSMENT_IDENTITY_KEY, HOOK_PHASES, SavedHooks, hook_function, run_request_hook,
-    run_response_hook, save_hook, saved_asset_rules, saved_pipeline,
+    ASSESSMENT_IDENTITY_KEY, HOOK_PHASES, HookTrial, SavedHooks, hook_function, run_request_hook,
+    run_response_hook, save_asset_rule, save_hook, saved_asset_rules, saved_pipeline,
+    switch_asset_rule, switch_hook, try_hook,
 };
 
 #[cfg(test)]

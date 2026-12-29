@@ -159,9 +159,7 @@ async fn a_last_byte_race_is_stopped() -> Outcome {
                 &[request(addr), request(addr)],
                 &scope(addr),
                 &store,
-                None,
-                None,
-                None,
+                &proxy::ReplayOptions::default(),
                 Duration::from_secs(30),
             )
             .await
