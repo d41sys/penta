@@ -28,7 +28,7 @@ use crate::panes::{Pane, notes};
 
 use custom::{CustomToolRunOutput, PendingCustomApproval};
 pub(crate) use mcp::load_remote_mcp_servers;
-pub use registry::{LoadedPlugin, load_registry_plugins, resolve_penta_cli, resolve_registry_path};
+pub use registry::{LoadedPlugin, load_registry_plugins, resolve_penta_cli};
 pub use registry::{find_on_path, is_binary_on_path};
 
 pub(crate) const REMOTE_MCP_KV: &str = "remote_mcp_servers_json";
@@ -302,8 +302,10 @@ pub fn opened(app: &mut App, _act: &mut Act) {
 
 fn refresh_all(app: &mut App) {
     let Some(host) = app.host.clone() else {
-        let loaded =
-            registry::load_tools(resolve_registry_path().as_deref(), &crate::i18n::words());
+        let loaded = registry::load_tools(
+            ::plugins::resolve_registry_path().as_deref(),
+            &crate::i18n::words(),
+        );
         app.tools.suites = loaded.suites;
         app.tools.catalog = loaded.tools;
         app.tools.registry_notes = loaded.notes;
@@ -329,7 +331,7 @@ fn refresh_all(app: &mut App) {
                     suites,
                     tools: catalog,
                     notes,
-                } = registry::load_tools(resolve_registry_path().as_deref(), &words);
+                } = registry::load_tools(::plugins::resolve_registry_path().as_deref(), &words);
                 let custom_tools = store.list_custom_tools().map_err(|e| e.to_string());
                 let mcp_servers = load_remote_mcp_servers(&store);
                 (

@@ -185,49 +185,6 @@ pub fn is_binary_on_path(bin: &str) -> bool {
     find_on_path(bin).is_some()
 }
 
-/// Locate `registry/registry.json`. A release build trusts only what ships with the app (see
-/// [`shipped_registries`]). A debug build looks first where a developer
-/// runs from: `registry` under the directory it was started in (the repository root), one and
-/// two levels up (started in `apps` or in `apps/desktop`, where `cargo run` and `cargo test`
-/// start), and the repository this binary was built from.
-pub fn resolve_registry_path() -> Option<PathBuf> {
-    let mut candidates = Vec::new();
-    #[cfg(debug_assertions)]
-    {
-        if let Ok(cwd) = std::env::current_dir() {
-            candidates.push(cwd.join("registry/registry.json"));
-            candidates.push(cwd.join("../registry/registry.json"));
-            candidates.push(cwd.join("../../registry/registry.json"));
-        }
-        candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../registry/registry.json"));
-    }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        candidates.extend(shipped_registries(dir));
-    }
-    candidates.into_iter().find(|p| p.is_file())
-}
-
-/// Where a package puts the registry for a program in `dir`: `resources` beside it (the
-/// archives), the `Resources` of an app bundle, and `share/penta` of the prefix it is installed
-/// under (the `.deb`). `examples/plugins` lies beside `registry` in each, as in the repository.
-fn shipped_registries(dir: &Path) -> Vec<PathBuf> {
-    let mut found = vec![dir.join("resources")];
-    if let Some(up) = dir.parent() {
-        if cfg!(target_os = "macos") {
-            found.push(up.join("Resources"));
-        }
-        if cfg!(target_os = "linux") && dir.ends_with("bin") {
-            found.push(up.join("share/penta"));
-        }
-    }
-    found
-        .into_iter()
-        .map(|root| root.join("registry/registry.json"))
-        .collect()
-}
-
 /// Locate Penta's command-line program, which an agent session starts as `mcp serve`. A release
 /// build trusts only what ships beside the app; a debug build also takes the one built in this
 /// repository's target folder.
@@ -572,7 +529,7 @@ mod tests {
 
     #[test]
     fn registry_loading_reads_repo_registry_and_fallback_builds_suites() {
-        let reg_path = resolve_registry_path();
+        let reg_path = plugins::resolve_registry_path();
         assert!(
             reg_path.is_some(),
             "expected registry/registry.json to resolve in repo"
@@ -641,7 +598,7 @@ mod tests {
 
         // The repo's registry with two more entries, copies of its first with a bad id and a
         // bad version.
-        let real = std::fs::read_to_string(resolve_registry_path().unwrap()).unwrap();
+        let real = std::fs::read_to_string(plugins::resolve_registry_path().unwrap()).unwrap();
         let mut registry: serde_json::Value = serde_json::from_str(&real).unwrap();
         let plugins = registry["plugins"].as_array_mut().unwrap();
         let before = plugins.len();
@@ -676,7 +633,7 @@ mod tests {
     fn a_container_image_that_reads_as_a_flag_leaves_the_entry_out() {
         // The repo's registry cut down to nmap (a container tool), over a copy of its bundle
         // whose image is rewritten.
-        let repo = resolve_registry_path()
+        let repo = plugins::resolve_registry_path()
             .unwrap()
             .parent()
             .unwrap()

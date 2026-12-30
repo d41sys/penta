@@ -71,7 +71,7 @@ pub(super) fn opened(app: &mut App) {
 /// The three GenAI plugins as the registry lists them; one it does not list is shown as
 /// not registered, with nothing made up for it.
 fn load_genai_plugins_summary() -> Vec<GenAiPluginSummary> {
-    let (_, loaded) = tools::load_registry_plugins(tools::resolve_registry_path().as_deref());
+    let (_, loaded) = tools::load_registry_plugins(plugins::resolve_registry_path().as_deref());
     let mut by_id: BTreeMap<String, tools::LoadedPlugin> = loaded
         .into_iter()
         .map(|p| (p.id.to_ascii_lowercase(), p))

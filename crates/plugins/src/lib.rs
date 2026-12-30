@@ -83,8 +83,8 @@ pub use provenance::{
 };
 pub use registry::{
     DataPackEntry, DomainSuiteMeta, PluginRegistry, REGISTRY_SIGNING_DOMAIN, RegistryEntry,
-    RegistryError, sha256_hex, validate_oci_image_digest, validate_registry_digests,
-    validate_sha256_digest_strict, verify_sha256,
+    RegistryError, resolve_registry_path, sha256_hex, validate_oci_image_digest,
+    validate_registry_digests, validate_sha256_digest_strict, verify_sha256,
 };
 pub use runner::{
     CONTAINER_OWNER_LABEL, CollectedOutput, CollectedOutputs, DockerClient, EphemeralPluginDir,

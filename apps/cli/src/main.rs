@@ -633,15 +633,17 @@ enum SkillCommands {
 enum PluginCommands {
     /// List available plugins in the registry.
     List {
-        #[arg(long, default_value = "registry/registry.json")]
-        registry: PathBuf,
+        /// A registry file to read instead of the one Penta came with.
+        #[arg(long)]
+        registry: Option<PathBuf>,
     },
     /// Find plugins matching a specific capability tag (e.g., sqli-test, jwt-audit).
     Search {
         #[arg(long)]
         capability: String,
-        #[arg(long, default_value = "registry/registry.json")]
-        registry: PathBuf,
+        /// A registry file to read instead of the one Penta came with.
+        #[arg(long)]
+        registry: Option<PathBuf>,
     },
     /// Emit `penta.d.luau` Luau type definitions for `luau-lsp` autocomplete.
     Types {
@@ -933,8 +935,9 @@ enum WorkflowCommands {
 enum SuiteCommands {
     /// List the 6 consolidated Domain Suites, their JIT plugins, and Layer-0 zero-code Data Packs.
     List {
-        #[arg(long, default_value = "registry/registry.json")]
-        registry: PathBuf,
+        /// A registry file to read instead of the one Penta came with.
+        #[arg(long)]
+        registry: Option<PathBuf>,
     },
 }
 
@@ -3305,6 +3308,15 @@ fn writer_workspace(command: &Commands) -> Option<Writes<'_>> {
 
 /// `penta-cli plugin install`: stage the bundle, pass it through the provenance gate, publish it
 /// into `plugins/<id>` and copy its skill folder.
+/// The registry in `file`, or the one Penta came with.
+fn load_plugin_registry(file: Option<PathBuf>) -> Result<PluginRegistry, String> {
+    let file = file.or_else(plugins::resolve_registry_path).ok_or(
+        "the plugin registry that comes with Penta is not beside this program; keep the \
+         `resources` folder of the download with it, or name a file with --registry",
+    )?;
+    PluginRegistry::load(&file).map_err(|e| format!("{}: {e}", file.display()))
+}
+
 async fn install_plugin_bundle(
     bundle: &Path,
     workspace: &Path,
@@ -3758,7 +3770,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
         }
         Commands::Plugin { action } => match action {
             PluginCommands::List { registry } => {
-                let reg = PluginRegistry::load(&registry).map_err(|e| e.to_string())?;
+                let reg = load_plugin_registry(registry)?;
                 println!("Available zero-bloat plugins ({}):", reg.plugins.len());
                 for p in &reg.plugins {
                     println!(
@@ -3772,7 +3784,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 capability,
                 registry,
             } => {
-                let reg = PluginRegistry::load(&registry).map_err(|e| e.to_string())?;
+                let reg = load_plugin_registry(registry)?;
                 let hits = reg.suggest_by_capability(&capability);
                 if hits.is_empty() {
                     println!("No plugins matched capability '{capability}'.");
@@ -4443,7 +4455,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
         },
         Commands::Suite { action } => match action {
             SuiteCommands::List { registry } => {
-                let reg = PluginRegistry::load(&registry).map_err(|e| e.to_string())?;
+                let reg = load_plugin_registry(registry)?;
                 println!(
                     "Penta Domain Suites (registry v{}, {} suites, {} JIT plugins, {} Layer-0 data packs):",
                     reg.registry_version,
