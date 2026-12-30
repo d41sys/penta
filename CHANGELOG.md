@@ -10,7 +10,8 @@ The first release.
 
 ### Known limits
 
-- **The desktop app for Windows has not been tried.** It builds, and nobody has opened it yet. `penta-cli` for Windows has only been started and asked for a workspace, a check of it and the plugin list.
+- **Penta runs on macOS 13 or later on Apple silicon only.** There are no packages for Linux and Windows.
+- The app is not notarized by Apple. macOS refuses to open it the first time; allow it under System Settings › Privacy & Security.
 
 ### Added
 
