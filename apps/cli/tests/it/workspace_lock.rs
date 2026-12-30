@@ -14,7 +14,7 @@ fn cli(args: &[&str], workspace: &Path) -> std::io::Result<Output> {
         .output()
 }
 
-/// A `penta proxy` serving `workspace`, killed when dropped.
+/// A `penta-cli proxy` serving `workspace`, killed when dropped.
 struct Holder(Child);
 
 impl Holder {

@@ -1,4 +1,4 @@
-//! The proof gate behind `verify_poc` in `penta mcp serve`: the same submission the agent loop
+//! The proof gate behind `verify_poc` in `penta-cli mcp serve`: the same submission the agent loop
 //! sends, decided by the same gate.
 
 use std::sync::Arc;

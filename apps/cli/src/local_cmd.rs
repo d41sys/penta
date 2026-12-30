@@ -1,5 +1,5 @@
-//! `penta local-only`, the switch that keeps a workspace's data from a model elsewhere, and
-//! `penta model-log`, the record of what went to one.
+//! `penta-cli local-only`, the switch that keeps a workspace's data from a model elsewhere, and
+//! `penta-cli model-log`, the record of what went to one.
 
 use std::fmt::Write as _;
 use std::io::{self, IsTerminal};
@@ -34,7 +34,7 @@ pub struct Entry {
     /// A model server you run, as `host:port`.
     #[arg(long, value_name = "HOST:PORT")]
     model_host: Option<String>,
-    /// Agents outside Penta (`penta mcp serve`, and agents the desktop app starts).
+    /// Agents outside Penta (`penta-cli mcp serve`, and agents the desktop app starts).
     #[arg(long)]
     outside_agents: bool,
     /// An MCP server the agent may hand data to, by name.

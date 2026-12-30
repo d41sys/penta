@@ -15,7 +15,7 @@ use crate::ledger::exchange_subjects;
 
 const UNTESTED: &str = "untested";
 
-/// The arguments of the loop's `api_map`. `penta mcp serve` offers it without `untested`: it has
+/// The arguments of the loop's `api_map`. `penta-cli mcp serve` offers it without `untested`: it has
 /// no tool that records coverage.
 pub(crate) fn api_map_schema() -> Value {
     let mut schema = api_map_input_schema();

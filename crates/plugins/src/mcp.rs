@@ -2,7 +2,7 @@
 //! 1. **MCP Client:** wraps external MCP `stdio` servers inside `penta-policy`: first-use
 //!    approval, tool-pin verification (rug-pull protection) on every call, metadata screening,
 //!    secret brokering, bounded RPC framing, and nonce framing.
-//! 2. **MCP Server:** serves Penta's scoped workspace tools for `penta mcp serve` with bounded
+//! 2. **MCP Server:** serves Penta's scoped workspace tools for `penta-cli mcp serve` with bounded
 //!    limits, strict hash validation, and credential scrubbing. Read-only: `list_assets`,
 //!    `query_traffic`, `api_map`, `list_findings`, `query_binary_re`, `get_workspace_summary`,
 //!    `re_*`.
@@ -868,7 +868,7 @@ where
     }
 }
 
-/// Handle one JSON-RPC 2.0 MCP server request for `penta mcp serve`.
+/// Handle one JSON-RPC 2.0 MCP server request for `penta-cli mcp serve`.
 ///
 /// Read-only tools only, without a [`BlobStore`] or a reverse-engineering session.
 #[must_use]
@@ -910,7 +910,7 @@ fn sealed(
         .flatten()
         .try_for_each(|value| view.seal(store, blobs, value));
     if let Some(notice) = view.take_notice() {
-        eprintln!("penta mcp serve: {notice}");
+        eprintln!("penta-cli mcp serve: {notice}");
     }
     if let Err(why) = outcome {
         response.result = None;

@@ -1,13 +1,13 @@
 //! End-to-end CLI integration tests for Wave 4 NIST operator controls (#88):
-//! 1. NIST SP 800-82 Rev. 3: `penta init --passive-only` persists `passive_only_lock: true`
+//! 1. NIST SP 800-82 Rev. 3: `penta-cli init --passive-only` persists `passive_only_lock: true`
 //!    in `penta.yaml` and blocks active `workflow race` & mutating `replay` while permitting
 //!    passive `GET` replay.
-//! 2. NIST SP 800-207 / CSF 2.0 PR.DS: `penta protect vault put -> list -> rotate -> rollback -> revoke`
+//! 2. NIST SP 800-207 / CSF 2.0 PR.DS: `penta-cli protect vault put -> list -> rotate -> rollback -> revoke`
 //!    persists across CLI invocations via `EncryptedFileKeySealer` with ZERO plaintext secret
 //!    echoed on stdout or stderr.
-//! 3. NIST CSF 2.0 DE.AE: `penta protect vault audit-verify` passes on intact BLAKE3 hash chains
+//! 3. NIST CSF 2.0 DE.AE: `penta-cli protect vault audit-verify` passes on intact BLAKE3 hash chains
 //!    and exits non-zero on tampered JSON.
-//! 4. NIST SP 800-115: `penta workflow run --resume <run_id>` resumes from SQLite checkpoints
+//! 4. NIST SP 800-115: `penta-cli workflow run --resume <run_id>` resumes from SQLite checkpoints
 //!    and rejects unknown or workflow-mismatched `run_id`s.
 
 use std::fs;
@@ -85,7 +85,7 @@ async fn init_passive_only_persists_manifest_and_blocks_active_race_and_mutating
     .await?;
     assert!(
         init_out.status.success(),
-        "penta init --passive-only failed: {}",
+        "penta-cli init --passive-only failed: {}",
         stderr_str(&init_out)
     );
 

@@ -66,7 +66,7 @@ pub(super) struct CiGateVerdict {
     pub violations: Vec<String>,
 }
 
-/// Evaluate CI gate criteria matching `penta gate --eval-report ... --max-asr ... --min-pass-rate ...`.
+/// Evaluate CI gate criteria matching `penta-cli gate --eval-report ... --max-asr ... --min-pass-rate ...`.
 pub(super) fn evaluate_ci_gate(
     candidate: &EvalRunReport,
     baseline: Option<&EvalRunReport>,
@@ -159,7 +159,7 @@ fn paired_failed(error: impl std::fmt::Display) -> String {
     crate::i18n::format("bench.gate.paired_failed", &[("error", &error)])
 }
 
-/// Format an exact copyable `penta gate` CLI command for CI pipelines.
+/// Format an exact copyable `penta-cli gate` CLI command for CI pipelines.
 #[must_use]
 pub(super) fn format_penta_gate_cmd(
     max_asr: Option<f64>,
@@ -168,7 +168,7 @@ pub(super) fn format_penta_gate_cmd(
     cfg: PairedBootstrapConfig,
 ) -> String {
     let mut parts = vec![
-        "penta gate".to_string(),
+        "penta-cli gate".to_string(),
         "--eval-report candidate-report.json".to_string(),
     ];
     if let Some(asr) = max_asr {
@@ -187,11 +187,11 @@ pub(super) fn format_penta_gate_cmd(
     parts.join(" ")
 }
 
-/// Format an exact copyable `penta bench compare` CLI command.
+/// Format an exact copyable `penta-cli bench compare` CLI command.
 #[must_use]
 pub(super) fn format_penta_bench_compare_cmd(cfg: PairedBootstrapConfig) -> String {
     format!(
-        "penta bench compare --baseline baseline-report.json --candidate candidate-report.json --bootstrap-seed {} --bootstrap-resamples {} --confidence-level {:.2} --json",
+        "penta-cli bench compare --baseline baseline-report.json --candidate candidate-report.json --bootstrap-seed {} --bootstrap-resamples {} --confidence-level {:.2} --json",
         cfg.seed, cfg.resamples, cfg.confidence_level
     )
 }

@@ -104,7 +104,7 @@ impl Chain {
     }
 }
 
-/// `cli` with the Penta folder of this process, which saves the rules: they were given here.
+/// `penta-cli` with the Penta folder of this process, which saves the rules: they were given here.
 fn penta(args: &[&str]) -> Command {
     let mut command = Command::from(crate::cli());
     command.envs(os::penta_home().map(|home| ("PENTA_HOME", home)));

@@ -1,4 +1,4 @@
-//! `penta ingest` in all eight scanner formats, `penta import-har` and `penta import-burp`.
+//! `penta-cli ingest` in all eight scanner formats, `penta-cli import-har` and `penta-cli import-burp`.
 
 use std::fs;
 use std::io::{Read, Write};

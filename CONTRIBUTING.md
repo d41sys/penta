@@ -23,7 +23,7 @@ Keep the Rust workspace strictly modular and UI-agnostic using flat, prefix-free
 - `crates/ui` (`ui`) — The design system on Weft: tokens, text roles, themes and components, generic over the state they are drawn over (no feature, store or app dependency).
 - `crates/settings_ui` (`settings_ui`) — What the Settings pane is built from, generic over the state: searchable groups of rows and their controls. The sections still live in `apps/desktop`.
 - `crates/workspace` (`workspace`) — A tab's layout as a tree of splits, generic over the pane id: split, move, dock, close and share the room. Also the block id (a pane kind plus which instance of it, so a kind such as the terminal can be open more than once), the left, right and bottom docks, and the floating pane's corner. No dependencies. The shell that draws it, and the tabs, still live in `apps/desktop`.
-- `apps/cli` (`cli`) — Native headless CLI binary.
+- `apps/cli` (`cli`) — Native headless CLI; its binary is `penta-cli`.
 - `apps/daemon` (`daemon`) — Persistent session daemon hosting `host` over authenticated IPC.
 - `apps/desktop` (`penta`) — Pure-Rust Weft GPU desktop UI.
 - `xtask` — Cross-OS Rust workspace verification and crate-layering DAG checker (`cargo xtask layers`).

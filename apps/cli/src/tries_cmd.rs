@@ -1,4 +1,4 @@
-//! `penta tries`: what was tried on the endpoints seen, and what could not be.
+//! `penta-cli tries`: what was tried on the endpoints seen, and what could not be.
 
 use std::fmt::Write as _;
 

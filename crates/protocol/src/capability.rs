@@ -32,7 +32,7 @@ pub enum PluginCapability {
     ReRead,
     /// Rename symbols or annotate comments in the reverse-engineering store.
     ReWrite,
-    /// Register tools callable by Penta's Agent and exposed via `penta mcp serve`.
+    /// Register tools callable by Penta's Agent and exposed via `penta-cli mcp serve`.
     AgentTools,
     /// Register custom native UI panes rendered from declarative `UiNode` trees.
     UiPane,

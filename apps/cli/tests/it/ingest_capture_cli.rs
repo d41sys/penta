@@ -1,4 +1,4 @@
-//! Live compiled-binary integration tests for `penta ingest-capture` protocol
+//! Live compiled-binary integration tests for `penta-cli ingest-capture` protocol
 //! capture dissection, crash triage, SQLite finding promotion/deduplication,
 //! and fail-closed symlink rejection.
 

@@ -23,18 +23,18 @@ jobs:
         include:
           - target_label: macos-arm64
             os: macos-latest
-            bin: cli
+            bin: penta-cli
             archive: penta-cli-macos-arm64.tar.gz
             archive_format: tar.gz
           - target_label: linux-x86_64
             # The glibc of the build machine is the oldest the binary runs on.
             os: ubuntu-24.04
-            bin: cli
+            bin: penta-cli
             archive: penta-cli-linux-x86_64.tar.gz
             archive_format: tar.gz
           - target_label: windows-x86_64
             os: windows-latest
-            bin: cli.exe
+            bin: penta-cli.exe
             archive: penta-cli-windows-x86_64.zip
             archive_format: zip
     steps:

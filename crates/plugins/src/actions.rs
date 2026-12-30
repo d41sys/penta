@@ -1,5 +1,5 @@
 //! The plugins installed in a workspace, as callers without a run dialog see and run them:
-//! `penta mcp serve` and the agent loop. Tier 2 (container) and tier 3 (host) plugins run here;
+//! `penta-cli mcp serve` and the agent loop. Tier 2 (container) and tier 3 (host) plugins run here;
 //! tier 0 and tier 1 run from the desktop app.
 //!
 //! What a plugin's author wrote reaches a model only through [`load_installed`] and
@@ -233,7 +233,7 @@ fn screen_strings(value: &Value, findings: &mut Vec<ScreenFinding>) {
 }
 
 fn blocked_message(plugin: &str, blocked: &AdmissionError) -> String {
-    format!("{blocked}; the operator can allow it with `penta skill allow plugin:{plugin}`")
+    format!("{blocked}; the operator can allow it with `penta-cli skill allow plugin:{plugin}`")
 }
 
 /// An error can quote the file that caused it, so it is screened too.

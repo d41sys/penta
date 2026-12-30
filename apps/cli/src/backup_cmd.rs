@@ -1,4 +1,4 @@
-//! `penta storage backup | backups | restore | salvage`, and the periodic backup of a
+//! `penta-cli storage backup | backups | restore | salvage`, and the periodic backup of a
 //! workspace the proxy holds open.
 
 use std::path::{Path, PathBuf};
@@ -83,7 +83,7 @@ pub fn restore(workspace: &Path, from: &str) -> Result<(), String> {
             Some((db, backup))
         })
         .ok_or_else(|| {
-            format!("there is no backup '{from}': `penta storage backups` lists them")
+            format!("there is no backup '{from}': `penta-cli storage backups` lists them")
         })?;
     let replaced = restore_backup(&db, &backup.path).map_err(|e| e.to_string())?;
     println!(

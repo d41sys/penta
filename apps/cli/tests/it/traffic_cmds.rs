@@ -1,4 +1,4 @@
-//! `penta hook` and `penta host-rule`: what they save holds for `penta replay`.
+//! `penta-cli hook` and `penta-cli host-rule`: what they save holds for `penta-cli replay`.
 
 use std::error::Error;
 use std::process::Output;

@@ -1,4 +1,4 @@
-//! `penta tries`: the listing, what it leaves out and a person's word on a link.
+//! `penta-cli tries`: the listing, what it leaves out and a person's word on a link.
 
 use std::path::Path;
 
@@ -9,7 +9,7 @@ use domain::{
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-/// What `penta tries` prints for `workspace`, or why it failed.
+/// What `penta-cli tries` prints for `workspace`, or why it failed.
 fn tries(workspace: &Path, args: &[&str]) -> Result<String, Box<dyn std::error::Error>> {
     let out = crate::cli()
         .arg("tries")

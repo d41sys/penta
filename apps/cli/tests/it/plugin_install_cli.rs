@@ -1,4 +1,4 @@
-//! `penta plugin install` and `penta plugin sign` against the provenance gate.
+//! `penta-cli plugin install` and `penta-cli plugin sign` against the provenance gate.
 
 use std::error::Error;
 use std::fs;

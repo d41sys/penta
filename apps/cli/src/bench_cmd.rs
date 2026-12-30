@@ -1,4 +1,4 @@
-//! `penta bench pentestbench | run-suite | runs | compare-runs`: the benchmark runners that keep
+//! `penta-cli bench pentestbench | run-suite | runs | compare-runs`: the benchmark runners that keep
 //! their results in the workspace, next to the desktop's Bench pane.
 
 use std::collections::BTreeMap;
