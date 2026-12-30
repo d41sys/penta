@@ -1138,6 +1138,165 @@ async fn a_global_stop_ends_a_loop_in_a_shell_without_the_hook() -> TestResult {
     Ok(())
 }
 
+/// The shell itself works between two commands, or runs no command of its own at all: there is
+/// no job to end, only the line.
+#[tokio::test]
+async fn a_global_stop_ends_a_line_while_the_shell_itself_works() -> TestResult {
+    let busy = "e=$((SECONDS+2)); while [ $SECONDS -lt $e ]; do :; done";
+    let lines = [
+        format!("while true; do /bin/sleep 0.01; echo x >> $HOME/count; {busy}; done"),
+        "while true; do echo x >> $HOME/count; done".to_string(),
+        "while true; do echo x >> $HOME/count; y=$(/bin/sleep 0.3); done".to_string(),
+        // Reads single keys, as a prompt does. `sh` has no hook to tell the two apart.
+        "while true; do echo x >> $HOME/count; read -s -t 1 $KEY y; done".to_string(),
+    ];
+    for shell in shells().into_iter().chain(["/bin/sh"]) {
+        let mut t = Term::start(Start::new("stop-busy", shell)).await?;
+        t.until("the shell", |t| {
+            t.io().foreground_in_line_mode() == Some(false)
+        })
+        .await?;
+        let count = t.home.join("count");
+        for (n, line) in lines.iter().enumerate() {
+            if shell == "/bin/sh" && line.contains("$KEY") {
+                continue;
+            }
+            let line = line.replace("$KEY", if shell == ZSH { "-k 1" } else { "-n 1" });
+            let seen = t.prompts();
+            t.send(format!("{line}\r").as_bytes())?;
+            t.until("the loop", |_| {
+                std::fs::metadata(&count).is_ok_and(|m| m.len() > 0)
+            })
+            .await?;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let report = policy::stop::stop_all(Duration::from_secs(10)).await;
+            assert_eq!(
+                report.stopped.get(&policy::stop::WorkKind::Terminal),
+                Some(&1),
+                "{shell} {n}: {report:?}"
+            );
+            std::fs::write(&count, "")?;
+            tokio::time::sleep(Duration::from_millis(2500)).await;
+            assert_eq!(std::fs::read_to_string(&count)?, "", "{shell} {n}");
+            std::fs::remove_file(&count)?;
+            if shell != "/bin/sh" {
+                t.until("the prompt", |t| t.prompts() > seen).await?;
+                assert_eq!(t.io().checking(), Checking::Checked, "{shell} {n}");
+            }
+        }
+        // At its prompt a shell is left alone, with what is typed there.
+        t.send(b"echo KEPT_$((1+1))")?;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let idle = policy::stop::stop_all(Duration::from_secs(10)).await;
+        assert!(idle.stopped.is_empty(), "{shell}: nothing ran: {idle:?}");
+        t.send(b"\r")?;
+        t.until("the line kept", |t| t.screen.contains("KEPT_2"))
+            .await?;
+    }
+    Ok(())
+}
+
+/// bash never runs a trap again that an interrupt hit: the line after it went unchecked.
+#[tokio::test]
+async fn the_line_after_an_interrupted_loop_is_checked() -> TestResult {
+    for shell in shells() {
+        let gate = Recorder::refusing(&["REFUSED"]);
+        let mut t = Term::start(Start::new("interrupted", shell).gate(&gate)).await?;
+        t.next_prompt().await?;
+        for round in 0..20_u64 {
+            let seen = t.prompts();
+            t.send(b"\x15while true; do :; done\r")?;
+            t.until("the loop", |t| {
+                matches!(t.io().checking(), Checking::Running { .. })
+            })
+            .await?;
+            tokio::time::sleep(Duration::from_millis(100 + round * 3)).await;
+            t.send(b"\x03")?;
+            t.until("the prompt", |t| t.prompts() > seen).await?;
+            assert_eq!(t.io().checking(), Checking::Checked, "{shell} {round}");
+            t.run("echo REFUSED > ran").await?;
+            assert!(!t.home.join("ran").exists(), "{shell} {round}");
+        }
+    }
+    Ok(())
+}
+
+/// A tool that adds itself to the trap keeps its part, and does not get to decide.
+#[tokio::test]
+async fn a_debug_trap_made_out_of_the_hooks_keeps_working_and_cannot_allow_a_line() -> TestResult {
+    if !Path::new(BASH32).exists() {
+        return Ok(());
+    }
+    let files = [(
+        ".bash_profile",
+        "tool() { [ -n \"$TOOL\" ] && return; TOOL=1; local old=$(trap -p DEBUG)\n\
+         eval \"set -- $old\"; trap \"$3; echo \\$BASH_COMMAND >> $HOME/seen\" DEBUG; }\n\
+         PROMPT_COMMAND=tool\n",
+    )];
+    let gate = Recorder::refusing(&["REFUSED"]);
+    let mut t = Term::start(Start::new("tool-trap", BASH32).gate(&gate).files(&files)).await?;
+    t.next_prompt().await?;
+    for n in 0..3 {
+        t.run(&format!("echo line{n}")).await?;
+        t.run("echo REFUSED > ran").await?;
+        assert!(!t.home.join("ran").exists(), "{n}: the refused line ran");
+    }
+    let seen = std::fs::read_to_string(t.home.join("seen"))?;
+    for n in 0..3 {
+        assert!(seen.contains(&format!("echo line{n}")), "{n}: {seen}");
+    }
+    assert_eq!(t.io().checking(), Checking::Checked);
+    Ok(())
+}
+
+/// The check itself can be what an interrupt hits, right after Enter.
+#[tokio::test]
+async fn an_interrupt_right_after_enter_never_ends_the_check_in_silence() -> TestResult {
+    let lost = Checking::Unchecked(Unchecked::HookChanged);
+    for shell in shells() {
+        let gate = Recorder::refusing(&["REFUSED"]);
+        let start = || Start::new("interrupt-enter", shell).gate(&gate);
+        let mut t = Term::start(start()).await?;
+        t.next_prompt().await?;
+        for round in 0..60_u64 {
+            let seen = t.prompts();
+            t.send(b"\x15while true; do :; done\r")?;
+            tokio::time::sleep(Duration::from_millis(round)).await;
+            // Penta may throw the first one away with what was typed ahead.
+            for _ in 0..20 {
+                t.send(b"\x03")?;
+                let back = t.until("the prompt", |t| {
+                    t.prompts() > seen
+                        && (t.io().checking() == Checking::Checked || t.io().checking() == lost)
+                });
+                if tokio::time::timeout(Duration::from_millis(300), back)
+                    .await
+                    .is_ok()
+                {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let told = t.io().checking();
+            // An interrupt still on its way takes the line with it, so it may be typed twice.
+            let line = "echo REFUSED > ran";
+            if tokio::time::timeout(Duration::from_secs(3), t.run(line))
+                .await
+                .is_err()
+            {
+                t.run(line).await?;
+            }
+            let ran = t.home.join("ran").exists();
+            assert!(!ran || told == lost, "{shell} {round}: ran, {told:?}");
+            if told == lost {
+                t = Term::start(start()).await?;
+                t.next_prompt().await?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The prompt runs git in every folder the user enters, a repository from a target included.
 #[tokio::test]
 async fn the_prompt_runs_no_command_a_repository_names() -> TestResult {
