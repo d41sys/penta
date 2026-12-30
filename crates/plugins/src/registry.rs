@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use policy::{ActionRisk, SigningKeyPair, verify_ed25519_hex};
 use serde::{Deserialize, Serialize};
@@ -101,6 +101,58 @@ pub struct PluginRegistry {
     #[serde(default)]
     pub data_packs: Vec<DataPackEntry>,
     pub plugins: Vec<RegistryEntry>,
+}
+
+/// Locate the `registry/registry.json` that Penta came with. A release build trusts only what
+/// ships with the running program (see [`shipped_registries`]). A debug build looks first where a
+/// developer runs from: `registry` under the directory it was started in (the repository root),
+/// one and two levels up (started in `apps` or in `apps/desktop`, where `cargo run` and
+/// `cargo test` start), and the repository this binary was built from.
+pub fn resolve_registry_path() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    #[cfg(debug_assertions)]
+    {
+        if let Ok(cwd) = std::env::current_dir() {
+            candidates.push(cwd.join("registry/registry.json"));
+            candidates.push(cwd.join("../registry/registry.json"));
+            candidates.push(cwd.join("../../registry/registry.json"));
+        }
+        candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../registry/registry.json"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        candidates.extend(shipped_registries(&exe));
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+/// Where a package puts the registry for the program `exe`: `resources` beside it (the
+/// archives), the `Resources` of an app bundle, and `share/penta` of the prefix it is installed
+/// under (the `.deb`). `examples/plugins` lies beside `registry` in each, as in the repository.
+/// A link to the program, as people put on their `PATH`, is followed to where it was unpacked;
+/// not on Windows, where following it gives a `\\?\` path that not every reader of it takes.
+fn shipped_registries(exe: &Path) -> Vec<PathBuf> {
+    let followed = if cfg!(windows) {
+        None
+    } else {
+        std::fs::canonicalize(exe).ok()
+    };
+    let exe = followed.as_deref().unwrap_or(exe);
+    let Some(dir) = exe.parent() else {
+        return Vec::new();
+    };
+    let mut found = vec![dir.join("resources")];
+    if let Some(up) = dir.parent() {
+        if cfg!(target_os = "macos") {
+            found.push(up.join("Resources"));
+        }
+        if cfg!(target_os = "linux") && dir.ends_with("bin") {
+            found.push(up.join("share/penta"));
+        }
+    }
+    found
+        .into_iter()
+        .map(|root| root.join("registry/registry.json"))
+        .collect()
 }
 
 impl PluginRegistry {
@@ -557,6 +609,22 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_program_finds_the_registry_it_was_unpacked_with() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let unpacked = dir.path().join("unpacked");
+        let registry = unpacked.join("resources/registry/registry.json");
+        std::fs::create_dir_all(unpacked.join("resources/registry"))?;
+        std::fs::write(&registry, "{}")?;
+        std::fs::write(unpacked.join("penta-cli"), "")?;
+        let link = dir.path().join("penta-cli");
+        std::os::unix::fs::symlink(unpacked.join("penta-cli"), &link)?;
+        let found = shipped_registries(&link).into_iter().find(|p| p.is_file());
+        assert_eq!(found, Some(registry.canonicalize()?));
+        Ok(())
+    }
     use policy::SigningKeyPair;
 
     fn sample_registry() -> PluginRegistry {

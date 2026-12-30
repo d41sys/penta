@@ -1,12 +1,13 @@
-//! The commands a new user runs first answer from the built binary, run from the repository
-//! root as in a checkout (the bundled plugin registry is found from there).
+//! The commands a new user runs first answer from the built binary, in a folder that has
+//! nothing to do with Penta.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 fn run(args: &[&str]) -> String {
+    let elsewhere = tempfile::tempdir().unwrap();
     let out = crate::cli()
         .args(args)
-        .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+        .current_dir(elsewhere.path())
         .output()
         .unwrap();
     assert!(
@@ -34,6 +35,18 @@ fn lab_list_shows_the_built_in_labs() {
 #[test]
 fn plugin_list_shows_the_bundled_plugins() {
     assert!(run(&["plugin", "list"]).contains("httpx"));
+    assert!(run(&["plugin", "search", "--capability", "sqli-test"]).contains("sqlmap"));
+    assert!(run(&["suite", "list"]).contains("6 suites"));
+}
+
+#[test]
+fn a_registry_that_is_named_and_missing_is_an_error_that_names_it() {
+    let out = crate::cli()
+        .args(["plugin", "list", "--registry", "no-such.json"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no-such.json"));
 }
 
 #[test]
