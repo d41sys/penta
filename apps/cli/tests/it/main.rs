@@ -21,6 +21,7 @@ mod plugin_install_cli;
 mod protect_adversarial;
 mod secrets_cli;
 mod several_writers;
+mod shared_pace;
 mod smoke;
 mod traffic_cmds;
 mod tries_cli;

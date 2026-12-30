@@ -3,13 +3,16 @@
 //! inspired by ARTEX (`intercept/risk.go`, `db/asset_intercept.go`, `intercept/stateful_guard.go`).
 
 use std::collections::HashMap;
+use std::fs::{File, TryLockError};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 use crate::scope::{PolicyDecision, unembed_ipv4};
+use crate::shared::SharedDir;
 use crate::shell_ast::{evaluate_shell_command, parse_shell_commands};
 
 /// Scores from which a command is `medium`, `high` and `critical` risk. From [`HIGH_RISK_SCORE`]
@@ -458,6 +461,19 @@ struct LeaseEntry {
     expires_at: Instant,
     /// How many of the owner's requests hold it.
     held: u32,
+    /// The lock that keeps other processes of the workspace off the host.
+    _file: Option<Arc<File>>,
+}
+
+/// Why [`StatefulLeaseRegistry::take`] gave no lease.
+#[derive(Debug, thiserror::Error)]
+pub enum LeaseRefused {
+    /// Another owner, here or in another process of the workspace, has the host.
+    #[error("another worker is changing things on '{0}'")]
+    Held(String),
+    /// Whether another process has the host cannot be told.
+    #[error("cannot tell whether another process is changing things on '{host}' ({why})")]
+    Unknown { host: String, why: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -471,6 +487,7 @@ pub struct LeaseSnapshot {
 #[derive(Debug, Clone, Default)]
 pub struct StatefulLeaseRegistry {
     leases: Arc<Mutex<HashMap<String, LeaseEntry>>>,
+    shared: Option<Arc<SharedDir>>,
 }
 
 impl StatefulLeaseRegistry {
@@ -479,23 +496,41 @@ impl StatefulLeaseRegistry {
         Self::default()
     }
 
+    /// A registry whose leases every process of the workspace folder `workspace` keeps to.
+    /// A process that dies lets go of its own.
+    #[must_use]
+    pub fn shared(workspace: &Path) -> Self {
+        Self {
+            shared: Some(SharedDir::of(workspace)),
+            ..Self::default()
+        }
+    }
+
     /// Acquire or renew a host mutation lease for `owner`. Returns `false` if held by another
     /// owner or if `ttl` overflows `Instant`.
     pub fn acquire(&self, host: &str, owner: &str, ttl: Duration) -> bool {
+        self.take(host, owner, ttl).is_ok()
+    }
+
+    /// [`Self::acquire`], saying why not.
+    ///
+    /// # Errors
+    /// The host is held, or whether it is cannot be told: nothing may be changed on it then.
+    pub fn take(&self, host: &str, owner: &str, ttl: Duration) -> Result<(), LeaseRefused> {
         let key = normalize_host_or_ip(host);
         let now = Instant::now();
         let Some(expires_at) = now.checked_add(ttl) else {
-            return false;
+            return Err(LeaseRefused::Held(key));
         };
         let mut guard = self
             .leases
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.retain(|_, entry| entry.expires_at > now);
-        let held = match guard.get(&key) {
-            Some(existing) if existing.owner != owner => return false,
-            Some(existing) => existing.held.saturating_add(1),
-            None => 1,
+        let (held, file) = match guard.get_mut(&key) {
+            Some(existing) if existing.owner != owner => return Err(LeaseRefused::Held(key)),
+            Some(existing) => (existing.held.saturating_add(1), existing._file.take()),
+            None => (1, self.lock_host(&key)?),
         };
         guard.insert(
             key,
@@ -503,9 +538,27 @@ impl StatefulLeaseRegistry {
                 owner: owner.to_string(),
                 expires_at,
                 held,
+                _file: file,
             },
         );
-        true
+        Ok(())
+    }
+
+    /// Lock the host against other processes, when the leases are shared with them.
+    fn lock_host(&self, key: &str) -> Result<Option<Arc<File>>, LeaseRefused> {
+        let Some(dir) = &self.shared else {
+            return Ok(None);
+        };
+        let unknown = |why: std::io::Error| LeaseRefused::Unknown {
+            host: key.to_string(),
+            why: why.to_string(),
+        };
+        let file = dir.file(key, "lease").map_err(unknown)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Arc::new(file))),
+            Err(TryLockError::WouldBlock) => Err(LeaseRefused::Held(key.to_string())),
+            Err(TryLockError::Error(e)) => Err(unknown(e)),
+        }
     }
 
     /// Give up one of `owner`'s holds; the host is free after the last.
@@ -734,5 +787,28 @@ mod tests {
         // Expired lease is pruned on next acquire too
         assert!(reg.acquire("expired.lab.local", "w2", Duration::from_secs(10)));
         assert_eq!(reg.active_leases().len(), 1);
+    }
+
+    #[test]
+    fn a_lease_holds_in_every_process_of_the_workspace() -> std::io::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let ttl = Duration::from_secs(30);
+        let [one, two] = [(), ()].map(|()| StatefulLeaseRegistry::shared(folder.path()));
+        assert!(one.acquire("api.lab.local", "mcp", ttl));
+        assert!(one.acquire("api.lab.local", "mcp", ttl));
+        let refused = two.take("api.lab.local:443", "mcp", ttl);
+        assert!(matches!(refused, Err(LeaseRefused::Held(_))), "{refused:?}");
+        one.release("api.lab.local", "mcp");
+        assert!(!two.acquire("api.lab.local", "mcp", ttl));
+        drop(one);
+        assert!(two.acquire("api.lab.local", "mcp", ttl), "a gone process");
+
+        let nowhere = StatefulLeaseRegistry::shared(&folder.path().join("missing/folder"));
+        let refused = nowhere.take("api.lab.local", "mcp", ttl);
+        assert!(
+            matches!(refused, Err(LeaseRefused::Unknown { .. })),
+            "{refused:?}"
+        );
+        Ok(())
     }
 }

@@ -327,7 +327,9 @@ pub(crate) async fn run(
     }
     let step_timeout = registry.step_timeout;
     let requests = u32::try_from(login.steps.len() + 1).unwrap_or(u32::MAX);
-    let open_ms = i64::try_from((step_timeout * requests).as_millis()).unwrap_or(i64::MAX);
+    // A step's time starts when the pacer lets it go, so one back-off can lie on top.
+    let open = step_timeout * requests + Duration::from_millis(policy::MAX_BACKOFF_MS);
+    let open_ms = i64::try_from(open.as_millis()).unwrap_or(i64::MAX);
     let id = loop {
         match ctx.store.begin_login(
             &login.key,
@@ -450,7 +452,7 @@ async fn run_steps(
             must_verify: login.certificate(&url) == HostCertificate::MustVerify
                 && (!secrets.is_empty() || overlay.sends()),
         };
-        let sent = tokio::time::timeout(
+        let sent = crate::egress::timeout_paced(
             registry.step_timeout,
             replay_once(&request, policy, ctx.store, step_options(ctx), wire),
         )
@@ -540,7 +542,7 @@ pub(crate) async fn ask(
         seal: Some(&TokenExtractor::SetCookieOnly),
         ..Wire::default()
     };
-    let sent = tokio::time::timeout(
+    let sent = crate::egress::timeout_paced(
         registry.step_timeout,
         replay_once(&request, policy, ctx.store, step_options(ctx), wire),
     )

@@ -172,7 +172,7 @@ impl<'a> Acting<'a> {
             upstream,
             ..ReplayOptions::default()
         };
-        let answer = tokio::time::timeout(
+        let answer = proxy::timeout_paced(
             REQUEST_TIMEOUT,
             send_as(&account, &request, self.send_with(policy), options),
         )

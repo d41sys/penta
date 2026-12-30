@@ -400,6 +400,7 @@ mod tests {
             ".penta-writer.lock",
             ".penta-writer.holder",
             ".penta-guests.lock",
+            ".penta-pace/h-api.lab.state",
             "workspace.db",
             "workspace.db-wal",
             "workspace.db-shm",

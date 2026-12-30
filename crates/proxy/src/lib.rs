@@ -175,8 +175,9 @@ pub use egress::{
     HostLeaseGuard, MAX_SESSION_COOKIES, MAX_SSE_CAPTURE_BYTES, MAX_SSE_CAPTURE_DURATION,
     ProxyPipelineControls, RequestResponseHook, SessionJarStore, SseCaptureResult,
     apply_assessment_identity_ua, is_sse_response, read_sse_body_bounded, saved_identity,
-    validate_request_target_path,
+    validate_request_target_path, with_workspace_controls, workspace_controls,
 };
+pub use egress::{Overdue, timeout_paced};
 pub use encoding::{
     DEFAULT_MAX_DECODED_BYTES, DecodedBody, EncodingError, decode_body_for_text,
     decode_chunked_body, decode_http_body, is_likely_binary, unpack_body, unpack_for_export,
@@ -233,8 +234,8 @@ pub use race::{
     run_race_burst_with_config,
 };
 pub use replay::{
-    ForeignHost, HttpVersion, ReplayError, ReplayOptions, ReplayRequest, ReplayResponse,
-    asks_for_host, replay_request, replay_request_with_vault, replay_traffic_by_id,
+    ForeignHost, Held, HttpVersion, ReplayError, ReplayOptions, ReplayRequest, ReplayResponse,
+    asks_for_host, hold, replay_request, replay_request_with_vault, replay_traffic_by_id,
     replay_with_options, replay_with_pipeline,
 };
 pub use rewrite::{

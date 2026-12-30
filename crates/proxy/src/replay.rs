@@ -372,14 +372,18 @@ pub(crate) struct Received {
 
 /// What a send holds until its answer is in: room on the host, and the host itself while it
 /// may change something there.
-pub(crate) struct Held {
+#[derive(Debug)]
+pub struct Held {
     _slot: PaceSlot,
     _lease: Option<HostLeaseGuard>,
 }
 
 /// Take the host, then wait for the pacer's leave. In that order: a request that is refused is
 /// not one the host got, and [`egress::DEFAULT_LEASE_TTL`] outlasts the wait.
-pub(crate) async fn hold(
+///
+/// # Errors
+/// The host is another worker's, or whether it is cannot be told.
+pub async fn hold(
     pipeline: Option<&ProxyPipelineControls>,
     host_port: &str,
     actor: &str,
@@ -409,7 +413,7 @@ pub(crate) async fn replay_once(
     let limit = options.timeout;
     let send = Box::pin(exchange(req, policy, store, options, wire));
     match limit {
-        Some(limit) => tokio::time::timeout(limit, send)
+        Some(limit) => egress::timeout_paced(limit, send)
             .await
             .unwrap_or_else(|_| Err(ReplayError::Transport("the answer took too long".into()))),
         None => send.await,
@@ -423,9 +427,22 @@ async fn exchange(
     options: ReplayOptions<'_>,
     wire: Wire<'_>,
 ) -> Result<(ReplayResponse, Option<Received>), ReplayError> {
-    let saved;
+    let (saved, as_given);
+    let workspace = egress::workspace_controls();
     let options = if options.pipeline.is_some() {
         options
+    } else if let Some(controls) = &workspace {
+        // No hook or jar puts another login beside an account's own.
+        let pipeline = if options.tool_source == ToolSource::Login || wire.session.is_some() {
+            as_given = controls.as_given();
+            &as_given
+        } else {
+            controls
+        };
+        ReplayOptions {
+            pipeline: Some(pipeline),
+            ..options
+        }
     } else {
         // Every sender names the job to the origins that asked for it.
         saved = ProxyPipelineControls::default()

@@ -131,6 +131,12 @@ struct Sender<'a> {
     accounts: AccountUse,
 }
 
+/// The sends run under controls that pace them one by one, so no leave is taken around them:
+/// inside one, a sign-in's own steps would wait for a second.
+fn paced_inside() -> bool {
+    crate::workspace_controls().is_some_and(|controls| controls.paces())
+}
+
 impl Sender<'_> {
     /// Replay `request` with `identity`'s credential in the vault, or none. `None` when the run
     /// was stopped before it could go.
@@ -141,7 +147,10 @@ impl Sender<'_> {
     ) -> Option<Result<ReplayResponse, ReplayError>> {
         let url = Url::parse(&request.url).ok();
         let host = url.as_ref().and_then(Url::host_str).unwrap_or_default();
-        let _slot = self.control.paced(self.ctx.pacer, host).await?;
+        let _slot = match paced_inside() {
+            true => None,
+            false => Some(self.control.paced(self.ctx.pacer, host).await?),
+        };
         let options = ReplayOptions {
             blobs: self.ctx.blobs,
             bus: self.ctx.bus,
@@ -161,7 +170,7 @@ impl Sender<'_> {
                 options,
             ))
             .await;
-        if let (Some(host), Ok(response)) = (&self.host, &sent) {
+        if let (Some(host), Ok(response), false) = (&self.host, &sent, paced_inside()) {
             self.ctx.pacer.record_status(
                 host,
                 response.status_code,
@@ -255,7 +264,7 @@ impl Sender<'_> {
             return Err(no_registry());
         };
         // Signing in again on the way takes no room of its own, so this is held over it.
-        let _slot = match &self.host {
+        let _slot = match self.host.as_ref().filter(|_| !paced_inside()) {
             Some(host) => match self.control.paced(self.ctx.pacer, host).await {
                 Some(slot) => Some(slot),
                 None => return Ok(None),
@@ -330,7 +339,7 @@ impl Sender<'_> {
             }
             Err(_) => return Ok(Some(unanswered_outcome())),
         };
-        if let Some(host) = &self.host {
+        if let Some(host) = self.host.as_ref().filter(|_| !paced_inside()) {
             self.ctx.pacer.record_status(
                 host,
                 answer.response.status_code,
