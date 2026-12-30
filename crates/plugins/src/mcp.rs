@@ -4,7 +4,7 @@
 //!    secret brokering, bounded RPC framing, and nonce framing.
 //! 2. **MCP Server:** serves Penta's scoped workspace tools for `penta-cli mcp serve` with bounded
 //!    limits, strict hash validation, and credential scrubbing. Read-only: `list_assets`,
-//!    `query_traffic`, `api_map`, `list_findings`, `query_binary_re`, `get_workspace_summary`,
+//!    `query_traffic`, `search_traffic`, `api_map`, `list_findings`, `query_binary_re`, `get_workspace_summary`,
 //!    `re_*`.
 //!    Behind `penta-policy` (scope, passive lock, approval rules): `send_http`,
 //!    `repeat_request`, `run_plugin_action`, `source_list`, `source_read`, `source_grep`,
@@ -25,7 +25,7 @@ use policy::{ActionRisk, PolicyDecision, ScopePolicy, frame_untrusted_output};
 use proxy::api_map::{
     API_MAP_DESCRIPTION, API_MAP_TOOL, ApiMapQuery, api_map, api_map_input_schema,
 };
-use proxy::model_view::ModelView;
+use proxy::model_view::{ModelView, SearchError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -44,6 +44,9 @@ pub use write_tools::{
     McpWriteContext, PocFuture, PocSubmission, PocVerifier, is_read_tool, is_write_tool,
     load_approval_rules,
 };
+
+/// The content search of History, offered to agents of both kinds.
+const SEARCH_TRAFFIC_TOOL: &str = "search_traffic";
 
 /// Hard cap on a single JSON-RPC line read from an MCP subprocess (2 MiB, CWE-770).
 pub const MAX_RPC_LINE_BYTES: usize = 2 * 1024 * 1024;
@@ -971,6 +974,23 @@ fn dispatch(
                         }
                     },
                     {
+                        "name": SEARCH_TRAFFIC_TOOL,
+                        "description": "Search recorded HTTP exchanges for words in their URL, headers or bodies.",
+                        "inputSchema": {
+                            "type": "object",
+                            "required": ["query"],
+                            "properties": {
+                                "query": { "type": "string" },
+                                "limit": {
+                                    "type": "integer",
+                                    "default": DEFAULT_QUERY_TRAFFIC_LIMIT,
+                                    "minimum": 1,
+                                    "maximum": MAX_QUERY_TRAFFIC_LIMIT
+                                }
+                            }
+                        }
+                    },
+                    {
                         "name": API_MAP_TOOL,
                         "description": API_MAP_DESCRIPTION,
                         "inputSchema": api_map_input_schema()
@@ -1045,17 +1065,9 @@ fn dispatch(
                         json!({ "content": [{ "type": "text", "text": serde_json::to_string(&g.export_snapshot()).unwrap_or_default() }] })
                     })
                     .map_err(|e| (JSONRPC_SERVER_ERROR, e.to_string())),
+                SEARCH_TRAFFIC_TOOL => search_traffic(req.params.get("arguments"), view, store, blobs),
                 "query_traffic" => {
-                    let limit = req
-                        .params
-                        .get("arguments")
-                        .and_then(|a| a.get("limit"))
-                        .and_then(Value::as_u64)
-                        .map_or(DEFAULT_QUERY_TRAFFIC_LIMIT, |n| {
-                            usize::try_from(n)
-                                .unwrap_or(MAX_QUERY_TRAFFIC_LIMIT)
-                                .clamp(1, MAX_QUERY_TRAFFIC_LIMIT)
-                        });
+                    let limit = traffic_limit(req.params.get("arguments"));
                     store
                         .list_traffic(limit)
                         .map(|mut rows| {
@@ -1100,6 +1112,41 @@ fn dispatch(
     };
 
     rpc_response(req, result)
+}
+
+/// How many exchanges a traffic tool answers with.
+fn traffic_limit(arguments: Option<&Value>) -> usize {
+    arguments
+        .and_then(|a| a.get("limit"))
+        .and_then(Value::as_u64)
+        .map_or(DEFAULT_QUERY_TRAFFIC_LIMIT, |n| {
+            usize::try_from(n)
+                .unwrap_or(MAX_QUERY_TRAFFIC_LIMIT)
+                .clamp(1, MAX_QUERY_TRAFFIC_LIMIT)
+        })
+}
+
+fn search_traffic(
+    arguments: Option<&Value>,
+    view: &ModelView,
+    store: &WorkspaceStore,
+    blobs: Option<&BlobStore>,
+) -> Result<Value, (i64, String)> {
+    let query = arguments
+        .and_then(|a| a.get("query"))
+        .and_then(Value::as_str)
+        .ok_or((JSONRPC_INVALID_PARAMS, "'query' is required".to_string()))?;
+    let mut scrubber = view
+        .masker(store, blobs)
+        .map_err(|e| (JSONRPC_SERVER_ERROR, e))?;
+    let hits = view
+        .search_traffic(store, blobs, query, traffic_limit(arguments), &mut scrubber)
+        .map_err(|e| match e {
+            SearchError::Search(e) => (JSONRPC_SERVER_ERROR, e.to_string()),
+            SearchError::Read(why) => (JSONRPC_SERVER_ERROR, why),
+        })?;
+    let text = serde_json::to_string(&hits).unwrap_or_else(|_| "[]".to_string());
+    Ok(json!({ "content": [{ "type": "text", "text": text }] }))
 }
 
 fn rpc_response(req: &JsonRpcRequest, result: Result<Value, (i64, String)>) -> JsonRpcResponse {
@@ -1895,6 +1942,53 @@ done
     }
 
     #[test]
+    fn search_traffic_finds_a_word_of_a_response_body_and_masks_what_it_shows()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let blobs = BlobStore::open(dir.path().join("blobs"))?;
+        let store = WorkspaceStore::open_in_memory()?;
+        let token = ["sk-", "proj-", "searchSecret1234567890abcdef"].concat();
+        let body = format!("lighthouse api_key={token}");
+        let pin = domain::blobs::pin();
+        let record = domain::TrafficRecord {
+            id: 0,
+            timestamp_ms: 1,
+            method: "GET".to_string(),
+            host: "target.local".to_string(),
+            path: "/".to_string(),
+            status_code: 200,
+            request_blob_hash: None,
+            response_blob_hash: Some(blobs.put(body.as_bytes(), &pin)?),
+            request_headers_json: "[]".to_string(),
+            response_headers_json: "[]".to_string(),
+            scheme: domain::TrafficScheme::Https,
+            tool: domain::TrafficTool::Proxy,
+            http_version: String::new(),
+            state: domain::TrafficState::Complete,
+            state_reason: String::new(),
+            request_body_missing: false,
+        };
+        store.record_traffic_timed(&record, "", &body, None)?;
+        let search = |query: &str| {
+            let request = JsonRpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id: json!(1),
+                method: "tools/call".to_string(),
+                params: json!({ "name": "search_traffic", "arguments": { "query": query } }),
+            };
+            handle_mcp_server_request_with_re(&request, &store, Some(&blobs), None)
+                .result
+                .and_then(|r| r["content"][0]["text"].as_str().map(str::to_string))
+                .ok_or("the search answered with no text")
+        };
+        let found = search("lighthouse")?;
+        assert!(found.contains("lighthouse"), "{found}");
+        assert!(!found.contains(&token), "{found}");
+        assert_eq!(search("nowhere")?, "[]");
+        Ok(())
+    }
+
+    #[test]
     fn mcp_server_query_traffic_clamps_limit_and_scrubs_secrets_in_traffic_and_findings()
     -> Result<(), Box<dyn std::error::Error>> {
         let store = WorkspaceStore::open_in_memory()?;
@@ -2200,6 +2294,7 @@ done
             vec![
                 "list_assets",
                 "query_traffic",
+                "search_traffic",
                 "api_map",
                 "list_findings",
                 "query_binary_re",

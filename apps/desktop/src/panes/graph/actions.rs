@@ -328,10 +328,15 @@ pub(super) fn known_words(app: &App, report: &agent::ScanIngestionReport) -> Str
     let words: Vec<String> = [
         (report.findings_deduplicated, "graph.ingest.known"),
         (report.findings_reopened, "graph.ingest.reopened"),
+        (report.findings_not_saved, "graph.ingest.not_saved"),
     ]
     .into_iter()
     .filter(|(n, _)| *n > 0)
-    .map(|(n, what)| app.format(what, &[("count", &n)]))
+    .map(|(n, what)| {
+        // Only the words for what was not saved have a place for why.
+        let why = report.not_saved_why.as_deref().unwrap_or_default();
+        app.format(what, &[("count", &n), ("why", &why)])
+    })
     .collect();
     if words.is_empty() {
         String::new()

@@ -399,6 +399,7 @@ mod tests {
             ".penta-vault.enc",
             ".penta-writer.lock",
             ".penta-writer.holder",
+            ".penta-guests.lock",
             "workspace.db",
             "workspace.db-wal",
             "workspace.db-shm",

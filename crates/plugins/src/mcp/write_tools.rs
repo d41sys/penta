@@ -19,6 +19,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use super::SEARCH_TRAFFIC_TOOL;
 use base64::Engine as _;
 use domain::code_review::MAX_REPO_LIST_FILES;
 use domain::{
@@ -374,6 +375,7 @@ pub(super) fn authorize_re(
 const WORKSPACE_READ_TOOLS: &[&str] = &[
     "list_assets",
     "query_traffic",
+    SEARCH_TRAFFIC_TOOL,
     API_MAP_TOOL,
     "list_findings",
     "query_binary_re",
@@ -1758,35 +1760,13 @@ fn record_finding(ctx: &McpWriteContext<'_>, args: &Value) -> Result<Value, Stri
     // A finding this report matches is not rewritten: the caller's text and severity must not
     // replace a triaged or verified finding's. The new evidence is attached to it instead. Only
     // one that nobody but the proof gate dismissed is reopened as this report.
-    let existing = ctx
+    let (finding_id, deduplicated) = ctx
         .store
-        .find_finding_by_fingerprint(&place.fingerprint)
+        .report_finding(&record, &place.fingerprint, VerdictSource::Agent)
         .map_err(|e| e.to_string())?;
-    let dismissed_by_gate = match &existing {
-        Some(id) => ctx.store.dismissed_by_gate(id).map_err(|e| e.to_string())?,
-        None => false,
-    };
-    let (finding_id, deduplicated) = match existing {
-        Some(id) if !dismissed_by_gate => (id, true),
-        _ => ctx
-            .store
-            .upsert_finding_dedup_with_fingerprint(
-                &record,
-                &place.fingerprint,
-                VerdictSource::Agent,
-            )
-            .map_err(|e| e.to_string())?,
-    };
-    let bound: Vec<i64> = ctx
-        .store
-        .list_finding_evidence(Some(&finding_id))
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .map(|e| e.traffic_id)
-        .collect();
-    for traffic_id in traffic_ids.iter().filter(|id| !bound.contains(id)) {
+    for traffic_id in &traffic_ids {
         ctx.store
-            .bind_finding_evidence(&FindingEvidenceRecord {
+            .bind_finding_evidence_once(&FindingEvidenceRecord {
                 id: 0,
                 finding_id: finding_id.clone(),
                 traffic_id: *traffic_id,

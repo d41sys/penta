@@ -6,7 +6,7 @@
 
 use super::tries::{TryActor, finding_stand, follow_finding};
 use super::verdicts::{self, MachineEffect, MachineResult, State, VerdictEffect, VerdictSource};
-use super::{known_by_fingerprint, write_triage};
+use super::{is_dismissed_by_gate, known_by_fingerprint, write_triage};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
@@ -131,6 +131,22 @@ impl WorkspaceStore {
     /// # Errors
     /// For an invalid vector or a failed write.
     pub fn record_proven_finding(&self, p: &ProvenFinding<'_>) -> Result<ProvenWrite, StoreError> {
+        self.write_proof(p, false)
+    }
+
+    /// [`Self::record_proven_finding`] for a proof that was asked for under an id the asker
+    /// chose, which another proof may have taken while this one ran.
+    ///
+    /// # Errors
+    /// [`StoreError::FindingHeld`], with nothing written, when the finding given is stored, was
+    /// not just dismissed by the gate, and either the proof failed, it is another bug's, or the
+    /// proof verifies nothing and the finding is past being a candidate. Else when the write
+    /// fails.
+    pub fn record_gated_finding(&self, p: &ProvenFinding<'_>) -> Result<ProvenWrite, StoreError> {
+        self.write_proof(p, true)
+    }
+
+    fn write_proof(&self, p: &ProvenFinding<'_>, gated: bool) -> Result<ProvenWrite, StoreError> {
         let assessed = validate_cvss4_vector(p.cvss4_vector)
             .map_err(|e| StoreError::InvalidInput(e.to_string()))?;
         let f = p.finding;
@@ -146,6 +162,35 @@ impl WorkspaceStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Decided here, where no other process writes in between: a proof may have been
+        // running while another finished.
+        if gated
+            && !is_dismissed_by_gate(&tx, &f.id)?
+            && let Some((stored, past_candidate)) = tx
+                .query_row(
+                    "SELECT COALESCE(t.fingerprint, ''),
+                            f.status <> 'candidate' OR f.lane <> 'candidate'
+                                OR COALESCE(t.triage_status, 'pending') <> 'pending'
+                     FROM findings f LEFT JOIN finding_triage t ON t.finding_id = f.id
+                     WHERE f.id = ?1",
+                    params![f.id],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
+                )
+                .optional()?
+        {
+            let same_bug = stored == t.fingerprint;
+            let replaces = match f.status.as_str() {
+                "verified" => same_bug,
+                "dismissed" => false,
+                _ => same_bug && !past_candidate,
+            };
+            if !replaces {
+                return Err(StoreError::FindingHeld {
+                    id: f.id.clone(),
+                    same_bug,
+                });
+            }
+        }
         let mut id = f.id.clone();
         if result == Some(MachineResult::Shown)
             && State::read(&tx, &id)?.is_none()

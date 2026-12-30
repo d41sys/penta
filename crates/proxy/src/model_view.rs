@@ -10,8 +10,8 @@ use std::collections::HashSet;
 use std::sync::{Mutex, PoisonError};
 
 use domain::{
-    BlobStore, HeaderList, TrafficRecord, TrafficState, WorkspaceStore, is_credential_header,
-    is_csrf_name, is_ordinary_value,
+    BlobStore, HeaderList, SearchProbe, StoreError, TrafficRecord, TrafficSearchHit, TrafficState,
+    WorkspaceStore, is_credential_header, is_csrf_name, is_ordinary_value,
 };
 use protect::{
     AgentVaultBroker, KnownSecrets, ModelVisibleScrubber, header_secrets, is_ordinary_cookie,
@@ -19,7 +19,9 @@ use protect::{
 use serde_json::Value;
 
 use crate::credential_names::{is_credential_name, is_secret_field, is_secret_in_url};
-use crate::encoding::{DEFAULT_MAX_DECODED_BYTES, EncodingError, decode_http_body};
+use crate::encoding::{
+    DEFAULT_MAX_DECODED_BYTES, EncodingError, decode_body_for_text, decode_http_body,
+};
 
 /// What the newest unread part of History is read within, in exchanges and in body bytes.
 const MAX_EXCHANGES: usize = 20_000;
@@ -84,6 +86,15 @@ impl State {
     fn left_unread(&mut self) {
         self.notice.get_or_insert(true);
     }
+}
+
+/// Why [`ModelView::search_traffic`] shows nothing.
+#[derive(Debug)]
+pub enum SearchError {
+    /// The search itself failed.
+    Search(StoreError),
+    /// An exchange it found could not be read for secrets, so none may be shown.
+    Read(String),
 }
 
 /// The vault an agent sends with and the secrets it has learned from the workspace.
@@ -203,6 +214,59 @@ impl ModelView {
             }
         }
         Ok(())
+    }
+
+    /// The exchanges whose URL, headers or bodies hold `query`, as an agent may read them: each
+    /// read for secrets first, masked, and with an excerpt cut from the masked text.
+    /// `scrubber` is left knowing what was learned.
+    ///
+    /// # Errors
+    /// [`SearchError`].
+    pub fn search_traffic(
+        &self,
+        store: &WorkspaceStore,
+        blobs: Option<&BlobStore>,
+        query: &str,
+        limit: usize,
+        scrubber: &mut ModelVisibleScrubber<'_>,
+    ) -> Result<Vec<TrafficSearchHit>, SearchError> {
+        let matches = store
+            .search_traffic_fts(query, SEARCH_MATCHES_READ)
+            .map_err(SearchError::Search)?;
+        // A hit that stands only in what is masked is left out, or asking for a word would
+        // tell whether it is a password. `limit` counts what is left.
+        let probe = SearchProbe::new(query).map_err(SearchError::Search)?;
+        let mask = |hit, scrubber: &mut ModelVisibleScrubber<'_>| {
+            model_visible_hit(hit, query, &probe, blobs, scrubber).map_err(SearchError::Search)
+        };
+        let mut rest = matches.into_iter();
+        let (mut found, mut shown, mut batches) = (Vec::new(), Vec::new(), 0_usize);
+        while shown.len() < limit {
+            let batch: Vec<_> = rest.by_ref().take(limit - shown.len()).collect();
+            if batch.is_empty() {
+                break;
+            }
+            batches += 1;
+            for hit in &batch {
+                self.learn_shown(store, blobs, hit.record.id)
+                    .map_err(SearchError::Read)?;
+            }
+            self.refresh(scrubber);
+            for hit in batch {
+                if let Some(masked) = mask(hit.clone(), scrubber)? {
+                    found.push(hit);
+                    shown.push(masked);
+                }
+            }
+        }
+        // A later batch may have taught a secret that an earlier hit repeats.
+        if batches > 1 {
+            shown.clear();
+            for hit in found {
+                shown.extend(mask(hit, scrubber)?);
+            }
+        }
+        Ok(shown)
     }
 
     /// Read in full every exchange that the answer `text` of a tool names, as JSON: the row
@@ -528,6 +592,112 @@ fn seal_value(scrubber: &ModelVisibleScrubber<'_>, value: &mut Value) {
     }
 }
 
+/// The longest stretch of a stored body a search excerpt is cut from.
+/// The matches one search reads at most: each is read whole to be masked, so a word that is
+/// masked in most of History must not read all of it.
+const SEARCH_MATCHES_READ: usize = 1000;
+const EXCERPT_BODY_CHARS: usize = 192 * 1024;
+const EXCERPT_CONTEXT_CHARS: usize = 120;
+
+/// A search hit as the model may read it: credential headers masked, everything else scrubbed,
+/// and the excerpt cut from the scrubbed exchange instead of the store's index of the raw one.
+/// `None` when the search does not find it in what is left.
+fn model_visible_hit(
+    mut hit: TrafficSearchHit,
+    query: &str,
+    probe: &SearchProbe,
+    blobs: Option<&BlobStore>,
+    scrubber: &mut ModelVisibleScrubber<'_>,
+) -> Result<Option<TrafficSearchHit>, StoreError> {
+    hit.record.hide_login_step();
+    let request = HeaderList::from_json(&hit.record.request_headers_json).unwrap_or_default();
+    let response = HeaderList::from_json(&hit.record.response_headers_json).unwrap_or_default();
+    scrubber.learn_headers(&request);
+    scrubber.learn_headers(&response);
+    let body = |hash: &Option<String>, headers: &HeaderList| {
+        let bytes = blobs
+            .zip(hash.as_deref())
+            .and_then(|(b, h)| b.get(h).ok())?;
+        let text = decode_body_for_text(headers.get_joined("content-encoding").as_deref(), &bytes);
+        Some(scrubber.scrub(&text))
+    };
+    let request_body = body(&hit.record.request_blob_hash, &request);
+    let response_body = body(&hit.record.response_blob_hash, &response);
+    let request = scrubber.scrub_headers(&request);
+    let response = scrubber.scrub_headers(&response);
+    hit.record.path = scrubber.scrub(&hit.record.path);
+    hit.record.request_headers_json = request.to_json();
+    hit.record.response_headers_json = response.to_json();
+    let parts = [
+        Some(hit.record.path.as_str()),
+        Some(hit.record.request_headers_json.as_str()),
+        request_body.as_deref(),
+        Some(hit.record.response_headers_json.as_str()),
+        response_body.as_deref(),
+    ];
+    let mut shown = format!("{} {}", hit.record.method, hit.record.host);
+    for part in parts.iter().flatten() {
+        shown.push_str(MASK_BREAK);
+        push_unmasked(&mut shown, part);
+    }
+    if !probe.finds(&shown)? {
+        return Ok(None);
+    }
+    let parts = parts.map(|part| part.map(|text| cut(text, EXCERPT_BODY_CHARS)));
+    hit.matched_excerpt = excerpt(&parts, query);
+    Ok(Some(hit))
+}
+
+/// A word no search has, so that no phrase is found across it.
+const MASK_BREAK: &str = " \u{e000} ";
+
+/// `text` without the words that stand for what was masked.
+fn push_unmasked(into: &mut String, mut text: &str) {
+    while let Some(at) = text.find("[REDACTED") {
+        into.push_str(&text[..at]);
+        into.push_str(MASK_BREAK);
+        text = &text[at..];
+        text = &text[text.find(']').map_or(text.len(), |end| end + 1)..];
+    }
+    // A secret header name is replaced without brackets.
+    into.push_str(&text.replace("REDACTED_VAULT_SECRET", MASK_BREAK));
+}
+
+fn cut(text: &str, chars: usize) -> &str {
+    text.char_indices()
+        .nth(chars)
+        .map_or(text, |(end, _)| &text[..end])
+}
+
+/// The text around the first term of the full-text `query` found in `parts`; "" when none is.
+fn excerpt(parts: &[Option<&str>], query: &str) -> String {
+    parts
+        .iter()
+        .flatten()
+        .find_map(|part| Some(&part[first_term(part, query)?..]))
+        .map(|text| text.chars().take(2 * EXCERPT_CONTEXT_CHARS).collect())
+        .unwrap_or_default()
+}
+
+/// Where an excerpt of `text` starts: a little before the first term of `query` in it.
+#[must_use]
+pub fn first_term(text: &str, query: &str) -> Option<usize> {
+    // ASCII lowering keeps byte offsets, so a position in `lower` is one in `text`.
+    let lower = text.to_ascii_lowercase();
+    let at = query
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| t.len() >= 2 && !matches!(*t, "AND" | "OR" | "NOT" | "NEAR"))
+        .filter_map(|term| lower.find(&term.to_ascii_lowercase()))
+        .min()?;
+    Some(
+        text[..at]
+            .char_indices()
+            .rev()
+            .nth(EXCERPT_CONTEXT_CHARS - 1)
+            .map_or(0, |(i, _)| i),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -604,6 +774,66 @@ mod tests {
             .map(|i| format!(r#"{{"token":"page{page:04}value{i:05}"}}"#))
             .collect();
         format!("[{}]", tokens.join(","))
+    }
+
+    /// Guessing a password must get the answer a word that is nowhere gets.
+    #[test]
+    fn a_search_does_not_tell_whether_a_word_is_masked() -> TestResult {
+        let ws = Workspace::new()?;
+        let body = r#"{"user":"mallory","password":"hunter2zebra","note":"café lighthouse"}"#;
+        let id = ws.record(body.as_bytes(), None, TrafficState::Complete)?;
+        let record = ws.store.get_traffic_by_id(id)?.ok_or("recorded")?;
+        ws.store.record_traffic_timed(&record, "", body, None)?;
+        let view = ModelView::keyed([1; 32]);
+        let found = |query: &str| -> Result<usize, Box<dyn std::error::Error>> {
+            let mut scrubber = ModelVisibleScrubber::new(None);
+            let blobs = Some(&ws.blobs);
+            let hits = view.search_traffic(&ws.store, blobs, query, 10, &mut scrubber);
+            Ok(hits.map_err(|_| "the search failed")?.len())
+        };
+        assert_eq!(found("zzznothing")?, 0);
+        for masked in [
+            "hunter2zebra",
+            "password hunter2zebra",
+            r#"password":"hunter2zebra"#,
+        ] {
+            assert_eq!(found(masked)?, 0, "{masked}");
+        }
+        // What is shown is found as before, words of it in any order and without accents.
+        for visible in ["mallory", "lighthouse mallory", "password", "cafe"] {
+            assert!(found(visible)? > 0, "{visible}");
+        }
+        Ok(())
+    }
+
+    /// A hit that is left out must not take the place of one that is shown.
+    #[test]
+    fn a_search_limit_counts_the_hits_that_are_shown() -> TestResult {
+        let ws = Workspace::new()?;
+        let note = format!(r#"{{"note":"{} 4821"}}"#, "a long note ".repeat(200));
+        for (path, body) in [
+            ("/canary", note.as_str()),
+            ("/login", r#"{"password":"4821"}"#),
+        ] {
+            let id = ws.record(body.as_bytes(), None, TrafficState::Complete)?;
+            let mut record = ws.store.get_traffic_by_id(id)?.ok_or("recorded")?;
+            record.path = path.into();
+            record.id = 0;
+            ws.store.record_traffic_timed(&record, "", body, None)?;
+        }
+        // The masked one ranks first, being short.
+        assert_eq!(
+            ws.store.search_traffic_fts("4821", 1)?[0].record.path,
+            "/login"
+        );
+        let view = ModelView::keyed([1; 32]);
+        let mut scrubber = ModelVisibleScrubber::new(None);
+        let hits = view
+            .search_traffic(&ws.store, Some(&ws.blobs), "4821", 1, &mut scrubber)
+            .map_err(|_| "the search failed")?;
+        let paths: Vec<_> = hits.iter().map(|h| h.record.path.as_str()).collect();
+        assert_eq!(paths, ["/canary"]);
+        Ok(())
     }
 
     /// One page gives a bounded number of values, and the bound on the whole of them holds
@@ -683,6 +913,60 @@ mod tests {
         view.learn(&ws.store, Some(&ws.blobs))?;
         ws.session("afterThePending9Qm2")?;
         assert!(ws.masked(&view, "afterThePending9Qm2"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_search_excerpt_is_cut_after_its_bodies_are_scrubbed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("penta-excerpt-{}", std::process::id()));
+        let blobs = BlobStore::open(&dir)?;
+        let token = "Zq7".repeat(700);
+        // Scrubbing shrinks the echoes before the marker, so the token that straddles the
+        // end of the window moves up to where the excerpt is.
+        let mut body = format!("{token}\n").repeat(124);
+        let window = EXCERPT_BODY_CHARS + 64 * 1024;
+        body.push_str(&" ".repeat(window - 600 - body.len()));
+        body.push_str(&format!("tailmark {token}"));
+        let pin = domain::blobs::pin();
+        let mut request = HeaderList::new();
+        request.push("Cookie", format!("sid={token}"));
+        let hit = TrafficSearchHit {
+            record: domain::TrafficRecord {
+                request_body_missing: false,
+                id: 1,
+                timestamp_ms: 1,
+                method: "GET".into(),
+                host: "127.0.0.1:1".into(),
+                path: "/long".into(),
+                status_code: 200,
+                request_blob_hash: None,
+                response_blob_hash: Some(blobs.put(body.as_bytes(), &pin)?),
+                request_headers_json: request.to_json(),
+                response_headers_json: "{}".into(),
+                scheme: domain::TrafficScheme::Http,
+                tool: domain::TrafficTool::Proxy,
+                http_version: String::new(),
+                state: domain::TrafficState::Complete,
+                state_reason: String::new(),
+            },
+            matched_excerpt: String::new(),
+        };
+        let shown = model_visible_hit(
+            hit,
+            "tailmark",
+            &SearchProbe::new("tailmark")?,
+            Some(&blobs),
+            &mut ModelVisibleScrubber::new(None),
+        )?
+        .ok_or("not found")?;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(shown.matched_excerpt.contains("tailmark"), "{shown:?}");
+        assert!(
+            !shown.matched_excerpt.contains("Zq7Zq7"),
+            "{}",
+            shown.matched_excerpt
+        );
         Ok(())
     }
 }

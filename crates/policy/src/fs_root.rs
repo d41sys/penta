@@ -645,11 +645,20 @@ fn temp_name(name: &OsStr, seq: u64) -> OsString {
     tmp
 }
 
-/// An exclusive advisory lock on a workspace file, held until dropped
-/// ([`WorkspaceRoot::lock_exclusive`]).
+/// An advisory lock on a workspace file, held until dropped
+/// ([`WorkspaceRoot::lock_exclusive`], [`WorkspaceRoot::lock_shared`]).
 #[derive(Debug)]
 pub struct WorkspaceLock {
-    _file: std::fs::File,
+    file: std::fs::File,
+}
+
+impl WorkspaceLock {
+    /// Turn an exclusive lock into a shared one. The two steps are not one, so the caller
+    /// must keep others from taking it exclusively in between.
+    pub(crate) fn share(&self) -> io::Result<()> {
+        self.file.unlock()?;
+        self.file.try_lock_shared().map_err(Into::into)
+    }
 }
 
 impl WorkspaceRoot {
@@ -664,7 +673,24 @@ impl WorkspaceRoot {
         rel_path: impl AsRef<Path>,
         wait: std::time::Duration,
     ) -> Result<WorkspaceLock, FsConfinementError> {
-        let rel = rel_path.as_ref();
+        self.lock(rel_path.as_ref(), wait, false)
+    }
+
+    /// [`Self::lock_exclusive`], shared with every other shared holder.
+    pub(crate) fn lock_shared(
+        &self,
+        rel_path: impl AsRef<Path>,
+        wait: std::time::Duration,
+    ) -> Result<WorkspaceLock, FsConfinementError> {
+        self.lock(rel_path.as_ref(), wait, true)
+    }
+
+    fn lock(
+        &self,
+        rel: &Path,
+        wait: std::time::Duration,
+        shared: bool,
+    ) -> Result<WorkspaceLock, FsConfinementError> {
         validate_relative(rel)?;
         if let Some(parent) = rel.parent()
             && !parent.as_os_str().is_empty()
@@ -694,8 +720,13 @@ impl WorkspaceRoot {
         let file = file.into_std();
         let deadline = std::time::Instant::now() + wait;
         loop {
-            match file.try_lock() {
-                Ok(()) => return Ok(WorkspaceLock { _file: file }),
+            let taken = if shared {
+                file.try_lock_shared()
+            } else {
+                file.try_lock()
+            };
+            match taken {
+                Ok(()) => return Ok(WorkspaceLock { file }),
                 Err(std::fs::TryLockError::WouldBlock) => {}
                 Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
             }

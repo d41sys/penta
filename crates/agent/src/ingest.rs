@@ -13,8 +13,8 @@ use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use domain::{
-    AssetKind, AssetNode, CoverageEntryRecord, FindingRecord, FindingTriageRecord, MachineResult,
-    VerdictSource, WorkspaceStore,
+    AssetKind, AssetNode, CoverageEntryRecord, FindingRecord, FindingTriageRecord, Imported,
+    WorkspaceStore,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -142,6 +142,10 @@ pub struct ScanIngestionReport {
     pub findings_deduplicated: usize,
     /// Findings only the proof gate had dismissed, open again as the scanner reports them.
     pub findings_reopened: usize,
+    /// Results the workspace did not take; the rest of the file was still imported.
+    pub findings_not_saved: usize,
+    /// Why the first of those was not taken.
+    pub not_saved_why: Option<String>,
     pub coverage_added: usize,
 }
 
@@ -152,6 +156,10 @@ impl ScanIngestionReport {
         let mut text = format!("{} deduplicated", self.findings_deduplicated);
         if self.findings_reopened > 0 {
             let _ = write!(text, ", {} reopened", self.findings_reopened);
+        }
+        if self.findings_not_saved > 0 {
+            let why = self.not_saved_why.as_deref().unwrap_or_default();
+            let _ = write!(text, ", {} not saved ({why})", self.findings_not_saved);
         }
         text
     }
@@ -192,29 +200,33 @@ pub fn ingest_scan_output(
 static LIMIT_REASON: LazyLock<String> =
     LazyLock::new(|| format!("Penta reads only the first {MAX_INGEST_RECORDS} records of a file"));
 
-/// Why a row is not the whole story when the import stopped at the limit: it is `partial`, or the
-/// thing was `not read`.
-/// Note that an import came to the known finding `id` again.
-fn seen_again(store: &WorkspaceStore, id: &str, format: &str, ts: i64) -> Result<(), String> {
-    let note = format!("Seen again in a {format} import.");
+/// Add the finding an import came to, or note on the one that has its fingerprint that it was
+/// seen again. A proof that did not hold is not a judgement: what only the proof gate dismissed
+/// opens again.
+fn add_finding(
+    store: &WorkspaceStore,
+    rec: &FindingRecord,
+    fingerprint: String,
+    verification_note: String,
+    format: &str,
+    ts: i64,
+) -> Result<Imported, String> {
+    let triage = FindingTriageRecord {
+        finding_id: rec.id.clone(),
+        fingerprint,
+        poe_level: "L1".to_string(),
+        triage_status: "pending".to_string(),
+        verification_note,
+        updated_at_ms: ts,
+    };
+    let seen = format!("Seen again in a {format} import.");
     store
-        .note_machine_result(id, MachineResult::Found, VerdictSource::Import, &note, ts)
-        .map(drop)
+        .import_finding(rec, &triage, &seen)
         .map_err(|e| e.to_string())
 }
 
-/// Whether the workspace has a finding with `fp`, noting on it that it was seen again.
-fn seen_before(store: &WorkspaceStore, fp: &str, format: &str, ts: i64) -> Result<bool, String> {
-    let Some(known) = store
-        .find_finding_by_fingerprint(fp)
-        .map_err(|e| e.to_string())?
-    else {
-        return Ok(false);
-    };
-    seen_again(store, &known, format, ts)?;
-    Ok(true)
-}
-
+/// Why a row is not the whole story when the import stopped at the limit: it is `partial`, or the
+/// thing was `not read`.
 fn limit_reason(state: &str) -> String {
     format!("{state}: {}", *LIMIT_REASON)
 }
@@ -523,6 +535,8 @@ fn ingest_nmap_xml(
         findings_added: 0,
         findings_deduplicated: 0,
         findings_reopened: 0,
+        findings_not_saved: 0,
+        not_saved_why: None,
         coverage_added: store_rows(store, rows, limited),
     })
 }
@@ -535,6 +549,8 @@ fn ingest_nuclei_jsonl(
     let mut assets_added = 0;
     let mut findings_added = 0;
     let mut findings_deduplicated = 0;
+    let mut findings_not_saved = 0;
+    let mut not_saved_why = None;
     let mut findings_reopened = 0;
     let mut processed = 0usize;
 
@@ -585,21 +601,6 @@ fn ingest_nuclei_jsonl(
 
         let canonical_class = extract_nuclei_vuln_class(&val, &template_id);
         let fp = compute_finding_fingerprint(&canonical_class, &host, &matched_at);
-        // A proof that did not hold is not a judgement: what only the proof gate dismissed opens
-        // again. The other formats build fingerprints that no finding of the gate has.
-        let reopens = match store
-            .find_finding_by_fingerprint(&fp)
-            .map_err(|e| e.to_string())?
-        {
-            Some(known) if store.dismissed_by_gate(&known).map_err(|e| e.to_string())? => true,
-            Some(known) => {
-                seen_again(store, &known, "nuclei", ts)?;
-                findings_deduplicated += 1;
-                continue;
-            }
-            None => false,
-        };
-
         let fid = format!("nuclei-{}", fp.get(..16).unwrap_or(&fp));
         let rec = FindingRecord {
             id: fid.clone(),
@@ -613,27 +614,15 @@ fn ingest_nuclei_jsonl(
             poc_script: None,
             created_at_ms: ts,
         };
-        if reopens {
-            store
-                .upsert_finding_dedup_with_fingerprint(&rec, &fp, VerdictSource::Import)
-                .map_err(|e| e.to_string())?;
-            findings_reopened += 1;
-            continue;
-        }
-        if store.upsert_finding(&rec, VerdictSource::Import).is_ok() {
-            let _ = store.upsert_finding_triage(
-                &FindingTriageRecord {
-                    finding_id: fid,
-                    fingerprint: fp,
-                    poe_level: "L1".to_string(),
-                    triage_status: "pending".to_string(),
-                    verification_note:
-                        "Ingested from nuclei JSONL; awaiting PoC replay verification.".to_string(),
-                    updated_at_ms: ts,
-                },
-                VerdictSource::Import,
-            );
-            findings_added += 1;
+        let note = "Ingested from nuclei JSONL; awaiting PoC replay verification.".to_string();
+        match add_finding(store, &rec, fp, note, "nuclei", ts) {
+            Ok(Imported::Added) => findings_added += 1,
+            Ok(Imported::Known) => findings_deduplicated += 1,
+            Ok(Imported::Reopened) => findings_reopened += 1,
+            Err(why) => {
+                findings_not_saved += 1;
+                not_saved_why.get_or_insert(why);
+            }
         }
     }
 
@@ -643,6 +632,8 @@ fn ingest_nuclei_jsonl(
         findings_added,
         findings_deduplicated,
         findings_reopened,
+        findings_not_saved,
+        not_saved_why,
         coverage_added: 0,
     })
 }
@@ -719,6 +710,8 @@ fn ingest_httpx_json(
         findings_added: 0,
         findings_deduplicated: 0,
         findings_reopened: 0,
+        findings_not_saved: 0,
+        not_saved_why: None,
         coverage_added: store_rows(store, rows, limited),
     })
 }
@@ -806,6 +799,8 @@ fn ingest_ffuf_json(
         findings_added: 0,
         findings_deduplicated: 0,
         findings_reopened: 0,
+        findings_not_saved: 0,
+        not_saved_why: None,
         coverage_added: store_rows(store, rows, limited),
     })
 }
@@ -871,6 +866,8 @@ fn ingest_capa_json(
     let mut assets_added = 0usize;
     let mut findings_added = 0usize;
     let mut findings_deduplicated = 0usize;
+    let mut findings_not_saved = 0;
+    let mut not_saved_why = None;
 
     if store
         .upsert_asset(
@@ -922,11 +919,6 @@ fn ingest_capa_json(
                 &asset_id,
                 &format!("/capa/{namespace}/r-{}", short_digest(rule_name)),
             );
-            if seen_before(store, &fp, "capa", ts)? {
-                findings_deduplicated += 1;
-                continue;
-            }
-
             let mut tag_parts = Vec::new();
             if !attack_tags.is_empty() {
                 let joined = attack_tags
@@ -966,27 +958,25 @@ fn ingest_capa_json(
                 poc_script: None,
                 created_at_ms: ts,
             };
-            if store.upsert_finding(&rec, VerdictSource::Import).is_ok() {
-                let _ =
-                    store.upsert_finding_triage(
-                        &FindingTriageRecord {
-                            finding_id: fid,
-                            fingerprint: fp,
-                            poe_level: "L1".to_string(),
-                            triage_status: "pending".to_string(),
-                            verification_note:
-                                "Ingested deterministically from Mandiant Capa JSON report."
-                                    .to_string(),
-                            updated_at_ms: ts,
-                        },
-                        VerdictSource::Import,
-                    );
-                findings_added += 1;
+            match add_finding(
+                store,
+                &rec,
+                fp,
+                "Ingested deterministically from Mandiant Capa JSON report.".to_string(),
+                "capa",
+                ts,
+            ) {
+                Ok(Imported::Added) => findings_added += 1,
+                Ok(Imported::Known | Imported::Reopened) => findings_deduplicated += 1,
+                Err(why) => {
+                    findings_not_saved += 1;
+                    not_saved_why.get_or_insert(why);
+                }
             }
         }
     }
 
-    let total_capabilities = findings_added + findings_deduplicated;
+    let total_capabilities = findings_added + findings_deduplicated + findings_not_saved;
     let row = CoverageEntryRecord {
         id: format!("cov-capa-{}", short_digest(sha256)),
         surface: asset_id,
@@ -1005,6 +995,8 @@ fn ingest_capa_json(
         findings_added,
         findings_deduplicated,
         findings_reopened: 0,
+        findings_not_saved,
+        not_saved_why,
         coverage_added: store_rows(store, vec![row], limited),
     })
 }
@@ -1042,6 +1034,8 @@ fn ingest_floss_json(
     let mut assets_added = 0usize;
     let mut findings_added = 0usize;
     let mut findings_deduplicated = 0usize;
+    let mut findings_not_saved = 0;
+    let mut not_saved_why = None;
     let mut seen_assets: HashSet<String> = HashSet::new();
 
     if store
@@ -1098,43 +1092,32 @@ fn ingest_floss_json(
                     &sample_asset_id,
                     &format!("/floss/{bucket_label}/pi-{digest}"),
                 );
-                if seen_before(store, &fp, "FLOSS", ts)? {
-                    findings_deduplicated += 1;
-                } else {
-                    let fid = format!("floss-pi-{}", fp.get(..16).unwrap_or(&fp));
-                    let rec = FindingRecord {
-                        id: fid.clone(),
-                        title: format!(
-                            "Embedded prompt-injection pattern in FLOSS {bucket_label} string"
-                        ),
-                        severity: "high".to_string(),
-                        vuln_class: "prompt_injection".to_string(),
-                        status: "candidate".to_string(),
-                        asset_id: Some(sample_asset_id.clone()),
-                        traffic_id: None,
-                        summary: format!(
-                            "Quarantined prompt-injection indicator `{matched_pattern}` in FLOSS {bucket_label} string (sha256_prefix={digest}, sanitized_preview=\"{safe_preview}\")."
-                        ),
-                        poc_script: None,
-                        created_at_ms: ts,
-                    };
-                    if store.upsert_finding(&rec, VerdictSource::Import).is_ok() {
-                        let _ = store.upsert_finding_triage(
-                            &FindingTriageRecord {
-                            finding_id: fid,
-                            fingerprint: fp,
-                            poe_level: "L1".to_string(),
-                            triage_status: "pending".to_string(),
-                            verification_note:
-                                "Flagged deterministically as untrusted prompt-injection payload in binary string."
-                                    .to_string(),
-                            updated_at_ms: ts,
-                            },
-                            VerdictSource::Import,
-                        );
-                        findings_added += 1;
+                let fid = format!("floss-pi-{}", fp.get(..16).unwrap_or(&fp));
+                let rec = FindingRecord {
+                    id: fid.clone(),
+                    title: format!(
+                        "Embedded prompt-injection pattern in FLOSS {bucket_label} string"
+                    ),
+                    severity: "high".to_string(),
+                    vuln_class: "prompt_injection".to_string(),
+                    status: "candidate".to_string(),
+                    asset_id: Some(sample_asset_id.clone()),
+                    traffic_id: None,
+                    summary: format!(
+                        "Quarantined prompt-injection indicator `{matched_pattern}` in FLOSS {bucket_label} string (sha256_prefix={digest}, sanitized_preview=\"{safe_preview}\")."
+                    ),
+                    poc_script: None,
+                    created_at_ms: ts,
+                };
+                match add_finding(store, &rec, fp, "Flagged deterministically as untrusted prompt-injection payload in binary string."
+                                    .to_string(), "FLOSS", ts) {
+                        Ok(Imported::Added) => findings_added += 1,
+                        Ok(Imported::Known | Imported::Reopened) => findings_deduplicated += 1,
+                        Err(why) => {
+                            findings_not_saved += 1;
+                            not_saved_why.get_or_insert(why);
+                        }
                     }
-                }
             }
 
             let extracted = extract_floss_iocs(trimmed);
@@ -1169,42 +1152,38 @@ fn ingest_floss_json(
                     &sample_asset_id,
                     &format!("/floss/{bucket_label}/url-{digest}"),
                 );
-                if seen_before(store, &fp, "FLOSS", ts)? {
-                    findings_deduplicated += 1;
-                } else {
-                    let fid = format!("floss-url-{}", fp.get(..16).unwrap_or(&fp));
-                    let rec = FindingRecord {
-                        id: fid.clone(),
-                        title: format!(
-                            "FLOSS {bucket_label} URL IOC: {}",
-                            sanitize_untrusted_text(&ioc_url)
-                        ),
-                        severity: "medium".to_string(),
-                        vuln_class: "floss:ioc_url".to_string(),
-                        status: "candidate".to_string(),
-                        asset_id: Some(ep_id),
-                        traffic_id: None,
-                        summary: format!(
-                            "Extracted obfuscated {bucket_label} URL IOC `{}` from `{file_path}`.",
-                            sanitize_untrusted_text(&ioc_url)
-                        ),
-                        poc_script: None,
-                        created_at_ms: ts,
-                    };
-                    if store.upsert_finding(&rec, VerdictSource::Import).is_ok() {
-                        let _ = store.upsert_finding_triage(
-                            &FindingTriageRecord {
-                                finding_id: fid,
-                                fingerprint: fp,
-                                poe_level: "L1".to_string(),
-                                triage_status: "pending".to_string(),
-                                verification_note: "Extracted deterministically from FLOSS JSON."
-                                    .to_string(),
-                                updated_at_ms: ts,
-                            },
-                            VerdictSource::Import,
-                        );
-                        findings_added += 1;
+                let fid = format!("floss-url-{}", fp.get(..16).unwrap_or(&fp));
+                let rec = FindingRecord {
+                    id: fid.clone(),
+                    title: format!(
+                        "FLOSS {bucket_label} URL IOC: {}",
+                        sanitize_untrusted_text(&ioc_url)
+                    ),
+                    severity: "medium".to_string(),
+                    vuln_class: "floss:ioc_url".to_string(),
+                    status: "candidate".to_string(),
+                    asset_id: Some(ep_id),
+                    traffic_id: None,
+                    summary: format!(
+                        "Extracted obfuscated {bucket_label} URL IOC `{}` from `{file_path}`.",
+                        sanitize_untrusted_text(&ioc_url)
+                    ),
+                    poc_script: None,
+                    created_at_ms: ts,
+                };
+                match add_finding(
+                    store,
+                    &rec,
+                    fp,
+                    "Extracted deterministically from FLOSS JSON.".to_string(),
+                    "FLOSS",
+                    ts,
+                ) {
+                    Ok(Imported::Added) => findings_added += 1,
+                    Ok(Imported::Known | Imported::Reopened) => findings_deduplicated += 1,
+                    Err(why) => {
+                        findings_not_saved += 1;
+                        not_saved_why.get_or_insert(why);
                     }
                 }
             }
@@ -1240,38 +1219,34 @@ fn ingest_floss_json(
                     &sample_asset_id,
                     &format!("/floss/{bucket_label}/ip-{digest}"),
                 );
-                if seen_before(store, &fp, "FLOSS", ts)? {
-                    findings_deduplicated += 1;
-                } else {
-                    let fid = format!("floss-ip-{}", fp.get(..16).unwrap_or(&fp));
-                    let rec = FindingRecord {
-                        id: fid.clone(),
-                        title: format!("FLOSS {bucket_label} IP IOC: {ioc_ip}"),
-                        severity: "medium".to_string(),
-                        vuln_class: "floss:ioc_ip".to_string(),
-                        status: "candidate".to_string(),
-                        asset_id: Some(ip_id),
-                        traffic_id: None,
-                        summary: format!(
-                            "Extracted obfuscated {bucket_label} IPv4 IOC `{ioc_ip}` from `{file_path}`."
-                        ),
-                        poc_script: None,
-                        created_at_ms: ts,
-                    };
-                    if store.upsert_finding(&rec, VerdictSource::Import).is_ok() {
-                        let _ = store.upsert_finding_triage(
-                            &FindingTriageRecord {
-                                finding_id: fid,
-                                fingerprint: fp,
-                                poe_level: "L1".to_string(),
-                                triage_status: "pending".to_string(),
-                                verification_note: "Extracted deterministically from FLOSS JSON."
-                                    .to_string(),
-                                updated_at_ms: ts,
-                            },
-                            VerdictSource::Import,
-                        );
-                        findings_added += 1;
+                let fid = format!("floss-ip-{}", fp.get(..16).unwrap_or(&fp));
+                let rec = FindingRecord {
+                    id: fid.clone(),
+                    title: format!("FLOSS {bucket_label} IP IOC: {ioc_ip}"),
+                    severity: "medium".to_string(),
+                    vuln_class: "floss:ioc_ip".to_string(),
+                    status: "candidate".to_string(),
+                    asset_id: Some(ip_id),
+                    traffic_id: None,
+                    summary: format!(
+                        "Extracted obfuscated {bucket_label} IPv4 IOC `{ioc_ip}` from `{file_path}`."
+                    ),
+                    poc_script: None,
+                    created_at_ms: ts,
+                };
+                match add_finding(
+                    store,
+                    &rec,
+                    fp,
+                    "Extracted deterministically from FLOSS JSON.".to_string(),
+                    "FLOSS",
+                    ts,
+                ) {
+                    Ok(Imported::Added) => findings_added += 1,
+                    Ok(Imported::Known | Imported::Reopened) => findings_deduplicated += 1,
+                    Err(why) => {
+                        findings_not_saved += 1;
+                        not_saved_why.get_or_insert(why);
                     }
                 }
             }
@@ -1283,46 +1258,42 @@ fn ingest_floss_json(
                     &sample_asset_id,
                     &format!("/floss/{bucket_label}/path-{digest}"),
                 );
-                if seen_before(store, &fp, "FLOSS", ts)? {
-                    findings_deduplicated += 1;
-                } else {
-                    let safe_path = sanitize_untrusted_text(&ioc_path);
-                    let fid = format!("floss-path-{}", fp.get(..16).unwrap_or(&fp));
-                    let rec = FindingRecord {
-                        id: fid.clone(),
-                        title: format!("FLOSS {bucket_label} path IOC: {safe_path}"),
-                        severity: "low".to_string(),
-                        vuln_class: "floss:ioc_path".to_string(),
-                        status: "candidate".to_string(),
-                        asset_id: Some(sample_asset_id.clone()),
-                        traffic_id: None,
-                        summary: format!(
-                            "Extracted obfuscated {bucket_label} path IOC `{safe_path}` from `{file_path}`."
-                        ),
-                        poc_script: None,
-                        created_at_ms: ts,
-                    };
-                    if store.upsert_finding(&rec, VerdictSource::Import).is_ok() {
-                        let _ = store.upsert_finding_triage(
-                            &FindingTriageRecord {
-                                finding_id: fid,
-                                fingerprint: fp,
-                                poe_level: "L1".to_string(),
-                                triage_status: "pending".to_string(),
-                                verification_note: "Extracted deterministically from FLOSS JSON."
-                                    .to_string(),
-                                updated_at_ms: ts,
-                            },
-                            VerdictSource::Import,
-                        );
-                        findings_added += 1;
+                let safe_path = sanitize_untrusted_text(&ioc_path);
+                let fid = format!("floss-path-{}", fp.get(..16).unwrap_or(&fp));
+                let rec = FindingRecord {
+                    id: fid.clone(),
+                    title: format!("FLOSS {bucket_label} path IOC: {safe_path}"),
+                    severity: "low".to_string(),
+                    vuln_class: "floss:ioc_path".to_string(),
+                    status: "candidate".to_string(),
+                    asset_id: Some(sample_asset_id.clone()),
+                    traffic_id: None,
+                    summary: format!(
+                        "Extracted obfuscated {bucket_label} path IOC `{safe_path}` from `{file_path}`."
+                    ),
+                    poc_script: None,
+                    created_at_ms: ts,
+                };
+                match add_finding(
+                    store,
+                    &rec,
+                    fp,
+                    "Extracted deterministically from FLOSS JSON.".to_string(),
+                    "FLOSS",
+                    ts,
+                ) {
+                    Ok(Imported::Added) => findings_added += 1,
+                    Ok(Imported::Known | Imported::Reopened) => findings_deduplicated += 1,
+                    Err(why) => {
+                        findings_not_saved += 1;
+                        not_saved_why.get_or_insert(why);
                     }
                 }
             }
         }
     }
 
-    let total_hits = findings_added + findings_deduplicated;
+    let total_hits = findings_added + findings_deduplicated + findings_not_saved;
     let row = CoverageEntryRecord {
         id: format!("cov-floss-{}", short_digest(sample_key)),
         surface: sample_asset_id,
@@ -1341,6 +1312,8 @@ fn ingest_floss_json(
         findings_added,
         findings_deduplicated,
         findings_reopened: 0,
+        findings_not_saved,
+        not_saved_why,
         coverage_added: store_rows(store, vec![row], limited),
     })
 }
@@ -1368,6 +1341,8 @@ fn ingest_trivy_json(
     let mut assets_added = 0usize;
     let mut findings_added = 0usize;
     let mut findings_deduplicated = 0usize;
+    let mut findings_not_saved = 0;
+    let mut not_saved_why = None;
     let mut rows = Vec::new();
     let mut processed = 0usize;
     let mut seen_assets: HashSet<String> = HashSet::new();
@@ -1467,11 +1442,6 @@ fn ingest_trivy_json(
                         target,
                         &format!("/trivy/vuln/{pkg_name}/v-{installed}"),
                     );
-                    if seen_before(store, &fp, "Trivy", ts)? {
-                        findings_deduplicated += 1;
-                        continue;
-                    }
-
                     let title = vuln["Title"]
                         .as_str()
                         .filter(|s| !s.trim().is_empty())
@@ -1494,20 +1464,20 @@ fn ingest_trivy_json(
                         poc_script: None,
                         created_at_ms: ts,
                     };
-                    if store.upsert_finding(&rec, VerdictSource::Import).is_ok() {
-                        let _ = store.upsert_finding_triage(
-                            &FindingTriageRecord {
-                                finding_id: fid,
-                                fingerprint: fp,
-                                poe_level: "L1".to_string(),
-                                triage_status: "pending".to_string(),
-                                verification_note: "Ingested deterministically from Trivy JSON."
-                                    .to_string(),
-                                updated_at_ms: ts,
-                            },
-                            VerdictSource::Import,
-                        );
-                        findings_added += 1;
+                    match add_finding(
+                        store,
+                        &rec,
+                        fp,
+                        "Ingested deterministically from Trivy JSON.".to_string(),
+                        "Trivy",
+                        ts,
+                    ) {
+                        Ok(Imported::Added) => findings_added += 1,
+                        Ok(Imported::Known | Imported::Reopened) => findings_deduplicated += 1,
+                        Err(why) => {
+                            findings_not_saved += 1;
+                            not_saved_why.get_or_insert(why);
+                        }
                     }
                 }
             }
@@ -1539,11 +1509,6 @@ fn ingest_trivy_json(
                         target,
                         &format!("/trivy/misconfig/{avd_id}"),
                     );
-                    if seen_before(store, &fp, "Trivy", ts)? {
-                        findings_deduplicated += 1;
-                        continue;
-                    }
-
                     let title = mis["Title"]
                         .as_str()
                         .filter(|s| !s.trim().is_empty())
@@ -1571,20 +1536,20 @@ fn ingest_trivy_json(
                         poc_script: None,
                         created_at_ms: ts,
                     };
-                    if store.upsert_finding(&rec, VerdictSource::Import).is_ok() {
-                        let _ = store.upsert_finding_triage(
-                            &FindingTriageRecord {
-                                finding_id: fid,
-                                fingerprint: fp,
-                                poe_level: "L1".to_string(),
-                                triage_status: "pending".to_string(),
-                                verification_note: "Ingested deterministically from Trivy JSON."
-                                    .to_string(),
-                                updated_at_ms: ts,
-                            },
-                            VerdictSource::Import,
-                        );
-                        findings_added += 1;
+                    match add_finding(
+                        store,
+                        &rec,
+                        fp,
+                        "Ingested deterministically from Trivy JSON.".to_string(),
+                        "Trivy",
+                        ts,
+                    ) {
+                        Ok(Imported::Added) => findings_added += 1,
+                        Ok(Imported::Known | Imported::Reopened) => findings_deduplicated += 1,
+                        Err(why) => {
+                            findings_not_saved += 1;
+                            not_saved_why.get_or_insert(why);
+                        }
                     }
                 }
             }
@@ -1625,6 +1590,8 @@ fn ingest_trivy_json(
         findings_added,
         findings_deduplicated,
         findings_reopened: 0,
+        findings_not_saved,
+        not_saved_why,
         coverage_added: store_rows(store, rows, false),
     })
 }
@@ -1802,6 +1769,8 @@ fn ingest_sarif_json(
     let mut assets_added = 0usize;
     let mut findings_added = 0usize;
     let mut findings_deduplicated = 0usize;
+    let mut findings_not_saved = 0;
+    let mut not_saved_why = None;
     let mut rows: Vec<SarifRow> = Vec::new();
     let mut processed = 0usize;
     let mut seen_assets: HashSet<String> = HashSet::new();
@@ -1926,11 +1895,6 @@ fn ingest_sarif_json(
                 };
                 let fp =
                     compute_finding_fingerprint(rule_id, &format!("{tool_name}:{uri}"), &loc_path);
-                if seen_before(store, &fp, "SARIF", ts)? {
-                    findings_deduplicated += 1;
-                    continue;
-                }
-
                 let loc_label = match start_line {
                     Some(line) => format!("{uri}:{line}"),
                     None => uri.to_string(),
@@ -1951,21 +1915,20 @@ fn ingest_sarif_json(
                     poc_script: None,
                     created_at_ms: ts,
                 };
-                if store.upsert_finding(&rec, VerdictSource::Import).is_ok() {
-                    let _ = store.upsert_finding_triage(
-                        &FindingTriageRecord {
-                            finding_id: fid,
-                            fingerprint: fp,
-                            poe_level: "L1".to_string(),
-                            triage_status: "pending".to_string(),
-                            verification_note: format!(
-                                "Ingested deterministically from SARIF 2.1.0 ({tool_name})."
-                            ),
-                            updated_at_ms: ts,
-                        },
-                        VerdictSource::Import,
-                    );
-                    findings_added += 1;
+                match add_finding(
+                    store,
+                    &rec,
+                    fp,
+                    format!("Ingested deterministically from SARIF 2.1.0 ({tool_name})."),
+                    "SARIF",
+                    ts,
+                ) {
+                    Ok(Imported::Added) => findings_added += 1,
+                    Ok(Imported::Known | Imported::Reopened) => findings_deduplicated += 1,
+                    Err(why) => {
+                        findings_not_saved += 1;
+                        not_saved_why.get_or_insert(why);
+                    }
                 }
             }
         }
@@ -2005,6 +1968,8 @@ fn ingest_sarif_json(
         findings_added,
         findings_deduplicated,
         findings_reopened: 0,
+        findings_not_saved,
+        not_saved_why,
         coverage_added: store_rows(store, rows, false),
     })
 }
@@ -2710,5 +2675,90 @@ mod tests {
         assert_eq!(ScanFormat::parse("sarif"), Some(ScanFormat::Sarif));
         assert_eq!(ScanFormat::parse("sarif_json"), Some(ScanFormat::Sarif));
         assert_eq!(ScanFormat::parse("unknown"), None);
+    }
+
+    #[test]
+    fn a_report_made_while_an_import_runs_makes_no_second_finding()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const ROUNDS: u32 = 300;
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("workspace.sqlite");
+        let store = WorkspaceStore::open(&db)?;
+        // As another process has it: a connection of its own.
+        let other = WorkspaceStore::open(&db)?;
+        let avd = |i: u32| format!("AVD-{i}");
+        let start = std::sync::Arc::new(std::sync::Barrier::new(2));
+
+        let theirs = start.clone();
+        let reporter = std::thread::spawn(move || {
+            // Every round is taken part in, so that a failure cannot leave the import waiting.
+            let mut failed = None;
+            for i in 0..ROUNDS {
+                let id = avd(i);
+                let fp = compute_finding_fingerprint(&id, "app", &format!("/trivy/misconfig/{id}"));
+                let finding = FindingRecord {
+                    id: format!("reported-{i}"),
+                    title: "reported".to_string(),
+                    severity: "low".to_string(),
+                    vuln_class: "misconfiguration".to_string(),
+                    status: "candidate".to_string(),
+                    asset_id: None,
+                    traffic_id: None,
+                    summary: String::new(),
+                    poc_script: None,
+                    created_at_ms: 1,
+                };
+                theirs.wait();
+                // Arrive at a different point of the import each round.
+                let at = std::time::Instant::now()
+                    + std::time::Duration::from_micros(u64::from(i % 60) * 10);
+                while std::time::Instant::now() < at {
+                    std::hint::spin_loop();
+                }
+                if let Err(e) = other.report_finding(&finding, &fp, domain::VerdictSource::Scan) {
+                    failed = Some(e);
+                }
+            }
+            failed
+        });
+        for i in 0..ROUNDS {
+            let report = json!({ "Results": [{ "Target": "app", "Misconfigurations": [
+                { "ID": avd(i), "Severity": "LOW", "Status": "FAIL" }
+            ] }] })
+            .to_string();
+            start.wait();
+            ingest_scan_output(ScanFormat::TrivyJson, &report, &store)?;
+        }
+        assert!(
+            reporter
+                .join()
+                .map_err(|_| "the reporter panicked")?
+                .is_none()
+        );
+        assert_eq!(store.list_findings()?.len(), usize::try_from(ROUNDS)?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_result_the_workspace_refuses_is_counted_and_the_rest_imported()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("workspace.sqlite");
+        let store = WorkspaceStore::open(&db)?;
+        rusqlite::Connection::open(&db)?.execute_batch(
+            "CREATE TRIGGER refuse BEFORE INSERT ON findings WHEN NEW.title LIKE 'AVD-1 %'
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )?;
+        let misconfigs: Vec<Value> = (0..3)
+            .map(|i| json!({ "ID": format!("AVD-{i}"), "Severity": "LOW", "Status": "FAIL" }))
+            .collect();
+        let report = json!({ "Results": [{ "Target": "app", "Misconfigurations": misconfigs }] });
+        let done = ingest_scan_output(ScanFormat::TrivyJson, &report.to_string(), &store)?;
+        assert_eq!((done.findings_added, done.findings_not_saved), (2, 1));
+        let said = done.matched_findings();
+        assert!(said.starts_with("0 deduplicated, 1 not saved ("), "{said}");
+        assert!(said.contains("refused"), "{said}");
+        assert_eq!(store.list_findings()?.len(), 2);
+        Ok(())
     }
 }

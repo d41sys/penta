@@ -929,24 +929,44 @@ fn migrate(conn: &mut Connection, wanted: impl Fn(&str) -> bool) -> Result<(), S
     Ok(())
 }
 
-/// Whether an existing database lacks a migration this build would apply to it.
-fn upgrade_pending(conn: &Connection) -> Result<bool, StoreError> {
-    let ledger: bool = conn.query_row(
+fn has_migration_ledger(conn: &Connection) -> Result<bool, StoreError> {
+    Ok(conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM sqlite_master
          WHERE type = 'table' AND name = 'schema_migrations')",
         [],
         |row| row.get(0),
-    )?;
-    if !ledger {
+    )?)
+}
+
+/// Whether an existing database lacks a migration this build would apply to it.
+///
+/// # Errors
+/// For an applied migration whose checksum is not this build's.
+fn upgrade_pending(conn: &Connection) -> Result<bool, StoreError> {
+    if !has_migration_ledger(conn)? {
         return Ok(false);
     }
-    let mut applied = conn.prepare("SELECT 1 FROM schema_migrations WHERE name = ?1")?;
-    for (name, _) in MIGRATIONS {
-        if !applied.exists([name])? {
-            return Ok(true);
+    let mut applied = conn.prepare("SELECT checksum FROM schema_migrations WHERE name = ?1")?;
+    let mut pending = false;
+    for &(name, sql) in MIGRATIONS {
+        match applied
+            .query_row([name], |row| row.get::<_, String>(0))
+            .optional()?
+        {
+            Some(recorded) if recorded != migration_checksum(sql) => {
+                return Err(StoreError::MigrationChecksumMismatch {
+                    name: name.to_string(),
+                });
+            }
+            Some(_) => {}
+            None => pending = true,
         }
     }
-    Ok(false)
+    Ok(pending)
+}
+
+fn migration_checksum(sql: &str) -> String {
+    blake3::hash(sql.as_bytes()).to_hex().to_string()
 }
 
 fn with_damage_advice(error: StoreError, path: &Path) -> StoreError {
@@ -1046,6 +1066,13 @@ pub enum StoreError {
     InvalidRetestVerdict(String),
     #[error("finding '{0}' not found")]
     FindingNotFound(String),
+    /// [`WorkspaceStore::record_proven_finding`] would have written over it.
+    #[error("finding '{id}' already holds a result this proof does not replace")]
+    FindingHeld {
+        id: String,
+        /// The stored finding is of the bug that was being proven.
+        same_bug: bool,
+    },
     #[error("traffic exchange '{0}' not found")]
     TrafficNotFound(i64),
     #[error("invalid input: {0}")]
@@ -1417,6 +1444,16 @@ pub struct IntegrityReport {
     pub missing_or_corrupt: Vec<String>,
 }
 
+/// What [`WorkspaceStore::import_finding`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Imported {
+    Added,
+    /// A finding had the fingerprint.
+    Known,
+    /// The one that had it opened again.
+    Reopened,
+}
+
 /// Serialized SQLite WAL ledger for a single Penta workspace.
 #[derive(Clone)]
 pub struct WorkspaceStore {
@@ -1479,6 +1516,50 @@ impl WorkspaceStore {
         #[cfg(unix)]
         restrict_db_file_permissions(path)?;
         Ok(store)
+    }
+
+    /// [`Self::open`] for a process that does not have the workspace to itself: it never
+    /// creates or upgrades a database, since others may be working in it.
+    ///
+    /// # Errors
+    /// [`StoreError::NeedsUpgrade`] when the database is missing or a migration is.
+    pub fn open_current(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let path = path.as_ref();
+        if Self::needs_upgrade(path)? {
+            return Err(StoreError::NeedsUpgrade);
+        }
+        #[cfg(unix)]
+        ensure_private_db_file(path)?;
+        let conn = Connection::open(path)?;
+        let mut store = Self::configure(conn).map_err(|e| with_damage_advice(e, path))?;
+        store.health = Arc::new(recording::Health::in_dir(path.parent()));
+        #[cfg(unix)]
+        restrict_db_file_permissions(path)?;
+        Ok(store)
+    }
+
+    /// Whether opening the database at `path` would create or upgrade it. Nothing is changed.
+    ///
+    /// # Errors
+    /// For a database that cannot be read, or that a newer Penta wrote.
+    pub fn needs_upgrade(path: impl AsRef<Path>) -> Result<bool, StoreError> {
+        let path = path.as_ref();
+        crate::archive::refuse_interrupted_restore(path)?;
+        if !path.is_file() {
+            return Ok(true);
+        }
+        let conn = existing_connection(path)?;
+        refuse_newer_schema(&conn).map_err(|e| with_damage_advice(e, path))?;
+        Ok(!has_migration_ledger(&conn)? || upgrade_pending(&conn)?)
+    }
+
+    /// Mark what was left `Pending` in the database at `path` `Interrupted`, as
+    /// [`Self::interrupt_pending_traffic`] does, without opening it as a store.
+    ///
+    /// # Errors
+    /// When the database cannot be written.
+    pub fn interrupt_pending_at(path: impl AsRef<Path>) -> Result<usize, StoreError> {
+        interrupt_pending(&existing_connection(path.as_ref())?, false)
     }
 
     /// Open an existing database without changing it, for a process that only reads beside the
@@ -1569,10 +1650,7 @@ impl WorkspaceStore {
     }
 
     /// `file` is the database on disk, backed up before an upgrade of its schema.
-    fn configure_and_migrate(
-        mut conn: Connection,
-        file: Option<&Path>,
-    ) -> Result<Self, StoreError> {
+    fn configure_and_migrate(conn: Connection, file: Option<&Path>) -> Result<Self, StoreError> {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         // Before the first statement that writes, `journal_mode` included.
         refuse_newer_schema(&conn)?;
@@ -1581,6 +1659,23 @@ impl WorkspaceStore {
             check_integrity(&conn)?;
             backup::before_upgrade(&conn, file)?;
         }
+        let store = Self::configure(conn)?;
+        migrate(
+            &mut store
+                .conn
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            |_| true,
+        )?;
+        if let Some(file) = file {
+            backup::after_upgrade(file)?;
+        }
+        Ok(store)
+    }
+
+    /// Set up a connection that writes, and check the database behind it.
+    fn configure(mut conn: Connection) -> Result<Self, StoreError> {
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
@@ -1593,11 +1688,9 @@ impl WorkspaceStore {
             _ => StoreError::Sqlite(err),
         })?;
         check_integrity(&conn)?;
-
-        migrate(&mut conn, |_| true)?;
-        if let Some(file) = file {
-            backup::after_upgrade(file)?;
-        }
+        // Other processes write too: a transaction that reads before it writes waits for its
+        // turn at the start instead of failing when another wrote in between.
+        conn.set_transaction_behavior(TransactionBehavior::Immediate);
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -2065,24 +2158,24 @@ impl WorkspaceStore {
         Ok(changed > 0)
     }
 
-    /// Mark every `Pending` exchange `Interrupted`. Run when a proxy starts and when the desktop
-    /// opens a workspace: rows left pending then normally belong to a session that stopped
-    /// mid-exchange. Should a proxy on the same workspace still be finishing one, its completion
-    /// wins over the mark.
+    /// Mark every `Pending` exchange `Interrupted`. Only for who has the workspace to itself:
+    /// the rows then belong to processes that stopped mid-exchange.
     pub fn interrupt_pending_traffic(&self) -> Result<usize, StoreError> {
         let conn = self
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(conn.execute(
-            "UPDATE traffic_exchanges
-             SET state = 'interrupted', state_reason = CASE
-                 WHEN status_code = 0 THEN 'Penta stopped before the response arrived'
-                 ELSE state_reason || '; Penta stopped before the response ended'
-             END
-             WHERE state = 'pending'",
-            [],
-        )?)
+        interrupt_pending(&conn, false)
+    }
+
+    /// [`Self::interrupt_pending_traffic`] for the exchanges a proxy recorded, which only the
+    /// one main of a workspace does: what other processes are sending stays pending.
+    pub fn interrupt_pending_proxy_traffic(&self) -> Result<usize, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        interrupt_pending(&conn, true)
     }
 
     /// The ids of the exchanges recorded after `id`, newest first.
@@ -2500,27 +2593,12 @@ impl WorkspaceStore {
         source: VerdictSource,
     ) -> Result<(), StoreError> {
         verdicts::machine_only(source)?;
-        let result = reported_result(&finding.status);
         let mut conn = self
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let now_ms = current_epoch_ms();
-        let title = &finding.title;
-        if verdicts::guard(&tx, &finding.id, Some(result), source, title, now_ms)?.is_none() {
-            let before = verdicts::State::read(&tx, &finding.id)?;
-            write_finding(&tx, finding)?;
-            verdicts::record_change(
-                &tx,
-                &finding.id,
-                before.as_ref(),
-                Some(result),
-                source,
-                title,
-                now_ms,
-            )?;
-        }
+        upsert_in(&tx, finding, source)?;
         tx.commit()?;
         Ok(())
     }
@@ -2592,58 +2670,85 @@ impl WorkspaceStore {
         fingerprint: &str,
         source: VerdictSource,
     ) -> Result<(String, bool), StoreError> {
+        self.dedup_finding(finding, fingerprint, source, false)
+    }
+
+    /// Record `finding` under `fingerprint` unless one is known by it, which is then left as it
+    /// is: a new report does not replace its text or severity. Only one that the proof gate
+    /// alone dismissed is reopened as this report. Returns the finding's id and whether it was
+    /// known, looked up and written in one step.
+    ///
+    /// # Errors
+    /// As [`Self::upsert_finding_dedup_with_fingerprint`].
+    pub fn report_finding(
+        &self,
+        finding: &FindingRecord,
+        fingerprint: &str,
+        source: VerdictSource,
+    ) -> Result<(String, bool), StoreError> {
+        self.dedup_finding(finding, fingerprint, source, true)
+    }
+
+    fn dedup_finding(
+        &self,
+        finding: &FindingRecord,
+        fingerprint: &str,
+        source: VerdictSource,
+        keep_known: bool,
+    ) -> Result<(String, bool), StoreError> {
         verdicts::machine_only(source)?;
         if finding.id.trim().is_empty() {
             return Err(StoreError::InvalidInput(
                 "finding id must not be empty".to_string(),
             ));
         }
-        let fp = fingerprint.trim();
-        let result = reported_result(&finding.status);
         let mut conn = self
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-
-        let existing: Option<FindingRecord> = match known_by_fingerprint(&tx, fp)? {
-            Some(id) => tx
-                .query_row(
-                    "SELECT id, title, severity, vuln_class, status, asset_id, traffic_id, summary, poc_script, created_at_ms
-                     FROM findings WHERE id = ?1",
-                    params![id],
-                    map_finding_row,
-                )
-                .optional()?,
-            None => None,
-        };
-        let target = existing.as_ref().map_or(&finding.id, |cur| &cur.id).clone();
-        let now_ms = current_epoch_ms();
-        let note = &finding.title;
-        if verdicts::guard(&tx, &target, Some(result), source, note, now_ms)?.is_some() {
-            tx.commit()?;
-            return Ok((target, true));
-        }
-        let before = verdicts::State::read(&tx, &target)?;
-        let merged = existing.is_some();
-        match existing {
-            Some(cur) if is_dismissed_by_gate(&tx, &cur.id)? => {
-                reopen_dismissed(&tx, &cur.id, finding)?;
-            }
-            Some(cur) => merge_finding(&tx, &cur, finding)?,
-            None => insert_finding(&tx, finding, fp)?,
-        }
-        verdicts::record_change(
-            &tx,
-            &target,
-            before.as_ref(),
-            Some(result),
-            source,
-            note,
-            now_ms,
-        )?;
+        let outcome = dedup_in(&tx, finding, fingerprint.trim(), source, keep_known)?;
         tx.commit()?;
-        Ok((target, merged))
+        Ok(outcome)
+    }
+
+    /// Add what an import found, with its triage row, in one transaction: a report of the same
+    /// fingerprint by another process comes before both or after both. A finding that has the
+    /// fingerprint is not written over; `seen` is noted on it, and one that only the proof gate
+    /// had dismissed opens again.
+    ///
+    /// # Errors
+    /// When the write fails.
+    pub fn import_finding(
+        &self,
+        finding: &FindingRecord,
+        triage: &FindingTriageRecord,
+        seen: &str,
+    ) -> Result<Imported, StoreError> {
+        let source = VerdictSource::Import;
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let outcome = match known_by_fingerprint(&tx, &triage.fingerprint)? {
+            Some(known) if is_dismissed_by_gate(&tx, &known)? => {
+                dedup_in(&tx, finding, &triage.fingerprint, source, false)?;
+                Imported::Reopened
+            }
+            Some(known) => {
+                let found = Some(MachineResult::Found);
+                verdicts::guard(&tx, &known, found, source, seen, triage.updated_at_ms)?;
+                Imported::Known
+            }
+            None => {
+                upsert_in(&tx, finding, source)?;
+                triage_in(&tx, triage, source)?;
+                Imported::Added
+            }
+        };
+        tx.commit()?;
+        Ok(outcome)
     }
 
     pub fn get_finding(&self, finding_id: &str) -> Result<Option<FindingRecord>, StoreError> {
@@ -3415,6 +3520,25 @@ impl WorkspaceStore {
     }
 
     pub fn bind_finding_evidence(&self, rec: &FindingEvidenceRecord) -> Result<i64, StoreError> {
+        self.insert_finding_evidence(rec, false)
+    }
+
+    /// [`Self::bind_finding_evidence`] unless that exchange is bound to the finding already.
+    ///
+    /// # Errors
+    /// As [`Self::bind_finding_evidence`].
+    pub fn bind_finding_evidence_once(
+        &self,
+        rec: &FindingEvidenceRecord,
+    ) -> Result<(), StoreError> {
+        self.insert_finding_evidence(rec, true).map(drop)
+    }
+
+    fn insert_finding_evidence(
+        &self,
+        rec: &FindingEvidenceRecord,
+        once: bool,
+    ) -> Result<i64, StoreError> {
         let mut conn = self
             .conn
             .lock()
@@ -3432,13 +3556,16 @@ impl WorkspaceStore {
         }
         tx.execute(
             "INSERT INTO finding_evidence (finding_id, traffic_id, poe_level, note, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+             SELECT ?1, ?2, ?3, ?4, ?5
+             WHERE NOT ?6 OR NOT EXISTS (SELECT 1 FROM finding_evidence
+                                         WHERE finding_id = ?1 AND traffic_id = ?2)",
             params![
                 rec.finding_id,
                 rec.traffic_id,
                 rec.poe_level,
                 rec.note,
-                rec.created_at_ms
+                rec.created_at_ms,
+                once
             ],
         )?;
         let id = tx.last_insert_rowid();
@@ -3473,53 +3600,7 @@ impl WorkspaceStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let Some(before) = verdicts::State::read(&tx, &rec.finding_id)? else {
-            return Err(StoreError::FindingNotFound(rec.finding_id.clone()));
-        };
-        let id = &rec.finding_id;
-        let note = &rec.verification_note;
-        let now_ms = current_epoch_ms();
-        if source == VerdictSource::Person {
-            tx.execute(
-                "INSERT INTO finding_triage (finding_id, fingerprint, poe_level, triage_status, verification_note, updated_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(finding_id) DO NOTHING",
-                params![id, rec.fingerprint, rec.poe_level, before.triage, note, rec.updated_at_ms],
-            )?;
-            // A row just inserted may have reopened the finding by its trigger.
-            tx.execute(
-                "UPDATE findings SET status = ?2 WHERE id = ?1",
-                params![id, before.status],
-            )?;
-            verdicts::person_triages(&tx, id, &rec.triage_status, note, rec.updated_at_ms)?;
-            tx.execute(
-                "UPDATE finding_triage SET
-                    fingerprint = CASE WHEN ?2 != '' THEN ?2 ELSE fingerprint END,
-                    poe_level = ?3, verification_note = ?4, updated_at_ms = ?5
-                 WHERE finding_id = ?1",
-                params![id, rec.fingerprint, rec.poe_level, note, rec.updated_at_ms],
-            )?;
-        } else {
-            let result = match rec.triage_status.as_str() {
-                "confirmed" => MachineResult::Shown,
-                "fixed" => MachineResult::Gone,
-                _ => MachineResult::Found,
-            };
-            if verdicts::guard(&tx, id, Some(result), source, note, now_ms)?.is_none() {
-                let stand = tries::finding_stand(&tx, id)?;
-                write_triage(&tx, rec)?;
-                verdicts::record_change(
-                    &tx,
-                    id,
-                    Some(&before),
-                    Some(result),
-                    source,
-                    note,
-                    now_ms,
-                )?;
-                tries::follow_finding(&tx, id, &source.actor(), stand)?;
-            }
-        }
+        triage_in(&tx, rec, source)?;
         tx.commit()?;
         Ok(())
     }
@@ -5248,17 +5329,18 @@ impl WorkspaceStore {
         Ok(rows)
     }
 
-    /// Append the protection audit row `next` builds from the last one, under one lock so two
-    /// writers cannot chain from the same row.
+    /// Append the protection audit row `next` builds from the last one, in one transaction so
+    /// two writers cannot chain from the same row.
     pub fn append_protection_audit_row(
         &self,
         next: impl FnOnce(Option<&ProtectionAuditRow>) -> ProtectionAuditRow,
     ) -> Result<(), StoreError> {
-        let conn = self
+        let mut conn = self
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let last = conn
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let last = tx
             .query_row(
                 "SELECT seq, timestamp_ms, actor, action, resource, decision, detail, prev_hash, entry_hash
                  FROM protection_audit_log ORDER BY seq DESC LIMIT 1",
@@ -5267,7 +5349,7 @@ impl WorkspaceStore {
             )
             .optional()?;
         let row = next(last.as_ref());
-        conn.execute(
+        tx.execute(
             "INSERT INTO protection_audit_log
              (seq, timestamp_ms, actor, action, resource, decision, detail, prev_hash, entry_hash)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -5283,6 +5365,7 @@ impl WorkspaceStore {
                 row.entry_hash
             ],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -6224,7 +6307,8 @@ impl WorkspaceStore {
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let tx = conn.transaction()?;
+        // One snapshot that only reads: it takes no write lock.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
         Ok(ReportRows {
             findings: read_findings(&tx)?,
             triages: read_triages(&tx)?,
@@ -6325,6 +6409,143 @@ fn merge_finding(
         params![finding.created_at_ms.max(current_epoch_ms()), cur.id],
     )?;
     Ok(())
+}
+
+/// [`WorkspaceStore::upsert_finding`] inside `tx`.
+fn upsert_in(
+    tx: &Connection,
+    finding: &FindingRecord,
+    source: VerdictSource,
+) -> Result<(), StoreError> {
+    let result = reported_result(&finding.status);
+    let now_ms = current_epoch_ms();
+    let title = &finding.title;
+    if verdicts::guard(tx, &finding.id, Some(result), source, title, now_ms)?.is_none() {
+        let before = verdicts::State::read(tx, &finding.id)?;
+        write_finding(tx, finding)?;
+        verdicts::record_change(
+            tx,
+            &finding.id,
+            before.as_ref(),
+            Some(result),
+            source,
+            title,
+            now_ms,
+        )?;
+    }
+    Ok(())
+}
+
+/// [`WorkspaceStore::upsert_finding_triage`] inside `tx`.
+fn triage_in(
+    tx: &Connection,
+    rec: &FindingTriageRecord,
+    source: VerdictSource,
+) -> Result<(), StoreError> {
+    let Some(before) = verdicts::State::read(tx, &rec.finding_id)? else {
+        return Err(StoreError::FindingNotFound(rec.finding_id.clone()));
+    };
+    let id = &rec.finding_id;
+    let note = &rec.verification_note;
+    let now_ms = current_epoch_ms();
+    if source == VerdictSource::Person {
+        tx.execute(
+            "INSERT INTO finding_triage
+                 (finding_id, fingerprint, poe_level, triage_status, verification_note,
+                  updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(finding_id) DO NOTHING",
+            params![
+                id,
+                rec.fingerprint,
+                rec.poe_level,
+                before.triage,
+                note,
+                rec.updated_at_ms
+            ],
+        )?;
+        // A row just inserted may have reopened the finding by its trigger.
+        tx.execute(
+            "UPDATE findings SET status = ?2 WHERE id = ?1",
+            params![id, before.status],
+        )?;
+        verdicts::person_triages(tx, id, &rec.triage_status, note, rec.updated_at_ms)?;
+        tx.execute(
+            "UPDATE finding_triage SET
+                 fingerprint = CASE WHEN ?2 != '' THEN ?2 ELSE fingerprint END,
+                 poe_level = ?3, verification_note = ?4, updated_at_ms = ?5
+             WHERE finding_id = ?1",
+            params![id, rec.fingerprint, rec.poe_level, note, rec.updated_at_ms],
+        )?;
+    } else {
+        let result = match rec.triage_status.as_str() {
+            "confirmed" => MachineResult::Shown,
+            "fixed" => MachineResult::Gone,
+            _ => MachineResult::Found,
+        };
+        if verdicts::guard(tx, id, Some(result), source, note, now_ms)?.is_none() {
+            let stand = tries::finding_stand(tx, id)?;
+            write_triage(tx, rec)?;
+            verdicts::record_change(tx, id, Some(&before), Some(result), source, note, now_ms)?;
+            tries::follow_finding(tx, id, &source.actor(), stand)?;
+        }
+    }
+    Ok(())
+}
+
+/// [`WorkspaceStore::report_finding`] and its upsert form inside `tx`.
+fn dedup_in(
+    tx: &Connection,
+    finding: &FindingRecord,
+    fp: &str,
+    source: VerdictSource,
+    keep_known: bool,
+) -> Result<(String, bool), StoreError> {
+    let result = reported_result(&finding.status);
+    let known = known_by_fingerprint(tx, fp)?;
+    if keep_known
+        && let Some(id) = &known
+        && !is_dismissed_by_gate(tx, id)?
+    {
+        return Ok((id.clone(), true));
+    }
+    let existing: Option<FindingRecord> = match known {
+        Some(id) => tx
+            .query_row(
+                "SELECT id, title, severity, vuln_class, status, asset_id, traffic_id, summary,
+                        poc_script, created_at_ms
+                 FROM findings WHERE id = ?1",
+                params![id],
+                map_finding_row,
+            )
+            .optional()?,
+        None => None,
+    };
+    let target = existing.as_ref().map_or(&finding.id, |cur| &cur.id).clone();
+    let now_ms = current_epoch_ms();
+    let note = &finding.title;
+    if verdicts::guard(tx, &target, Some(result), source, note, now_ms)?.is_some() {
+        return Ok((target, true));
+    }
+    let before = verdicts::State::read(tx, &target)?;
+    let merged = existing.is_some();
+    match existing {
+        Some(cur) if is_dismissed_by_gate(tx, &cur.id)? => {
+            reopen_dismissed(tx, &cur.id, finding)?;
+        }
+        Some(cur) => merge_finding(tx, &cur, finding)?,
+        None => insert_finding(tx, finding, fp)?,
+    }
+    verdicts::record_change(
+        tx,
+        &target,
+        before.as_ref(),
+        Some(result),
+        source,
+        note,
+        now_ms,
+    )?;
+    Ok((target, merged))
 }
 
 /// Insert a finding no fingerprint matched, or update it by its id, with its `fp`.
@@ -6607,6 +6828,28 @@ fn protection_audit_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProtectionAud
     })
 }
 
+/// A connection that may write to a database that is there, waiting for other writers.
+fn existing_connection(path: &Path) -> Result<Connection, StoreError> {
+    let conn = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    Ok(conn)
+}
+
+fn interrupt_pending(conn: &Connection, only_proxy: bool) -> Result<usize, StoreError> {
+    Ok(conn.execute(
+        "UPDATE traffic_exchanges
+         SET state = 'interrupted', state_reason = CASE
+             WHEN status_code = 0 THEN 'Penta stopped before the response arrived'
+             ELSE state_reason || '; Penta stopped before the response ended'
+         END
+         WHERE state = 'pending' AND (NOT ?1 OR tool = ?2)",
+        params![only_proxy, TrafficTool::Proxy.as_db_str()],
+    )?)
+}
+
 fn clamp_query_limit(limit: usize) -> i64 {
     i64::try_from(limit.min(MAX_QUERY_LIMIT)).unwrap_or(MAX_QUERY_LIMIT_I64)
 }
@@ -6624,22 +6867,28 @@ fn apply_migration_with(
     sql: &str,
     data_step: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<(), StoreError>,
 ) -> Result<bool, StoreError> {
-    let checksum = blake3::hash(sql.as_bytes()).to_hex().to_string();
-    let tx = conn.transaction()?;
-    let existing: Option<String> = tx
-        .query_row(
-            "SELECT checksum FROM schema_migrations WHERE name = ?1",
-            params![name],
-            |row| row.get(0),
-        )
-        .optional()?;
-
-    if let Some(prev) = existing {
-        if prev != checksum {
-            return Err(StoreError::MigrationChecksumMismatch {
+    let checksum = migration_checksum(sql);
+    let recorded = |conn: &Connection| -> Result<bool, StoreError> {
+        let prev: Option<String> = conn
+            .query_row(
+                "SELECT checksum FROM schema_migrations WHERE name = ?1",
+                params![name],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match prev {
+            Some(prev) if prev != checksum => Err(StoreError::MigrationChecksumMismatch {
                 name: name.to_string(),
-            });
+            }),
+            prev => Ok(prev.is_some()),
         }
+    };
+    // Looked at first without the write lock, which opening an up-to-date database never takes.
+    if recorded(conn)? {
+        return Ok(false);
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if recorded(&tx)? {
         return Ok(false);
     }
 
@@ -6809,6 +7058,44 @@ fn truncate_fts_body(body: &str, max_bytes: usize) -> &str {
         end -= 1;
     }
     &body[..end]
+}
+
+/// Whether a search of History would find `query` in one text that is not stored: for a caller
+/// that shows less of an exchange than [`WorkspaceStore::search_traffic_fts`] searches.
+#[derive(Debug)]
+pub struct SearchProbe {
+    conn: Connection,
+    query: String,
+}
+
+impl SearchProbe {
+    /// # Errors
+    /// When the index cannot be made.
+    pub fn new(query: &str) -> Result<Self, StoreError> {
+        let conn = Connection::open_in_memory()?;
+        // The tokenizer of `traffic_fts`, the default one.
+        conn.execute_batch("CREATE VIRTUAL TABLE shown USING fts5(text)")?;
+        Ok(Self {
+            conn,
+            query: sanitize_fts5_query(query.trim()),
+        })
+    }
+
+    /// # Errors
+    /// When the text cannot be searched.
+    pub fn finds(&self, text: &str) -> Result<bool, StoreError> {
+        if self.query.is_empty() {
+            return Ok(false);
+        }
+        self.conn.execute("DELETE FROM shown", [])?;
+        self.conn
+            .execute("INSERT INTO shown (text) VALUES (?1)", [text])?;
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM shown WHERE shown MATCH ?1)",
+            [&self.query],
+            |row| row.get(0),
+        )?)
+    }
 }
 
 /// Safely quote and bound user search terms for FTS5: strips embedded NUL bytes, caps total
@@ -7577,7 +7864,7 @@ mod hardening_unit_tests {
                 .ok_or(StoreError::TrafficNotFound(id))
         };
         assert_eq!(row(slow_id)?.state, TrafficState::Pending);
-        // A second proxy starting sweeps them; the live exchange still finishes its row.
+        // A sweep by whoever has the workspace to itself; a live exchange still finishes.
         assert_eq!(other.interrupt_pending_traffic()?, 3);
         let shown = row(shown_id)?;
         assert!(shown.response_body_cut(), "{}", shown.state_reason);
@@ -7677,6 +7964,168 @@ mod vault_row_tests {
         let report = store.verify_workspace_integrity(&blobs)?;
         std::fs::remove_dir_all(&dir)?;
         assert!(report.missing_or_corrupt.is_empty());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod several_writers_tests {
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn pending(tool: TrafficTool) -> TrafficRecord {
+        TrafficRecord {
+            request_body_missing: false,
+            id: 0,
+            timestamp_ms: 1,
+            method: "GET".into(),
+            host: "a.test".into(),
+            path: "/".into(),
+            status_code: 0,
+            request_blob_hash: None,
+            response_blob_hash: None,
+            request_headers_json: "[]".into(),
+            response_headers_json: "[]".into(),
+            scheme: TrafficScheme::Http,
+            tool,
+            http_version: String::new(),
+            state: TrafficState::Pending,
+            state_reason: String::new(),
+        }
+    }
+
+    fn finding(id: &str, severity: &str) -> FindingRecord {
+        FindingRecord {
+            id: id.into(),
+            title: format!("report {id}"),
+            severity: severity.into(),
+            vuln_class: "CWE-79".into(),
+            status: "candidate".into(),
+            asset_id: None,
+            traffic_id: None,
+            summary: id.into(),
+            poc_script: None,
+            created_at_ms: 1,
+        }
+    }
+
+    #[test]
+    fn only_open_creates_or_upgrades_a_database() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("workspace.sqlite");
+        assert!(WorkspaceStore::needs_upgrade(&path)?);
+        assert!(matches!(
+            WorkspaceStore::open_current(&path),
+            Err(StoreError::NeedsUpgrade)
+        ));
+        assert!(!path.exists());
+        drop(WorkspaceStore::open(&path)?);
+        assert!(!WorkspaceStore::needs_upgrade(&path)?);
+        let raw = Connection::open(&path)?;
+        raw.execute_batch(
+            "DELETE FROM schema_migrations
+             WHERE name = (SELECT max(name) FROM schema_migrations)",
+        )?;
+        let ledger = |raw: &Connection| {
+            raw.query_row("SELECT count(*) FROM schema_migrations", [], |r| {
+                r.get::<_, i64>(0)
+            })
+        };
+        let before = ledger(&raw)?;
+        assert!(WorkspaceStore::needs_upgrade(&path)?);
+        assert!(matches!(
+            WorkspaceStore::open_current(&path),
+            Err(StoreError::NeedsUpgrade)
+        ));
+        assert_eq!(ledger(&raw)?, before);
+
+        // A migration that is not the one this build would have applied.
+        raw.execute("UPDATE schema_migrations SET checksum = 'other'", [])?;
+        for opened in [
+            WorkspaceStore::open_current(&path),
+            WorkspaceStore::open(&path),
+        ] {
+            assert!(matches!(
+                opened,
+                Err(StoreError::MigrationChecksumMismatch { .. })
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_proxys_sweep_leaves_what_others_are_sending() -> TestResult {
+        let store = WorkspaceStore::open_in_memory()?;
+        let proxied = store.begin_traffic(&pending(TrafficTool::Proxy), "")?;
+        let replayed = store.begin_traffic(&pending(TrafficTool::Repeater), "")?;
+        assert_eq!(store.interrupt_pending_proxy_traffic()?, 1);
+        let state = |id| store.get_traffic_by_id(id).map(|row| row.map(|r| r.state));
+        assert_eq!(state(proxied)?, Some(TrafficState::Interrupted));
+        assert_eq!(state(replayed)?, Some(TrafficState::Pending));
+        Ok(())
+    }
+
+    #[test]
+    fn a_reported_finding_is_not_replaced_by_a_later_report_of_it() -> TestResult {
+        let store = WorkspaceStore::open_in_memory()?;
+        let first = store.report_finding(&finding("one", "low"), "fp", VerdictSource::Agent)?;
+        assert_eq!(first, ("one".to_string(), false));
+        let second =
+            store.report_finding(&finding("two", "critical"), "fp", VerdictSource::Agent)?;
+        assert_eq!(second, ("one".to_string(), true));
+        assert_eq!(
+            store.get_finding("one")?.map(|f| f.severity),
+            Some("low".to_string())
+        );
+        let evidence = FindingEvidenceRecord {
+            id: 0,
+            finding_id: "one".into(),
+            traffic_id: 7,
+            poe_level: "L1".into(),
+            note: String::new(),
+            created_at_ms: 1,
+        };
+        store.bind_finding_evidence_once(&evidence)?;
+        store.bind_finding_evidence_once(&evidence)?;
+        assert_eq!(store.list_finding_evidence(Some("one"))?.len(), 1);
+        Ok(())
+    }
+
+    /// Each store has a connection of its own, as each process has.
+    #[test]
+    fn writers_at_once_append_one_audit_chain() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("workspace.sqlite");
+        drop(WorkspaceStore::open(&path)?);
+        let writers: Vec<_> = (0..3)
+            .map(|writer| {
+                let path = path.clone();
+                std::thread::spawn(move || -> Result<(), StoreError> {
+                    let store = WorkspaceStore::open_current(&path)?;
+                    for n in 0..40 {
+                        store.append_protection_audit_row(|last| ProtectionAuditRow {
+                            seq: last.map_or(1, |l| l.seq + 1),
+                            timestamp_ms: 1,
+                            actor: format!("writer {writer}"),
+                            action: n.to_string(),
+                            resource: String::new(),
+                            decision: String::new(),
+                            detail: String::new(),
+                            prev_hash: last.map_or_else(String::new, |l| l.entry_hash.clone()),
+                            entry_hash: format!("{writer}-{n}"),
+                        })?;
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().map_err(|_| "a writer panicked")??;
+        }
+        let rows = WorkspaceStore::open_current(&path)?.list_protection_audit_rows(1000)?;
+        assert_eq!(rows.len(), 120);
+        assert!(rows.windows(2).all(|w| w[1].prev_hash == w[0].entry_hash));
         Ok(())
     }
 }

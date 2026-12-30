@@ -4397,6 +4397,7 @@
   "graph.enrich.auto": "Enrich new hosts",
   "graph.enrich.auto_help": "Sends one request to each new in-scope host. Sends nothing under the passive-only lock.",
   "graph.enrich.auto_unsaved": "Could not save the switch: {error}",
+  "graph.ingest.not_saved": "{count} not saved: {why}",
   "intercept.queue_full": "Intercept queue full: {count} message(s) passed without holding. Forward or drop held messages to make room.",
   "intercept.start_proxy_first": "Start the MITM proxy first before enabling intercept.",
   "intercept.switch.on": "Intercept on",

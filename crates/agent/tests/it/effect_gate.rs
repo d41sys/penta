@@ -1,6 +1,7 @@
 //! An agent does not change or delete a target's data without a person's permission.
 
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use agent::{
@@ -335,5 +336,36 @@ async fn a_proof_of_a_deletion_is_not_verified_rather_than_replayed_and_refuted(
         .map(|f| f.status)
         .collect();
     assert_eq!(stored, ["candidate"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_host_denied_while_the_run_goes_on_gets_no_further_request() -> TestResult {
+    let (port, got) = target().await?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let url = format!("http://127.0.0.1:{port}/users");
+    let reads = AtomicUsize::new(0);
+    let options = AutonomousRunOptions {
+        // The host is denied after the first call.
+        scope: Some(Arc::new(move || {
+            let deny = if reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                Vec::new()
+            } else {
+                vec!["127.0.0.1".into()]
+            };
+            Ok(ScopePolicy::new(vec!["127.0.0.1".into()], deny, true))
+        })),
+        ..AutonomousRunOptions::default()
+    };
+    run(
+        vec![
+            http("c1", json!({ "url": url })),
+            http("c2", json!({ "url": format!("{url}/2") })),
+        ],
+        &store,
+        options,
+    )
+    .await?;
+    assert_eq!(sent(&got)?, ["GET /users"]);
     Ok(())
 }
