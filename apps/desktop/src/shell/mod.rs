@@ -47,7 +47,7 @@ pub use menubar::menu_bar;
 pub(crate) use palette::keys_of_app;
 pub use palette::{dispatch_key_window, palette, shortcuts_for};
 pub use stage::{pane_body_size, stage};
-pub use topbar::{top_bar, traffic_lights};
+pub use topbar::{open_browser_button, top_bar, traffic_lights};
 pub use workspace::{GateError, GateField, workspace_gate};
 
 pub use ::workspace::{Axis, Dir, Node, SplitNode, Zone};
@@ -176,6 +176,8 @@ pub struct State {
     pub workspace_recent: Vec<RecentWorkspace>,
     /// Folder path input in the "Create New Workspace" form.
     pub workspace_create_path: String,
+    /// The person typed or picked that folder, so the name no longer proposes one.
+    pub workspace_create_path_chosen: bool,
     /// Workspace name input in the "Create New Workspace" form.
     pub workspace_create_name: String,
     /// Why the last open or create failed, and the field it is about.
@@ -1378,6 +1380,7 @@ mod tests {
         ui.send(|app: &mut App, _| {
             app.intercept.held = 7;
             app.open_workspace_gate();
+            app.set_new_workspace_path("/chosen/before".into());
         });
         rt.run_proxied();
         assert!(rt.state().shell.workspace_gate_open);
@@ -1401,6 +1404,8 @@ mod tests {
 
         assert_eq!(rt.state().host.as_ref().unwrap().name(), "Beta");
         assert!(!rt.state().shell.workspace_gate_open);
+        // A folder chosen before the switch is not held against the next name.
+        assert!(!rt.state().shell.workspace_create_path_chosen);
         assert_eq!(rt.state().intercept.held, 0);
         assert!(
             !rt.state()
@@ -1427,7 +1432,7 @@ mod tests {
         let dir_c_str = dir_c.display().to_string();
         ui.send(move |app: &mut App, act| {
             app.open_workspace_gate();
-            app.shell.workspace_create_path = dir_c_str;
+            app.set_new_workspace_path(dir_c_str);
             app.shell.workspace_create_name = "Gamma".to_string();
             app.create_and_open_workspace(act);
         });

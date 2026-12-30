@@ -942,6 +942,7 @@ fn a_form_that_may_sign_out_or_delete_says_so() -> Result<(), Box<dyn std::error
         r#"<form method="get" action="/search"><input name="q"><input type="submit" value="Search"></form>"#,
         r#"<form id="f1" method="post" action="/x"><button>Save</button></form><button form="f2">Delete</button>"#,
         r#"<form method="post" action="/dragdrop"><button>Close</button><button>Cancel</button></form>"#,
+        r#"<form method="post" action="/login"><input type="hidden" name="redirect_to" value="https://app.test/blog/how-to-delete-your-account"></form>"#,
     ] {
         let extracted = extract_html_surface(form, &base, &CrawlConfig::default());
         assert!(!extracted.forms[0].destroys, "{form}");

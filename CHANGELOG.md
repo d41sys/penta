@@ -52,6 +52,10 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 
 ### Changed
 
+- **A crawl and audit no longer replays what may sign out or delete.** Addresses a crawl visits, the start addresses you type among them, and requests a page's script made (`DELETE`, method overrides, such paths, query pairs, form or JSON action fields, GraphQL mutations) are listed as not tested. This goes by names, so other words pass, and a browser crawl itself has already let the page send its requests once. To test one, send it from History.
+- **Request smuggling results say what was seen.** A probe that only timed out is Tentative and Medium, a CL.0 answer is Firm and High, and each finding opens the exchange of its own probe; timed-out probes are in History. A finding stored before takes the new title and severity on a rescan unless you renamed or judged it.
+- An empty Intercept or History has an Open browser button, a new workspace needs only a name (a folder under `~/Penta` is proposed), and the workspace opened in your home folder is no longer named after your login. The Workspace dialog fits a narrow window.
+
 - **The command line is `penta-cli`.** Its program was called `cli` while help and messages said `penta`, which is the desktop app. Scripts that ran `cli` or `penta <command>` use `penta-cli <command>`; `version` prints that name, and so does `cli_name` in `describe --json`.
 - The text in a field sits closer to its edge, and starts at the same place in a field of one line as in a field of many.
 - **Logins behave differently.** A header or cookie under test, or one you typed in Repeater, is no longer replaced by a fresh one. A login step must answer below 400 unless the step says otherwise. A scan that cannot sign in ends Incomplete, and Intruder and Sequencer stop and say why. A request that changes data is sent again only after a 401 or 403. A certificate that does not verify gets no password and no session. Session rules saved in a workspace are no longer read back switched off. "Test login" on a login without a check page says "not proven" and does not end a stop. Such a login can also stop signing in after pages have refused the account, since it cannot tell that from a session that ended; add a check page. A "Test login" that passes ends a stop. Cookie-jar and set-header rules no longer reach senders that are never signed in (authorization, privacy, abuse and enrichment checks, discovery, the crawler, agents); the Repeater's auth macro still gets them. A login rule without hosts now refuses to send its password to a target whose certificate does not verify (self-signed): list it in the rule's hosts as `https+insecure://host` to allow it.
@@ -84,6 +88,8 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 - A finding of a custom check whose path has `{{random}}` is named by the path as the check writes it. One found before under its random name appears once more.
 
 ### Fixed
+
+- Server-side template injection, open redirection, header injection, out-of-band, cache poisoning and request smuggling findings, and the scan detail of every built-in active check, now have their own remediation instead of a generic line or none.
 
 - A request sent to Penta's own proxy or SOCKS5 address is refused once, with the reason, instead of looping until connections ran out.
 - A send from Repeater, the agent or `penta-cli replay` that cannot connect or gets no answer is now in History, marked failed.

@@ -41,6 +41,7 @@ thiserror.workspace = true
 time = { workspace = true, features = ["macros", "parsing"] }
 tokio.workspace = true
 tokio-rustls.workspace = true
+unicode-normalization.workspace = true
 url.workspace = true
 percent-encoding.workspace = true
 webpki-roots.workspace = true

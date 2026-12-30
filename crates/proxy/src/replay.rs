@@ -1612,8 +1612,18 @@ impl Attempt<'_> {
     pub(crate) fn failed(mut self, err: &ReplayError) {
         self.armed = false;
         if matches!(err, ReplayError::Transport(_) | ReplayError::Dns(_)) {
-            self.record(&err.to_string());
+            // A row that cannot be written is counted by the store; the send's error stands.
+            let _ = self.record(&err.to_string());
         }
+    }
+
+    /// Nothing answered: record the send as failed and give the row's id.
+    ///
+    /// # Errors
+    /// [`ReplayError::Unrecorded`] when the row cannot be written.
+    pub(crate) fn unanswered(mut self, reason: &str) -> Result<i64, ReplayError> {
+        self.armed = false;
+        self.record(reason)
     }
 
     /// The answer is in History, or nothing was sent.
@@ -1621,7 +1631,7 @@ impl Attempt<'_> {
         self.armed = false;
     }
 
-    fn record(&self, reason: &str) {
+    fn record(&self, reason: &str) -> Result<i64, ReplayError> {
         let reason = self
             .redactor
             .map_or_else(|| reason.to_string(), |r| r.redact_text(reason));
@@ -1647,8 +1657,7 @@ impl Attempt<'_> {
             request_body_missing: false,
         };
         let duration_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        // A row that cannot be written is counted by the store; the send's own error stands.
-        let Ok((traffic_id, _)) = record_sent(
+        let (traffic_id, _) = record_sent(
             self.store,
             self.blobs,
             record,
@@ -1656,9 +1665,7 @@ impl Attempt<'_> {
             &[],
             "",
             duration_ms,
-        ) else {
-            return;
-        };
+        )?;
         if let Some(bus) = self.bus {
             bus.publish_with_payload(
                 Actor::System,
@@ -1677,13 +1684,14 @@ impl Attempt<'_> {
                 }),
             );
         }
+        Ok(traffic_id)
     }
 }
 
 impl Drop for Attempt<'_> {
     fn drop(&mut self) {
         if self.armed {
-            self.record("no answer before the send was given up (timed out or stopped)");
+            let _ = self.record("no answer before the send was given up (timed out or stopped)");
         }
     }
 }

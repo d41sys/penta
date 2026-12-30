@@ -6,6 +6,7 @@
 //! the limits hold across processes.
 
 mod account;
+mod destructive;
 mod engine;
 mod registry;
 mod secrets;
@@ -22,15 +23,17 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+pub(crate) use account::login_headers;
 pub use account::{
     AccountAnswer, AccountLogin, AccountRule, AccountSend, AnsweredBy, Caller, LoginBudget,
     LoginUsers, NotUsable, SentAs, SignInMode, Standing, account_login, account_rules,
     account_state, agent_send_error, confirm_standing, login_users, not_signed_in,
-    recorded_account, send_as, strip_all_sessions, two_rules_named, unsafe_to_follow,
+    recorded_account, send_as, strip_all_sessions, two_rules_named,
 };
-pub(crate) use account::{
-    DESTRUCTIVE_WORDS, form_signs_out_or_destroys, login_headers, request_unsafe_to_follow,
+pub(crate) use destructive::{
+    DESTRUCTIVE_WORDS, form_signs_out_or_destroys, request_unsafe_to_follow,
 };
+pub use destructive::{may_sign_out_or_destroy, unsafe_to_follow};
 pub(crate) use engine::Session;
 pub use engine::{CheckResult, Proof, StepResult, TestReport, test_login};
 pub use registry::{Lease, Next, SessionRegistry};

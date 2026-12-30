@@ -67,10 +67,13 @@ pub enum UntestedReason {
     Refused,
     /// A form a crawl found that says it signs out or deletes is never submitted.
     FormDestroys,
+    /// An address a crawl found, or a request a page's script made, that says it signs out or
+    /// deletes is never sent again.
+    RequestDestroys,
 }
 
 impl UntestedReason {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::NoAnswer,
         Self::BudgetSpent,
         Self::Stopped,
@@ -83,6 +86,7 @@ impl UntestedReason {
         Self::FormAsAccount,
         Self::Refused,
         Self::FormDestroys,
+        Self::RequestDestroys,
     ];
 
     /// The strategy left the input out; the scan is whole without it.

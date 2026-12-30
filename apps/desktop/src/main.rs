@@ -686,6 +686,7 @@ impl App {
         self.shell.workspace_gate_open = false;
         self.shell.workspace_gate_error = None;
         self.shell.workspace_create_path.clear();
+        self.shell.workspace_create_path_chosen = false;
         self.shell.workspace_create_name.clear();
 
         shell::footer::refresh(self);

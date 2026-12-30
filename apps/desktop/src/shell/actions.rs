@@ -11,7 +11,8 @@ use super::appearance::Appearance;
 use super::workspace::{GateError, GateField};
 use crate::App;
 use crate::backend::workspace_catalog::{
-    CreateField, WorkspaceCatalog, create_workspace_dir, desktop_config_path,
+    CreateField, WorkspaceCatalog, create_workspace_dir, desktop_config_path, home_folder,
+    proposed_folder,
 };
 use crate::panes::{self, Block, Pane};
 
@@ -447,6 +448,34 @@ impl App {
         }
     }
 
+    /// The new workspace's name as typed, with a folder proposed for it until one is chosen.
+    pub fn set_new_workspace_name(&mut self, name: String) {
+        self.shell.workspace_gate_error = None;
+        if !self.shell.workspace_create_path_chosen {
+            let folder =
+                home_folder().map_or(Ok(None), |home| proposed_folder(&home.join("Penta"), &name));
+            self.shell.workspace_create_path = match folder {
+                Ok(folder) => folder.map_or_else(String::new, |f| f.display().to_string()),
+                // Without a folder Create is off: say why.
+                Err(message) => {
+                    self.shell.workspace_gate_error = Some(GateError {
+                        field: GateField::Path,
+                        message,
+                    });
+                    String::new()
+                }
+            };
+        }
+        self.shell.workspace_create_name = name;
+    }
+
+    /// The new workspace's folder as typed or picked; an emptied one is proposed again.
+    pub fn set_new_workspace_path(&mut self, path: String) {
+        self.shell.workspace_create_path_chosen = !path.is_empty();
+        self.shell.workspace_create_path = path;
+        self.shell.workspace_gate_error = None;
+    }
+
     /// Validate and initialize a new workspace directory from the dialog's create row, then
     /// switch to it. A failure stands under the field it is about.
     pub fn create_and_open_workspace(&mut self, act: &mut Act) {
@@ -455,6 +484,9 @@ impl App {
         match create_workspace_dir(Path::new(&raw_path), &raw_name) {
             Ok(created) => {
                 self.shell.workspace_gate_error = None;
+                self.shell.workspace_create_name.clear();
+                self.shell.workspace_create_path.clear();
+                self.shell.workspace_create_path_chosen = false;
                 self.switch_workspace(act, created);
             }
             Err(err) => {
@@ -482,8 +514,7 @@ impl App {
             }
             "shell-workspace-create-dir" => {
                 if let Some(folder) = choice.paths.first() {
-                    self.shell.workspace_create_path = folder.display().to_string();
-                    self.shell.workspace_gate_error = None;
+                    self.set_new_workspace_path(folder.display().to_string());
                     if self.shell.workspace_create_name.trim().is_empty()
                         && let Some(name) = folder.file_name()
                     {
