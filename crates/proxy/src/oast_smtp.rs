@@ -23,6 +23,7 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufR
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, oneshot, watch};
+use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::active::canary;
@@ -168,11 +169,22 @@ pub struct RunningSmtpCatcher {
     pub hits_total: Arc<AtomicU64>,
     pub limits: SmtpLimits,
     shutdown_tx: Option<oneshot::Sender<()>>,
+    /// Accepts connections; it owns the socket, which is closed when it ends.
+    accepting: Option<JoinHandle<()>>,
 }
 
 impl RunningSmtpCatcher {
-    /// Stop accepting; open conversations get `421` and close.
-    pub fn shutdown(&mut self) {
+    /// Stop accepting and wait until the socket is closed, so its port can be bound again.
+    /// Open conversations get `421` and close.
+    pub async fn shutdown(&mut self) {
+        self.signal_stop();
+        if let Some(accepting) = &mut self.accepting {
+            let _ = accepting.await;
+            self.accepting = None;
+        }
+    }
+
+    fn signal_stop(&mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
@@ -217,7 +229,7 @@ impl TestMailTarget {
 
 impl Drop for RunningSmtpCatcher {
     fn drop(&mut self) {
-        self.shutdown();
+        self.signal_stop();
     }
 }
 
@@ -254,7 +266,7 @@ pub async fn start_smtp_catcher(
     let slots = Arc::new(Semaphore::new(limits.max_connections));
     let (tx, mut rx) = oneshot::channel::<()>();
     let (stop_conns, conns_stopped) = watch::channel(false);
-    tokio::spawn(async move {
+    let accepting = tokio::spawn(async move {
         loop {
             tokio::select! {
                 _ = &mut rx => break,
@@ -289,6 +301,7 @@ pub async fn start_smtp_catcher(
         hits_total,
         limits,
         shutdown_tx: Some(tx),
+        accepting: Some(accepting),
     })
 }
 
@@ -952,7 +965,7 @@ mod tests {
             Some(id.as_str())
         );
         assert_eq!(c.hits_total.load(Ordering::Relaxed), 1);
-        c.shutdown();
+        c.shutdown().await;
         Ok(())
     }
 
@@ -1134,7 +1147,7 @@ mod tests {
         client.send(b"Subject: half\r\nno end yet").await?;
         // Let the catcher read the first line before it is stopped.
         tokio::time::sleep(Duration::from_millis(100)).await;
-        c.shutdown();
+        c.shutdown().await;
         let reply = client.reply().await?;
         assert!(reply[0].starts_with("421 4.3.2"), "{reply:?}");
         assert!(client.closed().await?);
@@ -1363,7 +1376,7 @@ mod tests {
         client.send(b"MAIL FROM:<a@x>\r\nRCPT TO:<b@y>\r\n").await?;
         client.code().await?;
         client.code().await?;
-        c.shutdown();
+        c.shutdown().await;
         let reply = client.reply().await?;
         assert!(reply[0].starts_with("421 4.3.2"), "{reply:?}");
         assert!(client.closed().await?);
@@ -1374,6 +1387,17 @@ mod tests {
         let records = store.list_oast_callbacks(10)?;
         let conv = SmtpConversation::of(&records[0]).ok_or("no conversation")?;
         assert_eq!(conv.outcome, SmtpOutcome::Shutdown);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_stopped_catchers_port_can_be_bound_at_once() -> TestResult {
+        let (mut c, store) = catcher(SmtpLimits::default()).await?;
+        let addr = c.listen_addr.to_string();
+        c.shutdown().await;
+        let limits = SmtpLimits::default();
+        let again = start_smtp_catcher(&addr, false, limits, store, EventBus::new()).await?;
+        assert_eq!(again.listen_addr.to_string(), addr);
         Ok(())
     }
 
