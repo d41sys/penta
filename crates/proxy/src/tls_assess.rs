@@ -697,7 +697,7 @@ pub async fn assess_tls_with(
     .await
     .map_err(|err| match err {
         RouteError::Target(err) => TlsAssessError::from(err),
-        RouteError::Refused(reason) => TlsAssessError::PolicyDenied {
+        RouteError::Refused(reason) | RouteError::Own(reason) => TlsAssessError::PolicyDenied {
             host: display.clone(),
             reason,
         },

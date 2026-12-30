@@ -39,7 +39,8 @@ pub fn unanswered(url: &str, status: u16, location: &str) -> Option<TryReason> {
 pub fn baseline_refusal(url: &str, status: u16, location: &str) -> Option<TryReason> {
     match status {
         401 => Some(TryReason::BaselineUnauthorized),
-        403 => Some(TryReason::BaselineForbidden),
+        // 419: an expired or missing anti-CSRF token.
+        403 | 419 => Some(TryReason::BaselineForbidden),
         404 => Some(TryReason::BaselineNotFound),
         _ => unanswered(url, status, location),
     }

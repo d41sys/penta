@@ -1150,3 +1150,79 @@ async fn a_page_that_starts_over_on_a_tainted_value_is_not_loaded_without_end() 
     assert_eq!(sources, ["referrer"]);
     Ok(())
 }
+
+#[tokio::test]
+async fn pictures_and_words_on_buttons_are_read_in_the_browser_too() -> TestResult {
+    let Some(chrome) = find_chromium() else {
+        eprintln!("no Chromium-family browser installed; skipping");
+        return Ok(());
+    };
+    let page = r#"<meta charset="utf-8">
+        <form method="post" action="/a"><input type="image" src="/bin.png" alt="Delete"></form>
+        <form method="post" action="/b"><button><img src="/bin.png" alt="Delete"></button></form>
+        <form id="c" method="post" action="/c"></form><input type="image" form="c" src="/bin.png" alt="Delete">
+        <form method="post" action="/d"><input type="image" src="/bin.png" alt="Save"></form>
+        <button onclick="fetch('/api/wipe')">Xóa</button>
+        <button onclick="fetch('/api/more')">More</button>"#;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let svc = service_fn(move |_: Request<hyper::body::Incoming>| async move {
+                    Ok::<_, std::convert::Infallible>(
+                        Response::builder()
+                            .header("content-type", "text/html; charset=utf-8")
+                            .body(Full::new(Bytes::from(page)))
+                            .unwrap_or_default(),
+                    )
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+    let profile = tempfile::tempdir()?;
+    let browser = Browser::launch(&chrome, profile.path(), &[]).await?;
+    let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+    let pacer = EgressPacer::from_profile(NoiseProfile::Off);
+    let store = WorkspaceStore::open_in_memory()?;
+    let ctx = AttackContext {
+        policy: &policy,
+        pacer: &pacer,
+        store: &store,
+        blobs: None,
+        bus: None,
+        sessions: None,
+    };
+    let config = BrowserCrawlConfig {
+        max_depth: 0,
+        click_elements: true,
+        dom_hooks: false,
+        ..BrowserCrawlConfig::default()
+    };
+    let report = browser_crawl(
+        &browser,
+        &[format!("http://{addr}/")],
+        &config,
+        ctx,
+        &AttackControl::default(),
+        |_| {},
+    )
+    .await?;
+    browser.close().await;
+
+    let destroys: Vec<(&str, bool)> = report
+        .forms
+        .iter()
+        .map(|form| (form.action.rsplit('/').next().unwrap_or(""), form.destroys))
+        .collect();
+    assert_eq!(
+        destroys,
+        [("a", true), ("b", true), ("c", true), ("d", false)]
+    );
+    let asked = |path: &str| report.script_requests.iter().any(|r| r.url.ends_with(path));
+    assert!(asked("/api/more") && !asked("/api/wipe"), "{report:?}");
+    Ok(())
+}

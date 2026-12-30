@@ -347,7 +347,7 @@ impl Host {
                 bus,
                 CA_NAME,
                 ProxyStartOptions::default()
-                    .with_ca_dir(proxy_ca_dir(&workspace_dir))
+                    .with_ca_dir(proxy_ca_dir(&workspace_dir)?)
                     .with_announce_in(workspace_dir.clone())
                     .with_passthrough_out_of_scope(true)
                     .with_vault(vault)
@@ -514,6 +514,7 @@ impl Host {
         let ca_dir = proxy_ca_dir(&self.workspace_dir);
         let bus = self.bus.clone();
         async move {
+            let ca_dir = ca_dir?;
             let running_spki = proxy
                 .lock()
                 .await
@@ -1005,16 +1006,29 @@ fn validate_loopback_listen_addr(listen_addr: &str) -> Result<SocketAddr, String
     Ok(parsed)
 }
 
-/// The CA is shared by every workspace (`~/.penta/proxy-ca`) so a trusted certificate survives
-/// workspace switches. Unit tests keep theirs in the test workspace.
-fn proxy_ca_dir(workspace_dir: &Path) -> PathBuf {
+/// [`proxy::shared_ca_dir`]; unit tests keep theirs in the test workspace.
+fn proxy_ca_dir(workspace_dir: &Path) -> Result<PathBuf, String> {
     if cfg!(test) {
-        return workspace_dir.join("proxy-ca");
+        return Ok(workspace_dir.join("proxy-ca"));
     }
-    desktop_config_path().map_or_else(
-        || workspace_dir.join("proxy-ca"),
-        |config| config.with_file_name("proxy-ca"),
-    )
+    ca_dir_of(proxy::shared_ca_dir(), workspace_dir)
+}
+
+/// Without a home of its own the CA goes in the workspace; beside another user's it goes
+/// nowhere, for the key would end up where whoever gets the workspace reads it.
+fn ca_dir_of(
+    shared: Result<PathBuf, proxy::NoSharedCa>,
+    workspace_dir: &Path,
+) -> Result<PathBuf, String> {
+    match shared {
+        Ok(dir) => Ok(dir),
+        Err(why @ proxy::NoSharedCa::AnothersHome(_)) => Err(format!(
+            "{why}. Run Penta as that user, or give PENTA_HOME a folder of your own."
+        )),
+        Err(proxy::NoSharedCa::NoHome | proxy::NoSharedCa::Relative(_)) => {
+            Ok(workspace_dir.join("proxy-ca"))
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -1276,6 +1290,26 @@ mod writer_tests {
         assert_eq!(
             count("SELECT count(*) FROM traffic_exchanges WHERE state = 'pending'"),
             2
+        );
+    }
+}
+
+#[cfg(test)]
+mod ca_dir_tests {
+    #[test]
+    fn a_key_is_not_written_into_the_workspace_beside_another_users_home() {
+        let workspace = std::path::Path::new("/ws");
+        let refused = super::ca_dir_of(
+            Err(proxy::NoSharedCa::AnothersHome("/home/a/.penta".into())),
+            workspace,
+        );
+        assert!(
+            matches!(&refused, Err(why) if why.contains("/home/a/.penta")),
+            "{refused:?}"
+        );
+        assert_eq!(
+            super::ca_dir_of(Err(proxy::NoSharedCa::NoHome), workspace),
+            Ok(workspace.join("proxy-ca"))
         );
     }
 }

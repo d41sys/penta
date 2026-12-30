@@ -41,6 +41,8 @@ text_enum! {
         BaselineUnauthorized = "baseline_401",
         BaselineForbidden = "baseline_403",
         BaselineNotFound = "baseline_404",
+        /// `400` or `422` to a form as it was sent.
+        BaselineRejected = "baseline_rejected",
         NotApplicable = "not_applicable",
         OverRequestLimit = "over_request_limit",
         Repeated = "repeated",
@@ -75,6 +77,7 @@ impl TryReason {
             Self::BaselineUnauthorized => "the request itself got 401",
             Self::BaselineForbidden => "the request itself got 403",
             Self::BaselineNotFound => "the request itself got 404",
+            Self::BaselineRejected => "the request itself got 400 or 422",
             Self::NotApplicable => "it cannot apply here",
             Self::OverRequestLimit => "over the number of inputs tested in one request",
             Self::Repeated => "this input was tried often enough on this route",

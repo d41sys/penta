@@ -893,23 +893,27 @@ mod tests {
                 DiscoveredForm {
                     action_url: "http://t/login".into(),
                     method: "post".into(),
+                    values: Vec::new(),
+                    destroys: false,
                     field_names: vec!["user".into(), "pass word".into()],
                 },
                 DiscoveredForm {
                     action_url: "http://t/search?lang=en".into(),
                     method: "get".into(),
+                    values: Vec::new(),
+                    destroys: false,
                     field_names: vec!["q".into()],
                 },
             ],
             ..CrawlReport::default()
         };
-        let fast = requests_from_crawl(&crawl, &["http://t/".into()], false, false).0;
+        let fast = requests_from_crawl(&crawl, &["http://t/".into()], false, false).requests;
         assert_eq!(fast.len(), 4);
         assert_eq!(fast[2].method, "POST");
         assert_eq!(fast[2].body, "user=1&pass%20word=1");
         assert_eq!(
             requests_from_crawl(&crawl, &["http://t/".into()], true, false)
-                .0
+                .requests
                 .len(),
             5
         );
@@ -933,6 +937,8 @@ mod tests {
                 action: "http://t/comment".into(),
                 method: "POST".into(),
                 fields: vec!["body".into()],
+                values: Vec::new(),
+                destroys: false,
             }],
             script_requests: vec![ScriptRequest {
                 method: "POST".into(),
@@ -947,10 +953,79 @@ mod tests {
             }],
             ..BrowserCrawlReport::default()
         };
-        let b_reqs = requests_from_browser_crawl(&browser, &["http://t/".into()]);
+        let b_reqs = requests_from_browser_crawl(&browser, &["http://t/".into()]).requests;
         assert_eq!(b_reqs.len(), 4);
         assert_eq!(b_reqs[3].url, "http://t/api/graphql");
         assert!(!b_reqs[3].headers.contains(":authority"));
+    }
+
+    #[test]
+    fn a_crawled_form_is_sent_with_the_values_it_came_with() {
+        let crawl = CrawlReport {
+            forms_discovered: vec![DiscoveredForm {
+                action_url: "http://t/comment".into(),
+                method: "POST".into(),
+                field_names: vec!["_token".into(), "body".into()],
+                values: vec![("_token".into(), "a+b=".into())],
+                destroys: false,
+            }],
+            ..CrawlReport::default()
+        };
+        let requests = requests_from_crawl(&crawl, &[], false, false).requests;
+        assert_eq!(requests[0].body, "_token=a%2Bb%3D&body=1");
+    }
+
+    #[tokio::test]
+    async fn a_scan_never_submits_a_form_that_deletes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let deletes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let posts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (counted, other) = (Arc::clone(&deletes), Arc::clone(&posts));
+        let server = tokio::spawn(async move {
+            let page = "<form method=post action=/items/5/remove><input name=why></form>\
+                <form method=post action=/items/6><input type=hidden name=_method value=DELETE>\
+                <input name=why></form>\
+                <form method=post action=/account><input name=why><button>Delete account</button></form>\
+                <form method=post action=/comment><input name=body></form>";
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("POST /comment") {
+                    other.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                } else if req.starts_with("POST ") {
+                    counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+                    page.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let (deps, _dir) = test_deps(ScopePolicy::new(vec![], vec![], true));
+        let reg = Arc::new(ScanRegistry::new());
+        let mut spec = ScanTaskSpec::default_for(ScanKind::CrawlAndAudit);
+        spec.name = "Delete forms".into();
+        spec.seeds = vec![format!("http://{addr}/")];
+        spec.crawl.respect_robots_txt = false;
+        spec.audit.checks = vec![proxy::active::CheckId::XssReflected];
+        spec.audit.test_headers.clear();
+        let (id, _, control) = reg.insert_task(spec.clone()).unwrap();
+        run_task_in_registry(Arc::clone(&reg), None, deps, id, spec, Vec::new(), control).await;
+        server.abort();
+
+        assert_eq!(deletes.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(posts.load(std::sync::atomic::Ordering::SeqCst) > 0);
+        let detail = reg.get(id).unwrap();
+        assert_eq!(
+            detail
+                .untested
+                .count(proxy::scan_report::UntestedReason::FormDestroys),
+            3
+        );
     }
 
     #[test]
@@ -1460,8 +1535,15 @@ mod tests {
             detail
                 .untested
                 .count(proxy::scan_report::UntestedReason::FormAsAccount),
-            2,
+            1,
             "{detail:?}"
+        );
+        // The DELETE form is left out whoever sends it.
+        assert_eq!(
+            detail
+                .untested
+                .count(proxy::scan_report::UntestedReason::FormDestroys),
+            1
         );
         assert_eq!(detail.summary.state, ScanState::Incomplete);
         let _ = std::fs::remove_dir_all(dir);

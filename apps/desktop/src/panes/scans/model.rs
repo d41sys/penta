@@ -603,6 +603,8 @@ pub const fn untested_key(reason: UntestedReason) -> &'static str {
         UntestedReason::SignInFailed => "scans.untested.sign_in",
         UntestedReason::UnsafeAsAccount => "scans.untested.unsafe",
         UntestedReason::FormAsAccount => "scans.untested.form_as_account",
+        UntestedReason::Refused => "scans.untested.refused",
+        UntestedReason::FormDestroys => "scans.untested.form_destroys",
     }
 }
 
@@ -960,130 +962,162 @@ fn encode_component(text: &str) -> String {
     out
 }
 
+/// A form's fields as it is submitted: the value each came with, else `1`.
+fn form_query(names: &[String], values: &[(String, String)]) -> String {
+    let fields: Vec<String> = names
+        .iter()
+        .map(|name| {
+            let value = values
+                .iter()
+                .find(|(held, _)| held == name)
+                .map_or("1", |(_, value)| value);
+            format!("{}={}", encode_component(name), encode_component(value))
+        })
+        .collect();
+    fields.join("&")
+}
+
+/// What a crawl gives the audit.
+#[derive(Debug, Default)]
+pub struct CrawlTargets {
+    pub requests: Vec<AuditRequest>,
+    /// Those of `requests` that a form on a page makes.
+    pub forms: Vec<AuditRequest>,
+    /// Forms not to submit, each by its method and action, and why.
+    pub held: Vec<(AuditRequest, UntestedReason)>,
+}
+
+impl CrawlTargets {
+    /// A form as the audit sends it, or held back: one that says it signs out or deletes,
+    /// and `as_account` one that is not a GET, is not submitted.
+    fn add_form(
+        &mut self,
+        method: &str,
+        action: &str,
+        fields: &[String],
+        values: &[(String, String)],
+        destroys: bool,
+        as_account: bool,
+    ) {
+        let get = method.eq_ignore_ascii_case("get");
+        let reason = if destroys {
+            Some(UntestedReason::FormDestroys)
+        } else {
+            (as_account && !get).then_some(UntestedReason::FormAsAccount)
+        };
+        if let Some(reason) = reason {
+            let form = (
+                AuditRequest {
+                    method: method.to_ascii_uppercase(),
+                    url: action.to_string(),
+                    headers: HeaderList::new(),
+                    body: String::new(),
+                },
+                reason,
+            );
+            if !self.held.contains(&form) {
+                self.held.push(form);
+            }
+            return;
+        }
+        let query = form_query(fields, values);
+        let request = if method.eq_ignore_ascii_case("post") {
+            AuditRequest {
+                method: "POST".into(),
+                url: action.to_string(),
+                headers: HeaderList::from_iter([(
+                    "Content-Type",
+                    "application/x-www-form-urlencoded",
+                )]),
+                body: query,
+            }
+        } else {
+            let sep = if action.contains('?') { '&' } else { '?' };
+            get_request(&format!("{action}{sep}{query}"))
+        };
+        self.forms.push(request.clone());
+        self.requests.push(request);
+    }
+
+    /// Each request once, in the order given.
+    fn once(mut self) -> Self {
+        let mut seen = BTreeSet::new();
+        self.requests
+            .retain(|r| seen.insert((r.method.clone(), r.url.clone(), r.body.clone())));
+        self
+    }
+}
+
+fn get_request(url: &str) -> AuditRequest {
+    AuditRequest {
+        method: "GET".into(),
+        url: url.to_string(),
+        headers: HeaderList::new(),
+        body: String::new(),
+    }
+}
+
 /// Audit targets derived from a crawl: parameterised URLs, every form, and the seeds.
 pub fn requests_from_crawl(
     report: &CrawlReport,
     seeds: &[String],
     thorough: bool,
     signed_in: bool,
-) -> (Vec<AuditRequest>, Vec<AuditRequest>) {
-    let mut out = Vec::new();
-    // Forms not to submit, each by its method and action.
-    let mut held: Vec<AuditRequest> = Vec::new();
-    let mut seen = BTreeSet::new();
-    let mut push = |req: AuditRequest| {
-        if seen.insert((req.method.clone(), req.url.clone(), req.body.clone())) {
-            out.push(req);
-        }
-    };
-    let get = |url: &str| AuditRequest {
-        method: "GET".into(),
-        url: url.to_string(),
-        headers: HeaderList::new(),
-        body: String::new(),
-    };
+) -> CrawlTargets {
+    let mut out = CrawlTargets::default();
     for url in seeds.iter().chain(&report.discovered_urls) {
         if thorough || url.contains('?') || seeds.contains(url) {
-            push(get(url));
+            out.requests.push(get_request(url));
         }
     }
     for form in &report.forms_discovered {
         // Signed in, submitting a form nobody chose can change the account.
-        if signed_in && !form.method.eq_ignore_ascii_case("get") {
-            let form = AuditRequest {
-                method: form.method.clone(),
-                url: form.action_url.clone(),
-                headers: HeaderList::new(),
-                body: String::new(),
-            };
-            if !held.contains(&form) {
-                held.push(form);
-            }
-            continue;
-        }
-        let fields: Vec<String> = form
-            .field_names
-            .iter()
-            .map(|name| format!("{}=1", encode_component(name)))
-            .collect();
-        let query = fields.join("&");
-        if form.method.eq_ignore_ascii_case("post") {
-            push(AuditRequest {
-                method: "POST".into(),
-                url: form.action_url.clone(),
-                headers: HeaderList::from_iter([(
-                    "Content-Type",
-                    "application/x-www-form-urlencoded",
-                )]),
-                body: query,
-            });
-        } else {
-            let sep = if form.action_url.contains('?') {
-                '&'
-            } else {
-                '?'
-            };
-            push(get(&format!("{}{sep}{query}", form.action_url)));
-        }
+        out.add_form(
+            &form.method,
+            &form.action_url,
+            &form.field_names,
+            &form.values,
+            form.destroys,
+            signed_in,
+        );
     }
-    (out, held)
+    out.once()
 }
 
 /// Audit targets from a browser crawl: seeds, pages with parameters, forms and XHR/fetch calls.
-pub fn requests_from_browser_crawl(
-    report: &BrowserCrawlReport,
-    seeds: &[String],
-) -> Vec<AuditRequest> {
-    let mut seen = BTreeSet::new();
-    let get = |url: &str| AuditRequest {
-        method: "GET".into(),
-        url: url.to_string(),
-        headers: HeaderList::new(),
-        body: String::new(),
-    };
-    let pages = report
-        .pages
-        .iter()
-        .filter(|p| p.url.contains('?') || seeds.contains(&p.url))
-        .map(|p| get(&p.url));
-    let forms = report.forms.iter().map(|form| {
-        let query = form
-            .fields
+pub fn requests_from_browser_crawl(report: &BrowserCrawlReport, seeds: &[String]) -> CrawlTargets {
+    let mut out = CrawlTargets::default();
+    out.requests.extend(
+        report
+            .pages
             .iter()
-            .map(|name| format!("{}=1", encode_component(name)))
-            .collect::<Vec<_>>()
-            .join("&");
-        if form.method.eq_ignore_ascii_case("POST") {
-            AuditRequest {
-                method: "POST".into(),
-                url: form.action.clone(),
-                headers: HeaderList::from_iter([(
-                    "Content-Type",
-                    "application/x-www-form-urlencoded",
-                )]),
-                body: query,
-            }
-        } else {
-            let sep = if form.action.contains('?') { '&' } else { '?' };
-            get(&format!("{}{sep}{query}", form.action))
+            .filter(|p| p.url.contains('?') || seeds.contains(&p.url))
+            .map(|p| get_request(&p.url)),
+    );
+    for form in &report.forms {
+        out.add_form(
+            &form.method,
+            &form.action,
+            &form.fields,
+            &form.values,
+            form.destroys,
+            false,
+        );
+    }
+    out.requests.extend(report.script_requests.iter().map(|r| {
+        AuditRequest {
+            method: r.method.clone(),
+            url: r.url.clone(),
+            headers: r
+                .headers
+                .iter()
+                .filter(|(k, _)| !k.starts_with(':') && !k.eq_ignore_ascii_case("content-length"))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            body: r.body.clone(),
         }
-    });
-    let calls = report.script_requests.iter().map(|r| AuditRequest {
-        method: r.method.clone(),
-        url: r.url.clone(),
-        headers: r
-            .headers
-            .iter()
-            .filter(|(k, _)| !k.starts_with(':') && !k.eq_ignore_ascii_case("content-length"))
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect(),
-        body: r.body.clone(),
-    });
-    pages
-        .chain(forms)
-        .chain(calls)
-        .filter(|r| seen.insert((r.method.clone(), r.url.clone(), r.body.clone())))
-        .collect()
+    }));
+    out.once()
 }
 
 /// Extract context snippets around each evidence needle found in `text`.
