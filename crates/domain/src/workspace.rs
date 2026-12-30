@@ -10,7 +10,7 @@ pub const MAX_WORKSPACE_MANIFEST_BYTES: u64 = 1024 * 1024;
 use serde::{Deserialize, Serialize};
 
 use crate::events::OperatingMode;
-use crate::export::{ExportRedactor, lookup_living_remediation};
+use crate::export::{ExportRedactor, lookup_living_remediation, markdown};
 use crate::store::FindingRecord;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -199,10 +199,23 @@ pub fn export_finding_markdown_redacted<R: ExportRedactor + ?Sized>(
     finding: &FindingRecord,
     redactor: &R,
 ) -> io::Result<(PathBuf, usize)> {
-    let (path, raw_content) = render_finding_markdown_file(layout, finding);
+    // The fields are masked first: the escapes of Markdown would hide a secret afterwards.
+    let mut masked = finding.clone();
+    let mut in_fields = 0;
+    let mut mask = |field: &mut String| {
+        let (next, count) = redactor.redact(field);
+        *field = next;
+        in_fields += count;
+    };
+    mask(&mut masked.title);
+    mask(&mut masked.summary);
+    if let Some(poc) = masked.poc_script.as_mut() {
+        mask(poc);
+    }
+    let (path, raw_content) = render_finding_markdown_file(layout, &masked);
     let (redacted, count) = redactor.redact(&raw_content);
     fs::write(&path, redacted)?;
-    Ok((path, count))
+    Ok((path, in_fields + count))
 }
 
 fn render_finding_markdown_file(
@@ -221,24 +234,24 @@ fn render_finding_markdown_file(
         })
         .collect();
     let path = layout.findings_dir.join(format!("{slug}.md"));
-    let poc_block = finding
-        .poc_script
-        .as_deref()
-        .map(|s| format!("\n## Replayable Proof-of-Concept\n\n```bash\n{s}\n```\n"))
-        .unwrap_or_default();
+    let mut poc_block = String::new();
+    if let Some(poc) = finding.poc_script.as_deref() {
+        poc_block.push_str("\n## Replayable Proof-of-Concept\n\n");
+        markdown::fenced(&mut poc_block, "bash", poc);
+    }
     let rem = lookup_living_remediation(&finding.vuln_class);
     let content = format!(
         "# {} — {}\n\n- **Severity:** {}\n- **Class:** {}\n- **Status:** {}\n- **Asset Anchor:** {}\n- **Traffic Receipt ID:** {}\n\n## Summary\n\n{}\n{}\n## Remediation ({})\n\n{}\n\n- **Verification:** {}\n- **Standards:** {}\n",
-        finding.id,
-        finding.title,
-        finding.severity,
-        finding.vuln_class,
-        finding.status,
-        finding.asset_id.as_deref().unwrap_or("unassigned"),
+        markdown::line(&finding.id),
+        markdown::line(&finding.title),
+        markdown::line(&finding.severity),
+        markdown::line(&finding.vuln_class),
+        markdown::line(&finding.status),
+        markdown::line(finding.asset_id.as_deref().unwrap_or("unassigned")),
         finding
             .traffic_id
             .map_or_else(|| "none".to_string(), |id| format!("#{id}")),
-        finding.summary,
+        markdown::block(&finding.summary),
         poc_block,
         rem.vuln_class,
         rem.remediation,

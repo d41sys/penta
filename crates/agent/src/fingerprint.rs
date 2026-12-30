@@ -20,7 +20,6 @@ mod tests {
             "https://api.lab.local/api/invoices/999?page=1&sort=desc",
         );
         assert_eq!(fp1, fp2);
-        assert_eq!(fp1.len(), 64);
 
         let fp_uuid = compute_finding_fingerprint(
             "CWE-639",

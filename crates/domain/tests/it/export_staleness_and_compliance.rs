@@ -851,3 +851,49 @@ fn a_redacted_har_masks_every_header_that_carries_a_credential() {
     assert!(!text.contains("opaque-a-7Qm2"), "{text}");
     assert!(!text.contains("opaque-b-7Qm2"), "{text}");
 }
+
+#[test]
+fn a_markdown_report_loads_nothing_and_links_nothing_a_target_wrote() -> TestResult {
+    let mut finding = mk_finding(
+        "F-MD",
+        "![t](http://evil.test/t.png)",
+        "high",
+        "CWE-79",
+        "candidate",
+        1,
+        "![s](http://evil.test/s.png)\n<img src=//evil.test/h.png> see http://evil.test/x\n~~~",
+    );
+    finding.poc_script = Some("echo\n```\n![p](http://evil.test/p.png)".into());
+    let mut retest = mk_retest(1, "F-MD", 1, "still_vulnerable");
+    retest.summary = "[r](http://evil.test/r)".into();
+    let md = export_findings_markdown(&[EnrichedFinding {
+        verdict: Default::default(),
+        screenshots: Vec::new(),
+        finding,
+        triage: None,
+        evidence: Vec::new(),
+        cvss4: None,
+        retests: vec![retest],
+    }]);
+
+    // The proof of concept's own backticks close nothing.
+    let (before, rest) = md.split_once("````bash\n").ok_or("no longer fence")?;
+    let (poc, after) = rest.split_once("\n````\n").ok_or("fence not closed")?;
+    assert!(poc.contains("![p]("), "{poc}");
+    for text in [before, after] {
+        // What is left outside code spans.
+        let live_text: String = text
+            .lines()
+            .flat_map(|line| line.split('`').step_by(2).chain(["\n"]))
+            .collect();
+        for live in ["![t](", "![s](", "<img", "[r](", "\n~~~", "http://"] {
+            let found = live_text
+                .match_indices(live)
+                .any(|(at, _)| !live_text[..at].ends_with('\\'));
+            assert!(!found, "{live:?} in {text}");
+        }
+    }
+    assert!(before.contains("`http://evil.test/x`"), "{before}");
+    assert!(before.contains("\\<img"), "{before}");
+    Ok(())
+}

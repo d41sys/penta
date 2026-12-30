@@ -4,9 +4,10 @@
 //! A finding stores only its base vector; score and severity are computed on read. The catalogs
 //! keep the time they were fetched so a reader can tell a stale one from a fresh one.
 
+use super::identity::{adopt_by_fingerprint, same_finding};
 use super::tries::{TryActor, finding_stand, follow_finding};
 use super::verdicts::{self, MachineEffect, MachineResult, State, VerdictEffect, VerdictSource};
-use super::{is_dismissed_by_gate, known_by_fingerprint, write_triage};
+use super::{is_dismissed_by_gate, write_triage};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
@@ -16,7 +17,7 @@ use crate::export::validate_cvss4_vector;
 use super::issues::FindingLane;
 use super::{
     FindingEvidenceRecord, FindingRecord, FindingTriageRecord, PocReplayRecord, StoreError,
-    WorkspaceStore,
+    WorkspaceStore, known_by_fingerprint,
 };
 
 pub(super) const MIGRATION_0029_NAME: &str = "0029_finding_priority";
@@ -178,7 +179,7 @@ impl WorkspaceStore {
                 )
                 .optional()?
         {
-            let same_bug = stored == t.fingerprint;
+            let same_bug = same_finding(&tx, &f.id, &stored, &t.fingerprint)?;
             let replaces = match f.status.as_str() {
                 "verified" => same_bug,
                 "dismissed" => false,
@@ -198,6 +199,8 @@ impl WorkspaceStore {
             && verdicts::is_judged(&tx, &known)?
             && same_proof(&tx, &known, f.poc_script.as_deref())?
         {
+            // Only now is it one finding, to be kept under what the proof says of it.
+            adopt_by_fingerprint(&tx, &t.fingerprint)?;
             id = known;
         }
         let note = &t.verification_note;
