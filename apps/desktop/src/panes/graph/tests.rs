@@ -856,6 +856,42 @@ mod window {
         });
     }
 
+    #[test]
+    fn an_import_that_lost_a_result_warns() {
+        use weft::kit::Tone;
+        let mut w = window("lines", 3);
+        let import = |w: &mut Window| {
+            w.rt.update(|app, _| {
+                let kind = crate::panes::graph::IngestKind::NucleiJsonl;
+                app.graph.ingest_kind = kind;
+                app.graph.ingest_payload = kind.sample_payload().to_string();
+                app.graph.last_ingest_report = None;
+                crate::panes::graph::actions::run_ingest(app);
+            });
+            w.until("the import", |app| app.graph.last_ingest_report.is_some());
+            let toast = w.rt.state().toasts.shown().last().unwrap();
+            (toast.tone, toast.text.clone())
+        };
+        let db =
+            w.rt.state()
+                .host
+                .as_ref()
+                .unwrap()
+                .workspace_dir
+                .join("workspace.sqlite");
+        let raw = rusqlite::Connection::open(db).unwrap();
+        raw.execute_batch(
+            "CREATE TRIGGER lost BEFORE INSERT ON findings
+             BEGIN SELECT RAISE(ABORT, 'no room'); END",
+        )
+        .unwrap();
+        let (tone, words) = import(&mut w);
+        assert_eq!(tone, Tone::Warning, "{words}");
+        assert!(words.contains("no room"), "{words}");
+        raw.execute_batch("DROP TRIGGER lost").unwrap();
+        assert_eq!(import(&mut w).0, Tone::Success);
+    }
+
     /// Answers every connection on 127.0.0.1 with a small page until the returned flag is set.
     fn serve_page() -> (u16, Arc<std::sync::atomic::AtomicBool>) {
         use std::io::{Read, Write};

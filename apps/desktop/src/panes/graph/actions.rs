@@ -307,7 +307,12 @@ pub fn run_ingest(app: &mut App) {
                                     ("coverage", &report.coverage_added),
                                 ],
                             );
-                            app.toast(Tone::Success, message);
+                            let tone = if report.findings_not_saved > 0 {
+                                Tone::Warning
+                            } else {
+                                Tone::Success
+                            };
+                            app.toast(tone, message);
                             app.graph.last_ingest_report = Some(report);
                             refresh(app);
                         }
