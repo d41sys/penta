@@ -812,7 +812,7 @@ fn audit_opa_rego(artifact: &PolicyArtifact, acc: &mut AuditAccumulator) {
                 line: Some(*line_no),
                 evidence: norm.clone(),
                 compliance_refs: vec![
-                    "OWASP ASVS v5.0 V3".to_string(),
+                    "OWASP ASVS v5.0 V9".to_string(),
                     "NIST SP 800-53 IA-5".to_string(),
                     "SOC2 CC6.1".to_string(),
                 ],

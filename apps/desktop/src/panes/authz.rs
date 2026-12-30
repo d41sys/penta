@@ -2644,6 +2644,122 @@ mod tests {
     }
 
     /// A row recorded with a handle is resent as the credential it named, or not at all.
+    /// A recorded `method` of an order at `addr`.
+    fn recorded_order(host: &Host, addr: std::net::SocketAddr, method: &str) -> i64 {
+        host.store
+            .record_traffic(&TrafficRecord {
+                request_body_missing: false,
+                id: 0,
+                timestamp_ms: 1,
+                method: method.into(),
+                host: addr.to_string(),
+                path: "/orders/1".into(),
+                status_code: 200,
+                request_blob_hash: None,
+                response_blob_hash: None,
+                request_headers_json: "{}".into(),
+                response_headers_json: "{}".into(),
+                scheme: TrafficScheme::Http,
+                tool: TrafficTool::Agent,
+                http_version: String::new(),
+                state: domain::TrafficState::Complete,
+                state_reason: String::new(),
+            })
+            .unwrap()
+    }
+
+    /// A verified finding, `F-rule`, of the exchange `traffic_id`.
+    fn verified_finding(host: &Host, traffic_id: i64) {
+        host.store
+            .upsert_finding(
+                &domain::store::FindingRecord {
+                    id: "F-rule".into(),
+                    title: "IDOR".into(),
+                    severity: "high".into(),
+                    vuln_class: "idor".into(),
+                    status: "verified".into(),
+                    asset_id: None,
+                    traffic_id: Some(traffic_id),
+                    summary: String::new(),
+                    poc_script: None,
+                    created_at_ms: 1,
+                },
+                domain::VerdictSource::Scan,
+            )
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_retest_sends_what_was_recorded_whatever_hooks_are_on() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut wire) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0_u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let response =
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                let _ = sock.write_all(response.as_bytes()).await;
+            }
+        });
+        let dir = temp_workspace("retest-hooks");
+        let host = open_host(&dir).await;
+        host.update_scope(vec![addr.to_string()], vec![], true)
+            .await
+            .unwrap();
+        let traffic_id = recorded_order(&host, addr, "GET");
+        verified_finding(&host, traffic_id);
+        host.store
+            .upsert_luau_hook(&domain::store::LuauHookRecord {
+                id: "h".into(),
+                name: "stamp".into(),
+                phase: "request".into(),
+                enabled: true,
+                version: 1,
+                script: "function on_request(req) req.headers[\"X-Stamp\"] = \"1\" return req end"
+                    .into(),
+                updated_at_ms: 1,
+            })
+            .unwrap();
+
+        host.findings_retest("F-rule".into()).await.unwrap();
+
+        let sent = wire.try_recv().unwrap();
+        assert!(!sent.to_ascii_lowercase().contains("x-stamp"), "{sent}");
+        close(host).await;
+    }
+
+    #[tokio::test]
+    async fn a_retest_keeps_the_host_another_process_holds() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let dir = temp_workspace("retest-host-rule");
+        let host = open_host(&dir).await;
+        host.update_scope(vec![addr.to_string()], vec![], true)
+            .await
+            .unwrap();
+        let traffic_id = recorded_order(&host, addr, "POST");
+        verified_finding(&host, traffic_id);
+        // Another process of this workspace is changing things on the host.
+        let other = policy::StatefulLeaseRegistry::shared(&dir.join(".penta/workspace"));
+        assert!(other.acquire(
+            &addr.to_string(),
+            "agent",
+            std::time::Duration::from_secs(60)
+        ));
+
+        let retest = host.findings_retest("F-rule".into()).await.unwrap().0;
+
+        assert_eq!(retest.status_code, None, "{retest:?}");
+        let wait = std::time::Duration::from_millis(100);
+        let asked = tokio::time::timeout(wait, listener.accept()).await;
+        assert!(asked.is_err(), "changed a held host: {retest:?}");
+        close(host).await;
+    }
+
     #[tokio::test]
     async fn retest_and_repeater_resend_a_recorded_handle_or_refuse() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};

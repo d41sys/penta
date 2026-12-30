@@ -7,6 +7,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::future::Future;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -554,6 +555,117 @@ where
     })
 }
 
+tokio::task_local! {
+    static WORKSPACE_CONTROLS: Arc<ProxyPipelineControls>;
+    static PACE_WAIT: Arc<std::sync::Mutex<PaceWait>>;
+}
+
+/// How long the sends of one [`timeout_paced`] have waited for their pacer's leave.
+#[derive(Default)]
+struct PaceWait {
+    total: Duration,
+    waiting: u32,
+    since: Option<tokio::time::Instant>,
+}
+
+impl PaceWait {
+    fn so_far(&self) -> Duration {
+        self.total + self.since.map_or(Duration::ZERO, |since| since.elapsed())
+    }
+}
+
+/// Counts as waiting while it lives, so a cancelled wait ends too.
+struct Waiting(Arc<std::sync::Mutex<PaceWait>>);
+
+impl Waiting {
+    fn start(wait: Arc<std::sync::Mutex<PaceWait>>) -> Self {
+        {
+            let mut held = wait
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            held.waiting += 1;
+            held.since.get_or_insert_with(tokio::time::Instant::now);
+        }
+        Self(wait)
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        let mut held = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        held.waiting -= 1;
+        if held.waiting == 0
+            && let Some(since) = held.since.take()
+        {
+            held.total += since.elapsed();
+        }
+    }
+}
+
+/// The work of a [`timeout_paced`] took longer than its limit.
+#[derive(Debug)]
+pub struct Overdue;
+
+/// `tokio::time::timeout` for work that sends: the time its sends wait for the pacer's leave
+/// does not count, so a busy host does not read as one that does not answer.
+///
+/// # Errors
+/// [`Overdue`] when the work ran for `limit` outside such waits.
+pub async fn timeout_paced<F: Future>(limit: Duration, work: F) -> Result<F::Output, Overdue> {
+    if let Ok(wait) = PACE_WAIT.try_with(Arc::clone) {
+        return run_paced(limit, &wait, work).await;
+    }
+    let wait = Arc::<std::sync::Mutex<PaceWait>>::default();
+    PACE_WAIT
+        .scope(Arc::clone(&wait), run_paced(limit, &wait, work))
+        .await
+}
+
+async fn run_paced<F: Future>(
+    limit: Duration,
+    wait: &std::sync::Mutex<PaceWait>,
+    work: F,
+) -> Result<F::Output, Overdue> {
+    let waited = || {
+        wait.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .so_far()
+    };
+    let (started, before) = (tokio::time::Instant::now(), waited());
+    let mut work = std::pin::pin!(work);
+    loop {
+        let used = started
+            .elapsed()
+            .saturating_sub(waited().saturating_sub(before));
+        let Some(left) = limit.checked_sub(used).filter(|left| !left.is_zero()) else {
+            return Err(Overdue);
+        };
+        tokio::select! {
+            biased;
+            out = &mut work => return Ok(out),
+            () = tokio::time::sleep(left) => {}
+        }
+    }
+}
+
+/// Run `work` with `controls` as those of every send in it that names none of its own: its
+/// login steps and checks too, however deep they are made.
+pub async fn with_workspace_controls<F: Future>(
+    controls: ProxyPipelineControls,
+    work: F,
+) -> F::Output {
+    WORKSPACE_CONTROLS.scope(Arc::new(controls), work).await
+}
+
+/// The controls [`with_workspace_controls`] set for the work that runs now.
+#[must_use]
+pub fn workspace_controls() -> Option<Arc<ProxyPipelineControls>> {
+    WORKSPACE_CONTROLS.try_with(Arc::clone).ok()
+}
+
 /// Composable runtime pipeline controls shared across MITM proxy forwarding and HTTP replay.
 ///
 /// `ProxyPipelineControls::default()` leaves all optional runtime controls disabled for full
@@ -704,25 +816,29 @@ impl ProxyPipelineControls {
         if ActionRisk::from_http_method(method) == ActionRisk::Passive {
             return Ok(None);
         }
-        if registry.acquire(host_key, owner, self.lease_ttl) {
-            Ok(Some(HostLeaseGuard {
-                registry: Arc::clone(registry),
-                host: host_key.to_string(),
-                owner: owner.to_string(),
-            }))
-        } else {
-            Err(format!(
-                "another worker is changing things on '{host_key}': this request was not sent"
-            ))
-        }
+        registry
+            .take(host_key, owner, self.lease_ttl)
+            .map_err(|why| format!("{why}: this request was not sent"))?;
+        Ok(Some(HostLeaseGuard {
+            registry: Arc::clone(registry),
+            host: host_key.to_string(),
+            owner: owner.to_string(),
+        }))
+    }
+
+    /// Whether a send under these controls waits for a pacer's leave itself.
+    #[must_use]
+    pub fn paces(&self) -> bool {
+        self.pacer.is_some()
     }
 
     /// Wait for the pacer's leave to send to `host_key`, to be held until the answer is in.
     pub async fn pace_egress(&self, host_key: &str) -> PaceSlot {
-        match self.pacer {
-            Some(ref pacer) => pacer.acquire(host_key).await,
-            None => PaceSlot::default(),
-        }
+        let Some(ref pacer) = self.pacer else {
+            return PaceSlot::default();
+        };
+        let _waiting = PACE_WAIT.try_with(Arc::clone).ok().map(Waiting::start);
+        pacer.acquire(host_key).await
     }
 
     /// Record an upstream HTTP response into the pacer: its status (429/503 backoff) and its
@@ -817,9 +933,11 @@ impl ProxyPipelineControls {
         }
     }
 
-    /// These controls for a request sent as an account: without the session cookies and the
-    /// hooks, which could put another login beside the account's.
-    pub(crate) fn for_account(&self) -> Self {
+    /// These controls for a request that goes out as it was given, one of an account or of a
+    /// proof: without the session cookies and the hooks, which would change it. Host rules,
+    /// pace, back-off and leases stay.
+    #[must_use]
+    pub fn as_given(&self) -> Self {
         Self {
             session_jar: None,
             hooks: None,

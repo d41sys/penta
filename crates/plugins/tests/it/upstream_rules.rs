@@ -167,6 +167,7 @@ async fn mcp_send_http_takes_the_saved_rule() -> TestResult {
     let ctx = McpWriteContext {
         sessions: Default::default(),
         budget: Default::default(),
+        traffic: Default::default(),
         scope: Box::new(|| Ok(lab())),
         store: &store,
         blobs: None,

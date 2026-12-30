@@ -20,17 +20,19 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::SEARCH_TRAFFIC_TOOL;
+use crate::traffic_hooks::saved_pipeline;
 use base64::Engine as _;
 use domain::code_review::MAX_REPO_LIST_FILES;
 use domain::{
-    BlobStore, ConfinedRepo, FindingEvidenceRecord, FindingRecord, HeaderList, MachineResult,
-    TrafficRecord, TrafficScheme, TrafficTool, VerdictSource, WorkspaceStore,
+    BlobStore, ConfinedRepo, EventBus, FindingEvidenceRecord, FindingRecord, HeaderList,
+    MachineResult, TrafficRecord, TrafficScheme, TrafficTool, VerdictSource, WorkspaceStore,
     compute_finding_fingerprint, compute_source_fingerprint, validate_confined_relative_path,
 };
 use policy::{
     ActionRisk, AgentGrants, ApprovalMatchKind, ApprovalRule, ApprovalRuleAction, Effect,
-    PolicyDecision, ScopePolicy, StreamedOutcome, evaluate_tool_call_rules, frame_untrusted_output,
-    generate_run_nonce, request_doubt, request_effect, rule_grants_write, tool_rule_note,
+    EgressPacer, PolicyDecision, ScopePolicy, StatefulLeaseRegistry, StreamedOutcome,
+    evaluate_tool_call_rules, frame_untrusted_output, generate_run_nonce, request_doubt,
+    request_effect, rule_grants_write, tool_rule_note,
 };
 use proxy::active::parameter_fingerprint;
 use proxy::api_map::API_MAP_TOOL;
@@ -39,7 +41,7 @@ use proxy::replay::{ReplayOptions, ReplayRequest, ReplayResponse, replay_with_op
 use proxy::suite::ToolSource;
 use proxy::{
     AccountLogin, AccountSend, Caller, LoginBudget, LoginContext, SessionRegistry, SignInMode,
-    agent_send_error, holds_session_marker, send_as, strip_all_sessions,
+    agent_send_error, holds_session_marker, send_as, strip_all_sessions, with_workspace_controls,
 };
 use regex::RegexBuilder;
 use serde_json::{Value, json};
@@ -89,6 +91,8 @@ pub struct PocSubmission<'a> {
     /// The source folder cited code references are read from.
     pub repo_root: Option<&'a Path>,
     pub proxy_url: Option<&'a str>,
+    /// The workspace folder, which tells whether `proxy_url` is its own listener.
+    pub workspace: &'a Path,
     /// The vault that holds the credentials of the roles a proof names.
     pub view: &'a ModelView,
     /// The workspace's signed-in sessions, for roles that sign in by themselves.
@@ -138,6 +142,15 @@ pub struct McpWriteContext<'a> {
     pub sessions: Arc<SessionRegistry>,
     /// How often this server may still sign each of them in ([`LoginBudget::hourly`]).
     pub budget: Arc<LoginBudget>,
+    pub traffic: McpTraffic,
+}
+
+/// What a server keeps between calls to send as the saved traffic settings say.
+#[derive(Debug, Default)]
+pub struct McpTraffic {
+    /// Shared with the workspace's other processes; `None` sends unpaced.
+    pub pacer: Option<Arc<EgressPacer>>,
+    pub leases: Arc<StatefulLeaseRegistry>,
 }
 
 impl std::fmt::Debug for McpWriteContext<'_> {
@@ -432,9 +445,26 @@ async fn run(ctx: &McpWriteContext<'_>, tool: &WriteTool, args: &Value) -> Resul
     }
     let intent = (tool.intent)(ctx, args).map_err(|e| format!("{}: {e}", tool.name))?;
     let policy = authorize(ctx, tool.name, &intent)?;
-    (tool.call)(ctx, args, &policy)
-        .await
-        .map_err(|e| format!("{}: {e}", tool.name))
+    let call = (tool.call)(ctx, args, &policy);
+    let outcome = if matches!(tool.name, "send_http" | "repeat_request" | "verify_poc") {
+        // Read for every call, so a change in the desktop app acts on the next one.
+        let controls = saved_pipeline(
+            ctx.store,
+            &EventBus::new(),
+            ctx.traffic.pacer.clone(),
+            Arc::clone(&ctx.traffic.leases),
+        )
+        .map_err(|e| format!("{}: {e}", tool.name))?;
+        // A proof is sent as it is given: a hook would prove something else.
+        let controls = match tool.name {
+            "verify_poc" => controls.as_given(),
+            _ => controls,
+        };
+        with_workspace_controls(controls, call).await
+    } else {
+        call.await
+    };
+    outcome.map_err(|e| format!("{}: {e}", tool.name))
 }
 
 fn now_ms() -> i64 {
@@ -1698,11 +1728,12 @@ fn record_finding(ctx: &McpWriteContext<'_>, args: &Value) -> Result<Value, Stri
                     .ok_or_else(|| format!("evidence: no History item with id {id}"))?;
                 place.get_or_insert_with(|| {
                     let host = host_without_port(&record.host);
+                    let target = format!("{} {}", record.method, record.path);
                     FindingPlace {
                         asset: format!("host:{}", record.host),
                         fingerprint: match parameter {
-                            Some(name) => parameter_fingerprint(&cwe, &host, &record.path, name),
-                            None => compute_finding_fingerprint(&cwe, &host, &record.path),
+                            Some(name) => parameter_fingerprint(&cwe, &host, &target, name),
+                            None => compute_finding_fingerprint(&cwe, &host, &target),
                         },
                         text: exchange_place(ctx, &record),
                     }
@@ -1957,6 +1988,7 @@ async fn verify_poc(
             blobs: ctx.blobs,
             repo_root: ctx.repo.as_ref().map(ConfinedRepo::root_path),
             proxy_url: ctx.proxy_url.as_deref(),
+            workspace: &ctx.workspace,
             view: &ctx.view,
             sessions: &ctx.sessions,
             budget: &ctx.budget,

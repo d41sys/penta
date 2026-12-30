@@ -2,9 +2,11 @@
 //! anyone, a comparison whose baseline is the page a visitor gets, and the control a proof
 //! cites.
 
-use agent::{AgentMessage, ProxyRoute, RetestCheck, run_retest};
+use std::sync::Arc;
+
+use agent::{AgentMessage, AutonomousRunOptions, ProxyRoute, RetestCheck, run_retest};
 use domain::{HeaderList, WorkspaceStore};
-use policy::ScopePolicy;
+use policy::{EgressPacer, NoiseProfile, ScopePolicy};
 use proxy::session_rules::{SessionRule, save_session_rules};
 use proxy::{
     AccountSend, Caller, LoginContext, LoginUsers, ReplayOptions, ReplayRequest, ReplayResponse,
@@ -488,8 +490,8 @@ async fn two_roles_of_one_user_prove_no_access_flaw() -> TestResult {
     save_session_rules(&env.store, &[alice, admin])?;
 
     // Alice reads her own record; her other role must not stand for another person's.
-    let control = env.get("/data/1", "alice");
-    let told = proof_with(&env, "alice-admin", CONTROL, "/data/1", control).await?;
+    let control = env.get(ATTACK, "alice");
+    let told = proof_with(&env, "alice-admin", CONTROL, ATTACK, control).await?;
 
     let result = told.result(3)?;
     assert_ne!(status(&env)?, ["verified"], "{result}");
@@ -713,6 +715,38 @@ async fn a_session_nothing_proved_is_counted_once_however_it_is_dropped() -> Tes
             confirm_standing(&account, first.by, &url, &send()).await;
         }
         assert_eq!(failures(&env)?, 1, "{dropped}");
+    }
+    Ok(())
+}
+
+/// Every request of a run takes one leave of its pacer, those of a sign-in too: none goes
+/// without, and none takes a second while it holds one.
+#[tokio::test]
+async fn every_request_of_an_account_tool_takes_the_pace_once() -> TestResult {
+    let calls = [
+        ("http_request", json!({ "role": "alice" })),
+        (
+            "diff_auth_roles",
+            json!({ "baseline_role": "alice", "test_role": "bob" }),
+        ),
+    ];
+    for (name, mut arguments) in calls {
+        let env = Env::new().await?;
+        arguments["url"] = json!(env.url("/data/1"));
+        let pacer = Arc::new(EgressPacer::from_profile(NoiseProfile::Balanced));
+        let options = AutonomousRunOptions::default().with_pacer(Arc::clone(&pacer));
+
+        env.run_as(vec![call(name, arguments)], None, &options)
+            .await?;
+
+        let leaves: u64 = pacer
+            .host_stats()
+            .iter()
+            .map(|host| host.requests_total)
+            .sum();
+        let sent = requests(&env.app, "").len();
+        assert!(logins_of(&env.app, "alice") > 0, "{name} signed in nobody");
+        assert_eq!(leaves, sent as u64, "{name}");
     }
     Ok(())
 }

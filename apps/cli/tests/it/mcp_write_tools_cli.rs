@@ -819,3 +819,250 @@ fn an_outside_agent_checks_idor_between_two_roles_by_name() -> Result<(), Box<dy
     }
     Ok(())
 }
+
+#[test]
+fn mcp_verify_poc_sends_what_it_is_given_whatever_hooks_are_on() -> Result<(), Box<dyn Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let log = std::sync::Arc::clone(&seen);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut sock) = stream else { break };
+            let mut buf = [0_u8; 8192];
+            let n = sock.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let status = match req
+                .to_ascii_lowercase()
+                .contains("authorization: bearer in")
+            {
+                true => "200 OK",
+                false => "401 Unauthorized",
+            };
+            let body = if status == "200 OK" { "SECRET" } else { "no" };
+            if let Ok(mut log) = log.lock() {
+                log.push(req);
+            }
+            let _ = write!(
+                sock,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    let ws = temp_dir("hooked-proof")?;
+    let ws_arg = ws.display().to_string();
+    let succeeds = |args: &[&str]| -> Result<(), Box<dyn Error>> {
+        let out = crate::cli().args(args).output()?;
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(())
+    };
+    succeeds(&["init", &ws_arg, "--scope", "127.0.0.1"])?;
+    let hook = |name: &str, script: &str| -> Result<(), Box<dyn Error>> {
+        let file = ws.join(format!("{name}.luau"));
+        fs::write(&file, script)?;
+        let file = file.display().to_string();
+        succeeds(&[
+            "hook",
+            "save",
+            "--workspace",
+            &ws_arg,
+            "--name",
+            name,
+            "--phase",
+            "request",
+            "--file",
+            &file,
+        ])?;
+        succeeds(&["hook", "on", "--workspace", &ws_arg, name])
+    };
+    hook(
+        "signin",
+        "function on_request(req) if req.path == \"/admin\" then \
+         req.headers[\"Authorization\"] = \"Bearer in\" end return req end",
+    )?;
+
+    let mut child = crate::cli()
+        .args(["mcp", "serve", "--workspace", &ws_arg])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().ok_or("stdin")?;
+    let mut stdout = BufReader::new(child.stdout.take().ok_or("stdout")?);
+    let mut id = 0_u64;
+    let mut tool = |name: &str, arguments: Value| -> Result<String, Box<dyn Error>> {
+        id += 1;
+        writeln!(stdin, "{}", call(id, name, arguments))?;
+        let mut line = String::new();
+        stdout.read_line(&mut line)?;
+        let reply: Value = serde_json::from_str(&line)?;
+        let text = reply["result"]["content"][0]["text"]
+            .as_str()
+            .ok_or("text")?;
+        Ok(text.to_string())
+    };
+    let signed_in = || {
+        seen.lock().map_or(0, |seen| {
+            seen.iter()
+                .filter(|req| req.to_ascii_lowercase().contains("authorization:"))
+                .count()
+        })
+    };
+    let url = format!("http://{addr}/admin");
+    let control = format!("http://{addr}/admin-gone");
+    let proof = |finding: &str, traffic: &Value, control_traffic: &Value| {
+        json!({
+            "finding_id": finding,
+            "title": "Admin page without a login",
+            "cwe": "CWE-306",
+            "summary": "s",
+            "cvss_metrics": {
+                "AV": "N", "AC": "L", "AT": "N", "PR": "N", "UI": "N",
+                "VC": "H", "VI": "N", "VA": "N", "SC": "N", "SI": "N", "SA": "N"
+            },
+            "attack": { "method": "GET", "url": url },
+            "control": { "method": "GET", "url": control },
+            "oracle": { "type": "body_regex", "pattern": "SECRET" },
+            "evidence": { "traffic_ids": [traffic] },
+            "counterevidence": { "control_traffic_id": control_traffic, "note": "n" }
+        })
+    };
+
+    // `send_http` keeps the hook.
+    let sent: Value = serde_json::from_str(&tool("send_http", json!({ "url": url }))?)?;
+    assert_eq!(signed_in(), 1);
+    let gone: Value = serde_json::from_str(&tool("send_http", json!({ "url": control }))?)?;
+    // The proof does not: nobody signs the attack in, so it shows no missing login.
+    let verdict = tool(
+        "verify_poc",
+        proof("F-1", &sent["traffic_id"], &gone["traffic_id"]),
+    )?;
+    assert_eq!(signed_in(), 1, "{verdict}");
+    assert!(!verdict.contains("anyone gets this"), "{verdict}");
+
+    // A hook that changed the recorded control is named, and the finding is not dismissed.
+    hook(
+        "everywhere",
+        "function on_request(req) req.headers[\"Authorization\"] = \"Bearer in\" return req end",
+    )?;
+    let hooked: Value = serde_json::from_str(&tool("send_http", json!({ "url": control }))?)?;
+    let verdict = tool(
+        "verify_poc",
+        proof("F-2", &sent["traffic_id"], &hooked["traffic_id"]),
+    )?;
+    assert!(
+        verdict.contains("everywhere") && verdict.contains("switch them off"),
+        "{verdict}"
+    );
+    assert!(!verdict.contains("dismissed"), "{verdict}");
+
+    // So is one that changed the URL or the method and no header.
+    succeeds(&["hook", "off", "--workspace", &ws_arg, "everywhere"])?;
+    hook(
+        "query",
+        "function on_request(req) if req.path == \"/admin-gone\" then \
+         req.path = \"/admin-gone?t=1\" end return req end",
+    )?;
+    let hooked: Value = serde_json::from_str(&tool("send_http", json!({ "url": control }))?)?;
+    let verdict = tool(
+        "verify_poc",
+        proof("F-3", &sent["traffic_id"], &hooked["traffic_id"]),
+    )?;
+    assert!(
+        verdict.contains("its URL") && verdict.contains("query"),
+        "{verdict}"
+    );
+    assert!(!verdict.contains("dismissed"), "{verdict}");
+    drop(stdin);
+    child.wait()?;
+    Ok(())
+}
+
+/// An OAuth code in a redirect and a one-time code in JSON reach no outside agent, by any of
+/// the tools that answer with traffic; a `code` that is an ordinary value stays.
+#[test]
+fn oauth_and_one_time_codes_are_masked_in_every_traffic_answer() -> Result<(), Box<dyn Error>> {
+    // Too short to be taken for a code anywhere but in an OAuth exchange.
+    const OAUTH: &str = "AuthCode9x";
+    const OTP: &str = "481516";
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    std::thread::spawn(move || {
+        for mut socket in listener.incoming().flatten() {
+            let _ = socket.read(&mut [0_u8; 8192]);
+            let body =
+                format!(r#"{{"otp":"{OTP}","mfa_code":{OTP},"code":"US","error":{{"code":404}}}}"#);
+            let _ = write!(
+                socket,
+                "HTTP/1.1 302 Found\r\nLocation: https://client.example/done?code={OAUTH}\r\n\
+                 Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    let ws = temp_dir("codes")?;
+    let ws_arg = ws.display().to_string();
+    let init = crate::cli()
+        .args(["init", &ws_arg, "--scope", "127.0.0.1"])
+        .output()?;
+    assert!(init.status.success(), "{init:?}");
+    let mut child = crate::cli()
+        .args(["mcp", "serve", "--workspace", &ws_arg])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().ok_or("stdin")?;
+    let requests = [
+        call(
+            1,
+            "send_http",
+            json!({ "url": format!("http://{addr}/authorize") }),
+        ),
+        call(2, "query_traffic", json!({})),
+        call(3, "search_traffic", json!({ "query": "authorize" })),
+        call(4, "search_traffic", json!({ "query": OAUTH })),
+        call(5, "search_traffic", json!({ "query": OTP })),
+    ];
+    for request in &requests {
+        writeln!(stdin, "{request}")?;
+    }
+    drop(stdin);
+    let out = child.wait_with_output()?;
+    let replies: Vec<Value> = String::from_utf8(out.stdout)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let text = |i: usize| {
+        replies[i]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+    };
+    for i in 0..3 {
+        let answer = text(i);
+        assert!(
+            answer.contains("client.example/done?code="),
+            "{i}: {answer}"
+        );
+        assert!(!answer.contains(OAUTH), "{i}: {answer}");
+        assert!(!answer.contains(OTP), "{i}: {answer}");
+    }
+    let sent = text(0);
+    assert!(sent.contains("US") && sent.contains("404"), "{sent}");
+    // A search does not tell whether a masked value is there.
+    assert_eq!(text(3), "[]");
+    assert_eq!(text(4), "[]");
+    let out = ws.join("traffic.har");
+    let export = crate::cli()
+        .args(["export", "--workspace", &ws_arg, "--format", "har", "--out"])
+        .arg(&out)
+        .output()?;
+    assert!(export.status.success(), "{export:?}");
+    let har = std::fs::read_to_string(&out)?;
+    assert!(har.contains("client.example/done?code="), "{har}");
+    assert!(!har.contains(OAUTH), "{har}");
+    Ok(())
+}

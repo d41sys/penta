@@ -119,7 +119,7 @@ async fn oast_catcher_caps_oversized_content_length_and_chunked_bodies_with_413(
     assert_eq!(recorded[0].token, "exact-ok");
     assert_eq!(catcher.hits_total.load(Ordering::Relaxed), 1);
 
-    catcher.shutdown();
+    catcher.shutdown().await;
     Ok(())
 }
 

@@ -270,6 +270,7 @@ fn read_result(
         tool: tool_name,
         in_diff: false,
         partial_fingerprints: partial,
+        group: None,
         suppression,
     }))
 }

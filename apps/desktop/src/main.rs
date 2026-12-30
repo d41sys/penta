@@ -818,10 +818,10 @@ fn shutdown_host_services(old_host: Arc<Host>) {
             socks5.shutdown();
         }
         if let Some(mut oast) = old_host.active_oast.lock().await.take() {
-            oast.shutdown();
+            oast.shutdown().await;
         }
         if let Some(mut oast_dns) = old_host.active_oast_dns.lock().await.take() {
-            oast_dns.shutdown();
+            oast_dns.shutdown().await;
         }
         if let Some(mut oast_smtp) = old_host.active_oast_smtp.lock().await.take() {
             oast_smtp.shutdown().await;

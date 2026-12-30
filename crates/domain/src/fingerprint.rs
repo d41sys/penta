@@ -98,20 +98,86 @@ pub fn normalize_vuln_class(raw: &str) -> String {
     }
 }
 
-/// Compute a stable 64-character hex deduplication fingerprint over
-/// `(normalized_vuln_class, canonical_asset, canonical_path, sorted_query_param_names)`.
+/// Compute the deduplication key of a finding from
+/// `(normalized_vuln_class, canonical_asset, canonical_path, sorted_query_param_names)` and the
+/// HTTP method, when `path_or_url` starts with one (`DELETE /items/7`).
 ///
 /// Canonicalization strips URL schemes, default ports (`:80`, `:443`), and fragments (`#...`),
 /// percent-decodes safe path characters, collapses duplicate slashes, trims non-root trailing
 /// slashes, normalizes numeric IDs and UUIDs to `{id}`, sorts query parameter names while
 /// dropping values, and normalizes `vuln_class` aliases so Nuclei, passive alerts, and Penta
-/// autonomous findings collapse cleanly under a single root issue.
+/// autonomous findings collapse cleanly under a single root issue. The path keeps its case.
+///
+/// The key reads `<place>:<METHOD>`, the method empty when unknown; the store lets an unknown
+/// method meet a known one. A path with capitals adds `:<hash of the lowercased path>`, under
+/// which older workspaces hold the same finding.
 #[must_use]
 pub fn compute_finding_fingerprint(vuln_class: &str, asset: &str, path_or_url: &str) -> String {
     let class_norm = normalize_vuln_class(vuln_class);
-    let (asset_norm, norm_path, sorted_params) = canonicalize_target(asset, path_or_url);
-    let canonical = format!("{class_norm}|{asset_norm}|{norm_path}|{sorted_params}");
-    blake3::hash(canonical.as_bytes()).to_hex().to_string()
+    let (method, endpoint) = split_method(path_or_url.trim());
+    let (asset_norm, norm_path, sorted_params) = canonicalize_target(asset, endpoint);
+    let hash = |path: &str| {
+        let canonical = format!("{class_norm}|{asset_norm}|{path}|{sorted_params}");
+        blake3::hash(canonical.as_bytes()).to_hex()
+    };
+    let place = hash(&norm_path);
+    let folded = norm_path.to_ascii_lowercase();
+    if folded == norm_path {
+        format!("{place}:{method}")
+    } else {
+        format!("{place}:{method}:{}", hash(&folded))
+    }
+}
+
+/// The parts of a key made by [`compute_finding_fingerprint`].
+pub(crate) struct FingerprintParts<'a> {
+    pub(crate) place: &'a str,
+    /// Empty when unknown.
+    pub(crate) method: &'a str,
+    /// What older workspaces stored for this place: the lowercased path, and no method.
+    pub(crate) legacy: &'a str,
+}
+
+/// `None` for every other fingerprint: a source line's, a crash's, or an older workspace's.
+pub(crate) fn fingerprint_parts(fingerprint: &str) -> Option<FingerprintParts<'_>> {
+    let (place, rest) = fingerprint.split_once(':')?;
+    if place.len() != 64 {
+        return None;
+    }
+    let (method, legacy) = rest.split_once(':').unwrap_or((rest, place));
+    Some(FingerprintParts {
+        place,
+        method,
+        legacy,
+    })
+}
+
+/// The 16 characters that name a new finding after its fingerprint. Two methods on one path get
+/// two ids.
+#[must_use]
+pub fn fingerprint_id(fingerprint: &str) -> String {
+    match fingerprint_parts(fingerprint) {
+        Some(parts) => {
+            let identity = format!("{}:{}", parts.place, parts.method);
+            blake3::hash(identity.as_bytes()).to_hex()[..16].to_string()
+        }
+        None => fingerprint.chars().take(16).collect(),
+    }
+}
+
+fn split_method(raw: &str) -> (&'static str, &str) {
+    const METHODS: [&str; 9] = [
+        "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE", "CONNECT",
+    ];
+    if let Some((first, rest)) = raw.split_once(' ')
+        && let Some(method) = METHODS.iter().find(|m| m.eq_ignore_ascii_case(first))
+    {
+        let rest = rest.trim_start();
+        if rest.starts_with('/') || strip_known_scheme(rest).is_some() {
+            return (method, rest);
+        }
+    }
+    ("", raw)
 }
 
 /// Fingerprint of a finding in a source file. The place is the file and the line exactly as
@@ -291,7 +357,7 @@ fn normalize_path_and_query(raw: &str) -> (String, String) {
             if low == "{id}" || low == "{uuid}" || is_numeric_or_uuid(&low) {
                 "{id}".to_string()
             } else {
-                low
+                seg.to_string()
             }
         })
         .collect();
@@ -439,7 +505,6 @@ mod tests {
             "api.lab.local",
             "/api/invoices/550e8400-e29b-41d4-a716-446655440000?a=0&b=99#top",
         );
-        assert_eq!(fp1.len(), 64);
         assert_eq!(fp1, fp2);
         assert_eq!(fp1, fp3);
 
@@ -490,15 +555,26 @@ mod tests {
     fn handles_multibyte_utf8_titles_assets_and_paths_without_panicking() {
         // Em-dash (`—`) spans bytes 5..8, straddling `origin:` (7 bytes) and `http://` (7 bytes)
         let fp_emdash = compute_finding_fingerprint("CWE-639", "", "IDOR — Invoice API");
-        assert_eq!(fp_emdash.len(), 64);
 
         let fp_emoji = compute_finding_fingerprint("xss", "🔥🔥🔥", "🔥🔥🔥/路径/123?键=值#锚");
-        assert_eq!(fp_emoji.len(), 64);
+        assert!(fingerprint_parts(&fp_emoji).is_some());
 
         // Same title with em-dash deduplicates deterministically
         assert_eq!(
             fp_emdash,
             compute_finding_fingerprint("idor", "", "IDOR — Invoice API")
         );
+    }
+
+    #[test]
+    fn path_case_and_method_are_part_of_the_identity() {
+        let fp = |path: &str| compute_finding_fingerprint("cwe-639", "h.local", path);
+        assert_ne!(fp("/A"), fp("/a"));
+        assert_ne!(fp("GET /a"), fp("DELETE /a"));
+        assert_ne!(
+            fingerprint_id(&fp("GET /a")),
+            fingerprint_id(&fp("DELETE /a"))
+        );
+        assert_eq!(fp("get http://h.local/a/1"), fp("GET /a/2"));
     }
 }

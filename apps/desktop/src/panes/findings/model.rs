@@ -586,7 +586,7 @@ pub fn load_issue_rows(store: &WorkspaceStore) -> Result<Vec<IssueRow>, String> 
         })
         .collect();
     let mut standings = store.verdict_standings().map_err(|e| e.to_string())?;
-    let mut locations: BTreeMap<i64, Option<(String, String)>> = BTreeMap::new();
+    let mut locations: BTreeMap<i64, Option<(String, String, String)>> = BTreeMap::new();
 
     let mut rows = findings
         .into_iter()
@@ -598,28 +598,32 @@ pub fn load_issue_rows(store: &WorkspaceStore) -> Result<Vec<IssueRow>, String> 
                         let hit = store
                             .get_traffic_by_id(id)
                             .map_err(|e| e.to_string())?
-                            .map(|r| (r.host, r.path));
+                            .map(|r| (r.method, r.host, r.path));
                         locations.insert(id, hit.clone());
                         hit
                     }
                 },
                 None => None,
             };
-            let (host, path) = location.unzip();
+            let (method, host, path) = match location {
+                Some((method, host, path)) => (Some(method), Some(host), Some(path)),
+                None => (None, None, None),
+            };
             let triage = triages.remove(&finding.id);
             let triage_updated = triage.as_ref().map(|t| t.updated_at_ms);
             let poc_req = finding
                 .poc_script
                 .as_deref()
                 .and_then(extract_request_from_poc);
+            let target = match (&poc_req, &method, &path) {
+                (Some((method, url)), ..) => format!("{method} {url}"),
+                (None, Some(method), Some(path)) => format!("{method} {path}"),
+                _ => path.clone().unwrap_or_else(|| finding.title.clone()),
+            };
             let computed_fp = compute_finding_fingerprint(
                 &finding.vuln_class,
                 finding.asset_id.as_deref().unwrap_or(""),
-                poc_req
-                    .as_ref()
-                    .map(|(_, url)| url.as_str())
-                    .or(path.as_deref())
-                    .unwrap_or(&finding.title),
+                &target,
             );
             let (triage_state, poe_level, verification_note, fingerprint) = match triage {
                 Some(t) => (
@@ -1071,7 +1075,18 @@ pub fn promote_passive_alert_in_store(
         .into_iter()
         .find(|a| a.id == alert_id)
         .ok_or_else(|| format!("passive alert #{alert_id} not found"))?;
-    let fp = compute_finding_fingerprint(&alert.rule_id, &alert.host, &alert.path);
+    let method = match alert.traffic_id {
+        Some(id) => store
+            .get_traffic_by_id(id)
+            .map_err(|e| e.to_string())?
+            .map(|r| r.method),
+        None => None,
+    };
+    let target = method.map_or_else(
+        || alert.path.clone(),
+        |method| format!("{method} {}", alert.path),
+    );
+    let fp = compute_finding_fingerprint(&alert.rule_id, &alert.host, &target);
 
     if let Some(existing_fid) = store
         .find_finding_by_fingerprint(&fp)

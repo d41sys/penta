@@ -365,7 +365,7 @@ async fn out_of_band_ids(ws: &Workspace) -> Result<BTreeSet<String>, Box<dyn std
     let base = format!("http://{HOST_FROM_LAB}:{}/cb", catcher.listen_addr.port());
     let request = audit(ws, "GET", "/lab/fetch?url=http://shop.invalid/", &[], "");
     let report = run_checks(ws, &[request], vec![CheckId::OutOfBand], Some(base)).await;
-    catcher.shutdown();
+    catcher.shutdown().await;
     Ok(report
         .issues
         .iter()
@@ -487,7 +487,7 @@ async fn each_jwt_flaw_accepts_only_its_own_forgery() -> TestResult {
         .into_iter()
         .map(|c| c.token)
         .collect();
-    catcher.shutdown();
+    catcher.shutdown().await;
     assert_eq!(
         called,
         BTreeSet::from(["jku".to_string(), "x5u".to_string()])

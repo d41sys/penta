@@ -18,6 +18,8 @@ use protect::StoredHoneytokens;
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, oneshot};
 
+use crate::listener_task::ListenerTask;
+
 /// Maximum OAST callback request body size buffered in memory (64 KiB).
 pub const MAX_OAST_CALLBACK_BODY_BYTES: usize = 64 * 1024;
 /// Maximum number of concurrent accepted OAST callback connections.
@@ -34,14 +36,13 @@ pub struct RunningOastCatcher {
     /// interface address when bound to all interfaces.
     pub reachable_addr: SocketAddr,
     pub hits_total: Arc<AtomicU64>,
-    shutdown_tx: Option<oneshot::Sender<()>>,
+    listening: ListenerTask,
 }
 
 impl RunningOastCatcher {
-    pub fn shutdown(&mut self) {
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
-        }
+    /// Stop listening and wait until the socket is closed, so its port can be bound again.
+    pub async fn shutdown(&mut self) {
+        self.listening.stop().await;
     }
 
     /// `http://<reachable addr>/cb`; append `/<identifier>` to build a payload.
@@ -53,12 +54,6 @@ impl RunningOastCatcher {
     #[must_use]
     pub fn callback_url(&self, token: &str) -> String {
         format!("{}/{token}", self.callback_base())
-    }
-}
-
-impl Drop for RunningOastCatcher {
-    fn drop(&mut self) {
-        self.shutdown();
     }
 }
 
@@ -107,7 +102,7 @@ pub async fn start_oast_catcher(
     let (tx, mut rx) = oneshot::channel::<()>();
     let honeytokens = Arc::new(StoredHoneytokens::new(store.clone(), bus.clone()));
 
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         loop {
             tokio::select! {
                 _ = &mut rx => break,
@@ -255,7 +250,7 @@ pub async fn start_oast_catcher(
         listen_addr: actual_addr,
         reachable_addr,
         hits_total,
-        shutdown_tx: Some(tx),
+        listening: ListenerTask::new(tx, task),
     })
 }
 
@@ -362,7 +357,21 @@ mod tests {
         let hits = store.list_oast_callbacks(10)?;
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].token, "ssrf-check-7");
-        catcher.shutdown();
+        catcher.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_stopped_catchers_port_can_be_bound_at_once() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let store = WorkspaceStore::open_in_memory()?;
+        let bus = EventBus::new();
+        let mut catcher =
+            start_loopback_oast_catcher("127.0.0.1:0", store.clone(), bus.clone()).await?;
+        let addr = catcher.listen_addr;
+        catcher.shutdown().await;
+        let again = start_loopback_oast_catcher(&addr.to_string(), store, bus).await?;
+        assert_eq!(again.listen_addr, addr);
         Ok(())
     }
 
@@ -421,7 +430,7 @@ mod tests {
         assert_eq!(hits.len(), 2);
         assert!(hits.iter().any(|hit| hit.token == marker));
         assert!(!format!("{hits:?}").contains("canary-abc123"), "{hits:?}");
-        catcher.shutdown();
+        catcher.shutdown().await;
         Ok(())
     }
 
@@ -473,7 +482,7 @@ mod tests {
         store.delete_honeytoken_row(&later.id)?;
         client.get(&later.decoy_value).send().await?;
         assert_eq!(alarms(&bus), 2);
-        catcher.shutdown();
+        catcher.shutdown().await;
 
         // Neither the token nor its URL is kept or published for a saved canary.
         let callbacks = store.list_oast_callbacks(10)?;
@@ -511,7 +520,7 @@ mod tests {
                 .callback_base()
                 .starts_with(&format!("http://{}", catcher.reachable_addr))
         );
-        catcher.shutdown();
+        catcher.shutdown().await;
         Ok(())
     }
 
@@ -561,7 +570,7 @@ mod tests {
         assert_eq!(hits[2].token, ids[1]);
         assert_eq!(hits[2].method, "GET");
         assert_eq!(catcher.hits_total.load(Ordering::Relaxed), 3);
-        catcher.shutdown();
+        catcher.shutdown().await;
         Ok(())
     }
 }

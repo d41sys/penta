@@ -6,7 +6,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::AtomicBool;
 
-use domain::{FindingRecord, HeaderList, VerdictSource, compute_finding_fingerprint};
+use domain::{
+    FindingRecord, HeaderList, VerdictSource, compute_finding_fingerprint, fingerprint_id,
+};
 use policy::PolicyDecision;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -158,10 +160,7 @@ pub(crate) fn persist_endpoint_finding(
     let endpoint = format!("{} {}", finding.method, parsed.path());
     let fingerprint = compute_finding_fingerprint(&finding.rule_id, &asset, &endpoint);
     let record = FindingRecord {
-        id: format!(
-            "{id_prefix}-{}",
-            fingerprint.chars().take(16).collect::<String>()
-        ),
+        id: format!("{id_prefix}-{}", fingerprint_id(&fingerprint)),
         title: finding.title.clone(),
         severity: serde_json::to_value(finding.severity)
             .ok()

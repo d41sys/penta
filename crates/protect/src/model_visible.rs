@@ -199,6 +199,14 @@ impl<'a> ModelVisibleScrubber<'a> {
                 let lower = name.to_ascii_lowercase();
                 let clean = if is_credential_header(&lower) {
                     mask_header_value(&lower, value)
+                } else if matches!(
+                    lower.as_str(),
+                    "location" | "content-location" | "refresh" | "referer"
+                ) {
+                    // Only its name says that a `code` in this URL may be an OAuth code.
+                    let line = self.scrub(&format!("{name}: {value}"));
+                    line.strip_prefix(&format!("{name}: "))
+                        .map_or_else(|| REDACTED_MARKER.to_string(), str::to_string)
                 } else {
                     self.scrub(value)
                 };

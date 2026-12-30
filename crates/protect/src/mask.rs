@@ -968,6 +968,161 @@ fn database_uris(doc: &mut Doc<'_>, scheme: &Regex) {
     }
 }
 
+/// The patterns [`oauth_codes`] reads codes with.
+struct CodeShapes {
+    /// A run of text that can be one URL or form body.
+    word: Regex,
+    /// What parts its pairs, also as HTML, JSON and a URL inside a URL write it.
+    pairs: Regex,
+    assign: Regex,
+    /// A URL under a header or member name that says it is where a browser was or goes.
+    address: Regex,
+    grant: Regex,
+    json_code: Regex,
+}
+
+impl CodeShapes {
+    fn new() -> Option<Self> {
+        Some(Self {
+            word: Regex::new(r#"(?:\\+u0026|\\+/|[^\s"'<>\\`])+"#).ok()?,
+            pairs: Regex::new(r"(?i)&amp;|\\+u0026|%3F|%26|%23|[?&#]").ok()?,
+            assign: Regex::new(r"(?i)=|%3D").ok()?,
+            address: Regex::new(
+                r#"(?i)\b(?:location|refresh|referr?er)(?:\\*["'])?\s*[:,]\s*(?:\\*["']value\\*["']\s*:\s*)?(?:\\*["'])?(?:\d+\s*;\s*)?(?:url\s*=\s*)?(?P<url>[^\s"'<>\\`]+)"#,
+            )
+            .ok()?,
+            grant: Regex::new(r#"\\*["']grant_type\\*["']\s*:"#).ok()?,
+            json_code: Regex::new(r#"\\*["']code\\*["']\s*:\s*\\*["'](?P<value>(?:\\+/|[^\s"'\\])+)"#)
+                .ok()?,
+        })
+    }
+
+    fn pair<'t>(&self, pair: &'t str) -> Option<(&'t str, &'t str)> {
+        let at = self.assign.find(pair)?;
+        Some((&pair[..at.start()], &pair[at.end()..]))
+    }
+}
+
+/// Whether `value` looks like a code and not like a word, a number or a piece of program sent
+/// in a parameter of that name. In an OAuth exchange a shorter one does.
+fn is_code(value: &str, oauth: bool) -> bool {
+    let has = |wanted: fn(&u8) -> bool| value.bytes().any(|b| wanted(&b));
+    let long = value.len() >= 16;
+    // The characters of a token, some also percent-encoded; `\\` is how JSON may write a `/`.
+    // Those only some servers put in codes need the context: elsewhere `+` is a space.
+    let (more, encoded): (&[u8], &[&str]) = if oauth {
+        (b"+!*$", &["2F", "2B", "3D", "21", "2A", "24"])
+    } else {
+        (b"", &["2F", "2B", "3D"])
+    };
+    let token = |part: &str| {
+        part.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~/=\\".contains(&b) || more.contains(&b))
+    };
+    let mut parts = value.split('%');
+    parts.next().is_some_and(token)
+        && parts.all(|part| {
+            token(part)
+                && part
+                    .get(..2)
+                    .is_some_and(|hex| encoded.iter().any(|known| hex.eq_ignore_ascii_case(known)))
+        })
+        // A path; in an OAuth exchange an encrypted token with an empty part.
+        && (oauth || !value.contains(".."))
+        && ((has(u8::is_ascii_alphabetic)
+            && has(u8::is_ascii_digit)
+            && (long || (oauth && value.len() >= 8)))
+            || (long
+                && has(u8::is_ascii_lowercase)
+                && has(u8::is_ascii_uppercase)
+                && value.contains(['-', '_', '.', '/'])))
+}
+
+/// The OAuth codes: a `code` in a query, a fragment or a form body whose value looks like one
+/// (see [`is_code`]), and a JSON `code` beside a `grant_type`.
+fn oauth_codes(doc: &mut Doc<'_>, shapes: &CodeShapes) {
+    let text = doc.text;
+    let offset = |part: &str| part.as_ptr() as usize - text.as_ptr() as usize;
+    let span = |part: &str| Span::new(offset(part)..offset(part) + part.len());
+    let addresses: Vec<usize> = shapes
+        .address
+        .captures_iter(text)
+        .filter_map(|found| Some(found.name("url")?.start()))
+        .collect();
+    for word in shapes.word.find_iter(text) {
+        let pairs = || shapes.pairs.split(word.as_str());
+        // What a JSON text or a header line writes after the URL is no part of the code.
+        let codes = || {
+            pairs().filter_map(|pair| {
+                let (name, value) = shapes.pair(pair)?;
+                let value = value.split([',', ';', ']', '}']).next()?;
+                name.eq_ignore_ascii_case("code").then_some(value)
+            })
+        };
+        if codes().next().is_none() {
+            continue;
+        }
+        let oauth = addresses
+            .get(addresses.partition_point(|&at| at < word.start()))
+            .is_some_and(|&at| at < word.end())
+            || pairs().any(|pair| {
+                shapes.pair(pair).is_some_and(|(name, _)| {
+                    matches!(
+                        name,
+                        "state" | "session_state" | "redirect_uri" | "grant_type"
+                    )
+                })
+            })
+            || word.as_str().split_once('?').is_some_and(|(path, _)| {
+                let path = path.to_ascii_lowercase();
+                ["callback", "oauth", "oidc", "/cb"]
+                    .iter()
+                    .any(|shape| path.contains(shape))
+            });
+        doc.spans
+            .extend(codes().filter(|code| is_code(code, oauth)).map(span));
+    }
+    if shapes.grant.is_match(text) {
+        doc.spans.extend(
+            shapes
+                .json_code
+                .captures_iter(text)
+                .filter_map(|found| Some(found.name("value")?.as_str()))
+                .filter(|code| is_code(code, true))
+                .map(span),
+        );
+    }
+}
+
+/// The names a one-time code is sent under.
+const ONE_TIME_NAMES: &str = "[th]?otp(?:[_-]?code)?|one[_-]?time[_-]?(?:code|password|passcode|pin)|\
+    (?:mfa|2fa|two[_-]?factor|verification|sms|email|security|auth(?:orization)?)[_-]?(?:code|otp)|\
+    passcode";
+
+/// One-time codes, as a JSON member (also in a list) or a query or form field of one of
+/// [`ONE_TIME_NAMES`]. A value without a digit says something about codes and is none, and a
+/// JSON number under six digits is taken for an error number.
+fn one_time_codes(doc: &mut Doc<'_>, codes: &Regex, item: &Regex) {
+    let text = doc.text;
+    let mut check = |at: std::ops::Range<usize>| {
+        let value = &text[at.clone()];
+        let digits = value.bytes().filter(u8::is_ascii_digit).count();
+        let bare_number = digits == value.len() && !text[..at.start].ends_with(['"', '\'', '=']);
+        if digits > 0 && (!bare_number || digits >= 6) {
+            doc.spans.push(Span::new(at));
+        }
+    };
+    for found in codes.captures_iter(text) {
+        if let Some(value) = found.name("value").or_else(|| found.name("field")) {
+            check(value.range());
+        } else if let Some(list) = found.name("list") {
+            for value in item.find_iter(list.as_str()) {
+                check(list.start() + value.start()..list.start() + value.end());
+            }
+        }
+    }
+}
+
 /// Where safe mode finds credentials in `text` by how it is written, added to `spans`. `false`
 /// when a pattern did not compile, and nothing may be shown.
 #[must_use]
@@ -984,6 +1139,19 @@ pub(crate) fn written_secrets(text: &str, spans: &mut Vec<Span>) -> bool {
         Regex::new(r"(?i)\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?|amqps?)://")
             .ok()
     });
+    static CODES: LazyLock<Option<CodeShapes>> = LazyLock::new(CodeShapes::new);
+    static ONE_TIME: LazyLock<Option<Regex>> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r#"(?i)(?:\\*["'](?:{ONE_TIME_NAMES})\\*["']\s*:\s*(?:\[(?P<list>[^\[\]{{}}]{{0,2000}})|(?:\\*["'])?(?P<value>[A-Za-z0-9-]{{4,64}}))|(?:^|[?&\s"'])(?:{ONE_TIME_NAMES})=(?P<field>[A-Za-z0-9-]{{4,64}}))"#
+        ))
+        .ok()
+    });
+    static ITEM: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"[A-Za-z0-9-]{4,64}").ok());
+    let (Some(codes), Some(one_time), Some(item)) =
+        (CODES.as_ref(), ONE_TIME.as_ref(), ITEM.as_ref())
+    else {
+        return false;
+    };
     let (Some(names), Some(bearer), Some(token), Some(database), Some(key_data)) = (
         NAME.as_ref(),
         BEARER.as_ref(),
@@ -996,6 +1164,8 @@ pub(crate) fn written_secrets(text: &str, spans: &mut Vec<Span>) -> bool {
     let mut doc = Doc::new(text);
     named(&mut doc, names);
     database_uris(&mut doc, database);
+    oauth_codes(&mut doc, codes);
+    one_time_codes(&mut doc, one_time, item);
     for found in bearer.find_iter(text) {
         if let Some(value) = token.find(&text[found.end()..])
             // "Bearer authentication" is prose.
@@ -1017,4 +1187,98 @@ pub(crate) fn written_secrets(text: &str, spans: &mut Vec<Span>) -> bool {
     }
     spans.append(&mut doc.spans);
     true
+}
+
+#[cfg(test)]
+mod code_tests {
+    use crate::SecretScanner;
+
+    #[test]
+    fn oauth_and_one_time_codes_go_and_ordinary_codes_stay() {
+        let scanner = SecretScanner::new();
+        for text in [
+            "GET /callback?code=Xy7Qm2Lx9aa",
+            "/cb2?code=Xy7Qm2Lx9aa&state=s1",
+            r#"{"path":"/app?state=s1&code=Xy7Qm2Lx9aa"}"#,
+            "Location: https://a.example/done?code=Xy7Qm2Lx9aa",
+            r#"[["location","https://a.example/done?code=Xy7Qm2Lx9aa"]]"#,
+            r#""response_headers_json":"{\"Location\":\"/done#code=Xy7Qm2Lx9aa\"}""#,
+            "code=Xy7Qm2Lx9aa&grant_type=authorization_code",
+            r#"{"otp":"Xy7Qm2Lx9aa"}"#,
+            r#"{"totp": "Xy7Qm2Lx9aa"}"#,
+            r#"{"oneTimeCode":"Xy7Qm2Lx9aa"}"#,
+            r#"{"one_time_code":"Xy7Qm2Lx9aa"}"#,
+            r#"{\"verification_code\":\"Xy7Qm2Lx9aa\"}"#,
+            "user=a&mfa_code=Xy7Qm2Lx9aa",
+            "Refresh: 0;url=/done?code=Xy7Qm2Lx9aa",
+            "Refresh: 0; url=/done?code=Xy7Qm2Lx9aa",
+            "Referer: https://a.example/done?code=Xy7Qm2Lx9aa",
+            r#"{"name":"Location","value":"https://a.example/done?code=Xy7Qm2Lx9aa"}"#,
+            r#"<a href="/done?x=1&amp;code=Xy7Qm2Lx9aa&amp;state=abc">"#,
+            r#"{"url":"/done?code=Xy7Qm2Lx9aa\u0026state=abc"}"#,
+            "/go?to=%2Fdone%3Fcode%3DXy7Qm2Lx9aa%26state%3Dz",
+            r#"{"grant_type":"authorization_code","code":"Xy7Qm2Lx9aa"}"#,
+            r#"{"data":{"otp":["Xy7Qm2Lx9aa"]}}"#,
+            r#"{"email_code":"Xy7Qm2Lx9aa"}"#,
+            r#"{"security_code":"Xy7Qm2Lx9aa"}"#,
+            "/callback?code=M.C5_BAY.2.U.!Xy7Qm2Lx9aa*Ab$$&state=s1",
+            "/callback?code=M.C5%21Xy7Qm2Lx9aa%2aAb%24&state=s1",
+            r#"{"url":"https:\/\/a.example\/callback?code=4\/0Xy7Qm2Lx9aa&state=s1"}"#,
+            r#"{"grant_type":"authorization_code","code":"4\/0Xy7Qm2Lx9aa"}"#,
+            "/callback?code=eyJhbGciOiJkaXIifQ..Xy7Qm2Lx9aa.c2VjcmV0.dGFn&state=s1",
+        ] {
+            let out = scanner.redact_safe(text).0;
+            assert!(!out.contains("Xy7Qm2Lx9aa"), "{text} -> {out}");
+            assert_eq!(scanner.redact_safe(&out).0, out, "{text}");
+        }
+        for text in [
+            r#"{"code":"US"}"#,
+            r#"{"code":404,"error_code":"E_NOT_FOUND"}"#,
+            r#"{"code":"invalid_grant"}"#,
+            "GET /products?code=SKU123456",
+            "Location: /list?code=US",
+            "if code=timeout then retry",
+            r#"{"otp":"required","verification_code":"sent"}"#,
+            "response_type=code&state=abcdef123",
+            "/shop/apply?code=SUMMER",
+            "/eval?code=__import__%28%27os%27%29.popen%28%27id%27%29.read%28%29",
+            "/run?code=console.log%281%29%3Balert%282%29",
+            "code=print%28sum%28range%2810%29%29%29&lang=py",
+            "/render?code=%7B%7B7*7%7D%7Dabcdefgh",
+            "/items?code=1+UNION+SELECT+null,null",
+            "/file?code=../../../proc/1/environ",
+            "/callback?code=1%27%20OR%201=1--abc&state=s1",
+            "/api/geo?state=NY&code=100234",
+            "/oauth/error?code=invalid_request",
+            "Location: /error?code=ACCOUNT_LOCKED",
+            "/callback/payment?code=DECLINED",
+            r#"{"sms_code":10001}"#,
+            r#"{"grant_type":"authorization_code","code":"invalid_request"}"#,
+            r#"{"code":"E1234567890"}"#,
+            "Your verification code is 481516",
+            r#"{"pin":"481516"}"#,
+        ] {
+            assert_eq!(scanner.redact_safe(text).0, text);
+        }
+        // Without a context a code has to be long; a number masked in a list leaves JSON.
+        for (text, secret) in [
+            (
+                "https://a.example/done?code=4f9Qm2Lx9aaTz7Kp",
+                "4f9Qm2Lx9aaTz7Kp",
+            ),
+            ("/x?code=ab-CdEfGh.IjKlMnOp", "ab-CdEfGh.IjKlMnOp"),
+            ("/x?code=4%2F0AdQt8qhXy7Qm2Lx9", "4%2F0AdQt8qhXy7Qm2Lx9"),
+            (r#"{"otp":[481516,"135790"],"mfa_code":246802}"#, "481516"),
+        ] {
+            let out = scanner.redact_safe(text).0;
+            assert!(!out.contains(secret), "{text} -> {out}");
+            if text.starts_with('{') {
+                assert!(!out.contains("135790") && !out.contains("246802"), "{out}");
+                assert!(
+                    serde_json::from_str::<serde_json::Value>(&out).is_ok(),
+                    "{out}"
+                );
+            }
+        }
+    }
 }

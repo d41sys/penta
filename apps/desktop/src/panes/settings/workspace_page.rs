@@ -5,7 +5,7 @@
 use std::sync::atomic::Ordering;
 
 use domain::{ApprovalRuleRecord, export_workspace_archive};
-use policy::{AssessmentIdentity, EgressPacer, NoiseProfile};
+use policy::{AssessmentIdentity, NoiseProfile};
 use protect::AuthRole;
 use weft::kit::Tone;
 use weft::{Align, Builtin, Cx, col, row};
@@ -645,7 +645,6 @@ fn set_noise_profile(app: &mut App, profile: NoiseProfile) {
             tokio::task::spawn_blocking(move || save_noise_profile(&store, profile))
                 .await
                 .map_err(|e| e.to_string())??;
-            *host.pacer.lock().await = EgressPacer::from_profile(profile);
             host.traffic().reapply().await?;
             Ok::<_, String>(profile)
         },

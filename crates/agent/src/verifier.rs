@@ -9,7 +9,7 @@
 
 use self::acting::Acting;
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -25,8 +25,8 @@ use proxy::Upstream;
 use proxy::authz::roles::refused_range;
 use proxy::browser::{OfflineRenderer, RecordedPage, ScriptSource, find_chromium};
 use proxy::{
-    ReplayOptions, ReplayRequest, ReplayResponse, ToolSource, redact_response_with_vault,
-    replay_with_options,
+    HookHttpRequest, ProxyPipelineControls, ReplayOptions, ReplayRequest, ReplayResponse,
+    ToolSource, redact_response_with_vault, replay_with_options,
 };
 use regex::{Regex, RegexBuilder};
 use reqwest::header::{HeaderName, HeaderValue};
@@ -763,17 +763,34 @@ async fn send_limited_now(
     let builder = builder.timeout(REQUEST_TIMEOUT);
 
     let client = builder.build()?;
-    let mut builder = client.request(method, &req.url);
+    let mut request = client.request(method, &req.url);
     for (name, value) in validated_headers {
-        builder = builder.header(name, value);
+        request = request.header(name, value);
     }
     if let Some(body) = &req.body {
-        builder = builder.body(body.clone());
+        request = request.body(body.clone());
     }
+    let mut request = request.build()?;
+    // The workspace's host rules, hooks and pace, where its settings are in force. Penta's own
+    // listener applies them to what it forwards.
+    let host_port = format!("{host}:{port}");
+    let controls = proxy::workspace_controls().filter(|_| !matches!(via, SendVia::Proxy(_, None)));
+    let _held = match &controls {
+        Some(controls) => Some(prepare_under(controls, &host_port, &mut request).await?),
+        None => None,
+    };
 
     let started = Instant::now();
-    let mut resp = builder.send().await?;
+    let mut resp = client.execute(request).await?;
     let status = resp.status().as_u16();
+    if let Some(controls) = &controls {
+        let retry_after = resp.headers().get("retry-after");
+        controls.record_egress_status(
+            &host_port,
+            status,
+            retry_after.and_then(|value| value.to_str().ok()),
+        );
+    }
     let headers = resp
         .headers()
         .iter()
@@ -809,6 +826,71 @@ async fn send_limited_now(
         scripts: PageScripts::default(),
         filled: Filled::default(),
     })
+}
+
+/// Apply the host rules and request hooks of `controls` to `request`, and wait for their leave
+/// to send it, to be held until the answer is in.
+async fn prepare_under(
+    controls: &ProxyPipelineControls,
+    host_port: &str,
+    request: &mut reqwest::Request,
+) -> Result<Option<proxy::Held>, VerifyError> {
+    let denied = VerifyError::PolicyDenied;
+    controls
+        .check_asset_intercept(host_port, None)
+        .map_err(denied)?;
+    let url = request.url().clone();
+    let path = match url.query() {
+        Some(query) => format!("{}?{query}", url.path()),
+        None => url.path().to_string(),
+    };
+    let mut headers = HeaderList::new();
+    for (name, value) in request.headers() {
+        headers.push(name.as_str(), String::from_utf8_lossy(value.as_bytes()));
+    }
+    let asked = controls
+        .prepare_request(
+            url.to_string(),
+            HookHttpRequest {
+                method: request.method().to_string(),
+                scheme: url.scheme().to_string(),
+                host: host_port.to_string(),
+                path,
+                headers,
+                body: request
+                    .body()
+                    .and_then(reqwest::Body::as_bytes)
+                    .unwrap_or_default()
+                    .to_vec(),
+            },
+        )
+        .await
+        .map_err(|e| denied(format!("request hook error: {e}")))?;
+    *request.method_mut() = reqwest::Method::from_bytes(asked.method.as_bytes())
+        .map_err(|e| denied(format!("request hook error: {e}")))?;
+    let target = url
+        .join(&asked.path)
+        .map_err(|e| denied(format!("request hook error: {e}")))?;
+    if target.origin() != url.origin() {
+        return Err(denied("a request hook moved the request".to_string()));
+    }
+    *request.url_mut() = target;
+    request.headers_mut().clear();
+    for (name, value) in &asked.headers {
+        if is_framing_header(name) {
+            continue;
+        }
+        let name = HeaderName::from_bytes(name.as_bytes())
+            .map_err(|e| denied(format!("request hook error: {e}")))?;
+        let value =
+            HeaderValue::from_str(value).map_err(|e| denied(format!("request hook error: {e}")))?;
+        request.headers_mut().append(name, value);
+    }
+    let held = proxy::hold(Some(controls), host_port, "verify_poc", &asked.method)
+        .await
+        .map_err(|e| denied(e.to_string()))?;
+    *request.body_mut() = (!asked.body.is_empty()).then(|| asked.body.into());
+    Ok(held)
 }
 
 fn check_proof(proof: &PocProof) -> Result<CompiledOracle, VerifyError> {
@@ -854,6 +936,81 @@ fn check_proof(proof: &PocProof) -> Result<CompiledOracle, VerifyError> {
         )));
     }
     Ok(oracle)
+}
+
+/// Whether the control of `proof` exercises the input its attack does: the same method and path
+/// with anything else changed, or a changed path or method where that is the input tried. `Ok`
+/// lists the parts in which the control differs, `Err` those that make it another request.
+pub(crate) fn control_fit(proof: &PocProof) -> Result<String, String> {
+    let (attack, control) = (&proof.attack, &proof.control);
+    let (Ok(x), Ok(y)) = (Url::parse(&attack.url), Url::parse(&control.url)) else {
+        return Err("URL".to_string());
+    };
+    let method = !attack.method.eq_ignore_ascii_case(&control.method);
+    let path = x.path() != y.path();
+    let query = x.query() != y.query();
+    // No body and an empty one send the same nothing.
+    let body =
+        attack.body.as_deref().unwrap_or_default() != control.body.as_deref().unwrap_or_default();
+    let named = |parts: &[(bool, &str)]| {
+        let differ: Vec<&str> = parts
+            .iter()
+            .filter_map(|&(differs, part)| differs.then_some(part))
+            .collect();
+        differ.join(", ")
+    };
+    // The names of the query and body fields.
+    let fields = |request: &PocRequest| -> BTreeSet<(String, String)> {
+        echo::fields(request)
+            .into_iter()
+            .filter(|(of, name)| {
+                !name.is_empty() && (of == "qn" || of == "bn" || of.starts_with("bn:"))
+            })
+            .collect()
+    };
+    let unfit = if method {
+        // The method is the input tried only when nothing else it carries changed.
+        (path || query || body).then(|| {
+            named(&[
+                (true, "method"),
+                (path, "path"),
+                (query, "query"),
+                (body, "body"),
+            ])
+        })
+    } else if path {
+        // The path is the input tried only when no field name changed and the paths have a
+        // segment in common, or are one segment each.
+        let names = fields(attack) != fields(control);
+        (names || !paths_related(x.path(), y.path()))
+            .then(|| named(&[(true, "path"), (names, "query or body field names")]))
+    } else {
+        None
+    };
+    match unfit {
+        Some(differ) => Err(differ),
+        None => Ok(named(&[
+            (x.scheme() != y.scheme(), "scheme"),
+            (
+                x.port_or_known_default() != y.port_or_known_default(),
+                "port",
+            ),
+            (method, "method"),
+            (path, "path"),
+            (query, "query"),
+            (body, "body"),
+            (attack.headers != control.headers, "headers"),
+            (attack.account != control.account, "account"),
+        ])),
+    }
+}
+
+fn paths_related(a: &str, b: &str) -> bool {
+    fn segments(path: &str) -> impl Iterator<Item = &str> {
+        path.split('/').filter(|segment| !segment.is_empty())
+    }
+    segments(a).any(|x| segments(b).any(|y| x == y))
+        || (segments(a).count() == 1 && segments(b).count() == 1)
 }
 
 /// The numbers of a `computed` or `timed` proof go into its attack, all of them, and never into
@@ -1062,16 +1219,18 @@ const TIMING_SAMPLES: usize = 3;
 /// The proxy a proof is configured to go through, and whose it is.
 #[derive(Debug, Clone, Copy)]
 pub enum ProxyRoute<'a> {
-    /// Penta's own listener, connecting straight to targets, and the History it records into. It
-    /// has no vault, so a proof with a `{{vault:...}}` handle is sent directly and recorded here
-    /// with the handle in place of the secret.
+    /// This workspace's own listener, and the History it records into. A proof is never sent
+    /// through it, which would pace and hook it a second time: it goes as Repeater sends and is
+    /// recorded here, with a `{{vault:...}}` handle in place of its secret.
     Listener {
         url: &'a str,
         store: &'a WorkspaceStore,
         blobs: Option<&'a BlobStore>,
+        /// The saved settings forward to an upstream proxy, which no secret is handed to.
+        chained: bool,
     },
-    /// Any other proxy, and Penta's listener while it forwards to an upstream proxy: never gone
-    /// around, and never given a secret. The hosts the workspace blocked are not asked of it.
+    /// Any other proxy: never gone around, and never given a secret. The hosts the workspace
+    /// blocked are not asked of it.
     External(&'a str, &'a Upstream),
     /// No proxy and no History: to the target as the workspace saved.
     Direct(&'a Upstream),
@@ -1117,7 +1276,7 @@ async fn send_vaulted(
     let via = match via {
         Via::Send(via) => via,
         Via::Recorded(store, blobs) => {
-            return send_recorded(policy, req, vault, store, blobs, None)
+            return send_recorded(policy, req, vault, store, blobs, None, REQUEST_TIMEOUT)
                 .await
                 .map(|(obs, _)| obs);
         }
@@ -1201,6 +1360,7 @@ async fn send_recorded(
     store: &WorkspaceStore,
     blobs: Option<&BlobStore>,
     upstream: Option<&Upstream>,
+    limit: Duration,
 ) -> Result<(Observation, i64), VerifyError> {
     let request = wire_request(req);
     let options = ReplayOptions {
@@ -1211,13 +1371,10 @@ async fn send_recorded(
         upstream,
         ..ReplayOptions::default()
     };
-    let resp = tokio::time::timeout(
-        REQUEST_TIMEOUT,
-        replay_with_options(&request, policy, store, options),
-    )
-    .await
-    .map_err(|_| VerifyError::Replay("the request timed out".to_string()))?
-    .map_err(|e| VerifyError::Replay(e.to_string()))?;
+    let resp = proxy::timeout_paced(limit, replay_with_options(&request, policy, store, options))
+        .await
+        .map_err(|_| VerifyError::Replay("the request timed out".to_string()))?
+        .map_err(|e| VerifyError::Replay(e.to_string()))?;
     observed(resp)
 }
 
@@ -1305,11 +1462,13 @@ fn route<'a>(proof: &PocProof, proxy: ProxyRoute<'a>) -> Result<Via<'a>, VerifyE
     let account = acting::acts(proof);
     match proxy {
         ProxyRoute::Direct(upstream) => Ok(Via::Send(SendVia::Direct(upstream))),
-        ProxyRoute::History { store, blobs } => Ok(Via::Recorded(store, blobs)),
-        ProxyRoute::Listener { store, blobs, .. } if secret || account => {
+        // Past Penta's own listener too: it would run the workspace's hooks on the proof.
+        // A credential is never handed to the proxy the listener forwards to.
+        ProxyRoute::Listener { chained: true, .. } if account => Err(account_behind_proxy()),
+        ProxyRoute::Listener { chained: true, .. } if secret => Err(exposes_secret()),
+        ProxyRoute::History { store, blobs } | ProxyRoute::Listener { store, blobs, .. } => {
             Ok(Via::Recorded(store, blobs))
         }
-        ProxyRoute::Listener { url, .. } => Ok(Via::Send(SendVia::Proxy(url, None))),
         ProxyRoute::External(..) if account => Err(account_behind_proxy()),
         ProxyRoute::External(..) if secret => Err(exposes_secret()),
         ProxyRoute::External(url, saved) => Ok(Via::Send(SendVia::Proxy(url, Some(saved)))),
@@ -1483,8 +1642,13 @@ pub(crate) async fn look_at_access(
         return Err(VerifyError::InvalidSpec("the proof has no control".into()));
     };
     let via = match proxy {
-        // Penta's own listener connects straight to targets, and History is its record.
-        ProxyRoute::Listener { store, blobs, .. } => Via::Recorded(store, blobs),
+        // Penta's own listener that connects straight to targets: History is its record.
+        ProxyRoute::Listener {
+            store,
+            blobs,
+            chained: false,
+            ..
+        } => Via::Recorded(store, blobs),
         other => route(proof, other)?,
     };
     let held = access::Held {
@@ -3545,5 +3709,47 @@ mod tests {
         .await;
         assert_eq!(retest.verdict, RetestVerdict::Inconclusive, "{retest:?}");
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn waiting_for_the_pace_is_not_part_of_a_requests_timeout() -> TestResult {
+        let addr = serve(|_, _| (200, "ok".to_string(), Duration::ZERO)).await?;
+        let pacer = policy::EgressPacer::new(policy::PaceConfig::default());
+        pacer.record_status(&addr.to_string(), 429, Some("1"));
+        let controls =
+            proxy::ProxyPipelineControls::default().with_pacer(std::sync::Arc::new(pacer));
+        let store = WorkspaceStore::open_in_memory()?;
+        let (observed, _) = proxy::with_workspace_controls(
+            controls,
+            send_recorded(
+                &local_policy(addr),
+                &get(format!("http://{addr}/")),
+                None,
+                &store,
+                None,
+                None,
+                Duration::from_millis(500),
+            ),
+        )
+        .await?;
+        assert_eq!(observed.status, 200);
+        Ok(())
+    }
+
+    #[test]
+    fn a_control_on_another_scheme_is_named_as_that() {
+        let proof = |attack: &str, control: &str| {
+            serde_json::from_value::<PocProof>(serde_json::json!({
+                "attack": { "method": "GET", "url": attack },
+                "control": { "method": "GET", "url": control },
+                "oracle": { "type": "status", "status": 200 },
+            }))
+        };
+        let differed = proof("http://t.example:80/x", "https://t.example:80/x")
+            .map(|proof| control_fit(&proof));
+        assert!(
+            matches!(&differed, Ok(Ok(parts)) if parts == "scheme, port" || parts == "scheme"),
+            "{differed:?}"
+        );
     }
 }

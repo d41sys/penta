@@ -341,7 +341,8 @@ impl Host {
         let scope = Arc::clone(&self.scope);
         let vault = self.vault.for_operator();
         let sessions = Arc::clone(&self.sessions);
-        stoppable(policy::stop::WorkKind::Retest, async move {
+        let traffic = self.traffic();
+        let retest = async move {
             let finding = store
                 .list_findings()
                 .map_err(|e| e.to_string())?
@@ -535,6 +536,12 @@ impl Host {
                 given_by: VerdictBy::Run.as_str().to_string(),
             };
             Ok((record, recorded.effect))
+        };
+        stoppable(policy::stop::WorkKind::Retest, async move {
+            // Its sends keep the workspace's pace, back-off, leases and host rules, and go out
+            // as they were proved: no hook changes them.
+            let controls = traffic.controls().await?.as_given();
+            proxy::with_workspace_controls(controls, retest).await
         })
     }
 

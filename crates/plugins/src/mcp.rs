@@ -41,8 +41,8 @@ mod write_tools;
 pub use mask_key::{mask_key, workspace_view};
 pub use re_tools::{ReEdit, ReProjectError, ReSession, load_re_project, save_re_edit};
 pub use write_tools::{
-    McpWriteContext, PocFuture, PocSubmission, PocVerifier, is_read_tool, is_write_tool,
-    load_approval_rules,
+    McpTraffic, McpWriteContext, PocFuture, PocSubmission, PocVerifier, is_read_tool,
+    is_write_tool, load_approval_rules,
 };
 
 /// The content search of History, offered to agents of both kinds.

@@ -204,6 +204,16 @@ impl Env {
         backend: &Recorder,
         objective: &str,
     ) -> Result<AutonomousRunSummary, Box<dyn std::error::Error>> {
+        self.run_under(backend, objective, AutonomousRunOptions::default())
+            .await
+    }
+
+    async fn run_under(
+        &self,
+        backend: &Recorder,
+        objective: &str,
+        options: AutonomousRunOptions,
+    ) -> Result<AutonomousRunSummary, Box<dyn std::error::Error>> {
         let ctx = AutonomousContext {
             logins: &agent::RunLogins::default(),
             policy: &self.policy,
@@ -214,14 +224,7 @@ impl Env {
             proxy: None,
         };
         let config = AutonomousConfig::new("visible");
-        Ok(run_autonomous_loop_with_options(
-            backend,
-            &config,
-            objective,
-            &ctx,
-            &AutonomousRunOptions::default(),
-        )
-        .await?)
+        Ok(run_autonomous_loop_with_options(backend, &config, objective, &ctx, &options).await?)
     }
 
     fn body_of(&self, hash: Option<&str>) -> Result<String, Box<dyn std::error::Error>> {
@@ -400,6 +403,104 @@ async fn history_keeps_an_ordinary_session_cookie_that_the_model_never_sees() ->
     let wire = wire.lock().map_err(|_| "poisoned")?;
     let replayed = wire.last().ok_or("nothing sent")?;
     assert!(replayed.contains(COOKIE), "{replayed}");
+    Ok(())
+}
+
+/// What reaches the server when a proof is submitted under `controls`.
+async fn proof_under(
+    name: &str,
+    controls: proxy::ProxyPipelineControls,
+) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let (addr, wire) = server("a=b", "PROOF".to_string()).await?;
+    let env = Env::new(addr, name)?;
+    // The evidence a proof has to name.
+    let recorded = |path: &str| {
+        env.store.record_traffic(&TrafficRecord {
+            request_body_missing: false,
+            id: 0,
+            timestamp_ms: 1,
+            method: "GET".into(),
+            host: addr.to_string(),
+            path: path.into(),
+            status_code: 200,
+            request_blob_hash: None,
+            response_blob_hash: None,
+            request_headers_json: "{}".into(),
+            response_headers_json: "{}".into(),
+            scheme: domain::TrafficScheme::Http,
+            tool: domain::TrafficTool::Proxy,
+            http_version: String::new(),
+            state: domain::TrafficState::Complete,
+            state_reason: String::new(),
+        })
+    };
+    let (traffic_id, control_id) = (recorded("/proof")?, recorded("/proof?control=1")?);
+    let url = format!("http://{addr}/proof");
+    let backend = Recorder::new(vec![call(
+        "poc",
+        "verify_poc",
+        json!({
+            "finding_id": "F-1",
+            "title": "Reads /proof",
+            "cwe": "CWE-639",
+            "cvss_metrics": {
+                "AV": "N", "AC": "L", "AT": "N", "PR": "L", "UI": "N",
+                "VC": "H", "VI": "L", "VA": "N", "SC": "N", "SI": "N", "SA": "N"
+            },
+            "summary": "s",
+            "attack": { "method": "GET", "url": url },
+            "control": { "method": "GET", "url": format!("{url}?control=1") },
+            "oracle": { "type": "body_regex", "pattern": "PROOF" },
+            "evidence": { "traffic_ids": [traffic_id] },
+            "counterevidence": { "control_traffic_id": control_id, "note": "c" }
+        }),
+    )]);
+    let options = AutonomousRunOptions {
+        controls: Some(Arc::new(move || Ok(controls.clone()))),
+        ..AutonomousRunOptions::default()
+    };
+    env.run_under(&backend, "Prove it", options).await?;
+    let wire = wire.lock().map_err(|_| "poisoned")?;
+    Ok(wire.clone())
+}
+
+#[tokio::test]
+async fn verify_poc_sends_nothing_to_a_host_the_workspaces_controls_block() -> TestResult {
+    let block = policy::AssetInterceptRule::parse("r", "no", true, "ip", "127.0.0.1", "block")?;
+    let controls = proxy::ProxyPipelineControls::default().with_intercept_rules(vec![block]);
+
+    let wire = proof_under("poc_rules", controls).await?;
+
+    assert!(wire.is_empty(), "sent past the host rule: {wire:?}");
+    Ok(())
+}
+
+/// A hook that puts a header on every request.
+#[derive(Debug)]
+struct Stamp;
+
+impl proxy::RequestResponseHook for Stamp {
+    fn on_request(&self, req: &mut proxy::HookHttpRequest) -> Result<(), String> {
+        req.headers.set("x-stamp", "1");
+        Ok(())
+    }
+
+    fn on_response(&self, _: &mut proxy::HookHttpResponse) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn verify_poc_sends_its_requests_as_given_whatever_hooks_are_on() -> TestResult {
+    let controls = proxy::ProxyPipelineControls::default().with_hooks(Arc::new(Stamp));
+
+    let wire = proof_under("poc_hooks", controls).await?;
+
+    assert!(!wire.is_empty(), "nothing was sent");
+    assert!(
+        !wire.iter().any(|request| request.contains("x-stamp")),
+        "{wire:?}"
+    );
     Ok(())
 }
 
@@ -850,6 +951,28 @@ async fn verify_poc_with_a_role_never_goes_around_the_configured_proxy() -> Test
 }
 
 #[tokio::test]
+async fn verify_poc_with_a_role_is_not_sent_past_a_listener_that_forwards_to_a_proxy() -> TestResult
+{
+    let (addr, wire) = server("a=b", "ok".into()).await?;
+    let (proxy, proxied) = server("a=b", "ok".into()).await?;
+    let env = Env::new(addr, "chained")?;
+    let result = poc_with_a_role(&env, addr, proxy, |env, url| ProxyRoute::Listener {
+        url,
+        store: &env.store,
+        blobs: Some(&env.blobs),
+        chained: true,
+    })
+    .await?;
+    assert!(result.contains("proxy"), "{result}");
+    assert!(wire.lock().map_err(|_| "poisoned")?.is_empty(), "{result}");
+    assert!(
+        proxied.lock().map_err(|_| "poisoned")?.is_empty(),
+        "{result}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn verify_poc_with_a_role_works_past_pentas_own_listener_and_is_recorded() -> TestResult {
     let (addr, wire) = server("a=b", "ok".into()).await?;
     let (proxy, proxied) = server("a=b", "ok".into()).await?;
@@ -858,6 +981,7 @@ async fn verify_poc_with_a_role_works_past_pentas_own_listener_and_is_recorded()
         url,
         store: &env.store,
         blobs: Some(&env.blobs),
+        chained: false,
     })
     .await?;
     // The oracle holds on both, so attack and control are sent, the same way.
@@ -1000,6 +1124,7 @@ async fn a_proof_is_not_judged_on_a_response_that_had_to_be_withheld() -> TestRe
         url: "http://127.0.0.1:9",
         store: &env.store,
         blobs: Some(&env.blobs),
+        chained: false,
     };
     let direct = Upstream::direct();
     for route in [ProxyRoute::Direct(&direct), listener] {

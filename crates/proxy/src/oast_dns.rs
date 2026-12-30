@@ -16,6 +16,8 @@ use serde_json::json;
 use tokio::net::UdpSocket;
 use tokio::sync::oneshot;
 
+use crate::listener_task::ListenerTask;
+
 const TYPE_A: u16 = 1;
 const TYPE_AAAA: u16 = 28;
 const RCODE_REFUSED: u8 = 5;
@@ -26,20 +28,13 @@ pub struct RunningDnsCatcher {
     pub listen_addr: SocketAddr,
     pub zone: String,
     pub hits_total: Arc<AtomicU64>,
-    shutdown_tx: Option<oneshot::Sender<()>>,
+    listening: ListenerTask,
 }
 
 impl RunningDnsCatcher {
-    pub fn shutdown(&mut self) {
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
-        }
-    }
-}
-
-impl Drop for RunningDnsCatcher {
-    fn drop(&mut self) {
-        self.shutdown();
+    /// Stop listening and wait until the socket is closed, so its port can be bound again.
+    pub async fn shutdown(&mut self) {
+        self.listening.stop().await;
     }
 }
 
@@ -93,7 +88,7 @@ pub async fn start_dns_catcher(
     let hits = Arc::clone(&hits_total);
     let (tx, mut rx) = oneshot::channel::<()>();
     let task_zone = zone.clone();
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         let mut buf = [0_u8; 1500];
         loop {
             let (len, peer) = tokio::select! {
@@ -155,7 +150,7 @@ pub async fn start_dns_catcher(
         listen_addr,
         zone,
         hits_total,
-        shutdown_tx: Some(tx),
+        listening: ListenerTask::new(tx, task),
     })
 }
 
@@ -312,6 +307,21 @@ mod tests {
         assert_eq!(a.path, "x.abc123.oast.example.com");
         assert_eq!(a.label, "dns");
         assert_eq!(catcher.hits_total.load(Ordering::Relaxed), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_stopped_catchers_port_can_be_bound_at_once() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (zone, ip) = ("oast.example.com", Ipv4Addr::LOCALHOST);
+        let store = WorkspaceStore::open_in_memory()?;
+        let bus = EventBus::new();
+        let mut catcher =
+            start_dns_catcher("127.0.0.1:0", false, zone, ip, store.clone(), bus.clone()).await?;
+        let addr = catcher.listen_addr;
+        catcher.shutdown().await;
+        let again = start_dns_catcher(&addr.to_string(), false, zone, ip, store, bus).await?;
+        assert_eq!(again.listen_addr, addr);
         Ok(())
     }
 

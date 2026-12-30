@@ -297,3 +297,84 @@ fn the_chat_folds_tool_calls_waits_for_approval_streams_and_retries_failures() {
     assert_eq!(rt.state().agent.autonomous.selected_id, None);
     assert!(rt.rect_of("agent-empty-prompt-0").is_some());
 }
+
+/// A run that ends turns Stop into Send, which can wrap the foot's row anew. Its controls go
+/// to their new places together: none passes over another on the way.
+#[test]
+fn the_foots_controls_do_not_pass_over_one_another_when_a_run_ends() {
+    let (_dir, folder) = workspace();
+    let shots = folder.join("script");
+    std::fs::create_dir_all(&shots).unwrap();
+    let mut rt = Runtime::new(
+        App::new(&folder, true),
+        crate::view,
+        (1512.0, 949.0),
+        1.0,
+        false,
+    );
+    crate::setup(&mut rt, true);
+    step(
+        &mut rt,
+        &shots,
+        "size 1512 949\nkey k cmd\ntick 100\nsettle\ntype Agent\ntick 100\n\
+         key Enter\ntick 300\nsettle\nlocale vi\nsettle\n",
+    );
+    rt.update(|app, _| {
+        seed_chat(app, "Invoice IDOR", conversation(), true, "");
+        let meter = &mut app.agent.autonomous.meter;
+        meter.used = Some(3_800);
+        meter.local_only = true;
+        // In a narrow pane the list of chats takes the chat's place.
+        app.agent.autonomous.chats_open = false;
+    });
+    let run_is = |rt: &mut Runtime<App>, running: bool| {
+        rt.update(|app, _| {
+            let id = app.agent.autonomous.selected_id.unwrap();
+            app.agent
+                .autonomous
+                .registry
+                .lock()
+                .get_mut(&id)
+                .unwrap()
+                .running = running;
+            sync(app);
+        });
+    };
+    let mut wrapped = 0;
+    for width in (480..=900).step_by(4) {
+        run_is(&mut rt, true);
+        step(&mut rt, &shots, &format!("size {width} 820\nsettle\n"));
+        assert!(rt.rect_of("agent-stop").is_some());
+        let before = rt.rect_of("agent-meter").unwrap();
+        run_is(&mut rt, false);
+        for frame in 0..12 {
+            let foot: Vec<_> = [
+                "agent-add",
+                "agent-mode",
+                "agent-model",
+                "agent-effort",
+                "agent-local-only",
+                "agent-meter",
+                "agent-approval",
+            ]
+            .into_iter()
+            .filter_map(|key| rt.rect_of(key).map(|r| (key, r)))
+            .collect();
+            assert!(foot.len() >= 6, "{foot:?}");
+            for (i, (a, ra)) in foot.iter().enumerate() {
+                for (b, rb) in &foot[i + 1..] {
+                    let across = ra.right().min(rb.right()) - ra.x.max(rb.x);
+                    let down = ra.bottom().min(rb.bottom()) - ra.y.max(rb.y);
+                    assert!(
+                        across <= 1.0 || down <= 1.0,
+                        "{width} px, frame {frame}: {a} is over {b}"
+                    );
+                }
+            }
+            step(&mut rt, &shots, "tick 16\n");
+        }
+        let after = rt.rect_of("agent-meter").unwrap();
+        wrapped += usize::from((after.y - before.y).abs() > 1.0);
+    }
+    assert!(wrapped > 0, "no width wrapped the row anew");
+}

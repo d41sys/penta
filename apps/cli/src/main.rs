@@ -28,7 +28,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use agent::{
     AutonomousConfig, AutonomousContext, AutonomousRunOptions, HttpLlmBackend, LlmProviderKind,
-    ModelProfile, ReplayLlmBackend, ScanFormat, ingest_scan_output,
+    ModelProfile, ReplayLlmBackend, ScanFormat, StopReason, ingest_scan_output,
     run_autonomous_loop_with_options,
 };
 use clap::{Parser, Subcommand, ValueEnum};
@@ -51,13 +51,14 @@ use domain::{
 };
 use lab::{STARTER_LABS, start_practice_lab};
 use plugins::{
-    ArtifactDownloadPolicy, JsonRpcRequest, JsonRpcResponse, McpWriteContext, PluginManifest,
-    PluginRegistry, ProvenanceCheck, ReSession, TrustRoots, Unsigned,
+    ArtifactDownloadPolicy, JsonRpcRequest, JsonRpcResponse, McpTraffic, McpWriteContext,
+    PluginManifest, PluginRegistry, ProvenanceCheck, ReSession, TrustRoots, Unsigned,
     handle_mcp_server_request_with_ctx, installer,
 };
 use policy::{
     AgentGrants, Entry, MAX_BURP_SCOPE_BYTES, SAVED_SCOPE_KEY, SavedScope, ScopePolicy,
-    ScopeRuleKind, SigningKeyPair, WorkspaceHold, WorkspaceRoot, parse_burp_scope,
+    ScopeRuleKind, SigningKeyPair, StatefulLeaseRegistry, WorkspaceHold, WorkspaceRoot,
+    parse_burp_scope,
 };
 use protect::keychain::EncryptedFileKeySealer;
 use protect::screenshot::{ScreenshotSanitizer, write_markdown_report};
@@ -3678,8 +3679,10 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             let bus = EventBus::new();
             let mut events = bus.subscribe();
             let policy = scope_policy(&manifest, &store)?;
-            let (controls, pacer) = traffic_cmd::controls(&store, &bus)?;
-            let mut options = ProxyStartOptions::default().with_pipeline(controls);
+            let (controls, pacer) = traffic_cmd::controls(&store, &bus, &layout.root)?;
+            let mut options = ProxyStartOptions::default()
+                .with_pipeline(controls)
+                .with_announce_in(layout.root.clone());
             if vault {
                 let secrets =
                     open_workspace_vault(&layout, &store, keyfile_passphrase_env.as_deref())?;
@@ -3964,7 +3967,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 headers: hdr_map,
                 body: body.unwrap_or_default().into_bytes(),
             };
-            let (controls, _) = traffic_cmd::controls(&store, &bus)?;
+            let (controls, _) = traffic_cmd::controls(&store, &bus, &layout.root)?;
             let options = ReplayOptions {
                 blobs: Some(&blobs),
                 bus: Some(&bus),
@@ -4052,8 +4055,8 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             let mut cfg = AutonomousConfig::new(sid);
             let options = AutonomousRunOptions {
                 grants: allowed.grants(&policy)?,
-                pacer: Some(traffic_cmd::controls(&store, &bus)?.1),
-                controls: Some(traffic_cmd::unpaced(&store, &bus)),
+                pacer: Some(traffic_cmd::controls(&store, &bus, &layout.root)?.1),
+                controls: Some(traffic_cmd::unpaced(&store, &bus, &layout.root)),
                 scope: Some(Arc::new(scope)),
                 ..AutonomousRunOptions::default()
             };
@@ -4105,14 +4108,29 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                     summary.verified_findings.len()
                 ));
             }
+            // Only a run that ended by itself with an answer is a finished one.
+            let cut_short = match summary.stop_reason {
+                StopReason::Answered | StopReason::GoalAchieved => None,
+                StopReason::GoalImpossible => Some("found its goal impossible"),
+                StopReason::TurnLimit => Some("stopped at the turn limit before it finished"),
+                StopReason::Cancelled => Some("was stopped before it finished"),
+                StopReason::CutOff => {
+                    Some("was cut off: the model's last reply hit its output limit")
+                }
+            };
             println!(
-                "Agent finished in {} turn(s), {} tool call(s), {} verified finding(s).",
+                "{} {} turn(s), {} tool call(s), {} verified finding(s).",
+                if cut_short.is_none() {
+                    "Agent finished in"
+                } else {
+                    "Agent ran"
+                },
                 summary.turns_executed,
                 summary.tool_calls_executed,
                 summary.verified_findings.len()
             );
             println!("{}", summary.final_answer);
-            Ok(())
+            cut_short.map_or(Ok(()), |why| Err(format!("The agent {why}.")))
         }
         Commands::Trust {
             workspace,
@@ -5065,6 +5083,10 @@ async fn serve_mcp_stdio(
         sessions: Arc::default(),
         // A server has no run to end, so its sign-ins are counted by the hour.
         budget: Arc::new(LoginBudget::hourly()),
+        traffic: McpTraffic {
+            pacer: Some(Arc::new(plugins::workspace_pacer(&store, &layout.root)?)),
+            leases: Arc::new(StatefulLeaseRegistry::shared(&layout.root)),
+        },
     };
     let stdin = io::BufReader::new(io::stdin());
     let stdout = io::stdout();
@@ -5728,6 +5750,7 @@ mod tests {
             view: plugins::workspace_view(Path::new("")),
             sessions: Default::default(),
             budget: Default::default(),
+            traffic: Default::default(),
         };
         let input = concat!(
             r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#,
@@ -5782,6 +5805,7 @@ mod tests {
             view: plugins::workspace_view(Path::new("")),
             sessions: Default::default(),
             budget: Default::default(),
+            traffic: Default::default(),
         };
         serve_mcp_stream(reader, &mut output, &ctx, None)
             .await

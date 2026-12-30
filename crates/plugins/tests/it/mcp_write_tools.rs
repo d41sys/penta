@@ -106,6 +106,7 @@ impl Harness {
         Ok(McpWriteContext {
             sessions: Default::default(),
             budget: Default::default(),
+            traffic: Default::default(),
             scope: Box::new(move || Ok(scope.clone())),
             store: &self.store,
             blobs: Some(&self.blobs),

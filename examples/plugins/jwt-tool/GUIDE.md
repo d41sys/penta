@@ -11,7 +11,7 @@ Penta checks out `jwt_tool` at a pinned commit (tag v2.3.0). Run `create_venv`, 
 
 ## When to Use
 - Whenever you spot an `Authorization: Bearer eyJ...` header or JWT session cookie in Penta's Traffic Inspector.
-- During authentication and authorization reviews (OWASP ASVS V3 / API2) to verify strict server-side signature validation.
+- During authentication and authorization reviews (OWASP ASVS v5.0 V9 / API2) to verify strict server-side signature validation.
 
 ## Common Flags
 | Flag | Meaning |

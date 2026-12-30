@@ -31,8 +31,8 @@ use crate::verifier::acting::Acting;
 use crate::verifier::{
     DismissalReason, FindingStage, Oracle, PocProof, PocRequest, ProofLevel, ProofReport,
     ProxyRoute, RetestCheck, SavedAccounts, ScriptHistory, VerifyError, Victim, check_filled_in,
-    delay_not_refuted, is_framing_header, look_at_access, run_proof_in, shown_beyond_echo,
-    shown_beyond_status,
+    control_fit, delay_not_refuted, is_framing_header, look_at_access, run_proof_in,
+    shown_beyond_echo, shown_beyond_status,
 };
 
 const MAX_ID_CHARS: usize = 128;
@@ -861,6 +861,16 @@ async fn submit_finding_in(
     if let Some(note) = missing(&draft.cwe, proof, &report)? {
         return hold_open(note.into(), Some(report.curl_command), &[]);
     }
+    let differed = match control_fit(proof) {
+        Ok(differed) => differed,
+        Err(differ) => {
+            let note = format!(
+                "Not verified: the control is another request, differing in its {differ}. Send \
+                 the attack again with only the payload changed."
+            );
+            return hold_open(note.into(), Some(report.curl_command), &[]);
+        }
+    };
     // Access control: the answer has to show whose data came back, and that somebody without a
     // login does not get it.
     let mut accounts = None;
@@ -897,6 +907,7 @@ async fn submit_finding_in(
         ctx.now_ms,
     );
     // What a retest runs later: the attack, control and oracle that proved it.
+    others.differed = differed;
     others.check = report
         .control
         .as_ref()
@@ -932,16 +943,16 @@ const DESTRUCTIVE_PROOF_NOTE: &str = "Not verified: proving this would send a re
 
 /// Fingerprint of a finding: class, host and attack URL, so the same bug found twice shares one.
 fn fingerprint(draft: &FindingDraft, proof: &PocProof) -> String {
-    fingerprint_for(&draft.cwe, &proof.attack.url)
+    fingerprint_for(&draft.cwe, &proof.attack.method, &proof.attack.url)
 }
 
-/// [`fingerprint`] from a CWE and the attacked URL.
-pub(crate) fn fingerprint_for(cwe: &str, attack_url: &str) -> String {
+/// [`fingerprint`] from a CWE, the method and the attacked URL.
+pub(crate) fn fingerprint_for(cwe: &str, method: &str, attack_url: &str) -> String {
     let host = url::Url::parse(attack_url)
         .ok()
         .and_then(|u| u.host_str().map(ToString::to_string))
         .unwrap_or_else(|| "workspace".to_string());
-    compute_finding_fingerprint(cwe, &host, attack_url)
+    compute_finding_fingerprint(cwe, &host, &format!("{} {attack_url}", method.trim()))
 }
 
 /// Why History row `id` is not the control of `proof`, which is an answered exchange of the
@@ -996,6 +1007,17 @@ fn control_mismatch(
     };
     let differing = sent.differences(&proof.control, &proof.attack);
     if !differing.is_empty() {
+        // A hook changes what `send_http` and the proxy send and never what a proof sends,
+        // so no difference then says the control is another request.
+        let hooks = request_hooks(ctx.store)?;
+        if !hooks.is_empty() {
+            return Ok(Some(ControlDoubt::Untold(format!(
+                "Not verified: exchange {id} differs from the control in its {} while request \
+                 hooks are on ({hooks}), which proofs do not run; switch them off, send the \
+                 control again, then verify.",
+                differing.join(", ")
+            ))));
+        }
         return mismatch(&format!("these parts differ: {}", differing.join(", ")));
     }
     // A redacted row can read as both requests; if it is cited as the attack's evidence, it
@@ -1010,6 +1032,17 @@ fn control_mismatch(
         return mismatch("it is the attack's own exchange");
     }
     Ok(None)
+}
+
+/// The names of the workspace's request hooks that are on.
+fn request_hooks(store: &WorkspaceStore) -> Result<String, StoreError> {
+    let mut names = Vec::new();
+    for hook in store.list_luau_hooks()? {
+        if hook.enabled && hook.phase == "request" {
+            names.push(hook.name);
+        }
+    }
+    Ok(names.join(", "))
 }
 
 /// Why a cited exchange does not stand as the control.
@@ -1245,6 +1278,8 @@ fn store_open(
 struct Others {
     /// What a retest sends and judges by.
     check: Option<String>,
+    /// The parts in which the control differed from the attack.
+    differed: String,
     /// Whose data the answer showed.
     seen: Option<String>,
     exchanges: Vec<(String, i64)>,
@@ -1332,6 +1367,12 @@ fn store_verified(
     ));
     let mut note =
         "Oracle held on the attack and on a fresh replay and failed on the control.".to_string();
+    if !others.differed.is_empty() {
+        note = format!(
+            "{note} The control differed from the attack in its {}.",
+            others.differed
+        );
+    }
     if let Some(seen) = &others.seen {
         note = format!("{note} {seen}");
     }

@@ -7,8 +7,9 @@ use std::pin::Pin;
 use std::sync::{Mutex, PoisonError};
 
 use agent::{
-    AgentMessage, AutonomousConfig, FinishReason, LlmBackend, LlmError, LlmTurnResponse,
-    ProxyRoute, ToolCall, ToolSchema, Usage, agent_tool_schemas, run_autonomous_loop,
+    AgentMessage, AutonomousConfig, AutonomousContext, AutonomousRunOptions, FinishReason,
+    LlmBackend, LlmError, LlmTurnResponse, ProxyRoute, ToolCall, ToolSchema, Usage,
+    agent_tool_schemas, run_autonomous_loop_with_options,
 };
 use domain::{BlobStore, EventBus, WorkspaceStore};
 use policy::ScopePolicy;
@@ -150,6 +151,16 @@ impl Env {
         steps: Vec<Step>,
         proxy: Option<ProxyRoute<'_>>,
     ) -> TestResult<Told> {
+        self.run_as(steps, proxy, &AutonomousRunOptions::default())
+            .await
+    }
+
+    pub async fn run_as(
+        &self,
+        steps: Vec<Step>,
+        proxy: Option<ProxyRoute<'_>>,
+        options: &AutonomousRunOptions,
+    ) -> TestResult<Told> {
         let backend = Script {
             steps: Mutex::new((0, steps.into())),
             seen: Mutex::new(Vec::new()),
@@ -157,16 +168,21 @@ impl Env {
         let mut config = AutonomousConfig::new("accounts");
         config.max_turns = 40;
         config.stagnation_threshold = 1000;
-        run_autonomous_loop(
+        let ctx = AutonomousContext {
+            logins: &agent::RunLogins::default(),
+            policy: &self.policy(),
+            store: &self.store,
+            blobs: Some(&self.blobs),
+            bus: &self.bus,
+            vault: &self.vault,
+            proxy,
+        };
+        run_autonomous_loop_with_options(
             &backend,
             &config,
             "work with the accounts",
-            &self.policy(),
-            &self.store,
-            Some(&self.blobs),
-            &self.bus,
-            &self.vault,
-            proxy,
+            &ctx,
+            options,
         )
         .await?;
         Ok(Told(

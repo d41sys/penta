@@ -350,7 +350,7 @@ pub fn redact_har_value<R: ExportRedactor + ?Sized>(har: &mut Value, redactor: &
             if let Some(redir) = resp.get_mut("redirectURL")
                 && let Some(s) = redir.as_str()
             {
-                let (next, c) = redactor.redact(s);
+                let (next, c) = redact_address("Location", s, redactor);
                 *redir = json!(next);
                 total += c;
             }
@@ -404,22 +404,45 @@ fn redact_har_header_array<R: ExportRedactor + ?Sized>(
     };
     for hdr in arr {
         // A header entry is a name and a value apart, so no text pattern sees them together.
-        let credential = hdr
+        let name = hdr
             .get("name")
             .and_then(Value::as_str)
-            .is_some_and(crate::is_credential_header);
+            .unwrap_or_default()
+            .to_string();
+        let credential = crate::is_credential_header(&name);
         if credential && let Some(val) = hdr.get_mut("value") {
             *val = json!("[REDACTED]");
             total += 1;
         } else if let Some(val) = hdr.get_mut("value")
             && let Some(s) = val.as_str()
         {
-            let (next, c) = redactor.redact(s);
+            let address = ["location", "content-location", "refresh", "referer"]
+                .iter()
+                .any(|known| name.eq_ignore_ascii_case(known));
+            let (next, c) = if address {
+                redact_address(&name, s, redactor)
+            } else {
+                redactor.redact(s)
+            };
             *val = json!(next);
             total += c;
         }
     }
     total
+}
+
+/// An address redacted as the header line it came in: only the name says that a `code` in it
+/// may be an OAuth code.
+fn redact_address<R: ExportRedactor + ?Sized>(
+    name: &str,
+    value: &str,
+    redactor: &R,
+) -> (String, usize) {
+    let (line, count) = redactor.redact(&format!("{name}: {value}"));
+    let value = line
+        .strip_prefix(&format!("{name}: "))
+        .map_or_else(|| "[REDACTED]".to_string(), str::to_string);
+    (value, count)
 }
 
 fn json_map_to_har_headers(headers_json: &str) -> Vec<Value> {

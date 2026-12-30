@@ -57,7 +57,7 @@ pub use manifest::{
 };
 pub use mcp::{
     JsonRpcRequest, JsonRpcResponse, McpError, McpPinStore, McpServerIdentity, McpStdioClient,
-    McpToolDescriptor, McpWriteContext, PocFuture, PocSubmission, PocVerifier, ReEdit,
+    McpToolDescriptor, McpTraffic, McpWriteContext, PocFuture, PocSubmission, PocVerifier, ReEdit,
     ReProjectError, ReSession, ServerApproval, handle_mcp_server_request,
     handle_mcp_server_request_with_ctx, handle_mcp_server_request_with_re, is_read_tool,
     is_write_tool, load_approval_rules, load_re_project, mask_key, save_re_edit, workspace_view,
@@ -91,8 +91,9 @@ pub use runner::{
     run_tier0_http_probe, run_tier2_job, sandbox_read_rules, workspace_readable,
 };
 pub use traffic_hooks::{
-    HOOK_PHASES, HookTrial, SavedHooks, hook_function, run_request_hook, run_response_hook,
-    save_asset_rule, save_hook, saved_pipeline, switch_asset_rule, switch_hook, try_hook,
+    HOOK_PHASES, HookTrial, NOISE_PROFILE_KV, SavedHooks, hook_function, run_request_hook,
+    run_response_hook, save_asset_rule, save_hook, saved_pipeline, switch_asset_rule, switch_hook,
+    try_hook, workspace_pacer,
 };
 
 #[cfg(test)]
