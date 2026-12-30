@@ -1003,12 +1003,26 @@ impl CodeShapes {
     }
 }
 
-/// Whether `value` looks like a code and not like a word or a number. In an OAuth exchange a
-/// shorter one does.
+/// Whether `value` looks like a code and not like a word, a number or a piece of program sent
+/// in a parameter of that name. In an OAuth exchange a shorter one does.
 fn is_code(value: &str, oauth: bool) -> bool {
     let has = |wanted: fn(&u8) -> bool| value.bytes().any(|b| wanted(&b));
     let long = value.len() >= 16;
-    !value.starts_with(['[', '{'])
+    // The characters of a token, three of them also percent-encoded.
+    let mut parts = value.split('%');
+    let token = |part: &str| {
+        part.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~/+=".contains(&b))
+    };
+    parts.next().is_some_and(token)
+        && parts.all(|part| {
+            token(part)
+                && part.get(..2).is_some_and(|hex| {
+                    ["2F", "2B", "3D"]
+                        .iter()
+                        .any(|known| hex.eq_ignore_ascii_case(known))
+                })
+        })
         && ((has(u8::is_ascii_alphabetic)
             && has(u8::is_ascii_digit)
             && (long || (oauth && value.len() >= 8)))
@@ -1216,6 +1230,11 @@ mod code_tests {
             r#"{"otp":"required","verification_code":"sent"}"#,
             "response_type=code&state=abcdef123",
             "/shop/apply?code=SUMMER",
+            "/eval?code=__import__%28%27os%27%29.popen%28%27id%27%29.read%28%29",
+            "/run?code=console.log%281%29%3Balert%282%29",
+            "code=print%28sum%28range%2810%29%29%29&lang=py",
+            "/render?code=%7B%7B7*7%7D%7Dabcdefgh",
+            "/callback?code=1%27%20OR%201=1--abc&state=s1",
             "/api/geo?state=NY&code=100234",
             "/oauth/error?code=invalid_request",
             "Location: /error?code=ACCOUNT_LOCKED",
@@ -1235,6 +1254,7 @@ mod code_tests {
                 "4f9Qm2Lx9aaTz7Kp",
             ),
             ("/x?code=ab-CdEfGh.IjKlMnOp", "ab-CdEfGh.IjKlMnOp"),
+            ("/x?code=4%2F0AdQt8qhXy7Qm2Lx9", "4%2F0AdQt8qhXy7Qm2Lx9"),
             (r#"{"otp":[481516,"135790"],"mfa_code":246802}"#, "481516"),
         ] {
             let out = scanner.redact_safe(text).0;
