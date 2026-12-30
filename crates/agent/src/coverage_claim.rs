@@ -49,6 +49,11 @@ impl CoverageClaim<'_> {
     }
 }
 
+/// The finding an entry's evidence cites.
+pub(crate) fn cited_finding(evidence: &str) -> Option<&str> {
+    cited_in(evidence).1
+}
+
 /// The exchanges and the finding that [`CoverageClaim::evidence`] put before the words.
 fn cited_in(evidence: &str) -> (Vec<i64>, Option<&str>) {
     let mut ids = Vec::new();
@@ -289,7 +294,7 @@ fn is_as_sent(
     Ok(true)
 }
 
-/// The exchanges of the finding `id`, which must exist and not be refuted.
+/// The exchanges of the finding `id`, which must exist and not be dismissed.
 fn reported_in(store: &WorkspaceStore, id: &str) -> Result<Vec<i64>, String> {
     if id.is_empty() {
         return Err("'reported' needs the 'finding_id' of the finding on this surface".to_string());
@@ -299,12 +304,7 @@ fn reported_in(store: &WorkspaceStore, id: &str) -> Result<Vec<i64>, String> {
         .get_finding(id)
         .map_err(read)?
         .ok_or_else(|| format!("finding '{id}' is not in the workspace"))?;
-    let refuted = store
-        .list_finding_lifecycles()
-        .map_err(read)?
-        .iter()
-        .any(|f| f.finding_id == id && f.lane == FindingLane::Refuted);
-    if refuted {
+    if !store.finding_stands(id).map_err(read)? {
         return Err(format!(
             "finding '{id}' was dismissed, so nothing was reported on this surface"
         ));

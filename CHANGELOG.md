@@ -85,6 +85,12 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 
 ### Fixed
 
+- A clean or inconclusive coverage result from the agent no longer replaces a `reported` one for the same surface and risk area, unless the finding it cites has since been dismissed or deleted.
+- `penta-cli agent` no longer says it finished, and exits non-zero, when it stops at the turn limit or its last reply is cut off.
+- In a narrow agent chat the token count no longer slides across the approval picker when a run ends.
+- In goal mode the automatic “keep working” message says it is not from you and gives no permission.
+- A proof is kept as a candidate instead of verified when its negative control is another request: a changed path with other query or body field names, or with no segment in common (two one-segment paths are accepted), or a changed method with any other path, query or body.
+- Codes are masked in what a model reads and in masked exports: a `code` in a URL or form that looks random (16 characters or more; 8 with letters and digits in a redirect, referrer, callback or token request), and one-time codes under names such as `otp` or `verification_code`. Words and short numbers in `code` stay.
 - A Markdown report no longer loads images, follows links or renders HTML that a target put in a title, summary or proof of concept; addresses show as code.
 - Two findings that differ only in the HTTP method or in the letter case of the path are no longer merged; a finding of an earlier version keeps its verdict when it is reported again. An older Penta does not open a workspace this version has upgraded.
 - With Code review's built-in rules, dismissals on identical lines of a file open again when the number of those lines changes.

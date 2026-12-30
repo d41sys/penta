@@ -140,12 +140,21 @@ fn picker(
         .build(cx)
 }
 
+/// A button of the foot in a box of its own, as a picker's is. A bare button slides to its new
+/// place when the row wraps anew (Stop became Send, the count grew) while a picker is there at
+/// once, so it would pass over the picker.
+fn in_place(button: El<App>) -> El<App> {
+    row().shrink(0.0).child(button)
+}
+
 /// A control an ACP agent has no use for, drawn disabled with the reason in its tooltip.
 fn unavailable(cx: &Cx, key: &str, shown: &str, reason: &str) -> El<App> {
-    quiet(cx, key, shown)
-        .disabled(true)
-        .build(cx)
-        .tooltip(reason.to_string())
+    in_place(
+        quiet(cx, key, shown)
+            .disabled(true)
+            .build(cx)
+            .tooltip(reason.to_string()),
+    )
 }
 
 fn mode_items(app: &App, current: ChatMode) -> Vec<MenuOption<App>> {
@@ -482,16 +491,18 @@ fn toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
     if app.agent.autonomous.meter.local_only {
         bar = bar.child(
             // An icon, so that the row of controls does not wrap when it is there.
-            ui::icon_button(
-                cx,
-                "agent-local-only",
-                cx.text("agent.data_local"),
-                Builtin::Shield,
-            )
-            .on_press(|app: &mut App, act: &mut Act| {
-                crate::panes::settings::open_section(app, act, Section::Agents);
-            })
-            .build(cx),
+            in_place(
+                ui::icon_button(
+                    cx,
+                    "agent-local-only",
+                    cx.text("agent.data_local"),
+                    Builtin::Shield,
+                )
+                .on_press(|app: &mut App, act: &mut Act| {
+                    crate::panes::settings::open_section(app, act, Section::Agents);
+                })
+                .build(cx),
+            ),
         );
     }
     if acp_chat {
@@ -509,7 +520,7 @@ fn toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
                 cx.text("agent.approval.acp_tip"),
             ));
     } else {
-        bar = bar.child(meter_button(app, cx, short));
+        bar = bar.child(in_place(meter_button(app, cx, short)));
         if setup.mode.acts() {
             bar = bar.child(picker(
                 cx,

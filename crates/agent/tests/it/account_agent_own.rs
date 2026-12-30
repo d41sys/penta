@@ -490,8 +490,8 @@ async fn two_roles_of_one_user_prove_no_access_flaw() -> TestResult {
     save_session_rules(&env.store, &[alice, admin])?;
 
     // Alice reads her own record; her other role must not stand for another person's.
-    let control = env.get("/data/1", "alice");
-    let told = proof_with(&env, "alice-admin", CONTROL, "/data/1", control).await?;
+    let control = env.get(ATTACK, "alice");
+    let told = proof_with(&env, "alice-admin", CONTROL, ATTACK, control).await?;
 
     let result = told.result(3)?;
     assert_ne!(status(&env)?, ["verified"], "{result}");

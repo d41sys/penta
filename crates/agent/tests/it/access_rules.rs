@@ -92,7 +92,7 @@ struct Setup {
     /// sent as ann by role.
     login: Value,
     path: &'static str,
-    control: &'static str,
+    control: String,
     pattern: &'static str,
     /// The values the person saved.
     accounts: Value,
@@ -107,7 +107,11 @@ impl Setup {
             handler,
             login,
             path,
-            control: "/api/invoices/101",
+            // The other invoice, asked for with whatever else the attack sends.
+            control: path.split_once('?').map_or_else(
+                || "/api/invoices/101".to_string(),
+                |(_, query)| format!("/api/invoices/101?{query}"),
+            ),
             pattern,
             accounts: json!({}),
             identities: [
@@ -148,7 +152,7 @@ impl Setup {
             1,
         )?;
         let mut ids = Vec::new();
-        for (path, status) in [(path, 200), (control, 401)] {
+        for (path, status) in [(path, 200), (control.as_str(), 401)] {
             ids.push(store.record_traffic(&TrafficRecord {
                 method: "GET".to_string(),
                 host: addr.to_string(),
@@ -167,7 +171,7 @@ impl Setup {
             "cvss_metrics": { "AV": "N", "AC": "L", "AT": "N", "PR": "L", "UI": "N",
                 "VC": "H", "VI": "N", "VA": "N", "SC": "N", "SI": "N", "SA": "N" },
             "attack": { "method": "GET", "url": url(path), "headers": login },
-            "control": { "method": "GET", "url": url(control), "headers": login },
+            "control": { "method": "GET", "url": url(&control), "headers": login },
             "victim_role": "bob",
             "oracle": { "type": "body_regex", "pattern": pattern },
             "evidence": { "traffic_ids": [ids[0]] },
@@ -433,7 +437,7 @@ fn by_uuid(public: bool) -> Handler {
 async fn an_id_the_control_differs_in_is_what_is_asked_for_not_a_login() -> TestResult {
     let ann = json!({ "Authorization": "Bearer ann-token" });
     let ask = |public| Setup {
-        control: OWN_UUID,
+        control: OWN_UUID.into(),
         ..Setup::new(by_uuid(public), ann.clone(), BY_UUID, BOBS)
     };
     assert_eq!(ask(false).submit().await?.note, None);
@@ -445,7 +449,7 @@ async fn an_id_the_control_differs_in_is_what_is_asked_for_not_a_login() -> Test
 
     // With no other credential the field may be the login: it is not sent on to others.
     let note = Setup {
-        control: OWN_UUID,
+        control: OWN_UUID.into(),
         ..Setup::new(by_uuid(true), json!({}), BY_UUID, BOBS)
     }
     .submit()
@@ -496,7 +500,7 @@ async fn a_session_in_the_address_beside_a_shared_key_is_not_sent_as_others() ->
         ),
     ] {
         let note = Setup {
-            control,
+            control: control.into(),
             accounts: named.clone(),
             identities: [
                 key.clone(),
@@ -514,7 +518,7 @@ async fn a_session_in_the_address_beside_a_shared_key_is_not_sent_as_others() ->
     // An anti-forgery token both send is not the login that makes them one.
     let token = json!({ "X-CSRF-Token": "f3a9c1d7e5b24680" });
     let note = Setup {
-        control: "/me?visitor_id=1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d",
+        control: "/me?visitor_id=1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d".into(),
         accounts: named.clone(),
         ..Setup::new(
             by_session(),
@@ -531,7 +535,7 @@ async fn a_session_in_the_address_beside_a_shared_key_is_not_sent_as_others() ->
 
     // Taken for the thing asked for, it may still be Ann's session: her own value is no leak.
     let note = Setup {
-        control: "/me?user_id=1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d",
+        control: "/me?user_id=1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d".into(),
         accounts: named,
         identities: [
             key.clone(),
