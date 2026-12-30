@@ -148,6 +148,21 @@ pub struct ReviewFinding {
     /// SARIF `partialFingerprints` as read.
     pub partial_fingerprints: BTreeMap<String, String>,
     pub suppression: Option<Suppression>,
+    /// Set by the built-in rules.
+    #[serde(default)]
+    pub group: Option<LineGroup>,
+}
+
+/// The lines of one file that one rule flags and that read the same. Nothing but their order
+/// tells them apart, so a decision on one is asked again when their number changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LineGroup {
+    pub key: String,
+    pub size: usize,
+    /// The fingerprint one more of these lines would have: it finds what an older workspace,
+    /// which did not keep `size`, had of them.
+    #[serde(skip)]
+    pub next: String,
 }
 
 /// Why a finding was dismissed.
@@ -282,16 +297,31 @@ pub fn fingerprint_for(rule_id: &str, file: &str, line_text: &str, occurrence: u
 /// Gives each finding of one file its fingerprint, from that file's text.
 pub(crate) fn assign_fingerprints(findings: &mut [ReviewFinding], text: &str) {
     let lines: Vec<&str> = text.lines().collect();
-    let mut seen: HashMap<(String, String), usize> = HashMap::new();
-    for f in findings {
-        let line = lines
+    let line_of = |f: &ReviewFinding| {
+        lines
             .get((f.line as usize).saturating_sub(1))
             .copied()
-            .unwrap_or("");
+            .unwrap_or("")
+    };
+    let mut seen: HashMap<(String, String), usize> = HashMap::new();
+    let mut keys = Vec::with_capacity(findings.len());
+    for f in findings.iter_mut() {
+        let line = line_of(f);
         let normal = line.split_whitespace().collect::<Vec<_>>().join(" ");
-        let n = seen.entry((f.rule_id.clone(), normal)).or_insert(0);
+        let key = (f.rule_id.clone(), normal);
+        let n = seen.entry(key.clone()).or_insert(0);
         f.fingerprint = fingerprint_for(&f.rule_id, &f.file, line, *n);
         *n += 1;
+        keys.push(key);
+    }
+    for (f, key) in findings.iter_mut().zip(keys) {
+        let size = seen.get(&key).copied().unwrap_or(1);
+        let line = line_of(f);
+        f.group = Some(LineGroup {
+            key: fingerprint_for(&f.rule_id, &f.file, line, usize::MAX),
+            size,
+            next: fingerprint_for(&f.rule_id, &f.file, line, size),
+        });
     }
 }
 
@@ -341,6 +371,8 @@ pub struct ScanReport {
     /// More findings than [`MAX_REVIEW_FINDINGS`]; the first are kept.
     pub truncated: bool,
     pub cancelled: bool,
+    /// The files whose findings are all here.
+    pub read: HashSet<String>,
 }
 
 /// Folders never scanned: what a build or a package manager leaves.
@@ -450,6 +482,16 @@ pub fn analyze_text(file: &str, text: &str) -> Vec<ReviewFinding> {
     analyze_text_until(file, text, &AtomicBool::new(false))
 }
 
+/// Whether `file` is there and a scan cannot take it in: its findings are then neither found
+/// again nor gone.
+#[must_use]
+pub fn unreadable(repo: &ConfinedRepo, file: &str) -> bool {
+    repo.holds(file)
+        && !repo
+            .read_file_to_string_with_limit(file, MAX_SCAN_FILE_BYTES)
+            .is_ok_and(|text| !text.contains('\0'))
+}
+
 /// [`analyze_text`], stopped early (with what it has found so far) when `cancel` is set.
 #[must_use]
 pub fn analyze_text_until(file: &str, text: &str, cancel: &AtomicBool) -> Vec<ReviewFinding> {
@@ -486,6 +528,9 @@ pub fn scan_files(repo: &ConfinedRepo, files: &[String], cancel: &AtomicBool) ->
                         break;
                     }
                     report.findings.push(f);
+                }
+                if !report.truncated && !cancel.load(Ordering::Relaxed) {
+                    report.read.insert(file.clone());
                 }
             }
             Ok(_) => report.skip(file, "binary file"),
@@ -640,6 +685,7 @@ pub fn removed_guard_findings(diff: &CodeReviewDiff) -> Vec<ReviewFinding> {
                             in_diff: true,
                             partial_fingerprints: BTreeMap::new(),
                             suppression: None,
+                            group: None,
                         };
                         f.fingerprint =
                             fingerprint_for(&f.rule_id, &f.file, &line.content, out.len());

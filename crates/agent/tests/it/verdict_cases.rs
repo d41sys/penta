@@ -99,8 +99,12 @@ impl Lab {
         })?)
     }
 
-    /// Submit the traversal as `id`. A `DELETE` is not sent, so its finding stays open.
+    /// Submit the traversal as `id`.
     async fn submit(&self, id: &str, method: &str) -> Res<GateOutcome> {
+        self.submit_with(id, method, json!({})).await
+    }
+
+    async fn submit_with(&self, id: &str, method: &str, headers: Value) -> Res<GateOutcome> {
         let evidence = self.record(method, ATTACK, 200, PASSWD)?;
         let control = self.record(method, CONTROL, 200, "Press the button.")?;
         let url = |path: &str| format!("http://{}{path}", self.addr);
@@ -113,7 +117,7 @@ impl Lab {
                 "AV": "N", "AC": "L", "AT": "N", "PR": "N", "UI": "N",
                 "VC": "H", "VI": "N", "VA": "N", "SC": "N", "SI": "N", "SA": "N"
             },
-            "attack": { "method": method, "url": url(ATTACK) },
+            "attack": { "method": method, "url": url(ATTACK), "headers": headers },
             "control": { "method": method, "url": url(CONTROL) },
             "oracle": { "type": "body_regex", "pattern": "root:x:0:0:" },
             "evidence": { "traffic_ids": [evidence] },
@@ -290,7 +294,9 @@ async fn a_proof_that_stays_open_is_seen_again_and_marks_only_a_fixed_finding() 
     for said in Said::ALL {
         let lab = Lab::judged(said).await?;
         let before = state(&lab.store, "F-1")?;
-        let outcome = lab.submit("F-1", "DELETE").await?;
+        // The override asks for a deletion, so nothing is sent and the proof stays open.
+        let headers = json!({ "X-HTTP-Method-Override": "DELETE" });
+        let outcome = lab.submit_with("F-1", "GET", headers).await?;
         assert!(matches!(outcome, GateOutcome::Open { .. }), "{outcome:?}");
         assert_eq!(state(&lab.store, "F-1")?, before, "{said:?}");
         let shown = mark(&lab.store, "F-1")?;

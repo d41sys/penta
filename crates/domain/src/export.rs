@@ -16,6 +16,7 @@ use thiserror::Error;
 
 mod attestation;
 mod linked;
+pub(crate) mod markdown;
 mod pdf;
 mod report;
 mod untried;
@@ -637,10 +638,10 @@ fn markdown_marked(items: &[EnrichedFinding], now_ms: i64, stale_after_days: u64
         let staleness = item.staleness(now_ms, stale_after_days);
         let rem = lookup_living_remediation(&f.vuln_class);
         out.push_str(&format!(
-            "## [{}] {} (`{}`)\n\n",
+            "## [{}] {} ({})\n\n",
             f.severity.to_ascii_uppercase(),
-            f.title,
-            f.vuln_class
+            markdown::line(&f.title),
+            markdown::code(&f.vuln_class)
         ));
         out.push_str(&format!(
             "- **Lifecycle:** {} | **Status:** {} | **PoE Level:** {}\n",
@@ -677,7 +678,7 @@ fn markdown_marked(items: &[EnrichedFinding], now_ms: i64, stale_after_days: u64
             out.push_str("- **CVSS v4.0:** not scored (no base metrics recorded)\n");
         }
         if let Some(asset) = &f.asset_id {
-            out.push_str(&format!("- **Asset:** `{asset}`\n"));
+            out.push_str(&format!("- **Asset:** {}\n", markdown::code(asset)));
         }
         if !item.evidence.is_empty() {
             let ids: Vec<String> = item
@@ -690,14 +691,16 @@ fn markdown_marked(items: &[EnrichedFinding], now_ms: i64, stale_after_days: u64
                 ids.join(", ")
             ));
         }
-        out.push_str(&format!("\n{}\n\n", f.summary));
+        out.push_str(&format!("\n{}\n\n", markdown::block(&f.summary)));
         if let Some(poc) = f
             .poc_script
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            out.push_str(&format!("### Proof of Concept\n\n```bash\n{poc}\n```\n\n"));
+            out.push_str("### Proof of Concept\n\n");
+            markdown::fenced(&mut out, "bash", poc);
+            out.push('\n');
         }
         item.screenshots
             .iter()
@@ -718,7 +721,7 @@ fn markdown_marked(items: &[EnrichedFinding], now_ms: i64, stale_after_days: u64
                 let summary_str = if rt.summary.trim().is_empty() {
                     String::new()
                 } else {
-                    format!(" — {}", rt.summary.trim())
+                    format!(" — {}", markdown::line(rt.summary.trim()))
                 };
                 let by =
                     given_by_words(&rt.given_by).map_or_else(String::new, |by| format!(", {by}"));
@@ -1824,7 +1827,7 @@ pub fn lookup_living_remediation(vuln_class: &str) -> LivingRemediation {
             standard_refs: vec![
                 "OWASP API1:2023 (BOLA)".to_string(),
                 "OWASP WSTG-ATHZ-04".to_string(),
-                "OWASP ASVS v5.0 V4".to_string(),
+                "OWASP ASVS v5.0 V8".to_string(),
             ],
             remediation: "Enforce server-side object ownership and tenant checks on every read/write handler; bind resource lookups directly to the authenticated principal.".to_string(),
             verification_step: "Replay the target endpoint using UserA and UserB credentials via Role Diff and confirm HTTP 403/404 for cross-tenant IDs.".to_string(),
@@ -1833,7 +1836,7 @@ pub fn lookup_living_remediation(vuln_class: &str) -> LivingRemediation {
             vuln_class: "CWE-89".to_string(),
             standard_refs: vec![
                 "OWASP WSTG-INPV-05".to_string(),
-                "OWASP ASVS v5.0 V5".to_string(),
+                "OWASP ASVS v5.0 V1".to_string(),
                 "NIST SP 800-218 (SSDF PW)".to_string(),
             ],
             remediation: "Replace dynamic SQL concatenation with parameterized prepared statements, enforce strict input typing, and apply least-privilege DB roles.".to_string(),
@@ -1843,7 +1846,7 @@ pub fn lookup_living_remediation(vuln_class: &str) -> LivingRemediation {
             vuln_class: "CWE-79".to_string(),
             standard_refs: vec![
                 "OWASP WSTG-CLNT-01".to_string(),
-                "OWASP ASVS v5.0 V5/V17".to_string(),
+                "OWASP ASVS v5.0 V1/V3".to_string(),
             ],
             remediation: "Apply context-aware output encoding, eliminate raw HTML sinks, and deploy a strict nonce-based Content-Security-Policy.".to_string(),
             verification_step: "Confirm reflected/stored payloads are HTML-escaped in responses and blocked by CSP.".to_string(),
@@ -1852,7 +1855,7 @@ pub fn lookup_living_remediation(vuln_class: &str) -> LivingRemediation {
             vuln_class: "CWE-347".to_string(),
             standard_refs: vec![
                 "OWASP WSTG-SESS-10".to_string(),
-                "OWASP ASVS v5.0 V3".to_string(),
+                "OWASP ASVS v5.0 V9".to_string(),
             ],
             remediation: "Pin explicit asymmetric signing algorithms server-side, reject alg=none, validate exp/iss/aud claims, and manage keys via KMS/Vault.".to_string(),
             verification_step: "Replay an unsigned or algorithm-confused JWT and verify strict HTTP 401 rejection.".to_string(),
@@ -1880,7 +1883,7 @@ pub fn lookup_living_remediation(vuln_class: &str) -> LivingRemediation {
             vuln_class: key,
             standard_refs: vec![
                 "OWASP WSTG-INPV-12".to_string(),
-                "OWASP ASVS v5.0 V5".to_string(),
+                "OWASP ASVS v5.0 V1".to_string(),
             ],
             remediation: "Eliminate shell invocation in favor of parameterized OS APIs with explicit argument arrays, strict allowlist validation, and minimal process privileges.".to_string(),
             verification_step: "Replay command separator payloads (`;`, `|`, `$()`) and confirm no command execution occurs.".to_string(),
@@ -1889,7 +1892,7 @@ pub fn lookup_living_remediation(vuln_class: &str) -> LivingRemediation {
             vuln_class: "CWE-22".to_string(),
             standard_refs: vec![
                 "OWASP WSTG-ATHZ-01".to_string(),
-                "OWASP ASVS v5.0 V12".to_string(),
+                "OWASP ASVS v5.0 V5".to_string(),
             ],
             remediation: "Resolve and canonicalize file paths against a fixed base directory, reject traversal components and symlinks outside the root, and prefer opaque file identifiers.".to_string(),
             verification_step: "Replay encoded and nested `../` traversal payloads and verify strict rejection (HTTP 400/403).".to_string(),
@@ -1898,7 +1901,7 @@ pub fn lookup_living_remediation(vuln_class: &str) -> LivingRemediation {
             vuln_class: "CWE-287".to_string(),
             standard_refs: vec![
                 "OWASP WSTG-ATHN-01".to_string(),
-                "OWASP ASVS v5.0 V2".to_string(),
+                "OWASP ASVS v5.0 V6".to_string(),
                 "NIST SP 800-63B".to_string(),
             ],
             remediation: "Enforce centralized, fail-closed authentication verification on every protected route, use constant-time credential comparison, and rotate compromised session tokens.".to_string(),
@@ -1908,7 +1911,7 @@ pub fn lookup_living_remediation(vuln_class: &str) -> LivingRemediation {
             vuln_class: "CWE-362".to_string(),
             standard_refs: vec![
                 "OWASP WSTG-BUSL-01".to_string(),
-                "OWASP ASVS v5.0 V11".to_string(),
+                "OWASP ASVS v5.0 V2".to_string(),
             ],
             remediation: "Enforce atomic database transactions with unique constraints or serializable/row-level locks (`SELECT ... FOR UPDATE`) and idempotency keys on state-mutating operations.".to_string(),
             verification_step: "Replay a synchronized parallel burst against the target endpoint and confirm the state transition executes at most once.".to_string(),
@@ -1916,7 +1919,7 @@ pub fn lookup_living_remediation(vuln_class: &str) -> LivingRemediation {
         "CWE-502" => LivingRemediation {
             vuln_class: "CWE-502".to_string(),
             standard_refs: vec![
-                "OWASP ASVS v5.0 V5".to_string(),
+                "OWASP ASVS v5.0 V1".to_string(),
                 "OWASP Deserialization Cheat Sheet".to_string(),
             ],
             remediation: "Avoid deserializing untrusted binary/polymorphic object graphs; use strict schema-validated data formats (JSON) with explicit type allowlists and integrity signatures.".to_string(),
@@ -1926,7 +1929,7 @@ pub fn lookup_living_remediation(vuln_class: &str) -> LivingRemediation {
             vuln_class: "CWE-611".to_string(),
             standard_refs: vec![
                 "OWASP WSTG-INPV-07".to_string(),
-                "OWASP ASVS v5.0 V5".to_string(),
+                "OWASP ASVS v5.0 V1".to_string(),
             ],
             remediation: "Disable DTD processing and external entity resolution in all XML parsers, and reject documents containing `DOCTYPE` declarations.".to_string(),
             verification_step: "Submit an XML payload with external `SYSTEM` entity declarations and confirm the parser rejects it without local file read or outbound callbacks.".to_string(),
@@ -1935,7 +1938,7 @@ pub fn lookup_living_remediation(vuln_class: &str) -> LivingRemediation {
             vuln_class: "CWE-94".to_string(),
             standard_refs: vec![
                 "OWASP WSTG-INPV-11".to_string(),
-                "OWASP ASVS v5.0 V5".to_string(),
+                "OWASP ASVS v5.0 V1".to_string(),
             ],
             remediation: "Never pass untrusted input into dynamic code evaluation (`eval`, template engines, scripting runtimes); replace with static dispatch or sandboxed declarative expressions.".to_string(),
             verification_step: "Replay code evaluation probes and verify inputs are treated strictly as inert data.".to_string(),
@@ -1944,7 +1947,7 @@ pub fn lookup_living_remediation(vuln_class: &str) -> LivingRemediation {
             vuln_class: "CWE-200".to_string(),
             standard_refs: vec![
                 "OWASP WSTG-INFO-05".to_string(),
-                "OWASP ASVS v5.0 V7/V14".to_string(),
+                "OWASP ASVS v5.0 V14/V16".to_string(),
             ],
             remediation: "Remove sensitive fields, stack traces, and internal metadata from responses, enforce strict response DTO allowlists, and apply Cache-Control: no-store on sensitive endpoints.".to_string(),
             verification_step: "Re-request the affected endpoint and verify sensitive attributes and debug artifacts are absent.".to_string(),

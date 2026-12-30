@@ -943,16 +943,16 @@ const DESTRUCTIVE_PROOF_NOTE: &str = "Not verified: proving this would send a re
 
 /// Fingerprint of a finding: class, host and attack URL, so the same bug found twice shares one.
 fn fingerprint(draft: &FindingDraft, proof: &PocProof) -> String {
-    fingerprint_for(&draft.cwe, &proof.attack.url)
+    fingerprint_for(&draft.cwe, &proof.attack.method, &proof.attack.url)
 }
 
-/// [`fingerprint`] from a CWE and the attacked URL.
-pub(crate) fn fingerprint_for(cwe: &str, attack_url: &str) -> String {
+/// [`fingerprint`] from a CWE, the method and the attacked URL.
+pub(crate) fn fingerprint_for(cwe: &str, method: &str, attack_url: &str) -> String {
     let host = url::Url::parse(attack_url)
         .ok()
         .and_then(|u| u.host_str().map(ToString::to_string))
         .unwrap_or_else(|| "workspace".to_string());
-    compute_finding_fingerprint(cwe, &host, attack_url)
+    compute_finding_fingerprint(cwe, &host, &format!("{} {attack_url}", method.trim()))
 }
 
 /// Why History row `id` is not the control of `proof`, which is an answered exchange of the

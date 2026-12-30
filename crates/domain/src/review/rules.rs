@@ -411,6 +411,7 @@ pub(super) fn scan_patterns(file: &str, text: &str) -> Vec<ReviewFinding> {
                 in_diff: false,
                 partial_fingerprints: BTreeMap::new(),
                 suppression: None,
+                group: None,
             });
         }
     }

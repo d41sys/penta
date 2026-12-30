@@ -4,7 +4,7 @@
 //!    invalid-token, and CR/LF header entries.
 //! 3. JSON-RPC 2.0 §5: `penta-cli mcp serve` bounds frame allocation at 1 MiB (`-32600`),
 //!    returns `-32700` on malformed JSON, and continues serving subsequent valid requests.
-//! 4. OWASP ASVS V12.3 / V13.1: `--out` refuses symlinks and enforces `0o600` on Unix, and
+//! 4. OWASP ASVS 4.0 V12.3 / V13.1: `--out` refuses symlinks and enforces `0o600` on Unix, and
 //!    bounded CLI file reads reject oversized audit/workflow inputs.
 
 use std::fs;

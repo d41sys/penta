@@ -29,7 +29,7 @@
       "id": "client-binary",
       "name": "Client & Binary Suite",
       "summary": "Mobile (Android/iOS/Flutter), thick clients (Electron/Tauri), compiled binary RE (Go/Rust/WASM/IL2CPP), and TLS/PQC CBOM auditing.",
-      "standards": ["OWASP MASVS v2.1", "OWASP ASVS v5.0 V6/V17", "NIST FIPS 203/204", "CycloneDX CBOM"],
+      "standards": ["OWASP MASVS v2.1", "OWASP ASVS v5.0 V11/V12", "NIST FIPS 203/204", "CycloneDX CBOM"],
       "workflow_ids": ["mobile-app-audit", "binary-desktop-re", "crypto-pqc-audit"],
       "default_passive_only": false
     },
@@ -138,7 +138,7 @@
       "suggest_tech": ["jwt"],
       "manifest_path": "examples/plugins/jwt-tool/plugin.yaml",
       "manifest_sha256": "3a353bbce84c28a3e85c7d6cb5e307dbfa2cc7cb65ae13108ac1e14743ca19f9",
-      "bundle_sha256": "e27043829ede24df09ffac4791b945f3112e00018f5a2cd379ae8d9098d90e2c",
+      "bundle_sha256": "efb5151761cb4df3a5db653c69bf4b1fa10dd10c07cd811a2726a7aa5904e73b",
       "ephemeral_supported": false
     },
     {
