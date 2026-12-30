@@ -12,7 +12,6 @@ use weft::kit::Tone;
 use weft::{Act, Cx, El, Strings, col, row};
 
 use super::OnText;
-use super::field::InField;
 use crate::App;
 use ui::{self, Kind, form};
 
@@ -414,9 +413,15 @@ fn save(app: &mut App, act: &mut Act) {
     let mut next = open.text;
     let at = open.range.start;
     next.replace_range(open.range, &written);
-    let selected = InField::of(&next, at..at + written.len());
-    (open.apply)(app, act, next);
-    selected.select(act, open.field);
+    let written = at..at + written.len();
+    super::write_and_select(
+        app,
+        act,
+        (&open.apply, &open.current),
+        next,
+        written,
+        &open.field,
+    );
 }
 
 fn steps_words(decoded: &Decoded, words: &Strings) -> String {

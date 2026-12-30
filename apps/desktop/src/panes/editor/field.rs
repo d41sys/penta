@@ -50,6 +50,36 @@ fn in_text(text: &str, at: usize) -> Option<usize> {
     text.is_char_boundary(out).then_some(out)
 }
 
+/// Where `range` of `written` is in `now`, the text the pane holds after writing it: a pane may
+/// change a line of its own while it takes a text (Content-Length), and everything on either
+/// side of that stays with its neighbours.
+pub fn moved(written: &str, now: &str, range: Range<usize>) -> Range<usize> {
+    let (a, b) = (written.as_bytes(), now.as_bytes());
+    let same_start = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    if range.end <= same_start {
+        return range;
+    }
+    let same_end = a
+        .iter()
+        .rev()
+        .zip(b.iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    if range.start >= a.len() - same_end {
+        return range.start + b.len() - a.len()..range.end + b.len() - a.len();
+    }
+    // The range covers what changed: keep what still fits.
+    let fit = |mut at: usize| {
+        at = at.min(now.len());
+        while !now.is_char_boundary(at) {
+            at -= 1;
+        }
+        at
+    };
+    let start = fit(range.start);
+    start..fit((range.end + b.len()).saturating_sub(a.len())).max(start)
+}
+
 /// The selected bytes of `text` in the field keyed `field` (a text area's `<key>:area`, a code
 /// editor's `<key>:input`); `None` when nothing is selected.
 pub fn selection(cx: &Cx, field: &str, text: &str) -> Option<Range<usize>> {

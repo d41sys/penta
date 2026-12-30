@@ -657,4 +657,77 @@ mod tests {
         rt.advance(0.1);
         assert!(rt.state().repeater.request_menu.is_open());
     }
+
+    /// Runs the request's Edit menu row `row` (and its submenu's `sub`).
+    fn edit(rt: &mut Runtime<App>, row: usize, sub: Option<usize>) {
+        assert!(rt.press_key("repeater-req-edit-menu"));
+        rt.advance(0.1);
+        assert!(rt.press_key(&format!("repeater-req-edit-menu:menu:{row}")));
+        rt.advance(0.1);
+        if let Some(sub) = sub {
+            assert!(rt.press_key(&format!("repeater-req-edit-menu:menu:{row}:sub:{sub}")));
+            rt.advance(0.1);
+        }
+    }
+
+    #[test]
+    fn what_was_written_stays_selected_when_content_length_moves_the_text() {
+        const FIELD: &str = "repeater-request-edit:area";
+        // Convert selection › URL › URL-encode all characters, and back.
+        const ENCODE: (usize, Option<usize>) = (1, Some(3));
+        const DECODE: (usize, Option<usize>) = (1, Some(0));
+        let head = "POST / HTTP/1.1\nHost: a.test\n";
+        for (was, encoded, back) in [
+            // No Content-Length before: the line is put in above the selection.
+            (
+                format!("{head}\nx=<<&y"),
+                format!("{head}Content-Length: 10\n\nx=%3c%3c&y"),
+                format!("{head}Content-Length: 6\n\nx=<<&y"),
+            ),
+            // One more digit above it.
+            (
+                format!("{head}Content-Length: 6\n\nx=<<&y"),
+                format!("{head}Content-Length: 10\n\nx=%3c%3c&y"),
+                format!("{head}Content-Length: 6\n\nx=<<&y"),
+            ),
+        ] {
+            let (_temp, mut rt) = window();
+            rt.update(|app, _| {
+                app.repeater.pair.request = Mode::Raw;
+                let at = app.repeater.active;
+                app.repeater.tabs[at].text = was.clone();
+            });
+            rt.advance(0.1);
+            select(&mut rt, FIELD, &was, "<<");
+            edit(&mut rt, ENCODE.0, ENCODE.1);
+            assert_eq!(rt.state().repeater.tab().unwrap().text, encoded);
+            edit(&mut rt, DECODE.0, DECODE.1);
+            assert_eq!(rt.state().repeater.tab().unwrap().text, back);
+        }
+
+        // Edit decoded, then a conversion of what it wrote.
+        let (_temp, mut rt) = window();
+        let was = format!("{head}\nq=%3Cb%3E&z");
+        rt.update(|app, _| {
+            app.repeater.pair.request = Mode::Raw;
+            let at = app.repeater.active;
+            app.repeater.tabs[at].text = was.clone();
+        });
+        rt.advance(0.1);
+        select(&mut rt, FIELD, &was, "%3Cb%3E");
+        edit(&mut rt, 0, None);
+        rt.update(|_, act| {
+            act.focus("editor-decoded-value:area");
+            act.set_selection("editor-decoded-value:area", 1, 2);
+        });
+        rt.ime_insert("<<", None);
+        rt.advance(0.1);
+        assert!(rt.press_key("editor-decoded-primary"));
+        rt.advance(0.1);
+        edit(&mut rt, DECODE.0, DECODE.1);
+        assert_eq!(
+            rt.state().repeater.tab().unwrap().text,
+            format!("{head}Content-Length: 8\n\nq=<<<>&z")
+        );
+    }
 }

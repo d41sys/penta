@@ -695,14 +695,14 @@ pub fn convert_menu(
     text: &str,
     field: &str,
     sel: Option<Range<usize>>,
-    apply: &OnText,
+    (apply, current): (&OnText, &decoded::Current),
 ) -> Vec<MenuOption<App>> {
     GROUPS
         .iter()
         .map(|(group, items)| {
             let subs = items
                 .iter()
-                .map(|&c| convert_item(text, field, sel.clone(), apply, c))
+                .map(|&c| convert_item(text, field, sel.clone(), (apply, current), c))
                 .collect();
             let group = if *group == "Construct string" {
                 crate::i18n::text("editor.construct_string")
@@ -718,13 +718,14 @@ fn convert_item(
     text: &str,
     field: &str,
     sel: Option<Range<usize>>,
-    apply: &OnText,
+    (apply, current): (&OnText, &decoded::Current),
     c: Conversion,
 ) -> MenuOption<App> {
     let Some(range) = sel else {
         return MenuOption::new(crate::i18n::text(c.key())).disabled(true);
     };
-    let (text, area, apply) = (text.to_string(), field.to_string(), Arc::clone(apply));
+    let (text, area) = (text.to_string(), field.to_string());
+    let (apply, current) = (Arc::clone(apply), Arc::clone(current));
     MenuOption::new(crate::i18n::text(c.key())).on_press(move |s: &mut App, act| {
         match c.apply(&text[range.clone()]) {
             Ok(out) => {
@@ -732,13 +733,29 @@ fn convert_item(
                 next.push_str(&text[..range.start]);
                 next.push_str(&out);
                 next.push_str(&text[range.end..]);
-                let written = field::InField::of(&next, range.start..range.start + out.len());
-                apply(s, act, next);
-                written.select(act, area.clone());
+                let written = range.start..range.start + out.len();
+                write_and_select(s, act, (&apply, &current), next, written, &area);
             }
             Err(e) => s.toast(Tone::Warning, format!("{}: {e}", s.text(c.key()))),
         }
     })
+}
+
+/// Writes `next` into the pane and selects `written` of it where the pane now has it.
+fn write_and_select(
+    app: &mut App,
+    act: &mut Act,
+    (apply, current): (&OnText, &decoded::Current),
+    next: String,
+    written: Range<usize>,
+    field: &str,
+) {
+    let before = next.clone();
+    apply(app, act, next);
+    if let Some(now) = current(app) {
+        let written = field::moved(&before, now, written);
+        field::InField::of(now, written).select(act, field.to_string());
+    }
 }
 
 /// The request edits: Change request method, Change body encoding › the three encodings (the
@@ -818,29 +835,34 @@ pub fn edit_menu(
         c..c
     });
     let mut items = vec![decoded_item(text, key, sel.clone(), (apply, current))];
-    items.extend(convert_menu(text, key, sel, apply));
+    items.extend(convert_menu(text, key, sel, (apply, current)));
     items.push(MenuOption::separator());
-    items.push(insert_payload(text, key, at, apply));
+    items.push(insert_payload(text, key, at, (apply, current)));
     items.extend(request_menu(text, apply, paste));
     items
 }
 
 /// Insert Collaborator payload: a fresh payload URL (`collaborator::payload`) in place of the
 /// selection or at the caret, then selected.
-fn insert_payload(text: &str, field: &str, at: Range<usize>, apply: &OnText) -> MenuOption<App> {
-    let (text, area, apply) = (text.to_string(), field.to_string(), Arc::clone(apply));
+fn insert_payload(
+    text: &str,
+    field: &str,
+    at: Range<usize>,
+    (apply, current): (&OnText, &decoded::Current),
+) -> MenuOption<App> {
+    let (text, area) = (text.to_string(), field.to_string());
+    let (apply, current) = (Arc::clone(apply), Arc::clone(current));
     MenuOption::new(crate::i18n::text("editor.insert_collaborator")).on_press(
         move |s: &mut App, _| {
-            let (text, area, apply, at) =
-                (text.clone(), area.clone(), Arc::clone(&apply), at.clone());
+            let (text, area, at) = (text.clone(), area.clone(), at.clone());
+            let (apply, current) = (Arc::clone(&apply), Arc::clone(&current));
             crate::panes::collaborator::payload(s, move |s, act, url| {
                 let mut next = String::with_capacity(text.len() + url.len());
                 next.push_str(&text[..at.start]);
                 next.push_str(&url);
                 next.push_str(&text[at.end..]);
-                let written = field::InField::of(&next, at.start..at.start + url.len());
-                apply(s, act, next);
-                written.select(act, area);
+                let written = at.start..at.start + url.len();
+                write_and_select(s, act, (&apply, &current), next, written, &area);
             });
         },
     )

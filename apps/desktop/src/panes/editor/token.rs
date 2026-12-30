@@ -76,7 +76,8 @@ fn atom(bytes: &[u8], at: usize) -> Option<Atom> {
 
 /// The tokens `message` (a raw request) carries, in order.
 pub fn find(message: &str) -> Vec<Found> {
-    let bytes = &message.as_bytes()[..message.len().min(MAX_SCAN)];
+    let bytes = message.as_bytes();
+    let scanned = bytes.len().min(MAX_SCAN);
     let mut search = Search {
         message,
         body: body_start(message),
@@ -85,7 +86,7 @@ pub fn find(message: &str) -> Vec<Found> {
     };
     let mut run: Vec<Atom> = Vec::new();
     let mut at = 0;
-    while at < bytes.len() && !search.done() {
+    while at < scanned && !search.done() {
         match atom(bytes, at) {
             Some(a) if a.c != b'=' => {
                 run.push(a);
@@ -121,7 +122,10 @@ pub fn find(message: &str) -> Vec<Found> {
             }
         }
     }
-    search.take(&run);
+    // A run the bound cut through is not a token: its end was not read.
+    if atom(bytes, at).is_none() {
+        search.take(&run);
+    }
     search.out
 }
 
@@ -738,5 +742,14 @@ mod tests {
         assert!(in_chunked_body(&chunked, &find(&chunked)[0]));
         let header = format!("POST / HTTP/1.1\nTransfer-Encoding: chunked\nA: {old}\n\n0\n\n");
         assert!(!in_chunked_body(&header, &find(&header)[0]));
+    }
+
+    #[test]
+    fn a_token_the_scan_bound_cuts_through_is_not_listed() {
+        let t = token(r#"{"sub":"bob"}"#);
+        let at = |end: usize| format!("{}{t} x", " ".repeat(end - t.len()));
+        assert_eq!(find(&at(MAX_SCAN))[0].token, t);
+        assert!(find(&at(MAX_SCAN + 1)).is_empty());
+        assert!(find(&at(MAX_SCAN + t.len() / 2)).is_empty());
     }
 }

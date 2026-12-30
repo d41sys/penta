@@ -1190,6 +1190,89 @@ fn asking_and_proving_attach_the_request_without_its_login_and_send_nothing() {
 }
 
 #[test]
+fn an_external_agent_gets_the_attached_request_scrubbed_and_framed() {
+    use crate::panes::message::{Agent, ask_agent};
+    let (mut rt, shots, log) = acp_chat("acp-docs");
+    let id = recorded(&rt);
+    rt.update(|app, _| ask_agent(app, id, Agent::Ask));
+    until(&mut rt, "the attachment", attached);
+    send(&mut rt, &shots, "look at it");
+    until(&mut rt, "the turn to reach the agent", |_| {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .contains("look at it")
+    });
+    let sent = std::fs::read_to_string(&log).unwrap();
+    for there in [
+        "kept-header-7",
+        "operator_document",
+        &format!("History request #{id}"),
+    ] {
+        assert!(sent.contains(there), "{there}: {sent}");
+    }
+    for secret in ["sk-secret-token", "bob-secret", "urlsecret4417"] {
+        assert!(!sent.contains(secret), "{secret}: {sent}");
+    }
+}
+
+#[test]
+fn trying_a_side_question_again_keeps_its_request_or_sends_nothing() {
+    use crate::panes::message::{Agent, ask_agent};
+    let failing = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let fails = Arc::clone(&failing);
+    let (addr, seen) = provider_answering(move |_| {
+        if fails.load(std::sync::atomic::Ordering::SeqCst) {
+            ("400 Bad Request", r#"{"error":{"message":"no"}}"#)
+        } else {
+            ("200 OK", REPLY)
+        }
+    });
+    let folder = workspace("agent-side-retry", two_providers(addr));
+    let (mut rt, _shots) = open(&folder);
+    let id = recorded(&rt);
+    let failed = |a: &App| a.agent.side.turns.last().is_some_and(|t| t.error.is_some());
+    let retry = |rt: &mut Runtime<App>| {
+        rt.advance(0.1);
+        assert!(rt.press_key("agent-side-retry"));
+    };
+
+    rt.update(|app, _| ask_agent(app, id, Agent::Explain));
+    until(&mut rt, "the failure", failed);
+    failing.store(false, std::sync::atomic::Ordering::SeqCst);
+    retry(&mut rt);
+    until(&mut rt, "the answer", |a| {
+        !a.agent.side.busy && a.agent.side.turns.iter().all(|t| t.error.is_none())
+    });
+    assert!(
+        seen.lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .contains("kept-header-7")
+    );
+
+    failing.store(true, std::sync::atomic::Ordering::SeqCst);
+    rt.update(|app, _| ask_agent(app, id, Agent::Explain));
+    until(&mut rt, "the second failure", |a| {
+        !a.agent.side.busy && failed(a)
+    });
+    let asked = seen.lock().unwrap().len();
+    rt.update(|app, _| {
+        let other = app
+            .agent
+            .autonomous
+            .registry
+            .create("other", Default::default());
+        crate::panes::agent::autonomous::select_chat(app, other.unwrap());
+    });
+    retry(&mut rt);
+    linger(&mut rt);
+    assert_eq!(seen.lock().unwrap().len(), asked, "nothing was sent");
+    let words = rt.state().agent.side.turns.last().unwrap().error.clone();
+    assert_eq!(words, Some(rt.state().text("agent.side.retry_gone")));
+}
+
+#[test]
 fn explaining_asks_beside_the_chat_with_the_attached_request() {
     use crate::panes::message::{Agent, ask_agent};
     let (addr, seen) = provider();
@@ -1257,6 +1340,7 @@ fn explaining_asks_beside_the_chat_with_the_attached_request() {
     assert!(ask(&mut rt, true, 2), "a follow-up keeps it");
     assert!(!ask(&mut rt, false, 3), "a later /btw does not");
     assert!(rt.state().agent.side.attached.is_none());
+    assert!(rt.rect_of("agent-side-dropped").is_some(), "and it is said");
 
     rt.update(|app, _| ask_agent(app, id, Agent::Explain));
     until(&mut rt, "the answer", |a| a.agent.side.turns.len() == 4);

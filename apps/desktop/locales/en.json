@@ -1877,6 +1877,8 @@
   "agent.data_local": "Data stays local",
   "agent.side.attached": "Goes with each question you type here, until you remove it or change the chat or model.",
   "agent.side.dropped": "The attachment was removed because the chat or the model changed.",
+  "agent.side.dropped_new": "A /btw is a new question, so the request attached before is no longer attached.",
+  "agent.side.retry_gone": "The request this question went with is no longer attached, so it was not sent again.",
   "crash.title": "Penta hit an error last time",
   "crash.body": "A crash report was saved on this computer. Nothing was sent anywhere.",
   "crash.show": "Show file",

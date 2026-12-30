@@ -44,8 +44,8 @@ pub struct SideTurn {
     pub error: Option<String>,
     /// The answer is the workspace snapshot alone: no model took part.
     pub offline: bool,
-    /// The label of what went with the question.
-    pub attached: Option<String>,
+    /// What went with the question: its History id and label.
+    pub attached: Option<(Option<i64>, String)>,
 }
 
 /// A recorded request handed to the side panel: what its chip says and what the model gets.
@@ -72,8 +72,8 @@ pub struct SideState {
     pub turns: Vec<SideTurn>,
     /// Goes with each question typed here, until it is taken off.
     pub attached: Option<Attached>,
-    /// The attachment was taken off because the chat or the model changed.
-    pub dropped: bool,
+    /// Why the attachment was last taken off without being asked to, as a string key.
+    pub dropped: Option<&'static str>,
     pub md: chat::MdCache,
     pub split: SplitState,
 }
@@ -86,7 +86,7 @@ impl Default for SideState {
             busy: false,
             turns: Vec::new(),
             attached: None,
-            dropped: false,
+            dropped: None,
             md: chat::MdCache::default(),
             split: SplitState::new(0.62),
         }
@@ -111,14 +111,15 @@ pub fn open_and_ask(app: &mut App, question: String, attachment: Option<Attachme
         app.toast(Tone::Neutral, app.text("agent.side.still_answering"));
         return;
     }
-    app.agent.side.dropped = false;
+    app.agent.side.dropped = (attachment.is_none() && app.agent.side.attached.is_some())
+        .then_some("agent.side.dropped_new");
     app.agent.side.attached = attachment.map(|attachment| Attached {
         attachment,
         chat: app.agent.autonomous.selected_id,
         backend: app.agent.autonomous.setup().backend.clone(),
         model: None,
     });
-    ask(app, question);
+    ask(app, question, false);
 }
 
 /// Takes the attachment off when the chat or the model it was made for is not the one now.
@@ -132,19 +133,20 @@ pub fn follow_chat(app: &mut App) {
         .is_some_and(|a| a.chat != chat || a.backend != backend)
     {
         side.attached = None;
-        side.dropped = true;
+        side.dropped = Some("agent.side.dropped");
     }
 }
 
 fn ask_typed(app: &mut App) {
     let question = std::mem::take(&mut app.agent.side.input);
-    if !question.trim().is_empty() && !ask(app, question.clone()) {
+    if !question.trim().is_empty() && !ask(app, question.clone(), false) {
         app.agent.side.input = question;
     }
 }
 
-/// Asks `question`; false when one is already being answered or nothing can be asked.
-fn ask(app: &mut App, question: String) -> bool {
+/// Asks `question`; false when one is already being answered or nothing can be asked. A retry
+/// is not sent at all when its attachment turns out to have gone.
+fn ask(app: &mut App, question: String, retry: bool) -> bool {
     let question = question.trim().to_string();
     if question.is_empty() {
         return false;
@@ -173,7 +175,9 @@ fn ask(app: &mut App, question: String) -> bool {
     let attached = app.agent.side.attached.clone();
     app.agent.side.busy = true;
     let asked = question.clone();
-    let label = attached.as_ref().map(|a| a.attachment.label.clone());
+    let label = attached
+        .as_ref()
+        .map(|a| (a.attachment.document.history_id, a.attachment.label.clone()));
     let kept = label.clone();
     app.spawn(
         async move {
@@ -203,6 +207,9 @@ fn ask(app: &mut App, question: String) -> bool {
             let moved = attached
                 .as_ref()
                 .is_some_and(|a| a.model.as_ref().is_some_and(|had| *had != model));
+            if moved && retry {
+                return Ok((None, name, kind, base_url, (model, moved)));
+            }
             let documents: Vec<ContextDocument> = attached
                 .filter(|_| !moved)
                 .map(|a| a.attachment.document)
@@ -221,20 +228,30 @@ fn ask(app: &mut App, question: String) -> bool {
             )
             .await
             .response;
-            Ok::<_, String>((answer, name, kind, base_url, (model, moved)))
+            Ok::<_, String>((Some(answer), name, kind, base_url, (model, moved)))
         },
         move |app, _, result| {
             let turn = match result {
                 Ok((answer, name, kind, base_url, (model, moved))) => {
+                    let gone = app.text("agent.side.retry_gone");
                     let side = &mut app.agent.side;
                     if moved {
                         side.attached = None;
-                        side.dropped = true;
-                    } else if answer.used_llm
-                        && let Some(attached) = &mut side.attached
-                    {
+                        side.dropped = Some("agent.side.dropped");
+                    } else if let Some(attached) = &mut side.attached {
                         attached.model = Some(model);
                     }
+                    let Some(answer) = answer else {
+                        side.busy = false;
+                        side.turns.push(SideTurn {
+                            question: asked,
+                            answer: String::new(),
+                            error: Some(gone),
+                            offline: true,
+                            attached: kept,
+                        });
+                        return;
+                    };
                     SideTurn {
                         question: asked,
                         attached: label.filter(|_| !moved),
@@ -265,13 +282,31 @@ fn ask(app: &mut App, question: String) -> bool {
     true
 }
 
+/// Asks the failed question again with what went with it, and not at all without that.
 fn retry(app: &mut App) {
+    if app.agent.side.busy {
+        return;
+    }
+    follow_chat(app);
+    let gone = app.text("agent.side.retry_gone");
     let side = &mut app.agent.side;
-    if side.busy {
+    let Some(last) = side.turns.last_mut() else {
+        return;
+    };
+    let held = side.attached.as_ref().map(|a| {
+        (
+            a.attachment.document.history_id,
+            a.attachment.label.as_str(),
+        )
+    });
+    if let Some((id, label)) = &last.attached
+        && held != Some((*id, label.as_str()))
+    {
+        last.error = Some(gone);
         return;
     }
     if let Some(last) = side.turns.pop() {
-        ask(app, last.question);
+        ask(app, last.question, true);
     }
 }
 
@@ -280,7 +315,7 @@ fn clear(app: &mut App) {
     side.turns.clear();
     side.input.clear();
     side.attached = None;
-    side.dropped = false;
+    side.dropped = None;
 }
 
 fn fill(app: &mut App, words: String) {
@@ -311,7 +346,10 @@ pub fn side_part(app: &App, cx: &Cx, width: f32) -> El<App> {
                 &format!("agent-side-q-{i}"),
                 width,
                 &turn.question,
-                turn.attached.clone().into_iter().collect(),
+                turn.attached
+                    .iter()
+                    .map(|(_, label)| label.clone())
+                    .collect(),
             ));
             if !turn.answer.is_empty() {
                 if turn.offline {
@@ -378,16 +416,13 @@ pub fn side_part(app: &App, cx: &Cx, width: f32) -> El<App> {
                 cx.text("agent.side.attached"),
             ))
     });
-    let dropped = side.dropped.then(|| {
+    let dropped = side.dropped.map(|why| {
         row()
             .key("agent-side-dropped")
             .w_full()
             .shrink(0.0)
             .pad_xy(pad, 0.0)
-            .child(note(
-                "agent-side-dropped-note",
-                cx.text("agent.side.dropped"),
-            ))
+            .child(note("agent-side-dropped-note", cx.text(why)))
     });
     let input = row()
         .key("agent-side-ask")

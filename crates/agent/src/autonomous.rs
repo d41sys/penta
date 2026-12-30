@@ -943,7 +943,10 @@ fn build_selected_skills_block(
     )
 }
 
-pub(crate) fn build_documents_block(
+/// The attached documents as the model gets them, scrubbed, each in its untrusted-data frame.
+/// Empty when there are none.
+#[must_use]
+pub fn build_documents_block(
     documents: &[ContextDocument],
     run_nonce: &str,
     scrubber: &ModelVisibleScrubber<'_>,
