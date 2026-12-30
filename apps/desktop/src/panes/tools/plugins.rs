@@ -1114,7 +1114,7 @@ fn run_in_terminal(app: &mut App, act: &mut weft::Act, cmd: &str) {
 mod tests {
     use super::*;
     use crate::panes::tools::registry::load_tools;
-    use crate::panes::tools::resolve_registry_path;
+    use ::plugins::resolve_registry_path;
 
     fn state() -> State {
         let loaded = load_tools(resolve_registry_path().as_deref(), &crate::i18n::words());

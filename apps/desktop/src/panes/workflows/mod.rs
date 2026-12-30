@@ -274,7 +274,7 @@ pub fn build_fallback_registry() -> PluginRegistry {
 /// The registry the Tools pane reads and where it is, or the built-in workflows when there is
 /// none.
 pub fn load_registry_with_fallback() -> (PluginRegistry, String) {
-    crate::panes::tools::resolve_registry_path()
+    plugins::resolve_registry_path()
         .and_then(|path| {
             Some((
                 PluginRegistry::load(&path).ok()?,
