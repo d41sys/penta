@@ -475,6 +475,37 @@ async fn a_clean_coverage_result_does_not_erase_a_reported_one() -> TestResult {
         rows.iter().map(|r| r.outcome.as_str()).collect::<Vec<_>>(),
         ["reported"]
     );
+
+    // Once the gate or the person dismisses the finding, nothing is reported any more.
+    for (by, id) in [("gate", "c4"), ("person", "c5")] {
+        match by {
+            "gate" => {
+                store.set_findings_lane(&["F-1".to_string()], domain::FindingLane::Refuted)?
+            }
+            _ => store.set_findings_triage_state(&["F-1".to_string()], "false_positive")?,
+        };
+        let mut row = rows[0].clone();
+        row.updated_at_ms += 1;
+        store.upsert_coverage_entry(&row)?;
+        let backend = ScriptedLlm::new(vec![
+            turn("", vec![record(id, "not_applicable")]),
+            turn("done", vec![]),
+        ]);
+        let summary = run_autonomous_loop_with_options(
+            &backend,
+            &AutonomousConfig::new("coverage"),
+            "Check orders again",
+            &ctx,
+            &AutonomousRunOptions::default(),
+        )
+        .await?;
+        let said = tool_result(&summary.messages, id).ok_or("no result")?;
+        assert!(said.starts_with("Recorded coverage"), "{by}: {said}");
+        assert_eq!(store.list_coverage_entries()?[0].outcome, "not_applicable");
+        // Back to a finding that stands, for the next one.
+        store.set_findings_lane(&["F-1".to_string()], domain::FindingLane::Candidate)?;
+        store.set_findings_triage_state(&["F-1".to_string()], "pending")?;
+    }
     Ok(())
 }
 

@@ -2963,52 +2963,62 @@ impl WorkspaceStore {
     }
 
     pub fn upsert_coverage_entry(&self, entry: &CoverageEntryRecord) -> Result<(), StoreError> {
-        self.write_coverage_entry(entry, "").map(drop)
-    }
-
-    /// Whether the row was written; `unless` is the condition on replacing one.
-    fn write_coverage_entry(
-        &self,
-        entry: &CoverageEntryRecord,
-        unless: &str,
-    ) -> Result<bool, StoreError> {
         let conn = self
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let written = conn.execute(
-            &format!("INSERT INTO coverage_entries (id, surface, risk_area, outcome, evidence, reason, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(id) DO UPDATE SET
-               surface = excluded.surface,
-               risk_area = excluded.risk_area,
-               outcome = excluded.outcome,
-               evidence = excluded.evidence,
-               reason = excluded.reason,
-               updated_at_ms = excluded.updated_at_ms {unless}"),
-            params![
-                entry.id,
-                entry.surface,
-                entry.risk_area,
-                entry.outcome,
-                entry.evidence,
-                entry.reason,
-                entry.updated_at_ms
-            ],
-        )?;
-        Ok(written > 0)
+        write_coverage_entry(&conn, entry)
     }
 
     /// [`Self::upsert_coverage_entry`] for a result a run records: an entry that says `reported`
-    /// is only replaced by another `reported`. `false` when it stood.
+    /// is only replaced by another `reported`, or once the finding it cites is dismissed or gone.
+    /// `cited` reads that finding's id from the entry's evidence; an entry that cites none stands.
+    /// `false` when it stood.
     ///
     /// # Errors
-    /// When the write fails.
-    pub fn record_coverage_result(&self, entry: &CoverageEntryRecord) -> Result<bool, StoreError> {
-        self.write_coverage_entry(
-            entry,
-            "WHERE coverage_entries.outcome != 'reported' OR excluded.outcome = 'reported'",
-        )
+    /// When the entry or its finding cannot be read, or the write fails.
+    pub fn record_coverage_result(
+        &self,
+        entry: &CoverageEntryRecord,
+        cited: fn(&str) -> Option<&str>,
+    ) -> Result<bool, StoreError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // One transaction: no other writer changes the entry or the finding in between.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let reported: Option<String> = tx
+            .query_row(
+                "SELECT evidence FROM coverage_entries WHERE id = ?1 AND outcome = 'reported'",
+                params![entry.id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if entry.outcome != "reported"
+            && let Some(evidence) = reported
+            && match cited(&evidence) {
+                Some(id) => finding_stands_in(&tx, id)?,
+                None => true,
+            }
+        {
+            return Ok(false);
+        }
+        write_coverage_entry(&tx, entry)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Whether the finding `id` exists and neither the proof gate nor a person dismissed it.
+    ///
+    /// # Errors
+    /// When it cannot be read.
+    pub fn finding_stands(&self, id: &str) -> Result<bool, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        finding_stands_in(&conn, id)
     }
 
     pub fn list_coverage_entries(&self) -> Result<Vec<CoverageEntryRecord>, StoreError> {
@@ -6193,6 +6203,39 @@ fn map_binary_triage_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredBina
 /// judged since. Only the gate writes the status `dismissed`.
 const DISMISSED_BY_GATE: &str =
     "(f.status = 'dismissed' AND f.lane = 'refuted' AND ft.triage_status = 'pending')";
+
+fn finding_stands_in(conn: &Connection, id: &str) -> Result<bool, StoreError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM findings
+         WHERE id = ?1 AND lane != 'refuted' AND status != 'false_positive')",
+        params![id],
+        |row| row.get(0),
+    )?)
+}
+
+fn write_coverage_entry(conn: &Connection, entry: &CoverageEntryRecord) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT INTO coverage_entries (id, surface, risk_area, outcome, evidence, reason, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+               surface = excluded.surface,
+               risk_area = excluded.risk_area,
+               outcome = excluded.outcome,
+               evidence = excluded.evidence,
+               reason = excluded.reason,
+               updated_at_ms = excluded.updated_at_ms",
+        params![
+            entry.id,
+            entry.surface,
+            entry.risk_area,
+            entry.outcome,
+            entry.evidence,
+            entry.reason,
+            entry.updated_at_ms
+        ],
+    )?;
+    Ok(())
+}
 
 /// What a report of a finding with `status` says of it.
 fn reported_result(status: &str) -> MachineResult {

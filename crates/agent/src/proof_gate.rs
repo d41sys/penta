@@ -1365,11 +1365,14 @@ fn store_verified(
         report.level,
         &others.exchanges,
     ));
-    let mut note = format!(
-        "Oracle held on the attack and on a fresh replay and failed on the control. The control \
-         differed from the attack in its {}.",
-        others.differed
-    );
+    let mut note =
+        "Oracle held on the attack and on a fresh replay and failed on the control.".to_string();
+    if !others.differed.is_empty() {
+        note = format!(
+            "{note} The control differed from the attack in its {}.",
+            others.differed
+        );
+    }
     if let Some(seen) = &others.seen {
         note = format!("{note} {seen}");
     }

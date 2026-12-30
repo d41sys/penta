@@ -986,7 +986,8 @@ fn mcp_verify_poc_sends_what_it_is_given_whatever_hooks_are_on() -> Result<(), B
 /// the tools that answer with traffic; a `code` that is an ordinary value stays.
 #[test]
 fn oauth_and_one_time_codes_are_masked_in_every_traffic_answer() -> Result<(), Box<dyn Error>> {
-    const OAUTH: &str = "AuthCode9xQ2mLr7Tz";
+    // Too short to be taken for a code anywhere but in an OAuth exchange.
+    const OAUTH: &str = "AuthCode9x";
     const OTP: &str = "481516";
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let addr = listener.local_addr()?;
@@ -1054,5 +1055,14 @@ fn oauth_and_one_time_codes_are_masked_in_every_traffic_answer() -> Result<(), B
     // A search does not tell whether a masked value is there.
     assert_eq!(text(3), "[]");
     assert_eq!(text(4), "[]");
+    let out = ws.join("traffic.har");
+    let export = crate::cli()
+        .args(["export", "--workspace", &ws_arg, "--format", "har", "--out"])
+        .arg(&out)
+        .output()?;
+    assert!(export.status.success(), "{export:?}");
+    let har = std::fs::read_to_string(&out)?;
+    assert!(har.contains("client.example/done?code="), "{har}");
+    assert!(!har.contains(OAUTH), "{har}");
     Ok(())
 }

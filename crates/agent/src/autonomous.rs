@@ -46,7 +46,9 @@ use url::Url;
 
 use crate::budget::{self, BudgetLedger, Usage};
 use crate::compaction::{self, CompactionError, CompactionJob, CompactionReport};
-use crate::coverage_claim::{AGENT_ENTRY, CoverageClaim, check_coverage, record_claim};
+use crate::coverage_claim::{
+    AGENT_ENTRY, CoverageClaim, check_coverage, cited_finding, record_claim,
+};
 use crate::guardrails::{
     AntiPollDetector, DEFAULT_STAGNATION_THRESHOLD, ProgressSnapshot, StagnationDetector, Verdict,
 };
@@ -2750,7 +2752,7 @@ async fn execute_agent_tool(
                 reason,
                 updated_at_ms: now_ms(),
             };
-            match store.record_coverage_result(&rec) {
+            match store.record_coverage_result(&rec, cited_finding) {
                 Ok(recorded) => {
                     let outcome = canonical_outcome.as_str();
                     let mut said = if recorded {

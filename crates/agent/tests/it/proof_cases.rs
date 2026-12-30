@@ -1016,7 +1016,7 @@ fn dead_session() -> Case {
         vec![sub(
             "CWE-862",
             get_with("/staff/reports", &[("Cookie", "session=old")]),
-            get_with("/account", &[("Cookie", "session=old")]),
+            get_with("/account/reports", &[("Cookie", "session=old")]),
             body("Back office"),
             Expect::Open(&[ANYONE]),
         )],
@@ -1938,6 +1938,40 @@ async fn a_control_that_is_another_request_does_not_verify() -> TestResult {
     for (i, (control, expect)) in cases.into_iter().enumerate() {
         let submission = against(control, expect);
         let got = submit("unfit", echo_and_public(), &echo_and_public(), &submission).await?;
+        assert!(meets(&got, &submission.expect), "case {i}: {got:?}");
+    }
+    Ok(())
+}
+
+/// A changed path has to have something in common with the attack's.
+#[tokio::test]
+async fn a_changed_path_verifies_only_when_it_is_related() -> TestResult {
+    let server = || {
+        stateless(|r| match r.path.as_str() {
+            "/users/2/orders/9" | "/api/users/1'" | "/a/b/c" => ok("root:x:0:0 secret"),
+            _ => ok("nothing here"),
+        })
+    };
+    let held = || Expect::Open(&["the control is another request"]);
+    let mut empty_body = get("/users/2/orders/9");
+    empty_body.body = Some("");
+    for (i, (attack, control, expect)) in [
+        // Two identifiers, not next to each other.
+        (
+            get("/users/2/orders/9"),
+            get("/users/1/orders/5"),
+            Expect::Verified,
+        ),
+        // No body and an empty one.
+        (empty_body, get("/users/1/orders/5"), Expect::Verified),
+        (get("/api/users/1'"), get("/health"), held()),
+        (get("/a/b/c"), get("/x/y/z"), held()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let submission = sub("CWE-200", attack, control, body("root:x:0:0"), expect);
+        let got = submit("related", server(), &server(), &submission).await?;
         assert!(meets(&got, &submission.expect), "case {i}: {got:?}");
     }
     Ok(())

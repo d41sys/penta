@@ -963,7 +963,9 @@ pub(crate) fn control_fit(proof: &PocProof) -> Result<String, String> {
     let fields = |request: &PocRequest| -> BTreeSet<(String, String)> {
         echo::fields(request)
             .into_iter()
-            .filter(|(of, _)| of == "qn" || of == "bn" || of.starts_with("bn:"))
+            .filter(|(of, name)| {
+                !name.is_empty() && (of == "qn" || of == "bn" || of.starts_with("bn:"))
+            })
             .collect()
     };
     let unfit = if method {
@@ -977,9 +979,10 @@ pub(crate) fn control_fit(proof: &PocProof) -> Result<String, String> {
             ])
         })
     } else if path {
-        // The path is the input tried only when one stretch of it changed and no field did.
+        // The path is the input tried only when no field name changed and the paths have a
+        // segment in common, or are one segment each.
         let names = fields(attack) != fields(control);
-        (names || !one_stretch_differs(x.path(), y.path()))
+        (names || !paths_related(x.path(), y.path()))
             .then(|| named(&[(true, "path"), (names, "query or body field names")]))
     } else {
         None
@@ -987,6 +990,11 @@ pub(crate) fn control_fit(proof: &PocProof) -> Result<String, String> {
     match unfit {
         Some(differ) => Err(differ),
         None => Ok(named(&[
+            (x.scheme() != y.scheme(), "scheme"),
+            (
+                x.port_or_known_default() != y.port_or_known_default(),
+                "port",
+            ),
             (method, "method"),
             (path, "path"),
             (query, "query"),
@@ -997,16 +1005,12 @@ pub(crate) fn control_fit(proof: &PocProof) -> Result<String, String> {
     }
 }
 
-/// Whether the segments in which two paths differ are next to each other. Paths of different
-/// lengths always are, between what they start and end with alike.
-fn one_stretch_differs(a: &str, b: &str) -> bool {
-    let (a, b) = (a.split('/'), b.split('/'));
-    if a.clone().count() != b.clone().count() {
-        return true;
+fn paths_related(a: &str, b: &str) -> bool {
+    fn segments(path: &str) -> impl Iterator<Item = &str> {
+        path.split('/').filter(|segment| !segment.is_empty())
     }
-    let mut differs = a.zip(b).map(|(a, b)| a != b).skip_while(|differs| !differs);
-    differs.by_ref().take_while(|differs| *differs).count();
-    differs.all(|differs| !differs)
+    segments(a).any(|x| segments(b).any(|y| x == y))
+        || (segments(a).count() == 1 && segments(b).count() == 1)
 }
 
 /// The numbers of a `computed` or `timed` proof go into its attack, all of them, and never into
@@ -3730,5 +3734,22 @@ mod tests {
         .await?;
         assert_eq!(observed.status, 200);
         Ok(())
+    }
+
+    #[test]
+    fn a_control_on_another_scheme_is_named_as_that() {
+        let proof = |attack: &str, control: &str| {
+            serde_json::from_value::<PocProof>(serde_json::json!({
+                "attack": { "method": "GET", "url": attack },
+                "control": { "method": "GET", "url": control },
+                "oracle": { "type": "status", "status": 200 },
+            }))
+        };
+        let differed = proof("http://t.example:80/x", "https://t.example:80/x")
+            .map(|proof| control_fit(&proof));
+        assert!(
+            matches!(&differed, Ok(Ok(parts)) if parts == "scheme, port" || parts == "scheme"),
+            "{differed:?}"
+        );
     }
 }
