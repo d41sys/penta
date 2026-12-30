@@ -262,7 +262,7 @@ async fn crawl_through_the_proxy_is_recorded_as_crawler_and_never_intercepted() 
     .await?;
     browser.close().await;
     let held = proxy.intercept.list_pending().len();
-    proxy.shutdown();
+    proxy.shutdown().await;
 
     assert_eq!(report.pages.len(), 2, "{report:?}");
     assert_eq!(held, 0);
@@ -373,7 +373,7 @@ async fn what_a_crawled_page_loads_is_requested_without_a_mark_of_penta() -> Tes
     )
     .await?;
     browser.close().await;
-    proxy.shutdown();
+    proxy.shutdown().await;
 
     let mut reached = std::collections::BTreeSet::new();
     while let Ok((name, head)) = heads.try_recv() {
@@ -450,7 +450,7 @@ async fn socks5_does_not_relay_to_a_crawl_port() -> TestResult {
     let listener = proxy.crawler_listener().await?;
     assert_eq!(socks5_reply(socks.listen_addr, app).await?, 0);
     assert_eq!(socks5_reply(socks.listen_addr, listener.addr).await?, 2);
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -504,7 +504,7 @@ async fn the_proxy_does_not_relay_to_a_crawl_port() -> TestResult {
                 .iter()
                 .all(|t| t.tool != TrafficTool::Crawler)
         );
-        proxy.shutdown();
+        proxy.shutdown().await;
     }
     Ok(())
 }
@@ -552,7 +552,7 @@ async fn only_the_crawl_port_is_the_crawlers_and_it_follows_scope_and_closes() -
     drop(listener);
     assert!(closed(first).await, "open after the crawl");
     let second = proxy.crawler_listener().await?;
-    proxy.shutdown();
+    proxy.shutdown().await;
     assert!(closed(second.addr).await, "open after the proxy stopped");
     Ok(())
 }

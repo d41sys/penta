@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use crate::ProxyError;
 use crate::dial;
+use crate::listener_task::ListenerTask;
 use crate::upstream::Upstream;
 use domain::{Actor, EventBus, EventKind};
 use policy::{ActionRisk, PinnedResolver, ScopePolicy};
@@ -44,7 +45,7 @@ pub struct RunningSocks5Proxy {
     pub listen_addr: SocketAddr,
     pub connections_total: Arc<AtomicU64>,
     upstream: Arc<RwLock<Arc<Upstream>>>,
-    shutdown_tx: Option<oneshot::Sender<()>>,
+    listening: ListenerTask,
 }
 
 impl RunningSocks5Proxy {
@@ -63,16 +64,9 @@ impl RunningSocks5Proxy {
         Ok(())
     }
 
-    pub fn shutdown(&mut self) {
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
-        }
-    }
-}
-
-impl Drop for RunningSocks5Proxy {
-    fn drop(&mut self) {
-        self.shutdown();
+    /// Stop listening and wait until the socket is closed, so its port can be bound again.
+    pub async fn shutdown(&mut self) {
+        self.listening.stop().await;
     }
 }
 
@@ -118,7 +112,7 @@ pub async fn start_socks5_proxy_with_config(
     let connections_total = Arc::new(AtomicU64::new(0));
     let conn_counter = Arc::clone(&connections_total);
 
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         loop {
             tokio::select! {
                 _ = &mut rx => break,
@@ -156,7 +150,7 @@ pub async fn start_socks5_proxy_with_config(
         listen_addr: bound,
         connections_total,
         upstream,
-        shutdown_tx: Some(tx),
+        listening: ListenerTask::new(tx, task),
     })
 }
 
@@ -349,6 +343,20 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn a_stopped_proxys_port_can_be_bound_at_once() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let start = async |addr: &str| {
+            let scope = Arc::new(ScopePolicy::default());
+            start_socks5_proxy(addr, scope, Upstream::direct(), EventBus::new()).await
+        };
+        let mut socks = start("127.0.0.1:0").await?;
+        let addr = socks.listen_addr;
+        socks.shutdown().await;
+        assert_eq!(start(&addr.to_string()).await?.listen_addr, addr);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn socks5_relays_scoped_loopback_and_rejects_out_of_scope()
     -> Result<(), Box<dyn std::error::Error>> {
         // Echo server on loopback
@@ -406,7 +414,7 @@ mod tests {
         c2.read_exact(&mut rep).await?;
         assert_eq!(rep[1], 0x02);
 
-        socks.shutdown();
+        socks.shutdown().await;
         Ok(())
     }
 
@@ -462,7 +470,7 @@ mod tests {
         c.read_exact(&mut rep).await?;
         assert_eq!(rep[1], 0x01);
 
-        socks.shutdown();
+        socks.shutdown().await;
         Ok(())
     }
 
@@ -518,7 +526,7 @@ mod tests {
         c2.read_exact(&mut rep).await?;
         assert_eq!(rep[1], 0x02);
 
-        socks.shutdown();
+        socks.shutdown().await;
         Ok(())
     }
 
@@ -555,7 +563,7 @@ mod tests {
         let slow_read = timeout(Duration::from_millis(300), slow.read(&mut byte)).await?;
         assert!(matches!(slow_read, Ok(0) | Err(_)));
 
-        socks.shutdown();
+        socks.shutdown().await;
         Ok(())
     }
 }

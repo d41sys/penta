@@ -332,7 +332,7 @@ async fn live_mitm_proxy_enforces_agent_vault_and_infisical_http_sync_works()
     let mut proxy_resp = Vec::new();
     proxy_conn.read_to_end(&mut proxy_resp).await?;
     tgt_srv.await?;
-    proxy.shutdown();
+    proxy.shutdown().await;
 
     let resp_str = String::from_utf8_lossy(&proxy_resp);
     // Upstream server received the real Infisical-synced secret injected on the wire
@@ -639,7 +639,7 @@ async fn adversarial_mixed_case_encoded_gzip_binary_and_header_name_scrubbing()
     let mut mitm_resp = Vec::new();
     proxy_conn.read_to_end(&mut mitm_resp).await?;
     server.await?;
-    proxy.shutdown();
+    proxy.shutdown().await;
 
     assert!(
         !mitm_resp

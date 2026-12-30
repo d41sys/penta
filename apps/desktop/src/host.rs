@@ -337,7 +337,7 @@ impl Host {
             let mut guard = proxy.lock().await;
             let pipeline = traffic.proxy_controls().await?;
             if let Some(prev) = guard.take() {
-                prev.shutdown();
+                prev.shutdown().await;
             }
             let running = start_proxy_with_options(
                 cfg,
@@ -366,7 +366,7 @@ impl Host {
         let proxy = Arc::clone(&self.proxy);
         async move {
             if let Some(running) = proxy.lock().await.take() {
-                running.shutdown();
+                running.shutdown().await;
             }
         }
     }
@@ -556,14 +556,14 @@ impl Host {
             // Held from the load until the listener is stored, so no change falls between.
             let mut guard = socks5.lock().await;
             let upstream = proxy::Upstream::load(&store)?;
+            if let Some(mut prev) = guard.take() {
+                prev.shutdown().await;
+            }
             let running =
                 proxy::start_socks5_proxy(&format!("127.0.0.1:{port}"), scope, upstream, bus)
                     .await
                     .map_err(|e| e.to_string())?;
             let addr = running.listen_addr.to_string();
-            if let Some(mut prev) = guard.take() {
-                prev.shutdown();
-            }
             *guard = Some(running);
             Ok(addr)
         }
@@ -1465,6 +1465,16 @@ mod upstream_tests {
         let addr = host.runtime.block_on(host.start_proxy()).unwrap();
         assert!(through(&addr, origin).ends_with("upstream"));
         assert_eq!(direct.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn socks5_starts_again_on_the_port_it_runs_on() {
+        let (_folder, host) = lab();
+        host.runtime.block_on(async {
+            let addr = host.start_socks5(0).await.unwrap();
+            let port = addr.rsplit(':').next().unwrap().parse().unwrap();
+            assert_eq!(host.start_socks5(port).await.unwrap(), addr);
+        });
     }
 
     #[test]

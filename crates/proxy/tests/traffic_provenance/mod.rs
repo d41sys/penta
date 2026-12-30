@@ -118,6 +118,6 @@ async fn proxied_http_https_and_replay_keep_their_provenance() -> Result<(), Box
     );
     http_server.await??;
     https_server.await??;
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }

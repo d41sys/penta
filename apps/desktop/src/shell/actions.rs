@@ -338,6 +338,28 @@ impl App {
         self.set_appearance(act, next);
     }
 
+    /// Run `launch`, which opens the testing browser, then show whether the proxy runs: a launch
+    /// starts it when it is off, and can fail after that.
+    pub(crate) fn launch_browser<T: Send + 'static>(
+        &self,
+        launch: impl Future<Output = T> + Send + 'static,
+        done: impl FnOnce(&mut App, T) + Send + 'static,
+    ) {
+        let Some(host) = &self.host else { return };
+        let proxy = host.proxy_addr();
+        self.spawn(
+            async move { (launch.await, proxy.await) },
+            |app, _, (out, addr)| {
+                if app.proxy_addr != addr {
+                    app.proxy_addr = addr;
+                    panes::intercept::refresh(app);
+                    panes::websockets::refresh_proxy(app);
+                }
+                done(app, out);
+            },
+        );
+    }
+
     /// The top bar's Open browser (React's `handleOpenBrowser`).
     pub fn open_browser(&mut self) {
         let Some(host) = self.tool_host() else {
@@ -347,23 +369,19 @@ impl App {
             return;
         }
         self.shell.opening_browser = true;
-        self.spawn(host.open_testing_browser(), |app, _, result| {
+        self.launch_browser(host.open_testing_browser(), |app, result| {
             app.shell.opening_browser = false;
             match result {
-                Ok(launch) => {
-                    app.proxy_addr = Some(launch.proxy_addr.clone());
-                    app.toast(
-                        Tone::Success,
-                        app.format(
-                            "shell.actions.opened_through_proxy_on_2",
-                            &[
-                                ("browser", &launch.browser),
-                                ("proxy_addr", &launch.proxy_addr),
-                            ],
-                        ),
-                    );
-                    panes::intercept::refresh(app);
-                }
+                Ok(launch) => app.toast(
+                    Tone::Success,
+                    app.format(
+                        "shell.actions.opened_through_proxy_on_2",
+                        &[
+                            ("browser", &launch.browser),
+                            ("proxy_addr", &launch.proxy_addr),
+                        ],
+                    ),
+                ),
                 Err(e) => app.toast(
                     Tone::Danger,
                     app.format("shell.actions.browser_did_not_open", &[("e", &e)]),

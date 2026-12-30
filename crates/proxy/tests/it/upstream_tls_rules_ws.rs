@@ -169,7 +169,7 @@ async fn self_signed_upstream_is_reached_and_flagged_unless_verification_is_on()
     assert_eq!(refused.status().as_u16(), 502);
     let body = refused.text().await?;
     assert!(body.contains("upstream TLS handshake failed"), "{body}");
-    running.shutdown();
+    running.shutdown().await;
     Ok(())
 }
 
@@ -263,7 +263,7 @@ async fn vault_secrets_are_never_sent_over_unverified_tls() -> TestResult {
         other => return Err(format!("expected a refusal, got {other:?}").into()),
     }
     assert_origin_saw_nothing(&mut seen).await;
-    running.shutdown();
+    running.shutdown().await;
     Ok(())
 }
 
@@ -346,7 +346,7 @@ async fn penta_host_serves_the_ca_without_upstream_or_history() -> TestResult {
         store.list_traffic(10)?.is_empty(),
         "CA download is not recorded"
     );
-    running.shutdown();
+    running.shutdown().await;
     Ok(())
 }
 
@@ -485,7 +485,7 @@ async fn header_line_first_line_and_literal_rules_rewrite_live_traffic() -> Test
         ],
         "every repeated line is rewritten in place"
     );
-    running.shutdown();
+    running.shutdown().await;
     Ok(())
 }
 
@@ -603,6 +603,6 @@ async fn websocket_offer_is_stripped_frames_are_text_and_oversize_frames_leave_a
         "{}",
         notice.payload_preview
     );
-    running.shutdown();
+    running.shutdown().await;
     Ok(())
 }

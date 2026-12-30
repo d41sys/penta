@@ -757,6 +757,6 @@ async fn the_proxy_sends_a_client_certificate_only_for_the_host_it_is_saved_for(
     let answer = client.get(format!("https://{own}/")).send().await?;
     assert_eq!(answer.status(), 502);
     assert_eq!(hits.load(Ordering::SeqCst), 2);
-    running.shutdown();
+    running.shutdown().await;
     Ok(())
 }
