@@ -148,6 +148,17 @@ pub struct GraphqlOperation<'a> {
 /// search phrase in a REST `query` member is not taken for one.
 #[must_use]
 pub fn graphql_operations(doc: &str) -> Vec<GraphqlOperation<'_>> {
+    graphql_operations_with_fields(doc, MAX_ROOT_FIELDS, 1)
+}
+
+/// [`graphql_operations`], keeping up to `max_fields` fields of each, down to `depth`
+/// selection sets (1: the root fields only).
+#[must_use]
+pub(crate) fn graphql_operations_with_fields(
+    doc: &str,
+    max_fields: usize,
+    depth: usize,
+) -> Vec<GraphqlOperation<'_>> {
     let mut operations = Vec::new();
     let mut tokens = Tokens::new(doc).peekable();
     while let Some(token) = tokens.next() {
@@ -166,7 +177,7 @@ pub fn graphql_operations(doc: &str) -> Vec<GraphqlOperation<'_>> {
         if token != Token::Punct(b'{') && !skip_to_selection_set(&mut tokens) {
             return Vec::new();
         }
-        let Some(root_fields) = read_selection_set(&mut tokens) else {
+        let Some(root_fields) = read_selection_set(&mut tokens, max_fields, depth) else {
             return Vec::new();
         };
         if root_fields.is_empty() {
@@ -198,7 +209,11 @@ fn skip_to_selection_set(tokens: &mut Peekable<Tokens<'_>>) -> bool {
 }
 
 /// Consume a selection set whose `{` is already read. `None` when it is not closed.
-fn read_selection_set<'a>(tokens: &mut Peekable<Tokens<'a>>) -> Option<Vec<&'a str>> {
+fn read_selection_set<'a>(
+    tokens: &mut Peekable<Tokens<'a>>,
+    max_fields: usize,
+    depth: usize,
+) -> Option<Vec<&'a str>> {
     let mut fields: Vec<&'a str> = Vec::new();
     let mut brace_depth = 1usize;
     let mut paren_depth = 0usize;
@@ -227,8 +242,8 @@ fn read_selection_set<'a>(tokens: &mut Peekable<Tokens<'a>>) -> Option<Vec<&'a s
                     tokens.next(); // its type
                 } else if tokens.peek() == Some(&Token::Punct(b':')) {
                     tokens.next(); // `name` is an alias: the field comes next
-                } else if brace_depth == 1
-                    && fields.len() < MAX_ROOT_FIELDS
+                } else if brace_depth <= depth
+                    && fields.len() < max_fields
                     && !fields.contains(&name)
                 {
                     fields.push(name);

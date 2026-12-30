@@ -10,24 +10,25 @@
 //!   the same connection. A back-end that ignores `Content-Length` answers the canary instead.
 //!
 //! Timing probes count only when the baseline answers well within the timeout, and every
-//! positive is repeated once before it is reported.
+//! positive is repeated once before it is reported. A server that waits on a malformed body
+//! hangs too, so a timing result is tentative.
 
-use domain::HeaderList;
 use std::time::{Duration, Instant};
 
+use domain::{FindingRecord, StoreError, VerdictSource};
 use policy::ActionRisk;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::active::canary;
+use crate::active::{Confidence, canary};
 use crate::api_audit::ApiAuditSeverity;
 use crate::api_scan::{EndpointFinding, persist_endpoint_finding};
 use crate::group_send::{NO_VAULT, holds_handle};
 use crate::intruder::{AttackContext, AttackControl};
 use crate::raw_http::{
-    RawConn, RawReadError, RawResponse, RawTarget, host_header, record_exchange,
+    RawConn, RawReadError, RawResponse, RawTarget, host_header, parse_verbatim, record_exchange,
 };
-use crate::replay::{ReplayError, ReplayRequest};
+use crate::replay::{Attempt, ReplayError, ReplayRequest};
 use crate::suite::ToolSource;
 use crate::upstream::Upstream;
 
@@ -78,6 +79,32 @@ impl DesyncKind {
             Self::Cl0 => "CL.0",
         }
     }
+
+    /// What was seen, not what it may mean.
+    const fn title(self) -> &'static str {
+        match self {
+            Self::ClTe => "Request smuggling timing: the CL.TE probe timed out twice",
+            Self::TeCl => "Request smuggling timing: the TE.CL probe timed out twice",
+            Self::Cl0 => {
+                "CL.0: the next request on the connection got the smuggled request's status"
+            }
+        }
+    }
+
+    /// A timeout has many causes; an answer that changes with what was smuggled has few.
+    const fn weight(self) -> (ApiAuditSeverity, Confidence) {
+        match self {
+            Self::ClTe | Self::TeCl => (ApiAuditSeverity::Medium, Confidence::Tentative),
+            Self::Cl0 => (ApiAuditSeverity::High, Confidence::Firm),
+        }
+    }
+}
+
+/// One probe's positive result, with its own exchange.
+struct Seen {
+    kind: DesyncKind,
+    evidence: String,
+    traffic_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -161,13 +188,12 @@ pub async fn run_desync_scan(
             base,
             timeout: Duration::from_millis(options.timeout_ms.max(1_000)),
             sent: 0,
-            traffic_ids: Vec::new(),
             halted: None,
         };
         match prober.probe_all(options, control).await {
             Ok(found) => {
-                for kind_evidence in found {
-                    let finding = prober.finding(kind_evidence);
+                for seen in found {
+                    let finding = prober.finding(seen);
                     report.findings += 1;
                     on_event(DesyncEvent::Finding {
                         finding: Box::new(finding),
@@ -203,7 +229,6 @@ struct Prober<'a, 'b> {
     base: &'b ReplayRequest,
     timeout: Duration,
     sent: usize,
-    traffic_ids: Vec<i64>,
     /// Why an exchange that was sent is missing from History; nothing more is sent after it.
     halted: Option<String>,
 }
@@ -211,7 +236,8 @@ struct Prober<'a, 'b> {
 /// How one raw exchange ended.
 enum Probe {
     Answered(RawResponse, Duration),
-    Hung,
+    /// Nothing came back in time; holds the exchange's id in History.
+    Hung(Option<i64>),
     Closed,
 }
 
@@ -220,7 +246,7 @@ impl Prober<'_, '_> {
         &mut self,
         options: DesyncOptions,
         control: &AttackControl,
-    ) -> Result<Vec<(DesyncKind, String)>, String> {
+    ) -> Result<Vec<Seen>, String> {
         // Probes are written from these headers, and nothing here fills a handle in.
         if holds_handle(&self.base.url, &self.base.headers, &self.base.body) {
             return Err(ReplayError::Vault(NO_VAULT.to_string()).to_string());
@@ -239,22 +265,22 @@ impl Prober<'_, '_> {
         let mut found = Vec::new();
         if options.probe_cl_te
             && control.proceed().await
-            && let Some(evidence) = self.timing_probe(&target, DesyncKind::ClTe, baseline).await
+            && let Some(seen) = self.timing_probe(&target, DesyncKind::ClTe, baseline).await
         {
-            found.push((DesyncKind::ClTe, evidence));
+            found.push(seen);
         }
         if options.probe_te_cl
             && found.is_empty()
             && control.proceed().await
-            && let Some(evidence) = self.timing_probe(&target, DesyncKind::TeCl, baseline).await
+            && let Some(seen) = self.timing_probe(&target, DesyncKind::TeCl, baseline).await
         {
-            found.push((DesyncKind::TeCl, evidence));
+            found.push(seen);
         }
         if options.probe_cl_0
             && control.proceed().await
-            && let Some(evidence) = self.cl0_probe(&target).await
+            && let Some(seen) = self.cl0_probe(&target).await
         {
-            found.push((DesyncKind::Cl0, evidence));
+            found.push(seen);
         }
         Ok(found)
     }
@@ -262,13 +288,13 @@ impl Prober<'_, '_> {
     /// A well-formed POST must answer in under half the timeout, or timing probes mean nothing.
     async fn baseline(&mut self, target: &RawTarget) -> Result<Duration, String> {
         let req = self.post_request(target, &[("Content-Length", "3")], b"x=1");
-        match self.exchange(target, &req, "x=1").await {
+        match self.exchange(target, &req).await {
             Probe::Answered(_, took) if took < self.timeout / 2 => Ok(took),
             Probe::Answered(_, took) => Err(format!(
                 "baseline took {}ms, too slow for timing probes",
                 took.as_millis()
             )),
-            Probe::Hung | Probe::Closed => Err("baseline request got no response".into()),
+            Probe::Hung(_) | Probe::Closed => Err("baseline request got no response".into()),
         }
     }
 
@@ -278,7 +304,7 @@ impl Prober<'_, '_> {
         target: &RawTarget,
         kind: DesyncKind,
         baseline: Duration,
-    ) -> Option<String> {
+    ) -> Option<Seen> {
         let (headers, body): (&[(&str, &str)], &[u8]) = match kind {
             DesyncKind::ClTe => (
                 &[("Transfer-Encoding", "chunked"), ("Content-Length", "4")],
@@ -291,31 +317,35 @@ impl Prober<'_, '_> {
             DesyncKind::Cl0 => return None,
         };
         let raw = self.post_request(target, headers, body);
-        let body_text = String::from_utf8_lossy(body).to_string();
+        let mut traffic_id = None;
         for _ in 0..2 {
-            if !matches!(self.exchange(target, &raw, &body_text).await, Probe::Hung) {
+            let Probe::Hung(id) = self.exchange(target, &raw).await else {
                 return None;
-            }
+            };
+            traffic_id = id;
         }
-        Some(format!(
-            "{} probe got no response within {}ms twice; a normal POST answered in {}ms",
-            kind.label(),
-            self.timeout.as_millis(),
-            baseline.as_millis()
-        ))
+        Some(Seen {
+            kind,
+            evidence: format!(
+                "{} probe got no response within {}ms twice; a normal POST answered in {}ms",
+                kind.label(),
+                self.timeout.as_millis(),
+                baseline.as_millis()
+            ),
+            traffic_id,
+        })
     }
 
     /// The second request on the connection is answered as the smuggled canary, twice.
-    async fn cl0_probe(&mut self, target: &RawTarget) -> Option<String> {
+    async fn cl0_probe(&mut self, target: &RawTarget) -> Option<Seen> {
         let path = Url::parse(&self.base.url).ok()?.path().to_string();
         let canary = format!("/{}", canary(&format!("desync{}", rand_u32())));
         let normal = self.get_request(target, &path);
         let direct_canary = self.get_request(target, &canary);
-        let Probe::Answered(normal_resp, _) = self.exchange(target, &normal, "").await else {
+        let Probe::Answered(normal_resp, _) = self.exchange(target, &normal).await else {
             return None;
         };
-        let Probe::Answered(canary_resp, _) = self.exchange(target, &direct_canary, "").await
-        else {
+        let Probe::Answered(canary_resp, _) = self.exchange(target, &direct_canary).await else {
             return None;
         };
         if normal_resp.status == canary_resp.status {
@@ -330,7 +360,9 @@ impl Prober<'_, '_> {
             ],
             smuggled.as_bytes(),
         );
+        let attack_end = attack.len();
         attack.extend_from_slice(&normal);
+        let mut traffic_id = None;
         for _ in 0..2 {
             if self.halted.is_some() {
                 return None;
@@ -341,27 +373,50 @@ impl Prober<'_, '_> {
             };
             self.sent += 2;
             conn.write(&attack).await.ok()?;
-            let first = self
-                .control
-                .unless_halted(conn.read_response(self.timeout, false))
-                .await?
-                .ok()?;
-            self.record(target, "POST", &path, &smuggled, &first, 0);
-            let second = self
-                .control
-                .unless_halted(conn.read_response(self.timeout, false))
-                .await?
-                .ok()?;
-            self.record(target, "GET", &path, "", &second, 0);
+            // The finding opens the request that carried the smuggled one.
+            let (_, id) = self
+                .answer(target, &mut conn, &attack[..attack_end])
+                .await?;
+            let (second, _) = self.answer(target, &mut conn, &normal).await?;
+            traffic_id = id;
             if second.status != canary_resp.status || second.status == normal_resp.status {
                 return None;
             }
         }
-        Some(format!(
-            "after a POST whose body began a request for {canary}, the next request on the \
-             connection (GET {path}, normally {}) was answered {} like {canary} itself, twice",
-            normal_resp.status, canary_resp.status
-        ))
+        Some(Seen {
+            kind: DesyncKind::Cl0,
+            evidence: format!(
+                "after a POST whose body began a request for {canary}, the next request on the \
+                 connection (GET {path}, normally {}) was answered {} like {canary} itself, twice",
+                normal_resp.status, canary_resp.status
+            ),
+            traffic_id,
+        })
+    }
+
+    /// The next answer on `conn`, recorded as that of `raw`, with its id in History.
+    async fn answer(
+        &mut self,
+        target: &RawTarget,
+        conn: &mut RawConn,
+        raw: &[u8],
+    ) -> Option<(RawResponse, Option<i64>)> {
+        let started = Instant::now();
+        match self
+            .control
+            .unless_halted(conn.read_response(self.timeout, false))
+            .await?
+        {
+            Ok(resp) => {
+                let id = self.record(target, raw, &resp, millis(started.elapsed()));
+                Some((resp, id))
+            }
+            Err(RawReadError::Timeout) => {
+                self.record_unanswered(target, raw);
+                None
+            }
+            Err(RawReadError::Closed | RawReadError::Invalid(_)) => None,
+        }
     }
 
     fn post_request(&self, target: &RawTarget, framing: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
@@ -411,7 +466,7 @@ impl Prober<'_, '_> {
     }
 
     /// Send `raw` on a fresh connection and wait for one response.
-    async fn exchange(&mut self, target: &RawTarget, raw: &[u8], body_text: &str) -> Probe {
+    async fn exchange(&mut self, target: &RawTarget, raw: &[u8]) -> Probe {
         if self.halted.is_some() {
             return Probe::Closed;
         }
@@ -426,7 +481,6 @@ impl Prober<'_, '_> {
         if conn.write(raw).await.is_err() {
             return Probe::Closed;
         }
-        let (method, path) = request_line(raw);
         let Some(answer) = self
             .control
             .unless_halted(conn.read_response(self.timeout, false))
@@ -437,40 +491,32 @@ impl Prober<'_, '_> {
         match answer {
             Ok(resp) => {
                 let took = started.elapsed();
-                self.record(
-                    target,
-                    &method,
-                    &path,
-                    body_text,
-                    &resp,
-                    u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
-                );
+                self.record(target, raw, &resp, millis(took));
                 Probe::Answered(resp, took)
             }
-            Err(RawReadError::Timeout) => Probe::Hung,
+            Err(RawReadError::Timeout) => Probe::Hung(self.record_unanswered(target, raw)),
             Err(RawReadError::Closed | RawReadError::Invalid(_)) => Probe::Closed,
         }
+    }
+
+    /// The request `raw` as History shows it, with the framing headers it was sent with.
+    fn sent_request(&mut self, raw: &[u8]) -> Option<ReplayRequest> {
+        parse_verbatim(&self.base.url, raw)
+            .map_err(|err| self.halted = Some(err.to_string()))
+            .ok()
     }
 
     fn record(
         &mut self,
         target: &RawTarget,
-        method: &str,
-        path: &str,
-        body: &str,
+        raw: &[u8],
         resp: &RawResponse,
         duration_ms: u64,
-    ) {
+    ) -> Option<i64> {
         self.ctx
             .pacer
             .record_status(&target.host, resp.status, resp.headers.get("retry-after"));
-        let scheme = if target.https { "https" } else { "http" };
-        let req = ReplayRequest {
-            method: method.into(),
-            url: format!("{scheme}://{}{path}", target.host_port),
-            headers: HeaderList::new(),
-            body: body.as_bytes().to_vec(),
-        };
+        let req = self.sent_request(raw)?;
         let recorded = record_exchange(
             self.ctx.store,
             self.ctx.blobs,
@@ -482,48 +528,108 @@ impl Prober<'_, '_> {
             duration_ms,
             String::new(),
         );
-        match recorded {
-            Ok(id) => self.traffic_ids.push(id),
-            Err(err) => {
-                self.traffic_ids.extend(err.traffic_id());
-                self.halted = Some(err.to_string());
-            }
-        }
+        self.recorded(recorded)
     }
 
-    fn finding(&self, (kind, evidence): (DesyncKind, String)) -> EndpointFinding {
+    /// A probe that timed out is in History too, marked failed.
+    fn record_unanswered(&mut self, target: &RawTarget, raw: &[u8]) -> Option<i64> {
+        let req = self.sent_request(raw)?;
+        let url = Url::parse(&req.url).ok()?;
+        let path = url.query().map_or_else(
+            || url.path().to_string(),
+            |query| format!("{}?{query}", url.path()),
+        );
+        let recorded = Attempt {
+            store: self.ctx.store,
+            blobs: self.ctx.blobs,
+            bus: self.ctx.bus,
+            tool: ToolSource::Scanner.traffic_tool(),
+            scheme: url.scheme(),
+            host_port: &target.host_port,
+            method: &req.method,
+            path: &path,
+            headers: &req.headers,
+            body: &req.body,
+            redactor: None,
+            started: Instant::now()
+                .checked_sub(self.timeout)
+                .unwrap_or_else(Instant::now),
+            armed: false,
+        }
+        .unanswered(&format!(
+            "no response within {}ms",
+            self.timeout.as_millis()
+        ));
+        self.recorded(recorded)
+    }
+
+    /// The id of a row just written; a failure ends the scan.
+    fn recorded(&mut self, recorded: Result<i64, ReplayError>) -> Option<i64> {
+        recorded
+            .map_err(|err| {
+                let id = err.traffic_id();
+                self.halted = Some(err.to_string());
+                id
+            })
+            .map_or_else(|id| id, Some)
+    }
+
+    /// A finding stored under the title and severity an earlier Penta gave it takes today's:
+    /// a rescan alone keeps the old title and the higher severity. One a person judged or
+    /// renamed stays as it is.
+    fn restate(&self, id: &str, kind: DesyncKind, now: &EndpointFinding) -> Result<(), StoreError> {
+        let Some(stored) = self.ctx.store.get_finding(id)? else {
+            return Ok(());
+        };
+        let before = format!("Possible {} request smuggling", kind.label());
+        if stored.title != before || stored.severity != "high" {
+            return Ok(());
+        }
+        let severity = match now.severity {
+            ApiAuditSeverity::Medium => "medium",
+            _ => "high",
+        };
+        self.ctx.store.upsert_finding(
+            &FindingRecord {
+                title: now.title.clone(),
+                severity: severity.to_string(),
+                ..stored
+            },
+            VerdictSource::Scan,
+        )
+    }
+
+    fn finding(&mut self, seen: Seen) -> EndpointFinding {
+        let (severity, confidence) = seen.kind.weight();
         let mut finding = EndpointFinding {
-            rule_id: kind.rule_id().into(),
+            rule_id: seen.kind.rule_id().into(),
             category: "HTTP request smuggling".into(),
             cwe: "CWE-444".into(),
-            severity: ApiAuditSeverity::High,
-            title: format!("Possible {} request smuggling", kind.label()),
-            evidence,
+            severity,
+            confidence: Some(confidence),
+            title: seen.kind.title().into(),
+            evidence: seen.evidence,
             remediation: "Make every hop agree on message length: reject requests that carry \
                 both Content-Length and Transfer-Encoding or a malformed Transfer-Encoding, honour \
                 Content-Length on every method, and use HTTP/2 end to end where possible."
                 .into(),
             method: "POST".into(),
             url: self.base.url.clone(),
-            traffic_id: self.traffic_ids.last().copied(),
+            traffic_id: seen.traffic_id,
             finding_id: None,
         };
         finding.finding_id = persist_endpoint_finding(self.ctx, &finding, "desync");
+        if let Some(id) = &finding.finding_id
+            && let Err(err) = self.restate(id, seen.kind, &finding)
+        {
+            self.halted = Some(err.to_string());
+        }
         finding
     }
 }
 
-fn request_line(raw: &[u8]) -> (String, String) {
-    let line = raw
-        .split(|b| *b == b'\r')
-        .next()
-        .map(|l| String::from_utf8_lossy(l).to_string())
-        .unwrap_or_default();
-    let mut parts = line.split(' ');
-    (
-        parts.next().unwrap_or("POST").to_string(),
-        parts.next().unwrap_or("/").to_string(),
-    )
+fn millis(took: Duration) -> u64 {
+    u64::try_from(took.as_millis()).unwrap_or(u64::MAX)
 }
 
 fn rand_u32() -> u32 {

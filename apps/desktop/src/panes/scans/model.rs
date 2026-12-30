@@ -13,6 +13,7 @@ use proxy::browser::{BrowserCrawlConfig, BrowserCrawlReport};
 use proxy::crawler::{CrawlConfig, CrawlReport};
 use proxy::desync::DesyncOptions;
 use proxy::discovery::DiscoveredPath;
+use proxy::may_sign_out_or_destroy;
 use proxy::param_miner::{DiscoveredParam, ParamLocation, ParamMinerConfig};
 use proxy::scan_report::{Untested, UntestedReason};
 use serde::{Deserialize, Serialize};
@@ -605,6 +606,7 @@ pub const fn untested_key(reason: UntestedReason) -> &'static str {
         UntestedReason::FormAsAccount => "scans.untested.form_as_account",
         UntestedReason::Refused => "scans.untested.refused",
         UntestedReason::FormDestroys => "scans.untested.form_destroys",
+        UntestedReason::RequestDestroys => "scans.untested.request_destroys",
     }
 }
 
@@ -983,7 +985,7 @@ pub struct CrawlTargets {
     pub requests: Vec<AuditRequest>,
     /// Those of `requests` that a form on a page makes.
     pub forms: Vec<AuditRequest>,
-    /// Forms not to submit, each by its method and action, and why.
+    /// What not to send, each by its method and address, and why.
     pub held: Vec<(AuditRequest, UntestedReason)>,
 }
 
@@ -1006,18 +1008,13 @@ impl CrawlTargets {
             (as_account && !get).then_some(UntestedReason::FormAsAccount)
         };
         if let Some(reason) = reason {
-            let form = (
-                AuditRequest {
-                    method: method.to_ascii_uppercase(),
-                    url: action.to_string(),
-                    headers: HeaderList::new(),
-                    body: String::new(),
-                },
-                reason,
-            );
-            if !self.held.contains(&form) {
-                self.held.push(form);
-            }
+            let form = AuditRequest {
+                method: method.to_ascii_uppercase(),
+                url: action.to_string(),
+                headers: HeaderList::new(),
+                body: String::new(),
+            };
+            self.hold(form, reason);
             return;
         }
         let query = form_query(fields, values);
@@ -1037,6 +1034,23 @@ impl CrawlTargets {
         };
         self.forms.push(request.clone());
         self.requests.push(request);
+    }
+
+    /// A crawled address or a script's request as the audit sends it, or held back when it
+    /// may sign out or delete.
+    fn add_request(&mut self, request: AuditRequest) {
+        if may_sign_out_or_destroy(&request) {
+            self.hold(request, UntestedReason::RequestDestroys);
+        } else {
+            self.requests.push(request);
+        }
+    }
+
+    fn hold(&mut self, request: AuditRequest, reason: UntestedReason) {
+        let held = (request, reason);
+        if !self.held.contains(&held) {
+            self.held.push(held);
+        }
     }
 
     /// Each request once, in the order given.
@@ -1067,7 +1081,7 @@ pub fn requests_from_crawl(
     let mut out = CrawlTargets::default();
     for url in seeds.iter().chain(&report.discovered_urls) {
         if thorough || url.contains('?') || seeds.contains(url) {
-            out.requests.push(get_request(url));
+            out.add_request(get_request(url));
         }
     }
     for form in &report.forms_discovered {
@@ -1087,13 +1101,11 @@ pub fn requests_from_crawl(
 /// Audit targets from a browser crawl: seeds, pages with parameters, forms and XHR/fetch calls.
 pub fn requests_from_browser_crawl(report: &BrowserCrawlReport, seeds: &[String]) -> CrawlTargets {
     let mut out = CrawlTargets::default();
-    out.requests.extend(
-        report
-            .pages
-            .iter()
-            .filter(|p| p.url.contains('?') || seeds.contains(&p.url))
-            .map(|p| get_request(&p.url)),
-    );
+    for page in &report.pages {
+        if page.url.contains('?') || seeds.contains(&page.url) {
+            out.add_request(get_request(&page.url));
+        }
+    }
     for form in &report.forms {
         out.add_form(
             &form.method,
@@ -1104,8 +1116,8 @@ pub fn requests_from_browser_crawl(report: &BrowserCrawlReport, seeds: &[String]
             false,
         );
     }
-    out.requests.extend(report.script_requests.iter().map(|r| {
-        AuditRequest {
+    for r in &report.script_requests {
+        out.add_request(AuditRequest {
             method: r.method.clone(),
             url: r.url.clone(),
             headers: r
@@ -1115,8 +1127,8 @@ pub fn requests_from_browser_crawl(report: &BrowserCrawlReport, seeds: &[String]
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
             body: r.body.clone(),
-        }
-    }));
+        });
+    }
     out.once()
 }
 

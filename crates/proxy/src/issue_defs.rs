@@ -1144,6 +1144,15 @@ mod tests {
     }
 
     #[test]
+    fn every_scanner_check_has_remediation_of_its_own() {
+        let generic = domain::lookup_living_remediation("no-such-class").remediation;
+        for check in CheckId::ALL {
+            let shown = domain::lookup_living_remediation(check.slug()).remediation;
+            assert_ne!(shown, generic, "{} has no remediation", check.slug());
+        }
+    }
+
+    #[test]
     fn active_definitions_carry_the_engine_titles() {
         for check in CheckId::ALL {
             let def = find(check.slug()).unwrap();

@@ -10,9 +10,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use domain::{HeaderList, WorkspaceStore, is_credential_header, is_csrf_name};
 use url::Url;
 
+use super::destructive::request_unsafe_to_follow;
 use super::engine::{self, CheckResult, Session};
 use super::registry::{Lease, digest_of, reads};
-use super::wire::{is_form, marker, strip_markers, text_has_marker as holds_marker_text};
+use super::wire::{marker, strip_markers, text_has_marker as holds_marker_text};
 use super::{
     Login, LoginContext, LoginState, SessionRegistry, SignInWhy, Slot, action_of, can_prove,
     login_state,
@@ -23,7 +24,6 @@ use crate::authz::says_token_invalid;
 use crate::credential_names::{is_credential_name, normalized_name};
 use crate::egress::ProxyPipelineControls;
 use crate::group_send::holds_handle;
-use crate::intercept::STATIC_FILE_EXTENSIONS;
 use crate::replay::{
     ReplayError, ReplayOptions, ReplayRequest, ReplayResponse, Wire, replay_once, stoppable,
 };
@@ -869,198 +869,6 @@ pub fn account_rules(store: &WorkspaceStore) -> Result<Vec<AccountRule>, String>
         .collect())
 }
 
-/// Path segments and action values that sign out: a segment that starts with one does.
-const SIGN_OUT: &[&str] = &["logout", "signout", "logoff", "signoff"];
-
-/// Path segments and action values that take something away.
-const DESTROYS: &[&str] = &[
-    "delete",
-    "remove",
-    "destroy",
-    "revoke",
-    "deactivate",
-    "disable",
-    "reset",
-];
-
-/// The words of [`DESTROYS`] that count as one part of an action's value too.
-const DESTROYS_IN_PART: &[&str] = &["delete", "destroy", "revoke", "deactivate"];
-
-/// Parameter names (as [`normalized_name`] writes them) whose value says what to do.
-const ACTION_PARAMS: &[&str] = &[
-    "action",
-    "act",
-    "cmd",
-    "command",
-    "do",
-    "op",
-    "operation",
-    "method",
-    "task",
-    "mode",
-];
-
-fn signs_out_or_destroys(word: &str) -> bool {
-    let word = normalized_name(word);
-    DESTROYS.contains(&word.as_str()) || SIGN_OUT.iter().any(|out| word.starts_with(out))
-}
-
-/// Whether a path segment, or a part of it between `-`, `_` and `.`, is such a word.
-fn segment_signs_out_or_destroys(segment: &str) -> bool {
-    signs_out_or_destroys(segment.split(['.', ';']).next().unwrap_or_default())
-        || segment
-            .split(['-', '_', '.', ';'])
-            .any(signs_out_or_destroys)
-}
-
-fn is_static_file(segment: &str) -> bool {
-    segment.rsplit_once('.').is_some_and(|(_, extension)| {
-        STATIC_FILE_EXTENSIONS
-            .iter()
-            .any(|known| extension.eq_ignore_ascii_case(known))
-    })
-}
-
-/// The words of an action's value: split at `-`, `_`, `.`, `:` and before a capital.
-fn value_words(value: &str) -> Vec<String> {
-    let mut words = vec![String::new()];
-    let mut low = false;
-    for c in value.chars() {
-        let parts = !c.is_alphanumeric();
-        if parts || (low && c.is_uppercase()) {
-            words.push(String::new());
-        }
-        low = c.is_lowercase() || c.is_numeric();
-        if let Some(word) = words.last_mut()
-            && !parts
-        {
-            word.extend(c.to_lowercase());
-        }
-    }
-    words.retain(|word| !word.is_empty());
-    words
-}
-
-/// Whether an action's value signs out or deletes: as a whole, or by one of its words.
-/// `remove`, `reset` and `disable` name too much of a screen's own (`remove-filter`) to
-/// count as a part.
-fn action_signs_out_or_destroys(value: &str) -> bool {
-    let words = value_words(value);
-    let signs_out = |word: &str| SIGN_OUT.iter().any(|out| word.starts_with(out));
-    signs_out_or_destroys(value)
-        || words
-            .iter()
-            .any(|word| DESTROYS_IN_PART.contains(&word.as_str()) || signs_out(word))
-        || words.windows(2).any(|two| signs_out(&two.concat()))
-}
-
-fn names_the_action(name: &str, value: &str) -> bool {
-    ACTION_PARAMS.contains(&normalized_name(name).as_str()) && action_signs_out_or_destroys(value)
-}
-
-/// Whether a request signs out or looks like it deletes, by the names in its method and
-/// address: an automatic tool never sends such a one as an account. A check of names, so a
-/// request that does either under other words passes.
-#[must_use]
-pub fn unsafe_to_follow(method: &str, url: &Url) -> bool {
-    let method = method.trim();
-    if method.eq_ignore_ascii_case("delete") {
-        return true;
-    }
-    let path = percent_encoding::percent_decode_str(url.path()).decode_utf8_lossy();
-    let mut segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    // Reading a file such as `reset-styles.css` does nothing.
-    if ["get", "head", "options"]
-        .iter()
-        .any(|read| method.eq_ignore_ascii_case(read))
-        && segments.last().is_some_and(|last| is_static_file(last))
-    {
-        segments.pop();
-    }
-    segments.into_iter().any(segment_signs_out_or_destroys)
-        || url
-            .query_pairs()
-            .any(|(name, value)| names_the_action(&name, &value))
-}
-
-/// [`unsafe_to_follow`], and the action a form body names.
-pub(crate) fn request_unsafe_to_follow(
-    method: &str,
-    url: &Url,
-    headers: &HeaderList,
-    body: &[u8],
-) -> bool {
-    unsafe_to_follow(method, url)
-        || is_form(headers)
-            && url::form_urlencoded::parse(body)
-                .any(|(name, value)| names_the_action(&name, &value))
-}
-
-/// A value's words longer than this are prose, not the name of an action.
-const MAX_VALUE_WORDS: usize = 4;
-
-/// What a control says when using it signs out or takes something away, in lower case. A form
-/// that says one is not submitted, and the browser crawl does not click what does. Addresses
-/// that account scans skip are judged by the shorter lists above.
-pub(crate) const DESTRUCTIVE_WORDS: &[&str] = &[
-    "delete",
-    "remove",
-    "destroy",
-    "drop",
-    "revoke",
-    "deactivate",
-    "unsubscribe",
-    "purge",
-    "erase",
-    "terminate",
-    "cancel account",
-    "close account",
-    "logout",
-    "log out",
-    "signout",
-    "sign out",
-    "xóa",
-    "xoá",
-    "hủy tài khoản",
-    "huỷ tài khoản",
-    "đăng xuất",
-];
-
-/// Whether `text` holds one of [`DESTRUCTIVE_WORDS`] as whole words.
-fn says_destructive(text: &str) -> bool {
-    let said = format!(" {} ", value_words(text).join(" "));
-    DESTRUCTIVE_WORDS
-        .iter()
-        .any(|word| said.contains(&format!(" {word} ")))
-}
-
-/// Whether submitting a form signs out or looks like deleting: by its method and address
-/// ([`unsafe_to_follow`]), the name or value of a field or button (a method override among
-/// them), or the words on a button.
-pub(crate) fn form_signs_out_or_destroys(
-    method: &str,
-    action: &Url,
-    names: &[String],
-    values: &[(String, String)],
-    buttons: &[String],
-) -> bool {
-    let path = percent_encoding::percent_decode_str(action.path()).decode_utf8_lossy();
-    unsafe_to_follow(method, action)
-        || says_destructive(&path)
-        || names.iter().any(|name| action_signs_out_or_destroys(name))
-        || values.iter().any(|(name, value)| {
-            names_the_action(name, value)
-                || value_words(value).len() <= MAX_VALUE_WORDS
-                    && (action_signs_out_or_destroys(value) || says_destructive(value))
-        })
-        // A button is a command, so any word of the lists counts: `Yes, remove my account`.
-        || buttons.iter().any(|label| {
-            says_destructive(label)
-                || action_signs_out_or_destroys(label)
-                || value_words(label).iter().any(|word| signs_out_or_destroys(word))
-        })
-}
-
 fn refused_before_sending(why: &str) -> ReplayError {
     ReplayError::PolicyDenied(why.to_string())
 }
@@ -1498,48 +1306,6 @@ async fn sign_in(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_word_that_signs_out_or_deletes_is_seen_in_parts_and_form_bodies() {
-        let unsafe_to = |method: &str, path: &str, body: &str| {
-            let headers: HeaderList = [("Content-Type", "application/x-www-form-urlencoded")]
-                .into_iter()
-                .collect();
-            Url::parse(&format!("http://app.test{path}"))
-                .is_ok_and(|url| request_unsafe_to_follow(method, &url, &headers, body.as_bytes()))
-        };
-        for (method, path, body) in [
-            ("GET", "/delete-account", ""),
-            ("GET", "/account_remove", ""),
-            ("POST", "/users/password.reset", ""),
-            ("GET", "/items?_method=delete", ""),
-            ("GET", "/items?cmd=destroy", ""),
-            ("POST", "/items/5", "_method=delete"),
-            ("POST", "/items/5", "name=x&action=remove"),
-            ("GET", "/items?op=delete-user", ""),
-            ("GET", "/items?op=deleteUser", ""),
-            ("GET", "/items?action=user_revoke", ""),
-            ("GET", "/items?action=user-log-out", ""),
-            ("POST", "/items", "cmd=userSignOut"),
-            ("GET", "/items?do=user:logout", ""),
-            ("POST", "/static/delete.png", ""),
-        ] {
-            assert!(unsafe_to(method, path, body), "{method} {path} {body}");
-        }
-        for (method, path, body) in [
-            ("GET", "/undelete", ""),
-            ("GET", "/reset-styles.css", ""),
-            ("GET", "/img/delete.png", ""),
-            ("GET", "/reports/deleted-items", ""),
-            ("POST", "/notes", "title=delete"),
-            ("GET", "/items?op=remove-filter", ""),
-            ("GET", "/items?action=resetPage", ""),
-            ("GET", "/items?mode=disable_preview", ""),
-            ("GET", "/items?action=undelete", ""),
-        ] {
-            assert!(!unsafe_to(method, path, body), "{method} {path} {body}");
-        }
-    }
 
     #[test]
     fn the_stricter_certificate_rule_of_login_and_role_holds() -> Result<(), String> {

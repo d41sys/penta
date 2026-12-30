@@ -341,13 +341,20 @@ fn update_and_emit(
     }
 }
 
-/// Say which forms no scan submits.
-fn log_forms_that_destroy(entry: &mut TaskEntry, held_back: &Untested) {
+/// Say which forms no scan submits, and which requests a crawl saw it does not send again.
+fn log_held_as_destructive(entry: &mut TaskEntry, held_back: &Untested) {
     let forms = held_back.count(UntestedReason::FormDestroys);
     if forms > 0 {
         entry.log(
             "info",
             format!("{forms} form(s) not audited: they may sign out or delete"),
+        );
+    }
+    let requests = held_back.count(UntestedReason::RequestDestroys);
+    if requests > 0 {
+        entry.log(
+            "info",
+            format!("{requests} request(s) not audited: they may sign out or delete"),
         );
     }
 }
@@ -851,7 +858,7 @@ pub(crate) async fn run_task_in_registry(
                             ),
                         );
                     }
-                    log_forms_that_destroy(e, &held_back);
+                    log_held_as_destructive(e, &held_back);
                     if report.left_out_count > 0 {
                         e.log(
                             "info",
@@ -933,7 +940,7 @@ pub(crate) async fn run_task_in_registry(
                     }
                 }
                 update_and_emit(&registry, &ui, id, |e| {
-                    log_forms_that_destroy(e, &held_back);
+                    log_held_as_destructive(e, &held_back);
                     e.log(
                         "info",
                         format!(

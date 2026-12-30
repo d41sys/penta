@@ -3,6 +3,7 @@
 
 use std::rc::Rc;
 
+use domain::lookup_living_remediation;
 use proxy::active::{AuditIssue, Confidence, InsertionKind};
 use proxy::api_scan::EndpointFinding;
 use proxy::crawler::LeftOutWhy;
@@ -938,7 +939,14 @@ fn line_view(app: &App, cx: &Cx, detail: &ScanTaskDetail, line: Line, width: f32
             let cells = [
                 severity(&severity_name_from_api(finding.severity)),
                 grid::words(&ink, finding.title.clone(), ink.body),
-                grid::words(&ink, finding.category.clone(), ink.body),
+                grid::words(
+                    &ink,
+                    finding.confidence.map_or_else(
+                        || finding.category.clone(),
+                        |confidence| cx.text(confidence_key(confidence)).to_string(),
+                    ),
+                    ink.body,
+                ),
                 grid::mono(
                     &ink,
                     format!("{} {}", finding.method, finding.url),
@@ -1133,6 +1141,15 @@ fn finding_area(
                     role::data_muted(t, ev.clone()).tooltip(ev),
                 ));
             }
+            // An operator's own check has no text of ours to give.
+            if issue.custom_id.is_none() {
+                let rem = lookup_living_remediation(issue.check.slug()).plain();
+                facts = facts.child(fact(
+                    cx,
+                    cx.text("scans.fix"),
+                    role::body(t, rem.remediation),
+                ));
+            }
             if let Some(custom) = &issue.custom_id {
                 facts = facts.child(fact(cx, "Template", role::body(t, custom.clone())));
             }
@@ -1177,6 +1194,13 @@ fn finding_area(
                         },
                     ),
                 ));
+            if let Some(confidence) = f.confidence {
+                facts = facts.child(fact(
+                    cx,
+                    cx.text("scans.col.confidence"),
+                    role::body(t, cx.text(confidence_key(confidence))),
+                ));
+            }
             if !f.evidence.is_empty() {
                 facts = facts.child(fact(
                     cx,

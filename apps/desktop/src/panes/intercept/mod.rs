@@ -22,10 +22,11 @@ use proxy::{
     InterceptController, InterceptDecision, InterceptPhase, InterceptRule, QuickExclusion,
 };
 use weft::kit::{ContextMenuModel, MenuOption, Tone};
-use weft::{Act, Align, Builtin, Cx, El, Role, col, row};
+use weft::{Act, Align, Builtin, Cx, El, Justify, Role, col, row};
 
 use crate::App;
 use crate::panes::Pane;
+use crate::shell;
 use table::{empty, segmented_w};
 use ui::{self, Kind, Size, Tokens, text as role, text_w};
 
@@ -311,45 +312,57 @@ fn master(cx: &Cx, on: bool, words_too: bool) -> (El<App>, f32) {
     (el, w)
 }
 
-/// The queue with nothing held: why, and the one action that fills it.
+/// The queue with nothing held: why, a browser to fill it, and what else stands in the way.
 fn idle(app: &App, cx: &Cx) -> El<App> {
-    if app.proxy_addr.is_none() {
+    let (title, body, other) = if app.proxy_addr.is_none() {
         let start = ui::button(
             cx,
             "intercept-start-proxy",
             cx.text("intercept.idle.start"),
-            Kind::Primary,
+            Kind::Quiet,
         )
         .disabled(app.proxy_busy)
         .on_press(|s: &mut App, _| s.toggle_proxy())
         .build(cx);
-        return empty(
-            "intercept-empty",
-            cx.text("intercept.idle.stopped"),
-            cx.text("intercept.idle.stopped_body"),
-            cx,
+        (
+            "intercept.idle.stopped",
+            "intercept.idle.stopped_body",
             Some(start),
-        );
-    }
-    if app.intercept.settings.enabled {
-        return empty(
-            "intercept-empty",
-            cx.text("intercept.idle.waiting"),
-            cx.text("intercept.idle.waiting_body"),
-            cx,
+        )
+    } else if app.intercept.settings.enabled {
+        (
+            "intercept.idle.waiting",
+            "intercept.idle.waiting_body",
             None,
-        );
-    }
-    let turn_on = ui::switch("intercept-empty-enable", cx.text("intercept.idle.turn_on"))
-        .on(false)
-        .on_change(|s: &mut App, _, on| set_enabled(s, on))
-        .build(cx);
+        )
+    } else {
+        let turn_on = ui::switch("intercept-empty-enable", cx.text("intercept.idle.turn_on"))
+            .on(false)
+            .on_change(|s: &mut App, _, on| set_enabled(s, on))
+            .build(cx);
+        (
+            "intercept.idle.off",
+            "intercept.idle.off_body",
+            Some(turn_on),
+        )
+    };
+    let actions = row()
+        .wrap(true)
+        .gap(ui::space::SM)
+        .align(Align::Center)
+        .justify(Justify::Center)
+        .child(shell::open_browser_button(
+            app,
+            cx,
+            "intercept-open-browser",
+        ))
+        .children(other);
     empty(
         "intercept-empty",
-        cx.text("intercept.idle.off"),
-        cx.text("intercept.idle.off_body"),
+        cx.text(title),
+        cx.text(body),
         cx,
-        Some(turn_on),
+        Some(actions),
     )
 }
 

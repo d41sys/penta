@@ -960,6 +960,219 @@ mod tests {
     }
 
     #[test]
+    fn a_browser_crawl_never_replays_what_may_sign_out_or_delete() {
+        const JSON: &str = "application/json";
+        const FORM: &str = "application/x-www-form-urlencoded";
+        const MULTIPART: &str = "multipart/form-data; boundary=x";
+        let call = |method: &str, path: &str, headers: &[(&str, &str)], body: &str| ScriptRequest {
+            method: method.into(),
+            url: format!("http://t{path}"),
+            headers: headers
+                .iter()
+                .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+                .collect(),
+            body: body.into(),
+            kind: "Fetch".into(),
+            page_url: "http://t/".into(),
+        };
+        let post = |path: &str, kind: &str, body: &str| {
+            call("POST", path, &[("content-type", kind)], body)
+        };
+        let held = [
+            call("DELETE", "/api/items/5", &[], ""),
+            call(
+                "POST",
+                "/api/items/5",
+                &[("X-HTTP-Method-Override", "DELETE")],
+                "",
+            ),
+            call(
+                "GET",
+                "/api/items/5",
+                &[("x-method-override", "delete")],
+                "",
+            ),
+            post("/api/items/5", FORM, "_method=delete"),
+            post(
+                "/api/items/5",
+                MULTIPART,
+                "--x\r\nContent-Disposition: form-data; name=\"_method\"\r\n\r\ndelete\r\n--x--\r\n",
+            ),
+            call("POST", "/account/logout", &[], ""),
+            call("GET", "/account/delete?id=1", &[], ""),
+            post("/account", FORM, "action=remove"),
+            call("POST", "/tai-khoan/x%C3%B3a", &[], ""),
+            post("/api/items", JSON, r#"{"action":"delete","id":1}"#),
+            post(
+                "/api/items",
+                JSON,
+                r#"{"data":{"items":[{"operation":"removeItem"}]}}"#,
+            ),
+            post(
+                "/api/rpc",
+                JSON,
+                r#"{"jsonrpc":"2.0","method":"user.signOut"}"#,
+            ),
+            post("/api/rpc", "text/plain", r#"{"command":"logout"}"#),
+            post("/api/items", JSON, "{\"action\":\"xo\u{301}a\"}"),
+            post(
+                "/api/graphql",
+                JSON,
+                r#"{"query":"mutation { deleteUser(id: 1) { id } }"}"#,
+            ),
+            post(
+                "/api/graphql",
+                JSON,
+                r#"{"query":"mutation SignOut { session { id } }"}"#,
+            ),
+            post(
+                "/api/graphql",
+                JSON,
+                r#"[{"query":"{ me { id } }"},{"query":"mutation { a: save { id } b: resetPassword }"}]"#,
+            ),
+            post(
+                "/api/graphql",
+                JSON,
+                r#"{"operationName":"DeleteUser","extensions":{}}"#,
+            ),
+            post(
+                "/api/graphql",
+                "application/graphql",
+                "mutation { revokeToken }",
+            ),
+            call(
+                "GET",
+                "/api/graphql?query=mutation%7BdeleteUser%7D",
+                &[],
+                "",
+            ),
+            post(
+                "/api/graphql",
+                JSON,
+                r#"{"query":"mutation { user { delete(id: 1) } }"}"#,
+            ),
+            post(
+                "/api/items",
+                JSON,
+                r#"{"action":"delete_all_user_api_keys"}"#,
+            ),
+            post(
+                "/api/rpc",
+                JSON,
+                r#"{"method":"admin.users.tokens.revoke_all"}"#,
+            ),
+            call("GET", "/home?logout=1", &[], ""),
+            call("GET", "/home?logout", &[], ""),
+            call("GET", "/index?route=account/logout", &[], ""),
+            call("GET", "/items?intent=delete", &[], ""),
+            call("GET", "/items?actionType=delete", &[], ""),
+            call("GET", "/items?bulk_action=delete", &[], ""),
+        ];
+        let audited = [
+            call("GET", "/items?deleted=false", &[], ""),
+            call("GET", "/items?sort=deleted_at", &[], ""),
+            call("GET", "/api/GetDropDownList", &[], ""),
+            call("GET", "/api/drop-down/countries", &[], ""),
+            post("/drag-and-drop/upload", JSON, "{}"),
+            post(
+                "/api/graphql",
+                JSON,
+                r#"{"query":"mutation { saveNote { canDelete deletedAt dropDown } }"}"#,
+            ),
+            post(
+                "/api/notes",
+                JSON,
+                r#"{"action":"save the draft then delete nothing"}"#,
+            ),
+            post(
+                "/api/search",
+                JSON,
+                r#"{"query":"how to delete an account"}"#,
+            ),
+            post("/api/search", FORM, "q=delete&sort=removed"),
+            post(
+                "/api/notes",
+                JSON,
+                r#"{"action":"save","title":"delete","body":"log out"}"#,
+            ),
+            post(
+                "/api/notes",
+                JSON,
+                r#"{"task":"remember to delete the old files today"}"#,
+            ),
+            post(
+                "/api/graphql",
+                JSON,
+                r#"{"query":"{ deletedItems { id } }"}"#,
+            ),
+            post(
+                "/api/graphql",
+                JSON,
+                r#"{"operationName":"RemovedList","query":"query RemovedList { items }"}"#,
+            ),
+            post(
+                "/api/graphql",
+                JSON,
+                r#"{"operationName":"GetRemoveMemberDialog","query":"query GetRemoveMemberDialog { members }"}"#,
+            ),
+            post(
+                "/api/graphql",
+                JSON,
+                r#"{"query":"mutation { saveNote(text: \"delete\") }"}"#,
+            ),
+            call("GET", "/img/remove.png?v=1", &[], ""),
+        ];
+        let page = |url: &str| CrawledPage {
+            url: url.into(),
+            title: String::new(),
+            depth: 0,
+            links: 0,
+        };
+        let report = BrowserCrawlReport {
+            pages: vec![page("http://t/logout?next=1"), page("http://t/list?page=2")],
+            script_requests: held.iter().chain(&audited).cloned().collect(),
+            ..BrowserCrawlReport::default()
+        };
+
+        let targets = requests_from_browser_crawl(&report, &[]);
+        let sent: Vec<(&str, &str, &str)> = targets
+            .requests
+            .iter()
+            .map(|r| (r.method.as_str(), r.url.as_str(), r.body.as_str()))
+            .collect();
+        let mut expected = vec![("GET", "http://t/list?page=2", "")];
+        expected.extend(
+            audited
+                .iter()
+                .map(|r| (r.method.as_str(), r.url.as_str(), r.body.as_str())),
+        );
+        assert_eq!(sent, expected);
+        assert_eq!(targets.held.len(), held.len() + 1);
+        assert!(
+            targets
+                .held
+                .iter()
+                .all(|(_, why)| *why == proxy::scan_report::UntestedReason::RequestDestroys)
+        );
+    }
+
+    #[test]
+    fn a_crawled_address_that_may_sign_out_or_delete_is_not_audited() {
+        let crawl = CrawlReport {
+            discovered_urls: vec![
+                "http://t/account/delete?id=1".into(),
+                "http://t/x?cmd=logout".into(),
+                "http://t/item?id=1".into(),
+            ],
+            ..CrawlReport::default()
+        };
+        let targets = requests_from_crawl(&crawl, &["http://t/signout".into()], false, false);
+        let sent: Vec<&str> = targets.requests.iter().map(|r| r.url.as_str()).collect();
+        assert_eq!(sent, ["http://t/item?id=1"]);
+        assert_eq!(targets.held.len(), 3);
+    }
+
+    #[test]
     fn a_crawled_form_is_sent_with_the_values_it_came_with() {
         let crawl = CrawlReport {
             forms_discovered: vec![DiscoveredForm {

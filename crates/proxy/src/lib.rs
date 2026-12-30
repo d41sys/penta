@@ -207,9 +207,9 @@ pub use login::{
     LoginBudget, LoginContext, LoginState, LoginUse, LoginUsers, Next, NotUsable, Proof, SentAs,
     SessionRegistry, SignIn, SignInMode, SignInWhy, Slot, Standing, StepResult, TestReport,
     account_login, account_rules, account_state, agent_send_error, confirm_standing,
-    holds_session_marker, login_state, login_users, missing_login_secrets, not_signed_in,
-    recorded_account, seal_stored_logins, send_as, set_login_secret, strip_all_sessions,
-    test_login, two_rules_named, unsafe_to_follow,
+    holds_session_marker, login_state, login_users, may_sign_out_or_destroy, missing_login_secrets,
+    not_signed_in, recorded_account, seal_stored_logins, send_as, set_login_secret,
+    strip_all_sessions, test_login, two_rules_named, unsafe_to_follow,
 };
 pub use oast::{
     OAST_IDENTIFIER_LEN, RunningOastCatcher, attribute_oast_callback, generate_oast_identifier,

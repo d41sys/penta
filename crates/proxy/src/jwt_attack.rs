@@ -567,6 +567,7 @@ pub async fn run_jwt_attack(
                 } else {
                     ApiAuditSeverity::Critical
                 },
+                confidence: None,
                 title: format!("JWT accepted with forged token: {}", variant.id),
                 evidence: format!(
                     "{}\nValid token: {} ({} bytes); tampered signature: {} ({} bytes); forged: {} ({} bytes).",

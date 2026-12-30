@@ -1136,6 +1136,20 @@ pub fn top_bar(app: &App, cx: &Cx) -> El<App> {
         .children(menus::about(app, cx))
 }
 
+/// The labelled way to get traffic, for the places a person with none looks. Busy while a
+/// browser is being opened.
+pub fn open_browser_button(app: &App, cx: &Cx, key: &str) -> El<App> {
+    ui::button(
+        cx,
+        key,
+        cx.text("shell.palette.open_browser"),
+        Kind::Primary,
+    )
+    .disabled(app.shell.opening_browser)
+    .on_press(|s: &mut App, _| s.open_browser())
+    .build(cx)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
