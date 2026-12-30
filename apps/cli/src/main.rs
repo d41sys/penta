@@ -28,7 +28,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use agent::{
     AutonomousConfig, AutonomousContext, AutonomousRunOptions, HttpLlmBackend, LlmProviderKind,
-    ModelProfile, ReplayLlmBackend, ScanFormat, ingest_scan_output,
+    ModelProfile, ReplayLlmBackend, ScanFormat, StopReason, ingest_scan_output,
     run_autonomous_loop_with_options,
 };
 use clap::{Parser, Subcommand, ValueEnum};
@@ -4103,14 +4103,29 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                     summary.verified_findings.len()
                 ));
             }
+            // Only a run that ended by itself with an answer is a finished one.
+            let cut_short = match summary.stop_reason {
+                StopReason::Answered | StopReason::GoalAchieved => None,
+                StopReason::GoalImpossible => Some("found its goal impossible"),
+                StopReason::TurnLimit => Some("stopped at the turn limit before it finished"),
+                StopReason::Cancelled => Some("was stopped before it finished"),
+                StopReason::CutOff => {
+                    Some("was cut off: the model's last reply hit its output limit")
+                }
+            };
             println!(
-                "Agent finished in {} turn(s), {} tool call(s), {} verified finding(s).",
+                "{} {} turn(s), {} tool call(s), {} verified finding(s).",
+                if cut_short.is_none() {
+                    "Agent finished in"
+                } else {
+                    "Agent ran"
+                },
                 summary.turns_executed,
                 summary.tool_calls_executed,
                 summary.verified_findings.len()
             );
             println!("{}", summary.final_answer);
-            Ok(())
+            cut_short.map_or(Ok(()), |why| Err(format!("The agent {why}.")))
         }
         Commands::Trust {
             workspace,

@@ -14,7 +14,7 @@ use std::sync::{Arc, LazyLock};
 
 use domain::{
     FindingEvidenceRecord, FindingRecord, HeaderList, MachineResult, Role, StoreError, TryReason,
-    VerdictSource, WorkspaceStore, compute_finding_fingerprint,
+    VerdictSource, WorkspaceStore, compute_finding_fingerprint, fingerprint_id,
 };
 use policy::{ActionRisk, PolicyDecision};
 use regex::{Regex, RegexBuilder};
@@ -2221,7 +2221,7 @@ fn fingerprint_of(issue: &AuditIssue) -> Option<(String, String)> {
     let fingerprint = parameter_fingerprint(
         &issue.class(),
         &asset,
-        parsed.path(),
+        &format!("{} {}", issue.method, parsed.path()),
         &issue.insertion_point.name,
     );
     Some((asset, fingerprint))
@@ -2520,7 +2520,7 @@ const SCAN_SUMMARY: &str = "\nInsertion point: ";
 fn persist(ctx: AttackContext<'_>, issue: &AuditIssue) -> Option<(String, Result<(), StoreError>)> {
     let (asset, fingerprint) = fingerprint_of(issue)?;
     let class = issue.class();
-    let id = format!("scan-{}", fingerprint.chars().take(16).collect::<String>());
+    let id = format!("scan-{}", fingerprint_id(&fingerprint));
     let title = format!("{} in `{}`", issue.title, issue.insertion_point.name);
     let lead_title = format!("{SQL_LEAD_TITLE} in `{}`", issue.insertion_point.name);
     let now_ms = std::time::SystemTime::now()

@@ -90,6 +90,17 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 - A crawl lists the addresses it was redirected through.
 - A scan sends a form with the values it came with, CSRF token included, and lists a form the server turns away (400, 401, 403, 419 or 422 among others) as not tested instead of clean. A form that by its address, fields or buttons may sign out or delete is left out and listed.
 - `penta-cli proxy` uses the same CA on every run, the one the desktop app uses; it made a new one each time. When it cannot keep one it says why; where Penta's folder belongs to another user, the desktop app refuses rather than write the key into the workspace.
+- A clean or inconclusive coverage result from the agent no longer replaces a `reported` one for the same surface and risk area, unless the finding it cites has since been dismissed or deleted.
+- `penta-cli agent` no longer says it finished, and exits non-zero, when it stops at the turn limit or its last reply is cut off.
+- In goal mode the automatic “keep working” message says it is not from you and gives no permission.
+- A proof is kept as a candidate instead of verified when its negative control is another request: a changed path with other query or body field names, or with no segment in common (two one-segment paths are accepted), or a changed method with any other path, query or body.
+- Codes are masked in what a model reads and in masked exports: a `code` in a URL or form that looks random (16 characters or more; 8 with letters and digits in a redirect, referrer, callback or token request), and one-time codes under names such as `otp` or `verification_code`. Words and short numbers in `code` stay.
+- A Markdown report no longer loads images, follows links or renders HTML that a target put in a title, summary or proof of concept; addresses show as code.
+- Two findings that differ only in the HTTP method or in the letter case of the path are no longer merged; a finding of an earlier version keeps its verdict when it is reported again. An older Penta does not open a workspace this version has upgraded.
+- With Code review's built-in rules, dismissals on identical lines of a file open again when the number of those lines changes.
+- Code review no longer marks a finding as fixed because Penta could not read its file, or because another generated Opengrep rule ran.
+- Report references name the right OWASP ASVS 5.0 chapters.
+
 - The desktop packages carry the bundled plugins. Installed from a package, the app listed none under Tools & Guides and Extensions. The suites in Workflows come from the same list, no longer from a `registry/` in the folder that is open.
 - The desktop packages carry `penta-cli` beside the app. Without it, an outside agent started from an installed app had none of Penta's tools.
 - **The terminal's prompt no longer runs a command that a repository names.** The prompt asks git for the branch and for changes in every folder you enter. A filter set for one work tree or with an odd name, a partial clone that names its own SSH command, or in bash Ctrl-C at the wrong moment could make git run a program of the repository. The mark for changes now stays off where showing it would need such a program, and with a git older than 2.26.

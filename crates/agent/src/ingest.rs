@@ -14,7 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use domain::{
     AssetKind, AssetNode, CoverageEntryRecord, FindingRecord, FindingTriageRecord, Imported,
-    WorkspaceStore,
+    WorkspaceStore, fingerprint_id,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -600,8 +600,16 @@ fn ingest_nuclei_jsonl(
         }
 
         let canonical_class = extract_nuclei_vuln_class(&val, &template_id);
-        let fp = compute_finding_fingerprint(&canonical_class, &host, &matched_at);
-        let fid = format!("nuclei-{}", fp.get(..16).unwrap_or(&fp));
+        // The request line nuclei sent says the method.
+        let method = val["request"]
+            .as_str()
+            .and_then(|request| request.split_whitespace().next());
+        let location = method.map_or_else(
+            || matched_at.clone(),
+            |method| format!("{method} {matched_at}"),
+        );
+        let fp = compute_finding_fingerprint(&canonical_class, &host, &location);
+        let fid = format!("nuclei-{}", fingerprint_id(&fp));
         let rec = FindingRecord {
             id: fid.clone(),
             title: name,
@@ -610,7 +618,7 @@ fn ingest_nuclei_jsonl(
             status: "candidate".to_string(),
             asset_id: Some(asset_id),
             traffic_id: None,
-            summary: format!("Deterministic Nuclei match `{template_id}` at `{matched_at}`."),
+            summary: format!("Deterministic Nuclei match `{template_id}` at `{location}`."),
             poc_script: None,
             created_at_ms: ts,
         };
@@ -942,7 +950,7 @@ fn ingest_capa_json(
                 format!(" ({})", tag_parts.join("; "))
             };
 
-            let fid = format!("capa-{}", fp.get(..16).unwrap_or(&fp));
+            let fid = format!("capa-{}", fingerprint_id(&fp));
             let rec = FindingRecord {
                 id: fid.clone(),
                 title: format!("Capa capability: {}", sanitize_untrusted_text(display_name)),
@@ -1092,7 +1100,7 @@ fn ingest_floss_json(
                     &sample_asset_id,
                     &format!("/floss/{bucket_label}/pi-{digest}"),
                 );
-                let fid = format!("floss-pi-{}", fp.get(..16).unwrap_or(&fp));
+                let fid = format!("floss-pi-{}", fingerprint_id(&fp));
                 let rec = FindingRecord {
                     id: fid.clone(),
                     title: format!(
@@ -1152,7 +1160,7 @@ fn ingest_floss_json(
                     &sample_asset_id,
                     &format!("/floss/{bucket_label}/url-{digest}"),
                 );
-                let fid = format!("floss-url-{}", fp.get(..16).unwrap_or(&fp));
+                let fid = format!("floss-url-{}", fingerprint_id(&fp));
                 let rec = FindingRecord {
                     id: fid.clone(),
                     title: format!(
@@ -1219,7 +1227,7 @@ fn ingest_floss_json(
                     &sample_asset_id,
                     &format!("/floss/{bucket_label}/ip-{digest}"),
                 );
-                let fid = format!("floss-ip-{}", fp.get(..16).unwrap_or(&fp));
+                let fid = format!("floss-ip-{}", fingerprint_id(&fp));
                 let rec = FindingRecord {
                     id: fid.clone(),
                     title: format!("FLOSS {bucket_label} IP IOC: {ioc_ip}"),
@@ -1259,7 +1267,7 @@ fn ingest_floss_json(
                     &format!("/floss/{bucket_label}/path-{digest}"),
                 );
                 let safe_path = sanitize_untrusted_text(&ioc_path);
-                let fid = format!("floss-path-{}", fp.get(..16).unwrap_or(&fp));
+                let fid = format!("floss-path-{}", fingerprint_id(&fp));
                 let rec = FindingRecord {
                     id: fid.clone(),
                     title: format!("FLOSS {bucket_label} path IOC: {safe_path}"),
@@ -1449,7 +1457,7 @@ fn ingest_trivy_json(
                             || format!("{vuln_id} in {pkg_name}@{installed}"),
                             |t| format!("{vuln_id} ({pkg_name}): {}", sanitize_untrusted_text(t)),
                         );
-                    let fid = format!("trivy-{}", fp.get(..16).unwrap_or(&fp));
+                    let fid = format!("trivy-{}", fingerprint_id(&fp));
                     let rec = FindingRecord {
                         id: fid.clone(),
                         title,
@@ -1521,7 +1529,7 @@ fn ingest_trivy_json(
                     } else {
                         format!(" Resolution: {}", sanitize_untrusted_text(resolution))
                     };
-                    let fid = format!("trivy-{}", fp.get(..16).unwrap_or(&fp));
+                    let fid = format!("trivy-{}", fingerprint_id(&fp));
                     let rec = FindingRecord {
                         id: fid.clone(),
                         title,
@@ -1899,7 +1907,7 @@ fn ingest_sarif_json(
                     Some(line) => format!("{uri}:{line}"),
                     None => uri.to_string(),
                 };
-                let fid = format!("sarif-{}", fp.get(..16).unwrap_or(&fp));
+                let fid = format!("sarif-{}", fingerprint_id(&fp));
                 let rec = FindingRecord {
                     id: fid.clone(),
                     title: format!("[{tool_name}] {rule_id} at {loc_label}"),
@@ -2758,6 +2766,26 @@ mod tests {
         let said = done.matched_findings();
         assert!(said.starts_with("0 deduplicated, 1 not saved ("), "{said}");
         assert!(said.contains("refused"), "{said}");
+        assert_eq!(store.list_findings()?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn nuclei_tells_two_methods_apart_and_a_rerun_adds_nothing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let line = |method: &str| {
+            format!(
+                r#"{{"template-id":"idor-check","info":{{"severity":"high"}},"host":"http://h.lab","matched-at":"http://h.lab/Items/1","request":"{method} /Items/1 HTTP/1.1"}}"#
+            )
+        };
+        let both = format!("{}\n{}", line("GET"), line("DELETE"));
+        let store = WorkspaceStore::open_in_memory()?;
+        assert_eq!(
+            ingest_scan_output(ScanFormat::NucleiJsonl, &both, &store)?.findings_added,
+            2
+        );
+        let again = ingest_scan_output(ScanFormat::NucleiJsonl, &both, &store)?;
+        assert_eq!((again.findings_added, again.findings_deduplicated), (0, 2));
         assert_eq!(store.list_findings()?.len(), 2);
         Ok(())
     }

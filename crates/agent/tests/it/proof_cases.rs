@@ -34,6 +34,7 @@ const CHANGES: &str = "a request that changes data is not repeated as others";
 
 /// A request as the server read it. `path` and `query` are still percent-encoded.
 struct Req {
+    method: String,
     path: String,
     query: String,
     headers: Vec<(String, String)>,
@@ -108,7 +109,8 @@ async fn read_request(sock: &mut TcpStream) -> Option<Req> {
     };
     let mut lines = head.split("\r\n");
     let mut first = lines.next()?.split(' ');
-    let target = first.nth(1)?;
+    let method = first.next()?.to_string();
+    let target = first.next()?;
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let headers: Vec<(String, String)> = lines
         .filter_map(|l| l.split_once(':'))
@@ -127,6 +129,7 @@ async fn read_request(sock: &mut TcpStream) -> Option<Req> {
         data.extend_from_slice(&buf[..n]);
     }
     Some(Req {
+        method,
         path: path.to_string(),
         query: query.to_string(),
         headers,
@@ -1013,7 +1016,7 @@ fn dead_session() -> Case {
         vec![sub(
             "CWE-862",
             get_with("/staff/reports", &[("Cookie", "session=old")]),
-            get_with("/account", &[("Cookie", "session=old")]),
+            get_with("/account/reports", &[("Cookie", "session=old")]),
             body("Back office"),
             Expect::Open(&[ANYONE]),
         )],
@@ -1486,6 +1489,7 @@ fn record(
         .collect();
     let body = request.body.map(filled);
     let answer = server(&Req {
+        method: request.method.to_string(),
         path: url.path().to_string(),
         query: url.query().unwrap_or_default().to_string(),
         headers: headers.clone(),
@@ -1895,5 +1899,113 @@ async fn a_saved_check_without_a_victim_still_retests() -> TestResult {
         "{}",
         report.summary
     );
+    Ok(())
+}
+
+/// A page that answers its parameter's payload, and a public page beside it.
+fn echo_and_public() -> Handler {
+    stateless(|r| match r.path.as_str() {
+        "/echo" if r.param("q").contains('\'') => ok("SQL syntax error near line 1"),
+        "/echo" => ok("fine"),
+        _ => ok("welcome"),
+    })
+}
+
+fn against(control: Request, expect: Expect) -> Submission {
+    sub(
+        "CWE-209",
+        get("/echo?q=1'"),
+        control,
+        body("SQL syntax error"),
+        expect,
+    )
+}
+
+/// The control has to try the input the attack tries, or it shows nothing about it.
+#[tokio::test]
+async fn a_control_that_is_another_request_does_not_verify() -> TestResult {
+    let held = &["the control is another request"];
+    let cases = [
+        (get("/public"), Expect::Open(held)),
+        (get("/public?page=OK"), Expect::Open(held)),
+        (post("/echo?q=1", "a=1"), Expect::Open(held)),
+        (get("/echo?q=OK"), Expect::Verified),
+        // Without the parameter the attack adds.
+        (get("/echo"), Expect::Verified),
+        // Another method with another payload: two things at once.
+        (post("/echo?q=OK", ""), Expect::Open(held)),
+    ];
+    for (i, (control, expect)) in cases.into_iter().enumerate() {
+        let submission = against(control, expect);
+        let got = submit("unfit", echo_and_public(), &echo_and_public(), &submission).await?;
+        assert!(meets(&got, &submission.expect), "case {i}: {got:?}");
+    }
+    Ok(())
+}
+
+/// A changed path has to have something in common with the attack's.
+#[tokio::test]
+async fn a_changed_path_verifies_only_when_it_is_related() -> TestResult {
+    let server = || {
+        stateless(|r| match r.path.as_str() {
+            "/users/2/orders/9" | "/api/users/1'" | "/a/b/c" => ok("root:x:0:0 secret"),
+            _ => ok("nothing here"),
+        })
+    };
+    let held = || Expect::Open(&["the control is another request"]);
+    let mut empty_body = get("/users/2/orders/9");
+    empty_body.body = Some("");
+    for (i, (attack, control, expect)) in [
+        // Two identifiers, not next to each other.
+        (
+            get("/users/2/orders/9"),
+            get("/users/1/orders/5"),
+            Expect::Verified,
+        ),
+        // No body and an empty one.
+        (empty_body, get("/users/1/orders/5"), Expect::Verified),
+        (get("/api/users/1'"), get("/health"), held()),
+        (get("/a/b/c"), get("/x/y/z"), held()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let submission = sub("CWE-200", attack, control, body("root:x:0:0"), expect);
+        let got = submit("related", server(), &server(), &submission).await?;
+        assert!(meets(&got, &submission.expect), "case {i}: {got:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_method_or_a_path_tried_alone_still_verifies() -> TestResult {
+    let server = || {
+        stateless(|r| match (r.method.as_str(), r.path.as_str()) {
+            ("POST", "/admin") | ("GET", "/files/..%2f..%2fetc%2fpasswd") => {
+                ok("root:x:0:0 secret")
+            }
+            _ => ok("nothing here"),
+        })
+    };
+    let leak = |attack, control| {
+        sub(
+            "CWE-200",
+            attack,
+            control,
+            body("root:x:0:0"),
+            Expect::Verified,
+        )
+    };
+    let cases = [
+        leak(post("/admin", ""), get("/admin")),
+        leak(
+            get("/files/..%2f..%2fetc%2fpasswd"),
+            get("/files/manual/index.txt"),
+        ),
+    ];
+    for submission in cases {
+        let got = submit("alone", server(), &server(), &submission).await?;
+        assert!(meets(&got, &submission.expect), "{got:?}");
+    }
     Ok(())
 }

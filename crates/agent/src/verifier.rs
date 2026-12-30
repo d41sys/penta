@@ -9,7 +9,7 @@
 
 use self::acting::Acting;
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -936,6 +936,81 @@ fn check_proof(proof: &PocProof) -> Result<CompiledOracle, VerifyError> {
         )));
     }
     Ok(oracle)
+}
+
+/// Whether the control of `proof` exercises the input its attack does: the same method and path
+/// with anything else changed, or a changed path or method where that is the input tried. `Ok`
+/// lists the parts in which the control differs, `Err` those that make it another request.
+pub(crate) fn control_fit(proof: &PocProof) -> Result<String, String> {
+    let (attack, control) = (&proof.attack, &proof.control);
+    let (Ok(x), Ok(y)) = (Url::parse(&attack.url), Url::parse(&control.url)) else {
+        return Err("URL".to_string());
+    };
+    let method = !attack.method.eq_ignore_ascii_case(&control.method);
+    let path = x.path() != y.path();
+    let query = x.query() != y.query();
+    // No body and an empty one send the same nothing.
+    let body =
+        attack.body.as_deref().unwrap_or_default() != control.body.as_deref().unwrap_or_default();
+    let named = |parts: &[(bool, &str)]| {
+        let differ: Vec<&str> = parts
+            .iter()
+            .filter_map(|&(differs, part)| differs.then_some(part))
+            .collect();
+        differ.join(", ")
+    };
+    // The names of the query and body fields.
+    let fields = |request: &PocRequest| -> BTreeSet<(String, String)> {
+        echo::fields(request)
+            .into_iter()
+            .filter(|(of, name)| {
+                !name.is_empty() && (of == "qn" || of == "bn" || of.starts_with("bn:"))
+            })
+            .collect()
+    };
+    let unfit = if method {
+        // The method is the input tried only when nothing else it carries changed.
+        (path || query || body).then(|| {
+            named(&[
+                (true, "method"),
+                (path, "path"),
+                (query, "query"),
+                (body, "body"),
+            ])
+        })
+    } else if path {
+        // The path is the input tried only when no field name changed and the paths have a
+        // segment in common, or are one segment each.
+        let names = fields(attack) != fields(control);
+        (names || !paths_related(x.path(), y.path()))
+            .then(|| named(&[(true, "path"), (names, "query or body field names")]))
+    } else {
+        None
+    };
+    match unfit {
+        Some(differ) => Err(differ),
+        None => Ok(named(&[
+            (x.scheme() != y.scheme(), "scheme"),
+            (
+                x.port_or_known_default() != y.port_or_known_default(),
+                "port",
+            ),
+            (method, "method"),
+            (path, "path"),
+            (query, "query"),
+            (body, "body"),
+            (attack.headers != control.headers, "headers"),
+            (attack.account != control.account, "account"),
+        ])),
+    }
+}
+
+fn paths_related(a: &str, b: &str) -> bool {
+    fn segments(path: &str) -> impl Iterator<Item = &str> {
+        path.split('/').filter(|segment| !segment.is_empty())
+    }
+    segments(a).any(|x| segments(b).any(|y| x == y))
+        || (segments(a).count() == 1 && segments(b).count() == 1)
 }
 
 /// The numbers of a `computed` or `timed` proof go into its attack, all of them, and never into
@@ -3659,5 +3734,22 @@ mod tests {
         .await?;
         assert_eq!(observed.status, 200);
         Ok(())
+    }
+
+    #[test]
+    fn a_control_on_another_scheme_is_named_as_that() {
+        let proof = |attack: &str, control: &str| {
+            serde_json::from_value::<PocProof>(serde_json::json!({
+                "attack": { "method": "GET", "url": attack },
+                "control": { "method": "GET", "url": control },
+                "oracle": { "type": "status", "status": 200 },
+            }))
+        };
+        let differed = proof("http://t.example:80/x", "https://t.example:80/x")
+            .map(|proof| control_fit(&proof));
+        assert!(
+            matches!(&differed, Ok(Ok(parts)) if parts == "scheme, port" || parts == "scheme"),
+            "{differed:?}"
+        );
     }
 }

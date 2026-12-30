@@ -17,6 +17,7 @@ use crate::graph::{
 use crate::headers::HeaderList;
 use crate::notify::severity_rank;
 use crate::static_re::{EvidenceKind, StaticTriageReport};
+use identity::{adopt_by_fingerprint, known_by_fingerprint};
 
 mod attachments;
 pub use attachments::{
@@ -65,6 +66,7 @@ pub use organizer::{
 pub use recording::{LOW_DISK_BYTES, RecordingNotice, RecordingStatus, RecordingWatch};
 mod code_review;
 mod finding_priority;
+mod identity;
 mod imports;
 mod issues;
 #[cfg(test)]
@@ -731,6 +733,11 @@ WHERE poe_level = 'L2' AND triage_status = 'pending'
        OR verification_note LIKE 'Dismissed: %');
 "#;
 
+/// A finding's fingerprint says the method, which an older Penta does not match: it would add
+/// each such finding again. Stored keys are rewritten as findings are reported.
+const MIGRATION_0040_NAME: &str = "0040_finding_identity";
+const MIGRATION_0040_SQL: &str = "-- keys rewritten by store::identity\n";
+
 const MIGRATIONS: &[(&str, &str)] = &[
     (MIGRATION_0001_NAME, MIGRATION_0001_SQL),
     (MIGRATION_0002_NAME, MIGRATION_0002_SQL),
@@ -809,6 +816,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (verdicts::MIGRATION_0037_NAME, verdicts::MIGRATION_0037_SQL),
     (verdicts::MIGRATION_0038_NAME, verdicts::MIGRATION_0038_SQL),
     (logins::MIGRATION_0039_NAME, logins::MIGRATION_0039_SQL),
+    (MIGRATION_0040_NAME, MIGRATION_0040_SQL),
 ];
 
 const MIGRATION_LEDGER_SQL: &str = "CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -2733,7 +2741,7 @@ impl WorkspaceStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let outcome = match known_by_fingerprint(&tx, &triage.fingerprint)? {
+        let outcome = match adopt_by_fingerprint(&tx, &triage.fingerprint)? {
             Some(known) if is_dismissed_by_gate(&tx, &known)? => {
                 dedup_in(&tx, finding, &triage.fingerprint, source, false)?;
                 Imported::Reopened
@@ -2967,27 +2975,58 @@ impl WorkspaceStore {
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        conn.execute(
-            "INSERT INTO coverage_entries (id, surface, risk_area, outcome, evidence, reason, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(id) DO UPDATE SET
-               surface = excluded.surface,
-               risk_area = excluded.risk_area,
-               outcome = excluded.outcome,
-               evidence = excluded.evidence,
-               reason = excluded.reason,
-               updated_at_ms = excluded.updated_at_ms",
-            params![
-                entry.id,
-                entry.surface,
-                entry.risk_area,
-                entry.outcome,
-                entry.evidence,
-                entry.reason,
-                entry.updated_at_ms
-            ],
-        )?;
-        Ok(())
+        write_coverage_entry(&conn, entry)
+    }
+
+    /// [`Self::upsert_coverage_entry`] for a result a run records: an entry that says `reported`
+    /// is only replaced by another `reported`, or once the finding it cites is dismissed or gone.
+    /// `cited` reads that finding's id from the entry's evidence; an entry that cites none stands.
+    /// `false` when it stood.
+    ///
+    /// # Errors
+    /// When the entry or its finding cannot be read, or the write fails.
+    pub fn record_coverage_result(
+        &self,
+        entry: &CoverageEntryRecord,
+        cited: fn(&str) -> Option<&str>,
+    ) -> Result<bool, StoreError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // One transaction: no other writer changes the entry or the finding in between.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let reported: Option<String> = tx
+            .query_row(
+                "SELECT evidence FROM coverage_entries WHERE id = ?1 AND outcome = 'reported'",
+                params![entry.id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if entry.outcome != "reported"
+            && let Some(evidence) = reported
+            && match cited(&evidence) {
+                Some(id) => finding_stands_in(&tx, id)?,
+                None => true,
+            }
+        {
+            return Ok(false);
+        }
+        write_coverage_entry(&tx, entry)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Whether the finding `id` exists and neither the proof gate nor a person dismissed it.
+    ///
+    /// # Errors
+    /// When it cannot be read.
+    pub fn finding_stands(&self, id: &str) -> Result<bool, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        finding_stands_in(&conn, id)
     }
 
     pub fn list_coverage_entries(&self) -> Result<Vec<CoverageEntryRecord>, StoreError> {
@@ -6173,6 +6212,39 @@ fn map_binary_triage_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredBina
 const DISMISSED_BY_GATE: &str =
     "(f.status = 'dismissed' AND f.lane = 'refuted' AND ft.triage_status = 'pending')";
 
+fn finding_stands_in(conn: &Connection, id: &str) -> Result<bool, StoreError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM findings
+         WHERE id = ?1 AND lane != 'refuted' AND status != 'false_positive')",
+        params![id],
+        |row| row.get(0),
+    )?)
+}
+
+fn write_coverage_entry(conn: &Connection, entry: &CoverageEntryRecord) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT INTO coverage_entries (id, surface, risk_area, outcome, evidence, reason, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+               surface = excluded.surface,
+               risk_area = excluded.risk_area,
+               outcome = excluded.outcome,
+               evidence = excluded.evidence,
+               reason = excluded.reason,
+               updated_at_ms = excluded.updated_at_ms",
+        params![
+            entry.id,
+            entry.surface,
+            entry.risk_area,
+            entry.outcome,
+            entry.evidence,
+            entry.reason,
+            entry.updated_at_ms
+        ],
+    )?;
+    Ok(())
+}
+
 /// What a report of a finding with `status` says of it.
 fn reported_result(status: &str) -> MachineResult {
     if status.eq_ignore_ascii_case("verified") {
@@ -6322,26 +6394,6 @@ impl WorkspaceStore {
             not_applied: retest::read_not_applied(&tx)?,
         })
     }
-}
-
-/// [`WorkspaceStore::find_finding_by_fingerprint`], inside a transaction. An empty fingerprint
-/// matches nothing.
-fn known_by_fingerprint(conn: &Connection, fp: &str) -> Result<Option<String>, StoreError> {
-    if fp.is_empty() {
-        return Ok(None);
-    }
-    Ok(conn
-        .query_row(
-            &format!(
-                "SELECT ft.finding_id FROM finding_triage ft
-                 JOIN findings f ON f.id = ft.finding_id
-                 WHERE ft.fingerprint = ?1
-                 ORDER BY {DISMISSED_BY_GATE}, f.created_at_ms, f.id LIMIT 1"
-            ),
-            params![fp],
-            |row| row.get(0),
-        )
-        .optional()?)
 }
 
 /// Merge another report of the finding `cur` into it: severity and status only rise, and a
@@ -6504,7 +6556,7 @@ fn dedup_in(
     keep_known: bool,
 ) -> Result<(String, bool), StoreError> {
     let result = reported_result(&finding.status);
-    let known = known_by_fingerprint(tx, fp)?;
+    let known = adopt_by_fingerprint(tx, fp)?;
     if keep_known
         && let Some(id) = &known
         && !is_dismissed_by_gate(tx, id)?

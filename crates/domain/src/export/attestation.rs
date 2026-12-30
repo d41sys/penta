@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use super::EnrichedFinding;
+use super::markdown;
 use super::pdf::{capitalised, utc_minute};
 use crate::store::{
     CoverageEntryRecord, FindingLane, TestedSystem, finding_is_open, finding_is_resolved,
@@ -216,7 +217,10 @@ pub fn export_attestation_markdown(input: &AttestationInput<'_>) -> String {
             out,
             "| `{}` | {} | {} | {} | {} | {} | {} | {verdict} |",
             cell(&f.id),
-            cell(&f.title),
+            // A pipe ends a cell, also one inside a code span.
+            markdown::line(&f.title)
+                .replace("\\|", "|")
+                .replace('|', "\\|"),
             capitalised(&f.severity),
             item.verdict.lane.label(),
             poc,
