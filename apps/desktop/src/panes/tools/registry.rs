@@ -185,8 +185,8 @@ pub fn is_binary_on_path(bin: &str) -> bool {
     find_on_path(bin).is_some()
 }
 
-/// Locate `registry/registry.json`. A release build trusts only what ships with the app: next
-/// to the executable, or in the bundle's resources. A debug build also looks where a developer
+/// Locate `registry/registry.json`. A release build trusts only what ships with the app (see
+/// [`shipped_registries`]). A debug build looks first where a developer
 /// runs from: `registry` under the directory it was started in (the repository root), one and
 /// two levels up (started in `apps` or in `apps/desktop`, where `cargo run` and `cargo test`
 /// start), and the repository this binary was built from.
@@ -204,11 +204,28 @@ pub fn resolve_registry_path() -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
-        candidates.push(dir.join("registry/registry.json"));
-        candidates.push(dir.join("resources/registry/registry.json"));
-        candidates.push(dir.join("../Resources/registry/registry.json"));
+        candidates.extend(shipped_registries(dir));
     }
     candidates.into_iter().find(|p| p.is_file())
+}
+
+/// Where a package puts the registry for a program in `dir`: `resources` beside it (the
+/// archives), the `Resources` of an app bundle, and `share/penta` of the prefix it is installed
+/// under (the `.deb`). `examples/plugins` lies beside `registry` in each, as in the repository.
+fn shipped_registries(dir: &Path) -> Vec<PathBuf> {
+    let mut found = vec![dir.join("resources")];
+    if let Some(up) = dir.parent() {
+        if cfg!(target_os = "macos") {
+            found.push(up.join("Resources"));
+        }
+        if cfg!(target_os = "linux") && dir.ends_with("bin") {
+            found.push(up.join("share/penta"));
+        }
+    }
+    found
+        .into_iter()
+        .map(|root| root.join("registry/registry.json"))
+        .collect()
 }
 
 /// Locate Penta's command-line program, which an agent session starts as `mcp serve`. A release
