@@ -53,7 +53,7 @@ pub(super) fn refresh_workspace_data(app: &mut App) {
                     .map_err(|e| e.to_string());
                 let history_rows = or_report(&mut errors, "extensions.load.history", history_rows);
                 let (_, store_plugins) = crate::panes::tools::load_registry_plugins(
-                    crate::panes::tools::resolve_registry_path().as_deref(),
+                    ::plugins::resolve_registry_path().as_deref(),
                 );
                 let registry: Vec<super::catalog::Available> = store_plugins
                     .into_iter()

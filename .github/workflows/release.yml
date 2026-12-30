@@ -60,13 +60,20 @@ jobs:
           mkdir -p dist/licenses
           cp LICENSE dist/licenses/LICENSE
           cp crates/domain/fonts/OFL.txt dist/licenses/Noto-OFL.txt
+      # Laid out as in the repository: the registry names each bundle by its path from the root.
+      - name: Gather the plugins
+        shell: bash
+        run: |
+          mkdir -p dist/resources/examples
+          cp -R registry dist/resources/registry
+          cp -R examples/plugins dist/resources/examples/plugins
       - name: Package CLI (Unix tar.gz)
         if: matrix.archive_format == 'tar.gz'
         env:
           ARCHIVE_NAME: ${{ matrix.archive }}
           BIN_NAME: ${{ matrix.bin }}
         run: |
-          tar -czf "dist/${ARCHIVE_NAME}" -C target/release "${BIN_NAME}" -C "${PWD}/dist" licenses
+          tar -czf "dist/${ARCHIVE_NAME}" -C target/release "${BIN_NAME}" -C "${PWD}/dist" licenses resources
       - name: Package CLI (Windows zip)
         if: matrix.archive_format == 'zip'
         shell: pwsh
@@ -74,7 +81,23 @@ jobs:
           ARCHIVE_NAME: ${{ matrix.archive }}
           BIN_NAME: ${{ matrix.bin }}
         run: |
-          Compress-Archive -Force -Path "target\release\$env:BIN_NAME", "dist\licenses" -DestinationPath "dist\$env:ARCHIVE_NAME"
+          Compress-Archive -Force -Path "target\release\$env:BIN_NAME", "dist\licenses", "dist\resources" -DestinationPath "dist\$env:ARCHIVE_NAME"
+      - name: Unpack it and list the plugins it came with
+        shell: bash
+        env:
+          ARCHIVE_NAME: ${{ matrix.archive }}
+          BIN_NAME: ${{ matrix.bin }}
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/unpacked"
+          case "${ARCHIVE_NAME}" in
+            *.zip) 7z x -y "-o${RUNNER_TEMP}/unpacked" "dist/${ARCHIVE_NAME}" > /dev/null ;;
+            *) tar -xzf "dist/${ARCHIVE_NAME}" -C "${RUNNER_TEMP}/unpacked" ;;
+          esac
+          cd "${RUNNER_TEMP}"
+          "unpacked/${BIN_NAME}" plugin list > plugins.txt
+          cat plugins.txt
+          grep -q nmap plugins.txt
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.archive }}

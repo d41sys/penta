@@ -3,10 +3,6 @@
 [advisories]
 version = 2
 ignore = [
-    # The wrong arithmetic is in the AVX-512 backend only, which 4.x builds on a nightly
-    # compiler alone; the toolchain is pinned to stable. Goes when ed25519-dalek moves to
-    # curve25519-dalek 5.1 or later.
-    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend is not built on stable Rust" },
     # Unmaintained, no known flaw, no patched release. Read by the PDF report (bundled fonts)
     # and, through Weft's text layout (rustybuzz; the machine's own fonts on Linux and
     # Windows) and its Linux window frame (ab_glyph), by the desktop app. Goes when both the
