@@ -7,7 +7,7 @@ use thiserror::Error;
 /// macOS `sockaddr_un.sun_path` holds 104 bytes including the trailing NUL terminator.
 pub const MAX_UNIX_SUN_PATH_BYTES: usize = 103;
 
-/// Platform-appropriate local IPC endpoint for `penta-daemon` and `penta ctl`.
+/// Platform-appropriate local IPC endpoint for `penta-daemon` and `penta-cli ctl`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IpcEndpoint {
     UnixSocket(PathBuf),

@@ -1272,7 +1272,7 @@ async fn an_agent_finds_what_earlier_runs_left_and_not_its_own_words() -> TestRe
     Ok(())
 }
 
-/// The built-in agent masks what `penta mcp serve` masks: a saved identity's header of any
+/// The built-in agent masks what `penta-cli mcp serve` masks: a saved identity's header of any
 /// name, and a session id seen only in a body of History.
 #[tokio::test]
 async fn the_agent_masks_what_the_workspace_knows_from_identities_and_bodies() -> TestResult {

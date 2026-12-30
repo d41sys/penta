@@ -3436,7 +3436,7 @@ mod tests {
         panic!("it never happened");
     }
 
-    /// `penta stop` from another process: every kind of work ends, the answer names it, no
+    /// `penta-cli stop` from another process: every kind of work ends, the answer names it, no
     /// request leaves afterwards, and the live checks stay off when the workspace reopens.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]

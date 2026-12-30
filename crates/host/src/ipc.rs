@@ -1,4 +1,4 @@
-//! Authenticated NDJSON wire protocol for `penta-daemon` and `penta ctl`.
+//! Authenticated NDJSON wire protocol for `penta-daemon` and `penta-cli ctl`.
 
 use std::fmt;
 

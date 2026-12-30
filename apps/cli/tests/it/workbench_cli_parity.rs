@@ -1,10 +1,10 @@
 //! End-to-end CLI integration tests for Workbench CLI parity (#129 — #41, #58, #60):
-//! 1. `penta storage purge` (`--host` / `--all` / fail-closed flag validation) and `penta storage gc`
+//! 1. `penta-cli storage purge` (`--host` / `--all` / fail-closed flag validation) and `penta-cli storage gc`
 //!    (orphan BLAKE3 blob reclamation, referenced blob preservation, FTS5 optimize + SQLite VACUUM).
-//! 2. `penta archive export` (`0o600` private permissions, symlink target refusal) ->
-//!    `penta archive verify` (passes on clean archive, fails closed on 1-byte raw or payload tamper,
-//!    leaves zero unpacked files behind) -> `penta archive restore` (clean restore + symlink `--dest` refusal).
-//! 3. `penta ingest` (`nuclei`, `httpx`, `ffuf`, `nmap`) deterministic ingestion into SQLite with
+//! 2. `penta-cli archive export` (`0o600` private permissions, symlink target refusal) ->
+//!    `penta-cli archive verify` (passes on clean archive, fails closed on 1-byte raw or payload tamper,
+//!    leaves zero unpacked files behind) -> `penta-cli archive restore` (clean restore + symlink `--dest` refusal).
+//! 3. `penta-cli ingest` (`nuclei`, `httpx`, `ffuf`, `nmap`) deterministic ingestion into SQLite with
 //!    32 MiB bounded input reads and directory rejection.
 
 use std::fs::{self, File};
@@ -56,7 +56,7 @@ fn init_test_workspace(dir: &Path) -> Result<WorkspaceLayout, Box<dyn std::error
     let out = run_penta(&["init", &ws, "--scope", "127.0.0.1"])?;
     assert!(
         out.status.success(),
-        "penta init failed: {}",
+        "penta-cli init failed: {}",
         stderr_str(&out)
     );
     Ok(WorkspaceLayout::from_root(dir))
@@ -154,7 +154,7 @@ fn storage_purge_by_host_all_and_invalid_flag_combinations()
     ])?;
     assert!(
         purge_host.status.success(),
-        "penta storage purge --host failed: {}",
+        "penta-cli storage purge --host failed: {}",
         stderr_str(&purge_host)
     );
     let host_json: Value = serde_json::from_str(&stdout_str(&purge_host))?;
@@ -178,7 +178,7 @@ fn storage_purge_by_host_all_and_invalid_flag_combinations()
     let purge_all = run_penta(&["storage", "purge", "--workspace", &ws, "--all", "--json"])?;
     assert!(
         purge_all.status.success(),
-        "penta storage purge --all failed: {}",
+        "penta-cli storage purge --all failed: {}",
         stderr_str(&purge_all)
     );
     let all_json: Value = serde_json::from_str(&stdout_str(&purge_all))?;
@@ -276,7 +276,7 @@ fn storage_gc_reclaims_orphan_blobs_preserves_referenced_and_compacts_db()
     let gc_out = run_penta(&["storage", "gc", "--workspace", &ws, "--json"])?;
     assert!(
         gc_out.status.success(),
-        "penta storage gc failed: {}",
+        "penta-cli storage gc failed: {}",
         stderr_str(&gc_out)
     );
     let gc_json: Value = serde_json::from_str(&stdout_str(&gc_out))?;
@@ -393,7 +393,7 @@ fn archive_export_verify_restore_tamper_and_symlink_guards()
     ])?;
     assert!(
         export_out.status.success(),
-        "penta archive export failed: {}",
+        "penta-cli archive export failed: {}",
         stderr_str(&export_out)
     );
     let export_json: Value = serde_json::from_str(&stdout_str(&export_out))?;
@@ -416,7 +416,7 @@ fn archive_export_verify_restore_tamper_and_symlink_guards()
     let verify_out = run_penta(&["archive", "verify", "--archive", &archive_str, "--json"])?;
     assert!(
         verify_out.status.success(),
-        "penta archive verify failed on clean archive: {}",
+        "penta-cli archive verify failed on clean archive: {}",
         stderr_str(&verify_out)
     );
     let verify_json: Value = serde_json::from_str(&stdout_str(&verify_out))?;
@@ -486,13 +486,13 @@ fn archive_export_verify_restore_tamper_and_symlink_guards()
     ])?;
     assert!(
         restore_out.status.success(),
-        "penta archive restore failed: {}",
+        "penta-cli archive restore failed: {}",
         stderr_str(&restore_out)
     );
     let restore_json: Value = serde_json::from_str(&stdout_str(&restore_out))?;
     let said = stderr_str(&restore_out);
     assert!(said.contains("the proxy password of 'ada'"), "{said}");
-    assert!(said.contains("penta trust --workspace"), "{said}");
+    assert!(said.contains("penta-cli trust --workspace"), "{said}");
     assert_eq!(restore_json["restored"], true);
     assert_eq!(restore_json["file_count"], export_json["file_count"]);
     assert_eq!(
@@ -621,7 +621,7 @@ fn ingest_nuclei_httpx_ffuf_nmap_and_bounded_input_guards() -> Result<(), Box<dy
     ])?;
     assert!(
         nuclei_out.status.success(),
-        "penta ingest nuclei failed: {}",
+        "penta-cli ingest nuclei failed: {}",
         stderr_str(&nuclei_out)
     );
     let nuclei_json: Value = serde_json::from_str(&stdout_str(&nuclei_out))?;
@@ -648,7 +648,7 @@ fn ingest_nuclei_httpx_ffuf_nmap_and_bounded_input_guards() -> Result<(), Box<dy
     ])?;
     assert!(
         httpx_out.status.success(),
-        "penta ingest httpx failed: {}",
+        "penta-cli ingest httpx failed: {}",
         stderr_str(&httpx_out)
     );
     let httpx_json: Value = serde_json::from_str(&stdout_str(&httpx_out))?;
@@ -674,7 +674,7 @@ fn ingest_nuclei_httpx_ffuf_nmap_and_bounded_input_guards() -> Result<(), Box<dy
     ])?;
     assert!(
         ffuf_out.status.success(),
-        "penta ingest ffuf failed: {}",
+        "penta-cli ingest ffuf failed: {}",
         stderr_str(&ffuf_out)
     );
     let ffuf_json: Value = serde_json::from_str(&stdout_str(&ffuf_out))?;
@@ -699,7 +699,7 @@ fn ingest_nuclei_httpx_ffuf_nmap_and_bounded_input_guards() -> Result<(), Box<dy
     ])?;
     assert!(
         nmap_out.status.success(),
-        "penta ingest nmap failed: {}",
+        "penta-cli ingest nmap failed: {}",
         stderr_str(&nmap_out)
     );
     assert!(stdout_str(&nmap_out).contains("Ingested nmap_xml scan"));
@@ -742,7 +742,7 @@ fn ingest_nuclei_httpx_ffuf_nmap_and_bounded_input_guards() -> Result<(), Box<dy
     ])?;
     assert!(
         !dir_input.status.success(),
-        "expected penta ingest to refuse directory input"
+        "expected penta-cli ingest to refuse directory input"
     );
     assert!(stderr_str(&dir_input).contains("refusing to read directory"));
 
@@ -761,7 +761,7 @@ fn ingest_nuclei_httpx_ffuf_nmap_and_bounded_input_guards() -> Result<(), Box<dy
     ])?;
     assert!(
         !oversized_out.status.success(),
-        "expected penta ingest to refuse >32 MiB input"
+        "expected penta-cli ingest to refuse >32 MiB input"
     );
     assert!(stderr_str(&oversized_out).contains("exceeds maximum allowed size"));
 

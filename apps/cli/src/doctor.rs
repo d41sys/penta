@@ -1,4 +1,4 @@
-//! Offline workspace diagnostics (`penta doctor`) and CI severity exit-code gate (`penta gate`).
+//! Offline workspace diagnostics (`penta-cli doctor`) and CI severity exit-code gate (`penta-cli gate`).
 //!
 //! All diagnostics are strictly offline, read-only, symlink-safe, and spawn ZERO subprocesses.
 //! The user's `workspace.sqlite` is NEVER opened read-write or mutated: schema presence is
@@ -22,7 +22,7 @@ use domain::{
 use protect::{ScanSurface, SecretScanner};
 use serde_json::{Value, json};
 
-/// Maximum `penta.yaml` or `plugin.yaml` size inspected by `penta doctor` (256 KiB).
+/// Maximum `penta.yaml` or `plugin.yaml` size inspected by `penta-cli doctor` (256 KiB).
 pub const MAX_CONFIG_FILE_BYTES: u64 = 256 * 1024;
 
 /// Maximum number of plugin bundle subdirectories inspected in a single doctor pass.
@@ -206,7 +206,7 @@ impl DoctorReport {
         }
     }
 
-    /// Exit code convention for `penta doctor`: `0` on Pass/Warn, `1` on Fail.
+    /// Exit code convention for `penta-cli doctor`: `0` on Pass/Warn, `1` on Fail.
     #[must_use]
     pub const fn exit_code(&self) -> i32 {
         match self.overall {
@@ -1389,7 +1389,7 @@ fn check_workspace_dir(workspace: &Path, checks: &mut Vec<DoctorCheck>) -> bool 
                 status: DoctorStatus::Fail,
                 summary: err.to_string(),
                 remediation: Some(format!(
-                    "Initialize a non-symlink workspace directory with `penta init {} --scope <host>`.",
+                    "Initialize a non-symlink workspace directory with `penta-cli init {} --scope <host>`.",
                     workspace.display()
                 )),
             });
@@ -1409,7 +1409,7 @@ fn check_sqlite_database(workspace: &Path, checks: &mut Vec<DoctorCheck>) {
                 status: DoctorStatus::Fail,
                 summary: err.to_string(),
                 remediation: Some(format!(
-                    "Ensure '{}' is a regular non-symlink SQLite database initialized by `penta init`.",
+                    "Ensure '{}' is a regular non-symlink SQLite database initialized by `penta-cli init`.",
                     layout.db_file.display()
                 )),
             });
@@ -1426,7 +1426,7 @@ fn check_sqlite_database(workspace: &Path, checks: &mut Vec<DoctorCheck>) {
             status: DoctorStatus::Fail,
             summary: err.to_string(),
             remediation: Some(format!(
-                "Ensure '{}' is a genuine Penta workspace database created by `penta init` (refusing to migrate foreign SQLite files).",
+                "Ensure '{}' is a genuine Penta workspace database created by `penta-cli init` (refusing to migrate foreign SQLite files).",
                 layout.db_file.display()
             )),
         });
@@ -1454,7 +1454,7 @@ fn check_sqlite_database(workspace: &Path, checks: &mut Vec<DoctorCheck>) {
                 status: DoctorStatus::Fail,
                 summary: format!("SQLite ledger health check failed: {err}"),
                 remediation: Some(
-                    "Repair or restore workspace.sqlite from a verified `penta archive` backup."
+                    "Repair or restore workspace.sqlite from a verified `penta-cli archive` backup."
                         .to_string(),
                 ),
             });
@@ -1533,7 +1533,7 @@ fn check_penta_config(workspace: &Path, checks: &mut Vec<DoctorCheck>) {
                 status: DoctorStatus::Warn,
                 summary: "penta.yaml not found in workspace directory".to_string(),
                 remediation: Some(format!(
-                    "Run `penta init {} --scope <host>` to create a scoped penta.yaml manifest.",
+                    "Run `penta-cli init {} --scope <host>` to create a scoped penta.yaml manifest.",
                     workspace.display()
                 )),
             });
@@ -1619,7 +1619,7 @@ fn check_penta_config(workspace: &Path, checks: &mut Vec<DoctorCheck>) {
                 rule_list.join(", ")
             ),
             remediation: Some(
-                "Remove plaintext credentials from penta.yaml, rotate exposed secrets, and store them in Penta Vault (`penta protect vault put`)."
+                "Remove plaintext credentials from penta.yaml, rotate exposed secrets, and store them in Penta Vault (`penta-cli protect vault put`)."
                     .to_string(),
             ),
         });

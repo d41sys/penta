@@ -494,7 +494,7 @@ pub(crate) fn refuse_interrupted_restore(db: &Path) -> Result<(), crate::store::
             )
         };
         return Err(crate::store::StoreError::Backup(format!(
-            "a restore into {} stopped half way. To finish it, run the same `penta archive \
+            "a restore into {} stopped half way. To finish it, run the same `penta-cli archive \
              restore` again. {back}",
             root.display()
         )));

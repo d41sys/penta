@@ -11,7 +11,7 @@ fn run(args: &[&str]) -> String {
         .unwrap();
     assert!(
         out.status.success(),
-        "`penta {}` failed:\n{}",
+        "`penta-cli {}` failed:\n{}",
         args.join(" "),
         String::from_utf8_lossy(&out.stderr)
     );
@@ -22,7 +22,7 @@ fn run(args: &[&str]) -> String {
 fn version_names_the_build() {
     assert_eq!(
         run(&["version"]).trim(),
-        format!("penta {}", env!("CARGO_PKG_VERSION"))
+        format!("penta-cli {}", env!("CARGO_PKG_VERSION"))
     );
 }
 

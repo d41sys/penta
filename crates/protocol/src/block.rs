@@ -64,7 +64,7 @@ impl RequestOrigin {
     }
 }
 
-/// Control-plane command sent by CLI (`penta ctl`), Desktop UI, or plugins to `penta-host`.
+/// Control-plane command sent by CLI (`penta-cli ctl`), Desktop UI, or plugins to `penta-host`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum HostCommand {
@@ -84,7 +84,7 @@ pub enum HostCommand {
 /// What one Penta process did at a Global Stop.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoppedProcess {
-    /// What it is: `desktop`, or the command, such as `penta proxy`.
+    /// What it is: `desktop`, or the command, such as `penta-cli proxy`.
     pub program: String,
     pub pid: u32,
     /// What it was doing that has ended, such as `1 Intruder attack`.

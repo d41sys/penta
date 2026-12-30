@@ -1,4 +1,4 @@
-//! `penta mcp serve` as an agent host starts it: a child process on stdio, handed the workspace
+//! `penta-cli mcp serve` as an agent host starts it: a child process on stdio, handed the workspace
 //! and a source folder, offering the write tools behind the workspace's scope.
 
 use std::error::Error;
@@ -393,7 +393,7 @@ impl PluginWorkspace {
         Ok(())
     }
 
-    /// Standard output of a `penta` command that must succeed.
+    /// Standard output of a `penta-cli` command that must succeed.
     fn penta(&self, args: &[&str]) -> Result<String, Box<dyn Error>> {
         let out = crate::cli()
             .args(args)
@@ -414,7 +414,7 @@ impl PluginWorkspace {
         self.penta(&all)
     }
 
-    /// `(is_error, text)` of `run_plugin_action` over `penta mcp serve`.
+    /// `(is_error, text)` of `run_plugin_action` over `penta-cli mcp serve`.
     fn run(&self, plugin: &str) -> Result<(bool, String), Box<dyn Error>> {
         let mut child = crate::cli()
             .args(["mcp", "serve", "--workspace"])
@@ -639,9 +639,9 @@ fn a_rule_saved_on_another_machine_allows_nothing_until_accepted_here() -> Resul
     let stdout = String::from_utf8_lossy(&out.stdout);
     let reply: Value = serde_json::from_str(stdout.lines().next().ok_or("no reply")?)?;
     assert_eq!(reply["result"]["isError"], true, "{stdout}");
-    assert!(stdout.contains("penta trust"), "{stdout}");
+    assert!(stdout.contains("penta-cli trust"), "{stdout}");
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("penta trust --workspace"),
+        String::from_utf8_lossy(&out.stderr).contains("penta-cli trust --workspace"),
         "{out:?}"
     );
     assert!(listener.accept().is_err(), "nothing was sent");

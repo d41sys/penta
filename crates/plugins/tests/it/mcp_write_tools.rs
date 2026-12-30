@@ -1,4 +1,4 @@
-//! `penta mcp serve` write tools, driven the way an MCP client drives them: JSON-RPC requests
+//! `penta-cli mcp serve` write tools, driven the way an MCP client drives them: JSON-RPC requests
 //! against a scoped workspace with a local listener as the target.
 
 use std::error::Error;

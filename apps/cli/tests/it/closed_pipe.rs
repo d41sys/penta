@@ -1,4 +1,4 @@
-//! Output piped into something that stopped reading (`penta proxy | head -1`) is no crash.
+//! Output piped into something that stopped reading (`penta-cli proxy | head -1`) is no crash.
 
 use std::net::{TcpListener, TcpStream};
 use std::time::{Duration, Instant};
