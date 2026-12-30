@@ -955,7 +955,25 @@ fn mcp_verify_poc_sends_what_it_is_given_whatever_hooks_are_on() -> Result<(), B
         proof("F-2", &sent["traffic_id"], &hooked["traffic_id"]),
     )?;
     assert!(
-        verdict.contains("everywhere") && verdict.contains("Switch them off"),
+        verdict.contains("everywhere") && verdict.contains("switch them off"),
+        "{verdict}"
+    );
+    assert!(!verdict.contains("dismissed"), "{verdict}");
+
+    // So is one that changed the URL or the method and no header.
+    succeeds(&["hook", "off", "--workspace", &ws_arg, "everywhere"])?;
+    hook(
+        "query",
+        "function on_request(req) if req.path == \"/admin-gone\" then \
+         req.path = \"/admin-gone?t=1\" end return req end",
+    )?;
+    let hooked: Value = serde_json::from_str(&tool("send_http", json!({ "url": control }))?)?;
+    let verdict = tool(
+        "verify_poc",
+        proof("F-3", &sent["traffic_id"], &hooked["traffic_id"]),
+    )?;
+    assert!(
+        verdict.contains("its URL") && verdict.contains("query"),
         "{verdict}"
     );
     assert!(!verdict.contains("dismissed"), "{verdict}");

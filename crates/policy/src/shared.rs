@@ -2,10 +2,12 @@
 //! folder of small files in the workspace. A host's pacing state is read, changed and written
 //! under an operating system lock of its file; what a process holds (a request in flight, a
 //! lease) is such a lock, so a process that dies lets go. Only host names are in the folder,
-//! as file names, and nothing but times and counts in the files.
+//! as file names, and nothing but times and counts in the files. A listener of the workspace
+//! says where it is by the name of an empty file it holds the lock of.
 
 use std::fs::{File, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,6 +35,58 @@ pub(crate) struct SharedDir {
     said: AtomicBool,
 }
 
+/// A listener's word that it is at an address, good for as long as this lives.
+#[derive(Debug)]
+pub struct ListenerNote {
+    _lock: File,
+}
+
+/// Say that a listener of `workspace` is at `addr`. The operating system takes the word back
+/// when the process ends.
+///
+/// # Errors
+/// The note cannot be written or held.
+pub fn announce_listener(workspace: &Path, addr: SocketAddr) -> io::Result<ListenerNote> {
+    let dir = SharedDir::of(workspace);
+    // An IPv6 address holds colons, which not every file system takes.
+    let ip = addr.ip().to_string().replace(':', "_");
+    let file = dir.open(&format!("listen-{}-{ip}", addr.port()))?;
+    // Who asks whether it lives holds it for a moment.
+    let started = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(ListenerNote { _lock: file }),
+            Err(TryLockError::Error(e)) => return Err(e),
+            Err(TryLockError::WouldBlock) if started.elapsed() < LOCK_WAIT => {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(TryLockError::WouldBlock) => return Err(io::ErrorKind::WouldBlock.into()),
+        }
+    }
+}
+
+/// The addresses at `port` of the listeners of `workspace` that live now.
+#[must_use]
+pub fn live_listeners(workspace: &Path, port: u16) -> Vec<IpAddr> {
+    let prefix = format!("listen-{port}-");
+    let Ok(entries) = std::fs::read_dir(workspace.join(DIR)) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let ip = name.to_str()?.strip_prefix(&prefix)?.replace('_', ":");
+            let ip = ip.parse().ok()?;
+            let file = File::open(entry.path()).ok()?;
+            match file.try_lock_shared() {
+                Err(TryLockError::WouldBlock) => Some(ip),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
 /// Unix time, the one clock the processes have in common.
 pub(crate) fn unix_micros() -> u64 {
     SystemTime::now()
@@ -56,10 +110,6 @@ impl SharedDir {
 
     /// The lock file `kind` of `host`, made when missing, owner only.
     pub(crate) fn file(&self, host: &str, kind: &str) -> io::Result<File> {
-        let root = self
-            .root
-            .as_ref()
-            .map_err(|e| io::Error::new(e.kind(), e.to_string()))?;
         let name: String = host
             .chars()
             .take(MAX_NAME)
@@ -68,7 +118,15 @@ impl SharedDir {
                 _ => '_',
             })
             .collect();
-        root.open_lock_file(Path::new(DIR).join(format!("h-{name}.{kind}")))
+        self.open(&format!("h-{name}.{kind}"))
+    }
+
+    fn open(&self, name: &str) -> io::Result<File> {
+        let root = self
+            .root
+            .as_ref()
+            .map_err(|e| io::Error::new(e.kind(), e.to_string()))?;
+        root.open_lock_file(Path::new(DIR).join(name))
             .map_err(io::Error::other)
     }
 

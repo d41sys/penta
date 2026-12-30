@@ -729,6 +729,44 @@ fn refuse_own_listener(
     Ok(())
 }
 
+/// Whether `proxy_url` names a listener of `workspace` that lives now, in any spelling of its
+/// address. What is sent there on the workspace's behalf is paced and hooked there again.
+#[must_use]
+pub fn is_own_listener(workspace: &std::path::Path, proxy_url: &str) -> bool {
+    let Ok(url) = url::Url::parse(proxy_url.trim()) else {
+        return false;
+    };
+    let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else {
+        return false;
+    };
+    policy::live_listeners(workspace, port)
+        .into_iter()
+        .any(|bound| reaches(host, bound))
+}
+
+/// Whether a connection to `host` arrives at a listener bound to `bound`.
+fn reaches(host: &str, bound: IpAddr) -> bool {
+    let host = host.trim_matches(['[', ']']).trim_end_matches('.');
+    let local = bound.is_loopback() || bound.is_unspecified();
+    let name = host.to_ascii_lowercase();
+    if name == "localhost" || name.ends_with(".localhost") {
+        return local;
+    }
+    // `Url` also reads the short and numeric spellings of an IPv4 address.
+    let ip = host.parse().ok().or_else(|| match url::Host::parse(host) {
+        Ok(url::Host::Ipv4(ip)) => Some(IpAddr::V4(ip)),
+        _ => None,
+    });
+    ip.is_some_and(|ip: IpAddr| {
+        let ip = ip.to_canonical();
+        // A listener on `::` takes IPv4 too.
+        let family = ip.is_ipv4() == bound.is_ipv4() || (bound.is_ipv6() && bound.is_unspecified());
+        ip == bound
+            || (family
+                && (ip.is_unspecified() && local || ip.is_loopback() && bound.is_unspecified()))
+    })
+}
+
 /// Whether `host` is this machine as a listener bound to `bind` sees it: a loopback or
 /// unspecified address in any spelling, `localhost`, or `bind` itself.
 fn is_this_machine(host: &str, bind: IpAddr) -> bool {
@@ -860,4 +898,43 @@ fn read_identity(
     ClientIdentity::from_combined_pem(&bytes)
         .map(Arc::new)
         .map_err(|_| format!("the saved client certificate '{id}' is unreadable"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_own_listener;
+
+    #[test]
+    fn a_listener_is_reached_by_every_spelling_of_its_address() -> std::io::Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let here = |url: &str| is_own_listener(workspace.path(), url);
+        let v4 = policy::announce_listener(workspace.path(), ([127, 0, 0, 1], 18788).into())?;
+        for url in [
+            "http://127.0.0.1:18788",
+            "HTTP://LocalHost:18788/",
+            "http://localhost.:18788",
+            "http://127.1:18788",
+            "http://[::ffff:127.0.0.1]:18788",
+            "http://0.0.0.0:18788",
+        ] {
+            assert!(here(url), "{url}");
+        }
+        for url in [
+            "http://[::1]:18788",
+            "http://127.0.0.1:18789",
+            "http://10.0.0.1:18788",
+            "http://proxy.example:18788",
+        ] {
+            assert!(!here(url), "{url}");
+        }
+        // What is no longer held is not believed.
+        drop(v4);
+        assert!(!here("http://127.0.0.1:18788"));
+        let any = policy::announce_listener(workspace.path(), ([0_u16; 8], 18788).into())?;
+        for url in ["http://127.0.0.1:18788", "http://[::1]:18788"] {
+            assert!(here(url), "{url}");
+        }
+        drop(any);
+        Ok(())
+    }
 }

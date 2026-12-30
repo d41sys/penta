@@ -91,6 +91,8 @@ pub struct PocSubmission<'a> {
     /// The source folder cited code references are read from.
     pub repo_root: Option<&'a Path>,
     pub proxy_url: Option<&'a str>,
+    /// The workspace folder, which tells whether `proxy_url` is its own listener.
+    pub workspace: &'a Path,
     /// The vault that holds the credentials of the roles a proof names.
     pub view: &'a ModelView,
     /// The workspace's signed-in sessions, for roles that sign in by themselves.
@@ -1985,6 +1987,7 @@ async fn verify_poc(
             blobs: ctx.blobs,
             repo_root: ctx.repo.as_ref().map(ConfinedRepo::root_path),
             proxy_url: ctx.proxy_url.as_deref(),
+            workspace: &ctx.workspace,
             view: &ctx.view,
             sessions: &ctx.sessions,
             budget: &ctx.budget,

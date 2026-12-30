@@ -348,6 +348,7 @@ impl Host {
                 CA_NAME,
                 ProxyStartOptions::default()
                     .with_ca_dir(proxy_ca_dir(&workspace_dir))
+                    .with_announce_in(workspace_dir.clone())
                     .with_passthrough_out_of_scope(true)
                     .with_vault(vault)
                     .with_pipeline(pipeline),
@@ -1403,6 +1404,16 @@ mod upstream_tests {
             headers: Default::default(),
             body: Vec::new(),
         }
+    }
+
+    #[test]
+    fn the_proxy_says_where_it_is_while_it_runs() {
+        let (_folder, host) = lab();
+        let addr = host.runtime.block_on(host.start_proxy()).unwrap();
+        let url = format!("http://{addr}");
+        assert!(proxy::is_own_listener(&host.workspace_dir, &url));
+        host.runtime.block_on(host.stop_proxy());
+        assert!(!proxy::is_own_listener(&host.workspace_dir, &url));
     }
 
     #[test]

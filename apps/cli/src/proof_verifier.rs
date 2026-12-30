@@ -32,9 +32,19 @@ impl PocVerifier for ProofGateVerifier {
                 store: submission.store,
                 blobs: submission.blobs,
                 repo_root: submission.repo_root,
-                proxy: submission
-                    .proxy_url
-                    .map(|url| ProxyRoute::External(url, &saved)),
+                // The workspace's own listener is not sent through: it would pace and hook the
+                // proof a second time. The proof goes as the listener would take it.
+                proxy: submission.proxy_url.map(|url| {
+                    match proxy::is_own_listener(submission.workspace, url) {
+                        true => ProxyRoute::Listener {
+                            url,
+                            store: submission.store,
+                            blobs: submission.blobs,
+                            chained: saved.chains(),
+                        },
+                        false => ProxyRoute::External(url, &saved),
+                    }
+                }),
                 vault: Some(&applied.vault),
                 logins: &RunLogins {
                     sessions: Arc::clone(submission.sessions),
@@ -199,6 +209,7 @@ mod tests {
                 blobs: Some(&blobs),
                 repo_root: None,
                 proxy_url: None,
+                workspace: dir.path(),
                 view: &view,
                 sessions: &sessions,
                 budget: &budget,

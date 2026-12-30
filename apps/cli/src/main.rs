@@ -3668,7 +3668,9 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             let mut events = bus.subscribe();
             let policy = scope_policy(&manifest, &store)?;
             let (controls, pacer) = traffic_cmd::controls(&store, &bus, &layout.root)?;
-            let mut options = ProxyStartOptions::default().with_pipeline(controls);
+            let mut options = ProxyStartOptions::default()
+                .with_pipeline(controls)
+                .with_announce_in(layout.root.clone());
             if vault {
                 let secrets =
                     open_workspace_vault(&layout, &store, keyfile_passphrase_env.as_deref())?;

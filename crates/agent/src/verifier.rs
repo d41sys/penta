@@ -1144,16 +1144,18 @@ const TIMING_SAMPLES: usize = 3;
 /// The proxy a proof is configured to go through, and whose it is.
 #[derive(Debug, Clone, Copy)]
 pub enum ProxyRoute<'a> {
-    /// Penta's own listener, connecting straight to targets, and the History it records into. It
-    /// has no vault, so a proof with a `{{vault:...}}` handle is sent directly and recorded here
-    /// with the handle in place of the secret.
+    /// This workspace's own listener, and the History it records into. A proof is never sent
+    /// through it, which would pace and hook it a second time: it goes as Repeater sends and is
+    /// recorded here, with a `{{vault:...}}` handle in place of its secret.
     Listener {
         url: &'a str,
         store: &'a WorkspaceStore,
         blobs: Option<&'a BlobStore>,
+        /// The saved settings forward to an upstream proxy, which no secret is handed to.
+        chained: bool,
     },
-    /// Any other proxy, and Penta's listener while it forwards to an upstream proxy: never gone
-    /// around, and never given a secret. The hosts the workspace blocked are not asked of it.
+    /// Any other proxy: never gone around, and never given a secret. The hosts the workspace
+    /// blocked are not asked of it.
     External(&'a str, &'a Upstream),
     /// No proxy and no History: to the target as the workspace saved.
     Direct(&'a Upstream),
@@ -1386,6 +1388,9 @@ fn route<'a>(proof: &PocProof, proxy: ProxyRoute<'a>) -> Result<Via<'a>, VerifyE
     match proxy {
         ProxyRoute::Direct(upstream) => Ok(Via::Send(SendVia::Direct(upstream))),
         // Past Penta's own listener too: it would run the workspace's hooks on the proof.
+        // A credential is never handed to the proxy the listener forwards to.
+        ProxyRoute::Listener { chained: true, .. } if account => Err(account_behind_proxy()),
+        ProxyRoute::Listener { chained: true, .. } if secret => Err(exposes_secret()),
         ProxyRoute::History { store, blobs } | ProxyRoute::Listener { store, blobs, .. } => {
             Ok(Via::Recorded(store, blobs))
         }
@@ -1562,8 +1567,13 @@ pub(crate) async fn look_at_access(
         return Err(VerifyError::InvalidSpec("the proof has no control".into()));
     };
     let via = match proxy {
-        // Penta's own listener connects straight to targets, and History is its record.
-        ProxyRoute::Listener { store, blobs, .. } => Via::Recorded(store, blobs),
+        // Penta's own listener that connects straight to targets: History is its record.
+        ProxyRoute::Listener {
+            store,
+            blobs,
+            chained: false,
+            ..
+        } => Via::Recorded(store, blobs),
         other => route(proof, other)?,
     };
     let held = access::Held {

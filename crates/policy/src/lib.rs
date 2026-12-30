@@ -16,6 +16,7 @@ pub mod risk;
 pub mod sandbox;
 pub mod scope;
 mod shared;
+pub use shared::{ListenerNote, announce_listener, live_listeners};
 pub mod shell_ast;
 pub mod shell_launch;
 pub mod signing;

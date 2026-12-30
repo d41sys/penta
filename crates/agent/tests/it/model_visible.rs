@@ -951,6 +951,28 @@ async fn verify_poc_with_a_role_never_goes_around_the_configured_proxy() -> Test
 }
 
 #[tokio::test]
+async fn verify_poc_with_a_role_is_not_sent_past_a_listener_that_forwards_to_a_proxy() -> TestResult
+{
+    let (addr, wire) = server("a=b", "ok".into()).await?;
+    let (proxy, proxied) = server("a=b", "ok".into()).await?;
+    let env = Env::new(addr, "chained")?;
+    let result = poc_with_a_role(&env, addr, proxy, |env, url| ProxyRoute::Listener {
+        url,
+        store: &env.store,
+        blobs: Some(&env.blobs),
+        chained: true,
+    })
+    .await?;
+    assert!(result.contains("proxy"), "{result}");
+    assert!(wire.lock().map_err(|_| "poisoned")?.is_empty(), "{result}");
+    assert!(
+        proxied.lock().map_err(|_| "poisoned")?.is_empty(),
+        "{result}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn verify_poc_with_a_role_works_past_pentas_own_listener_and_is_recorded() -> TestResult {
     let (addr, wire) = server("a=b", "ok".into()).await?;
     let (proxy, proxied) = server("a=b", "ok".into()).await?;
@@ -959,6 +981,7 @@ async fn verify_poc_with_a_role_works_past_pentas_own_listener_and_is_recorded()
         url,
         store: &env.store,
         blobs: Some(&env.blobs),
+        chained: false,
     })
     .await?;
     // The oracle holds on both, so attack and control are sent, the same way.
@@ -1101,6 +1124,7 @@ async fn a_proof_is_not_judged_on_a_response_that_had_to_be_withheld() -> TestRe
         url: "http://127.0.0.1:9",
         store: &env.store,
         blobs: Some(&env.blobs),
+        chained: false,
     };
     let direct = Upstream::direct();
     for route in [ProxyRoute::Direct(&direct), listener] {
