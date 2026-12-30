@@ -996,6 +996,17 @@ fn control_mismatch(
     };
     let differing = sent.differences(&proof.control, &proof.attack);
     if !differing.is_empty() {
+        // A hook changes what `send_http` and the proxy send and never what a proof sends,
+        // so no difference then says the control is another request.
+        let hooks = request_hooks(ctx.store)?;
+        if !hooks.is_empty() {
+            return Ok(Some(ControlDoubt::Untold(format!(
+                "Not verified: exchange {id} differs from the control in its {} while request \
+                 hooks are on ({hooks}), which proofs do not run; switch them off, send the \
+                 control again, then verify.",
+                differing.join(", ")
+            ))));
+        }
         return mismatch(&format!("these parts differ: {}", differing.join(", ")));
     }
     // A redacted row can read as both requests; if it is cited as the attack's evidence, it
@@ -1010,6 +1021,17 @@ fn control_mismatch(
         return mismatch("it is the attack's own exchange");
     }
     Ok(None)
+}
+
+/// The names of the workspace's request hooks that are on.
+fn request_hooks(store: &WorkspaceStore) -> Result<String, StoreError> {
+    let mut names = Vec::new();
+    for hook in store.list_luau_hooks()? {
+        if hook.enabled && hook.phase == "request" {
+            names.push(hook.name);
+        }
+    }
+    Ok(names.join(", "))
 }
 
 /// Why a cited exchange does not stand as the control.

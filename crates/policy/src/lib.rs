@@ -15,6 +15,8 @@ pub mod pace;
 pub mod risk;
 pub mod sandbox;
 pub mod scope;
+mod shared;
+pub use shared::{ListenerNote, announce_listener, live_listeners};
 pub mod shell_ast;
 pub mod shell_launch;
 pub mod signing;
@@ -53,8 +55,8 @@ pub use pace::{
     PacerError,
 };
 pub use risk::{
-    AssetInterceptAction, AssetInterceptRule, AssetMatchKind, LeaseSnapshot, RiskAssessment,
-    StatefulLeaseRegistry, check_asset_intercept_rules, command_risk_decision,
+    AssetInterceptAction, AssetInterceptRule, AssetMatchKind, LeaseRefused, LeaseSnapshot,
+    RiskAssessment, StatefulLeaseRegistry, check_asset_intercept_rules, command_risk_decision,
     evaluate_asset_intercept_rules, score_command_risk,
 };
 pub use sandbox::{

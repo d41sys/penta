@@ -685,12 +685,13 @@ impl WorkspaceRoot {
         self.lock(rel_path.as_ref(), wait, true)
     }
 
-    fn lock(
+    /// The file `rel` as a lock is taken on: created empty and owner only when missing,
+    /// confined like [`Self::write_bytes`], a symlink as the final component refused.
+    pub(crate) fn open_lock_file(
         &self,
-        rel: &Path,
-        wait: std::time::Duration,
-        shared: bool,
-    ) -> Result<WorkspaceLock, FsConfinementError> {
+        rel: impl AsRef<Path>,
+    ) -> Result<std::fs::File, FsConfinementError> {
+        let rel = rel.as_ref();
         validate_relative(rel)?;
         if let Some(parent) = rel.parent()
             && !parent.as_os_str().is_empty()
@@ -704,6 +705,7 @@ impl WorkspaceRoot {
         #[cfg(unix)]
         {
             use cap_std::fs::OpenOptionsExt;
+            options.mode(0o600);
             options.custom_flags(i32::try_from(rustix::fs::OFlags::NOFOLLOW.bits()).unwrap_or(0));
         }
         // cap-std's confined open reports `NotFound` when another locker creates the same
@@ -717,7 +719,16 @@ impl WorkspaceRoot {
             }
         };
         require_regular(&file, rel)?;
-        let file = file.into_std();
+        Ok(file.into_std())
+    }
+
+    fn lock(
+        &self,
+        rel: &Path,
+        wait: std::time::Duration,
+        shared: bool,
+    ) -> Result<WorkspaceLock, FsConfinementError> {
+        let file = self.open_lock_file(rel)?;
         let deadline = std::time::Instant::now() + wait;
         loop {
             let taken = if shared {

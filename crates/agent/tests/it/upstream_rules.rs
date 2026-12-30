@@ -210,6 +210,82 @@ async fn a_gated_proof_with_no_named_proxy_takes_the_saved_rule() -> TestResult 
     Ok(())
 }
 
+/// The listener is not sent through: its address answers nothing here.
+#[tokio::test]
+async fn a_proof_past_a_listener_that_forwards_goes_through_the_saved_upstream_once() -> TestResult
+{
+    let chain = Chain::new().await?;
+    let dir = std::env::temp_dir().join(format!("penta-chained-{}", chain.proxy_port));
+    let blobs = BlobStore::open(&dir)?;
+    let store = WorkspaceStore::open_in_memory()?;
+    chain.save(&store)?;
+    let origin = chain.origin_addr()?;
+    let policy = lab();
+    let (attack, control) = (
+        format!("http://{origin}/attack"),
+        format!("http://{origin}/control"),
+    );
+    let mut recorded = Vec::new();
+    for url in [&attack, &control] {
+        let request = ReplayRequest {
+            method: "GET".to_string(),
+            url: url.clone(),
+            headers: Default::default(),
+            body: Vec::new(),
+        };
+        let sent = replay_with_options(&request, &policy, &store, ReplayOptions::default()).await?;
+        recorded.push(sent.traffic_id);
+    }
+    chain.seen.lock().map_err(|_| "poisoned")?.clear();
+    let submission = parse_submission(&json!({
+        "finding_id": "F-UP-3",
+        "title": "Reached past the listener",
+        "cwe": "cwe-116",
+        "summary": "s",
+        "cvss_metrics": {
+            "AV": "N", "AC": "L", "AT": "N", "PR": "N", "UI": "P",
+            "VC": "N", "VI": "N", "VA": "N", "SC": "L", "SI": "L", "SA": "N"
+        },
+        "attack": { "method": "GET", "url": attack },
+        "control": { "method": "GET", "url": control },
+        "oracle": { "type": "body_regex", "pattern": "ok" },
+        "evidence": { "traffic_ids": [recorded[0]] },
+        "counterevidence": { "control_traffic_id": recorded[1], "note": "n" }
+    }))?;
+    let ctx = GateContext {
+        logins: &agent::RunLogins::default(),
+        policy: &policy,
+        store: &store,
+        blobs: Some(&blobs),
+        repo_root: None,
+        proxy: Some(agent::ProxyRoute::Listener {
+            url: "http://127.0.0.1:9",
+            store: &store,
+            blobs: Some(&blobs),
+            chained: true,
+        }),
+        vault: None,
+        now_ms: 1,
+    };
+    let outcome = submit_finding(
+        &ctx,
+        &submission.draft,
+        &submission.proof,
+        &submission.evidence,
+    )
+    .await?;
+    let seen = chain.seen.lock().map_err(|_| "poisoned")?;
+    let sent = store.list_traffic(100)?.len() - recorded.len();
+    assert!(
+        sent > 0 && seen.len() == sent,
+        "{seen:?} {}",
+        outcome.to_json()
+    );
+    assert!(matches!(&chain.origin.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_poc_hands_a_name_only_the_named_proxy_knows_to_it() -> TestResult {
     let chain = Chain::new().await?;

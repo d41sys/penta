@@ -2142,6 +2142,22 @@ fn read_controls(options: &AutonomousRunOptions) -> Result<Option<ProxyPipelineC
         .map_err(|e| format!("error: the workspace's traffic settings: {e}; nothing was sent"))
 }
 
+/// The controls of one tool call's sends: the workspace's traffic settings as they are saved
+/// now, with the run's pacer in them. A send under them takes its pace in the replay engine and
+/// nowhere else.
+fn run_controls(
+    options: &AutonomousRunOptions,
+    store: &WorkspaceStore,
+    pacer: &EgressPacer,
+) -> Result<ProxyPipelineControls, String> {
+    let controls = match read_controls(options)? {
+        Some(controls) => controls,
+        None => ProxyPipelineControls::default()
+            .with_identity_rules(vec![proxy::saved_identity(store)?]),
+    };
+    Ok(controls.with_pacer(Arc::new(pacer.clone())))
+}
+
 async fn execute_agent_tool(
     call: &ToolCall,
     pacer: &EgressPacer,
@@ -2183,16 +2199,9 @@ async fn execute_agent_tool(
                     None,
                 );
             };
-            let controls = match read_controls(options) {
+            let controls = match run_controls(options, store, pacer) {
                 Ok(controls) => controls,
                 Err(e) => return (ToolOutput::plain(e), None),
-            };
-            let parsed_host = reqwest::Url::parse(url)
-                .ok()
-                .and_then(|u| u.host_str().map(ToString::to_string));
-            let _slot = match &parsed_host {
-                Some(host) => Some(pacer.acquire(host).await),
-                None => None,
             };
             let mut headers = call
                 .arguments
@@ -2234,52 +2243,49 @@ async fn execute_agent_tool(
             let options = ReplayOptions {
                 blobs,
                 bus: Some(bus),
-                pipeline: controls.as_ref(),
+                pipeline: Some(&controls),
                 vault_broker: Some(role.as_ref().map_or(vault, |role| &role.vault)),
                 actor_label: "autonomous-agent",
                 tool_source: ToolSource::Agent,
                 ..ReplayOptions::default()
             };
-            let sent = match role.as_ref().and_then(|role| role.account.as_deref()) {
-                Some(account) => {
-                    let ctx = LoginContext {
-                        policy,
-                        store,
-                        blobs,
-                        bus: Some(bus),
-                        vault_broker: None,
-                    };
-                    send_as(
-                        account,
-                        &req,
-                        AccountSend {
-                            ctx,
-                            sessions: &run.logins.sessions,
-                            caller: Caller::Agent(Arc::clone(&run.logins.budget)),
-                            sign_in: SignInMode::May,
-                            refused: &|_| false,
-                            tested: &[],
-                        },
-                        options,
-                    )
-                    .await
-                    .map_err(|e| agent_send_error(account, &e))
-                    .and_then(|answer| answer.for_agent(account))
+            // A login's own steps name no controls: they take these.
+            let sending = async {
+                match role.as_ref().and_then(|role| role.account.as_deref()) {
+                    Some(account) => {
+                        let ctx = LoginContext {
+                            policy,
+                            store,
+                            blobs,
+                            bus: Some(bus),
+                            vault_broker: None,
+                        };
+                        send_as(
+                            account,
+                            &req,
+                            AccountSend {
+                                ctx,
+                                sessions: &run.logins.sessions,
+                                caller: Caller::Agent(Arc::clone(&run.logins.budget)),
+                                sign_in: SignInMode::May,
+                                refused: &|_| false,
+                                tested: &[],
+                            },
+                            options,
+                        )
+                        .await
+                        .map_err(|e| agent_send_error(account, &e))
+                        .and_then(|answer| answer.for_agent(account))
+                    }
+                    None => replay_with_options(&req, policy, store, options)
+                        .await
+                        .map(|response| (response, None))
+                        .map_err(|e| e.to_string()),
                 }
-                None => replay_with_options(&req, policy, store, options)
-                    .await
-                    .map(|response| (response, None))
-                    .map_err(|e| e.to_string()),
             };
+            let sent = proxy::with_workspace_controls(controls.clone(), sending).await;
             match sent {
                 Ok((resp, doubt)) => {
-                    if let Some(host) = &parsed_host {
-                        pacer.record_status(
-                            host,
-                            resp.status_code,
-                            resp.headers.get("retry-after"),
-                        );
-                    }
                     scrubber.learn_headers(&req.headers);
                     scrubber.learn_headers(&resp.headers);
                     if let Err(why) = run.view.learn_shown(store, blobs, resp.traffic_id) {
@@ -2336,7 +2342,13 @@ async fn execute_agent_tool(
                 logins: run.logins,
                 proxy: ctx.proxy,
             };
-            match auth_diff::diff_auth_roles(&call.arguments, services).await {
+            // The comparison sends with no hooks, as the Authorization pane does.
+            let controls = match run_controls(options, store, pacer) {
+                Ok(controls) => controls.as_given(),
+                Err(e) => return (ToolOutput::plain(e), None),
+            };
+            let comparing = auth_diff::diff_auth_roles(&call.arguments, services);
+            match proxy::with_workspace_controls(controls, comparing).await {
                 Ok(compared) => {
                     for &id in &compared.shown {
                         if let Err(why) = run.view.learn_shown(store, blobs, id) {
@@ -2462,8 +2474,13 @@ async fn execute_agent_tool(
                 vault: Some(&applied.vault),
                 now_ms: now_ms(),
             };
-            let outcome =
-                submit_finding(&ctx, &parsed.draft, &parsed.proof, &parsed.evidence).await;
+            let controls = match run_controls(options, store, pacer) {
+                Ok(controls) => controls.as_given(),
+                Err(e) => return (ToolOutput::plain(e), None),
+            };
+            let proving = submit_finding(&ctx, &parsed.draft, &parsed.proof, &parsed.evidence);
+            // The proof's sends name no controls of their own: they take these.
+            let outcome = proxy::with_workspace_controls(controls, proving).await;
             // The verdict of the gate stands whether or not the ledger takes it.
             let unrecorded =
                 ledger::record_proof(store, blobs, &parsed.draft, &outcome, &applied.tried_as)

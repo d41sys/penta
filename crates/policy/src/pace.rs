@@ -2,8 +2,11 @@
 //! (`off | quiet | balanced | aggressive`) with rolling distress/latency circuit breaking
 //! and per-host observability.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::fs::File;
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -13,6 +16,8 @@ use time::format_description::well_known::Rfc2822;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 // The runtime's clock, so tests can pause and advance it.
 use tokio::time::Instant;
+
+use crate::shared::{self, SharedDir};
 
 const MIN_RPS: f64 = 0.1;
 const MAX_RPS: f64 = 1_000.0;
@@ -39,6 +44,16 @@ const HALF_OPEN_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Idle buckets older than this duration are eligible for eviction when pruning.
 const IDLE_BUCKET_TTL: Duration = Duration::from_secs(300);
+
+/// Microseconds on a pacer's clock: Unix time for one shared between processes, else the
+/// runtime's time since the pacer was made.
+type Micros = u64;
+
+/// Where an unshared pacer's clock starts, so that a time before it was made can be written.
+const CLOCK_BASE: Micros = 1 << 40;
+
+/// How long a process waits before asking again for room that other processes hold.
+const SLOT_POLL: Duration = Duration::from_millis(15);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -288,11 +303,42 @@ struct OutcomeSample {
     latency_ms: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(into = "Vec<(u16, u64)>", from = "Vec<(u16, u64)>")]
 struct RollingWindow {
     samples: [OutcomeSample; MAX_WINDOW_SAMPLES],
     head: usize,
     len: usize,
+}
+
+/// Oldest first.
+impl From<RollingWindow> for Vec<(u16, u64)> {
+    fn from(window: RollingWindow) -> Self {
+        let oldest = (window.head + MAX_WINDOW_SAMPLES - window.len) % MAX_WINDOW_SAMPLES;
+        (0..window.len)
+            .map(|i| window.samples[(oldest + i) % MAX_WINDOW_SAMPLES])
+            .map(|sample| (sample.status_code, sample.latency_ms))
+            .collect()
+    }
+}
+
+impl From<Vec<(u16, u64)>> for RollingWindow {
+    fn from(samples: Vec<(u16, u64)>) -> Self {
+        let mut window = Self::new();
+        for (status_code, latency_ms) in samples {
+            window.push(OutcomeSample {
+                status_code,
+                latency_ms,
+            });
+        }
+        window
+    }
+}
+
+impl Default for RollingWindow {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl RollingWindow {
@@ -354,39 +400,118 @@ impl RollingWindow {
     }
 }
 
-#[derive(Debug, Clone)]
+/// What a pacer knows of one host. The serialized fields are what processes share.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 struct Bucket {
     tokens: f64,
-    last_refill: Instant,
-    requests_total: u64,
-    throttle_events: u64,
-    backoff_until: Option<Instant>,
+    last_refill: Micros,
+    backoff_until: Option<Micros>,
     window: RollingWindow,
     circuit_state: CircuitState,
-    circuit_open_until: Option<Instant>,
+    circuit_open_until: Option<Micros>,
     consecutive_trips: u32,
     half_open_in_flight: bool,
-    half_open_since: Option<Instant>,
-    /// Requests in flight, when the profile bounds them.
-    slots: Option<Arc<Semaphore>>,
+    half_open_since: Option<Micros>,
+    #[serde(skip)]
+    requests_total: u64,
+    #[serde(skip)]
+    throttle_events: u64,
+    /// Requests of this process in flight, and how many the profile allows.
+    #[serde(skip)]
+    slots: Option<(usize, Arc<Semaphore>)>,
+    /// The shared file does not hold this yet: it could not be written.
+    #[serde(skip)]
+    unsaved: bool,
 }
 
 impl Bucket {
-    fn new(burst: f64, now: Instant) -> Self {
+    fn new(burst: f64, now: Micros) -> Self {
         Self {
             tokens: burst,
             last_refill: now,
-            requests_total: 0,
-            throttle_events: 0,
-            backoff_until: None,
-            window: RollingWindow::new(),
-            circuit_state: CircuitState::Closed,
-            circuit_open_until: None,
-            consecutive_trips: 0,
-            half_open_in_flight: false,
-            half_open_since: None,
-            slots: None,
+            ..Self::default()
         }
+    }
+
+    /// Take over what another process (or this one) stored. A delay a server asked this
+    /// process for stays, whatever became of the file.
+    fn adopt(&mut self, mut stored: Bucket, now: Micros) {
+        if self.backoff_until.is_some_and(|until| until > now) {
+            stored.backoff_until = stored.backoff_until.max(self.backoff_until);
+        }
+        // What this process could not write is merged, the stricter of the two kept: the
+        // file holds what the others did meanwhile.
+        if self.unsaved {
+            stored.tokens = stored.tokens.min(self.tokens);
+            stored.last_refill = stored.last_refill.max(self.last_refill);
+            stored.consecutive_trips = stored.consecutive_trips.max(self.consecutive_trips);
+            if self.circuit_state == CircuitState::Open
+                && self.circuit_open_until.is_some_and(|until| until > now)
+                && (stored.circuit_state != CircuitState::Open
+                    || stored.circuit_open_until < self.circuit_open_until)
+            {
+                stored.circuit_state = CircuitState::Open;
+                stored.circuit_open_until = self.circuit_open_until;
+                stored.half_open_in_flight = false;
+                stored.half_open_since = None;
+            }
+            if self.window.distress_count() > stored.window.distress_count() {
+                stored.window = self.window.clone();
+            }
+            stored.unsaved = true;
+        }
+        stored.requests_total = self.requests_total;
+        stored.throttle_events = self.throttle_events;
+        stored.slots = self.slots.take();
+        *self = stored;
+    }
+
+    /// Bring stored times back to what can be true now, so that a clock set back or forward
+    /// holds a host no longer than the longest backoff there is.
+    fn clamp(&mut self, now: Micros) {
+        let latest = now.saturating_add(micros(Duration::from_millis(MAX_BACKOFF_MS)));
+        self.last_refill = self.last_refill.min(now);
+        self.backoff_until = self.backoff_until.map(|until| until.min(latest));
+        self.circuit_open_until = self.circuit_open_until.map(|until| until.min(latest));
+        self.half_open_since = self.half_open_since.map(|since| since.min(now));
+        if !self.tokens.is_finite() {
+            self.tokens = 0.0;
+        }
+    }
+}
+
+fn micros(duration: Duration) -> Micros {
+    u64::try_from(duration.as_micros()).unwrap_or(Micros::MAX)
+}
+
+/// The time from `now` to `until`; none when it has passed.
+fn left(until: Micros, now: Micros) -> Duration {
+    Duration::from_micros(until.saturating_sub(now))
+}
+
+/// Takes `stored` into `bucket`, saying why when the shared state cannot be read.
+fn take_stored(
+    dir: &SharedDir,
+    bucket: &mut Bucket,
+    stored: std::io::Result<Option<Bucket>>,
+    now: Micros,
+) {
+    match stored {
+        Ok(Some(stored)) => bucket.adopt(stored, now),
+        Ok(None) => {}
+        Err(e) => dir.fault(&e),
+    }
+    bucket.clamp(now);
+}
+
+/// Where the profile the workspace has now is read, before each send.
+#[derive(Clone)]
+struct Following(Arc<dyn Fn() -> Option<NoiseProfile> + Send + Sync>);
+
+impl std::fmt::Debug for Following {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Following")
     }
 }
 
@@ -407,6 +532,8 @@ enum AcquireDecision {
 #[must_use = "the host has room for the next request as soon as this is dropped"]
 pub struct PaceSlot {
     _permit: Option<OwnedSemaphorePermit>,
+    /// The room this request takes among all processes of the workspace.
+    _shared: Option<File>,
 }
 
 /// Thread-safe per-host token-bucket rate limiter with Adaptive Target Noise Governor circuit breaking.
@@ -422,6 +549,10 @@ pub struct EgressPacer {
     jitter_ms: u64,
     max_buckets: usize,
     buckets: Arc<Mutex<HashMap<String, Bucket>>>,
+    /// The clock of an unshared pacer starts here.
+    made: Instant,
+    shared: Option<Arc<SharedDir>>,
+    follow: Option<Following>,
 }
 
 impl EgressPacer {
@@ -436,11 +567,19 @@ impl EgressPacer {
             jitter_ms: 0,
             max_buckets: MAX_HOST_BUCKETS,
             buckets: Arc::new(Mutex::new(HashMap::new())),
+            made: Instant::now(),
+            shared: None,
+            follow: None,
         }
     }
 
     #[must_use]
     pub fn from_profile(profile: NoiseProfile) -> Self {
+        Self::new(PaceConfig::default()).with_profile(profile)
+    }
+
+    /// This pacer, with what it knows of the hosts, set to `profile`.
+    fn with_profile(&self, profile: NoiseProfile) -> Self {
         let spec = profile.spec();
         let governed = profile != NoiseProfile::Off;
         Self {
@@ -457,8 +596,95 @@ impl EgressPacer {
                 0
             },
             jitter_ms: spec.jitter_ms,
-            max_buckets: MAX_HOST_BUCKETS,
-            buckets: Arc::new(Mutex::new(HashMap::new())),
+            ..self.clone()
+        }
+    }
+
+    /// Keep one rate, one bound on requests in flight and one backoff per host with every
+    /// process of the workspace folder `workspace`. While that cannot be done, this pacer
+    /// goes on by itself.
+    #[must_use]
+    pub fn shared(mut self, workspace: &Path) -> Self {
+        self.shared = Some(SharedDir::of(workspace));
+        self
+    }
+
+    /// Send under the profile `saved` names at the time of each send, when it names one.
+    #[must_use]
+    pub fn following(
+        mut self,
+        saved: impl Fn() -> Option<NoiseProfile> + Send + Sync + 'static,
+    ) -> Self {
+        self.follow = Some(Following(Arc::new(saved)));
+        self
+    }
+
+    /// The pacer as the profile saved now wants it.
+    fn current(&self) -> Cow<'_, Self> {
+        match self.follow.as_ref().and_then(|saved| (saved.0)()) {
+            Some(profile) if profile != self.profile => Cow::Owned(self.with_profile(profile)),
+            _ => Cow::Borrowed(self),
+        }
+    }
+
+    fn now(&self) -> Micros {
+        if self.shared.is_some() {
+            shared::unix_micros()
+        } else {
+            CLOCK_BASE.saturating_add(micros(self.made.elapsed()))
+        }
+    }
+
+    fn map(&self) -> MutexGuard<'_, HashMap<String, Bucket>> {
+        self.buckets.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Change what is known of the host `key`, between reading and writing what is shared.
+    fn with_bucket<R>(&self, key: &str, change: impl FnOnce(&mut Bucket, Micros) -> R) -> R {
+        let mut map = self.map();
+        let now = self.now();
+        if !map.contains_key(key) {
+            prune_buckets(&mut map, now, self.max_buckets);
+        }
+        let bucket = map
+            .entry(key.to_string())
+            .or_insert_with(|| Bucket::new(self.config.burst, now));
+        let Some(dir) = &self.shared else {
+            return change(bucket, now);
+        };
+        match dir.state(key) {
+            Ok(mut state) => {
+                take_stored(dir, bucket, state.read(), now);
+                let result = change(bucket, now);
+                bucket.unsaved = state.write(bucket).inspect_err(|e| dir.fault(e)).is_err();
+                result
+            }
+            Err(e) => {
+                dir.fault(&e);
+                bucket.unsaved = true;
+                change(bucket, now)
+            }
+        }
+    }
+
+    /// What is known of the host `key` now, changing nothing.
+    fn read_bucket(&self, key: &str, local: Option<&Bucket>, now: Micros) -> Option<Bucket> {
+        let stored = self
+            .shared
+            .as_ref()
+            .and_then(|dir| dir.state(key).ok()?.read::<Bucket>().ok().flatten());
+        match (local, stored) {
+            (Some(local), Some(stored)) => {
+                let mut bucket = local.clone();
+                bucket.adopt(stored, now);
+                bucket.clamp(now);
+                Some(bucket)
+            }
+            (Some(local), None) => Some(local.clone()),
+            (None, stored) => stored.map(|mut bucket| {
+                bucket.clamp(now);
+                bucket
+            }),
         }
     }
 
@@ -471,12 +697,12 @@ impl EgressPacer {
 
     #[must_use]
     pub fn profile(&self) -> NoiseProfile {
-        self.profile
+        self.current().profile
     }
 
     #[must_use]
     pub fn governor_config(&self) -> GovernorConfig {
-        self.governor
+        self.current().governor
     }
 
     /// Record an HTTP response from `host`: its status, as [`Self::record_outcome`] with no
@@ -490,7 +716,8 @@ impl EgressPacer {
     /// HTTP-date), at most [`MAX_BACKOFF_MS`]. Other statuses and unreadable values change
     /// nothing, and a longer delay already in force stays.
     pub fn honor_retry_after(&self, host: &str, status_code: u16, retry_after: Option<&str>) {
-        if self.profile == NoiseProfile::Off || !matches!(status_code, 429 | 503) {
+        let this = self.current();
+        if this.profile == NoiseProfile::Off || !matches!(status_code, 429 | 503) {
             return;
         }
         let Some(delay) =
@@ -498,40 +725,25 @@ impl EgressPacer {
         else {
             return;
         };
-        let key = normalize_host_key(host);
-        let now = Instant::now();
-        let mut map = self
-            .buckets
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !map.contains_key(&key) {
-            prune_buckets(&mut map, now, self.max_buckets);
-        }
-        let bucket = map
-            .entry(key)
-            .or_insert_with(|| Bucket::new(self.config.burst, now));
-        bucket.backoff_until = bucket.backoff_until.max(now.checked_add(delay));
+        this.with_bucket(&normalize_host_key(host), |bucket, now| {
+            let until = now.saturating_add(micros(delay));
+            bucket.backoff_until = bucket.backoff_until.max(Some(until));
+        });
     }
 
     /// Record an HTTP response status and observed round-trip latency for `host`, updating the
     /// fixed-capacity rolling window and adaptive circuit-breaker state machine.
     pub fn record_outcome(&self, host: &str, status_code: u16, latency_ms: u64) {
-        if self.profile == NoiseProfile::Off {
+        let this = self.current();
+        if this.profile == NoiseProfile::Off {
             return;
         }
-        let key = normalize_host_key(host);
-        let now = Instant::now();
-        let mut map = self
-            .buckets
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !map.contains_key(&key) {
-            prune_buckets(&mut map, now, self.max_buckets);
-        }
-        let bucket = map
-            .entry(key)
-            .or_insert_with(|| Bucket::new(self.config.burst, now));
+        this.with_bucket(&normalize_host_key(host), |bucket, now| {
+            this.note_outcome(bucket, now, status_code, latency_ms);
+        });
+    }
 
+    fn note_outcome(&self, bucket: &mut Bucket, now: Micros, status_code: u16, latency_ms: u64) {
         advance_circuit_state(bucket, now);
 
         let distress = is_distress_status(status_code);
@@ -579,9 +791,8 @@ impl EgressPacer {
                 if !tripped && matches!(status_code, 429 | 503) && !self.backoff_on_429.is_zero() {
                     bucket.last_refill = now;
                     bucket.tokens = bucket.tokens.min(1.0);
-                    bucket.backoff_until = bucket
-                        .backoff_until
-                        .max(now.checked_add(self.backoff_on_429));
+                    let until = now.saturating_add(micros(self.backoff_on_429));
+                    bucket.backoff_until = bucket.backoff_until.max(Some(until));
                 }
             }
         }
@@ -591,12 +802,9 @@ impl EgressPacer {
     #[must_use]
     pub fn host_health(&self, host: &str) -> HostHealthSnapshot {
         let key = normalize_host_key(host);
-        let now = Instant::now();
-        let map = self
-            .buckets
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(bucket) = map.get(&key) else {
+        let now = self.now();
+        let map = self.map();
+        let Some(bucket) = self.read_bucket(&key, map.get(&key), now) else {
             return HostHealthSnapshot {
                 host: key,
                 circuit_state: CircuitState::Closed,
@@ -613,7 +821,7 @@ impl EgressPacer {
         };
 
         let (circuit_state, retry_after_ms, half_open_in_flight) =
-            effective_circuit_snapshot(bucket, now);
+            effective_circuit_snapshot(&bucket, now);
         HostHealthSnapshot {
             host: key,
             circuit_state,
@@ -629,22 +837,25 @@ impl EgressPacer {
         }
     }
 
-    /// Snapshot per-host traffic & throttle counters for UI observability.
+    /// Snapshot per-host traffic & throttle counters for UI observability. The counts are
+    /// this process's; a backoff is shown whoever was asked to wait.
     #[must_use]
     pub fn host_stats(&self) -> Vec<HostPaceStats> {
-        let now = Instant::now();
-        let map = self
-            .buckets
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = self.now();
+        let map = self.map();
         let mut out: Vec<HostPaceStats> = map
             .iter()
-            .map(|(host, b)| HostPaceStats {
-                host: host.clone(),
-                requests_total: b.requests_total,
-                throttle_events: b.throttle_events,
-                backoff_active: b.backoff_until.is_some_and(|until| until > now)
-                    || b.circuit_open_until.is_some_and(|until| until > now),
+            .map(|(host, local)| {
+                let seen = self.read_bucket(host, Some(local), now);
+                HostPaceStats {
+                    host: host.clone(),
+                    requests_total: local.requests_total,
+                    throttle_events: local.throttle_events,
+                    backoff_active: seen.is_some_and(|b| {
+                        b.backoff_until.is_some_and(|until| until > now)
+                            || b.circuit_open_until.is_some_and(|until| until > now)
+                    }),
+                }
             })
             .collect();
         out.sort_by(|a, b| a.host.cmp(&b.host));
@@ -654,42 +865,61 @@ impl EgressPacer {
     /// Non-blocking attempt to consume one request token for `host`.
     #[must_use]
     pub fn try_acquire(&self, host: &str) -> bool {
-        matches!(self.evaluate_acquire(host), AcquireDecision::Granted)
+        matches!(
+            self.current().evaluate_acquire(host),
+            AcquireDecision::Granted
+        )
     }
 
-    /// Wait for `host` to have room for one more request in flight.
+    /// Wait for `host` to have room for one more request in flight, in this process and
+    /// then among all that share the pace.
     async fn room(&self, host: &str) -> PaceSlot {
-        if self.max_concurrency == 0 {
+        let this = self.current();
+        let max = this.max_concurrency;
+        if max == 0 {
             return PaceSlot::default();
         }
         let key = normalize_host_key(host);
         let slots = {
-            let now = Instant::now();
-            let mut map = self
-                .buckets
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut map = this.map();
+            let now = this.now();
             if !map.contains_key(&key) {
-                prune_buckets(&mut map, now, self.max_buckets);
+                prune_buckets(&mut map, now, this.max_buckets);
             }
             let bucket = map
-                .entry(key)
-                .or_insert_with(|| Bucket::new(self.config.burst, now));
-            Arc::clone(
-                bucket
-                    .slots
-                    .get_or_insert_with(|| Arc::new(Semaphore::new(self.max_concurrency))),
-            )
+                .entry(key.clone())
+                .or_insert_with(|| Bucket::new(this.config.burst, now));
+            match &bucket.slots {
+                Some((allowed, slots)) if *allowed == max => Arc::clone(slots),
+                _ => {
+                    let slots = Arc::new(Semaphore::new(max));
+                    bucket.slots = Some((max, Arc::clone(&slots)));
+                    slots
+                }
+            }
         };
         // Never closed, so this only waits.
-        PaceSlot {
-            _permit: slots.acquire_owned().await.ok(),
-        }
+        let _permit = slots.acquire_owned().await.ok();
+        let _shared = match &this.shared {
+            Some(dir) => loop {
+                match shared::try_slot(dir, &key, max) {
+                    Ok(Some(slot)) => break Some(slot),
+                    Ok(None) => tokio::time::sleep(SLOT_POLL).await,
+                    Err(e) => {
+                        dir.fault(&e);
+                        break None;
+                    }
+                }
+            },
+            None => None,
+        };
+        PaceSlot { _permit, _shared }
     }
 
     async fn jitter(&self) {
-        if self.jitter_ms > 0 {
-            let ms = rand::random::<u64>() % (self.jitter_ms + 1);
+        let jitter_ms = self.current().jitter_ms;
+        if jitter_ms > 0 {
+            let ms = rand::random::<u64>() % (jitter_ms + 1);
             tokio::time::sleep(Duration::from_millis(ms)).await;
         }
     }
@@ -699,7 +929,7 @@ impl EgressPacer {
     pub async fn acquire_checked(&self, host: &str) -> Result<PaceSlot, PacerError> {
         let slot = self.room(host).await;
         loop {
-            match self.evaluate_acquire(host) {
+            match self.current().evaluate_acquire(host) {
                 AcquireDecision::Granted => {
                     self.jitter().await;
                     return Ok(slot);
@@ -728,7 +958,7 @@ impl EgressPacer {
     pub async fn acquire(&self, host: &str) -> PaceSlot {
         let slot = self.room(host).await;
         loop {
-            match self.evaluate_acquire(host) {
+            match self.current().evaluate_acquire(host) {
                 AcquireDecision::Granted => {
                     self.jitter().await;
                     return slot;
@@ -744,33 +974,30 @@ impl EgressPacer {
 
     fn evaluate_acquire(&self, host: &str) -> AcquireDecision {
         let key = normalize_host_key(host);
-        let now = Instant::now();
-        let mut map = self
-            .buckets
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !map.contains_key(&key) {
-            prune_buckets(&mut map, now, self.max_buckets);
-        }
-        let bucket = map
-            .entry(key.clone())
-            .or_insert_with(|| Bucket::new(self.config.burst, now));
-
         if self.profile == NoiseProfile::Off {
+            let mut map = self.map();
+            let now = self.now();
+            if !map.contains_key(&key) {
+                prune_buckets(&mut map, now, self.max_buckets);
+            }
+            let bucket = map
+                .entry(key)
+                .or_insert_with(|| Bucket::new(self.config.burst, now));
             bucket.last_refill = now;
             bucket.requests_total = bucket.requests_total.saturating_add(1);
             return AcquireDecision::Granted;
         }
+        self.with_bucket(&key, |bucket, now| self.decide(&key, bucket, now))
+    }
 
+    fn decide(&self, key: &str, bucket: &mut Bucket, now: Micros) -> AcquireDecision {
         advance_circuit_state(bucket, now);
 
         if bucket.circuit_state == CircuitState::Open {
             let until = bucket.circuit_open_until.max(bucket.backoff_until);
-            let retry_after_ms = until.map_or(1, |until| {
-                duration_to_retry_ms(until.saturating_duration_since(now))
-            });
+            let retry_after_ms = until.map_or(1, |until| duration_to_retry_ms(left(until, now)));
             return AcquireDecision::CircuitOpen {
-                host: key,
+                host: key.to_string(),
                 retry_after_ms,
                 distress_ratio: bucket.window.distress_ratio(),
                 p95_latency_ms: bucket.window.p95_latency_ms(),
@@ -780,7 +1007,7 @@ impl EgressPacer {
         // A delay the server asked for also holds back a `HalfOpen` probe.
         if let Some(until) = bucket.backoff_until {
             if until > now {
-                return AcquireDecision::Wait(until.saturating_duration_since(now));
+                return AcquireDecision::Wait(left(until, now));
             }
             bucket.backoff_until = None;
             bucket.last_refill = now;
@@ -790,7 +1017,7 @@ impl EgressPacer {
         if bucket.circuit_state == CircuitState::HalfOpen {
             if bucket.half_open_in_flight {
                 return AcquireDecision::CircuitOpen {
-                    host: key,
+                    host: key.to_string(),
                     retry_after_ms: HALF_OPEN_BUSY_RETRY_MS,
                     distress_ratio: bucket.window.distress_ratio(),
                     p95_latency_ms: bucket.window.p95_latency_ms(),
@@ -804,9 +1031,7 @@ impl EgressPacer {
             return AcquireDecision::Granted;
         }
 
-        let elapsed = now
-            .saturating_duration_since(bucket.last_refill)
-            .as_secs_f64();
+        let elapsed = left(now, bucket.last_refill).as_secs_f64();
         let refilled = bucket.tokens + elapsed * self.config.requests_per_second;
         bucket.tokens = if refilled.is_finite() {
             refilled.clamp(0.0, self.config.burst)
@@ -864,7 +1089,7 @@ fn duration_to_retry_ms(d: Duration) -> u64 {
     u64::try_from(millis).unwrap_or(u64::MAX).max(1)
 }
 
-fn advance_circuit_state(bucket: &mut Bucket, now: Instant) {
+fn advance_circuit_state(bucket: &mut Bucket, now: Micros) {
     if bucket.circuit_state == CircuitState::Open
         && bucket.circuit_open_until.is_none_or(|until| until <= now)
     {
@@ -882,14 +1107,14 @@ fn advance_circuit_state(bucket: &mut Bucket, now: Instant) {
         && bucket.half_open_in_flight
         && bucket
             .half_open_since
-            .is_some_and(|since| now.saturating_duration_since(since) >= HALF_OPEN_PROBE_TIMEOUT)
+            .is_some_and(|since| left(now, since) >= HALF_OPEN_PROBE_TIMEOUT)
     {
         bucket.half_open_in_flight = false;
         bucket.half_open_since = None;
     }
 }
 
-fn effective_circuit_snapshot(bucket: &Bucket, now: Instant) -> (CircuitState, u64, bool) {
+fn effective_circuit_snapshot(bucket: &Bucket, now: Micros) -> (CircuitState, u64, bool) {
     match bucket.circuit_state {
         CircuitState::Open => {
             if let Some(until) = bucket.circuit_open_until
@@ -897,7 +1122,7 @@ fn effective_circuit_snapshot(bucket: &Bucket, now: Instant) -> (CircuitState, u
             {
                 return (
                     CircuitState::Open,
-                    duration_to_retry_ms(until.saturating_duration_since(now)),
+                    duration_to_retry_ms(left(until, now)),
                     false,
                 );
             }
@@ -905,9 +1130,9 @@ fn effective_circuit_snapshot(bucket: &Bucket, now: Instant) -> (CircuitState, u
         }
         CircuitState::HalfOpen => {
             let in_flight = bucket.half_open_in_flight
-                && !bucket.half_open_since.is_some_and(|since| {
-                    now.saturating_duration_since(since) >= HALF_OPEN_PROBE_TIMEOUT
-                });
+                && !bucket
+                    .half_open_since
+                    .is_some_and(|since| left(now, since) >= HALF_OPEN_PROBE_TIMEOUT);
             let retry_after_ms = if in_flight {
                 HALF_OPEN_BUSY_RETRY_MS
             } else {
@@ -919,12 +1144,12 @@ fn effective_circuit_snapshot(bucket: &Bucket, now: Instant) -> (CircuitState, u
     }
 }
 
-fn trip_circuit(bucket: &mut Bucket, governor: &GovernorConfig, now: Instant) {
+fn trip_circuit(bucket: &mut Bucket, governor: &GovernorConfig, now: Micros) {
     bucket.consecutive_trips = bucket.consecutive_trips.saturating_add(1);
     let backoff_ms = compute_backoff_ms(governor, bucket.consecutive_trips);
     let backoff = Duration::from_millis(backoff_ms);
     bucket.circuit_state = CircuitState::Open;
-    bucket.circuit_open_until = now.checked_add(backoff);
+    bucket.circuit_open_until = Some(now.saturating_add(micros(backoff)));
     bucket.backoff_until = bucket.backoff_until.max(bucket.circuit_open_until);
     bucket.half_open_in_flight = false;
     bucket.half_open_since = None;
@@ -963,7 +1188,7 @@ fn normalize_host_key(host: &str) -> String {
     bare.trim_end_matches('.').to_ascii_lowercase()
 }
 
-fn prune_buckets(map: &mut HashMap<String, Bucket>, now: Instant, max_buckets: usize) {
+fn prune_buckets(map: &mut HashMap<String, Bucket>, now: Micros, max_buckets: usize) {
     let limit = max_buckets.max(1);
     if map.len() < limit {
         return;
@@ -972,7 +1197,7 @@ fn prune_buckets(map: &mut HashMap<String, Bucket>, now: Instant, max_buckets: u
         b.backoff_until.is_some_and(|u| u > now)
             || b.circuit_open_until.is_some_and(|u| u > now)
             || b.circuit_state != CircuitState::Closed
-            || now.saturating_duration_since(b.last_refill) < IDLE_BUCKET_TTL
+            || left(now, b.last_refill) < IDLE_BUCKET_TTL
     });
     while map.len() >= limit {
         let oldest = map
@@ -989,6 +1214,7 @@ fn prune_buckets(map: &mut HashMap<String, Bucket>, now: Instant, max_buckets: u
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     #[test]
     fn sanitizes_non_finite_and_out_of_range_floats() {
@@ -1441,6 +1667,209 @@ mod tests {
         assert_eq!(
             pacer.host_health("compat.lab.local").circuit_state,
             CircuitState::HalfOpen
+        );
+        Ok(())
+    }
+
+    /// Two pacers on one folder stand for two processes: their locks are each their own.
+    fn pair(folder: &Path) -> [EgressPacer; 2] {
+        [(), ()].map(|()| EgressPacer::from_profile(NoiseProfile::Quiet).shared(folder))
+    }
+
+    #[test]
+    fn processes_of_a_workspace_share_the_rate_and_the_backoff() -> std::io::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let [one, two] = pair(folder.path());
+        for _ in 0..3 {
+            assert!(one.try_acquire("a.lab.local"));
+        }
+        assert!(
+            !two.try_acquire("a.lab.local:443"),
+            "the burst is one for both"
+        );
+        one.record_status("b.lab.local", 429, Some("30"));
+        assert!(!two.try_acquire("b.lab.local"));
+        assert!(two.host_health("b.lab.local").throttle_events == 0);
+        assert!(two.try_acquire("c.lab.local"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn requests_in_flight_are_bounded_over_all_processes() -> std::io::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let [one, two] = pair(folder.path());
+        let held = (
+            one.acquire("a.lab.local").await,
+            two.acquire("a.lab.local").await,
+        );
+        let third = Duration::from_millis(1500);
+        assert!(
+            tokio::time::timeout(third, two.clone().acquire("a.lab.local"))
+                .await
+                .is_err(),
+            "quiet allows two in flight"
+        );
+        drop(held.0);
+        let _third = tokio::time::timeout(third, two.acquire("a.lab.local"))
+            .await
+            .map_err(std::io::Error::other)?;
+        Ok(())
+    }
+
+    #[test]
+    fn an_open_circuit_gives_one_probe_to_all_processes() -> std::io::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let [one, two] = pair(folder.path());
+        one.with_bucket("a.lab.local", |bucket, now| {
+            bucket.circuit_state = CircuitState::Open;
+            bucket.circuit_open_until = Some(now);
+        });
+        assert!(one.try_acquire("a.lab.local"));
+        assert!(!two.try_acquire("a.lab.local"));
+        assert!(two.host_health("a.lab.local").half_open_in_flight);
+        two.record_outcome("a.lab.local", 200, 1);
+        assert_eq!(
+            one.host_health("a.lab.local").circuit_state,
+            CircuitState::Closed
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_state_that_cannot_be_used_leaves_the_pacer_as_it_is_alone() -> std::io::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let [one, _] = pair(folder.path());
+        for _ in 0..3 {
+            assert!(one.try_acquire("a.lab.local"));
+        }
+        let state = folder.path().join(".penta-pace/h-a.lab.local.state");
+        std::fs::write(&state, b"\0 not a state")?;
+        assert!(
+            !one.try_acquire("a.lab.local"),
+            "garbage gives no new burst"
+        );
+        std::fs::remove_file(&state)?;
+        std::fs::create_dir(&state)?;
+        assert!(!one.try_acquire("a.lab.local"), "nor does an unusable file");
+
+        let none = EgressPacer::from_profile(NoiseProfile::Quiet)
+            .shared(&folder.path().join("missing/folder"));
+        for _ in 0..3 {
+            assert!(none.try_acquire("a.lab.local"));
+        }
+        assert!(!none.try_acquire("a.lab.local"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_time_far_ahead_holds_no_longer_than_the_longest_backoff() -> std::io::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let [one, two] = pair(folder.path());
+        one.with_bucket("a.lab.local", |bucket, now| {
+            bucket.backoff_until = Some(now + micros(Duration::from_secs(86_400)));
+            bucket.last_refill = now + micros(Duration::from_secs(86_400));
+        });
+        assert!(!two.try_acquire("a.lab.local"));
+        let held = two.with_bucket("a.lab.local", |bucket, now| {
+            left(bucket.backoff_until.unwrap_or(now), now)
+        });
+        assert!(held <= Duration::from_millis(MAX_BACKOFF_MS), "{held:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_saved_profile_takes_effect_at_the_next_send() {
+        let saved = Arc::new(Mutex::new(NoiseProfile::Quiet));
+        let read = Arc::clone(&saved);
+        let pacer = EgressPacer::from_profile(NoiseProfile::Quiet)
+            .following(move || read.lock().ok().map(|profile| *profile));
+        for _ in 0..3 {
+            assert!(pacer.try_acquire("a.lab.local"));
+        }
+        assert!(!pacer.try_acquire("a.lab.local"));
+        if let Ok(mut profile) = saved.lock() {
+            *profile = NoiseProfile::Off;
+        }
+        assert_eq!(pacer.profile(), NoiseProfile::Off);
+        assert!(pacer.try_acquire("a.lab.local"));
+    }
+
+    #[tokio::test]
+    async fn a_sender_asleep_for_its_token_keeps_to_a_back_off_another_process_started()
+    -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config = PaceConfig {
+            requests_per_second: 5.0,
+            burst: 1.0,
+        };
+        let one = EgressPacer::new(config).shared(dir.path());
+        let two = EgressPacer::new(config).shared(dir.path());
+        drop(one.acquire("a.lab.local").await);
+        let started = std::time::Instant::now();
+        let (slot, ()) = tokio::join!(one.acquire("a.lab.local"), async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            two.record_status("a.lab.local", 429, Some("1"));
+        });
+        drop(slot);
+        let held = started.elapsed();
+        assert!(held >= Duration::from_secs(1), "{held:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn what_could_not_be_written_is_merged_with_what_the_others_stored() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let one = EgressPacer::new(PaceConfig::default()).shared(dir.path());
+        let two = EgressPacer::new(PaceConfig::default()).shared(dir.path());
+        assert!(one.try_acquire("a.lab.local"));
+        for _ in 0..20 {
+            two.record_status("a.lab.local", 503, None);
+        }
+        // As after a write of `one` that failed.
+        if let Some(bucket) = one.map().get_mut("a.lab.local") {
+            bucket.unsaved = true;
+        }
+        one.record_status("a.lab.local", 200, None);
+        let state = std::fs::read_to_string(dir.path().join(".penta-pace/h-a.lab.local.state"))?;
+        assert!(state.contains("\"circuit_state\":\"open\""), "{state}");
+
+        // And what only `one` knows stays, over a file that says nothing of it.
+        assert!(one.try_acquire("b.lab.local"));
+        if let Some(bucket) = one.map().get_mut("b.lab.local") {
+            bucket.circuit_state = CircuitState::Open;
+            bucket.circuit_open_until = Some(one.now() + 30_000_000);
+            bucket.unsaved = true;
+        }
+        assert!(!one.try_acquire("b.lab.local"));
+        assert!(
+            !two.try_acquire("b.lab.local"),
+            "the circuit was written over"
+        );
+        Ok(())
+    }
+
+    /// Not a check: what one token costs on this disk.
+    #[test]
+    #[ignore = "a measurement, run by hand with --release"]
+    fn measure_a_shared_token() -> std::io::Result<()> {
+        let folder = std::env::var_os("PACE_MEASURE_DIR");
+        let temp = tempfile::tempdir()?;
+        let folder = folder.map_or_else(|| temp.path().to_path_buf(), Into::into);
+        let pacer = EgressPacer::new(PaceConfig {
+            requests_per_second: MAX_RPS,
+            burst: MAX_BURST,
+        })
+        .shared(&folder);
+        let mut samples = Vec::with_capacity(5000);
+        for _ in 0..5000 {
+            let started = std::time::Instant::now();
+            let _ = pacer.try_acquire("a.lab.local");
+            samples.push(started.elapsed());
+        }
+        samples.sort_unstable();
+        println!(
+            "token: median {:?} p99 {:?} max {:?}",
+            samples[2500], samples[4950], samples[4999]
         );
         Ok(())
     }

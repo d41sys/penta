@@ -2,13 +2,14 @@
 //! User-Agent, the noise pacer and host leases) as the controls the proxy and every replay
 //! send through: [`saved_pipeline`].
 
+use std::path::Path;
 use std::sync::Arc;
 
 use domain::{
     Actor, AssetInterceptRuleRecord, BlobStore, EventBus, EventKind, HeaderList, LuauHookRecord,
     TrafficRecord, WorkspaceStore,
 };
-use policy::{AssetInterceptRule, EgressPacer, StatefulLeaseRegistry};
+use policy::{AssetInterceptRule, EgressPacer, NoiseProfile, StatefulLeaseRegistry};
 use proxy::encoding::{DEFAULT_MAX_DECODED_BYTES, unpack_body};
 use proxy::{
     HookHttpRequest, HookHttpResponse, ProxyPipelineControls, RequestResponseHook,
@@ -347,6 +348,28 @@ pub fn switch_asset_rule(store: &WorkspaceStore, id: &str, on: bool) -> Result<(
             .upsert_asset_intercept_rule(&rule)
             .map_err(|e| e.to_string())
     }
+}
+
+/// Where Settings keeps the workspace's noise profile.
+pub const NOISE_PROFILE_KV: &str = "noise_profile";
+
+/// The workspace's pacer: one with every process of `workspace`, under the noise profile
+/// saved at the time of each send.
+///
+/// # Errors
+/// The saved profile cannot be read.
+pub fn workspace_pacer(store: &WorkspaceStore, workspace: &Path) -> Result<EgressPacer, String> {
+    let read = |store: &WorkspaceStore| {
+        store
+            .get_kv(NOISE_PROFILE_KV)
+            .map(|raw| raw.map(|raw| NoiseProfile::from_str_lossy(&raw)))
+            .map_err(|e| e.to_string())
+    };
+    let profile = read(store)?.unwrap_or_default();
+    let store = store.clone();
+    Ok(EgressPacer::from_profile(profile)
+        .shared(workspace)
+        .following(move || read(&store).ok().flatten()))
 }
 
 /// The controls the saved settings ask of every send, with `pacer` and `leases` shared by all

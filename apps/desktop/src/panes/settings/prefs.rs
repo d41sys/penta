@@ -4,7 +4,8 @@ use domain::WorkspaceStore;
 use policy::{AssessmentIdentity, NoiseProfile};
 use serde::Serialize;
 
-use crate::host::{NOISE_PROFILE_KV, now_ms};
+use crate::host::now_ms;
+use plugins::NOISE_PROFILE_KV;
 
 /// Validate a shell command line via `pty::resolve_shell_setting`.
 /// Returns `Ok(None)` for an empty line (use login shell) or `Ok(Some(resolved_program_path))`.
