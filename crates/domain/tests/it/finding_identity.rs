@@ -210,6 +210,14 @@ fn an_old_finding_keeps_the_method_of_its_own_poc_and_exchange() {
         (poc("-X 'DELETE'"), None, Some("GET"), "DELETE", "GET"),
         (None, Some("DELETE"), Some("GET"), "DELETE", "GET"),
         (None, None, Some("PUT"), "PUT", "GET"),
+        // It reads, then deletes: the exchange decides.
+        (
+            Some(format!("curl -s {URL}\ncurl -X DELETE {URL}")),
+            Some("DELETE"),
+            Some("GET"),
+            "DELETE",
+            "GET",
+        ),
         (poc("-X POST"), None, None, "POST", "GET"),
         (poc("-XPOST"), None, None, "POST", "GET"),
         (poc("--request POST"), None, None, "POST", "GET"),

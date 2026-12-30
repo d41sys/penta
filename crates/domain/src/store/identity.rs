@@ -152,11 +152,19 @@ struct Said {
     methods: Vec<String>,
 }
 
+impl Said {
+    /// The method, unless none is written or two differ: a PoC may read before it deletes.
+    fn agreed_method(&self) -> Option<&String> {
+        let first = self.methods.first()?;
+        self.methods.iter().all(|m| m == first).then_some(first)
+    }
+}
+
 /// For a finding stored under the older key `stored`: the method it is to be kept with, or
 /// `None` when what it recorded says `new` is another path case or another method. A record
 /// says something only when it gives `stored` back. The finding's own PoC decides, then its own
 /// exchange; its summary and the exchanges bound to it, controls among them, only when those
-/// say nothing, and for the method only when they agree.
+/// say nothing. One of them that names two methods says none.
 fn recorded_method(
     conn: &Connection,
     id: &str,
@@ -260,16 +268,9 @@ fn recorded_method(
     if places.is_some_and(|places| !places.iter().any(|place| place == new.place)) {
         return Ok(None);
     }
-    let method = poc
-        .methods
-        .first()
-        .or_else(|| own.methods.first())
-        .or_else(|| {
-            others
-                .methods
-                .first()
-                .filter(|first| others.methods.iter().all(|m| m == *first))
-        });
+    let method = [&poc, &own, &others]
+        .into_iter()
+        .find_map(|said| said.agreed_method());
     Ok(match method {
         Some(method) if new.method.is_empty() => Some(method.clone()),
         Some(method) if method != new.method => None,
