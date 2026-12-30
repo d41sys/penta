@@ -378,5 +378,10 @@ jobs:
           cat SHA256SUMS.txt
       - uses: softprops/action-gh-release@v3
         with:
+          # Stands above the generated notes. Drop the Windows line once someone has used the app there.
+          body: |
+            **The desktop app for Windows has not been tried.** It builds, and nobody has opened it yet.
+
+            What is in this release: [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/CHANGELOG.md).
           generate_release_notes: true
           files: dist/*

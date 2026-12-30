@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex as StdMutex};
 
-use crate::backend::workspace_catalog::desktop_config_path;
+use crate::backend::workspace_catalog::{desktop_config_path, home_folder};
 use crate::panes::authz::LiveAuthz;
 use agent::{BreakerRegistry, MentorLens};
 use domain::store::{
@@ -146,12 +146,8 @@ struct Catalog {
 }
 
 fn default_folder() -> PathBuf {
-    if let Some(home) = desktop_config_path()
-        .as_deref()
-        .and_then(Path::parent)
-        .and_then(Path::parent)
-    {
-        return home.to_path_buf();
+    if let Some(home) = home_folder() {
+        return home;
     }
     let fallback = std::env::temp_dir().join("penta-desktop-workspace");
     let _ = std::fs::create_dir_all(&fallback);
@@ -178,7 +174,7 @@ pub(crate) fn load_noise_profile(store: &WorkspaceStore) -> NoiseProfile {
 impl Host {
     /// Open (creating its data if needed) the workspace of `folder`, as `DesktopWorkspace::open`.
     pub fn open(folder: &Path) -> Result<Host, String> {
-        let (name, data_dir) = resolve_data_dir(folder)?;
+        let (name, data_dir) = resolve_data_dir(folder, home_folder().as_deref())?;
         let hold = policy::lock_workspace(&data_dir, "the Penta desktop app", policy::Entry::Main)
             .map_err(|e| e.to_string())?;
         let layout = WorkspaceLayout::from_root(&data_dir);
@@ -337,7 +333,7 @@ impl Host {
             let mut guard = proxy.lock().await;
             let pipeline = traffic.proxy_controls().await?;
             if let Some(prev) = guard.take() {
-                prev.shutdown();
+                prev.shutdown().await;
             }
             let running = start_proxy_with_options(
                 cfg,
@@ -366,7 +362,7 @@ impl Host {
         let proxy = Arc::clone(&self.proxy);
         async move {
             if let Some(running) = proxy.lock().await.take() {
-                running.shutdown();
+                running.shutdown().await;
             }
         }
     }
@@ -557,14 +553,14 @@ impl Host {
             // Held from the load until the listener is stored, so no change falls between.
             let mut guard = socks5.lock().await;
             let upstream = proxy::Upstream::load(&store)?;
+            if let Some(mut prev) = guard.take() {
+                prev.shutdown().await;
+            }
             let running =
                 proxy::start_socks5_proxy(&format!("127.0.0.1:{port}"), scope, upstream, bus)
                     .await
                     .map_err(|e| e.to_string())?;
             let addr = running.listen_addr.to_string();
-            if let Some(mut prev) = guard.take() {
-                prev.shutdown();
-            }
             *guard = Some(running);
             Ok(addr)
         }
@@ -805,8 +801,9 @@ impl Default for SendSettings {
 }
 
 /// The workspace name and data dir for `folder`: the folder itself when it holds a `penta/v1`
-/// manifest, else `<folder>/.penta/workspace` (created on first open).
-fn resolve_data_dir(folder: &Path) -> Result<(String, PathBuf), String> {
+/// manifest, else `<folder>/.penta/workspace` (created on first open). A new one is named
+/// after its folder, except in `home`, whose folder is named after the person's login.
+fn resolve_data_dir(folder: &Path, home: Option<&Path>) -> Result<(String, PathBuf), String> {
     if !folder.is_absolute() {
         return Err("Enter an absolute folder path.".to_owned());
     }
@@ -823,7 +820,10 @@ fn resolve_data_dir(folder: &Path) -> Result<(String, PathBuf), String> {
     if let Some(name) = workspace_name(&data)? {
         return Ok((name, data));
     }
-    let name = folder.file_name().map_or_else(
+    let is_home = home
+        .and_then(|home| home.canonicalize().ok())
+        .is_some_and(|home| home == folder);
+    let name = folder.file_name().filter(|_| !is_home).map_or_else(
         || "Workspace".to_owned(),
         |n| n.to_string_lossy().into_owned(),
     );
@@ -1502,6 +1502,16 @@ mod upstream_tests {
     }
 
     #[test]
+    fn socks5_starts_again_on_the_port_it_runs_on() {
+        let (_folder, host) = lab();
+        host.runtime.block_on(async {
+            let addr = host.start_socks5(0).await.unwrap();
+            let port = addr.rsplit(':').next().unwrap().parse().unwrap();
+            assert_eq!(host.start_socks5(port).await.unwrap(), addr);
+        });
+    }
+
+    #[test]
     fn a_rule_saved_while_socks5_starts_reaches_it() {
         let (_folder, host) = lab();
         let (origin, direct) = server("origin");
@@ -1575,5 +1585,25 @@ mod upstream_tests {
                 .unwrap();
         });
         assert!(!direct.lock().unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_data_dir;
+
+    #[test]
+    fn the_home_folder_does_not_give_its_workspace_the_login_name() -> Result<(), String> {
+        let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let home = temp.path().join("jdoe");
+        let client = temp.path().join("client");
+        for folder in [&home, &client] {
+            std::fs::create_dir(folder).map_err(|e| e.to_string())?;
+        }
+        assert_eq!(resolve_data_dir(&home, Some(&home))?.0, "Workspace");
+        assert_eq!(resolve_data_dir(&client, Some(&home))?.0, "client");
+        // One that has a name keeps it.
+        assert_eq!(resolve_data_dir(&client, Some(&client))?.0, "client");
+        Ok(())
     }
 }

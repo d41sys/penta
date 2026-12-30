@@ -27,6 +27,7 @@ use super::{Log, NoteEdit, State, actions};
 use crate::App;
 use crate::host::record_url;
 use crate::panes::message;
+use crate::shell;
 use ui::theme;
 use ui::{self, Tokens, grid, grid::Ink};
 
@@ -960,7 +961,11 @@ pub fn region(app: &App, cx: &Cx, log: Log) -> El<App> {
             &log.key("empty"),
             cx.text("history.empty.title"),
             Some(cx.text("history.empty.body")),
-            None,
+            Some(shell::open_browser_button(
+                app,
+                cx,
+                &log.key("empty-browser"),
+            )),
         );
     }
     let clear = ui::button(

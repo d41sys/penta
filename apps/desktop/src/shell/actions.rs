@@ -11,7 +11,8 @@ use super::appearance::Appearance;
 use super::workspace::{GateError, GateField};
 use crate::App;
 use crate::backend::workspace_catalog::{
-    CreateField, WorkspaceCatalog, create_workspace_dir, desktop_config_path,
+    CreateField, WorkspaceCatalog, create_workspace_dir, desktop_config_path, home_folder,
+    proposed_folder,
 };
 use crate::panes::{self, Block, Pane};
 
@@ -338,6 +339,28 @@ impl App {
         self.set_appearance(act, next);
     }
 
+    /// Run `launch`, which opens the testing browser, then show whether the proxy runs: a launch
+    /// starts it when it is off, and can fail after that.
+    pub(crate) fn launch_browser<T: Send + 'static>(
+        &self,
+        launch: impl Future<Output = T> + Send + 'static,
+        done: impl FnOnce(&mut App, T) + Send + 'static,
+    ) {
+        let Some(host) = &self.host else { return };
+        let proxy = host.proxy_addr();
+        self.spawn(
+            async move { (launch.await, proxy.await) },
+            |app, _, (out, addr)| {
+                if app.proxy_addr != addr {
+                    app.proxy_addr = addr;
+                    panes::intercept::refresh(app);
+                    panes::websockets::refresh_proxy(app);
+                }
+                done(app, out);
+            },
+        );
+    }
+
     /// The top bar's Open browser (React's `handleOpenBrowser`).
     pub fn open_browser(&mut self) {
         let Some(host) = self.tool_host() else {
@@ -347,23 +370,19 @@ impl App {
             return;
         }
         self.shell.opening_browser = true;
-        self.spawn(host.open_testing_browser(), |app, _, result| {
+        self.launch_browser(host.open_testing_browser(), |app, result| {
             app.shell.opening_browser = false;
             match result {
-                Ok(launch) => {
-                    app.proxy_addr = Some(launch.proxy_addr.clone());
-                    app.toast(
-                        Tone::Success,
-                        app.format(
-                            "shell.actions.opened_through_proxy_on_2",
-                            &[
-                                ("browser", &launch.browser),
-                                ("proxy_addr", &launch.proxy_addr),
-                            ],
-                        ),
-                    );
-                    panes::intercept::refresh(app);
-                }
+                Ok(launch) => app.toast(
+                    Tone::Success,
+                    app.format(
+                        "shell.actions.opened_through_proxy_on_2",
+                        &[
+                            ("browser", &launch.browser),
+                            ("proxy_addr", &launch.proxy_addr),
+                        ],
+                    ),
+                ),
                 Err(e) => app.toast(
                     Tone::Danger,
                     app.format("shell.actions.browser_did_not_open", &[("e", &e)]),
@@ -447,6 +466,34 @@ impl App {
         }
     }
 
+    /// The new workspace's name as typed, with a folder proposed for it until one is chosen.
+    pub fn set_new_workspace_name(&mut self, name: String) {
+        self.shell.workspace_gate_error = None;
+        if !self.shell.workspace_create_path_chosen {
+            let folder =
+                home_folder().map_or(Ok(None), |home| proposed_folder(&home.join("Penta"), &name));
+            self.shell.workspace_create_path = match folder {
+                Ok(folder) => folder.map_or_else(String::new, |f| f.display().to_string()),
+                // Without a folder Create is off: say why.
+                Err(message) => {
+                    self.shell.workspace_gate_error = Some(GateError {
+                        field: GateField::Path,
+                        message,
+                    });
+                    String::new()
+                }
+            };
+        }
+        self.shell.workspace_create_name = name;
+    }
+
+    /// The new workspace's folder as typed or picked; an emptied one is proposed again.
+    pub fn set_new_workspace_path(&mut self, path: String) {
+        self.shell.workspace_create_path_chosen = !path.is_empty();
+        self.shell.workspace_create_path = path;
+        self.shell.workspace_gate_error = None;
+    }
+
     /// Validate and initialize a new workspace directory from the dialog's create row, then
     /// switch to it. A failure stands under the field it is about.
     pub fn create_and_open_workspace(&mut self, act: &mut Act) {
@@ -455,6 +502,9 @@ impl App {
         match create_workspace_dir(Path::new(&raw_path), &raw_name) {
             Ok(created) => {
                 self.shell.workspace_gate_error = None;
+                self.shell.workspace_create_name.clear();
+                self.shell.workspace_create_path.clear();
+                self.shell.workspace_create_path_chosen = false;
                 self.switch_workspace(act, created);
             }
             Err(err) => {
@@ -482,8 +532,7 @@ impl App {
             }
             "shell-workspace-create-dir" => {
                 if let Some(folder) = choice.paths.first() {
-                    self.shell.workspace_create_path = folder.display().to_string();
-                    self.shell.workspace_gate_error = None;
+                    self.set_new_workspace_path(folder.display().to_string());
                     if self.shell.workspace_create_name.trim().is_empty()
                         && let Some(name) = folder.file_name()
                     {

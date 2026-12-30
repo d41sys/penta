@@ -3760,7 +3760,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                     refusal.reason
                 );
             }
-            running.shutdown();
+            running.shutdown().await;
             drop(serving);
             recording.abort();
             backups.abort();

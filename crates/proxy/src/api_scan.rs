@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
 
-use crate::active::AuditRequest;
+use crate::active::{AuditRequest, Confidence};
 use crate::api_audit::{
     ApiAuditFinding, ApiAuditSeverity, ApiExchange, GRAPHQL_INTROSPECTION_PROBE_BODY,
     GraphQlAuditLimits, UNTRUSTED_CORS_PROBE_ORIGIN, analyze_api_exchange_passive,
@@ -56,6 +56,9 @@ pub struct EndpointFinding {
     pub category: String,
     pub cwe: String,
     pub severity: ApiAuditSeverity,
+    /// How sure the rule is, for one that says so.
+    #[serde(default)]
+    pub confidence: Option<Confidence>,
     pub title: String,
     pub evidence: String,
     pub remediation: String,
@@ -171,12 +174,15 @@ pub(crate) fn persist_endpoint_finding(
         asset_id: Some(asset),
         traffic_id: finding.traffic_id,
         summary: format!(
-            "{} ({}, {})\n\nURL: {} {}\nEvidence: {}\n\nRemediation: {}",
+            "{} ({}, {})\n\nURL: {} {}\n{}Evidence: {}\n\nRemediation: {}",
             finding.title,
             finding.category,
             finding.cwe,
             finding.method,
             finding.url,
+            finding
+                .confidence
+                .map_or_else(String::new, |c| format!("Confidence: {c:?}\n")),
             finding.evidence,
             finding.remediation
         ),
@@ -294,6 +300,7 @@ fn emit(
             category: f.owasp_category.code().to_string(),
             cwe: f.cwe,
             severity: f.severity,
+            confidence: None,
             title: f.title,
             evidence: f.evidence,
             remediation: f.remediation,

@@ -135,7 +135,7 @@ async fn passive_ids(ws: &Workspace) -> Result<BTreeSet<String>, Box<dyn std::er
         "passive alerts",
     )
     .await?;
-    proxy.shutdown();
+    proxy.shutdown().await;
     ids().ok_or_else(|| "no alerts".into())
 }
 

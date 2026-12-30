@@ -6,8 +6,10 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use domain::{HeaderList, WorkspaceStore};
+use domain::{HeaderList, TrafficState, WorkspaceStore};
 use policy::{EgressPacer, PaceConfig, ScopePolicy};
+use proxy::active::Confidence;
+use proxy::api_audit::ApiAuditSeverity;
 use proxy::desync::{DesyncEvent, DesyncOptions, run_desync_scan};
 use proxy::intruder::{AttackContext, AttackControl};
 use proxy::race::run_last_byte_race;
@@ -292,8 +294,18 @@ async fn cl_te_pair_is_reported_by_timing() -> TestResult {
 
 #[tokio::test]
 async fn back_end_ignoring_content_length_is_reported_as_cl_0() -> TestResult {
-    let (found, _) = scan(Framing::Cl0).await?;
+    let (found, store) = scan(Framing::Cl0).await?;
     assert!(found.contains(&"desync-cl-0".to_string()), "{found:?}");
+    // The finding opens the request that carried the smuggled one.
+    let stored = store.list_findings()?;
+    let cl_0 = stored
+        .iter()
+        .find(|finding| finding.vuln_class == "desync-cl-0")
+        .ok_or("no CL.0 finding")?;
+    let own = store
+        .get_traffic_by_id(cl_0.traffic_id.ok_or("no exchange")?)?
+        .ok_or("the exchange is not in History")?;
+    assert_eq!(own.method, "POST");
     Ok(())
 }
 
@@ -303,5 +315,106 @@ async fn a_server_that_frames_correctly_reports_nothing() -> TestResult {
     assert!(found.is_empty(), "{found:?}");
     assert!(store.list_findings()?.is_empty());
     assert!(!store.list_traffic(50)?.is_empty(), "probes are recorded");
+    Ok(())
+}
+
+/// A server that answers a well-formed request and only waits on any other: no front end, so
+/// nothing here can be smuggled.
+#[tokio::test]
+async fn a_server_that_only_stalls_gives_a_tentative_result_on_its_own_probe() -> TestResult {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0_u8; 4096];
+                let Ok(n) = stream.read(&mut buf).await else {
+                    return;
+                };
+                if String::from_utf8_lossy(&buf[..n]).contains("Transfer-Encoding") {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    return;
+                }
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            });
+        }
+    });
+    let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+    let pacer = EgressPacer::new(PaceConfig {
+        requests_per_second: 10_000.0,
+        burst: 10_000.0,
+    });
+    let store = WorkspaceStore::open_in_memory()?;
+    let ctx = AttackContext {
+        policy: &policy,
+        pacer: &pacer,
+        store: &store,
+        blobs: None,
+        bus: None,
+        sessions: None,
+    };
+    let mut found = Vec::new();
+    run_desync_scan(
+        &[request(addr, "GET", "/app", "")],
+        DesyncOptions {
+            timeout_ms: 1_000,
+            ..DesyncOptions::default()
+        },
+        ctx,
+        &AttackControl::default(),
+        |event| {
+            if let DesyncEvent::Finding { finding } = event {
+                found.push(*finding);
+            }
+        },
+    )
+    .await;
+
+    let [finding] = found.as_slice() else {
+        return Err(format!("one finding: {found:?}").into());
+    };
+    assert_eq!(finding.rule_id, "desync-cl-te");
+    assert_eq!(finding.confidence, Some(Confidence::Tentative));
+    assert_eq!(finding.severity, ApiAuditSeverity::Medium);
+    let own = store
+        .get_traffic_by_id(finding.traffic_id.ok_or("no exchange")?)?
+        .ok_or("the exchange is not in History")?;
+    assert_eq!(own.state, TrafficState::Failed);
+    assert_eq!(own.method, "POST");
+    assert!(
+        own.request_headers_json.contains("Transfer-Encoding")
+            && own.request_headers_json.contains("\"4\""),
+        "{own:?}"
+    );
+    let stored = store.list_findings()?;
+    assert_eq!(stored[0].traffic_id, finding.traffic_id);
+    assert!(stored[0].summary.contains("Confidence: Tentative"));
+
+    // One stored as an earlier Penta named it takes today's title and severity on a rescan.
+    let old = domain::FindingRecord {
+        title: "Possible CL.TE request smuggling".to_string(),
+        severity: "high".to_string(),
+        ..stored[0].clone()
+    };
+    store.upsert_finding(&old, domain::VerdictSource::Scan)?;
+    run_desync_scan(
+        &[request(addr, "GET", "/app", "")],
+        DesyncOptions {
+            timeout_ms: 1_000,
+            ..DesyncOptions::default()
+        },
+        ctx,
+        &AttackControl::default(),
+        |_| {},
+    )
+    .await;
+    let again = store.list_findings()?;
+    assert_eq!(again.len(), 1);
+    assert_eq!(again[0].title, finding.title);
+    assert_eq!(again[0].severity, "medium");
     Ok(())
 }

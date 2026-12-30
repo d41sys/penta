@@ -8,8 +8,8 @@ Cross-OS (macOS · Windows · Linux) security workbench and CLI built with Rust 
 # Run Rust workspace tests
 cargo test --workspace
 
-# Run the CLI
-cargo run -p cli -- --help
+# Run the command line tool, `penta-cli`
+cargo run -p cli --bin penta-cli -- --help
 
 # Run the desktop app in development
 cargo run -p penta --bin penta
@@ -17,7 +17,9 @@ cargo run -p penta --bin penta
 
 ## Capture, intercept, and replay traffic
 
-1. Open **Intercept** and choose **Open browser**. Penta starts the proxy on `127.0.0.1:8788` if it is off, then opens Chrome, Chromium, Edge, or Brave with a separate profile. That browser already uses the proxy and trusts the Penta certificate, so you do not need to configure anything. Your normal browser profile is not touched.
+On first start Penta asks for a workspace: give a new one a name (it proposes a folder under `~/Penta`, which you can change), or open a folder you have.
+
+1. Open **Intercept** or **HTTP History** and choose **Open browser**. Penta starts the proxy on `127.0.0.1:8788` if it is off, then opens Chrome, Chromium, Edge, or Brave with a separate profile. That browser already uses the proxy and trusts the Penta certificate, so you do not need to configure anything. Your normal browser profile is not touched.
 2. Browse the target. Requests appear in **HTTP History**, including targets on `localhost`.
 3. Turn **Intercept** on. Each paused request shows as raw HTTP. Edit the method, path, headers, or body, then choose **Forward**, **Drop**, or **Send to Repeater**.
 4. In **Repeater**, edit the raw request and choose **Send** (Cmd+Enter). Every header, including cookies, is sent.
@@ -32,7 +34,7 @@ To use a different browser, set its HTTP proxy to `127.0.0.1:8788`. Then choose 
 | --- | --- | --- | --- |
 | macOS 13 or later, arm64 | Desktop app and CLI | Yes | Chrome for Testing, Chromium, Google Chrome, Chrome Canary, Microsoft Edge, Brave |
 | Linux with glibc 2.39 or later (Ubuntu 24.04, Debian 13), x86_64 | Desktop app and CLI | No | Chrome for Testing, Chromium, Google Chrome, Microsoft Edge, Brave (on `PATH`) |
-| Windows, x86_64 | Desktop app and CLI | No | Chrome for Testing, Chromium, Google Chrome, Microsoft Edge, Brave |
+| Windows, x86_64 | Desktop app (it builds, but nobody has opened it yet) and CLI | No | Chrome for Testing, Chromium, Google Chrome, Microsoft Edge, Brave |
 
 | Browser | Setup |
 | --- | --- |

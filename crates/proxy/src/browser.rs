@@ -1877,6 +1877,7 @@ fn dom_finding(hit: &DomSinkHit) -> EndpointFinding {
         category: "DOM-based vulnerability".into(),
         cwe: cwe.into(),
         severity,
+        confidence: None,
         title,
         evidence: format!(
             "{} value: {}\n{encoded_note}\nStack:\n{}",
