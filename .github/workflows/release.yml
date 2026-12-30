@@ -91,7 +91,7 @@ jobs:
           set -euo pipefail
           mkdir -p "${RUNNER_TEMP}/unpacked"
           case "${ARCHIVE_NAME}" in
-            *.zip) unzip -q "dist/${ARCHIVE_NAME}" -d "${RUNNER_TEMP}/unpacked" ;;
+            *.zip) 7z x -y "-o${RUNNER_TEMP}/unpacked" "dist/${ARCHIVE_NAME}" > /dev/null ;;
             *) tar -xzf "dist/${ARCHIVE_NAME}" -C "${RUNNER_TEMP}/unpacked" ;;
           esac
           cd "${RUNNER_TEMP}"

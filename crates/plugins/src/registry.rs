@@ -128,9 +128,15 @@ pub fn resolve_registry_path() -> Option<PathBuf> {
 /// Where a package puts the registry for the program `exe`: `resources` beside it (the
 /// archives), the `Resources` of an app bundle, and `share/penta` of the prefix it is installed
 /// under (the `.deb`). `examples/plugins` lies beside `registry` in each, as in the repository.
-/// A link to the program, as people put on their `PATH`, is followed to where it was unpacked.
+/// A link to the program, as people put on their `PATH`, is followed to where it was unpacked;
+/// not on Windows, where following it gives a `\\?\` path that not every reader of it takes.
 fn shipped_registries(exe: &Path) -> Vec<PathBuf> {
-    let exe = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+    let followed = if cfg!(windows) {
+        None
+    } else {
+        std::fs::canonicalize(exe).ok()
+    };
+    let exe = followed.as_deref().unwrap_or(exe);
     let Some(dir) = exe.parent() else {
         return Vec::new();
     };
