@@ -15,6 +15,9 @@
 //! 4. The hook reads lines until that exact one, for at most the wait Penta announced. Any
 //!    other answer, or none, and the line is not run.
 //!
+//! When the line is over the hook prints `OSC 133;D;exit;dur=..;penta=S`; one without `S` ends
+//! nothing.
+//!
 //! A program cannot answer for Penta: it would need the nonce, which only travels in the
 //! output stream. It cannot ask either: it would need `S`.
 
@@ -68,8 +71,9 @@ pub(crate) struct GateShared {
     ready_since_command: AtomicBool,
     /// The allowed line's command started (its output-start mark came).
     output_started: AtomicBool,
-    /// The line's end mark came: what runs until the prompt is the prompt's own.
-    line_ended: AtomicBool,
+    /// An allowed line runs. Only what carries the secret changes it: any program can print the
+    /// marks that move the phase.
+    line_runs: AtomicBool,
 }
 
 impl GateShared {
@@ -84,38 +88,37 @@ impl GateShared {
             sourced: AtomicBool::new(false),
             ready_since_command: AtomicBool::new(false),
             output_started: AtomicBool::new(false),
-            line_ended: AtomicBool::new(false),
+            line_runs: AtomicBool::new(false),
         }
     }
 
     /// Whether no line of the user's runs, the shell being at its prompt or on its way. `None`
-    /// when there is no hook to say so.
+    /// when there is no hook to say so. A hook lost with a line leaves that line running.
     #[cfg(unix)]
     pub(crate) fn between_lines(&self) -> Option<bool> {
-        if self.line_ended.load(Ordering::Acquire) {
-            return Some(true);
+        if self.line_runs.load(Ordering::Acquire) {
+            return Some(false);
         }
-        match self.phase() {
-            Phase::Starting | Phase::AtPrompt => Some(true),
-            Phase::Running => Some(false),
-            Phase::Bypassed | Phase::NoHook | Phase::Changed => None,
-        }
+        (!self.lost()).then_some(true)
     }
 
     fn phase(&self) -> Phase {
         Phase::from_u8(self.phase.load(Ordering::Acquire))
     }
 
-    /// Moves to `phase`, except out of a state that says the check was lost: that holds for the
-    /// rest of the session.
-    fn set(&self, phase: Phase) {
-        if matches!(
+    /// The check was lost: that holds for the rest of the session.
+    fn lost(&self) -> bool {
+        matches!(
             self.phase(),
             Phase::Bypassed | Phase::Changed | Phase::NoHook
-        ) {
-            return;
+        )
+    }
+
+    /// Moves to `phase`, unless the check was lost.
+    fn set(&self, phase: Phase) {
+        if !self.lost() {
+            self.phase.store(phase as u8, Ordering::Release);
         }
-        self.phase.store(phase as u8, Ordering::Release);
     }
 }
 
@@ -512,8 +515,8 @@ impl GateSession {
     /// request blocks until the gate has decided (at most the session's wait).
     pub(crate) fn handle(&mut self, io: &PtyIo, event: Event, marks: &mut Vec<Mark>) {
         match event {
-            Event::Mark(mut mark) => {
-                let after = self.on_mark(&mut mark);
+            Event::Mark(mark) => {
+                let after = self.on_mark(&mark);
                 marks.push(mark);
                 marks.extend(after);
             }
@@ -537,6 +540,7 @@ impl GateSession {
                     }
                     self.allowed_since_ready = 0;
                     self.ready = true;
+                    self.shared.line_runs.store(false, Ordering::Release);
                     self.shared
                         .ready_since_command
                         .store(true, Ordering::Release);
@@ -614,6 +618,7 @@ impl GateSession {
             Event::NoAnswer { secret, id, line } => {
                 if self.is_secret(&secret) {
                     // The shell gave up before the answer: that line did not run.
+                    self.shared.line_runs.store(false, Ordering::Release);
                     if self.shared.phase() == Phase::Running {
                         self.shared.set(Phase::AtPrompt);
                     }
@@ -625,17 +630,36 @@ impl GateSession {
                     });
                 }
             }
+            Event::CommandEnd {
+                secret,
+                exit,
+                mut duration_ms,
+            } => {
+                if secret.is_some_and(|s| self.is_secret(&s)) {
+                    self.shared.line_runs.store(false, Ordering::Release);
+                    if let Some(started) = self.started.take() {
+                        duration_ms =
+                            Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+                    }
+                } else if self.secret.is_some() && !self.shared.lost() {
+                    // A program's, or that of a shell inside this one: the line goes on.
+                    return;
+                }
+                marks.push(Mark::CommandEnd { exit, duration_ms });
+            }
             Event::NoHook { reason } => {
-                // Only lowers trust, so it needs no secret.
-                self.shared.set(Phase::NoHook);
-                marks.push(Mark::Integration(Integration::Absent { reason }));
+                // The hook says this instead of its hello: later it is a program's.
+                if self.secret.is_none() {
+                    self.shared.set(Phase::NoHook);
+                    marks.push(Mark::Integration(Integration::Absent { reason }));
+                }
             }
         }
     }
 
     /// Notes a mark of the shell's own; returns a mark to follow it, if the mark shows the hook
     /// is gone.
-    fn on_mark(&mut self, mark: &mut Mark) -> Option<Mark> {
+    fn on_mark(&mut self, mark: &Mark) -> Option<Mark> {
         self.secret.as_ref()?;
         match mark {
             Mark::PromptEnd => {
@@ -664,15 +688,7 @@ impl GateSession {
                     _ => {}
                 }
             }
-            Mark::CommandEnd { duration_ms, .. } => {
-                self.shared.line_ended.store(true, Ordering::Release);
-                if let Some(started) = self.started.take() {
-                    *duration_ms =
-                        Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
-                }
-            }
             Mark::OutputStart => {
-                self.shared.line_ended.store(false, Ordering::Release);
                 self.started = Some(std::time::Instant::now());
                 if self.shared.phase() == Phase::AtPrompt {
                     // A command starts and Penta allowed none: whatever the hook did or did not
@@ -737,7 +753,7 @@ impl GateSession {
         match verdict {
             Verdict::Allow if wrote => {
                 self.allowed_since_ready += 1;
-                self.shared.line_ended.store(false, Ordering::Release);
+                self.shared.line_runs.store(true, Ordering::Release);
                 self.shared.set(Phase::Running);
                 self.shared
                     .ready_since_command

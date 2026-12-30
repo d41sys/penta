@@ -1196,6 +1196,68 @@ async fn a_global_stop_ends_a_line_while_the_shell_itself_works() -> TestResult 
     Ok(())
 }
 
+/// A program can print any mark. Each loop reads single keys, as a prompt does, so that only the
+/// hook's own word tells the two apart.
+#[tokio::test]
+async fn a_program_cannot_say_that_the_line_is_over() -> TestResult {
+    let forged = [
+        "\x1b]133;D;0\x1b\\",
+        "\x1b]133;D;0;penta=00112233445566778899aabbccddeeff\x1b\\",
+        "\x1b]6973;nohook;zle is off in this shell\x1b\\",
+        // Last: it costs the shell its Checked for good.
+        "\x1b]133;B\x1b\\",
+    ];
+    for shell in shells() {
+        let mut t = Term::start(Start::new("stop-forged", shell)).await?;
+        t.next_prompt().await?;
+        let count = t.home.join("count");
+        let key = if shell == ZSH { "-k 1" } else { "-n 1" };
+        for (n, mark) in forged.iter().enumerate() {
+            std::fs::write(t.home.join("mark"), mark)?;
+            t.send(
+                format!(
+                    "while true; do /bin/cat $HOME/mark; echo x >> $HOME/count; \
+                     read -s -t 1 {key} y; done\r"
+                )
+                .as_bytes(),
+            )?;
+            t.until("the loop", |_| {
+                std::fs::metadata(&count).is_ok_and(|m| m.len() > 0)
+            })
+            .await?;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let report = policy::stop::stop_all(Duration::from_secs(10)).await;
+            assert_eq!(
+                report.stopped.get(&policy::stop::WorkKind::Terminal),
+                Some(&1),
+                "{shell} {n}: {report:?}"
+            );
+            std::fs::write(&count, "")?;
+            tokio::time::sleep(Duration::from_millis(2500)).await;
+            assert_eq!(std::fs::read_to_string(&count)?, "", "{shell} {n}");
+            std::fs::remove_file(&count)?;
+            // The prompt's mark may be a forged one: the prompt is what follows the end.
+            t.until("the prompt", |t| {
+                let end = |m: &Mark| matches!(m, Mark::CommandEnd { .. });
+                t.count(end) > n
+                    && t.marks.iter().rposition(end)
+                        < t.marks.iter().rposition(|m| *m == Mark::PromptEnd)
+            })
+            .await?;
+            if !mark.contains("133;B") {
+                assert_eq!(t.io().checking(), Checking::Checked, "{shell} {n}");
+            }
+            assert_eq!(
+                t.count(|m| matches!(m, Mark::CommandEnd { .. })),
+                n + 1,
+                "{shell}: one end for each line: {:?}",
+                t.marks
+            );
+        }
+    }
+    Ok(())
+}
+
 /// bash never runs a trap again that an interrupt hit: the line after it went unchecked.
 #[tokio::test]
 async fn the_line_after_an_interrupted_loop_is_checked() -> TestResult {
@@ -2203,7 +2265,8 @@ async fn bash_history_settings_cannot_hide_a_line_from_the_gate() -> TestResult 
 #[tokio::test]
 async fn what_the_hook_says_never_goes_where_a_redirection_points() -> TestResult {
     for shell in shells() {
-        let mut t = Term::start(Start::new("redirect", shell)).await?;
+        let gate = Recorder::default();
+        let mut t = Term::start(Start::new("redirect", shell).gate(&gate)).await?;
         t.next_prompt().await?;
         t.run("{ echo one; echo two; } > cap1").await?;
         t.run("echo three | cat > cap2").await?;
@@ -2213,6 +2276,18 @@ async fn what_the_hook_says_never_goes_where_a_redirection_points() -> TestResul
             assert!(!text.contains("6973"), "{shell}: {name} holds {text:?}");
             assert!(!text.contains('\u{1b}'), "{shell}: {name}");
         }
+        // Everything the shell prints from here on goes to the file, but nothing with the secret.
+        force(&mut t, "exec > cap4").await?;
+        t.run("echo five").await?;
+        let text = std::fs::read_to_string(t.home.join("cap4"))?;
+        assert!(text.contains("five"), "{shell}: {text:?}");
+        for kind in ["hello", "gate", "drain", "ready", "tamper", "unchecked"] {
+            assert!(
+                !text.contains(&format!("6973;{kind};")),
+                "{shell}: {text:?}"
+            );
+        }
+        assert!(!text.contains("penta="), "{shell}: {text:?}");
     }
     Ok(())
 }
@@ -2515,6 +2590,17 @@ async fn zsh_with_the_hook_silenced_is_caught_by_penta_alone() -> TestResult {
             Checking::Unchecked(Unchecked::HookBypassed),
             "{label}: sticky"
         );
+        // The hook says nothing of this line: what it said of an earlier one does not count.
+        let count = t.home.join("count");
+        t.send(b"while true; do echo x >> $HOME/count; done\r")?;
+        t.until("the loop", |_| {
+            std::fs::metadata(&count).is_ok_and(|m| m.len() > 0)
+        })
+        .await?;
+        policy::stop::stop_all(Duration::from_secs(10)).await;
+        std::fs::write(&count, "")?;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(std::fs::read_to_string(&count)?, "", "{label}");
     }
     Ok(())
 }

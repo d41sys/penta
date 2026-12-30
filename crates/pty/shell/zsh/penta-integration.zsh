@@ -128,13 +128,13 @@ _penta_precmd() {
   # The first thing the session hears from the shell, before any prompt data.
   if [[ -n $_penta_secret && -z $_penta_hello_sent ]]; then
     _penta_hello_sent=1
-    builtin print -rn -- $'\e]6973;hello;'"$_penta_secret;shell=zsh;bp=$_penta_bp"$'\e\\'
+    builtin print -rn -- $'\e]6973;hello;'"$_penta_secret;shell=zsh;bp=$_penta_bp"$'\e\\' >/dev/tty
   fi
   if [[ -n $_penta_started ]]; then
     local -i ms
     (( ms = (EPOCHREALTIME - _penta_started) * 1000 ))
     _penta_status=$ret _penta_duration=$ms _penta_started=
-    builtin print -rn -- $'\e]133;D;'"$ret"';dur='"$ms"$'\e\\'
+    builtin print -rn -- $'\e]133;D;'"$ret;dur=$ms;penta=$_penta_secret"$'\e\\' >/dev/tty
   fi
   _penta_report
   return ret
@@ -171,7 +171,7 @@ _penta_drain() {
   local k nonce
   _penta_random || return 0
   nonce=$REPLY
-  builtin print -rn -- $'\e]6973;drain;'"$_penta_secret;$nonce"$'\e\\'
+  builtin print -rn -- $'\e]6973;drain;'"$_penta_secret;$nonce"$'\e\\' >/dev/tty
   while builtin read -rs -t 1 -u 0 k 2>/dev/null; do
     [[ $k == *"PENTA-DRAIN-ACK-$nonce" ]] && break
   done
@@ -195,7 +195,7 @@ _penta_mark() {
   # (SHARE_HISTORY renumbers it between prompts).
   local lines=$HISTCMD
   [[ -o sharehistory ]] && lines=
-  [[ -z $_penta_secret ]] || builtin print -rn -- $'\e]6973;ready;'"$_penta_secret;$lines"$'\e\\'
+  [[ -z $_penta_secret ]] || builtin print -rn -- $'\e]6973;ready;'"$_penta_secret;$lines"$'\e\\' >/dev/tty
   return ret
 }
 
@@ -455,7 +455,7 @@ _penta_widget_state() {
 # Tells Penta the hook found itself changed (by the previous line). Detected, not prevented.
 _penta_tamper() {
   _penta_json_str $1
-  builtin print -rn -- $'\e]6973;tamper;'"$_penta_secret;$REPLY"$'\e\\'
+  builtin print -rn -- $'\e]6973;tamper;'"$_penta_secret;$REPLY"$'\e\\' >/dev/tty
 }
 
 _penta_preexec() {
@@ -464,7 +464,7 @@ _penta_preexec() {
   # `zle .accept-line`): it runs, but Penta is told, so the terminal stops claiming a check.
   if [[ -n $_penta_secret && -z $_penta_ticket ]]; then
     _penta_json_str $1
-    builtin print -rn -- $'\e]6973;unchecked;'"$_penta_secret;$REPLY"$'\e\\'
+    builtin print -rn -- $'\e]6973;unchecked;'"$_penta_secret;$REPLY"$'\e\\' >/dev/tty
   fi
   _penta_ticket=
   builtin print -rn -- $'\e]133;C\e\\'

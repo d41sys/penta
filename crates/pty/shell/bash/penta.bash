@@ -168,7 +168,7 @@ _penta_precmd_start() {
     _penta_status=$ret
     _penta_duration=$((REPLY - _penta_started))
     _penta_running=
-    builtin printf '\e]133;D;%s;dur=%s\e\\' "$ret" "$_penta_duration"
+    builtin printf '\e]133;D;%s;dur=%s;penta=%s\e\\' "$ret" "$_penta_duration" "$_penta_secret" >/dev/tty
   fi
   _penta_report
   return $ret

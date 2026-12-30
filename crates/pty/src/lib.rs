@@ -475,11 +475,7 @@ impl PtySession {
                     let mut made = Vec::new();
                     match gate_session.as_mut() {
                         Some(s) => s.handle(&reader_io, event, &mut made),
-                        None => {
-                            if let marks::Event::Mark(m) = event {
-                                made.push(m);
-                            }
-                        }
+                        None => made.extend(event.into_mark()),
                     }
                     placed.extend(made.into_iter().map(|mark| PlacedMark {
                         at: at - from,
