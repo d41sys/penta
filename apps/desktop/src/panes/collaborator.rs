@@ -759,7 +759,7 @@ impl Host {
             {
                 let mut http_guard = catchers.http.lock().await;
                 if let Some(mut previous) = http_guard.take() {
-                    previous.shutdown();
+                    previous.shutdown().await;
                 }
                 let catcher =
                     start_oast_catcher(&addr.to_string(), allow_network, store.clone(), bus)
@@ -778,7 +778,7 @@ impl Host {
         let catchers = self.catchers();
         async move {
             if let Some(mut catcher) = catchers.http.lock().await.take() {
-                catcher.shutdown();
+                catcher.shutdown().await;
             }
             catchers.snapshot(&store, INTERACTION_LIMIT).await
         }
@@ -813,7 +813,7 @@ impl Host {
             {
                 let mut dns_guard = catchers.dns.lock().await;
                 if let Some(mut previous) = dns_guard.take() {
-                    previous.shutdown();
+                    previous.shutdown().await;
                 }
                 let catcher = start_dns_catcher(
                     &addr.to_string(),
@@ -838,7 +838,7 @@ impl Host {
         let catchers = self.catchers();
         async move {
             if let Some(mut catcher) = catchers.dns.lock().await.take() {
-                catcher.shutdown();
+                catcher.shutdown().await;
             }
             catchers.snapshot(&store, INTERACTION_LIMIT).await
         }

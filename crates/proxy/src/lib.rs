@@ -37,6 +37,7 @@ mod intruder_rank;
 pub mod issue_defs;
 pub mod jwt_attack;
 pub mod linkfinder;
+mod listener_task;
 mod login;
 pub mod model_view;
 mod next_data;

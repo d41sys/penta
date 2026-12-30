@@ -23,10 +23,10 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufR
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, oneshot, watch};
-use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::active::canary;
+use crate::listener_task::ListenerTask;
 use crate::oast::reachable_callback_addr;
 
 /// `OastCallbackRecord.label` of an SMTP interaction.
@@ -168,26 +168,14 @@ pub struct RunningSmtpCatcher {
     pub reachable_addr: SocketAddr,
     pub hits_total: Arc<AtomicU64>,
     pub limits: SmtpLimits,
-    shutdown_tx: Option<oneshot::Sender<()>>,
-    /// Accepts connections; it owns the socket, which is closed when it ends.
-    accepting: Option<JoinHandle<()>>,
+    listening: ListenerTask,
 }
 
 impl RunningSmtpCatcher {
     /// Stop accepting and wait until the socket is closed, so its port can be bound again.
     /// Open conversations get `421` and close.
     pub async fn shutdown(&mut self) {
-        self.signal_stop();
-        if let Some(accepting) = &mut self.accepting {
-            let _ = accepting.await;
-            self.accepting = None;
-        }
-    }
-
-    fn signal_stop(&mut self) {
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
-        }
+        self.listening.stop().await;
     }
 
     /// Where a test mail to this catcher goes: its own socket (loopback for an all-interfaces
@@ -227,12 +215,6 @@ impl TestMailTarget {
     }
 }
 
-impl Drop for RunningSmtpCatcher {
-    fn drop(&mut self) {
-        self.signal_stop();
-    }
-}
-
 /// Start the SMTP catcher on `bind_addr`. A non-loopback address needs `allow_non_loopback`,
 /// because it lets any host that can reach this machine write callback records.
 pub async fn start_smtp_catcher(
@@ -266,7 +248,7 @@ pub async fn start_smtp_catcher(
     let slots = Arc::new(Semaphore::new(limits.max_connections));
     let (tx, mut rx) = oneshot::channel::<()>();
     let (stop_conns, conns_stopped) = watch::channel(false);
-    let accepting = tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         loop {
             tokio::select! {
                 _ = &mut rx => break,
@@ -300,8 +282,7 @@ pub async fn start_smtp_catcher(
         reachable_addr: reachable_callback_addr(listen_addr),
         hits_total,
         limits,
-        shutdown_tx: Some(tx),
-        accepting: Some(accepting),
+        listening: ListenerTask::new(tx, task),
     })
 }
 

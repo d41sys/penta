@@ -1359,7 +1359,7 @@ async fn collaborator_catches_and_attributes_a_curl_hit() -> TestResult {
             .load(std::sync::atomic::Ordering::Relaxed)
             >= 1
     );
-    catcher.shutdown();
+    catcher.shutdown().await;
     Ok(())
 }
 

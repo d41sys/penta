@@ -571,7 +571,7 @@ impl Lab<'_> {
         };
         let control = AttackControl::default();
         let report = run_active_audit(&self.requests(), &config, ws.ctx(), &control, |_| {}).await;
-        catcher.shutdown();
+        catcher.shutdown().await;
         smtp.shutdown().await;
         if report.ending != ScanEnding::Completed {
             return Err(format!("the active scan ended early: {:?}", report.ending).into());
@@ -706,7 +706,7 @@ impl Lab<'_> {
                 });
             }
         }
-        catcher.shutdown();
+        catcher.shutdown().await;
         Ok(run)
     }
 
