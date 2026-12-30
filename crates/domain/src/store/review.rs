@@ -114,19 +114,32 @@ impl WorkspaceStore {
                  ON CONFLICT(root, fingerprint) DO UPDATE SET
                     source_key = excluded.source_key,
                     file = excluded.file,
-                    finding_json = excluded.finding_json,
+                    -- A file read in part says nothing of how many lines it has.
+                    finding_json = CASE WHEN ?7 THEN json_set(
+                        excluded.finding_json, '$.group',
+                        json(json_extract(review_findings.finding_json, '$.group')))
+                        ELSE excluded.finding_json END,
                     fixed = 0,
                     last_seen_ms = excluded.last_seen_ms",
             )?;
             for f in findings {
-                let json = serde_json::to_string(f)?;
+                let partial = f.group.is_some() && unread(&f.file);
+                let json = if partial {
+                    serde_json::to_string(&ReviewFinding {
+                        group: None,
+                        ..f.clone()
+                    })?
+                } else {
+                    serde_json::to_string(f)?
+                };
                 upsert.execute(params![
                     root,
                     f.fingerprint,
                     source_key,
                     f.file,
                     json,
-                    now_ms
+                    now_ms,
+                    partial
                 ])?;
             }
         }

@@ -86,9 +86,9 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 ### Fixed
 
 - A Markdown report no longer loads images, follows links or renders HTML that a target put in a title, summary or proof of concept; addresses show as code.
-- Two findings that differ only in the HTTP method or in the letter case of the path are no longer merged; a finding of an earlier version keeps its verdict when it is reported again.
-- Dismissing a line in Code review no longer dismisses an identical line: when the number of such lines in the file changes, their dismissals open again.
-- Code review no longer marks a finding as fixed because its file could not be read, or because another generated Opengrep rule ran.
+- Two findings that differ only in the HTTP method or in the letter case of the path are no longer merged; a finding of an earlier version keeps its verdict when it is reported again. An older Penta does not open a workspace this version has upgraded.
+- With Code review's built-in rules, dismissals on identical lines of a file open again when the number of those lines changes.
+- Code review no longer marks a finding as fixed because Penta could not read its file, or because another generated Opengrep rule ran.
 - Report references name the right OWASP ASVS 5.0 chapters.
 
 - The desktop packages carry the bundled plugins. Installed from a package, the app listed none under Tools & Guides and Extensions. The suites in Workflows come from the same list, no longer from a `registry/` in the folder that is open.

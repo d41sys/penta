@@ -123,10 +123,13 @@ pub(super) fn load_blocking(
                     // In a range only its files are asked for; in a folder, every file that
                     // is there.
                     !report.read.contains(file)
-                        && if range.is_some() {
-                            files.iter().any(|listed| listed == file)
-                        } else {
-                            repo.holds(file)
+                        && match &diff {
+                            // Also a file git calls binary, which is not among those scanned.
+                            Some(diff) => diff.files.iter().any(|changed| {
+                                changed.change_kind != FileChangeKind::Deleted
+                                    && changed.path == file
+                            }),
+                            None => repo.holds(file),
                         }
                 })
                 .map_err(|e| e.to_string())?,
@@ -1198,5 +1201,46 @@ mod tests {
 
         std::fs::remove_file(&file).unwrap();
         assert!(scan(3).items[0].fixed);
+    }
+
+    #[test]
+    fn a_range_scan_keeps_the_findings_of_a_file_git_calls_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let done = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.test"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(dir.path())
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .unwrap();
+            assert!(done.status.success(), "{args:?}");
+        };
+        let file = dir.path().join("app.js");
+        let flawed = "app.get('/a', (req, res) => {\n  el.innerHTML = req.body.html;\n});\n";
+        git(&["init", "-q"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "one"]);
+        git(&["branch", "start"]);
+        std::fs::write(&file, flawed).unwrap();
+        git(&["add", "app.js"]);
+        git(&["commit", "-q", "-m", "two"]);
+        let store = domain::WorkspaceStore::open_in_memory().unwrap();
+        let scan = |at| {
+            load_blocking(
+                dir.path(),
+                Some(("start".into(), "HEAD".into())),
+                Some(&store),
+                true,
+                &AtomicBool::new(false),
+                at,
+            )
+            .unwrap()
+        };
+        assert!(!scan(1).items[0].fixed);
+
+        std::fs::write(&file, format!("{flawed}\0")).unwrap();
+        git(&["commit", "-q", "-am", "three"]);
+        assert!(!scan(2).items[0].fixed);
     }
 }

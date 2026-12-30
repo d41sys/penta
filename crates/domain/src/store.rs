@@ -733,6 +733,11 @@ WHERE poe_level = 'L2' AND triage_status = 'pending'
        OR verification_note LIKE 'Dismissed: %');
 "#;
 
+/// A finding's fingerprint says the method, which an older Penta does not match: it would add
+/// each such finding again. Stored keys are rewritten as findings are reported.
+const MIGRATION_0040_NAME: &str = "0040_finding_identity";
+const MIGRATION_0040_SQL: &str = "-- keys rewritten by store::identity\n";
+
 const MIGRATIONS: &[(&str, &str)] = &[
     (MIGRATION_0001_NAME, MIGRATION_0001_SQL),
     (MIGRATION_0002_NAME, MIGRATION_0002_SQL),
@@ -811,6 +816,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (verdicts::MIGRATION_0037_NAME, verdicts::MIGRATION_0037_SQL),
     (verdicts::MIGRATION_0038_NAME, verdicts::MIGRATION_0038_SQL),
     (logins::MIGRATION_0039_NAME, logins::MIGRATION_0039_SQL),
+    (MIGRATION_0040_NAME, MIGRATION_0040_SQL),
 ];
 
 const MIGRATION_LEDGER_SQL: &str = "CREATE TABLE IF NOT EXISTS schema_migrations (

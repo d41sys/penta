@@ -162,3 +162,113 @@ fn asvs_references_name_version_five_chapters() {
         assert!(refs.contains(&want), "{class}: {refs:?}");
     }
 }
+
+/// An old finding of `/a` with what it recorded: its PoC, its own exchange and one bound to it.
+fn old_with_record(poc: Option<&str>, own: Option<&str>, bound: Option<&str>) -> WorkspaceStore {
+    let store = WorkspaceStore::open_in_memory().unwrap();
+    let exchange = |method: &str| {
+        store
+            .record_traffic(&TrafficRecord {
+                method: method.into(),
+                host: "h.lab".into(),
+                path: "/a".into(),
+                ..TrafficRecord::default()
+            })
+            .unwrap()
+    };
+    let mut record = finding("F-old", "seen", own.map(exchange));
+    record.poc_script = poc.map(Into::into);
+    store_old(&store, &record, &old_fp("/a"));
+    if let Some(method) = bound {
+        store
+            .bind_finding_evidence_once(&FindingEvidenceRecord {
+                id: 0,
+                finding_id: "F-old".into(),
+                traffic_id: exchange(method),
+                poe_level: "L2".into(),
+                note: String::new(),
+                created_at_ms: 1,
+            })
+            .unwrap();
+    }
+    store
+}
+
+#[test]
+fn an_old_finding_keeps_the_method_of_its_own_poc_and_exchange() {
+    const URL: &str = "http://h.lab/a";
+    // PoC, own exchange, bound exchange; the method it has and one it has not.
+    let poc = |options: &str| Some(format!("curl -sS {options} '{URL}'"));
+    let cases = [
+        (
+            poc("-X 'DELETE'"),
+            Some("DELETE"),
+            Some("GET"),
+            "DELETE",
+            "GET",
+        ),
+        (poc("-X 'DELETE'"), None, Some("GET"), "DELETE", "GET"),
+        (None, Some("DELETE"), Some("GET"), "DELETE", "GET"),
+        (None, None, Some("PUT"), "PUT", "GET"),
+        (poc("-X POST"), None, None, "POST", "GET"),
+        (poc("-XPOST"), None, None, "POST", "GET"),
+        (poc("--request POST"), None, None, "POST", "GET"),
+        (poc("--request=POST"), None, None, "POST", "GET"),
+        (poc("-d 'a=1'"), None, None, "POST", "GET"),
+        (poc("--data-raw='a=1'"), None, None, "POST", "GET"),
+        (poc("-F f=@x"), None, None, "POST", "GET"),
+        (poc("--json '{}'"), None, None, "POST", "GET"),
+        (
+            poc("-sSd a=1 \\\n -H 'Referer: http://h.lab/b'"),
+            None,
+            None,
+            "POST",
+            "GET",
+        ),
+        (poc("-G -d a=1"), None, None, "GET", "POST"),
+        (poc("-I"), None, None, "HEAD", "GET"),
+        (poc("-T file"), None, None, "PUT", "GET"),
+    ];
+    for (poc, own, bound, has, has_not) in cases {
+        let store = old_with_record(poc.as_deref(), own, bound);
+        let said = format!("{poc:?} {own:?} {bound:?}");
+        assert_eq!(
+            import(&store, &fp(&format!("{has_not} /a")), ""),
+            Imported::Added,
+            "{said}"
+        );
+        assert_eq!(
+            import(&store, &fp(&format!("{has} /a")), ""),
+            Imported::Known,
+            "{said}"
+        );
+    }
+}
+
+#[test]
+fn a_proof_stored_apart_leaves_the_key_of_the_finding_it_met() {
+    let store = WorkspaceStore::open_in_memory().unwrap();
+    store_old(&store, &finding("F-open", "seen", None), &fp("/a"));
+    store
+        .record_proven_finding(&domain::ProvenFinding {
+            finding: &FindingRecord {
+                status: "verified".into(),
+                ..finding("F-proof", "proven", None)
+            },
+            cvss4_vector: "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N",
+            lane: domain::FindingLane::Candidate,
+            triage: &FindingTriageRecord {
+                finding_id: "F-proof".into(),
+                fingerprint: fp("DELETE /a"),
+                poe_level: "L3".into(),
+                triage_status: "confirmed".into(),
+                verification_note: "proven".into(),
+                updated_at_ms: 2,
+            },
+            evidence: &[],
+            replay: None,
+            retest_check: None,
+        })
+        .unwrap();
+    assert_eq!(triage_of(&store, "F-open").fingerprint, fp("/a"));
+}

@@ -371,11 +371,29 @@ impl ConfinedRepo {
         Ok(bytes)
     }
 
-    /// Whether something is at `rel`, readable or not. A path that leaves the root is nothing.
+    /// Whether something is at `rel` under that very name, readable or not: where the disk
+    /// ignores letter case, a file renamed only in case is gone from its old name. A path that
+    /// leaves the root is nothing.
     #[must_use]
     pub fn holds(&self, rel: &str) -> bool {
-        validate_confined_relative_path(Path::new(rel)).is_ok()
-            && self.dir.symlink_metadata(rel).is_ok()
+        let path = Path::new(rel);
+        if validate_confined_relative_path(path).is_err()
+            || self.dir.symlink_metadata(path).is_err()
+        {
+            return false;
+        }
+        let mut parent = std::path::PathBuf::from(".");
+        path.components().all(|part| {
+            let std::path::Component::Normal(name) = part else {
+                return true;
+            };
+            // A folder that cannot be listed does not say the file is gone.
+            let named = self.dir.read_dir(&parent).map_or(true, |mut entries| {
+                entries.any(|entry| entry.is_ok_and(|entry| entry.file_name() == name))
+            });
+            parent.push(name);
+            named
+        })
     }
 
     /// Deterministically list non-symlink regular files inside the repository (excluding `.git`).

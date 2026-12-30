@@ -17,7 +17,7 @@ use crate::export::validate_cvss4_vector;
 use super::issues::FindingLane;
 use super::{
     FindingEvidenceRecord, FindingRecord, FindingTriageRecord, PocReplayRecord, StoreError,
-    WorkspaceStore,
+    WorkspaceStore, known_by_fingerprint,
 };
 
 pub(super) const MIGRATION_0029_NAME: &str = "0029_finding_priority";
@@ -195,10 +195,12 @@ impl WorkspaceStore {
         let mut id = f.id.clone();
         if result == Some(MachineResult::Shown)
             && State::read(&tx, &id)?.is_none()
-            && let Some(known) = adopt_by_fingerprint(&tx, &t.fingerprint)?
+            && let Some(known) = known_by_fingerprint(&tx, &t.fingerprint)?
             && verdicts::is_judged(&tx, &known)?
             && same_proof(&tx, &known, f.poc_script.as_deref())?
         {
+            // Only now is it one finding, to be kept under what the proof says of it.
+            adopt_by_fingerprint(&tx, &t.fingerprint)?;
             id = known;
         }
         let note = &t.verification_note;

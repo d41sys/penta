@@ -749,3 +749,43 @@ fn one_opengrep_rule_does_not_fix_the_results_of_another() {
     assert_eq!(save("opengrep:rule-b", &[]), 1);
     assert_eq!(save("opengrep:rule-a", &[]), 1);
 }
+
+#[test]
+fn a_file_read_in_part_does_not_count_its_lines_and_an_old_name_is_gone() {
+    let store = domain::WorkspaceStore::open_in_memory().expect("open");
+    let first = analyze_text("app.js", TWICE);
+    let left = analyze_text(
+        "app.js",
+        &TWICE.replacen("el.innerHTML", "el.textContent", 1),
+    );
+    let save = |findings: &[ReviewFinding], at, partial: bool| {
+        store
+            .save_review_scan("/r", "builtin", findings, at, &|_| partial)
+            .expect("save");
+    };
+    save(&first, 1, false);
+    store
+        .set_review_triage(
+            "/r",
+            &first[0].fingerprint,
+            &Triage {
+                state: TriageState::Dismissed,
+                reason: Some(DismissReason::FalsePositive),
+                note: String::new(),
+                linked_finding_id: None,
+                updated_at_ms: 2,
+            },
+        )
+        .expect("triage");
+    save(&left, 3, true);
+    save(&left, 4, false);
+    assert_eq!(states(&store, &left), [TriageState::Open]);
+
+    let dir = tempfile::tempdir().expect("dir");
+    std::fs::create_dir(dir.path().join("Src")).expect("folder");
+    std::fs::write(dir.path().join("Src/App.js"), "x").expect("write");
+    let repo = domain::code_review::ConfinedRepo::open(dir.path()).expect("repo");
+    assert!(repo.holds("Src/App.js"));
+    assert!(!repo.holds("Src/app.js"));
+    assert!(!repo.holds("src/App.js"));
+}

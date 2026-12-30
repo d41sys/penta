@@ -102,6 +102,7 @@ fn find(conn: &Connection, fp: &str) -> Result<Option<Known>, StoreError> {
         }));
     }
     if new.method.is_empty() {
+        // A report without a method meets the first method known here.
         if let Some((id, _)) = rows.first() {
             return Ok(Some(Known {
                 id: id.clone(),
@@ -137,23 +138,35 @@ fn find(conn: &Connection, fp: &str) -> Result<Option<Known>, StoreError> {
 
 /// An exchange or a URL a finding recorded.
 struct Location {
+    /// Empty when unknown.
     method: String,
     host: String,
     target: String,
 }
 
+/// What one part of a finding's record says of the older key: the places that give it back,
+/// and the methods written for them.
+#[derive(Default)]
+struct Said {
+    places: Vec<String>,
+    methods: Vec<String>,
+}
+
 /// For a finding stored under the older key `stored`: the method it is to be kept with, or
 /// `None` when what it recorded says `new` is another path case or another method. A record
-/// says something only when it gives `stored` back.
+/// says something only when it gives `stored` back. The finding's own PoC decides, then its own
+/// exchange; its summary and the exchanges bound to it, controls among them, only when those
+/// say nothing, and for the method only when they agree.
 fn recorded_method(
     conn: &Connection,
     id: &str,
     stored: &str,
     new: &FingerprintParts<'_>,
 ) -> Result<Option<String>, StoreError> {
-    let Some((class, asset, summary, poc)) = conn
+    let Some((class, asset, summary, poc, own)) = conn
         .query_row(
-            "SELECT vuln_class, COALESCE(asset_id, ''), summary, COALESCE(poc_script, '')
+            "SELECT vuln_class, COALESCE(asset_id, ''), summary, COALESCE(poc_script, ''),
+                    traffic_id
              FROM findings WHERE id = ?1",
             params![id],
             |row| {
@@ -162,6 +175,7 @@ fn recorded_method(
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
                 ))
             },
         )
@@ -169,21 +183,26 @@ fn recorded_method(
     else {
         return Ok(Some(new.method.to_string()));
     };
-    let mut locations = written_locations(&summary);
-    locations.extend(written_locations(&poc));
     let mut traffic = conn.prepare(
-        "SELECT method, host, path FROM traffic_exchanges WHERE id IN (
-             SELECT traffic_id FROM findings WHERE id = ?1
-             UNION SELECT traffic_id FROM finding_evidence WHERE finding_id = ?1)",
+        "SELECT method, host, path, id IS ?2 FROM traffic_exchanges WHERE id = ?2 OR id IN (
+             SELECT traffic_id FROM finding_evidence WHERE finding_id = ?1)",
     )?;
-    for location in traffic.query_map(params![id], |row| {
-        Ok(Location {
+    let mut own_exchange = Vec::new();
+    let mut others = written_locations(&summary);
+    for row in traffic.query_map(params![id, own], |row| {
+        let location = Location {
             method: row.get(0)?,
             host: row.get(1)?,
             target: row.get(2)?,
-        })
+        };
+        Ok((location, row.get::<_, bool>(3)?))
     })? {
-        locations.push(location?);
+        let (location, is_own) = row?;
+        if is_own {
+            own_exchange.push(location);
+        } else {
+            others.push(location);
+        }
     }
     // The parameters a scan names in its summary: its key holds the name, not the query sent.
     let parameters: Vec<&str> = summary
@@ -196,51 +215,69 @@ fn recorded_method(
         .or_else(|| asset.strip_prefix("origin:"))
         .unwrap_or(&asset);
 
-    let mut places = Vec::new();
-    let mut methods = Vec::new();
-    for location in &locations {
-        let path = location.target.split('?').next().unwrap_or_default();
-        let mut targets = vec![location.target.clone(), path.to_string()];
-        targets.extend(parameters.iter().map(|name| {
-            let name: String = url::form_urlencoded::byte_serialize(name.as_bytes()).collect();
-            format!("{path}?{name}=")
-        }));
-        let hosts = [
-            asset,
-            without_port(asset),
-            &location.host,
-            without_port(&location.host),
-        ];
-        for (host, target) in hosts
-            .iter()
-            .flat_map(|host| targets.iter().map(move |target| (host, target)))
-        {
-            let key = compute_finding_fingerprint(&class, host, target);
-            let Some(parts) = fingerprint_parts(&key) else {
-                continue;
-            };
-            if parts.legacy == stored {
-                places.push(parts.place.to_string());
-                if !location.method.is_empty() {
-                    methods.push(location.method.to_ascii_uppercase());
+    let said = |locations: &[Location]| {
+        let mut said = Said::default();
+        for location in locations {
+            let path = location.target.split('?').next().unwrap_or_default();
+            let mut targets = vec![location.target.clone(), path.to_string()];
+            targets.extend(parameters.iter().map(|name| {
+                let name: String = url::form_urlencoded::byte_serialize(name.as_bytes()).collect();
+                format!("{path}?{name}=")
+            }));
+            let hosts = [
+                asset,
+                without_port(asset),
+                &location.host,
+                without_port(&location.host),
+            ];
+            for (host, target) in hosts
+                .iter()
+                .flat_map(|host| targets.iter().map(move |target| (host, target)))
+            {
+                let key = compute_finding_fingerprint(&class, host, target);
+                let Some(parts) = fingerprint_parts(&key) else {
+                    continue;
+                };
+                if parts.legacy == stored {
+                    said.places.push(parts.place.to_string());
+                    if !location.method.is_empty() {
+                        said.methods.push(location.method.to_ascii_uppercase());
+                    }
+                    break;
                 }
-                break;
             }
         }
-    }
-    if !places.is_empty() && !places.iter().any(|place| place == new.place) {
+        said
+    };
+    let poc = said(&poc_locations(&poc));
+    let own = said(&own_exchange);
+    let others = said(&others);
+
+    let places = [&poc, &own, &others]
+        .into_iter()
+        .map(|said| &said.places)
+        .find(|places| !places.is_empty());
+    if places.is_some_and(|places| !places.iter().any(|place| place == new.place)) {
         return Ok(None);
     }
-    if new.method.is_empty() {
-        return Ok(Some(methods.into_iter().next().unwrap_or_default()));
-    }
-    Ok(
-        (methods.is_empty() || methods.iter().any(|m| m == new.method))
-            .then(|| new.method.to_string()),
-    )
+    let method = poc
+        .methods
+        .first()
+        .or_else(|| own.methods.first())
+        .or_else(|| {
+            others
+                .methods
+                .first()
+                .filter(|first| others.methods.iter().all(|m| m == *first))
+        });
+    Ok(match method {
+        Some(method) if new.method.is_empty() => Some(method.clone()),
+        Some(method) if method != new.method => None,
+        _ => Some(new.method.to_string()),
+    })
 }
 
-/// The URLs written in a summary or a PoC, each with the method written for it.
+/// The URLs written in a text, each with the method written before it.
 fn written_locations(text: &str) -> Vec<Location> {
     let mut out = Vec::new();
     for line in text.lines() {
@@ -248,25 +285,17 @@ fn written_locations(text: &str) -> Vec<Location> {
             .split_whitespace()
             .map(|word| word.trim_matches(['\'', '"', '`', '(', ')', ',', ';', '.']))
             .collect();
-        let curl = words.first() == Some(&"curl");
         for (at, word) in words.iter().enumerate() {
-            if !(word.starts_with("http://") || word.starts_with("https://")) {
+            if !is_url(word) {
                 continue;
             }
-            let method = if curl {
-                words
-                    .iter()
-                    .position(|w| *w == "-X")
-                    .and_then(|x| words.get(x + 1))
-                    .map_or("GET", |m| *m)
-            } else {
-                // "URL: GET http://..."; any other word before a URL is no method.
-                at.checked_sub(1)
-                    .map(|before| words[before])
-                    .filter(|w| !w.is_empty() && w.bytes().all(|b| b.is_ascii_uppercase()))
-                    .filter(|w| *w != "URL")
-                    .unwrap_or_default()
-            };
+            // "URL: GET http://..."; any other word before a URL is no method.
+            let method = at
+                .checked_sub(1)
+                .map(|before| words[before])
+                .filter(|w| !w.is_empty() && w.bytes().all(|b| b.is_ascii_uppercase()))
+                .filter(|w| *w != "URL")
+                .unwrap_or_default();
             out.push(Location {
                 method: method.to_string(),
                 host: String::new(),
@@ -275,6 +304,160 @@ fn written_locations(text: &str) -> Vec<Location> {
         }
     }
     out
+}
+
+/// The URLs a PoC asks for: of its curl commands, with the method curl would send, or else as
+/// [`written_locations`] reads them.
+fn poc_locations(poc: &str) -> Vec<Location> {
+    let commands = shell_commands(poc);
+    if !commands
+        .iter()
+        .any(|words| words.first().is_some_and(|w| w == "curl"))
+    {
+        return written_locations(poc);
+    }
+    let mut out = Vec::new();
+    for words in commands {
+        if words.first().is_none_or(|w| w != "curl") {
+            continue;
+        }
+        let (method, urls) = read_curl(&words[1..]);
+        out.extend(urls.into_iter().map(|url| Location {
+            method: method.clone(),
+            host: String::new(),
+            target: url.to_string(),
+        }));
+    }
+    out
+}
+
+/// The method of a curl command, empty when it cannot be told, and the URLs it asks for.
+fn read_curl(words: &[String]) -> (String, Vec<&str>) {
+    let (mut named, mut head, mut upload, mut get, mut data) = (None, false, false, false, false);
+    let mut unread = false;
+    let mut urls = Vec::new();
+    let mut words = words.iter().map(String::as_str);
+    while let Some(word) = words.next() {
+        if let Some(long) = word.strip_prefix("--") {
+            let (name, value) = match long.split_once('=') {
+                Some((name, value)) => (name, Some(value)),
+                None => (long, None),
+            };
+            match name {
+                "request" => named = value.or_else(|| words.next()),
+                "head" => head = true,
+                "get" => get = true,
+                "url" => urls.extend(value.or_else(|| words.next())),
+                "upload-file" => {
+                    upload = true;
+                    value.or_else(|| words.next());
+                }
+                "json" | "form" | "form-string" => {
+                    data = true;
+                    value.or_else(|| words.next());
+                }
+                _ if name.starts_with("data") => {
+                    data = true;
+                    value.or_else(|| words.next());
+                }
+                "header" | "user-agent" | "referer" | "cookie" | "user" | "output" | "max-time"
+                | "connect-timeout" | "proxy" | "cacert" | "cert" | "key" => {
+                    value.or_else(|| words.next());
+                }
+                _ => {}
+            }
+        } else if let Some(cluster) = word.strip_prefix('-') {
+            for (at, flag) in cluster.char_indices() {
+                // What follows a flag that takes a value, or else the next word, is its value.
+                let rest = &cluster[at + flag.len_utf8()..];
+                let mut value = || (!rest.is_empty()).then_some(rest).or_else(|| words.next());
+                match flag {
+                    's' | 'S' | 'i' | 'k' | 'g' | 'v' | 'L' | 'f' | 'N' => continue,
+                    'I' => {
+                        head = true;
+                        continue;
+                    }
+                    'G' => {
+                        get = true;
+                        continue;
+                    }
+                    'X' => named = value(),
+                    'T' => {
+                        upload = true;
+                        value();
+                    }
+                    'd' | 'F' => {
+                        data = true;
+                        value();
+                    }
+                    'H' | 'A' | 'e' | 'b' | 'u' | 'o' | 'm' | 'x' | 'E' | 'w' | 'c' | 'D' => {
+                        value();
+                    }
+                    _ => unread = true,
+                }
+                break;
+            }
+        } else if is_url(word) {
+            urls.push(word);
+        }
+    }
+    let method = match named {
+        Some(name) if name.bytes().all(|b| b.is_ascii_alphabetic()) => name.to_ascii_uppercase(),
+        Some(_) => String::new(),
+        None if unread => String::new(),
+        None if head => "HEAD".into(),
+        None if get => "GET".into(),
+        None if upload => "PUT".into(),
+        None if data => "POST".into(),
+        None => "GET".into(),
+    };
+    (method, urls)
+}
+
+/// The words of each command of a shell script, quotes taken off.
+fn shell_commands(script: &str) -> Vec<Vec<String>> {
+    let mut commands = vec![Vec::new()];
+    let mut word = None::<String>;
+    let mut quote = None;
+    let mut chars = script.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some('\''), c) => word.get_or_insert_default().push(c),
+            (_, '\\') => match chars.next() {
+                // The line goes on.
+                Some('\n') | None => {}
+                Some(next) => word.get_or_insert_default().push(next),
+            },
+            (Some(_), c) => word.get_or_insert_default().push(c),
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                word.get_or_insert_default();
+            }
+            (None, '#') if word.is_none() => while chars.next_if(|c| *c != '\n').is_some() {},
+            (None, c) => {
+                let ends_command = matches!(c, '\n' | ';' | '|' | '&');
+                if !(c.is_whitespace() || ends_command) {
+                    word.get_or_insert_default().push(c);
+                    continue;
+                }
+                if let Some(command) = commands.last_mut() {
+                    command.extend(word.take());
+                }
+                if ends_command {
+                    commands.push(Vec::new());
+                }
+            }
+        }
+    }
+    if let Some(command) = commands.last_mut() {
+        command.extend(word);
+    }
+    commands
+}
+
+fn is_url(word: &str) -> bool {
+    word.starts_with("http://") || word.starts_with("https://")
 }
 
 fn without_port(host: &str) -> &str {
