@@ -739,17 +739,33 @@ pub fn is_own_listener(workspace: &std::path::Path, proxy_url: &str) -> bool {
     let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else {
         return false;
     };
-    policy::live_listeners(workspace, port)
-        .into_iter()
-        .any(|bound| reaches(host, bound))
+    let bound = policy::live_listeners(workspace, port);
+    bound.iter().any(|&ip| reaches(host, ip)) && !(is_localhost(host) && other_at(port, &bound))
+}
+
+fn is_localhost(host: &str) -> bool {
+    let name = host.trim_end_matches('.').to_ascii_lowercase();
+    name == "localhost" || name.ends_with(".localhost")
+}
+
+/// Whether something that is none of `ours` answers at `port` of this machine. `localhost` names
+/// the IPv4 and the IPv6 address, so it may mean that one.
+fn other_at(port: u16, ours: &[IpAddr]) -> bool {
+    const WAIT: std::time::Duration = std::time::Duration::from_millis(200);
+    [
+        IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+    ]
+    .into_iter()
+    .filter(|ip| !ours.iter().any(|&bound| reaches(&ip.to_string(), bound)))
+    .any(|ip| std::net::TcpStream::connect_timeout(&(ip, port).into(), WAIT).is_ok())
 }
 
 /// Whether a connection to `host` arrives at a listener bound to `bound`.
 fn reaches(host: &str, bound: IpAddr) -> bool {
     let host = host.trim_matches(['[', ']']).trim_end_matches('.');
     let local = bound.is_loopback() || bound.is_unspecified();
-    let name = host.to_ascii_lowercase();
-    if name == "localhost" || name.ends_with(".localhost") {
+    if is_localhost(host) {
         return local;
     }
     // `Url` also reads the short and numeric spellings of an IPv4 address.
@@ -771,8 +787,7 @@ fn reaches(host: &str, bound: IpAddr) -> bool {
 /// unspecified address in any spelling, `localhost`, or `bind` itself.
 fn is_this_machine(host: &str, bind: IpAddr) -> bool {
     let host = host.trim().trim_matches(['[', ']']).trim_end_matches('.');
-    let name = host.to_ascii_lowercase();
-    if name == "localhost" || name.ends_with(".localhost") {
+    if is_localhost(host) {
         return true;
     }
     // `Url` also reads the short and numeric spellings of an IPv4 address.
@@ -935,6 +950,55 @@ mod tests {
             assert!(here(url), "{url}");
         }
         drop(any);
+        Ok(())
+    }
+
+    #[test]
+    fn localhost_is_not_the_listener_when_another_proxy_has_the_other_address()
+    -> std::io::Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let Ok(other) = std::net::TcpListener::bind("[::1]:0") else {
+            return Ok(()); // This machine has no IPv6.
+        };
+        let port = other.local_addr()?.port();
+        let _own = policy::announce_listener(workspace.path(), ([127, 0, 0, 1], port).into())?;
+        let here = |host: &str| is_own_listener(workspace.path(), &format!("http://{host}:{port}"));
+        assert!(!here("localhost"));
+        assert!(here("127.0.0.1"));
+        drop(other);
+        assert!(here("localhost"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_or_a_link_planted_as_a_note_is_passed_over() -> std::io::Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let elsewhere = tempfile::tempdir()?;
+        let _real = policy::announce_listener(elsewhere.path(), ([127, 0, 0, 1], 18788).into())?;
+        let notes = workspace.path().join(".penta-pace");
+        std::fs::create_dir(&notes)?;
+        let made = std::process::Command::new("mkfifo")
+            .arg(notes.join("listen-18789-127.0.0.1"))
+            .status()?;
+        assert!(made.success());
+        std::os::unix::fs::symlink(
+            elsewhere.path().join(".penta-pace/listen-18788-127.0.0.1"),
+            notes.join("listen-18788-127.0.0.1"),
+        )?;
+        let (said, answer) = std::sync::mpsc::channel();
+        let dir = workspace.path().to_path_buf();
+        std::thread::spawn(move || {
+            for port in [18788, 18789] {
+                let _ = said.send(is_own_listener(&dir, &format!("http://127.0.0.1:{port}")));
+            }
+        });
+        for _ in 0..2 {
+            assert_eq!(
+                answer.recv_timeout(std::time::Duration::from_secs(5)),
+                Ok(false)
+            );
+        }
         Ok(())
     }
 }

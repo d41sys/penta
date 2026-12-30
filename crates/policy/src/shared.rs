@@ -78,6 +78,10 @@ pub fn live_listeners(workspace: &Path, port: u16) -> Vec<IpAddr> {
             let name = entry.file_name();
             let ip = name.to_str()?.strip_prefix(&prefix)?.replace('_', ":");
             let ip = ip.parse().ok()?;
+            // Opening a pipe would wait for its writer; a link leads out of the workspace.
+            if !entry.file_type().ok()?.is_file() {
+                return None;
+            }
             let file = File::open(entry.path()).ok()?;
             match file.try_lock_shared() {
                 Err(TryLockError::WouldBlock) => Some(ip),
