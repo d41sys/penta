@@ -36,8 +36,8 @@ use proxy::api_map::{API_MAP_DESCRIPTION, API_MAP_TOOL};
 use proxy::authz::{AuthzSessions, roles};
 use proxy::model_view::ModelView;
 use proxy::{
-    AccountSend, Caller, LoginContext, ReplayOptions, ReplayRequest, SignInMode, ToolSource,
-    agent_send_error, decode_body_for_text, replay_with_options, send_as,
+    AccountSend, Caller, LoginContext, ProxyPipelineControls, ReplayOptions, ReplayRequest,
+    SignInMode, ToolSource, agent_send_error, decode_body_for_text, replay_with_options, send_as,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -607,6 +607,9 @@ pub struct AutonomousContext<'a> {
     pub logins: &'a RunLogins,
 }
 
+/// Reads the traffic settings a request is to go through; an error sends nothing.
+pub type ControlsSource = Arc<dyn Fn() -> Result<ProxyPipelineControls, String> + Send + Sync>;
+
 /// Optional additive runtime hooks for `run_autonomous_loop_with_options` (workspace directory
 /// for custom `SKILL.md` playbooks, shared `Arc<EgressPacer>`, live SSE stream callback, and
 /// pinned remote MCP tool registry).
@@ -616,6 +619,9 @@ pub struct AutonomousRunOptions {
     /// Source tree the agent is reviewing; findings may cite lines from it as evidence.
     pub repo_root: Option<PathBuf>,
     pub pacer: Option<Arc<EgressPacer>>,
+    /// The workspace's saved traffic settings (hooks, asset rules, User-Agent, host leases),
+    /// read anew for every request; its own pacer is not to be in them.
+    pub controls: Option<ControlsSource>,
     pub stream_callback: Option<StreamCallback>,
     pub remote_mcp: Option<Arc<RemoteMcpRegistry>>,
     /// Asked before every tool call; a rejection is returned to the model as the tool result.
@@ -785,6 +791,7 @@ impl fmt::Debug for AutonomousRunOptions {
             .field("workspace_dir", &self.workspace_dir)
             .field("repo_root", &self.repo_root)
             .field("pacer", &self.pacer)
+            .field("controls", &self.controls.as_ref().map(|_| "<source>"))
             .field(
                 "stream_callback",
                 &self.stream_callback.as_ref().map(|_| "<callback>"),
@@ -2187,6 +2194,17 @@ struct RunScope<'a> {
     logins: &'a RunLogins,
 }
 
+/// The traffic settings this request goes through; the words for the model when they cannot
+/// be read.
+fn read_controls(options: &AutonomousRunOptions) -> Result<Option<ProxyPipelineControls>, String> {
+    options
+        .controls
+        .as_ref()
+        .map(|read| read())
+        .transpose()
+        .map_err(|e| format!("error: the workspace's traffic settings: {e}; nothing was sent"))
+}
+
 async fn execute_agent_tool(
     call: &ToolCall,
     pacer: &EgressPacer,
@@ -2228,12 +2246,17 @@ async fn execute_agent_tool(
                     None,
                 );
             };
+            let controls = match read_controls(options) {
+                Ok(controls) => controls,
+                Err(e) => return (ToolOutput::plain(e), None),
+            };
             let parsed_host = reqwest::Url::parse(url)
                 .ok()
                 .and_then(|u| u.host_str().map(ToString::to_string));
-            if let Some(host) = &parsed_host {
-                pacer.acquire(host).await;
-            }
+            let _slot = match &parsed_host {
+                Some(host) => Some(pacer.acquire(host).await),
+                None => None,
+            };
             let mut headers = call
                 .arguments
                 .get("headers")
@@ -2274,6 +2297,7 @@ async fn execute_agent_tool(
             let options = ReplayOptions {
                 blobs,
                 bus: Some(bus),
+                pipeline: controls.as_ref(),
                 vault_broker: Some(role.as_ref().map_or(vault, |role| &role.vault)),
                 actor_label: "autonomous-agent",
                 tool_source: ToolSource::Agent,
@@ -2936,7 +2960,7 @@ async fn run_plugin_action(
         }
     }
     let proxy_url = proxy.and_then(|route| match route {
-        ProxyRoute::Listener { url, .. } | ProxyRoute::External(url) => Some(url),
+        ProxyRoute::Listener { url, .. } | ProxyRoute::External(url, _) => Some(url),
         ProxyRoute::Direct(_) | ProxyRoute::History { .. } => None,
     });
     let started = plugins::actions::start_action(plugins::actions::ActionRequest {

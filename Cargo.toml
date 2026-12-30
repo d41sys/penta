@@ -34,10 +34,10 @@ repository = "https://github.com/d41sys/penta"
 [workspace.dependencies]
 aho-corasick = "1"
 # The GPU UI engine the desktop app and its UI crates are drawn with; one pin for all of them.
-weft = { git = "https://github.com/d41sys/weft.git", rev = "305e427f1056b844b87b69feb5a781b44a44446d", features = ["kit", "md"] }
-weft-text = { git = "https://github.com/d41sys/weft.git", rev = "305e427f1056b844b87b69feb5a781b44a44446d" }
+weft = { git = "https://github.com/d41sys/weft.git", rev = "a7e32dc795a22c42d58b8d99dd792b52772e8229", features = ["kit", "md"] }
+weft-text = { git = "https://github.com/d41sys/weft.git", rev = "a7e32dc795a22c42d58b8d99dd792b52772e8229" }
 # Checks the message catalogs when the desktop app is built.
-weft-catalog = { git = "https://github.com/d41sys/weft.git", rev = "305e427f1056b844b87b69feb5a781b44a44446d" }
+weft-catalog = { git = "https://github.com/d41sys/weft.git", rev = "a7e32dc795a22c42d58b8d99dd792b52772e8229" }
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 # float_roundtrip: receipts hash f64 bits, so a report read back from JSON must parse to the same bits.
@@ -51,6 +51,7 @@ hickory-resolver = "0.26"
 brush-parser = "0.5"
 cap-std = "3"
 cap-primitives = "3"
+cap-fs-ext = "3"
 rand = "0.9"
 hex = "0.4"
 sha2 = "0.10"

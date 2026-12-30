@@ -86,6 +86,7 @@ impl Chain {
                 proxy_host: "127.0.0.1".to_string(),
                 proxy_port: self.proxy_port,
                 username: String::new(),
+                proxy_ca: String::new(),
             }],
             ..ListenerSettings::default()
         };
@@ -238,13 +239,13 @@ async fn a_poc_hands_a_name_only_the_named_proxy_knows_to_it() -> TestResult {
         "http://metadata.google.internal/",
         "http://2130706433/",
     ] {
-        let sent = send_once(&policy, &get(url), SendVia::Proxy(&proxy)).await;
+        let sent = send_once(&policy, &get(url), SendVia::Proxy(&proxy, None)).await;
         assert!(sent.is_err(), "{url}: {:?}", sent.map(|o| o.status));
     }
     assert!(chain.seen.lock().map_err(|_| "poisoned")?.is_empty());
 
     let url = "http://internal.penta.invalid/";
-    let seen = send_once(&policy, &get(url), SendVia::Proxy(&proxy)).await?;
+    let seen = send_once(&policy, &get(url), SendVia::Proxy(&proxy, None)).await?;
     assert_eq!(seen.body, b"ok");
     chain.carried(&format!("GET {url} "))
 }

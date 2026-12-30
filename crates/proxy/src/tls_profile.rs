@@ -20,11 +20,12 @@ use rustls::{ClientConfig, ProtocolVersion, RootCertStore, SupportedCipherSuite}
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio_rustls::{TlsConnector, client::TlsStream};
 
 use crate::dial::{self, RouteError};
+use crate::routing::RouteStream;
 use crate::upstream::Upstream;
 
 /// Hard upper bound on a captured TLS ClientHello record buffer (64 KiB).
@@ -624,7 +625,7 @@ impl TlsProfileSpec {
 /// Active upstream TLS connection returned by [`PinnedTlsConnector::connect`].
 #[derive(Debug)]
 pub struct PinnedTlsConnection {
-    pub stream: TlsStream<TcpStream>,
+    pub stream: TlsStream<RouteStream>,
     /// The target address connected to; `None` when only an upstream proxy knows it.
     pub pinned_addr: Option<SocketAddr>,
     pub profile: BrowserTlsProfile,
@@ -735,7 +736,7 @@ impl PinnedTlsConnector {
         let tcp = route.connect(true).await?;
         let pinned_addr = match route.proxy() {
             Some(_) => route.addr(),
-            None => tcp.peer_addr().ok(),
+            None => tcp.tcp().peer_addr().ok(),
         };
 
         let mut config = Arc::clone(&self.tls_config);
@@ -781,11 +782,11 @@ impl PinnedTlsConnector {
     }
 }
 
-async fn handshake(
+async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
     config: Arc<ClientConfig>,
-    tcp: TcpStream,
+    tcp: S,
     host: &str,
-) -> Result<TlsStream<TcpStream>, TlsProfileError> {
+) -> Result<TlsStream<S>, TlsProfileError> {
     let bare = host.trim().trim_matches(['[', ']']);
     let server_name = ServerName::try_from(bare.to_string())
         .map_err(|e| TlsProfileError::InvalidServerName(host.to_string(), e.to_string()))?;

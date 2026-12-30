@@ -13,6 +13,7 @@ pub mod openapi_cmd;
 pub mod proof_verifier;
 mod recording_notes;
 mod restore_notes;
+mod traffic_cmd;
 mod tries_cmd;
 
 use std::collections::BTreeSet;
@@ -66,8 +67,9 @@ use protect::{
     verify_audit_entries,
 };
 use proxy::{
-    ForeignHost, LoginBudget, ProxyConfig, RaceConfig, ReplayOptions, ReplayRequest, Upstream,
-    replay_with_options, run_race_burst_with_config, start_proxy,
+    ForeignHost, LoginBudget, ProxyConfig, ProxyStartOptions, RaceConfig, ReplayOptions,
+    ReplayRequest, Upstream, replay_with_options, run_race_burst_with_config,
+    start_proxy_with_options,
 };
 use serde_json::Value;
 use workflow::{
@@ -173,6 +175,24 @@ enum Commands {
         /// cannot be read. Upstream proxies and client certificates are removed.
         #[arg(long)]
         reset_settings: bool,
+        /// Fill `{{vault:env/name}}` handles from the workspace vault into requests to the hosts
+        /// each secret allows, and keep the secrets out of what is recorded.
+        #[arg(long)]
+        vault: bool,
+        /// Read the vault's passphrase from this environment variable instead of the OS
+        /// keychain.
+        #[arg(long = "keyfile-passphrase-env", requires = "vault")]
+        keyfile_passphrase_env: Option<String>,
+    },
+    /// Luau scripts that change requests and responses on the way: list, save, test and switch.
+    Hook {
+        #[command(subcommand)]
+        action: traffic_cmd::HookAction,
+    },
+    /// Rules that refuse hosts and addresses inside the scope.
+    HostRule {
+        #[command(subcommand)]
+        action: traffic_cmd::HostRuleAction,
     },
     /// Search and inspect zero-bloat JIT plugins from a registry without installing.
     Plugin {
@@ -3166,6 +3186,8 @@ fn writer_workspace(command: &Commands) -> Option<Writes<'_>> {
         | Commands::Skill {
             action: SkillCommands::Allow { workspace, .. },
         } => Some(Existing(workspace)),
+        Commands::Hook { action } => action.writes().map(Existing),
+        Commands::HostRule { action } => action.writes().map(Existing),
         Commands::Tries {
             workspace,
             reject,
@@ -3486,6 +3508,8 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             }
             Ok(())
         }
+        Commands::Hook { action } => traffic_cmd::hook(action),
+        Commands::HostRule { action } => traffic_cmd::host_rule(action),
         Commands::LocalOnly { workspace, action } => local_cmd::run(&workspace, action),
         Commands::ModelLog {
             workspace,
@@ -3521,6 +3545,8 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             workspace,
             listen,
             reset_settings,
+            vault,
+            keyfile_passphrase_env,
         } => {
             if reset_settings {
                 let layout = WorkspaceLayout::from_root(&workspace);
@@ -3541,10 +3567,17 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             let bus = EventBus::new();
             let mut events = bus.subscribe();
             let policy = scope_policy(&manifest, &store)?;
+            let (controls, pacer) = traffic_cmd::controls(&store, &bus)?;
+            let mut options = ProxyStartOptions::default().with_pipeline(controls);
+            if vault {
+                let secrets =
+                    open_workspace_vault(&layout, &store, keyfile_passphrase_env.as_deref())?;
+                options = options.with_vault(AgentVaultBroker::new(secrets));
+            }
             let recording = recording_notes::watch(store.clone());
             let watched = store.clone();
             let backups = backup_cmd::watch(store.clone(), layout.db_file.clone());
-            let running = start_proxy(
+            let running = start_proxy_with_options(
                 ProxyConfig {
                     listen_addr: listen_addr.to_string(),
                     ..ProxyConfig::default()
@@ -3554,6 +3587,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 blobs,
                 bus,
                 &manifest.name,
+                options,
             )
             .await
             .map_err(|e| e.to_string())?;
@@ -3600,6 +3634,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             drop(serving);
             recording.abort();
             backups.abort();
+            traffic_cmd::print_host_figures(&pacer);
             recording_notes::summarize(&watched);
             Ok(())
         }
@@ -3818,9 +3853,11 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 headers: hdr_map,
                 body: body.unwrap_or_default().into_bytes(),
             };
+            let (controls, _) = traffic_cmd::controls(&store, &bus)?;
             let options = ReplayOptions {
                 blobs: Some(&blobs),
                 bus: Some(&bus),
+                pipeline: Some(&controls),
                 foreign_host: ForeignHost::Typed,
                 login: proxy::LoginUse::Rules,
                 ..ReplayOptions::default()
@@ -3897,6 +3934,8 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             let mut cfg = AutonomousConfig::new(sid);
             let options = AutonomousRunOptions {
                 grants: allowed.grants(&policy)?,
+                pacer: Some(traffic_cmd::controls(&store, &bus)?.1),
+                controls: Some(traffic_cmd::unpaced(&store, &bus)),
                 ..AutonomousRunOptions::default()
             };
             let ctx = AutonomousContext {

@@ -56,6 +56,10 @@ pub(super) struct WorkspacePageState {
     // Noise Governor
     pub noise_profile: NoiseProfile,
     pub noise_busy: bool,
+    /// What was sent to each host, busiest first.
+    host_figures: Vec<policy::HostPaceStats>,
+
+    pub host_rules: super::host_rules::State,
 
     // Approval Rules
     pub approval_rules: Vec<ApprovalRuleRecord>,
@@ -132,6 +136,9 @@ const APPROVAL_ACTIONS: [(&str, &str); 3] = [
     ("deny", "settings.workspace_page.action_deny"),
 ];
 
+/// How many hosts the noise governor lists.
+const HOSTS_SHOWN: usize = 12;
+
 struct WorkspaceSnapshot {
     rest: RestApiStatus,
     vault_roles: Vec<VaultRoleSummary>,
@@ -145,15 +152,25 @@ struct WorkspaceSnapshot {
 
 /// Reads the workspace services (REST API, vault, rules, noise, identity) once.
 pub(super) fn load(app: &mut App) {
+    load_host_figures(app);
     if !app.scope.workspace_page.loaded {
         read(app);
     }
+}
+
+fn load_host_figures(app: &mut App) {
+    let Some(host) = app.host.clone() else { return };
+    app.spawn(host.host_figures(), |app, _, mut figures| {
+        figures.sort_by_key(|f| std::cmp::Reverse(f.requests_total));
+        app.scope.workspace_page.host_figures = figures;
+    });
 }
 
 fn read(app: &mut App) {
     let Some(host) = app.host.clone() else { return };
     app.scope.workspace_page.loaded = true;
     super::trust::load(app);
+    super::host_rules::load(app);
     super::local_only::load(app);
     app.spawn(
         async move {
@@ -583,12 +600,15 @@ pub(super) fn save_identity(app: &mut App) {
     s.identity_saving = true;
     app.spawn(
         async move {
-            tokio::task::spawn_blocking(move || {
+            let traffic = host.traffic();
+            let identity = tokio::task::spawn_blocking(move || {
                 save_assessment_identity(&host.store, &identity)?;
                 Ok::<_, String>(identity)
             })
             .await
-            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())??;
+            traffic.reapply().await?;
+            Ok::<_, String>(identity)
         },
         |app, _, res| {
             app.scope.workspace_page.identity_saving = false;
@@ -626,6 +646,7 @@ fn set_noise_profile(app: &mut App, profile: NoiseProfile) {
                 .await
                 .map_err(|e| e.to_string())??;
             *host.pacer.lock().await = EgressPacer::from_profile(profile);
+            host.traffic().reapply().await?;
             Ok::<_, String>(profile)
         },
         |app, _, res| {
@@ -633,6 +654,7 @@ fn set_noise_profile(app: &mut App, profile: NoiseProfile) {
             match res {
                 Ok(profile) => {
                     app.scope.workspace_page.noise_profile = profile;
+                    load_host_figures(app);
                     app.toast(
                         Tone::Success,
                         app.format(
@@ -1208,11 +1230,54 @@ pub(super) fn noise_row(app: &App, cx: &Cx, size: Size) -> Row<App> {
         ],
     );
 
-    let body = col().w_full().gap(tk.gap).child(picker).child(
+    let mut body = col().w_full().gap(tk.gap).child(picker).child(
         text::data_muted(t, summary.clone())
             .key("settings-noise-spec")
             .tooltip(summary),
     );
+    if !s.host_figures.is_empty() {
+        body = body.child(
+            row()
+                .key("settings-host-figures")
+                .w_full()
+                .gap(tk.gap)
+                .align(Align::Center)
+                .child(text::label(t, cx.text("settings.workspace_page.sent_per_host")).grow(1.0))
+                .child(
+                    ui::icon_button(
+                        cx,
+                        "settings-host-figures-refresh",
+                        cx.text("ui.refresh"),
+                        Builtin::Refresh,
+                    )
+                    .on_press(|app: &mut App, _| load_host_figures(app))
+                    .build(cx),
+                ),
+        );
+    }
+    for (i, host) in s.host_figures.iter().take(HOSTS_SHOWN).enumerate() {
+        let figures = cx.format(
+            "settings.workspace_page.host_figures",
+            &[
+                ("sent", &host.requests_total),
+                ("slowed", &host.throttle_events),
+            ],
+        );
+        body = body.child(
+            row()
+                .key(format!("settings-host-figure-{i}"))
+                .w_full()
+                .gap(tk.gap)
+                .align(Align::Center)
+                .child(
+                    text::data(t, host.host.clone())
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .tooltip(host.host.clone()),
+                )
+                .child(text::data_muted(t, figures)),
+        );
+    }
 
     Row::stacked(
         cx,
@@ -1357,8 +1422,7 @@ pub(super) fn approval_rules_row(app: &App, cx: &Cx) -> Row<App> {
     )
 }
 
-/// The Assessment User-Agent. The proxy does not send it: while it is on, the proxy will not
-/// start (`host::unapplied_settings`), so the switch is what turns that back off.
+/// The Assessment User-Agent, sent to the allowed origins by the proxy, Repeater and the agent.
 pub(super) fn identity_row(app: &App, cx: &Cx) -> Row<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
@@ -1421,20 +1485,11 @@ pub(super) fn identity_row(app: &App, cx: &Cx) -> Row<App> {
                 .tooltip(preview)
                 .max_lines(1),
         );
-    let mut hint = cx
-        .text("settings.workspace_page.user_agent_per_allowed_origin")
-        .to_string();
-    if s.identity_saved.as_ref().is_some_and(|i| i.enabled) {
-        hint = cx.format(
-            "settings.workspace_page.on_this_app_will_not",
-            &[("hint", &hint)],
-        );
-    }
     Row::stacked(
         cx,
         "settings-row-identity",
         cx.text("settings.workspace_page.assessment_user_agent"),
-        hint,
+        cx.text("settings.workspace_page.user_agent_per_allowed_origin"),
         body,
     )
 }

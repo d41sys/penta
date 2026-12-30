@@ -36,6 +36,8 @@ fn token_source(cx: &Cx, extractor: &TokenExtractor) -> String {
         TokenExtractor::SetCookieOnly => cx.text(EXTRACTOR_KEYS[0]).to_string(),
         TokenExtractor::JsonPointer { pointer, .. } => format!("JSON {pointer}"),
         TokenExtractor::PrefixSuffix { .. } => cx.text(EXTRACTOR_KEYS[2]).to_string(),
+        TokenExtractor::Regex { .. } => cx.text(EXTRACTOR_KEYS[3]).to_string(),
+        TokenExtractor::Header { name, .. } => format!("{} {name}", cx.text(EXTRACTOR_KEYS[4])),
     }
 }
 
@@ -248,60 +250,21 @@ pub(super) fn panel(app: &App, cx: &Cx) -> Option<El<App>> {
     ];
     match &step.extractor {
         TokenExtractor::SetCookieOnly => {}
-        TokenExtractor::JsonPointer {
-            pointer,
-            header_name,
-            value_prefix,
-        } => {
-            cells.push((
-                Width::Medium,
-                ext(
-                    "ptr",
-                    cx.text("sessions.extractor.json"),
-                    pointer,
-                    "/access_token",
-                    |e, v| {
-                        if let TokenExtractor::JsonPointer { pointer, .. } = e {
-                            *pointer = v;
-                        }
-                    },
-                ),
-            ));
-            cells.push((
-                Width::Medium,
-                ext(
-                    "ext-hdr",
-                    cx.text("sessions.send_header"),
-                    header_name,
-                    "Authorization",
-                    |e, v| {
-                        if let TokenExtractor::JsonPointer { header_name, .. } = e {
-                            *header_name = v;
-                        }
-                    },
-                ),
-            ));
-            cells.push((
-                Width::Medium,
-                ext(
-                    "ext-pref",
-                    cx.text("sessions.value_prefix"),
-                    value_prefix,
-                    "Bearer ",
-                    |e, v| {
-                        if let TokenExtractor::JsonPointer { value_prefix, .. } = e {
-                            *value_prefix = v;
-                        }
-                    },
-                ),
-            ));
-        }
-        TokenExtractor::PrefixSuffix {
-            prefix,
-            suffix,
-            header_name,
-            value_prefix,
-        } => {
+        TokenExtractor::JsonPointer { pointer, .. } => cells.push((
+            Width::Medium,
+            ext(
+                "ptr",
+                cx.text("sessions.extractor.json"),
+                pointer,
+                "/access_token",
+                |e, v| {
+                    if let TokenExtractor::JsonPointer { pointer, .. } = e {
+                        *pointer = v;
+                    }
+                },
+            ),
+        )),
+        TokenExtractor::PrefixSuffix { prefix, suffix, .. } => {
             cells.push((
                 Width::Medium,
                 ext(
@@ -330,35 +293,65 @@ pub(super) fn panel(app: &App, cx: &Cx) -> Option<El<App>> {
                     },
                 ),
             ));
-            cells.push((
-                Width::Medium,
-                ext(
-                    "ext-hdr",
-                    cx.text("sessions.send_header"),
-                    header_name,
-                    "Authorization",
-                    |e, v| {
-                        if let TokenExtractor::PrefixSuffix { header_name, .. } = e {
-                            *header_name = v;
-                        }
-                    },
-                ),
-            ));
-            cells.push((
-                Width::Medium,
-                ext(
-                    "ext-pref",
-                    cx.text("sessions.value_prefix"),
-                    value_prefix,
-                    "Bearer ",
-                    |e, v| {
-                        if let TokenExtractor::PrefixSuffix { value_prefix, .. } = e {
-                            *value_prefix = v;
-                        }
-                    },
-                ),
-            ));
         }
+        TokenExtractor::Regex { pattern, .. } => cells.push((
+            Width::Full,
+            ext(
+                "re",
+                cx.text("sessions.extractor.regex"),
+                pattern,
+                "\"token\":\"([^\"]+)\"",
+                |e, v| {
+                    if let TokenExtractor::Regex { pattern, .. } = e {
+                        *pattern = v;
+                    }
+                },
+            ),
+        )),
+        TokenExtractor::Header { name, .. } => cells.push((
+            Width::Medium,
+            ext(
+                "res-hdr",
+                cx.text("sessions.extractor.header"),
+                name,
+                "X-Auth-Token",
+                |e, v| {
+                    if let TokenExtractor::Header { name, .. } = e {
+                        *name = v;
+                    }
+                },
+            ),
+        )),
+    }
+    if let Some((header_name, value_prefix)) = step.extractor.injects() {
+        cells.push((
+            Width::Medium,
+            ext(
+                "ext-hdr",
+                cx.text("sessions.send_header"),
+                header_name,
+                "Authorization",
+                |e, v| {
+                    if let Some((header_name, _)) = e.injects_mut() {
+                        *header_name = v;
+                    }
+                },
+            ),
+        ));
+        cells.push((
+            Width::Medium,
+            ext(
+                "ext-pref",
+                cx.text("sessions.value_prefix"),
+                value_prefix,
+                "Bearer ",
+                |e, v| {
+                    if let Some((_, value_prefix)) = e.injects_mut() {
+                        *value_prefix = v;
+                    }
+                },
+            ),
+        ));
     }
 
     let mut panel = ui::popover_panel(

@@ -21,6 +21,7 @@ mod plugin_install_cli;
 mod protect_adversarial;
 mod secrets_cli;
 mod smoke;
+mod traffic_cmds;
 mod tries_cli;
 mod upstream_rules;
 mod workbench_cli_parity;

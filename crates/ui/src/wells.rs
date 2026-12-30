@@ -16,12 +16,14 @@ use weft::{
 
 use super::UiState;
 use super::bounded;
+use super::part::LINE;
 use super::scroll::{FadeScroll, Surface};
 use super::tokens::{Tokens, color, space};
 
-/// The room between a well's edge and its words, on every side: a field draws its text
-/// `FIELD_TEXT_INSET` inside its own box, so the box is set in by that much less.
-pub const WELL_PAD: f32 = space::MD - FIELD_TEXT_INSET;
+/// The room between a well's edge and its words, on every side: where the words of a one-line
+/// field start (the kit's 8 px inside its 1 px line), so stacked fields share an edge. A field
+/// draws its text `FIELD_TEXT_INSET` inside its own box, so the box is set in by that much less.
+pub const WELL_PAD: f32 = LINE + space::SM - FIELD_TEXT_INSET;
 
 type Change<S> = Rc<dyn Fn(&mut S, &mut Act, String)>;
 type Submit<S> = Rc<dyn Fn(&mut S, &mut Act)>;
@@ -353,7 +355,7 @@ impl CodeView {
         let ink = t.colors.text_body;
         // A block in Lines is framed: its line takes a pixel of the inset, so the words start at it.
         let inset = if self.max_h.is_some() && tk.parts == super::tokens::Parts::Lines {
-            tk.inset - super::part::LINE
+            tk.inset - LINE
         } else {
             tk.inset
         };
@@ -366,7 +368,7 @@ impl CodeView {
         let count = lines.len();
         let scroll = format!("{key}-scroll");
         let line_h = lh + 2.0 * space::XXS;
-        let pad_y = WELL_PAD + FIELD_TEXT_INSET;
+        let pad_y = space::MD;
         // A block in a page is a rounded well; a region is the well, edge to edge.
         let (outer, inner) = match self.max_h {
             Some(max) => {

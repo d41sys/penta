@@ -140,11 +140,8 @@ impl Sender<'_> {
         identity: Option<&AuthzIdentity>,
     ) -> Option<Result<ReplayResponse, ReplayError>> {
         let url = Url::parse(&request.url).ok();
-        if let Some(host) = url.as_ref().and_then(Url::host_str)
-            && !self.control.paced(self.ctx.pacer, host).await
-        {
-            return None;
-        }
+        let host = url.as_ref().and_then(Url::host_str).unwrap_or_default();
+        let _slot = self.control.paced(self.ctx.pacer, host).await?;
         let options = ReplayOptions {
             blobs: self.ctx.blobs,
             bus: self.ctx.bus,
@@ -257,11 +254,14 @@ impl Sender<'_> {
         let Some(registry) = self.ctx.sessions else {
             return Err(no_registry());
         };
-        if let Some(host) = &self.host
-            && !self.control.paced(self.ctx.pacer, host).await
-        {
-            return Ok(None);
-        }
+        // Signing in again on the way takes no room of its own, so this is held over it.
+        let _slot = match &self.host {
+            Some(host) => match self.control.paced(self.ctx.pacer, host).await {
+                Some(slot) => Some(slot),
+                None => return Ok(None),
+            },
+            None => None,
+        };
         let mut request = self.stripped.clone();
         // What the identity sends besides a credential. A sealed value is read where it is
         // saved.

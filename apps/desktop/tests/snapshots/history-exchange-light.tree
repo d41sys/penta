@@ -81,8 +81,8 @@ generic #shell @0,0,1512,949 hov
        generic #history-search @1047.04,47,220,28
         generic #history-search:leading @1051.04,49,24,24
          image @1056.04,54,14,14 deco
-        generic #history-search:body @1077.04,48,180,26
-         textbox #history-search:input @1077.04,48,180,26 lb="Search traffic" v="" ph="Search traffic" tab sc=0,0,0,0 end
+        generic #history-search:body @1077.04,48,183,26
+         textbox #history-search:input @1077.04,48,183,26 lb="Search traffic" v="" ph="Search traffic" tab sc=0,0,0,0 end
       text #history-search-row-count @1275.04,53,84.96,16 lb="48 exchanges" t="48 exchanges"
       button #history-chip-filter @1368,47,28,28 lb="Filter" ck=false tab tip="Filter"
        image @1375,54,14,14 deco
@@ -904,7 +904,7 @@ generic #shell @0,0,1512,949 hov
                  text @492.62,466,50.76,16 t="Headers"
                 radio #history-request-mode:2 @558.5,462,53,24 lb="Raw" ck tab
                  generic #history-request-mode:pill:2 @558.5,462,53,24
-                 text @571.76,466,26.48,16 t="Raw"
+                 text @572.41,466,25.19,16 t="Raw"
                 radio #history-request-mode:3 @612.5,462,51,24 lb="Hex" ck=false tab
                  text @626.29,466,23.41,16 t="Hex"
               button #history-request-wrap @675.5,458,32,32 lb="Wrap lines" ck=false tab tip="Wrap lines"
@@ -942,7 +942,7 @@ generic #shell @0,0,1512,949 hov
                  text @1209.12,466,50.76,16 t="Headers"
                 radio #history-response-mode:2 @1275,462,53,24 lb="Raw" ck tab
                  generic #history-response-mode:pill:2 @1275,462,53,24
-                 text @1288.26,466,26.48,16 t="Raw"
+                 text @1288.91,466,25.19,16 t="Raw"
                 radio #history-response-mode:3 @1329,462,51,24 lb="Hex" ck=false tab
                  text @1342.79,466,23.41,16 t="Hex"
               button #history-response-wrap @1392,458,32,32 lb="Wrap lines" ck=false tab tip="Wrap lines"

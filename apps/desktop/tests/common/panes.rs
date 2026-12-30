@@ -8,7 +8,7 @@ use domain::{BlobStore, TrafficTool, WebSocketFrameRecord, WorkspaceStore};
 use crate::common::T0;
 
 /// What the panes' pages need beyond [`seed_history`]: a PII exchange, a WebSocket connection with
-/// frames and two Repeater tabs. The layout lint and the check-label walk both run over it.
+/// frames, two Repeater tabs and a honeytoken. The layout lint and the check-label walk both run over it.
 pub fn seed_panes(folder: &Path) {
     seed_ws(folder);
     seed_pii(folder);
@@ -32,6 +32,20 @@ pub fn seed_panes(folder: &Path) {
     store
         .set_kv("repeater_tabs_v2", &tabs.to_string(), T0)
         .unwrap();
+    store
+        .upsert_honeytoken_row(&domain::HoneytokenRow {
+            id: "ht-saved".into(),
+            label: "Staging key".into(),
+            kind: "oast_callback_url".into(),
+            decoy_value: "http://127.0.0.1:49999/cb/canary-00c0ffee00".into(),
+            placement: ".env.staging".into(),
+            created_at_ms: T0,
+            trigger_count: 3,
+        })
+        .unwrap();
+    // A script moves the clock itself, but the pacer's random delay passes in real time: with it,
+    // whether a page's scan has ended by the next step is luck.
+    store.set_kv("noise_profile", "off", T0).unwrap();
 }
 
 /// One last exchange (the highest id, so the other rows keep their place) whose request body

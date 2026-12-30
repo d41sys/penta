@@ -298,7 +298,7 @@ mod window {
     use std::rc::Rc;
 
     use domain::{GraphSnapshot, WorkspaceLayout};
-    use weft::{KeyEvent, Mods, Point, Runtime, WheelDelta};
+    use weft::{GestureEvent, GesturePhase, KeyEvent, Mods, Point, Runtime, WheelDelta};
 
     use super::super::canvas::DETAIL_MIN;
     use super::super::model::{ASSET_GROUPS, asset_group};
@@ -509,6 +509,31 @@ mod window {
         );
         w.wheel(rel, 60.0, true);
         assert!(w.frame().scale < after.scale, "the wheel zoomed out");
+    }
+
+    #[test]
+    fn a_pinch_keeps_the_point_between_the_fingers_still() {
+        let mut w = window("lines", 12);
+        let c = w.canvas();
+        let rel = (c.w * 0.3, c.h * 0.6);
+        let at = Point::new(c.x + rel.0, c.y + rel.1);
+        let before = w.frame();
+        let under = before.to_content(rel, (c.w, c.h));
+        for (phase, factor) in [
+            (GesturePhase::Begin, 1.0),
+            (GesturePhase::Update, 1.5),
+            (GesturePhase::End, 1.0),
+        ] {
+            w.rt.gesture(&GestureEvent::pinch(phase, at, factor));
+            w.rt.frame();
+        }
+        let after = w.frame();
+        assert!(after.scale > before.scale * 1.2, "zoomed in: {after:?}");
+        let now = after.to_content(rel, (c.w, c.h));
+        assert!(
+            (now.0 - under.0).abs() < 0.5 && (now.1 - under.1).abs() < 0.5,
+            "the point between the fingers moved from {under:?} to {now:?}"
+        );
     }
 
     #[test]
@@ -878,6 +903,50 @@ mod window {
         assert!(!w.rt.state().graph.enrich_busy, "the button is free again");
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
         let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+    }
+
+    #[test]
+    fn a_new_host_is_enriched_only_while_the_switch_is_on_and_stop_all_turns_it_off() {
+        let (earlier, stop_earlier) = serve_page();
+        let (later, stop_later) = serve_page();
+        let mut w = window("lines", 3);
+        w.press("graph-tabs:3");
+        let host = w.rt.state().host.clone().unwrap();
+        // An unscoped workspace sends nothing nobody asked for.
+        *host.scope.blocking_lock() =
+            policy::ScopePolicy::new(vec!["127.0.0.1".into()], vec![], true);
+        let add = |port: u16| {
+            host.store
+                .upsert_asset(
+                    &asset(&format!("http://127.0.0.1:{port}"), AssetKind::Origin),
+                    1,
+                )
+                .unwrap();
+        };
+        let enriched = |port: u16| {
+            host.store
+                .asset(&format!("origin:127.0.0.1:{port}"))
+                .unwrap()
+                .is_some()
+        };
+        assert!(!host.auto_enriching(), "off until the person turns it on");
+        add(earlier);
+        w.press("graph-ingest-auto");
+        assert!(host.auto_enriching());
+        add(later);
+        w.until("the new host enriched", |_| enriched(later));
+        assert!(!enriched(earlier), "added while off: nothing was sent");
+
+        let report = host
+            .runtime()
+            .block_on(policy::stop::stop_all(std::time::Duration::from_secs(3)));
+        assert_eq!(report.notes, [policy::stop::NOTE_ENRICH_OFF]);
+        assert!(!host.auto_enriching());
+
+        for (port, stop) in [(earlier, stop_earlier), (later, stop_later)] {
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+        }
     }
 
     #[test]

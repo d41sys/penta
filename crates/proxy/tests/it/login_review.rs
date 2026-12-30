@@ -778,7 +778,7 @@ async fn senders_that_are_off_sign_in_for_nobody() -> TestResult {
         body: Vec::new(),
     };
 
-    let _ = proxy::enrich_asset_target(&url, policy, store, None).await;
+    let _ = proxy::enrich_asset_target(&url, policy, store, None, None).await;
     let _ = proxy::probe_workflow_step_skip(
         &proxy::AppFlowJourney {
             name: "j".into(),

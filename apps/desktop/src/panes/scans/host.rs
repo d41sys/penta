@@ -15,7 +15,7 @@ use domain::{BlobStore, EventBus, HeaderList, WorkspaceStore};
 use policy::{EgressPacer, ScopePolicy};
 use proxy::LoginBudget;
 use proxy::SessionRegistry;
-use proxy::active::{AuditAccount, AuditEvent, AuditRequest, run_active_audit};
+use proxy::active::{AuditAccount, AuditEvent, AuditRequest, FoldedAlert, run_active_audit};
 use proxy::api_scan::{ApiScanEvent, ApiScanOptions, EndpointFinding, run_api_scan};
 use proxy::audit_config::AuditStrategy;
 use proxy::browser::{
@@ -68,6 +68,7 @@ pub(crate) struct TaskEntry {
     pub(crate) browser: Option<BrowserCrawlReport>,
     pub(crate) params: Vec<DiscoveredParam>,
     pub(crate) untested: Untested,
+    pub(crate) folded: Vec<FoldedAlert>,
     /// How the audit or the parameter mining ended, once one did.
     pub(crate) ending: Option<ScanEnding>,
     /// A crawl as an account could not stay signed in.
@@ -100,6 +101,7 @@ impl TaskEntry {
             params: self.params.clone(),
             audit_signed_out: self.audit_signed_out.clone(),
             untested: self.untested.clone(),
+            folded: self.folded.clone(),
         }
     }
 
@@ -262,6 +264,7 @@ impl ScanRegistry {
                 browser: None,
                 params: Vec::new(),
                 untested: Untested::default(),
+                folded: Vec::new(),
                 ending: None,
                 signed_out: false,
                 audit_signed_out: None,
@@ -1298,6 +1301,11 @@ pub(crate) async fn run_task_in_registry(
             if let Some(warning) = &report.warning {
                 e.log("warn", warning.clone());
             }
+            let folded: usize = report.folded.iter().map(|alert| alert.count).sum();
+            if folded > 0 {
+                e.log("info", format!("{folded} repeated low alert(s) folded"));
+            }
+            e.folded = report.folded;
             e.end(report.ending, report.untested);
         });
     }

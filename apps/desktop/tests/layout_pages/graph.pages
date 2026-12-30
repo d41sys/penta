@@ -34,6 +34,14 @@ settle
 press graph-tabs:3
 tick 200
 settle
+== ingest-auto-on
+press graph-ingest-auto
+tick 300
+settle
+== ingest-auto-off
+press graph-ingest-auto
+tick 300
+settle
 == ingest-kind-open
 press graph-ingest-kind
 tick 100

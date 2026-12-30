@@ -695,42 +695,47 @@ async fn run_nodes(
                         "Workflow '{}' ({}): execute {} against target {:?}",
                         spec.id, spec.name, node.title, ctx.target_url
                     );
-                    match tokio::time::timeout(
-                        remaining,
-                        run_autonomous_loop(
-                            backend,
-                            &cfg,
-                            &objective,
-                            &effective_policy,
-                            runtime.store,
-                            runtime.blobs,
-                            runtime.bus,
-                            runtime.vault,
-                            ctx.proxy_url.as_deref().map(ProxyRoute::External),
-                        ),
-                    )
-                    .await
-                    {
-                        Ok(Ok(summary)) => {
-                            guard.state.verified_findings_count = guard
-                                .state
-                                .verified_findings_count
-                                .max(summary.verified_findings.len());
-                            Ok(format!(
-                                "Executed live AI intent ({} turn(s), {} tool call(s), {} verified finding(s))",
-                                summary.turns_executed,
-                                summary.tool_calls_executed,
-                                summary.verified_findings.len()
-                            ))
-                        }
-                        Ok(Err(e)) => Err((NodeExecutionStatus::Failed, e.to_string())),
-                        Err(_) => Err((
-                            NodeExecutionStatus::Failed,
-                            format!(
-                                "workflow wall-clock timeout ({}s) exceeded during node '{}'",
-                                spec.safety.wall_clock_timeout_sec, node.id
+                    match Upstream::load(runtime.store) {
+                        Err(e) => Err((NodeExecutionStatus::Failed, e)),
+                        Ok(saved) => match tokio::time::timeout(
+                            remaining,
+                            run_autonomous_loop(
+                                backend,
+                                &cfg,
+                                &objective,
+                                &effective_policy,
+                                runtime.store,
+                                runtime.blobs,
+                                runtime.bus,
+                                runtime.vault,
+                                ctx.proxy_url
+                                    .as_deref()
+                                    .map(|url| ProxyRoute::External(url, &saved)),
                             ),
-                        )),
+                        )
+                        .await
+                        {
+                            Ok(Ok(summary)) => {
+                                guard.state.verified_findings_count = guard
+                                    .state
+                                    .verified_findings_count
+                                    .max(summary.verified_findings.len());
+                                Ok(format!(
+                                    "Executed live AI intent ({} turn(s), {} tool call(s), {} verified finding(s))",
+                                    summary.turns_executed,
+                                    summary.tool_calls_executed,
+                                    summary.verified_findings.len()
+                                ))
+                            }
+                            Ok(Err(e)) => Err((NodeExecutionStatus::Failed, e.to_string())),
+                            Err(_) => Err((
+                                NodeExecutionStatus::Failed,
+                                format!(
+                                    "workflow wall-clock timeout ({}s) exceeded during node '{}'",
+                                    spec.safety.wall_clock_timeout_sec, node.id
+                                ),
+                            )),
+                        },
                     }
                 } else {
                     Ok(format!(

@@ -375,15 +375,7 @@ async fn out_of_band_ids(ws: &Workspace) -> Result<BTreeSet<String>, Box<dyn std
 
 /// A callback catcher on every interface: the container does not see the host's loopback.
 pub(super) async fn lab_catcher(ws: &Workspace) -> Result<proxy::RunningOastCatcher, String> {
-    proxy::start_oast_catcher(
-        "0.0.0.0:0",
-        true,
-        ws.store.clone(),
-        ws.bus.clone(),
-        None,
-        None,
-    )
-    .await
+    proxy::start_oast_catcher("0.0.0.0:0", true, ws.store.clone(), ws.bus.clone()).await
 }
 
 #[tokio::test]
@@ -559,9 +551,10 @@ async fn a_race_spends_the_open_voucher_twice() -> TestResult {
             &vec![request; 8],
             &ws.policy,
             &ws.store,
-            Some(&ws.blobs),
-            None,
-            None,
+            &proxy::ReplayOptions {
+                blobs: Some(&ws.blobs),
+                ..proxy::ReplayOptions::default()
+            },
             Duration::from_secs(5),
         )
         .await?;

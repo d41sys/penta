@@ -3,7 +3,7 @@
 //! exchanges, the Collaborator probe switch and live validation.
 
 use proxy::active::{ActiveAuditConfig, CheckId};
-use proxy::audit_config::AuditStrategy;
+use proxy::audit_config::{AuditStrategy, RelocationPlace, validate_custom_header_name};
 use proxy::browser::BrowserCrawlConfig;
 use proxy::desync::DesyncOptions;
 use proxy::param_miner::ParamMinerConfig;
@@ -78,6 +78,11 @@ pub struct WizardState {
     pub audit_max_requests: String,
     pub audit_time_delay_secs: String,
     pub audit_headers_text: String,
+    pub audit_max_repeats: String,
+    pub relocate_query: bool,
+    pub relocate_form: bool,
+    pub relocate_json: bool,
+    pub relocate_headers_text: String,
     pub use_oast: bool,
     // Live OAST status hint (fetched when wizard opens)
     pub oast_http_base: Option<String>,
@@ -133,6 +138,11 @@ impl Default for WizardState {
             audit_max_requests: base.audit.max_requests.to_string(),
             audit_time_delay_secs: base.audit.time_delay_secs.to_string(),
             audit_headers_text: base.audit.test_headers.join(", "),
+            audit_max_repeats: base.audit.max_repeats.to_string(),
+            relocate_query: false,
+            relocate_form: false,
+            relocate_json: false,
+            relocate_headers_text: String::new(),
             use_oast: false,
             oast_http_base: None,
             oast_dns_zone: None,
@@ -242,6 +252,22 @@ impl WizardState {
         } else {
             self.audit_checks.clone()
         };
+        let mut relocations: Vec<RelocationPlace> = [
+            (self.relocate_query, RelocationPlace::Query),
+            (self.relocate_form, RelocationPlace::Form),
+            (self.relocate_json, RelocationPlace::Json),
+        ]
+        .into_iter()
+        .filter_map(|(on, place)| on.then_some(place))
+        .collect();
+        if self.kind.uses_audit(self.api_active_audit) {
+            for name in parse_csv_list(&self.relocate_headers_text) {
+                validate_custom_header_name(&name).map_err(|_| {
+                    crate::i18n::format("scans.error.move_header", &[("name", &name)])
+                })?;
+                relocations.push(RelocationPlace::Header(name));
+            }
+        }
         let audit = ActiveAuditConfig {
             strategy: self.audit_strategy,
             checks,
@@ -261,6 +287,8 @@ impl WizardState {
                 .parse()
                 .unwrap_or(5_000)
                 .clamp(1, 50_000),
+            relocations,
+            max_repeats: self.audit_max_repeats.trim().parse().unwrap_or(0),
             // The task's account is put on the audit where it runs.
             account: None,
         };
@@ -1204,6 +1232,55 @@ fn checks_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
             );
         }
         rows.push(groups);
+        rows.push(
+            col().w_full().pad_xy(0.0, tk.block).child(
+                ui::option_list("scans-relocate", cx.text("scans.wizard.move"))
+                    .option(
+                        "scans-relocate-query",
+                        "Query string",
+                        cx.text("scans.wizard.move_query_help"),
+                        w.relocate_query,
+                    )
+                    .option(
+                        "scans-relocate-form",
+                        cx.text("scans.wizard.move_form"),
+                        cx.text("scans.wizard.move_form_help"),
+                        w.relocate_form,
+                    )
+                    .option(
+                        "scans-relocate-json",
+                        "JSON",
+                        cx.text("scans.wizard.move_json_help"),
+                        w.relocate_json,
+                    )
+                    .on_toggle(|app: &mut App, _, i, on| {
+                        let w = &mut app.scans.wizard;
+                        match i {
+                            0 => w.relocate_query = on,
+                            1 => w.relocate_form = on,
+                            _ => w.relocate_json = on,
+                        }
+                    })
+                    .build(cx),
+            ),
+        );
+        rows.push(form::row(
+            cx,
+            "scans-relocate-headers-row",
+            size,
+            cx.text("scans.wizard.move_headers"),
+            cx.text("scans.wizard.move_headers_help"),
+            ui::field(
+                cx,
+                "scans-relocate-headers",
+                cx.text("scans.wizard.move_headers"),
+                &w.relocate_headers_text,
+            )
+            .placeholder("X-Search")
+            .on_change(|app: &mut App, _, v| app.scans.wizard.relocate_headers_text = v)
+            .build(cx)
+            .w(WIDE_W),
+        ));
         let oast_help = match (&w.oast_http_base, &w.oast_dns_zone) {
             (Some(http), Some(dns)) => {
                 cx.format("scans.wizard.oast.both", &[("http", http), ("dns", dns)])
@@ -1369,6 +1446,13 @@ fn limits_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
             cx.text("scans.wizard.time_delay_help"),
             &w.audit_time_delay_secs,
             |w, v| w.audit_time_delay_secs = v,
+        );
+        num(
+            "scans-audit-repeats",
+            cx.text("scans.wizard.repeats"),
+            cx.text("scans.wizard.repeats_help"),
+            &w.audit_max_repeats,
+            |w, v| w.audit_max_repeats = v,
         );
         rows.push(form::row(
             cx,

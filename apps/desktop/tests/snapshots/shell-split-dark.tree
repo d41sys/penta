@@ -130,7 +130,7 @@ generic #shell @0,0,1512,949 hov
            radiogroup #intercept-mode @402.17,50,144,28 lb="Queue view"
             radio #intercept-mode:0 @406.17,54,56,20 lb="Held" ck tab
              generic #intercept-mode:pill:0 @406.17,54,56,20
-             text @419.53,56,29.28,16 t="Held"
+             text @420.14,56,28.04,16 t="Held"
             radio #intercept-mode:1 @463.17,54,79,20 lb="Handled" ck=false tab
              text @477.39,56,50.56,16 t="Handled"
           button #intercept-rules-open @554.17,50,28,28 lb="Intercept rules" ck=false tab tip="Intercept rules"
@@ -192,7 +192,7 @@ generic #shell @0,0,1512,949 hov
           text #shell-island-repeater-name @796.5,55,57.2,18 t="Repeater" tip="Repeater"
           generic @861.7,64,199.32,0
           generic #repeater-target @1069.02,50,180,28 tip="Origin a request line with a path is sent to"
-           textbox #repeater-target:input @1079.02,51,160,26 lb="Replay target URL" v="http://127.0.0.1:3000" ph="https://example.com:8443" sel=[10,10] caret=10 tab sc=0,0,0,0 end
+           textbox #repeater-target:input @1076.02,51,166,26 lb="Replay target URL" v="http://127.0.0.1:3000" ph="https://example.com:8443" sel=[10,10] caret=10 tab sc=0,0,0,0 end
           button #repeater-settings @1257.02,50,28,28 lb="Request settings" ck=false tab tip="Redirects, connection, Content-Length, race, probe, session cookies and macros"
            image @1264.02,57,14,14 deco
           button #repeater-new @1293.02,50,28,28 lb="New tab" tab tip="New tab"
@@ -239,7 +239,7 @@ generic #shell @0,0,1512,949 hov
                     text @1289.12,135,50.76,16 t="Headers"
                    radio #repeater-request-mode:2 @1355,131,53,24 lb="Raw" ck tab
                     generic #repeater-request-mode:pill:2 @1355,131,53,24
-                    text @1368.26,135,26.48,16 t="Raw"
+                    text @1368.91,135,25.19,16 t="Raw"
                    radio #repeater-request-mode:3 @1409,131,51,24 lb="Hex" ck=false tab
                     text @1422.79,135,23.41,16 t="Hex"
                  button #repeater-request-copy @1472,127,32,32 lb="Copy request" tab tip="Copy request"
@@ -259,7 +259,7 @@ generic #shell @0,0,1512,949 hov
                   radiogroup #repeater-response-mode @1205,529,259,32 lb="Response view"
                    radio #repeater-response-mode:0 @1209,533,65,24 lb="Pretty" ck tab
                     generic #repeater-response-mode:pill:0 @1209,533,65,24
-                    text @1222.09,537,38.82,16 t="Pretty"
+                    text @1223.25,537,36.49,16 t="Pretty"
                    radio #repeater-response-mode:1 @1275,533,79,24 lb="Headers" ck=false tab
                     text @1289.12,537,50.76,16 t="Headers"
                    radio #repeater-response-mode:2 @1355,533,53,24 lb="Raw" ck=false tab

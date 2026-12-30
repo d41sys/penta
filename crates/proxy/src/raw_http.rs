@@ -90,7 +90,8 @@ impl RawTarget {
             .await
             .map_err(|_| ReplayError::Transport("connect timed out".into()))?
             .map_err(|e| ReplayError::Transport(format!("connect failed: {e}")))?;
-        tcp.set_nodelay(true)
+        tcp.tcp()
+            .set_nodelay(true)
             .map_err(|e| ReplayError::Transport(e.to_string()))?;
         let (io, cert_error): (Box<dyn RawIo>, _) = if self.https {
             let tls = self
@@ -112,6 +113,7 @@ pub(crate) fn serialize_request(
     req: &ReplayRequest,
     target: &RawTarget,
 ) -> Result<Vec<u8>, ReplayError> {
+    target.route.check_asked_host(&req.headers)?;
     let path = typed_request_target(&req.url);
     // `req` holds any secret the vault filled in, so no error here repeats what it says.
     validate_request_target_path(&path)
@@ -564,6 +566,23 @@ pub(crate) fn parse_verbatim(url: &str, raw: &[u8]) -> Result<ReplayRequest, Rep
     })
 }
 
+/// Every `Host` value in the head of `raw`, for a server that ends lines at a bare LF too.
+/// Blank lines before the request line are skipped, as servers may.
+fn typed_hosts(raw: &[u8]) -> Vec<String> {
+    let raw = raw.trim_ascii_start();
+    let end = find(raw, b"\r\n\r\n").or_else(|| find(raw, b"\n\n"));
+    raw[..end.unwrap_or(raw.len())]
+        .split(|&b| b == b'\n')
+        .filter_map(|line| {
+            let line = String::from_utf8_lossy(line);
+            let (name, value) = line.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case("host")
+                .then(|| value.trim().to_string())
+        })
+        .collect()
+}
+
 /// Extract the exact raw request-target token from a verbatim HTTP request line without fallback.
 fn extract_verbatim_request_target(raw: &[u8]) -> Option<String> {
     let head = match find(raw, b"\r\n\r\n") {
@@ -579,7 +598,8 @@ fn extract_verbatim_request_target(raw: &[u8]) -> Option<String> {
 }
 
 /// Write `raw` unchanged to `url`'s origin (through the upstream proxy `options.routing`
-/// picks) and read one response. Scope, DNS pinning and asset-intercept rules apply; the
+/// picks) and read one response. Scope, DNS pinning, host rules, pacing and leases apply, and
+/// nothing that would change the bytes: no hook and no Assessment User-Agent. The
 /// exchange is recorded as `options.tool_source`. Returns the request as parsed from `raw`.
 pub(crate) async fn send_verbatim(
     url: &str,
@@ -636,6 +656,19 @@ pub(crate) async fn send_verbatim(
     let upstream =
         Upstream::given_or_saved(options.upstream, store).map_err(ReplayError::Upstream)?;
     let target = RawTarget::resolve(url, policy, &upstream, options.pipeline, risk).await?;
+    if let Some(host) = Url::parse(&req.url).ok().as_ref().and_then(Url::host_str) {
+        target.route.check_named(host)?;
+    }
+    for host in typed_hosts(raw) {
+        target.route.check_named(&host)?;
+    }
+    let _held = crate::replay::hold(
+        options.pipeline,
+        &target.host_port,
+        options.actor_label,
+        &req.method,
+    )
+    .await?;
     let started = Instant::now();
     let mut conn = target.connect().await?;
     conn.write(raw).await?;
@@ -644,6 +677,13 @@ pub(crate) async fn send_verbatim(
         .read_response(VERBATIM_RESPONSE_TIMEOUT, head_only)
         .await
         .map_err(|e| ReplayError::Transport(e.to_string()))?;
+    if let Some(pipeline) = options.pipeline {
+        pipeline.record_egress_status(
+            &target.host_port,
+            resp.status,
+            resp.headers.get("retry-after"),
+        );
+    }
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let traffic_id = record_exchange(
         store,

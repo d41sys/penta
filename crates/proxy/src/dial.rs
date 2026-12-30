@@ -1,19 +1,24 @@
 //! The one way out to a target: [`route`] checks and pins where a send goes, [`Route`] connects
 //! it. Both apply the workspace's [`Upstream`].
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, PoisonError, RwLock};
 
-use policy::{ActionRisk, DnsPinError, PinnedResolver, ScopePolicy, is_denied_metadata_hostname};
+use domain::HeaderList;
+use policy::{
+    ActionRisk, AssetInterceptRule, DnsPinError, PinnedResolver, ScopePolicy,
+    check_asset_intercept_rules, is_denied_metadata_hostname,
+};
 use thiserror::Error;
 use tokio::net::TcpStream;
 
 use crate::ca::ClientIdentity;
 use crate::egress::ProxyPipelineControls;
-use crate::routing::{PinnedProxy, UpstreamProxy, UpstreamProxyKind};
+use crate::routing::{PinnedProxy, RouteStream, UpstreamProxy, UpstreamProxyKind};
 use crate::upstream::Upstream;
-use crate::upstream_tls::{UpstreamTls, connect_upstream_tls};
+use crate::upstream_tls::{UpstreamTls, config_trusting_proxy_ca, connect_upstream_tls};
 
 #[derive(Debug, Error)]
 pub enum RouteError {
@@ -87,6 +92,23 @@ pub struct Route {
     via: Option<PinnedProxy>,
     identity: Option<Arc<ClientIdentity>>,
     strict_tls: bool,
+    /// Hosts nothing may name, though this route goes elsewhere.
+    host_rules: Vec<AssetInterceptRule>,
+}
+
+/// `pipeline` with the host rules `upstream` carries added to its own.
+fn with_host_rules<'a>(
+    pipeline: Option<&'a ProxyPipelineControls>,
+    upstream: &Upstream,
+) -> Cow<'a, ProxyPipelineControls> {
+    let mut pipeline = pipeline.map_or_else(Cow::default, Cow::Borrowed);
+    if !upstream.host_rules.is_empty() {
+        pipeline
+            .to_mut()
+            .intercept_rules
+            .extend_from_slice(&upstream.host_rules);
+    }
+    pipeline
 }
 
 /// Where a send to `host:port` goes under `policy`, `pipeline`'s asset rules and `upstream`.
@@ -107,14 +129,7 @@ pub async fn route(
 ) -> Result<Route, RouteError> {
     let bare = host.trim_matches(['[', ']']);
     let host_port = host_port(bare, port);
-    let default_pipeline;
-    let pipeline = match pipeline {
-        Some(pipeline) => pipeline,
-        None => {
-            default_pipeline = ProxyPipelineControls::default();
-            &default_pipeline
-        }
-    };
+    let pipeline = &*with_host_rules(pipeline, upstream);
     let asset = |ip: Option<IpAddr>| {
         pipeline
             .check_asset_intercept(&host_port, ip)
@@ -151,6 +166,7 @@ pub(crate) async fn browse(
 ) -> Result<Route, RouteError> {
     let bare = host.trim_matches(['[', ']']);
     let host_port = host_port(bare, port);
+    let pipeline = &*with_host_rules(Some(pipeline), upstream);
     let way = Way::to(upstream, bare, port)?;
     let addrs = resolver
         .resolve_for_authorized_browsing(policy, &pipeline.intercept_rules, host, port)
@@ -216,6 +232,7 @@ async fn finish(
         via,
         identity: way.identity.cloned(),
         strict_tls: way.strict_tls,
+        host_rules: pipeline.intercept_rules.clone(),
     })
 }
 
@@ -232,6 +249,20 @@ pub fn proxy_may_resolve(host: &str) -> bool {
 }
 
 impl Route {
+    /// Whether a request on this route may carry `headers`: the server may answer for the host
+    /// its `Host` names instead of the one connected to.
+    pub(crate) fn check_asked_host(&self, headers: &HeaderList) -> Result<(), RouteError> {
+        headers
+            .get_all("host")
+            .try_for_each(|named| self.check_named(named))
+    }
+
+    /// Whether a request on this route may name `host`.
+    pub(crate) fn check_named(&self, host: &str) -> Result<(), RouteError> {
+        check_asset_intercept_rules(&self.host_rules, host.trim(), None)
+            .map_err(RouteError::Refused)
+    }
+
     /// The destination's host (unbracketed) and port.
     /// Read from this route and nothing else, so a connection is reused only by a request that
     /// would have opened it the same way.
@@ -282,10 +313,10 @@ impl Route {
     /// The address of the destination `stream` reaches, as History records it: empty when only
     /// the upstream proxy knows it.
     #[must_use]
-    pub fn remote_ip(&self, stream: &TcpStream) -> String {
+    pub fn remote_ip(&self, stream: &RouteStream) -> String {
         let addr = match &self.via {
             Some(_) => self.addr(),
-            None => stream.peer_addr().ok(),
+            None => stream.tcp().peer_addr().ok(),
         };
         addr.map(|a| a.ip().to_string()).unwrap_or_default()
     }
@@ -295,7 +326,7 @@ impl Route {
     ///
     /// # Errors
     /// The connection failed; a proxy failure names the proxy.
-    pub async fn connect(&self, tunnel: bool) -> std::io::Result<TcpStream> {
+    pub async fn connect(&self, tunnel: bool) -> std::io::Result<RouteStream> {
         // Again: a crawl may have opened its port since this route was made.
         check_not_crawl_port(&self.addrs)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
@@ -306,12 +337,18 @@ impl Route {
                     format!("upstream proxy {} failed: {e}", via.proxy()),
                 )
             }),
-            None => TcpStream::connect(self.addrs.as_slice()).await,
+            None => TcpStream::connect(self.addrs.as_slice())
+                .await
+                .map(RouteStream::Plain),
         }
     }
 
     /// TLS over `tcp` with the workspace's client certificate and certificate checking.
-    pub(crate) async fn tls(&self, tcp: TcpStream, alpn: &[&[u8]]) -> std::io::Result<UpstreamTls> {
+    pub(crate) async fn tls(
+        &self,
+        tcp: RouteStream,
+        alpn: &[&[u8]],
+    ) -> std::io::Result<UpstreamTls> {
         connect_upstream_tls(
             tcp,
             &self.host,
@@ -324,7 +361,7 @@ impl Route {
 
     /// An HTTP client that can only reach this route: pinned addresses, the upstream proxy and
     /// its sign-in, the client certificate, no redirects and no proxy from the environment. It
-    /// verifies the server certificate, whatever the workspace setting says.
+    /// verifies the server certificate, whatever the workspace setting says, and an HTTPS proxy's.
     ///
     /// # Errors
     /// The proxy or the client certificate cannot be used.
@@ -342,6 +379,7 @@ impl Route {
             // `socks5h` hands the proxy the name, never an address resolved here.
             let scheme = match proxy.kind() {
                 UpstreamProxyKind::Http => "http",
+                UpstreamProxyKind::Https => "https",
                 UpstreamProxyKind::Socks5 => "socks5h",
             };
             let authority = if host.contains(':') {
@@ -355,6 +393,21 @@ impl Route {
                 hop = hop.basic_auth(user, password);
             }
             client = client.resolve_to_addrs(host, via.addrs()).proxy(hop);
+            if proxy.kind() == UpstreamProxyKind::Https {
+                // reqwest has one TLS config for the proxy and the target.
+                if self.identity.is_some() {
+                    return Err(format!(
+                        "the client certificate for {} would also be shown to the upstream proxy \
+                         {proxy}",
+                        self.host
+                    ));
+                }
+                if !proxy.ca().is_empty() {
+                    let tls = config_trusting_proxy_ca(host, proxy.ca(), &self.host)
+                        .map_err(|e| format!("upstream proxy {proxy} cannot be used: {e}"))?;
+                    client = client.use_preconfigured_tls(tls);
+                }
+            }
         }
         if let Some(identity) = &self.identity {
             let identity = reqwest::Identity::from_pem(identity.to_combined_pem().as_bytes())

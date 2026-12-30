@@ -8,14 +8,18 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use domain::{Actor, AssetKind, AssetNode, EventBus, EventKind, HeaderList, WorkspaceStore};
+use policy::stop::Ticket;
 use policy::{ActionRisk, PinnedResolver, PolicyDecision, ScopePolicy};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::sync::Semaphore;
+use tokio::sync::broadcast::{self, error::RecvError};
+use tokio::task::JoinSet;
 use url::Url;
 
 use crate::dial;
-use crate::replay::{ReplayError, ReplayRequest, replay_request};
+use crate::egress::ProxyPipelineControls;
+use crate::replay::{ReplayError, ReplayRequest, replay_request, replay_with_pipeline};
 use crate::upstream::Upstream;
 
 /// Default TTL (seconds) before a previously enriched host is eligible for re-enrichment.
@@ -144,38 +148,20 @@ impl AutoEnricher {
         self.lock_cache().last_enriched.len()
     }
 
-    /// Verify that `host` is allowed by `scope` (and not denied or blocked by SSRF IP rules)
-    /// and is either unseen or past `ttl_secs` and not currently being enriched.
-    #[must_use]
-    pub fn should_enrich(&self, host: &str, scope: &ScopePolicy) -> bool {
-        let key = normalize_host_key(host);
-        if key.is_empty() || !is_host_allowed_for_enrichment(&key, scope) {
-            return false;
-        }
-        let guard = self.lock_cache();
-        if guard.in_flight.contains(&key) {
-            return false;
-        }
-        let ttl = Duration::from_secs(self.config.ttl_secs);
-        match guard.last_enriched.get(&key) {
-            Some(ts) => ts.elapsed() >= ttl,
-            None => true,
-        }
-    }
-
-    /// Deduplicate concurrent/recent enrichments for the host in `url` and, when allowed by
-    /// `scope` and due past TTL, execute `enrich_asset_target` under the concurrency semaphore.
+    /// Enrich the host in `url` when `scope` allows it, it is due past the TTL and no
+    /// enrichment of it is under way. Nobody asked for this send, so none is made under the
+    /// passive-only lock.
     ///
-    /// Returns `None` if the target is invalid, out-of-scope/denied, recently enriched within
-    /// `ttl_secs`, or already being enriched concurrently.
+    /// Returns `None` when nothing was tried. A try that failed counts for the TTL too.
     pub async fn enrich_if_needed(
         &self,
         url: &str,
         scope: &ScopePolicy,
+        pipeline: Option<&ProxyPipelineControls>,
     ) -> Option<Result<AssetEnrichmentResult, String>> {
         let (normalized, parsed) = normalize_target_url(url).ok()?;
         let host_key = host_key_from_url(&parsed)?;
-        if !is_host_allowed_for_enrichment(&host_key, scope) {
+        if scope.passive_only_lock() || !is_host_allowed_for_enrichment(&host_key, scope) {
             return None;
         }
 
@@ -202,24 +188,72 @@ impl AutoEnricher {
             return None;
         };
 
-        let result = enrich_asset_target(&normalized, scope, &self.store, self.bus.as_ref()).await;
+        let result =
+            enrich_asset_target(&normalized, scope, &self.store, self.bus.as_ref(), pipeline).await;
 
         {
             let mut guard = self.lock_cache();
             guard.in_flight.remove(&host_key);
             in_flight_guard.disarm();
-            if result.is_ok() {
-                record_enriched_host(
-                    &mut guard,
-                    host_key,
-                    Instant::now(),
-                    ttl,
-                    self.config.max_cache_entries,
-                );
-            }
+            record_enriched_host(
+                &mut guard,
+                host_key,
+                Instant::now(),
+                ttl,
+                self.config.max_cache_entries,
+            );
         }
 
         Some(result)
+    }
+
+    /// Enrich the host of each asset `assets` brings, `max_concurrency` at once, until a stop is
+    /// made after this call. What waits is what `assets` holds: its oldest are dropped when it is
+    /// full. `context` gives the scope and the controls as they are when a host's turn comes;
+    /// `None` skips it. Dropping the future drops the sends under way.
+    pub fn watch<C, F>(
+        self,
+        mut assets: broadcast::Receiver<AssetNode>,
+        context: C,
+    ) -> impl Future<Output = ()> + Send + 'static
+    where
+        C: Fn() -> F + Send + 'static,
+        F: Future<Output = Option<(ScopePolicy, ProxyPipelineControls)>> + Send + 'static,
+    {
+        let ticket = Ticket::now();
+        async move {
+            let feed = async move {
+                let mut jobs = JoinSet::new();
+                loop {
+                    while jobs.len() >= self.config.max_concurrency {
+                        jobs.join_next().await;
+                    }
+                    let asset = match assets.recv().await {
+                        Ok(asset) => asset,
+                        Err(RecvError::Lagged(_)) => continue,
+                        Err(RecvError::Closed) => break,
+                    };
+                    let Some(url) = asset_web_origin(&asset) else {
+                        continue;
+                    };
+                    let (enricher, context) = (self.clone(), context());
+                    jobs.spawn(async move {
+                        if let Some((scope, pipeline)) = context.await {
+                            // A failed try has nowhere to be told: nobody asked for it.
+                            enricher
+                                .enrich_if_needed(&url, &scope, Some(&pipeline))
+                                .await;
+                        }
+                    });
+                }
+                while jobs.join_next().await.is_some() {}
+            };
+            tokio::select! {
+                biased;
+                () = ticket.stopped() => {}
+                () = feed => {}
+            }
+        }
     }
 
     fn lock_cache(&self) -> MutexGuard<'_, AutoEnricherCache> {
@@ -227,6 +261,50 @@ impl AutoEnricher {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+}
+
+/// The web origin an asset stands for, as `scheme://host[:port]/`. `None` for an asset that is
+/// no web host, and for one the enricher wrote, which would feed it its own output.
+fn asset_web_origin(asset: &AssetNode) -> Option<String> {
+    if !matches!(
+        asset.kind,
+        AssetKind::Host | AssetKind::Origin | AssetKind::Endpoint
+    ) {
+        return None;
+    }
+    let text = |key: &str| asset.metadata.get(key).and_then(Value::as_str);
+    if asset.metadata.get("enriched_at_ms").is_some() || text("source") == Some("dns_enrichment") {
+        return None;
+    }
+    let web = |raw: &str| {
+        Url::parse(raw)
+            .ok()
+            .filter(|url| matches!(url.scheme(), "http" | "https"))
+    };
+    let url = text("url")
+        .and_then(web)
+        .or_else(|| web(&asset.label))
+        .or_else(|| {
+            // An endpoint with no URL of its own may be any service, or a route in source code.
+            if asset.kind == AssetKind::Endpoint {
+                return None;
+            }
+            let host = text("host").unwrap_or(&asset.label);
+            if host.contains(['/', '?', '#', '@', ' ']) {
+                return None;
+            }
+            let port = asset.metadata.get("port").and_then(Value::as_u64);
+            let scheme = if port == Some(443) { "https" } else { "http" };
+            let host = match host.parse::<std::net::Ipv6Addr>() {
+                Ok(ip) => format!("[{ip}]"),
+                Err(_) => host.to_string(),
+            };
+            web(&match port {
+                Some(port) => format!("{scheme}://{host}:{port}"),
+                None => format!("{scheme}://{host}"),
+            })
+        })?;
+    Some(format!("{}/", url.origin().ascii_serialization()))
 }
 
 fn normalize_host_key(raw: &str) -> String {
@@ -348,6 +426,7 @@ pub async fn enrich_asset_target(
     policy: &ScopePolicy,
     store: &WorkspaceStore,
     bus: Option<&EventBus>,
+    pipeline: Option<&ProxyPipelineControls>,
 ) -> Result<AssetEnrichmentResult, String> {
     let (normalized, parsed) = normalize_target_url(raw_target)?;
     let host = parsed
@@ -361,7 +440,7 @@ pub async fn enrich_asset_target(
     let route = dial::route(
         policy,
         &resolver,
-        None,
+        pipeline,
         &upstream,
         &host,
         port,
@@ -379,72 +458,91 @@ pub async fn enrich_asset_target(
         body: Vec::new(),
     };
 
-    let (status_code, title, server_header, missing_security_headers) =
-        match replay_request(&req, policy, store, None, bus).await {
-            Ok(resp) => {
-                let server = resp
-                    .headers
-                    .get("server")
-                    .or_else(|| resp.headers.get("x-powered-by"))
-                    .map(str::to_string);
-                let missing: Vec<String> = RECOMMENDED_SECURITY_HEADERS
-                    .iter()
-                    .filter(|h| !resp.headers.contains(h))
-                    .map(|h| (*h).to_string())
-                    .collect();
-                let page_title = extract_html_title(&resp.body_utf8);
-                (Some(resp.status_code), page_title, server, missing)
-            }
-            Err(ReplayError::PolicyDenied(reason)) => {
-                return Err(format!("policy denied enrichment probe: {reason}"));
-            }
-            Err(err @ (ReplayError::Unrecorded { .. } | ReplayError::Vault(_))) => {
-                return Err(err.to_string());
-            }
-            Err(_) => (None, None, None, Vec::new()),
-        };
+    let sent = match pipeline {
+        // Paced, and held to the blocked hosts, like every other send.
+        Some(pipeline) => replay_with_pipeline(&req, policy, store, None, bus, pipeline).await,
+        None => replay_request(&req, policy, store, None, bus).await,
+    };
+    let answered = sent.is_ok();
+    let (status_code, title, server_header, missing_security_headers) = match sent {
+        Ok(resp) => {
+            let server = resp
+                .headers
+                .get("server")
+                .or_else(|| resp.headers.get("x-powered-by"))
+                .map(str::to_string);
+            let missing: Vec<String> = RECOMMENDED_SECURITY_HEADERS
+                .iter()
+                .filter(|h| !resp.headers.contains(h))
+                .map(|h| (*h).to_string())
+                .collect();
+            let page_title = extract_html_title(&resp.body_utf8);
+            (Some(resp.status_code), page_title, server, missing)
+        }
+        Err(ReplayError::PolicyDenied(reason)) => {
+            return Err(format!("policy denied enrichment probe: {reason}"));
+        }
+        Err(err @ (ReplayError::Unrecorded { .. } | ReplayError::Vault(_))) => {
+            return Err(err.to_string());
+        }
+        Err(_) => (None, None, None, Vec::new()),
+    };
 
     let now = now_ms();
     let origin_id = format!("origin:{host}:{port}");
     let mut nodes_added = 0;
     let mut edges_added = 0;
 
-    store
-        .upsert_asset(
-            &AssetNode {
+    let mut found = json!({
+        "host": host,
+        "port": port,
+        "resolved_ips": resolved_ips,
+        "enriched_at_ms": now,
+    });
+    // No answer says nothing about the page: what an earlier one said stays.
+    if answered {
+        found["status_code"] = json!(status_code);
+        found["title"] = json!(title);
+        found["server"] = json!(server_header);
+        found["missing_security_headers"] = json!(missing_security_headers);
+    }
+    // What an import or a tool wrote about the origin stays; only what was looked up is renewed.
+    let mut origin = match store.asset(&origin_id).map_err(|e| e.to_string())? {
+        Some(known) => known,
+        None => {
+            nodes_added += 1;
+            AssetNode {
                 id: origin_id.clone(),
                 kind: AssetKind::Origin,
                 label: format!("{}://{host}:{port}", parsed.scheme()),
-                metadata: json!({
-                    "host": host,
-                    "port": port,
-                    "resolved_ips": resolved_ips,
-                    "status_code": status_code,
-                    "title": title,
-                    "server": server_header,
-                    "missing_security_headers": missing_security_headers,
-                    "enriched_at_ms": now,
-                }),
-            },
-            now,
-        )
+                metadata: json!({}),
+            }
+        }
+    };
+    match (origin.metadata.as_object_mut(), found) {
+        (Some(known), Value::Object(found)) => known.extend(found),
+        (_, found) => origin.metadata = found,
+    }
+    store
+        .upsert_asset(&origin, now)
         .map_err(|e| e.to_string())?;
-    nodes_added += 1;
 
     for ip in &resolved_ips {
         let ip_id = format!("ip:{ip}");
-        store
-            .upsert_asset(
-                &AssetNode {
-                    id: ip_id.clone(),
-                    kind: AssetKind::Host,
-                    label: ip.clone(),
-                    metadata: json!({ "source": "dns_enrichment", "host": host }),
-                },
-                now,
-            )
-            .map_err(|e| e.to_string())?;
-        nodes_added += 1;
+        if store.asset(&ip_id).map_err(|e| e.to_string())?.is_none() {
+            store
+                .upsert_asset(
+                    &AssetNode {
+                        id: ip_id.clone(),
+                        kind: AssetKind::Host,
+                        label: ip.clone(),
+                        metadata: json!({ "source": "dns_enrichment", "host": host }),
+                    },
+                    now,
+                )
+                .map_err(|e| e.to_string())?;
+            nodes_added += 1;
+        }
 
         store
             .add_asset_edge(&origin_id, &ip_id, "resolves_to")
@@ -536,15 +634,30 @@ mod tests {
         let store = WorkspaceStore::open_in_memory()?;
         let bus = EventBus::new();
 
-        let res = enrich_asset_target(&format!("  HTTP://{addr}/  "), &policy, &store, Some(&bus))
-            .await
-            .map_err(std::io::Error::other)?;
+        let res = enrich_asset_target(
+            &format!("  HTTP://{addr}/  "),
+            &policy,
+            &store,
+            Some(&bus),
+            None,
+        )
+        .await
+        .map_err(std::io::Error::other)?;
         assert_eq!(res.status_code, Some(200));
         assert_eq!(res.title.as_deref(), Some("Penta Target"));
         assert_eq!(res.server_header.as_deref(), Some("nginx/1.27"));
         assert_eq!(res.resolved_ips, vec!["127.0.0.1".to_string()]);
         assert!(res.nodes_added >= 2);
         assert!(res.edges_added >= 1);
+        assert!(
+            store
+                .load_asset_graph()?
+                .export_snapshot()
+                .nodes
+                .iter()
+                .all(|n| asset_web_origin(n).is_none()),
+            "what the enricher writes must not come back to it"
+        );
 
         let graph = store.load_asset_graph()?.export_snapshot();
         assert!(graph.nodes.len() >= 2);
@@ -558,6 +671,47 @@ mod tests {
         assert_eq!(origin.metadata["port"], addr.port());
         assert_eq!(origin.metadata["resolved_ips"], json!(["127.0.0.1"]));
         Ok(())
+    }
+
+    #[test]
+    fn an_asset_stands_for_the_root_of_its_web_origin_or_for_nothing() {
+        let of = |kind, label: &str, metadata| {
+            asset_web_origin(&AssetNode {
+                id: "a".to_string(),
+                kind,
+                label: label.to_string(),
+                metadata,
+            })
+        };
+        assert_eq!(
+            of(
+                AssetKind::Endpoint,
+                "DELETE /u/1",
+                json!({"url": "https://u:p@api.lab/u/1?x=1"})
+            ),
+            Some("https://api.lab/".to_string())
+        );
+        assert_eq!(
+            of(AssetKind::Origin, "10.0.0.5", json!({})),
+            Some("http://10.0.0.5/".to_string())
+        );
+        assert_eq!(
+            of(AssetKind::Host, "::1", json!({"port": 443})),
+            Some("https://[::1]/".to_string())
+        );
+        assert_eq!(
+            of(
+                AssetKind::Endpoint,
+                "10.0.0.5:22/tcp (ssh)",
+                json!({"host": "10.0.0.5", "port": 22})
+            ),
+            None
+        );
+        assert_eq!(
+            of(AssetKind::Repository, "http://git.lab/x", json!({})),
+            None
+        );
+        assert_eq!(of(AssetKind::Origin, "a b", json!({})), None);
     }
 
     #[test]

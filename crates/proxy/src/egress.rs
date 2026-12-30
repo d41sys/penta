@@ -8,23 +8,23 @@
 use std::collections::BTreeSet;
 use std::fmt;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Buf;
-use domain::{HeaderList, SessionCookieRecord};
+use domain::{HeaderList, SessionCookieRecord, WorkspaceStore};
 use http_body_util::BodyExt;
 use hyper::Method;
 use hyper::body::Body;
 use hyper::header::{HeaderName, HeaderValue};
 use policy::{
-    ActionRisk, AssessmentIdentity, AssetInterceptRule, EgressPacer, PinnedResolver,
+    ActionRisk, AssessmentIdentity, AssetInterceptRule, EgressPacer, PaceSlot, PinnedResolver,
     PolicyDecision, ScopePolicy, StatefulLeaseRegistry, check_asset_intercept_rules,
 };
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+use crate::replay::asks_for_host;
 use crate::routing::{PinnedProxy, UpstreamProxy};
 use crate::session::{build_cookie_header_for_url, parse_set_cookie};
 use crate::suite::{HttpExchange, SiteMapTree, SuiteLogger, ToolSource};
@@ -35,18 +35,37 @@ pub const MAX_SSE_CAPTURE_BYTES: usize = 1024 * 1024;
 /// Default wall-clock cap for incremental `text/event-stream` response capture (2 seconds).
 pub const MAX_SSE_CAPTURE_DURATION: Duration = Duration::from_secs(2);
 
-/// Default TTL used when acquiring per-host leases in [`StatefulLeaseRegistry`].
-pub const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(30);
+/// How long a per-host lease in [`StatefulLeaseRegistry`] outlives a holder that never gives it
+/// back; longer than any request takes.
+pub const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(600);
+
+/// Where the workspace keeps the Assessment User-Agent.
+pub const ASSESSMENT_IDENTITY_KEY: &str = "assessment_identity_json";
+
+/// The Assessment User-Agent the workspace saved.
+///
+/// # Errors
+/// It cannot be read. Send nothing then.
+pub fn saved_identity(store: &WorkspaceStore) -> Result<AssessmentIdentity, String> {
+    match store
+        .get_kv(ASSESSMENT_IDENTITY_KEY)
+        .map_err(|e| e.to_string())?
+    {
+        Some(raw) => serde_json::from_str(&raw)
+            .map_err(|e| format!("saved Assessment User-Agent is unreadable: {e}")),
+        None => Ok(AssessmentIdentity::default()),
+    }
+}
 
 /// Maximum cookies retained in an in-memory [`SessionJarStore`].
 pub const MAX_SESSION_COOKIES: usize = 4096;
-
-static LEASE_OWNER_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Mutable HTTP request envelope passed to [`RequestResponseHook::on_request`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HookHttpRequest {
     pub method: String,
+    /// `http` or `https`.
+    pub scheme: String,
     pub host: String,
     pub path: String,
     pub headers: HeaderList,
@@ -670,34 +689,39 @@ impl ProxyPipelineControls {
         check_asset_intercept_rules(&self.intercept_rules, host, resolved_ip)
     }
 
-    /// Acquire a per-host RAII lease if `leases` is attached.
+    /// Take the lease of `host_key` for a request of `owner` that may change something there,
+    /// when `leases` is attached. One owner may hold it several times at once; another is
+    /// refused until it is free. A read (`GET`, `HEAD`, `OPTIONS`) takes none.
     pub fn acquire_lease(
         &self,
         host_key: &str,
-        actor_prefix: &str,
+        owner: &str,
+        method: &str,
     ) -> Result<Option<HostLeaseGuard>, String> {
         let Some(ref registry) = self.leases else {
             return Ok(None);
         };
-        let seq = LEASE_OWNER_SEQ.fetch_add(1, Ordering::Relaxed);
-        let owner = format!("{actor_prefix}-{seq}");
-        if registry.acquire(host_key, &owner, self.lease_ttl) {
+        if ActionRisk::from_http_method(method) == ActionRisk::Passive {
+            return Ok(None);
+        }
+        if registry.acquire(host_key, owner, self.lease_ttl) {
             Ok(Some(HostLeaseGuard {
                 registry: Arc::clone(registry),
                 host: host_key.to_string(),
-                owner,
+                owner: owner.to_string(),
             }))
         } else {
             Err(format!(
-                "host mutation lease for '{host_key}' is currently held by another owner"
+                "another worker is changing things on '{host_key}': this request was not sent"
             ))
         }
     }
 
-    /// Apply per-host token-bucket pacing if `pacer` is attached.
-    pub async fn pace_egress(&self, host_key: &str) {
-        if let Some(ref pacer) = self.pacer {
-            pacer.acquire(host_key).await;
+    /// Wait for the pacer's leave to send to `host_key`, to be held until the answer is in.
+    pub async fn pace_egress(&self, host_key: &str) -> PaceSlot {
+        match self.pacer {
+            Some(ref pacer) => pacer.acquire(host_key).await,
+            None => PaceSlot::default(),
         }
     }
 
@@ -738,12 +762,41 @@ impl ProxyPipelineControls {
         req: &mut HookHttpRequest,
     ) -> Result<(), String> {
         self.check_url_scope(target_url, &req.method)?;
-        apply_assessment_identity_ua(&mut req.headers, target_url, &self.identity_rules);
+        // It names the job to the origins that asked for it, not to a neighbour on the server.
+        let url = Url::parse(target_url).ok();
+        let origin = url
+            .as_ref()
+            .and_then(|url| url.host_str().zip(url.port_or_known_default()));
+        let asked = |headers: &HeaderList| {
+            origin.is_some_and(|(host, port)| asks_for_host(headers, host, port))
+        };
+        let user_agent = |headers: &HeaderList| headers.get("user-agent").map(str::to_string);
+        let typed = user_agent(&req.headers);
+        if asked(&req.headers) {
+            apply_assessment_identity_ua(&mut req.headers, target_url, &self.identity_rules);
+        }
         if let Some(ref jar) = self.session_jar {
             jar.inject_cookie_header(target_url, &mut req.headers);
         }
         if let Some(ref hook) = self.hooks {
+            let was = req.body.len();
+            let sent = user_agent(&req.headers);
             hook.on_request(req)?;
+            if sent != typed && user_agent(&req.headers) == sent && !asked(&req.headers) {
+                match typed {
+                    Some(own) => req.headers.set("user-agent", own),
+                    None => {
+                        req.headers.remove("user-agent");
+                    }
+                }
+            }
+            // A length that was right stays right; one typed wrong is the person's.
+            if req.body.len() != was
+                && req.headers.get("content-length").map(str::trim) == Some(&was.to_string())
+            {
+                req.headers
+                    .set("content-length", req.body.len().to_string());
+            }
         }
         validate_hook_request(req)?;
         if self.scope_policy.is_some() {
@@ -762,6 +815,59 @@ impl ProxyPipelineControls {
             hooks: self.hooks.clone().filter(|_| hooks),
             ..self.clone()
         }
+    }
+
+    /// These controls for a request sent as an account: without the session cookies and the
+    /// hooks, which could put another login beside the account's.
+    pub(crate) fn for_account(&self) -> Self {
+        Self {
+            session_jar: None,
+            hooks: None,
+            ..self.clone()
+        }
+    }
+
+    /// [`Self::prepare_outgoing_request`], with hooks run off the async threads so that a slow
+    /// one does not hold up other traffic.
+    pub async fn prepare_request(
+        &self,
+        target_url: String,
+        mut req: HookHttpRequest,
+    ) -> Result<HookHttpRequest, String> {
+        if self.hooks.is_none() {
+            self.prepare_outgoing_request(&target_url, &mut req)?;
+            return Ok(req);
+        }
+        let controls = self.clone();
+        tokio::task::spawn_blocking(move || {
+            controls
+                .prepare_outgoing_request(&target_url, &mut req)
+                .map(|()| req)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
+    /// [`Self::process_incoming_response`], with hooks run off the async threads.
+    pub async fn process_response(
+        &self,
+        origin_host: &str,
+        mut resp: HookHttpResponse,
+        now_ms: i64,
+    ) -> Result<HookHttpResponse, String> {
+        if !self.reads_responses() {
+            self.process_incoming_response(origin_host, &mut resp, now_ms)?;
+            return Ok(resp);
+        }
+        let controls = self.clone();
+        let origin = origin_host.to_string();
+        tokio::task::spawn_blocking(move || {
+            controls
+                .process_incoming_response(&origin, &mut resp, now_ms)
+                .map(|()| resp)
+        })
+        .await
+        .map_err(|e| e.to_string())?
     }
 
     /// Run response hooks (on a decompressed body), validate mutated headers, and ingest
@@ -988,6 +1094,7 @@ mod tests {
 
         let request = |cookie: Option<&str>| HookHttpRequest {
             method: "GET".to_string(),
+            scheme: "http".to_string(),
             host: "app.local".to_string(),
             path: "/me".to_string(),
             headers: cookie.map(|c| ("Cookie", c)).into_iter().collect(),

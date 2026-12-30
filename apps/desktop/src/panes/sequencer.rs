@@ -892,9 +892,10 @@ fn start_capture(app: &mut App) {
             }
             let policy = host.scope.lock().await.for_operator();
             let pacer = host.pacer.lock().await.clone();
-            if let Some(h) = &target_host {
-                pacer.acquire(h).await;
-            }
+            let _slot = match &target_host {
+                Some(h) => Some(pacer.acquire(h).await),
+                None => None,
+            };
             if stop.load(Ordering::Relaxed) {
                 stopped = true;
                 break;

@@ -4,7 +4,7 @@
 //! Every request is scope-checked, DNS-pinned and recorded in history, as a single send is,
 //! and follows redirects as its tab's single send would ([`GroupRequest`]).
 
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use domain::{HeaderList, WorkspaceStore};
 use policy::{ActionRisk, PolicyDecision, ScopePolicy};
@@ -12,10 +12,11 @@ use serde::{Deserialize, Serialize};
 use url::{Origin, Url};
 
 use crate::egress::{
-    HookHttpRequest, evaluate_typed_url, typed_request_target, validate_request_target_path,
+    HookHttpRequest, HookHttpResponse, ProxyPipelineControls, evaluate_typed_url,
+    typed_request_target, validate_request_target_path,
 };
 use crate::race::run_last_byte_race;
-use crate::raw_http::{RawConn, RawTarget, record_exchange, serialize_request};
+use crate::raw_http::{RawConn, RawResponse, RawTarget, record_exchange, serialize_request};
 use crate::replay::{
     FollowRules, HttpVersion, MAX_REDIRECT_HOPS, NextHop, RedirectChain, RedirectMode,
     RedirectStop, ReplayError, ReplayInput, ReplayOptions, ReplayRequest, ReplayResponse,
@@ -227,24 +228,17 @@ pub async fn send_group(
                 .await;
             }
             let race: Vec<ReplayRequest> = requests.iter().map(|r| r.request.clone()).collect();
-            let report = match run_last_byte_race(
-                &race,
-                policy,
-                store,
-                options.blobs,
-                options.bus,
-                options.upstream,
-                GROUP_RESPONSE_TIMEOUT,
-            )
-            .await
-            {
-                Ok(report) => report,
-                Err(e) => {
-                    return (0..requests.len())
-                        .map(|i| GroupSendOutcome::failed(i, e.to_string()))
-                        .collect();
-                }
-            };
+            let report =
+                match run_last_byte_race(&race, policy, store, &options, GROUP_RESPONSE_TIMEOUT)
+                    .await
+                {
+                    Ok(report) => report,
+                    Err(e) => {
+                        return (0..requests.len())
+                            .map(|i| GroupSendOutcome::failed(i, e.to_string()))
+                            .collect();
+                    }
+                };
             let mut raced = report.outcomes;
             raced.sort_by_key(|o| o.index);
             let mut out = Vec::with_capacity(raced.len());
@@ -338,9 +332,10 @@ async fn exchange(
         Ok(b) => b,
         Err(e) => return (Err(e.to_string()), ConnAfter::Open),
     };
-    if let Some(pipeline) = options.pipeline {
-        pipeline.pace_egress(&target.host_port).await;
-    }
+    let _slot = match options.pipeline {
+        Some(pipeline) => Some(pipeline.pace_egress(&target.host_port).await),
+        None => None,
+    };
     let started = Instant::now();
     if let Err(e) = conn.write(&bytes).await {
         return (Err(e.to_string()), ConnAfter::Closed { sent: false });
@@ -376,6 +371,11 @@ async fn exchange(
     } else {
         ConnAfter::Open
     };
+    if let Some(pipeline) = options.pipeline
+        && let Err(e) = answer_through_pipeline(pipeline, target, &p.record, &mut resp).await
+    {
+        return (Err(e), after);
+    }
     let recorded = record_exchange(
         store,
         options.blobs,
@@ -458,9 +458,24 @@ async fn single_connection(
             Ok(target) => target,
             Err(e) => return all_failed(e.to_string()),
         };
+    // Every request is prepared first, so each response can be scrubbed of the secrets of
+    // the whole group: a server may echo request 1's secret in response 3.
+    let mut prepared: Vec<Result<Prepared, String>> = Vec::with_capacity(requests.len());
+    for r in requests {
+        prepared.push(prepare(&r.request, policy, options).await);
+    }
     // One lease for the connection's life, as a single send holds one for its request.
     let _lease = match options.pipeline {
-        Some(pipeline) => match pipeline.acquire_lease(&target.host_port, options.actor_label) {
+        Some(pipeline) => match pipeline.acquire_lease(
+            &target.host_port,
+            options.actor_label,
+            // The most any of them may change, as the hooks left them.
+            prepared
+                .iter()
+                .filter_map(|p| p.as_ref().ok().map(|p| p.wire.method.as_str()))
+                .find(|m| ActionRisk::from_http_method(m) != ActionRisk::Passive)
+                .unwrap_or("GET"),
+        ) {
             Ok(guard) => guard,
             Err(reason) => return all_failed(reason),
         },
@@ -470,12 +485,6 @@ async fn single_connection(
         Ok(c) => c,
         Err(e) => return all_failed(e.to_string()),
     };
-    // Every request is prepared first, so each response can be scrubbed of the secrets of
-    // the whole group: a server may echo request 1's secret in response 3.
-    let prepared: Vec<Result<Prepared, String>> = requests
-        .iter()
-        .map(|r| prepare(&r.request, policy, options))
-        .collect();
     let redactors: Vec<&protect::ResponseRedactor> = prepared
         .iter()
         .filter_map(|p| p.as_ref().ok()?.injected.as_ref())
@@ -611,7 +620,7 @@ impl Chains<'_, '_> {
         if let Some(n) = *closed_after {
             return Err(not_sent(n));
         }
-        let p = prepare(next, self.policy, self.options)?;
+        let p = prepare(next, self.policy, self.options).await?;
         let mut redactors = self.redactors.to_vec();
         redactors.extend(p.injected.as_ref().map(|i| &i.redactor));
         let (result, after) =
@@ -623,47 +632,91 @@ impl Chains<'_, '_> {
     }
 }
 
+/// `req` after the pipeline's identity, session and request hooks, on the same origin and with
+/// a target that can be sent. What the hooks made of it is still to be checked against scope.
+pub(crate) async fn through_pipeline(
+    req: &ReplayRequest,
+    pipeline: &ProxyPipelineControls,
+) -> Result<ReplayRequest, String> {
+    let url = Url::parse(&req.url).map_err(|e| format!("'{}' is not a URL: {e}", req.url))?;
+    let path = typed_request_target(&req.url);
+    let hook = HookHttpRequest {
+        method: req.method.clone(),
+        scheme: url.scheme().to_string(),
+        host: url.host_str().map_or_else(String::new, |h| {
+            url.port_or_known_default()
+                .map_or_else(|| h.to_string(), |p| format!("{h}:{p}"))
+        }),
+        path: path.clone(),
+        headers: req.headers.clone(),
+        body: req.body.clone(),
+    };
+    let hook = pipeline
+        .prepare_request(req.url.clone(), hook)
+        .await
+        .map_err(|e| format!("request hook error: {e}"))?;
+    validate_request_target_path(&hook.path)?;
+    Ok(ReplayRequest {
+        method: hook.method,
+        url: if hook.path == path {
+            req.url.clone()
+        } else {
+            format!("{}{}", url.origin().ascii_serialization(), hook.path)
+        },
+        headers: hook.headers,
+        body: hook.body,
+    })
+}
+
+/// `resp`, already scrubbed of secrets, after the pipeline's response hooks and session jar.
+pub(crate) async fn answer_through_pipeline(
+    pipeline: &ProxyPipelineControls,
+    target: &RawTarget,
+    req: &ReplayRequest,
+    resp: &mut RawResponse,
+) -> Result<(), String> {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(0));
+    let hook = HookHttpResponse {
+        method: req.method.clone(),
+        host: target.host_port.clone(),
+        path: typed_request_target(&req.url),
+        status_code: resp.status,
+        headers: std::mem::take(&mut resp.headers),
+        body: std::mem::take(&mut resp.body),
+    };
+    let hook = pipeline
+        .process_response(&target.host, hook, now_ms)
+        .await
+        .map_err(|e| format!("response hook error: {e}"))?;
+    resp.status = hook.status_code;
+    resp.headers = hook.headers;
+    resp.body = hook.body;
+    Ok(())
+}
+
 /// `req` as a single send would put it on the wire: through the pipeline's scope, identity,
 /// session and request hooks, scope-checked again with the method the hooks left, its
 /// origin-form target checked, then its vault placeholders filled in. Gives the request to
 /// record (placeholders kept, as a single send records it) and the one to send, which must
 /// stay on the connection's origin.
-fn prepare(
+async fn prepare(
     req: &ReplayRequest,
     policy: &ScopePolicy,
     options: &ReplayOptions<'_>,
 ) -> Result<Prepared, String> {
     let url = Url::parse(&req.url).map_err(|e| format!("'{}' is not a URL: {e}", req.url))?;
     let origin = url.origin();
-    let path = typed_request_target(&req.url);
     let mut out = req.clone();
     out.headers.remove("connection");
     // A marker stands for a session and is never sent.
     crate::login::wire::strip_markers(&mut out.url, &mut out.headers, &mut out.body);
     if let Some(pipeline) = options.pipeline {
-        let mut hook = HookHttpRequest {
-            method: req.method.clone(),
-            host: url.host_str().map_or_else(String::new, |h| {
-                url.port_or_known_default()
-                    .map_or_else(|| h.to_string(), |p| format!("{h}:{p}"))
-            }),
-            path: path.clone(),
-            headers: req.headers.clone(),
-            body: req.body.clone(),
-        };
-        pipeline
-            .prepare_outgoing_request(&req.url, &mut hook)
-            .map_err(|e| format!("request hook error: {e}"))?;
-        validate_request_target_path(&hook.path)?;
-        if hook.path != path {
-            out.url = format!("{}{}", origin.ascii_serialization(), hook.path);
-        }
-        out.method = hook.method;
-        out.headers = hook.headers;
+        out = through_pipeline(&out, pipeline).await?;
         out.headers.remove("connection");
-        out.body = hook.body;
     } else {
-        validate_request_target_path(&path)?;
+        validate_request_target_path(&typed_request_target(&out.url))?;
     }
     if let PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } =
         evaluate_typed_url(policy, &out.url, risk_of(&out))

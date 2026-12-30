@@ -624,7 +624,7 @@ fn match_and_replace_applies_through_the_proxy_and_the_capture_views_read_the_st
         app.match_replace.http.rules.len() == 1
     });
 
-    // Server-sent events in the WebSockets pane, then the saved hook in Script, read only.
+    // Server-sent events in the WebSockets pane, then the saved hook in Script.
     step(
         &mut rt,
         &shots,
@@ -636,7 +636,7 @@ fn match_and_replace_applies_through_the_proxy_and_the_capture_views_read_the_st
              press shell-island-proxy-tabs:3\ntick 100\nsettle\n\
              press match-replace-mode:2\ntick 100\nsettle\n\
              expect intercept-hook-tag-requests w > 10\n\
-             expect intercept-hooks-note w > 10\n\
+             press intercept-hook-tag-requests\ntick 100\nsettle\n\
              expect intercept-hook-script w > 10\n\
              {}",
             shots_of(&shots, "sse"),

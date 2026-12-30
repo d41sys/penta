@@ -223,6 +223,17 @@ pub fn toggle_hypothesis(app: &mut App, hyp_id: String) {
     });
 }
 
+/// The switch that enriches new hosts.
+pub fn set_auto_enrich(app: &mut App, on: bool) {
+    let Some(host) = app.host.clone() else {
+        return;
+    };
+    if let Err(error) = host.set_auto_enrich(on) {
+        let message = app.format("graph.enrich.auto_unsaved", &[("error", &error)]);
+        app.toast(Tone::Danger, message);
+    }
+}
+
 pub fn run_ingest(app: &mut App) {
     let Some(host) = app.host.clone() else {
         return;
@@ -414,10 +425,8 @@ pub fn choose_node(app: &mut App, id: String) {
     let content = scene.content();
     let view = app
         .graph
-        .pointer
-        .map_or((content.0.min(900.0), content.1.min(600.0)), |(_, size)| {
-            size
-        });
+        .canvas_size
+        .unwrap_or((content.0.min(900.0), content.1.min(600.0)));
     match app.graph.tab {
         GraphTab::AssetGraph => {
             app.graph.selected_asset_id = Some(id);

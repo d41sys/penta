@@ -1,12 +1,12 @@
 //! The Proxy tools' calls into the workspace, the way the Tauri host makes them
-//! (`intercept_cmds.rs`, `rewrite_cmds.rs`, `list_sse_events_cmd`, `list_luau_hooks_cmd`).
+//! (`intercept_cmds.rs`, `rewrite_cmds.rs`, `list_sse_events_cmd`).
 //! Each returns a `'static` future for `App::spawn`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use domain::{LuauHookRecord, PersistedRewriteRule, SseEventRecord, WorkspaceStore};
+use domain::{PersistedRewriteRule, SseEventRecord, WorkspaceStore};
 use proxy::{
     InterceptDecision, InterceptPhase, InterceptRule, PendingIntercept, QuickExclusion,
     RewriteRule, default_intercept_rules, load_rewrite_variables, save_rewrite_variables,
@@ -350,13 +350,6 @@ impl Host {
     ) -> impl Future<Output = Result<Vec<SseEventRecord>, String>> + Send + 'static {
         let store = self.store.clone();
         async move { store.list_sse_events(SSE_EVENTS).map_err(|e| e.to_string()) }
-    }
-
-    pub fn luau_hooks(
-        &self,
-    ) -> impl Future<Output = Result<Vec<LuauHookRecord>, String>> + Send + 'static {
-        let store = self.store.clone();
-        async move { store.list_luau_hooks().map_err(|e| e.to_string()) }
     }
 }
 

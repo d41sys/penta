@@ -1326,15 +1326,8 @@ async fn collaborator_catches_and_attributes_a_curl_hit() -> TestResult {
     use proxy::{attribute_oast_callback, generate_oast_identifier, start_oast_catcher};
     let base = juice_or_skip!();
     let ws = Workspace::new(&base, "oast")?;
-    let mut catcher = start_oast_catcher(
-        "127.0.0.1:0",
-        false,
-        ws.store.clone(),
-        ws.bus.clone(),
-        None,
-        None,
-    )
-    .await?;
+    let mut catcher =
+        start_oast_catcher("127.0.0.1:0", false, ws.store.clone(), ws.bus.clone()).await?;
     let id = generate_oast_identifier();
     let url = format!("http://{}/cb/{id}?from=curl", catcher.reachable_addr);
     let status = tokio::process::Command::new("curl")

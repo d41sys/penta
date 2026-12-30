@@ -2444,8 +2444,14 @@ mod tests {
                 note.0,
                 "2 lines too long for word marks; shown as whole lines"
             );
-            // Both lines are tinted whole, not cut to the words the diff reached.
-            let widths = tint_widths(&mut rt);
+            // Both lines are tinted whole, not cut to the words the diff reached. In one column
+            // the second starts far below the first, and only what is in sight is drawn.
+            let mut widths = tint_widths(&mut rt);
+            if layout == LineLayout::Unified {
+                assert_eq!(widths.len(), 1, "the first line: {widths:?}");
+                assert!(rt.scroll_to_end("comparer-diff-scroll"));
+                widths.extend(tint_widths(&mut rt));
+            }
             assert_eq!(widths.len(), 2, "{layout:?} {widths:?}");
             assert!(widths.iter().all(|w| *w > 300.0), "{layout:?} {widths:?}");
         }

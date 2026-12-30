@@ -1588,7 +1588,7 @@ mod tests {
         assert_eq!(rows[by_duration[1]].index, 1);
     }
 
-    fn row_at(index: usize) -> IntruderRow {
+    pub(super) fn row_at(index: usize) -> IntruderRow {
         IntruderRow {
             index,
             payloads: vec![format!("p{index}")],

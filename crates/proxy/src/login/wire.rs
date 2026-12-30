@@ -377,12 +377,8 @@ pub(crate) fn answer_secrets(
     extractor: &TokenExtractor,
 ) -> Vec<Secret> {
     let mut out = Vec::new();
-    let prefix = match extractor {
-        TokenExtractor::SetCookieOnly => "",
-        TokenExtractor::JsonPointer { value_prefix, .. }
-        | TokenExtractor::PrefixSuffix { value_prefix, .. } => value_prefix,
-    };
-    if let Ok(Some((_, value))) = extractor.extract(body) {
+    let prefix = extractor.injects().map_or("", |(_, prefix)| prefix);
+    if let Ok(Some((_, value))) = extractor.extract(headers, body) {
         let token = value.strip_prefix(prefix).unwrap_or(&value);
         out.push(Zeroizing::new(token.to_string()));
     }

@@ -521,7 +521,7 @@ async fn send(
     if let Some(account) = &request.account {
         let upstream = match via {
             Via::Send(SendVia::Direct(upstream)) => Some(upstream),
-            Via::Send(SendVia::Proxy(_)) => return Err(account_behind_proxy()),
+            Via::Send(SendVia::Proxy(..)) => return Err(account_behind_proxy()),
             Via::Recorded(..) => None,
         };
         let acting = held.acting.ok_or_else(|| no_acting(account))?;

@@ -520,9 +520,7 @@ async fn races_and_groups_record_the_path_they_send() -> TestResult {
         &[request.clone(), request.clone()],
         &policy,
         &store,
-        None,
-        None,
-        None,
+        &proxy::ReplayOptions::default(),
         std::time::Duration::from_secs(5),
     )
     .await?;

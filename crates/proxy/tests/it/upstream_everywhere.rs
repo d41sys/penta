@@ -122,6 +122,7 @@ fn rule(kind: UpstreamKind, host: &str, port: u16) -> UpstreamRuleSetting {
         proxy_host: host.to_string(),
         proxy_port: port,
         username: String::new(),
+        proxy_ca: String::new(),
     }
 }
 
@@ -231,9 +232,7 @@ async fn send(
                 &[request.clone(), request],
                 &policy,
                 store,
-                None,
-                None,
-                None,
+                &proxy::ReplayOptions::default(),
                 Duration::from_secs(2),
             )
             .await;
@@ -374,7 +373,7 @@ async fn send(
             let _ = proxy::execute_auth_macro(&record, &policy, store, None, None).await;
         }
         "enrich" => {
-            let _ = proxy::enrich_asset_target(&http, &policy, store, None).await;
+            let _ = proxy::enrich_asset_target(&http, &policy, store, None, None).await;
         }
         other => return Err(format!("no such sender: {other}").into()),
     }
@@ -974,6 +973,7 @@ fn signed_in(id: &str, to: SocketAddr, proxy: SocketAddr) -> UpstreamRuleSetting
         id: id.to_string(),
         destination: to.to_string(),
         username: "operator".to_string(),
+        proxy_ca: String::new(),
         ..rule(UpstreamKind::Http, "127.0.0.1", proxy.port())
     }
 }

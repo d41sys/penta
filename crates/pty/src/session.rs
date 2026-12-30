@@ -90,6 +90,7 @@ impl GateShared {
 
     /// Whether no line of the user's runs, the shell being at its prompt or on its way. `None`
     /// when there is no hook to say so.
+    #[cfg(unix)]
     pub(crate) fn between_lines(&self) -> Option<bool> {
         if self.line_ended.load(Ordering::Acquire) {
             return Some(true);

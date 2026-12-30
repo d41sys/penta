@@ -73,9 +73,10 @@ async fn visitor_refused(
     let host = reqwest::Url::parse(&visitor.url)
         .ok()
         .and_then(|url| url.host_str().map(ToString::to_string));
-    if let Some(host) = &host {
-        pacer.acquire(host).await;
-    }
+    let _slot = match &host {
+        Some(host) => Some(pacer.acquire(host).await),
+        None => None,
+    };
     let answer = replay_with_options(&visitor, policy, store, options)
         .await
         .map_err(|e| e.to_string())?;
@@ -174,7 +175,7 @@ pub(crate) async fn diff_auth_roles(
     let markers = saved.enforced_markers.clone();
     let baseline = Side::new(store, vault, baseline_role, url)?;
     let test = Side::new(store, vault, test_role, url)?;
-    if matches!(proxy, Some(ProxyRoute::External(_)))
+    if matches!(proxy, Some(ProxyRoute::External(..)))
         && [&baseline, &test]
             .iter()
             .any(|side| matches!(side, Side::Account(_)))
@@ -202,9 +203,10 @@ pub(crate) async fn diff_auth_roles(
     let host = reqwest::Url::parse(url)
         .ok()
         .and_then(|u| u.host_str().map(ToString::to_string));
-    if let Some(host) = &host {
-        pacer.acquire(host).await;
-    }
+    let mut slot = match &host {
+        Some(host) => Some(pacer.acquire(host).await),
+        None => None,
+    };
     let options = ReplayOptions {
         blobs,
         bus: Some(bus),
@@ -247,6 +249,8 @@ pub(crate) async fn diff_auth_roles(
                         ),
                         _ => e.to_string(),
                     })?;
+            // What follows takes its own room on the host.
+            drop(slot.take());
             // A session can die without a word, and then the answer is the one anyone gets.
             turned_away = answer.standing.map(|standing| (standing, answer.doubt));
             if turned_away.is_none() && (200..300).contains(&answer.response.status_code) {
@@ -277,6 +281,7 @@ pub(crate) async fn diff_auth_roles(
                 .map_err(|e| e.to_string())?
         }
     };
+    drop(slot);
     if let Some(host) = &host {
         pacer.record_status(
             host,
@@ -748,7 +753,10 @@ mod tests {
                 vault: &rig.vault,
                 sessions: &rig.sessions,
                 logins: &rig.logins,
-                proxy: Some(ProxyRoute::External("http://127.0.0.1:1")),
+                proxy: Some(ProxyRoute::External(
+                    "http://127.0.0.1:1",
+                    &proxy::Upstream::direct(),
+                )),
             },
         )
         .await
