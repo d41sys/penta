@@ -153,10 +153,29 @@ pub(crate) enum Event {
         id: u64,
         line: String,
     },
-    /// The hook could not start. Not authenticated: it can only lower trust.
+    /// The command ended (`133;D`). Any program can print one; only the hook knows the secret.
+    CommandEnd {
+        secret: Option<String>,
+        exit: Option<i32>,
+        duration_ms: Option<u64>,
+    },
+    /// The hook could not start, so it has no secret to prove it with.
     NoHook {
         reason: String,
     },
+}
+
+impl Event {
+    /// The mark in it for a shell that has no secret.
+    pub(crate) fn into_mark(self) -> Option<Mark> {
+        match self {
+            Self::Mark(mark) => Some(mark),
+            Self::CommandEnd {
+                exit, duration_ms, ..
+            } => Some(Mark::CommandEnd { exit, duration_ms }),
+            _ => None,
+        }
+    }
 }
 
 /// Incremental parser of a PTY's output. Feed it each read as it comes; it keeps what a split
@@ -185,9 +204,11 @@ impl MarkParser {
             screen,
             marks: events
                 .into_iter()
-                .filter_map(|(at, event)| match event {
-                    Event::Mark(mark) => Some(PlacedMark { at, mark }),
-                    _ => None,
+                .filter_map(|(at, event)| {
+                    Some(PlacedMark {
+                        at,
+                        mark: event.into_mark()?,
+                    })
                 })
                 .collect(),
         }
@@ -333,7 +354,7 @@ const PREFIXES: [&[u8]; 3] = [b"133;", b"7;", b"6973;"];
 /// `None`: not one of Penta's sequences. `Some(None)`: Penta's, with nothing to report.
 fn parse_body(body: &str) -> Option<Option<Event>> {
     if let Some(rest) = body.strip_prefix("133;") {
-        return Some(parse_133(rest).map(Event::Mark));
+        return Some(parse_133(rest));
     }
     if let Some(rest) = body.strip_prefix("7;") {
         return Some(parse_directory(rest).map(|d| Event::Mark(Mark::Directory(d))));
@@ -342,23 +363,30 @@ fn parse_body(body: &str) -> Option<Option<Event>> {
     Some(parse_6973(rest))
 }
 
-fn parse_133(rest: &str) -> Option<Mark> {
+fn parse_133(rest: &str) -> Option<Event> {
     let mut parts = rest.split(';');
     match parts.next()? {
-        "A" => Some(Mark::PromptStart),
-        "B" => Some(Mark::PromptEnd),
-        "C" => Some(Mark::OutputStart),
+        "A" => Some(Event::Mark(Mark::PromptStart)),
+        "B" => Some(Event::Mark(Mark::PromptEnd)),
+        "C" => Some(Event::Mark(Mark::OutputStart)),
         "D" => {
             let mut exit = None;
             let mut duration_ms = None;
+            let mut secret = None;
             for part in parts {
                 if let Some(ms) = part.strip_prefix("dur=") {
                     duration_ms = ms.parse().ok();
+                } else if let Some(s) = part.strip_prefix("penta=") {
+                    secret = is_secret(s).then(|| s.to_string());
                 } else if exit.is_none() && !part.contains('=') {
                     exit = part.parse().ok();
                 }
             }
-            Some(Mark::CommandEnd { exit, duration_ms })
+            Some(Event::CommandEnd {
+                secret,
+                exit,
+                duration_ms,
+            })
         }
         _ => None,
     }
