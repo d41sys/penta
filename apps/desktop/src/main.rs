@@ -824,7 +824,7 @@ fn shutdown_host_services(old_host: Arc<Host>) {
             oast_dns.shutdown();
         }
         if let Some(mut oast_smtp) = old_host.active_oast_smtp.lock().await.take() {
-            oast_smtp.shutdown();
+            oast_smtp.shutdown().await;
         }
         old_host.pty_sessions.lock().await.clear();
         if old_host.get_rest_api_status().running {

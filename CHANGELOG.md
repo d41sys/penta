@@ -80,6 +80,7 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 
 ### Fixed
 
+- Collaborator: starting the SMTP listener again on the port it runs on no longer fails because that port is still in use.
 - **The terminal's prompt no longer runs a command that a repository names.** The prompt asks git for the branch and for changes in every folder you enter. A filter set for one work tree or with an odd name, a partial clone that names its own SSH command, or in bash Ctrl-C at the wrong moment could make git run a program of the repository. The mark for changes now stays off where showing it would need such a program, and with a git older than 2.26.
 - The files Penta keeps passwords and keys in (`.penta-vault*` and the proxy's private key) are no longer listed, searched or read by `source_list`, `source_grep`, `source_read`, `re_load` or an evidence citation. Before, an agent whose source folder held the workspace could read them. An outside agent with a shell of its own, and a plugin whose manifest asks to read the workspace, still can.
 - An agent's question shows what the call does before you answer: the input is open and the line says the HTTP method. An outside agent's card offers one plain Deny or Reject first and Allow once last.

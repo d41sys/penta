@@ -407,7 +407,7 @@ async fn collaborator_hears_the_mail_the_lab_sends() -> TestResult {
             .is_ok_and(|all| all.iter().any(|c| format!("{c:?}").contains("mail7probe")))
     };
     wait_for(|| heard().then_some(()), "the mail").await?;
-    smtp.shutdown();
+    smtp.shutdown().await;
     Ok(())
 }
 
