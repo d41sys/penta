@@ -1027,7 +1027,8 @@ fn is_code(value: &str, oauth: bool) -> bool {
                     .get(..2)
                     .is_some_and(|hex| encoded.iter().any(|known| hex.eq_ignore_ascii_case(known)))
         })
-        && !value.contains("..")
+        // A path; in an OAuth exchange an encrypted token with an empty part.
+        && (oauth || !value.contains(".."))
         && ((has(u8::is_ascii_alphabetic)
             && has(u8::is_ascii_digit)
             && (long || (oauth && value.len() >= 8)))
@@ -1224,6 +1225,7 @@ mod code_tests {
             "/callback?code=M.C5%21Xy7Qm2Lx9aa%2aAb%24&state=s1",
             r#"{"url":"https:\/\/a.example\/callback?code=4\/0Xy7Qm2Lx9aa&state=s1"}"#,
             r#"{"grant_type":"authorization_code","code":"4\/0Xy7Qm2Lx9aa"}"#,
+            "/callback?code=eyJhbGciOiJkaXIifQ..Xy7Qm2Lx9aa.c2VjcmV0.dGFn&state=s1",
         ] {
             let out = scanner.redact_safe(text).0;
             assert!(!out.contains("Xy7Qm2Lx9aa"), "{text} -> {out}");
