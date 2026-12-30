@@ -766,7 +766,7 @@ fn toggle_socks5(app: &mut App) {
         app.spawn(
             async move {
                 if let Some(mut running) = host.active_socks5.lock().await.take() {
-                    running.shutdown();
+                    running.shutdown().await;
                 }
             },
             |app, _, ()| {

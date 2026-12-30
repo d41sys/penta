@@ -197,7 +197,7 @@ async fn rule_edits_forward_held_messages_they_no_longer_hold() -> TestResult {
 
     proxy.intercept.forward_all();
     tokio::time::timeout(STEP, page).await???;
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -230,7 +230,7 @@ async fn a_client_that_disconnects_while_held_leaves_the_queue() -> TestResult {
         Err(InterceptResolveError::NotPending(_))
     ));
     assert!(seen.try_recv().is_err(), "nothing reaches the upstream");
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -268,7 +268,7 @@ async fn intercept_the_response_to_this_request_holds_it_with_responses_off() ->
         .resolve(response.id, InterceptResolution::FORWARD)?;
     let resp = tokio::time::timeout(STEP, asked).await???;
     assert!(resp.ends_with("{\"ok\":true}"), "{resp}");
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -305,7 +305,7 @@ async fn response_rule_request_was_intercepted() -> TestResult {
         .intercept
         .resolve(response.id, InterceptResolution::FORWARD)?;
     tokio::time::timeout(STEP, loud).await???;
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -388,7 +388,7 @@ async fn dropped_messages_are_recorded_and_the_client_gets_a_502_page() -> TestR
     assert_eq!(dropped_resp.status_code, 200);
     assert!(dropped_resp.response_blob_hash.is_some());
     assert_eq!(rows.len(), 2, "one row per exchange");
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -446,7 +446,7 @@ async fn edits_that_change_the_target_are_refused_and_stay_held() -> TestResult 
         sent.start_line
     );
     tokio::time::timeout(STEP, client).await???;
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -513,7 +513,7 @@ async fn what_the_operator_forwards_is_what_is_sent() -> TestResult {
     assert_eq!(sent.values("cookie"), ["sid=operator"]);
     assert_eq!(sent.values("x-hook"), ["operator"]);
     tokio::time::timeout(STEP, client).await???;
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -526,7 +526,7 @@ async fn history_scope_filter_reads_the_full_url() -> TestResult {
         let resp = tokio::time::timeout(STEP, send(proxy.addr, get(up, path))).await??;
         assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
     }
-    proxy.shutdown();
+    proxy.shutdown().await;
 
     let spec: ScopeRuleSpec = serde_json::from_value(serde_json::json!({
         "kind": "exclude",
@@ -613,7 +613,7 @@ async fn the_master_switch_keeps_phase_settings_and_releases_everything_held() -
             .all(|d| d.automatic_reason.as_deref() == Some("intercept_off")),
         "{released:?}"
     );
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 

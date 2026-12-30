@@ -1555,7 +1555,7 @@ allow_hosts:\n  - 127.0.0.1:8080\ndeny_hosts: []\nallow_loopback_lab: true\nallo
             ]
         );
 
-        running.shutdown();
+        running.shutdown().await;
         server_handle.abort();
         Ok(())
     }
@@ -1791,7 +1791,7 @@ allow_hosts:\n  - 127.0.0.1:8080\ndeny_hosts: []\nallow_loopback_lab: true\nallo
             ]
         );
 
-        running.shutdown();
+        running.shutdown().await;
         server_handle.abort();
         Ok(())
     }

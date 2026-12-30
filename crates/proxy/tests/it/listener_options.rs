@@ -156,7 +156,7 @@ async fn tls_passthrough_host_is_tunneled_without_interception() -> TestResult {
             .await
             .is_err()
     );
-    running.shutdown();
+    running.shutdown().await;
     Ok(())
 }
 
@@ -179,7 +179,7 @@ async fn a_listener_says_whether_it_forwards_to_an_upstream_proxy() -> TestResul
         ..ListenerRouting::default()
     }))?;
     assert!(running.chains_upstream());
-    running.shutdown();
+    running.shutdown().await;
     Ok(())
 }
 
@@ -386,7 +386,7 @@ async fn upstream_rules_route_first_match_and_fall_back_to_direct() -> TestResul
     assert!(direct.contains("ORIGIN GET /direct HTTP/1.1"), "{direct}");
     assert_eq!(socks_tunnels.load(Ordering::SeqCst), 1);
 
-    running.shutdown();
+    running.shutdown().await;
     Ok(())
 }
 

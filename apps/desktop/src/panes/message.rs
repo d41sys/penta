@@ -1164,7 +1164,7 @@ fn open_staged(app: &mut App, staged: Result<String, NotStaged>) {
     let Some(host) = app.host.clone() else { return };
     let error = match staged {
         Ok(link) => {
-            app.spawn(host.open_testing_browser_url(link), |app, _, result| {
+            app.launch_browser(host.open_testing_browser_url(link), |app, result| {
                 if let Err(e) = result {
                     browser_not_opened(app, &e.to_string());
                 }
@@ -1275,9 +1275,9 @@ fn request_in_browser(app: &mut App, method: &str, url: &str) {
         return;
     }
     let Some(host) = app.host.clone() else { return };
-    app.spawn(
+    app.launch_browser(
         host.open_testing_browser_url(url.to_string()),
-        |app, _, result| {
+        |app, result| {
             if let Err(e) = result {
                 browser_not_opened(app, &e.to_string());
             }

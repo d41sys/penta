@@ -533,7 +533,7 @@ impl Lab<'_> {
             }
             alerts = now;
         }
-        proxy.shutdown();
+        proxy.shutdown().await;
         let methods: BTreeMap<i64, String> = ws
             .store
             .list_traffic(5_000)?

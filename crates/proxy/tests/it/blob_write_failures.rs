@@ -490,7 +490,7 @@ async fn capture_marks_an_exchange_whose_bodies_it_cannot_store() -> TestResult 
         "{}",
         row.state_reason
     );
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -663,7 +663,7 @@ async fn capture_keeps_the_start_of_a_body_over_its_limit_and_says_it_is_cut() -
         "{}",
         row.state_reason
     );
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -731,7 +731,7 @@ async fn the_proxy_sends_nothing_it_cannot_record_and_resumes_by_itself() -> Tes
     assert!(fetch(proxy.addr, addr).await?.starts_with("HTTP/1.1 200"));
     assert_eq!(store.recording_status().lost, 1);
 
-    proxy.shutdown();
+    proxy.shutdown().await;
     fs::remove_dir_all(&dir)?;
     Ok(())
 }
@@ -768,7 +768,7 @@ async fn a_slow_response_that_cannot_be_recorded_is_one_loss() -> TestResult {
     assert!(answer.ends_with("first, last"), "{answer}");
     let status = store.recording_status();
     assert_eq!((status.lost, status.lost_bodies), (1, 1));
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -802,7 +802,7 @@ async fn a_request_whose_body_cannot_be_stored_is_not_sent() -> TestResult {
     assert_eq!(served.load(Ordering::SeqCst), 0);
     let status = store.recording_status();
     assert_eq!((status.refused, status.lost_bodies), (1, 0));
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -837,7 +837,7 @@ async fn a_websocket_upgrade_that_cannot_be_recorded_is_not_sent() -> TestResult
     tokio::time::timeout(Duration::from_secs(5), client.read_exact(&mut response)).await??;
     assert!(response.starts_with(b"HTTP/1.1 503"));
     assert_eq!(served.load(Ordering::SeqCst), 0);
-    proxy.shutdown();
+    proxy.shutdown().await;
     fs::remove_dir_all(&dir)?;
     Ok(())
 }

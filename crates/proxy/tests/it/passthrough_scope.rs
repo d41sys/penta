@@ -79,7 +79,7 @@ async fn out_of_scope_http_and_connect_pass_through_unrecorded() -> Result<(), B
 
     assert!(running.intercept.list_pending().is_empty());
     assert!(store.list_traffic(10)?.is_empty());
-    running.shutdown();
+    running.shutdown().await;
     Ok(())
 }
 
@@ -130,7 +130,7 @@ async fn denylisted_host_is_refused_without_contacting_upstream() -> Result<(), 
 
     assert_eq!(contacted.load(Ordering::SeqCst), 0);
     assert!(store.list_traffic(10)?.is_empty());
-    running.shutdown();
+    running.shutdown().await;
     Ok(())
 }
 
@@ -194,7 +194,7 @@ async fn path_rules_decide_recording_on_in_scope_hosts() -> Result<(), Box<dyn E
     assert!(body_path("SAW GET /api/users HTTP/1.1").exists());
     assert!(!body_path("SAW GET /static/app.js HTTP/1.1").exists());
     assert!(store.queued_blob_removals()?.is_empty());
-    running.shutdown();
+    running.shutdown().await;
     Ok(())
 }
 
@@ -237,6 +237,6 @@ async fn out_of_scope_browsing_never_reaches_loopback_private_or_metadata()
             assert!(head.starts_with("HTTP/1.1 403"), "{request}: {head}");
         }
     }
-    running.shutdown();
+    running.shutdown().await;
     Ok(())
 }
