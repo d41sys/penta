@@ -69,7 +69,12 @@ pub fn announce_listener(workspace: &Path, addr: SocketAddr) -> io::Result<Liste
 #[must_use]
 pub fn live_listeners(workspace: &Path, port: u16) -> Vec<IpAddr> {
     let prefix = format!("listen-{port}-");
-    let Ok(entries) = std::fs::read_dir(workspace.join(DIR)) else {
+    let dir = workspace.join(DIR);
+    // A link here would lend this workspace the listeners of another.
+    if !std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir()) {
+        return Vec::new();
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
     entries

@@ -919,6 +919,17 @@ fn read_identity(
 mod tests {
     use super::is_own_listener;
 
+    /// Whether `done` comes true within a moment. A process another test starts holds copies of
+    /// this one's locks and sockets until it runs its own program.
+    fn soon(done: impl Fn() -> bool) -> bool {
+        (0..200).any(|_| {
+            done() || {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                false
+            }
+        })
+    }
+
     #[test]
     fn a_listener_is_reached_by_every_spelling_of_its_address() -> std::io::Result<()> {
         let workspace = tempfile::tempdir()?;
@@ -944,7 +955,7 @@ mod tests {
         }
         // What is no longer held is not believed.
         drop(v4);
-        assert!(!here("http://127.0.0.1:18788"));
+        assert!(soon(|| !here("http://127.0.0.1:18788")));
         let any = policy::announce_listener(workspace.path(), ([0_u16; 8], 18788).into())?;
         for url in ["http://127.0.0.1:18788", "http://[::1]:18788"] {
             assert!(here(url), "{url}");
@@ -966,7 +977,7 @@ mod tests {
         assert!(!here("localhost"));
         assert!(here("127.0.0.1"));
         drop(other);
-        assert!(here("localhost"));
+        assert!(soon(|| here("localhost")));
         Ok(())
     }
 
@@ -999,6 +1010,21 @@ mod tests {
                 Ok(false)
             );
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_notes_folder_lends_no_listener_of_another_workspace() -> std::io::Result<()> {
+        let (workspace, other) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let _theirs = policy::announce_listener(other.path(), ([127, 0, 0, 1], 18788).into())?;
+        std::os::unix::fs::symlink(
+            other.path().join(".penta-pace"),
+            workspace.path().join(".penta-pace"),
+        )?;
+        let url = "http://127.0.0.1:18788";
+        assert!(is_own_listener(other.path(), url));
+        assert!(!is_own_listener(workspace.path(), url));
         Ok(())
     }
 }
