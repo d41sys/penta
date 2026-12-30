@@ -996,8 +996,43 @@ pub(crate) fn request_unsafe_to_follow(
                 .any(|(name, value)| names_the_action(&name, &value))
 }
 
-/// A control's words longer than this are prose, not the name of an action.
-const MAX_LABEL_WORDS: usize = 4;
+/// A value's words longer than this are prose, not the name of an action.
+const MAX_VALUE_WORDS: usize = 4;
+
+/// What a control says when using it signs out or takes something away, in lower case. A form
+/// that says one is not submitted, and the browser crawl does not click what does. Addresses
+/// that account scans skip are judged by the shorter lists above.
+pub(crate) const DESTRUCTIVE_WORDS: &[&str] = &[
+    "delete",
+    "remove",
+    "destroy",
+    "drop",
+    "revoke",
+    "deactivate",
+    "unsubscribe",
+    "purge",
+    "erase",
+    "terminate",
+    "cancel account",
+    "close account",
+    "logout",
+    "log out",
+    "signout",
+    "sign out",
+    "xóa",
+    "xoá",
+    "hủy tài khoản",
+    "huỷ tài khoản",
+    "đăng xuất",
+];
+
+/// Whether `text` holds one of [`DESTRUCTIVE_WORDS`] as whole words.
+fn says_destructive(text: &str) -> bool {
+    let said = format!(" {} ", value_words(text).join(" "));
+    DESTRUCTIVE_WORDS
+        .iter()
+        .any(|word| said.contains(&format!(" {word} ")))
+}
 
 /// Whether submitting a form signs out or looks like deleting: by its method and address
 /// ([`unsafe_to_follow`]), the name or value of a field or button (a method override among
@@ -1009,17 +1044,20 @@ pub(crate) fn form_signs_out_or_destroys(
     values: &[(String, String)],
     buttons: &[String],
 ) -> bool {
-    let short = |text: &str| value_words(text).len() <= MAX_LABEL_WORDS;
+    let path = percent_encoding::percent_decode_str(action.path()).decode_utf8_lossy();
     unsafe_to_follow(method, action)
+        || says_destructive(&path)
         || names.iter().any(|name| action_signs_out_or_destroys(name))
         || values.iter().any(|(name, value)| {
-            names_the_action(name, value) || short(value) && action_signs_out_or_destroys(value)
+            names_the_action(name, value)
+                || value_words(value).len() <= MAX_VALUE_WORDS
+                    && (action_signs_out_or_destroys(value) || says_destructive(value))
         })
-        // A button is a command, so any word of the list counts: `Remove member`.
+        // A button is a command, so any word of the lists counts: `Yes, remove my account`.
         || buttons.iter().any(|label| {
-            short(label)
-                && (action_signs_out_or_destroys(label)
-                    || value_words(label).iter().any(|word| signs_out_or_destroys(word)))
+            says_destructive(label)
+                || action_signs_out_or_destroys(label)
+                || value_words(label).iter().any(|word| signs_out_or_destroys(word))
         })
 }
 

@@ -247,7 +247,7 @@ pub(crate) struct Proxy {
 }
 
 impl Proxy {
-    fn command(bench: &Bench) -> Command {
+    pub(crate) fn command(bench: &Bench) -> Command {
         let mut command = bench.penta();
         command
             .args(["proxy", "--listen", "127.0.0.1:0", "--workspace"])

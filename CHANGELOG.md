@@ -89,7 +89,7 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 - A send from Repeater, the agent or `penta-cli replay` that cannot connect or gets no answer is now in History, marked failed.
 - A crawl lists the addresses it was redirected through.
 - A scan sends a form with the values it came with, CSRF token included, and lists a form the server turns away (400, 401, 403, 419 or 422 among others) as not tested instead of clean. A form that by its address, fields or buttons may sign out or delete is left out and listed.
-- `penta-cli proxy` uses the same CA on every run, the one the desktop app uses; it made a new one each time.
+- `penta-cli proxy` uses the same CA on every run, the one the desktop app uses; it made a new one each time. When it cannot keep one it says why; where Penta's folder belongs to another user, the desktop app refuses rather than write the key into the workspace.
 - The desktop packages carry the bundled plugins. Installed from a package, the app listed none under Tools & Guides and Extensions. The suites in Workflows come from the same list, no longer from a `registry/` in the folder that is open.
 - The desktop packages carry `penta-cli` beside the app. Without it, an outside agent started from an installed app had none of Penta's tools.
 - **The terminal's prompt no longer runs a command that a repository names.** The prompt asks git for the branch and for changes in every folder you enter. A filter set for one work tree or with an odd name, a partial clone that names its own SSH command, or in bash Ctrl-C at the wrong moment could make git run a program of the repository. The mark for changes now stays off where showing it would need such a program, and with a git older than 2.26.

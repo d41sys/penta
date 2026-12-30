@@ -1841,6 +1841,9 @@ pub fn extract_html_surface(html: &str, base_url: &Url, config: &CrawlConfig) ->
     let mut seen_js_eps = BTreeSet::new();
     let mut hidden_containers: Vec<String> = Vec::new();
     let mut current_form: Option<ActiveForm> = None;
+    let mut forms: Vec<ActiveForm> = Vec::new();
+    // Buttons and inputs that name their form, and what stands inside each `<button>`.
+    let mut outside: Vec<(ParsedTag, &str)> = Vec::new();
 
     let bytes = html.as_bytes();
     let mut idx = 0usize;
@@ -1887,7 +1890,7 @@ pub fn extract_html_surface(html: &str, base_url: &Url, config: &CrawlConfig) ->
             if tag.name == "form"
                 && let Some(form) = current_form.take()
             {
-                out.forms.push(form.into_discovered());
+                forms.push(form);
             }
             if tag.name == "select"
                 && let Some(ref mut form) = current_form
@@ -1992,7 +1995,7 @@ pub fn extract_html_surface(html: &str, base_url: &Url, config: &CrawlConfig) ->
             }
             "form" => {
                 if let Some(prev) = current_form.take() {
-                    out.forms.push(prev.into_discovered());
+                    forms.push(prev);
                 }
                 let action_raw = tag.attr("action").unwrap_or("").trim();
                 let mut resolved_action = if action_raw.is_empty() {
@@ -2023,6 +2026,7 @@ pub fn extract_html_surface(html: &str, base_url: &Url, config: &CrawlConfig) ->
                 }
 
                 current_form = Some(ActiveForm {
+                    id: tag.attr("id").map(|id| id.trim().to_string()),
                     action_url: resolved_action.to_string(),
                     method,
                     field_names: Vec::new(),
@@ -2049,12 +2053,17 @@ pub fn extract_html_surface(html: &str, base_url: &Url, config: &CrawlConfig) ->
                 }
             }
             "input" | "select" | "textarea" | "button" => {
-                if let Some(ref mut form) = current_form {
-                    let text = if tag.name == "button" {
-                        consume_raw_element_body(html, idx, "button").0
-                    } else {
-                        ""
-                    };
+                let text = if tag.name == "button" {
+                    consume_raw_element_body(html, idx, "button").0
+                } else {
+                    ""
+                };
+                if tag.has_attr("form") {
+                    if tag.name == "button" || tag.name == "input" {
+                        outside.push((tag, text));
+                        continue;
+                    }
+                } else if let Some(ref mut form) = current_form {
                     form.button(&tag, text, base_url);
                 }
                 if let Some(ref mut form) = current_form
@@ -2116,8 +2125,21 @@ pub fn extract_html_surface(html: &str, base_url: &Url, config: &CrawlConfig) ->
     }
 
     if let Some(form) = current_form.take() {
-        out.forms.push(form.into_discovered());
+        forms.push(form);
     }
+
+    for (tag, text) in outside {
+        let owner = tag.attr("form").map(str::trim);
+        if let Some(form) = forms.iter_mut().find(|form| form.id.as_deref() == owner) {
+            form.button(&tag, text, base_url);
+            // Judged, not sent: `_method=delete` kept beside the form.
+            if let (Some(name), Some(value)) = (tag.attr("name"), tag.attr("value")) {
+                form.values
+                    .push((name.trim().to_string(), decode_basic_entities(value)));
+            }
+        }
+    }
+    out.forms = forms.into_iter().map(ActiveForm::into_discovered).collect();
 
     // Fetching where such a GET form goes would submit it with nothing in it.
     for form in out.forms.iter().filter(|form| form.method == "GET") {
@@ -2131,6 +2153,8 @@ pub fn extract_html_surface(html: &str, base_url: &Url, config: &CrawlConfig) ->
 }
 
 struct ActiveForm {
+    /// Its `id`, which controls elsewhere on the page name it by.
+    id: Option<String>,
     action_url: String,
     method: String,
     field_names: Vec<String>,
@@ -2170,9 +2194,21 @@ impl ActiveForm {
         self.buttons.extend(
             labels
                 .iter()
+                .chain(&["name"])
                 .filter_map(|key| tag.attr(key))
                 .map(decode_basic_entities),
         );
+        // An icon says what it does in its own words.
+        for (at, _) in text.match_indices('<') {
+            if let TagParseOutcome::Parsed(inner, _) = parse_html_tag(text, at) {
+                self.buttons.extend(
+                    labels
+                        .iter()
+                        .filter_map(|key| inner.attr(key))
+                        .map(decode_basic_entities),
+                );
+            }
+        }
         // The text without the tags inside it, such as an icon.
         let words: String = text
             .split('<')

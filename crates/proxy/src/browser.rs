@@ -24,7 +24,7 @@ use url::Url;
 use crate::api_audit::ApiAuditSeverity;
 use crate::api_scan::{EndpointFinding, persist_endpoint_finding};
 use crate::intruder::{AttackContext, AttackControl};
-use crate::login::{form_signs_out_or_destroys, unsafe_to_follow};
+use crate::login::{DESTRUCTIVE_WORDS, form_signs_out_or_destroys, unsafe_to_follow};
 use crate::websocket::{WsFrameDecoder, encode_ws_frame};
 
 const CDP_CALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1669,8 +1669,11 @@ impl Crawl<'_> {
         on_event: &mut impl FnMut(BrowserCrawlEvent),
     ) -> Vec<String> {
         let mut found = Vec::new();
+        // Words the page is not to be clicked on, as a JavaScript list.
+        let words = serde_json::Value::from(DESTRUCTIVE_WORDS);
+        let clickables = CLICKABLES_JS.replace("__WORDS__", &words.to_string());
         let count = self
-            .evaluate(&format!("({CLICKABLES_JS})().length"))
+            .evaluate(&format!("({clickables})().length"))
             .await
             .ok()
             .and_then(|v| v.as_u64())
@@ -1680,7 +1683,7 @@ impl Crawl<'_> {
             let before = self.evaluate("location.href").await.unwrap_or(Value::Null);
             let _ = self
                 .evaluate(&format!(
-                    "(() => {{ const el = ({CLICKABLES_JS})()[{i}]; if (el) el.click(); }})()"
+                    "(() => {{ const el = ({clickables})()[{i}]; if (el) el.click(); }})()"
                 ))
                 .await;
             self.settle(on_event).await;
@@ -1906,11 +1909,15 @@ const EXTRACT_JS: &str = r#"(() => {
       .filter((e) => e.name && (e.type === "hidden" || e.value))
       .filter((e) => (e.type !== "radio" && e.type !== "checkbox") || e.checked)
       .map((e) => [e.name, String(e.value)]),
-    buttons: [...f.elements]
-      .filter((e) => e.type === "submit" || e.type === "image")
-      .flatMap((e) => [e.value, e.innerText, e.title, e.getAttribute("aria-label")])
+    // `elements` leaves image inputs out.
+    buttons: [...f.elements, ...document.querySelectorAll('input[type="image" i]')]
+      .filter((e) => e.form === f && (e.type === "submit" || e.type === "image"))
+      .flatMap((e) => [e, ...e.querySelectorAll("img, [aria-label], [title]")])
+      .flatMap((e) => ["name", "value", "alt", "title", "aria-label"]
+        .map((key) => e.getAttribute(key)).concat(e.innerText))
       .filter(Boolean),
-    formactions: [...f.elements]
+    formactions: [...f.elements, ...document.querySelectorAll('input[type="image" i]')]
+      .filter((e) => e.form === f)
       .filter((e) => e.getAttribute("formaction"))
       .map((e) => abs(e.getAttribute("formaction")))
       .filter(Boolean),
@@ -1924,7 +1931,7 @@ const CLICKABLES_JS: &str = r##"() => [...document.querySelectorAll(
 )].filter((el) => {
   const text = (el.innerText || el.value || el.getAttribute("aria-label") || "").toLowerCase();
   return el.offsetParent !== null && !el.closest("form") && !el.form &&
-    !/(delete|remove|log ?out|sign ?out|destroy|drop|revoke|deactivate|unsubscribe|cancel account)/.test(text);
+    !__WORDS__.some((word) => text.normalize("NFC").includes(word));
 })"##;
 
 /// Wraps DOM sinks; a value holding the canary followed by a source tag is reported. A script

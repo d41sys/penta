@@ -3672,8 +3672,11 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 .with_pipeline(controls)
                 .with_announce_in(layout.root.clone());
             // Without one the CA lasts this run only and is written nowhere.
-            if let Some(dir) = proxy::shared_ca_dir() {
-                options = options.with_ca_dir(dir);
+            match proxy::shared_ca_dir() {
+                Ok(dir) => options = options.with_ca_dir(dir),
+                Err(why) => eprintln!(
+                    "warning: the CA is not kept, so clients have to trust a new one each run: {why}"
+                ),
             }
             if vault {
                 let secrets =

@@ -21,17 +21,36 @@ const CERT_BEGIN: &str = "-----BEGIN CERTIFICATE-----";
 /// A CA folder holds a handful of files.
 const MAX_LISTED_FILES: usize = 256;
 
-/// The folder of the CA that every workspace and every way of running Penta shares, so a
-/// certificate trusted once stays trusted: `proxy-ca` in Penta's own folder. `None` when that
-/// folder is not an absolute path, or belongs to another user (as under `sudo`): a key is
-/// then not left in the current folder, nor for its owner to be unable to read.
-#[must_use]
-pub fn shared_ca_dir() -> Option<PathBuf> {
-    own_ca_dir(os::penta_home()?)
+/// Why no CA is kept from one run to the next.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum NoSharedCa {
+    #[error("there is no home folder to keep it in")]
+    NoHome,
+    #[error("Penta's folder {0} is not a full path")]
+    Relative(String),
+    #[error("Penta's folder {0} belongs to another user")]
+    AnothersHome(String),
 }
 
-fn own_ca_dir(home: PathBuf) -> Option<PathBuf> {
-    (home.is_absolute() && !belongs_to_another(&home)).then(|| home.join("proxy-ca"))
+/// The folder of the CA that every workspace and every way of running Penta shares, so a
+/// certificate trusted once stays trusted: `proxy-ca` in Penta's own folder.
+///
+/// # Errors
+/// Why there is none: a key is not left in the current folder, nor in another user's (as
+/// under `sudo`) for its owner to be unable to read.
+pub fn shared_ca_dir() -> Result<PathBuf, NoSharedCa> {
+    own_ca_dir(os::penta_home().ok_or(NoSharedCa::NoHome)?)
+}
+
+fn own_ca_dir(home: PathBuf) -> Result<PathBuf, NoSharedCa> {
+    let shown = || home.display().to_string();
+    if !home.is_absolute() {
+        Err(NoSharedCa::Relative(shown()))
+    } else if belongs_to_another(&home) {
+        Err(NoSharedCa::AnothersHome(shown()))
+    } else {
+        Ok(home.join("proxy-ca"))
+    }
 }
 
 /// Whether `home` is another user's or, not made yet, would be made in a folder of another
@@ -264,18 +283,22 @@ impl WorkspaceCa {
 
 #[cfg(test)]
 mod tests {
-    use super::own_ca_dir;
+    use super::{NoSharedCa, own_ca_dir};
     use std::path::PathBuf;
 
     #[test]
     fn the_ca_is_kept_only_in_an_absolute_home_of_this_user() -> std::io::Result<()> {
         let dir = tempfile::tempdir()?;
         let new = dir.path().join("not-made-yet");
-        assert_eq!(own_ca_dir(new.clone()), Some(new.join("proxy-ca")));
-        assert_eq!(own_ca_dir(PathBuf::from("relative/home")), None);
+        assert_eq!(own_ca_dir(new.clone()), Ok(new.join("proxy-ca")));
+        assert_eq!(
+            own_ca_dir(PathBuf::from("relative/home")),
+            Err(NoSharedCa::Relative("relative/home".into()))
+        );
         // The root folder is another user's to everyone but root.
         if policy::effective_user().is_some_and(|user| user != 0) {
-            assert_eq!(own_ca_dir(PathBuf::from("/")), None);
+            let others = Err(NoSharedCa::AnothersHome("/".into()));
+            assert_eq!(own_ca_dir(PathBuf::from("/")), others);
         }
         // A folder that cannot be made or used is named.
         std::fs::write(&new, b"a file")?;

@@ -880,6 +880,33 @@ fn a_form_that_may_sign_out_or_delete_says_so() -> Result<(), Box<dyn std::error
         r#"<form method="post" action="/x"><button><i class="bin"></i> Delete</button></form>"#,
         r#"<form method="post" action="/x"><button formaction="/x/destroy">Go</button></form>"#,
         r#"<form method="get" action="/logout"><button>Bye</button></form>"#,
+        // Buttons and inputs that name the form from outside it.
+        r#"<button form="f1">Delete</button><form id="f1" method="post" action="/x"></form>"#,
+        r#"<form id="f1" method="post" action="/x"></form><input type="submit" form="f1" value="Delete">"#,
+        r#"<form id="f1" method="post" action="/x"></form><input type="image" form="f1" alt="Delete">"#,
+        r#"<form id="f1" method="post" action="/x"></form><input type="hidden" form="f1" name="_method" value="delete">"#,
+        r#"<form id="f1" method="post" action="/x"></form><button form="f1" formaction="/x/destroy">Go</button>"#,
+        // Pictures on buttons.
+        r#"<form method="post" action="/x"><input type="image" src="bin.png" alt="Delete"></form>"#,
+        r#"<form method="post" action="/x"><button><img src="bin.png" alt="Delete"></button></form>"#,
+        r#"<form method="post" action="/x"><button><span aria-label="Delete"></span></button></form>"#,
+        // Words.
+        r#"<form method="post" action="/x"><button>Yes, remove my whole account</button></form>"#,
+        r#"<form method="post" action="/x"><button>Unsubscribe</button></form>"#,
+        r#"<form method="post" action="/x"><button>Cancel account</button></form>"#,
+        r#"<form method="post" action="/x"><button>Close account</button></form>"#,
+        r#"<form method="post" action="/x"><button>Drop database</button></form>"#,
+        r#"<form method="post" action="/x"><button>Revoke</button></form>"#,
+        r#"<form method="post" action="/x"><button>Deactivate</button></form>"#,
+        r#"<form method="post" action="/x"><button>Purge</button></form>"#,
+        r#"<form method="post" action="/x"><button>Erase all</button></form>"#,
+        r#"<form method="post" action="/x"><button>Terminate</button></form>"#,
+        r#"<form method="post" action="/x"><button>Xóa bài viết</button></form>"#,
+        r#"<form method="post" action="/x"><button>Xoá</button></form>"#,
+        r#"<form method="post" action="/x"><button>Hủy tài khoản</button></form>"#,
+        r#"<form method="post" action="/x"><button>Đăng xuất</button></form>"#,
+        r#"<form method="post" action="/x"><input type="hidden" name="intent" value="unsubscribe"></form>"#,
+        r#"<form method="post" action="/newsletter/unsubscribe"><button>Confirm</button></form>"#,
     ] {
         let extracted = extract_html_surface(form, &base, &CrawlConfig::default());
         assert!(extracted.forms[0].destroys, "{form}");
@@ -892,6 +919,8 @@ fn a_form_that_may_sign_out_or_delete_says_so() -> Result<(), Box<dyn std::error
         r#"<form method="post" action="/comment"><textarea name="body">please do not delete this post</textarea><button>Save</button></form>"#,
         r#"<form method="post" action="/list"><button type="button">Remove row</button><input type="reset" value="Reset"><button>Add</button></form>"#,
         r#"<form method="get" action="/search"><input name="q"><input type="submit" value="Search"></form>"#,
+        r#"<form id="f1" method="post" action="/x"><button>Save</button></form><button form="f2">Delete</button>"#,
+        r#"<form method="post" action="/dragdrop"><button>Close</button><button>Cancel</button></form>"#,
     ] {
         let extracted = extract_html_surface(form, &base, &CrawlConfig::default());
         assert!(!extracted.forms[0].destroys, "{form}");

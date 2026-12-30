@@ -15,7 +15,7 @@ pub mod authz;
 pub mod browser;
 pub mod ca;
 mod ca_store;
-pub use ca_store::shared_ca_dir;
+pub use ca_store::{NoSharedCa, shared_ca_dir};
 pub mod codegen;
 pub mod comparer;
 pub mod crawler;
