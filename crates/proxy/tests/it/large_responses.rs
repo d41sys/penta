@@ -96,7 +96,7 @@ async fn a_response_over_the_limit_arrives_whole_and_is_recorded_as_cut() -> Tes
         row.state_reason
     );
     assert_eq!(stored(&blobs, &row)?.len(), CAPTURE);
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -142,7 +142,7 @@ async fn a_slow_response_reaches_the_client_as_it_arrives() -> TestResult {
     let row = finished(&store).await?;
     assert_eq!(stored(&blobs, &row)?, b"firstlast");
     assert!(row.state_reason.is_empty(), "{}", row.state_reason);
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -183,7 +183,7 @@ async fn trailers_pass_through_over_http2() -> TestResult {
         Some(&hyper::header::HeaderValue::from_static("0"))
     );
     assert_eq!(body.to_bytes(), "message");
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -210,7 +210,7 @@ async fn an_upstream_that_dies_midway_is_a_broken_transfer() -> TestResult {
             "{}",
             row.state_reason
         );
-        proxy.shutdown();
+        proxy.shutdown().await;
     }
     Ok(())
 }
@@ -251,7 +251,7 @@ async fn a_client_that_goes_away_stops_the_upstream_read() -> TestResult {
         row.state_reason
     );
     assert_eq!(row.state, TrafficState::Failed, "never read as whole");
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -292,7 +292,7 @@ async fn a_body_rule_does_not_hold_back_a_response_over_the_limit() -> TestResul
         "{}",
         row.state_reason
     );
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -352,7 +352,7 @@ async fn a_response_that_cannot_be_searched_for_a_secret_is_withheld() -> TestRe
     assert!(stored(&blobs, &row).map_or(true, |b| {
         !b.windows(SECRET.len()).any(|w| w == SECRET.as_bytes())
     }));
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -389,7 +389,7 @@ async fn passive_checks_read_the_kept_start_of_a_compressed_body() -> TestResult
         alerts.iter().any(|a| a.rule_id == "PASSIVE-ERR-STACKTRACE"),
         "{alerts:?}"
     );
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -416,7 +416,7 @@ async fn head_and_304_keep_the_length_they_name() -> TestResult {
         }
         assert!(resp.into_body().collect().await?.to_bytes().is_empty());
         assert_eq!(finished(&store).await?.state, TrafficState::Complete);
-        proxy.shutdown();
+        proxy.shutdown().await;
     }
     Ok(())
 }
@@ -445,7 +445,7 @@ async fn an_upload_over_the_limit_is_answered_and_recorded() -> TestResult {
     assert!(row.request_body_missing);
     assert!(row.state_reason.contains("413"), "{}", row.state_reason);
     assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 0);
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -524,7 +524,7 @@ async fn a_response_that_never_ends_shows_what_came_and_stays_marked() -> TestRe
     rules.dedup();
     assert!(!rules.is_empty());
     assert_eq!(rules.len(), alerts.len(), "one alert for each rule");
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -561,7 +561,7 @@ async fn a_body_that_ends_late_is_whole_in_history() -> TestResult {
     assert_eq!(row.state, TrafficState::Complete);
     assert!(!row.response_body_cut(), "{}", row.state_reason);
     assert_eq!(stored(&blobs, &row)?, b"first, last");
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -575,7 +575,7 @@ async fn a_body_that_breaks_late_fails_its_row() -> TestResult {
     let row = finished(&store).await?;
     assert_eq!(row.state, TrafficState::Failed, "{}", row.state_reason);
     assert!(row.response_body_cut(), "{}", row.state_reason);
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -597,7 +597,7 @@ async fn a_known_length_that_trickles_is_shown_before_it_ends() -> TestResult {
     let row = arriving(&store).await?;
     assert_eq!(row.state, TrafficState::Pending);
     assert_eq!(stored(&blobs, &row)?, b"start");
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -625,7 +625,7 @@ async fn a_stream_that_never_says_it_ended_still_delivers_the_length_it_named() 
     let (status, body) = tokio::time::timeout(WAIT, client.get("/")).await??;
     assert_eq!((status, &body[..]), (200, &b"hello"[..]));
     assert_eq!(finished(&store).await?.state, TrafficState::Complete);
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -680,7 +680,7 @@ async fn unread_downloads_do_not_freeze_the_other_requests_to_the_host() -> Test
     .await??;
     assert_eq!(small.to_bytes(), "ok");
     assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 2);
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -710,7 +710,7 @@ async fn header_rules_apply_to_a_held_response_over_the_limit() -> TestResult {
     let resp = client.request("GET", "/", &[]).await?;
     assert_eq!(resp.headers()["x-marked"], "yes");
     assert_eq!(resp.into_body().collect().await?.to_bytes().len(), HUGE);
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -747,7 +747,7 @@ async fn nothing_is_left_of_a_row_deleted_before_it_showed_its_response() -> Tes
         Ok::<_, domain::StoreError>(())
     })
     .await??;
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -786,7 +786,7 @@ async fn a_shown_part_stays_marked_as_cut_when_the_whole_cannot_be_recorded() ->
     assert_eq!(row.state, TrafficState::Failed);
     assert!(row.response_body_cut(), "{}", row.state_reason);
     assert!(row.state_reason.contains("no room"), "{}", row.state_reason);
-    proxy.shutdown();
+    proxy.shutdown().await;
     std::fs::remove_dir_all(&dir)?;
     Ok(())
 }

@@ -193,7 +193,7 @@ async fn a_slow_exchange_is_pending_in_history_then_completed_in_place() -> Test
         .position(|e| e.kind == EventKind::TrafficExchangeCaptured)
         .ok_or("no captured event")?;
     assert!(started < captured);
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -224,7 +224,7 @@ async fn an_upstream_that_hangs_up_fails_the_row() -> TestResult {
         0,
         "a failed exchange is not a capture: scanners never see it"
     );
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -260,7 +260,7 @@ async fn a_pending_exchange_deleted_before_its_response_queues_the_response_body
     .await
     .map_err(|_| "the response body was never queued for removal")?;
     assert!(store.list_traffic(50)?.is_empty(), "no row comes back");
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -281,7 +281,7 @@ async fn a_client_that_goes_away_fails_the_row() -> TestResult {
     assert_eq!(row.state, TrafficState::Failed);
     assert!(row.state_reason.contains("client disconnected"), "{row:?}");
     release.notify_one();
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -316,7 +316,7 @@ async fn a_proxy_start_interrupts_left_over_rows_but_a_live_exchange_still_compl
         events_for(&bus.snapshot(), EventKind::TrafficExchangeCaptured, done.id),
         1
     );
-    first.shutdown();
-    second.shutdown();
+    first.shutdown().await;
+    second.shutdown().await;
     Ok(())
 }

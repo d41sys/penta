@@ -55,7 +55,7 @@ async fn requests_on_one_client_connection_share_one_upstream_connection() -> Te
     let mut other = H1::open(&proxy, addr.port()).await?;
     assert_eq!(other.get("/other").await?.0, 200);
     assert_eq!(connections.load(Ordering::SeqCst), 2);
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -90,7 +90,7 @@ async fn concurrent_requests_share_an_http2_upstream_connection() -> TestResult 
         assert_eq!(body?, "ok");
     }
     assert_eq!(connections.load(Ordering::SeqCst), 1);
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -132,7 +132,7 @@ async fn concurrent_requests_to_an_http1_server_are_all_answered_and_then_reused
         first_burst,
         "the second burst opens none"
     );
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -167,7 +167,7 @@ async fn a_server_that_closes_after_each_answer_is_dialled_again() -> TestResult
             assert_eq!(client.get("/b").await?.0, 200, "closed while idle");
             assert_eq!(connections.load(Ordering::SeqCst), 5);
         }
-        proxy.shutdown();
+        proxy.shutdown().await;
     }
     Ok(())
 }
@@ -197,7 +197,7 @@ async fn a_post_the_server_may_have_read_is_not_sent_again() -> TestResult {
     assert_eq!(resp.status().as_u16(), 502);
     assert_eq!(posts.load(Ordering::SeqCst), 1);
     assert_eq!(connections.load(Ordering::SeqCst), 1);
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -261,7 +261,7 @@ async fn an_ntlm_sign_in_stays_on_one_connection_and_to_one_client() -> TestResu
     assert_eq!(over(&mut other, "NTLM type3").await?, (401, "2".into()));
     assert_eq!(over(&mut client, "").await?, (200, "1".into()));
     assert_eq!(connections.load(Ordering::SeqCst), 2);
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -280,7 +280,7 @@ async fn a_settings_change_stops_reuse_at_once() -> TestResult {
     assert_eq!(connections.load(Ordering::SeqCst), 3, "upstream settings");
     client.get("/4").await?;
     assert_eq!(connections.load(Ordering::SeqCst), 3);
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -312,7 +312,7 @@ async fn a_host_denied_between_two_requests_is_not_reached_on_the_kept_connectio
     );
     assert_eq!(client.get("/2").await?.0, 403);
     assert_eq!(requests.load(Ordering::SeqCst), 1);
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -394,7 +394,7 @@ async fn a_request_held_while_an_upstream_proxy_is_added_goes_through_it() -> Te
         2,
         "not on the direct one"
     );
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -428,7 +428,7 @@ async fn an_asset_rule_added_between_two_requests_applies_to_the_kept_connection
     ]));
     assert_eq!(client.get("/2").await?.0, 403);
     assert_eq!(requests.load(Ordering::SeqCst), 1);
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -494,7 +494,7 @@ async fn a_kept_connection_that_closes_under_a_get_is_tried_once_more() -> TestR
         rows[0].state_reason
     );
     assert_eq!(rows[1].state_reason, "");
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -529,7 +529,7 @@ async fn nothing_that_may_have_done_something_is_sent_twice() -> TestResult {
         let resp = client.request(method, path, headers).await?;
         assert_eq!(resp.status().as_u16(), 502, "{tag}");
         assert_eq!(noted(&sent).len(), 2, "{tag}: {:?}", noted(&sent));
-        proxy.shutdown();
+        proxy.shutdown().await;
     }
     Ok(())
 }
@@ -545,7 +545,7 @@ async fn a_new_connection_that_closes_is_not_tried_again() -> TestResult {
     let mut client = H1::open(&proxy, addr.port()).await?;
     assert_eq!(client.get("/").await?.0, 502);
     assert_eq!(connections.load(Ordering::SeqCst), 1);
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -622,7 +622,7 @@ async fn what_http2_says_it_did_not_process_is_sent_again_whatever_the_method() 
             resp.into_body().collect().await?;
         }
         assert_eq!(connections.load(Ordering::SeqCst), 2, "goaway: {goaway}");
-        proxy.shutdown();
+        proxy.shutdown().await;
     }
     Ok(())
 }
@@ -645,7 +645,7 @@ async fn measure_reuse() -> TestResult {
         connections.load(Ordering::SeqCst),
         started.elapsed()
     );
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -674,7 +674,7 @@ async fn a_request_that_failed_on_both_sends_says_it_went_twice() -> TestResult 
         "{}",
         row.state_reason
     );
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -749,6 +749,6 @@ async fn a_connection_that_has_answered_nothing_is_not_taken_for_a_kept_one() ->
     let (one, two) = tokio::time::timeout(Duration::from_secs(20), both).await?;
     assert_eq!((one?.status().as_u16(), two?.status().as_u16()), (502, 502));
     assert_eq!(connections.load(Ordering::SeqCst), 1);
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
