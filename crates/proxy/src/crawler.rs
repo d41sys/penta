@@ -2058,22 +2058,20 @@ pub fn extract_html_surface(html: &str, base_url: &Url, config: &CrawlConfig) ->
                 } else {
                     ""
                 };
-                if tag.has_attr("form") {
-                    if tag.name == "button" || tag.name == "input" {
-                        outside.push((tag, text));
-                        continue;
-                    }
-                } else if let Some(ref mut form) = current_form {
+                let names_its_form =
+                    tag.has_attr("form") && (tag.name == "button" || tag.name == "input");
+                if !tag.has_attr("form")
+                    && let Some(ref mut form) = current_form
+                {
                     form.button(&tag, text, base_url);
                 }
-                if let Some(ref mut form) = current_form
+                if !names_its_form
+                    && let Some(ref mut form) = current_form
                     && let Some(name) = tag.attr("name")
                 {
                     let trimmed = name.trim();
                     if !trimmed.is_empty() {
-                        if form.seen_fields.insert(trimmed.to_string()) {
-                            form.field_names.push(trimmed.to_string());
-                        }
+                        form.field(trimmed);
                         match tag.name.as_str() {
                             "select" => form.select = Some(trimmed.to_string()),
                             "textarea" => {
@@ -2083,20 +2081,7 @@ pub fn extract_html_surface(html: &str, base_url: &Url, config: &CrawlConfig) ->
                                     form.value(trimmed, decode_basic_entities(text), false);
                                 }
                             }
-                            _ => {
-                                let kind = tag.attr("type").map_or("", str::trim);
-                                let checkable = kind.eq_ignore_ascii_case("radio")
-                                    || kind.eq_ignore_ascii_case("checkbox");
-                                if let Some(value) = tag.attr("value")
-                                    && (!value.is_empty() || kind.eq_ignore_ascii_case("hidden"))
-                                {
-                                    form.value(
-                                        trimmed,
-                                        decode_basic_entities(value),
-                                        checkable && tag.has_attr("checked"),
-                                    );
-                                }
-                            }
+                            _ => form.input_value(trimmed, &tag),
                         }
                     }
                 }
@@ -2119,6 +2104,9 @@ pub fn extract_html_surface(html: &str, base_url: &Url, config: &CrawlConfig) ->
                         );
                     }
                 }
+                if names_its_form {
+                    outside.push((tag, text));
+                }
             }
             _ => {}
         }
@@ -2132,10 +2120,9 @@ pub fn extract_html_surface(html: &str, base_url: &Url, config: &CrawlConfig) ->
         let owner = tag.attr("form").map(str::trim);
         if let Some(form) = forms.iter_mut().find(|form| form.id.as_deref() == owner) {
             form.button(&tag, text, base_url);
-            // Judged, not sent: `_method=delete` kept beside the form.
-            if let (Some(name), Some(value)) = (tag.attr("name"), tag.attr("value")) {
-                form.values
-                    .push((name.trim().to_string(), decode_basic_entities(value)));
+            if let Some(name) = tag.attr("name").map(str::trim).filter(|n| !n.is_empty()) {
+                form.field(name);
+                form.input_value(name, &tag);
             }
         }
     }
@@ -2169,6 +2156,27 @@ struct ActiveForm {
 }
 
 impl ActiveForm {
+    fn field(&mut self, name: &str) {
+        if self.seen_fields.insert(name.to_string()) {
+            self.field_names.push(name.to_string());
+        }
+    }
+
+    /// The value the `<input>` or `<button>` called `name` came with.
+    fn input_value(&mut self, name: &str, tag: &ParsedTag) {
+        let kind = tag.attr("type").map_or("", str::trim);
+        let checkable = kind.eq_ignore_ascii_case("radio") || kind.eq_ignore_ascii_case("checkbox");
+        if let Some(value) = tag.attr("value")
+            && (!value.is_empty() || kind.eq_ignore_ascii_case("hidden"))
+        {
+            self.value(
+                name,
+                decode_basic_entities(value),
+                checkable && tag.has_attr("checked"),
+            );
+        }
+    }
+
     /// The first value a name came with stands, unless a later one is the chosen one.
     fn value(&mut self, name: &str, value: String, chosen: bool) {
         match self.values.iter_mut().find(|(held, _)| held == name) {

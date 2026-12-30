@@ -868,6 +868,27 @@ fn a_form_keeps_the_values_it_came_with() -> Result<(), Box<dyn std::error::Erro
 }
 
 #[test]
+fn an_input_that_names_its_form_is_a_field_of_that_form() -> Result<(), Box<dyn std::error::Error>>
+{
+    let base = Url::parse("http://h.test/")?;
+    let extracted = extract_html_surface(
+        r#"<form id="a" method="post" action="/a"><input name="q">
+           <input type="hidden" form="a" name="csrf" value="tok"></form>
+           <form id="b" method="post" action="/b"><input form="a" name="note" value="n"></form>"#,
+        &base,
+        &CrawlConfig::default(),
+    );
+    let [a, b] = extracted.forms.as_slice() else {
+        return Err("two forms".into());
+    };
+    assert_eq!(a.field_names, ["q", "csrf", "note"]);
+    let pair = |name: &str, value: &str| (name.to_string(), value.to_string());
+    assert_eq!(a.values, [pair("csrf", "tok"), pair("note", "n")]);
+    assert!(b.field_names.is_empty());
+    Ok(())
+}
+
+#[test]
 fn a_form_that_may_sign_out_or_delete_says_so() -> Result<(), Box<dyn std::error::Error>> {
     let base = Url::parse("http://127.0.0.1/")?;
     for form in [
