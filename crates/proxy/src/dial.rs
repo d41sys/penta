@@ -2,7 +2,6 @@
 //! it. Both apply the workspace's [`Upstream`].
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, PoisonError, RwLock};
 
@@ -17,7 +16,7 @@ use tokio::net::TcpStream;
 use crate::ca::ClientIdentity;
 use crate::egress::ProxyPipelineControls;
 use crate::routing::{PinnedProxy, RouteStream, UpstreamProxy, UpstreamProxyKind};
-use crate::upstream::Upstream;
+use crate::upstream::{Upstream, reaches_ip};
 use crate::upstream_tls::{UpstreamTls, config_trusting_proxy_ca, connect_upstream_tls};
 
 #[derive(Debug, Error)]
@@ -28,46 +27,88 @@ pub enum RouteError {
     /// An asset rule blocked the destination, or the upstream proxy may not be used.
     #[error("{0}")]
     Refused(String),
+    /// The destination is a port Penta itself listens at.
+    #[error("{0}")]
+    Own(String),
 }
 
-/// The loopback ports this process has open for browser crawls.
-static CRAWL_PORTS: RwLock<BTreeSet<u16>> = RwLock::new(BTreeSet::new());
+impl RouteError {
+    /// The destination's name has no address here: the send failed, nothing refused it.
+    pub(crate) fn is_unresolved(&self) -> bool {
+        matches!(
+            self,
+            Self::Target(DnsPinError::ResolveFailed { .. } | DnsPinError::NoAddresses { .. })
+        )
+    }
+}
 
-/// A loopback port open for a browser crawl. While this is held no [`Route`] leads there: relayed
-/// to it, any client would pass for the crawler and get round Intercept.
+/// What a port this process listens at is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Listens {
+    /// A browser crawl's way in: relayed to it, any client would pass for the crawler and get
+    /// round Intercept.
+    Crawl,
+    /// A proxy: a request relayed to it comes back, again and again.
+    Proxy,
+}
+
+/// The listeners this process has open.
+static OWN_PORTS: RwLock<Vec<(Listens, SocketAddr)>> = RwLock::new(Vec::new());
+
+/// A port this process listens at. While this is held no [`Route`] leads there.
 #[derive(Debug)]
-pub(crate) struct CrawlPort(u16);
+pub(crate) struct OwnPort((Listens, SocketAddr));
 
-impl CrawlPort {
-    pub(crate) fn claim(port: u16) -> Self {
-        CRAWL_PORTS
+impl OwnPort {
+    /// The port of one browser crawl.
+    pub(crate) fn crawl(addr: SocketAddr) -> Self {
+        Self::claim((Listens::Crawl, addr))
+    }
+
+    /// A proxy listener bound to `addr`.
+    pub(crate) fn proxy(addr: SocketAddr) -> Self {
+        Self::claim((Listens::Proxy, addr))
+    }
+
+    fn claim(own: (Listens, SocketAddr)) -> Self {
+        OWN_PORTS
             .write()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(port);
-        Self(port)
+            .push(own);
+        Self(own)
     }
 }
 
-impl Drop for CrawlPort {
+impl Drop for OwnPort {
     fn drop(&mut self) {
-        CRAWL_PORTS
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.0);
+        let mut ports = OWN_PORTS.write().unwrap_or_else(PoisonError::into_inner);
+        if let Some(at) = ports.iter().position(|own| *own == self.0) {
+            ports.swap_remove(at);
+        }
     }
 }
 
-fn check_not_crawl_port(addrs: &[SocketAddr]) -> Result<(), String> {
-    let ports = CRAWL_PORTS.read().unwrap_or_else(PoisonError::into_inner);
-    let own = addrs.iter().find(|addr| {
-        let ip = addr.ip().to_canonical();
-        (ip.is_loopback() || ip.is_unspecified()) && ports.contains(&addr.port())
-    });
-    own.map_or(Ok(()), |addr| {
-        Err(format!(
-            "{addr} is a port Penta opened for its browser crawl"
-        ))
-    })
+/// Why a connection to `addr` would arrive at one of this process's own listeners.
+fn own_listener_at(addr: SocketAddr) -> Option<String> {
+    let ip = addr.ip().to_canonical();
+    let ports = OWN_PORTS.read().unwrap_or_else(PoisonError::into_inner);
+    ports
+        .iter()
+        .filter(|(_, bound)| bound.port() == addr.port())
+        .find_map(|&(what, bound)| match what {
+            Listens::Crawl => (ip.is_loopback() || ip.is_unspecified())
+                .then(|| format!("{addr} is a port Penta opened for its browser crawl")),
+            Listens::Proxy => reaches_ip(ip, bound.ip()).then(|| {
+                format!("{addr} is Penta's own proxy: a request to it would come back to Penta")
+            }),
+        })
+}
+
+fn check_not_own(addrs: &[SocketAddr]) -> Result<(), String> {
+    addrs
+        .iter()
+        .find_map(|&addr| own_listener_at(addr))
+        .map_or(Ok(()), Err)
 }
 
 /// What a kept connection must have in common with a [`Route`] for a request to go out on it.
@@ -215,7 +256,7 @@ async fn finish(
     port: u16,
     addrs: Vec<SocketAddr>,
 ) -> Result<Route, RouteError> {
-    check_not_crawl_port(&addrs).map_err(RouteError::Refused)?;
+    check_not_own(&addrs).map_err(RouteError::Own)?;
     let via = match way.proxy {
         Some(proxy) => Some(
             pipeline
@@ -327,8 +368,8 @@ impl Route {
     /// # Errors
     /// The connection failed; a proxy failure names the proxy.
     pub async fn connect(&self, tunnel: bool) -> std::io::Result<RouteStream> {
-        // Again: a crawl may have opened its port since this route was made.
-        check_not_crawl_port(&self.addrs)
+        // Again: a listener may have opened since this route was made.
+        check_not_own(&self.addrs)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
         match &self.via {
             Some(via) => via.dial(&self.host, self.port, tunnel).await.map_err(|e| {

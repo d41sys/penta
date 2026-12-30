@@ -62,10 +62,13 @@ pub enum UntestedReason {
     /// A form a crawl found that is not a GET is not sent as an account: it may change what
     /// the account holds. GET forms and links are tested as the account.
     FormAsAccount,
+    /// The server turned the request away as it was, or could not answer it (a refused
+    /// anti-CSRF token, say), so what its inputs got back says nothing.
+    Refused,
 }
 
 impl UntestedReason {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::NoAnswer,
         Self::BudgetSpent,
         Self::Stopped,
@@ -76,6 +79,7 @@ impl UntestedReason {
         Self::SignInFailed,
         Self::UnsafeAsAccount,
         Self::FormAsAccount,
+        Self::Refused,
     ];
 
     /// The strategy left the input out; the scan is whole without it.

@@ -1,6 +1,7 @@
 //! What an active audit and the parameter miner say about the inputs they did not test.
 
 use std::net::SocketAddr;
+use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use domain::{HeaderList, WorkspaceStore};
@@ -438,5 +439,58 @@ async fn a_repeat_read_as_json_still_lists_its_long_array() -> TestResult {
         listed(&report, UntestedReason::OverRequestLimit),
         [("/".to_string(), "/8".to_string())]
     );
+    Ok(())
+}
+
+/// Refuses a form without the right token with `403`, and one token only `uses` times. Accepted,
+/// it echoes `comment` escaped.
+async fn token_app(uses: usize) -> Result<SocketAddr, Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let left = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(uses));
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut got = vec![0_u8; 8192];
+            let n = stream.read(&mut got).await.unwrap_or(0);
+            let ok = String::from_utf8_lossy(&got[..n]).contains("csrf_token=good")
+                && left
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_ok();
+            let status = if ok { "200 OK" } else { "403 Forbidden" };
+            let answer =
+                format!("HTTP/1.1 {status}\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+            let _ = stream.write_all(answer.as_bytes()).await;
+        }
+    });
+    Ok(addr)
+}
+
+#[tokio::test]
+async fn the_inputs_of_a_refused_form_are_not_reported_as_tested() -> TestResult {
+    // A token that is wrong, and one that is good for a single request.
+    for (token, uses) in [("stale", usize::MAX), ("good", 1)] {
+        let addr = token_app(uses).await?;
+        let form = AuditRequest {
+            method: "POST".into(),
+            url: format!("http://{addr}/comment"),
+            headers: HeaderList::from_iter([("Content-Type", "application/x-www-form-urlencoded")]),
+            body: format!("csrf_token={token}&comment=1"),
+        };
+        let store = WorkspaceStore::open_in_memory()?;
+        let report = audit(&store, &[form], &xss_only()).await;
+        assert!(
+            listed(&report, UntestedReason::Refused)
+                .contains(&("/comment".to_string(), "comment".to_string())),
+            "{token}: {report:?}"
+        );
+        assert_eq!(report.items_done, 0, "{token}");
+        assert!(
+            store
+                .tries()?
+                .iter()
+                .all(|tried| tried.verdict != domain::Verdict::NoIssue),
+            "{token}"
+        );
+    }
     Ok(())
 }

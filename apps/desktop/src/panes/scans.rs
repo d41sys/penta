@@ -893,11 +893,13 @@ mod tests {
                 DiscoveredForm {
                     action_url: "http://t/login".into(),
                     method: "post".into(),
+                    values: Vec::new(),
                     field_names: vec!["user".into(), "pass word".into()],
                 },
                 DiscoveredForm {
                     action_url: "http://t/search?lang=en".into(),
                     method: "get".into(),
+                    values: Vec::new(),
                     field_names: vec!["q".into()],
                 },
             ],
@@ -933,6 +935,7 @@ mod tests {
                 action: "http://t/comment".into(),
                 method: "POST".into(),
                 fields: vec!["body".into()],
+                values: Vec::new(),
             }],
             script_requests: vec![ScriptRequest {
                 method: "POST".into(),
@@ -951,6 +954,21 @@ mod tests {
         assert_eq!(b_reqs.len(), 4);
         assert_eq!(b_reqs[3].url, "http://t/api/graphql");
         assert!(!b_reqs[3].headers.contains(":authority"));
+    }
+
+    #[test]
+    fn a_crawled_form_is_sent_with_the_values_it_came_with() {
+        let crawl = CrawlReport {
+            forms_discovered: vec![DiscoveredForm {
+                action_url: "http://t/comment".into(),
+                method: "POST".into(),
+                field_names: vec!["_token".into(), "body".into()],
+                values: vec![("_token".into(), "a+b=".into())],
+            }],
+            ..CrawlReport::default()
+        };
+        let requests = requests_from_crawl(&crawl, &[], false, false).0;
+        assert_eq!(requests[0].body, "_token=a%2Bb%3D&body=1");
     }
 
     #[test]

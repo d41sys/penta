@@ -3670,6 +3670,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             let (controls, pacer) = traffic_cmd::controls(&store, &bus, &layout.root)?;
             let mut options = ProxyStartOptions::default()
                 .with_pipeline(controls)
+                .with_ca_dir(proxy::shared_ca_dir(&layout.root))
                 .with_announce_in(layout.root.clone());
             if vault {
                 let secrets =

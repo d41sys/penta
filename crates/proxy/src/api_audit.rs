@@ -1777,7 +1777,7 @@ pub async fn run_api_active_probes_with_resolver(
         .await
         .map_err(|err| match err {
             RouteError::Target(err) => map_dns_pin_error(target_url, &host, err),
-            RouteError::Refused(reason) => ApiAuditError::Transport {
+            RouteError::Refused(reason) | RouteError::Own(reason) => ApiAuditError::Transport {
                 url: target_url.to_string(),
                 reason,
             },

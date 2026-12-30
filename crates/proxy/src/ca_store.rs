@@ -4,7 +4,7 @@
 //! replaces the CA; [`CA_CERT_FILE`] is the public copy clients import, rewritten from it when a
 //! run stopped in between. Older versions stored one item per file, which is still read.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use policy::{FsConfinementError, WorkspaceLock, WorkspaceRoot};
@@ -20,6 +20,17 @@ const BROKEN_SUFFIX: &str = ".broken";
 const CERT_BEGIN: &str = "-----BEGIN CERTIFICATE-----";
 /// A CA folder holds a handful of files.
 const MAX_LISTED_FILES: usize = 256;
+
+/// The folder of the CA that every workspace and every way of running Penta shares, so a
+/// certificate trusted once stays trusted: `proxy-ca` in Penta's own folder, else in
+/// `workspace` when there is no home to put it in.
+#[must_use]
+pub fn shared_ca_dir(workspace: &Path) -> PathBuf {
+    os::penta_home()
+        .filter(|home| home.is_absolute())
+        .unwrap_or_else(|| workspace.to_path_buf())
+        .join("proxy-ca")
+}
 
 /// The CA folder, locked until dropped.
 struct CaStore {

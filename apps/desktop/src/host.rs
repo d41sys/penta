@@ -1005,16 +1005,12 @@ fn validate_loopback_listen_addr(listen_addr: &str) -> Result<SocketAddr, String
     Ok(parsed)
 }
 
-/// The CA is shared by every workspace (`~/.penta/proxy-ca`) so a trusted certificate survives
-/// workspace switches. Unit tests keep theirs in the test workspace.
+/// [`proxy::shared_ca_dir`]; unit tests keep theirs in the test workspace.
 fn proxy_ca_dir(workspace_dir: &Path) -> PathBuf {
     if cfg!(test) {
         return workspace_dir.join("proxy-ca");
     }
-    desktop_config_path().map_or_else(
-        || workspace_dir.join("proxy-ca"),
-        |config| config.with_file_name("proxy-ca"),
-    )
+    proxy::shared_ca_dir(workspace_dir)
 }
 
 #[derive(Deserialize)]

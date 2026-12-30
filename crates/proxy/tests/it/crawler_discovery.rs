@@ -292,6 +292,7 @@ async fn crawls_multi_page_app_with_robots_sitemap_js_fragments_and_blocks_metad
         action_url: format!("http://{addr}/login"),
         method: "POST".to_string(),
         field_names: vec!["email".to_string(), "csrf_token".to_string()],
+        values: vec![("csrf_token".to_string(), "abc123".to_string())],
     }));
     assert!(
         report
@@ -478,7 +479,14 @@ async fn blocks_metadata_ssrf_even_when_allowlisted_and_caps_redirect_loops() ->
     let _ = shutdown_tx.send(());
 
     assert_eq!(report.pages_crawled, 0);
-    assert!(report.discovered_urls.is_empty());
+    // The hops of the loop answered; neither is a page.
+    assert_eq!(
+        report.discovered_urls,
+        [
+            format!("http://{addr}/loop-a"),
+            format!("http://{addr}/loop-b")
+        ]
+    );
     assert_eq!(report.skipped_out_of_scope, 1);
     // Initial request + MAX_CRAWL_REDIRECT_HOPS hops = MAX_CRAWL_REDIRECT_HOPS + 1 requests max.
     assert_eq!(
@@ -779,5 +787,81 @@ async fn stop_during_a_crawl_halts_it_at_the_next_page() -> TestResult {
     assert_eq!(hits.load(Ordering::SeqCst), STOP_AFTER);
     assert!(report.pages_crawled <= STOP_AFTER);
     let _ = shutdown.send(());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_hop_that_redirects_is_an_address_of_the_site() -> Result<(), Box<dyn std::error::Error>>
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let svc = service_fn(|req: Request<hyper::body::Incoming>| async move {
+                    let response = match req.uri().path() {
+                        "/" => text_response(
+                            StatusCode::OK,
+                            "text/html",
+                            r#"<a href="/out?url=/home">go</a>"#,
+                        ),
+                        "/out" => Response::builder()
+                            .status(StatusCode::FOUND)
+                            .header("location", "/home")
+                            .body(Full::new(Bytes::new()))
+                            .unwrap_or_default(),
+                        _ => text_response(StatusCode::OK, "text/html", "home"),
+                    };
+                    Ok::<_, std::convert::Infallible>(response)
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+    let policy = ScopePolicy::new(vec!["127.0.0.1".into()], vec![], true);
+    let report = Crawler::new(policy, CrawlConfig::default())
+        .crawl([format!("http://{addr}/")], &proxy::Upstream::direct())
+        .await?;
+    for path in ["/out?url=/home", "/home"] {
+        let url = format!("http://{addr}{path}");
+        assert!(report.discovered_urls.contains(&url), "{report:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_form_keeps_the_values_it_came_with() -> Result<(), Box<dyn std::error::Error>> {
+    let page = r#"<form method="post" action="/pay">
+        <input type="hidden" name="_token" value="a&amp;b">
+        <input type="hidden" name="next" value="">
+        <input name="amount">
+        <input name="currency" value="EUR">
+        <input type="radio" name="plan" value="free">
+        <input type="radio" name="plan" value="pro" checked>
+        <select name="country"><option value="fr">France</option><option value="vn" selected>VN</option></select>
+        <select name="size"><option>small</option><option>large</option></select>
+        <textarea name="note">hello</textarea>
+      </form>"#;
+    let base = Url::parse("http://127.0.0.1/")?;
+    let extracted = extract_html_surface(page, &base, &CrawlConfig::default());
+    let values: Vec<(&str, &str)> = extracted.forms[0]
+        .values
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    assert_eq!(
+        values,
+        [
+            ("_token", "a&b"),
+            ("next", ""),
+            ("currency", "EUR"),
+            ("plan", "pro"),
+            ("country", "vn"),
+            ("size", "small"),
+            ("note", "hello"),
+        ]
+    );
     Ok(())
 }

@@ -603,6 +603,7 @@ pub const fn untested_key(reason: UntestedReason) -> &'static str {
         UntestedReason::SignInFailed => "scans.untested.sign_in",
         UntestedReason::UnsafeAsAccount => "scans.untested.unsafe",
         UntestedReason::FormAsAccount => "scans.untested.form_as_account",
+        UntestedReason::Refused => "scans.untested.refused",
     }
 }
 
@@ -960,6 +961,21 @@ fn encode_component(text: &str) -> String {
     out
 }
 
+/// A form's fields as it is submitted: the value each came with, else `1`.
+fn form_query(names: &[String], values: &[(String, String)]) -> String {
+    let fields: Vec<String> = names
+        .iter()
+        .map(|name| {
+            let value = values
+                .iter()
+                .find(|(held, _)| held == name)
+                .map_or("1", |(_, value)| value);
+            format!("{}={}", encode_component(name), encode_component(value))
+        })
+        .collect();
+    fields.join("&")
+}
+
 /// Audit targets derived from a crawl: parameterised URLs, every form, and the seeds.
 pub fn requests_from_crawl(
     report: &CrawlReport,
@@ -1001,12 +1017,7 @@ pub fn requests_from_crawl(
             }
             continue;
         }
-        let fields: Vec<String> = form
-            .field_names
-            .iter()
-            .map(|name| format!("{}=1", encode_component(name)))
-            .collect();
-        let query = fields.join("&");
+        let query = form_query(&form.field_names, &form.values);
         if form.method.eq_ignore_ascii_case("post") {
             push(AuditRequest {
                 method: "POST".into(),
@@ -1047,12 +1058,7 @@ pub fn requests_from_browser_crawl(
         .filter(|p| p.url.contains('?') || seeds.contains(&p.url))
         .map(|p| get(&p.url));
     let forms = report.forms.iter().map(|form| {
-        let query = form
-            .fields
-            .iter()
-            .map(|name| format!("{}=1", encode_component(name)))
-            .collect::<Vec<_>>()
-            .join("&");
+        let query = form_query(&form.fields, &form.values);
         if form.method.eq_ignore_ascii_case("POST") {
             AuditRequest {
                 method: "POST".into(),

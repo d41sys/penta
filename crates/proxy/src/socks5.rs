@@ -118,7 +118,10 @@ pub async fn start_socks5_proxy_with_config(
     let connections_total = Arc::new(AtomicU64::new(0));
     let conn_counter = Arc::clone(&connections_total);
 
+    let port = dial::OwnPort::proxy(bound);
     tokio::spawn(async move {
+        // Held until the listener has closed.
+        let _port = port;
         loop {
             tokio::select! {
                 _ = &mut rx => break,

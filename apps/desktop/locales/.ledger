@@ -6341,6 +6341,7 @@
   "scans.untested.not_sent": "016defe69492",
   "scans.untested.over_limit": "60dc5d955fb6",
   "scans.untested.rarely": "53135d783a26",
+  "scans.untested.refused": "e095c3c8fcb8",
   "scans.untested.repeated": "98d3d938d0a2",
   "scans.untested.sign_in": "fd91eaeaf255",
   "scans.untested.stopped": "7f31ab737425",

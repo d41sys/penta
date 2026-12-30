@@ -162,6 +162,9 @@ pub struct DiscoveredForm {
     pub action_url: String,
     pub method: String,
     pub field_names: Vec<String>,
+    /// The fields that came with a value, hidden ones and anti-CSRF tokens among them.
+    #[serde(default)]
+    pub values: Vec<(String, String)>,
 }
 
 /// Deterministic summary of a completed crawl run.
@@ -925,6 +928,9 @@ impl<'a> CrawlState<'a> {
                     if is_redirect_status(resp.status_code)
                         && let Some(location) = resp.headers.get("location")
                     {
+                        // The hop that redirects is an address of the site like any other.
+                        self.discovered_urls.insert(current_url.to_string());
+                        self.seen_urls.insert(current_url.to_string());
                         if hop >= MAX_CRAWL_REDIRECT_HOPS {
                             return FetchOutcome::RedirectBlocked;
                         }
@@ -1310,7 +1316,14 @@ impl<'a> CrawlState<'a> {
                 self.truncated = true;
             }
             for form in extracted.forms {
-                self.forms_discovered.insert(form);
+                // The same form on another page differs only in its token: one is enough.
+                if !self.forms_discovered.iter().any(|held| {
+                    held.action_url == form.action_url
+                        && held.method == form.method
+                        && held.field_names == form.field_names
+                }) {
+                    self.forms_discovered.insert(form);
+                }
             }
             for route in extracted.fragment_routes {
                 self.fragment_routes.insert(route);
@@ -1872,6 +1885,11 @@ pub fn extract_html_surface(html: &str, base_url: &Url, config: &CrawlConfig) ->
             {
                 out.forms.push(form.into_discovered());
             }
+            if tag.name == "select"
+                && let Some(ref mut form) = current_form
+            {
+                form.select = None;
+            }
             if let Some(pos) = hidden_containers.iter().rposition(|t| t == &tag.name) {
                 hidden_containers.truncate(pos);
             }
@@ -2004,16 +2022,59 @@ pub fn extract_html_surface(html: &str, base_url: &Url, config: &CrawlConfig) ->
                     action_url: resolved_action.to_string(),
                     method,
                     field_names: Vec::new(),
+                    values: Vec::new(),
                     seen_fields: HashSet::new(),
+                    select: None,
                 });
+            }
+            "option" => {
+                if let Some(ref mut form) = current_form
+                    && form.select.is_some()
+                {
+                    let value = match tag.attr("value") {
+                        Some(value) => decode_basic_entities(value),
+                        None => {
+                            let text = &html[idx..];
+                            let end = text.find('<').unwrap_or(text.len());
+                            decode_basic_entities(text[..end].trim())
+                        }
+                    };
+                    form.option(value, tag.has_attr("selected"));
+                }
             }
             "input" | "select" | "textarea" | "button" => {
                 if let Some(ref mut form) = current_form
                     && let Some(name) = tag.attr("name")
                 {
                     let trimmed = name.trim();
-                    if !trimmed.is_empty() && form.seen_fields.insert(trimmed.to_string()) {
-                        form.field_names.push(trimmed.to_string());
+                    if !trimmed.is_empty() {
+                        if form.seen_fields.insert(trimmed.to_string()) {
+                            form.field_names.push(trimmed.to_string());
+                        }
+                        match tag.name.as_str() {
+                            "select" => form.select = Some(trimmed.to_string()),
+                            "textarea" => {
+                                let (text, after) = consume_raw_element_body(html, idx, "textarea");
+                                idx = after;
+                                if !text.is_empty() {
+                                    form.value(trimmed, decode_basic_entities(text), false);
+                                }
+                            }
+                            _ => {
+                                let kind = tag.attr("type").map_or("", str::trim);
+                                let checkable = kind.eq_ignore_ascii_case("radio")
+                                    || kind.eq_ignore_ascii_case("checkbox");
+                                if let Some(value) = tag.attr("value")
+                                    && (!value.is_empty() || kind.eq_ignore_ascii_case("hidden"))
+                                {
+                                    form.value(
+                                        trimmed,
+                                        decode_basic_entities(value),
+                                        checkable && tag.has_attr("checked"),
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
                 if tag.name == "input"
@@ -2053,15 +2114,36 @@ struct ActiveForm {
     action_url: String,
     method: String,
     field_names: Vec<String>,
+    values: Vec<(String, String)>,
     seen_fields: HashSet<String>,
+    /// The name of the `<select>` whose options are being read.
+    select: Option<String>,
 }
 
 impl ActiveForm {
+    /// The first value a name came with stands, unless a later one is the chosen one.
+    fn value(&mut self, name: &str, value: String, chosen: bool) {
+        match self.values.iter_mut().find(|(held, _)| held == name) {
+            Some(held) if chosen => held.1 = value,
+            Some(_) => {}
+            None => self.values.push((name.to_string(), value)),
+        }
+    }
+
+    /// An option of the open `<select>`: the selected one, else the first.
+    fn option(&mut self, value: String, selected: bool) {
+        if let Some(name) = self.select.take() {
+            self.value(&name, value, selected);
+            self.select = Some(name);
+        }
+    }
+
     fn into_discovered(self) -> DiscoveredForm {
         DiscoveredForm {
             action_url: self.action_url,
             method: self.method,
             field_names: self.field_names,
+            values: self.values,
         }
     }
 }
@@ -2945,6 +3027,10 @@ mod tests {
             DiscoveredForm {
                 action_url: "http://127.0.0.1:8080/login".to_string(),
                 method: "POST".to_string(),
+                values: vec![
+                    ("csrf".to_string(), "/hidden-from-input".to_string()),
+                    ("role".to_string(), "user".to_string()),
+                ],
                 field_names: vec![
                     "email".to_string(),
                     "csrf".to_string(),

@@ -728,10 +728,12 @@ impl PinnedTlsConnector {
         .await
         .map_err(|err| match err {
             RouteError::Target(err) => TlsProfileError::from(err),
-            RouteError::Refused(reason) => TlsProfileError::PolicyDenied {
-                host: host_port.clone(),
-                reason,
-            },
+            RouteError::Refused(reason) | RouteError::Own(reason) => {
+                TlsProfileError::PolicyDenied {
+                    host: host_port.clone(),
+                    reason,
+                }
+            }
         })?;
         let tcp = route.connect(true).await?;
         let pinned_addr = match route.proxy() {

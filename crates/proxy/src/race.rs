@@ -483,6 +483,7 @@ async fn run_last_byte_race_now(
             &upstream,
             options.pipeline,
             ActionRisk::Active,
+            |_| {},
         )
         .await?;
         let bytes = serialize_request(req, &target)?;

@@ -1001,6 +1001,9 @@ pub struct PageForm {
     pub action: String,
     pub method: String,
     pub fields: Vec<String>,
+    /// The fields that came with a value, hidden ones and anti-CSRF tokens among them.
+    #[serde(default)]
+    pub values: Vec<(String, String)>,
 }
 
 /// A planted canary that reached a DOM sink.
@@ -1168,8 +1171,14 @@ pub async fn browser_crawl(
                     .filter_map(Value::as_str)
                     .map(str::to_string)
                     .collect(),
+                values: serde_json::from_value(form["values"].clone()).unwrap_or_default(),
             };
-            if !crawl.report.forms.contains(&form) {
+            // The same form on another page differs only in its token: one is enough.
+            if !crawl.report.forms.iter().any(|held| {
+                held.action == form.action
+                    && held.method == form.method
+                    && held.fields == form.fields
+            }) {
                 crawl.report.forms.push(form);
             }
         }
@@ -1867,6 +1876,10 @@ const EXTRACT_JS: &str = r#"(() => {
     action: abs(f.getAttribute("action") || location.href),
     method: (f.getAttribute("method") || "get").toLowerCase(),
     fields: [...f.elements].map((e) => e.name).filter(Boolean),
+    values: [...f.elements]
+      .filter((e) => e.name && (e.type === "hidden" || e.value))
+      .filter((e) => (e.type !== "radio" && e.type !== "checkbox") || e.checked)
+      .map((e) => [e.name, String(e.value)]),
   }));
   return { title: document.title, links: [...links], forms };
 })()"#;
