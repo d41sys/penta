@@ -24,4 +24,5 @@ mod provenance;
 mod registry_digests;
 mod runner_hardening;
 mod screening;
+mod script_run;
 mod upstream_rules;

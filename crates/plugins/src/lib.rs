@@ -10,12 +10,14 @@ pub mod installer;
 mod invisible;
 pub mod lenses;
 pub mod luau;
+mod luau_run;
 pub mod luau_runtime;
 pub mod manifest;
 pub mod mcp;
 pub mod mcp_http;
 pub mod mobile_wizard;
 pub mod provenance;
+mod record;
 pub mod registry;
 pub mod runner;
 mod traffic_hooks;
@@ -49,6 +51,10 @@ pub use installer::{
     install_artifact_from_url_with_progress, installed_program, verify_and_load_signed_registry,
 };
 pub use luau::{LuauError, run_luau_http_hook, run_sandboxed_parser, validate_luau_http_hook};
+pub use luau_run::{
+    RunFinding, ScriptCancel, ScriptEnd, ScriptHost, ScriptLimit, ScriptLimits, ScriptMessage,
+    ScriptReport, run_script, script_message,
+};
 pub use manifest::{
     ActionOutputFile, ActionParam, EnvSource, EnvVar, GitSource, HostCwd, HostRuntime,
     IngestTarget, LicenseClass, ManifestError, OutputFormat, ParamKind, PluginAction,

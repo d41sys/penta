@@ -21,6 +21,7 @@ mod own_listener;
 mod plugin_install_cli;
 mod protect_adversarial;
 mod proxy_ca;
+mod script_cli;
 mod secrets_cli;
 mod several_writers;
 mod shared_pace;
