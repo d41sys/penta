@@ -129,19 +129,19 @@ fn build_template(key: &str) -> ConceptTemplate {
         "idor" => ConceptTemplate {
             concept_key: key.to_string(),
             title: "Broken Object Level Authorization (IDOR)".to_string(),
-            asvs_ref: "OWASP ASVS V4.2.1 · API1:2023".to_string(),
+            asvs_ref: "OWASP ASVS v5.0 8.2.2 · API1:2023".to_string(),
             what: "An API exposes numeric or predictable object IDs without checking whether the authenticated caller owns that specific record.".to_string(),
         },
         "jwt" => ConceptTemplate {
             concept_key: key.to_string(),
             title: "JWT Algorithm & Signature Enforcement".to_string(),
-            asvs_ref: "OWASP ASVS V3.5.3 · CWE-347".to_string(),
+            asvs_ref: "OWASP ASVS v5.0 9.1.2 · CWE-347".to_string(),
             what: "JSON Web Tokens carry a header specifying the signing algorithm. Accepting `alg: none` lets anyone forge an admin role without a secret key.".to_string(),
         },
         "injection_reflection" => ConceptTemplate {
             concept_key: key.to_string(),
             title: "Input Reflection & SQL Injection Probes".to_string(),
-            asvs_ref: "OWASP ASVS V5.3.4 · CWE-89 / CWE-79".to_string(),
+            asvs_ref: "OWASP ASVS v5.0 1.2.4 / 1.2.1 · CWE-89 / CWE-79".to_string(),
             what: "Search parameters often reach SQL queries or HTML templates directly. A single quote `'` tests SQL parsing; a harmless tag tests HTML escaping.".to_string(),
         },
         "jit_plugin" => ConceptTemplate {

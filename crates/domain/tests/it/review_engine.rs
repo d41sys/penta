@@ -476,7 +476,7 @@ fn triage_is_kept_by_fingerprint_across_a_rescan_a_move_and_a_reopen() {
         let store = WorkspaceStore::open(&db).expect("open");
         assert_eq!(
             store
-                .save_review_scan(root, "builtin", &first, 1)
+                .save_review_scan(root, "builtin", &first, 1, &|_| false)
                 .expect("save"),
             0
         );
@@ -505,7 +505,7 @@ fn triage_is_kept_by_fingerprint_across_a_rescan_a_move_and_a_reopen() {
     );
     let second = analyze_text("app.js", &moved);
     let fixed = store
-        .save_review_scan(root, "builtin", &second, 2)
+        .save_review_scan(root, "builtin", &second, 2, &|_| false)
         .expect("rescan");
     assert_eq!(fixed, 1);
     let kept = store.list_review_findings(root, false).expect("list");
@@ -655,4 +655,97 @@ fn the_agent_reads_only_source_and_never_the_names_that_hold_secrets() {
     ] {
         assert!(agent_may_read(no).is_err(), "{no}");
     }
+}
+
+const TWICE: &str = "app.get('/a', (req, res) => {
+  el.innerHTML = req.body.html;
+});
+app.get('/b', (req, res) => {
+  el.innerHTML = req.body.html;
+});
+";
+
+fn states(store: &domain::WorkspaceStore, findings: &[ReviewFinding]) -> Vec<TriageState> {
+    findings
+        .iter()
+        .map(|f| {
+            store
+                .get_review_triage("/r", &f.fingerprint)
+                .expect("get")
+                .map_or(TriageState::Open, |t| t.state)
+        })
+        .collect()
+}
+
+#[test]
+fn a_dismissal_does_not_pass_to_the_identical_line_left_after_a_fix() {
+    let fixed_first = TWICE.replacen("el.innerHTML", "el.textContent", 1);
+    let unrelated = format!("// header\n{TWICE}const x = 1;\n");
+    // A workspace from before the lines were counted keeps no group.
+    for old_workspace in [false, true] {
+        let store = domain::WorkspaceStore::open_in_memory().expect("open");
+        let mut first = analyze_text("app.js", TWICE);
+        assert_eq!(first.len(), 2);
+        if old_workspace {
+            first.iter_mut().for_each(|f| f.group = None);
+        }
+        let save = |findings: &[ReviewFinding], at| {
+            store
+                .save_review_scan("/r", "builtin", findings, at, &|_| false)
+                .expect("save");
+        };
+        save(&first, 1);
+        store
+            .set_review_triage(
+                "/r",
+                &first[0].fingerprint,
+                &Triage {
+                    state: TriageState::Dismissed,
+                    reason: Some(DismissReason::FalsePositive),
+                    note: "only this one".into(),
+                    linked_finding_id: None,
+                    updated_at_ms: 2,
+                },
+            )
+            .expect("triage");
+
+        save(&analyze_text("app.js", &unrelated), 3);
+        assert_eq!(
+            states(&store, &first),
+            [TriageState::Dismissed, TriageState::Open],
+            "old workspace: {old_workspace}"
+        );
+
+        let left = analyze_text("app.js", &fixed_first);
+        assert_eq!(left.len(), 1);
+        save(&left, 4);
+        assert_eq!(
+            states(&store, &left),
+            [TriageState::Open],
+            "old workspace: {old_workspace}"
+        );
+    }
+}
+
+#[test]
+fn one_opengrep_rule_does_not_fix_the_results_of_another() {
+    let store = domain::WorkspaceStore::open_in_memory().expect("open");
+    let mut a = analyze_text("app.js", TWICE);
+    let mut b = a.split_off(1);
+    a[0].rule_id = "tmp.x.rule-a".into();
+    b[0].rule_id = "rule-b".into();
+    let save = |key: &str, findings: &[ReviewFinding]| {
+        store
+            .save_review_scan("/r", key, findings, 1, &|_| false)
+            .expect("save")
+    };
+    // Kept by an earlier Penta, both under one key: a rule takes over its own, and only that.
+    save("opengrep", &[a[0].clone(), b[0].clone()]);
+    assert_eq!(save("opengrep:rule-b", &[]), 1);
+    assert_eq!(save("opengrep:rule-a", &[]), 1);
+    // Since then one rule's run says nothing of another's results.
+    assert_eq!(save("opengrep:rule-a", &a), 0);
+    assert_eq!(save("opengrep:rule-b", &b), 0);
+    assert_eq!(save("opengrep:rule-b", &[]), 1);
+    assert_eq!(save("opengrep:rule-a", &[]), 1);
 }

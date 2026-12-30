@@ -1728,11 +1728,12 @@ fn record_finding(ctx: &McpWriteContext<'_>, args: &Value) -> Result<Value, Stri
                     .ok_or_else(|| format!("evidence: no History item with id {id}"))?;
                 place.get_or_insert_with(|| {
                     let host = host_without_port(&record.host);
+                    let target = format!("{} {}", record.method, record.path);
                     FindingPlace {
                         asset: format!("host:{}", record.host),
                         fingerprint: match parameter {
-                            Some(name) => parameter_fingerprint(&cwe, &host, &record.path, name),
-                            None => compute_finding_fingerprint(&cwe, &host, &record.path),
+                            Some(name) => parameter_fingerprint(&cwe, &host, &target, name),
+                            None => compute_finding_fingerprint(&cwe, &host, &target),
                         },
                         text: exchange_place(ctx, &record),
                     }

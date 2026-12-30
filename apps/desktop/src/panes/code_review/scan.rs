@@ -119,7 +119,16 @@ pub(super) fn load_blocking(
         }
         let fixed = match store {
             Some(s) => s
-                .save_review_scan(&scope, "builtin", &found, now_ms)
+                .save_review_scan(&scope, "builtin", &found, now_ms, &|file| {
+                    // In a range only its files are asked for; in a folder, every file that
+                    // is there.
+                    !report.read.contains(file)
+                        && if range.is_some() {
+                            files.iter().any(|listed| listed == file)
+                        } else {
+                            repo.holds(file)
+                        }
+                })
                 .map_err(|e| e.to_string())?,
             None => 0,
         };
@@ -822,13 +831,21 @@ fn persist_import(
     // The report's own words never decide what we hold: its results are told apart by the
     // file they came from, and its suppressions are shown as what it says, not applied.
     let mut findings = import.findings.clone();
+    // Every Opengrep rule has a source of its own and they share one qualifier, so that
+    // decisions taken before stay.
+    let opengrep = source_key.starts_with("opengrep:");
+    let qualifier = if opengrep { "opengrep" } else { source_key };
     for f in &mut findings {
-        engine::qualify_fingerprint(source_key, f);
+        engine::qualify_fingerprint(qualifier, f);
     }
     if let Some(store) = store {
+        let repo = ConfinedRepo::open(root).map_err(|e| e.to_string())?;
         let scope = scope_of(root, range.as_ref())?;
         store
-            .save_review_scan(&scope, source_key, &findings, now)
+            .save_review_scan(&scope, source_key, &findings, now, &|file| {
+                // A report from a file does not say what its tool read.
+                opengrep && engine::unreadable(&repo, file)
+            })
             .map_err(|e| e.to_string())?;
     }
     load_blocking(root, range, store, false, &AtomicBool::new(false), now)
@@ -912,11 +929,11 @@ pub(super) fn export_action(app: &mut App) {
 /// Runs the rule in the Rules section with Opengrep or Semgrep, if either is installed, and
 /// adds what it reports to the findings.
 pub(super) fn run_opengrep_action(app: &mut App) {
-    let Some(rule) = app
+    let Some((rule, source_key)) = app
         .code_review
         .generated_rule
         .as_ref()
-        .map(|r| r.yaml.clone())
+        .map(|r| (r.yaml.clone(), format!("opengrep:{}", r.rule_id)))
     else {
         app.code_review.variant_error = Some(app.text("code.opengrep.no_rule"));
         return;
@@ -958,7 +975,7 @@ pub(super) fn run_opengrep_action(app: &mut App) {
             let import = opengrep::run(&program, &canon, &rule, &deny, &words).await?;
             let n = import.findings.len();
             let loaded = tokio::task::spawn_blocking(move || {
-                persist_import(&canon, range, store.as_ref(), "opengrep", &import, now)
+                persist_import(&canon, range, store.as_ref(), &source_key, &import, now)
             })
             .await
             .map_err(|e| e.to_string())??;
@@ -1006,7 +1023,7 @@ pub(super) fn save_source(app: &mut App, source_key: &'static str, findings: Vec
             tokio::task::spawn_blocking(move || {
                 let scope = scope_of(&root, range.as_ref())?;
                 store
-                    .save_review_scan(&scope, source_key, &findings, now)
+                    .save_review_scan(&scope, source_key, &findings, now, &|_| false)
                     .map_err(|e| e.to_string())?;
                 load_blocking(
                     &root,
@@ -1150,5 +1167,36 @@ mod tests {
         let redone = import(&dir, None, &store, "a.sarif", &sarif("T", "a.js", "A2"));
         assert_eq!(live(&redone), ["A2", "B1"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_the_scan_cannot_read_keeps_its_findings_and_a_deleted_one_loses_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("app.js");
+        let flawed = "app.get('/a', (req, res) => {\n  el.innerHTML = req.body.html;\n});\n";
+        std::fs::write(&file, flawed).unwrap();
+        let store = domain::WorkspaceStore::open_in_memory().unwrap();
+        let scan = |at| {
+            load_blocking(
+                dir.path(),
+                None,
+                Some(&store),
+                true,
+                &AtomicBool::new(false),
+                at,
+            )
+            .unwrap()
+        };
+        assert!(!scan(1).items[0].fixed);
+
+        let mut bytes = flawed.as_bytes().to_vec();
+        bytes.push(0xFF);
+        std::fs::write(&file, bytes).unwrap();
+        let again = scan(2);
+        assert!(!again.items[0].fixed);
+        assert_eq!(again.summary.unwrap().fixed, 0);
+
+        std::fs::remove_file(&file).unwrap();
+        assert!(scan(3).items[0].fixed);
     }
 }

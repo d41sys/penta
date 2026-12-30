@@ -122,7 +122,7 @@ pub use export::{
     lookup_living_remediation, parse_and_score_cvss4, redact_enriched_findings, redact_export_text,
 };
 pub use fingerprint::{
-    compute_finding_fingerprint, compute_source_fingerprint, normalize_vuln_class,
+    compute_finding_fingerprint, compute_source_fingerprint, fingerprint_id, normalize_vuln_class,
 };
 pub use forensics::{
     AuditLogSource, AuditOutcome, CompromiseAssessmentReport, CompromiseFinding, ForensicSeverity,

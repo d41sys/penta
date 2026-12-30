@@ -203,6 +203,7 @@ pub(super) fn finding_of(
         in_diff: false,
         partial_fingerprints: std::collections::BTreeMap::new(),
         suppression: None,
+        group: None,
     }
 }
 

@@ -1353,6 +1353,7 @@ impl<'a> Cx<'a> {
             in_diff: false,
             partial_fingerprints: BTreeMap::new(),
             suppression: None,
+            group: None,
         });
     }
 }

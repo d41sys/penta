@@ -371,6 +371,13 @@ impl ConfinedRepo {
         Ok(bytes)
     }
 
+    /// Whether something is at `rel`, readable or not. A path that leaves the root is nothing.
+    #[must_use]
+    pub fn holds(&self, rel: &str) -> bool {
+        validate_confined_relative_path(Path::new(rel)).is_ok()
+            && self.dir.symlink_metadata(rel).is_ok()
+    }
+
     /// Deterministically list non-symlink regular files inside the repository (excluding `.git`).
     pub fn list_files(&self, max_files: usize) -> Result<Vec<String>, CodeReviewError> {
         let cap = max_files.min(MAX_REPO_LIST_FILES);

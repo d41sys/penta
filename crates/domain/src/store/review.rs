@@ -5,9 +5,9 @@
 //! stays as `fixed`. Triage is keyed by the finding's fingerprint, not its row, so a decision
 //! survives a rescan, an edit that moves the line and a reload.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::review::{DismissReason, MAX_REVIEW_FINDINGS, ReviewFinding, Triage, TriageState};
 
@@ -52,15 +52,17 @@ CREATE TABLE IF NOT EXISTS review_excluded_files (
 pub const MAX_REVIEW_NOTE_BYTES: usize = 16 * 1024;
 
 impl WorkspaceStore {
-    /// Stores `findings` as the current findings of `source_key` (`builtin`, `opengrep`,
-    /// `sarif:<tool>:<path>`) for the folder `root`, and marks the ones that source had before and
-    /// no longer reports as fixed. Returns how many became fixed.
+    /// Stores `findings` as the current findings of `source_key` (`builtin`,
+    /// `opengrep:<rule>`, `sarif:<tool>:<path>`) for the folder `root`, and marks the ones that
+    /// source had before and no longer reports as fixed. A finding in a file the scan did not
+    /// read, as `unread` says, stays as it was. Returns how many became fixed.
     pub fn save_review_scan(
         &self,
         root: &str,
         source_key: &str,
         findings: &[ReviewFinding],
         now_ms: i64,
+        unread: &dyn Fn(&str) -> bool,
     ) -> Result<usize, StoreError> {
         if findings.len() > MAX_REVIEW_FINDINGS {
             return Err(StoreError::InvalidInput(format!(
@@ -73,19 +75,38 @@ impl WorkspaceStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let before: std::collections::HashSet<String> = {
+        // Every Opengrep rule's results were once kept as one source: a rule takes its own over.
+        // The tool may write the folder of the rule file before the rule's id.
+        if let Some(rule) = source_key.strip_prefix("opengrep:") {
+            tx.execute(
+                "UPDATE review_findings SET source_key = ?2
+                 WHERE root = ?1 AND source_key = 'opengrep'
+                   AND (json_extract(finding_json, '$.rule_id') = ?3
+                        OR substr(json_extract(finding_json, '$.rule_id'), -length(?3) - 1)
+                           = '.' || ?3)",
+                params![root, source_key, rule],
+            )?;
+        }
+        reopen_changed_groups(&tx, root, findings, now_ms, unread)?;
+        let before: Vec<(String, String)> = {
             let mut stmt = tx.prepare(
-                "SELECT fingerprint FROM review_findings
+                "SELECT fingerprint, file FROM review_findings
                  WHERE root = ?1 AND source_key = ?2 AND fixed = 0",
             )?;
-            stmt.query_map(params![root, source_key], |r| r.get::<_, String>(0))?
+            stmt.query_map(params![root, source_key], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<Result<_, _>>()?
         };
-        tx.execute(
-            "UPDATE review_findings SET fixed = 1 WHERE root = ?1 AND source_key = ?2 AND fixed = 0",
-            params![root, source_key],
-        )?;
+        let now: HashSet<&str> = findings.iter().map(|f| f.fingerprint.as_str()).collect();
+        let mut fixed = 0;
         {
+            let mut fix = tx.prepare(
+                "UPDATE review_findings SET fixed = 1 WHERE root = ?1 AND fingerprint = ?2",
+            )?;
+            for (fingerprint, file) in &before {
+                if !now.contains(fingerprint.as_str()) && !unread(file) {
+                    fixed += fix.execute(params![root, fingerprint])?;
+                }
+            }
             let mut upsert = tx.prepare(
                 "INSERT INTO review_findings
                     (root, fingerprint, source_key, file, finding_json, fixed, first_seen_ms, last_seen_ms)
@@ -110,12 +131,7 @@ impl WorkspaceStore {
             }
         }
         tx.commit()?;
-        let now: std::collections::HashSet<&str> =
-            findings.iter().map(|f| f.fingerprint.as_str()).collect();
-        Ok(before
-            .iter()
-            .filter(|fp| !now.contains(fp.as_str()))
-            .count())
+        Ok(fixed)
     }
 
     /// The findings kept for `root`: the current ones, then the fixed ones if asked, as
@@ -300,4 +316,89 @@ fn triage_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Option<Triage>> {
         linked_finding_id: r.get(3)?,
         updated_at_ms: r.get(4)?,
     }))
+}
+
+/// What is kept of one [`crate::review::LineGroup`].
+#[derive(Default)]
+struct KeptGroup {
+    /// As the latest scan to see it counted it.
+    size: usize,
+    fingerprints: Vec<String>,
+}
+
+/// Opens again the dismissals on every line of a group whose number of lines is not what it was.
+fn reopen_changed_groups(
+    conn: &Connection,
+    scope: &str,
+    findings: &[ReviewFinding],
+    now_ms: i64,
+    unread: &dyn Fn(&str) -> bool,
+) -> Result<(), StoreError> {
+    // Decisions are the folder's; a reviewed range of it keeps findings of its own.
+    let root = scope
+        .rsplit_once('#')
+        .filter(|(_, range)| range.contains(".."))
+        .map_or(scope, |(root, _)| root);
+    let mut kept: HashMap<String, KeptGroup> = HashMap::new();
+    // Findings an older workspace kept, which counted nothing.
+    let mut uncounted: HashSet<String> = HashSet::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT fingerprint, fixed, json_extract(finding_json, '$.group.key'),
+                    json_extract(finding_json, '$.group.size')
+             FROM review_findings
+             WHERE root = ?1 OR (root >= ?1 || '#' AND root < ?1 || '$')
+             ORDER BY last_seen_ms DESC, fixed",
+        )?;
+        let mut rows = stmt.query(params![root])?;
+        while let Some(row) = rows.next()? {
+            let fingerprint: String = row.get(0)?;
+            match row.get::<_, Option<String>>(2)? {
+                Some(key) => {
+                    let group = kept.entry(key).or_default();
+                    if group.fingerprints.is_empty() {
+                        group.size = row.get::<_, i64>(3)?.try_into().unwrap_or_default();
+                    }
+                    group.fingerprints.push(fingerprint);
+                }
+                None if row.get::<_, i64>(1)? == 0 => {
+                    uncounted.insert(fingerprint);
+                }
+                None => {}
+            }
+        }
+    }
+    let mut groups: HashMap<&str, Vec<&ReviewFinding>> = HashMap::new();
+    for f in findings {
+        if let Some(group) = &f.group
+            && !group.next.is_empty()
+            && !unread(&f.file)
+        {
+            groups.entry(&group.key).or_default().push(f);
+        }
+    }
+    let mut open = conn.prepare(
+        "UPDATE review_triage SET state = 'open', reason = NULL, updated_at_ms = ?3
+         WHERE root = ?1 AND fingerprint = ?2 AND state = 'dismissed'",
+    )?;
+    for (key, found) in groups {
+        let Some(group) = found.first().and_then(|f| f.group.as_ref()) else {
+            continue;
+        };
+        let mut lines: HashSet<&str> = found.iter().map(|f| f.fingerprint.as_str()).collect();
+        lines.insert(&group.next);
+        let before = match kept.get(key) {
+            Some(kept) => {
+                lines.extend(kept.fingerprints.iter().map(String::as_str));
+                kept.size
+            }
+            None => lines.iter().filter(|fp| uncounted.contains(**fp)).count(),
+        };
+        if before != 0 && before != group.size {
+            for fingerprint in lines {
+                open.execute(params![root, fingerprint, now_ms])?;
+            }
+        }
+    }
+    Ok(())
 }

@@ -9,7 +9,7 @@ use std::fmt::Write as _;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 
-use super::{EnrichedFinding, html_escape};
+use super::{EnrichedFinding, html_escape, markdown};
 use crate::screenshot::Screenshot;
 
 /// What a preview writes where the link to a screenshot goes, followed by the attachment's id.
@@ -201,26 +201,10 @@ fn html_figure(out: &mut String, shot: &Screenshot, source: &str) {
 }
 
 fn markdown_figure(out: &mut String, shot: &Screenshot, source: &str) {
-    let _ = write!(out, "![{}]({source})\n\n", md_text(alt_of(shot)));
+    let _ = write!(out, "![{}]({source})\n\n", markdown::line(alt_of(shot)));
     if !shot.caption.is_empty() {
-        let _ = write!(out, "*{}*\n\n", md_text(&shot.caption));
+        let _ = write!(out, "*{}*\n\n", markdown::line(&shot.caption));
     }
-}
-
-/// `text` as one line of Markdown that reads as itself: no link, image, emphasis or HTML in it.
-fn md_text(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        if matches!(c, '\r' | '\n') {
-            out.push(' ');
-            continue;
-        }
-        if "\\`*_[]()<>#!|&".contains(c) {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out
 }
 
 /// A file named for its attachment and for what is in it, so that writing a report never

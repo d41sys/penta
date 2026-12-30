@@ -4,9 +4,10 @@
 //! A finding stores only its base vector; score and severity are computed on read. The catalogs
 //! keep the time they were fetched so a reader can tell a stale one from a fresh one.
 
+use super::identity::{adopt_by_fingerprint, same_finding};
 use super::tries::{TryActor, finding_stand, follow_finding};
 use super::verdicts::{self, MachineEffect, MachineResult, State, VerdictEffect, VerdictSource};
-use super::{is_dismissed_by_gate, known_by_fingerprint, write_triage};
+use super::{is_dismissed_by_gate, write_triage};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
@@ -178,7 +179,7 @@ impl WorkspaceStore {
                 )
                 .optional()?
         {
-            let same_bug = stored == t.fingerprint;
+            let same_bug = same_finding(&tx, &f.id, &stored, &t.fingerprint)?;
             let replaces = match f.status.as_str() {
                 "verified" => same_bug,
                 "dismissed" => false,
@@ -194,7 +195,7 @@ impl WorkspaceStore {
         let mut id = f.id.clone();
         if result == Some(MachineResult::Shown)
             && State::read(&tx, &id)?.is_none()
-            && let Some(known) = known_by_fingerprint(&tx, &t.fingerprint)?
+            && let Some(known) = adopt_by_fingerprint(&tx, &t.fingerprint)?
             && verdicts::is_judged(&tx, &known)?
             && same_proof(&tx, &known, f.poc_script.as_deref())?
         {

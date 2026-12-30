@@ -8,6 +8,7 @@ mod blob_reachability;
 mod blob_write_failures;
 mod code_review_store;
 mod export_staleness_and_compliance;
+mod finding_identity;
 mod finding_priority;
 mod finding_proof_migration;
 mod history_scale;

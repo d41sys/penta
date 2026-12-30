@@ -17,6 +17,7 @@ use crate::graph::{
 use crate::headers::HeaderList;
 use crate::notify::severity_rank;
 use crate::static_re::{EvidenceKind, StaticTriageReport};
+use identity::{adopt_by_fingerprint, known_by_fingerprint};
 
 mod attachments;
 pub use attachments::{
@@ -65,6 +66,7 @@ pub use organizer::{
 pub use recording::{LOW_DISK_BYTES, RecordingNotice, RecordingStatus, RecordingWatch};
 mod code_review;
 mod finding_priority;
+mod identity;
 mod imports;
 mod issues;
 #[cfg(test)]
@@ -2733,7 +2735,7 @@ impl WorkspaceStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let outcome = match known_by_fingerprint(&tx, &triage.fingerprint)? {
+        let outcome = match adopt_by_fingerprint(&tx, &triage.fingerprint)? {
             Some(known) if is_dismissed_by_gate(&tx, &known)? => {
                 dedup_in(&tx, finding, &triage.fingerprint, source, false)?;
                 Imported::Reopened
@@ -6324,26 +6326,6 @@ impl WorkspaceStore {
     }
 }
 
-/// [`WorkspaceStore::find_finding_by_fingerprint`], inside a transaction. An empty fingerprint
-/// matches nothing.
-fn known_by_fingerprint(conn: &Connection, fp: &str) -> Result<Option<String>, StoreError> {
-    if fp.is_empty() {
-        return Ok(None);
-    }
-    Ok(conn
-        .query_row(
-            &format!(
-                "SELECT ft.finding_id FROM finding_triage ft
-                 JOIN findings f ON f.id = ft.finding_id
-                 WHERE ft.fingerprint = ?1
-                 ORDER BY {DISMISSED_BY_GATE}, f.created_at_ms, f.id LIMIT 1"
-            ),
-            params![fp],
-            |row| row.get(0),
-        )
-        .optional()?)
-}
-
 /// Merge another report of the finding `cur` into it: severity and status only rise, and a
 /// resolved status stays.
 fn merge_finding(
@@ -6504,7 +6486,7 @@ fn dedup_in(
     keep_known: bool,
 ) -> Result<(String, bool), StoreError> {
     let result = reported_result(&finding.status);
-    let known = known_by_fingerprint(tx, fp)?;
+    let known = adopt_by_fingerprint(tx, fp)?;
     if keep_known
         && let Some(id) = &known
         && !is_dismissed_by_gate(tx, id)?
