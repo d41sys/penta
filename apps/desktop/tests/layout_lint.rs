@@ -350,8 +350,11 @@ fn run(
     let language = std::env::var("LAYOUT_LINT_LOCALE").ok();
     let words = catalog(language.as_deref().unwrap_or("en"));
     let locale = language.map_or(String::new(), |l| format!("locale {l}\n"));
-    let mut script =
-        format!("size {widest_w} {widest_h}\na11y on\n{locale}settle\n{setup}tick 100\nsettle\n");
+    // The lint judges where things rest. Work that ends on another thread (a run of the agent)
+    // changes the pane after `settle`, so nothing may slide to its new place then.
+    let mut script = format!(
+        "reduced on\nsize {widest_w} {widest_h}\na11y on\n{locale}settle\n{setup}tick 100\nsettle\n"
+    );
     let mut wanted = Vec::new();
     let attach = attachable(&folder).canonicalize().unwrap();
     for (page, steps) in pages {
