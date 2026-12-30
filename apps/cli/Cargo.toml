@@ -7,7 +7,7 @@ repository.workspace = true
 description = "Native cross-OS CLI for the Penta zero-bloat AI red-team workspace."
 
 [[bin]]
-name = "cli"
+name = "penta-cli"
 path = "src/main.rs"
 
 [dependencies]

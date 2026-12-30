@@ -1,6 +1,6 @@
 //! What the command line prints. These stand in for the standard macros, which panic when
 //! the pipe they write into is closed: the words are dropped and the command goes on, so
-//! `penta proxy | head -1` keeps proxying and a command that only prints ends quietly.
+//! `penta-cli proxy | head -1` keeps proxying and a command that only prints ends quietly.
 
 use std::fmt::Arguments;
 use std::io::{ErrorKind, Write};

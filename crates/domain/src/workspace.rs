@@ -44,7 +44,7 @@ pub struct WorkspaceManifest {
 pub struct WorkspaceStorageConfig {
     /// Most bytes all stored bodies and proofs may take; unbounded when absent. A write that
     /// would pass it fails, and nothing already stored is removed. Each process counts what it
-    /// writes itself: a helper (`penta mcp serve`, which an agent session starts) does not see
+    /// writes itself: a helper (`penta-cli mcp serve`, which an agent session starts) does not see
     /// the app's writes made since its count, so the limit can be overshot while one runs.
     #[serde(default)]
     pub max_blob_bytes: Option<u64>,

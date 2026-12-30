@@ -525,7 +525,7 @@ async fn only_the_repeaters_own_send_keeps_a_captured_cookie() -> TestResult {
         headers: HeaderList::from_iter([("Cookie", "sid=captured")]),
         body: Vec::new(),
     };
-    // A retest, a custom tool or `penta replay`: the default source, and nothing was typed.
+    // A retest, a custom tool or `penta-cli replay`: the default source, and nothing was typed.
     let options = ReplayOptions {
         tool_source: ToolSource::Repeater,
         ..rig.options(LoginUse::Rules)

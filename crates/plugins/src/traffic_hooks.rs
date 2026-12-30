@@ -67,7 +67,7 @@ pub fn switch_hook(store: &WorkspaceStore, id: &str, on: bool) -> Result<(), Str
     {
         return Err(
             "this hook came with the workspace: read it and allow it in Settings › Agents, or \
-             with `penta trust`"
+             with `penta-cli trust`"
                 .to_string(),
         );
     }

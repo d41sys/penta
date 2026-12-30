@@ -215,7 +215,11 @@ pub fn resolve_registry_path() -> Option<PathBuf> {
 /// build trusts only what ships beside the app; a debug build also takes the one built in this
 /// repository's target folder.
 pub fn resolve_penta_cli() -> Option<PathBuf> {
-    let name = if cfg!(windows) { "cli.exe" } else { "cli" };
+    let name = if cfg!(windows) {
+        "penta-cli.exe"
+    } else {
+        "penta-cli"
+    };
     let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()

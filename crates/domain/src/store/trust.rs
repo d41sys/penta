@@ -895,7 +895,7 @@ impl WorkspaceStore {
         let refusal = || {
             StoreError::InvalidInput(format!(
                 "`{key}` holds what was not allowed on this computer, so it is off and was not \
-                 replaced: allow it first (Settings > Agents, or `penta trust`)"
+                 replaced: allow it first (Settings > Agents, or `penta-cli trust`)"
             ))
         };
         let Some(stored) = self.stored_kv(key)? else {

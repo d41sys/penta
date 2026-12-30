@@ -1054,7 +1054,7 @@ pub enum StoreError {
     InvalidHypothesisTransition(String),
     #[error(
         "workspace database failed its integrity check: {0}. Restore the workspace from a \
-         backup or an archive, or run `penta doctor` for details"
+         backup or an archive, or run `penta-cli doctor` for details"
     )]
     Damaged(String),
     #[error("workspace database needs an upgrade: open it once with a command that writes")]

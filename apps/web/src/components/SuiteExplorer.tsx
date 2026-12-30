@@ -25,7 +25,7 @@ const SUITES: SuiteData[] = [
       "Move from subdomain discovery and path fuzzing to GraphQL, REST, OAuth, and BOLA verification without juggling terminal windows or losing scope.",
     standards: "OWASP WSTG, ASVS, API Top 10, PTES",
     mode: "Stays inside your project scope",
-    command: "penta plugin list",
+    command: "penta-cli plugin list",
     items: [
       { name: "httpx", detail: "Verify live hosts and endpoints" },
       { name: "ffuf", detail: "Discover hidden paths inside scope" },
@@ -45,7 +45,7 @@ const SUITES: SuiteData[] = [
       "Inspect Android apps, thick clients, firmware images, compiled binaries, and smart contracts alongside your network captures in one project.",
     standards: "OWASP MASVS, NIST FIPS 203/204, CBOM",
     mode: "Works offline on local files",
-    command: "penta plugin list",
+    command: "penta-cli plugin list",
     items: [
       { name: "ghidra", detail: "Decompile binaries without switching suites" },
       { name: "frida", detail: "Hook mobile and runtime calls live" },
@@ -67,7 +67,7 @@ const SUITES: SuiteData[] = [
       "Analyze packet captures, memory images, and detection rules in a passive-locked workspace so nothing touches live production systems.",
     standards: "NIST SP 800-82, MITRE ATT&CK, D3FEND",
     mode: "Passive-locked by default",
-    command: "penta init ./audit --scope 127.0.0.1 --passive-only",
+    command: "penta-cli init ./audit --scope 127.0.0.1 --passive-only",
     items: [
       { name: "yara-x", detail: "Hunt malware patterns at high speed" },
       { name: "sigma", detail: "Validate portable detection rules" },
@@ -86,7 +86,7 @@ const SUITES: SuiteData[] = [
       "Map internal hosts, audit IAM and Kubernetes RBAC policies, and catch infrastructure drift before deploying or delivering a client report.",
     standards: "MITRE ATT&CK, NIST 800-115, Zero Trust",
     mode: "Strict allowlist enforcement",
-    command: "penta plugin list",
+    command: "penta-cli plugin list",
     items: [
       { name: "nmap", detail: "Map in-scope ports and services" },
       { name: "trivy", detail: "Audit containers, IaC, and SBOMs" },
@@ -103,7 +103,7 @@ const SUITES: SuiteData[] = [
       "Probe LLM prompts, multi-turn agent loops, and MCP tool integrations while keeping evaluation runs reproducible and documented.",
     standards: "OWASP LLM Top 10, Agentic Top 10, ATLAS",
     mode: "Opt-in when testing AI targets",
-    command: "penta mcp --workspace ./audit",
+    command: "penta-cli mcp serve --workspace ./audit",
     items: [
       { name: "garak", detail: "Test LLM jailbreaks and leaks" },
       { name: "promptfoo", detail: "Benchmark prompt security regressions" },
@@ -118,7 +118,7 @@ const SUITES: SuiteData[] = [
       "Combine dynamic proxy findings with source-level code checks, secret scanning, and clean SARIF exports for developer handoff.",
     standards: "NIST SSDF, SLSA, CycloneDX, SARIF",
     mode: "Runs 100% locally offline",
-    command: "penta plugin list",
+    command: "penta-cli plugin list",
     items: [
       { name: "opengrep", detail: "Scan source trees with custom rules" },
       { name: "security-audit", detail: "Package findings for CI and teams" },
@@ -132,7 +132,7 @@ const SUITES: SuiteData[] = [
       "Sharpen your workflow or onboard teammates on five safe local targets immediately after install, with zero Docker setup or VM downloads.",
     standards: "Safe local training targets",
     mode: "Ready out of the box",
-    command: "penta lab list",
+    command: "penta-cli lab list",
     items: [
       { name: "lab-01-idor", detail: "Practice broken object access (IDOR)" },
       { name: "lab-02-sqli", detail: "Practice search parameter SQL injection" },

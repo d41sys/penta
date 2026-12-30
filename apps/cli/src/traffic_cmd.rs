@@ -1,5 +1,5 @@
-//! `penta hook` and `penta host-rule`: the saved settings that change live traffic, and the
-//! controls `penta proxy`, `penta replay` and `penta agent` send through.
+//! `penta-cli hook` and `penta-cli host-rule`: the saved settings that change live traffic, and the
+//! controls `penta-cli proxy`, `penta-cli replay` and `penta-cli agent` send through.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -214,7 +214,7 @@ pub fn hook(action: HookAction) -> Result<(), String> {
             };
             plugins::save_hook(&store, &hook)?;
             println!(
-                "Saved '{}', off. Turn it on with `penta hook on`.",
+                "Saved '{}', off. Turn it on with `penta-cli hook on`.",
                 hook.name
             );
         }

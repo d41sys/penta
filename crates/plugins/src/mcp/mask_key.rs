@@ -1,4 +1,4 @@
-//! The key of the stand-ins `penta mcp serve` and the built-in agent put where a secret was.
+//! The key of the stand-ins `penta-cli mcp serve` and the built-in agent put where a secret was.
 
 use std::path::Path;
 

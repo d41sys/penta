@@ -236,7 +236,7 @@ pub fn build_workflow_cli_command(workspace_dir: &str, workflow_id: &str) -> Str
         safe_ws
     };
     let escaped = ws.replace('\'', "'\\''");
-    format!("penta workflow run --workspace '{escaped}' --workflow {workflow_id}")
+    format!("penta-cli workflow run --workspace '{escaped}' --workflow {workflow_id}")
 }
 
 /// Build a fallback `PluginRegistry` from `workflow::builtin_workflows()` when no
@@ -786,7 +786,7 @@ mod tests {
         let cmd = build_workflow_cli_command("/tmp/o'brien ws", "web-api-audit");
         assert_eq!(
             cmd,
-            "penta workflow run --workspace '/tmp/o'\\''brien ws' --workflow web-api-audit"
+            "penta-cli workflow run --workspace '/tmp/o'\\''brien ws' --workflow web-api-audit"
         );
     }
 

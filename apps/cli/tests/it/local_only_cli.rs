@@ -1,4 +1,4 @@
-//! `penta local-only` and `penta model-log`, as a person and an agent without a terminal meet
+//! `penta-cli local-only` and `penta-cli model-log`, as a person and an agent without a terminal meet
 //! them.
 
 use std::io::{Read, Write};
@@ -10,7 +10,7 @@ use crate::cli;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-/// Run `cli` with `args` in the home of this test: whether it succeeded, and all it said.
+/// Run `penta-cli` with `args` in the home of this test: whether it succeeded, and all it said.
 fn run(args: &[&str]) -> Result<(bool, String), Box<dyn std::error::Error>> {
     let out = cli()
         .args(args)

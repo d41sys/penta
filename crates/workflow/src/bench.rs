@@ -1896,7 +1896,7 @@ pub struct EvalBudgetCheck {
 }
 
 /// Complete, versioned evaluation run report emitted by `penta-bench` and consumed by
-/// paired bootstrap statistics and `penta gate --max-asr`.
+/// paired bootstrap statistics and `penta-cli gate --max-asr`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EvalRunReport {
     pub schema_version: String,

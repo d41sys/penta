@@ -1,12 +1,12 @@
-//! End-to-end CLI integration tests for `penta doctor` and `penta gate` (#165):
+//! End-to-end CLI integration tests for `penta-cli doctor` and `penta-cli gate` (#165):
 //! 1. Healthy workspace diagnostics with injected `PATH` (detects mock executable without executing it).
 //! 2. Symlink refusal on `penta.yaml`, `workspace.sqlite`, and plugin bundles -> exit 1 (`overall == "Fail"`).
 //! 3. Plaintext credential inside `penta.yaml` -> exit 1 (`overall == "Fail"`) with ZERO raw secret leakage.
 //! 4. Unix `0o644` `workspace.sqlite` -> `Warn` check recommending `0o600` / `chmod 600` (and `Pass` at `0o600`).
-//! 5. `penta gate --fail-on high` passes (exit 0) when only Low/Medium + Fixed Critical findings exist.
-//! 6. `penta gate --fail-on high` breaches (exit 2) when an open High finding exists.
-//! 7. `penta gate --fail-on high --include-resolved` breaches (exit 2) on Fixed Critical findings.
-//! 8. `penta gate` refuses symlinked `workspace.sqlite` (exit 1) and `penta export --fail-on` gates reports cleanly.
+//! 5. `penta-cli gate --fail-on high` passes (exit 0) when only Low/Medium + Fixed Critical findings exist.
+//! 6. `penta-cli gate --fail-on high` breaches (exit 2) when an open High finding exists.
+//! 7. `penta-cli gate --fail-on high --include-resolved` breaches (exit 2) on Fixed Critical findings.
+//! 8. `penta-cli gate` refuses symlinked `workspace.sqlite` (exit 1) and `penta-cli export --fail-on` gates reports cleanly.
 
 use std::ffi::OsStr;
 use std::fs;
@@ -69,7 +69,7 @@ fn init_test_workspace(
     };
     assert!(
         out.status.success(),
-        "penta init failed: {}",
+        "penta-cli init failed: {}",
         stderr_str(&out)
     );
     Ok(WorkspaceLayout::from_root(dir))
@@ -170,7 +170,7 @@ fn doctor_healthy_workspace_detects_mock_tool_without_executing_it()
     );
     assert!(
         !sentinel.exists(),
-        "penta doctor MUST NEVER execute external binaries on PATH"
+        "penta-cli doctor MUST NEVER execute external binaries on PATH"
     );
 
     let report: Value = serde_json::from_str(&stdout_str(&out))?;
@@ -419,7 +419,7 @@ fn ci_severity_gate_evaluates_open_and_resolved_findings_with_expected_exit_code
     assert_eq!(breach_json["max_open_severity"], "high");
     assert_eq!(breach_json["exit_code"], 2);
 
-    // 4. `penta export --fail-on high` exports report AND exits 2 when open High finding exists
+    // 4. `penta-cli export --fail-on high` exports report AND exits 2 when open High finding exists
     let report_out_path = root.join("findings.json");
     let export_gated = run_penta(&[
         "export",
@@ -622,7 +622,7 @@ fn doctor_and_gate_reject_foreign_sqlite_db_without_mutating_a_single_byte()
     assert_eq!(
         doc_out.status.code(),
         Some(1),
-        "foreign SQLite DB must fail penta doctor; stdout={} stderr={}",
+        "foreign SQLite DB must fail penta-cli doctor; stdout={} stderr={}",
         stdout_str(&doc_out),
         stderr_str(&doc_out)
     );
@@ -638,7 +638,7 @@ fn doctor_and_gate_reject_foreign_sqlite_db_without_mutating_a_single_byte()
         "expected foreign DB rejection message, got: {db_check}"
     );
 
-    // `penta gate` must also reject the foreign DB with exit 1
+    // `penta-cli gate` must also reject the foreign DB with exit 1
     let gate_out = run_penta(&["gate", "--workspace", &ws, "--fail-on", "high", "--json"])?;
     assert_eq!(gate_out.status.code(), Some(1));
 
@@ -689,12 +689,12 @@ fn doctor_and_gate_succeed_on_readonly_0400_delete_mode_db_without_mutation()
     fs::write(&layout.db_file, &before_bytes)?;
     fs::set_permissions(&layout.db_file, fs::Permissions::from_mode(0o400))?;
 
-    // 1. `penta doctor` must pass sqlite checks and exit 0
+    // 1. `penta-cli doctor` must pass sqlite checks and exit 0
     let doc_out = run_penta_with_path(&["doctor", "--workspace", &ws, "--json"], OsStr::new(""))?;
     assert_eq!(
         doc_out.status.code(),
         Some(0),
-        "0o400 DELETE-mode Penta DB must succeed in penta doctor; stdout={} stderr={}",
+        "0o400 DELETE-mode Penta DB must succeed in penta-cli doctor; stdout={} stderr={}",
         stdout_str(&doc_out),
         stderr_str(&doc_out)
     );
@@ -706,7 +706,7 @@ fn doctor_and_gate_succeed_on_readonly_0400_delete_mode_db_without_mutation()
         "Pass"
     );
 
-    // 2. `penta gate --fail-on high` must read the open High finding and exit 2
+    // 2. `penta-cli gate --fail-on high` must read the open High finding and exit 2
     let gate_out = run_penta(&["gate", "--workspace", &ws, "--fail-on", "high", "--json"])?;
     assert_eq!(
         gate_out.status.code(),
@@ -805,7 +805,7 @@ fn export_fail_on_refuses_symlinked_sqlite_with_exit_code_1()
     assert_eq!(
         out.status.code(),
         Some(1),
-        "penta export --fail-on against symlinked workspace.sqlite must exit 1; stdout={} stderr={}",
+        "penta-cli export --fail-on against symlinked workspace.sqlite must exit 1; stdout={} stderr={}",
         stdout_str(&out),
         stderr_str(&out)
     );

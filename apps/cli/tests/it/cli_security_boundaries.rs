@@ -1,8 +1,8 @@
 //! End-to-end CLI integration tests for CLI security boundary hardening (#107):
-//! 1. `penta proxy --listen` enforces loopback-only socket binds.
-//! 2. RFC 9110 §5.5 & §5.6.2: `penta replay --header` fails closed on malformed, empty,
+//! 1. `penta-cli proxy --listen` enforces loopback-only socket binds.
+//! 2. RFC 9110 §5.5 & §5.6.2: `penta-cli replay --header` fails closed on malformed, empty,
 //!    invalid-token, and CR/LF header entries.
-//! 3. JSON-RPC 2.0 §5: `penta mcp serve` bounds frame allocation at 1 MiB (`-32600`),
+//! 3. JSON-RPC 2.0 §5: `penta-cli mcp serve` bounds frame allocation at 1 MiB (`-32600`),
 //!    returns `-32700` on malformed JSON, and continues serving subsequent valid requests.
 //! 4. OWASP ASVS V12.3 / V13.1: `--out` refuses symlinks and enforces `0o600` on Unix, and
 //!    bounded CLI file reads reject oversized audit/workflow inputs.
@@ -56,7 +56,7 @@ fn proxy_rejects_non_loopback_and_invalid_listen_addresses()
     let init_out = run_penta(&["init", &ws, "--scope", "127.0.0.1"])?;
     assert!(
         init_out.status.success(),
-        "penta init failed: {}",
+        "penta-cli init failed: {}",
         stderr_str(&init_out)
     );
 
@@ -64,7 +64,7 @@ fn proxy_rejects_non_loopback_and_invalid_listen_addresses()
         let out = run_penta(&["proxy", "--workspace", &ws, "--listen", bad_addr])?;
         assert!(
             !out.status.success(),
-            "expected penta proxy --listen {bad_addr} to fail"
+            "expected penta-cli proxy --listen {bad_addr} to fail"
         );
         assert!(
             stderr_str(&out).contains("loopback"),
@@ -92,7 +92,7 @@ fn replay_rejects_malformed_empty_invalid_token_and_crlf_headers()
     let init_out = run_penta(&["init", &ws, "--scope", "127.0.0.1:9"])?;
     assert!(
         init_out.status.success(),
-        "penta init failed: {}",
+        "penta-cli init failed: {}",
         stderr_str(&init_out)
     );
 
@@ -119,7 +119,7 @@ fn replay_rejects_malformed_empty_invalid_token_and_crlf_headers()
         ])?;
         assert!(
             !out.status.success(),
-            "expected penta replay to reject --header {header:?}"
+            "expected penta-cli replay to reject --header {header:?}"
         );
         assert!(
             stderr_str(&out).contains("--header"),
@@ -141,7 +141,7 @@ fn mcp_serve_cli_recovers_from_malformed_and_oversized_frames()
     let init_out = run_penta(&["init", &ws, "--scope", "127.0.0.1"])?;
     assert!(
         init_out.status.success(),
-        "penta init failed: {}",
+        "penta-cli init failed: {}",
         stderr_str(&init_out)
     );
 
@@ -155,7 +155,7 @@ fn mcp_serve_cli_recovers_from_malformed_and_oversized_frames()
     let mut stdin = child
         .stdin
         .take()
-        .ok_or("failed to capture child stdin for penta mcp serve")?;
+        .ok_or("failed to capture child stdin for penta-cli mcp serve")?;
     let writer_thread = std::thread::spawn(move || -> std::io::Result<()> {
         stdin.write_all(b"{broken-json\n")?;
         let oversized = vec![b'x'; 1024 * 1024 + 512];
@@ -173,7 +173,7 @@ fn mcp_serve_cli_recovers_from_malformed_and_oversized_frames()
         .map_err(|_| "stdin writer thread panicked")??;
     assert!(
         out.status.success(),
-        "penta mcp serve exited non-zero: {}",
+        "penta-cli mcp serve exited non-zero: {}",
         stderr_str(&out)
     );
 
@@ -205,7 +205,7 @@ fn export_and_redact_out_refuse_symlinks_and_set_private_permissions()
     let init_out = run_penta(&["init", &ws, "--scope", "127.0.0.1"])?;
     assert!(
         init_out.status.success(),
-        "penta init failed: {}",
+        "penta-cli init failed: {}",
         stderr_str(&init_out)
     );
 
@@ -221,7 +221,7 @@ fn export_and_redact_out_refuse_symlinks_and_set_private_permissions()
     ])?;
     assert!(
         export_out.status.success(),
-        "penta export --out failed: {}",
+        "penta-cli export --out failed: {}",
         stderr_str(&export_out)
     );
     assert!(export_file.exists());
@@ -238,7 +238,7 @@ fn export_and_redact_out_refuse_symlinks_and_set_private_permissions()
     ])?;
     assert!(
         redact_out.status.success(),
-        "penta protect redact --out failed: {}",
+        "penta-cli protect redact --out failed: {}",
         stderr_str(&redact_out)
     );
     assert!(redact_file.exists());
@@ -271,7 +271,7 @@ fn export_and_redact_out_refuse_symlinks_and_set_private_permissions()
         ])?;
         assert!(
             !bad_export.status.success(),
-            "expected penta export --out symlink to fail"
+            "expected penta-cli export --out symlink to fail"
         );
         assert_eq!(fs::read_to_string(&victim)?, "original-untouched");
 
@@ -284,7 +284,7 @@ fn export_and_redact_out_refuse_symlinks_and_set_private_permissions()
         ])?;
         assert!(
             !bad_redact.status.success(),
-            "expected penta protect redact --out symlink to fail"
+            "expected penta-cli protect redact --out symlink to fail"
         );
         assert_eq!(fs::read_to_string(&victim)?, "original-untouched");
     }
@@ -352,7 +352,7 @@ fn bounded_cli_reads_reject_oversized_audit_and_workflow_files()
     let init_out = run_penta(&["init", &ws, "--scope", "127.0.0.1"])?;
     assert!(
         init_out.status.success(),
-        "penta init failed: {}",
+        "penta-cli init failed: {}",
         stderr_str(&init_out)
     );
 
