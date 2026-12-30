@@ -103,7 +103,7 @@ const SUITES: SuiteData[] = [
       "Probe LLM prompts, multi-turn agent loops, and MCP tool integrations while keeping evaluation runs reproducible and documented.",
     standards: "OWASP LLM Top 10, Agentic Top 10, ATLAS",
     mode: "Opt-in when testing AI targets",
-    command: "penta-cli mcp --workspace ./audit",
+    command: "penta-cli mcp serve --workspace ./audit",
     items: [
       { name: "garak", detail: "Test LLM jailbreaks and leaks" },
       { name: "promptfoo", detail: "Benchmark prompt security regressions" },
