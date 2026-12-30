@@ -112,6 +112,7 @@ pub fn refresh(app: &mut App) {
 pub fn watch(host: &Host, ui: &Proxy<App>, epoch: u64) {
     super::recording::watch(host, ui, epoch);
     super::backups::watch(host, ui, epoch);
+    super::elsewhere::watch(host, ui, epoch);
     let folder = host.folder.clone();
     let ui = ui.clone();
     host.runtime().spawn(async move {

@@ -54,8 +54,10 @@ pub use trust::{
     InactiveGrant, LetThrough, LetThroughEntry, LocalOnly, adopt_used_workspaces,
     new_workspaces_local_only, set_new_workspaces_local_only, trust_problem,
 };
+mod elsewhere;
 mod organizer;
 mod recording;
+pub use elsewhere::Seen;
 pub use organizer::{
     NewOrganizerItem, ORGANIZER_DEFAULT_COLLECTION_ID, OrganizerCollection, OrganizerFilter,
     OrganizerItem, OrganizerStatus,

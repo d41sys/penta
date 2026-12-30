@@ -732,12 +732,18 @@ pub fn on_event(app: &mut App, act: &mut Act, ev: &WorkspaceEvent) {
 /// The event bus dropped events before the UI read them: what the panes keep live from it is
 /// read again, so no row or count stays as the dropped events left it.
 pub fn on_lag(app: &mut App) {
+    on_changed_elsewhere(app);
+    intercept::refresh(app);
+    scope::on_lag(app);
+}
+
+/// Another process wrote to the workspace: what mirrors the store reads it again. The queue of
+/// Intercept and the scope are this process's own.
+pub fn on_changed_elsewhere(app: &mut App) {
     history::on_lag(app);
     sitemap::on_lag(app);
-    intercept::refresh(app);
     findings::on_lag(app);
     dashboard::on_lag(app);
-    scope::on_lag(app);
     issues::on_lag(app);
 }
 
