@@ -1194,8 +1194,8 @@ fn payload(app: &App, cx: &Cx) -> El<App> {
         keys,
         Arc::clone(view),
         true,
-        (mode, s.wrap),
-        version,
+        (mode, s.wrap, version),
+        None,
         None,
     )
 }

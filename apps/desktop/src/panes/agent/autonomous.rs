@@ -200,6 +200,8 @@ pub fn sync(app: &mut App) {
         a.selected_id = None;
     }
     a.open = a.selected_id.and_then(|id| a.registry.view(id));
+    side::follow_chat(app);
+    let a = &mut app.agent.autonomous;
     // An ACP agent's pending permissions are held by the bridge, not by the chat.
     if let (Some(open), Some(id)) = (&mut a.open, app.agent.acp.chat_id)
         && open.meta.id == id
@@ -460,7 +462,7 @@ pub fn send_prompt(app: &mut App) {
     let raw = app.agent.autonomous.prompt_text.clone();
     if let Some(question) = side::question_of(&raw) {
         app.agent.autonomous.prompt_text.clear();
-        side::open_and_ask(app, question);
+        side::open_and_ask(app, question, None);
         return;
     }
     if send_turn(app, raw, true) {
@@ -490,6 +492,10 @@ impl RunPlan {
             .iter()
             .map(|d| ContextDocument {
                 name: format!("{}: {}", d.kind.label(), d.label),
+                history_id: d
+                    .source
+                    .strip_prefix("request:")
+                    .and_then(|id| id.parse().ok()),
                 text: d.text.clone(),
             })
             .collect();

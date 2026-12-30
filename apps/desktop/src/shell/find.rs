@@ -23,6 +23,7 @@ use weft::{Act, Align, Builtin, Color, Cx, El, Family, KeyEvent, Role, col, el, 
 
 use self::matching::{Finder, Options};
 use crate::App;
+use crate::panes::editor::field::InField;
 use crate::panes::{
     self, Block, Pane, code_review, comparer, dashboard, decoder, history, intercept, intruder,
     notes, repeater, terminal,
@@ -407,7 +408,7 @@ fn show_current(app: &mut App, act: &mut Act) {
         (
             f.access,
             f.current,
-            at.map(|r| (r, f.print)),
+            at.map(|r| (InField::of(&f.text, r.clone()), r, f.print)),
             line,
             f.text.len(),
         )
@@ -416,15 +417,15 @@ fn show_current(app: &mut App, act: &mut Act) {
     };
     let st = &mut app.shell.find;
     st.current = current;
-    st.anchor = at.as_ref().map(|(r, p)| (r.start, *p));
-    let (Some((r, _)), Some(line)) = (at, line) else {
+    st.anchor = at.as_ref().map(|(_, r, p)| (r.start, *p));
+    let (Some((in_field, r, _)), Some(line)) = (at, line) else {
         return;
     };
     match access {
         Access::Editable { field, .. } => {
             // A match past what a long message's editor shows: the editor takes all of it.
             ui::bounded::reveal(field, total, r.end);
-            act.set_selection(field, r.start, r.end)
+            in_field.select(act, field)
         }
         Access::ReadOnly {
             reveal: Some(reveal),

@@ -30,12 +30,12 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use weft::kit::{ContextMenu, ContextMenuModel, MenuOption};
-use weft::{Act, Align, Builtin, Cx, El, Theme, col, el, row};
+use weft::{Act, Align, Builtin, ContextEvent, Cx, El, Theme, col, el, row};
 
 use ui::FadeScroll;
 
 use super::view::{self, DetailView, Keys, Mode, SideView};
-use super::{Edits, InspectorState, OnText};
+use super::{Edits, InspectorState, OnText, StateOf, jwt};
 use crate::App;
 use crate::host::Host;
 use crate::panes::message::Message;
@@ -48,6 +48,8 @@ const WRAP_KEY: &str = "message.wrap";
 /// `FOLD_BELOW + FOLD_ACTIONS` when the tool adds controls of its own to the strip.
 const FOLD_BELOW: f32 = 520.0;
 const FOLD_ACTIONS: f32 = 240.0;
+/// What one button of the tool's own takes of the strip.
+const FOLD_BUTTON: f32 = 80.0;
 
 /// Two halves sit side by side from this width each (the strip's title, views, wrap and Copy);
 /// with controls of the tool's own in the strip, from the second.
@@ -269,9 +271,12 @@ pub struct Half<'a> {
     status: Status,
     marks: Option<ui::Marks>,
     menu: Option<Menu<'a>>,
+    on_menu: Option<fn(&mut App, weft::Point)>,
     copy: Option<Copy>,
     title: Option<String>,
     actions: Vec<El<App>>,
+    /// The room the tool's own controls are given in the strip.
+    reserve: f32,
     overlays: Vec<El<App>>,
     render: Option<El<App>>,
 }
@@ -290,9 +295,11 @@ impl<'a> Half<'a> {
             status: Status::default(),
             marks: None,
             menu: None,
+            on_menu: None,
             copy: None,
             title: None,
             actions: Vec::new(),
+            reserve: 0.0,
             overlays: Vec::new(),
             render: None,
         }
@@ -382,6 +389,17 @@ impl<'a> Half<'a> {
     /// Controls the half's tool adds to its header, before the wrap toggle.
     pub fn actions(mut self, actions: impl IntoIterator<Item = El<App>>) -> Self {
         self.actions.extend(actions);
+        self.reserve = FOLD_ACTIONS;
+        self
+    }
+
+    /// One button before [`Half::actions`]' controls, or alone: alone it takes a button's room,
+    /// so the strip keeps its views side by side.
+    pub fn button(mut self, button: Option<El<App>>) -> Self {
+        if let Some(button) = button {
+            self.actions.push(button);
+            self.reserve = self.reserve.max(FOLD_BUTTON);
+        }
         self
     }
 
@@ -409,8 +427,10 @@ impl<'a> Half<'a> {
         self
     }
 
-    /// The message menu the half's body opens: `model` is the caller's, `items` are built only
-    /// while the menu is open (`model.is_open()`).
+    /// The message menu the half opens: `model` is the caller's, `items` are built only while
+    /// the menu is open (`model.is_open()`). It hangs on the body; where the body holds text
+    /// fields (an edited half's Raw and Headers), on the header, so a right-click in a field
+    /// is left to what is there without this menu.
     pub fn menu(
         mut self,
         model: &'a ContextMenuModel,
@@ -418,6 +438,12 @@ impl<'a> Half<'a> {
         items: Vec<MenuOption<App>>,
     ) -> Self {
         self.menu = Some(Menu { model, get, items });
+        self
+    }
+
+    /// As [`Self::menu`] for a caller that shows its menu itself: `open` is told where.
+    pub fn on_menu(mut self, open: fn(&mut App, weft::Point)) -> Self {
+        self.on_menu = Some(open);
         self
     }
 }
@@ -477,7 +503,7 @@ impl<'a> Pair<'a> {
         let own = [&self.request, &self.response]
             .into_iter()
             .flatten()
-            .any(|h| !h.actions.is_empty());
+            .any(|h| h.reserve >= FOLD_ACTIONS);
         let lines = Tokens::of(t).parts == ui::Parts::Lines;
         // What parts the halves apart: a hairline in Lines, the kit's gap between tiles in
         // Surfaces.
@@ -599,6 +625,7 @@ struct Head {
     status: Status,
     copy: Option<Copy>,
     actions: Vec<El<App>>,
+    reserve: f32,
     render: bool,
     /// Whether the half has a Wrap choice in the view it shows.
     wraps: bool,
@@ -615,6 +642,7 @@ fn header(
         status,
         copy,
         actions,
+        reserve: own,
         render,
         wraps,
     }: Head,
@@ -627,11 +655,6 @@ fn header(
     let base = format!("{key}-{id}");
     // What the strip keeps besides the status: the title, the views (the menu when folded),
     // the tool's own controls, wrap, Copy and Hide, the gaps and the insets; a little over.
-    let own = if actions.is_empty() {
-        0.0
-    } else {
-        FOLD_ACTIONS
-    };
     let labels = labels(render);
     let strong = |words: &str| ui::text_w(tk.text.body.size, words) * 1.1;
     let segments: f32 = labels.iter().map(|l| strong(l) + 24.0).sum();
@@ -773,9 +796,11 @@ fn side(
         status,
         marks,
         menu,
+        on_menu,
         copy,
         title,
         actions,
+        reserve,
         overlays,
         render,
     } = half;
@@ -789,10 +814,12 @@ fn side(
         status,
         copy,
         actions,
+        reserve,
         render: render.is_some(),
         wraps,
     };
-    let head = header(cx, (key, state, get), which, head, width, hide);
+    let mut head = header(cx, (key, state, get), which, head, width, hide);
+    let fields = matches!(body, Body::Edit { .. }) && matches!(mode, Mode::Raw | Mode::Headers);
     let base = format!("{key}-{}", which.id());
     let body = match (render, state.render) {
         (Some(rendered), true) => rendered,
@@ -800,11 +827,27 @@ fn side(
             Body::Empty(words) => view::empty(cx.theme(), &format!("{base}-view"), words),
             Body::Failed(words) => view::failed(cx.theme(), &format!("{base}-view"), words),
             Body::Read { view, rev } => {
-                lines(cx, &base, (view, which, rev), (mode, state.wrap), marks)
+                let jwt = jwt_of(state, get, which);
+                lines(
+                    cx,
+                    &base,
+                    (view, which, rev),
+                    (mode, state.wrap),
+                    marks,
+                    jwt,
+                )
             }
             Body::Text(text) => {
                 let (view, rev) = text_view(&base, which, text);
-                lines(cx, &base, (view, which, rev), (mode, state.wrap), marks)
+                let jwt = jwt_of(state, get, which);
+                lines(
+                    cx,
+                    &base,
+                    (view, which, rev),
+                    (mode, state.wrap),
+                    marks,
+                    jwt,
+                )
             }
             Body::Edit {
                 text,
@@ -820,13 +863,19 @@ fn side(
             ),
         },
     };
-    let body = match menu {
-        Some(Menu { model, get, items }) => ContextMenu::new(format!("{base}-menu"), body)
+    let mut body = body;
+    let hung = if fields { &mut head } else { &mut body };
+    if let Some(open) = on_menu {
+        let target = std::mem::replace(hung, el());
+        *hung = target.on_context_menu_with(move |s: &mut App, _, ev: ContextEvent| open(s, ev.at));
+    }
+    if let Some(Menu { model, get, items }) = menu {
+        let target = std::mem::replace(hung, el());
+        *hung = ContextMenu::new(format!("{base}-menu"), target)
             .items(items)
             .bind(model, get)
-            .build(cx),
-        None => body,
-    };
+            .build(cx);
+    }
     let lines = Tokens::of(cx.theme()).parts == ui::Parts::Lines;
     // A hairline under the strip in Lines; the tile's fill is the strip's neighbour in Surfaces.
     ui::part(base)
@@ -841,6 +890,14 @@ fn side(
         .children(overlays)
 }
 
+/// What a read-only request's JWT section keeps and where it keeps it.
+fn jwt_of(state: &State, get: Get, which: Which) -> Option<(jwt::State, StateOf)> {
+    (which == Which::Request).then(|| {
+        let of: StateOf = Arc::new(move |s: &mut App| &mut get(s).request_inspector);
+        (state.request_inspector.jwt.clone(), of)
+    })
+}
+
 /// A laid-out side's lines in `mode`.
 fn lines(
     cx: &Cx,
@@ -848,6 +905,7 @@ fn lines(
     (view, which, rev): (Arc<DetailView>, Which, u64),
     (mode, wrap): (Mode, bool),
     marks: Option<ui::Marks>,
+    jwt: Option<(jwt::State, StateOf)>,
 ) -> El<App> {
     let well = format!("{base}-view");
     let keys = Keys {
@@ -864,9 +922,9 @@ fn lines(
         keys,
         view,
         which == Which::Request,
-        (mode, wrap),
-        version,
+        (mode, wrap, version),
         marks,
+        jwt,
     )
 }
 
@@ -946,7 +1004,9 @@ fn edit(
                         .on_response(move |s, act, t| on_text(s, act, t))
                 }
             };
-            let selected = super::selected_text(cx, &format!("{base}-edit"), text);
+            // The raw view's field: a code editor's is its input, a plain one's its area.
+            let field = if language.is_some() { "input" } else { "area" };
+            let selected = super::field::selected_text(cx, &format!("{base}-edit:{field}"), text);
             super::inspector(
                 cx,
                 &format!("{base}-inspector"),
@@ -957,7 +1017,14 @@ fn edit(
         }
         Mode::Pretty | Mode::Hex => {
             let (view, rev) = text_view(&base, which, text);
-            lines(cx, &base, (view, which, rev), (mode, state.wrap), None)
+            lines(
+                cx,
+                &base,
+                (view, which, rev),
+                (mode, state.wrap),
+                None,
+                None,
+            )
         }
     }
 }

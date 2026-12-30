@@ -745,7 +745,12 @@ pub type AgentEventCallback = Arc<dyn Fn(AgentRunEvent) + Send + Sync>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextDocument {
+    /// What it is called. It can hold captured words (a file's name, a finding's title), so the
+    /// prompt carries it inside the document's frame.
     pub name: String,
+    /// The History exchange it is of, which is all the prompt says of it outside the frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_id: Option<i64>,
     pub text: String,
 }
 
@@ -938,14 +943,14 @@ fn build_selected_skills_block(
     )
 }
 
-fn build_documents_block(
+pub(crate) fn build_documents_block(
     documents: &[ContextDocument],
     run_nonce: &str,
     scrubber: &ModelVisibleScrubber<'_>,
 ) -> String {
     let mut remaining = MAX_DOCUMENTS_PROMPT_BYTES;
     let mut out = String::new();
-    for doc in documents {
+    for (number, doc) in (1..).zip(documents) {
         let limit = MAX_DOCUMENT_PROMPT_BYTES.min(remaining);
         if limit == 0 {
             break;
@@ -958,11 +963,16 @@ fn build_documents_block(
         } else {
             ""
         };
-        out.push_str(&format!("\nDocument \"{}\"{note}:\n", doc.name));
+        // Outside the frame only words no capture wrote.
+        out.push_str(&match doc.history_id {
+            Some(id) => format!("\nHistory request #{id}{note}:\n"),
+            None => format!("\nDocument {number}{note}:\n"),
+        });
+        let framed = format!("Name: {}\n\n{body}", scrubber.scrub(&doc.name));
         out.push_str(&frame_untrusted_output(
             run_nonce,
             "operator_document",
-            body,
+            &framed,
         ));
     }
     if out.is_empty() {

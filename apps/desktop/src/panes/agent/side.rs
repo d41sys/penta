@@ -2,16 +2,21 @@
 //! own (kept only while the app runs) and answers from a snapshot of the workspace with no
 //! tools; nothing of it is added to the chat, and the chat's messages are not sent with it.
 
-use agent::{LlmPool, ModelGate, SideQuestionExchange, answer_side_question_with_pool};
+use agent::{
+    ContextDocument, LlmPool, ModelGate, SideQuestionExchange, answer_side_question_with_pool,
+};
+use std::rc::Rc;
+
 use weft::kit::Tone;
 use weft::{Align, Builtin, Cx, El, col, row};
 
 use super::autonomous::{Resolved, resolve_provider};
 use super::backend::provider_error_words;
+use super::model::{Backend, ChatId};
 use super::said::said;
-use super::{chat, settings};
+use super::{chat, composer, settings};
 use crate::App;
-use ui::{self, Kind, SplitState, Tokens};
+use ui::{self, Kind, SplitState, Tokens, space};
 
 /// The most turns the panel keeps; the oldest go first.
 const MAX_TURNS: usize = 40;
@@ -39,6 +44,25 @@ pub struct SideTurn {
     pub error: Option<String>,
     /// The answer is the workspace snapshot alone: no model took part.
     pub offline: bool,
+    /// The label of what went with the question.
+    pub attached: Option<String>,
+}
+
+/// A recorded request handed to the side panel: what its chip says and what the model gets.
+#[derive(Debug, Clone)]
+pub struct Attachment {
+    pub label: String,
+    pub document: ContextDocument,
+}
+
+/// The attachment of the questions typed in the panel: of the chat and model it was made for.
+#[derive(Debug, Clone)]
+pub struct Attached {
+    pub attachment: Attachment,
+    chat: Option<ChatId>,
+    backend: Option<Backend>,
+    /// The endpoint and model that got it, once one has.
+    model: Option<(String, String)>,
 }
 
 pub struct SideState {
@@ -46,6 +70,10 @@ pub struct SideState {
     pub input: String,
     pub busy: bool,
     pub turns: Vec<SideTurn>,
+    /// Goes with each question typed here, until it is taken off.
+    pub attached: Option<Attached>,
+    /// The attachment was taken off because the chat or the model changed.
+    pub dropped: bool,
     pub md: chat::MdCache,
     pub split: SplitState,
 }
@@ -57,6 +85,8 @@ impl Default for SideState {
             input: String::new(),
             busy: false,
             turns: Vec::new(),
+            attached: None,
+            dropped: false,
             md: chat::MdCache::default(),
             split: SplitState::new(0.62),
         }
@@ -73,10 +103,37 @@ pub fn question_of(raw: &str) -> Option<String> {
     (!question.is_empty()).then(|| question.to_string())
 }
 
-/// Opens the panel and asks `question` in it.
-pub fn open_and_ask(app: &mut App, question: String) {
+/// Opens the panel and asks `question` in it. It is a new question, so what an earlier one
+/// had attached is left behind; `attachment` goes with this one and the ones typed after it.
+pub fn open_and_ask(app: &mut App, question: String, attachment: Option<Attachment>) {
     app.agent.side.open = true;
+    if app.agent.side.busy {
+        app.toast(Tone::Neutral, app.text("agent.side.still_answering"));
+        return;
+    }
+    app.agent.side.dropped = false;
+    app.agent.side.attached = attachment.map(|attachment| Attached {
+        attachment,
+        chat: app.agent.autonomous.selected_id,
+        backend: app.agent.autonomous.setup().backend.clone(),
+        model: None,
+    });
     ask(app, question);
+}
+
+/// Takes the attachment off when the chat or the model it was made for is not the one now.
+pub fn follow_chat(app: &mut App) {
+    let chat = app.agent.autonomous.selected_id;
+    let backend = app.agent.autonomous.setup().backend.clone();
+    let side = &mut app.agent.side;
+    if side
+        .attached
+        .as_ref()
+        .is_some_and(|a| a.chat != chat || a.backend != backend)
+    {
+        side.attached = None;
+        side.dropped = true;
+    }
 }
 
 fn ask_typed(app: &mut App) {
@@ -100,6 +157,7 @@ fn ask(app: &mut App, question: String) -> bool {
         app.toast(Tone::Danger, app.text("agent.no_workspace"));
         return false;
     };
+    follow_chat(app);
     let history: Vec<SideQuestionExchange> = app
         .agent
         .side
@@ -112,8 +170,11 @@ fn ask(app: &mut App, question: String) -> bool {
         })
         .collect();
     let backend = app.agent.autonomous.setup().backend.clone();
+    let attached = app.agent.side.attached.clone();
     app.agent.side.busy = true;
     let asked = question.clone();
+    let label = attached.as_ref().map(|a| a.attachment.label.clone());
+    let kept = label.clone();
     app.spawn(
         async move {
             let scope = host.scope.lock().await.clone();
@@ -134,11 +195,25 @@ fn ask(app: &mut App, question: String) -> bool {
             .await
             .map_err(|e| e.to_string())??;
             let (entries, name, kind, base_url) = resolved;
+            let model = entries
+                .first()
+                .map(|e| (e.base_url.clone(), e.model.clone()))
+                .unwrap_or_default();
+            // The provider's model can be changed in Settings while the panel stands.
+            let moved = attached
+                .as_ref()
+                .is_some_and(|a| a.model.as_ref().is_some_and(|had| *had != model));
+            let documents: Vec<ContextDocument> = attached
+                .filter(|_| !moved)
+                .map(|a| a.attachment.document)
+                .into_iter()
+                .collect();
             let gate = ModelGate::for_workspace(&host.store, "side question", "");
             let pool = LlmPool::new(entries, host.llm_breakers.clone(), gate);
             let answer = answer_side_question_with_pool(
                 &question,
                 &history,
+                &documents,
                 &host.store,
                 &scope,
                 &pool,
@@ -146,24 +221,37 @@ fn ask(app: &mut App, question: String) -> bool {
             )
             .await
             .response;
-            Ok::<_, String>((answer, name, kind, base_url))
+            Ok::<_, String>((answer, name, kind, base_url, (model, moved)))
         },
         move |app, _, result| {
             let turn = match result {
-                Ok((answer, name, kind, base_url)) => SideTurn {
-                    question: asked,
-                    offline: !answer.used_llm,
-                    error: answer
-                        .llm_error
-                        .as_deref()
-                        .map(|cause| provider_error_words(&name, kind, &base_url, cause)),
-                    answer: answer.answer,
-                },
+                Ok((answer, name, kind, base_url, (model, moved))) => {
+                    let side = &mut app.agent.side;
+                    if moved {
+                        side.attached = None;
+                        side.dropped = true;
+                    } else if answer.used_llm
+                        && let Some(attached) = &mut side.attached
+                    {
+                        attached.model = Some(model);
+                    }
+                    SideTurn {
+                        question: asked,
+                        attached: label.filter(|_| !moved),
+                        offline: !answer.used_llm,
+                        error: answer
+                            .llm_error
+                            .as_deref()
+                            .map(|cause| provider_error_words(&name, kind, &base_url, cause)),
+                        answer: answer.answer,
+                    }
+                }
                 Err(err) => SideTurn {
                     question: asked,
                     answer: String::new(),
                     error: Some(err),
                     offline: true,
+                    attached: kept,
                 },
             };
             let side = &mut app.agent.side;
@@ -191,6 +279,8 @@ fn clear(app: &mut App) {
     let side = &mut app.agent.side;
     side.turns.clear();
     side.input.clear();
+    side.attached = None;
+    side.dropped = false;
 }
 
 fn fill(app: &mut App, words: String) {
@@ -221,7 +311,7 @@ pub fn side_part(app: &App, cx: &Cx, width: f32) -> El<App> {
                 &format!("agent-side-q-{i}"),
                 width,
                 &turn.question,
-                Vec::new(),
+                turn.attached.clone().into_iter().collect(),
             ));
             if !turn.answer.is_empty() {
                 if turn.offline {
@@ -261,13 +351,51 @@ pub fn side_part(app: &App, cx: &Cx, width: f32) -> El<App> {
         chat::transcript(cx, "agent-side-thread", width, turns)
     };
     side.md.sweep();
+    let pad = chat::side_pad(cx, width);
+    let note = |key: &str, words: &str| {
+        ui::text::caption(t, words.to_string())
+            .key(key)
+            .w_full()
+            .wrap(true)
+            .max_lines(4)
+    };
+    let attached = side.attached.as_ref().map(|a| {
+        col()
+            .key("agent-side-attached")
+            .w_full()
+            .shrink(0.0)
+            .gap(space::XS)
+            .pad_xy(pad, 0.0)
+            .child(row().child(composer::chip(
+                cx,
+                "agent-side-chip".into(),
+                Builtin::Globe,
+                &a.attachment.label,
+                Rc::new(|app: &mut App| app.agent.side.attached = None),
+            )))
+            .child(note(
+                "agent-side-attached-note",
+                cx.text("agent.side.attached"),
+            ))
+    });
+    let dropped = side.dropped.then(|| {
+        row()
+            .key("agent-side-dropped")
+            .w_full()
+            .shrink(0.0)
+            .pad_xy(pad, 0.0)
+            .child(note(
+                "agent-side-dropped-note",
+                cx.text("agent.side.dropped"),
+            ))
+    });
     let input = row()
         .key("agent-side-ask")
         .w_full()
         .shrink(0.0)
         .gap(tk.gap)
         .align(Align::Center)
-        .pad_xy(chat::side_pad(cx, width), tk.block)
+        .pad_xy(pad, tk.block)
         .child(
             ui::field(
                 cx,
@@ -315,7 +443,14 @@ pub fn side_part(app: &App, cx: &Cx, width: f32) -> El<App> {
             .on_press(|app: &mut App, _| app.agent.side.open = false)
             .build(cx),
         ])
-        .body([col().w_full().grow(1.0).h(0.0).child(body).child(input)])
+        .body([col()
+            .w_full()
+            .grow(1.0)
+            .h(0.0)
+            .child(body)
+            .children(attached)
+            .children(dropped)
+            .child(input)])
         .build(t)
 }
 

@@ -237,7 +237,10 @@ fn seed_history_extra(folder: &Path) {
             _ => ("text/html", format!("<html><head><title>Page {i}</title></head><body>hi</body></html>").into_bytes()),
         };
         let writes = matches!(method, "POST" | "PUT" | "PATCH");
-        let request_body = if writes {
+        // One write carries a token, its time long past.
+        let request_body = if i == 39 {
+            r#"{"ticket":"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyLTciLCJleHAiOjEwMDAwMDAwMDAsImlhdCI6OTk5OTkwMDAwfQ.c2ln"}"#.to_string()
+        } else if writes {
             format!(r#"{{"qty":{i},"note":"seed"}}"#)
         } else {
             String::new()

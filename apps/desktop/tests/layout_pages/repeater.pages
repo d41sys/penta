@@ -179,6 +179,119 @@ settle
 press repeater-request-mode:2
 tick 100
 settle
+== jwt-one
+press repeater-new
+tick 200
+press repeater-request-mode:2
+tick 100
+focus repeater-request-edit:area
+key a cmd
+type GET /me HTTP/1.1
+key Enter
+type Host: 127.0.0.1:{echo}
+key Enter
+type Authorization: Bearer {jwt}
+key Enter
+key Enter
+focus repeater-target:input
+key a cmd
+type http://127.0.0.1:{echo}
+press repeater-request-mode:1
+tick 100
+settle
+== jwt-signing
+focus repeater-request-inspector-jwt-secret:area
+type lab-secret
+tick 100
+settle
+== jwt-key-menu
+press repeater-request-inspector-jwt-key
+tick 300
+settle
+== jwt-old-signature
+key Escape
+tick 100
+focus repeater-request-inspector-jwt-claims-input:area
+key a cmd
+type {"sub":"admin","exp":1000000000}
+tick 100
+settle
+== jwt-several
+press repeater-request-mode:2
+tick 100
+focus repeater-request-edit:area
+key a cmd
+type GET /me?t=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyLTciLCJleHAiOjEwMDAwMDAwMDAsImlhdCI6OTk5OTkwMDAwfQ.c2ln HTTP/1.1
+key Enter
+type Host: 127.0.0.1:{echo}
+key Enter
+type Cookie: theme=dark; session={jwt}
+key Enter
+key Enter
+press repeater-request-mode:1
+tick 100
+settle
+== jwt-token-menu
+press repeater-request-inspector-jwt-token
+tick 200
+settle
+== edit-menu
+key Escape
+tick 100
+press repeater-request-mode:2
+tick 100
+press repeater-req-edit-menu
+tick 200
+settle
+== decode-dialog
+key Escape
+tick 100
+focus repeater-request-edit:area
+key a cmd
+type GET /x HTTP/1.1
+key Enter
+type Host: 127.0.0.1:{echo}
+key Enter
+key Enter
+type eyJhIjoxfQ%3D%3D
+key Home shift
+tick 100
+press repeater-req-edit-menu
+tick 100
+press repeater-req-edit-menu:menu:0
+tick 200
+settle
+expect editor-decoded-value:area value = {"a":1}
+== agent-unsent
+key Escape
+tick 200
+focus repeater-request-mode:2
+key F10 shift
+tick 300
+settle
+expect repeater-request-menu:menu:6 label = {word:pane.agent}
+== agent-submenu
+key Escape
+tick 100
+press repeater-send
+tick 1500
+focus repeater-request-mode:2
+key F10 shift
+tick 300
+hover repeater-request-menu:menu:6
+tick 600
+settle
+== agent-side
+press repeater-request-menu:menu:6:sub:1
+tick 600
+settle
+expect agent-side-chip x > -1
+== agent-side-closed
+press agent-side-close
+tick 100
+press shell-tab-3-close
+tick 200
+settle
 == many-tabs
 press repeater-new
 press repeater-new

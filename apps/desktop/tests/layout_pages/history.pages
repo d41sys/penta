@@ -51,24 +51,28 @@ settle
 hover history-menu:menu:4
 tick 600
 settle
+== row-menu-agent
+hover history-menu:menu:6
+tick 600
+settle
 == row-menu-engagement
 hover history-menu:menu:5
 tick 600
 settle
 == row-menu-annotate
-hover history-menu:menu:7
-tick 600
-settle
-== row-menu-highlight
 hover history-menu:menu:8
 tick 600
 settle
-== row-menu-copy
+== row-menu-highlight
 hover history-menu:menu:9
 tick 600
 settle
+== row-menu-copy
+hover history-menu:menu:10
+tick 600
+settle
 == row-menu-own
-hover history-menu:menu:11
+hover history-menu:menu:12
 tick 600
 settle
 == body-menu
@@ -80,7 +84,7 @@ secondary-press-at 300 760
 tick 100
 settle
 == body-menu-highlight
-hover history-request-menu:menu:8
+hover history-request-menu:menu:9
 tick 600
 settle
 == results-dialog
@@ -306,5 +310,15 @@ tick 100
 settle
 == pair-hidden
 press history-hide
+tick 100
+settle
+== jwt-read
+key Escape
+tick 100
+key Escape
+tick 100
+press history-grid:r46
+tick 200
+press history-request-mode:1
 tick 100
 settle

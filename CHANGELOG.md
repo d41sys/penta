@@ -49,6 +49,7 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 - Session login steps can take the token with a regex or from a response header.
 - Active scans can also try parameters in the query string, a form body, JSON or headers you name, and can count repeats of a low alert instead of listing them all.
 - The attack graph can enrich new in-scope hosts in the background (off by default). Enriching a host keeps what was already recorded about it.
+- **Work on a request where it stands.** JWTs in a request show in its Headers view with their times spelled out; in the Repeater, Intercept and Organizer editors their header and claims can be edited and signed again, changing the token and a Content-Length that counted it. Repeater, Intercept and Organizer have an Edit menu that converts a selection, or edits it decoded and encodes it back. The message menu has Agent › Ask, Explain and Prove.
 
 ### Changed
 
@@ -85,6 +86,7 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 
 ### Fixed
 
+- A request written with CRLF line ends, with a body and no Content-Length, gets the header on a line of its own.
 - A request sent to Penta's own proxy or SOCKS5 address is refused once, with the reason, instead of looping until connections ran out.
 - A send from Repeater, the agent or `penta-cli replay` that cannot connect or gets no answer is now in History, marked failed.
 - A crawl lists the addresses it was redirected through.
