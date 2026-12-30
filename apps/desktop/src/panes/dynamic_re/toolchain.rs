@@ -43,7 +43,7 @@ impl Default for State {
 /// The registry's entries for [`PLUGIN_IDS`], in that order; one the registry lacks is absent.
 /// Blocking: reads the registry and looks the tools up.
 fn load() -> Vec<Plugin> {
-    let (_, loaded) = tools::load_registry_plugins(tools::resolve_registry_path().as_deref());
+    let (_, loaded) = tools::load_registry_plugins(plugins::resolve_registry_path().as_deref());
     PLUGIN_IDS
         .iter()
         .filter_map(|id| {
