@@ -15,6 +15,7 @@ pub mod authz;
 pub mod browser;
 pub mod ca;
 mod ca_store;
+pub use ca_store::{NoSharedCa, shared_ca_dir};
 pub mod codegen;
 pub mod comparer;
 pub mod crawler;
@@ -583,7 +584,7 @@ impl RunningProxy {
     pub async fn crawler_listener(&self) -> std::io::Result<CrawlerListener> {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
         let addr = listener.local_addr()?;
-        let port = dial::CrawlPort::claim(addr.port());
+        let port = dial::OwnPort::crawl(addr);
         let state = Arc::new(ProxyState {
             from_crawler: true,
             ..(*self.state).clone()
@@ -764,7 +765,13 @@ pub async fn start_proxy_with_options(
             .ok()
     });
     let (running, stopped) = watch::channel(());
-    tokio::spawn(accept_connections(listener, Arc::clone(&state), stopped));
+    let port = dial::OwnPort::proxy(addr);
+    let serving = Arc::clone(&state);
+    tokio::spawn(async move {
+        // Held until the listener has closed.
+        let _port = port;
+        accept_connections(listener, serving, stopped).await;
+    });
 
     Ok(RunningProxy {
         addr,
@@ -1086,7 +1093,25 @@ async fn forward_http_exchange(
         let upstream =
             match connect_passthrough(&state, &initial_policy, &host, port, &host_port).await {
                 Ok(stream) => stream,
-                Err(refusal) => return refusal.into_response(),
+                Err(refusal) => {
+                    if matches!(refusal, Refusal::Own(_)) {
+                        let _ = in_flight.begin(
+                            &state,
+                            &ExchangeStart {
+                                scheme: "http",
+                                host_port: &host_port,
+                                method: &method_str,
+                                path_and_query: &path_and_query,
+                                headers: &req_headers,
+                                body: &[],
+                                body_omitted: None,
+                                tool: traffic_tool(state.from_crawler),
+                                http_version: in_flight::version_label(req.version()),
+                            },
+                        );
+                    }
+                    return refusal.into_response();
+                }
             };
         return passthrough_http(req, upstream, &host_port, &path_and_query).await;
     }
@@ -1115,7 +1140,30 @@ async fn forward_http_exchange(
     .await
     {
         Ok(route) => route,
-        Err(err) => return denied_response(&err.to_string()),
+        Err(err) => {
+            if matches!(err, dial::RouteError::Own(_)) {
+                let has_body = req.headers().contains_key(hyper::header::CONTENT_LENGTH)
+                    || req.headers().contains_key(hyper::header::TRANSFER_ENCODING);
+                // Refused whether or not the row could be written; the store has counted a row
+                // that was not.
+                let _ = in_flight.begin(
+                    &state,
+                    &ExchangeStart {
+                        scheme: if upstream_tls { "https" } else { "http" },
+                        host_port: &host_port,
+                        method: &method_str,
+                        path_and_query: &path_and_query,
+                        headers: &req_headers,
+                        body: &[],
+                        body_omitted: has_body
+                            .then_some("request body not stored: the request was not sent"),
+                        tool: traffic_tool(state.from_crawler),
+                        http_version: in_flight::version_label(req.version()),
+                    },
+                );
+            }
+            return denied_response(&err.to_string());
+        }
     };
 
     let is_ws_upgrade = req
@@ -2497,7 +2545,29 @@ async fn handle_connect(
         );
     let plan = match plan_tls_target(&state, &host, port).await {
         Ok(plan) => plan,
-        Err(refusal) => return refusal.into_response(),
+        Err(refusal) => {
+            if !matches!(refusal, Refusal::Own(_)) {
+                return refusal.into_response();
+            }
+            // A tunnel to Penta itself; one that would be decrypted is refused at its first
+            // request instead.
+            let mut in_flight = InFlightSlot::default();
+            let _ = in_flight.begin(
+                &state,
+                &ExchangeStart {
+                    scheme: "https",
+                    host_port: &format!("{host}:{port}"),
+                    method: "CONNECT",
+                    path_and_query: "",
+                    headers: &capture_headers(req.headers()),
+                    body: &[],
+                    body_omitted: None,
+                    tool: traffic_tool(state.from_crawler),
+                    http_version: in_flight::version_label(req.version()),
+                },
+            );
+            return in_flight.fail_with_response(refusal.into_response()).await;
+        }
     };
 
     tokio::spawn(async move {
@@ -2534,19 +2604,21 @@ enum TlsPlan {
 /// Why a connection was refused: a CONNECT answers with it, invisible TLS logs it.
 enum Refusal {
     Denied(String),
+    /// The target is Penta itself.
+    Own(String),
     Failed(StatusCode, String),
 }
 
 impl Refusal {
     fn reason(&self) -> &str {
         match self {
-            Self::Denied(reason) | Self::Failed(_, reason) => reason,
+            Self::Denied(reason) | Self::Own(reason) | Self::Failed(_, reason) => reason,
         }
     }
 
     fn into_response(self) -> Response<ProxyBody> {
         match self {
-            Self::Denied(reason) => denied_response(&reason),
+            Self::Denied(reason) | Self::Own(reason) => denied_response(&reason),
             Self::Failed(status, reason) => error_response(status, &reason),
         }
     }
@@ -2671,6 +2743,7 @@ async fn connect_passthrough(
         ) => Refusal::Failed(StatusCode::BAD_GATEWAY, err.to_string()),
         dial::RouteError::Target(err) => Refusal::Denied(err.to_string()),
         dial::RouteError::Refused(reason) => Refusal::Denied(reason),
+        dial::RouteError::Own(reason) => Refusal::Own(reason),
     })?;
     route.connect(true).await.map_err(|err| {
         Refusal::Failed(

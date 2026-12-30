@@ -18,7 +18,7 @@ use crate::egress::{
 use crate::race::run_last_byte_race;
 use crate::raw_http::{RawConn, RawResponse, RawTarget, record_exchange, serialize_request};
 use crate::replay::{
-    FollowRules, HttpVersion, MAX_REDIRECT_HOPS, NextHop, RedirectChain, RedirectMode,
+    Attempt, FollowRules, HttpVersion, MAX_REDIRECT_HOPS, NextHop, RedirectChain, RedirectMode,
     RedirectStop, ReplayError, ReplayInput, ReplayOptions, ReplayRequest, ReplayResponse,
     asks_to_close, follow_redirects_from, is_redirect_status, next_hop, replay_following_redirects,
     replay_with_options, vault_refusal,
@@ -337,8 +337,12 @@ async fn exchange(
         None => None,
     };
     let started = Instant::now();
+    let lost = |e: ReplayError| {
+        unanswered(&p.record, store, options, started, &e);
+        e.to_string()
+    };
     if let Err(e) = conn.write(&bytes).await {
-        return (Err(e.to_string()), ConnAfter::Closed { sent: false });
+        return (Err(lost(e)), ConnAfter::Closed { sent: false });
     }
     let head_only = p.record.method.eq_ignore_ascii_case("HEAD");
     let mut resp = match conn
@@ -346,7 +350,10 @@ async fn exchange(
         .await
     {
         Ok(resp) => resp,
-        Err(e) => return (Err(e.to_string()), ConnAfter::Closed { sent: true }),
+        Err(e) => {
+            let e = ReplayError::Transport(e.to_string());
+            return (Err(lost(e)), ConnAfter::Closed { sent: true });
+        }
     };
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let mut withheld = String::new();
@@ -403,6 +410,40 @@ async fn exchange(
     (recorded, after)
 }
 
+/// Put in History that `req`, a send of the group, got no answer because of `err`.
+fn unanswered(
+    req: &ReplayRequest,
+    store: &WorkspaceStore,
+    options: &ReplayOptions<'_>,
+    started: Instant,
+    err: &ReplayError,
+) {
+    let Ok(url) = Url::parse(&req.url) else {
+        return;
+    };
+    let host_port = format!(
+        "{}:{}",
+        url.host_str().unwrap_or_default(),
+        url.port_or_known_default().unwrap_or_default()
+    );
+    Attempt {
+        store,
+        blobs: options.blobs,
+        bus: options.bus,
+        tool: options.tool_source.traffic_tool(),
+        scheme: url.scheme(),
+        host_port: &host_port,
+        method: &req.method,
+        path: &typed_request_target(&req.url),
+        headers: &req.headers,
+        body: &req.body,
+        redactor: None,
+        started,
+        armed: false,
+    }
+    .failed(err);
+}
+
 fn not_sent(closed_after: usize) -> String {
     format!("not sent: the server closed the connection after request {closed_after}")
 }
@@ -453,11 +494,25 @@ async fn single_connection(
         Ok(upstream) => upstream,
         Err(e) => return all_failed(ReplayError::Upstream(e).to_string()),
     };
-    let target =
-        match RawTarget::resolve(&first.url, policy, &upstream, options.pipeline, risk).await {
-            Ok(target) => target,
-            Err(e) => return all_failed(e.to_string()),
-        };
+    let started = Instant::now();
+    let resolved = RawTarget::resolve(
+        &first.url,
+        policy,
+        &upstream,
+        options.pipeline,
+        risk,
+        // Nothing was filled in yet: the requests hold their handles.
+        |err| {
+            for r in requests {
+                unanswered(&r.request, store, options, started, err);
+            }
+        },
+    )
+    .await;
+    let target = match resolved {
+        Ok(target) => target,
+        Err(e) => return all_failed(e.to_string()),
+    };
     // Every request is prepared first, so each response can be scrubbed of the secrets of
     // the whole group: a server may echo request 1's secret in response 3.
     let mut prepared: Vec<Result<Prepared, String>> = Vec::with_capacity(requests.len());
@@ -481,9 +536,15 @@ async fn single_connection(
         },
         None => None,
     };
+    let started = Instant::now();
     let mut conn = match target.connect().await {
         Ok(c) => c,
-        Err(e) => return all_failed(e.to_string()),
+        Err(e) => {
+            for p in prepared.iter().flatten() {
+                unanswered(&p.record, store, options, started, &e);
+            }
+            return all_failed(e.to_string());
+        }
     };
     let redactors: Vec<&protect::ResponseRedactor> = prepared
         .iter()

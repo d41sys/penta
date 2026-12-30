@@ -1250,7 +1250,7 @@ async fn dial_ws_upgrade(
     })?
     .map_err(|err| match err {
         RouteError::Target(err) => map_dns_pin_error(&sanitized_url, &raw_host, err),
-        RouteError::Refused(reason) => WsWorkbenchError::ScopeDenied {
+        RouteError::Refused(reason) | RouteError::Own(reason) => WsWorkbenchError::ScopeDenied {
             url: sanitized_url.clone(),
             reason,
         },

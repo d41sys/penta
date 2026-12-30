@@ -220,6 +220,10 @@ pub struct ActiveAuditConfig {
     /// counted in [`AuditReport::folded`]. 0, the default, reports all.
     #[serde(default)]
     pub max_repeats: usize,
+    /// The requests of the run that a form on a page makes. Of these a `400` or `422` to the
+    /// request as it was is a refusal too: a bad anti-CSRF token is often answered so.
+    #[serde(skip)]
+    pub form_requests: Vec<AuditRequest>,
     /// Send as this account; without one, by the session rules. Not part of a saved config.
     #[serde(skip)]
     pub account: Option<AuditAccount>,
@@ -267,6 +271,7 @@ impl Default for ActiveAuditConfig {
             max_requests: default_max_requests(),
             relocations: Vec::new(),
             max_repeats: 0,
+            form_requests: Vec::new(),
             account: None,
         }
     }
@@ -962,6 +967,11 @@ struct Baseline {
     /// Both baseline fetches returned the same status and near-identical length.
     stable: bool,
     slowest_ms: u64,
+    /// Why the server refused the request as it was, on either fetch: a single-use token is
+    /// accepted once only.
+    refusal: Option<TryReason>,
+    /// Either fetch got `400` or `422`.
+    rejected: bool,
 }
 
 fn similar(a: &Probe, a_payload: &str, b: &Probe, b_payload: &str) -> bool {
@@ -1344,7 +1354,15 @@ impl<'a> Scan<'a, '_> {
     async fn baseline(&mut self, req: &AuditRequest) -> Option<Baseline> {
         let first = self.send(req).await?;
         let second = self.send(req).await?;
+        let refused = |probe: &Probe| {
+            let location = probe.header("location").unwrap_or_default();
+            baseline_refusal(&req.url, probe.status, location)
+        };
         Some(Baseline {
+            refusal: refused(&first).or_else(|| refused(&second)),
+            rejected: [&first, &second]
+                .iter()
+                .any(|probe| matches!(probe.status, 400 | 422)),
             stable: similar(&first, "", &second, ""),
             slowest_ms: first.duration_ms.max(second.duration_ms),
             probe: first,
@@ -2902,12 +2920,21 @@ where
         ledger.refusal = if base.probe.dead {
             Some(TryReason::SessionExpired)
         } else {
-            baseline_refusal(
-                &req.url,
-                base.probe.status,
-                base.probe.header("location").unwrap_or_default(),
-            )
+            base.refusal.clone().or_else(|| {
+                (base.rejected && cfg.form_requests.contains(req))
+                    .then_some(TryReason::BaselineRejected)
+            })
         };
+        // A sign-in that is over is said as such, when the next request is reached. A page
+        // that is not there was answered: nothing turned the sender away.
+        let refused =
+            !base.probe.dead && !matches!(ledger.refusal, None | Some(TryReason::BaselineNotFound));
+        if refused {
+            done = false;
+            if points.is_empty() {
+                report.untested.add_request(req, UntestedReason::Refused);
+            }
+        }
         if checks.contains(&CheckId::CachePoisoning) {
             scan.watch = Some(Watch::default());
             let found = cache_poisoning(&mut scan, req).await;
@@ -2995,6 +3022,7 @@ where
             let answered = scan.answered;
             // A lead waits for the checks that may prove it.
             let mut lead = None;
+            let mut flagged = false;
             for &check in &checks {
                 if relocated.is_some() && proven.contains(&(source, check.slug())) {
                     continue;
@@ -3019,6 +3047,7 @@ where
                     }
                 }
                 if let Some(mut found) = found {
+                    flagged = true;
                     found.detail.push_str(note);
                     let is_lead = is_sql_lead(check, found.confidence);
                     ledger.issue(Some(point), check.slug(), is_lead, &found.exchanges);
@@ -3061,6 +3090,7 @@ where
                 let watch = scan.watch.take().unwrap_or_default();
                 match found {
                     Some((mut found, at)) => {
+                        flagged = true;
                         found.detail.push_str(note);
                         proven.push((source, tpl.id.as_str()));
                         ledger.issue(Some(point), &tpl.id, false, &found.exchanges);
@@ -3077,14 +3107,17 @@ where
                     None => {}
                 }
             }
-            if let Some(reason) = scan.missed.take() {
+            // Where nothing was found on a refused request, nothing was tested either.
+            let unheard =
+                (refused && !flagged && relocated.is_none()).then_some(UntestedReason::Refused);
+            if let Some(reason) = scan.missed.take().or(unheard) {
                 done = false;
                 report
                     .untested
                     .add(req, std::slice::from_ref(point), reason);
                 // One answered in part was a try, or a target that drops some probes would lift
                 // the limit.
-                if scan.answered == answered
+                if (scan.answered == answered || reason == UntestedReason::Refused)
                     && relocated.is_none()
                     && let Some(route) = &route
                 {

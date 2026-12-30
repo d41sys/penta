@@ -85,6 +85,11 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 
 ### Fixed
 
+- A request sent to Penta's own proxy or SOCKS5 address is refused once, with the reason, instead of looping until connections ran out.
+- A send from Repeater, the agent or `penta-cli replay` that cannot connect or gets no answer is now in History, marked failed.
+- A crawl lists the addresses it was redirected through.
+- A scan sends a form with the values it came with, CSRF token included, and lists a form the server turns away (400, 401, 403, 419 or 422 among others) as not tested instead of clean. A form that by its address, fields or buttons may sign out or delete is left out and listed.
+- `penta-cli proxy` uses the same CA on every run, the one the desktop app uses; it made a new one each time. When it cannot keep one it says why; where Penta's folder belongs to another user, the desktop app refuses rather than write the key into the workspace.
 - A clean or inconclusive coverage result from the agent no longer replaces a `reported` one for the same surface and risk area, unless the finding it cites has since been dismissed or deleted.
 - `penta-cli agent` no longer says it finished, and exits non-zero, when it stops at the turn limit or its last reply is cut off.
 - In a narrow agent chat the token count no longer slides across the approval picker when a run ends.

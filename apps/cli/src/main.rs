@@ -3683,6 +3683,13 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             let mut options = ProxyStartOptions::default()
                 .with_pipeline(controls)
                 .with_announce_in(layout.root.clone());
+            // Without one the CA lasts this run only and is written nowhere.
+            match proxy::shared_ca_dir() {
+                Ok(dir) => options = options.with_ca_dir(dir),
+                Err(why) => eprintln!(
+                    "warning: the CA is not kept, so clients have to trust a new one each run: {why}"
+                ),
+            }
             if vault {
                 let secrets =
                     open_workspace_vault(&layout, &store, keyfile_passphrase_env.as_deref())?;
