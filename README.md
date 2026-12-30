@@ -1,6 +1,6 @@
 # Penta
 
-Cross-OS (macOS · Windows · Linux) security workbench and CLI built with Rust and Weft.
+Security workbench and CLI for macOS, built with Rust and Weft.
 
 ## Quick Start
 
@@ -31,13 +31,13 @@ To use a different browser, set its HTTP proxy to `127.0.0.1:8788`. Then choose 
 | Operating system | Release builds | Tested in CI | Browsers that **Open browser** finds |
 | --- | --- | --- | --- |
 | macOS 13 or later, arm64 | Desktop app and CLI | Yes | Chrome for Testing, Chromium, Google Chrome, Chrome Canary, Microsoft Edge, Brave |
-| Linux with glibc 2.39 or later (Ubuntu 24.04, Debian 13), x86_64 | Desktop app and CLI | No | Chrome for Testing, Chromium, Google Chrome, Microsoft Edge, Brave (on `PATH`) |
-| Windows, x86_64 | Desktop app (it builds, but nobody has opened it yet) and CLI | No | Chrome for Testing, Chromium, Google Chrome, Microsoft Edge, Brave |
 
 | Browser | Setup |
 | --- | --- |
 | The Chromium-based browsers above | None with **Open browser**: the proxy is set and the Penta CA is pinned for that launch |
 | Firefox, Safari and others | By hand: set the HTTP proxy and import the CA certificate. Not tested |
+
+Penta is released for macOS only. The code has parts for Linux and Windows, but nothing builds or tests them.
 
 Chrome for Testing is found in the Playwright and Puppeteer download folders.
 

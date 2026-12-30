@@ -1,6 +1,6 @@
 # Features
 
-Penta is a security workbench for macOS, Windows and Linux, written in Rust. It has a desktop app drawn with the Weft UI framework, a command line, a session daemon, and a scoped intercepting proxy at the center. Network, file and shell access go through one policy crate, `crates/policy`. It is licensed Apache-2.0 and meant for authorized security testing, research and teaching ([`LICENSE`](LICENSE)).
+Penta is a security workbench for macOS, written in Rust. It has a desktop app drawn with the Weft UI framework, a command line, a session daemon, and a scoped intercepting proxy at the center. Network, file and shell access go through one policy crate, `crates/policy`. It is licensed Apache-2.0 and meant for authorized security testing, research and teaching ([`LICENSE`](LICENSE)).
 
 This page lists what Penta does, with a pointer to the code that backs each claim. How to build and check the repo is in [`AGENTS.md`](AGENTS.md); crate boundaries are in [`CONTRIBUTING.md`](CONTRIBUTING.md). What changed on this branch is in [`CHANGELOG.md`](CHANGELOG.md). The version is `0.1.0`.
 
@@ -295,11 +295,11 @@ Tests live in [`apps/cli/tests/it`](apps/cli/tests/it/main.rs).
 
 ## Operating systems
 
-What each system has, from the code and CI. CI runs `just check` and `just live` on macOS only ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)). Linux and Windows are built by the release workflow and are not tested on any change ([`.github/workflows/release.yml`](.github/workflows/release.yml)), so their columns say what the code does, not what was seen to work.
+What each system has, from the code and CI. CI runs `just check` and `just live` on macOS only ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)). Only macOS is released ([`.github/workflows/release.yml`](.github/workflows/release.yml)). Nothing builds or tests Linux and Windows, so their columns say what the code does, not what was seen to work.
 
 | | macOS arm64 | Linux x86_64 | Windows x86_64 |
 | --- | --- | --- | --- |
-| Desktop app and CLI | built and tested in CI | built at release, not tested | built at release, not tested |
+| Desktop app and CLI | released, built and tested in CI | not released | not released |
 | OS sandbox for commands that need one | Seatbelt, tested | `bwrap` if installed, else refused; not tested | refused |
 | A sandboxed command held to the proxy port only | yes | no ([`crates/policy/src/sandbox.rs`](crates/policy/src/sandbox.rs) `proxy_only_enforced`) | no |
 | Stop all ends Penta's child processes | yes, tested | yes (process groups), not tested | `taskkill /T`, not tested ([`crates/policy/src/stop.rs`](crates/policy/src/stop.rs)) |
