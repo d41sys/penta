@@ -8,7 +8,6 @@ mod regression;
 mod suites;
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
 
 use plugins::{DomainSuiteMeta, PluginRegistry, RegistryEntry};
 use policy::ActionRisk;
@@ -272,34 +271,17 @@ pub fn build_fallback_registry() -> PluginRegistry {
     }
 }
 
-/// Try loading `registry/registry.json` from known repo/workspace candidates, falling back
-/// cleanly to [`build_fallback_registry`].
-pub fn load_registry_with_fallback(
-    folder: Option<&Path>,
-    workspace_dir: Option<&Path>,
-) -> (PluginRegistry, String) {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(f) = folder {
-        candidates.push(f.join("registry/registry.json"));
-    }
-    if let Some(ws) = workspace_dir {
-        candidates.push(ws.join("registry/registry.json"));
-    }
-    candidates.push(PathBuf::from("registry/registry.json"));
-    candidates.push(
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .join("registry/registry.json"),
-    );
-
-    for candidate in candidates {
-        if candidate.is_file()
-            && let Ok(reg) = PluginRegistry::load(&candidate)
-        {
-            return (reg, candidate.display().to_string());
-        }
-    }
-    (build_fallback_registry(), BUILTIN_SOURCE.to_string())
+/// The registry the Tools pane reads and where it is, or the built-in workflows when there is
+/// none.
+pub fn load_registry_with_fallback() -> (PluginRegistry, String) {
+    crate::panes::tools::resolve_registry_path()
+        .and_then(|path| {
+            Some((
+                PluginRegistry::load(&path).ok()?,
+                path.display().to_string(),
+            ))
+        })
+        .unwrap_or_else(|| (build_fallback_registry(), BUILTIN_SOURCE.to_string()))
 }
 
 /// Compute a deterministic dry-run execution preview for `spec` against optional scope metadata.
@@ -431,16 +413,11 @@ pub fn opened(app: &mut App, _act: &mut Act) {
 }
 
 fn reload_registry(app: &mut App) {
-    let (folder, workspace_dir) = match app.host.as_ref() {
-        Some(h) => (Some(h.folder.clone()), Some(h.workspace_dir.clone())),
-        None => (None, None),
-    };
     if app.host.is_some() && app.ui.is_some() {
         app.spawn(
             async move {
                 tokio::task::spawn_blocking(move || {
-                    let (reg, source) =
-                        load_registry_with_fallback(folder.as_deref(), workspace_dir.as_deref());
+                    let (reg, source) = load_registry_with_fallback();
                     let availability = evaluate_tool_availability(&reg);
                     (reg, source, availability)
                 })
@@ -454,8 +431,7 @@ fn reload_registry(app: &mut App) {
             },
         );
     } else {
-        let (reg, source) =
-            load_registry_with_fallback(folder.as_deref(), workspace_dir.as_deref());
+        let (reg, source) = load_registry_with_fallback();
         let availability = evaluate_tool_availability(&reg);
         apply_loaded_registry(app, reg, source, availability);
     }
@@ -794,7 +770,7 @@ mod tests {
     fn loads_domain_suite_registry_and_evaluates_fallback() {
         let fallback = build_fallback_registry();
         assert_eq!(fallback.suites.len(), 6);
-        let (reg, _source) = load_registry_with_fallback(None, None);
+        let (reg, _source) = load_registry_with_fallback();
         assert_eq!(reg.suites.len(), 6);
     }
 
