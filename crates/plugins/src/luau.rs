@@ -25,6 +25,8 @@ pub const MAX_STDLIB_OUTPUT_BYTES: usize = 1024 * 1024;
 pub const MAX_JSON_DEPTH: usize = 32;
 /// Maximum total JSON / Lua table nodes traversed by `penta.json_encode` / `penta.json_decode`.
 const MAX_JSON_NODES: usize = 16_384;
+/// The most text one value copied out of the VM holds.
+const MAX_JSON_TEXT_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum LuauError {
@@ -106,34 +108,51 @@ fn check_output_len(op: &str, len: usize) -> Result<(), mlua::Error> {
     Ok(())
 }
 
-pub(crate) fn validate_lua_value_bounds(
-    val: &LuaValue,
-    depth: usize,
-    nodes: &mut usize,
-) -> Result<(), mlua::Error> {
-    if depth > MAX_JSON_DEPTH {
-        return Err(mlua::Error::RuntimeError(format!(
-            "penta.json_encode nesting depth exceeds limit of {MAX_JSON_DEPTH}"
-        )));
-    }
-    *nodes = nodes.saturating_add(1);
-    if *nodes > MAX_JSON_NODES {
-        return Err(mlua::Error::RuntimeError(format!(
-            "penta.json_encode node count exceeds limit of {MAX_JSON_NODES}"
-        )));
-    }
-    match val {
-        LuaValue::String(s) => check_input_len("json_encode", &s.as_bytes()),
-        LuaValue::Table(tbl) => {
-            for pair in tbl.pairs::<LuaValue, LuaValue>() {
-                let (k, v) = pair?;
-                validate_lua_value_bounds(&k, depth + 1, nodes)?;
-                validate_lua_value_bounds(&v, depth + 1, nodes)?;
-            }
-            Ok(())
+/// Refuse `val`, called `what` in the error, when it is too deep or too large to copy out of
+/// the VM. A string counts at each place that holds it: the copy has one for each.
+pub(crate) fn validate_lua_value_bounds(what: &str, val: &LuaValue) -> Result<(), mlua::Error> {
+    fn walk(
+        what: &str,
+        val: &LuaValue,
+        depth: usize,
+        nodes: &mut usize,
+        bytes: &mut usize,
+    ) -> Result<(), mlua::Error> {
+        let over = |limit: &str, most: usize| {
+            Err(mlua::Error::RuntimeError(format!(
+                "{what} {limit} exceeds limit of {most}"
+            )))
+        };
+        if depth > MAX_JSON_DEPTH {
+            return over("nesting depth", MAX_JSON_DEPTH);
         }
-        _ => Ok(()),
+        *nodes = nodes.saturating_add(1);
+        if *nodes > MAX_JSON_NODES {
+            return over("node count", MAX_JSON_NODES);
+        }
+        match val {
+            LuaValue::String(s) => {
+                let len = s.as_bytes().len();
+                *bytes = bytes.saturating_add(len);
+                if len > MAX_STDLIB_INPUT_BYTES {
+                    return over("string length in bytes", MAX_STDLIB_INPUT_BYTES);
+                }
+                if *bytes > MAX_JSON_TEXT_BYTES {
+                    return over("text in bytes", MAX_JSON_TEXT_BYTES);
+                }
+            }
+            LuaValue::Table(table) => {
+                for pair in table.pairs::<LuaValue, LuaValue>() {
+                    let (key, value) = pair?;
+                    walk(what, &key, depth + 1, nodes, bytes)?;
+                    walk(what, &value, depth + 1, nodes, bytes)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
+    walk(what, val, 0, &mut 0, &mut 0)
 }
 
 fn validate_json_value_bounds(
@@ -222,8 +241,7 @@ pub(crate) fn register_penta_stdlib(lua: &Lua) -> Result<(), mlua::Error> {
     tbl.set(
         "json_encode",
         lua.create_function(|lua_ctx, val: LuaValue| {
-            let mut nodes = 0;
-            validate_lua_value_bounds(&val, 0, &mut nodes)?;
+            validate_lua_value_bounds("penta.json_encode", &val)?;
             let j: JsonValue = lua_ctx.from_value(val)?;
             let encoded = serde_json::to_string(&j)
                 .map_err(|e| mlua::Error::RuntimeError(format!("json encode error: {e}")))?;
@@ -387,8 +405,7 @@ pub fn run_sandboxed_parser(script: &str, raw_input: &str) -> Result<JsonValue, 
         .map_err(map_luau_err)?;
     let parse_fn: mlua::Function = lua.globals().get("parse")?;
     let result: LuaValue = parse_fn.call(raw_input).map_err(map_luau_err)?;
-    let mut nodes = 0;
-    validate_lua_value_bounds(&result, 0, &mut nodes)?;
+    validate_lua_value_bounds("the returned value's", &result)?;
     let json: JsonValue = lua.from_value(result)?;
     Ok(json)
 }
@@ -433,8 +450,7 @@ pub fn run_luau_http_hook(
         }
     }
     let result: LuaValue = hook_fn.call(arg).map_err(map_luau_err)?;
-    let mut nodes = 0;
-    validate_lua_value_bounds(&result, 0, &mut nodes)?;
+    validate_lua_value_bounds("the returned value's", &result)?;
     let mut out: JsonValue = lua.from_value(result)?;
     normalize_header_field(&mut out);
     if let Some(resp) = out.get_mut("response") {

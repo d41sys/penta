@@ -500,12 +500,32 @@ async fn a_returned_binary_string_is_shown_and_an_endless_table_fails() {
     assert_eq!(value(&report), &json!("a\u{fffd}"));
     let (report, _) = run(r#"return { x = { "\255" } }"#).await;
     assert_eq!(value(&report), &json!({ "x": ["\u{fffd}"] }));
-    let (report, _) = run("local t = {} t.t = t return t").await;
-    assert!(
-        matches!(report.end, ScriptEnd::Failed(_)),
-        "{:?}",
-        report.end
-    );
+    let (report, _) = run(r#"return { ["\255"] = 1, ["\254"] = 2 }"#).await;
+    assert_eq!(value(&report), &json!({ "\\xff": 1, "\\xfe": 2 }));
+    let (report, _) = run(r#"return { nil, "why" }"#).await;
+    assert_eq!(value(&report), &json!({ "2": "why" }));
+    let (report, _) = run(r#"return { "a", "b" }"#).await;
+    assert_eq!(value(&report), &json!(["a", "b"]));
+    let (report, _) = run("return table.freeze({ ok = true })").await;
+    assert_eq!(value(&report), &json!({ "ok": true }));
+    let (report, _) = run(r#"return { a = penta.json_decode("[]") }"#).await;
+    assert_eq!(value(&report), &json!({ "a": [] }));
+    for (endless, said) in [
+        ("local t = {} t.t = t return t", "depth"),
+        // One string in the VM, eight gigabytes once each place that holds it is copied.
+        (
+            r#"local s = string.rep("a", 512 * 1024) local t = {}
+               for i = 1, 16000 do t[i] = s end return t"#,
+            "the returned value's text",
+        ),
+    ] {
+        let (report, _) = run(endless).await;
+        assert!(
+            matches!(&report.end, ScriptEnd::Failed(why) if why.to_string().contains(said)),
+            "{:?}",
+            report.end
+        );
+    }
 }
 
 #[test]

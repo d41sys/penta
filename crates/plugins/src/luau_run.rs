@@ -279,8 +279,8 @@ impl ScriptMessage {
     }
 }
 
-/// `value`, which a script returned, with its strings made text, so that one holding a body's
-/// bytes can be shown. Its depth has been checked.
+/// A copy of `value`, which a script returned, with its strings made text, so that one holding
+/// a body's bytes can be shown. Its depth and size have been checked.
 fn readable(value: LuaValue, lua: &Lua) -> Result<LuaValue, mlua::Error> {
     match value {
         LuaValue::String(s) if std::str::from_utf8(&s.as_bytes()).is_err() => {
@@ -288,13 +288,25 @@ fn readable(value: LuaValue, lua: &Lua) -> Result<LuaValue, mlua::Error> {
             lua.create_string(&text).map(LuaValue::String)
         }
         LuaValue::Table(table) => {
-            let pairs = table
-                .pairs::<LuaValue, LuaValue>()
-                .collect::<Result<Vec<_>, _>>()?;
-            for (key, value) in pairs {
-                table.raw_set(key, readable(value, lua)?)?;
+            let list = !table.raw_get::<LuaValue>(1)?.is_nil();
+            // The script may have frozen its own.
+            let copy = lua.create_table()?;
+            for pair in table.pairs::<LuaValue, LuaValue>() {
+                let (key, value) = pair?;
+                // Keys that differ stay different, and only a list is numbered.
+                let key = match key {
+                    LuaValue::String(s) if std::str::from_utf8(&s.as_bytes()).is_err() => {
+                        lua.to_value(&s.as_bytes().escape_ascii().to_string())?
+                    }
+                    LuaValue::Integer(number) if !list => lua.to_value(&number.to_string())?,
+                    LuaValue::Number(number) if !list => lua.to_value(&number.to_string())?,
+                    key => key,
+                };
+                copy.raw_set(key, readable(value, lua)?)?;
             }
-            Ok(LuaValue::Table(table))
+            // It tells an empty array from an empty object.
+            copy.set_metatable(table.metatable());
+            Ok(LuaValue::Table(copy))
         }
         other => Ok(other),
     }
@@ -685,7 +697,7 @@ fn call(
     if returned.is_nil() {
         return Ok(None);
     }
-    validate_lua_value_bounds(&returned, 0, &mut 0)?;
+    validate_lua_value_bounds("the returned value's", &returned)?;
     lua.from_value(readable(returned, &lua)?).map(Some)
 }
 
