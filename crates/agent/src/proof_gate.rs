@@ -699,23 +699,8 @@ async fn submit_finding_in(
     check_filled_in(proof)?;
     let fp = fingerprint(draft, proof);
 
-    // An id that already names a finding is never overwritten by a failed proof, and a finding
-    // that belongs to something else is never taken over by a passing one.
-    let existing = ctx.store.get_finding(&draft.id)?;
-    let existing_fingerprint = match &existing {
-        Some(_) => ctx
-            .store
-            .list_finding_triages()?
-            .into_iter()
-            .find(|t| t.finding_id == draft.id)
-            .map(|t| t.fingerprint),
-        None => None,
-    };
-    // What only the gate dismissed may be written over; the rest is somebody's. Asked when it is
-    // needed: a person may judge the finding while its proof runs.
-    let taken = || -> Result<bool, StoreError> {
-        Ok(existing.is_some() && !ctx.store.dismissed_by_gate(&draft.id)?)
-    };
+    // The store never lets a failed proof overwrite a finding, nor a passing one take over a
+    // finding that belongs to something else; it says so in the transaction that would write.
     let dismiss = |reason: DismissalReason, level: ProofLevel, report: Option<ProofReport>| {
         let mut finding = record(
             draft,
@@ -726,10 +711,13 @@ async fn submit_finding_in(
             None,
             ctx.now_ms,
         );
-        if taken()? {
-            finding.id = format!("{}-dismissed-{}", draft.id, ctx.now_ms);
-        }
-        let write = store_dismissed(ctx, &fp, &finding, &score.vector, &reason, level)?;
+        let write = match store_dismissed(ctx, &fp, &finding, &score.vector, &reason, level) {
+            Err(StoreError::FindingHeld { .. }) => {
+                finding.id = format!("{}-dismissed-{}", draft.id, ctx.now_ms);
+                store_dismissed(ctx, &fp, &finding, &score.vector, &reason, level)?
+            }
+            write => write?,
+        };
         let (finding, person) = stored(ctx, &write, finding)?;
         Ok::<_, StoreError>(GateOutcome::Dismissed {
             finding,
@@ -774,31 +762,8 @@ async fn submit_finding_in(
         return Ok(dismiss(reason, ProofLevel::L1Claim, None)?);
     }
 
-    let id_in_use = || -> Result<bool, StoreError> {
-        Ok(taken()? && existing_fingerprint.as_deref() != Some(fp.as_str()))
-    };
     // `curl` is the attack as the proof sent it, numbers filled in; `None` when none was sent.
     let hold_open = |note: Cow<'static, str>, curl: Option<String>, exchanges: &[(String, i64)]| {
-        if id_in_use()? {
-            return Err(GateError::IdInUse(draft.id.clone()));
-        }
-        if let Some(finding) = &existing
-            && settled(ctx.store, finding)?
-        {
-            // Seen again, not proven; a person who called it fixed is shown that.
-            let effect = ctx.store.note_machine_result(
-                &finding.id,
-                MachineResult::Found,
-                VerdictSource::Proof,
-                &note,
-                ctx.now_ms,
-            )?;
-            return Ok(GateOutcome::Open {
-                finding: finding.clone(),
-                note,
-                person: ctx.store.judged_reply(&finding.id, effect)?,
-            });
-        }
         let finding = record(
             draft,
             &severity,
@@ -808,7 +773,26 @@ async fn submit_finding_in(
             curl,
             ctx.now_ms,
         );
-        let write = store_open(ctx, &fp, &finding, &score.vector, claim, &note, exchanges)?;
+        let write = match store_open(ctx, &fp, &finding, &score.vector, claim, &note, exchanges) {
+            // Verified or judged already: seen again, not proven; a person who called it fixed
+            // is shown that.
+            Err(StoreError::FindingHeld { id, same_bug: true }) => {
+                let effect = ctx.store.note_machine_result(
+                    &id,
+                    MachineResult::Found,
+                    VerdictSource::Proof,
+                    &note,
+                    ctx.now_ms,
+                )?;
+                return Ok(GateOutcome::Open {
+                    finding: ctx.store.get_finding(&id)?.unwrap_or(finding),
+                    note,
+                    person: ctx.store.judged_reply(&id, effect)?,
+                });
+            }
+            Err(StoreError::FindingHeld { id, .. }) => return Err(GateError::IdInUse(id)),
+            write => write?,
+        };
         let (finding, person) = stored(ctx, &write, finding)?;
         Ok(GateOutcome::Open {
             finding,
@@ -903,10 +887,6 @@ async fn submit_finding_in(
         }
         accounts = Some(saved);
     }
-    if id_in_use()? {
-        return Err(GateError::IdInUse(draft.id.clone()));
-    }
-
     let finding = record(
         draft,
         &severity,
@@ -927,7 +907,12 @@ async fn submit_finding_in(
         })
         .transpose()
         .map_err(StoreError::from)?;
-    let write = store_verified(ctx, &fp, &finding, &score.vector, claim, &report, &others)?;
+    let write = match store_verified(ctx, &fp, &finding, &score.vector, claim, &report, &others) {
+        Err(GateError::Store(StoreError::FindingHeld { id, .. })) => {
+            return Err(GateError::IdInUse(id));
+        }
+        write => write?,
+    };
     let (finding, person) = stored(ctx, &write, finding)?;
     Ok(GateOutcome::Verified {
         finding,
@@ -1185,7 +1170,7 @@ fn store_dismissed(
     reason: &DismissalReason,
     level: ProofLevel,
 ) -> Result<ProvenWrite, StoreError> {
-    ctx.store.record_proven_finding(&ProvenFinding {
+    ctx.store.record_gated_finding(&ProvenFinding {
         finding,
         cvss4_vector: vector,
         lane: FindingLane::Refuted,
@@ -1221,23 +1206,6 @@ fn stored(
     )
 }
 
-/// Whether `finding` was verified, or judged by a person, so that a proof which verifies
-/// nothing must not change it.
-fn settled(store: &WorkspaceStore, finding: &FindingRecord) -> Result<bool, StoreError> {
-    if store.dismissed_by_gate(&finding.id)? {
-        return Ok(false);
-    }
-    Ok(finding.status != FindingStage::Candidate.as_str()
-        || store
-            .list_finding_lifecycles()?
-            .iter()
-            .any(|l| l.finding_id == finding.id && l.lane != FindingLane::Candidate)
-        || store
-            .list_finding_triages()?
-            .iter()
-            .any(|t| t.finding_id == finding.id && t.triage_status != "pending"))
-}
-
 fn store_open(
     ctx: &GateContext<'_>,
     fingerprint: &str,
@@ -1254,7 +1222,7 @@ fn store_open(
         ProofLevel::L2Evidence,
         exchanges,
     ));
-    ctx.store.record_proven_finding(&ProvenFinding {
+    ctx.store.record_gated_finding(&ProvenFinding {
         finding,
         cvss4_vector: vector,
         lane: FindingLane::Candidate,
@@ -1367,7 +1335,7 @@ fn store_verified(
     if let Some(seen) = &others.seen {
         note = format!("{note} {seen}");
     }
-    let write = ctx.store.record_proven_finding(&ProvenFinding {
+    let write = ctx.store.record_gated_finding(&ProvenFinding {
         finding,
         cvss4_vector: vector,
         lane: FindingLane::Exploited,
@@ -2643,6 +2611,47 @@ mod tests {
     ) -> Result<GateOutcome, Box<dyn std::error::Error>> {
         let parsed = parse_submission(a)?;
         Ok(submit_finding(ctx, &parsed.draft, &parsed.proof, &parsed.evidence).await?)
+    }
+
+    /// Both proofs find the id free; the failing one finishes after the other was stored.
+    #[tokio::test]
+    async fn a_proof_that_ran_beside_a_verifying_one_overwrites_nothing() -> TestResult {
+        let (_, server) = leaking_server();
+        let good = server.await?;
+        let r = rig(good)?;
+        let slow = serve(|_, _| (200, "nothing".to_string(), Duration::from_millis(700))).await?;
+        let policy = ScopePolicy::new(vec![slow.to_string()], vec![], true);
+        let slow_ctx = GateContext {
+            policy: &policy,
+            ..r.ctx(9, true)
+        };
+        let failing = args(&r.store, slow, r.traffic_id);
+        let verifying = args(&r.store, good, r.traffic_id);
+        let good_ctx = r.ctx(5, true);
+        // Polled in this order: the failing one starts, and reads, first.
+        let (failed, verified) =
+            tokio::join!(submit(&slow_ctx, &failing), submit(&good_ctx, &verifying));
+        assert!(matches!(verified?, GateOutcome::Verified { .. }));
+        let GateOutcome::Dismissed { finding, .. } = failed? else {
+            return Err("the page without the leak must be dismissed".into());
+        };
+        assert_eq!(finding.id, "F-ECHO-1-dismissed-9");
+        let kept = r.store.get_finding("F-ECHO-1")?.ok_or("kept")?;
+        assert_eq!(kept.status, "verified");
+
+        // A proof that verifies nothing is refused by the write itself.
+        let parsed = parse_submission(&verifying)?;
+        let mut open = kept.clone();
+        open.status = FindingStage::Candidate.as_str().to_string();
+        let fp = fingerprint(&parsed.draft, &parsed.proof);
+        let vector = parsed.draft.metrics.score()?.vector;
+        let claim = &parsed.evidence;
+        let weaker = store_open(&good_ctx, &fp, &open, &vector, claim, "weaker", &[]);
+        assert!(matches!(
+            weaker,
+            Err(StoreError::FindingHeld { same_bug: true, .. })
+        ));
+        Ok(())
     }
 
     #[tokio::test]

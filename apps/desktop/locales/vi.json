@@ -4497,6 +4497,7 @@
   "graph.enrich.auto": "Tự làm giàu host mới",
   "graph.enrich.auto_help": "Gửi một request đến mỗi host mới trong phạm vi. Không gửi gì khi khoá chỉ thụ động đang bật.",
   "graph.enrich.auto_unsaved": "Không lưu được công tắc: {error}",
+  "graph.ingest.not_saved": "{count} không lưu được: {why}",
   "intercept.queue_full": "Hàng đợi Intercept đầy: {count} message đi qua mà không bị giữ. Chuyển tiếp hoặc chặn bớt để có chỗ.",
   "intercept.start_proxy_first": "Hãy chạy proxy MITM trước khi bật Intercept.",
   "intercept.switch.on": "Intercept bật",

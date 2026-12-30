@@ -22,7 +22,7 @@ use crate::egress::ModelGate;
 use domain::{
     Actor, BlobStore, CoverageEntryRecord, EventBus, EventKind, FindingRecord, HeaderList,
     HiddenTurns, HypothesisRecord, LlmTurnRecord, RunHistoryHit, RunHistoryKind, SentRefs,
-    TrafficSearchHit, WorkspaceStore,
+    WorkspaceStore,
 };
 use plugins::mcp::{McpError, McpServerIdentity, McpToolDescriptor, compute_mcp_tool_pin};
 use plugins::mcp_http::{McpHttpError, McpHttpSession, RemoteMcpServerConfig};
@@ -34,10 +34,10 @@ use policy::{
 use protect::{AgentVaultBroker, ModelVisibleScrubber};
 use proxy::api_map::{API_MAP_DESCRIPTION, API_MAP_TOOL};
 use proxy::authz::{AuthzSessions, roles};
-use proxy::model_view::ModelView;
+use proxy::model_view::{ModelView, SearchError, first_term};
 use proxy::{
     AccountSend, Caller, LoginContext, ProxyPipelineControls, ReplayOptions, ReplayRequest,
-    SignInMode, ToolSource, agent_send_error, decode_body_for_text, replay_with_options, send_as,
+    SignInMode, ToolSource, agent_send_error, replay_with_options, send_as,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -610,6 +610,9 @@ pub struct AutonomousContext<'a> {
 /// Reads the traffic settings a request is to go through; an error sends nothing.
 pub type ControlsSource = Arc<dyn Fn() -> Result<ProxyPipelineControls, String> + Send + Sync>;
 
+/// Reads the scope a tool call is to run under, as it is now; an error runs no tool.
+pub type ScopeSource = Arc<dyn Fn() -> Result<ScopePolicy, String> + Send + Sync>;
+
 /// Optional additive runtime hooks for `run_autonomous_loop_with_options` (workspace directory
 /// for custom `SKILL.md` playbooks, shared `Arc<EgressPacer>`, live SSE stream callback, and
 /// pinned remote MCP tool registry).
@@ -622,6 +625,9 @@ pub struct AutonomousRunOptions {
     /// The workspace's saved traffic settings (hooks, asset rules, User-Agent, host leases),
     /// read anew for every request; its own pacer is not to be in them.
     pub controls: Option<ControlsSource>,
+    /// The scope read anew for every tool call, so that a host denied while the run goes on
+    /// gets no further request. Without one, `AutonomousContext::policy` holds for the run.
+    pub scope: Option<ScopeSource>,
     pub stream_callback: Option<StreamCallback>,
     pub remote_mcp: Option<Arc<RemoteMcpRegistry>>,
     /// Asked before every tool call; a rejection is returned to the model as the tool result.
@@ -792,6 +798,7 @@ impl fmt::Debug for AutonomousRunOptions {
             .field("repo_root", &self.repo_root)
             .field("pacer", &self.pacer)
             .field("controls", &self.controls.as_ref().map(|_| "<source>"))
+            .field("scope", &self.scope.as_ref().map(|_| "<source>"))
             .field(
                 "stream_callback",
                 &self.stream_callback.as_ref().map(|_| "<callback>"),
@@ -1834,8 +1841,16 @@ pub async fn run_autonomous_loop_with_options(
                 }
                 approved = Some(decision);
             }
+            let current = match options.scope.as_ref().map(|read| read()).transpose() {
+                Ok(current) => current,
+                Err(e) => {
+                    let why = format!("error: the workspace's scope: {e}; nothing was run");
+                    skip(&mut messages, &scrubber, why);
+                    continue;
+                }
+            };
             let call_policy = match effect_gate::call_policy(
-                ctx.policy,
+                current.as_ref().unwrap_or(ctx.policy),
                 &options.grants,
                 ctx.store,
                 call,
@@ -2068,84 +2083,6 @@ fn scrub_message(message: &AgentMessage, scrubber: &ModelVisibleScrubber<'_>) ->
         }
     }
     message
-}
-
-/// The longest stretch of a stored body a search excerpt is cut from.
-const EXCERPT_BODY_CHARS: usize = 192 * 1024;
-const EXCERPT_CONTEXT_CHARS: usize = 120;
-
-/// A search hit as the model may read it: credential headers masked, everything else scrubbed,
-/// and the excerpt cut from the scrubbed exchange instead of the store's index of the raw one.
-fn model_visible_hit(
-    mut hit: TrafficSearchHit,
-    query: &str,
-    blobs: Option<&BlobStore>,
-    scrubber: &mut ModelVisibleScrubber<'_>,
-) -> TrafficSearchHit {
-    hit.record.hide_login_step();
-    let request = HeaderList::from_json(&hit.record.request_headers_json).unwrap_or_default();
-    let response = HeaderList::from_json(&hit.record.response_headers_json).unwrap_or_default();
-    scrubber.learn_headers(&request);
-    scrubber.learn_headers(&response);
-    let body = |hash: &Option<String>, headers: &HeaderList| {
-        let bytes = blobs
-            .zip(hash.as_deref())
-            .and_then(|(b, h)| b.get(h).ok())?;
-        let text = decode_body_for_text(headers.get_joined("content-encoding").as_deref(), &bytes);
-        Some(
-            scrubber
-                .scrub(&text)
-                .chars()
-                .take(EXCERPT_BODY_CHARS)
-                .collect::<String>(),
-        )
-    };
-    let request_body = body(&hit.record.request_blob_hash, &request);
-    let response_body = body(&hit.record.response_blob_hash, &response);
-    let request = scrubber.scrub_headers(&request);
-    let response = scrubber.scrub_headers(&response);
-    hit.record.path = scrubber.scrub(&hit.record.path);
-    hit.record.request_headers_json = request.to_json();
-    hit.record.response_headers_json = response.to_json();
-    hit.matched_excerpt = excerpt(
-        &[
-            Some(hit.record.path.as_str()),
-            Some(hit.record.request_headers_json.as_str()),
-            request_body.as_deref(),
-            Some(hit.record.response_headers_json.as_str()),
-            response_body.as_deref(),
-        ],
-        query,
-    );
-    hit
-}
-
-/// The text around the first term of the full-text `query` found in `parts`; "" when none is.
-fn excerpt(parts: &[Option<&str>], query: &str) -> String {
-    parts
-        .iter()
-        .flatten()
-        .find_map(|part| Some(&part[first_term(part, query)?..]))
-        .map(|text| text.chars().take(2 * EXCERPT_CONTEXT_CHARS).collect())
-        .unwrap_or_default()
-}
-
-/// Where an excerpt of `text` starts: a little before the first term of `query` in it.
-fn first_term(text: &str, query: &str) -> Option<usize> {
-    // ASCII lowering keeps byte offsets, so a position in `lower` is one in `text`.
-    let lower = text.to_ascii_lowercase();
-    let at = query
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|t| t.len() >= 2 && !matches!(*t, "AND" | "OR" | "NOT" | "NEAR"))
-        .filter_map(|term| lower.find(&term.to_ascii_lowercase()))
-        .min()?;
-    Some(
-        text[..at]
-            .char_indices()
-            .rev()
-            .nth(EXCERPT_CONTEXT_CHARS - 1)
-            .map_or(0, |(i, _)| i),
-    )
 }
 
 const MAX_RUN_HISTORY_HITS: usize = 20;
@@ -2429,26 +2366,20 @@ async fn execute_agent_tool(
                 .as_u64()
                 .and_then(|n| usize::try_from(n).ok())
                 .unwrap_or(10);
-            match store.search_traffic_fts(query, limit) {
+            match run
+                .view
+                .search_traffic(store, blobs, query, limit, scrubber)
+            {
                 Ok(hits) => {
-                    for hit in &hits {
-                        if let Err(why) = run.view.learn_shown(store, blobs, hit.record.id) {
-                            return (
-                                ToolOutput::plain(store_failed(store_fault, "History", &why)),
-                                None,
-                            );
-                        }
-                    }
-                    run.view.refresh(scrubber);
                     let shown: Vec<i64> = hits.iter().map(|hit| hit.record.id).collect();
-                    let hits: Vec<TrafficSearchHit> = hits
-                        .into_iter()
-                        .map(|hit| model_visible_hit(hit, query, blobs, scrubber))
-                        .collect();
                     let raw = serde_json::to_string(&hits).unwrap_or_else(|_| "[]".to_string());
                     (ToolOutput::framed("traffic_fts", raw).showing(shown), None)
                 }
-                Err(e) => (
+                Err(SearchError::Read(why)) => (
+                    ToolOutput::plain(store_failed(store_fault, "History", &why)),
+                    None,
+                ),
+                Err(SearchError::Search(e)) => (
                     ToolOutput::framed("tool_error", format!("search_traffic error: {e}")),
                     None,
                 ),
@@ -4614,58 +4545,6 @@ mod tests {
     use domain::{AssetKind, AssetNode};
     use lab::start_practice_lab;
     use protect::AuthRole;
-
-    #[test]
-    fn a_search_excerpt_is_cut_after_its_bodies_are_scrubbed()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let dir = std::env::temp_dir().join(format!("penta-excerpt-{}", std::process::id()));
-        let blobs = BlobStore::open(&dir)?;
-        let token = "Zq7".repeat(700);
-        // Scrubbing shrinks the echoes before the marker, so the token that straddles the
-        // end of the window moves up to where the excerpt is.
-        let mut body = format!("{token}\n").repeat(124);
-        let window = EXCERPT_BODY_CHARS + 64 * 1024;
-        body.push_str(&" ".repeat(window - 600 - body.len()));
-        body.push_str(&format!("tailmark {token}"));
-        let pin = domain::blobs::pin();
-        let mut request = HeaderList::new();
-        request.push("Cookie", format!("sid={token}"));
-        let hit = TrafficSearchHit {
-            record: domain::TrafficRecord {
-                request_body_missing: false,
-                id: 1,
-                timestamp_ms: 1,
-                method: "GET".into(),
-                host: "127.0.0.1:1".into(),
-                path: "/long".into(),
-                status_code: 200,
-                request_blob_hash: None,
-                response_blob_hash: Some(blobs.put(body.as_bytes(), &pin)?),
-                request_headers_json: request.to_json(),
-                response_headers_json: "{}".into(),
-                scheme: domain::TrafficScheme::Http,
-                tool: domain::TrafficTool::Proxy,
-                http_version: String::new(),
-                state: domain::TrafficState::Complete,
-                state_reason: String::new(),
-            },
-            matched_excerpt: String::new(),
-        };
-        let shown = model_visible_hit(
-            hit,
-            "tailmark",
-            Some(&blobs),
-            &mut ModelVisibleScrubber::new(None),
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(shown.matched_excerpt.contains("tailmark"), "{shown:?}");
-        assert!(
-            !shown.matched_excerpt.contains("Zq7Zq7"),
-            "{}",
-            shown.matched_excerpt
-        );
-        Ok(())
-    }
 
     #[test]
     fn compact_history_preserves_tool_adjacency_and_avoids_consecutive_users() {

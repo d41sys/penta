@@ -704,9 +704,9 @@ pub async fn start_proxy_with_options(
     let ca_spki_sha256 = ca.spki_sha256_base64();
     let resolver = PinnedResolver::from_system().map_err(|e| ProxyError::Policy(e.to_string()))?;
 
-    // Rows still pending belong to a proxy that stopped before their exchange finished. A live
-    // proxy sharing this workspace still finishes its own rows: completion accepts interrupted.
-    let _ = store.interrupt_pending_traffic();
+    // Pending rows a proxy recorded belong to one that stopped before their exchange finished:
+    // a workspace has one main. What others are sending is theirs.
+    let _ = store.interrupt_pending_proxy_traffic();
     let rewrite = RewriteEngine::new();
     rewrite.set_variables(load_rewrite_variables(&store));
     for failure in rewrite.load_from_store(&store) {

@@ -79,7 +79,7 @@ pub use signing::{
     verify_ed25519_hex, verify_engagement_scope_strict,
 };
 pub use workspace_writer::{
-    WRITER_OWNER_ENV, WorkspaceWriter, WriterLockError, lock_workspace_writer,
+    Entry, GUEST_LOCK_FILE, WRITER_LOCK_FILE, WorkspaceHold, WorkspaceLockError, lock_workspace,
 };
 
 #[cfg(test)]

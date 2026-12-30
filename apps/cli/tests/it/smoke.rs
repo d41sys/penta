@@ -35,3 +35,77 @@ fn lab_list_shows_the_built_in_labs() {
 fn plugin_list_shows_the_bundled_plugins() {
     assert!(run(&["plugin", "list"]).contains("httpx"));
 }
+
+#[test]
+fn each_agent_run_records_under_a_session_of_its_own_unless_one_is_named()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::io::{Read, Write};
+
+    let dir = tempfile::tempdir()?;
+    let ws = dir.path().join("ws");
+    assert!(
+        crate::cli()
+            .arg("init")
+            .arg(&ws)
+            .args(["--scope", "127.0.0.1"])
+            .output()?
+            .status
+            .success()
+    );
+    // A model that is done at once, for the three runs below.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let url = format!("http://{}/v1/chat/completions", listener.local_addr()?);
+    std::thread::spawn(move || -> std::io::Result<()> {
+        let reply = r#"{"choices":[{"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}]}"#;
+        for socket in listener.incoming() {
+            let mut socket = socket?;
+            let mut request = Vec::new();
+            let mut chunk = [0; 4096];
+            // The whole request is read, so that closing does not reset the answer away.
+            loop {
+                let n = socket.read(&mut chunk)?;
+                request.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&request);
+                let complete = text.split_once("\r\n\r\n").is_some_and(|(head, body)| {
+                    head.to_ascii_lowercase()
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:")?.trim().parse().ok())
+                        .is_some_and(|length: usize| body.len() >= length)
+                });
+                if n == 0 || complete {
+                    break;
+                }
+            }
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            )?;
+        }
+        Ok(())
+    });
+    let run = |extra: &[&str]| -> Result<String, Box<dyn std::error::Error>> {
+        let output = crate::cli()
+            .args(["agent", "--objective", "look", "--provider", "ollama"])
+            .args(["--base-url", &url])
+            .args(extra)
+            .arg("--workspace")
+            .arg(&ws)
+            .output()?;
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{said}");
+        let id = said.lines().find_map(|l| l.strip_prefix("Session: "));
+        Ok(id.ok_or("the session id is not printed")?.to_string())
+    };
+    let first = run(&[])?;
+    let second = run(&[])?;
+    assert_ne!(first, second);
+
+    let store = domain::WorkspaceStore::open(ws.join("workspace.sqlite"))?;
+    let alone = store.list_llm_turns(&first)?.len();
+    assert_eq!(store.list_llm_turns(&second)?.len(), alone);
+    assert!(alone > 0);
+    assert_eq!(run(&["--session-id", &first])?, first);
+    assert!(store.list_llm_turns(&first)?.len() > alone);
+    Ok(())
+}

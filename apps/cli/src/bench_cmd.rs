@@ -115,23 +115,12 @@ pub async fn pentestbench(args: PentestbenchArgs) -> Result<(), String> {
             .iter()
             .filter_map(|k| std::env::var(k).ok().map(|v| (k.clone(), v)))
             .collect();
-        // The agent's MCP server writes under this run's lock.
-        let mcp_writer = args
-            .mcp_workspace
-            .as_deref()
-            .map(|ws| crate::writer(ws, None))
-            .transpose()?;
-        let mcp_servers = match (&args.mcp_workspace, &mcp_writer) {
-            (Some(ws), Some(writer)) => {
+        let mcp_servers = match &args.mcp_workspace {
+            Some(ws) => {
                 let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-                let mut server = agent::penta_mcp_server(&exe, ws, None, None)?;
-                server.env.insert(
-                    policy::WRITER_OWNER_ENV.to_string(),
-                    writer.delegation_token().to_string(),
-                );
-                vec![server]
+                vec![agent::penta_mcp_server(&exe, ws, None, None)?]
             }
-            _ => Vec::new(),
+            None => Vec::new(),
         };
         let agent = AcpWhiteboxAgent {
             command,

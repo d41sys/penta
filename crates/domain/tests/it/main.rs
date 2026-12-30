@@ -22,6 +22,7 @@ mod pdf_report;
 mod re_packet_and_cve_check;
 mod review_engine;
 mod sarif_cvss4_compliance;
+mod several_writers;
 mod signed_archive_and_engagement;
 mod static_re_adversarial;
 mod store_integrity_hardening;

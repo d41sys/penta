@@ -103,28 +103,48 @@ fn a_second_writer_is_refused_while_another_process_holds_the_workspace() -> Tes
 }
 
 #[test]
-fn the_mcp_server_writes_under_its_parents_lock_and_nobody_elses() -> TestResult {
-    let dir = workspace("mcp-owner")?;
-    let writer = policy::lock_workspace_writer(&dir, "the desktop app", None)?;
-    let serve = |token: &str| -> std::io::Result<Output> {
-        crate::cli()
-            .args(["mcp", "serve", "--workspace"])
-            .arg(&dir)
-            .env(policy::WRITER_OWNER_ENV, token)
-            .stdin(Stdio::null())
-            .output()
+fn init_does_not_upgrade_a_workspace_a_guest_is_in() -> TestResult {
+    let dir = workspace("init-old")?;
+    let db = rusqlite::Connection::open(dir.join("workspace.sqlite"))?;
+    db.execute_batch(
+        "DROP TABLE login_attempts;
+         DROP TABLE login_state;
+         DELETE FROM schema_migrations WHERE name = '0039_session_logins';",
+    )?;
+    let upgraded = || {
+        db.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'login_state')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
     };
-    let helper = serve(writer.delegation_token())?;
-    assert!(
-        helper.status.success(),
-        "{}",
-        String::from_utf8_lossy(&helper.stderr)
-    );
-    let stranger = serve("someone-else")?;
-    let err = String::from_utf8_lossy(&stranger.stderr);
-    assert!(!stranger.status.success(), "a second writer served");
-    assert!(err.contains("by the desktop app"), "{err}");
-    std::fs::remove_dir_all(dir)?;
+    let guest = policy::lock_workspace(&dir, "a guest", policy::Entry::Guest)?;
+    let init = || crate::cli().arg("init").arg(&dir).output();
+    let refused = init()?;
+    let why = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success(), "{why}");
+    assert!(why.contains("needs an upgrade"), "{why}");
+    assert!(!upgraded()?);
+    drop(guest);
+    assert!(init()?.status.success());
+    assert!(upgraded()?);
+    let _ = std::fs::remove_dir_all(dir);
+    Ok(())
+}
+
+#[test]
+fn a_guest_command_leaves_a_folder_that_is_no_workspace_as_it_was() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let commands: [&[&str]; 3] = [
+        &["replay", "--url", "http://127.0.0.1:1/"],
+        &["mcp", "serve"],
+        &["retest", "--finding", "f"],
+    ];
+    for args in commands {
+        let out = cli(args, dir.path())?;
+        assert!(!out.status.success(), "{args:?}");
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 0, "{args:?}");
+    }
     Ok(())
 }
 

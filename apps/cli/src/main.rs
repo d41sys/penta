@@ -56,8 +56,8 @@ use plugins::{
     handle_mcp_server_request_with_ctx, installer,
 };
 use policy::{
-    AgentGrants, MAX_BURP_SCOPE_BYTES, SAVED_SCOPE_KEY, SavedScope, ScopePolicy, ScopeRuleKind,
-    SigningKeyPair, WorkspaceRoot, parse_burp_scope,
+    AgentGrants, Entry, MAX_BURP_SCOPE_BYTES, SAVED_SCOPE_KEY, SavedScope, ScopePolicy,
+    ScopeRuleKind, SigningKeyPair, WorkspaceHold, WorkspaceRoot, parse_burp_scope,
 };
 use protect::keychain::EncryptedFileKeySealer;
 use protect::screenshot::{ScreenshotSanitizer, write_markdown_report};
@@ -308,6 +308,7 @@ enum Commands {
         model: String,
         #[arg(long)]
         api_key_env: Option<String>,
+        /// Session the run's turns are recorded under; each run gets a new one by default.
         #[arg(long)]
         session_id: Option<String>,
         /// Deterministically replay a previously recorded LLM session ID offline.
@@ -690,7 +691,7 @@ impl AllowFlags {
 #[derive(Debug, Subcommand)]
 enum McpCommands {
     /// Serve workspace tools over stdio JSON-RPC 2.0: the read-only ones (`list_assets`,
-    /// `query_traffic`, `api_map`, `list_findings`, `query_binary_re`, `get_workspace_summary`,
+    /// `query_traffic`, `search_traffic`, `api_map`, `list_findings`, `query_binary_re`, `get_workspace_summary`,
     /// `re_*`) and the ones behind the workspace's scope, passive lock and approval rules (`send_http`,
     /// `repeat_request`, `run_plugin_action`, `source_list`, `source_read`, `source_grep`,
     /// `record_finding`). A call that needs approval is refused unless an approval rule or an
@@ -1901,6 +1902,13 @@ fn resolve_vault_workspace_id(layout: &WorkspaceLayout) -> String {
         .to_string()
 }
 
+/// [`open_store`] for a guest, which never creates or upgrades a database (see [`enter`]).
+fn open_guest_store(db: &Path) -> Result<WorkspaceStore, String> {
+    let store = WorkspaceStore::open_current(db).map_err(|e| e.to_string())?;
+    move_secrets_out(&store);
+    Ok(store)
+}
+
 /// Open the workspace database at `db` to work in it: secrets an older version left in the
 /// workspace folder are moved out first, before anything that reads the folder runs.
 fn open_store(db: &Path) -> Result<WorkspaceStore, String> {
@@ -2486,7 +2494,7 @@ fn execute_archive_cmd(action: ArchiveCommands) -> Result<(), String> {
         } => {
             ensure_archive_file_readable(&archive)?;
             ensure_not_symlink_restore_dest(&dest)?;
-            let _writer = writer(&dest, None)?;
+            let _writer = lock(&dest, Entry::Alone)?;
             let summary = restore_workspace_archive(&archive, &dest).map_err(|e| e.to_string())?;
             // One of an older schema is warned about when it is first opened and upgraded.
             if let Ok(store) =
@@ -2629,6 +2637,19 @@ fn execute_import_burp_cmd(
     Ok(())
 }
 
+/// [`scope_policy`] as it is at each call, for what goes on sending while the person may
+/// change the scope: `mcp serve` and `agent`.
+fn live_scope(
+    layout: &WorkspaceLayout,
+    store: &WorkspaceStore,
+) -> impl Fn() -> Result<ScopePolicy, String> + Send + Sync + 'static {
+    let (layout, store) = (layout.clone(), store.clone());
+    move || {
+        let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
+        scope_policy(&manifest, &store)
+    }
+}
+
 /// The scope saved in the workspace, if any.
 fn saved_scope(store: &WorkspaceStore) -> Result<Option<SavedScope>, String> {
     store
@@ -2686,7 +2707,7 @@ fn execute_ingest_cmd(
 ) -> Result<(), String> {
     let raw = read_bounded_utf8_file(input, MAX_INGEST_FILE_BYTES)?;
     let layout = WorkspaceLayout::from_root(workspace);
-    let store = open_store(&layout.db_file)?;
+    let store = open_guest_store(&layout.db_file)?;
     let report = ingest_scan_output(format.into(), &raw, &store)?;
     if as_json {
         let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
@@ -3415,14 +3436,94 @@ fn sign_plugin_bundle(bundle: &Path, key_id: &str, key_file: &Path) -> Result<()
     Ok(())
 }
 
-/// Become the writer of the workspace in `dir` (see [`policy::lock_workspace_writer`]).
-fn writer(dir: &Path, delegated: Option<&str>) -> Result<policy::WorkspaceWriter, String> {
-    policy::lock_workspace_writer(dir, "the penta command line", delegated)
-        .map_err(|e| e.to_string())
+/// How `command` works in the workspace it writes.
+fn entry(command: &Commands) -> Entry {
+    match command {
+        Commands::Mcp { .. }
+        | Commands::Replay { .. }
+        | Commands::Retest { .. }
+        | Commands::Agent { .. }
+        | Commands::Ingest { .. } => Entry::Guest,
+        // Deletes or replaces the database, or writes more than others could wait for.
+        Commands::Storage { .. } | Commands::ImportHar { .. } | Commands::ImportBurp { .. } => {
+            Entry::Alone
+        }
+        _ => Entry::Main,
+    }
+}
+
+/// The workspace's locks as `entry` takes them (see [`policy::lock_workspace`]).
+fn lock(dir: &Path, entry: Entry) -> Result<WorkspaceHold, String> {
+    policy::lock_workspace(dir, "the penta command line", entry).map_err(|e| e.to_string())
+}
+
+/// Enter the workspace in `dir`, leaving its database current. It is created or upgraded only
+/// while nobody else is in the workspace.
+fn enter(dir: &Path, entry: Entry) -> Result<WorkspaceHold, String> {
+    let layout = WorkspaceLayout::from_root(dir);
+    let db = &layout.db_file;
+    // A database that cannot be read is left to the command, which says why.
+    let stale = || matches!(WorkspaceStore::needs_upgrade(db), Ok(true));
+    match entry {
+        // Opens, and upgrades, what it works on by itself.
+        Entry::Alone => lock(dir, entry),
+        Entry::Main => {
+            let hold = lock(dir, entry)?;
+            // A folder that is no workspace gets no database.
+            if db.is_file() || layout.config_file.is_file() {
+                if hold.is_alone() {
+                    if stale() {
+                        drop(open_store(db)?);
+                    }
+                    // What is pending was left by processes that are gone. A database that
+                    // cannot be written is the command's to report.
+                    let _ = WorkspaceStore::interrupt_pending_at(db);
+                } else if stale() {
+                    return Err(format!(
+                        "the workspace needs an upgrade first. {}",
+                        policy::WorkspaceLockError::InUse {
+                            workspace: dir.to_path_buf()
+                        }
+                    ));
+                }
+            }
+            // With no database yet (`init`), guests wait: creating it is this command's.
+            if db.is_file() {
+                hold.let_guests_in().map_err(|e| e.to_string())?;
+            }
+            Ok(hold)
+        }
+        Entry::Guest => {
+            // Refused before the locks, which would leave files in any folder.
+            if !db.is_file() && !layout.config_file.is_file() {
+                return Err(format!("'{}' is not a Penta workspace", dir.display()));
+            }
+            let hold = lock(dir, entry)?;
+            if !stale() {
+                return Ok(hold);
+            }
+            drop(hold);
+            let refused = match lock(dir, Entry::Alone) {
+                Ok(_alone) => {
+                    drop(open_store(db)?);
+                    None
+                }
+                Err(why) => Some(why),
+            };
+            // Another guest may have been the one to upgrade it.
+            let hold = lock(dir, entry)?;
+            match refused {
+                Some(why) if stale() => Err(format!(
+                    "the workspace needs an upgrade, which nothing else may be using it for: {why}"
+                )),
+                _ => Ok(hold),
+            }
+        }
+    }
 }
 
 /// Open the database for a command that only reads, beside whoever writes it. One that is
-/// missing or needs an upgrade is first opened as the writer.
+/// missing or needs an upgrade is first upgraded alone.
 fn open_reader(layout: &WorkspaceLayout) -> Result<WorkspaceStore, String> {
     if layout.db_file.is_file() {
         match WorkspaceStore::open_read_only(&layout.db_file) {
@@ -3437,21 +3538,17 @@ fn open_reader(layout: &WorkspaceLayout) -> Result<WorkspaceStore, String> {
             layout.root.display()
         ));
     }
-    let _writer = writer(&layout.root, None)?;
+    let _alone = lock(&layout.root, Entry::Alone)?;
     drop(open_store(&layout.db_file)?);
     WorkspaceStore::open_read_only(&layout.db_file).map_err(|e| e.to_string())
 }
 
 async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
-    // Held until the command ends: one process writes a workspace at a time.
-    let _writer = match writer_workspace(&cli.command) {
-        Some(Writes::Creates(dir)) => Some(writer(dir, None)?),
-        Some(Writes::Existing(dir)) if dir.is_dir() => {
-            let delegated = matches!(cli.command, Commands::Mcp { .. })
-                .then(|| std::env::var(policy::WRITER_OWNER_ENV).ok())
-                .flatten();
-            Some(writer(dir, delegated.as_deref())?)
-        }
+    // Held until the command ends.
+    let _hold = match writer_workspace(&cli.command) {
+        // `init` of a workspace that is there already follows the same rule as any command.
+        Some(Writes::Creates(dir)) => Some(enter(dir, Entry::Main)?),
+        Some(Writes::Existing(dir)) if dir.is_dir() => Some(enter(dir, entry(&cli.command))?),
         // A folder that is not there is the command's own error.
         Some(Writes::Existing(_)) | None => None,
     };
@@ -3772,7 +3869,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             json: as_json,
         } => {
             let layout = WorkspaceLayout::from_root(&workspace);
-            let store = open_store(&layout.db_file)?;
+            let store = open_guest_store(&layout.db_file)?;
             let bus = EventBus::new();
             let outcome = store
                 .record_finding_retest_with_events(
@@ -3845,7 +3942,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             let hdr_map = parse_cli_headers(&headers)?;
             let layout = WorkspaceLayout::from_root(&workspace);
             let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
-            let store = open_store(&layout.db_file)?;
+            let store = open_guest_store(&layout.db_file)?;
             let blobs = BlobStore::for_workspace(&layout).map_err(|e| e.to_string())?;
             let bus = EventBus::new();
             let policy = scope_policy(&manifest, &store)?;
@@ -3925,19 +4022,27 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             allowed,
         } => {
             let layout = WorkspaceLayout::from_root(&workspace);
-            let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
-            let store = open_store(&layout.db_file)?;
+            let store = open_guest_store(&layout.db_file)?;
             let blobs = BlobStore::for_workspace(&layout).map_err(|e| e.to_string())?;
             let bus = EventBus::new();
             let vault = AgentVaultBroker::ephemeral().with_mask_key(plugins::mask_key(&workspace));
             warn_inactive_grants(&store, &workspace);
-            let policy = scope_policy(&manifest, &store)?;
-            let sid = session_id.unwrap_or_else(|| "agent-cli-session".to_string());
+            let scope = live_scope(&layout, &store);
+            let policy = scope()?;
+            // Runs beside each other must not interleave their turns in one session.
+            let sid = session_id.unwrap_or_else(|| {
+                let started = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default();
+                format!("agent-cli-{}-{}", started.as_millis(), std::process::id())
+            });
+            eprintln!("Session: {sid}");
             let mut cfg = AutonomousConfig::new(sid);
             let options = AutonomousRunOptions {
                 grants: allowed.grants(&policy)?,
                 pacer: Some(traffic_cmd::controls(&store, &bus)?.1),
                 controls: Some(traffic_cmd::unpaced(&store, &bus)),
+                scope: Some(Arc::new(scope)),
                 ..AutonomousRunOptions::default()
             };
             let ctx = AutonomousContext {
@@ -4905,7 +5010,7 @@ async fn serve_mcp_stdio(
     allowed: &AllowFlags,
 ) -> Result<(), String> {
     let layout = WorkspaceLayout::from_root(workspace);
-    let store = open_store(&layout.db_file)?;
+    let store = open_guest_store(&layout.db_file)?;
     warn_inactive_grants(&store, workspace);
     agent::ModelGate::admit_outside_agent(&store, "mcp serve", "").map_err(|e| e.to_string())?;
     let blobs = match fs::symlink_metadata(&layout.blobs_dir) {
@@ -4932,16 +5037,10 @@ async fn serve_mcp_stdio(
         .transpose()
         .map_err(|e| format!("cannot open source folder: {e}"))?;
     let verifier = proof_verifier::ProofGateVerifier;
-    // The scope is read again on every call, so a change made in the desktop app applies at once.
-    let scope_layout = layout.clone();
-    let scope_store = store.clone();
-    let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
-    let grants = allowed.grants(&scope_policy(&manifest, &store)?)?;
+    let scope = live_scope(&layout, &store);
+    let grants = allowed.grants(&scope()?)?;
     let ctx = McpWriteContext {
-        scope: Box::new(move || {
-            let manifest = load_manifest(&scope_layout).map_err(|e| e.to_string())?;
-            scope_policy(&manifest, &scope_store)
-        }),
+        scope: Box::new(scope),
         store: &store,
         blobs: blobs.as_ref(),
         repo,
@@ -5143,7 +5242,7 @@ fn pause_saved_live_authz(workspace: &Path) -> Result<(), String> {
     // A command that was just stopped may still be on its way out.
     let mut tries = 0;
     let lock = loop {
-        match writer(root, None) {
+        match enter(root, Entry::Main) {
             Err(_) if tries < 20 => {
                 tries += 1;
                 std::thread::sleep(std::time::Duration::from_millis(100));

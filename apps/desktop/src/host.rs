@@ -24,7 +24,7 @@ use domain::{
 use lab::RunningLab;
 use policy::{
     EgressPacer, NoiseProfile, SAVED_SCOPE_KEY, SavedScope, ScopePolicy, StatefulLeaseRegistry,
-    WorkspaceWriter,
+    WorkspaceHold,
 };
 use protect::AgentVaultBroker;
 use proxy::oast_dns::RunningDnsCatcher;
@@ -69,8 +69,8 @@ pub struct Host {
     pub(crate) name: String,
     pub(crate) folder: PathBuf,
     pub(crate) workspace_dir: PathBuf,
-    /// Held while this app may write the workspace: one process does at a time.
-    pub(crate) writer: WorkspaceWriter,
+    /// Held while the app is open: one main at a time, with agents beside it.
+    pub(crate) _hold: WorkspaceHold,
     pub(crate) store: WorkspaceStore,
     pub(crate) blobs: BlobStore,
     pub(crate) bus: EventBus,
@@ -182,7 +182,7 @@ impl Host {
     /// Open (creating its data if needed) the workspace of `folder`, as `DesktopWorkspace::open`.
     pub fn open(folder: &Path) -> Result<Host, String> {
         let (name, data_dir) = resolve_data_dir(folder)?;
-        let writer = policy::lock_workspace_writer(&data_dir, "the Penta desktop app", None)
+        let hold = policy::lock_workspace(&data_dir, "the Penta desktop app", policy::Entry::Main)
             .map_err(|e| e.to_string())?;
         let layout = WorkspaceLayout::from_root(&data_dir);
         let legacy_db = data_dir.join("workspace.db");
@@ -191,14 +191,33 @@ impl Host {
         } else {
             layout.db_file.clone()
         };
-        let store = WorkspaceStore::open(db_file)
-            .map_err(|err| format!("Cannot open workspace database: {err}"))?;
-        let _ = store.interrupt_pending_traffic();
+        // Only alone may the app create or upgrade the database, and call every pending
+        // exchange left over; agents and commands that are already there keep theirs.
+        let store = if hold.is_alone() || !db_file.exists() {
+            WorkspaceStore::open(&db_file)
+        } else {
+            WorkspaceStore::open_current(&db_file)
+        }
+        .map_err(|err| match err {
+            domain::StoreError::NeedsUpgrade => format!(
+                "Cannot upgrade the workspace database yet. {}",
+                policy::WorkspaceLockError::InUse {
+                    workspace: data_dir.clone()
+                }
+            ),
+            err => format!("Cannot open workspace database: {err}"),
+        })?;
+        let _ = if hold.is_alone() {
+            store.interrupt_pending_traffic()
+        } else {
+            store.interrupt_pending_proxy_traffic()
+        };
         let blobs = BlobStore::for_workspace(&layout)
             .map_err(|err| format!("Cannot open workspace blob store: {err}"))?;
         // Bodies deleted traffic left behind (kept while just written, or a removal the last
         // session did not finish) go now; one that fails stays for the next deletion or clean-up.
         let _ = store.finish_blob_removals(&blobs);
+        hold.let_guests_in().map_err(|e| e.to_string())?;
         let store = store.with_body_reader(proxy::encoding::stored_body_reader(blobs.clone()));
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -254,7 +273,7 @@ impl Host {
             name,
             folder: folder.to_path_buf(),
             workspace_dir: data_dir,
-            writer,
+            _hold: hold,
             store,
             blobs,
             bus,
@@ -1150,6 +1169,8 @@ pub fn reason_phrase(code: u16) -> &'static str {
 #[cfg(test)]
 mod writer_tests {
     #![allow(clippy::unwrap_used)]
+    use domain::{TrafficRecord, TrafficScheme, TrafficState, TrafficTool};
+
     use super::*;
 
     #[test]
@@ -1175,6 +1196,90 @@ mod writer_tests {
         let first = Host::open(folder.path()).unwrap();
         let again = Host::open(folder.path()).unwrap();
         drop((first, again));
+    }
+
+    /// A workspace with an exchange a proxy left pending and one a guest is sending.
+    fn with_pending() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let folder = tempfile::tempdir().unwrap();
+        drop(Host::open(folder.path()).unwrap());
+        let data = folder.path().join(".penta").join("workspace");
+        let db = WorkspaceLayout::from_root(&data).db_file;
+        let store = WorkspaceStore::open(&db).unwrap();
+        for (tool, path) in [
+            (TrafficTool::Proxy, "/proxy"),
+            (TrafficTool::Repeater, "/guest"),
+        ] {
+            store
+                .record_traffic(&TrafficRecord {
+                    request_body_missing: false,
+                    id: 0,
+                    timestamp_ms: 1,
+                    method: "GET".into(),
+                    host: "a.test".into(),
+                    path: path.into(),
+                    status_code: 0,
+                    request_blob_hash: None,
+                    response_blob_hash: None,
+                    request_headers_json: "[]".into(),
+                    response_headers_json: "[]".into(),
+                    scheme: TrafficScheme::Http,
+                    tool,
+                    http_version: String::new(),
+                    state: TrafficState::Pending,
+                    state_reason: String::new(),
+                })
+                .unwrap();
+        }
+        (folder, data, db)
+    }
+
+    fn states(store: &WorkspaceStore) -> Vec<(String, TrafficState)> {
+        let mut rows: Vec<_> = store
+            .list_traffic(10)
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.path, r.state))
+            .collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        rows
+    }
+
+    #[test]
+    fn with_a_guest_inside_the_app_ends_only_what_a_proxy_left_pending() {
+        let (folder, data, _db) = with_pending();
+        let _guest = policy::lock_workspace(&data, "a guest", policy::Entry::Guest).unwrap();
+        let host = Host::open(folder.path()).unwrap();
+        assert_eq!(
+            states(&host.store),
+            [
+                ("/guest".to_string(), TrafficState::Pending),
+                ("/proxy".to_string(), TrafficState::Interrupted),
+            ]
+        );
+    }
+
+    #[test]
+    fn with_a_guest_inside_an_old_database_is_refused_and_left_as_it_is() {
+        let (folder, data, db) = with_pending();
+        let raw = rusqlite::Connection::open(&db).unwrap();
+        raw.execute_batch(
+            "DROP TABLE login_attempts;
+             DROP TABLE login_state;
+             DELETE FROM schema_migrations WHERE name = '0039_session_logins';",
+        )
+        .unwrap();
+        let _guest = policy::lock_workspace(&data, "a guest", policy::Entry::Guest).unwrap();
+        let refused = Host::open(folder.path()).err().unwrap_or_default();
+        assert!(refused.contains("Cannot upgrade"), "{refused}");
+        let count = |sql: &str| raw.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+        assert_eq!(
+            count("SELECT count(*) FROM sqlite_master WHERE name = 'login_state'"),
+            0
+        );
+        assert_eq!(
+            count("SELECT count(*) FROM traffic_exchanges WHERE state = 'pending'"),
+            2
+        );
     }
 }
 

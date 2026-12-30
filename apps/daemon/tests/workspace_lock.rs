@@ -78,7 +78,7 @@ fn the_daemon_runs_beside_the_workspace_writer() -> TestResult {
 
     // A writer can lock the workspace while the daemon runs ...
     let daemon = Daemon::start(&folder)?;
-    let writer = policy::lock_workspace_writer(&data, "the desktop app", None)?;
+    let writer = policy::lock_workspace(&data, "the desktop app", policy::Entry::Main)?;
     daemon.answers_a_ping()?;
     drop(daemon);
 
