@@ -302,7 +302,7 @@ What each system has, from the code and CI. CI runs `just check` and `just live`
 | OS sandbox for commands that need one | Seatbelt, tested | `bwrap` if installed, else refused; not tested | refused |
 | A sandboxed command held to the proxy port only | yes | no ([`crates/policy/src/sandbox.rs`](crates/policy/src/sandbox.rs) `proxy_only_enforced`) | no |
 | Stop all ends Penta's child processes | yes, tested | yes (process groups), not tested | `taskkill /T`, not tested ([`crates/policy/src/stop.rs`](crates/policy/src/stop.rs)) |
-| Stop all ends a terminal's foreground job | yes, tested | yes, not tested | not stopped ([`crates/pty/src/lib.rs`](crates/pty/src/lib.rs)) |
+| Stop all ends the line a terminal runs, also in the shell itself; an idle shell without a line editor (`dash`) gets a Ctrl-C too | yes, tested | yes, not tested | not stopped ([`crates/pty/src/lib.rs`](crates/pty/src/lib.rs)) |
 | Terminal command check before a command runs | zsh and bash, tested | zsh and bash, not tested | zsh and bash hooks only; not tested |
 | Owner-only files for keys and tokens | file modes | file modes | access lists set with `icacls` ([`crates/policy/src/fs_root.rs`](crates/policy/src/fs_root.rs)) |
 
