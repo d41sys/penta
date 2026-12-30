@@ -183,7 +183,7 @@
       "suggest_tech": ["ssh", "smb", "ldap", "postgres"],
       "manifest_path": "examples/plugins/nmap/plugin.yaml",
       "manifest_sha256": "e4b074e3bf1dbefc5b5250c66dae6623c60df7ca7a1925664164d0b480049ab0",
-      "bundle_sha256": "78e1983db9d7eaeeed6b8bfc0ab92196dcc778760525e65177646ac9e7ad0d82",
+      "bundle_sha256": "02bd2520eb5f46a07f2f3520a4f037fa8806ce45f78f6a9c76ba5088cf2f0345",
       "ephemeral_supported": true
     },
     {
