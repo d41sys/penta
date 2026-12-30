@@ -1,4 +1,4 @@
-//! Native cross-OS `penta` CLI entry point.
+//! Native cross-OS `penta-cli` entry point.
 
 // First: its printing macros are in scope for what follows.
 #[macro_use]
@@ -90,7 +90,7 @@ const MAX_INGEST_FILE_BYTES: u64 = 32 * 1024 * 1024;
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "penta",
+    name = "penta-cli",
     version,
     about = "Zero-bloat, learn-while-testing, cross-OS AI red-team workspace"
 )]
@@ -111,7 +111,7 @@ enum Commands {
         /// Persist a hard NIST SP 800-82 passive-only safety lock in `penta.yaml`.
         #[arg(long = "passive-only", default_value_t = false)]
         passive_only: bool,
-        /// Keep this workspace's data local from the start (see `penta local-only`).
+        /// Keep this workspace's data local from the start (see `penta-cli local-only`).
         #[arg(long = "local-only", default_value_t = false)]
         local_only: bool,
     },
@@ -2339,9 +2339,11 @@ fn execute_storage_cmd(action: StorageCommands) -> Result<(), String> {
                 }
                 match gone.kept_fresh {
                     0 => {}
-                    1 => println!("1 stored body stays on disk until the next `penta storage gc`."),
+                    1 => println!(
+                        "1 stored body stays on disk until the next `penta-cli storage gc`."
+                    ),
                     n => println!(
-                        "{n} stored bodies stay on disk until the next `penta storage gc`."
+                        "{n} stored bodies stay on disk until the next `penta-cli storage gc`."
                     ),
                 }
             }
@@ -2883,7 +2885,7 @@ enum HarOut<'a> {
     Stream(&'a mut dyn Write),
 }
 
-/// `penta export --format har`: every recorded exchange, one at a time, so that none is left
+/// `penta-cli export --format har`: every recorded exchange, one at a time, so that none is left
 /// out however many there are. Returns how many secrets were masked.
 fn export_har(
     layout: &WorkspaceLayout,
@@ -3272,7 +3274,7 @@ fn writer_workspace(command: &Commands) -> Option<Writes<'_>> {
     }
 }
 
-/// `penta plugin install`: stage the bundle, pass it through the provenance gate, publish it
+/// `penta-cli plugin install`: stage the bundle, pass it through the provenance gate, publish it
 /// into `plugins/<id>` and copy its skill folder.
 async fn install_plugin_bundle(
     bundle: &Path,
@@ -3364,7 +3366,7 @@ fn blocked_skills(workspace: &Path) -> Vec<(String, plugins::AdmissionError)> {
         .collect()
 }
 
-/// `penta skill blocked`.
+/// `penta-cli skill blocked`.
 fn list_blocked_skills(workspace: &Path) -> Result<(), String> {
     load_manifest(&WorkspaceLayout::from_root(workspace)).map_err(|e| e.to_string())?;
     let blocked = blocked_skills(workspace);
@@ -3377,7 +3379,7 @@ fn list_blocked_skills(workspace: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// `penta skill allow`: record the operator's override of one blocked playbook.
+/// `penta-cli skill allow`: record the operator's override of one blocked playbook.
 fn allow_blocked_skill(id: &str, workspace: &Path) -> Result<(), String> {
     let layout = WorkspaceLayout::from_root(workspace);
     load_manifest(&layout).map_err(|e| e.to_string())?;
@@ -3394,7 +3396,7 @@ fn allow_blocked_skill(id: &str, workspace: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// `penta plugin sign`: write `penta.sig` for the files an install of `bundle` publishes.
+/// `penta-cli plugin sign`: write `penta.sig` for the files an install of `bundle` publishes.
 fn sign_plugin_bundle(bundle: &Path, key_id: &str, key_file: &Path) -> Result<(), String> {
     let (manifest, _) = PluginManifest::load_from_dir(bundle).map_err(|e| e.to_string())?;
     let seed = Zeroizing::new(
@@ -3472,7 +3474,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 .and_then(|store| tries_cmd::run(&store, host.as_deref(), as_json, all))
         }
         Commands::Version => {
-            println!("penta {}", env!("CARGO_PKG_VERSION"));
+            println!("penta-cli {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         Commands::Init {
@@ -3504,7 +3506,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 println!("  safety: passive_only_lock=true (NIST SP 800-82)");
             }
             if store.local_only().on {
-                println!("  data:   kept local (penta local-only)");
+                println!("  data:   kept local (penta-cli local-only)");
             }
             Ok(())
         }
@@ -4594,11 +4596,11 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 ),
                 (
                     "plugins",
-                    "Run `penta plugin list|search|types` for declarative Tier 0-3 tools and sandboxed Luau workers with `plugins.lock` capability pinning.",
+                    "Run `penta-cli plugin list|search|types` for declarative Tier 0-3 tools and sandboxed Luau workers with `plugins.lock` capability pinning.",
                 ),
                 (
                     "lenses",
-                    "Run `penta ctl lenses` to view built-in Security Command Lenses (nmap, httpx, nuclei, ffuf, dig, curl, openssl, git, jq, ss/lsof).",
+                    "Run `penta-cli ctl lenses` to view built-in Security Command Lenses (nmap, httpx, nuclei, ffuf, dig, curl, openssl, git, jq, ss/lsof).",
                 ),
                 (
                     "re",
@@ -4614,7 +4616,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 ),
                 (
                     "search-files",
-                    "Run `penta search-files --workspace <dir> --query <q>` for workspace-confined search & dry-run/apply replace.",
+                    "Run `penta-cli search-files --workspace <dir> --query <q>` for workspace-confined search & dry-run/apply replace.",
                 ),
             ];
             let needle = query.as_deref().unwrap_or("").to_ascii_lowercase();
@@ -4802,7 +4804,7 @@ fn warn_inactive_grants(store: &WorkspaceStore, workspace: &Path) {
         Ok(grants) if grants.is_empty() => {}
         Ok(grants) => eprintln!(
             "warning: {} stored permission(s) in this workspace were not given on this machine \
-             and are off. Review them with: penta trust --workspace {}",
+             and are off. Review them with: penta-cli trust --workspace {}",
             grants.len(),
             workspace.display()
         ),
@@ -4993,7 +4995,7 @@ fn stoppable(command: &Commands) -> Stoppable {
 static STARTED: std::sync::LazyLock<policy::stop::Ticket> =
     std::sync::LazyLock::new(policy::stop::Ticket::now);
 
-/// Serve until `penta stop` or a signal asks for the end. The work returned says the server is
+/// Serve until `penta-cli stop` or a signal asks for the end. The work returned says the server is
 /// still up; drop it once it is down.
 async fn until_stopped() -> policy::stop::Work {
     let serving = policy::stop::begin(policy::stop::WorkKind::CliCommand);
@@ -5043,7 +5045,7 @@ fn heed_termination(how: Stoppable) -> std::io::Result<()> {
     })
 }
 
-/// Run the command so that `penta stop` and signals end what it is doing.
+/// Run the command so that `penta-cli stop` and signals end what it is doing.
 async fn execute_stoppable(cli: Cli) -> Result<ExitCode, String> {
     let how = stoppable(&cli.command);
     // Ending a server is how it is meant to end; anything else that a signal ends failed.
@@ -5063,7 +5065,7 @@ async fn execute_stoppable(cli: Cli) -> Result<ExitCode, String> {
         None => Err(std::io::Error::other("there is no home folder")),
     };
     let endpoint = endpoint
-        .inspect_err(|err| eprintln!("warning: `penta stop` cannot reach this command: {err}"))
+        .inspect_err(|err| eprintln!("warning: `penta-cli stop` cannot reach this command: {err}"))
         .ok();
     let command = Box::pin(async {
         // A signal that arrived before the work was registered is not lost.
@@ -5095,7 +5097,7 @@ async fn execute_stoppable(cli: Cli) -> Result<ExitCode, String> {
     }
 }
 
-/// `penta stop`.
+/// `penta-cli stop`.
 async fn stop_everything(workspace: Option<&Path>) -> Result<(), String> {
     let dir = host::stop::runtime_dir().ok_or("there is no home folder")?;
     let processes = host::stop::stop_processes(&dir).await;
@@ -5280,7 +5282,7 @@ mod tests {
         drop(store);
         let ws = dir.to_string_lossy().into_owned();
         let gate = |extra: &[&str]| -> Result<Cli, clap::Error> {
-            let mut args = vec!["penta", "gate", "--workspace", &ws];
+            let mut args = vec!["penta-cli", "gate", "--workspace", &ws];
             args.extend_from_slice(extra);
             Cli::try_parse_from(args)
         };
@@ -5295,7 +5297,7 @@ mod tests {
         assert_eq!(code, ExitCode::SUCCESS);
         let code = execute_with_exit(gate(&["--fail-on", "low", "--lane", "exploited"])?).await?;
         assert_eq!(code, ExitCode::from(2));
-        assert!(Cli::try_parse_from(["penta", "gate", "--lane", "proven"]).is_err());
+        assert!(Cli::try_parse_from(["penta-cli", "gate", "--lane", "proven"]).is_err());
         let mixed = gate(&["--lane", "exploited", "--max-asr", "0.1"])?;
         assert!(
             execute_with_exit(mixed).await.is_err(),
@@ -5357,9 +5359,9 @@ mod tests {
         )?;
 
         let dir_str = dir.to_string_lossy().into_owned();
-        // 1. CLI `penta retest` transitions status verified -> fixed -> verified and rejects invalid verdicts
+        // 1. CLI `penta-cli retest` transitions status verified -> fixed -> verified and rejects invalid verdicts
         let cli_fixed = Cli::try_parse_from([
-            "penta",
+            "penta-cli",
             "retest",
             "--workspace",
             &dir_str,
@@ -5380,7 +5382,7 @@ mod tests {
         );
 
         let cli_bad = Cli::try_parse_from([
-            "penta",
+            "penta-cli",
             "retest",
             "--workspace",
             &dir_str,
@@ -5398,7 +5400,7 @@ mod tests {
             ("still_vulnerable", "verified", true),
         ] {
             let manual = Cli::try_parse_from([
-                "penta",
+                "penta-cli",
                 "retest",
                 "--workspace",
                 &dir_str,
@@ -5494,9 +5496,9 @@ mod tests {
             }
         }
 
-        // 4. Verify `penta workflow race` parses repeatable `--header` flags
+        // 4. Verify `penta-cli workflow race` parses repeatable `--header` flags
         let parsed_race = Cli::try_parse_from([
-            "penta",
+            "penta-cli",
             "workflow",
             "race",
             "--workspace",

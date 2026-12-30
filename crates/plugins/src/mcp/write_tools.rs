@@ -1,4 +1,4 @@
-//! The tools of `penta mcp serve` that act on the target, read the source folder or write to the
+//! The tools of `penta-cli mcp serve` that act on the target, read the source folder or write to the
 //! workspace: `send_http`, `repeat_request`, `run_plugin_action`, `source_list`, `source_read`,
 //! `source_grep`, `record_finding` and `verify_poc`.
 //!
@@ -113,7 +113,7 @@ pub trait PocVerifier {
     fn further_sends(&self, arguments: &Value) -> Vec<&'static str>;
 }
 
-/// Everything the write tools need; built once by `penta mcp serve`.
+/// Everything the write tools need; built once by `penta-cli mcp serve`.
 pub struct McpWriteContext<'a> {
     /// The workspace's current scope. Read on every call so a scope change in the desktop app
     /// applies at once; an error refuses the call (fail closed).
@@ -370,7 +370,7 @@ pub(super) fn authorize_re(
         .map_err(|reason| text_result(&Value::String(reason), true))
 }
 
-/// The read-only tools of `penta mcp serve` that live outside this module.
+/// The read-only tools of `penta-cli mcp serve` that live outside this module.
 const WORKSPACE_READ_TOOLS: &[&str] = &[
     "list_assets",
     "query_traffic",
@@ -380,7 +380,7 @@ const WORKSPACE_READ_TOOLS: &[&str] = &[
     "get_workspace_summary",
 ];
 
-/// Whether `name` is a tool of `penta mcp serve` that only reads the workspace or the source
+/// Whether `name` is a tool of `penta-cli mcp serve` that only reads the workspace or the source
 /// folder. Tools this server does not know, `re_*` included, are not read tools.
 #[must_use]
 pub fn is_read_tool(name: &str) -> bool {
@@ -566,7 +566,7 @@ fn authorize_phase(
                             .is_ok_and(|g| g.iter().any(|g| g.id.starts_with("rule:")));
                         let note = if off {
                             " (this workspace has allow rules that were not given on this \
-                             machine and are off; a person can review them with `penta trust`)"
+                             machine and are off; a person can review them with `penta-cli trust`)"
                         } else {
                             ""
                         };

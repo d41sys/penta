@@ -23,18 +23,18 @@ jobs:
         include:
           - target_label: macos-arm64
             os: macos-latest
-            bin: cli
+            bin: penta-cli
             archive: penta-cli-macos-arm64.tar.gz
             archive_format: tar.gz
           - target_label: linux-x86_64
             # The glibc of the build machine is the oldest the binary runs on.
             os: ubuntu-24.04
-            bin: cli
+            bin: penta-cli
             archive: penta-cli-linux-x86_64.tar.gz
             archive_format: tar.gz
           - target_label: windows-x86_64
             os: windows-latest
-            bin: cli.exe
+            bin: penta-cli.exe
             archive: penta-cli-windows-x86_64.zip
             archive_format: zip
     steps:
@@ -115,7 +115,8 @@ jobs:
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - name: Build release desktop binary
-        run: cargo build --release --locked -p penta
+        # The app starts the command line that lies beside it to give agents Penta's tools.
+        run: cargo build --release --locked -p penta -p cli
 
       - name: Gather licence files
         shell: bash
@@ -140,12 +141,11 @@ jobs:
             VERSION="0.1.0"
           fi
 
-          tar -czf dist/penta-desktop-macos-arm64.tar.gz -C target/release penta -C "${PWD}/dist" licenses
+          tar -czf dist/penta-desktop-macos-arm64.tar.gz -C target/release penta penta-cli -C "${PWD}/dist" licenses
 
           APP_DIR="dist/dmg-root/Penta.app"
           mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
-          cp target/release/penta "${APP_DIR}/Contents/MacOS/penta"
-          chmod 0755 "${APP_DIR}/Contents/MacOS/penta"
+          install -m 0755 target/release/penta target/release/penta-cli "${APP_DIR}/Contents/MacOS/"
           cp -R dist/licenses "${APP_DIR}/Contents/Resources/licenses"
 
           cat > "${APP_DIR}/Contents/Info.plist" <<EOF
@@ -236,11 +236,11 @@ jobs:
             VERSION="0.1.0"
           fi
 
-          tar -czf dist/penta-desktop-linux-x86_64.tar.gz -C target/release penta -C "${PWD}/dist" licenses
+          tar -czf dist/penta-desktop-linux-x86_64.tar.gz -C target/release penta penta-cli -C "${PWD}/dist" licenses
 
           DEB_ROOT="dist/deb-root"
           mkdir -p "${DEB_ROOT}/DEBIAN" "${DEB_ROOT}/usr/bin" "${DEB_ROOT}/usr/share/applications"
-          install -m 0755 target/release/penta "${DEB_ROOT}/usr/bin/penta"
+          install -m 0755 target/release/penta target/release/penta-cli "${DEB_ROOT}/usr/bin/"
           install -d "${DEB_ROOT}/usr/share/doc/penta-desktop"
           install -m 0644 dist/licenses/* "${DEB_ROOT}/usr/share/doc/penta-desktop/"
 
@@ -277,13 +277,13 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          $binPath = "target\release\penta.exe"
+          $binPaths = "target\release\penta.exe", "target\release\penta-cli.exe"
 
           if ($env:WINDOWS_CERT_BASE64 -and $env:WINDOWS_CERT_PASSWORD) {
             $pfxPath = Join-Path $env:RUNNER_TEMP "penta-codesign.pfx"
             [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CERT_BASE64))
             try {
-              signtool sign /fd SHA256 /f $pfxPath /p $env:WINDOWS_CERT_PASSWORD /tr http://timestamp.digicert.com /td SHA256 $binPath
+              signtool sign /fd SHA256 /f $pfxPath /p $env:WINDOWS_CERT_PASSWORD /tr http://timestamp.digicert.com /td SHA256 $binPaths
               if ($LASTEXITCODE -ne 0) {
                 throw "signtool exited with code $LASTEXITCODE"
               }
@@ -291,10 +291,10 @@ jobs:
               Remove-Item -Force -ErrorAction SilentlyContinue $pfxPath
             }
           } else {
-            Write-Host "WINDOWS_CERT_BASE64 not set; packaging unsigned Windows desktop binary."
+            Write-Host "WINDOWS_CERT_BASE64 not set; packaging unsigned Windows binaries."
           }
 
-          Compress-Archive -Force -Path $binPath, "dist\licenses" -DestinationPath "dist\penta-desktop-windows-x86_64.zip"
+          Compress-Archive -Force -Path ($binPaths + "dist\licenses") -DestinationPath "dist\penta-desktop-windows-x86_64.zip"
 
       - uses: actions/upload-artifact@v7
         with:

@@ -1,11 +1,11 @@
 //! Live end-to-end compiled binary CLI pipeline integration tests (#177):
 //! 1. Full operator engagement pipeline against a live loopback HTTP target:
-//!    `penta init` -> live loopback API + traffic/finding recording -> `penta search` (FTS5) ->
-//!    `penta replay` (real HTTP 200 capture) -> `penta archive export` & `penta archive verify` ->
-//!    `penta export --format sarif` & `--format md` (valid SARIF 2.1.0 + secret redaction) ->
-//!    `penta gate --fail-on high` (exit 2) & `--fail-on critical` (exit 0 with fixed Critical) ->
-//!    `penta doctor --workspace <ws> --json` (exit 0 + bit-for-bit zero disk mutation on SQLite).
-//! 2. `passive_only_lock` fail-closed enforcement on `penta replay --method POST` against a live
+//!    `penta-cli init` -> live loopback API + traffic/finding recording -> `penta-cli search` (FTS5) ->
+//!    `penta-cli replay` (real HTTP 200 capture) -> `penta-cli archive export` & `penta-cli archive verify` ->
+//!    `penta-cli export --format sarif` & `--format md` (valid SARIF 2.1.0 + secret redaction) ->
+//!    `penta-cli gate --fail-on high` (exit 2) & `--fail-on critical` (exit 0 with fixed Critical) ->
+//!    `penta-cli doctor --workspace <ws> --json` (exit 0 + bit-for-bit zero disk mutation on SQLite).
+//! 2. `passive_only_lock` fail-closed enforcement on `penta-cli replay --method POST` against a live
 //!    loopback HTTP server (proving 0 server hits while passive `GET` succeeds).
 
 use std::ffi::OsStr;
@@ -175,11 +175,11 @@ fn live_e2e_cli_operator_pipeline_init_search_replay_archive_export_gate_doctor(
     // Synthesize a realistic AWS access key at runtime (never committed literally)
     let synthetic_canary = format!("AKIA{}", "L1VE8E2E9TEST4CN");
 
-    // Step 1: `penta init` with loopback scope (`127.0.0.1`)
+    // Step 1: `penta-cli init` with loopback scope (`127.0.0.1`)
     let init_out = run_penta(&["init", &ws, "--scope", "127.0.0.1"])?;
     assert!(
         init_out.status.success(),
-        "Step 1 (penta init) failed: {}",
+        "Step 1 (penta-cli init) failed: {}",
         stderr_str(&init_out)
     );
     let layout = WorkspaceLayout::from_root(&ws_dir);
@@ -271,11 +271,11 @@ fn live_e2e_cli_operator_pipeline_init_search_replay_archive_export_gate_doctor(
         )?;
     }
 
-    // Step 3: `penta search` queries FTS5 traffic index via compiled CLI binary
+    // Step 3: `penta-cli search` queries FTS5 traffic index via compiled CLI binary
     let search_out = run_penta(&["search", "--workspace", &ws, "--query", fts_marker])?;
     assert!(
         search_out.status.success(),
-        "Step 3 (penta search) failed: {}",
+        "Step 3 (penta-cli search) failed: {}",
         stderr_str(&search_out)
     );
     let search_stdout = stdout_str(&search_out);
@@ -288,7 +288,7 @@ fn live_e2e_cli_operator_pipeline_init_search_replay_archive_export_gate_doctor(
         "expected matched path in search output, got: {search_stdout}"
     );
 
-    // Step 4: `penta replay` executes real HTTP replay against the live loopback HTTP server
+    // Step 4: `penta-cli replay` executes real HTTP replay against the live loopback HTTP server
     assert_eq!(server.hits(), 0, "no live HTTP hits expected before replay");
     let replay_url = format!("{}/api/v1/account?view=summary", server.base_url());
     let replay_out = run_penta(&[
@@ -304,7 +304,7 @@ fn live_e2e_cli_operator_pipeline_init_search_replay_archive_export_gate_doctor(
     ])?;
     assert!(
         replay_out.status.success(),
-        "Step 4 (penta replay) failed: stdout={} stderr={}",
+        "Step 4 (penta-cli replay) failed: stdout={} stderr={}",
         stdout_str(&replay_out),
         stderr_str(&replay_out)
     );
@@ -340,7 +340,7 @@ fn live_e2e_cli_operator_pipeline_init_search_replay_archive_export_gate_doctor(
         );
     }
 
-    // Step 5: `penta archive export` & `penta archive verify` (non-destructive integrity check)
+    // Step 5: `penta-cli archive export` & `penta-cli archive verify` (non-destructive integrity check)
     let archive_dir = root.join("archives");
     fs::create_dir_all(&archive_dir)?;
     let archive_path = archive_dir.join("engagement.tar.gz");
@@ -357,7 +357,7 @@ fn live_e2e_cli_operator_pipeline_init_search_replay_archive_export_gate_doctor(
     ])?;
     assert!(
         export_arch_out.status.success(),
-        "Step 5a (penta archive export) failed: {}",
+        "Step 5a (penta-cli archive export) failed: {}",
         stderr_str(&export_arch_out)
     );
     let export_arch_json: Value = serde_json::from_str(&stdout_str(&export_arch_out))?;
@@ -374,7 +374,7 @@ fn live_e2e_cli_operator_pipeline_init_search_replay_archive_export_gate_doctor(
     let verify_arch_out = run_penta(&["archive", "verify", "--archive", &archive_str, "--json"])?;
     assert!(
         verify_arch_out.status.success(),
-        "Step 5b (penta archive verify) failed: {}",
+        "Step 5b (penta-cli archive verify) failed: {}",
         stderr_str(&verify_arch_out)
     );
     let verify_arch_json: Value = serde_json::from_str(&stdout_str(&verify_arch_out))?;
@@ -391,7 +391,7 @@ fn live_e2e_cli_operator_pipeline_init_search_replay_archive_export_gate_doctor(
         "archive verify must not leave unpacked files beside the archive"
     );
 
-    // Step 6: `penta export --format sarif` & `--format md` + secret redaction verification
+    // Step 6: `penta-cli export --format sarif` & `--format md` + secret redaction verification
     let sarif_path = root.join("report.sarif.json");
     let md_path = root.join("report.md");
 
@@ -406,7 +406,7 @@ fn live_e2e_cli_operator_pipeline_init_search_replay_archive_export_gate_doctor(
     ])?;
     assert!(
         sarif_out.status.success(),
-        "Step 6a (penta export --format sarif) failed: {}",
+        "Step 6a (penta-cli export --format sarif) failed: {}",
         stderr_str(&sarif_out)
     );
     let sarif_raw = fs::read_to_string(&sarif_path)?;
@@ -448,7 +448,7 @@ fn live_e2e_cli_operator_pipeline_init_search_replay_archive_export_gate_doctor(
     ])?;
     assert!(
         md_out.status.success(),
-        "Step 6b (penta export --format md) failed: {}",
+        "Step 6b (penta-cli export --format md) failed: {}",
         stderr_str(&md_out)
     );
     let md_raw = fs::read_to_string(&md_path)?;
@@ -468,7 +468,7 @@ fn live_e2e_cli_operator_pipeline_init_search_replay_archive_export_gate_doctor(
         "expected report header and finding titles in exported Markdown report"
     );
 
-    // Step 7: `penta gate --fail-on high --json` (exit 2) & `--fail-on critical --json` (exit 0)
+    // Step 7: `penta-cli gate --fail-on high --json` (exit 2) & `--fail-on critical --json` (exit 0)
     let gate_high_out = run_penta(&["gate", "--workspace", &ws, "--fail-on", "high", "--json"])?;
     assert_eq!(
         gate_high_out.status.code(),
@@ -503,7 +503,7 @@ fn live_e2e_cli_operator_pipeline_init_search_replay_archive_export_gate_doctor(
     assert_eq!(gate_crit_json["breaching_count"], 0);
     assert_eq!(gate_crit_json["excluded_resolved"], 1);
 
-    // Step 8: `penta doctor --workspace <ws> --json` (exit 0, valid JSON, zero SQLite mutation)
+    // Step 8: `penta-cli doctor --workspace <ws> --json` (exit 0, valid JSON, zero SQLite mutation)
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -518,7 +518,7 @@ fn live_e2e_cli_operator_pipeline_init_search_replay_archive_export_gate_doctor(
     assert_eq!(
         doctor_out.status.code(),
         Some(0),
-        "Step 8 (penta doctor) must exit 0; stdout={} stderr={}",
+        "Step 8 (penta-cli doctor) must exit 0; stdout={} stderr={}",
         stdout_str(&doctor_out),
         stderr_str(&doctor_out)
     );
@@ -540,17 +540,17 @@ fn live_e2e_cli_operator_pipeline_init_search_replay_archive_export_gate_doctor(
     let sqlite_after = fs::read(&layout.db_file)?;
     assert_eq!(
         sqlite_before, sqlite_after,
-        "penta doctor MUST NOT mutate workspace.sqlite on disk"
+        "penta-cli doctor MUST NOT mutate workspace.sqlite on disk"
     );
     assert_eq!(
         ws_dir.join("workspace.sqlite-wal").exists(),
         had_wal_before,
-        "penta doctor must not create -wal sidecar"
+        "penta-cli doctor must not create -wal sidecar"
     );
     assert_eq!(
         ws_dir.join("workspace.sqlite-shm").exists(),
         had_shm_before,
-        "penta doctor must not create -shm sidecar"
+        "penta-cli doctor must not create -shm sidecar"
     );
 
     drop(server);
@@ -568,7 +568,7 @@ fn passive_only_lock_blocks_mutating_post_replay_with_zero_server_hits()
     let init_out = run_penta(&["init", &ws, "--scope", "127.0.0.1", "--passive-only"])?;
     assert!(
         init_out.status.success(),
-        "penta init --passive-only failed: {}",
+        "penta-cli init --passive-only failed: {}",
         stderr_str(&init_out)
     );
 

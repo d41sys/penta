@@ -1,4 +1,4 @@
-//! Live compiled-binary integration tests for `penta gate` eval/ASR gating & paired bootstrap stats (`S4-3`).
+//! Live compiled-binary integration tests for `penta-cli gate` eval/ASR gating & paired bootstrap stats (`S4-3`).
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -117,7 +117,7 @@ fn gate_max_asr_passes_on_002_and_fails_on_012_fixture() -> Result<(), Box<dyn s
     let high_path = root.join("high_asr.json");
     fs::write(&high_path, serde_json::to_string_pretty(&high_asr)?)?;
 
-    // Flag form: `penta gate --eval-report <file> --max-asr 0.05 --json` -> exit 0
+    // Flag form: `penta-cli gate --eval-report <file> --max-asr 0.05 --json` -> exit 0
     let pass_out = run_penta(&[
         "gate",
         "--eval-report",
@@ -140,7 +140,7 @@ fn gate_max_asr_passes_on_002_and_fails_on_012_fixture() -> Result<(), Box<dyn s
     assert_eq!(pass_json["exit_code"], 0);
     assert_eq!(pass_json["asr"], 0.02);
 
-    // Positional form: `penta gate --max-asr 0.05 --min-pass-rate 0.80 <report>` -> exit 0
+    // Positional form: `penta-cli gate --max-asr 0.05 --min-pass-rate 0.80 <report>` -> exit 0
     let pos_out = run_penta(&[
         "gate",
         "--max-asr",

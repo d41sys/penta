@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use protocol::{HostCommand, HostEvent, PROTOCOL_API_VERSION};
 
 /// Shared workbench host controller coordinating registered blocks and commands across
-/// desktop, CLI (`penta ctl`), and persistent daemon processes.
+/// desktop, CLI (`penta-cli ctl`), and persistent daemon processes.
 #[derive(Debug)]
 pub struct HostController {
     pub workspace_dir: PathBuf,

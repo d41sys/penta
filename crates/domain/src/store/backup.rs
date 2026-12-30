@@ -692,12 +692,12 @@ pub fn newest_good_backup(db: &Path) -> Option<Backup> {
 pub(super) fn damage_advice(db: &Path) -> String {
     let folder = db.parent().unwrap_or(Path::new(".")).display();
     let salvage = format!(
-        "`penta storage salvage --workspace {folder} --into <new folder>` copies what can still \
+        "`penta-cli storage salvage --workspace {folder} --into <new folder>` copies what can still \
          be read into a new workspace and leaves this one as it is"
     );
     match newest_good_backup(db) {
         Some(backup) => format!(
-            "A good backup taken {} minute(s) ago can be put back with `penta storage restore \
+            "A good backup taken {} minute(s) ago can be put back with `penta-cli storage restore \
              --workspace {folder} --from {}`. Or {salvage}",
             (now_ms() - backup.taken_ms) / 60_000,
             backup.name()

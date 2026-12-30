@@ -16,7 +16,7 @@ use crate::llm::{LlmError, ModelProfile};
 const TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Where to change what a refusal refused.
-const WHERE: &str = "See Settings > Agent > Keep data local, or `penta local-only <workspace>`";
+const WHERE: &str = "See Settings > Agent > Keep data local, or `penta-cli local-only <workspace>`";
 
 /// Who is sending, and for which workspace. Cloned cheaply; the clones share what was put in.
 #[derive(Clone)]

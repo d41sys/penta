@@ -1,4 +1,4 @@
-//! Stop all: the desktop's Global Stop, pressed here or asked for by `penta stop`.
+//! Stop all: the desktop's Global Stop, pressed here or asked for by `penta-cli stop`.
 
 use std::path::PathBuf;
 
@@ -18,7 +18,7 @@ pub(crate) struct StopServer {
 }
 
 impl StopServer {
-    /// Let `penta stop` reach this window; `ui` hears what each such stop did.
+    /// Let `penta-cli stop` reach this window; `ui` hears what each such stop did.
     pub(crate) fn start(runtime_dir: PathBuf, ui: Proxy<App>) -> Result<Self, String> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)

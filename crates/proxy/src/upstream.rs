@@ -208,7 +208,7 @@ impl ListenerSettings {
             Some(raw) => serde_json::from_str(&raw).map_err(|e| {
                 format!(
                     "saved proxy listener settings are unreadable: {e}. Nothing is sent until \
-                     they are reset: Settings > Proxy and TLS > Reset, or `penta proxy \
+                     they are reset: Settings > Proxy and TLS > Reset, or `penta-cli proxy \
                      --workspace <dir> --reset-settings`"
                 )
             }),

@@ -1,7 +1,7 @@
 //! The API a workspace has captured, small enough for a model to read: first the list of
 //! endpoints, then the schemas of the one it asks for. Holds names and types, no values.
 //!
-//! The agent loop and `penta mcp serve` both offer it as the `api_map` tool.
+//! The agent loop and `penta-cli mcp serve` both offer it as the `api_map` tool.
 
 use std::collections::{BTreeMap, BTreeSet};
 

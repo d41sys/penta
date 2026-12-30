@@ -1,4 +1,4 @@
-//! `penta stop` ends what another `penta` process is doing and leaves live checks off.
+//! `penta-cli stop` ends what another Penta process is doing and leaves live checks off.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;

@@ -49,7 +49,7 @@ pub struct App {
     pub open_error: Option<String>,
     /// Set once [`App::shutdown_for_exit`] ran, so closing then quitting waits only once.
     exited: bool,
-    /// Lets `penta stop` reach this window; `None` headless, or if it could not be opened.
+    /// Lets `penta-cli stop` reach this window; `None` headless, or if it could not be opened.
     pub(crate) stop_server: Option<shell::stop::StopServer>,
     /// Set in setup; background tasks change state through it.
     pub ui: Option<Proxy<App>>,

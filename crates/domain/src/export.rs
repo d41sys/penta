@@ -1865,7 +1865,7 @@ pub fn lookup_living_remediation(vuln_class: &str) -> LivingRemediation {
                 "MITRE ATT&CK T1552".to_string(),
             ],
             remediation: "Revoke and rotate exposed credentials immediately, migrate to encrypted Vault/Dynamic Secrets, broker AI agent calls through Agent Vault Access Bundles, and enable pre-commit/CI secret scanning.".to_string(),
-            verification_step: "Confirm revoked key returns 401/403 from upstream provider and `penta protect scan --fail-on-hit` passes cleanly.".to_string(),
+            verification_step: "Confirm revoked key returns 401/403 from upstream provider and `penta-cli protect scan --fail-on-hit` passes cleanly.".to_string(),
         },
         "CWE-918" => LivingRemediation {
             vuln_class: "CWE-918".to_string(),

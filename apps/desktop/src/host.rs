@@ -1162,12 +1162,12 @@ mod writer_tests {
         held.lock().unwrap();
         std::fs::write(
             data.join(".penta-writer.holder"),
-            "penta import-har\n41\nt\n",
+            "penta-cli import-har\n41\nt\n",
         )
         .unwrap();
         let refused = Host::open(folder.path()).err().unwrap_or_default();
         assert!(
-            refused.contains("already open for writing by penta import-har (pid 41)"),
+            refused.contains("already open for writing by penta-cli import-har (pid 41)"),
             "{refused}"
         );
         drop(held);
@@ -1188,7 +1188,7 @@ mod saved_scope_tests {
         let temp = tempfile::tempdir().unwrap();
         domain::init_workspace(temp.path(), "W", &["yaml.test".to_string()]).unwrap();
         let store = WorkspaceStore::open_in_memory().unwrap();
-        // What `penta import-burp --apply-scope` stores when nothing was saved before.
+        // What `penta-cli import-burp --apply-scope` stores when nothing was saved before.
         store
             .set_kv(
                 SAVED_SCOPE_KEY,

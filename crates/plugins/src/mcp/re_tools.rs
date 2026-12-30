@@ -1,6 +1,6 @@
 //! Static reverse-engineering tools (`re_*`) on Penta's MCP server.
 //!
-//! A [`ReSession`] holds the binaries loaded during one `penta mcp serve` run. Files are read
+//! A [`ReSession`] holds the binaries loaded during one `penta-cli mcp serve` run. Files are read
 //! and project files written only through `policy::WorkspaceRoot`, so a path outside
 //! the workspace (`..`, absolute, a symlink out of it) is refused. Every list is paged
 //! (`limit` 1..=200) and every response is capped at [`MAX_RE_RESPONSE_BYTES`].
@@ -105,7 +105,7 @@ pub fn load_re_project(root: &WorkspaceRoot, blake3: &str) -> Result<Project, Re
 /// write it back: names and comments another writer (the desktop pane, an MCP client) saved
 /// since are kept. Returns the project as saved. The MCP tools and the Reverse Engineering
 /// pane both save through here. The read, edit and write run under an exclusive advisory
-/// lock on `re/<blake3>.lock`, so two processes (the desktop and `penta mcp serve`) saving at
+/// lock on `re/<blake3>.lock`, so two processes (the desktop and `penta-cli mcp serve`) saving at
 /// once both keep their edit.
 pub fn save_re_edit(
     root: &WorkspaceRoot,
@@ -532,7 +532,9 @@ pub(super) fn call(
     let Some(s) = session else {
         return Some(Err((
             JSONRPC_SERVER_ERROR,
-            format!("{name} needs a workspace: run it through `penta mcp serve --workspace <dir>`"),
+            format!(
+                "{name} needs a workspace: run it through `penta-cli mcp serve --workspace <dir>`"
+            ),
         )));
     };
     Some(match name {
@@ -1411,7 +1413,7 @@ mod tests {
 
     #[test]
     fn concurrent_saves_of_one_project_keep_every_edit() -> TestResult {
-        // Two writers (as the desktop and `penta mcp serve` would be) each save 40 names at
+        // Two writers (as the desktop and `penta-cli mcp serve` would be) each save 40 names at
         // once, each through its own handle on the workspace: none is lost.
         let h = Harness::new("lock")?;
         let blake3 = content_hash(&tiny_elf());

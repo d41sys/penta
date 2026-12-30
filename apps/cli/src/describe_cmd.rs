@@ -1,6 +1,6 @@
-//! Machine-readable CLI capability manifest (`penta describe --json`), unified CLI JSON
+//! Machine-readable CLI capability manifest (`penta-cli describe --json`), unified CLI JSON
 //! envelope (`{ "ok": true, "data": ... }` / `{ "ok": false, "error": { "code", "message", "hint" } }`),
-//! and bounded byte-offset-grounded binary RE query runner (`penta re-query`).
+//! and bounded byte-offset-grounded binary RE query runner (`penta-cli re-query`).
 //!
 //! `build_capability_manifest()` and `run_describe()` are strictly offline and read-only:
 //! they never touch the filesystem, environment variables, or network, and leak zero local
@@ -22,10 +22,10 @@ use workflow::{SuiteId, WorkflowMode, builtin_workflows};
 /// Schema identifier for the unified Penta CLI JSON envelope.
 pub const CLI_ENVELOPE_SCHEMA_VERSION: &str = "penta/cli-envelope/v1";
 
-/// Schema identifier for the `penta describe` capability manifest.
+/// Schema identifier for the `penta-cli describe` capability manifest.
 pub const CAPABILITY_MANIFEST_SCHEMA_VERSION: &str = "penta/capability-manifest/v1";
 
-/// Hard upper bound on binary file size read by `penta re-query` (64 MiB).
+/// Hard upper bound on binary file size read by `penta-cli re-query` (64 MiB).
 pub const MAX_RE_QUERY_FILE_BYTES: u64 = MAX_FILE_BYTES as u64;
 
 /// Structured error detail embedded inside [`CliEnvelope`] when `ok == false`.
@@ -174,7 +174,7 @@ impl CliEnvelope<CapabilityManifest> {
                     json!({
                         "code": "internal_error",
                         "message": "unspecified CLI error",
-                        "hint": "re-run `penta describe --json`",
+                        "hint": "re-run `penta-cli describe --json`",
                     })
                 },
                 CliErrorDetail::to_json,
@@ -187,7 +187,7 @@ impl CliEnvelope<CapabilityManifest> {
     }
 }
 
-/// Static metadata entry describing one top-level `penta` CLI command.
+/// Static metadata entry describing one top-level `penta-cli` command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CliCommandCapability {
     pub name: String,
@@ -335,7 +335,7 @@ impl JsonEnvelopeSchema {
     }
 }
 
-/// Offline, read-only machine-readable capability manifest emitted by `penta describe`.
+/// Offline, read-only machine-readable capability manifest emitted by `penta-cli describe`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapabilityManifest {
     pub schema_version: String,
@@ -698,7 +698,7 @@ pub fn build_capability_manifest() -> CapabilityManifest {
 
     CapabilityManifest {
         schema_version: CAPABILITY_MANIFEST_SCHEMA_VERSION.to_string(),
-        cli_name: "penta".to_string(),
+        cli_name: "penta-cli".to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         offline_read_only: true,
         commands,
@@ -709,7 +709,7 @@ pub fn build_capability_manifest() -> CapabilityManifest {
     }
 }
 
-/// Execute `penta describe [--json]`.
+/// Execute `penta-cli describe [--json]`.
 pub fn run_describe(as_json: bool) -> Result<(), String> {
     let manifest = build_capability_manifest();
     if as_json {
@@ -806,7 +806,7 @@ pub fn execute_re_query_envelope(
     }
 }
 
-/// Execute `penta re-query` and print either the unified JSON envelope or a human-readable summary.
+/// Execute `penta-cli re-query` and print either the unified JSON envelope or a human-readable summary.
 pub fn run_re_query(
     binary_path: &Path,
     kind: &str,

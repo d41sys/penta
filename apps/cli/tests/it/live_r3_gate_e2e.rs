@@ -1,8 +1,8 @@
 //! Live compiled-binary E2E integration tests (`R3-B`):
 //! 1. Live `penta-lab` -> live `start_proxy` -> SQLite + BLAKE3 `BlobStore` ->
-//!    `penta export-openapi --workspace <dir> --json` (OpenAPI 3.1.0, `/api/invoices/{id}`,
-//!    zero leaked `Bearer` token) + `penta describe --json`.
-//! 2. Live `penta gate --eval-report` pre-registered three-state verdict exit codes:
+//!    `penta-cli export-openapi --workspace <dir> --json` (OpenAPI 3.1.0, `/api/invoices/{id}`,
+//!    zero leaked `Bearer` token) + `penta-cli describe --json`.
+//! 2. Live `penta-cli gate --eval-report` pre-registered three-state verdict exit codes:
 //!    `0` (`accept`), `2` (`reject` on threshold breach or tampered/bad-schema/empty report),
 //!    and `3` (`inconclusive` on insufficient sample power).
 
@@ -218,13 +218,13 @@ async fn live_lab_proxy_export_openapi_and_describe_e2e() -> Result<(), Box<dyn 
     drop(store);
     drop(blobs);
 
-    // 6. Invoke compiled `penta export-openapi --workspace <dir> --json`
+    // 6. Invoke compiled `penta-cli export-openapi --workspace <dir> --json`
     let ws_arg = path_str(&ws_dir);
     let openapi_out = run_penta(&["export-openapi", "--workspace", &ws_arg, "--json"])?;
     assert_eq!(
         openapi_out.status.code(),
         Some(0),
-        "penta export-openapi --json failed; stdout={} stderr={}",
+        "penta-cli export-openapi --json failed; stdout={} stderr={}",
         stdout_str(&openapi_out),
         stderr_str(&openapi_out)
     );
@@ -254,18 +254,18 @@ async fn live_lab_proxy_export_openapi_and_describe_e2e() -> Result<(), Box<dyn 
         "expected GET operation under /api/invoices/{{id}}"
     );
 
-    // 7. Invoke compiled `penta describe --json` and verify unified envelope + capabilities
+    // 7. Invoke compiled `penta-cli describe --json` and verify unified envelope + capabilities
     let desc_out = run_penta(&["describe", "--json"])?;
     assert_eq!(
         desc_out.status.code(),
         Some(0),
-        "penta describe --json failed; stdout={} stderr={}",
+        "penta-cli describe --json failed; stdout={} stderr={}",
         stdout_str(&desc_out),
         stderr_str(&desc_out)
     );
     let desc_env: Value = serde_json::from_str(&stdout_str(&desc_out))?;
     assert_eq!(desc_env["ok"], true);
-    assert_eq!(desc_env["data"]["cli_name"], "penta");
+    assert_eq!(desc_env["data"]["cli_name"], "penta-cli");
     assert_eq!(desc_env["data"]["offline_read_only"], true);
     let commands = desc_env["data"]["commands"]
         .as_array()
@@ -501,7 +501,7 @@ fn live_mcp_serve_stdio_query_binary_re_and_summary_e2e() -> Result<(), Box<dyn 
     let output = child.wait_with_output()?;
     assert!(
         output.status.success(),
-        "penta mcp serve failed: stderr={}",
+        "penta-cli mcp serve failed: stderr={}",
         stderr_str(&output)
     );
     let stdout = stdout_str(&output);
