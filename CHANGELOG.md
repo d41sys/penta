@@ -90,7 +90,7 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 ### Fixed
 
 - Server-side template injection, open redirection, header injection, out-of-band, cache poisoning and request smuggling findings, and the scan detail of every built-in active check, now have their own remediation instead of a generic line or none.
-
+- The proxy starts again on the port it just left instead of failing because that port is still in use, and the app shows it running when opening a message or a PoC in the browser started it.
 - A request sent to Penta's own proxy or SOCKS5 address is refused once, with the reason, instead of looping until connections ran out.
 - A send from Repeater, the agent or `penta-cli replay` that cannot connect or gets no answer is now in History, marked failed.
 - A crawl lists the addresses it was redirected through.

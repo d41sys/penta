@@ -332,7 +332,7 @@ async fn cut_response(
     let mut answer = String::new();
     client.read_to_string(&mut answer).await?;
     let row = store.list_traffic(1)?.remove(0);
-    running.shutdown();
+    running.shutdown().await;
     assert_eq!(row.state, TrafficState::Failed);
     assert!(
         row.state_reason.contains("upstream response body failed"),
@@ -450,7 +450,7 @@ async fn a_body_rule_reaches_compressed_and_non_utf8_request_bodies() -> TestRes
         "{sent}"
     );
     assert!(sent.ends_with("name=Jos\u{fffd}&role=admin&tail"), "{sent}");
-    running.shutdown();
+    running.shutdown().await;
     Ok(())
 }
 

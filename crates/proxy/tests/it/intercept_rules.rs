@@ -189,7 +189,7 @@ async fn concurrent_requests_all_stack_and_release() -> Result<(), Box<dyn Error
         assert!(out.starts_with("HTTP/1.1 200"), "{out}");
     }
 
-    running.shutdown();
+    running.shutdown().await;
     Ok(())
 }
 
@@ -293,6 +293,6 @@ async fn response_intercept_edits_reach_the_client() -> Result<(), Box<dyn Error
         InterceptOutcome::Edited
     );
 
-    running.shutdown();
+    running.shutdown().await;
     Ok(())
 }

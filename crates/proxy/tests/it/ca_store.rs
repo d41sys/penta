@@ -288,7 +288,7 @@ async fn starting_the_proxy_says_that_the_stored_ca_was_replaced() -> TestResult
         proxy::ProxyStartOptions::default().with_ca_dir(dir.0.join("ca")),
     )
     .await?;
-    running.shutdown();
+    running.shutdown().await;
     assert!(events.try_recv().is_err(), "a first CA is no recovery");
 
     dir.write("ca/penta-proxy-ca.key.pem", "damaged")?;
@@ -307,7 +307,7 @@ async fn starting_the_proxy_says_that_the_stored_ca_was_replaced() -> TestResult
         proxy::ProxyStartOptions::default().with_ca_dir(dir.0.join("ca")),
     )
     .await?;
-    running.shutdown();
+    running.shutdown().await;
     let said = events.try_recv()?;
     assert!(said.summary.contains("trusted again"), "{said:?}");
     Ok(())
