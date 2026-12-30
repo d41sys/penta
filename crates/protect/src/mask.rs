@@ -984,7 +984,7 @@ struct CodeShapes {
 impl CodeShapes {
     fn new() -> Option<Self> {
         Some(Self {
-            word: Regex::new(r#"(?:\\+u0026|[^\s"'<>\\`])+"#).ok()?,
+            word: Regex::new(r#"(?:\\+u0026|\\+/|[^\s"'<>\\`])+"#).ok()?,
             pairs: Regex::new(r"(?i)&amp;|\\+u0026|%3F|%26|%23|[?&#]").ok()?,
             assign: Regex::new(r"(?i)=|%3D").ok()?,
             address: Regex::new(
@@ -992,7 +992,7 @@ impl CodeShapes {
             )
             .ok()?,
             grant: Regex::new(r#"\\*["']grant_type\\*["']\s*:"#).ok()?,
-            json_code: Regex::new(r#"\\*["']code\\*["']\s*:\s*\\*["'](?P<value>[^\s"'\\]+)"#)
+            json_code: Regex::new(r#"\\*["']code\\*["']\s*:\s*\\*["'](?P<value>(?:\\+/|[^\s"'\\])+)"#)
                 .ok()?,
         })
     }
@@ -1008,21 +1008,26 @@ impl CodeShapes {
 fn is_code(value: &str, oauth: bool) -> bool {
     let has = |wanted: fn(&u8) -> bool| value.bytes().any(|b| wanted(&b));
     let long = value.len() >= 16;
-    // The characters of a token, three of them also percent-encoded.
-    let mut parts = value.split('%');
+    // The characters of a token, some also percent-encoded; `\\` is how JSON may write a `/`.
+    // Those only some servers put in codes need the context: elsewhere `+` is a space.
+    let (more, encoded): (&[u8], &[&str]) = if oauth {
+        (b"+!*$", &["2F", "2B", "3D", "21", "2A", "24"])
+    } else {
+        (b"", &["2F", "2B", "3D"])
+    };
     let token = |part: &str| {
         part.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-._~/+=".contains(&b))
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~/=\\".contains(&b) || more.contains(&b))
     };
+    let mut parts = value.split('%');
     parts.next().is_some_and(token)
         && parts.all(|part| {
             token(part)
-                && part.get(..2).is_some_and(|hex| {
-                    ["2F", "2B", "3D"]
-                        .iter()
-                        .any(|known| hex.eq_ignore_ascii_case(known))
-                })
+                && part
+                    .get(..2)
+                    .is_some_and(|hex| encoded.iter().any(|known| hex.eq_ignore_ascii_case(known)))
         })
+        && !value.contains("..")
         && ((has(u8::is_ascii_alphabetic)
             && has(u8::is_ascii_digit)
             && (long || (oauth && value.len() >= 8)))
@@ -1215,6 +1220,10 @@ mod code_tests {
             r#"{"data":{"otp":["Xy7Qm2Lx9aa"]}}"#,
             r#"{"email_code":"Xy7Qm2Lx9aa"}"#,
             r#"{"security_code":"Xy7Qm2Lx9aa"}"#,
+            "/callback?code=M.C5_BAY.2.U.!Xy7Qm2Lx9aa*Ab$$&state=s1",
+            "/callback?code=M.C5%21Xy7Qm2Lx9aa%2aAb%24&state=s1",
+            r#"{"url":"https:\/\/a.example\/callback?code=4\/0Xy7Qm2Lx9aa&state=s1"}"#,
+            r#"{"grant_type":"authorization_code","code":"4\/0Xy7Qm2Lx9aa"}"#,
         ] {
             let out = scanner.redact_safe(text).0;
             assert!(!out.contains("Xy7Qm2Lx9aa"), "{text} -> {out}");
@@ -1234,6 +1243,8 @@ mod code_tests {
             "/run?code=console.log%281%29%3Balert%282%29",
             "code=print%28sum%28range%2810%29%29%29&lang=py",
             "/render?code=%7B%7B7*7%7D%7Dabcdefgh",
+            "/items?code=1+UNION+SELECT+null,null",
+            "/file?code=../../../proc/1/environ",
             "/callback?code=1%27%20OR%201=1--abc&state=s1",
             "/api/geo?state=NY&code=100234",
             "/oauth/error?code=invalid_request",
