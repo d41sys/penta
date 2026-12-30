@@ -1163,7 +1163,10 @@ mod tests {
             broker.validate_session_token("penta_sess_000000000000deadbeef"),
             Err(PamError::SessionTokenNotFound(_))
         ));
-        let tampered_bearer = format!("{}ff", &tok1.bearer_value[..tok1.bearer_value.len() - 2]);
+        // The token is random hex: its last digit must become another one.
+        let mut tampered_bearer = tok1.bearer_value.clone();
+        let last = tampered_bearer.pop();
+        tampered_bearer.push(if last == Some('0') { '1' } else { '0' });
         assert!(matches!(
             broker.validate_session_token(&tampered_bearer),
             Err(PamError::AuthFailed)
