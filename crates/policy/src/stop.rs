@@ -53,11 +53,12 @@ pub enum WorkKind {
     Workflow,
     Bench,
     Analysis,
+    Script,
     CliCommand,
 }
 
 impl WorkKind {
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::Intruder,
         Self::Scan,
         Self::Crawl,
@@ -76,6 +77,7 @@ impl WorkKind {
         Self::Workflow,
         Self::Bench,
         Self::Analysis,
+        Self::Script,
         Self::CliCommand,
     ];
 
@@ -101,6 +103,7 @@ impl WorkKind {
             Self::Workflow => "workflow",
             Self::Bench => "bench run",
             Self::Analysis => "analysis",
+            Self::Script => "script",
             Self::CliCommand => "penta command",
         }
     }

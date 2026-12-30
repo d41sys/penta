@@ -1,21 +1,19 @@
-//! Persistent 1-OS-thread-per-plugin Luau worker runtime, capability lockfile (`plugins.lock`),
-//! declarative Rust-side HTTP/WS hook pre-filtering, Burp Montoya-class security hooks,
-//! bounded `UiNode` rendering with credit-based flow control, `penta.re.*` bindings, and
-//! `penta.d.luau` type definition generation.
+//! Persistent 1-OS-thread-per-plugin Luau worker: inspectors and panes returning a bounded
+//! `UiNode` with credit-based flow control, behind capability gates; and the `penta.d.luau`
+//! type definitions.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::thread::{self, JoinHandle};
 
 use mlua::{Lua, LuaSerdeExt, Value as LuaValue, VmState};
-use protocol::{
-    DEFAULT_FRAME_CREDITS, PluginCapability, RequestOrigin, UiLimits, UiNode, capability_diff,
-};
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use protocol::{DEFAULT_FRAME_CREDITS, PluginCapability, UiLimits, UiNode};
+use serde_json::Value;
 use thiserror::Error;
+
+use crate::luau::register_penta_stdlib;
 
 /// Default per-plugin Luau worker memory ceiling (16 MiB).
 pub const WORKER_MEMORY_LIMIT: usize = 16 * 1024 * 1024;
@@ -33,13 +31,6 @@ pub enum PluginWorkerError {
         plugin: String,
         capability: PluginCapability,
     },
-    #[error(
-        "plugin `{plugin}` upgrade requests new capabilities requiring operator approval: {added:?}"
-    )]
-    UpgradeApprovalRequired {
-        plugin: String,
-        added: BTreeSet<PluginCapability>,
-    },
     #[error("plugin `{0}` worker channel closed (crashed or shut down)")]
     WorkerUnavailable(String),
     #[error("plugin `{0}` exceeded execution budget")]
@@ -48,133 +39,6 @@ pub enum PluginWorkerError {
     InvalidUi(String),
     #[error("plugin Luau runtime error: {0}")]
     Runtime(String),
-    #[error("plugin lockfile digest mismatch for `{plugin}`")]
-    DigestMismatch { plugin: String },
-}
-
-/// Declarative Rust-side pre-filter so non-matching HTTP/WS traffic never enters Luau.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HookMatchFilter {
-    pub hosts: Vec<String>,
-    pub path_prefixes: Vec<String>,
-    pub methods: Vec<String>,
-    pub max_body_bytes: usize,
-}
-
-impl HookMatchFilter {
-    #[must_use]
-    pub fn matches(&self, method: &str, host: &str, path: &str, body_len: usize) -> bool {
-        let cap = if self.max_body_bytes == 0 {
-            MAX_HOOK_BODY_BYTES
-        } else {
-            self.max_body_bytes.min(MAX_HOOK_BODY_BYTES)
-        };
-        if body_len > cap {
-            return false;
-        }
-        if !self.methods.is_empty() && !self.methods.iter().any(|m| m.eq_ignore_ascii_case(method))
-        {
-            return false;
-        }
-        if !self.hosts.is_empty()
-            && !self.hosts.iter().any(|h| {
-                let h = h.to_ascii_lowercase();
-                let target = host.to_ascii_lowercase();
-                if let Some(suffix) = h.strip_prefix("*.") {
-                    target == suffix || target.ends_with(&format!(".{suffix}"))
-                } else {
-                    target == h
-                }
-            })
-        {
-            return false;
-        }
-        if !self.path_prefixes.is_empty() && !self.path_prefixes.iter().any(|p| path.starts_with(p))
-        {
-            return false;
-        }
-        true
-    }
-}
-
-/// Pinned plugin entry stored in `plugins.lock`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PluginLockEntry {
-    pub plugin_id: String,
-    pub source: String,
-    pub version_or_commit: String,
-    pub blake3_hex: String,
-    pub approved_capabilities: BTreeSet<PluginCapability>,
-}
-
-/// Workspace plugin lockfile preventing silent supply-chain or privilege escalation on update.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PluginLockfile {
-    pub entries: BTreeMap<String, PluginLockEntry>,
-}
-
-impl PluginLockfile {
-    /// Pin or update a plugin after operator approval.
-    pub fn record(&mut self, entry: PluginLockEntry) {
-        self.entries.insert(entry.plugin_id.clone(), entry);
-    }
-
-    /// Verify script bytes against the pinned BLAKE3 digest and fail closed for unpinned
-    /// plugins or updates requesting capabilities not previously approved by the operator.
-    pub fn verify_load(
-        &self,
-        plugin_id: &str,
-        script_bytes: &[u8],
-        requested_capabilities: &BTreeSet<PluginCapability>,
-    ) -> Result<(), PluginWorkerError> {
-        let Some(entry) = self.entries.get(plugin_id) else {
-            return Err(PluginWorkerError::UpgradeApprovalRequired {
-                plugin: plugin_id.to_string(),
-                added: requested_capabilities.clone(),
-            });
-        };
-        let digest = blake3::hash(script_bytes).to_hex().to_string();
-        if digest != entry.blake3_hex {
-            let added = capability_diff(&entry.approved_capabilities, requested_capabilities);
-            if !added.is_empty() {
-                return Err(PluginWorkerError::UpgradeApprovalRequired {
-                    plugin: plugin_id.to_string(),
-                    added,
-                });
-            }
-            return Err(PluginWorkerError::DigestMismatch {
-                plugin: plugin_id.to_string(),
-            });
-        }
-        let added = capability_diff(&entry.approved_capabilities, requested_capabilities);
-        if !added.is_empty() {
-            return Err(PluginWorkerError::UpgradeApprovalRequired {
-                plugin: plugin_id.to_string(),
-                added,
-            });
-        }
-        Ok(())
-    }
-}
-
-/// Finding emitted by a plugin's `on_passive_scan` or `on_active_scan` hook.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PluginFinding {
-    pub title: String,
-    pub severity: String,
-    pub summary: String,
-    #[serde(default)]
-    pub cwe: Option<String>,
-}
-
-/// Annotation emitted by a plugin's `on_re_analyze` hook (gated by `ReRead` / `ReWrite`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PluginReAnnotation {
-    pub address: u64,
-    #[serde(default)]
-    pub rename: Option<String>,
-    #[serde(default)]
-    pub comment: Option<String>,
 }
 
 enum WorkerMsg {
@@ -192,7 +56,6 @@ enum WorkerMsg {
 pub struct LuauPluginWorker {
     pub plugin_id: String,
     pub capabilities: BTreeSet<PluginCapability>,
-    pub filter: HookMatchFilter,
     frame_credits: u8,
     tx: Option<SyncSender<WorkerMsg>>,
     handle: Option<JoinHandle<()>>,
@@ -204,7 +67,6 @@ impl LuauPluginWorker {
         plugin_id: impl Into<String>,
         source: String,
         capabilities: BTreeSet<PluginCapability>,
-        filter: HookMatchFilter,
     ) -> Result<Self, PluginWorkerError> {
         let plugin_id = plugin_id.into();
         let (tx, rx) = mpsc::sync_channel::<WorkerMsg>(WORKER_MAILBOX_CAP);
@@ -242,7 +104,6 @@ impl LuauPluginWorker {
             Ok(Ok(())) => Ok(Self {
                 plugin_id,
                 capabilities,
-                filter,
                 frame_credits: DEFAULT_FRAME_CREDITS,
                 tx: Some(tx),
                 handle: Some(handle),
@@ -286,28 +147,7 @@ impl LuauPluginWorker {
             .map_err(|_| PluginWorkerError::WorkerUnavailable(self.plugin_id.clone()))?
     }
 
-    /// Run `on_request` HTTP tamper hook with declarative Rust pre-filtering
-    /// and [`RequestOrigin::Plugin`] recursion guard (blocks both self and mutual plugin loops).
-    pub fn run_http_hook(
-        &self,
-        origin: &RequestOrigin,
-        method: &str,
-        host: &str,
-        path: &str,
-        body_len: usize,
-        payload: Value,
-    ) -> Result<Option<Value>, PluginWorkerError> {
-        self.require(PluginCapability::TrafficMutate)?;
-        if matches!(origin, RequestOrigin::Plugin(_)) {
-            return Ok(None);
-        }
-        if !self.filter.matches(method, host, path, body_len) {
-            return Ok(None);
-        }
-        Ok(Some(self.call_json("on_request", payload)?))
-    }
-
-    /// Run a Burp Montoya-style `on_inspect` HTTP/hex message inspector returning a bounded [`UiNode`].
+    /// Run an `on_inspect` HTTP/hex message inspector returning a bounded [`UiNode`].
     pub fn run_inspector(&self, message: Value) -> Result<UiNode, PluginWorkerError> {
         self.require(PluginCapability::EditorInspector)?;
         let out = self.call_json("on_inspect", message)?;
@@ -316,25 +156,6 @@ impl LuauPluginWorker {
         node.validate_bounds(UiLimits::default())
             .map_err(|e| PluginWorkerError::InvalidUi(e.to_string()))?;
         Ok(node)
-    }
-
-    /// Run a passive scan check (`on_passive_scan`) returning structured findings.
-    pub fn run_passive_scan(
-        &self,
-        exchange: Value,
-    ) -> Result<Vec<PluginFinding>, PluginWorkerError> {
-        self.require(PluginCapability::ScanCheck)?;
-        let out = self.call_json("on_passive_scan", exchange)?;
-        serde_json::from_value(out).map_err(|e| PluginWorkerError::Runtime(e.to_string()))
-    }
-
-    /// Run a custom Intruder payload processor (`process_payload`).
-    pub fn run_intruder_processor(&self, payload: &str) -> Result<String, PluginWorkerError> {
-        self.require(PluginCapability::IntruderProcessor)?;
-        let out = self.call_json("process_payload", json!({ "payload": payload }))?;
-        out.as_str().map(ToOwned::to_owned).ok_or_else(|| {
-            PluginWorkerError::Runtime("process_payload must return a string".into())
-        })
     }
 
     /// Render a custom plugin pane (`render`) honoring credit-based UI backpressure (`credits = 2`).
@@ -355,17 +176,6 @@ impl LuauPluginWorker {
     /// Acknowledge a rendered UI frame, replenishing backpressure credit up to [`DEFAULT_FRAME_CREDITS`].
     pub fn ack_frame(&mut self) {
         self.frame_credits = (self.frame_credits + 1).min(DEFAULT_FRAME_CREDITS);
-    }
-
-    /// Run a reverse-engineering annotation script (`on_re_analyze`) gated by `ReRead` + `ReWrite`.
-    pub fn run_re_annotate(
-        &self,
-        binary_context: Value,
-    ) -> Result<Vec<PluginReAnnotation>, PluginWorkerError> {
-        self.require(PluginCapability::ReRead)?;
-        self.require(PluginCapability::ReWrite)?;
-        let out = self.call_json("on_re_analyze", binary_context)?;
-        serde_json::from_value(out).map_err(|e| PluginWorkerError::Runtime(e.to_string()))
     }
 }
 
@@ -397,6 +207,7 @@ fn init_worker_vm(source: &str, ticks: Arc<AtomicU64>) -> Result<Lua, PluginWork
             .set(forbidden, LuaValue::Nil)
             .map_err(|e| PluginWorkerError::Runtime(e.to_string()))?;
     }
+    register_penta_stdlib(&lua).map_err(|e| PluginWorkerError::Runtime(e.to_string()))?;
     lua.sandbox(true)
         .map_err(|e| PluginWorkerError::Runtime(e.to_string()))?;
     lua.set_memory_limit(WORKER_MEMORY_LIMIT)
@@ -515,24 +326,31 @@ export type UiNode = {
     children: { UiNode }?,
 }
 
-export type HttpRequest = {
-    method: string,
+export type Header = { name: string, value: string }
+
+export type Request = {
+    method: string?,
     url: string,
-    headers: { { string } },
-    body: string,
+    -- A map of name to value, or an ordered list, which may repeat a name.
+    headers: { [string]: string } | { Header } | { { string } } | nil,
+    body: string?,
 }
 
-export type PluginFinding = {
+export type Response = {
+    id: number,
+    status: number,
+    headers: { Header },
+    body: string,
+    time_ms: number,
+}
+
+export type Finding = {
     title: string,
     severity: "info" | "low" | "medium" | "high" | "critical",
+    cwe: string,
     summary: string,
-    cwe: string?,
-}
-
-export type ReAnnotation = {
-    address: number,
-    rename: string?,
-    comment: string?,
+    evidence: { number },
+    parameter: string?,
 }
 
 declare penta: {
@@ -546,6 +364,19 @@ declare penta: {
     url_decode: (input: string) -> string,
     json_encode: (value: any) -> string,
     json_decode: (raw: string) -> any,
+
+    -- The rest exists only while a person runs a script (`run(msg)`), never in a traffic
+    -- hook, an output parser, an inspector or a pane.
+
+    -- Send one request, recorded in History, under the workspace's scope and traffic
+    -- settings. Redirects are not followed. `nil` and a reason when it was refused or failed.
+    send: (request: Request) -> (Response?, string?),
+    -- Record a candidate finding on History ids; returns its id.
+    finding: (report: Finding) -> string,
+    -- Show a line to the person. `print` does the same.
+    log: (...any) -> (),
+    -- Wait, at most 60000 ms at a time.
+    sleep: (ms: number) -> (),
 }
 "#
     .to_string()
@@ -554,137 +385,52 @@ declare penta: {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     #[test]
-    fn persistent_worker_enforces_capabilities_recursion_guard_credits_and_re_hooks() {
+    fn a_worker_gates_by_capability_has_the_helpers_and_waits_for_frames_to_be_acked() {
         let script = r#"
-            function on_request(req)
-                req.tampered = true
-                return req
-            end
-            function process_payload(ctx)
-                return "enc:" .. ctx.payload
+            function on_inspect(msg)
+                return { kind = "text", label = penta.hex_encode(msg.bytes) }
             end
             function render(state)
                 return { kind = "text", label = "hello " .. tostring(state.count) }
             end
-            function on_re_analyze(ctx)
-                return { { address = ctx.entry, rename = "entry_decoded", comment = "deobfuscated" } }
-            end
         "#;
-        let caps = BTreeSet::from([
-            PluginCapability::TrafficMutate,
-            PluginCapability::IntruderProcessor,
-            PluginCapability::UiPane,
-            PluginCapability::ReRead,
-            PluginCapability::ReWrite,
-        ]);
-        let filter = HookMatchFilter {
-            hosts: vec!["*.target.local".into()],
-            path_prefixes: vec!["/api".into()],
-            methods: vec!["POST".into()],
-            max_body_bytes: 65536,
+        let mut worker = LuauPluginWorker::spawn(
+            "viewer",
+            script.to_string(),
+            BTreeSet::from([PluginCapability::UiPane]),
+        )
+        .expect("spawn");
+        assert!(matches!(
+            worker.run_inspector(json!({ "bytes": "A" })),
+            Err(PluginWorkerError::CapabilityDenied { .. })
+        ));
+        worker
+            .capabilities
+            .insert(PluginCapability::EditorInspector);
+        let node = worker
+            .run_inspector(json!({ "bytes": "A" }))
+            .expect("inspect");
+        assert_eq!(node.label.as_deref(), Some("41"));
+
+        // Two frames may be out; the third waits for an ack.
+        let mut frame = |count| {
+            worker
+                .render_pane(json!({ "count": count }))
+                .expect("render")
+                .is_some()
         };
-        let mut worker =
-            LuauPluginWorker::spawn("signer", script.to_string(), caps.clone(), filter)
-                .expect("spawn");
-
-        // Self-originated request is skipped (prevents recursion).
-        assert_eq!(
-            worker
-                .run_http_hook(
-                    &RequestOrigin::Plugin("signer".into()),
-                    "POST",
-                    "app.target.local",
-                    "/api/v1",
-                    10,
-                    json!({})
-                )
-                .expect("skip self"),
-            None
-        );
-        // Non-matching host skipped in Rust before entering Luau.
-        assert_eq!(
-            worker
-                .run_http_hook(
-                    &RequestOrigin::Repeater,
-                    "POST",
-                    "other.example",
-                    "/api/v1",
-                    10,
-                    json!({})
-                )
-                .expect("skip host"),
-            None
-        );
-        // Matching request enters Luau worker.
-        let mutated = worker
-            .run_http_hook(
-                &RequestOrigin::Repeater,
-                "POST",
-                "app.target.local",
-                "/api/v1",
-                10,
-                json!({"ok": true}),
-            )
-            .expect("run")
-            .expect("mutated");
-        assert_eq!(mutated["tampered"], json!(true));
-
-        // Intruder processor
-        assert_eq!(
-            worker.run_intruder_processor("admin").expect("intruder"),
-            "enc:admin"
-        );
-
-        // Credit-based UI rendering (2 credits default, 3rd returns None until ack_frame)
-        assert!(
-            worker
-                .render_pane(json!({"count": 1}))
-                .expect("f1")
-                .is_some()
-        );
-        assert!(
-            worker
-                .render_pane(json!({"count": 2}))
-                .expect("f2")
-                .is_some()
-        );
-        assert!(
-            worker
-                .render_pane(json!({"count": 3}))
-                .expect("f3")
-                .is_none()
-        );
+        assert_eq!([frame(1), frame(2), frame(3)], [true, true, false]);
         worker.ack_frame();
         assert!(
             worker
-                .render_pane(json!({"count": 4}))
-                .expect("f4")
+                .render_pane(json!({ "count": 4 }))
+                .expect("render")
                 .is_some()
         );
-
-        // RE annotation hook
-        let anns = worker
-            .run_re_annotate(json!({"entry": 4096}))
-            .expect("re hook");
-        assert_eq!(anns.len(), 1);
-        assert_eq!(anns[0].rename.as_deref(), Some("entry_decoded"));
-
-        // Lockfile detects privilege escalation on upgrade
-        let mut lock = PluginLockfile::default();
-        lock.record(PluginLockEntry {
-            plugin_id: "signer".into(),
-            source: "local".into(),
-            version_or_commit: "v1".into(),
-            blake3_hex: blake3::hash(script.as_bytes()).to_hex().to_string(),
-            approved_capabilities: BTreeSet::from([PluginCapability::UiPane]),
-        });
-        assert!(matches!(
-            lock.verify_load("signer", script.as_bytes(), &caps),
-            Err(PluginWorkerError::UpgradeApprovalRequired { .. })
-        ));
-        assert!(generate_luau_type_defs().contains("export type UiNode"));
     }
 }

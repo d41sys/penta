@@ -20,13 +20,16 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::SEARCH_TRAFFIC_TOOL;
+use crate::record::{
+    Evidence, Ledger, MAX_EVIDENCE_ITEMS, MAX_PARAMETER_CHARS, MAX_SOURCE_FILE_BYTES,
+    MAX_SUMMARY_CHARS, MAX_TITLE_CHARS, Report, Reporter, check_evidence_count,
+};
 use crate::traffic_hooks::saved_pipeline;
 use base64::Engine as _;
 use domain::code_review::MAX_REPO_LIST_FILES;
 use domain::{
-    BlobStore, ConfinedRepo, EventBus, FindingEvidenceRecord, FindingRecord, HeaderList,
-    MachineResult, TrafficRecord, TrafficScheme, TrafficTool, VerdictSource, WorkspaceStore,
-    compute_finding_fingerprint, compute_source_fingerprint, validate_confined_relative_path,
+    BlobStore, ConfinedRepo, EventBus, HeaderList, TrafficRecord, TrafficScheme, TrafficTool,
+    WorkspaceStore, validate_confined_relative_path,
 };
 use policy::{
     ActionRisk, AgentGrants, ApprovalMatchKind, ApprovalRule, ApprovalRuleAction, Effect,
@@ -34,7 +37,6 @@ use policy::{
     evaluate_tool_call_rules, frame_untrusted_output, generate_run_nonce, request_doubt,
     request_effect, rule_grants_write, tool_rule_note,
 };
-use proxy::active::parameter_fingerprint;
 use proxy::api_map::API_MAP_TOOL;
 use proxy::authz::roles::{self, Applied};
 use proxy::replay::{ReplayOptions, ReplayRequest, ReplayResponse, replay_with_options};
@@ -57,8 +59,6 @@ pub type ToolFuture<'a> = Pin<Box<dyn Future<Output = Result<Value, String>> + '
 const MAX_BODY_EXCERPT_BYTES: usize = 16 * 1024;
 /// Largest request body `send_http` accepts.
 const MAX_REQUEST_BODY_BYTES: usize = 1024 * 1024;
-/// Largest source file read through `source_read` and `source_grep`.
-const MAX_SOURCE_FILE_BYTES: u64 = 1024 * 1024;
 /// Largest text `source_read` returns.
 const MAX_SOURCE_READ_BYTES: usize = 64 * 1024;
 const DEFAULT_SOURCE_LIST: usize = 500;
@@ -70,11 +70,7 @@ const MAX_GREP_LINE_CHARS: usize = 300;
 const MAX_GREP_SCAN_BYTES: u64 = 32 * 1024 * 1024;
 const GREP_REGEX_SIZE_LIMIT: usize = 256 * 1024;
 const MAX_REDIRECT_FOLLOW: usize = 5;
-const MAX_TITLE_CHARS: usize = 200;
-const MAX_PARAMETER_CHARS: usize = 200;
-const MAX_SUMMARY_CHARS: usize = 4_000;
 const MAX_COUNTEREVIDENCE_CHARS: usize = 2_000;
-const MAX_EVIDENCE_ITEMS: usize = 20;
 const AUDIT_SUMMARY_CHARS: usize = 300;
 const AUDIT_ACTOR: &str = "mcp";
 
@@ -1610,22 +1606,12 @@ fn record_finding_intent(_: &McpWriteContext<'_>, args: &Value) -> Result<Intent
     })
 }
 
-enum Evidence {
-    Traffic(i64),
-    Source { file: String, line: usize },
-}
-
 fn parse_evidence(args: &Value) -> Result<Vec<Evidence>, String> {
     let items = args
         .get("evidence")
         .and_then(Value::as_array)
         .ok_or("'evidence' is required and must be a list")?;
-    if items.is_empty() {
-        return Err("at least one evidence item is required".to_string());
-    }
-    if items.len() > MAX_EVIDENCE_ITEMS {
-        return Err(format!("at most {MAX_EVIDENCE_ITEMS} evidence items"));
-    }
+    check_evidence_count(items.len())?;
     items
         .iter()
         .map(|item| {
@@ -1653,48 +1639,7 @@ fn parse_evidence(args: &Value) -> Result<Vec<Evidence>, String> {
         .collect()
 }
 
-/// `host` of a History row without its port, as the scanner names a host in a fingerprint.
-fn host_without_port(host: &str) -> String {
-    url::Url::parse(&format!("http://{host}"))
-        .ok()
-        .and_then(|url| url.host_str().map(ToString::to_string))
-        .unwrap_or_else(|| host.to_string())
-}
-
-/// Where an exchange went, without the values of its query.
-fn exchange_place(ctx: &McpWriteContext<'_>, record: &TrafficRecord) -> String {
-    let path = record.path.split('?').next().unwrap_or(&record.path);
-    ctx.view
-        .text(ctx.store, ctx.blobs, &format!("{}{path}", record.host))
-}
-
-/// Where a finding is: its asset, its fingerprint and the words for it.
-struct FindingPlace {
-    asset: String,
-    fingerprint: String,
-    text: String,
-}
-
 fn record_finding(ctx: &McpWriteContext<'_>, args: &Value) -> Result<Value, String> {
-    let title = str_arg(args, "title")?.trim();
-    if title.is_empty() || title.chars().count() > MAX_TITLE_CHARS {
-        return Err(format!("'title' must be 1 to {MAX_TITLE_CHARS} characters"));
-    }
-    let cwe = str_arg(args, "cwe")?.trim().to_ascii_uppercase();
-    let digits = cwe.strip_prefix("CWE-").unwrap_or("");
-    if digits.is_empty() || digits.len() > 5 || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return Err("'cwe' must look like CWE-79".to_string());
-    }
-    let severity = str_arg(args, "severity")?.trim().to_ascii_lowercase();
-    if !["info", "low", "medium", "high", "critical"].contains(&severity.as_str()) {
-        return Err("'severity' must be info, low, medium, high or critical".to_string());
-    }
-    let summary = str_arg(args, "summary")?.trim();
-    if summary.is_empty() || summary.chars().count() > MAX_SUMMARY_CHARS {
-        return Err(format!(
-            "'summary' must be 1 to {MAX_SUMMARY_CHARS} characters"
-        ));
-    }
     let counter = str_arg(args, "counterevidence")?.trim();
     if counter.is_empty() || counter.chars().count() > MAX_COUNTEREVIDENCE_CHARS {
         return Err(format!(
@@ -1703,157 +1648,36 @@ fn record_finding(ctx: &McpWriteContext<'_>, args: &Value) -> Result<Value, Stri
     }
     let parameter = match args.get("parameter") {
         None | Some(Value::Null) => None,
-        Some(value) => {
-            let name = value.as_str().unwrap_or_default().trim();
-            if name.is_empty() || name.chars().count() > MAX_PARAMETER_CHARS {
-                return Err(format!(
-                    "'parameter' must be a name of 1 to {MAX_PARAMETER_CHARS} characters"
-                ));
-            }
-            Some(name)
-        }
+        Some(value) => Some(value.as_str().unwrap_or_default()),
     };
-    // The evidence is checked against the workspace, never trusted as given.
-    let evidence = parse_evidence(args)?;
-    let mut lines = Vec::new();
-    let mut traffic_ids = Vec::new();
-    let mut place: Option<FindingPlace> = None;
-    for item in &evidence {
-        match item {
-            Evidence::Traffic(id) => {
-                let record = ctx
-                    .store
-                    .get_traffic_by_id(*id)
-                    .map_err(|e| e.to_string())?
-                    .ok_or_else(|| format!("evidence: no History item with id {id}"))?;
-                place.get_or_insert_with(|| {
-                    let host = host_without_port(&record.host);
-                    let target = format!("{} {}", record.method, record.path);
-                    FindingPlace {
-                        asset: format!("host:{}", record.host),
-                        fingerprint: match parameter {
-                            Some(name) => parameter_fingerprint(&cwe, &host, &target, name),
-                            None => compute_finding_fingerprint(&cwe, &host, &target),
-                        },
-                        text: exchange_place(ctx, &record),
-                    }
-                });
-                traffic_ids.push(*id);
-                lines.push(format!("- traffic #{id}"));
-            }
-            Evidence::Source { file, line } => {
-                let text = repo(ctx)?
-                    .read_file_to_string_with_limit(file, MAX_SOURCE_FILE_BYTES)
-                    .map_err(|e| format!("evidence {file}:{line}: {e}"))?;
-                if *line > text.lines().count() {
-                    return Err(format!(
-                        "evidence {file}:{line}: the file has {} lines",
-                        text.lines().count()
-                    ));
-                }
-                place.get_or_insert_with(|| FindingPlace {
-                    asset: format!("file:{file}"),
-                    fingerprint: compute_source_fingerprint(&cwe, file, *line),
-                    text: format!("{file}:{line}"),
-                });
-                lines.push(format!("- {file}:{line}"));
-            }
-        }
-    }
-    let place = place.ok_or("'evidence' must cite at least one item")?;
-    let mut key = blake3::Hasher::new();
-    key.update(place.fingerprint.as_bytes());
-    key.update(title.as_bytes());
-    for line in &lines {
-        key.update(line.as_bytes());
-    }
-    let id = format!("mcp-{}", &key.finalize().to_hex()[..16]);
-    let body = ctx.view.text(
-        ctx.store,
-        ctx.blobs,
-        &format!(
-            "{summary}\n\nEvidence:\n{}\n\nCounterevidence: {counter}",
-            lines.join("\n")
-        ),
-    );
-    let record = FindingRecord {
-        id,
-        title: ctx.view.text(ctx.store, ctx.blobs, title),
-        severity,
-        vuln_class: cwe,
-        status: "candidate".to_string(),
-        asset_id: Some(place.asset),
-        traffic_id: traffic_ids.first().copied(),
-        summary: body,
-        poc_script: None,
-        created_at_ms: now_ms(),
+    let ledger = Ledger {
+        store: ctx.store,
+        blobs: ctx.blobs,
+        repo: ctx.repo.as_ref(),
+        view: &ctx.view,
     };
-    // A finding this report matches is not rewritten: the caller's text and severity must not
-    // replace a triaged or verified finding's. The new evidence is attached to it instead. Only
-    // one that nobody but the proof gate dismissed is reopened as this report.
-    let (finding_id, deduplicated) = ctx
-        .store
-        .report_finding(&record, &place.fingerprint, VerdictSource::Agent)
-        .map_err(|e| e.to_string())?;
-    for traffic_id in &traffic_ids {
-        ctx.store
-            .bind_finding_evidence_once(&FindingEvidenceRecord {
-                id: 0,
-                finding_id: finding_id.clone(),
-                traffic_id: *traffic_id,
-                poe_level: "L1".to_string(),
-                note: ctx.view.text(
-                    ctx.store,
-                    ctx.blobs,
-                    &format!(
-                        "reported by an agent: {} | counterevidence: {counter}",
-                        truncate_chars(&ctx.view.text(ctx.store, ctx.blobs, summary), 400)
-                    ),
-                ),
-                created_at_ms: now_ms(),
-            })
-            .map_err(|e| e.to_string())?;
-    }
-    let stored = ctx
-        .store
-        .get_finding(&finding_id)
-        .map_err(|e| e.to_string())?
-        .unwrap_or(record);
+    let recorded = ledger.report(&Report {
+        title: str_arg(args, "title")?,
+        cwe: str_arg(args, "cwe")?,
+        severity: str_arg(args, "severity")?,
+        summary: str_arg(args, "summary")?,
+        parameter,
+        evidence: &parse_evidence(args)?,
+        by: Reporter::Agent {
+            counterevidence: counter,
+        },
+    })?;
     let mut reply = json!({
-        "finding_id": finding_id,
-        "status": stored.status,
-        "deduplicated": deduplicated,
+        "finding_id": recorded.finding_id,
+        "status": recorded.status,
+        "deduplicated": recorded.deduplicated,
     });
-    if deduplicated {
-        // A person's verdict stays, and the agent is told so.
-        let effect = ctx
-            .store
-            .note_machine_result(
-                &finding_id,
-                MachineResult::Found,
-                VerdictSource::Agent,
-                &stored.title,
-                now_ms(),
-            )
-            .map_err(|e| e.to_string())?;
-        if let Some(said) = ctx
-            .store
-            .judged_reply(&finding_id, effect)
-            .map_err(|e| e.to_string())?
-        {
-            reply["person_verdict"] = json!(said);
-        }
-        // The caller sees which finding took its report, so it can tell a wrong match.
-        let exchange = match stored.traffic_id {
-            Some(id) => ctx.store.get_traffic_by_id(id).map_err(|e| e.to_string())?,
-            None => None,
-        };
-        reply["title"] = json!(ctx.view.text(ctx.store, ctx.blobs, &stored.title));
-        reply["place"] = json!(
-            exchange
-                .as_ref()
-                .map_or(place.text, |record| exchange_place(ctx, record))
-        );
+    if let Some(said) = recorded.person_verdict {
+        reply["person_verdict"] = json!(said);
+    }
+    if let Some(place) = recorded.place {
+        reply["title"] = json!(recorded.title);
+        reply["place"] = json!(place);
     }
     Ok(reply)
 }

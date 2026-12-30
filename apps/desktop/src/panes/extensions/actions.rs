@@ -21,8 +21,10 @@ pub(super) fn refresh_workspace_data(app: &mut App) {
             tokio::task::spawn_blocking(move || {
                 // A store read that fails is reported, not drawn as an empty list.
                 let mut errors = Vec::new();
-                let scripts =
-                    or_report(&mut errors, "extensions.load.scripts", load_scripts(&store));
+                let scripts = listed_scripts(&store).unwrap_or_else(|e| {
+                    errors.push(("extensions.load.scripts", e));
+                    (Vec::new(), true)
+                });
                 let templates = or_report(
                     &mut errors,
                     "extensions.load.templates",
@@ -86,7 +88,7 @@ pub(super) fn refresh_workspace_data(app: &mut App) {
                     app.toast(Tone::Danger, words);
                 }
                 app.extensions.catalog.registry = registry;
-                app.extensions.scripts = scripts;
+                (app.extensions.scripts, app.extensions.scripts_allowed) = scripts;
                 app.extensions.templates = templates;
                 app.extensions.hosts = hosts;
                 app.extensions.check_matches = matches;
@@ -213,14 +215,14 @@ pub(super) fn delete_script_action(app: &mut App) {
         async move {
             tokio::task::spawn_blocking(move || {
                 delete_script(&store, &id)?;
-                load_scripts(&store)
+                listed_scripts(&store)
             })
             .await
             .map_err(|e| e.to_string())?
         },
         |app, _, res| match res {
-            Ok(all) => {
-                app.extensions.scripts = all;
+            Ok(listed) => {
+                (app.extensions.scripts, app.extensions.scripts_allowed) = listed;
                 app.extensions.select_script(None);
                 app.toast(Tone::Neutral, app.text("extensions.script.deleted"));
             }
@@ -233,60 +235,119 @@ pub(super) fn delete_script_action(app: &mut App) {
 }
 
 pub(super) fn run_script_action(app: &mut App) {
-    if app.extensions.script_running {
+    if app.extensions.script_running.is_some() {
         return;
     }
-    let source = app.extensions.script_source.clone();
-    let entry = {
-        let trimmed = app.extensions.script_entry.trim();
-        if trimmed.is_empty() {
-            "run".to_string()
-        } else {
-            trimmed.to_string()
-        }
+    let Some(host) = app.host.clone() else {
+        app.toast(Tone::Danger, app.text("extensions.workspace_closed"));
+        return;
     };
-    let message = app.extensions.selected_script_message();
+    let Some(ui) = app.ui.clone() else {
+        return;
+    };
+    let source = app.extensions.script_source.clone();
+    let entry = match app.extensions.script_entry.trim() {
+        "" => "run".to_string(),
+        entry => entry.to_string(),
+    };
+    let exchange = app.extensions.selected_exchange();
+    let selected = app.extensions.selected_script_id.clone();
 
-    app.extensions.script_running = true;
+    app.extensions.script_runs += 1;
+    let run = app.extensions.script_runs;
+    let cancel = ScriptCancel::default();
+    app.extensions.script_running = Some((run, cancel.clone()));
+    app.extensions.script_result = None;
+    app.extensions.script_log.clear();
+
+    let (store, blobs, bus) = (host.store.clone(), host.blobs.clone(), host.bus.clone());
+    let scope = Arc::clone(&host.scope);
+    let traffic = host.traffic();
+    let view = workspace_view(&host.workspace_dir);
     let words = crate::i18n::words();
+    let epoch = app.workspace_epoch;
     app.spawn(
         async move {
-            tokio::task::spawn_blocking(move || {
-                let started = Instant::now();
-                let res = run_luau_http_hook(&source, &entry, &message);
-                let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                match res {
-                    Ok(val) => {
-                        let pretty = match val {
-                            Value::String(s) => s,
-                            other => serde_json::to_string_pretty(&other)
-                                .unwrap_or_else(|_| other.to_string()),
-                        };
-                        ScriptRunOutput {
-                            output_pretty: pretty,
-                            duration_ms,
-                            failed: false,
-                        }
-                    }
-                    Err(err) => ScriptRunOutput {
-                        output_pretty: err.to_string(),
-                        duration_ms,
-                        failed: true,
-                    },
+            let (saved, allowed) = listed_scripts(&store)?;
+            // Also the same text under another name, so that a copy does not slip past.
+            if !allowed
+                && saved
+                    .iter()
+                    .any(|s| Some(&s.id) == selected.as_ref() || s.source == source)
+            {
+                return Err(words.get("extensions.script.not_allowed").to_string());
+            }
+            let message = match exchange {
+                Some(id) => {
+                    let record = store
+                        .get_traffic_by_id(id)
+                        .map_err(|e| e.to_string())?
+                        .ok_or_else(|| words.get("extensions.script.gone").to_string())?;
+                    Some(script_message(&record, &blobs))
                 }
-            })
-            .await
-            .unwrap_or_else(|e| ScriptRunOutput {
-                output_pretty: words.format("extensions.script.runner_failed", &[("error", &e)]),
-                duration_ms: 0,
-                failed: true,
-            })
+                None => None,
+            };
+            let pipeline = traffic.controls().await?;
+            let policy = scope.lock().await.for_operator();
+            let script_host = ScriptHost {
+                store,
+                blobs,
+                bus,
+                policy,
+                pipeline,
+                view,
+            };
+            let log = move |line: &str| {
+                let line = line.to_string();
+                ui.send(move |app: &mut App, _| {
+                    let current = app.extensions.script_running.as_ref();
+                    if app.workspace_epoch == epoch && current.is_some_and(|(r, _)| *r == run) {
+                        app.extensions.script_log.push_str(&line);
+                        app.extensions.script_log.push('\n');
+                    }
+                });
+            };
+            Ok(run_script(
+                script_host,
+                source,
+                entry,
+                message,
+                ScriptLimits::default(),
+                cancel,
+                log,
+            )
+            .await)
         },
-        |app, _, output| {
-            app.extensions.script_running = false;
-            app.extensions.script_output = Some(output);
+        move |app, _, result: Result<ScriptReport, String>| {
+            if app
+                .extensions
+                .script_running
+                .take_if(|(r, _)| *r == run)
+                .is_none()
+            {
+                return;
+            }
+            if let Ok(report) = &result
+                && let Some(value) = &report.value
+            {
+                let text = match value {
+                    Value::String(s) => s.clone(),
+                    other => {
+                        serde_json::to_string_pretty(other).unwrap_or_else(|_| other.to_string())
+                    }
+                };
+                app.extensions.script_log.push_str(&text);
+            }
+            app.extensions.script_result = Some(result);
         },
     );
+}
+
+/// Ask the running script to end.
+pub(super) fn stop_script_action(app: &mut App) {
+    if let Some((_, cancel)) = &app.extensions.script_running {
+        cancel.cancel();
+    }
 }
 
 // ---- YAML Template actions ---------------------------------------------------------------
