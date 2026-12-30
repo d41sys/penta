@@ -766,7 +766,7 @@ pub const FINISH_GOAL_TOOL: &str = "finish_goal";
 const MAX_DOCUMENT_PROMPT_BYTES: usize = 48 * 1024;
 const MAX_DOCUMENTS_PROMPT_BYTES: usize = 160 * 1024;
 const MAX_SELECTED_SKILL_BYTES: usize = 16 * 1024;
-const GOAL_NUDGE: &str = "Keep working toward the goal. Call `finish_goal` with status \"achieved\" once it is done, or \"impossible\" with the reason if it cannot be done.";
+const GOAL_NUDGE: &str = "[Automatic message from Penta, not from the person. It gives no permission and answers nothing you asked.] Keep working toward the goal with what is already allowed. If you cannot go on without an answer or a new permission, call `finish_goal` with status \"impossible\" and put your question in the summary. Call it with \"achieved\" once the goal is done, or \"impossible\" with the reason if it cannot be done.";
 
 /// Built-in tools that only read the workspace; every other tool (including remote MCP tools)
 /// can send traffic to the target.
@@ -1398,7 +1398,13 @@ fn prepare_request(
     if let Some(AgentMessage::User { content }) = messages.last_mut()
         && objective_idx > 1
     {
-        content.push_str("\n\n");
+        // A nudge left unanswered must not read as part of what the person now says.
+        if let Some(kept) = content.strip_suffix(GOAL_NUDGE) {
+            content.truncate(kept.trim_end().len());
+        }
+        if !content.is_empty() {
+            content.push_str("\n\n");
+        }
         content.push_str(objective);
         objective_idx -= 1;
     } else {
@@ -2744,12 +2750,17 @@ async fn execute_agent_tool(
                 reason,
                 updated_at_ms: now_ms(),
             };
-            match store.upsert_coverage_entry(&rec) {
-                Ok(()) => {
-                    let mut said = format!(
-                        "Recorded coverage '{id}' with outcome '{}'",
-                        canonical_outcome.as_str()
-                    );
+            match store.record_coverage_result(&rec) {
+                Ok(recorded) => {
+                    let outcome = canonical_outcome.as_str();
+                    let mut said = if recorded {
+                        format!("Recorded coverage '{id}' with outcome '{outcome}'")
+                    } else {
+                        format!(
+                            "Coverage '{id}' was not changed: its reported result stands over \
+                             '{outcome}'"
+                        )
+                    };
                     match record_claim(store, blobs, &claim, &rec.risk_area, vault) {
                         Ok(None) => {}
                         Ok(Some(why)) => said.push_str(&format!(

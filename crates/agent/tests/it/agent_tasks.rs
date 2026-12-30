@@ -206,6 +206,13 @@ async fn approved_calls_run_rejections_redirect_and_goal_mode_runs_to_finish() -
         matches!(after_answer.last(), Some(AgentMessage::User { content }) if content.contains(FINISH_GOAL_TOOL)),
         "a reply without tools in goal mode is answered with a nudge"
     );
+    // The reply may have asked a question: the nudge must not read as the person's answer.
+    assert!(
+        matches!(after_answer.last(), Some(AgentMessage::User { content })
+            if content.contains("Automatic message") && content.contains("gives no permission")),
+        "{:?}",
+        after_answer.last()
+    );
 
     let traffic = store.list_traffic(10)?;
     assert_eq!(traffic.len(), 1, "the rejected call sent nothing");
@@ -398,5 +405,127 @@ async fn long_history_is_trimmed_without_losing_the_current_prompt() -> TestResu
         );
         assert!(sent.len() <= 12, "turn {i} sent {} messages", sent.len());
     }
+    Ok(())
+}
+
+/// A result that says an issue was found is not erased by a later clean one.
+#[tokio::test]
+async fn a_clean_coverage_result_does_not_erase_a_reported_one() -> TestResult {
+    let store = WorkspaceStore::open_in_memory()?;
+    store.upsert_finding(
+        &domain::FindingRecord {
+            id: "F-1".into(),
+            title: "Another user's order".into(),
+            severity: "high".into(),
+            vuln_class: "CWE-639".into(),
+            status: "candidate".into(),
+            asset_id: None,
+            traffic_id: None,
+            summary: "GET /orders/{id} gives another user's order".into(),
+            poc_script: None,
+            created_at_ms: 1,
+        },
+        domain::VerdictSource::Agent,
+    )?;
+    let policy = ScopePolicy::new(vec![], vec![], true);
+    let bus = EventBus::new();
+    let vault = AgentVaultBroker::ephemeral();
+    let ctx = AutonomousContext {
+        logins: &agent::RunLogins::default(),
+        policy: &policy,
+        store: &store,
+        blobs: None,
+        bus: &bus,
+        vault: &vault,
+        proxy: None,
+    };
+    let record = |id: &str, outcome: &str| {
+        call(
+            id,
+            "record_coverage",
+            json!({ "surface": "/orders/{id}", "risk_area": "IDOR", "outcome": outcome,
+                "finding_id": "F-1", "reason": "r" }),
+        )
+    };
+    let backend = ScriptedLlm::new(vec![
+        turn(
+            "",
+            vec![
+                record("c1", "reported"),
+                record("c2", "not_applicable"),
+                record("c3", "needs_followup"),
+            ],
+        ),
+        turn("done", vec![]),
+    ]);
+    let summary = run_autonomous_loop_with_options(
+        &backend,
+        &AutonomousConfig::new("coverage"),
+        "Check orders",
+        &ctx,
+        &AutonomousRunOptions::default(),
+    )
+    .await?;
+    for id in ["c2", "c3"] {
+        let said = tool_result(&summary.messages, id).ok_or("no result")?;
+        assert!(said.contains("reported result stands"), "{said}");
+    }
+    let rows = store.list_coverage_entries()?;
+    assert_eq!(
+        rows.iter().map(|r| r.outcome.as_str()).collect::<Vec<_>>(),
+        ["reported"]
+    );
+    Ok(())
+}
+
+/// A run that ends on the nudge leaves it last; what the person says next is theirs alone.
+#[tokio::test]
+async fn an_unanswered_nudge_is_not_joined_to_the_persons_next_message() -> TestResult {
+    let store = WorkspaceStore::open_in_memory()?;
+    let policy = ScopePolicy::new(vec![], vec![], true);
+    let bus = EventBus::new();
+    let vault = AgentVaultBroker::ephemeral();
+    let ctx = AutonomousContext {
+        logins: &agent::RunLogins::default(),
+        policy: &policy,
+        store: &store,
+        blobs: None,
+        bus: &bus,
+        vault: &vault,
+        proxy: None,
+    };
+    let mut config = AutonomousConfig::new("asks");
+    config.max_turns = 1;
+    let options = AutonomousRunOptions {
+        goal: Some("Test host A".into()),
+        ..AutonomousRunOptions::default()
+    };
+    let asked = run_autonomous_loop_with_options(
+        &ScriptedLlm::new(vec![turn("May I test host B?", vec![])]),
+        &config,
+        "Test host A",
+        &ctx,
+        &options,
+    )
+    .await?;
+    let backend = ScriptedLlm::new(vec![turn("ok", vec![])]);
+    run_autonomous_loop_with_options(
+        &backend,
+        &config,
+        "No, stay on A",
+        &ctx,
+        &AutonomousRunOptions {
+            history: asked.messages,
+            ..options
+        },
+    )
+    .await?;
+    let seen = backend.seen();
+    let first = seen.first().ok_or("no request")?;
+    assert!(
+        matches!(first.last(), Some(AgentMessage::User { content }) if content == "No, stay on A"),
+        "{:?}",
+        first.last()
+    );
     Ok(())
 }

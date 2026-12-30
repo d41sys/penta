@@ -981,3 +981,78 @@ fn mcp_verify_poc_sends_what_it_is_given_whatever_hooks_are_on() -> Result<(), B
     child.wait()?;
     Ok(())
 }
+
+/// An OAuth code in a redirect and a one-time code in JSON reach no outside agent, by any of
+/// the tools that answer with traffic; a `code` that is an ordinary value stays.
+#[test]
+fn oauth_and_one_time_codes_are_masked_in_every_traffic_answer() -> Result<(), Box<dyn Error>> {
+    const OAUTH: &str = "AuthCode9xQ2mLr7Tz";
+    const OTP: &str = "481516";
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    std::thread::spawn(move || {
+        for mut socket in listener.incoming().flatten() {
+            let _ = socket.read(&mut [0_u8; 8192]);
+            let body =
+                format!(r#"{{"otp":"{OTP}","mfa_code":{OTP},"code":"US","error":{{"code":404}}}}"#);
+            let _ = write!(
+                socket,
+                "HTTP/1.1 302 Found\r\nLocation: https://client.example/done?code={OAUTH}\r\n\
+                 Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    let ws = temp_dir("codes")?;
+    let ws_arg = ws.display().to_string();
+    let init = crate::cli()
+        .args(["init", &ws_arg, "--scope", "127.0.0.1"])
+        .output()?;
+    assert!(init.status.success(), "{init:?}");
+    let mut child = crate::cli()
+        .args(["mcp", "serve", "--workspace", &ws_arg])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().ok_or("stdin")?;
+    let requests = [
+        call(
+            1,
+            "send_http",
+            json!({ "url": format!("http://{addr}/authorize") }),
+        ),
+        call(2, "query_traffic", json!({})),
+        call(3, "search_traffic", json!({ "query": "authorize" })),
+        call(4, "search_traffic", json!({ "query": OAUTH })),
+        call(5, "search_traffic", json!({ "query": OTP })),
+    ];
+    for request in &requests {
+        writeln!(stdin, "{request}")?;
+    }
+    drop(stdin);
+    let out = child.wait_with_output()?;
+    let replies: Vec<Value> = String::from_utf8(out.stdout)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let text = |i: usize| {
+        replies[i]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+    };
+    for i in 0..3 {
+        let answer = text(i);
+        assert!(
+            answer.contains("client.example/done?code="),
+            "{i}: {answer}"
+        );
+        assert!(!answer.contains(OAUTH), "{i}: {answer}");
+        assert!(!answer.contains(OTP), "{i}: {answer}");
+    }
+    let sent = text(0);
+    assert!(sent.contains("US") && sent.contains("404"), "{sent}");
+    // A search does not tell whether a masked value is there.
+    assert_eq!(text(3), "[]");
+    assert_eq!(text(4), "[]");
+    Ok(())
+}

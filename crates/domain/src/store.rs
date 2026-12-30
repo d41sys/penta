@@ -2963,12 +2963,21 @@ impl WorkspaceStore {
     }
 
     pub fn upsert_coverage_entry(&self, entry: &CoverageEntryRecord) -> Result<(), StoreError> {
+        self.write_coverage_entry(entry, "").map(drop)
+    }
+
+    /// Whether the row was written; `unless` is the condition on replacing one.
+    fn write_coverage_entry(
+        &self,
+        entry: &CoverageEntryRecord,
+        unless: &str,
+    ) -> Result<bool, StoreError> {
         let conn = self
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        conn.execute(
-            "INSERT INTO coverage_entries (id, surface, risk_area, outcome, evidence, reason, updated_at_ms)
+        let written = conn.execute(
+            &format!("INSERT INTO coverage_entries (id, surface, risk_area, outcome, evidence, reason, updated_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(id) DO UPDATE SET
                surface = excluded.surface,
@@ -2976,7 +2985,7 @@ impl WorkspaceStore {
                outcome = excluded.outcome,
                evidence = excluded.evidence,
                reason = excluded.reason,
-               updated_at_ms = excluded.updated_at_ms",
+               updated_at_ms = excluded.updated_at_ms {unless}"),
             params![
                 entry.id,
                 entry.surface,
@@ -2987,7 +2996,19 @@ impl WorkspaceStore {
                 entry.updated_at_ms
             ],
         )?;
-        Ok(())
+        Ok(written > 0)
+    }
+
+    /// [`Self::upsert_coverage_entry`] for a result a run records: an entry that says `reported`
+    /// is only replaced by another `reported`. `false` when it stood.
+    ///
+    /// # Errors
+    /// When the write fails.
+    pub fn record_coverage_result(&self, entry: &CoverageEntryRecord) -> Result<bool, StoreError> {
+        self.write_coverage_entry(
+            entry,
+            "WHERE coverage_entries.outcome != 'reported' OR excluded.outcome = 'reported'",
+        )
     }
 
     pub fn list_coverage_entries(&self) -> Result<Vec<CoverageEntryRecord>, StoreError> {

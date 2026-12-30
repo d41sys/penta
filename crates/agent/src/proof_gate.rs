@@ -31,8 +31,8 @@ use crate::verifier::acting::Acting;
 use crate::verifier::{
     DismissalReason, FindingStage, Oracle, PocProof, PocRequest, ProofLevel, ProofReport,
     ProxyRoute, RetestCheck, SavedAccounts, ScriptHistory, VerifyError, Victim, check_filled_in,
-    delay_not_refuted, is_framing_header, look_at_access, run_proof_in, shown_beyond_echo,
-    shown_beyond_status,
+    control_fit, delay_not_refuted, is_framing_header, look_at_access, run_proof_in,
+    shown_beyond_echo, shown_beyond_status,
 };
 
 const MAX_ID_CHARS: usize = 128;
@@ -861,6 +861,16 @@ async fn submit_finding_in(
     if let Some(note) = missing(&draft.cwe, proof, &report)? {
         return hold_open(note.into(), Some(report.curl_command), &[]);
     }
+    let differed = match control_fit(proof) {
+        Ok(differed) => differed,
+        Err(differ) => {
+            let note = format!(
+                "Not verified: the control is another request, differing in its {differ}. Send \
+                 the attack again with only the payload changed."
+            );
+            return hold_open(note.into(), Some(report.curl_command), &[]);
+        }
+    };
     // Access control: the answer has to show whose data came back, and that somebody without a
     // login does not get it.
     let mut accounts = None;
@@ -897,6 +907,7 @@ async fn submit_finding_in(
         ctx.now_ms,
     );
     // What a retest runs later: the attack, control and oracle that proved it.
+    others.differed = differed;
     others.check = report
         .control
         .as_ref()
@@ -1267,6 +1278,8 @@ fn store_open(
 struct Others {
     /// What a retest sends and judges by.
     check: Option<String>,
+    /// The parts in which the control differed from the attack.
+    differed: String,
     /// Whose data the answer showed.
     seen: Option<String>,
     exchanges: Vec<(String, i64)>,
@@ -1352,8 +1365,11 @@ fn store_verified(
         report.level,
         &others.exchanges,
     ));
-    let mut note =
-        "Oracle held on the attack and on a fresh replay and failed on the control.".to_string();
+    let mut note = format!(
+        "Oracle held on the attack and on a fresh replay and failed on the control. The control \
+         differed from the attack in its {}.",
+        others.differed
+    );
     if let Some(seen) = &others.seen {
         note = format!("{note} {seen}");
     }

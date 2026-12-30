@@ -1040,3 +1040,26 @@ fn a_killed_guest_leaves_the_workspace_free() -> TestResult {
     bench.succeeds(&["import-har", "--file", &har])?;
     Ok(())
 }
+
+/// A run that used up its turns is told as that, not as finished.
+#[test]
+fn an_agent_stopped_at_the_turn_limit_does_not_report_success() -> TestResult {
+    let bench = Bench::new()?;
+    let target = Target::start()?;
+    let model = Model::start()?;
+    let agent = model.agent(&bench, &[])?;
+    // Twelve is every turn a run has; each asks for something new.
+    for turn in 0..12 {
+        model.turn(&http_request("GET", &target.url(&format!("/{turn}"))))?;
+    }
+    let said = agent.finish()?;
+    assert!(!said.status.success(), "{}", said.err);
+    assert!(said.err.contains("turn limit"), "{}", said.err);
+    assert!(!said.out.contains("Agent finished"), "{}", said.out);
+    assert!(
+        said.out.contains("12 turn(s), 12 tool call(s)"),
+        "{}",
+        said.out
+    );
+    Ok(())
+}

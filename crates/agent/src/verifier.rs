@@ -9,7 +9,7 @@
 
 use self::acting::Acting;
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -936,6 +936,77 @@ fn check_proof(proof: &PocProof) -> Result<CompiledOracle, VerifyError> {
         )));
     }
     Ok(oracle)
+}
+
+/// Whether the control of `proof` exercises the input its attack does: the same method and path
+/// with anything else changed, or a changed path or method where that is the input tried. `Ok`
+/// lists the parts in which the control differs, `Err` those that make it another request.
+pub(crate) fn control_fit(proof: &PocProof) -> Result<String, String> {
+    let (attack, control) = (&proof.attack, &proof.control);
+    let (Ok(x), Ok(y)) = (Url::parse(&attack.url), Url::parse(&control.url)) else {
+        return Err("URL".to_string());
+    };
+    let method = !attack.method.eq_ignore_ascii_case(&control.method);
+    let path = x.path() != y.path();
+    let query = x.query() != y.query();
+    // No body and an empty one send the same nothing.
+    let body =
+        attack.body.as_deref().unwrap_or_default() != control.body.as_deref().unwrap_or_default();
+    let named = |parts: &[(bool, &str)]| {
+        let differ: Vec<&str> = parts
+            .iter()
+            .filter_map(|&(differs, part)| differs.then_some(part))
+            .collect();
+        differ.join(", ")
+    };
+    // The names of the query and body fields.
+    let fields = |request: &PocRequest| -> BTreeSet<(String, String)> {
+        echo::fields(request)
+            .into_iter()
+            .filter(|(of, _)| of == "qn" || of == "bn" || of.starts_with("bn:"))
+            .collect()
+    };
+    let unfit = if method {
+        // The method is the input tried only when nothing else it carries changed.
+        (path || query || body).then(|| {
+            named(&[
+                (true, "method"),
+                (path, "path"),
+                (query, "query"),
+                (body, "body"),
+            ])
+        })
+    } else if path {
+        // The path is the input tried only when one stretch of it changed and no field did.
+        let names = fields(attack) != fields(control);
+        (names || !one_stretch_differs(x.path(), y.path()))
+            .then(|| named(&[(true, "path"), (names, "query or body field names")]))
+    } else {
+        None
+    };
+    match unfit {
+        Some(differ) => Err(differ),
+        None => Ok(named(&[
+            (method, "method"),
+            (path, "path"),
+            (query, "query"),
+            (body, "body"),
+            (attack.headers != control.headers, "headers"),
+            (attack.account != control.account, "account"),
+        ])),
+    }
+}
+
+/// Whether the segments in which two paths differ are next to each other. Paths of different
+/// lengths always are, between what they start and end with alike.
+fn one_stretch_differs(a: &str, b: &str) -> bool {
+    let (a, b) = (a.split('/'), b.split('/'));
+    if a.clone().count() != b.clone().count() {
+        return true;
+    }
+    let mut differs = a.zip(b).map(|(a, b)| a != b).skip_while(|differs| !differs);
+    differs.by_ref().take_while(|differs| *differs).count();
+    differs.all(|differs| !differs)
 }
 
 /// The numbers of a `computed` or `timed` proof go into its attack, all of them, and never into

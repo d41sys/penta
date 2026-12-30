@@ -85,6 +85,11 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 
 ### Fixed
 
+- A clean or inconclusive coverage result from the agent no longer replaces a `reported` one for the same surface and risk area.
+- `penta-cli agent` no longer says it finished, and exits non-zero, when it stops at the turn limit or its last reply is cut off.
+- In goal mode the automatic “keep working” message says it is not from you and gives no permission.
+- A proof whose negative control is another request (another path with other fields, or another method with other data) is kept as a candidate instead of verified.
+- OAuth codes in redirects and callback URLs, and one-time codes in JSON and forms, are masked in what a model reads and in masked exports.
 - The desktop packages carry the bundled plugins. Installed from a package, the app listed none under Tools & Guides and Extensions. The suites in Workflows come from the same list, no longer from a `registry/` in the folder that is open.
 - The desktop packages carry `penta-cli` beside the app. Without it, an outside agent started from an installed app had none of Penta's tools.
 - **The terminal's prompt no longer runs a command that a repository names.** The prompt asks git for the branch and for changes in every folder you enter. A filter set for one work tree or with an odd name, a partial clone that names its own SSH command, or in bash Ctrl-C at the wrong moment could make git run a program of the repository. The mark for changes now stays off where showing it would need such a program, and with a git older than 2.26.
