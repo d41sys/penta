@@ -51,13 +51,14 @@ use domain::{
 };
 use lab::{STARTER_LABS, start_practice_lab};
 use plugins::{
-    ArtifactDownloadPolicy, JsonRpcRequest, JsonRpcResponse, McpWriteContext, PluginManifest,
-    PluginRegistry, ProvenanceCheck, ReSession, TrustRoots, Unsigned,
+    ArtifactDownloadPolicy, JsonRpcRequest, JsonRpcResponse, McpTraffic, McpWriteContext,
+    PluginManifest, PluginRegistry, ProvenanceCheck, ReSession, TrustRoots, Unsigned,
     handle_mcp_server_request_with_ctx, installer,
 };
 use policy::{
     AgentGrants, Entry, MAX_BURP_SCOPE_BYTES, SAVED_SCOPE_KEY, SavedScope, ScopePolicy,
-    ScopeRuleKind, SigningKeyPair, WorkspaceHold, WorkspaceRoot, parse_burp_scope,
+    ScopeRuleKind, SigningKeyPair, StatefulLeaseRegistry, WorkspaceHold, WorkspaceRoot,
+    parse_burp_scope,
 };
 use protect::keychain::EncryptedFileKeySealer;
 use protect::screenshot::{ScreenshotSanitizer, write_markdown_report};
@@ -3666,8 +3667,10 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             let bus = EventBus::new();
             let mut events = bus.subscribe();
             let policy = scope_policy(&manifest, &store)?;
-            let (controls, pacer) = traffic_cmd::controls(&store, &bus)?;
-            let mut options = ProxyStartOptions::default().with_pipeline(controls);
+            let (controls, pacer) = traffic_cmd::controls(&store, &bus, &layout.root)?;
+            let mut options = ProxyStartOptions::default()
+                .with_pipeline(controls)
+                .with_announce_in(layout.root.clone());
             if vault {
                 let secrets =
                     open_workspace_vault(&layout, &store, keyfile_passphrase_env.as_deref())?;
@@ -3952,7 +3955,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 headers: hdr_map,
                 body: body.unwrap_or_default().into_bytes(),
             };
-            let (controls, _) = traffic_cmd::controls(&store, &bus)?;
+            let (controls, _) = traffic_cmd::controls(&store, &bus, &layout.root)?;
             let options = ReplayOptions {
                 blobs: Some(&blobs),
                 bus: Some(&bus),
@@ -4040,8 +4043,8 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             let mut cfg = AutonomousConfig::new(sid);
             let options = AutonomousRunOptions {
                 grants: allowed.grants(&policy)?,
-                pacer: Some(traffic_cmd::controls(&store, &bus)?.1),
-                controls: Some(traffic_cmd::unpaced(&store, &bus)),
+                pacer: Some(traffic_cmd::controls(&store, &bus, &layout.root)?.1),
+                controls: Some(traffic_cmd::unpaced(&store, &bus, &layout.root)),
                 scope: Some(Arc::new(scope)),
                 ..AutonomousRunOptions::default()
             };
@@ -5053,6 +5056,10 @@ async fn serve_mcp_stdio(
         sessions: Arc::default(),
         // A server has no run to end, so its sign-ins are counted by the hour.
         budget: Arc::new(LoginBudget::hourly()),
+        traffic: McpTraffic {
+            pacer: Some(Arc::new(plugins::workspace_pacer(&store, &layout.root)?)),
+            leases: Arc::new(StatefulLeaseRegistry::shared(&layout.root)),
+        },
     };
     let stdin = io::BufReader::new(io::stdin());
     let stdout = io::stdout();
@@ -5716,6 +5723,7 @@ mod tests {
             view: plugins::workspace_view(Path::new("")),
             sessions: Default::default(),
             budget: Default::default(),
+            traffic: Default::default(),
         };
         let input = concat!(
             r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#,
@@ -5770,6 +5778,7 @@ mod tests {
             view: plugins::workspace_view(Path::new("")),
             sessions: Default::default(),
             budget: Default::default(),
+            traffic: Default::default(),
         };
         serve_mcp_stream(reader, &mut output, &ctx, None)
             .await

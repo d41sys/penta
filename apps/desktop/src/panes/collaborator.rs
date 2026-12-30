@@ -861,7 +861,7 @@ impl Host {
             {
                 let mut smtp_guard = catchers.smtp.lock().await;
                 if let Some(mut previous) = smtp_guard.take() {
-                    previous.shutdown();
+                    previous.shutdown().await;
                 }
                 let catcher = start_smtp_catcher(
                     &addr.to_string(),
@@ -885,7 +885,7 @@ impl Host {
         let catchers = self.catchers();
         async move {
             if let Some(mut catcher) = catchers.smtp.lock().await.take() {
-                catcher.shutdown();
+                catcher.shutdown().await;
             }
             catchers.snapshot(&store, INTERACTION_LIMIT).await
         }

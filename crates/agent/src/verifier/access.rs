@@ -28,8 +28,9 @@ use url::{Position, Url};
 use crate::proof_gate::normalize_cwe;
 
 use super::{
-    Acting, CompiledOracle, Observation, PocProof, PocRequest, SendVia, Sending, VerifyError, Via,
-    account_behind_proxy, no_acting, refuse_range, send_recorded, send_vaulted, uncached,
+    Acting, CompiledOracle, Observation, PocProof, PocRequest, REQUEST_TIMEOUT, SendVia, Sending,
+    VerifyError, Via, account_behind_proxy, no_acting, refuse_range, send_recorded, send_vaulted,
+    uncached,
 };
 
 /// The weaknesses of access control, which are shown only by whose data came back.
@@ -551,7 +552,16 @@ async fn send(
             return Ok((obs, id));
         }
     };
-    let (obs, id) = send_recorded(held.policy, request, held.vault, store, blobs, upstream).await?;
+    let (obs, id) = send_recorded(
+        held.policy,
+        request,
+        held.vault,
+        store,
+        blobs,
+        upstream,
+        REQUEST_TIMEOUT,
+    )
+    .await?;
     Ok((obs, Some(id)))
 }
 

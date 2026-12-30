@@ -102,6 +102,7 @@ impl Mcp {
             view: plugins::workspace_view(&self.dir.0),
             sessions: Arc::clone(&self.sessions),
             budget: Arc::clone(&self.budget),
+            traffic: Default::default(),
         })
     }
 

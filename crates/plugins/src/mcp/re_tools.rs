@@ -966,6 +966,7 @@ mod tests {
                 view: super::super::workspace_view(&self.dir),
                 sessions: Default::default(),
                 budget: Default::default(),
+                traffic: Default::default(),
             };
             self.runtime.block_on(handle_mcp_server_request_with_ctx(
                 &req,

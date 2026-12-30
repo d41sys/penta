@@ -175,8 +175,9 @@ pub use egress::{
     HostLeaseGuard, MAX_SESSION_COOKIES, MAX_SSE_CAPTURE_BYTES, MAX_SSE_CAPTURE_DURATION,
     ProxyPipelineControls, RequestResponseHook, SessionJarStore, SseCaptureResult,
     apply_assessment_identity_ua, is_sse_response, read_sse_body_bounded, saved_identity,
-    validate_request_target_path,
+    validate_request_target_path, with_workspace_controls, workspace_controls,
 };
+pub use egress::{Overdue, timeout_paced};
 pub use encoding::{
     DEFAULT_MAX_DECODED_BYTES, DecodedBody, EncodingError, decode_body_for_text,
     decode_chunked_body, decode_http_body, is_likely_binary, unpack_body, unpack_for_export,
@@ -233,8 +234,8 @@ pub use race::{
     run_race_burst_with_config,
 };
 pub use replay::{
-    ForeignHost, HttpVersion, ReplayError, ReplayOptions, ReplayRequest, ReplayResponse,
-    asks_for_host, replay_request, replay_request_with_vault, replay_traffic_by_id,
+    ForeignHost, Held, HttpVersion, ReplayError, ReplayOptions, ReplayRequest, ReplayResponse,
+    asks_for_host, hold, replay_request, replay_request_with_vault, replay_traffic_by_id,
     replay_with_options, replay_with_pipeline,
 };
 pub use rewrite::{
@@ -363,7 +364,7 @@ pub use secret_file::{
 };
 pub use upstream::{
     ClientCertSetting, LISTENER_SETTINGS_KEY, ListenerSettings, SecretChanges, Upstream,
-    UpstreamKind, UpstreamRuleSetting, saved_host_rules,
+    UpstreamKind, UpstreamRuleSetting, is_own_listener, saved_host_rules,
 };
 pub use upstream_tls::{TLS_UNVERIFIED_TAG, UpstreamTls, note_unverified_tls};
 
@@ -378,6 +379,8 @@ pub struct ProxyStartOptions {
     /// Forward out-of-scope traffic untouched (blind CONNECT tunnel, plain HTTP relay) instead of
     /// refusing it. Only in-scope traffic is decrypted, intercepted, rewritten, and recorded.
     pub passthrough_out_of_scope: bool,
+    /// The workspace to tell where this listener is, for its other processes.
+    pub announce_in: Option<PathBuf>,
     /// How targets are reached: upstream proxy rules, client certificates, TLS pass-through
     /// hosts and certificate checking. `None` loads what the workspace saved.
     pub upstream: Option<Upstream>,
@@ -399,6 +402,12 @@ impl ProxyStartOptions {
     #[must_use]
     pub fn with_ca_dir(mut self, dir: PathBuf) -> Self {
         self.ca_dir = Some(dir);
+        self
+    }
+
+    #[must_use]
+    pub fn with_announce_in(mut self, workspace: PathBuf) -> Self {
+        self.announce_in = Some(workspace);
         self
     }
 
@@ -486,6 +495,8 @@ pub struct RunningProxy {
     state: Arc<ProxyState>,
     /// Every listener of this proxy stops when it is dropped.
     running: watch::Sender<()>,
+    /// Gone with the listener.
+    _announced: Option<policy::ListenerNote>,
 }
 
 /// A loopback port of a running proxy for Penta's own browser crawl: what arrives there is
@@ -740,6 +751,17 @@ pub async fn start_proxy_with_options(
         from_crawler: false,
     });
 
+    let announced = options.announce_in.and_then(|workspace| {
+        policy::announce_listener(&workspace, addr)
+            .inspect_err(|e| {
+                state.bus.publish(
+                    Actor::System,
+                    EventKind::AssetUpdated,
+                    format!("other processes of this workspace cannot tell this proxy: {e}"),
+                );
+            })
+            .ok()
+    });
     let (running, stopped) = watch::channel(());
     tokio::spawn(accept_connections(listener, Arc::clone(&state), stopped));
 
@@ -756,6 +778,7 @@ pub async fn start_proxy_with_options(
         tls_refusals,
         state,
         running,
+        _announced: announced,
     })
 }
 

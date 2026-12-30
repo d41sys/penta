@@ -9,7 +9,7 @@ use clap::{Args, Subcommand};
 use domain::{
     AssetInterceptRuleRecord, BlobStore, EventBus, LuauHookRecord, WorkspaceLayout, WorkspaceStore,
 };
-use policy::{EgressPacer, NoiseProfile, StatefulLeaseRegistry};
+use policy::{EgressPacer, StatefulLeaseRegistry};
 use proxy::ProxyPipelineControls;
 
 use crate::printable;
@@ -322,37 +322,27 @@ fn switch_rule(n: &Named, on: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// The workspace's saved traffic settings for one command, and its pacer.
+/// The saved traffic settings of the workspace at `workspace` for one command, and its pacer.
 pub fn controls(
     store: &WorkspaceStore,
     bus: &EventBus,
+    workspace: &Path,
 ) -> Result<(ProxyPipelineControls, Arc<EgressPacer>), String> {
-    let profile = noise_profile(store)?;
-    let pacer = Arc::new(EgressPacer::from_profile(profile));
+    let pacer = Arc::new(plugins::workspace_pacer(store, workspace)?);
     let controls = plugins::saved_pipeline(
         store,
         bus,
         Some(Arc::clone(&pacer)),
-        Arc::new(StatefulLeaseRegistry::new()),
+        Arc::new(StatefulLeaseRegistry::shared(workspace)),
     )?;
     Ok((controls, pacer))
 }
 
 /// Reads the settings anew for every request of the agent, which takes its own room on a host.
-pub fn unpaced(store: &WorkspaceStore, bus: &EventBus) -> agent::ControlsSource {
+pub fn unpaced(store: &WorkspaceStore, bus: &EventBus, workspace: &Path) -> agent::ControlsSource {
     let (store, bus) = (store.clone(), bus.clone());
-    let leases = Arc::new(StatefulLeaseRegistry::new());
+    let leases = Arc::new(StatefulLeaseRegistry::shared(workspace));
     Arc::new(move || plugins::saved_pipeline(&store, &bus, None, Arc::clone(&leases)))
-}
-
-/// The noise profile the desktop app saved; Balanced when none is.
-fn noise_profile(store: &WorkspaceStore) -> Result<NoiseProfile, String> {
-    Ok(store
-        .get_kv("noise_profile")
-        .map_err(|e| e.to_string())?
-        .map_or(NoiseProfile::Balanced, |raw| {
-            NoiseProfile::from_str_lossy(&raw)
-        }))
 }
 
 /// What was sent to each host, one line each, when anything was.

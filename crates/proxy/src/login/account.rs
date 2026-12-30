@@ -1077,7 +1077,7 @@ async fn act(
     }
     // A session jar, hooks and a connection some other login was made on could put another
     // login beside this one.
-    let controls = options.pipeline.map(ProxyPipelineControls::for_account);
+    let controls = options.pipeline.map(ProxyPipelineControls::as_given);
     let options = ReplayOptions {
         // A handle left in the request names a credential that is not the account's.
         vault_broker: None,

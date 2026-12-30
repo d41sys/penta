@@ -164,13 +164,10 @@ pub(crate) fn now_ms() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
-/// Where Settings keeps the workspace's noise profile.
-pub(crate) const NOISE_PROFILE_KV: &str = "noise_profile";
-
 /// The noise profile saved for the workspace; Balanced when none is.
 pub(crate) fn load_noise_profile(store: &WorkspaceStore) -> NoiseProfile {
     store
-        .get_kv(NOISE_PROFILE_KV)
+        .get_kv(plugins::NOISE_PROFILE_KV)
         .ok()
         .flatten()
         .map_or(NoiseProfile::Balanced, |raw| {
@@ -229,7 +226,6 @@ impl Host {
             SessionJarStore::with_cookies(store.list_session_cookies().unwrap_or_default());
         let llm_breakers = BreakerRegistry::default();
         llm_breakers.load_from_store(&store);
-        let noise = load_noise_profile(&store);
         // Secrets an older version left in the workspace folder, then passwords a login saved
         // before they were kept apart from its steps.
         let secrets_left = proxy::migrate_secrets(&store).unwrap_or_else(|e| {
@@ -245,8 +241,8 @@ impl Host {
         let mask_key = plugins::mask_key(&data_dir);
         let bus = EventBus::new();
         let scope = Arc::new(Mutex::new(scope));
-        let pacer = Arc::new(Mutex::new(EgressPacer::from_profile(noise)));
-        let leases = Arc::new(StatefulLeaseRegistry::new());
+        let pacer = Arc::new(Mutex::new(plugins::workspace_pacer(&store, &data_dir)?));
+        let leases = Arc::new(StatefulLeaseRegistry::shared(&data_dir));
         let proxy = Arc::new(Mutex::new(None));
         let active_socks5 = Arc::new(Mutex::new(None));
         let auto_enrich = enrich::AutoEnrich::open(
@@ -352,6 +348,7 @@ impl Host {
                 CA_NAME,
                 ProxyStartOptions::default()
                     .with_ca_dir(proxy_ca_dir(&workspace_dir))
+                    .with_announce_in(workspace_dir.clone())
                     .with_passthrough_out_of_scope(true)
                     .with_vault(vault)
                     .with_pipeline(pipeline),
@@ -1407,6 +1404,16 @@ mod upstream_tests {
             headers: Default::default(),
             body: Vec::new(),
         }
+    }
+
+    #[test]
+    fn the_proxy_says_where_it_is_while_it_runs() {
+        let (_folder, host) = lab();
+        let addr = host.runtime.block_on(host.start_proxy()).unwrap();
+        let url = format!("http://{addr}");
+        assert!(proxy::is_own_listener(&host.workspace_dir, &url));
+        host.runtime.block_on(host.stop_proxy());
+        assert!(!proxy::is_own_listener(&host.workspace_dir, &url));
     }
 
     #[test]

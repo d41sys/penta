@@ -56,7 +56,6 @@ pub(crate) struct Services<'a> {
 async fn visitor_refused(
     request: &ReplayRequest,
     policy: &ScopePolicy,
-    pacer: &EgressPacer,
     store: &WorkspaceStore,
     blobs: Option<&BlobStore>,
     bus: &EventBus,
@@ -70,20 +69,10 @@ async fn visitor_refused(
         tool_source: ToolSource::Authz,
         ..ReplayOptions::default()
     };
-    let host = reqwest::Url::parse(&visitor.url)
-        .ok()
-        .and_then(|url| url.host_str().map(ToString::to_string));
-    let _slot = match &host {
-        Some(host) => Some(pacer.acquire(host).await),
-        None => None,
-    };
     let answer = replay_with_options(&visitor, policy, store, options)
         .await
         .map_err(|e| e.to_string())?;
     let status = answer.status_code;
-    if let Some(host) = &host {
-        pacer.record_status(host, status, answer.headers.get("retry-after"));
-    }
     let location = answer.headers.get("location").unwrap_or_default();
     Ok(status == 403
         || unanswered(&visitor.url, status, location) == Some(TryReason::SessionExpired))
@@ -175,10 +164,12 @@ pub(crate) async fn diff_auth_roles(
     let markers = saved.enforced_markers.clone();
     let baseline = Side::new(store, vault, baseline_role, url)?;
     let test = Side::new(store, vault, test_role, url)?;
-    if matches!(proxy, Some(ProxyRoute::External(..)))
-        && [&baseline, &test]
-            .iter()
-            .any(|side| matches!(side, Side::Account(_)))
+    if matches!(
+        proxy,
+        Some(ProxyRoute::External(..) | ProxyRoute::Listener { chained: true, .. })
+    ) && [&baseline, &test]
+        .iter()
+        .any(|side| matches!(side, Side::Account(_)))
     {
         return Err(
             "a role that signs in by itself is not sent while this run goes through another \
@@ -199,13 +190,6 @@ pub(crate) async fn diff_auth_roles(
         url: url.to_string(),
         headers: HeaderList::new(),
         body: Vec::new(),
-    };
-    let host = reqwest::Url::parse(url)
-        .ok()
-        .and_then(|u| u.host_str().map(ToString::to_string));
-    let mut slot = match &host {
-        Some(host) => Some(pacer.acquire(host).await),
-        None => None,
     };
     let options = ReplayOptions {
         blobs,
@@ -249,8 +233,6 @@ pub(crate) async fn diff_auth_roles(
                         ),
                         _ => e.to_string(),
                     })?;
-            // What follows takes its own room on the host.
-            drop(slot.take());
             // A session can die without a word, and then the answer is the one anyone gets.
             turned_away = answer.standing.map(|standing| (standing, answer.doubt));
             if turned_away.is_none() && (200..300).contains(&answer.response.status_code) {
@@ -266,7 +248,7 @@ pub(crate) async fn diff_auth_roles(
                         || ["GET", "HEAD", "OPTIONS"]
                             .iter()
                             .any(|read| method.eq_ignore_ascii_case(read)))
-                    && visitor_refused(&request, policy, pacer, store, blobs, bus).await?;
+                    && visitor_refused(&request, policy, store, blobs, bus).await?;
                 if standing != Standing::Alive && !shown_by_a_visitor {
                     turned_away = Some((standing, doubt));
                 }
@@ -281,14 +263,6 @@ pub(crate) async fn diff_auth_roles(
                 .map_err(|e| e.to_string())?
         }
     };
-    drop(slot);
-    if let Some(host) = &host {
-        pacer.record_status(
-            host,
-            original.status_code,
-            original.headers.get("retry-after"),
-        );
-    }
     if baseline.name() == roles::ANONYMOUS {
         vault.note_anonymous(original.traffic_id);
     }
@@ -474,7 +448,6 @@ mod tests {
         });
         let store = WorkspaceStore::open_in_memory()?;
         let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
-        let pacer = EgressPacer::from_profile(policy::NoiseProfile::Balanced);
         let bus = EventBus::new();
         for (path, refused) in [
             ("401", true),
@@ -490,7 +463,7 @@ mod tests {
                 headers: HeaderList::new(),
                 body: Vec::new(),
             };
-            let said = visitor_refused(&request, &policy, &pacer, &store, None, &bus).await?;
+            let said = visitor_refused(&request, &policy, &store, None, &bus).await?;
             assert_eq!(said, refused, "{path}");
         }
         Ok(())

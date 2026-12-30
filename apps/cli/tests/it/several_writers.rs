@@ -16,13 +16,13 @@ use std::time::{Duration, Instant};
 use domain::{TrafficRecord, TrafficState, TrafficTool, WorkspaceStore};
 use serde_json::{Value, json};
 
-type TestResult = Result<(), Box<dyn Error>>;
+pub(crate) type TestResult = Result<(), Box<dyn Error>>;
 
 /// Longest any one wait of these tests lasts.
-const DEADLINE: Duration = Duration::from_secs(30);
+pub(crate) const DEADLINE: Duration = Duration::from_secs(30);
 
 /// Poll `ready` until it says something or the deadline passes.
-fn wait_for<T>(
+pub(crate) fn wait_for<T>(
     what: &str,
     mut ready: impl FnMut() -> Result<Option<T>, Box<dyn Error>>,
 ) -> Result<T, Box<dyn Error>> {
@@ -40,18 +40,22 @@ fn wait_for<T>(
 
 /// A workspace scoped to 127.0.0.1, a source folder, and a Penta folder that all the processes of
 /// one test share.
-struct Bench {
-    dir: tempfile::TempDir,
-    home: PathBuf,
-    ws: PathBuf,
-    src: PathBuf,
+pub(crate) struct Bench {
+    pub(crate) dir: tempfile::TempDir,
+    pub(crate) home: PathBuf,
+    pub(crate) ws: PathBuf,
+    pub(crate) src: PathBuf,
 }
 
 /// Lines in the source file findings cite.
 const SOURCE_LINES: usize = 400;
 
 impl Bench {
-    fn new() -> Result<Self, Box<dyn Error>> {
+    pub(crate) fn new() -> Result<Self, Box<dyn Error>> {
+        Bench::scoped(&["127.0.0.1"])
+    }
+
+    pub(crate) fn scoped(hosts: &[&str]) -> Result<Self, Box<dyn Error>> {
         let dir = tempfile::tempdir()?;
         let this = Self {
             home: dir.path().join("home"),
@@ -59,42 +63,42 @@ impl Bench {
             src: dir.path().join("src"),
             dir,
         };
-        let out = this
-            .penta()
-            .arg("init")
-            .arg(&this.ws)
-            .args(["--scope", "127.0.0.1"])
-            .output()?;
+        let mut init = this.penta();
+        init.arg("init").arg(&this.ws);
+        for host in hosts {
+            init.args(["--scope", host]);
+        }
+        let out = init.output()?;
         assert!(out.status.success(), "{out:?}");
         fs::create_dir_all(&this.src)?;
         fs::write(this.src.join("app.js"), "x();\n".repeat(SOURCE_LINES))?;
         Ok(this)
     }
 
-    fn penta(&self) -> Command {
+    pub(crate) fn penta(&self) -> Command {
         let mut command = crate::cli();
         command.env("PENTA_HOME", &self.home);
         command
     }
 
-    fn store(&self) -> Result<WorkspaceStore, Box<dyn Error>> {
+    pub(crate) fn store(&self) -> Result<WorkspaceStore, Box<dyn Error>> {
         Ok(WorkspaceStore::open(self.ws.join("workspace.sqlite"))?)
     }
 
-    fn file(&self, name: &str, content: &str) -> Result<String, Box<dyn Error>> {
+    pub(crate) fn file(&self, name: &str, content: &str) -> Result<String, Box<dyn Error>> {
         let path = self.dir.path().join(name);
         fs::write(&path, content)?;
         Ok(path.to_string_lossy().into_owned())
     }
 
     /// Run `penta-cli <args> --workspace <ws>` to its end.
-    fn run(&self, args: &[&str]) -> Result<Said, Box<dyn Error>> {
+    pub(crate) fn run(&self, args: &[&str]) -> Result<Said, Box<dyn Error>> {
         let mut command = self.penta();
         command.args(args).arg("--workspace").arg(&self.ws);
         Proc::spawn(command)?.finish()
     }
 
-    fn succeeds(&self, args: &[&str]) -> Result<Said, Box<dyn Error>> {
+    pub(crate) fn succeeds(&self, args: &[&str]) -> Result<Said, Box<dyn Error>> {
         let said = self.run(args)?;
         assert!(said.status.success(), "{args:?}: {}", said.err);
         Ok(said)
@@ -136,15 +140,15 @@ fn entry(path: &str, body: &str, cookie: &str) -> Value {
 }
 
 /// What a finished process said.
-struct Said {
-    status: ExitStatus,
-    out: String,
-    err: String,
+pub(crate) struct Said {
+    pub(crate) status: ExitStatus,
+    pub(crate) out: String,
+    pub(crate) err: String,
 }
 
 /// A child whose output is read as it comes, so it never blocks on a full pipe. Killed
 /// (`SIGKILL`) when dropped.
-struct Proc {
+pub(crate) struct Proc {
     child: Child,
     stdin: Option<ChildStdin>,
     lines: Receiver<String>,
@@ -153,7 +157,7 @@ struct Proc {
 }
 
 impl Proc {
-    fn spawn(mut command: Command) -> Result<Proc, Box<dyn Error>> {
+    pub(crate) fn spawn(mut command: Command) -> Result<Proc, Box<dyn Error>> {
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -187,7 +191,7 @@ impl Proc {
         })
     }
 
-    fn stderr(&self) -> String {
+    pub(crate) fn stderr(&self) -> String {
         self.errors
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -207,7 +211,7 @@ impl Proc {
         }
     }
 
-    fn exited(&mut self) -> Result<ExitStatus, Box<dyn Error>> {
+    pub(crate) fn exited(&mut self) -> Result<ExitStatus, Box<dyn Error>> {
         let child = &mut self.child;
         let status = wait_for("a process to end", || Ok(child.try_wait()?))?;
         if let Some(reader) = self.error_reader.take() {
@@ -217,7 +221,7 @@ impl Proc {
     }
 
     /// Close its input and collect everything until it ends.
-    fn finish(mut self) -> Result<Said, Box<dyn Error>> {
+    pub(crate) fn finish(mut self) -> Result<Said, Box<dyn Error>> {
         self.stdin = None;
         let status = self.exited()?;
         let out = self.lines.iter().collect::<Vec<_>>().join("\n");
@@ -237,9 +241,9 @@ impl Drop for Proc {
 }
 
 /// A `penta-cli proxy` that is serving.
-struct Proxy {
-    proc: Proc,
-    addr: SocketAddr,
+pub(crate) struct Proxy {
+    pub(crate) proc: Proc,
+    pub(crate) addr: SocketAddr,
 }
 
 impl Proxy {
@@ -251,7 +255,7 @@ impl Proxy {
         command
     }
 
-    fn start(bench: &Bench) -> Result<Proxy, Box<dyn Error>> {
+    pub(crate) fn start(bench: &Bench) -> Result<Proxy, Box<dyn Error>> {
         let mut proc = Proc::spawn(Proxy::command(bench))?;
         let line = proc.line()?;
         let addr = line
@@ -265,7 +269,7 @@ impl Proxy {
 }
 
 /// Send a GET for `target` to the proxy at `proxy`, not waiting for the answer.
-fn ask(proxy: SocketAddr, target: SocketAddr, path: &str) -> std::io::Result<TcpStream> {
+pub(crate) fn ask(proxy: SocketAddr, target: SocketAddr, path: &str) -> std::io::Result<TcpStream> {
     let mut socket = TcpStream::connect(proxy)?;
     socket.set_read_timeout(Some(DEADLINE))?;
     write!(
@@ -275,7 +279,7 @@ fn ask(proxy: SocketAddr, target: SocketAddr, path: &str) -> std::io::Result<Tcp
     Ok(socket)
 }
 
-fn get(proxy: SocketAddr, target: SocketAddr, path: &str) -> std::io::Result<()> {
+pub(crate) fn get(proxy: SocketAddr, target: SocketAddr, path: &str) -> std::io::Result<()> {
     let mut reply = [0_u8; 12];
     ask(proxy, target, path)?.read_exact(&mut reply)?;
     assert_eq!(&reply, b"HTTP/1.1 200", "{path}");
@@ -283,33 +287,42 @@ fn get(proxy: SocketAddr, target: SocketAddr, path: &str) -> std::io::Result<()>
 }
 
 /// A `penta-cli mcp serve` that answered `initialize`.
-struct Mcp {
-    proc: Proc,
+pub(crate) struct Mcp {
+    pub(crate) proc: Proc,
     id: u64,
 }
 
 impl Mcp {
-    fn spawn(bench: &Bench) -> Result<Mcp, Box<dyn Error>> {
+    pub(crate) fn spawn(bench: &Bench) -> Result<Mcp, Box<dyn Error>> {
+        Mcp::spawn_with(bench, &[])
+    }
+
+    pub(crate) fn spawn_with(bench: &Bench, flags: &[&str]) -> Result<Mcp, Box<dyn Error>> {
         let mut command = bench.penta();
         command
             .args(["mcp", "serve", "--workspace"])
             .arg(&bench.ws)
             .arg("--source")
-            .arg(&bench.src);
+            .arg(&bench.src)
+            .args(flags);
         Ok(Mcp {
             proc: Proc::spawn(command)?,
             id: 0,
         })
     }
 
-    fn start(bench: &Bench) -> Result<Mcp, Box<dyn Error>> {
-        let mut this = Mcp::spawn(bench)?;
+    pub(crate) fn start(bench: &Bench) -> Result<Mcp, Box<dyn Error>> {
+        Mcp::start_with(bench, &[])
+    }
+
+    pub(crate) fn start_with(bench: &Bench, flags: &[&str]) -> Result<Mcp, Box<dyn Error>> {
+        let mut this = Mcp::spawn_with(bench, flags)?;
         let reply = this.request("initialize", json!({}))?;
         assert!(reply["result"].is_object(), "{reply}");
         Ok(this)
     }
 
-    fn send(&mut self, method: &str, params: Value) -> TestResult {
+    pub(crate) fn send(&mut self, method: &str, params: Value) -> TestResult {
         self.id += 1;
         let request =
             json!({ "jsonrpc": "2.0", "id": self.id, "method": method, "params": params });
@@ -321,17 +334,21 @@ impl Mcp {
         Ok(())
     }
 
-    fn reply(&mut self) -> Result<Value, Box<dyn Error>> {
+    pub(crate) fn reply(&mut self) -> Result<Value, Box<dyn Error>> {
         Ok(serde_json::from_str(&self.proc.line()?)?)
     }
 
-    fn request(&mut self, method: &str, params: Value) -> Result<Value, Box<dyn Error>> {
+    pub(crate) fn request(&mut self, method: &str, params: Value) -> Result<Value, Box<dyn Error>> {
         self.send(method, params)?;
         self.reply()
     }
 
     /// `(is an error, text)` of one tool call. A JSON-RPC error is an error too.
-    fn call(&mut self, name: &str, arguments: Value) -> Result<(bool, String), Box<dyn Error>> {
+    pub(crate) fn call(
+        &mut self,
+        name: &str,
+        arguments: Value,
+    ) -> Result<(bool, String), Box<dyn Error>> {
         let reply = self.request(
             "tools/call",
             json!({ "name": name, "arguments": arguments }),
@@ -359,7 +376,7 @@ impl Mcp {
     }
 
     /// Close its input: it ends by itself, successfully.
-    fn end(self) -> TestResult {
+    pub(crate) fn end(self) -> TestResult {
         let said = self.proc.finish()?;
         assert!(said.status.success(), "{}", said.err);
         Ok(())
@@ -427,7 +444,7 @@ impl Target {
 }
 
 /// The head and body of one HTTP request.
-fn read_request(socket: &mut TcpStream) -> std::io::Result<(String, String)> {
+pub(crate) fn read_request(socket: &mut TcpStream) -> std::io::Result<(String, String)> {
     socket.set_read_timeout(Some(DEADLINE))?;
     let mut reader = BufReader::new(socket);
     let mut head = String::new();
@@ -841,16 +858,16 @@ fn a_host_denied_while_an_mcp_server_runs_gets_no_further_request() -> TestResul
 }
 
 /// A model server this test answers itself, one turn at a time.
-struct Model(TcpListener);
+pub(crate) struct Model(TcpListener);
 
 impl Model {
-    fn start() -> Result<Model, Box<dyn Error>> {
+    pub(crate) fn start() -> Result<Model, Box<dyn Error>> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         listener.set_nonblocking(true)?;
         Ok(Model(listener))
     }
 
-    fn agent(&self, bench: &Bench, extra: &[&str]) -> Result<Proc, Box<dyn Error>> {
+    pub(crate) fn agent(&self, bench: &Bench, extra: &[&str]) -> Result<Proc, Box<dyn Error>> {
         let url = format!("http://{}/v1/chat/completions", self.0.local_addr()?);
         let mut command = bench.penta();
         command
@@ -863,7 +880,7 @@ impl Model {
     }
 
     /// Wait for the agent's next request and answer it with `message`.
-    fn turn(&self, message: &Value) -> TestResult {
+    pub(crate) fn turn(&self, message: &Value) -> TestResult {
         let mut socket = wait_for("the agent to ask the model", || match self.0.accept() {
             Ok((socket, _)) => Ok(Some(socket)),
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
@@ -887,11 +904,11 @@ impl Model {
     }
 }
 
-fn done() -> Value {
+pub(crate) fn done() -> Value {
     json!({ "role": "assistant", "content": "done" })
 }
 
-fn http_request(method: &str, url: &str) -> Value {
+pub(crate) fn http_request(method: &str, url: &str) -> Value {
     let arguments = json!({ "method": method, "url": url }).to_string();
     json!({
         "role": "assistant",

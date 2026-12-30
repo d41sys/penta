@@ -757,4 +757,56 @@ mod tests {
         assert_eq!(report.outcome, Err(SignInWhy::NoAnswer { step: 1 }));
         Ok(())
     }
+
+    #[tokio::test]
+    async fn waiting_for_the_pace_is_not_part_of_a_steps_timeout()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let _ = stream.read(&mut [0_u8; 4096]).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nSet-Cookie: s=1\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+        let store = WorkspaceStore::open_in_memory()?;
+        let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+        let rule = serde_json::from_value(serde_json::json!({
+            "id": "r", "name": "busy", "enabled": true, "tools": ["repeater"], "url_scope": "",
+            "actions": [{
+                "kind": "login_macro",
+                "steps": [{
+                    "method": "GET", "url": format!("http://{addr}/login"), "headers": [],
+                    "body": "", "extractor": {"kind": "set_cookie_only"}
+                }],
+                "check": {"invalid_statuses": [401], "invalid_body_regex": ""}
+            }]
+        }))?;
+        crate::session_rules::save_session_rules(&store, &[rule])?;
+        let mut registry = SessionRegistry::new();
+        registry.step_timeout = Duration::from_millis(500);
+        let ctx = LoginContext {
+            policy: &policy,
+            store: &store,
+            blobs: None,
+            bus: None,
+            vault_broker: None,
+        };
+        let pacer = policy::EgressPacer::new(policy::PaceConfig::default());
+        pacer.record_status(&addr.to_string(), 429, Some("1"));
+        let controls =
+            crate::ProxyPipelineControls::default().with_pacer(std::sync::Arc::new(pacer));
+
+        let report = crate::with_workspace_controls(
+            controls,
+            crate::login::test_login(&ctx, &registry, "r"),
+        )
+        .await;
+
+        assert!(report.outcome.is_ok());
+        Ok(())
+    }
 }

@@ -77,6 +77,7 @@ impl Server {
             view: plugins::workspace_view(&self.dir),
             sessions: Arc::clone(&self.sessions),
             budget: Arc::clone(&self.budget),
+            traffic: Default::default(),
         };
         let request = JsonRpcRequest {
             jsonrpc: "2.0".to_string(),

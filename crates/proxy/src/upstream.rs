@@ -729,12 +729,65 @@ fn refuse_own_listener(
     Ok(())
 }
 
+/// Whether `proxy_url` names a listener of `workspace` that lives now, in any spelling of its
+/// address. What is sent there on the workspace's behalf is paced and hooked there again.
+#[must_use]
+pub fn is_own_listener(workspace: &std::path::Path, proxy_url: &str) -> bool {
+    let Ok(url) = url::Url::parse(proxy_url.trim()) else {
+        return false;
+    };
+    let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else {
+        return false;
+    };
+    let bound = policy::live_listeners(workspace, port);
+    bound.iter().any(|&ip| reaches(host, ip)) && !(is_localhost(host) && other_at(port, &bound))
+}
+
+fn is_localhost(host: &str) -> bool {
+    let name = host.trim_end_matches('.').to_ascii_lowercase();
+    name == "localhost" || name.ends_with(".localhost")
+}
+
+/// Whether something that is none of `ours` answers at `port` of this machine. `localhost` names
+/// the IPv4 and the IPv6 address, so it may mean that one.
+fn other_at(port: u16, ours: &[IpAddr]) -> bool {
+    const WAIT: std::time::Duration = std::time::Duration::from_millis(200);
+    [
+        IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+    ]
+    .into_iter()
+    .filter(|ip| !ours.iter().any(|&bound| reaches(&ip.to_string(), bound)))
+    .any(|ip| std::net::TcpStream::connect_timeout(&(ip, port).into(), WAIT).is_ok())
+}
+
+/// Whether a connection to `host` arrives at a listener bound to `bound`.
+fn reaches(host: &str, bound: IpAddr) -> bool {
+    let host = host.trim_matches(['[', ']']).trim_end_matches('.');
+    let local = bound.is_loopback() || bound.is_unspecified();
+    if is_localhost(host) {
+        return local;
+    }
+    // `Url` also reads the short and numeric spellings of an IPv4 address.
+    let ip = host.parse().ok().or_else(|| match url::Host::parse(host) {
+        Ok(url::Host::Ipv4(ip)) => Some(IpAddr::V4(ip)),
+        _ => None,
+    });
+    ip.is_some_and(|ip: IpAddr| {
+        let ip = ip.to_canonical();
+        // A listener on `::` takes IPv4 too.
+        let family = ip.is_ipv4() == bound.is_ipv4() || (bound.is_ipv6() && bound.is_unspecified());
+        ip == bound
+            || (family
+                && (ip.is_unspecified() && local || ip.is_loopback() && bound.is_unspecified()))
+    })
+}
+
 /// Whether `host` is this machine as a listener bound to `bind` sees it: a loopback or
 /// unspecified address in any spelling, `localhost`, or `bind` itself.
 fn is_this_machine(host: &str, bind: IpAddr) -> bool {
     let host = host.trim().trim_matches(['[', ']']).trim_end_matches('.');
-    let name = host.to_ascii_lowercase();
-    if name == "localhost" || name.ends_with(".localhost") {
+    if is_localhost(host) {
         return true;
     }
     // `Url` also reads the short and numeric spellings of an IPv4 address.
@@ -860,4 +913,118 @@ fn read_identity(
     ClientIdentity::from_combined_pem(&bytes)
         .map(Arc::new)
         .map_err(|_| format!("the saved client certificate '{id}' is unreadable"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_own_listener;
+
+    /// Whether `done` comes true within a moment. A process another test starts holds copies of
+    /// this one's locks and sockets until it runs its own program.
+    fn soon(done: impl Fn() -> bool) -> bool {
+        (0..200).any(|_| {
+            done() || {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                false
+            }
+        })
+    }
+
+    #[test]
+    fn a_listener_is_reached_by_every_spelling_of_its_address() -> std::io::Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let here = |url: &str| is_own_listener(workspace.path(), url);
+        let v4 = policy::announce_listener(workspace.path(), ([127, 0, 0, 1], 18788).into())?;
+        for url in [
+            "http://127.0.0.1:18788",
+            "HTTP://LocalHost:18788/",
+            "http://localhost.:18788",
+            "http://127.1:18788",
+            "http://[::ffff:127.0.0.1]:18788",
+            "http://0.0.0.0:18788",
+        ] {
+            assert!(here(url), "{url}");
+        }
+        for url in [
+            "http://[::1]:18788",
+            "http://127.0.0.1:18789",
+            "http://10.0.0.1:18788",
+            "http://proxy.example:18788",
+        ] {
+            assert!(!here(url), "{url}");
+        }
+        // What is no longer held is not believed.
+        drop(v4);
+        assert!(soon(|| !here("http://127.0.0.1:18788")));
+        let any = policy::announce_listener(workspace.path(), ([0_u16; 8], 18788).into())?;
+        for url in ["http://127.0.0.1:18788", "http://[::1]:18788"] {
+            assert!(here(url), "{url}");
+        }
+        drop(any);
+        Ok(())
+    }
+
+    #[test]
+    fn localhost_is_not_the_listener_when_another_proxy_has_the_other_address()
+    -> std::io::Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let Ok(other) = std::net::TcpListener::bind("[::1]:0") else {
+            return Ok(()); // This machine has no IPv6.
+        };
+        let port = other.local_addr()?.port();
+        let _own = policy::announce_listener(workspace.path(), ([127, 0, 0, 1], port).into())?;
+        let here = |host: &str| is_own_listener(workspace.path(), &format!("http://{host}:{port}"));
+        assert!(!here("localhost"));
+        assert!(here("127.0.0.1"));
+        drop(other);
+        assert!(soon(|| here("localhost")));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_or_a_link_planted_as_a_note_is_passed_over() -> std::io::Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let elsewhere = tempfile::tempdir()?;
+        let _real = policy::announce_listener(elsewhere.path(), ([127, 0, 0, 1], 18788).into())?;
+        let notes = workspace.path().join(".penta-pace");
+        std::fs::create_dir(&notes)?;
+        let made = std::process::Command::new("mkfifo")
+            .arg(notes.join("listen-18789-127.0.0.1"))
+            .status()?;
+        assert!(made.success());
+        std::os::unix::fs::symlink(
+            elsewhere.path().join(".penta-pace/listen-18788-127.0.0.1"),
+            notes.join("listen-18788-127.0.0.1"),
+        )?;
+        let (said, answer) = std::sync::mpsc::channel();
+        let dir = workspace.path().to_path_buf();
+        std::thread::spawn(move || {
+            for port in [18788, 18789] {
+                let _ = said.send(is_own_listener(&dir, &format!("http://127.0.0.1:{port}")));
+            }
+        });
+        for _ in 0..2 {
+            assert_eq!(
+                answer.recv_timeout(std::time::Duration::from_secs(5)),
+                Ok(false)
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_notes_folder_lends_no_listener_of_another_workspace() -> std::io::Result<()> {
+        let (workspace, other) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let _theirs = policy::announce_listener(other.path(), ([127, 0, 0, 1], 18788).into())?;
+        std::os::unix::fs::symlink(
+            other.path().join(".penta-pace"),
+            workspace.path().join(".penta-pace"),
+        )?;
+        let url = "http://127.0.0.1:18788";
+        assert!(is_own_listener(other.path(), url));
+        assert!(!is_own_listener(workspace.path(), url));
+        Ok(())
+    }
 }
