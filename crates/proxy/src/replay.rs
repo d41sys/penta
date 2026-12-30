@@ -83,7 +83,7 @@ impl From<RouteError> for ReplayError {
     fn from(err: RouteError) -> Self {
         match err {
             RouteError::Target(err) => Self::Dns(err.to_string()),
-            RouteError::Refused(reason) => Self::PolicyDenied(reason),
+            RouteError::Refused(reason) | RouteError::Own(reason) => Self::PolicyDenied(reason),
         }
     }
 }
@@ -659,7 +659,22 @@ async fn exchange(
     let upstream =
         Upstream::given_or_saved(options.upstream, store).map_err(ReplayError::Upstream)?;
     let resolver = PinnedResolver::from_system().map_err(|e| ReplayError::Dns(e.to_string()))?;
-    let route = dial::route(
+    let mut attempt = Attempt {
+        store,
+        blobs: options.blobs,
+        bus: options.bus,
+        tool: options.tool_source.traffic_tool(),
+        scheme: &scheme,
+        host_port: &host_port,
+        method: &working_method,
+        path: &stored_path_and_query,
+        headers: &working_headers,
+        body: &working_body,
+        redactor: injected.as_ref().map(|i| &i.redactor),
+        started: Instant::now(),
+        armed: false,
+    };
+    let route = match dial::route(
         policy,
         &resolver,
         options.pipeline,
@@ -668,7 +683,18 @@ async fn exchange(
         port,
         risk,
     )
-    .await?;
+    .await
+    {
+        Ok(route) => route,
+        Err(err) => {
+            let unresolved = err.is_unresolved();
+            let err = ReplayError::from(err);
+            if unresolved {
+                attempt.failed(&err);
+            }
+            return Err(err);
+        }
+    };
 
     let _held = hold(
         options.pipeline,
@@ -852,7 +878,8 @@ async fn exchange(
         strict_tls: route.strict_tls(),
         offer_h2,
     };
-    let started = Instant::now();
+    attempt.started = Instant::now();
+    attempt.armed = true;
     let mut upstream_cert_error = None;
     let mut keep: Option<H1Conn> = None;
     let mut answered = None;
@@ -862,64 +889,64 @@ async fn exchange(
             (p.sse_capture_max_bytes, p.sse_capture_duration)
         });
     let mut cut_note = None;
-    if let Some(mut conn) = slot.and_then(|slot| slot.take(&key, Instant::now())) {
-        guard_tls(conn.cert_error.as_deref())?;
-        match conn.resend(build_request(false)?).await {
-            Ok(resp) => {
-                upstream_cert_error.clone_from(&conn.cert_error);
-                answered = Some(Answer::Hyper(resp, HttpVersion::Http11, true));
-                keep = Some(conn);
+    let network = async {
+        if let Some(mut conn) = slot.and_then(|slot| slot.take(&key, Instant::now())) {
+            guard_tls(conn.cert_error.as_deref())?;
+            match conn.resend(build_request(false)?).await {
+                Ok(resp) => {
+                    upstream_cert_error.clone_from(&conn.cert_error);
+                    answered = Some(Answer::Hyper(resp, HttpVersion::Http11, true));
+                    keep = Some(conn);
+                }
+                // Never written to the kept connection: sent on a new one instead.
+                Err(None) => {}
+                Err(Some(err)) => return Err(err),
             }
-            // Never written to the kept connection: sent on a new one instead.
-            Err(None) => {}
-            Err(Some(err)) => return Err(err),
         }
-    }
-    let answered = match answered {
-        Some(answered) => answered,
-        None => {
-            let dialed = dial().await?;
-            guard_tls(dialed.cert_error.as_deref())?;
-            upstream_cert_error.clone_from(&dialed.cert_error);
-            if dialed.h2 {
-                let resp = send_h2(dialed.io, build_request(true)?).await?;
-                Answer::Hyper(resp, HttpVersion::Http2, false)
-            } else if own_writer {
-                let uri = if absolute_form {
-                    wire_uri.as_str()
+        let answered = match answered {
+            Some(answered) => answered,
+            None => {
+                let dialed = dial().await?;
+                guard_tls(dialed.cert_error.as_deref())?;
+                upstream_cert_error.clone_from(&dialed.cert_error);
+                if dialed.h2 {
+                    let resp = send_h2(dialed.io, build_request(true)?).await?;
+                    Answer::Hyper(resp, HttpVersion::Http2, false)
+                } else if own_writer {
+                    let uri = if absolute_form {
+                        wire_uri.as_str()
+                    } else {
+                        path_and_query.as_str()
+                    };
+                    let mut headers = wire_headers.clone();
+                    if let Some(auth) = &proxy_auth_hdr {
+                        headers.push("Proxy-Authorization", auth.as_str());
+                    }
+                    // Boxed: the reader's buffer would otherwise sit in every send's future.
+                    let resp = Box::pin(send_own(
+                        RawConn::new(dialed.io, dialed.cert_error),
+                        &working_method,
+                        uri,
+                        &host_port,
+                        &headers,
+                        wire_body,
+                    ))
+                    .await?;
+                    if resp.body.len() >= MAX_RAW_RESPONSE_BYTES {
+                        cut_note = Some(format!(
+                            "response body cut at {MAX_RAW_RESPONSE_BYTES} bytes"
+                        ));
+                    }
+                    Answer::Own(resp)
                 } else {
-                    path_and_query.as_str()
-                };
-                let mut headers = wire_headers.clone();
-                if let Some(auth) = &proxy_auth_hdr {
-                    headers.push("Proxy-Authorization", auth.as_str());
+                    let mut conn = H1Conn::handshake(dialed.io, dialed.cert_error).await?;
+                    let resp = conn.send(build_request(false)?).await?;
+                    keep = slot.and(Some(conn));
+                    Answer::Hyper(resp, HttpVersion::Http11, false)
                 }
-                // Boxed: the reader's buffer would otherwise sit in every send's future.
-                let resp = Box::pin(send_own(
-                    RawConn::new(dialed.io, dialed.cert_error),
-                    &working_method,
-                    uri,
-                    &host_port,
-                    &headers,
-                    wire_body,
-                ))
-                .await?;
-                if resp.body.len() >= MAX_RAW_RESPONSE_BYTES {
-                    cut_note = Some(format!(
-                        "response body cut at {MAX_RAW_RESPONSE_BYTES} bytes"
-                    ));
-                }
-                Answer::Own(resp)
-            } else {
-                let mut conn = H1Conn::handshake(dialed.io, dialed.cert_error).await?;
-                let resp = conn.send(build_request(false)?).await?;
-                keep = slot.and(Some(conn));
-                Answer::Hyper(resp, HttpVersion::Http11, false)
             }
-        }
-    };
-    let (mut status_code, mut resp_headers, mut resp_bytes, sse, http_version, connection_reused) =
-        match answered {
+        };
+        Ok::<_, ReplayError>(match answered {
             Answer::Own(resp) => (
                 resp.status,
                 resp.headers,
@@ -978,8 +1005,17 @@ async fn exchange(
                     connection_reused,
                 )
             }
+        })
+    };
+    let (mut status_code, mut resp_headers, mut resp_bytes, sse, http_version, connection_reused) =
+        match network.await {
+            Ok(answer) => answer,
+            Err(err) => {
+                attempt.failed(&err);
+                return Err(err);
+            }
         };
-    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
+    let duration_ms = u64::try_from(attempt.started.elapsed().as_millis()).unwrap_or(0);
     // Kept only now that the whole response is read, and not when either side asked to close.
     // A bounded SSE read may stop mid-stream, so it never keeps its connection.
     if let (Some(slot), Some(conn)) = (slot, keep)
@@ -1056,10 +1092,14 @@ async fn exchange(
             headers: resp_headers,
             body: resp_bytes,
         };
-        let hook_resp = pipeline
-            .process_response(&host, hook_resp, ts_ms)
-            .await
-            .map_err(|e| ReplayError::Transport(format!("response hook error: {e}")))?;
+        let hook_resp = match pipeline.process_response(&host, hook_resp, ts_ms).await {
+            Ok(answer) => answer,
+            Err(e) => {
+                let err = ReplayError::Transport(format!("response hook error: {e}"));
+                attempt.failed(&err);
+                return Err(err);
+            }
+        };
         status_code = hook_resp.status_code;
         resp_headers = hook_resp.headers;
         resp_bytes = hook_resp.body;
@@ -1077,6 +1117,8 @@ async fn exchange(
     if let Some(redactor) = &session_redactor {
         body_utf8 = redactor.redact_text(&body_utf8);
     }
+
+    attempt.dismiss();
 
     // Store ONLY the un-injected (placeholder-preserving) request headers & body in blobs/SQLite
     let record = TrafficRecord {
@@ -1542,6 +1584,107 @@ pub(crate) fn record_sent(
             traffic_id: None,
             reason: err.to_string(),
         }),
+    }
+}
+
+/// A send of Penta's own that has no answer yet. Once armed, History gets one row for it,
+/// marked failed, unless its answer is recorded: on [`Attempt::failed`], or when it is dropped
+/// by a timeout or a stop. What it holds is what a successful row would: handles, not secrets.
+pub(crate) struct Attempt<'a> {
+    pub store: &'a WorkspaceStore,
+    pub blobs: Option<&'a BlobStore>,
+    pub bus: Option<&'a domain::EventBus>,
+    pub tool: domain::TrafficTool,
+    pub scheme: &'a str,
+    pub host_port: &'a str,
+    pub method: &'a str,
+    pub path: &'a str,
+    pub headers: &'a HeaderList,
+    pub body: &'a [u8],
+    /// Secrets an error may repeat.
+    pub redactor: Option<&'a protect::ResponseRedactor>,
+    pub started: Instant,
+    pub armed: bool,
+}
+
+impl Attempt<'_> {
+    /// The send ended with `err`. A refusal before it left is not recorded.
+    pub(crate) fn failed(mut self, err: &ReplayError) {
+        self.armed = false;
+        if matches!(err, ReplayError::Transport(_) | ReplayError::Dns(_)) {
+            self.record(&err.to_string());
+        }
+    }
+
+    /// The answer is in History, or nothing was sent.
+    pub(crate) fn dismiss(mut self) {
+        self.armed = false;
+    }
+
+    fn record(&self, reason: &str) {
+        let reason = self
+            .redactor
+            .map_or_else(|| reason.to_string(), |r| r.redact_text(reason));
+        let method = self.method.to_ascii_uppercase();
+        let record = TrafficRecord {
+            id: 0,
+            timestamp_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(0)),
+            method: method.clone(),
+            host: self.host_port.to_string(),
+            path: self.path.to_string(),
+            status_code: 0,
+            request_blob_hash: None,
+            response_blob_hash: None,
+            request_headers_json: self.headers.to_json(),
+            response_headers_json: HeaderList::new().to_json(),
+            scheme: TrafficScheme::from_scheme(self.scheme),
+            tool: self.tool,
+            http_version: String::new(),
+            state: domain::TrafficState::Failed,
+            state_reason: reason.clone(),
+            request_body_missing: false,
+        };
+        let duration_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        // A row that cannot be written is counted by the store; the send's own error stands.
+        let Ok((traffic_id, _)) = record_sent(
+            self.store,
+            self.blobs,
+            record,
+            self.body,
+            &[],
+            "",
+            duration_ms,
+        ) else {
+            return;
+        };
+        if let Some(bus) = self.bus {
+            bus.publish_with_payload(
+                Actor::System,
+                EventKind::TrafficExchangeFailed,
+                format!(
+                    "{method} {}{} -> failed: {reason}",
+                    self.host_port, self.path
+                ),
+                json!({
+                    "traffic_id": traffic_id,
+                    "method": method,
+                    "host": self.host_port,
+                    "path": self.path,
+                    "state": domain::TrafficState::Failed,
+                    "reason": reason,
+                }),
+            );
+        }
+    }
+}
+
+impl Drop for Attempt<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.record("no answer before the send was given up (timed out or stopped)");
+        }
     }
 }
 

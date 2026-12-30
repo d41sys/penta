@@ -231,6 +231,7 @@ impl Prober<'_, '_> {
             self.upstream,
             None,
             ActionRisk::Active,
+            |_| {},
         )
         .await
         .map_err(|e| e.to_string())?;

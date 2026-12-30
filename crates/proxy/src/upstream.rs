@@ -773,14 +773,25 @@ fn reaches(host: &str, bound: IpAddr) -> bool {
         Ok(url::Host::Ipv4(ip)) => Some(IpAddr::V4(ip)),
         _ => None,
     });
-    ip.is_some_and(|ip: IpAddr| {
-        let ip = ip.to_canonical();
-        // A listener on `::` takes IPv4 too.
-        let family = ip.is_ipv4() == bound.is_ipv4() || (bound.is_ipv6() && bound.is_unspecified());
-        ip == bound
-            || (family
-                && (ip.is_unspecified() && local || ip.is_loopback() && bound.is_unspecified()))
-    })
+    ip.is_some_and(|ip| reaches_ip(ip, bound))
+}
+
+/// Whether a connection to `ip` arrives at a listener bound to `bound`.
+pub(crate) fn reaches_ip(ip: IpAddr, bound: IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    // A listener on `::` takes IPv4 too.
+    let family = ip.is_ipv4() == bound.is_ipv4() || (bound.is_ipv6() && bound.is_unspecified());
+    let local = bound.is_loopback() || bound.is_unspecified();
+    ip == bound
+        || (family
+            && (ip.is_unspecified() && local
+                || bound.is_unspecified() && (ip.is_loopback() || is_interface_address(ip))))
+}
+
+/// Whether `ip` is an address of one of this machine's interfaces: only such an address can be
+/// bound. Nothing is sent.
+fn is_interface_address(ip: IpAddr) -> bool {
+    !ip.is_multicast() && std::net::UdpSocket::bind((ip, 0)).is_ok()
 }
 
 /// Whether `host` is this machine as a listener bound to `bind` sees it: a loopback or

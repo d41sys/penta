@@ -18,7 +18,9 @@ use crate::egress::{
     validate_request_target_path,
 };
 use crate::group_send::{NO_VAULT, holds_handle};
-use crate::replay::{HttpVersion, ReplayError, ReplayOptions, ReplayRequest, ReplayResponse};
+use crate::replay::{
+    Attempt, HttpVersion, ReplayError, ReplayOptions, ReplayRequest, ReplayResponse,
+};
 use crate::suite::ToolSource;
 use crate::upstream::Upstream;
 
@@ -47,6 +49,7 @@ impl RawTarget {
         upstream: &Upstream,
         pipeline: Option<&ProxyPipelineControls>,
         risk: ActionRisk,
+        unresolved: impl FnOnce(&ReplayError),
     ) -> Result<Self, ReplayError> {
         let parsed =
             Url::parse(url).map_err(|e| ReplayError::InvalidUrl(url.into(), e.to_string()))?;
@@ -76,7 +79,18 @@ impl RawTarget {
         }
         let resolver =
             PinnedResolver::from_system().map_err(|e| ReplayError::Dns(e.to_string()))?;
-        let route = dial::route(policy, &resolver, pipeline, upstream, &host, port, risk).await?;
+        let route =
+            match dial::route(policy, &resolver, pipeline, upstream, &host, port, risk).await {
+                Ok(route) => route,
+                Err(err) => {
+                    let no_address = err.is_unresolved();
+                    let err = ReplayError::from(err);
+                    if no_address {
+                        unresolved(&err);
+                    }
+                    return Err(err);
+                }
+            };
         Ok(Self {
             https,
             host,
@@ -655,7 +669,32 @@ pub(crate) async fn send_verbatim(
     }
     let upstream =
         Upstream::given_or_saved(options.upstream, store).map_err(ReplayError::Upstream)?;
-    let target = RawTarget::resolve(url, policy, &upstream, options.pipeline, risk).await?;
+    let path = typed_request_target(&req.url);
+    let origin = Url::parse(url).map_err(|e| ReplayError::InvalidUrl(url.into(), e.to_string()))?;
+    let host_port = format!(
+        "{}:{}",
+        origin.host_str().unwrap_or_default(),
+        origin.port_or_known_default().unwrap_or_default()
+    );
+    let attempt = || Attempt {
+        store,
+        blobs: options.blobs,
+        bus: options.bus,
+        tool: options.tool_source.traffic_tool(),
+        scheme: origin.scheme(),
+        host_port: &host_port,
+        method: &req.method,
+        path: &path,
+        headers: &req.headers,
+        body: &req.body,
+        redactor: None,
+        started: Instant::now(),
+        armed: false,
+    };
+    let target = RawTarget::resolve(url, policy, &upstream, options.pipeline, risk, |err| {
+        attempt().failed(err);
+    })
+    .await?;
     if let Some(host) = Url::parse(&req.url).ok().as_ref().and_then(Url::host_str) {
         target.route.check_named(host)?;
     }
@@ -669,14 +708,25 @@ pub(crate) async fn send_verbatim(
         &req.method,
     )
     .await?;
-    let started = Instant::now();
-    let mut conn = target.connect().await?;
-    conn.write(raw).await?;
+    let mut attempt = attempt();
+    attempt.armed = true;
     let head_only = req.method.eq_ignore_ascii_case("HEAD");
-    let resp = conn
-        .read_response(VERBATIM_RESPONSE_TIMEOUT, head_only)
-        .await
-        .map_err(|e| ReplayError::Transport(e.to_string()))?;
+    let answer = async {
+        let mut conn = target.connect().await?;
+        conn.write(raw).await?;
+        conn.read_response(VERBATIM_RESPONSE_TIMEOUT, head_only)
+            .await
+            .map_err(|e| ReplayError::Transport(e.to_string()))
+    };
+    let resp = match answer.await {
+        Ok(resp) => resp,
+        Err(err) => {
+            attempt.failed(&err);
+            return Err(err);
+        }
+    };
+    let started = attempt.started;
+    attempt.dismiss();
     if let Some(pipeline) = options.pipeline {
         pipeline.record_egress_status(
             &target.host_port,

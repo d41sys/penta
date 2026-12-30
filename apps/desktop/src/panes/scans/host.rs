@@ -341,6 +341,17 @@ fn update_and_emit(
     }
 }
 
+/// Say which forms no scan submits.
+fn log_forms_that_destroy(entry: &mut TaskEntry, held_back: &Untested) {
+    let forms = held_back.count(UntestedReason::FormDestroys);
+    if forms > 0 {
+        entry.log(
+            "info",
+            format!("{forms} form(s) not audited: they may sign out or delete"),
+        );
+    }
+}
+
 /// Enabled custom checks with an `active` section from the workspace store.
 pub(crate) fn enabled_active_checks(store: &WorkspaceStore) -> Vec<AuditTemplate> {
     store
@@ -759,6 +770,8 @@ pub(crate) async fn run_task_in_registry(
     let budget = Arc::new(LoginBudget::default());
     // What the phases before the audit left out, listed with what the audit leaves.
     let mut held_back = Untested::default();
+    // The requests among the audit's that a crawled form makes.
+    let mut form_requests = Vec::new();
     if matches!(spec.kind, ScanKind::Crawl | ScanKind::CrawlAndAudit) {
         update_and_emit(&registry, &ui, id, |e| {
             e.summary.state = ScanState::Crawling;
@@ -798,15 +811,16 @@ pub(crate) async fn run_task_in_registry(
         match crawled {
             Ok(report) => {
                 if spec.kind == ScanKind::CrawlAndAudit {
-                    let (found, forms) = requests_from_crawl(
+                    let targets = requests_from_crawl(
                         &report,
                         &spec.seeds,
                         spec.audit.strategy == AuditStrategy::Thorough,
                         spec.account.is_some(),
                     );
-                    requests.extend(found);
-                    for form in &forms {
-                        held_back.add_request(form, UntestedReason::FormAsAccount);
+                    requests.extend(targets.requests);
+                    form_requests = targets.forms;
+                    for (form, reason) in &targets.held {
+                        held_back.add_request(form, *reason);
                     }
                 }
                 update_and_emit(&registry, &ui, id, |e| {
@@ -837,6 +851,7 @@ pub(crate) async fn run_task_in_registry(
                             ),
                         );
                     }
+                    log_forms_that_destroy(e, &held_back);
                     if report.left_out_count > 0 {
                         e.log(
                             "info",
@@ -910,9 +925,15 @@ pub(crate) async fn run_task_in_registry(
         match run_browser_crawl_task(&registry, &ui, &deps, id, &spec, ctx, &control).await {
             Ok(report) => {
                 if spec.kind == ScanKind::BrowserCrawlAndAudit {
-                    requests.extend(requests_from_browser_crawl(&report, &spec.seeds));
+                    let targets = requests_from_browser_crawl(&report, &spec.seeds);
+                    requests.extend(targets.requests);
+                    form_requests = targets.forms;
+                    for (form, reason) in &targets.held {
+                        held_back.add_request(form, *reason);
+                    }
                 }
                 update_and_emit(&registry, &ui, id, |e| {
+                    log_forms_that_destroy(e, &held_back);
                     e.log(
                         "info",
                         format!(
@@ -1210,6 +1231,7 @@ pub(crate) async fn run_task_in_registry(
             budget: Arc::clone(&budget),
         });
         audit.custom_checks = enabled_active_checks(&deps.store);
+        audit.form_requests = form_requests;
         if spec.use_oast {
             audit.oast_callback_base =
                 collaborator_callback_base(&deps.store, &deps.active_oast).await;
