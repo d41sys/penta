@@ -996,6 +996,33 @@ pub(crate) fn request_unsafe_to_follow(
                 .any(|(name, value)| names_the_action(&name, &value))
 }
 
+/// A control's words longer than this are prose, not the name of an action.
+const MAX_LABEL_WORDS: usize = 4;
+
+/// Whether submitting a form signs out or looks like deleting: by its method and address
+/// ([`unsafe_to_follow`]), the name or value of a field or button (a method override among
+/// them), or the words on a button.
+pub(crate) fn form_signs_out_or_destroys(
+    method: &str,
+    action: &Url,
+    names: &[String],
+    values: &[(String, String)],
+    buttons: &[String],
+) -> bool {
+    let short = |text: &str| value_words(text).len() <= MAX_LABEL_WORDS;
+    unsafe_to_follow(method, action)
+        || names.iter().any(|name| action_signs_out_or_destroys(name))
+        || values.iter().any(|(name, value)| {
+            names_the_action(name, value) || short(value) && action_signs_out_or_destroys(value)
+        })
+        // A button is a command, so any word of the list counts: `Remove member`.
+        || buttons.iter().any(|label| {
+            short(label)
+                && (action_signs_out_or_destroys(label)
+                    || value_words(label).iter().any(|word| signs_out_or_destroys(word)))
+        })
+}
+
 fn refused_before_sending(why: &str) -> ReplayError {
     ReplayError::PolicyDenied(why.to_string())
 }

@@ -5680,6 +5680,7 @@
   "scans.left_out.another_host": "Host khác",
   "scans.left_out.unsafe": "Có thể đăng xuất hoặc xoá",
   "scans.untested.refused": "Máy chủ từ chối chính request này",
+  "scans.untested.form_destroys": "Form có thể đăng xuất hoặc xoá",
   "tools.cmd.invisible": "Lệnh có ký tự ẩn ({code}). Hãy bỏ nó trước.",
   "tools.cmd.fill": "Hãy điền {name}.",
   "tools.cmd.control": "{name} chứa ký tự điều khiển hoặc ký tự ẩn.",

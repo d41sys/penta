@@ -36,7 +36,7 @@ use crate::egress::{ProxyPipelineControls, apply_assessment_identity_ua};
 use crate::intruder::AttackControl;
 use crate::login::{
     AccountLogin, AccountSend, Caller, LoginBudget, LoginContext, NotUsable, SessionRegistry,
-    SignInMode, Standing, account_login, send_as, unsafe_to_follow,
+    SignInMode, Standing, account_login, form_signs_out_or_destroys, send_as, unsafe_to_follow,
 };
 use crate::replay::{ReplayError, ReplayOptions, ReplayRequest};
 use crate::suite::{HttpExchange, SiteMapTree, SuiteLogger, ToolSource};
@@ -165,6 +165,9 @@ pub struct DiscoveredForm {
     /// The fields that came with a value, hidden ones and anti-CSRF tokens among them.
     #[serde(default)]
     pub values: Vec<(String, String)>,
+    /// The form says it signs out or deletes: no scan submits it.
+    #[serde(default)]
+    pub destroys: bool,
 }
 
 /// Deterministic summary of a completed crawl run.
@@ -1321,6 +1324,7 @@ impl<'a> CrawlState<'a> {
                     held.action_url == form.action_url
                         && held.method == form.method
                         && held.field_names == form.field_names
+                        && held.destroys == form.destroys
                 }) {
                     self.forms_discovered.insert(form);
                 }
@@ -2024,6 +2028,8 @@ pub fn extract_html_surface(html: &str, base_url: &Url, config: &CrawlConfig) ->
                     field_names: Vec::new(),
                     values: Vec::new(),
                     seen_fields: HashSet::new(),
+                    buttons: Vec::new(),
+                    button_destroys: false,
                     select: None,
                 });
             }
@@ -2043,6 +2049,14 @@ pub fn extract_html_surface(html: &str, base_url: &Url, config: &CrawlConfig) ->
                 }
             }
             "input" | "select" | "textarea" | "button" => {
+                if let Some(ref mut form) = current_form {
+                    let text = if tag.name == "button" {
+                        consume_raw_element_body(html, idx, "button").0
+                    } else {
+                        ""
+                    };
+                    form.button(&tag, text, base_url);
+                }
                 if let Some(ref mut form) = current_form
                     && let Some(name) = tag.attr("name")
                 {
@@ -2105,6 +2119,12 @@ pub fn extract_html_surface(html: &str, base_url: &Url, config: &CrawlConfig) ->
         out.forms.push(form.into_discovered());
     }
 
+    // Fetching where such a GET form goes would submit it with nothing in it.
+    for form in out.forms.iter().filter(|form| form.method == "GET") {
+        if Url::parse(&form.action_url).is_ok_and(|action| unsafe_to_follow("GET", &action)) {
+            out.links.retain(|link| link.as_str() != form.action_url);
+        }
+    }
     out.fragment_routes = seen_routes.into_iter().collect();
     out.js_endpoints = seen_js_eps.into_iter().collect();
     out
@@ -2116,6 +2136,10 @@ struct ActiveForm {
     field_names: Vec<String>,
     values: Vec<(String, String)>,
     seen_fields: HashSet<String>,
+    /// The words on the buttons that submit it.
+    buttons: Vec<String>,
+    /// A button submits it to an address that signs out or deletes.
+    button_destroys: bool,
     /// The name of the `<select>` whose options are being read.
     select: Option<String>,
 }
@@ -2130,6 +2154,43 @@ impl ActiveForm {
         }
     }
 
+    /// A button or input of the form that submits it; `text` is what stands inside a
+    /// `<button>`.
+    fn button(&mut self, tag: &ParsedTag, text: &str, base_url: &Url) {
+        let kind = tag.attr("type").map_or("", str::trim);
+        let submits = if tag.name == "button" {
+            !kind.eq_ignore_ascii_case("button") && !kind.eq_ignore_ascii_case("reset")
+        } else {
+            kind.eq_ignore_ascii_case("submit") || kind.eq_ignore_ascii_case("image")
+        };
+        if tag.name == "select" || tag.name == "textarea" || !submits {
+            return;
+        }
+        let labels = ["value", "alt", "title", "aria-label"];
+        self.buttons.extend(
+            labels
+                .iter()
+                .filter_map(|key| tag.attr(key))
+                .map(decode_basic_entities),
+        );
+        // The text without the tags inside it, such as an icon.
+        let words: String = text
+            .split('<')
+            .enumerate()
+            .filter_map(|(i, part)| match i {
+                0 => Some(part),
+                _ => part.split_once('>').map(|(_, rest)| rest),
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        self.buttons.push(decode_basic_entities(words.trim()));
+        if let Some(to) = tag.attr("formaction")
+            && let Ok(to) = base_url.join(&decode_basic_entities(to.trim()))
+        {
+            self.button_destroys |= unsafe_to_follow(&self.method, &to);
+        }
+    }
+
     /// An option of the open `<select>`: the selected one, else the first.
     fn option(&mut self, value: String, selected: bool) {
         if let Some(name) = self.select.take() {
@@ -2139,7 +2200,18 @@ impl ActiveForm {
     }
 
     fn into_discovered(self) -> DiscoveredForm {
+        let destroys = self.button_destroys
+            || Url::parse(&self.action_url).is_ok_and(|action| {
+                form_signs_out_or_destroys(
+                    &self.method,
+                    &action,
+                    &self.field_names,
+                    &self.values,
+                    &self.buttons,
+                )
+            });
         DiscoveredForm {
+            destroys,
             action_url: self.action_url,
             method: self.method,
             field_names: self.field_names,
@@ -3031,6 +3103,7 @@ mod tests {
                     ("csrf".to_string(), "/hidden-from-input".to_string()),
                     ("role".to_string(), "user".to_string()),
                 ],
+                destroys: false,
                 field_names: vec![
                     "email".to_string(),
                     "csrf".to_string(),

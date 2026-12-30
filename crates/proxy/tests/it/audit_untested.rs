@@ -442,9 +442,12 @@ async fn a_repeat_read_as_json_still_lists_its_long_array() -> TestResult {
     Ok(())
 }
 
-/// Refuses a form without the right token with `403`, and one token only `uses` times. Accepted,
-/// it echoes `comment` escaped.
-async fn token_app(uses: usize) -> Result<SocketAddr, Box<dyn std::error::Error>> {
+/// Refuses a form without the right token with `refusal`, and takes one token only `uses`
+/// times.
+async fn token_app(
+    refusal: &'static str,
+    uses: usize,
+) -> Result<SocketAddr, Box<dyn std::error::Error>> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let left = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(uses));
@@ -456,7 +459,7 @@ async fn token_app(uses: usize) -> Result<SocketAddr, Box<dyn std::error::Error>
                 && left
                     .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
                     .is_ok();
-            let status = if ok { "200 OK" } else { "403 Forbidden" };
+            let status = if ok { "200 OK" } else { refusal };
             let answer =
                 format!("HTTP/1.1 {status}\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
             let _ = stream.write_all(answer.as_bytes()).await;
@@ -468,8 +471,13 @@ async fn token_app(uses: usize) -> Result<SocketAddr, Box<dyn std::error::Error>
 #[tokio::test]
 async fn the_inputs_of_a_refused_form_are_not_reported_as_tested() -> TestResult {
     // A token that is wrong, and one that is good for a single request.
-    for (token, uses) in [("stale", usize::MAX), ("good", 1)] {
-        let addr = token_app(uses).await?;
+    for (refusal, token, uses) in [
+        ("403 Forbidden", "stale", usize::MAX),
+        ("403 Forbidden", "good", 1),
+        ("422 Unprocessable Content", "stale", usize::MAX),
+        ("400 Bad Request", "good", 1),
+    ] {
+        let addr = token_app(refusal, uses).await?;
         let form = AuditRequest {
             method: "POST".into(),
             url: format!("http://{addr}/comment"),
@@ -477,7 +485,11 @@ async fn the_inputs_of_a_refused_form_are_not_reported_as_tested() -> TestResult
             body: format!("csrf_token={token}&comment=1"),
         };
         let store = WorkspaceStore::open_in_memory()?;
-        let report = audit(&store, &[form], &xss_only()).await;
+        let config = ActiveAuditConfig {
+            form_requests: vec![form.clone()],
+            ..xss_only()
+        };
+        let report = audit(&store, &[form], &config).await;
         assert!(
             listed(&report, UntestedReason::Refused)
                 .contains(&("/comment".to_string(), "comment".to_string())),
@@ -492,5 +504,24 @@ async fn the_inputs_of_a_refused_form_are_not_reported_as_tested() -> TestResult
             "{token}"
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_422_to_a_request_no_form_made_is_not_a_refusal() -> TestResult {
+    // An imported API route answers its made-up values so.
+    let addr = token_app("422 Unprocessable Content", 0).await?;
+    let call = AuditRequest {
+        method: "GET".into(),
+        url: format!("http://{addr}/users?id=1"),
+        headers: HeaderList::new(),
+        body: String::new(),
+    };
+    let store = WorkspaceStore::open_in_memory()?;
+    let report = audit(&store, &[call], &xss_only()).await;
+    assert!(
+        listed(&report, UntestedReason::Refused).is_empty(),
+        "{report:?}"
+    );
     Ok(())
 }

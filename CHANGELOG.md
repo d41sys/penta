@@ -88,7 +88,7 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 - A request sent to Penta's own proxy or SOCKS5 address is refused once, with the reason, instead of looping until connections ran out.
 - A send from Repeater, the agent or `penta-cli replay` that cannot connect or gets no answer is now in History, marked failed.
 - A crawl lists the addresses it was redirected through.
-- A scan sends a form with the values it came with, CSRF token included, and lists a form the server turns away as not tested instead of clean.
+- A scan sends a form with the values it came with, CSRF token included, and lists a form the server turns away (400, 401, 403, 419 or 422 among others) as not tested instead of clean. A form that by its address, fields or buttons may sign out or delete is left out and listed.
 - `penta-cli proxy` uses the same CA on every run, the one the desktop app uses; it made a new one each time.
 - The desktop packages carry the bundled plugins. Installed from a package, the app listed none under Tools & Guides and Extensions. The suites in Workflows come from the same list, no longer from a `registry/` in the folder that is open.
 - The desktop packages carry `penta-cli` beside the app. Without it, an outside agent started from an installed app had none of Penta's tools.

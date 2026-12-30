@@ -289,6 +289,8 @@ impl WizardState {
                 .clamp(1, 50_000),
             relocations,
             max_repeats: self.audit_max_repeats.trim().parse().unwrap_or(0),
+            // Filled where the task runs, from what it crawls.
+            form_requests: Vec::new(),
             // The task's account is put on the audit where it runs.
             account: None,
         };

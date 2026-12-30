@@ -24,6 +24,7 @@ use url::Url;
 use crate::api_audit::ApiAuditSeverity;
 use crate::api_scan::{EndpointFinding, persist_endpoint_finding};
 use crate::intruder::{AttackContext, AttackControl};
+use crate::login::{form_signs_out_or_destroys, unsafe_to_follow};
 use crate::websocket::{WsFrameDecoder, encode_ws_frame};
 
 const CDP_CALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1004,6 +1005,9 @@ pub struct PageForm {
     /// The fields that came with a value, hidden ones and anti-CSRF tokens among them.
     #[serde(default)]
     pub values: Vec<(String, String)>,
+    /// The form says it signs out or deletes: no scan submits it.
+    #[serde(default)]
+    pub destroys: bool,
 }
 
 /// A planted canary that reached a DOM sink.
@@ -1156,28 +1160,50 @@ pub async fn browser_crawl(
             .filter_map(Value::as_str)
             .filter_map(|l| normalize(l, &canary))
             .collect();
-        for form in extracted["forms"].as_array().into_iter().flatten() {
-            let form = PageForm {
-                action: normalize(form["action"].as_str().unwrap_or(&url), &canary)
+        for raw in extracted["forms"].as_array().into_iter().flatten() {
+            let mut form = PageForm {
+                action: normalize(raw["action"].as_str().unwrap_or(&url), &canary)
                     .unwrap_or_else(|| url.clone()),
-                method: form["method"]
-                    .as_str()
-                    .unwrap_or("get")
-                    .to_ascii_uppercase(),
-                fields: form["fields"]
+                method: raw["method"].as_str().unwrap_or("get").to_ascii_uppercase(),
+                fields: raw["fields"]
                     .as_array()
                     .into_iter()
                     .flatten()
                     .filter_map(Value::as_str)
                     .map(str::to_string)
                     .collect(),
-                values: serde_json::from_value(form["values"].clone()).unwrap_or_default(),
+                values: serde_json::from_value(raw["values"].clone()).unwrap_or_default(),
+                destroys: false,
             };
+            let words = |key: &str| {
+                raw[key]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            };
+            let method = form.method.as_str();
+            form.destroys = words("formactions")
+                .iter()
+                .filter_map(|to| Url::parse(to).ok())
+                .any(|to| unsafe_to_follow(method, &to))
+                || Url::parse(&form.action).is_ok_and(|action| {
+                    form_signs_out_or_destroys(
+                        method,
+                        &action,
+                        &form.fields,
+                        &form.values,
+                        &words("buttons"),
+                    )
+                });
             // The same form on another page differs only in its token: one is enough.
             if !crawl.report.forms.iter().any(|held| {
                 held.action == form.action
                     && held.method == form.method
                     && held.fields == form.fields
+                    && held.destroys == form.destroys
             }) {
                 crawl.report.forms.push(form);
             }
@@ -1880,6 +1906,14 @@ const EXTRACT_JS: &str = r#"(() => {
       .filter((e) => e.name && (e.type === "hidden" || e.value))
       .filter((e) => (e.type !== "radio" && e.type !== "checkbox") || e.checked)
       .map((e) => [e.name, String(e.value)]),
+    buttons: [...f.elements]
+      .filter((e) => e.type === "submit" || e.type === "image")
+      .flatMap((e) => [e.value, e.innerText, e.title, e.getAttribute("aria-label")])
+      .filter(Boolean),
+    formactions: [...f.elements]
+      .filter((e) => e.getAttribute("formaction"))
+      .map((e) => abs(e.getAttribute("formaction")))
+      .filter(Boolean),
   }));
   return { title: document.title, links: [...links], forms };
 })()"#;
@@ -1889,7 +1923,7 @@ const CLICKABLES_JS: &str = r##"() => [...document.querySelectorAll(
   'button, [role="button"], [onclick], a[href^="javascript:"], a[href="#"], input[type="button"]'
 )].filter((el) => {
   const text = (el.innerText || el.value || el.getAttribute("aria-label") || "").toLowerCase();
-  return el.offsetParent !== null && !el.closest("form") &&
+  return el.offsetParent !== null && !el.closest("form") && !el.form &&
     !/(delete|remove|log ?out|sign ?out|destroy|drop|revoke|deactivate|unsubscribe|cancel account)/.test(text);
 })"##;
 

@@ -290,6 +290,7 @@ async fn crawls_multi_page_app_with_robots_sitemap_js_fragments_and_blocks_metad
 
     assert!(report.forms_discovered.contains(&DiscoveredForm {
         action_url: format!("http://{addr}/login"),
+        destroys: false,
         method: "POST".to_string(),
         field_names: vec!["email".to_string(), "csrf_token".to_string()],
         values: vec![("csrf_token".to_string(), "abc123".to_string())],
@@ -863,5 +864,37 @@ fn a_form_keeps_the_values_it_came_with() -> Result<(), Box<dyn std::error::Erro
             ("note", "hello"),
         ]
     );
+    Ok(())
+}
+
+#[test]
+fn a_form_that_may_sign_out_or_delete_says_so() -> Result<(), Box<dyn std::error::Error>> {
+    let base = Url::parse("http://127.0.0.1/")?;
+    for form in [
+        r#"<form method="post" action="/items/5/remove"></form>"#,
+        r#"<form method="post" action="/items/5"><input type="hidden" name="_method" value="DELETE"></form>"#,
+        r#"<form method="post" action="/x"><input type="hidden" name="X-HTTP-Method-Override" value="delete"></form>"#,
+        r#"<form method="post" action="/x"><input type="hidden" name="intent" value="delete-account"></form>"#,
+        r#"<form method="post" action="/x"><input type="submit" name="delete" value="OK"></form>"#,
+        r#"<form method="post" action="/x"><input type="submit" value="Remove member"></form>"#,
+        r#"<form method="post" action="/x"><button><i class="bin"></i> Delete</button></form>"#,
+        r#"<form method="post" action="/x"><button formaction="/x/destroy">Go</button></form>"#,
+        r#"<form method="get" action="/logout"><button>Bye</button></form>"#,
+    ] {
+        let extracted = extract_html_surface(form, &base, &CrawlConfig::default());
+        assert!(extracted.forms[0].destroys, "{form}");
+        assert!(
+            !extracted.links.iter().any(|url| url.path() == "/logout"),
+            "{form}"
+        );
+    }
+    for form in [
+        r#"<form method="post" action="/comment"><textarea name="body">please do not delete this post</textarea><button>Save</button></form>"#,
+        r#"<form method="post" action="/list"><button type="button">Remove row</button><input type="reset" value="Reset"><button>Add</button></form>"#,
+        r#"<form method="get" action="/search"><input name="q"><input type="submit" value="Search"></form>"#,
+    ] {
+        let extracted = extract_html_surface(form, &base, &CrawlConfig::default());
+        assert!(!extracted.forms[0].destroys, "{form}");
+    }
     Ok(())
 }

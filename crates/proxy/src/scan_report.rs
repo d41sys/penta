@@ -65,10 +65,12 @@ pub enum UntestedReason {
     /// The server turned the request away as it was, or could not answer it (a refused
     /// anti-CSRF token, say), so what its inputs got back says nothing.
     Refused,
+    /// A form a crawl found that says it signs out or deletes is never submitted.
+    FormDestroys,
 }
 
 impl UntestedReason {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::NoAnswer,
         Self::BudgetSpent,
         Self::Stopped,
@@ -80,6 +82,7 @@ impl UntestedReason {
         Self::UnsafeAsAccount,
         Self::FormAsAccount,
         Self::Refused,
+        Self::FormDestroys,
     ];
 
     /// The strategy left the input out; the scan is whole without it.

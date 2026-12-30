@@ -22,14 +22,31 @@ const CERT_BEGIN: &str = "-----BEGIN CERTIFICATE-----";
 const MAX_LISTED_FILES: usize = 256;
 
 /// The folder of the CA that every workspace and every way of running Penta shares, so a
-/// certificate trusted once stays trusted: `proxy-ca` in Penta's own folder, else in
-/// `workspace` when there is no home to put it in.
+/// certificate trusted once stays trusted: `proxy-ca` in Penta's own folder. `None` when that
+/// folder is not an absolute path, or belongs to another user (as under `sudo`): a key is
+/// then not left in the current folder, nor for its owner to be unable to read.
 #[must_use]
-pub fn shared_ca_dir(workspace: &Path) -> PathBuf {
-    os::penta_home()
-        .filter(|home| home.is_absolute())
-        .unwrap_or_else(|| workspace.to_path_buf())
-        .join("proxy-ca")
+pub fn shared_ca_dir() -> Option<PathBuf> {
+    own_ca_dir(os::penta_home()?)
+}
+
+fn own_ca_dir(home: PathBuf) -> Option<PathBuf> {
+    (home.is_absolute() && !belongs_to_another(&home)).then(|| home.join("proxy-ca"))
+}
+
+/// Whether `home` is another user's or, not made yet, would be made in a folder of another
+/// user that is not the system's.
+fn belongs_to_another(home: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let me = policy::effective_user();
+        home.ancestors()
+            .find_map(|at| Some((at == home, std::fs::metadata(at).ok()?.uid())))
+            .is_some_and(|(there, owner)| Some(owner) != me && (there || owner != 0))
+    }
+    #[cfg(not(unix))]
+    false
 }
 
 /// The CA folder, locked until dropped.
@@ -157,6 +174,13 @@ impl WorkspaceCa {
     /// # Errors
     /// The folder cannot be read, written or locked.
     pub fn load_or_generate(dir: &Path, workspace_name: &str) -> Result<Self, CaError> {
+        Self::load_in(dir, workspace_name).map_err(|source| CaError::Folder {
+            dir: dir.display().to_string(),
+            source: Box::new(source),
+        })
+    }
+
+    fn load_in(dir: &Path, workspace_name: &str) -> Result<Self, CaError> {
         let store = CaStore::lock(dir)?;
         let key = store.read(CA_KEY_FILE)?;
         let cert = store.read(CA_CERT_FILE)?;
@@ -235,5 +259,29 @@ impl WorkspaceCa {
             ),
         };
         Self::from_pem(cert_pem, key_pem)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::own_ca_dir;
+    use std::path::PathBuf;
+
+    #[test]
+    fn the_ca_is_kept_only_in_an_absolute_home_of_this_user() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let new = dir.path().join("not-made-yet");
+        assert_eq!(own_ca_dir(new.clone()), Some(new.join("proxy-ca")));
+        assert_eq!(own_ca_dir(PathBuf::from("relative/home")), None);
+        // The root folder is another user's to everyone but root.
+        if policy::effective_user().is_some_and(|user| user != 0) {
+            assert_eq!(own_ca_dir(PathBuf::from("/")), None);
+        }
+        // A folder that cannot be made or used is named.
+        std::fs::write(&new, b"a file")?;
+        let refused = crate::ca::WorkspaceCa::load_or_generate(&new.join("proxy-ca"), "t");
+        let why = refused.err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(why.contains("not-made-yet"), "{why}");
+        Ok(())
     }
 }

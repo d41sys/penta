@@ -1010,7 +1010,7 @@ fn proxy_ca_dir(workspace_dir: &Path) -> PathBuf {
     if cfg!(test) {
         return workspace_dir.join("proxy-ca");
     }
-    proxy::shared_ca_dir(workspace_dir)
+    proxy::shared_ca_dir().unwrap_or_else(|| workspace_dir.join("proxy-ca"))
 }
 
 #[derive(Deserialize)]

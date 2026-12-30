@@ -220,6 +220,10 @@ pub struct ActiveAuditConfig {
     /// counted in [`AuditReport::folded`]. 0, the default, reports all.
     #[serde(default)]
     pub max_repeats: usize,
+    /// The requests of the run that a form on a page makes. Of these a `400` or `422` to the
+    /// request as it was is a refusal too: a bad anti-CSRF token is often answered so.
+    #[serde(skip)]
+    pub form_requests: Vec<AuditRequest>,
     /// Send as this account; without one, by the session rules. Not part of a saved config.
     #[serde(skip)]
     pub account: Option<AuditAccount>,
@@ -267,6 +271,7 @@ impl Default for ActiveAuditConfig {
             max_requests: default_max_requests(),
             relocations: Vec::new(),
             max_repeats: 0,
+            form_requests: Vec::new(),
             account: None,
         }
     }
@@ -965,6 +970,8 @@ struct Baseline {
     /// Why the server refused the request as it was, on either fetch: a single-use token is
     /// accepted once only.
     refusal: Option<TryReason>,
+    /// Either fetch got `400` or `422`.
+    rejected: bool,
 }
 
 fn similar(a: &Probe, a_payload: &str, b: &Probe, b_payload: &str) -> bool {
@@ -1353,6 +1360,9 @@ impl<'a> Scan<'a, '_> {
         };
         Some(Baseline {
             refusal: refused(&first).or_else(|| refused(&second)),
+            rejected: [&first, &second]
+                .iter()
+                .any(|probe| matches!(probe.status, 400 | 422)),
             stable: similar(&first, "", &second, ""),
             slowest_ms: first.duration_ms.max(second.duration_ms),
             probe: first,
@@ -2910,12 +2920,15 @@ where
         ledger.refusal = if base.probe.dead {
             Some(TryReason::SessionExpired)
         } else {
-            base.refusal.clone()
+            base.refusal.clone().or_else(|| {
+                (base.rejected && cfg.form_requests.contains(req))
+                    .then_some(TryReason::BaselineRejected)
+            })
         };
         // A sign-in that is over is said as such, when the next request is reached. A page
         // that is not there was answered: nothing turned the sender away.
         let refused =
-            !base.probe.dead && !matches!(base.refusal, None | Some(TryReason::BaselineNotFound));
+            !base.probe.dead && !matches!(ledger.refusal, None | Some(TryReason::BaselineNotFound));
         if refused {
             done = false;
             if points.is_empty() {

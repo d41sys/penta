@@ -75,6 +75,8 @@ pub enum CaError {
     StoredCert(String),
     #[error("CA folder error: {0}")]
     Store(#[from] policy::FsConfinementError),
+    #[error("{source} (CA folder {dir})")]
+    Folder { dir: String, source: Box<CaError> },
     #[error("client certificate error: {0}")]
     ClientCert(#[from] ClientCertError),
 }
