@@ -442,13 +442,15 @@ pub(crate) fn set_aside_folders(root: &Path) -> Vec<PathBuf> {
 
 /// Makes folders only the owner can enter: what is copied back out of one keeps its mode.
 fn private_folder() -> fs::DirBuilder {
-    let mut folder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt as _;
+        let mut folder = fs::DirBuilder::new();
         folder.mode(0o700);
+        folder
     }
-    folder
+    #[cfg(not(unix))]
+    fs::DirBuilder::new()
 }
 
 fn holds_files(dir: &Path) -> bool {

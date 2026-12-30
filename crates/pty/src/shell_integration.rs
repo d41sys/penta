@@ -166,6 +166,7 @@ fn private_folder(folder: &Path) -> Result<(), PtyError> {
         Err(e) => return Err(fail(e)),
     }
     if !folder.is_dir() {
+        #[cfg_attr(not(unix), expect(unused_mut))]
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);

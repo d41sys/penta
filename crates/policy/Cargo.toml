@@ -11,6 +11,7 @@ base64.workspace = true
 brush-parser.workspace = true
 cap-std.workspace = true
 cap-primitives.workspace = true
+cap-fs-ext.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true
 hickory-resolver.workspace = true
