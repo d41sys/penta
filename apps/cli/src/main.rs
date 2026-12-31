@@ -191,7 +191,8 @@ enum Commands {
         #[arg(long)]
         reset_settings: bool,
         /// Fill `{{vault:env/name}}` handles from the workspace vault into requests to the hosts
-        /// each secret allows, and keep the secrets out of what is recorded.
+        /// each secret allows, and keep the secrets out of what is recorded. A page you open
+        /// through this proxy can write a handle too: allow each secret only hosts you trust.
         #[arg(long)]
         vault: bool,
         /// Read the vault's passphrase from this environment variable instead of the OS

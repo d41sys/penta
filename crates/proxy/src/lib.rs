@@ -1548,7 +1548,8 @@ async fn forward_http_exchange(
             &req_bytes,
             &policy,
             Some(&state.bus),
-            // Only rules, hooks and edits of the person's have changed it since it came in.
+            // What the client sent counts as written, a page's own script included: a secret
+            // goes no further than the hosts it is bound to.
             &protect::WrittenHandles::of(&full_target_url, &req_headers, &req_bytes),
         ) {
             Ok(inj) => Some(inj),

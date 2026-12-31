@@ -653,7 +653,8 @@ async fn exchange(
         },
     );
     // `Url` encodes the braces of a handle in a path; a resend of this row has to see them.
-    if url_filled {
+    // Braces the request itself wrote encoded are text and stay so, or the resend would fill them.
+    if url_filled && !working_url.contains("%7B%7B") {
         stored_path_and_query = stored_path_and_query
             .replace("%7B%7Bvault:", "{{vault:")
             .replace("%7B%7Bsecret:", "{{secret:")

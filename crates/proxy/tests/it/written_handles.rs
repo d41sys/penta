@@ -222,6 +222,32 @@ async fn a_redirect_cannot_name_a_secret_to_be_filled() -> TestResult {
     Ok(())
 }
 
+/// Text that was encoded in the address is recorded as it was, or sending the row again would
+/// fill it.
+#[tokio::test]
+async fn an_encoded_handle_beside_a_filled_one_is_recorded_encoded() -> TestResult {
+    let mut lab = lab().await?;
+    let encoded = HANDLE.replace("{{", "%7B%7B").replace("}}", "%7D%7D");
+    for (target, kept, live) in [
+        (format!("/i/{encoded}?k={HANDLE}"), encoded.as_str(), 1),
+        (format!("/i/{HANDLE}"), HANDLE, 1),
+    ] {
+        let request = lab.request(&target, None, "");
+        proxy::replay_with_options(&request, &lab.policy, &lab.store, lab.options()).await?;
+        let heads = lab.heads().concat();
+        assert_eq!(heads.matches(SECRET).count(), 1, "{heads}");
+        let rows = lab.store.list_traffic(10)?;
+        let row = rows
+            .iter()
+            .max_by_key(|row| row.id)
+            .ok_or("nothing recorded")?;
+        assert!(row.path.contains(kept), "{}", row.path);
+        assert_eq!(row.path.matches(HANDLE).count(), live, "{}", row.path);
+        assert!(!row.path.contains(SECRET), "{}", row.path);
+    }
+    Ok(())
+}
+
 #[test]
 fn a_cookie_a_server_set_names_no_secret() {
     let jar = proxy::SessionJarStore::default();
