@@ -1190,6 +1190,56 @@ fn asking_and_proving_attach_the_request_without_its_login_and_send_nothing() {
 }
 
 #[test]
+fn words_left_unsent_stay_with_the_chat_they_were_typed_in() {
+    use super::autonomous::{delete_chat, new_chat, select_chat};
+    use crate::panes::message::{Agent, ask_agent};
+    let folder = workspace("agent-unsent", two_providers(provider().0));
+    let (mut rt, _shots) = open(&folder);
+    let id = recorded(&rt);
+    let words = |rt: &Runtime<App>| rt.state().agent.autonomous.prompt_text.clone();
+    let chat = |rt: &mut Runtime<App>, name: &str| {
+        let registry = Arc::clone(&rt.state().agent.autonomous.registry);
+        registry.create(name, Default::default()).unwrap()
+    };
+    let (a, b) = (chat(&mut rt, "a"), chat(&mut rt, "b"));
+
+    // In a new chat: the instruction and the request come back together.
+    rt.update(|app, _| ask_agent(app, id, Agent::Prove));
+    until(&mut rt, "the instruction", |a| {
+        !a.agent.autonomous.prompt_text.is_empty()
+    });
+    let typed = words(&rt);
+    rt.update(|app, _| select_chat(app, a));
+    assert_eq!(words(&rt), "", "it speaks of what is not attached here");
+    assert!(!attached(rt.state()));
+    rt.update(|app, _| new_chat(app));
+    assert_eq!(words(&rt), typed);
+    assert!(attached(rt.state()));
+    rt.update(|app, _| new_chat(app));
+    assert_eq!(words(&rt), "", "New chat again empties it");
+
+    // Between two chats, and the same chat picked again.
+    rt.update(|app, _| {
+        select_chat(app, a);
+        app.agent.autonomous.prompt_text = "for a".into();
+        select_chat(app, a);
+        select_chat(app, b);
+    });
+    assert_eq!(words(&rt), "");
+    rt.update(|app, _| {
+        app.agent.autonomous.prompt_text = "for b".into();
+        select_chat(app, a);
+    });
+    assert_eq!(words(&rt), "for a");
+
+    // A deleted chat takes its words with it.
+    rt.update(|app, _| delete_chat(app, a));
+    assert_eq!(words(&rt), "");
+    rt.update(|app, _| select_chat(app, b));
+    assert_eq!(words(&rt), "for b");
+}
+
+#[test]
 fn an_external_agent_gets_the_attached_request_scrubbed_and_framed() {
     use crate::panes::message::{Agent, ask_agent};
     let (mut rt, shots, log) = acp_chat("acp-docs");
@@ -1295,7 +1345,18 @@ fn explaining_beside_an_external_agents_chat_names_the_model_and_waits_for_you()
     assert_eq!(rt.state().agent.side.input, question);
     assert!(seen.lock().unwrap().is_empty(), "nothing was sent");
     rt.advance(0.1);
-    assert_eq!(rt.focused(), Some("agent-side-input:input".into()));
+    assert_eq!(rt.focused(), Some("agent-side-input:area".into()));
+    // The whole question is in sight, over as many lines as it takes.
+    let field = rt.rect_of("agent-side-input:area").unwrap();
+    rt.update(|app, _| app.agent.side.input = "Why?".into());
+    for _ in 0..5 {
+        rt.advance(0.1);
+    }
+    let short = rt.rect_of("agent-side-input:area").unwrap();
+    assert!(field.h > 1.5 * short.h, "{field:?} {short:?}");
+    let send = rt.rect_of("agent-side-send").unwrap();
+    assert_eq!((short.y, short.h), (send.y, send.h), "one line is a field");
+    rt.update(move |app, _| app.agent.side.input = question.clone());
     let named = |rt: &Runtime<App>| super::side::outside_model(rt.state()).unwrap();
     assert_eq!(named(&rt), "model-a (Fake p-a)");
     rt.update(|app, _| {

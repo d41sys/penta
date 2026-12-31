@@ -18,7 +18,7 @@ use crate::panes::settings::Section;
 use ui::{self, FadeScroll, Kind, Parts, Tokens, color, space, text};
 
 /// The most lines the words field grows to before it scrolls.
-const MAX_ROWS: u32 = 8;
+pub(super) const MAX_ROWS: u32 = 8;
 /// The longest a model's name is drawn in its picker before it is cut (the tooltip has it all).
 const MODEL_LABEL_MAX: usize = 28;
 

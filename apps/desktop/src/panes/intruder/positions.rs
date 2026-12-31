@@ -20,12 +20,8 @@ fn add_marker(app: &mut App) {
     recompute_preview(app);
 }
 
-/// Auto §: every path segment, query and cookie value and every value of a form, JSON, XML or
-/// multipart body becomes a position. A request with none of those keeps its template (and the
-/// positions already in it). A toast says what is left unmarked and why.
-pub(super) fn auto_mark(app: &mut App) {
-    let (marked, left_out, coded) = auto_markers(&app.intruder.raw);
-    let found = marked.matches('§').count() / 2;
+/// Says what [`auto_markers`] left without a position, and why.
+pub(super) fn say_unmarked(app: &mut App, left_out: usize, coded: bool) {
     if coded {
         app.toast(Tone::Neutral, app.text("intruder.toast.coded_body"));
     }
@@ -33,6 +29,15 @@ pub(super) fn auto_mark(app: &mut App) {
         let why = app.format("intruder.toast.left_out", &[("n", &left_out)]);
         app.toast(Tone::Neutral, why);
     }
+}
+
+/// Auto §: every path segment, query and cookie value and every value of a form, JSON, XML or
+/// multipart body becomes a position. A request with none of those keeps its template (and the
+/// positions already in it). A toast says what is left unmarked and why.
+pub(super) fn auto_mark(app: &mut App) {
+    let (marked, left_out, coded) = auto_markers(&app.intruder.raw);
+    let found = marked.matches('§').count() / 2;
+    say_unmarked(app, left_out, coded);
     if found == 0 {
         if !coded {
             app.toast(Tone::Neutral, app.text("intruder.toast.nothing_to_mark"));

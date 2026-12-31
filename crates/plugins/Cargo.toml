@@ -12,6 +12,7 @@ blake3.workspace = true
 ed25519-dalek.workspace = true
 flate2.workspace = true
 hex.workspace = true
+memchr.workspace = true
 mlua.workspace = true
 domain = { path = "../domain" }
 policy = { path = "../policy" }

@@ -26,6 +26,14 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 - Server-side template injection, open redirection, header injection, out-of-band, cache poisoning and request smuggling findings, and the scan detail of every built-in active check, now have their own remediation instead of a generic line or none.
 - A request written with CRLF line ends, with a body and no Content-Length, gets the header on a line of its own.
 - A cookie a target set, the address of a redirect Penta itself follows and an auth macro's token can no longer pull a vault secret or login password into a request: the cookie is left out, the redirect is not followed and the token is refused. A handle that appears only once Penta changes the text, by taking a session marker out of it for one, is refused as well. In live proxy traffic only the browser's cookies are removed, one you put there yourself included; addresses, headers and bodies a page writes are still filled for the hosts the secret allows, and so is a handle in a recorded request you send again.
+- What a variable of a Postman collection puts in a path, such as the token in `/bot{{token}}/send`, is no longer printed by `penta-cli import-api` or kept in the Attack graph; both show `/bot{token}/send`, and the request still goes to the whole address. The Attack graph's base URL starts empty; it and `--base-url` now also serve a request whose server is a variable without a value, such as `{{baseUrl}}/users`, and `--json` no longer holds control characters a terminal obeys.
+- An automatic tool leaves out addresses such as `/user-log-off` and `/doSignOut` and buttons that say “Log off”, and no longer leaves out `/log-offset`.
+- A script or live traffic hook that searches one long text for another with `string.find` or `string.split` no longer freezes for minutes without an end, and a host that has no address counts towards a script's request limit.
+- Signing a request's JWT with an empty Claims box is refused with the reason instead of writing a token without claims, and the box for a typed key comes back when the chosen key was removed from the list.
+- Words typed for the agent and not sent stay with their chat, as its attachments do, and the side question's field grows with the question, so what Explain asks can be read whole.
+- Send to Intruder says which values it left unmarked and why, as Auto § does.
+- An active scan tells a second piece of text in an XML element apart from an element called `text` beside it.
+- Site map › JavaScript asks for a host's source maps once, also when you look at another host meanwhile.
 
 ## 0.1.0 - 2026-12-31
 

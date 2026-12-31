@@ -53,6 +53,8 @@ enum Height {
     Fixed(f32),
     /// The room its parent gives it.
     Fill,
+    /// A one-line field that grows with its text up to so many lines.
+    Lines(u32),
 }
 
 /// A multi-line text input named `label` holding `value`.
@@ -109,6 +111,13 @@ impl<S: UiState> TextArea<S> {
     /// A fixed height, px, frame included; a longer text scrolls inside it.
     pub fn height(mut self, px: f32) -> Self {
         self.height = Height::Fixed(px);
+        self
+    }
+
+    /// As tall as a one-line field, so it sits in a row with a button; it grows with its text
+    /// up to `lines` lines, and a longer text scrolls.
+    pub fn up_to_lines(mut self, lines: u32) -> Self {
+        self.height = Height::Lines(lines);
         self
     }
 
@@ -172,6 +181,12 @@ impl<S: UiState> TextArea<S> {
         area = match self.height {
             Height::Text => area.shrink(0.0).min_h(self.min_h),
             Height::Fixed(h) => area.shrink(0.0).h(h),
+            Height::Lines(lines) => area
+                .shrink(0.0)
+                .min_h(tk.control_h)
+                .pad_xy(WELL_PAD, (tk.control_h - lh) / 2.0 - LINE)
+                .min_rows(1)
+                .max_rows(lines),
             // An editor region: the region is the well, edge to edge, with no line around it.
             // Its words sit on the pane inset, as a strip's title does.
             Height::Fill => area

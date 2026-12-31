@@ -312,6 +312,70 @@ async fn the_request_limit_ends_a_run_that_catches_it() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_host_without_an_address_counts_towards_the_request_limit_and_not_as_sent() {
+    let ws = Workspace::new();
+    let (report, lines) = ws
+        .run_in(
+            ws.host(&["nowhere.invalid"], &[]),
+            r#"for i = 1, 5 do
+                local answer, why = penta.send{ url = "http://nowhere.invalid/" }
+                penta.log(answer == nil, why)
+            end"#,
+            ScriptLimits {
+                requests: 2,
+                ..ScriptLimits::default()
+            },
+        )
+        .await;
+    assert_eq!(report.end, ScriptEnd::Limit(ScriptLimit::Requests(2)));
+    assert_eq!(report.sent, 0, "{lines:?}");
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines[0].contains("DNS"), "{lines:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_plain_search_ends_and_a_wrong_one_names_its_line() {
+    let ws = Workspace::new();
+    let started = Instant::now();
+    let (report, _) = ws
+        .run(
+            r#"local text = string.rep("a", 8000000)
+            local needle = string.rep("a", 4000000) .. "b"
+            return { text:find(needle, 1, true) == nil, text:find(needle) == nil,
+                     #text:split(needle) }"#,
+            ScriptLimits::default(),
+        )
+        .await;
+    assert_eq!(value(&report), &json!([true, true, 1]));
+    assert!(started.elapsed() < Duration::from_secs(20));
+
+    let (report, _) = ws
+        .run("\nreturn string.find(nil, 'a')", ScriptLimits::default())
+        .await;
+    let ScriptEnd::Failed(why) = &report.end else {
+        panic!("{:?}", report.end);
+    };
+    assert!(
+        why.contains(":3: ") && why.contains("argument #1 to 'find'"),
+        "{why}"
+    );
+
+    // Caught, it can be logged and told as text.
+    let (report, lines) = ws
+        .run(
+            r#"local ok, why = pcall(string.find, "x", "[")
+            penta.log(why)
+            return { ok, tostring(why) }"#,
+            ScriptLimits::default(),
+        )
+        .await;
+    let told = value(&report);
+    assert_eq!(told[0], false);
+    assert!(told[1].to_string().contains("malformed pattern"), "{told}");
+    assert!(lines[0].contains("malformed pattern"), "{lines:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn time_computing_and_response_limits_end_a_run() {
     let (port, _) = server();
     let ws = Workspace::new();

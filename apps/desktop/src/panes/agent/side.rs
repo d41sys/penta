@@ -480,19 +480,22 @@ pub fn side_part(app: &App, cx: &Cx, width: f32) -> El<App> {
         .w_full()
         .shrink(0.0)
         .gap(tk.gap)
-        .align(Align::Center)
+        .align(Align::End)
         .pad_xy(pad, tk.block)
         .child(
-            ui::field(
-                cx,
+            // It grows with the question, so the one Explain types can be read whole.
+            ui::text_area(
                 "agent-side-input",
                 cx.text("agent.side.question"),
                 side.input.clone(),
             )
             .placeholder(cx.text("agent.side.placeholder"))
+            .up_to_lines(composer::MAX_ROWS)
             .on_change(|app: &mut App, _, v| app.agent.side.input = v)
             .on_submit(|app: &mut App, _| ask_typed(app))
             .build(cx)
+            .submit_on_enter(true)
+            .w(0.0)
             .grow(1.0)
             .min_w(0.0),
         )

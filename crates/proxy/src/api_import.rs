@@ -215,6 +215,8 @@ pub struct RepeaterSeedRequest {
     pub name: String,
     pub method: String,
     pub url: String,
+    /// The address as it may be said (see [`ImportedApiEndpoint::shown`]).
+    pub shown: String,
     pub headers: Vec<(String, String)>,
     pub body: String,
     /// Variables without a value: not to be sent while there are any.
@@ -285,12 +287,24 @@ impl Parsed {
     }
 }
 
+/// What the base address of an import is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BaseRule {
+    /// Nobody gave it: only for a path that stands alone. A server that is a variable without a
+    /// value stays one, so that nothing is sent to an address no person named.
+    Assumed,
+    /// A person gave it for what the file names no server for, such a variable among it.
+    Given,
+    /// It takes the place of the servers the file names.
+    Forced,
+}
+
 /// Read an OpenAPI or Swagger document, a GraphQL introspection result, a Postman collection, a
-/// WSDL 1.1 document or a list of URLs. `default_base` serves what names no server; with
-/// `force` it takes the place of the servers the file names. Every import goes through here,
+/// WSDL 1.1 document or a list of URLs. `default_base` serves what names no server; `rule` says
+/// what else it is for. Every import goes through here,
 /// so here is where what a file wrote is made safe to show and to send.
-fn parse_spec(raw: &str, default_base: &str, force: bool) -> Result<Parsed, String> {
-    let mut parsed = read_spec(raw, default_base, force).map_err(|why| sanitize_re_text(&why))?;
+fn parse_spec(raw: &str, default_base: &str, rule: BaseRule) -> Result<Parsed, String> {
+    let mut parsed = read_spec(raw, default_base, rule).map_err(|why| sanitize_re_text(&why))?;
     let count = parsed.endpoints.iter().filter(|e| e.defused.any()).count();
     if count > 0 {
         parsed.notes.push(ImportNote::HandlesDefused { count });
@@ -301,7 +315,7 @@ fn parse_spec(raw: &str, default_base: &str, force: bool) -> Result<Parsed, Stri
     Ok(parsed)
 }
 
-fn read_spec(raw: &str, default_base: &str, force: bool) -> Result<Parsed, String> {
+fn read_spec(raw: &str, default_base: &str, rule: BaseRule) -> Result<Parsed, String> {
     if raw.len() > MAX_SPEC_BYTES {
         return Err(format!(
             "API schema size ({} bytes) exceeds maximum of {MAX_SPEC_BYTES} bytes",
@@ -310,6 +324,7 @@ fn read_spec(raw: &str, default_base: &str, force: bool) -> Result<Parsed, Strin
     }
     let text = raw.trim_start_matches('\u{feff}');
     let base = Some(default_base.trim()).filter(|b| !b.is_empty());
+    let force = rule == BaseRule::Forced;
     if text.trim_start().starts_with('<') {
         return wsdl::parse(text, base, force);
     }
@@ -318,7 +333,7 @@ fn read_spec(raw: &str, default_base: &str, force: bool) -> Result<Parsed, Strin
     }
     let val = parse_api_spec_value(text)?;
     if postman::is_collection(&val) {
-        return postman::parse(&val, base, force);
+        return postman::parse(&val, base, rule);
     }
     let (kind, parsed_base, clean_base, endpoints) =
         extract_endpoints_from_spec(&val, default_base, force)?;
@@ -402,6 +417,7 @@ fn url_list(text: &str, base: Option<&str>, force: bool) -> Parsed {
             method,
             path: path_of(&url),
             url,
+            named: None,
             summary: String::new(),
             sample_body: String::new(),
             headers: vec![("Accept".to_string(), "*/*".to_string())],
@@ -463,6 +479,31 @@ fn unaddressed(url: &str) -> bool {
             .is_ok_and(|parsed| parsed.host_str().is_some_and(|host| !host.contains('{')))
 }
 
+/// Whether nothing but variables without a value (and a port) stands where the server of `url`
+/// should be: the file names no part of it.
+fn names_no_server(url: &str) -> bool {
+    let after = after_scheme(url).unwrap_or(0);
+    let authority = url[after..].split(['/', '?', '#']).next().unwrap_or("");
+    let mut rest = authority;
+    while let Some((before, after)) = rest.split_once("{{") {
+        let Some((_, after)) = after.split_once("}}") else {
+            return false;
+        };
+        if !before.bytes().all(|b| b == b':') {
+            return false;
+        }
+        rest = after;
+    }
+    rest.len() < authority.len() && rest.bytes().all(|b| b == b':' || b.is_ascii_digit())
+}
+
+/// The path of `url` without its query, exactly as it is written.
+fn path_as_written(url: &str) -> &str {
+    let url = url.split(['?', '#']).next().unwrap_or(url);
+    let after = after_scheme(url).unwrap_or(0);
+    url[after..].find('/').map_or("/", |at| &url[after + at..])
+}
+
 /// Whether `endpoint` names a place: no variable without a value is part of its address.
 fn names_a_place(endpoint: &ImportedApiEndpoint) -> bool {
     !unaddressed(&endpoint.url) && (endpoint.unresolved.is_empty() || !endpoint.url.contains("{{"))
@@ -488,16 +529,16 @@ pub fn shown_url(url: &str) -> String {
     }
 }
 
-/// Those of `requests` (method and URL) that `policy` keeps out of scope, as they are said.
-/// Nothing is sent to them, and an import changes no scope.
+/// Those of `requests` (method, URL and the URL as it may be said) that `policy` keeps out of
+/// scope, as they are said. Nothing is sent to them, and an import changes no scope.
 pub fn out_of_scope<'a>(
     policy: &ScopePolicy,
-    requests: impl IntoIterator<Item = (&'a str, &'a str)>,
+    requests: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>,
 ) -> Vec<String> {
     requests
         .into_iter()
-        .filter(|(_, url)| !unaddressed(url) && !policy.url_in_scope(url))
-        .map(|(method, url)| format!("{method} {}", shown_url(url)))
+        .filter(|(_, url, _)| !unaddressed(url) && !policy.url_in_scope(url))
+        .map(|(method, _, shown)| format!("{method} {}", shown_url(shown)))
         .collect()
 }
 
@@ -548,7 +589,7 @@ pub fn import_api_schema(
     default_base_url: &str,
     store: Option<&WorkspaceStore>,
 ) -> Result<ApiImportResult, String> {
-    let parsed = parse_spec(raw_spec, default_base_url, false)?;
+    let parsed = parse_spec(raw_spec, default_base_url, BaseRule::Given)?;
     let schema_kind = parsed.kind.as_str().to_string();
     let base_url = parsed
         .base
@@ -612,8 +653,7 @@ pub fn import_api_schema(
                         metadata: json!({
                             "host": host,
                             "method": ep.method,
-                            // A query may hold a credential of the file.
-                            "url": shown_url(&ep.url),
+                            "url": ep.shown,
                             "summary": ep.summary,
                             "source": schema_kind
                         }),
@@ -681,10 +721,15 @@ fn declared_routes(raw_spec: &str, parsed: &Parsed) -> Vec<EndpointKey> {
             }
             _ => Url::parse(&ep.url)
                 .map(|url| {
+                    // A collection's path names its variables, which are the route's parameters.
+                    let path = match parsed.kind {
+                        SpecKind::Postman => &ep.path,
+                        _ => url.path(),
+                    };
                     vec![EndpointKey::declared(
                         &ep.method,
                         Server::of(url.as_str()),
-                        url.path(),
+                        path,
                         source.clone(),
                     )]
                 })
@@ -699,14 +744,14 @@ pub fn build_repeater_seeds_from_spec(
     spec_text: &str,
     base_url_override: Option<&str>,
 ) -> Result<SpecSeeds, String> {
-    let (default_base, force_override) = match base_url_override {
+    let (default_base, rule) = match base_url_override {
         Some(ov) => {
             let _ = parse_http_url(ov, "base_url_override")?;
-            (ov, true)
+            (ov, BaseRule::Forced)
         }
-        None => ("http://localhost", false),
+        None => ("http://localhost", BaseRule::Assumed),
     };
-    let mut parsed = parse_spec(spec_text, default_base, force_override)?;
+    let mut parsed = parse_spec(spec_text, default_base, rule)?;
     let cut = parsed.cut + parsed.endpoints.len().saturating_sub(MAX_REPEATER_SEEDS);
     parsed.endpoints.truncate(MAX_REPEATER_SEEDS);
 
@@ -723,6 +768,7 @@ pub fn build_repeater_seeds_from_spec(
                 name,
                 method: ep.method,
                 url: ep.url,
+                shown: ep.shown,
                 headers: ep.headers,
                 body: ep.sample_body,
                 unresolved: ep.unresolved,
@@ -886,7 +932,7 @@ fn extract_endpoints_from_spec(
     let mut endpoints = Vec::new();
     if val.get("paths").is_some() {
         let resolved_base = if force_base_override {
-            parse_http_url(default_base_url, "base_url_override")?
+            parse_default_base(default_base_url)?
         } else {
             resolve_openapi_base_url(val, default_base_url)?
         };
@@ -924,6 +970,7 @@ fn extract_endpoints_from_spec(
                             method: m,
                             path: path.clone(),
                             url: format!("{clean_base}{path}"),
+                            named: None,
                             summary,
                             headers: json_headers(&sample_body),
                             sample_body,
@@ -941,7 +988,7 @@ fn extract_endpoints_from_spec(
             .get("__schema")
             .or_else(|| val["data"].get("__schema"))
             .unwrap_or(&Value::Null);
-        let parsed_default = parse_http_url(default_base_url, "default_base_url")?;
+        let parsed_default = parse_default_base(default_base_url)?;
         let clean_base = parsed_default.as_str().trim_end_matches('/').to_string();
         let gql_url = if clean_base.ends_with("/graphql") {
             clean_base
@@ -995,6 +1042,7 @@ fn extract_endpoints_from_spec(
                             method: "POST".to_string(),
                             path: format!("/graphql#{op_kind}:{fname}"),
                             url: gql_url.clone(),
+                            named: None,
                             summary: if desc.is_empty() {
                                 format!("GraphQL {op_kind} {fname}")
                             } else {
@@ -1560,7 +1608,7 @@ fn resolve_openapi_base_url(val: &Value, default_base_url: &str) -> Result<Url, 
         if let Ok(abs) = Url::parse(server_url) {
             return validate_http_url(abs, "OpenAPI server URL");
         }
-        let default_url = parse_http_url(default_base_url, "default_base_url")?;
+        let default_url = parse_default_base(default_base_url)?;
         let joined = default_url.join(server_url).map_err(|e| {
             format!("Failed to resolve relative OpenAPI server URL '{server_url}': {e}")
         })?;
@@ -1587,7 +1635,15 @@ fn resolve_openapi_base_url(val: &Value, default_base_url: &str) -> Result<Url, 
         return parse_http_url(&format!("{scheme}://{host}{bp}"), "Swagger base URL");
     }
 
-    parse_http_url(default_base_url, "default_base_url")
+    parse_default_base(default_base_url)
+}
+
+/// The base address for a file that names no server.
+fn parse_default_base(base: &str) -> Result<Url, String> {
+    if base.trim().is_empty() {
+        return Err("the file names no server: give a base URL".to_string());
+    }
+    parse_http_url(base, "base URL")
 }
 
 fn parse_http_url(raw: &str, label: &str) -> Result<Url, String> {

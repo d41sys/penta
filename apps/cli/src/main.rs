@@ -2641,14 +2641,15 @@ fn execute_import_api_cmd(
         found
             .endpoints
             .iter()
-            .map(|e| (e.method.as_str(), e.url.as_str())),
+            .map(|e| (e.method.as_str(), e.url.as_str(), e.shown.as_str())),
     );
     let unresolved = found
         .endpoints
         .iter()
         .filter(|e| !e.unresolved.is_empty())
         .count();
-    // Never the headers, bodies or queries: a file's credentials are in them.
+    // Never the headers, bodies, queries or what a variable puts in a path: a file's
+    // credentials are in them.
     if as_json {
         let endpoints: Vec<_> = found
             .endpoints
@@ -2656,7 +2657,7 @@ fn execute_import_api_cmd(
             .map(|e| {
                 serde_json::json!({
                     "method": e.method,
-                    "url": proxy::shown_url(&e.url),
+                    "url": e.shown,
                     "unresolved": e.unresolved,
                 })
             })
@@ -2690,7 +2691,7 @@ fn execute_import_api_cmd(
             println!(
                 "  {} {}",
                 e.method,
-                printable(&format!("{}{needs}", proxy::shown_url(&e.url)))
+                printable(&format!("{}{needs}", e.shown))
             );
         }
         for url in &outside {
