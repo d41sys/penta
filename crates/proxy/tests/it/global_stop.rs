@@ -491,7 +491,7 @@ async fn a_proxied_request_stops(said: &'static [u8]) -> Outcome {
         "{}",
         row.state_reason
     );
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -568,7 +568,7 @@ async fn an_unread_end_of_a_download_does_not_hold_up_a_stop() -> Outcome {
         LENGTH,
         "the client still gets all of it"
     );
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -609,6 +609,6 @@ async fn a_proxied_request_waiting_its_turn_is_not_sent_after_a_stop() -> Outcom
     assert!(report.running.is_empty(), "{report:?}");
     assert_eq!(answer?.0, 502);
     assert_eq!(sent.load(Ordering::SeqCst), 1);
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }

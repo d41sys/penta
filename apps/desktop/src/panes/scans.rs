@@ -1037,6 +1037,42 @@ mod tests {
             ),
             post(
                 "/api/graphql",
+                JSON,
+                r#"{"operationName":"DeleteUser","query":null,"extensions":{}}"#,
+            ),
+            post(
+                "/api/graphql",
+                JSON,
+                r#"{"operationName":"DeleteUser","query":"","extensions":{}}"#,
+            ),
+            post(
+                "/api/graphql",
+                FORM,
+                "operationName=DeleteUser&extensions=%7B%7D",
+            ),
+            post("/api/graphql", FORM, "operationName=DeleteUser&query="),
+            post("/api", JSON, r#"{"operation_name":"delete_user"}"#),
+            post("/dns/zone/drop", FORM, "id=1"),
+            post("/dns", JSON, r#"{"action":"zone_drop"}"#),
+            post(
+                "/api/graphql",
+                JSON,
+                r#"{"query":"mutation { dropZone(id: 1) }"}"#,
+            ),
+            post("/api", JSON, r#"{"OperationName":"DeleteUser"}"#),
+            post(
+                "/api/graphql?operationName=DeleteUser",
+                JSON,
+                r#"{"query":"mutation DeleteUser { deleteUser(id: 5) { id } }"}"#,
+            ),
+            call(
+                "GET",
+                "/api/graphql?operationName=DeleteUser&extensions=%7B%7D",
+                &[],
+                "",
+            ),
+            post(
+                "/api/graphql",
                 "application/graphql",
                 "mutation { revokeToken }",
             ),
@@ -1114,6 +1150,22 @@ mod tests {
                 "/api/graphql",
                 JSON,
                 r#"{"operationName":"GetRemoveMemberDialog","query":"query GetRemoveMemberDialog { members }"}"#,
+            ),
+            post(
+                "/api/graphql",
+                FORM,
+                "operationName=GetRemoveMemberDialog&query=query+GetRemoveMemberDialog+%7B+members+%7D",
+            ),
+            post(
+                "/api/graphql?operationName=GetRemoveMemberDialog",
+                JSON,
+                r#"{"query":"query GetRemoveMemberDialog { members }"}"#,
+            ),
+            call(
+                "GET",
+                "/api/graphql?operationName=GetRemoveMemberDialog&query=%7B+members+%7D",
+                &[],
+                "",
             ),
             post(
                 "/api/graphql",

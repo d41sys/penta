@@ -197,27 +197,27 @@ secondary-press-at 600 291
 tick 100
 settle
 expect history-menu:menu:2 label = Add host to scope
-expect history-menu:menu:9 label = Copy
-hover history-menu:menu:9
+expect history-menu:menu:10 label = Copy
+hover history-menu:menu:10
 tick 600
-press history-menu:menu:9:sub:0
+press history-menu:menu:10:sub:0
 tick 100
 settle
 expect-clipboard https://shop.example:443/rest/basket/36
 secondary-press-at 600 291
 tick 100
 settle
-hover history-menu:menu:8
+hover history-menu:menu:9
 tick 600
-press history-menu:menu:8:sub:3
+press history-menu:menu:9:sub:3
 tick 100
 settle
 secondary-press-at 600 291
 tick 100
 settle
-hover history-menu:menu:7
+hover history-menu:menu:8
 tick 600
-press history-menu:menu:7:sub:0
+press history-menu:menu:8:sub:0
 tick 100
 settle
 type csrf token
@@ -228,9 +228,9 @@ expect history-r43-note text = csrf token
 secondary-press-at 600 291
 tick 100
 settle
-hover history-menu:menu:9
+hover history-menu:menu:10
 tick 600
-press history-menu:menu:9:sub:2
+press history-menu:menu:10:sub:2
 tick 100
 settle
 expect-clipboard import requests\n\nurl = "https://shop.example:443/rest/basket/36"\nheaders = {\n    "User-Agent": "Mozilla/5.0 (Macintosh)",\n    "Accept": "*/*",\n}\nresp = requests.request("GET", url, headers=headers, timeout=15)\nprint(resp.status_code, resp.text)\n

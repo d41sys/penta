@@ -252,7 +252,7 @@ async fn proxy_caps_oversized_incoming_request_bodies_with_413()
         "oversized requests must not be forwarded to upstream"
     );
 
-    running.shutdown();
+    running.shutdown().await;
     server.abort();
     Ok(())
 }

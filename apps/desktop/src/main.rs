@@ -82,6 +82,8 @@ pub struct App {
     pub organizer: organizer::State,
     /// The message menu's results dialog (Find comments, scripts, references).
     pub message: panes::message::State,
+    /// The dialog editing a selection decoded, while it is open.
+    pub decoded: Option<panes::editor::decoded::Open>,
     pub sessions: sessions::State,
     pub authz: authz::State,
     pub collaborator: collaborator::State,
@@ -181,6 +183,7 @@ impl App {
             logger: history::State::new(history::Log::Logger),
             organizer: organizer::State::default(),
             message: panes::message::State::default(),
+            decoded: None,
             sessions: sessions::State::default(),
             authz: authz::State::default(),
             collaborator: collaborator::State::default(),
@@ -734,6 +737,7 @@ impl App {
         self.logger = history::State::new(history::Log::Logger);
         self.organizer = organizer::State::default();
         self.message = panes::message::State::default();
+        self.decoded = None;
         self.sessions = sessions::State::default();
         self.authz = authz::State::default();
         self.collaborator = collaborator::State::default();
@@ -810,13 +814,13 @@ fn start_bus_bridge(host: &Host, ui: &Proxy<App>, epoch: u64) {
 fn shutdown_host_services(old_host: Arc<Host>) {
     old_host.runtime().block_on(async {
         if let Some(proxy) = old_host.proxy.lock().await.take() {
-            proxy.shutdown();
+            proxy.shutdown().await;
         }
         if let Some(lab) = old_host.active_lab.lock().await.take() {
             lab.shutdown();
         }
         if let Some(mut socks5) = old_host.active_socks5.lock().await.take() {
-            socks5.shutdown();
+            socks5.shutdown().await;
         }
         if let Some(mut oast) = old_host.active_oast.lock().await.take() {
             oast.shutdown().await;
@@ -869,6 +873,7 @@ fn view(app: &App, cx: &Cx) -> El<App> {
         .into_iter()
         .chain(panes::settings::dialog(app, cx))
         .chain(panes::message::overlay(app, cx))
+        .chain(panes::editor::decoded::dialog(app, cx))
         .chain(shell::palette(app, cx))
         .chain(crash_notice::dialog(app, cx))
         .collect();
@@ -1429,6 +1434,43 @@ mod tests {
             until(&mut rt, "the answer", said);
             rt.update(|app, _| app.toasts = ToastQueue::default());
         }
+    }
+
+    /// A browser opened from a message or a PoC starts the proxy, also when the browser itself
+    /// then fails to open: the switch says so, and pressing it stops the proxy.
+    #[test]
+    fn a_browser_launch_that_started_the_proxy_shows_it_running() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder =
+            crate::backend::workspace_catalog::create_workspace_dir(&temp.path().join("w"), "W")
+                .unwrap();
+        let app = App::new(&folder, true);
+        let mut rt = Runtime::new(app, crate::view, (1280.0, 800.0), 1.0, false);
+        crate::setup(&mut rt, true);
+        let host = rt.state().host.clone().unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        host.runtime()
+            .block_on(host.save_listener("127.0.0.1".to_string(), port))
+            .unwrap();
+
+        rt.update(|app, _| {
+            let start = host.start_proxy();
+            let launch = async move { start.await.and(Err::<(), _>("no browser".to_string())) };
+            app.launch_browser(launch, |app, result| {
+                app.toast(Tone::Danger, result.unwrap_err());
+            });
+        });
+        until(&mut rt, "the launch", |a| !a.toasts.shown().is_empty());
+        assert_eq!(rt.state().toasts.shown()[0].text, "no browser");
+        assert_eq!(rt.state().proxy_addr, Some(format!("127.0.0.1:{port}")));
+
+        rt.update(|app, _| app.toggle_proxy());
+        until(&mut rt, "the stop", |a| a.proxy_addr.is_none());
+        assert_eq!(host.runtime().block_on(host.proxy_addr()), None);
     }
 
     #[test]

@@ -5,9 +5,11 @@
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Instant;
 
-use ::plugins::run_luau_http_hook;
+use ::plugins::{
+    ScriptCancel, ScriptEnd, ScriptHost, ScriptLimit, ScriptLimits, ScriptReport, run_script,
+    script_message, workspace_view,
+};
 use domain::store::{TrafficPage, TrafficQueryFilter, TrafficSort};
 use domain::{AuditTemplateRecord, BlobStore, HeaderList, TrafficRecord, WorkspaceStore};
 use proxy::active::{AuditRequest, CustomCheckTestReport, test_custom_check};
@@ -17,7 +19,7 @@ use proxy::{
     decode_body_for_text, evaluate_yaml_template, parse_yaml_template, sample_audit_template_yaml,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use weft::kit::{CodeEditor, MenuOption, Tone};
 use weft::{Act, Align, Builtin, Cursor, Cx, El, col, row};
 
@@ -55,6 +57,9 @@ pub(crate) use plugins::{confirm_exit, confirm_switch, license_tone, license_war
 /// closing the window, quitting, switching workspace. Returns (and logs) the jobs that had
 /// not stopped in time; their leftover containers are removed when Penta next starts.
 pub(crate) fn stop_running_jobs(st: &State) -> Vec<String> {
+    if let Some((_, cancel)) = &st.script_running {
+        cancel.cancel();
+    }
     let left = plugins::stop_running_jobs(&st.plugins, plugins::JOB_TEARDOWN_WAIT);
     if !left.is_empty() {
         eprintln!(
@@ -140,9 +145,16 @@ pub struct State {
     script_name: String,
     script_entry: String,
     script_source: String,
-    script_history_idx: usize, // 0 = Sample message, 1.. = history_choices[i-1]
-    script_running: bool,
-    script_output: Option<ScriptRunOutput>,
+    /// Whether the saved scripts may run on this computer.
+    scripts_allowed: bool,
+    script_history_idx: usize, // 0 = no exchange, 1.. = history_choices[i-1]
+    /// The run under way: its number, and what ends it.
+    script_running: Option<(u64, ScriptCancel)>,
+    script_runs: u64,
+    /// What the last run logged and returned.
+    script_log: String,
+    /// What came of the last run, or why it did not start.
+    script_result: Option<Result<ScriptReport, String>>,
 
     // YAML Templates
     templates: Vec<AuditTemplateRecord>,
@@ -194,9 +206,12 @@ impl Default for State {
             script_name: "Inspect Message".to_string(),
             script_entry: "run".to_string(),
             script_source: SAMPLE_LUAU_SCRIPT.to_string(),
+            scripts_allowed: true,
             script_history_idx: 0,
-            script_running: false,
-            script_output: None,
+            script_running: None,
+            script_runs: 0,
+            script_log: String::new(),
+            script_result: None,
 
             templates: Vec::new(),
             selected_template_id: None,
@@ -241,7 +256,11 @@ impl State {
                 self.script_source = SAMPLE_LUAU_SCRIPT.to_string();
             }
         }
-        self.script_output = None;
+        // A run under way goes on, and its result still shows.
+        if self.script_running.is_none() {
+            self.script_result = None;
+            self.script_log.clear();
+        }
     }
 
     fn set_yaml_draft(&mut self, next: String) {
@@ -277,13 +296,9 @@ impl State {
             .collect()
     }
 
-    fn selected_script_message(&self) -> Value {
-        if let Some(idx) = self.script_history_idx.checked_sub(1)
-            && let Some(choice) = self.history_choices.get(idx)
-        {
-            return choice.message_json.clone();
-        }
-        sample_script_message()
+    fn selected_exchange(&self) -> Option<i64> {
+        let idx = self.script_history_idx.checked_sub(1)?;
+        Some(self.history_choices.get(idx)?.id)
     }
 }
 
@@ -453,10 +468,6 @@ pub fn header_tools(app: &App) -> ui::HeaderTools<App> {
                     |app: &mut App, _| save_script_action(app, false),
                 )
                 .more(
-                    MenuOption::new(app.text("extensions.script.run_sample"))
-                        .on_press(|app: &mut App, _| app.extensions.script_history_idx = 0),
-                )
-                .more(
                     MenuOption::new(app.text("extensions.script.duplicate"))
                         .disabled(!selected)
                         .on_press(|app: &mut App, _| save_script_action(app, true)),
@@ -465,14 +476,24 @@ pub fn header_tools(app: &App) -> ui::HeaderTools<App> {
                     MenuOption::new(app.text("extensions.script.delete"))
                         .disabled(!selected)
                         .on_press(|app: &mut App, _| delete_script_action(app)),
+                );
+            tools = if st.script_running.is_some() {
+                tools.primary(
+                    "extensions-script-run",
+                    &app.text("ui.stop"),
+                    Some(Builtin::Stop),
+                    false,
+                    |app: &mut App, _| stop_script_action(app),
                 )
-                .primary(
+            } else {
+                tools.primary(
                     "extensions-script-run",
                     &app.text("extensions.script.run"),
                     Some(Builtin::Play),
-                    st.script_running,
+                    app.host.is_none(),
                     |app: &mut App, _| run_script_action(app),
-                );
+                )
+            };
         }
         ExtensionsTab::YamlTemplates => {
             if !st.templates.is_empty() {

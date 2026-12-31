@@ -118,7 +118,7 @@ async fn running_proxy_applies_scope_updates_and_rechecks_paused_requests()
         assert_eq!(running.addr, addr);
     }
 
-    running.shutdown();
+    running.shutdown().await;
     Ok(())
 }
 
@@ -242,7 +242,7 @@ async fn asset_intercept_rules_block_before_upstream_dial_in_proxy_and_replay()
         "upstream server must never be dialed when blocked by AssetInterceptRule"
     );
 
-    running.shutdown();
+    running.shutdown().await;
     server_handle.abort();
     Ok(())
 }
@@ -372,7 +372,7 @@ async fn pacer_and_stateful_leases_track_enforce_and_release_via_raii()
         "lease must be released on transport error via Drop"
     );
 
-    running.shutdown();
+    running.shutdown().await;
     Ok(())
 }
 
@@ -484,7 +484,7 @@ async fn assessment_identity_ua_injects_only_on_matching_origin()
     assert!(rep_b.body_utf8.contains("ReplayClient/1.0"));
     assert!(!rep_b.body_utf8.contains("Penta-Assessment/1.0"));
 
-    running.shutdown();
+    running.shutdown().await;
     Ok(())
 }
 
@@ -575,7 +575,7 @@ async fn session_jar_ingests_set_cookie_injects_on_same_origin_and_never_leaks_c
         "session cookie scoped to 127.0.0.1 must never leak to another hostname"
     );
 
-    running.shutdown();
+    running.shutdown().await;
     Ok(())
 }
 
@@ -665,6 +665,8 @@ async fn request_response_hooks_and_suite_logger_sitemap_wire_live()
         Some("tampered-by-hook")
     );
 
+    running.shutdown().await;
+
     // 3. Verify SuiteLogger captured both Proxy and Repeater entries with accurate tags
     let logger_guard = suite_logger.lock().map_err(|_| "suite logger poisoned")?;
     assert_eq!(logger_guard.len(), 2);
@@ -690,8 +692,6 @@ async fn request_response_hooks_and_suite_logger_sitemap_wire_live()
     assert_eq!(origins[0].total_requests, 2);
     assert!(origins[0].find_node("/api/v1/items").is_some());
     assert!(origins[0].find_node("/api/v1/orders").is_some());
-
-    running.shutdown();
     Ok(())
 }
 
@@ -813,7 +813,7 @@ async fn an_endless_event_stream_passes_through_is_recorded_in_bounds_and_stops(
     let persisted_sse = store.list_sse_events(20)?;
     assert!(persisted_sse.len() >= 4);
 
-    running.shutdown();
+    running.shutdown().await;
     sse_server.abort();
     Ok(())
 }
@@ -1045,7 +1045,7 @@ async fn an_asset_rule_on_the_upstream_proxy_blocks_the_send_before_dialing()
         "blocked upstream proxy must never be dialed"
     );
 
-    running.shutdown();
+    running.shutdown().await;
     srv_handle.abort();
     drop(target_listener);
     Ok(())
@@ -1125,7 +1125,7 @@ async fn adversarial_request_hook_cannot_bypass_passive_only_lock_or_confuse_aut
         escalated_replay,
         Err(ReplayError::PolicyDenied(_))
     ));
-    running_passive.shutdown();
+    running_passive.shutdown().await;
 
     // 2. Hook mutating req.path to authority confusion (`@evil.example:80/steal`), absolute URI
     //    (`http://evil.example/pwn`), or CRLF smuggling MUST be rejected before dial
@@ -1176,7 +1176,7 @@ async fn adversarial_request_hook_cannot_bypass_passive_only_lock_or_confuse_aut
             replay_err.is_err(),
             "replay must reject malicious hook path '{bad_path}'"
         );
-        running.shutdown();
+        running.shutdown().await;
     }
 
     // 3. Hook injecting CRLF in request header MUST be rejected before dial
@@ -1198,7 +1198,7 @@ async fn adversarial_request_hook_cannot_bypass_passive_only_lock_or_confuse_aut
     .await?;
     let crlf_resp = send_raw_http_via_proxy(running_crlf.addr, &get_req).await?;
     assert!(crlf_resp.contains("502 Bad Gateway"));
-    running_crlf.shutdown();
+    running_crlf.shutdown().await;
 
     assert_eq!(
         upstream_hits.load(Ordering::SeqCst),

@@ -1337,7 +1337,7 @@ fn open_in_testing_browser(app: &mut App) {
         return;
     }
     app.poc.launching = true;
-    app.spawn(host.open_poc_in_testing_browser(html), |app, _, result| {
+    app.launch_browser(host.open_poc_in_testing_browser(html), |app, result| {
         app.poc.launching = false;
         match result {
             Ok(url) => app.toast(Tone::Success, app.format("poc.opened", &[("url", &url)])),

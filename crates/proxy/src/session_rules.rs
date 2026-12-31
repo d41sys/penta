@@ -477,8 +477,7 @@ fn apply_cookie_jar(
     let cookies: Vec<SessionCookieRecord> = jar.into_values().collect();
     if let Some(header) = build_cookie_header_for_url(&cookies, &req.url) {
         for (name, value) in cookie_pairs(&header) {
-            // A server chose the value: it names none of the person's secrets.
-            if !cookie_tested(tested, name) && protect::extract_vault_handles(value).is_empty() {
+            if !cookie_tested(tested, name) {
                 set_request_cookie(&mut req.headers, name, value);
             }
         }
@@ -707,6 +706,34 @@ mod tests {
         // The server took the token; History holds the marker in its place.
         assert_eq!(headers.get("Authorization"), Some("[SESSION:test rule]"));
         assert_eq!(headers.get("Cookie"), Some("sid=[SESSION:test rule]"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_jar_cookie_naming_a_secret_is_never_sent() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let addr = start_app().await?;
+        let store = WorkspaceStore::open_in_memory()?;
+        record_set_cookie(
+            &store,
+            &addr.to_string(),
+            "a={{vault:prod/api/key}}\nb={{secret:password}}\n{{vault:prod/x}}=1\ntheme=dark",
+        )?;
+        save_session_rules(
+            &store,
+            &[rule(
+                vec![SessionRuleTool::Repeater],
+                vec![SessionAction::UseCookieJar],
+            )],
+        )?;
+        // With no vault, a handle left in the request would refuse the send.
+        let resp = send(addr, &store, "/echo", ToolSource::Repeater).await?;
+        let cookie_line = resp
+            .body_utf8
+            .lines()
+            .find(|l| l.starts_with("cookie:"))
+            .ok_or("request carried no Cookie header")?;
+        assert_eq!(cookie_line.trim(), "cookie: theme=dark");
         Ok(())
     }
 

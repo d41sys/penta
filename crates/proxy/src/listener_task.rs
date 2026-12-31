@@ -1,4 +1,4 @@
-//! The task behind a callback listener, and how it is stopped.
+//! The task behind a listener, and how it is stopped.
 
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;

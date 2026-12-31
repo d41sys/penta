@@ -264,6 +264,9 @@ fn workspace(case: &str, look: Look) -> PathBuf {
     })
     .to_string();
     store.set_kv("proxy_listener_json", &listener, T0).unwrap();
+    if case.ends_with("sitemap") {
+        seed_scripts(&folder, &store);
+    }
     if case.starts_with(WEB_API) {
         store.set_kv("weft_profile", "web_api", T0).unwrap();
     }
@@ -281,6 +284,63 @@ fn workspace(case: &str, look: Look) -> PathBuf {
         )
         .unwrap();
     folder
+}
+
+/// A host of the Site map's own, after every other: a page's inline script and a bundle that
+/// name endpoints (one of them called), hold a key and packages and point to a source map.
+fn seed_scripts(folder: &Path, store: &WorkspaceStore) {
+    let layout = domain::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
+    let blobs = domain::BlobStore::open(&layout.blobs_dir).unwrap();
+    let key = format!("AKIA{}", "Z3MTL7QKD5WJ9R2P");
+    let bundle = format!(
+        "var k=\"{key}\";fetch(\"/api/orders\");fetch(`/api/orders/${{id}}/refunds`);\
+         fetch(\"/api/session\");r(\"./node_modules/@scope/logger/index.js\")\n\
+         //# sourceMappingURL=app.js.map\n"
+    );
+    for (host, path, content_type, body) in [
+        (
+            "zz.example",
+            "/",
+            "text/html",
+            "<script src=\"/static/jquery-1.8.3.min.js\"></script>\
+             <script>fetch(\"/rest/admin/users\")</script>",
+        ),
+        (
+            "zz.example",
+            "/static/app.js",
+            "application/javascript",
+            bundle.as_str(),
+        ),
+        ("zz.example", "/api/session", "application/json", "{}"),
+        // A script of another host that only the page loaded.
+        (
+            "cdn.example",
+            "/widget.js",
+            "application/javascript",
+            "fetch(\"/api/widget/config\")",
+        ),
+    ] {
+        let mut headers = domain::HeaderList::new();
+        headers.push("Content-Type", content_type);
+        let record = domain::TrafficRecord {
+            timestamp_ms: T0,
+            method: "GET".to_string(),
+            host: format!("{host}:443"),
+            path: path.to_string(),
+            status_code: 200,
+            response_blob_hash: Some(blobs.put(body.as_bytes(), &domain::blobs::pin()).unwrap()),
+            request_headers_json: format!(
+                r#"[["Host","{host}"],["Referer","https://zz.example/"]]"#
+            ),
+            response_headers_json: headers.to_json(),
+            scheme: domain::TrafficScheme::Https,
+            state: domain::TrafficState::Complete,
+            ..domain::TrafficRecord::default()
+        };
+        store
+            .record_traffic_timed(&record, "", body, Some(5))
+            .unwrap();
+    }
 }
 
 /// What `{attach}` in a page's steps names.
@@ -3371,6 +3431,24 @@ impl<'a> Region<'a> {
         Some(())
     }
 
+    fn sitemap_js(&mut self) -> Option<()> {
+        let (pane, tree, js) = (
+            self.at("sitemap-pane")?,
+            self.at("sitemap-tree")?,
+            self.at("sitemap-js")?,
+        );
+        self.near(js.right(), pane.right(), "the report reaches the edge");
+        self.near(js.bottom(), pane.bottom(), "the report reaches the bottom");
+        self.near(tree.y, js.y, "tree and report start together");
+        let gap = js.x - tree.right();
+        self.ensure(
+            gap <= DIVIDER + REGION_EPS,
+            "tree and report",
+            format!("a {gap} px gap"),
+        );
+        Some(())
+    }
+
     fn sitemap_pair(&mut self) -> Option<()> {
         let (pane, requests, pair) = (
             self.at("sitemap-pane")?,
@@ -3567,6 +3645,7 @@ fn regions(shot: &Shot) -> Vec<Finding> {
     }
     let mut r = Region::new(shot);
     let _ = match (shot.case.as_str(), shot.page.as_str()) {
+        ("sitemap", "javascript") => r.sitemap_js(),
         ("sitemap", "selected") => r.sitemap(),
         ("sitemap", "request-chosen") => r.sitemap_pair(),
         ("scope", "") => r.scope(false),

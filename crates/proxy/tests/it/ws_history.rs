@@ -310,7 +310,7 @@ async fn proxied_websocket_is_recorded_rewritten_held_and_repeated() -> TestResu
     })
     .await?;
 
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -388,7 +388,7 @@ async fn excluded_websocket_path_is_relayed_but_not_recorded() -> TestResult {
 
     assert!(store.list_ws_connections(10)?.is_empty());
     assert!(store.list_traffic(10)?.is_empty());
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -421,7 +421,7 @@ async fn a_websocket_to_a_site_outside_scope_is_neither_held_nor_recorded() -> T
     assert_eq!(client.recv().await?, b"hello");
     assert!(store.list_ws_connections(10)?.is_empty());
     assert!(store.list_traffic(10)?.is_empty());
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -453,6 +453,6 @@ async fn a_websocket_of_the_crawl_is_the_crawlers_and_never_held() -> TestResult
     assert_eq!(client.recv().await?, b"hello");
     assert_eq!(store.list_traffic(10)?[0].tool, TrafficTool::Crawler);
     assert_eq!(store.list_ws_connections(10)?[0].tool, TrafficTool::Crawler);
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }

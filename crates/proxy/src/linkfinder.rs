@@ -191,23 +191,31 @@ pub enum Script {
 pub fn scripts(body: &str, base: &str) -> Vec<Script> {
     let base = Url::parse(base).ok();
     let mut out = Vec::new();
-    for s in SCRIPT.captures_iter(bounded(body)) {
+    for (src, code) in script_blocks(bounded(body)) {
         if out.len() >= MAX_RESULTS {
             break;
         }
-        let attrs = s.get(1).map_or("", |m| m.as_str());
-        let src = SRC_ATTR.captures(attrs).and_then(|c| first_group(&c));
         if let Some(src) = src {
             let resolved = base.as_ref().and_then(|b| resolve(b, &src));
             out.push(Script::External(resolved.unwrap_or_else(|| snippet(&src))));
             continue;
         }
-        let code = snippet(s.get(2).map_or("", |m| m.as_str()));
+        let code = snippet(code);
         if !code.is_empty() {
             out.push(Script::Inline(code));
         }
     }
     out
+}
+
+/// Each `<script>` block of `body`, in document order: its `src` attribute when it has one,
+/// and the whole text written inside it.
+pub(crate) fn script_blocks(body: &str) -> impl Iterator<Item = (Option<String>, &str)> {
+    SCRIPT.captures_iter(body).map(|s| {
+        let attrs = s.get(1).map_or("", |m| m.as_str());
+        let src = SRC_ATTR.captures(attrs).and_then(|c| first_group(&c));
+        (src, s.get(2).map_or("", |m| m.as_str()))
+    })
 }
 
 /// `url` without its fragment and with a bare origin's path as `/`, for comparing.

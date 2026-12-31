@@ -114,7 +114,7 @@ async fn listener_refuses_a_routed_proxy_the_policy_forbids() -> TestResult {
             let head = ask(running.addr, &request).await?;
             assert!(head.starts_with("HTTP/1.1 403"), "{host}: {head}");
         }
-        running.shutdown();
+        running.shutdown().await;
     }
     assert_eq!(hits.load(Ordering::SeqCst), 0);
     Ok(())
@@ -133,7 +133,7 @@ async fn in_scope_tls_passthrough_refuses_a_routed_proxy_the_policy_forbids() ->
         )
         .await?;
         assert!(head.starts_with("HTTP/1.1 403"), "{host}: {head}");
-        running.shutdown();
+        running.shutdown().await;
     }
     assert_eq!(hits.load(Ordering::SeqCst), 0);
     Ok(())
@@ -160,7 +160,7 @@ async fn in_scope_tls_passthrough_refuses_a_name_resolving_to_a_denied_address()
     .await?;
     assert!(head.starts_with("HTTP/1.1 403"), "{head}");
     assert_eq!(hits.load(Ordering::SeqCst), 0);
-    running.shutdown();
+    running.shutdown().await;
     Ok(())
 }
 
@@ -268,7 +268,7 @@ async fn retry_after_from_an_upstream_reaches_the_pacer() -> TestResult {
     )
     .await?;
     assert!(head.starts_with("HTTP/1.1 429"), "{head}");
-    upgrading.shutdown();
+    upgrading.shutdown().await;
 
     // Well past the profile's own backoff, well short of what the server asked.
     tokio::time::pause();
@@ -282,7 +282,7 @@ async fn retry_after_from_an_upstream_reaches_the_pacer() -> TestResult {
     tokio::time::advance(std::time::Duration::from_secs(11)).await;
     assert!(through_listener.try_acquire(&host_port));
     assert!(through_repeater.try_acquire(&host_port));
-    running.shutdown();
+    running.shutdown().await;
     Ok(())
 }
 

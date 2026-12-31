@@ -288,7 +288,7 @@ async fn send(
                 _ => format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n"),
             };
             ask(running.addr, &asked).await?;
-            running.shutdown();
+            running.shutdown().await;
         }
         "websocket repeater" => {
             let _ = proxy::open_ws_repeater(
@@ -340,7 +340,7 @@ async fn send(
             client.write_all(&connect).await?;
             let mut reply = [0_u8; 10];
             let _ = client.read_exact(&mut reply).await;
-            socks.shutdown();
+            socks.shutdown().await;
         }
         "crawler" => {
             let _ = proxy::crawl_targets(
@@ -442,7 +442,7 @@ async fn out_of_scope_traffic_follows_the_rule_that_matches_it() -> TestResult {
         let running = relaying(destination, proxy).await?;
         let answer = ask(running.addr, &connect(&target.to_string())).await?;
         tokio::time::sleep(Duration::from_millis(50)).await;
-        running.shutdown();
+        running.shutdown().await;
         assert!(
             answer.starts_with("HTTP/1.1 200"),
             "{destination}: {answer}"
@@ -464,7 +464,7 @@ async fn out_of_scope_traffic_follows_the_rule_that_matches_it() -> TestResult {
     }
     let unresolved = ask(running.addr, &connect("cdn.invalid:443")).await?;
     assert!(unresolved.starts_with("HTTP/1.1 502"), "{unresolved}");
-    running.shutdown();
+    running.shutdown().await;
     assert_eq!(logged(&log), Vec::<String>::new());
     Ok(())
 }
@@ -540,7 +540,7 @@ async fn a_proxy_rule_naming_the_listener_itself_is_refused() -> TestResult {
     assert!(!running.chains_upstream(), "the refused value was applied");
     running.update_upstream(upstream)?;
     assert!(running.chains_upstream());
-    running.shutdown();
+    running.shutdown().await;
 
     let mut socks = proxy::start_socks5_proxy(
         "127.0.0.1:0",
@@ -552,7 +552,7 @@ async fn a_proxy_rule_naming_the_listener_itself_is_refused() -> TestResult {
     let own = through(UpstreamKind::Socks5, "127.0.0.1", socks.listen_addr.port())
         .save(&WorkspaceStore::open_in_memory()?, SecretChanges::default())?;
     assert!(socks.update_upstream(own).is_err());
-    socks.shutdown();
+    socks.shutdown().await;
     Ok(())
 }
 
@@ -791,7 +791,7 @@ async fn a_request_held_at_intercept_follows_the_settings_at_forward() -> TestRe
         },
     )?;
     let answer = client.await??;
-    running.shutdown();
+    running.shutdown().await;
     assert_eq!(direct.load(Ordering::SeqCst), 0, "sent direct: {answer}");
     assert_eq!(logged(&log).len(), 1, "{answer}");
     Ok(())
@@ -822,7 +822,7 @@ async fn a_host_name_cannot_write_into_the_proxy_request() -> TestResult {
         let _ = client.read_exact(&mut reply).await;
         assert_ne!(reply[1], 0, "{name:?} was connected");
     }
-    socks.shutdown();
+    socks.shutdown().await;
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(logged(&log), Vec::<String>::new());
     Ok(())

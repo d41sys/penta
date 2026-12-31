@@ -21,8 +21,8 @@ impl ProxyInFolder {
         self.folder.path()
     }
 
-    pub fn shutdown(self) {
-        self.proxy.shutdown();
+    pub async fn shutdown(self) {
+        self.proxy.shutdown().await;
     }
 }
 

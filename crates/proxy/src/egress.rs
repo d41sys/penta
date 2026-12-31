@@ -243,8 +243,6 @@ impl SessionJarStore {
         let eligible: Vec<SessionCookieRecord> = guard
             .iter()
             .filter(|c| is_valid_cookie_record(c) && domain_matches_origin(&target_host, &c.domain))
-            // A server chose the value: it names none of the person's secrets.
-            .filter(|c| protect::extract_vault_handles(&c.value).is_empty())
             .cloned()
             .collect();
         build_cookie_header_for_url(&eligible, target_url)
@@ -1557,7 +1555,7 @@ allow_hosts:\n  - 127.0.0.1:8080\ndeny_hosts: []\nallow_loopback_lab: true\nallo
             ]
         );
 
-        running.shutdown();
+        running.shutdown().await;
         server_handle.abort();
         Ok(())
     }
@@ -1793,7 +1791,7 @@ allow_hosts:\n  - 127.0.0.1:8080\ndeny_hosts: []\nallow_loopback_lab: true\nallo
             ]
         );
 
-        running.shutdown();
+        running.shutdown().await;
         server_handle.abort();
         Ok(())
     }

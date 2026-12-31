@@ -302,7 +302,7 @@ async fn proxy_history_rows_are_complete() -> TestResult {
             .to_ascii_lowercase()
             .contains("content-type")
     );
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -393,7 +393,7 @@ async fn intercept_holds_modifies_drops_and_master_switch_releases() -> TestResu
     assert!(head.starts_with("HTTP/1.1 200"), "{head}");
     assert!(String::from_utf8_lossy(&body).contains("Apple Juice"));
     assert!(intercept.list_pending().is_empty());
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -465,7 +465,7 @@ async fn match_and_replace_rewrites_gzip_response_body() -> TestResult {
         row.request_headers_json.contains("X-Penta-E2E")
             || row.request_headers_json.contains("x-penta-e2e")
     );
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -570,7 +570,7 @@ async fn passive_checks_flag_proxied_responses() -> TestResult {
         );
         assert_eq!(alert.host, authority(&base));
     }
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -1021,7 +1021,7 @@ async fn site_map_groups_proxied_traffic_by_host_and_path() -> TestResult {
         "{paths:?}"
     );
     assert!(paths.contains(&"/api/Products"), "{paths:?}");
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 

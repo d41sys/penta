@@ -847,12 +847,12 @@ fn script_detail(app: &App, cx: &Cx, size: Size, r: &Row) -> El<App> {
                 facts,
             )
         }
-        InstalledView::Output => match (&r.pick, &st.script_output) {
-            (Pick::Script(_), Some(out)) if shown_script && !out.failed => {
-                let version = ui::text_version(&out.output_pretty);
+        InstalledView::Output => match (&r.pick, &st.script_result) {
+            (Pick::Script(_), Some(Ok(_))) if shown_script && !st.script_log.is_empty() => {
+                let version = ui::text_version(&st.script_log);
                 ui::code_view(
                     "extensions-installed-output",
-                    out.output_pretty.clone(),
+                    st.script_log.clone(),
                     version,
                 )
                 .max_height(320.0)
@@ -876,11 +876,18 @@ fn script_detail(app: &App, cx: &Cx, size: Size, r: &Row) -> El<App> {
             }
             _ => role::body(t, cx.text("extensions.detail.no_output")).color(t.colors.text_muted),
         },
-        InstalledView::Errors => match (&r.error, &st.script_output) {
+        InstalledView::Errors => match (&r.error, &st.script_result) {
             (Some(err), _) => role::body(t, err.as_str()).color(t.colors.danger),
-            (None, Some(out)) if shown_script && out.failed => {
-                role::body(t, out.output_pretty.as_str()).color(t.colors.danger)
+            (None, Some(Err(why))) if shown_script => {
+                role::body(t, why.as_str()).color(t.colors.danger)
             }
+            (
+                None,
+                Some(Ok(super::ScriptReport {
+                    end: super::ScriptEnd::Failed(why),
+                    ..
+                })),
+            ) if shown_script => role::body(t, why.as_str()).color(t.colors.danger),
             _ => role::body(t, cx.text("extensions.detail.no_errors")).color(t.colors.text_muted),
         },
     };

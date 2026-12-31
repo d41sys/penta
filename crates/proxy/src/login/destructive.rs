@@ -206,15 +206,15 @@ pub(crate) const DESTRUCTIVE_WORDS: &[&str] = &[
     "đăng xuất",
 ];
 
-/// Whether the `drop` at `at` is that of a drop-down, a drop zone or drag and drop.
+/// Whether the `drop` at `at` is that of a drop-down or of drag and drop.
 fn drops_nothing(words: &[String], at: usize) -> bool {
     let is = |i: Option<usize>, any: &[&str]| {
         i.and_then(|i| words.get(i))
             .is_some_and(|word| any.contains(&word.as_str()))
     };
     words[at] == "drop"
-        && (is(at.checked_add(1), &["down", "zone", "drag"])
-            || is(at.checked_sub(1), &["down", "zone", "drag"])
+        && (is(at.checked_add(1), &["down", "drag"])
+            || is(at.checked_sub(1), &["drag"])
             || is(at.checked_sub(1), &["and"]) && is(at.checked_sub(2), &["drag"]))
 }
 
@@ -258,7 +258,7 @@ fn command_signs_out_or_destroys(command: &str) -> bool {
 /// Whether the parameter `name` is one that says what to do. GraphQL's `operationName` only
 /// names a document, which is judged by what it asks for.
 fn is_action_name(name: &str) -> bool {
-    if normalized_name(name) == "operationname" {
+    if name == "operationName" {
         return false;
     }
     let words = value_words(name);
@@ -290,6 +290,24 @@ fn pair_signs_out_or_destroys(name: &str, value: &str) -> bool {
             .last_chunk::<2>()
             .is_some_and(|two| signs_out(&two.concat()))
         || field_signs_out_or_destroys(name, value)
+}
+
+/// Whether the pairs of one query or body say the request signs out or deletes. A saved
+/// GraphQL query, sent without its document, has only its `operationName` to say what it is.
+/// `document`: whether the request holds one elsewhere.
+fn pairs_sign_out_or_destroy<'a>(
+    mut document: bool,
+    pairs: impl Iterator<Item = (Cow<'a, str>, Cow<'a, str>)>,
+) -> bool {
+    let mut operation = false;
+    for (name, value) in pairs {
+        if pair_signs_out_or_destroys(&name, &value) {
+            return true;
+        }
+        document |= name == "query" && !value.trim().is_empty();
+        operation |= name == "operationName" && command_signs_out_or_destroys(&value);
+    }
+    operation && !document
 }
 
 /// Whether a field nested in a mutation is a command: it starts with such a word. A result's
@@ -332,6 +350,20 @@ fn mutation_signs_out_or_destroys(document: &str) -> bool {
             })
 }
 
+/// Whether a JSON object holds a GraphQL document.
+fn has_document(members: &serde_json::Map<String, Value>) -> bool {
+    members
+        .get("query")
+        .and_then(Value::as_str)
+        .is_some_and(|document| !document.trim().is_empty())
+}
+
+/// Whether a JSON body holds a GraphQL document, which is then judged itself.
+fn holds_document(body: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(body)
+        .is_ok_and(|json| json.as_object().is_some_and(has_document))
+}
+
 fn json_signs_out_or_destroys(value: &Value, depth: usize) -> bool {
     let Some(below) = depth.checked_sub(1) else {
         return false;
@@ -342,8 +374,8 @@ fn json_signs_out_or_destroys(value: &Value, depth: usize) -> bool {
             .any(|item| json_signs_out_or_destroys(item, below)),
         Value::Object(members) => members.iter().any(|(name, value)| match value {
             // Without its document, a saved GraphQL query has only its name to say what it is.
-            Value::String(text) if name == "operationName" && !members.contains_key("query") => {
-                command_signs_out_or_destroys(text)
+            Value::String(text) if name == "operationName" => {
+                !has_document(members) && command_signs_out_or_destroys(text)
             }
             Value::String(text) => field_signs_out_or_destroys(name, text),
             _ => json_signs_out_or_destroys(value, below),
@@ -368,14 +400,16 @@ fn body_signs_out_or_destroys(headers: &HeaderList, body: &[u8]) -> bool {
     }
     if kind.contains("multipart/") {
         let written = headers.get("content-type").unwrap_or_default();
-        return crate::active::multipart_fields(written, text.as_bytes())
-            .into_iter()
-            .any(|(name, value)| pair_signs_out_or_destroys(&name, &value));
+        return pairs_sign_out_or_destroy(
+            false,
+            crate::active::multipart_fields(written, text.as_bytes())
+                .into_iter()
+                .map(|(name, value)| (name.into(), value.into())),
+        );
     }
     // A script often sends a form's fields under no form content type.
     (is_form(headers) || text.contains('=') && !text.contains(char::is_whitespace))
-        && url::form_urlencoded::parse(text.as_bytes())
-            .any(|(name, value)| pair_signs_out_or_destroys(&name, &value))
+        && pairs_sign_out_or_destroy(false, url::form_urlencoded::parse(text.as_bytes()))
 }
 
 /// Whether a request may sign out or delete, going by everything it says: the rule for what
@@ -396,9 +430,7 @@ fn may_sign_out_or_destroy_parts(
                 .any(|header| name.eq_ignore_ascii_case(header))
                 && value.trim().eq_ignore_ascii_case("delete")
         })
-        || url
-            .query_pairs()
-            .any(|(name, value)| pair_signs_out_or_destroys(&name, &value))
+        || pairs_sign_out_or_destroy(holds_document(body), url.query_pairs())
         || body_signs_out_or_destroys(headers, body)
 }
 

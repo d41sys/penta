@@ -213,7 +213,7 @@ async fn live_lab_proxy_export_openapi_and_describe_e2e() -> Result<(), Box<dyn 
     );
 
     // 5. Shut down live proxy & live lab cleanly and drop handles before spawning CLI binary
-    proxy.shutdown();
+    proxy.shutdown().await;
     lab.shutdown();
     drop(store);
     drop(blobs);

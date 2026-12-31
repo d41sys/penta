@@ -767,6 +767,16 @@ impl ScopePolicy {
         }
     }
 
+    /// This policy as automated tools judge by it, whoever handed it in: [`Self::for_operator`]
+    /// undone. For a request whose address someone else chose.
+    #[must_use]
+    pub fn for_automatic(&self) -> Self {
+        Self {
+            operator: false,
+            ..self.clone()
+        }
+    }
+
     /// The policy the steps of a saved login go under: scope and the locks, without the write
     /// approval asked of an agent, since a person saved the steps.
     #[must_use]

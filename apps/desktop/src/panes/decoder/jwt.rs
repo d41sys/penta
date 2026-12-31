@@ -1,19 +1,23 @@
 //! The JWT Workbench: a token (its header, payload and signature in their own colours), the
 //! decoded header and claims as JSON to edit (editing re-encodes the token), its signature
 //! (algorithm, key or secret, whether it verifies) and the attack helpers that build a new token
-//! from it. Verifying and signing use `proxy::decoder_crypto`; nothing here is simulated.
+//! from it. Verifying and signing use `proxy::decoder_crypto`; nothing here is simulated. What
+//! it shares with a token in a request is in [`crate::panes::editor::token`].
 
 use proxy::decoder_crypto::{
     JwtKey, JwtVerification, jwt_sign, jwt_verify, load_jwt_keys, save_jwt_keys,
 };
-use proxy::{DecoderStep, JwtInspectionResult, inspect_jwt, run_decoder_pipeline};
-use serde_json::{Map, Value};
+use proxy::{JwtInspectionResult, inspect_jwt};
 use weft::kit::Tone;
 use weft::{Align, Builtin, Cx, El, Family, Strings, col, rich, row, span};
 
 use super::{Open, forge, muted_label, opener, verdict};
 use crate::App;
 use crate::panes::Pane;
+use crate::panes::editor::token::{
+    BuildError, JsonError, Side, alg_none_token, compact, is_insecure_alg, key_confusion_token,
+    object_error, reassemble, resign_token, shown_json, strip_bearer, token_parts,
+};
 use crate::panes::findings::words::severity_key;
 use ui::{self, FadeScroll, Kind, Size, Tokens, color, form, space};
 
@@ -105,61 +109,6 @@ struct Helpers {
 struct Built {
     token: String,
     note: Note,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Side {
-    Header,
-    Payload,
-}
-
-/// Why text cannot be the header or the claims.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum JsonError {
-    NotObject(Side),
-    Invalid(Side, String),
-}
-
-impl JsonError {
-    fn say(&self, words: &Strings) -> String {
-        match self {
-            Self::NotObject(side) => words
-                .get(match side {
-                    Side::Header => "decoder.jwt.header_not_object",
-                    Side::Payload => "decoder.jwt.claims_not_object",
-                })
-                .to_string(),
-            Self::Invalid(side, error) => words.format(
-                match side {
-                    Side::Header => "decoder.jwt.header_invalid",
-                    Side::Payload => "decoder.jwt.claims_invalid",
-                },
-                &[("error", error)],
-            ),
-        }
-    }
-}
-
-/// Why a helper built no token: the editors' JSON, or the signer's own words.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum BuildError {
-    Json(JsonError),
-    Signer(String),
-}
-
-impl From<JsonError> for BuildError {
-    fn from(why: JsonError) -> Self {
-        Self::Json(why)
-    }
-}
-
-impl BuildError {
-    fn say(&self, words: &Strings) -> String {
-        match self {
-            Self::Json(why) => why.say(words),
-            Self::Signer(why) => why.clone(),
-        }
-    }
 }
 
 /// What was checked about a built token.
@@ -345,211 +294,6 @@ fn verified_note(token: &str, key: &str, against: Against) -> Note {
         },
         Err(e) => Note::Unchecked(e),
     }
-}
-
-// ---- Pure helpers -------------------------------------------------------------------------
-
-pub(super) fn strip_bearer(raw: &str) -> &str {
-    let trimmed = raw.trim();
-    if trimmed.len() >= 7
-        && trimmed.as_bytes()[..6].eq_ignore_ascii_case(b"bearer")
-        && trimmed.as_bytes()[6].is_ascii_whitespace()
-    {
-        trimmed[6..].trim()
-    } else {
-        trimmed
-    }
-}
-
-pub(super) fn is_insecure_alg(alg: &str) -> bool {
-    let lower = alg.trim().to_ascii_lowercase();
-    lower.is_empty() || lower == "none" || lower == "missing"
-}
-
-/// A token's three dot-separated parts, whatever they hold.
-fn token_parts(raw: &str) -> Option<[&str; 3]> {
-    let mut parts = strip_bearer(raw).split('.');
-    match (parts.next(), parts.next(), parts.next(), parts.next()) {
-        (Some(h), Some(p), Some(s), None) => Some([h, p, s]),
-        _ => None,
-    }
-}
-
-fn b64url_encode(bytes: &[u8]) -> String {
-    let out = run_decoder_pipeline(bytes, &[DecoderStep::Base64UrlEncode]);
-    String::from_utf8(out.final_output.0).unwrap_or_default()
-}
-
-fn decoded_text(segment: &str) -> String {
-    let out = run_decoder_pipeline(segment.as_bytes(), &[DecoderStep::Base64UrlDecode]);
-    String::from_utf8_lossy(&out.final_output.0).into_owned()
-}
-
-/// `json` with its white space laid out again: indented when `pretty`, else none. Only white
-/// space changes, so keys keep their order and numbers their digits.
-fn layout_json(json: &str, pretty: bool) -> String {
-    let mut out = String::with_capacity(json.len());
-    let mut depth = 0usize;
-    let mut chars = json.chars().filter({
-        let (mut quoted, mut escaped) = (false, false);
-        move |&c| {
-            let keep = quoted || !c.is_ascii_whitespace();
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = quoted;
-            } else if c == '"' {
-                quoted = !quoted;
-            }
-            keep
-        }
-    });
-    let line = |out: &mut String, depth: usize| {
-        if pretty {
-            out.push('\n');
-            out.extend(std::iter::repeat_n("  ", depth));
-        }
-    };
-    let (mut quoted, mut escaped) = (false, false);
-    let mut next = chars.next();
-    while let Some(c) = next {
-        next = chars.next();
-        if quoted {
-            out.push(c);
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == '"' {
-                quoted = false;
-            }
-            continue;
-        }
-        match c {
-            '{' | '[' => {
-                out.push(c);
-                depth += 1;
-                if !matches!(next, Some('}' | ']')) {
-                    line(&mut out, depth);
-                }
-            }
-            '}' | ']' => {
-                depth = depth.saturating_sub(1);
-                if !out.ends_with(['{', '[']) {
-                    line(&mut out, depth);
-                }
-                out.push(c);
-            }
-            ',' => {
-                out.push(c);
-                line(&mut out, depth);
-            }
-            ':' if pretty => out.push_str(": "),
-            _ => {
-                quoted = c == '"';
-                out.push(c);
-            }
-        }
-    }
-    out
-}
-
-/// A segment as its editor shows it: indented where it is JSON, else as it decodes.
-fn shown_json(segment: &str) -> String {
-    let text = decoded_text(segment);
-    if serde_json::from_str::<serde::de::IgnoredAny>(&text).is_ok() {
-        layout_json(&text, true)
-    } else {
-        text
-    }
-}
-
-/// The editor's JSON as a token carries it; text that is not JSON is left as typed.
-fn compact(text: &str) -> String {
-    if serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok() {
-        layout_json(text, false)
-    } else {
-        text.to_string()
-    }
-}
-
-/// The compact token for a header and claims as JSON text (encoded as given) and a signature
-/// already in Base64URL.
-fn assemble(header: &str, payload: &str, signature: &str) -> String {
-    format!(
-        "{}.{}.{signature}",
-        b64url_encode(header.as_bytes()),
-        b64url_encode(payload.as_bytes())
-    )
-}
-
-/// The token for the editors' header and claims, keeping what is already in `token`: the
-/// signature, and each segment whose editor text is still what is shown for it, byte for
-/// byte (a segment is not re-encoded from its lossy text unless it was edited).
-fn reassemble(token: &str, header: &str, payload: &str) -> String {
-    let [h, p, s] = token_parts(token).unwrap_or(["", "", ""]);
-    let segment = |kept: &str, text: &str| {
-        if !kept.is_empty() && shown_json(kept) == text {
-            kept.to_string()
-        } else {
-            b64url_encode(compact(text).as_bytes())
-        }
-    };
-    format!("{}.{}.{s}", segment(h, header), segment(p, payload))
-}
-
-fn parse_object(text: &str, side: Side) -> Result<Map<String, Value>, JsonError> {
-    match serde_json::from_str::<Value>(text) {
-        Ok(Value::Object(map)) => Ok(map),
-        Ok(_) => Err(JsonError::NotObject(side)),
-        Err(e) => Err(JsonError::Invalid(side, e.to_string())),
-    }
-}
-
-/// Why `text` cannot be the header or the claims, none while it is empty (nothing typed yet).
-fn object_error(text: &str, side: Side) -> Option<JsonError> {
-    if text.trim().is_empty() {
-        return None;
-    }
-    parse_object(text, side).err()
-}
-
-/// The token with the header's `alg` set to `none` and no signature.
-pub(super) fn alg_none_token(header: &str, payload: &str) -> Result<String, BuildError> {
-    let mut header = parse_object(header, Side::Header)?;
-    parse_object(payload, Side::Payload)?;
-    header.insert("alg".into(), Value::String("none".into()));
-    Ok(assemble(&Value::Object(header).to_string(), payload, ""))
-}
-
-/// The token as HS256 signed with `public_key` as the HMAC secret: what a server that picks the
-/// algorithm from the header accepts when it holds an RS256 public key.
-pub(super) fn key_confusion_token(
-    header: &str,
-    payload: &str,
-    public_key: &str,
-) -> Result<String, BuildError> {
-    let mut header = parse_object(header, Side::Header)?;
-    header.insert("alg".into(), Value::String("HS256".into()));
-    jwt_sign(&Value::Object(header).to_string(), payload, public_key).map_err(BuildError::Signer)
-}
-
-/// The token signed again with `secret`: HS384 and HS512 are kept, any other algorithm becomes
-/// HS256.
-pub(super) fn resign_token(
-    header: &str,
-    payload: &str,
-    secret: &str,
-) -> Result<String, BuildError> {
-    let mut header = parse_object(header, Side::Header)?;
-    // The signer knows the names in capitals only, so a header's `hs512` is signed as HS512.
-    let alg = match header.get("alg").and_then(Value::as_str) {
-        Some(a) if a.eq_ignore_ascii_case("HS384") => "HS384",
-        Some(a) if a.eq_ignore_ascii_case("HS512") => "HS512",
-        _ => "HS256",
-    };
-    header.insert("alg".into(), Value::String(alg.into()));
-    jwt_sign(&Value::Object(header).to_string(), payload, secret).map_err(BuildError::Signer)
 }
 
 // ---- Keys ---------------------------------------------------------------------------------
@@ -1377,6 +1121,7 @@ mod tests {
     use proxy::jwt_attack::{JwtForgeOptions, forge_jwt_variants};
 
     use super::*;
+    use crate::panes::editor::token::{assemble, b64url_encode, decoded_text, layout_json};
 
     const SAMPLE: &str =
         "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJzdWIiOiJ1c2VyLTEwMSIsInJvbGUiOiJhdWRpdG9yIn0.";

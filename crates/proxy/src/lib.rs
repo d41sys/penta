@@ -37,6 +37,7 @@ pub mod intercept;
 pub mod intruder;
 mod intruder_rank;
 pub mod issue_defs;
+pub mod js_report;
 pub mod jwt_attack;
 pub mod linkfinder;
 mod listener_task;
@@ -501,6 +502,8 @@ pub struct RunningProxy {
     state: Arc<ProxyState>,
     /// Every listener of this proxy stops when it is dropped.
     running: watch::Sender<()>,
+    /// Owns the socket of `addr`, which is closed when it ends.
+    accepting: tokio::task::JoinHandle<()>,
     /// Gone with the listener.
     _announced: Option<policy::ListenerNote>,
 }
@@ -604,9 +607,12 @@ impl RunningProxy {
         })
     }
 
-    pub fn shutdown(self) {
+    /// Stop listening and wait until the socket is closed, so its port can be bound again.
+    pub async fn shutdown(self) {
         self.intercept.set_enabled(false);
         self.ws.disable();
+        drop(self.running);
+        let _ = self.accepting.await;
     }
 }
 
@@ -771,7 +777,7 @@ pub async fn start_proxy_with_options(
     let (running, stopped) = watch::channel(());
     let port = dial::OwnPort::proxy(addr);
     let serving = Arc::clone(&state);
-    tokio::spawn(async move {
+    let accepting = tokio::spawn(async move {
         // Held until the listener has closed.
         let _port = port;
         accept_connections(listener, serving, stopped).await;
@@ -790,6 +796,7 @@ pub async fn start_proxy_with_options(
         tls_refusals,
         state,
         running,
+        accepting,
         _announced: announced,
     })
 }
@@ -1062,6 +1069,11 @@ async fn forward_http_exchange(
     let initial_policy = state.scope_snapshot();
     let pipeline = state.pipeline_snapshot();
     let pipeline_judged = Arc::clone(&pipeline);
+    // A browser's cookies are the target's writing: one that names a secret is not sent. Taken
+    // out here, before rules, hooks and Intercept, where a handle is the person's own.
+    if state.vault_broker.is_some() {
+        drop_secret_cookies(req.headers_mut());
+    }
     let mut req_headers = capture_headers(req.headers());
     asked_host::name_authority(&mut req_headers, req.uri(), &host, port);
     let asked_hosts = |headers: &HeaderList| {
@@ -2980,6 +2992,32 @@ fn headers_suffice(status: u16) -> bool {
     (300..400).contains(&status) || matches!(status, 201 | 401 | 407)
 }
 
+/// Take out of the `Cookie` lines every cookie that names a secret; what is kept goes in one
+/// line, where the first stood.
+fn drop_secret_cookies(headers: &mut hyper::HeaderMap) {
+    use hyper::header::{COOKIE, HeaderValue};
+    let names = |cookie: &[u8]| session::names_a_secret(&String::from_utf8_lossy(cookie));
+    if !headers.get_all(COOKIE).iter().any(|v| names(v.as_bytes())) {
+        return;
+    }
+    let kept = headers
+        .get_all(COOKIE)
+        .iter()
+        .flat_map(|line| line.as_bytes().split(|byte| *byte == b';'))
+        .map(<[u8]>::trim_ascii)
+        .filter(|cookie| !cookie.is_empty() && !names(cookie))
+        .collect::<Vec<_>>()
+        .join(&b"; "[..]);
+    match HeaderValue::from_bytes(&kept) {
+        Ok(line) if !line.is_empty() => {
+            headers.insert(COOKIE, line);
+        }
+        _ => {
+            headers.remove(COOKIE);
+        }
+    }
+}
+
 /// Request framing for a forwarded or edited body: every `Content-Length`/`Transfer-Encoding`
 /// line goes; on HTTP/1 `Content-Length` is set when there is a body or the method carries one.
 /// HTTP/2 frames bodies itself, so it gets no length line and no connection-specific headers;
@@ -3269,6 +3307,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_stopped_proxys_port_can_be_bound_at_once() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        let blobs = BlobStore::open(dir.path().join("blobs"))?;
+        let store = WorkspaceStore::open_in_memory()?;
+        let start = async |listen_addr: String| {
+            let config = ProxyConfig {
+                listen_addr,
+                ..ProxyConfig::default()
+            };
+            let (store, blobs) = (store.clone(), blobs.clone());
+            let scope = ScopePolicy::default();
+            start_proxy(config, scope, store, blobs, EventBus::new(), "again").await
+        };
+        let running = start("127.0.0.1:0".to_string()).await?;
+        let addr = running.addr;
+        running.shutdown().await;
+        let again = start(addr.to_string()).await?;
+        assert_eq!(again.addr, addr);
+        again.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn proxy_records_in_scope_http_and_blocks_out_of_scope()
     -> Result<(), Box<dyn std::error::Error>> {
         let upstream = TcpListener::bind("127.0.0.1:0").await?;
@@ -3329,7 +3391,7 @@ mod tests {
         blocked_client.read_to_end(&mut blocked_buf).await?;
         assert!(String::from_utf8_lossy(&blocked_buf).contains("403 Forbidden"));
 
-        running.shutdown();
+        running.shutdown().await;
         Ok(())
     }
 
@@ -3408,7 +3470,7 @@ mod tests {
             assert_eq!(r.remote_ip, "127.0.0.1");
             assert_eq!(r.listener_port, Some(running.addr.port()));
         }
-        running.shutdown();
+        running.shutdown().await;
         Ok(())
     }
 
@@ -3484,7 +3546,7 @@ mod tests {
             "an in-scope-only rule added its header with nothing in scope: {seen}"
         );
         assert!(!String::from_utf8_lossy(&out).contains("X-Mark"));
-        running.shutdown();
+        running.shutdown().await;
         Ok(())
     }
 
@@ -3632,7 +3694,7 @@ mod tests {
         assert!(intercepted_resp.contains("modified"));
         assert!(intercepted_resp.contains("edited=1"));
 
-        running.shutdown();
+        running.shutdown().await;
         Ok(())
     }
 
@@ -3754,7 +3816,7 @@ mod tests {
         assert!(rule_ids.contains(&"PASSIVE-COOKIE-SAMESITE-NONE-INSECURE"));
         assert!(rule_ids.contains(&"PASSIVE-CORS-REFLECTED-ORIGIN"));
 
-        running.shutdown();
+        running.shutdown().await;
         Ok(())
     }
 }

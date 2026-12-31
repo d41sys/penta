@@ -11,15 +11,17 @@ pub(super) const MAX_STORED_MATCHES: usize = 5_000;
 pub(super) const CHECK_PAGE: usize = 200;
 pub(super) const HISTORY_PICKER_LIMIT: usize = 50;
 
-pub(super) const SAMPLE_LUAU_SCRIPT: &str = r#"-- Inspect a captured HTTP message in the sandboxed Luau runtime.
--- Return any JSON-serializable table, string, number, or boolean.
+pub(super) const SAMPLE_LUAU_SCRIPT: &str = r#"-- Sends the exchange chosen under "Run on" again, as a GET, and records a finding
+-- when the answer has no X-Content-Type-Options header.
 function run(msg)
-    return {
-        url = msg.url,
-        method = msg.method,
-        status = msg.statusCode,
-        responseBytes = #(msg.responseBody or ""),
-    }
+    if not msg then return "Choose an exchange under Run on." end
+    local r, why = penta.send{ url = msg.url, headers = msg.headers }
+    if not r then return why end
+    penta.log(r.status, r.time_ms .. " ms")
+    if not r.headers["X-Content-Type-Options"] then
+        penta.finding{ title = "X-Content-Type-Options is missing", severity = "info",
+            cwe = "CWE-693", summary = "The answer does not set it.", evidence = { r.id } }
+    end
 end
 "#;
 
@@ -61,13 +63,6 @@ pub struct CheckMatch {
 }
 
 #[derive(Debug, Clone)]
-pub struct ScriptRunOutput {
-    pub output_pretty: String,
-    pub duration_ms: u64,
-    pub failed: bool,
-}
-
-#[derive(Debug, Clone)]
 pub struct CheckRunOutcome {
     pub done: usize,
     pub matched: usize,
@@ -79,7 +74,8 @@ pub struct HistoryChoice {
     pub label: String,
     pub raw_request: String,
     pub origin: String,
-    pub message_json: Value,
+    /// The History row, which a script's `msg` is read from when a run starts.
+    pub id: i64,
 }
 
 /// Why a script was not saved. It is raised off the UI thread and said on it.
@@ -177,16 +173,12 @@ pub fn upsert_script(
     Ok(record)
 }
 
+/// Delete a saved script, also one that may not run here.
 pub fn delete_script(store: &WorkspaceStore, id: &str) -> Result<bool, String> {
     let _guard = kv_lock();
-    let mut scripts = load_scripts(store)?;
-    let before = scripts.len();
-    scripts.retain(|s| s.id != id);
-    if scripts.len() == before {
-        return Ok(false);
-    }
-    save_scripts_raw(store, &scripts)?;
-    Ok(true)
+    store
+        .delete_saved_script(id, now_ms())
+        .map_err(|e| e.to_string())
 }
 
 pub fn load_check_matches(store: &WorkspaceStore) -> Vec<CheckMatch> {
@@ -350,24 +342,14 @@ pub fn build_audit_request(raw: &str, target_origin: &str) -> Result<AuditReques
 pub(super) fn history_choice_from_record(blobs: &BlobStore, rec: TrafficRecord) -> HistoryChoice {
     let url = record_url(&rec);
     let req_headers = HeaderList::from_json(&rec.request_headers_json).unwrap_or_default();
-    let resp_headers = HeaderList::from_json(&rec.response_headers_json).unwrap_or_default();
     let req_raw = rec
         .request_blob_hash
-        .as_deref()
-        .and_then(|h| blobs.get(h).ok())
-        .unwrap_or_default();
-    let resp_raw = rec
-        .response_blob_hash
         .as_deref()
         .and_then(|h| blobs.get(h).ok())
         .unwrap_or_default();
     let req_body = decode_body_for_text(
         req_headers.get_joined("content-encoding").as_deref(),
         &req_raw,
-    );
-    let resp_body = decode_body_for_text(
-        resp_headers.get_joined("content-encoding").as_deref(),
-        &resp_raw,
     );
 
     let version = if rec.http_version.is_empty() {
@@ -395,30 +377,6 @@ pub(super) fn history_choice_from_record(blobs: &BlobStore, rec: TrafficRecord) 
         "http"
     };
     let origin = format!("{scheme}://{}", rec.host);
-    let req_hdr_map: serde_json::Map<String, Value> = req_headers
-        .iter()
-        .map(|(k, v)| (k.to_string(), Value::String(v.to_string())))
-        .collect();
-    let resp_hdr_map: serde_json::Map<String, Value> = resp_headers
-        .iter()
-        .map(|(k, v)| (k.to_string(), Value::String(v.to_string())))
-        .collect();
-
-    let message_json = json!({
-        "id": rec.id,
-        "url": url,
-        "method": rec.method,
-        "host": rec.host,
-        "path": rec.path,
-        "statusCode": rec.status_code,
-        "headers": req_hdr_map,
-        "requestHeaders": req_hdr_map,
-        "responseHeaders": resp_hdr_map,
-        "body": resp_body,
-        "requestBody": req_body,
-        "responseBody": resp_body,
-    });
-
     let label = format!(
         "#{} {} {}{} ({})",
         rec.id, rec.method, rec.host, rec.path, rec.status_code
@@ -427,25 +385,21 @@ pub(super) fn history_choice_from_record(blobs: &BlobStore, rec: TrafficRecord) 
         label,
         raw_request,
         origin,
-        message_json,
+        id: rec.id,
     }
 }
 
-pub(super) fn sample_script_message() -> Value {
-    json!({
-        "id": 0,
-        "url": "http://127.0.0.1:3000/api/invoices/101",
-        "method": "GET",
-        "host": "127.0.0.1:3000",
-        "path": "/api/invoices/101",
-        "statusCode": 200,
-        "headers": { "Accept": "application/json" },
-        "requestHeaders": { "Accept": "application/json" },
-        "responseHeaders": { "Content-Type": "application/json" },
-        "body": "{\"id\":101,\"owner\":\"alice\",\"amount\":42}",
-        "requestBody": "",
-        "responseBody": "{\"id\":101,\"owner\":\"alice\",\"amount\":42}",
-    })
+/// The saved scripts to list, and whether they may run on this computer.
+pub(super) fn listed_scripts(store: &WorkspaceStore) -> Result<(Vec<ScriptRecord>, bool), String> {
+    match store
+        .saved_scripts_with_trust()
+        .map_err(|e| e.to_string())?
+    {
+        Some((raw, allowed)) => serde_json::from_str(&raw)
+            .map(|scripts| (scripts, allowed))
+            .map_err(|e| e.to_string()),
+        None => Ok((Vec::new(), true)),
+    }
 }
 
 #[cfg(test)]
@@ -482,16 +436,6 @@ mod tests {
         .expect("update");
         assert_eq!(updated.id, saved.id);
         assert_eq!(load_scripts(&store).expect("list").len(), 1);
-
-        // Execute Luau hook against sample message.
-        let msg = sample_script_message();
-        let out = run_luau_http_hook(&updated.source, "run", &msg).expect("run luau");
-        assert_eq!(out["url"], "http://127.0.0.1:3000/api/invoices/101");
-        assert!(out["n"].as_u64().unwrap_or(0) > 0);
-
-        // Infinite loop is terminated by instruction budget.
-        let hang = "function run(m) while true do end end";
-        assert!(run_luau_http_hook(hang, "run", &msg).is_err());
 
         assert!(delete_script(&store, &saved.id).expect("delete"));
         assert!(load_scripts(&store).expect("empty after delete").is_empty());

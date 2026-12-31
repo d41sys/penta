@@ -243,7 +243,7 @@ async fn h2_and_h1_clients_share_the_listener_and_history_records_the_version() 
     assert_eq!(body, format!("HTTP/2.0 POST /h1 body=3 host={authority}"));
     assert_eq!(recorded(&store, "/h1")?.http_version, "HTTP/2");
 
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -309,7 +309,7 @@ async fn history_names_the_other_host_an_h2_client_asked_for() -> TestResult {
         .body(Full::default())?;
     let (_, body) = send_status(tls, req).await?;
     assert_eq!(body, format!("HTTP/2.0 GET /bare body=0 host={own}"));
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -337,7 +337,7 @@ async fn h2_only_upstream_is_reached_from_an_h1_client() -> TestResult {
         format!("HTTP/2.0 GET /only-h2 body=0 host={authority}")
     );
     assert_eq!(recorded(&store, "/only-h2")?.http_version, "HTTP/2");
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -389,7 +389,7 @@ async fn websocket_upgrade_over_h1_still_relays_inside_mitm() -> TestResult {
     let mut frame = [0_u8; 7];
     tokio::time::timeout(Duration::from_secs(5), tls.read_exact(&mut frame)).await??;
     assert_eq!(&frame, b"\x81\x05hello");
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -420,7 +420,7 @@ async fn invisible_tls_client_is_mitmed_by_sni_and_recorded() -> TestResult {
     let record = recorded(&store, "/invisible")?;
     assert_eq!(record.host, format!("localhost:{}", origin.port()));
     assert_eq!(record.scheme, domain::TrafficScheme::Https);
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -441,7 +441,7 @@ async fn invisible_tls_without_sni_is_refused_and_logged() -> TestResult {
     });
     assert!(logged, "{:?}", bus.snapshot());
     assert!(store.list_traffic(10)?.is_empty());
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -484,7 +484,7 @@ async fn host_that_is_not_an_authority_never_reaches_an_h2_upstream() -> TestRes
         format!("HTTP/2.0 GET /real body=0 host=localhost:{port}")
     );
     assert_eq!(recorded(&store, "/real?q=1")?.http_version, "HTTP/2");
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -516,7 +516,7 @@ async fn split_h2_cookies_are_joined_for_an_h1_upstream() -> TestResult {
     assert_eq!(record.http_version, "HTTP/1.1");
     let headers = domain::HeaderList::from_json(&record.request_headers_json)?;
     assert_eq!(headers.get_all("cookie").collect::<Vec<_>>(), ["a=1; b=2"]);
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
