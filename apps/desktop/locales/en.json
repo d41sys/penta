@@ -1876,6 +1876,8 @@
   "agent.scope.comments": "comments in the reverse engineering project {id}",
   "agent.data_local": "Data stays local",
   "agent.side.attached": "Goes with each question you type here, until you remove it or change the chat or model.",
+  "agent.side.outside": "This chat's agent does not answer here. The request goes to {model} with each question you send, until you remove it or change the chat or model.",
+  "agent.side.outside_or": "{model}, or {others} if it fails,",
   "agent.side.dropped": "The attachment was removed because the chat or the model changed.",
   "agent.side.dropped_new": "A /btw is a new question, so the request attached before is no longer attached.",
   "agent.side.retry_gone": "The request this question went with is no longer attached, so it was not sent again.",

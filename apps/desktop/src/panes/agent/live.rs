@@ -1273,6 +1273,44 @@ fn trying_a_side_question_again_keeps_its_request_or_sends_nothing() {
 }
 
 #[test]
+fn explaining_beside_an_external_agents_chat_names_the_model_and_waits_for_you() {
+    use crate::panes::message::{Agent, ask_agent};
+    let (addr, seen) = provider();
+    let (folder, _log) = acp_workspace("acp-explain", addr);
+    let (mut rt, shots) = open(&folder);
+    step(
+        &mut rt,
+        &shots,
+        "press agent-model\ntick 100\npress agent-model:menu:3\ntick 100",
+    );
+    let id = recorded(&rt);
+
+    // Twice: the question is typed once.
+    for _ in 0..2 {
+        rt.update(|app, _| ask_agent(app, id, Agent::Explain));
+        until(&mut rt, "the question", |a| !a.agent.side.input.is_empty());
+        linger(&mut rt);
+    }
+    let question = rt.state().text("message.agent.explain_question");
+    assert_eq!(rt.state().agent.side.input, question);
+    assert!(seen.lock().unwrap().is_empty(), "nothing was sent");
+    rt.advance(0.1);
+    assert_eq!(rt.focused(), Some("agent-side-input:input".into()));
+    let named = |rt: &Runtime<App>| super::side::outside_model(rt.state()).unwrap();
+    assert_eq!(named(&rt), "model-a (Fake p-a)");
+    rt.update(|app, _| {
+        let mut other = app.agent.linked.providers[0].clone();
+        (other.id, other.model, other.fallback) = ("p-b".into(), "model-b".into(), true);
+        app.agent.linked.providers.push(other);
+    });
+    assert!(named(&rt).contains("model-b"), "a fallback may get it too");
+    assert!(rt.rect_of("agent-side-attached-note").is_some());
+    assert!(rt.press_key("agent-side-send"));
+    until(&mut rt, "the answer", |a| !a.agent.side.turns.is_empty());
+    assert!(bodies(&seen)[0].to_string().contains("kept-header-7"));
+}
+
+#[test]
 fn explaining_asks_beside_the_chat_with_the_attached_request() {
     use crate::panes::message::{Agent, ask_agent};
     let (addr, seen) = provider();

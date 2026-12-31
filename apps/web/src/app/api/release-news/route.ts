@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { addWhitelistEntry, validateWhitelistPayload } from "@/lib/whitelist-store";
+import { addSignup, validateSignup } from "@/lib/release-news-store";
 
 export async function POST(request: Request) {
   let body: unknown;
@@ -12,14 +12,14 @@ export async function POST(request: Request) {
     );
   }
 
-  const validated = validateWhitelistPayload(body);
+  const validated = validateSignup(body);
   if (!validated.ok) {
     return NextResponse.json(validated, { status: 400 });
   }
 
   try {
     const source = request.headers.get("host") || "localhost";
-    const result = await addWhitelistEntry({
+    const result = await addSignup({
       ...validated.data,
       source,
     });
@@ -31,9 +31,7 @@ export async function POST(request: Request) {
           alreadyRegistered: true,
           id: result.entry.id,
           email: result.entry.email,
-          os: result.entry.os,
-          workflow: result.entry.workflow,
-          message: `Already queued for Wave 1 (${result.entry.id}). We will reach out at ${result.entry.email}.`,
+          message: `${result.entry.email} is already on the list for new releases.`,
         },
         { status: 200 }
       );
@@ -45,9 +43,7 @@ export async function POST(request: Request) {
         alreadyRegistered: false,
         id: result.entry.id,
         email: result.entry.email,
-        os: result.entry.os,
-        workflow: result.entry.workflow,
-        message: `Queued for Wave 1 (${result.entry.id}). Invite details will be sent to ${result.entry.email}.`,
+        message: `You are on the list. News of new releases goes to ${result.entry.email}.`,
       },
       { status: 201 }
     );
@@ -55,7 +51,7 @@ export async function POST(request: Request) {
     return NextResponse.json(
       {
         ok: false,
-        error: "Could not save your request locally. Try again in a moment.",
+        error: "Could not save your sign-up. Try again in a moment.",
       },
       { status: 500 }
     );
@@ -65,7 +61,7 @@ export async function POST(request: Request) {
 export async function GET() {
   return NextResponse.json({
     ok: true,
-    wave: "wave-1",
+    wave: "releases",
     status: "open",
     storage: process.env.WHITELIST_WEBHOOK_URL ? "local+webhook" : "local-json",
   });

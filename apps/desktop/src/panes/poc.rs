@@ -354,9 +354,10 @@ impl State {
                 .collect();
             format_headers(&pairs)
         });
-        self.body_text = match &msg.request_body {
-            Some(bytes) => String::from_utf8_lossy(bytes).into_owned(),
-            None => parsed.map(|r| r.body).unwrap_or_default(),
+        // A compressed body is no text: the request shows it unpacked.
+        self.body_text = match msg.request_body.as_deref().map(std::str::from_utf8) {
+            Some(Ok(text)) => text.to_string(),
+            _ => parsed.map(|r| r.body).unwrap_or_default(),
         };
         self.clickjack.target_url = msg.url.clone();
         self.verdict = msg
@@ -2405,6 +2406,17 @@ mod tests {
                     --B--\r\n";
         let fields = parse_multipart_fields(body, "multipart/form-data; boundary=B");
         assert_eq!(fields, vec![("upload".to_string(), "hello".to_string())]);
+    }
+
+    #[test]
+    fn a_compressed_body_is_taken_as_the_text_it_shows() {
+        let mut state = State::default();
+        state.take_message(&Message {
+            request: "POST /a HTTP/1.1\nHost: a.test\nContent-Encoding: gzip\n\nq=1".into(),
+            request_body: Some(vec![0x1f, 0x8b, 0x08, 0x00]),
+            ..Message::default()
+        });
+        assert_eq!(state.body_text, "q=1");
     }
 
     #[test]

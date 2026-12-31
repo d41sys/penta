@@ -4,7 +4,8 @@ import { ScrollWalkthrough } from "@/components/ScrollWalkthrough";
 import { SiteHeader } from "@/components/SiteHeader";
 import { SuiteExplorer } from "@/components/SuiteExplorer";
 import { ThemeCompare } from "@/components/ThemeCompare";
-import { WhitelistForm } from "@/components/WhitelistForm";
+import { ReleaseNewsForm } from "@/components/ReleaseNewsForm";
+import { RELEASE } from "@/lib/release";
 
 const BENEFITS = [
   {
@@ -76,8 +77,8 @@ const FAQS = [
     a: "No. Local project saves, all 20 workflows, unthrottled Repeater, and five zero-Docker Practice Labs ship under Apache-2.0.",
   },
   {
-    q: "Why join Wave 1 early access?",
-    a: "Get early macOS, Windows, and Linux builds ahead of public release on oursnerver.com and help shape agent gates, Attack Graph views, and workflow presets.",
+    q: "Why does macOS block Penta the first time?",
+    a: "Penta is not notarized by Apple. Try to open it once, then open System Settings › Privacy & Security, scroll down to Security, and choose Open Anyway.",
   },
 ];
 
@@ -234,19 +235,35 @@ export default function HomePage() {
           </section>
 
           <section
-            id="whitelist"
-            className="section section--whitelist"
-            aria-labelledby="whitelist-heading"
+            id="download"
+            className="section section--download"
+            aria-labelledby="download-heading"
           >
-            <div className="container wl-split">
-              <ScrollReveal className="wl-left">
-                <div className="head-block wl-head">
-                  <h2 id="whitelist-heading">Get into Wave 1 early access</h2>
+            <div className="container download-split">
+              <ScrollReveal className="download-left">
+                <div className="head-block download-head">
+                  <h2 id="download-heading">Download Penta</h2>
                   <p className="lead">
-                    Opening a small first wave for pentesters, red teamers,
-                    AppSec engineers, and researchers on macOS, Windows, and
-                    Linux.
+                    Penta needs macOS 13 or later on Apple silicon. macOS
+                    blocks it the first time;{" "}
+                    <a href={RELEASE.install} target="_blank" rel="noreferrer">
+                      see how to open it
+                    </a>
+                    .
                   </p>
+                  <div className="hero__actions">
+                    <a href={RELEASE.dmg} className="btn btn--primary">
+                      Download v{RELEASE.version} for macOS
+                    </a>
+                    <a
+                      href={RELEASE.notes}
+                      className="btn btn--quiet"
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      Release notes
+                    </a>
+                  </div>
                 </div>
 
                 <figure
@@ -278,8 +295,8 @@ export default function HomePage() {
                 </div>
               </ScrollReveal>
 
-              <ScrollReveal className="wl-right" delay={0.1}>
-                <WhitelistForm />
+              <ScrollReveal className="download-right" delay={0.1}>
+                <ReleaseNewsForm />
               </ScrollReveal>
             </div>
           </section>
@@ -297,7 +314,7 @@ export default function HomePage() {
                 <a href="#compare">Compare</a>
                 <a href="#toolkit">Toolkit</a>
                 <a href="#themes">Themes</a>
-                <a href="#whitelist">Wave 1</a>
+                <a href="#download">Download</a>
                 <a
                   href="https://github.com/d41sys/penta"
                   target="_blank"
@@ -316,8 +333,7 @@ export default function HomePage() {
             </div>
             <p className="colophon__text">
               Penta is open source under Apache-2.0. Intended strictly for
-              authorized security testing, research, and educational use. Wave 1
-              early access is hosted via oursnerver.com.
+              authorized security testing, research, and educational use.
             </p>
           </div>
         </footer>

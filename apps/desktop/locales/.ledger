@@ -249,6 +249,8 @@
   "agent.side.dropped": "95e52c235643",
   "agent.side.dropped_new": "d29ea03cf604",
   "agent.side.offline": "2d0765aad47e",
+  "agent.side.outside": "c52d550e267e",
+  "agent.side.outside_or": "bf52cb919058",
   "agent.side.placeholder": "d9362f0b401a",
   "agent.side.question": "6e5b8725833c",
   "agent.side.retry_gone": "e48b6b3011b5",

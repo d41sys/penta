@@ -19,6 +19,8 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 
 ### Fixed
 
+- A recorded request whose body is larger than 4 MB is counted as not tested, and the scan ends Incomplete; it was left out with only a line in the log.
+- Send to in Repeater's message menus hands on a binary or compressed body byte for byte, not the text the editor shows for it.
 - A Postman collection whose variables repeat without end is refused with the reason; a file of 1 MB could freeze the window for 20 seconds when an API scan started.
 - Server-side template injection, open redirection, header injection, out-of-band, cache poisoning and request smuggling findings, and the scan detail of every built-in active check, now have their own remediation instead of a generic line or none.
 - A request written with CRLF line ends, with a body and no Content-Length, gets the header on a line of its own.

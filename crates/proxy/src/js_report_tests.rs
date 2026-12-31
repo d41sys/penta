@@ -252,6 +252,35 @@ fn secrets_are_masked_everywhere_the_report_writes_them() {
 }
 
 #[test]
+fn a_webhook_whose_whole_address_is_the_secret_is_masked() {
+    let ws = Workspace::new();
+    let token: String = (0..64u8)
+        .map(|i| {
+            char::from(if i % 3 == 0 {
+                b'0' + i % 10
+            } else {
+                b'a' + i % 26
+            })
+        })
+        .collect();
+    let hook = format!("https://discord.com/api/webhooks/123456789012345678/{token}");
+    ws.script("/k.js", &format!("fetch(\"{hook}\");fetch(\"/api/users\")"));
+    let report = ws.report();
+    let written = serde_json::to_string(&report).unwrap();
+    assert!(!written.contains(&token), "{written}");
+    assert_eq!(report.secrets.len(), 1);
+    assert_eq!(report.endpoints.len(), 2, "{:?}", report.endpoints);
+    let named = |origin: &str| report.endpoints.iter().find(|e| e.origin.contains(origin));
+    let hidden = named("discord.com").unwrap();
+    assert!(hidden.shown.starts_with('/'), "{}", hidden.shown);
+    assert!(
+        hidden.path.ends_with(&token),
+        "Repeater still gets the path"
+    );
+    assert!(report.endpoints.iter().any(|e| e.shown == "/api/users"));
+}
+
+#[test]
 fn reading_again_reads_only_what_is_new() {
     let ws = Workspace::new();
     ws.script("/a.js", "fetch('/api/a')");

@@ -545,6 +545,16 @@ fn shown(text: &str) -> String {
     visible(SecretScanner::new().redact_safe(text).0)
 }
 
+/// The `path` of an endpoint on `origin` as it may be shown. Read with its origin: a webhook's
+/// address is a secret only as a whole.
+fn shown_path(origin: &str, path: &str) -> String {
+    let whole = shown(&format!("{origin}{path}"));
+    match whole.strip_prefix(origin) {
+        Some(path) => path.to_string(),
+        None => format!("/{whole}"),
+    }
+}
+
 /// A source's name as it may be shown, cut when long. Masked first: half a key matches no rule.
 fn source_name(name: &str) -> Arc<str> {
     let mut name = shown(name);
@@ -873,7 +883,7 @@ impl Builder {
             self.endpoints.insert(key, self.report.endpoints.len());
             self.servers.push(server_of(&url));
             self.report.endpoints.push(JsEndpoint {
-                shown: shown(&path),
+                shown: shown_path(&origin, &path),
                 origin: defused(origin),
                 path: defused(path),
                 called: false,
