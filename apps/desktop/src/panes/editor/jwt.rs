@@ -15,7 +15,7 @@ use weft::{Act, Cx, El, col, row, wrap_row};
 
 use super::token::{
     self, BuildError, Found, Place, Side, alg_none_token, key_confusion_token, object_error,
-    reassemble, segment_text, shown_json, token_parts,
+    parse_object, reassemble, segment_text, shown_json, token_parts,
 };
 use super::{OnText, StateOf, shows_exactly};
 use crate::App;
@@ -78,6 +78,16 @@ impl State {
                 }
             }
         }
+    }
+
+    /// The key list as it is now. A chosen key that is gone from it leaves the typed one chosen,
+    /// whose box would else stay hidden.
+    fn take_keys(&mut self, keys: Vec<JwtKey>) {
+        self.key = self
+            .key
+            .take()
+            .filter(|chosen| keys.iter().any(|key| key.name == *chosen));
+        self.keys = keys;
     }
 
     /// Whether `token` still has the signature of the claims it had before an edit.
@@ -156,18 +166,17 @@ impl Target {
             None => state.secret.clone(),
         };
         let [header, payload, _] = token_parts(&self.found.token).unwrap_or(["", "", ""]);
-        let built = object_error(&draft.header, Side::Header)
-            .or_else(|| object_error(&draft.payload, Side::Payload))
-            .map_or_else(
-                || {
-                    build(
-                        &segment_text(header, &draft.header),
-                        &segment_text(payload, &draft.payload),
-                        &key,
-                    )
-                },
-                |e| Err(e.into()),
-            );
+        // An empty box is no object either, and a token of one is no token.
+        let built = parse_object(&draft.header, Side::Header)
+            .and_then(|_| parse_object(&draft.payload, Side::Payload))
+            .map_err(BuildError::from)
+            .and_then(|_| {
+                build(
+                    &segment_text(header, &draft.header),
+                    &segment_text(payload, &draft.payload),
+                    &key,
+                )
+            });
         let state = &mut (self.of)(app).jwt;
         match built {
             Ok(next) => {
@@ -318,7 +327,7 @@ fn load_keys(app: &mut App, of: StateOf) {
     app.spawn(
         async move { tokio::task::spawn_blocking(move || load_jwt_keys(&store)).await },
         move |app, _, read| match read.map_err(|e| e.to_string()).and_then(|r| r) {
-            Ok(keys) => of(app).jwt.keys = keys,
+            Ok(keys) => of(app).jwt.take_keys(keys),
             Err(e) => app.toast(Tone::Danger, e),
         },
     );
@@ -633,6 +642,66 @@ mod tests {
         let unsigned = token::find(&text()).remove(0).token;
         assert!(unsigned.ends_with('.'), "{unsigned}");
         assert_eq!(text(), before.replace(&token, &unsigned));
+    }
+
+    #[test]
+    fn an_empty_claims_box_is_refused_by_every_button_and_changes_nothing() {
+        let (before, token) = message();
+        let (_temp, mut rt) = window(true, &before);
+        rt.update(|app, act| {
+            let message: Rc<str> = text().into();
+            let target = Target {
+                found: Rc::new(token::find(&message).remove(0)),
+                message,
+                on: Arc::new(|_, _, t| TEXT.with(|held| *held.borrow_mut() = t)),
+                of: Arc::new(|s| &mut s.history.pair.request_inspector),
+            };
+            target.edit(app, act, Side::Payload, " \n".to_string());
+            app.history.pair.request_inspector.jwt.secret = "new".to_string();
+        });
+        rt.advance(0.1);
+        for button in ["sign", "confusion", "none"] {
+            rt.update(|app, _| app.history.pair.request_inspector.jwt.error = None);
+            rt.advance(0.1);
+            assert!(rt.press_key(&format!("{KEY}-{button}")));
+            rt.advance(0.1);
+            assert_eq!(text(), before, "{button}");
+            assert_eq!(
+                rt.state().history.pair.request_inspector.jwt.error,
+                Some(BuildError::Json(token::JsonError::NotObject(Side::Payload))),
+                "{button}"
+            );
+            assert!(rt.rect_of(&format!("{KEY}-error")).is_some(), "{button}");
+        }
+        assert_eq!(token::find(&text()).remove(0).token, token);
+    }
+
+    #[test]
+    fn a_key_removed_from_the_list_brings_the_secret_box_back() {
+        let (_temp, mut rt) = window(true, &message().0);
+        let key = |name: &str| JwtKey {
+            name: name.to_string(),
+            material: "k".to_string(),
+        };
+        let take = |rt: &mut Runtime<App>, keys: Vec<JwtKey>| {
+            rt.update(|app, _| {
+                app.history
+                    .pair
+                    .request_inspector
+                    .jwt
+                    .take_keys(keys.clone())
+            });
+            rt.advance(0.1);
+            rt.advance(0.1);
+        };
+        let secret = format!("{KEY}-secret:area");
+        rt.update(|app, _| {
+            app.history.pair.request_inspector.jwt.key = Some("staging".to_string());
+        });
+        take(&mut rt, vec![key("staging"), key("other")]);
+        assert!(rt.rect_of(&secret).is_none(), "a key of the list signs");
+        take(&mut rt, vec![key("other")]);
+        assert!(rt.rect_of(&secret).is_some());
     }
 
     #[test]

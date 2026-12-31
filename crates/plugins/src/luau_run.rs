@@ -49,7 +49,7 @@ const LOOK_EVERY: u64 = 1_024;
 /// What ends a run, apart from the script itself.
 #[derive(Debug, Clone, Copy)]
 pub struct ScriptLimits {
-    /// Requests sent.
+    /// Requests sent, and names looked up in vain for one.
     pub requests: u32,
     /// Time from start to end, waiting included.
     pub wall: Duration,
@@ -330,6 +330,9 @@ struct Run {
     ticks: Cell<u64>,
     compute: Cell<u64>,
     sent: Cell<u32>,
+    /// Requests given up because their host has no usable address. Each is a lookup and a row
+    /// in History, so it counts towards the limit, but nothing was sent.
+    unresolved: Cell<u32>,
     handed: Cell<u64>,
     lines: Cell<usize>,
     dropped: Cell<u64>,
@@ -452,7 +455,7 @@ impl Run {
     /// `penta.send`: the answer, or `nil` and why there is none.
     fn send(&self, lua: &Lua, args: mlua::Table) -> Result<MultiValue, mlua::Error> {
         self.check()?;
-        if self.sent.get() >= self.limits.requests {
+        if self.sent.get().saturating_add(self.unresolved.get()) >= self.limits.requests {
             return Err(self.halt(Halt::Limit(ScriptLimit::Requests(self.limits.requests))));
         }
         let request = read_request(&args)?;
@@ -465,11 +468,10 @@ impl Run {
         let response = match outcome {
             Ok(response) => response,
             Err(err) => {
-                if matches!(
-                    err,
-                    ReplayError::Transport(_) | ReplayError::Unrecorded { .. }
-                ) {
-                    self.count_sent();
+                match err {
+                    ReplayError::Transport(_) | ReplayError::Unrecorded { .. } => self.count_sent(),
+                    ReplayError::Dns(_) => self.unresolved.set(self.unresolved.get() + 1),
+                    _ => {}
                 }
                 // A stop that ended the send ends the run.
                 self.check()?;
@@ -731,6 +733,7 @@ pub async fn run_script(
             ticks: Cell::new(0),
             compute: Cell::new(limits.compute),
             sent: Cell::new(0),
+            unresolved: Cell::new(0),
             handed: Cell::new(0),
             lines: Cell::new(0),
             dropped: Cell::new(0),

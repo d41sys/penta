@@ -2950,8 +2950,9 @@ pub fn verify_byte_ground_proof(binary: &[u8], proof: &ByteGroundProof) -> bool 
     hash_byte_ground(proof.file_offset, proof.byte_len, slice) == proof.blake3
 }
 
-/// Strip ASCII control characters (`< 0x20`, `0x7f`) and Unicode bidirectional override
-/// characters (`U+202A..=U+202E`, `U+2066..=U+2069`) from untrusted binary text.
+/// Strip control characters (C0, `0x7f` and C1, which a terminal obeys as it does an escape) and
+/// Unicode bidirectional override characters (`U+202A..=U+202E`, `U+2066..=U+2069`) from
+/// untrusted binary text.
 #[must_use]
 pub fn sanitize_re_text(input: &str) -> String {
     input
@@ -3182,7 +3183,7 @@ fn hash_byte_ground(file_offset: usize, byte_len: usize, slice: &[u8]) -> String
 
 const fn is_forbidden_re_char(ch: char) -> bool {
     let cp = ch as u32;
-    matches!(cp, 0x00..=0x1f | 0x7f | 0x202a..=0x202e | 0x2066..=0x2069)
+    matches!(cp, 0x00..=0x1f | 0x7f..=0x9f | 0x202a..=0x202e | 0x2066..=0x2069)
 }
 
 fn utf8_bidi_override_len(slice: &[u8]) -> Option<usize> {
@@ -3544,6 +3545,8 @@ mod re_query_tests {
         // Verify direct control + bidi sanitization and UTF-8 boundary-safe truncation.
         let hostile = "ok\x00\x07\x1b\x7f\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}\u{2066}\u{2067}\u{2068}\u{2069}clean";
         assert_eq!(sanitize_re_text(hostile), "okclean");
+        let c1 = "ok\u{80}\u{85}\u{9b}31m\u{9f}\u{a0}é";
+        assert_eq!(sanitize_re_text(c1), "ok31m\u{a0}é");
 
         let multibyte = "é".repeat(200); // 400 bytes, 2 bytes per char
         let capped = truncate_utf8_str(&multibyte, 5);

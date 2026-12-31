@@ -3,7 +3,7 @@
 //! the list. The report is read off the UI thread; nothing is sent but the source maps the
 //! person asks for.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -55,7 +55,8 @@ pub(super) struct State {
     pub(super) loading: bool,
     /// History changed while the report was being read.
     stale: bool,
-    fetching: bool,
+    /// The hosts whose maps are being asked for, also while another host is on show.
+    fetching: HashSet<String>,
     /// The maps that were not read from their server, by address, with why.
     refused: HashMap<String, MapRefusal>,
     /// Which read this is: an answer for an earlier one is dropped.
@@ -64,6 +65,13 @@ pub(super) struct State {
 }
 
 impl State {
+    /// Whether the maps of the host on show are being asked for.
+    fn is_fetching(&self) -> bool {
+        self.origin
+            .as_ref()
+            .is_some_and(|origin| self.fetching.contains(origin))
+    }
+
     /// The recorded exchange the chosen line was found in.
     pub(super) fn exchange(&self) -> Option<i64> {
         let report = self.report.as_ref()?;
@@ -241,6 +249,7 @@ pub(super) fn open(app: &mut App) {
     let s = &mut app.sitemap.js;
     *s = State {
         cache: Arc::clone(&s.cache),
+        fetching: std::mem::take(&mut s.fetching),
         origin,
         request: s.request + 1,
         ..State::default()
@@ -318,13 +327,15 @@ fn fetch(app: &mut App) {
         .into_iter()
         .cloned()
         .collect();
-    if maps.is_empty() || app.sitemap.js.fetching {
+    let Some(origin) = app.sitemap.js.origin.clone() else {
+        return;
+    };
+    if maps.is_empty() || !app.sitemap.js.fetching.insert(origin.clone()) {
         return;
     }
-    let origin = app.sitemap.js.origin.clone();
-    app.sitemap.js.fetching = true;
     app.spawn(host.js_fetch_maps(maps), move |app, _, result| {
-        let here = app.sitemap.js.origin == origin;
+        app.sitemap.js.fetching.remove(&origin);
+        let here = app.sitemap.js.origin.as_ref() == Some(&origin);
         match result {
             Ok(sent) => {
                 let mut read = 0;
@@ -365,7 +376,6 @@ fn fetch(app: &mut App) {
             ),
         }
         if here {
-            app.sitemap.js.fetching = false;
             refresh(app);
         }
     });
@@ -699,7 +709,7 @@ pub(super) fn part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let button = report.and_then(|r| {
         let asked = wanted_maps(s, r).len();
         (asked > 0).then(|| {
-            let words = if s.fetching {
+            let words = if s.is_fetching() {
                 cx.text("sitemap.js.fetching").to_string()
             } else if asked > MAX_MAP_FETCHES {
                 cx.format(
@@ -710,7 +720,7 @@ pub(super) fn part(app: &App, cx: &Cx, width: f32) -> El<App> {
                 cx.text("sitemap.js.fetch").to_string()
             };
             ui::button(cx, "sitemap-js-fetch", &words, Kind::Quiet)
-                .disabled(s.fetching)
+                .disabled(s.is_fetching())
                 .on_press(|app: &mut App, _| fetch(app))
                 .build(cx)
         })
@@ -992,6 +1002,66 @@ mod tests {
     }
 
     #[test]
+    fn a_fetch_goes_on_as_the_only_one_while_another_host_is_looked_at() {
+        use std::io::{Read as _, Write as _};
+        // Answers only once told to.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&asked);
+        std::thread::spawn(move || {
+            while let Ok((mut sock, _)) = listener.accept() {
+                let _ = sock.read(&mut [0_u8; 4096]);
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = wait.recv();
+                let body = r#"{"version":3,"sources":["a.ts"],"sourcesContent":["fetch('/api/from-map')"]}"#;
+                let _ = write!(
+                    sock,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let (_temp, mut rt) = workspace();
+        record_on(
+            rt.state(),
+            &addr,
+            "/app.js",
+            "fetch('/api/here');\n//# sourceMappingURL=app.js.map\n",
+        );
+        show_first_host(&mut rt);
+        settle(&mut rt);
+        let origin = rt.state().sitemap.js.origin.clone();
+        rt.update(|app, _| {
+            app.inline = false;
+            fetch(app);
+        });
+        let asked = || asked.load(std::sync::atomic::Ordering::SeqCst);
+        drive(&mut rt, |_| asked() == 1);
+
+        // Another host, and back.
+        rt.update(|app, _| {
+            let s = &mut app.sitemap.js;
+            s.origin = Some("http://other.test".to_string());
+            assert!(!s.is_fetching(), "the other host's button is free");
+            open(app);
+        });
+        drive(&mut rt, |app| {
+            app.sitemap.js.origin == origin && !app.sitemap.js.loading
+        });
+        assert!(rt.state().sitemap.js.is_fetching());
+        rt.update(|app, _| fetch(app));
+        settle(&mut rt);
+        go.send(()).unwrap();
+        drive(&mut rt, |app| {
+            !app.sitemap.js.is_fetching() && !app.sitemap.js.loading
+        });
+        assert_eq!(asked(), 1, "asked for once");
+        assert_eq!(paths(rt.state()), ["/api/from-map", "/api/here"]);
+    }
+
+    #[test]
     fn pressing_fetch_asks_for_the_map_and_reads_it() {
         let (addr, seen) = map_server();
         let (_temp, mut rt) = workspace();
@@ -1011,11 +1081,11 @@ mod tests {
         settle(&mut rt);
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
-        assert!(rt.state().sitemap.js.fetching);
+        assert!(rt.state().sitemap.js.is_fetching());
         rt.frame();
 
         drive(&mut rt, |app| {
-            !app.sitemap.js.fetching && !app.sitemap.js.loading
+            !app.sitemap.js.is_fetching() && !app.sitemap.js.loading
         });
         assert!(seen.try_recv().unwrap().starts_with("GET /app.js.map "));
         assert_eq!(paths(rt.state()), ["/api/from-map", "/api/here"]);

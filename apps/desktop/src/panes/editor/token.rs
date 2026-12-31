@@ -503,6 +503,9 @@ pub fn reassemble(token: &str, header: &str, payload: &str) -> String {
 }
 
 pub fn parse_object(text: &str, side: Side) -> Result<Map<String, Value>, JsonError> {
+    if text.trim().is_empty() {
+        return Err(JsonError::NotObject(side));
+    }
     match serde_json::from_str::<Value>(text) {
         Ok(Value::Object(map)) => Ok(map),
         Ok(_) => Err(JsonError::NotObject(side)),

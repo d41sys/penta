@@ -2,6 +2,7 @@
 //! read, and a `{{variable}}` without a value stays as written so that the request is listed
 //! and not sent.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::BTreeMap;
 
@@ -10,7 +11,8 @@ use serde_json::{Value, json};
 
 use ring::rand::{SecureRandom as _, SystemRandom};
 
-use super::{ImportNote, Parsed, SpecKind, Written, rebased};
+use super::{BaseRule, ImportNote, Parsed, SpecKind, Written, rebased};
+use crate::active::after_scheme;
 
 const MAX_FOLDER_DEPTH: usize = 32;
 /// Bytes of one field once its variables are filled in.
@@ -74,9 +76,67 @@ fn add_variables(vars: &mut Variables, list: &Value) {
     }
 }
 
+/// Where the path of an address starts, and the character it starts with.
+#[derive(Clone, Copy)]
+struct PathStart {
+    at: usize,
+    delimiter: char,
+}
+
+/// The address of a request.
+struct Address {
+    url: String,
+    /// With `{name}` for each variable in its path, when there are any: a value there may be a
+    /// token, as in `/bot{{token}}/send`. The server is what its variables make it, and of a
+    /// path in the server variable's own value only plain words are said.
+    named: Option<String>,
+    /// The `:name` segments of the path that have no value.
+    missing: Vec<String>,
+}
+
+/// `name` as a parameter of a path, on its own segment or in one.
+fn named(name: &str) -> String {
+    format!("{{{}}}", name.replace(['/', '?', '#', '{', '}'], "_"))
+}
+
+/// Whether a segment of a path is a word of a route, such as `api` or `v2.1`, and no token.
+fn is_route_word(segment: &str) -> bool {
+    let version = segment.strip_prefix('v').unwrap_or(segment);
+    segment.len() <= 20
+        && (segment
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || matches!(b, b'-' | b'_' | b'.'))
+            || version.len() <= 4 && version.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
+}
+
+/// Add `text`, a part of the value of the variable `name`, to `out`: where it reaches into the
+/// path, the name stands for each segment that is no word of a route.
+fn push_value(out: &mut String, text: &str, path: PathStart, name: &str) {
+    let (server, rest) = match path.at.checked_sub(out.len()) {
+        Some(at) => text.split_at_checked(at).unwrap_or((text, "")),
+        None => ("", text),
+    };
+    out.push_str(server);
+    let (rest, query) = rest.split_at(rest.find(['?', '#']).unwrap_or(rest.len()));
+    for (index, segment) in rest.split('/').enumerate() {
+        if out.len() > MAX_FIELD_BYTES {
+            return;
+        }
+        if index > 0 {
+            out.push('/');
+        }
+        if is_route_word(segment) {
+            out.push_str(segment);
+        } else {
+            out.push_str(&named(name));
+        }
+    }
+    out.push_str(query);
+}
+
 struct Build<'a> {
     base: Option<&'a str>,
-    force: bool,
+    rule: BaseRule,
     out: Parsed,
     bytes: usize,
     read: Cell<usize>,
@@ -103,7 +163,7 @@ impl Build<'_> {
     /// `text` with the variables that have a value filled in.
     fn fill(&self, text: &str, vars: &Scope<'_>) -> Result<String, String> {
         let mut out = String::new();
-        self.fill_into(&mut out, text, vars, 0)?;
+        self.fill_into(&mut out, text, vars, 0, None)?;
         Ok(out)
     }
 
@@ -113,7 +173,12 @@ impl Build<'_> {
         text: &str,
         vars: &Scope<'_>,
         depth: usize,
+        path: Option<(PathStart, Option<&str>)>,
     ) -> Result<(), String> {
+        let push = |out: &mut String, text: &str| match path {
+            Some((path, Some(name))) => push_value(out, text, path, name),
+            _ => out.push_str(text),
+        };
         self.charge(text.len())?;
         let mut rest = text;
         while let Some(open) = rest.find("{{") {
@@ -121,10 +186,24 @@ impl Build<'_> {
                 break;
             };
             let end = open + 2 + length + 2;
-            out.push_str(&rest[..open]);
-            match vars.get(rest[open + 2..end - 2].trim()) {
+            push(out, &rest[..open]);
+            let name = rest[open + 2..end - 2].trim();
+            match vars.get(name) {
+                Some(value) if path.is_some_and(|(path, _)| out.len() >= path.at) => {
+                    if let Some((path, _)) = path.filter(|(path, _)| out.len() == path.at) {
+                        out.push(path.delimiter);
+                    }
+                    out.push_str(&named(name));
+                    // What follows a value with a query is query too.
+                    let mut whole = String::new();
+                    self.fill_into(&mut whole, value, vars, depth + 1, None)?;
+                    if whole.contains(['?', '#']) {
+                        out.push('?');
+                    }
+                }
                 Some(value) if depth < MAX_VARIABLE_DEPTH => {
-                    self.fill_into(out, value, vars, depth + 1)?;
+                    let path = path.map(|(path, _)| (path, Some(name)));
+                    self.fill_into(out, value, vars, depth + 1, path)?;
                 }
                 _ => out.push_str(&rest[open..end]),
             }
@@ -133,7 +212,7 @@ impl Build<'_> {
                 break;
             }
         }
-        out.push_str(rest);
+        push(out, rest);
         if out.len() > MAX_FIELD_BYTES {
             return Err(format!(
                 "a value of the collection is longer than {MAX_FIELD_BYTES} bytes"
@@ -209,7 +288,11 @@ impl Build<'_> {
         } else {
             &request["url"]
         };
-        let (mut url, unresolved) = self.url(url, vars)?;
+        let Address {
+            mut url,
+            named,
+            missing: unresolved,
+        } = self.url(url, vars)?;
         let mut headers = self.headers(&request["header"], vars)?;
         let (body, content_type) = self.body(&request["body"], vars)?;
         if let Some(content_type) = content_type {
@@ -231,15 +314,26 @@ impl Build<'_> {
         };
         self.auth(auth, vars, &mut headers, &mut url)?;
 
-        url = rebased(&url, self.base, self.force);
+        let force = match self.rule {
+            BaseRule::Assumed => false,
+            BaseRule::Given => super::names_no_server(&url),
+            BaseRule::Forced => true,
+        };
+        let mut named = named.map(|named| rebased(&named, self.base, force));
+        url = rebased(&url, self.base, force);
         if !url.contains("{{") {
             let Some(usable) = super::usable_url(&url) else {
                 self.bad_urls += 1;
                 return Ok(());
             };
             url = usable;
+            named = named.map(|named| match after_scheme(&named) {
+                Some(_) => named,
+                None => format!("http://{named}"),
+            });
         }
         self.bytes += url.len()
+            + named.as_ref().map_or(0, String::len)
             + body.len()
             + headers
                 .iter()
@@ -254,6 +348,7 @@ impl Build<'_> {
             method,
             path: super::path_of(&url),
             url,
+            named,
             summary,
             headers,
             sample_body: body,
@@ -264,8 +359,8 @@ impl Build<'_> {
         Ok(())
     }
 
-    /// The address as written, and the `:name` segments of its path that have no value.
-    fn url(&self, url: &Value, vars: &Scope<'_>) -> Result<(String, Vec<String>), String> {
+    /// The address of a request, with its variables filled in.
+    fn url(&self, url: &Value, vars: &Scope<'_>) -> Result<Address, String> {
         let mut missing = Vec::new();
         let text = match url.as_str().or_else(|| url["raw"].as_str()) {
             Some(raw) => raw.to_string(),
@@ -310,20 +405,37 @@ impl Build<'_> {
                 text
             }
         };
-        let text = self.fill(text.trim(), vars)?;
+        let written = text.trim();
+        let text = self.fill(written, vars)?;
+        // The same address, but for what a variable puts after its server.
+        let after = after_scheme(&text).unwrap_or(0);
+        let start = text[after..]
+            .char_indices()
+            .find(|(_, c)| matches!(c, '/' | '?' | '#'))
+            .map(|(at, delimiter)| PathStart {
+                at: after + at,
+                delimiter,
+            });
+        let mut said = String::new();
+        self.fill_into(&mut said, written, vars, 0, start.map(|at| (at, None)))?;
+        said.truncate(said.find(['?', '#']).unwrap_or(said.len()));
         // `:name` segments take their values from the address's own list.
         let cut = text.find(['?', '#']).unwrap_or(text.len());
         let (path, rest) = text.split_at(cut);
         let mut values = Variables::new();
         add_variables(&mut values, &url["variable"]);
         let mut segments = Vec::new();
+        let mut filled = false;
         for (index, segment) in path.split('/').enumerate() {
             match segment
                 .strip_prefix(':')
                 .filter(|n| index > 0 && !n.is_empty())
             {
                 Some(name) => match values.get(name) {
-                    Some(value) => segments.push(self.fill(value, vars)?),
+                    Some(value) => {
+                        filled = true;
+                        segments.push(self.fill(value, vars)?);
+                    }
                     None => {
                         missing.push(format!(":{name}"));
                         segments.push(segment.to_string());
@@ -332,7 +444,21 @@ impl Build<'_> {
                 None => segments.push(segment.to_string()),
             }
         }
-        Ok((format!("{}{rest}", segments.join("/")), missing))
+        if filled {
+            let segments = said.split('/').enumerate().map(|(index, segment)| {
+                let name = segment.strip_prefix(':').filter(|_| index > 0);
+                match name.filter(|name| values.contains_key(*name)) {
+                    Some(name) => Cow::Owned(named(name)),
+                    None => Cow::Borrowed(segment),
+                }
+            });
+            said = segments.collect::<Vec<_>>().join("/");
+        }
+        Ok(Address {
+            named: (filled || said != path).then_some(said),
+            url: format!("{}{rest}", segments.join("/")),
+            missing,
+        })
     }
 
     fn header(&mut self, headers: &mut Vec<(String, String)>, name: String, value: String) {
@@ -556,7 +682,7 @@ fn query_encoded(text: &str) -> String {
     form_encoded(text)
 }
 
-pub(super) fn parse(doc: &Value, base: Option<&str>, force: bool) -> Result<Parsed, String> {
+pub(super) fn parse(doc: &Value, base: Option<&str>, rule: BaseRule) -> Result<Parsed, String> {
     let mut vars = Scope {
         own: Variables::new(),
         outer: None,
@@ -564,7 +690,7 @@ pub(super) fn parse(doc: &Value, base: Option<&str>, force: bool) -> Result<Pars
     add_variables(&mut vars.own, &doc["variable"]);
     let mut build = Build {
         base,
-        force,
+        rule,
         out: Parsed::new(SpecKind::Postman),
         bytes: 0,
         read: Cell::new(0),

@@ -232,7 +232,7 @@ impl Default for State {
             hyp_transition_note: String::new(),
             hyp_busy: false,
             ingest_kind: IngestKind::ApiSchema,
-            ingest_base_url: "http://127.0.0.1:3000".to_string(),
+            ingest_base_url: String::new(),
             ingest_payload: IngestKind::ApiSchema.sample_payload().to_string(),
             ingest_busy: false,
             imported_endpoints: Vec::new(),

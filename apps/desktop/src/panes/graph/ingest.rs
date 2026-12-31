@@ -191,7 +191,7 @@ pub fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
         let mut rows = Vec::new();
         for (idx, ep) in g.imported_endpoints.iter().enumerate() {
             let msg = imported_message(ep);
-            let shown = proxy::shown_url(&ep.url);
+            let shown = ep.shown.clone();
             let mut line = row()
                 .key(format!("graph-imported-ep-{idx}"))
                 .w_full()

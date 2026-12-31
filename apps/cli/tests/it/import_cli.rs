@@ -509,12 +509,16 @@ fn import_api_takes_a_collection_without_printing_its_credentials() -> TestResul
             {"name":"in","request":{"method":"GET","url":"http://127.0.0.1:9/in?key=q-s3cret"}},
             {"name":"out","request":{"method":"POST","url":"https://elsewhere.test/out",
                 "body":{"mode":"raw","raw":"{\"password\":\"b-s3cret\"}"}}},
-            {"name":"var","request":{"url":"http://127.0.0.1:9/{{missing}}"}}
-        ]}"#;
+            {"name":"bot","request":{"url":"http://127.0.0.1:9/bot{{token}}/send"}},
+            {"name":"var","request":{"url":"http://127.0.0.1:9/{{mis\u009bsing}}"}},
+            {"name":"base","request":{"url":"{{baseUrl}}/based"}}
+        ],
+        "variable":[{"key":"token","value":"p-s3cret"}]}"#;
     let file = work.file("c.json", collection)?;
     for extra in [&[][..], &["--json"]] {
         let args = [
-            &["import-api", "--workspace", &work.ws, "--file", &file],
+            &["import-api", "--workspace", &work.ws, "--file", &file][..],
+            &["--base-url", "http://127.0.0.1:7"],
             extra,
         ]
         .concat();
@@ -527,6 +531,13 @@ fn import_api_takes_a_collection_without_printing_its_credentials() -> TestResul
         assert!(!said.contains("s3cret"), "{said}");
         assert!(said.contains("POST https://elsewhere.test/out"), "{said}");
         assert!(said.contains("missing"), "{said}");
+        assert!(!said.contains('\u{9b}'), "a control a terminal obeys");
+        assert!(
+            said.contains("http://127.0.0.1:9/bot{token}/send"),
+            "{said}"
+        );
+        assert!(said.contains("http://127.0.0.1:7/based"), "{said}");
+        assert!(!said.contains("baseUrl"), "{said}");
     }
     let graph = format!("{:?}", work.store()?.load_asset_graph()?);
     assert!(graph.contains("endpoint:127.0.0.1:9:GET:/in"), "{graph}");
