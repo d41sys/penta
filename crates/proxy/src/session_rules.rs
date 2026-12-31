@@ -6,6 +6,7 @@
 //! the same host and set header or cookie values. Its login macro is the rule's login, which
 //! [`crate::SessionRegistry`] runs and keeps signed in.
 
+use protect::WrittenHandles;
 use std::collections::{BTreeMap, BTreeSet};
 
 use domain::{HeaderList, SessionCookieRecord, WorkspaceStore};
@@ -499,6 +500,7 @@ pub(crate) fn apply_pre_send(
     rules: &[SessionRule],
     req: &mut ReplayRequest,
     tested: &[Slot],
+    written: &mut WrittenHandles,
 ) -> Result<(), ReplayError> {
     for action in rules.iter().flat_map(|r| &r.actions) {
         match action {
@@ -508,11 +510,13 @@ pub(crate) fn apply_pre_send(
                     .iter()
                     .any(|slot| matches!(slot, Slot::Header(t) if t.eq_ignore_ascii_case(name)))
                 {
+                    written.add_header(value);
                     set_header_ci(&mut req.headers, name, value);
                 }
             }
             SessionAction::SetCookie { name, value } => {
                 if !cookie_tested(tested, name) {
+                    written.add_header(value);
                     set_request_cookie(&mut req.headers, name, value);
                 }
             }
@@ -702,6 +706,34 @@ mod tests {
         // The server took the token; History holds the marker in its place.
         assert_eq!(headers.get("Authorization"), Some("[SESSION:test rule]"));
         assert_eq!(headers.get("Cookie"), Some("sid=[SESSION:test rule]"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_jar_cookie_naming_a_secret_is_never_sent() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let addr = start_app().await?;
+        let store = WorkspaceStore::open_in_memory()?;
+        record_set_cookie(
+            &store,
+            &addr.to_string(),
+            "a={{vault:prod/api/key}}\nb={{secret:password}}\n{{vault:prod/x}}=1\ntheme=dark",
+        )?;
+        save_session_rules(
+            &store,
+            &[rule(
+                vec![SessionRuleTool::Repeater],
+                vec![SessionAction::UseCookieJar],
+            )],
+        )?;
+        // With no vault, a handle left in the request would refuse the send.
+        let resp = send(addr, &store, "/echo", ToolSource::Repeater).await?;
+        let cookie_line = resp
+            .body_utf8
+            .lines()
+            .find(|l| l.starts_with("cookie:"))
+            .ok_or("request carried no Cookie header")?;
+        assert_eq!(cookie_line.trim(), "cookie: theme=dark");
         Ok(())
     }
 

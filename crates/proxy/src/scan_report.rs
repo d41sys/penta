@@ -67,10 +67,16 @@ pub enum UntestedReason {
     Refused,
     /// A form a crawl found that says it signs out or deletes is never submitted.
     FormDestroys,
+    /// An address a crawl found, or a request a page's script made, that says it signs out or
+    /// deletes is never sent again.
+    RequestDestroys,
+    /// Part of a body could not be read for inputs: it does not parse, is coded in a way that
+    /// is not undone, or nests or runs past what is read.
+    Unreadable,
 }
 
 impl UntestedReason {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 14] = [
         Self::NoAnswer,
         Self::BudgetSpent,
         Self::Stopped,
@@ -83,6 +89,8 @@ impl UntestedReason {
         Self::FormAsAccount,
         Self::Refused,
         Self::FormDestroys,
+        Self::RequestDestroys,
+        Self::Unreadable,
     ];
 
     /// The strategy left the input out; the scan is whole without it.
@@ -152,6 +160,13 @@ impl Untested {
     ) {
         for point in points {
             self.push(req, Some(point), reason);
+        }
+    }
+
+    /// Inputs there are too many of to tell apart: counted, not listed.
+    pub(crate) fn add_uncounted(&mut self, count: usize, reason: UntestedReason) {
+        if count > 0 {
+            *self.counts.entry(reason).or_default() += count;
         }
     }
 

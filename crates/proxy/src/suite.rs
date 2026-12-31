@@ -755,6 +755,8 @@ pub enum ToolSource {
     Authz,
     /// A step of a session rule's login.
     Login,
+    /// A request of a script a person ran.
+    Script,
     Plugin(String),
 }
 
@@ -773,6 +775,7 @@ impl ToolSource {
             Self::Sequencer => TrafficTool::Sequencer,
             Self::Authz => TrafficTool::Authz,
             Self::Login => TrafficTool::Login,
+            Self::Script => TrafficTool::Script,
             Self::Race | Self::Plugin(_) => TrafficTool::Unknown,
         }
     }
@@ -792,6 +795,7 @@ impl ToolSource {
             Self::Sequencer => "sequencer",
             Self::Authz => "authz",
             Self::Login => "login",
+            Self::Script => "script",
             Self::Plugin(name) => name.as_str(),
         }
     }

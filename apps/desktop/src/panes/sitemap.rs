@@ -28,6 +28,8 @@ use crate::panes::{Pane, history, issues, repeater, scope};
 use ui::theme;
 use ui::{self, FadeScroll, Kind, Tokens, grid, space};
 
+mod js;
+
 const TOOLBAR: &str = "sitemap-toolbar";
 const SOURCE: &str = "Site map";
 const FILTER_PANEL_W: f32 = 300.0;
@@ -81,6 +83,7 @@ fn tool_label<'c>(cx: &'c Cx, tool: TrafficTool) -> &'c str {
         TrafficTool::Agent => "Agent",
         TrafficTool::Authz => "Authz",
         TrafficTool::Login => "Login",
+        TrafficTool::Script => "Script",
         TrafficTool::Unknown => cx.text("sitemap.tool.unknown"),
     }
 }
@@ -799,6 +802,14 @@ pub fn history_query_for_node(host_port: &str, path: &str) -> String {
 
 // ---- Pane state --------------------------------------------------------------------------
 
+/// What the part beside the tree shows of the chosen node.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Section {
+    #[default]
+    Requests,
+    Javascript,
+}
+
 /// The popover panel open, at most one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Panel {
@@ -831,6 +842,8 @@ impl Exchange {
 }
 
 pub struct State {
+    section: Section,
+    js: js::State,
     rows: Vec<SiteMapRow>,
     rows_by_id: HashMap<i64, usize>,
     /// Issues per host name, as Issues › Found counts them.
@@ -870,6 +883,8 @@ pub struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
+            section: Section::default(),
+            js: js::State::default(),
             rows: Vec::new(),
             rows_by_id: HashMap::new(),
             host_issues: HashMap::new(),
@@ -986,6 +1001,16 @@ impl State {
         }
     }
 
+    fn on_javascript(&self) -> bool {
+        self.section == Section::Javascript
+    }
+
+    /// The chosen node's host, as `scheme://host[:port]`.
+    fn selected_origin(&self) -> Option<String> {
+        self.selected_node()
+            .map(|n| origin_label(n.scheme, &n.host_port))
+    }
+
     fn selected_node(&self) -> Option<&SiteMapNode> {
         let key = self.selected_key.as_deref()?;
         find_node(&self.tree, key)
@@ -1005,6 +1030,10 @@ impl State {
     /// The request the operator picked in the chosen branch; the pair shows it. None until a
     /// row is chosen.
     fn chosen_exchange(&self) -> Option<i64> {
+        if self.on_javascript() {
+            self.selected_node()?;
+            return self.js.exchange();
+        }
         let id = self.selected_exchange?;
         subtree_ids(self.selected_node()?)
             .contains(&id)
@@ -1073,6 +1102,7 @@ fn reload(app: &mut App) {
                 s.host_issues = host_issues;
                 s.apply_rows(rows);
                 load_chosen(app);
+                js::refresh(app);
             }
             Err(e) => {
                 app.sitemap.load_error = Some(e);
@@ -1212,6 +1242,14 @@ fn delete_host(app: &mut App, key: &str) {
     });
 }
 
+/// The part beside the tree shows the chosen node's requests, or what its host's JavaScript
+/// says.
+fn show_section(app: &mut App, section: Section) {
+    app.sitemap.section = section;
+    js::refresh(app);
+    load_chosen(app);
+}
+
 /// Issues › Found, showing the issues of the node's host.
 fn show_issues(app: &mut App, act: &mut Act, host_port: &str) {
     let (hostname, _) = split_host_port(host_port);
@@ -1259,6 +1297,7 @@ fn select_node(app: &mut App, key: String) {
     app.sitemap.selected_key = Some(key);
     app.sitemap.selected_exchange = None;
     load_chosen(app);
+    js::open(app);
 }
 
 fn select_exchange(app: &mut App, id: i64) {
@@ -1269,6 +1308,7 @@ fn select_exchange(app: &mut App, id: i64) {
 /// Hide: the pair goes and no request is chosen.
 fn hide_exchange(app: &mut App, _act: &mut Act) {
     app.sitemap.selected_exchange = None;
+    app.sitemap.js.chosen = None;
     load_chosen(app);
 }
 
@@ -2010,7 +2050,27 @@ pub fn header_actions(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     let mut bar = ui::header_tools(TOOLBAR);
     if !s.rows.is_empty() || !s.filter.text.is_empty() || s.filter.active() > 0 {
         let filter = (s.panel == Some(Panel::Filter)).then(|| filter_panel(app, cx));
+        let labels = ["sitemap.requests", "sitemap.js.title"].map(|key| cx.text(key));
+        let tk = Tokens::of(cx.theme());
+        let labels_w = labels
+            .iter()
+            .map(|l| ui::text_w(tk.text.label.size, l) + 2.0 * space::MD + space::XXS)
+            .sum::<f32>()
+            + 2.0 * space::XXS;
+        let switch = ui::segmented("sitemap-view", cx.text("sitemap.show"), labels)
+            .chrome()
+            .selected(Some(usize::from(s.on_javascript())))
+            .on_select(|app: &mut App, _, i| {
+                let section = if i == 0 {
+                    Section::Requests
+                } else {
+                    Section::Javascript
+                };
+                show_section(app, section);
+            })
+            .build(cx);
         bar = bar
+            .control(switch, labels_w)
             .search(
                 "sitemap-search",
                 cx.text("sitemap.search"),
@@ -2027,9 +2087,15 @@ pub fn header_actions(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
                 "sitemap-insp-repeater",
                 cx.text("sitemap.open_repeater"),
                 Builtin::Send,
-                chosen.is_none(),
-                move |app: &mut App, _| {
-                    if let Some(id) = app.sitemap.chosen_exchange() {
+                if s.on_javascript() {
+                    !js::can_send(app)
+                } else {
+                    chosen.is_none()
+                },
+                move |app: &mut App, act| {
+                    if app.sitemap.on_javascript() {
+                        js::send_to_repeater(app, act);
+                    } else if let Some(id) = app.sitemap.chosen_exchange() {
                         open_in_repeater(app, id);
                     }
                 },
@@ -2105,6 +2171,13 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
     }
     .bounds(0.05, 0.95);
     let right_w = split.layout().second.0;
+    let top = |width: f32| {
+        if s.on_javascript() {
+            js::part(app, cx, width)
+        } else {
+            requests_part(app, cx, width)
+        }
+    };
     let right = if s.chosen_exchange().is_some() {
         ui::split(
             "sitemap-right-split",
@@ -2114,14 +2187,11 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         )
         .axis(ui::Axis::Vertical)
         .bounds(0.2, 0.8)
-        .build(
-            cx,
-            requests_part(app, cx, right_w),
-            exchange_pair(app, cx, right_w),
-            |app| &mut app.sitemap.requests_ratio,
-        )
+        .build(cx, top(right_w), exchange_pair(app, cx, right_w), |app| {
+            &mut app.sitemap.requests_ratio
+        })
     } else {
-        requests_part(app, cx, right_w).w_full().h_full()
+        top(right_w).w_full().h_full()
     };
     let split = split.build(cx, tree_region(app, cx), right, |app| {
         &mut app.sitemap.tree_split

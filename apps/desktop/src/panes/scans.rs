@@ -217,7 +217,7 @@ fn message_spec(msg: &Message, active: bool) -> Result<ScanTaskSpec, String> {
             .filter(|(n, _)| !skip.iter().any(|s| n.eq_ignore_ascii_case(s)))
             .map(|(n, v)| (n.to_string(), v.to_string()))
             .collect(),
-        body: raw.body,
+        body: raw.body.into_bytes(),
     }];
     spec.response.clone_from(&msg.response);
     Ok(spec)
@@ -625,7 +625,7 @@ mod tests {
             method: "GET".to_string(),
             url: format!("http://{addr}/api?q=1"),
             headers: Default::default(),
-            body: String::new(),
+            body: Vec::new(),
         }];
         api.api.active_audit = true;
 
@@ -683,7 +683,7 @@ mod tests {
             method: "GET".to_string(),
             url: format!("http://{addr}{target}"),
             headers: Default::default(),
-            body: String::new(),
+            body: Vec::new(),
         };
         let spec = |requests, budget| {
             let mut spec = ScanTaskSpec::default_for(ScanKind::Audit);
@@ -869,15 +869,15 @@ mod tests {
             base_url: "http://127.0.0.1:9".into(),
             ..ApiOptions::default()
         };
-        let (safe, skipped) = api_spec_requests(&api)?;
-        assert_eq!(safe.len(), 1);
-        assert_eq!(safe[0].method, "GET");
-        assert_eq!(skipped.len(), 2);
+        let held = api_spec_requests(&api)?;
+        assert_eq!(held.requests.len(), 1);
+        assert_eq!(held.requests[0].method, "GET");
+        assert_eq!(held.unsafe_skipped.len(), 2);
 
         api.include_unsafe_methods = true;
-        let (all, skipped_after) = api_spec_requests(&api)?;
-        assert_eq!(all.len(), 3);
-        assert!(skipped_after.is_empty());
+        let all = api_spec_requests(&api)?;
+        assert_eq!(all.requests.len(), 3);
+        assert!(all.unsafe_skipped.is_empty());
         Ok(())
     }
 
@@ -910,7 +910,7 @@ mod tests {
         let fast = requests_from_crawl(&crawl, &["http://t/".into()], false, false).requests;
         assert_eq!(fast.len(), 4);
         assert_eq!(fast[2].method, "POST");
-        assert_eq!(fast[2].body, "user=1&pass%20word=1");
+        assert_eq!(fast[2].body, b"user=1&pass%20word=1");
         assert_eq!(
             requests_from_crawl(&crawl, &["http://t/".into()], true, false)
                 .requests
@@ -960,6 +960,271 @@ mod tests {
     }
 
     #[test]
+    fn a_browser_crawl_never_replays_what_may_sign_out_or_delete() {
+        const JSON: &str = "application/json";
+        const FORM: &str = "application/x-www-form-urlencoded";
+        const MULTIPART: &str = "multipart/form-data; boundary=x";
+        let call = |method: &str, path: &str, headers: &[(&str, &str)], body: &str| ScriptRequest {
+            method: method.into(),
+            url: format!("http://t{path}"),
+            headers: headers
+                .iter()
+                .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+                .collect(),
+            body: body.into(),
+            kind: "Fetch".into(),
+            page_url: "http://t/".into(),
+        };
+        let post = |path: &str, kind: &str, body: &str| {
+            call("POST", path, &[("content-type", kind)], body)
+        };
+        let held = [
+            call("DELETE", "/api/items/5", &[], ""),
+            call(
+                "POST",
+                "/api/items/5",
+                &[("X-HTTP-Method-Override", "DELETE")],
+                "",
+            ),
+            call(
+                "GET",
+                "/api/items/5",
+                &[("x-method-override", "delete")],
+                "",
+            ),
+            post("/api/items/5", FORM, "_method=delete"),
+            post(
+                "/api/items/5",
+                MULTIPART,
+                "--x\r\nContent-Disposition: form-data; name=\"_method\"\r\n\r\ndelete\r\n--x--\r\n",
+            ),
+            call("POST", "/account/logout", &[], ""),
+            call("GET", "/account/delete?id=1", &[], ""),
+            post("/account", FORM, "action=remove"),
+            call("POST", "/tai-khoan/x%C3%B3a", &[], ""),
+            post("/api/items", JSON, r#"{"action":"delete","id":1}"#),
+            post(
+                "/api/items",
+                JSON,
+                r#"{"data":{"items":[{"operation":"removeItem"}]}}"#,
+            ),
+            post(
+                "/api/rpc",
+                JSON,
+                r#"{"jsonrpc":"2.0","method":"user.signOut"}"#,
+            ),
+            post("/api/rpc", "text/plain", r#"{"command":"logout"}"#),
+            post("/api/items", JSON, "{\"action\":\"xo\u{301}a\"}"),
+            post(
+                "/api/graphql",
+                JSON,
+                r#"{"query":"mutation { deleteUser(id: 1) { id } }"}"#,
+            ),
+            post(
+                "/api/graphql",
+                JSON,
+                r#"{"query":"mutation SignOut { session { id } }"}"#,
+            ),
+            post(
+                "/api/graphql",
+                JSON,
+                r#"[{"query":"{ me { id } }"},{"query":"mutation { a: save { id } b: resetPassword }"}]"#,
+            ),
+            post(
+                "/api/graphql",
+                JSON,
+                r#"{"operationName":"DeleteUser","extensions":{}}"#,
+            ),
+            post(
+                "/api/graphql",
+                JSON,
+                r#"{"operationName":"DeleteUser","query":null,"extensions":{}}"#,
+            ),
+            post(
+                "/api/graphql",
+                JSON,
+                r#"{"operationName":"DeleteUser","query":"","extensions":{}}"#,
+            ),
+            post(
+                "/api/graphql",
+                FORM,
+                "operationName=DeleteUser&extensions=%7B%7D",
+            ),
+            post("/api/graphql", FORM, "operationName=DeleteUser&query="),
+            post("/api", JSON, r#"{"operation_name":"delete_user"}"#),
+            post("/dns/zone/drop", FORM, "id=1"),
+            post("/dns", JSON, r#"{"action":"zone_drop"}"#),
+            post(
+                "/api/graphql",
+                JSON,
+                r#"{"query":"mutation { dropZone(id: 1) }"}"#,
+            ),
+            post("/api", JSON, r#"{"OperationName":"DeleteUser"}"#),
+            post(
+                "/api/graphql?operationName=DeleteUser",
+                JSON,
+                r#"{"query":"mutation DeleteUser { deleteUser(id: 5) { id } }"}"#,
+            ),
+            call(
+                "GET",
+                "/api/graphql?operationName=DeleteUser&extensions=%7B%7D",
+                &[],
+                "",
+            ),
+            post(
+                "/api/graphql",
+                "application/graphql",
+                "mutation { revokeToken }",
+            ),
+            call(
+                "GET",
+                "/api/graphql?query=mutation%7BdeleteUser%7D",
+                &[],
+                "",
+            ),
+            post(
+                "/api/graphql",
+                JSON,
+                r#"{"query":"mutation { user { delete(id: 1) } }"}"#,
+            ),
+            post(
+                "/api/items",
+                JSON,
+                r#"{"action":"delete_all_user_api_keys"}"#,
+            ),
+            post(
+                "/api/rpc",
+                JSON,
+                r#"{"method":"admin.users.tokens.revoke_all"}"#,
+            ),
+            call("GET", "/home?logout=1", &[], ""),
+            call("GET", "/home?logout", &[], ""),
+            call("GET", "/index?route=account/logout", &[], ""),
+            call("GET", "/items?intent=delete", &[], ""),
+            call("GET", "/items?actionType=delete", &[], ""),
+            call("GET", "/items?bulk_action=delete", &[], ""),
+        ];
+        let audited = [
+            call("GET", "/items?deleted=false", &[], ""),
+            call("GET", "/items?sort=deleted_at", &[], ""),
+            call("GET", "/api/GetDropDownList", &[], ""),
+            call("GET", "/api/drop-down/countries", &[], ""),
+            post("/drag-and-drop/upload", JSON, "{}"),
+            post(
+                "/api/graphql",
+                JSON,
+                r#"{"query":"mutation { saveNote { canDelete deletedAt dropDown } }"}"#,
+            ),
+            post(
+                "/api/notes",
+                JSON,
+                r#"{"action":"save the draft then delete nothing"}"#,
+            ),
+            post(
+                "/api/search",
+                JSON,
+                r#"{"query":"how to delete an account"}"#,
+            ),
+            post("/api/search", FORM, "q=delete&sort=removed"),
+            post(
+                "/api/notes",
+                JSON,
+                r#"{"action":"save","title":"delete","body":"log out"}"#,
+            ),
+            post(
+                "/api/notes",
+                JSON,
+                r#"{"task":"remember to delete the old files today"}"#,
+            ),
+            post(
+                "/api/graphql",
+                JSON,
+                r#"{"query":"{ deletedItems { id } }"}"#,
+            ),
+            post(
+                "/api/graphql",
+                JSON,
+                r#"{"operationName":"RemovedList","query":"query RemovedList { items }"}"#,
+            ),
+            post(
+                "/api/graphql",
+                JSON,
+                r#"{"operationName":"GetRemoveMemberDialog","query":"query GetRemoveMemberDialog { members }"}"#,
+            ),
+            post(
+                "/api/graphql",
+                FORM,
+                "operationName=GetRemoveMemberDialog&query=query+GetRemoveMemberDialog+%7B+members+%7D",
+            ),
+            post(
+                "/api/graphql?operationName=GetRemoveMemberDialog",
+                JSON,
+                r#"{"query":"query GetRemoveMemberDialog { members }"}"#,
+            ),
+            call(
+                "GET",
+                "/api/graphql?operationName=GetRemoveMemberDialog&query=%7B+members+%7D",
+                &[],
+                "",
+            ),
+            post(
+                "/api/graphql",
+                JSON,
+                r#"{"query":"mutation { saveNote(text: \"delete\") }"}"#,
+            ),
+            call("GET", "/img/remove.png?v=1", &[], ""),
+        ];
+        let page = |url: &str| CrawledPage {
+            url: url.into(),
+            title: String::new(),
+            depth: 0,
+            links: 0,
+        };
+        let report = BrowserCrawlReport {
+            pages: vec![page("http://t/logout?next=1"), page("http://t/list?page=2")],
+            script_requests: held.iter().chain(&audited).cloned().collect(),
+            ..BrowserCrawlReport::default()
+        };
+
+        let targets = requests_from_browser_crawl(&report, &[]);
+        let sent: Vec<(&str, &str, &[u8])> = targets
+            .requests
+            .iter()
+            .map(|r| (r.method.as_str(), r.url.as_str(), r.body.as_slice()))
+            .collect();
+        let mut expected = vec![("GET", "http://t/list?page=2", b"".as_slice())];
+        expected.extend(
+            audited
+                .iter()
+                .map(|r| (r.method.as_str(), r.url.as_str(), r.body.as_bytes())),
+        );
+        assert_eq!(sent, expected);
+        assert_eq!(targets.held.len(), held.len() + 1);
+        assert!(
+            targets
+                .held
+                .iter()
+                .all(|(_, why)| *why == proxy::scan_report::UntestedReason::RequestDestroys)
+        );
+    }
+
+    #[test]
+    fn a_crawled_address_that_may_sign_out_or_delete_is_not_audited() {
+        let crawl = CrawlReport {
+            discovered_urls: vec![
+                "http://t/account/delete?id=1".into(),
+                "http://t/x?cmd=logout".into(),
+                "http://t/item?id=1".into(),
+            ],
+            ..CrawlReport::default()
+        };
+        let targets = requests_from_crawl(&crawl, &["http://t/signout".into()], false, false);
+        let sent: Vec<&str> = targets.requests.iter().map(|r| r.url.as_str()).collect();
+        assert_eq!(sent, ["http://t/item?id=1"]);
+        assert_eq!(targets.held.len(), 3);
+    }
+
+    #[test]
     fn a_crawled_form_is_sent_with_the_values_it_came_with() {
         let crawl = CrawlReport {
             forms_discovered: vec![DiscoveredForm {
@@ -972,7 +1237,7 @@ mod tests {
             ..CrawlReport::default()
         };
         let requests = requests_from_crawl(&crawl, &[], false, false).requests;
-        assert_eq!(requests[0].body, "_token=a%2Bb%3D&body=1");
+        assert_eq!(requests[0].body, b"_token=a%2Bb%3D&body=1");
     }
 
     #[tokio::test]
@@ -1321,7 +1586,7 @@ mod tests {
             (req.method.as_str(), req.url.as_str()),
             ("POST", "https://shop.test/cart?x=1")
         );
-        assert_eq!(req.body, "q=1");
+        assert_eq!(req.body, b"q=1");
         assert_eq!(req.headers.get("cookie"), Some("a=1"));
         assert_eq!(req.headers.get("host"), None);
         assert_eq!(req.headers.get("content-length"), None);
@@ -1450,7 +1715,7 @@ mod tests {
                 method: method.into(),
                 url: format!("http://{addr}{path}"),
                 headers: domain::HeaderList::new(),
-                body: String::new(),
+                body: Vec::new(),
             }],
             account: Some("alice".into()),
             ..ScanTaskSpec::default_for(kind)

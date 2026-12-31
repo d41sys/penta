@@ -4,6 +4,7 @@
 //! Every request is scope-checked, DNS-pinned and recorded in history, as a single send is,
 //! and follows redirects as its tab's single send would ([`GroupRequest`]).
 
+use protect::WrittenHandles;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use domain::{HeaderList, WorkspaceStore};
@@ -21,7 +22,7 @@ use crate::replay::{
     Attempt, FollowRules, HttpVersion, MAX_REDIRECT_HOPS, NextHop, RedirectChain, RedirectMode,
     RedirectStop, ReplayError, ReplayInput, ReplayOptions, ReplayRequest, ReplayResponse,
     asks_to_close, follow_redirects_from, is_redirect_status, next_hop, replay_following_redirects,
-    replay_with_options, vault_refusal,
+    replay_written, vault_refusal,
 };
 use crate::upstream::Upstream;
 
@@ -517,7 +518,8 @@ async fn single_connection(
     // the whole group: a server may echo request 1's secret in response 3.
     let mut prepared: Vec<Result<Prepared, String>> = Vec::with_capacity(requests.len());
     for r in requests {
-        prepared.push(prepare(&r.request, policy, options).await);
+        let written = written_by(&r.request);
+        prepared.push(prepare(&r.request, written, policy, options).await);
     }
     // One lease for the connection's life, as a single send holds one for its request.
     let _lease = match options.pipeline {
@@ -628,6 +630,8 @@ impl Chains<'_, '_> {
             error: None,
         };
         let mut current = req.request.clone();
+        // What a redirect may fill: the address and new cookies are the server's.
+        let written = written_by(&req.request).without_url();
         loop {
             let status = outcome.hops.last().map_or(0, |h| h.status_code);
             let next = match next_hop(
@@ -646,15 +650,22 @@ impl Chains<'_, '_> {
             };
             let on_conn = Url::parse(&next.url).is_ok_and(|u| u.origin() == *self.origin);
             let sent = if on_conn {
-                self.on_conn(index, &next, conn, closed_after).await
+                self.on_conn(index, &next, written.clone(), conn, closed_after)
+                    .await
             } else if !self.redactors.is_empty() {
                 outcome.stop = RedirectStop::CrossHost;
                 return outcome;
             } else {
-                replay_with_options(&next, self.policy, self.store, self.options.clone())
-                    .await
-                    .map(|resp| (GroupHop::of(&next, &resp), resp.headers))
-                    .map_err(|e| e.to_string())
+                replay_written(
+                    &next,
+                    self.policy,
+                    self.store,
+                    self.options.clone(),
+                    written.clone(),
+                )
+                .await
+                .map(|resp| (GroupHop::of(&next, &resp), resp.headers))
+                .map_err(|e| e.to_string())
             };
             match sent {
                 Ok((hop, next_headers)) => {
@@ -675,13 +686,14 @@ impl Chains<'_, '_> {
         &self,
         index: usize,
         next: &ReplayRequest,
+        written: WrittenHandles,
         conn: &mut RawConn,
         closed_after: &mut Option<usize>,
     ) -> Result<(GroupHop, HeaderList), String> {
         if let Some(n) = *closed_after {
             return Err(not_sent(n));
         }
-        let p = prepare(next, self.policy, self.options).await?;
+        let p = prepare(next, written, self.policy, self.options).await?;
         let mut redactors = self.redactors.to_vec();
         redactors.extend(p.injected.as_ref().map(|i| &i.redactor));
         let (result, after) =
@@ -691,6 +703,10 @@ impl Chains<'_, '_> {
         }
         result
     }
+}
+
+fn written_by(req: &ReplayRequest) -> WrittenHandles {
+    WrittenHandles::of(&req.url, &req.headers, &req.body)
 }
 
 /// `req` after the pipeline's identity, session and request hooks, on the same origin and with
@@ -764,6 +780,7 @@ pub(crate) async fn answer_through_pipeline(
 /// stay on the connection's origin.
 async fn prepare(
     req: &ReplayRequest,
+    mut written: WrittenHandles,
     policy: &ScopePolicy,
     options: &ReplayOptions<'_>,
 ) -> Result<Prepared, String> {
@@ -774,8 +791,13 @@ async fn prepare(
     // A marker stands for a session and is never sent.
     crate::login::wire::strip_markers(&mut out.url, &mut out.headers, &mut out.body);
     if let Some(pipeline) = options.pipeline {
+        let given = WrittenHandles::of(&out.url, &out.headers, &out.body);
         out = through_pipeline(&out, pipeline).await?;
         out.headers.remove("connection");
+        written.add_changes(
+            &given,
+            &WrittenHandles::of(&out.url, &out.headers, &out.body),
+        );
     } else {
         validate_request_target_path(&typed_request_target(&out.url))?;
     }
@@ -803,6 +825,7 @@ async fn prepare(
             &out.body,
             policy,
             options.bus,
+            &written,
         )
         .map_err(|e| match vault_refusal(e) {
             ReplayError::PolicyDenied(reason) => reason,

@@ -276,7 +276,8 @@ components:
     assert!(parsed_body["profile"]["owner"].is_null());
 
     // 2. build_repeater_seeds_from_spec emits structured Repeater seeds with base_url_override
-    let seeds = build_repeater_seeds_from_spec(openapi_yaml, Some("https://staging.lab.local"))?;
+    let seeds =
+        build_repeater_seeds_from_spec(openapi_yaml, Some("https://staging.lab.local"))?.seeds;
     assert_eq!(seeds.len(), 2);
     let post_seed = seeds
         .iter()
@@ -317,7 +318,7 @@ definitions:
       ttl:
         type: integer
 "##;
-    let swagger_seeds = build_repeater_seeds_from_spec(swagger_yaml, None)?;
+    let swagger_seeds = build_repeater_seeds_from_spec(swagger_yaml, None)?.seeds;
     assert_eq!(swagger_seeds.len(), 1);
     assert_eq!(swagger_seeds[0].url, "https://legacy.lab.local/api/tokens");
     let sw_body: Value = serde_json::from_str(&swagger_seeds[0].body)?;
@@ -408,7 +409,7 @@ definitions:
     }"#;
 
     let gql_seeds =
-        build_repeater_seeds_from_spec(graphql_introspection, Some("https://gql.lab.local"))?;
+        build_repeater_seeds_from_spec(graphql_introspection, Some("https://gql.lab.local"))?.seeds;
     assert_eq!(gql_seeds.len(), 2);
 
     let user_seed = gql_seeds
@@ -444,7 +445,7 @@ definitions:
         "paths": large_paths
     })
     .to_string();
-    let bounded_seeds = build_repeater_seeds_from_spec(&large_spec, None)?;
+    let bounded_seeds = build_repeater_seeds_from_spec(&large_spec, None)?.seeds;
     assert_eq!(bounded_seeds.len(), MAX_REPEATER_SEEDS);
 
     // 6. YAML alias-bomb expansion DoS is rejected

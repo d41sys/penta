@@ -11,13 +11,14 @@ use proxy::replay::{HttpVersion, RedirectStop};
 use weft::kit::ContextMenuModel;
 use weft::{Act, Align, Cx, El, Shortcuts, col, el, wrap_row};
 
-use super::wire::content_length_mismatch;
+use super::wire::{content_length_mismatch, origin_of};
 use super::{
     Hop, Restored, SAVE_DELAY, Sent, Tab, dialog, flush, race, send, set_text, show_hop, strip,
 };
 use crate::App;
 use crate::http_text::response_text;
 use crate::panes::Pane;
+use crate::panes::editor;
 use crate::panes::editor::pair::{Half, Pair, Status, Which, failed_words};
 use crate::panes::editor::view::{DetailView, Mode, SideView};
 use crate::panes::message::{self, MenuKind, Message};
@@ -184,7 +185,59 @@ fn response_status(tab: &Tab, shown: &Shown) -> Status {
     }
 }
 
-fn request_half<'a>(tab: &'a Tab) -> Half<'a> {
+/// The tab's request as the message menu takes it. It is a History record only while it
+/// reads as the shown send sent it.
+fn request_message(tab: &Tab) -> Message {
+    let sent = tab
+        .shown()
+        .filter(|s| s.raw == tab.text && s.target == tab.target)
+        .and_then(|s| s.hops.first());
+    let url = match sent {
+        Some(hop) => hop.url.clone(),
+        None => {
+            let path = tab.text.split_whitespace().nth(1).unwrap_or("/");
+            match path.contains("://") {
+                true => path.to_string(),
+                false => format!("{}{path}", origin_of(&tab.target)),
+            }
+        }
+    };
+    let mut msg = Message::from_raw(&url, tab.text.clone(), None, "Repeater");
+    msg.record = sent.map(|hop| hop.traffic_id);
+    msg
+}
+
+/// The request's Edit menu: Edit selection decoded, the conversions of the selection, a
+/// Collaborator payload and the request edits.
+fn request_edits(app: &App, cx: &Cx, tab: &Tab) -> El<App> {
+    const KEY: &str = "repeater-req-edit-menu";
+    let items = if app.shell.overflow.as_deref() == Some(KEY) {
+        let id = tab.id.clone();
+        let shown = id.clone();
+        let current: editor::decoded::Current = Arc::new(move |app: &App| {
+            let tab = app.repeater.tab().filter(|tab| tab.id == shown)?;
+            Some(tab.text.as_str())
+        });
+        let apply: editor::OnText = Arc::new(move |s: &mut App, _, t: String| {
+            // The dialog may outlive the tab it was opened on.
+            if s.repeater.tab().is_some_and(|tab| tab.id == id) {
+                set_text(s, &t);
+            }
+        });
+        editor::edit_menu(
+            cx,
+            &tab.text,
+            "repeater-request-edit:area",
+            (&apply, &current),
+            None,
+        )
+    } else {
+        Vec::new()
+    };
+    editor::edit_dropdown(app, cx, KEY, items)
+}
+
+fn request_half<'a>(app: &'a App, cx: &Cx, tab: &'a Tab) -> Half<'a> {
     let mismatch = (!tab.auto_length)
         .then(|| content_length_mismatch(&tab.text, tab.held.as_ref()))
         .flatten()
@@ -210,6 +263,16 @@ fn request_half<'a>(tab: &'a Tab) -> Half<'a> {
         facts: Vec::new(),
         note: mismatch,
     })
+    .button(Some(request_edits(app, cx, tab)))
+    .menu(
+        &app.repeater.request_menu,
+        |s| &mut s.repeater.request_menu,
+        if app.repeater.request_menu.is_open() {
+            message::menu(app, cx, &request_message(tab), MenuKind::default())
+        } else {
+            Vec::new()
+        },
+    )
 }
 
 /// What the response well says while there is no message to show.
@@ -296,7 +359,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
             };
         let pair = Pair::new("repeater", &r.pair, |s| &mut s.repeater.pair)
             .width(width)
-            .request(request_half(tab))
+            .request(request_half(app, cx, tab))
             .response(response_half(app, cx, tab, (&shown, &words)))
             .build(cx);
         let body = match &tab.race {
@@ -488,5 +551,183 @@ mod tests {
             .rect_of("repeater-request-edit:area")
             .expect("the request");
         assert!(below.y > rule.y + rule.h, "{below:?} under {rule:?}");
+    }
+
+    #[test]
+    fn a_selection_is_edited_decoded_from_the_request_edit_menu() {
+        let (_temp, mut rt) = window();
+        rt.update(|app, _| {
+            app.repeater.pair.request = Mode::Raw;
+            set_text(app, "GET /?q=%3Cb%3E&z=%2f HTTP/1.1\nHost: a.test\n\n");
+        });
+        rt.advance(0.1);
+        rt.update(|_, act| {
+            act.focus("repeater-request-edit:area");
+            act.set_selection("repeater-request-edit:area", 8, 17);
+        });
+        rt.advance(0.1);
+        assert!(rt.press_key("repeater-req-edit-menu"));
+        rt.advance(0.1);
+        assert!(rt.press_key("repeater-req-edit-menu:menu:0"));
+        rt.advance(0.1);
+        rt.update(|_, act| {
+            act.focus("editor-decoded-value:area");
+            act.set_selection("editor-decoded-value:area", 1, 2);
+        });
+        rt.advance(0.1);
+        rt.ime_insert("i>", None);
+        rt.advance(0.1);
+        assert!(rt.press_key("editor-decoded-primary"));
+        rt.advance(0.1);
+        let text = rt.state().repeater.tab().unwrap().text.clone();
+        assert_eq!(text, "GET /?q=%3Ci%3E%3E&z=%2f HTTP/1.1\nHost: a.test\n\n");
+    }
+
+    /// Selects `what` in the request's field, which shows every line end as one `\n`.
+    fn select(rt: &mut Runtime<App>, field: &str, text: &str, what: &str) {
+        let shown = text.replace("\r\n", "\n").replace('\r', "\n");
+        let at = shown.find(what).unwrap();
+        rt.update(|_, act| {
+            act.focus(field);
+            act.set_selection(field, at, at + what.len());
+        });
+        rt.advance(0.1);
+    }
+
+    #[test]
+    fn a_selection_in_a_crlf_request_is_rewritten_where_it_is() {
+        const FIELD: &str = "repeater-request-edit:area";
+        let text = "GET /é HTTP/1.1\r\nHost: a.test\r\nX-A: é\nX-B: %3Cb%3E\r\n\r\né=%3Ci%3E\rz";
+        let (_temp, mut rt) = window();
+        rt.update(|app, _| {
+            app.repeater.pair.request = Mode::Raw;
+            // Its length is left alone, so that the selection is all that can change.
+            let at = app.repeater.active;
+            app.repeater.tabs[at].auto_length = false;
+            set_text(app, text);
+        });
+        rt.advance(0.1);
+        // Edit decoded, then Convert selection › URL › URL-decode.
+        select(&mut rt, FIELD, text, "%3Cb%3E");
+        assert!(rt.press_key("repeater-req-edit-menu"));
+        rt.advance(0.1);
+        assert!(rt.press_key("repeater-req-edit-menu:menu:0"));
+        rt.advance(0.1);
+        rt.update(|_, act| {
+            act.focus("editor-decoded-value:area");
+            act.set_selection("editor-decoded-value:area", 1, 2);
+        });
+        rt.ime_insert("é", None);
+        rt.advance(0.1);
+        assert!(rt.press_key("editor-decoded-primary"));
+        rt.advance(0.1);
+        let once = text.replace("%3Cb%3E", "%3C%C3%A9%3E");
+        assert_eq!(rt.state().repeater.tab().unwrap().text, once);
+        // What was written is left selected, so the next conversion takes it.
+        assert!(rt.press_key("repeater-req-edit-menu"));
+        rt.advance(0.1);
+        assert!(rt.press_key("repeater-req-edit-menu:menu:1"));
+        rt.advance(0.1);
+        assert!(rt.press_key("repeater-req-edit-menu:menu:1:sub:0"));
+        rt.advance(0.1);
+        assert_eq!(
+            rt.state().repeater.tab().unwrap().text,
+            once.replace("%3C%C3%A9%3E", "<é>")
+        );
+    }
+
+    #[test]
+    fn a_right_click_on_the_request_field_is_not_the_message_menus_the_strips_is() {
+        let (_temp, mut rt) = window();
+        rt.update(|app, _| {
+            app.repeater.pair.request = Mode::Raw;
+            set_text(app, "GET / HTTP/1.1\nHost: a.test\n\n");
+        });
+        rt.advance(0.1);
+        let field = rt.rect_of("repeater-request-edit:area").unwrap();
+        rt.context_click(field.x + 20.0, field.y + 10.0);
+        rt.advance(0.1);
+        // The pane's menu, as on every field inside a pane: the message menu takes nothing.
+        assert!(rt.rect_of("shell-pane-menu:menu:0").is_some());
+        assert!(!rt.state().repeater.request_menu.is_open());
+        rt.key_down(&weft::KeyEvent::new("Escape"));
+        rt.advance(0.1);
+        let strip = rt.rect_of("repeater-request-strip").unwrap();
+        rt.context_click(strip.x + 20.0, strip.y + strip.h / 2.0);
+        rt.advance(0.1);
+        assert!(rt.state().repeater.request_menu.is_open());
+    }
+
+    /// Runs the request's Edit menu row `row` (and its submenu's `sub`).
+    fn edit(rt: &mut Runtime<App>, row: usize, sub: Option<usize>) {
+        assert!(rt.press_key("repeater-req-edit-menu"));
+        rt.advance(0.1);
+        assert!(rt.press_key(&format!("repeater-req-edit-menu:menu:{row}")));
+        rt.advance(0.1);
+        if let Some(sub) = sub {
+            assert!(rt.press_key(&format!("repeater-req-edit-menu:menu:{row}:sub:{sub}")));
+            rt.advance(0.1);
+        }
+    }
+
+    #[test]
+    fn what_was_written_stays_selected_when_content_length_moves_the_text() {
+        const FIELD: &str = "repeater-request-edit:area";
+        // Convert selection › URL › URL-encode all characters, and back.
+        const ENCODE: (usize, Option<usize>) = (1, Some(3));
+        const DECODE: (usize, Option<usize>) = (1, Some(0));
+        let head = "POST / HTTP/1.1\nHost: a.test\n";
+        for (was, encoded, back) in [
+            // No Content-Length before: the line is put in above the selection.
+            (
+                format!("{head}\nx=<<&y"),
+                format!("{head}Content-Length: 10\n\nx=%3c%3c&y"),
+                format!("{head}Content-Length: 6\n\nx=<<&y"),
+            ),
+            // One more digit above it.
+            (
+                format!("{head}Content-Length: 6\n\nx=<<&y"),
+                format!("{head}Content-Length: 10\n\nx=%3c%3c&y"),
+                format!("{head}Content-Length: 6\n\nx=<<&y"),
+            ),
+        ] {
+            let (_temp, mut rt) = window();
+            rt.update(|app, _| {
+                app.repeater.pair.request = Mode::Raw;
+                let at = app.repeater.active;
+                app.repeater.tabs[at].text = was.clone();
+            });
+            rt.advance(0.1);
+            select(&mut rt, FIELD, &was, "<<");
+            edit(&mut rt, ENCODE.0, ENCODE.1);
+            assert_eq!(rt.state().repeater.tab().unwrap().text, encoded);
+            edit(&mut rt, DECODE.0, DECODE.1);
+            assert_eq!(rt.state().repeater.tab().unwrap().text, back);
+        }
+
+        // Edit decoded, then a conversion of what it wrote.
+        let (_temp, mut rt) = window();
+        let was = format!("{head}\nq=%3Cb%3E&z");
+        rt.update(|app, _| {
+            app.repeater.pair.request = Mode::Raw;
+            let at = app.repeater.active;
+            app.repeater.tabs[at].text = was.clone();
+        });
+        rt.advance(0.1);
+        select(&mut rt, FIELD, &was, "%3Cb%3E");
+        edit(&mut rt, 0, None);
+        rt.update(|_, act| {
+            act.focus("editor-decoded-value:area");
+            act.set_selection("editor-decoded-value:area", 1, 2);
+        });
+        rt.ime_insert("<<", None);
+        rt.advance(0.1);
+        assert!(rt.press_key("editor-decoded-primary"));
+        rt.advance(0.1);
+        edit(&mut rt, DECODE.0, DECODE.1);
+        assert_eq!(
+            rt.state().repeater.tab().unwrap().text,
+            format!("{head}Content-Length: 8\n\nq=<<<>&z")
+        );
     }
 }

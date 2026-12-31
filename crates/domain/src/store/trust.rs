@@ -705,7 +705,68 @@ pub struct InactiveGrant {
     pub digest: String,
 }
 
+/// The key the desktop keeps its saved Luau scripts under.
+const SCRIPTS_KEY: &str = "extensibility_scripts";
+
 impl WorkspaceStore {
+    /// The saved scripts as stored, and whether they may run here. Ones that came with a
+    /// workspace from elsewhere can be read, so a person can judge them, and nothing more.
+    ///
+    /// # Errors
+    /// The workspace cannot be read.
+    pub fn saved_scripts_with_trust(&self) -> Result<Option<(String, bool)>, StoreError> {
+        Ok(self.stored_kv(SCRIPTS_KEY)?.map(|value| {
+            let allowed = self.filter_kv(SCRIPTS_KEY, value.clone()).is_some();
+            (value, allowed)
+        }))
+    }
+
+    /// Delete the saved script `id`, whether or not the list may run here: removing what is
+    /// unwanted needs no permission and gives none. What is left of a list that is off stays
+    /// off. Returns whether there was such a script.
+    ///
+    /// # Errors
+    /// The stored list cannot be read or written, or changed meanwhile.
+    pub fn delete_saved_script(&self, id: &str, now_ms: i64) -> Result<bool, StoreError> {
+        let Some((stored, allowed)) = self.saved_scripts_with_trust()? else {
+            return Ok(false);
+        };
+        let mut scripts: Vec<Value> = serde_json::from_str(&stored)
+            .map_err(|e| StoreError::InvalidInput(format!("saved scripts: {e}")))?;
+        let before = scripts.len();
+        scripts.retain(|script| script.get("id").and_then(Value::as_str) != Some(id));
+        if scripts.len() == before {
+            return Ok(false);
+        }
+        // With nothing left there is nothing to be off: a list kept empty would refuse the
+        // next save.
+        if scripts.is_empty() {
+            self.delete_kv(SCRIPTS_KEY)?;
+            return Ok(true);
+        }
+        let left = Value::Array(scripts).to_string();
+        if allowed {
+            self.set_kv(SCRIPTS_KEY, &left, now_ms)?;
+            return Ok(true);
+        }
+        // Written beside `set_kv`, which refuses to replace what is off and would record the
+        // new value as given here.
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let written = conn.execute(
+            "UPDATE workspace_kv SET value = ?2, updated_at_ms = ?3 WHERE key = ?1 AND value = ?4",
+            params![SCRIPTS_KEY, left, now_ms, stored],
+        )?;
+        if written == 0 {
+            return Err(StoreError::InvalidInput(
+                "the saved scripts changed meanwhile".to_string(),
+            ));
+        }
+        Ok(true)
+    }
+
     /// Session rules as stored, not as they read: each with whether what it allows was given on
     /// this machine. To rewrite them without giving or taking away anything.
     pub fn stored_session_rules_with_trust(&self) -> Result<Vec<(String, bool)>, StoreError> {

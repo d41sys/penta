@@ -82,6 +82,8 @@ pub struct App {
     pub organizer: organizer::State,
     /// The message menu's results dialog (Find comments, scripts, references).
     pub message: panes::message::State,
+    /// The dialog editing a selection decoded, while it is open.
+    pub decoded: Option<panes::editor::decoded::Open>,
     pub sessions: sessions::State,
     pub authz: authz::State,
     pub collaborator: collaborator::State,
@@ -181,6 +183,7 @@ impl App {
             logger: history::State::new(history::Log::Logger),
             organizer: organizer::State::default(),
             message: panes::message::State::default(),
+            decoded: None,
             sessions: sessions::State::default(),
             authz: authz::State::default(),
             collaborator: collaborator::State::default(),
@@ -686,6 +689,7 @@ impl App {
         self.shell.workspace_gate_open = false;
         self.shell.workspace_gate_error = None;
         self.shell.workspace_create_path.clear();
+        self.shell.workspace_create_path_chosen = false;
         self.shell.workspace_create_name.clear();
 
         shell::footer::refresh(self);
@@ -733,6 +737,7 @@ impl App {
         self.logger = history::State::new(history::Log::Logger);
         self.organizer = organizer::State::default();
         self.message = panes::message::State::default();
+        self.decoded = None;
         self.sessions = sessions::State::default();
         self.authz = authz::State::default();
         self.collaborator = collaborator::State::default();
@@ -868,6 +873,7 @@ fn view(app: &App, cx: &Cx) -> El<App> {
         .into_iter()
         .chain(panes::settings::dialog(app, cx))
         .chain(panes::message::overlay(app, cx))
+        .chain(panes::editor::decoded::dialog(app, cx))
         .chain(shell::palette(app, cx))
         .chain(crash_notice::dialog(app, cx))
         .collect();

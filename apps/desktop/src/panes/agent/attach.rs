@@ -8,8 +8,9 @@ use domain::{
     BlobStore, FindingRecord, HeaderList, TrafficRecord, WorkspaceStore, is_credential_header,
 };
 use protect::ModelVisibleScrubber;
-use weft::Strings;
+use proxy::credential_names::is_credential_name;
 use weft::kit::Tone;
+use weft::{Act, Strings};
 
 use super::autonomous::update_setup;
 use super::model::{Doc, DocKind, ago};
@@ -255,6 +256,22 @@ fn body_text(blobs: &BlobStore, hash: Option<&str>, scrubber: &ModelVisibleScrub
     }
 }
 
+/// `path` with the value of each query parameter whose name says credential left out.
+fn without_credentials(path: &str) -> String {
+    let Some((path, query)) = path.split_once('?') else {
+        return path.to_string();
+    };
+    let query = query
+        .split('&')
+        .map(|pair| match pair.split_once('=') {
+            Some((name, _)) if is_credential_name(name) => format!("{name}=[REDACTED]"),
+            _ => pair.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("&");
+    format!("{path}?{query}")
+}
+
 /// A recorded exchange as a document: its request and response, credentials left out.
 pub fn request_document(
     r: &TrafficRecord,
@@ -267,11 +284,12 @@ pub fn request_document(
             scrubber.learn_headers(&headers);
         }
     }
-    let label = format!("{} {}{}", r.method, r.host, r.path);
+    let path = without_credentials(&r.path);
+    let label = format!("{} {}{path}", r.method, r.host);
     let text = format!(
         "{} {} (status {})\n\nRequest headers:\n{}\n\nRequest body:\n{}\n\nResponse headers:\n{}\n\nResponse body{}:\n{}",
         r.method,
-        format_args!("{}{}", r.host, r.path),
+        format_args!("{}{path}", r.host),
         r.status_code,
         header_lines(&r.request_headers_json),
         body_text(blobs, r.request_blob_hash.as_deref(), scrubber),
@@ -355,9 +373,6 @@ pub fn set_attached(app: &mut App, kind: DocKind, source: String, on: bool) {
         update_setup(app, |s| s.docs.retain(|d| d.source != source));
         return;
     }
-    let Some(host) = app.host.clone() else {
-        return;
-    };
     if app
         .agent
         .autonomous
@@ -368,6 +383,38 @@ pub fn set_attached(app: &mut App, kind: DocKind, source: String, on: bool) {
     {
         return;
     }
+    attach_then(app, kind, source, |_, _, _| {});
+}
+
+/// Reads the document `source` of `kind`, attaches it to the chat, and only then runs `then`
+/// with it: what follows never goes out ahead of what it is about. A failed read attaches and
+/// runs nothing.
+pub fn attach_then(
+    app: &mut App,
+    kind: DocKind,
+    source: String,
+    then: impl FnOnce(&mut App, &mut Act, &Doc) + Send + 'static,
+) {
+    read_then(app, kind, source, move |app, act, doc| {
+        update_setup(app, |s| {
+            if !s.docs.iter().any(|d| d.source == doc.source) {
+                s.docs.push(doc.clone());
+            }
+        });
+        then(app, act, &doc);
+    });
+}
+
+/// Reads the document `source` of `kind` and runs `then` with it, attaching it to nothing.
+pub fn read_then(
+    app: &mut App,
+    kind: DocKind,
+    source: String,
+    then: impl FnOnce(&mut App, &mut Act, Doc) + Send + 'static,
+) {
+    let Some(host) = app.host.clone() else {
+        return;
+    };
     let host: Arc<crate::host::Host> = host;
     let name = source.clone();
     app.spawn(
@@ -376,12 +423,8 @@ pub fn set_attached(app: &mut App, kind: DocKind, source: String, on: bool) {
                 .await
                 .map_err(|e| e.to_string())?
         },
-        move |app, _, result| match result {
-            Ok(doc) => update_setup(app, |s| {
-                if !s.docs.iter().any(|d| d.source == doc.source) {
-                    s.docs.push(doc);
-                }
-            }),
+        move |app, act, result| match result {
+            Ok(doc) => then(app, act, doc),
             Err(err) => {
                 let err = app.format("agent.attach.failed", &[("name", &name), ("error", &err)]);
                 app.toast(Tone::Danger, err);

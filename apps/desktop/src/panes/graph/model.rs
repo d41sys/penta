@@ -70,7 +70,7 @@ impl IngestKind {
 
     pub const fn label(self) -> &'static str {
         match self {
-            IngestKind::ApiSchema => "OpenAPI / Swagger / GraphQL",
+            IngestKind::ApiSchema => "API definition",
             IngestKind::NmapXml => "Nmap XML (-oX)",
             IngestKind::NucleiJsonl => "Nuclei JSONL (-jsonl)",
             IngestKind::HttpxJson => "httpx JSON (-json)",
@@ -643,7 +643,7 @@ thread_local! {
 /// Whether the message menu opens on `node`: it is a request Repeater can take.
 fn asset_has_request(node: &AssetNode) -> bool {
     extract_asset_repeater_seed(node)
-        .and_then(|(m, u, b)| build_http_request_for_endpoint(&m, &u, &b))
+        .and_then(|(m, u, b)| build_http_request_for_endpoint(&m, &u, &[], &b))
         .is_some()
 }
 
@@ -751,8 +751,12 @@ pub fn validate_hypothesis(
 pub fn build_http_request_for_endpoint(
     method: &str,
     url: &str,
+    headers: &[(String, String)],
     body: &str,
 ) -> Option<(String, String, Vec<u8>)> {
+    // A node may have been imported from a file: no secret of the workspace is named by one.
+    let url = proxy::defuse_handles(url);
+    let body = &*proxy::defuse_handles(body);
     let trimmed = url.trim();
     if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
         return None;
@@ -772,13 +776,28 @@ pub fn build_http_request_for_endpoint(
     } else {
         method.trim()
     };
-    let mut raw = format!("{m} {path} HTTP/1.1\nHost: {host}\nAccept: */*\n");
+    let mut raw = format!("{m} {path} HTTP/1.1\nHost: {host}\n");
+    if headers.is_empty() {
+        raw.push_str("Accept: */*\n");
+        if !body.is_empty() {
+            raw.push_str("Content-Type: application/json\n");
+        }
+    } else {
+        for (name, value) in headers {
+            if !["host", "content-length"]
+                .iter()
+                .any(|own| name.eq_ignore_ascii_case(own))
+            {
+                raw.push_str(&format!("{name}: {value}\n"));
+            }
+        }
+    }
     if !body.is_empty() {
-        raw.push_str("Content-Type: application/json\n");
         raw.push_str(&format!("Content-Length: {}\n", body.len()));
     }
     raw.push('\n');
     raw.push_str(body);
+    let raw = proxy::defuse_handles(&raw).into_owned();
     Some((trimmed.to_string(), raw, body.as_bytes().to_vec()))
 }
 

@@ -4,6 +4,25 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 
 ## Unreleased
 
+### Added
+
+- **A Luau script can send requests and record findings when you run it.** `penta.send` and `penta.finding` work from Extensions › Luau Scripts › Run and `penta-cli script run`, never in traffic hooks: every request is checked against scope, paced and kept in History, a run has limits and a Stop, and findings are candidates.
+- **Work on a request where it stands.** JWTs in a request show in its Headers view with their times spelled out; in the Repeater, Intercept and Organizer editors their header and claims can be edited and signed again, changing the token and a Content-Length that counted it. Repeater, Intercept and Organizer have an Edit menu that converts a selection, or edits it decoded and encodes it back. The message menu has Agent › Ask, Explain and Prove.
+- **See what a host's JavaScript says.** Site map › JavaScript and `penta-cli js --workspace <dir> --host <host>` list the endpoints the recorded scripts name that nobody has called, the secrets in them (masked) and the third-party packages, with known-vulnerable versions. Inline source maps are read; an external one is asked for only when you press Fetch source maps: from the origin of the host's own script, or from a scope you declared. Nothing is looked up in a public registry.
+- **The active audit tests every kind of request body, and more API descriptions import.** Multipart values and file names, XML text and attributes and JSON inside a form or query value are test points; bodies are sent as bytes, so a binary upload goes out unchanged but for the tested value, and Intruder's Auto § marks the same places, path segments among them. What is not tested is counted as such: places past 2,048 in one request, and bodies or parts of them that cannot be read (over 8 MiB, not parsing, nested past 128 levels, in a coding that is not undone). Postman collections (2.0 and 2.1), WSDL 1.1 and plain URL lists import like OpenAPI, from a file or pasted text, and with `penta-cli import-api`; scripts are not run, imported schemas are not fetched, a collection variable without a value is named and its request is not sent (a `{{name}}` in other formats is sent as written), no imported text can name a vault secret to be filled in (the handle is broken apart and the import says so), a send fills only the vault handles written in the request or added by your own rules, hooks and edits (one that appears once a session marker or tab is taken out, or that a redirect or server cookie brings, sends nothing), and the scope is unchanged.
+
+### Changed
+
+- **A crawl and audit no longer replays what may sign out or delete.** Addresses a crawl visits, the start addresses you type among them, and requests a page's script made (`DELETE`, method overrides, such paths, query pairs, form or JSON action fields, GraphQL mutations) are listed as not tested. This goes by names, so other words pass, and a browser crawl itself has already let the page send its requests once. To test one, send it from History.
+- **Request smuggling results say what was seen.** A probe that only timed out is Tentative and Medium, a CL.0 answer is Firm and High, and each finding opens the exchange of its own probe; timed-out probes are in History. A finding stored before takes the new title and severity on a rescan unless you renamed or judged it.
+- An empty Intercept or History has an Open browser button, a new workspace needs only a name (a folder under `~/Penta` is proposed), and the workspace opened in your home folder is no longer named after your login. The Workspace dialog fits a narrow window.
+
+### Fixed
+
+- Server-side template injection, open redirection, header injection, out-of-band, cache poisoning and request smuggling findings, and the scan detail of every built-in active check, now have their own remediation instead of a generic line or none.
+- A request written with CRLF line ends, with a body and no Content-Length, gets the header on a line of its own.
+- A cookie a target set, the address of a redirect Penta itself follows and an auth macro's token can no longer pull a vault secret or login password into a request: the cookie is left out, the redirect is not followed and the token is refused. A handle that appears only once Penta changes the text, by taking a session marker out of it for one, is refused as well. In live proxy traffic only the browser's cookies are removed, one you put there yourself included; addresses, headers and bodies a page writes are still filled for the hosts the secret allows, and so is a handle in a recorded request you send again.
+
 ## 0.1.0 - 2026-12-31
 
 The first release.

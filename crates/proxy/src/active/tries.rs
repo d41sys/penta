@@ -34,7 +34,7 @@ pub(super) fn param_of(point: Option<&InsertionPoint>) -> ParamRef {
     };
     let location = match point.kind {
         InsertionKind::Query => ParamLocation::Query,
-        InsertionKind::Form => ParamLocation::Form,
+        InsertionKind::Form | InsertionKind::Multipart => ParamLocation::Form,
         InsertionKind::Json => ParamLocation::Json,
         InsertionKind::Xml => ParamLocation::Xml,
         InsertionKind::Cookie => ParamLocation::Cookie,
@@ -55,7 +55,9 @@ const fn reason_of(reason: UntestedReason) -> TryReason {
         | UntestedReason::UnsafeAsAccount
         | UntestedReason::FormAsAccount
         | UntestedReason::Refused
-        | UntestedReason::FormDestroys => TryReason::Blocked,
+        | UntestedReason::FormDestroys
+        | UntestedReason::RequestDestroys
+        | UntestedReason::Unreadable => TryReason::Blocked,
         UntestedReason::OverRequestLimit => TryReason::OverRequestLimit,
         UntestedReason::Repeated => TryReason::Repeated,
         UntestedReason::RarelyUseful => TryReason::RarelyUseful,
@@ -83,10 +85,10 @@ impl RequestTries {
                 &request.method,
                 &request.url,
                 &request.headers,
-                request.body.as_bytes(),
+                &request.body,
                 identities,
             ),
-            subjects: request_subjects(&request.method, &request.url, request.body.as_bytes()),
+            subjects: request_subjects(&request.method, &request.url, &request.body),
             run: run.to_string(),
             base: None,
             refusal: None,

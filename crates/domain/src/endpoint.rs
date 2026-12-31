@@ -158,6 +158,9 @@ text_enum! {
         OpenApi = "openapi",
         GraphqlSchema = "graphql",
         SourceCode = "source_code",
+        Postman = "postman",
+        Wsdl = "wsdl",
+        UrlList = "url_list",
     }
 }
 

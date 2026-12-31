@@ -14,10 +14,11 @@ use proxy::jwt_attack::{
 use weft::kit::Tone;
 use weft::{Align, Builtin, Cx, El, col, row};
 
-use super::jwt::{set_jwt_input, strip_bearer};
+use super::jwt::set_jwt_input;
 use super::{muted_label, verdict};
 use crate::App;
 use crate::http_text::parse_request;
+use crate::panes::editor::token::strip_bearer;
 use ui::{self, Kind, Size, Tokens, form, space};
 
 const MAX_ATTACK_VARIANTS: usize = 64;
@@ -648,7 +649,7 @@ fn build_audit_request(origin: &str, raw: &str, need_origin: &str) -> Result<Aud
         method: parsed.method,
         url,
         headers: parsed.headers,
-        body: parsed.body,
+        body: parsed.body.into_bytes(),
     })
 }
 

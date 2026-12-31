@@ -305,7 +305,13 @@ fn add_items(app: &App, has_skills: bool) -> Vec<MenuOption<App>> {
 }
 
 /// A chip of something attached: pressing it takes it off.
-fn chip(cx: &Cx, key: String, icon: Builtin, label: &str, remove: Rc<dyn Fn(&mut App)>) -> El<App> {
+pub(super) fn chip(
+    cx: &Cx,
+    key: String,
+    icon: Builtin,
+    label: &str,
+    remove: Rc<dyn Fn(&mut App)>,
+) -> El<App> {
     ui::button(cx, &key, &shorten(label, 36), Kind::Quiet)
         .icon(icon)
         .trailing_icon(Builtin::Close)

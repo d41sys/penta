@@ -2907,6 +2907,7 @@ mod tests {
                     b"",
                     &policy,
                     None,
+                    &protect::WrittenHandles::of("http://127.0.0.1:1/", &headers, b""),
                 )
                 .is_ok()
         };

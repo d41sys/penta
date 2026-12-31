@@ -122,3 +122,44 @@ fn each_agent_run_records_under_a_session_of_its_own_unless_one_is_named()
     assert!(store.list_llm_turns(&first)?.len() > alone);
     Ok(())
 }
+
+#[test]
+fn js_prints_the_report_of_a_host_with_its_secrets_masked() -> Result<(), Box<dyn std::error::Error>>
+{
+    let dir = tempfile::tempdir()?;
+    let workspace = dir.path().join("workspace");
+    let init = crate::cli().arg("init").arg(&workspace).output()?;
+    assert!(init.status.success(), "{init:?}");
+    let layout = domain::WorkspaceLayout::from_root(&workspace);
+    let store = domain::WorkspaceStore::open(&layout.db_file)?;
+    let blobs = domain::BlobStore::open(&layout.blobs_dir)?;
+    let key = format!("AKIA{}", "Z3MTL7QKD5WJ9R2P");
+    let body = format!("const k = \"{key}\";fetch('/api/never')");
+    let record = domain::TrafficRecord {
+        method: "GET".to_string(),
+        host: "a.test".to_string(),
+        path: "/app.js".to_string(),
+        status_code: 200,
+        response_blob_hash: Some(blobs.put(body.as_bytes(), &domain::blobs::pin())?),
+        request_headers_json: "[]".to_string(),
+        response_headers_json: r#"[["Content-Type","application/javascript"]]"#.to_string(),
+        ..domain::TrafficRecord::default()
+    };
+    store.record_traffic_timed(&record, "", "", None)?;
+    drop(store);
+    for json in [false, true] {
+        let mut cmd = crate::cli();
+        cmd.args(["js", "--host", "a.test", "--workspace"])
+            .arg(&workspace);
+        if json {
+            cmd.arg("--json");
+        }
+        let out = cmd.output()?;
+        assert!(out.status.success(), "{out:?}");
+        let text = String::from_utf8(out.stdout)?;
+        assert!(text.contains("/api/never"), "{text}");
+        assert!(text.contains("AKIA****9R2P"), "{text}");
+        assert!(!text.contains(&key), "{text}");
+    }
+    Ok(())
+}

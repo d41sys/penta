@@ -123,9 +123,12 @@ generic #shell @0,0,1280,800
            image @576,331,128,96 deco trim_end=1 trim_start=0
           text @553.72,435,172.56,20 t="The proxy is not running"
           text @496.95,463,286.11,18 t="Start it, then turn Intercept on to hold requests."
-          generic @594.63,489,90.73,40
-           button #intercept-start-proxy @594.63,497,90.73,32 lb="Start proxy" tab
-            text @606.63,505,66.73,16 t="Start proxy"
+          generic @536.16,489,207.68,40
+           generic @536.16,497,207.68,32
+            button #intercept-open-browser @536.16,497,108.95,32 lb="Open browser" tab
+             text @548.16,505,84.95,16 t="Open browser"
+            button #intercept-start-proxy @653.11,497,90.73,32 lb="Start proxy" tab
+             text @665.11,505,66.73,16 t="Start proxy"
  status #shell-footer @0,778,1280,22 lb="Status bar"
   generic #shell-footer-path @16,782,90.05,14
    image @16,782,14,14 deco

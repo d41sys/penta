@@ -1,6 +1,7 @@
 //! The panes a tab can hold, and dispatch from the shell to each pane's module.
 
 pub mod agent;
+pub(crate) mod api_file;
 pub mod authz;
 pub mod bench;
 pub mod blue_crypto;
@@ -765,6 +766,8 @@ pub fn on_file_choice(app: &mut App, act: &mut Act, choice: &FileChoice) {
         scope::on_file_choice(app, act, choice);
     } else if choice.tag.starts_with("grc-") {
         policy_grc::on_file_choice(app, act, choice);
+    } else if choice.tag.starts_with("api-file-") {
+        api_file::on_file_choice(app, choice);
     }
 }
 

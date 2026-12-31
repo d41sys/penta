@@ -1053,6 +1053,7 @@ async fn pooled_btw_side_question_fails_over_with_zero_tools_and_nonce_framing()
     let pooled = answer_side_question_with_pool(
         "What findings do we have so far?",
         &[],
+        &[],
         &store,
         &scope,
         &pool,

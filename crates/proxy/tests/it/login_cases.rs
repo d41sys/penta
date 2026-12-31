@@ -1150,7 +1150,7 @@ async fn a_scanner_payload_in_one_cookie_goes_beside_the_session() -> TestResult
         method: "GET".into(),
         url: rig.app.url("/api/search?q=1"),
         headers: HeaderList::from_iter([("Cookie", "theme=light; sid=stale")]),
-        body: String::new(),
+        body: Vec::new(),
     };
     let cfg = ActiveAuditConfig {
         checks: vec![CheckId::XssReflected],
@@ -1199,7 +1199,7 @@ async fn a_jwt_check_sends_its_forged_tokens_not_the_session() -> TestResult {
         method: "GET".into(),
         url: rig.app.url("/api/items"),
         headers: HeaderList::from_iter([("Authorization", format!("Bearer {token}"))]),
-        body: String::new(),
+        body: Vec::new(),
     };
     let variants = forge_jwt_variants(&token, &JwtForgeOptions::default())?.variants;
 
@@ -1359,7 +1359,7 @@ async fn a_scan_goes_on_across_ended_sessions() -> TestResult {
         method: "GET".into(),
         url: rig.app.url("/api/search?q=1&b=2&c=3"),
         headers: HeaderList::new(),
-        body: String::new(),
+        body: Vec::new(),
     };
     let cfg = ActiveAuditConfig {
         checks: vec![CheckId::XssReflected],
@@ -1591,7 +1591,7 @@ async fn a_dead_answer_that_was_not_cleared_is_never_read_as_clean() -> TestResu
         method: "GET".into(),
         url: rig.app.url("/api/search?q=1"),
         headers: HeaderList::new(),
-        body: String::new(),
+        body: Vec::new(),
     };
     let cfg = ActiveAuditConfig {
         checks: vec![CheckId::XssReflected],
@@ -2374,7 +2374,7 @@ fn scan_targets(app: &App) -> Vec<AuditRequest> {
         method: "GET".into(),
         url: app.url(target),
         headers: HeaderList::new(),
-        body: String::new(),
+        body: Vec::new(),
     })
     .collect()
 }

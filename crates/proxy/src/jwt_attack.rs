@@ -458,8 +458,21 @@ fn replace_token(req: &AuditRequest, from: &str, to: &str) -> AuditRequest {
             .iter()
             .map(|(k, v)| (k, v.replace(from, to)))
             .collect(),
-        body: req.body.replace(from, to),
+        body: replace_bytes(&req.body, from.as_bytes(), to.as_bytes()),
     }
+}
+
+/// `body` with every `from`, which is not empty, replaced by `to`.
+fn replace_bytes(body: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(body.len());
+    let mut at = 0;
+    while let Some(found) = crate::xml::find(body, at, from) {
+        out.extend_from_slice(&body[at..found]);
+        out.extend_from_slice(to);
+        at = found + from.len();
+    }
+    out.extend_from_slice(&body[at..]);
+    out
 }
 
 /// The headers and cookies that carry `token`: what a session must not fill while forgeries
@@ -514,7 +527,7 @@ pub async fn run_jwt_attack(
     }
     let token = token.trim();
     let in_request = request.url.contains(token)
-        || request.body.contains(token)
+        || crate::xml::find(&request.body, 0, token.as_bytes()).is_some()
         || request.headers.iter().any(|(_, v)| v.contains(token));
     if token.is_empty() || !in_request {
         report.error = Some("The token does not occur in the request".into());
@@ -567,6 +580,7 @@ pub async fn run_jwt_attack(
                 } else {
                     ApiAuditSeverity::Critical
                 },
+                confidence: None,
                 title: format!("JWT accepted with forged token: {}", variant.id),
                 evidence: format!(
                     "{}\nValid token: {} ({} bytes); tampered signature: {} ({} bytes); forged: {} ({} bytes).",

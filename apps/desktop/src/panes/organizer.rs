@@ -134,6 +134,7 @@ fn tool_db_str(tool: TrafficTool) -> &'static str {
         TrafficTool::Agent => "agent",
         TrafficTool::Authz => "authz",
         TrafficTool::Login => "login",
+        TrafficTool::Script => "script",
         TrafficTool::Unknown => "unknown",
     }
 }
@@ -2060,9 +2061,17 @@ fn request_half<'a>(app: &App, cx: &Cx, text: &'a str, scope: &'a str) -> editor
     let o = &app.organizer;
     let edited = o.request_draft.is_some();
     let apply: editor::OnText = std::sync::Arc::new(|s: &mut App, _, t| set_request_draft(s, t));
-    let items = editor::edit_menu(cx, text, REQ_AREA, &apply, |s: &mut App, _| {
-        s.organizer.paste_url = Some(String::new());
+    let shown = o.selected_id;
+    let current: editor::decoded::Current = std::sync::Arc::new(move |app: &App| {
+        shown_request(&app.organizer).filter(|_| app.organizer.selected_id == shown)
     });
+    let items = editor::edit_menu(
+        cx,
+        text,
+        &format!("{REQ_AREA}:area"),
+        (&apply, &current),
+        Some(|s: &mut App, _| s.organizer.paste_url = Some(String::new())),
+    );
     let revert = edited.then(|| {
         ui::button(
             cx,
@@ -2159,6 +2168,10 @@ fn response_half<'a>(
     })
 }
 
+fn open_detail_menu(app: &mut App, at: weft::Point) {
+    open_menu(app, MenuTarget::Detail, at);
+}
+
 fn detail_region(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
     let o = &app.organizer;
@@ -2230,14 +2243,11 @@ fn detail_region(app: &App, cx: &Cx, width: f32) -> El<App> {
     let scope = id.to_string();
     let messages = editor::pair::Pair::new("organizer", &o.pair, |s| &mut s.organizer.pair)
         .width(width)
-        .request(request_half(app, cx, text, &scope))
-        .response(response_half(app, cx, detail))
+        .request(request_half(app, cx, text, &scope).on_menu(open_detail_menu))
+        .response(response_half(app, cx, detail).on_menu(open_detail_menu))
         .build(cx)
         .grow(1.0)
-        .h(0.0)
-        .on_context_menu_with(|app: &mut App, _, ev: ContextEvent| {
-            open_menu(app, MenuTarget::Detail, ev.at);
-        });
+        .h(0.0);
 
     // The item's own line is a heading on the island, not a strip: the request and the
     // response under it have the strips.
@@ -2298,6 +2308,11 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
     let (main_w, main_h) = split.layout().second;
     let table = items_table(app, cx, main_w);
     // The detail opens under the table once a row is chosen; until then the table has it all.
+    // The menu hangs on the table: around the detail it would take its fields' own menus.
+    let table = ContextMenu::new("organizer-menu", table)
+        .items(message_menu(app, cx))
+        .bind(&app.organizer.menu, |s: &mut App| &mut s.organizer.menu)
+        .build(cx);
     let main = if o.selected_id.is_none() {
         table.w_full().h_full()
     } else {
@@ -2315,12 +2330,6 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         .w_full()
         .h_full()
     };
-    let main = ContextMenu::new("organizer-menu", main)
-        .items(message_menu(app, cx))
-        .bind(&app.organizer.menu, |s: &mut App| &mut s.organizer.menu)
-        .build(cx)
-        .w_full()
-        .h_full();
     let main = col().key("organizer-main").w_full().h_full().child(main);
     let body = split.build(cx, collections_rail(app, cx), main, |s| {
         &mut s.organizer.rail
@@ -2601,5 +2610,52 @@ mod tests {
         assert_eq!(store.delete_organizer_items(&[stashed.id]).unwrap(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    fn a_stashed_requests_token_is_edited_in_its_draft() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir =
+            crate::backend::workspace_catalog::create_workspace_dir(&temp.path().join("w"), "W")
+                .unwrap();
+        let app = App::new(&dir, true);
+        let host = app.host.clone().unwrap();
+        let token =
+            proxy::decoder_crypto::jwt_sign(r#"{"alg":"HS256"}"#, r#"{"a":1}"#, "k").unwrap();
+        let request = format!("GET /a HTTP/1.1\r\nHost: a.test\r\nX-T: {token}\r\n\r\n");
+        let input = StashInput {
+            collection_id: ORGANIZER_DEFAULT_COLLECTION_ID,
+            tool: "Proxy".into(),
+            method: "GET".into(),
+            url: "http://a.test/a".into(),
+            request_raw: request,
+            response_raw: None,
+            source_traffic_id: None,
+        };
+        let item = stash_into_store(&host.store, &host.blobs, input).unwrap();
+        let mut rt = weft::Runtime::new(app, crate::view, (1400.0, 900.0), 1.0, false);
+        crate::setup(&mut rt, true);
+        rt.update(|app, act| app.open_in_new_tab(act, Pane::Organizer));
+        rt.run_proxied();
+        rt.update(|app, _| app.organizer.pair.request = editor::view::Mode::Raw);
+        rt.update(|app, _| select_item(app, item.id));
+        rt.run_proxied();
+        rt.advance(0.1);
+        let field = rt.rect_of(&format!("{REQ_AREA}:area")).expect("the field");
+        rt.context_click(field.x + 20.0, field.y + 10.0);
+        rt.advance(0.1);
+        // The message menu takes nothing from the field.
+        assert!(!rt.state().organizer.menu.is_open());
+        rt.key_down(&weft::KeyEvent::new("Escape"));
+        rt.update(|app, _| app.organizer.pair.request = editor::view::Mode::Headers);
+        rt.advance(0.1);
+        assert!(rt.press_key("organizer-request-inspector-jwt-none"));
+        rt.advance(0.1);
+        let draft = shown_request(&rt.state().organizer).unwrap();
+        assert!(
+            !draft.contains(&token) && draft.contains("X-T: ey"),
+            "{draft}"
+        );
     }
 }

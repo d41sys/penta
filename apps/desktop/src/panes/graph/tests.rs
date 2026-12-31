@@ -857,6 +857,57 @@ mod window {
     }
 
     #[test]
+    fn a_chosen_collection_is_imported_and_what_it_cannot_send_is_said() {
+        let mut w = window("lines", 3);
+        w.press("graph-tabs:3");
+        let path = w._temp.path().join("c.json");
+        let collection = r#"{"info":{"name":"c"},"event":[{}],"item":[
+            {"name":"a","request":{"method":"POST","url":"https://elsewhere.test/a?key=q-s3cret",
+                "header":[{"key":"X-Own","value":"1"}]}},
+            {"name":"b","request":{"url":"https://elsewhere.test/{{missing}}"}}]}"#;
+        std::fs::write(&path, collection).unwrap();
+        let choice = weft::FileChoice {
+            tag: "api-file-graph".into(),
+            kind: weft::PanelKind::Open,
+            paths: vec![path],
+        };
+        w.rt.update(|app, act| crate::panes::on_file_choice(app, act, &choice));
+        w.until("the file in the box", |app| {
+            app.graph.ingest_payload == collection
+        });
+
+        w.press("graph-ingest-run");
+        w.until("the import", |app| !app.graph.import_notes.is_empty());
+        let notes = w.rt.state().graph.import_notes.join("\n");
+        assert!(
+            notes.contains("1 script in the collection was not run."),
+            "{notes}"
+        );
+        assert!(!notes.contains("s3cret"), "{notes}");
+        let shown = w.rt.tree().to_string();
+        assert!(shown.contains("needs missing"), "the variable is named");
+        w.rt.update(|app, _| app.graph.ingest_payload = "not a definition".into());
+        w.press("graph-ingest-run");
+        assert!(
+            w.rt.state().graph.import_notes.is_empty(),
+            "the notes of the import before are gone"
+        );
+        w.until("the refusal", |app| !app.graph.ingest_busy);
+        assert!(
+            !w.rt.press_key("graph-ep-repeater-1"),
+            "a request without its variable cannot be sent"
+        );
+
+        w.press("graph-ep-repeater-0");
+        w.until("the request in Repeater", |app| {
+            app.repeater
+                .tabs
+                .iter()
+                .any(|t| t.text.starts_with("POST /a?key=q-s3cret") && t.text.contains("X-Own: 1"))
+        });
+    }
+
+    #[test]
     fn an_import_that_lost_a_result_warns() {
         use weft::kit::Tone;
         let mut w = window("lines", 3);

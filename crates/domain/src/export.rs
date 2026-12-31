@@ -1952,6 +1952,42 @@ pub fn lookup_living_remediation(vuln_class: &str) -> LivingRemediation {
             remediation: "Remove sensitive fields, stack traces, and internal metadata from responses, enforce strict response DTO allowlists, and apply Cache-Control: no-store on sensitive endpoints.".to_string(),
             verification_step: "Re-request the affected endpoint and verify sensitive attributes and debug artifacts are absent.".to_string(),
         },
+        "CWE-1336" => LivingRemediation {
+            vuln_class: "CWE-1336".to_string(),
+            standard_refs: vec!["OWASP WSTG-INPV-18".to_string()],
+            remediation: "Never build templates from user input; pass input as data to a fixed template, or use a logic-less or sandboxed engine.".to_string(),
+            verification_step: "Replay the template expression and verify it comes back as text, not evaluated.".to_string(),
+        },
+        "CWE-601" => LivingRemediation {
+            vuln_class: "CWE-601".to_string(),
+            standard_refs: vec!["OWASP WSTG-CLNT-04".to_string()],
+            remediation: "Redirect only to relative paths or hosts on an allowlist; never take the full target from the request.".to_string(),
+            verification_step: "Replay the request with an outside address and verify the response does not redirect to it.".to_string(),
+        },
+        "HTTP-HEADER-INJECTION" => LivingRemediation {
+            vuln_class: "HTTP-HEADER-INJECTION".to_string(),
+            standard_refs: vec!["OWASP WSTG-INPV-15".to_string()],
+            remediation: "Strip or reject CR and LF in any value written to a response header, and use the framework's header API.".to_string(),
+            verification_step: "Replay the CR/LF payload and verify it adds no header to the response.".to_string(),
+        },
+        "OUT-OF-BAND-INTERACTION" => LivingRemediation {
+            vuln_class: "OUT-OF-BAND-INTERACTION".to_string(),
+            standard_refs: vec!["OWASP API7:2023 (SSRF)".to_string(), "OWASP WSTG-INPV-19".to_string()],
+            remediation: "Do not fetch URLs taken from requests; if you must, allow only listed hosts and block internal address ranges at the network layer.".to_string(),
+            verification_step: "Replay the payload with a new callback host and verify no interaction arrives.".to_string(),
+        },
+        "WEB-CACHE-POISONING" => LivingRemediation {
+            vuln_class: "WEB-CACHE-POISONING".to_string(),
+            standard_refs: vec!["OWASP WSTG-INPV-17".to_string()],
+            remediation: "Add every input that changes the response to the cache key, or stop the application from using unkeyed headers.".to_string(),
+            verification_step: "Send the unkeyed input once, then request without it and verify the answer does not carry it.".to_string(),
+        },
+        "DESYNC-CL-TE" | "DESYNC-TE-CL" | "DESYNC-CL-0" => LivingRemediation {
+            vuln_class: key,
+            standard_refs: vec!["OWASP WSTG-INPV-15".to_string()],
+            remediation: "Make every hop agree on message length: reject requests that carry both Content-Length and Transfer-Encoding or a malformed Transfer-Encoding, honour Content-Length on every method, and use HTTP/2 end to end where possible.".to_string(),
+            verification_step: "Run the request smuggling scan again and verify no probe times out or is answered as the smuggled request.".to_string(),
+        },
         _ => LivingRemediation {
             vuln_class: if key.is_empty() { "UNCLASSIFIED".to_string() } else { key },
             standard_refs: vec!["OWASP ASVS v5.0".to_string(), "NIST CSF 2.0".to_string()],

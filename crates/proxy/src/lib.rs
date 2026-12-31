@@ -15,6 +15,7 @@ pub mod authz;
 pub mod browser;
 pub mod ca;
 mod ca_store;
+mod xml;
 pub use ca_store::{NoSharedCa, shared_ca_dir};
 pub mod codegen;
 pub mod comparer;
@@ -36,6 +37,7 @@ pub mod intercept;
 pub mod intruder;
 mod intruder_rank;
 pub mod issue_defs;
+pub mod js_report;
 pub mod jwt_attack;
 pub mod linkfinder;
 mod listener_task;
@@ -127,7 +129,10 @@ pub use api_audit::{
     OwaspApiCategory, UNTRUSTED_CORS_PROBE_ORIGIN, analyze_api_exchange_passive,
     analyze_graphql_document, run_api_active_probes, run_api_active_probes_with_resolver,
 };
-pub use api_import::{ApiImportResult, ImportedApiEndpoint, import_api_schema};
+pub use api_import::{
+    ApiImportResult, ImportNote, ImportedApiEndpoint, MAX_SPEC_BYTES, defuse_handles,
+    import_api_schema, out_of_scope, read_api_file, shown_url,
+};
 pub use audit_config::{
     AuditConfigError, AuditExecutionConfig, AuditRoute, AuditStrategy,
     FrequentInsertionPointTracker, MAX_AUDIT_CONSECUTIVE_TIMEOUTS_PER_HOST,
@@ -207,9 +212,9 @@ pub use login::{
     LoginBudget, LoginContext, LoginState, LoginUse, LoginUsers, Next, NotUsable, Proof, SentAs,
     SessionRegistry, SignIn, SignInMode, SignInWhy, Slot, Standing, StepResult, TestReport,
     account_login, account_rules, account_state, agent_send_error, confirm_standing,
-    holds_session_marker, login_state, login_users, missing_login_secrets, not_signed_in,
-    recorded_account, seal_stored_logins, send_as, set_login_secret, strip_all_sessions,
-    test_login, two_rules_named, unsafe_to_follow,
+    holds_session_marker, login_state, login_users, may_sign_out_or_destroy, missing_login_secrets,
+    not_signed_in, recorded_account, seal_stored_logins, send_as, set_login_secret,
+    strip_all_sessions, test_login, two_rules_named, unsafe_to_follow,
 };
 pub use oast::{
     OAST_IDENTIFIER_LEN, RunningOastCatcher, attribute_oast_callback, generate_oast_identifier,
@@ -1064,6 +1069,11 @@ async fn forward_http_exchange(
     let initial_policy = state.scope_snapshot();
     let pipeline = state.pipeline_snapshot();
     let pipeline_judged = Arc::clone(&pipeline);
+    // A browser's cookies are the target's writing: one that names a secret is not sent. Taken
+    // out here, before rules, hooks and Intercept, where a handle is the person's own.
+    if state.vault_broker.is_some() {
+        drop_secret_cookies(req.headers_mut());
+    }
     let mut req_headers = capture_headers(req.headers());
     asked_host::name_authority(&mut req_headers, req.uri(), &host, port);
     let asked_hosts = |headers: &HeaderList| {
@@ -1538,6 +1548,9 @@ async fn forward_http_exchange(
             &req_bytes,
             &policy,
             Some(&state.bus),
+            // What the client sent counts as written, a page's own script included: a secret
+            // goes no further than the hosts it is bound to.
+            &protect::WrittenHandles::of(&full_target_url, &req_headers, &req_bytes),
         ) {
             Ok(inj) => Some(inj),
             Err(err) => {
@@ -2978,6 +2991,32 @@ pub(crate) fn capture_headers(headers: &hyper::HeaderMap) -> HeaderList {
 /// a challenge or a created resource.
 fn headers_suffice(status: u16) -> bool {
     (300..400).contains(&status) || matches!(status, 201 | 401 | 407)
+}
+
+/// Take out of the `Cookie` lines every cookie that names a secret; what is kept goes in one
+/// line, where the first stood.
+fn drop_secret_cookies(headers: &mut hyper::HeaderMap) {
+    use hyper::header::{COOKIE, HeaderValue};
+    let names = |cookie: &[u8]| session::names_a_secret(&String::from_utf8_lossy(cookie));
+    if !headers.get_all(COOKIE).iter().any(|v| names(v.as_bytes())) {
+        return;
+    }
+    let kept = headers
+        .get_all(COOKIE)
+        .iter()
+        .flat_map(|line| line.as_bytes().split(|byte| *byte == b';'))
+        .map(<[u8]>::trim_ascii)
+        .filter(|cookie| !cookie.is_empty() && !names(cookie))
+        .collect::<Vec<_>>()
+        .join(&b"; "[..]);
+    match HeaderValue::from_bytes(&kept) {
+        Ok(line) if !line.is_empty() => {
+            headers.insert(COOKIE, line);
+        }
+        _ => {
+            headers.remove(COOKIE);
+        }
+    }
 }
 
 /// Request framing for a forwarded or edited body: every `Content-Length`/`Transfer-Encoding`

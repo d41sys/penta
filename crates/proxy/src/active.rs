@@ -5,7 +5,15 @@
 //! confirmed differential evidence into findings. Every probe is recorded as Scanner traffic, so
 //! each issue links to the exact request and response that prove it.
 
+mod points;
 mod tries;
+pub use points::is_encoded;
+pub use points::{
+    InsertionKind, InsertionPoint, ValueSpans, body_value_spans, cookie_value_spans, inject,
+    insertion_points, target_value_spans,
+};
+use points::{Places, body_is, is_nested, limited_points, with_external_entity};
+pub(crate) use points::{after_scheme, multipart_fields};
 use tries::{RequestTries, Watch};
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -56,31 +64,9 @@ pub struct AuditRequest {
     pub url: String,
     #[serde(default)]
     pub headers: HeaderList,
+    /// The bytes as they go on the wire, so that an upload stays itself.
     #[serde(default)]
-    pub body: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum InsertionKind {
-    Query,
-    Form,
-    Json,
-    Xml,
-    Cookie,
-    Header,
-    PathSegment,
-}
-
-/// One place a probe value can be put.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InsertionPoint {
-    pub kind: InsertionKind,
-    pub name: String,
-    pub base_value: String,
-    /// Occurrence among same-kind points (query/form pair index, path segment index, JSON pointer
-    /// is in `name`).
-    pub position: usize,
+    pub body: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -494,304 +480,6 @@ pub struct FoldedAlert {
     pub count: usize,
 }
 
-// ---------------------------------------------------------------------------
-// Insertion points
-// ---------------------------------------------------------------------------
-
-fn body_kind(req: &AuditRequest) -> Option<InsertionKind> {
-    let body = req.body.trim_start();
-    if body.is_empty() {
-        return None;
-    }
-    let ct = req
-        .headers
-        .get("content-type")
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if ct.contains("json")
-        || ((body.starts_with('{') || body.starts_with('[')) && !ct.contains("form"))
-    {
-        return serde_json::from_str::<Value>(body)
-            .ok()
-            .map(|_| InsertionKind::Json);
-    }
-    if ct.contains("xml") || body.starts_with("<?xml") {
-        return Some(InsertionKind::Xml);
-    }
-    if ct.contains("x-www-form-urlencoded") || (ct.is_empty() && body.contains('=')) {
-        return Some(InsertionKind::Form);
-    }
-    None
-}
-
-/// Items of one JSON array that are inputs of their own.
-const MAX_JSON_ARRAY_ITEMS: usize = 8;
-
-/// The scalars of `value`: those to test go to `out`, those past the array limit to `over`.
-fn json_points(
-    value: &Value,
-    pointer: &str,
-    out: &mut Vec<InsertionPoint>,
-    over: &mut Vec<InsertionPoint>,
-) {
-    match value {
-        Value::Object(map) => {
-            for (k, v) in map {
-                let escaped = k.replace('~', "~0").replace('/', "~1");
-                json_points(v, &format!("{pointer}/{escaped}"), out, over);
-            }
-        }
-        Value::Array(items) => {
-            let (tested, rest) = items.split_at(items.len().min(MAX_JSON_ARRAY_ITEMS));
-            for (i, v) in tested.iter().enumerate() {
-                json_points(v, &format!("{pointer}/{i}"), out, over);
-            }
-            for (i, v) in (tested.len()..).zip(rest) {
-                let mut past = Vec::new();
-                json_points(v, &format!("{pointer}/{i}"), &mut past, over);
-                over.append(&mut past);
-            }
-        }
-        Value::String(s) => out.push(InsertionPoint {
-            kind: InsertionKind::Json,
-            name: pointer.to_string(),
-            base_value: s.clone(),
-            position: out.len(),
-        }),
-        Value::Number(n) => out.push(InsertionPoint {
-            kind: InsertionKind::Json,
-            name: pointer.to_string(),
-            base_value: n.to_string(),
-            position: out.len(),
-        }),
-        Value::Bool(b) => out.push(InsertionPoint {
-            kind: InsertionKind::Json,
-            name: pointer.to_string(),
-            base_value: b.to_string(),
-            position: out.len(),
-        }),
-        Value::Null => {}
-    }
-}
-
-/// Every place in `req` a probe can be inserted, in a stable order, capped at `max`.
-#[must_use]
-pub fn insertion_points(
-    req: &AuditRequest,
-    test_headers: &[String],
-    max: usize,
-) -> Vec<InsertionPoint> {
-    let mut points = limited_points(req, test_headers).0;
-    points.truncate(max);
-    points
-}
-
-/// [`insertion_points`] without a cap, and the points a long JSON array leaves out.
-fn limited_points(
-    req: &AuditRequest,
-    test_headers: &[String],
-) -> (Vec<InsertionPoint>, Vec<InsertionPoint>) {
-    let (mut points, mut over) = (Vec::new(), Vec::new());
-    let Ok(url) = Url::parse(&req.url) else {
-        return (points, over);
-    };
-    for (i, (name, value)) in url.query_pairs().enumerate() {
-        points.push(InsertionPoint {
-            kind: InsertionKind::Query,
-            name: name.into_owned(),
-            base_value: value.into_owned(),
-            position: i,
-        });
-    }
-    match body_kind(req) {
-        Some(InsertionKind::Form) => {
-            for (i, (name, value)) in url::form_urlencoded::parse(req.body.as_bytes()).enumerate() {
-                points.push(InsertionPoint {
-                    kind: InsertionKind::Form,
-                    name: name.into_owned(),
-                    base_value: value.into_owned(),
-                    position: i,
-                });
-            }
-        }
-        Some(InsertionKind::Json) => {
-            if let Ok(value) = serde_json::from_str::<Value>(&req.body) {
-                json_points(&value, "", &mut points, &mut over);
-            }
-        }
-        Some(InsertionKind::Xml) => {
-            if let Some(found) = XML_TEXT_NODE.captures(&req.body).and_then(|c| c.get(1)) {
-                points.push(InsertionPoint {
-                    kind: InsertionKind::Xml,
-                    name: "first text node".into(),
-                    base_value: found.as_str().to_string(),
-                    position: found.start(),
-                });
-            }
-        }
-        _ => {}
-    }
-    if let Some(cookie) = req.headers.get("cookie") {
-        for (i, pair) in cookie.split(';').enumerate() {
-            if let Some((name, value)) = pair.trim().split_once('=') {
-                points.push(InsertionPoint {
-                    kind: InsertionKind::Cookie,
-                    name: name.to_string(),
-                    base_value: value.to_string(),
-                    position: i,
-                });
-            }
-        }
-    }
-    for name in test_headers {
-        points.push(InsertionPoint {
-            kind: InsertionKind::Header,
-            name: name.clone(),
-            base_value: req.headers.get(name).unwrap_or("").to_string(),
-            position: 0,
-        });
-    }
-    let segments: Vec<&str> = url.path().split('/').collect();
-    for (i, segment) in segments.iter().enumerate() {
-        if !segment.is_empty() {
-            points.push(InsertionPoint {
-                kind: InsertionKind::PathSegment,
-                name: format!("path[{i}]"),
-                base_value: percent_decode(segment),
-                position: i,
-            });
-        }
-    }
-    (points, over)
-}
-
-static XML_TEXT_NODE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r">([^<>\s][^<>]*)</").unwrap_or_else(|_| unreachable!()));
-
-fn percent_decode(text: &str) -> String {
-    url::form_urlencoded::parse(format!("v={}", text.replace('+', "%2B")).as_bytes())
-        .next()
-        .map(|(_, v)| v.into_owned())
-        .unwrap_or_default()
-}
-
-/// Characters a path segment probe keeps literal; everything else is percent-encoded.
-fn encode_path_segment(value: &str) -> String {
-    let mut out = String::new();
-    for byte in value.bytes() {
-        if byte.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@".contains(&byte) {
-            out.push(char::from(byte));
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    out
-}
-
-fn encode_cookie_value(value: &str) -> String {
-    let mut out = String::new();
-    for c in value.chars() {
-        match c {
-            ';' | ',' | ' ' | '\r' | '\n' | '%' => {
-                let mut buf = [0u8; 4];
-                for byte in c.encode_utf8(&mut buf).bytes() {
-                    out.push_str(&format!("%{byte:02X}"));
-                }
-            }
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
-/// `req` with `value` placed at `point`. `None` when the value cannot be carried there
-/// (e.g. a line break in a header).
-#[must_use]
-pub fn inject(req: &AuditRequest, point: &InsertionPoint, value: &str) -> Option<AuditRequest> {
-    let mut out = req.clone();
-    match point.kind {
-        InsertionKind::Query => {
-            let mut url = Url::parse(&req.url).ok()?;
-            let pairs: Vec<(String, String)> = url
-                .query_pairs()
-                .enumerate()
-                .map(|(i, (k, v))| {
-                    let v = if i == point.position {
-                        value.to_string()
-                    } else {
-                        v.into_owned()
-                    };
-                    (k.into_owned(), v)
-                })
-                .collect();
-            url.query_pairs_mut().clear().extend_pairs(pairs);
-            out.url = url.into();
-        }
-        InsertionKind::Form => {
-            let mut serializer = url::form_urlencoded::Serializer::new(String::new());
-            for (i, (k, v)) in url::form_urlencoded::parse(req.body.as_bytes()).enumerate() {
-                serializer.append_pair(&k, if i == point.position { value } else { &v });
-            }
-            out.body = serializer.finish();
-        }
-        InsertionKind::Json => {
-            let mut doc: Value = serde_json::from_str(&req.body).ok()?;
-            *doc.pointer_mut(&point.name)? = Value::String(value.to_string());
-            out.body = serde_json::to_string(&doc).ok()?;
-        }
-        InsertionKind::Xml => {
-            let start = point.position;
-            let end = start + point.base_value.len();
-            let escaped = value
-                .replace('&', "&amp;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;");
-            out.body = format!("{}{}{}", &req.body[..start], escaped, &req.body[end..]);
-        }
-        InsertionKind::Cookie => {
-            let cookie = req.headers.get("cookie")?;
-            let rebuilt: Vec<String> = cookie
-                .split(';')
-                .enumerate()
-                .map(|(i, pair)| {
-                    let pair = pair.trim();
-                    match pair.split_once('=') {
-                        Some((name, _)) if i == point.position => {
-                            format!("{name}={}", encode_cookie_value(value))
-                        }
-                        _ => pair.to_string(),
-                    }
-                })
-                .collect();
-            out.headers.set("cookie", rebuilt.join("; "));
-        }
-        InsertionKind::Header => {
-            if value.contains(['\r', '\n', '\0']) {
-                return None;
-            }
-            out.headers.set(&point.name, value);
-        }
-        InsertionKind::PathSegment => {
-            let mut url = Url::parse(&req.url).ok()?;
-            let segments: Vec<String> = url
-                .path()
-                .split('/')
-                .enumerate()
-                .map(|(i, s)| {
-                    if i == point.position {
-                        encode_path_segment(value)
-                    } else {
-                        s.to_string()
-                    }
-                })
-                .collect();
-            url.set_path(&segments.join("/"));
-            out.url = url.into();
-        }
-    }
-    Some(out)
-}
-
 /// `req` with the parameter at `point` moved to `place`, and where it then is. `None` when
 /// `place` cannot carry it: not a parameter, a body of another kind, or a value or header name
 /// the relocation refuses.
@@ -801,9 +489,13 @@ fn relocate(
     place: &RelocationPlace,
 ) -> Option<(AuditRequest, InsertionPoint)> {
     let rule = place.rule(point)?;
+    // A value inside a parameter's own document is no parameter to take out.
+    if is_nested(req, point) {
+        return None;
+    }
     // A field inside an array cannot be taken out: that would be a copy, not a move.
     if point.kind == InsertionKind::Json
-        && let Ok(body) = serde_json::from_str::<Value>(&req.body)
+        && let Ok(body) = serde_json::from_slice::<Value>(&req.body)
         && point
             .name
             .match_indices('/')
@@ -814,9 +506,9 @@ fn relocate(
     // A form body takes the place of a JSON object only, and of no other body.
     if matches!(rule.target, PayloadRelocationTarget::FormField(_)) && !req.body.is_empty() {
         let fits = if point.kind == InsertionKind::Json {
-            serde_json::from_str::<Value>(&req.body).is_ok_and(|body| body.is_object())
+            serde_json::from_slice::<Value>(&req.body).is_ok_and(|body| body.is_object())
         } else {
-            body_kind(req) == Some(InsertionKind::Form)
+            body_is(req, InsertionKind::Form)
         };
         if !fits {
             return None;
@@ -826,14 +518,14 @@ fn relocate(
         method: req.method.clone(),
         url: req.url.clone(),
         headers: req.headers.clone(),
-        body: req.body.clone().into_bytes(),
+        body: req.body.clone(),
     };
     apply_payload_relocation(&mut out, &rule, &point.base_value).ok()?;
     let out = AuditRequest {
         method: out.method,
         url: out.url,
         headers: out.headers,
-        body: String::from_utf8(out.body).ok()?,
+        body: out.body,
     };
     let (kind, name, position) = match rule.target {
         PayloadRelocationTarget::QueryParam(name) => {
@@ -842,8 +534,8 @@ fn relocate(
             (InsertionKind::Query, name, at)
         }
         PayloadRelocationTarget::FormField(name) => {
-            let at = url::form_urlencoded::parse(out.body.as_bytes())
-                .position(|(k, _)| k == name.as_str())?;
+            let at =
+                url::form_urlencoded::parse(&out.body).position(|(k, _)| k == name.as_str())?;
             (InsertionKind::Form, name, at)
         }
         PayloadRelocationTarget::JsonField(name) => (InsertionKind::Json, name, 0),
@@ -877,6 +569,7 @@ const fn place_name(kind: InsertionKind) -> &'static str {
         InsertionKind::Xml => "the XML body",
         InsertionKind::Cookie => "a cookie",
         InsertionKind::PathSegment => "the path",
+        InsertionKind::Multipart => "the multipart body",
     }
 }
 
@@ -1133,7 +826,7 @@ impl<'a> Scan<'a, '_> {
         if self.account.is_some()
             && !self.anonymous
             && Url::parse(&req.url).is_ok_and(|url| {
-                request_unsafe_to_follow(&req.method, &url, &req.headers, req.body.as_bytes())
+                request_unsafe_to_follow(&req.method, &url, &req.headers, &req.body)
             })
         {
             return Err(UntestedReason::UnsafeAsAccount);
@@ -1166,7 +859,7 @@ impl<'a> Scan<'a, '_> {
             method: req.method.clone(),
             url: req.url.clone(),
             headers: req.headers.clone(),
-            body: req.body.clone().into_bytes(),
+            body: req.body.clone(),
         };
         // The visitor beside an account carries nobody's session.
         if self.anonymous
@@ -1379,7 +1072,8 @@ fn tested_slot(kind: InsertionKind, name: &str) -> Vec<Slot> {
         | InsertionKind::Form
         | InsertionKind::Json
         | InsertionKind::Xml
-        | InsertionKind::PathSegment => Vec::new(),
+        | InsertionKind::PathSegment
+        | InsertionKind::Multipart => Vec::new(),
     }
 }
 
@@ -1829,13 +1523,8 @@ async fn run_check(
             if point.kind != InsertionKind::Xml {
                 return None;
             }
-            let body = with_external_entity(&req.body, point, "file:///etc/passwd")?;
-            let probe = scan
-                .send(&AuditRequest {
-                    body,
-                    ..req.clone()
-                })
-                .await?;
+            let attack = with_external_entity(req, point, "file:///etc/passwd")?;
+            let probe = scan.send(&attack).await?;
             if let Some(m) = sigs.unix_passwd.find(&probe.body) {
                 return Some(Found {
                     confidence: Confidence::Certain,
@@ -1886,14 +1575,8 @@ async fn run_check(
                     );
                 }
             }
-            if point.kind == InsertionKind::Xml {
-                let body = with_external_entity(&req.body, point, &url)?;
-                let probe = scan
-                    .send(&AuditRequest {
-                        body,
-                        ..req.clone()
-                    })
-                    .await?;
+            if let Some(attack) = with_external_entity(req, point, &url) {
+                let probe = scan.send(&attack).await?;
                 oast.expect(token, CheckId::XxeFile, probe.traffic_id, point, url);
             } else {
                 let probe = scan.probe(req, point, &url).await?;
@@ -2349,10 +2032,10 @@ async fn custom_check(
                         method: spec.method.clone().unwrap_or_else(|| req.method.clone()),
                         url: target.into(),
                         headers,
-                        body: spec
-                            .body
-                            .as_ref()
-                            .map_or_else(|| req.body.clone(), |b| b.replace("{{random}}", &random)),
+                        body: spec.body.as_ref().map_or_else(
+                            || req.body.clone(),
+                            |b| b.replace("{{random}}", &random).into_bytes(),
+                        ),
                     };
                     let point = InsertionPoint {
                         kind: InsertionKind::PathSegment,
@@ -2487,19 +2170,6 @@ fn script_context(body: &str, needle: &str) -> bool {
         (Some(_), None) => true,
         _ => false,
     }
-}
-
-fn with_external_entity(body: &str, point: &InsertionPoint, system_id: &str) -> Option<String> {
-    let start = point.position;
-    let end = start + point.base_value.len();
-    let with_ref = format!("{}&x;{}", body.get(..start)?, body.get(end..)?);
-    let decl = format!("<!DOCTYPE x [<!ENTITY x SYSTEM \"{system_id}\">]>");
-    Some(match with_ref.find("?>") {
-        Some(i) if with_ref.trim_start().starts_with("<?xml") => {
-            format!("{}{decl}{}", &with_ref[..i + 2], &with_ref[i + 2..])
-        }
-        _ => format!("{decl}{with_ref}"),
-    })
 }
 
 /// Fingerprint of a finding in one parameter of a page. The parameter rides in the query, so two
@@ -2748,7 +2418,7 @@ where
         .iter()
         .filter(|t| t.active.is_some())
         .partition(|t| scope_of(t) == ActiveScope::Request);
-    let mut audited: BTreeMap<(&str, &str, &str), Audited> = BTreeMap::new();
+    let mut audited: BTreeMap<(&str, &str, &[u8]), Audited> = BTreeMap::new();
     let unsent = Refusals::default();
     let run = format!("scan-{}", oast.run);
     let mut unwritten: Option<String> = None;
@@ -2764,7 +2434,12 @@ where
                 .untested
                 .add_request(&requests[index - 1], UntestedReason::SignInFailed);
         }
-        let (mut points, mut over_limit) = limited_points(req, &cfg.test_headers);
+        let Places {
+            mut points,
+            mut over_limit,
+            uncounted,
+            unreadable,
+        } = limited_points(req, &cfg.test_headers);
         // Identical method + URL + body is audited once: only an input the earlier request did
         // not carry (another cookie) is left to test.
         let earlier = audited
@@ -2783,6 +2458,14 @@ where
         report
             .untested
             .add(req, &over_limit, UntestedReason::OverRequestLimit);
+        if !earlier.seen {
+            report
+                .untested
+                .add_uncounted(uncounted, UntestedReason::OverRequestLimit);
+            report
+                .untested
+                .add_uncounted(unreadable, UntestedReason::Unreadable);
+        }
         if earlier.seen && points.is_empty() {
             report.items_done += usize::from(earlier.done);
             continue;
@@ -2909,13 +2592,7 @@ where
         if let Ok(Some(sent)) = ctx.store.get_traffic_by_id(base.probe.traffic_id)
             && let Ok(headers) = HeaderList::from_json(&sent.request_headers_json)
         {
-            ledger.role = request_role(
-                &req.method,
-                &req.url,
-                &headers,
-                req.body.as_bytes(),
-                &identities,
-            );
+            ledger.role = request_role(&req.method, &req.url, &headers, &req.body, &identities);
         }
         ledger.refusal = if base.probe.dead {
             Some(TryReason::SessionExpired)
@@ -3268,6 +2945,7 @@ mod tests {
 
     #[test]
     fn a_json_field_is_moved_only_when_it_can_be_taken_out() {
+        let has = |body: &[u8], part: &[u8]| crate::xml::find(body, 0, part).is_some();
         let json = &[("Content-Type", "application/json")];
         let request = req(
             "POST",
@@ -3288,7 +2966,7 @@ mod tests {
         for place in [&header, &RelocationPlace::Form, &RelocationPlace::Query] {
             assert!(moved("/a/0/b", place).is_none(), "{place:?}");
         }
-        assert!(moved("/c", &header).is_some_and(|(out, _)| !out.body.contains("\"c\"")));
+        assert!(moved("/c", &header).is_some_and(|(out, _)| !has(&out.body, b"\"c\"")));
     }
 
     #[test]
@@ -3397,7 +3075,7 @@ mod tests {
         assert_eq!(q.url, "http://t/a/b?x=1&y=a%27b%26c");
         let f =
             inject(&r, &find(InsertionKind::Form, "p"), "x y").unwrap_or_else(|| unreachable!());
-        assert_eq!(f.body, "u=alice&p=x+y");
+        assert_eq!(f.body, b"u=alice&p=x+y");
         let c =
             inject(&r, &find(InsertionKind::Cookie, "t"), "v;w").unwrap_or_else(|| unreachable!());
         assert_eq!(c.headers.get("Cookie"), Some("s=1; t=v%3Bw"));
@@ -3429,7 +3107,9 @@ mod tests {
             .unwrap_or_else(|| unreachable!());
         assert_eq!(xml.base_value, "hi");
         assert_eq!(
-            with_external_entity(&r.body, &xml, "file:///etc/passwd").as_deref(),
+            with_external_entity(&r, &xml, "file:///etc/passwd")
+                .map(|out| String::from_utf8_lossy(&out.body).into_owned())
+                .as_deref(),
             Some(
                 "<?xml version=\"1.0\"?><!DOCTYPE x [<!ENTITY x SYSTEM \"file:///etc/passwd\">]><a><b>&x;</b></a>"
             )

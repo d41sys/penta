@@ -4,12 +4,12 @@
 //! thread of its own.
 
 mod acp;
-mod attach;
+pub(crate) mod attach;
 mod autonomous;
 mod backend;
 mod chat;
 mod chats;
-mod composer;
+pub(crate) mod composer;
 mod grants;
 pub(crate) mod limits;
 mod list;
@@ -18,13 +18,13 @@ mod list;
 mod live;
 mod mentor;
 pub(crate) mod meter;
-mod model;
+pub(crate) mod model;
 mod said;
 pub(crate) mod settings;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod shots;
-mod side;
+pub(crate) mod side;
 mod transcript;
 
 use std::collections::BTreeSet;

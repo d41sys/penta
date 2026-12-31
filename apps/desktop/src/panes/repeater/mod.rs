@@ -308,6 +308,7 @@ pub struct State {
     menu_tab: Option<String>,
     /// The response's message menu.
     response_menu: ContextMenuModel,
+    request_menu: ContextMenuModel,
     /// The race results' share of the pane while they are shown.
     race_split: ui::SplitState,
     /// The tab being renamed and its name so far.
@@ -355,6 +356,7 @@ impl Default for State {
             tab_menu: ContextMenuModel::default(),
             menu_tab: None,
             response_menu: ContextMenuModel::default(),
+            request_menu: ContextMenuModel::default(),
             race_split: ui::SplitState::new(0.7),
             renaming: None,
             curl: None,

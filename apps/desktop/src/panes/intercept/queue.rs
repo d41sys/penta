@@ -4,6 +4,7 @@
 //! client with Penta's 502 page.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use domain::HeaderList;
 use proxy::{
@@ -17,6 +18,7 @@ use super::table::{W, cell, data, fit, head, note, row_of, words};
 use crate::App;
 use crate::http_text::{RawRequest, parse_request, parse_response, request_text, response_text};
 use crate::panes::Pane;
+use crate::panes::editor;
 use crate::panes::editor::pair::{Half, Pair};
 use crate::panes::message::{self, MenuKind, Message};
 use crate::panes::websockets::{PayloadViewMode, format_bytes};
@@ -1057,6 +1059,29 @@ fn http_editor(app: &App, cx: &Cx, held: &Held) -> El<App> {
     .placement(Side::Bottom, Cross::End)
     .on_open(|s: &mut App, open| s.intercept.action_open = open)
     .build(cx);
+    // The held request's Edit menu, built only while it is open.
+    let edits = request.then(|| {
+        const KEY: &str = "intercept-req-edit-menu";
+        let items = if app.shell.overflow.as_deref() == Some(KEY) {
+            let apply: editor::OnText = Arc::new(move |s: &mut App, _, text: String| {
+                // The dialog may outlive the hold it was opened on.
+                if s.intercept.queue.items.iter().any(|h| h.item.id == id) {
+                    set_draft(s, id, text);
+                }
+            });
+            let current: editor::decoded::Current = Arc::new(move |app: &App| {
+                let q = &app.intercept.queue;
+                let held = q.items.iter().find(|h| h.item.id == id)?;
+                Some(q.drafts.get(&id).unwrap_or(&held.text))
+            });
+            // The Raw view is the code editor: its field is `…:input`.
+            let field = "intercept-request-edit:input";
+            editor::edit_menu(cx, source, field, (&apply, &current), None)
+        } else {
+            Vec::new()
+        };
+        editor::edit_dropdown(app, cx, KEY, items)
+    });
     let edit = Half::edit(
         source,
         &scope,
@@ -1064,6 +1089,7 @@ fn http_editor(app: &App, cx: &Cx, held: &Held) -> El<App> {
         |app| find_held(app).unwrap_or_default().to_string(),
     )
     .highlight("http")
+    .button(edits)
     .actions([action])
     .overlay(editor_notes(cx, held, draft, target_words(app)));
     let mut pair = Pair::new("intercept", &s.pair, |s| &mut s.intercept.pair)
@@ -1448,5 +1474,109 @@ mod tests {
         assert_eq!(next_selected_id(&[3, 4, 5], &[3, 4], Some(5)), Some(4));
         assert_eq!(next_selected_id(&[3, 4], &[9], Some(4)), Some(9));
         assert_eq!(next_selected_id(&[3], &[], Some(3)), None);
+    }
+
+    /// A window on Intercept holding one request.
+    fn holding(item: PendingIntercept) -> (tempfile::TempDir, weft::Runtime<App>) {
+        let temp = tempfile::tempdir().unwrap();
+        let dir =
+            crate::backend::workspace_catalog::create_workspace_dir(&temp.path().join("w"), "W")
+                .unwrap();
+        let app = App::new(&dir, true);
+        let mut rt = weft::Runtime::new(app, crate::view, (1280.0, 800.0), 1.0, false);
+        crate::setup(&mut rt, true);
+        rt.update(|app, act| app.open_in_new_tab(act, Pane::Intercept));
+        rt.run_proxied();
+        rt.update(|app, _| {
+            app.intercept.queue.set_items(vec![item]);
+            app.intercept.held = 1;
+        });
+        rt.advance(0.1);
+        (temp, rt)
+    }
+
+    const FIELD: &str = "intercept-request-edit:input";
+
+    /// Opens Edit selection decoded over `what` and types `i` for the value's second letter.
+    fn edit_decoded(rt: &mut weft::Runtime<App>, what: &str) {
+        let held = find_held(rt.state()).unwrap();
+        let shown = held.replace("\r\n", "\n").replace('\r', "\n");
+        let at = shown.find(what).unwrap();
+        rt.update(|_, act| {
+            act.focus(FIELD);
+            act.set_selection(FIELD, at, at + what.len());
+        });
+        rt.advance(0.1);
+        assert!(rt.press_key("intercept-req-edit-menu"));
+        rt.advance(0.1);
+        assert!(rt.press_key("intercept-req-edit-menu:menu:0"));
+        rt.advance(0.1);
+        rt.update(|_, act| {
+            act.focus("editor-decoded-value:area");
+            act.set_selection("editor-decoded-value:area", 1, 2);
+        });
+        rt.ime_insert("i", None);
+        rt.advance(0.1);
+    }
+
+    /// The held request's editor has the Edit menu: a selection edited decoded changes the
+    /// draft where it is, whatever ends the lines before it, in the encoding it was written in.
+    #[test]
+    fn a_held_requests_selection_is_edited_decoded_into_its_draft() {
+        let (_temp, mut rt) = holding(held(
+            InterceptPhase::Request,
+            &[("Host", "shop.example"), ("X-A", "é")],
+            Some("é\r\ntwo\nthree\r\nx=%3Cb%3E".as_bytes()),
+        ));
+        let before = find_held(rt.state()).unwrap().to_string();
+        assert!(before.contains("\r\n"), "{before:?}");
+        edit_decoded(&mut rt, "%3Cb%3E");
+        assert!(rt.press_key("editor-decoded-primary"));
+        rt.advance(0.1);
+        assert_eq!(
+            find_held(rt.state()).unwrap(),
+            before.replace("%3Cb%3E", "%3Ci%3E")
+        );
+    }
+
+    #[test]
+    fn a_hold_that_ends_under_the_dialog_keeps_the_value_to_copy() {
+        let (_temp, mut rt) = holding(held(
+            InterceptPhase::Request,
+            &[("Host", "shop.example"), ("X-A", "%3Cb%3E")],
+            None,
+        ));
+        edit_decoded(&mut rt, "%3Cb%3E");
+        rt.update(|app, _| {
+            app.intercept.queue.set_items(Vec::new());
+            app.intercept.held = 0;
+        });
+        rt.advance(0.1);
+        assert!(rt.press_key("editor-decoded-copy"));
+        rt.press_key("editor-decoded-primary");
+        rt.advance(0.1);
+        assert!(rt.rect_of("editor-decoded-value:area").is_some());
+        assert!(rt.state().intercept.queue.drafts.is_empty());
+    }
+
+    #[test]
+    fn a_held_requests_token_is_signed_into_its_draft() {
+        let token =
+            proxy::decoder_crypto::jwt_sign(r#"{"alg":"HS256"}"#, r#"{"a":1}"#, "k").unwrap();
+        let bearer = format!("Bearer {token}");
+        let (_temp, mut rt) = holding(held(
+            InterceptPhase::Request,
+            &[("Host", "shop.example"), ("Authorization", &bearer)],
+            None,
+        ));
+        rt.update(|app, _| app.intercept.pair.request = crate::panes::editor::view::Mode::Headers);
+        rt.advance(0.1);
+        assert!(rt.press_key("intercept-request-inspector-jwt-none"));
+        rt.advance(0.1);
+        let draft = find_held(rt.state()).unwrap();
+        assert!(
+            !draft.contains(&token) && draft.contains("Bearer ey"),
+            "{draft}"
+        );
     }
 }

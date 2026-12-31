@@ -5,16 +5,31 @@
 //! nodes/edges into Penta's Asset Graph.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod postman;
+mod seed;
+mod wsdl;
+
+use seed::Written;
+pub use seed::{ImportedApiEndpoint, defuse_handles};
+
 use domain::{AssetKind, AssetNode, EndpointKey, RouteSource, Server, SourceKind, WorkspaceStore};
+use domain::{ImportLimits, open_import_file, sanitize_re_text};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use url::Url;
 
+use policy::ScopePolicy;
+use std::io::Read as _;
+use std::path::Path;
+
+use crate::active::after_scheme;
 use crate::traffic_schema::request_subjects;
 
-const MAX_SCHEMA_BYTES: usize = 4 * 1024 * 1024;
+/// Largest description of an API that is read.
+pub const MAX_SPEC_BYTES: usize = 4 * 1024 * 1024;
 const MAX_IMPORTED_ENDPOINTS: usize = 2000;
 const MAX_GQL_NAME_LEN: usize = 128;
 const MAX_SCHEMA_SYNTH_DEPTH: usize = 8;
@@ -29,13 +44,157 @@ const MAX_YAML_NODES: usize = 200_000;
 /// Maximum number of Repeater seed requests emitted from a single API specification.
 pub const MAX_REPEATER_SEEDS: usize = 256;
 
+/// Something of a file that an import left out or could not read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ImportedApiEndpoint {
-    pub method: String,
-    pub path: String,
-    pub url: String,
-    pub summary: String,
-    pub sample_body: String,
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ImportNote {
+    /// Requests that named a vault secret: the handle is broken apart.
+    HandlesDefused {
+        count: usize,
+    },
+    ScriptsNotRun {
+        count: usize,
+    },
+    FilesNotRead {
+        count: usize,
+    },
+    RequestsLeftOut {
+        count: usize,
+    },
+    HeadersLeftOut {
+        count: usize,
+    },
+    FoldersLeftOut {
+        count: usize,
+    },
+    UnknownAuth {
+        name: String,
+        count: usize,
+    },
+    BadLines {
+        count: usize,
+        lines: String,
+    },
+    NotFetched {
+        location: String,
+    },
+    Undefined {
+        name: String,
+    },
+    BodiesCut,
+    TooMuchWork,
+    OtherPorts {
+        count: usize,
+    },
+    NoAddress {
+        count: usize,
+    },
+    /// Notes of one kind past those named.
+    MoreNotes {
+        count: usize,
+    },
+}
+
+impl ImportNote {
+    /// Control and bidirectional characters taken out of what the file wrote.
+    fn clean(&mut self) {
+        if let Self::UnknownAuth { name: text, .. }
+        | Self::Undefined { name: text }
+        | Self::NotFetched { location: text } = self
+        {
+            *text = sanitize_re_text(text);
+        }
+    }
+}
+
+impl fmt::Display for ImportNote {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let one_or = |count: &usize, one: &'static str, many: &'static str| {
+            if *count == 1 { one } else { many }
+        };
+        match self {
+            Self::HandlesDefused { count } => write!(
+                f,
+                "{count} {} a vault secret; the handle is broken apart, so nothing fills it in",
+                one_or(count, "request names", "requests name")
+            ),
+            Self::ScriptsNotRun { count } => write!(
+                f,
+                "{count} {} in the collection {} not run",
+                one_or(count, "script", "scripts"),
+                one_or(count, "was", "were")
+            ),
+            Self::FilesNotRead { count } => write!(
+                f,
+                "{count} {} named by a body {} not read or sent",
+                one_or(count, "file", "files"),
+                one_or(count, "was", "were")
+            ),
+            Self::RequestsLeftOut { count } => write!(
+                f,
+                "{count} {} without a usable method or http(s) address {} left out",
+                one_or(count, "request", "requests"),
+                one_or(count, "was", "were")
+            ),
+            Self::HeadersLeftOut { count } => write!(
+                f,
+                "{count} {} that would break a request {} left out",
+                one_or(count, "header", "headers"),
+                one_or(count, "was", "were")
+            ),
+            Self::FoldersLeftOut { count } => write!(
+                f,
+                "{count} {} nested too deeply {} left out",
+                one_or(count, "folder", "folders"),
+                one_or(count, "was", "were")
+            ),
+            Self::UnknownAuth { name, count } => write!(
+                f,
+                "{count} {} `{name}` authorization, which is not applied",
+                one_or(count, "request uses", "requests use")
+            ),
+            Self::BadLines { count, lines } => write!(
+                f,
+                "{count} {} not a URL, or a method and a URL: {} {lines}",
+                one_or(count, "line is", "lines are"),
+                one_or(count, "line", "lines")
+            ),
+            Self::NotFetched { location } => {
+                write!(
+                    f,
+                    "`{location}` is imported by the WSDL and was not fetched"
+                )
+            }
+            Self::Undefined { name } => write!(
+                f,
+                "`{name}` is not defined in the file, so its place in the body is empty"
+            ),
+            Self::BodiesCut => write!(
+                f,
+                "some bodies are cut short: they are too large or nest too deeply"
+            ),
+            Self::TooMuchWork => write!(
+                f,
+                "the file takes more work than one import does: some requests or parts of bodies are missing"
+            ),
+            Self::OtherPorts { count } => write!(
+                f,
+                "{count} {} not SOAP {} left out",
+                one_or(count, "port that is", "ports that are"),
+                one_or(count, "was", "were")
+            ),
+            Self::NoAddress { count } => write!(
+                f,
+                "{count} {} no http(s) service address: give a base URL",
+                one_or(count, "operation has", "operations have")
+            ),
+            Self::MoreNotes { count } => write!(
+                f,
+                "{count} more {} not named",
+                one_or(count, "note of this kind is", "notes of this kind are")
+            ),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,9 +203,13 @@ pub struct ApiImportResult {
     pub base_url: String,
     pub endpoints: Vec<ImportedApiEndpoint>,
     pub nodes_added: usize,
+    /// Requests of the file past the limit of one import.
+    pub cut: usize,
+    /// What of the file was left out or could not be read.
+    pub notes: Vec<ImportNote>,
 }
 
-/// Ready-to-replay HTTP request seed synthesized from an OpenAPI / Swagger / GraphQL spec.
+/// Ready-to-replay HTTP request seed made from an API description.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepeaterSeedRequest {
     pub name: String,
@@ -54,24 +217,344 @@ pub struct RepeaterSeedRequest {
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub body: String,
+    /// Variables without a value: not to be sent while there are any.
+    pub unresolved: Vec<String>,
 }
 
-/// Parse an OpenAPI 3.x / Swagger 2.0 (JSON or YAML) or GraphQL introspection document and
-/// optionally persist discovered endpoints into the workspace Asset Graph.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpecSeeds {
+    pub seeds: Vec<RepeaterSeedRequest>,
+    /// Requests of the file past [`MAX_REPEATER_SEEDS`].
+    pub cut: usize,
+    pub notes: Vec<ImportNote>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpecKind {
+    OpenApi,
+    Graphql,
+    Postman,
+    Wsdl,
+    UrlList,
+}
+
+impl SpecKind {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenApi => "openapi",
+            Self::Graphql => "graphql",
+            Self::Postman => "postman",
+            Self::Wsdl => "wsdl",
+            Self::UrlList => "url_list",
+        }
+    }
+
+    const fn source(self) -> SourceKind {
+        match self {
+            Self::OpenApi => SourceKind::OpenApi,
+            Self::Graphql => SourceKind::GraphqlSchema,
+            Self::Postman => SourceKind::Postman,
+            Self::Wsdl => SourceKind::Wsdl,
+            Self::UrlList => SourceKind::UrlList,
+        }
+    }
+}
+
+/// What a file describes, before anything is done with it.
+struct Parsed {
+    kind: SpecKind,
+    endpoints: Vec<ImportedApiEndpoint>,
+    cut: usize,
+    notes: Vec<ImportNote>,
+    /// The one server an OpenAPI or GraphQL document is for.
+    base: Option<(Url, String)>,
+    /// The document as a value, when it is JSON or YAML of those two kinds.
+    document: Value,
+}
+
+impl Parsed {
+    const fn new(kind: SpecKind) -> Self {
+        Self {
+            kind,
+            endpoints: Vec::new(),
+            cut: 0,
+            notes: Vec::new(),
+            base: None,
+            document: Value::Null,
+        }
+    }
+}
+
+/// Read an OpenAPI or Swagger document, a GraphQL introspection result, a Postman collection, a
+/// WSDL 1.1 document or a list of URLs. `default_base` serves what names no server; with
+/// `force` it takes the place of the servers the file names. Every import goes through here,
+/// so here is where what a file wrote is made safe to show and to send.
+fn parse_spec(raw: &str, default_base: &str, force: bool) -> Result<Parsed, String> {
+    let mut parsed = read_spec(raw, default_base, force).map_err(|why| sanitize_re_text(&why))?;
+    let count = parsed.endpoints.iter().filter(|e| e.defused.any()).count();
+    if count > 0 {
+        parsed.notes.push(ImportNote::HandlesDefused { count });
+    }
+    for note in &mut parsed.notes {
+        note.clean();
+    }
+    Ok(parsed)
+}
+
+fn read_spec(raw: &str, default_base: &str, force: bool) -> Result<Parsed, String> {
+    if raw.len() > MAX_SPEC_BYTES {
+        return Err(format!(
+            "API schema size ({} bytes) exceeds maximum of {MAX_SPEC_BYTES} bytes",
+            raw.len()
+        ));
+    }
+    let text = raw.trim_start_matches('\u{feff}');
+    let base = Some(default_base.trim()).filter(|b| !b.is_empty());
+    if text.trim_start().starts_with('<') {
+        return wsdl::parse(text, base, force);
+    }
+    if is_url_list(text) {
+        return Ok(url_list(text, base, force));
+    }
+    let val = parse_api_spec_value(text)?;
+    if postman::is_collection(&val) {
+        return postman::parse(&val, base, force);
+    }
+    let (kind, parsed_base, clean_base, endpoints) =
+        extract_endpoints_from_spec(&val, default_base, force)?;
+    Ok(Parsed {
+        endpoints,
+        base: Some((parsed_base, clean_base)),
+        document: val,
+        ..Parsed::new(kind)
+    })
+}
+
+/// What a request made from an OpenAPI or GraphQL document is sent with.
+fn json_headers(body: &str) -> Vec<(String, String)> {
+    let mut headers = vec![("Accept".to_string(), "application/json".to_string())];
+    if !body.is_empty() {
+        headers.push(("Content-Type".to_string(), "application/json".to_string()));
+    }
+    headers
+}
+
+/// The first line of a list of URLs: an address, or a method and an address.
+fn is_url_list(text: &str) -> bool {
+    let Some(line) = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with('#'))
+    else {
+        return false;
+    };
+    let words: Vec<&str> = line.split_whitespace().take(3).collect();
+    let address = |word: &str| {
+        word.starts_with("http://") || word.starts_with("https://") || word.starts_with('/')
+    };
+    match words.as_slice() {
+        [url] => address(url),
+        [method, url] => is_method(method) && address(url),
+        _ => false,
+    }
+}
+
+fn is_method(word: &str) -> bool {
+    [
+        "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE",
+    ]
+    .iter()
+    .any(|method| word.eq_ignore_ascii_case(method))
+}
+
+/// Bad lines a note names before it only counts them.
+const MAX_BAD_LINES_NAMED: usize = 10;
+
+fn url_list(text: &str, base: Option<&str>, force: bool) -> Parsed {
+    let mut out = Parsed::new(SpecKind::UrlList);
+    let mut bad = Vec::new();
+    let mut bad_count = 0;
+    for (number, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let words: Vec<&str> = line.split_whitespace().take(3).collect();
+        let request = match words.as_slice() {
+            [url] => Some(("GET".to_string(), *url)),
+            [method, url] if is_method(method) => Some((method.to_ascii_uppercase(), *url)),
+            _ => None,
+        };
+        let request = request
+            .and_then(|(method, url)| Some((method, usable_url(&rebased(url, base, force))?)));
+        let Some((method, url)) = request else {
+            bad_count += 1;
+            if bad.len() < MAX_BAD_LINES_NAMED {
+                bad.push((number + 1).to_string());
+            }
+            continue;
+        };
+        if out.endpoints.len() >= MAX_IMPORTED_ENDPOINTS {
+            out.cut += 1;
+            continue;
+        }
+        let written = Written {
+            method,
+            path: path_of(&url),
+            url,
+            summary: String::new(),
+            sample_body: String::new(),
+            headers: vec![("Accept".to_string(), "*/*".to_string())],
+            unresolved: Vec::new(),
+            variables: false,
+        };
+        out.endpoints.push(written.seal());
+    }
+    if bad_count > 0 {
+        let more = if bad_count > bad.len() { ", …" } else { "" };
+        out.notes.push(ImportNote::BadLines {
+            count: bad_count,
+            lines: format!("{}{more}", bad.join(", ")),
+        });
+    }
+    out
+}
+
+/// `url` for a `base` the person gave: a path is put under it; with `force` the scheme and host
+/// written, a variable included, give way to it.
+fn rebased(url: &str, base: Option<&str>, force: bool) -> String {
+    let Some(base) = base else {
+        return url.to_string();
+    };
+    if !force && !(url.is_empty() || url.starts_with('/')) {
+        return url.to_string();
+    }
+    let rest = if url.starts_with('/') {
+        url
+    } else {
+        let after = after_scheme(url).unwrap_or(0);
+        url[after..]
+            .find(['/', '?', '#'])
+            .map_or("", |at| &url[after + at..])
+    };
+    format!("{}{rest}", base.trim_end_matches('/'))
+}
+
+/// `url` as it is sent, when it is one of http or https with a host. No scheme means http.
+fn usable_url(url: &str) -> Option<String> {
+    if url.starts_with('/') || url.is_empty() {
+        return None;
+    }
+    let parsed = if after_scheme(url).is_some() {
+        Url::parse(url)
+    } else {
+        Url::parse(&format!("http://{url}"))
+    };
+    validate_http_url(parsed.ok()?, "URL")
+        .ok()
+        .map(String::from)
+}
+
+/// Whether a variable stands where the server of `url` should be. A `{{name}}` further on is
+/// part of an address, which some file formats send as it is written.
+fn unaddressed(url: &str) -> bool {
+    url.contains("{{")
+        && !Url::parse(url)
+            .is_ok_and(|parsed| parsed.host_str().is_some_and(|host| !host.contains('{')))
+}
+
+/// Whether `endpoint` names a place: no variable without a value is part of its address.
+fn names_a_place(endpoint: &ImportedApiEndpoint) -> bool {
+    !unaddressed(&endpoint.url) && (endpoint.unresolved.is_empty() || !endpoint.url.contains("{{"))
+}
+
+/// The path of `url` without its query.
+fn path_of(url: &str) -> String {
+    match Url::parse(url) {
+        Ok(parsed) if !unaddressed(url) => parsed.path().to_string(),
+        _ => url.split(['?', '#']).next().unwrap_or(url).to_string(),
+    }
+}
+
+/// `url` without its query and login, either of which may hold a credential: what is said of it.
+#[must_use]
+pub fn shown_url(url: &str) -> String {
+    let url = url.split(['?', '#']).next().unwrap_or(url);
+    let after = after_scheme(url).unwrap_or(0);
+    let authority = url[after..].find('/').map_or(url.len(), |at| after + at);
+    match url[after..authority].rfind('@') {
+        Some(at) => format!("{}{}", &url[..after], &url[after + at + 1..]),
+        None => url.to_string(),
+    }
+}
+
+/// Those of `requests` (method and URL) that `policy` keeps out of scope, as they are said.
+/// Nothing is sent to them, and an import changes no scope.
+pub fn out_of_scope<'a>(
+    policy: &ScopePolicy,
+    requests: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Vec<String> {
+    requests
+        .into_iter()
+        .filter(|(_, url)| !unaddressed(url) && !policy.url_in_scope(url))
+        .map(|(method, url)| format!("{method} {}", shown_url(url)))
+        .collect()
+}
+
+/// The names between `{{` and `}}` in `text`, added to `found` once each.
+fn variables_in(text: &str, found: &mut Vec<String>) {
+    let mut rest = text;
+    while let Some(open) = rest.find("{{") {
+        rest = &rest[open + 2..];
+        let Some(close) = rest.find("}}") else {
+            break;
+        };
+        let name = clipped(rest[..close].trim());
+        if found.len() < MAX_BAD_LINES_NAMED && !found.contains(&name) {
+            found.push(name);
+        }
+        rest = &rest[close + 2..];
+    }
+}
+
+fn clipped(text: &str) -> String {
+    text.chars().take(200).collect()
+}
+
+/// The text of a file holding a description of an API: a regular file of at most
+/// [`MAX_SPEC_BYTES`].
+pub fn read_api_file(path: &Path) -> Result<String, String> {
+    let limits = ImportLimits {
+        max_file_bytes: MAX_SPEC_BYTES as u64,
+        ..ImportLimits::default()
+    };
+    let mut text = String::new();
+    open_import_file(path, &limits)
+        .map_err(|e| e.to_string())?
+        // A file that grew since it was looked at is still read no further.
+        .take(MAX_SPEC_BYTES as u64 + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| format!("cannot read the file: {e}"))?;
+    if text.len() > MAX_SPEC_BYTES {
+        return Err(format!("the file is larger than {MAX_SPEC_BYTES} bytes"));
+    }
+    Ok(text)
+}
+
+/// Read a description of an API (see [`parse_spec`]) and optionally persist what it describes
+/// into the workspace: assets and declared routes. Nothing is sent and no scope changes.
 pub fn import_api_schema(
     raw_spec: &str,
     default_base_url: &str,
     store: Option<&WorkspaceStore>,
 ) -> Result<ApiImportResult, String> {
-    let val = parse_api_spec_value(raw_spec)?;
-    let (schema_kind, parsed_base, base_url, endpoints) =
-        extract_endpoints_from_spec(&val, default_base_url, false)?;
-
-    let origin_host = parsed_base.host_str().unwrap_or("").to_string();
-    let origin_authority = match parsed_base.port() {
-        Some(port) => format!("{origin_host}:{port}"),
-        None => origin_host.clone(),
-    };
+    let parsed = parse_spec(raw_spec, default_base_url, false)?;
+    let schema_kind = parsed.kind.as_str().to_string();
+    let base_url = parsed
+        .base
+        .as_ref()
+        .map(|(_, clean)| clean.clone())
+        .unwrap_or_default();
 
     let mut nodes_added = 0;
     if let Some(st) = store {
@@ -79,27 +562,47 @@ pub fn import_api_schema(
             .duration_since(UNIX_EPOCH)
             .map(|d| i64::try_from(d.as_millis()).unwrap_or(0))
             .unwrap_or(0);
-        let origin_id = format!("origin:{base_url}");
-        if st
-            .upsert_asset(
-                &AssetNode {
-                    id: origin_id.clone(),
-                    kind: AssetKind::Origin,
-                    label: base_url.clone(),
-                    metadata: json!({
-                        "source": schema_kind,
-                        "host": origin_host,
-                        "base_url": base_url,
-                    }),
-                },
-                ts,
-            )
-            .is_ok()
-        {
-            nodes_added += 1;
-        }
-        for ep in &endpoints {
-            let ep_id = format!("endpoint:{origin_authority}:{}:{}", ep.method, ep.path);
+        let mut origins: HashSet<String> = HashSet::new();
+        for ep in &parsed.endpoints {
+            // An address with a variable names no place yet.
+            if !names_a_place(ep) {
+                continue;
+            }
+            let server = match &parsed.base {
+                Some((url, clean)) => Some((url.clone(), clean.clone())),
+                None => Url::parse(&ep.url)
+                    .ok()
+                    .map(|url| (url.clone(), url.origin().ascii_serialization())),
+            };
+            let Some((server, clean)) = server else {
+                continue;
+            };
+            let host = server.host_str().unwrap_or("").to_string();
+            let authority = match server.port() {
+                Some(port) => format!("{host}:{port}"),
+                None => host.clone(),
+            };
+            let origin_id = format!("origin:{clean}");
+            if origins.insert(origin_id.clone())
+                && st
+                    .upsert_asset(
+                        &AssetNode {
+                            id: origin_id.clone(),
+                            kind: AssetKind::Origin,
+                            label: clean.clone(),
+                            metadata: json!({
+                                "source": schema_kind,
+                                "host": host,
+                                "base_url": clean,
+                            }),
+                        },
+                        ts,
+                    )
+                    .is_ok()
+            {
+                nodes_added += 1;
+            }
+            let ep_id = format!("endpoint:{authority}:{}:{}", ep.method, ep.path);
             if st
                 .upsert_asset(
                     &AssetNode {
@@ -107,9 +610,10 @@ pub fn import_api_schema(
                         kind: AssetKind::Endpoint,
                         label: format!("{} {}", ep.method, ep.path),
                         metadata: json!({
-                            "host": origin_host,
+                            "host": host,
                             "method": ep.method,
-                            "url": ep.url,
+                            // A query may hold a credential of the file.
+                            "url": shown_url(&ep.url),
                             "summary": ep.summary,
                             "source": schema_kind
                         }),
@@ -122,76 +626,79 @@ pub fn import_api_schema(
                 nodes_added += 1;
             }
         }
-        let routes = declared_routes(raw_spec, &val, &parsed_base, &endpoints);
-        st.declare_routes(&routes).map_err(|e| e.to_string())?;
+        st.declare_routes(&declared_routes(raw_spec, &parsed))
+            .map_err(|e| e.to_string())?;
     }
 
     Ok(ApiImportResult {
         schema_kind,
         base_url,
-        endpoints,
+        endpoints: parsed.endpoints,
         nodes_added,
+        cut: parsed.cut,
+        notes: parsed.notes,
     })
 }
 
 /// The routes the document declares. Its server is the one it names; a base that was filled in
 /// for it, or a schema that names none, gives a route no server.
-fn declared_routes(
-    raw_spec: &str,
-    val: &Value,
-    base: &Url,
-    endpoints: &[ImportedApiEndpoint],
-) -> Vec<EndpointKey> {
-    let graphql = val.get("paths").is_none();
-    let named = !graphql
-        && (val["servers"][0]["url"]
-            .as_str()
-            .is_some_and(|url| Url::parse(url.trim()).is_ok())
-            || val["host"].as_str().is_some_and(|h| !h.trim().is_empty()));
-    let server = if named {
-        Server::of(base.as_str())
-    } else {
-        None
-    };
+fn declared_routes(raw_spec: &str, parsed: &Parsed) -> Vec<EndpointKey> {
+    let val = &parsed.document;
     let source = RouteSource {
-        kind: if graphql {
-            SourceKind::GraphqlSchema
-        } else {
-            SourceKind::OpenApi
-        },
+        kind: parsed.kind.source(),
         document: blake3::hash(raw_spec.as_bytes()).to_hex().to_string(),
     };
-    endpoints
+    let named = val["servers"][0]["url"]
+        .as_str()
+        .is_some_and(|url| Url::parse(url.trim()).is_ok())
+        || val["host"].as_str().is_some_and(|h| !h.trim().is_empty());
+    parsed
+        .endpoints
         .iter()
-        .flat_map(|ep| {
-            if graphql {
-                return request_subjects("POST", &ep.url, ep.sample_body.as_bytes())
-                    .into_iter()
-                    .filter_map(|subject| {
-                        let path = Url::parse(&ep.url).ok()?.path().to_string();
-                        let route = EndpointKey::declared("POST", None, &path, source.clone());
-                        Some(route.with_operation(subject.key.operation().cloned()))
-                    })
-                    .collect::<Vec<_>>();
+        .filter(|ep| names_a_place(ep))
+        .flat_map(|ep| match (parsed.kind, &parsed.base) {
+            (SpecKind::Graphql, _) => request_subjects("POST", &ep.url, ep.sample_body.as_bytes())
+                .into_iter()
+                .filter_map(|subject| {
+                    let path = Url::parse(&ep.url).ok()?.path().to_string();
+                    let route = EndpointKey::declared("POST", None, &path, source.clone());
+                    Some(route.with_operation(subject.key.operation().cloned()))
+                })
+                .collect::<Vec<_>>(),
+            (SpecKind::OpenApi, Some((base, _))) => {
+                let server = if named {
+                    Server::of(base.as_str())
+                } else {
+                    None
+                };
+                let path = format!("{}{}", base.path().trim_end_matches('/'), ep.path);
+                vec![EndpointKey::declared(
+                    &ep.method,
+                    server,
+                    &path,
+                    source.clone(),
+                )]
             }
-            let path = format!("{}{}", base.path().trim_end_matches('/'), ep.path);
-            vec![EndpointKey::declared(
-                &ep.method,
-                server.clone(),
-                &path,
-                source.clone(),
-            )]
+            _ => Url::parse(&ep.url)
+                .map(|url| {
+                    vec![EndpointKey::declared(
+                        &ep.method,
+                        Server::of(url.as_str()),
+                        url.path(),
+                        source.clone(),
+                    )]
+                })
+                .unwrap_or_default(),
         })
         .collect()
 }
 
-/// Build up to `MAX_REPEATER_SEEDS` (256) ready-to-send Repeater seed requests from an
-/// OpenAPI 3.x / Swagger 2.0 (JSON or YAML) or GraphQL introspection schema.
+/// Build up to [`MAX_REPEATER_SEEDS`] ready-to-send requests from a description of an API
+/// (see [`parse_spec`]).
 pub fn build_repeater_seeds_from_spec(
     spec_text: &str,
     base_url_override: Option<&str>,
-) -> Result<Vec<RepeaterSeedRequest>, String> {
-    let val = parse_api_spec_value(spec_text)?;
+) -> Result<SpecSeeds, String> {
     let (default_base, force_override) = match base_url_override {
         Some(ov) => {
             let _ = parse_http_url(ov, "base_url_override")?;
@@ -199,44 +706,38 @@ pub fn build_repeater_seeds_from_spec(
         }
         None => ("http://localhost", false),
     };
+    let mut parsed = parse_spec(spec_text, default_base, force_override)?;
+    let cut = parsed.cut + parsed.endpoints.len().saturating_sub(MAX_REPEATER_SEEDS);
+    parsed.endpoints.truncate(MAX_REPEATER_SEEDS);
 
-    let (_schema_kind, _parsed_base, _base_url, endpoints) =
-        extract_endpoints_from_spec(&val, default_base, force_override)?;
-
-    let seeds = endpoints
+    let seeds = parsed
+        .endpoints
         .into_iter()
-        .take(MAX_REPEATER_SEEDS)
         .map(|ep| {
             let name = if ep.summary.is_empty() {
                 format!("{} {}", ep.method, ep.path)
             } else {
                 format!("{} {} ({})", ep.method, ep.path, ep.summary)
             };
-            let mut headers = vec![("Accept".to_string(), "application/json".to_string())];
-            if !ep.sample_body.is_empty() {
-                headers.push(("Content-Type".to_string(), "application/json".to_string()));
-            }
             RepeaterSeedRequest {
                 name,
                 method: ep.method,
                 url: ep.url,
-                headers,
+                headers: ep.headers,
                 body: ep.sample_body,
+                unresolved: ep.unresolved,
             }
         })
         .collect();
 
-    Ok(seeds)
+    Ok(SpecSeeds {
+        seeds,
+        cut,
+        notes: parsed.notes,
+    })
 }
 
 fn parse_api_spec_value(raw_spec: &str) -> Result<Value, String> {
-    if raw_spec.len() > MAX_SCHEMA_BYTES {
-        return Err(format!(
-            "API schema size ({} bytes) exceeds maximum of {MAX_SCHEMA_BYTES} bytes",
-            raw_spec.len()
-        ));
-    }
-
     if let Ok(json_val) = serde_json::from_str::<Value>(raw_spec) {
         return Ok(json_val);
     }
@@ -381,7 +882,7 @@ fn extract_endpoints_from_spec(
     val: &Value,
     default_base_url: &str,
     force_base_override: bool,
-) -> Result<(String, Url, String, Vec<ImportedApiEndpoint>), String> {
+) -> Result<(SpecKind, Url, String, Vec<ImportedApiEndpoint>), String> {
     let mut endpoints = Vec::new();
     if val.get("paths").is_some() {
         let resolved_base = if force_base_override {
@@ -419,18 +920,22 @@ fn extract_endpoints_from_spec(
                             .to_string();
                         let sample_body =
                             extract_openapi_sample_body(val, methods_obj, spec, m.as_str());
-                        endpoints.push(ImportedApiEndpoint {
+                        let written = Written {
                             method: m,
                             path: path.clone(),
                             url: format!("{clean_base}{path}"),
                             summary,
+                            headers: json_headers(&sample_body),
                             sample_body,
-                        });
+                            unresolved: Vec::new(),
+                            variables: false,
+                        };
+                        endpoints.push(written.seal());
                     }
                 }
             }
         }
-        Ok(("openapi".to_string(), resolved_base, clean_base, endpoints))
+        Ok((SpecKind::OpenApi, resolved_base, clean_base, endpoints))
     } else if val.get("__schema").is_some() || val["data"].get("__schema").is_some() {
         let schema = val
             .get("__schema")
@@ -486,7 +991,7 @@ fn extract_endpoints_from_spec(
                         let desc = f["description"].as_str().unwrap_or("").to_string();
                         let query_doc = build_graphql_operation(op_kind, f, fname, &types_by_name);
                         let body = json!({ "query": query_doc }).to_string();
-                        endpoints.push(ImportedApiEndpoint {
+                        let written = Written {
                             method: "POST".to_string(),
                             path: format!("/graphql#{op_kind}:{fname}"),
                             url: gql_url.clone(),
@@ -495,16 +1000,20 @@ fn extract_endpoints_from_spec(
                             } else {
                                 desc
                             },
+                            headers: json_headers(&body),
                             sample_body: body,
-                        });
+                            unresolved: Vec::new(),
+                            variables: false,
+                        };
+                        endpoints.push(written.seal());
                     }
                 }
             }
         }
-        Ok(("graphql".to_string(), parsed_default, gql_url, endpoints))
+        Ok((SpecKind::Graphql, parsed_default, gql_url, endpoints))
     } else {
         Err(
-            "Unrecognized schema format: expected OpenAPI/Swagger (`paths`) or GraphQL introspection (`__schema`)."
+            "Unrecognized format: expected OpenAPI or Swagger (`paths`), GraphQL introspection (`__schema`), a Postman collection (`info` and `item`), WSDL 1.1, or a list of URLs."
                 .to_string(),
         )
     }
@@ -1226,7 +1735,7 @@ mod tests {
         assert_eq!(res.endpoints[0].path, "/graphql#query:validField_1");
 
         // Oversized schema rejected
-        let huge = " ".repeat(MAX_SCHEMA_BYTES + 1);
+        let huge = " ".repeat(MAX_SPEC_BYTES + 1);
         assert!(import_api_schema(&huge, "https://api.lab.local", None).is_err());
         Ok(())
     }

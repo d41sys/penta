@@ -200,6 +200,8 @@ pub fn sync(app: &mut App) {
         a.selected_id = None;
     }
     a.open = a.selected_id.and_then(|id| a.registry.view(id));
+    side::follow_chat(app);
+    let a = &mut app.agent.autonomous;
     // An ACP agent's pending permissions are held by the bridge, not by the chat.
     if let (Some(open), Some(id)) = (&mut a.open, app.agent.acp.chat_id)
         && open.meta.id == id
@@ -460,7 +462,7 @@ pub fn send_prompt(app: &mut App) {
     let raw = app.agent.autonomous.prompt_text.clone();
     if let Some(question) = side::question_of(&raw) {
         app.agent.autonomous.prompt_text.clear();
-        side::open_and_ask(app, question);
+        side::open_and_ask(app, question, None);
         return;
     }
     if send_turn(app, raw, true) {
@@ -483,23 +485,33 @@ pub struct RunPlan {
 
 impl RunPlan {
     /// The options this plan gives the loop, the same for a run and for counting its request.
-    pub fn options(&self, workspace_dir: &Path) -> AutonomousRunOptions {
+    /// The reference documents of the message.
+    fn documents(&self) -> Vec<ContextDocument> {
         let mut docs: Vec<ContextDocument> = self
             .setup
             .docs
             .iter()
             .map(|d| ContextDocument {
                 name: format!("{}: {}", d.kind.label(), d.label),
+                history_id: d
+                    .source
+                    .strip_prefix("request:")
+                    .and_then(|id| id.parse().ok()),
                 text: d.text.clone(),
             })
             .collect();
         docs.extend(self.extra_docs.iter().cloned());
+        docs
+    }
+
+    /// The options this plan gives the loop, the same for a run and for counting its request.
+    pub fn options(&self, workspace_dir: &Path) -> AutonomousRunOptions {
         AutonomousRunOptions {
             history: self.history.clone(),
             workspace_dir: Some(workspace_dir.to_path_buf()),
             selected_skills: self.setup.skills.iter().cloned().collect(),
             goal: self.goal.clone().filter(|_| self.setup.mode.acts()),
-            context_documents: docs,
+            context_documents: self.documents(),
             mode: self.setup.mode.run_mode(),
             ..AutonomousRunOptions::default()
         }
@@ -625,7 +637,14 @@ fn send_turn(app: &mut App, raw: String, show: bool) -> bool {
             raw.trim().to_string()
         };
         // An external agent's model gets the words too: credentials stay out of them.
-        let words = protect::ModelVisibleScrubber::new(Some(&host.vault)).scrub(&words);
+        let scrubber = protect::ModelVisibleScrubber::new(Some(&host.vault));
+        let mut words = scrubber.scrub(&words);
+        // What is attached goes with them, framed as the built-in agent gets it.
+        words.push_str(&::agent::build_documents_block(
+            &plan.documents(),
+            &policy::generate_run_nonce(),
+            &scrubber,
+        ));
         acp::send_chat_message(app, chat_id, agent_id, words);
         return true;
     }

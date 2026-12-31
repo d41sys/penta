@@ -134,7 +134,7 @@ async fn the_visitor_beside_an_account_carries_nobodys_captured_session() -> Tes
         ]
         .into_iter()
         .collect(),
-        body: String::new(),
+        body: Vec::new(),
     };
     let cfg = ActiveAuditConfig {
         checks: vec![CheckId::CachePoisoning],
@@ -254,7 +254,7 @@ async fn audit_as_alice(
         method: "GET".to_string(),
         url: format!("http://{addr}/item?id=1"),
         headers: HeaderList::new(),
-        body: String::new(),
+        body: Vec::new(),
     };
     let cfg = ActiveAuditConfig {
         checks: vec![check],

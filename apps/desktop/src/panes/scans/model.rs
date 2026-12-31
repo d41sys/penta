@@ -7,12 +7,13 @@ use proxy::active::{
     ActiveAuditConfig, AuditIssue, AuditRequest, CheckId, FoldedAlert, InsertionKind,
 };
 use proxy::api_audit::ApiAuditSeverity;
-use proxy::api_scan::{EndpointFinding, requests_from_spec};
+use proxy::api_scan::{EndpointFinding, changes_state, requests_from_spec};
 use proxy::audit_config::AuditStrategy;
 use proxy::browser::{BrowserCrawlConfig, BrowserCrawlReport};
 use proxy::crawler::{CrawlConfig, CrawlReport};
 use proxy::desync::DesyncOptions;
 use proxy::discovery::DiscoveredPath;
+use proxy::may_sign_out_or_destroy;
 use proxy::param_miner::{DiscoveredParam, ParamLocation, ParamMinerConfig};
 use proxy::scan_report::{Untested, UntestedReason};
 use serde::{Deserialize, Serialize};
@@ -605,6 +606,8 @@ pub const fn untested_key(reason: UntestedReason) -> &'static str {
         UntestedReason::FormAsAccount => "scans.untested.form_as_account",
         UntestedReason::Refused => "scans.untested.refused",
         UntestedReason::FormDestroys => "scans.untested.form_destroys",
+        UntestedReason::RequestDestroys => "scans.untested.request_destroys",
+        UntestedReason::Unreadable => "scans.untested.unreadable",
     }
 }
 
@@ -614,6 +617,7 @@ pub const fn insertion_kind_label(kind: InsertionKind) -> &'static str {
         InsertionKind::Form => "Form",
         InsertionKind::Json => "JSON",
         InsertionKind::Xml => "XML",
+        InsertionKind::Multipart => "Multipart",
         InsertionKind::Cookie => "Cookie",
         InsertionKind::Header => "Header",
         InsertionKind::PathSegment => "Path",
@@ -853,34 +857,45 @@ pub fn seed_requests(seeds: &[String]) -> Vec<AuditRequest> {
                 method: "GET".to_string(),
                 url: url.clone(),
                 headers: HeaderList::new(),
-                body: String::new(),
+                body: Vec::new(),
             });
         }
     }
     out
 }
 
-/// The spec endpoints an API task sends, and descriptions of skipped unsafe-method endpoints.
-pub fn api_spec_requests(api: &ApiOptions) -> Result<(Vec<AuditRequest>, Vec<String>), String> {
+/// What an API task sends of its definition, and what of the definition it does not.
+#[derive(Debug, Default)]
+pub struct ApiRequests {
+    pub requests: Vec<AuditRequest>,
+    /// State-changing endpoints left out while unsafe methods are off.
+    pub unsafe_skipped: Vec<String>,
+    /// Endpoints that need a variable the file gives no value.
+    pub unresolved: Vec<String>,
+    /// Endpoints past the limit of one import.
+    pub cut: usize,
+    pub notes: Vec<proxy::ImportNote>,
+}
+
+pub fn api_spec_requests(api: &ApiOptions) -> Result<ApiRequests, String> {
     if api.spec.trim().is_empty() {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok(ApiRequests::default());
     }
-    let all = requests_from_spec(&api.spec, &api.base_url, &api.headers)?;
-    if api.include_unsafe_methods {
-        return Ok((all, Vec::new()));
-    }
-    let (safe, unsafe_): (Vec<_>, Vec<_>) = all.into_iter().partition(|r| {
-        ["GET", "HEAD", "OPTIONS"]
+    let found = requests_from_spec(&api.spec, &api.base_url, &api.headers)?;
+    let (requests, unsafe_): (Vec<_>, Vec<_>) = found
+        .requests
+        .into_iter()
+        .partition(|r| api.include_unsafe_methods || !changes_state(r));
+    Ok(ApiRequests {
+        requests,
+        unsafe_skipped: unsafe_
             .iter()
-            .any(|m| r.method.eq_ignore_ascii_case(m))
-    });
-    Ok((
-        safe,
-        unsafe_
-            .into_iter()
-            .map(|r| format!("{} {}", r.method, r.url))
+            .map(|r| format!("{} {}", r.method, proxy::shown_url(&r.url)))
             .collect(),
-    ))
+        unresolved: found.unresolved,
+        cut: found.cut,
+        notes: found.notes,
+    })
 }
 
 /// Validate a `ScanTaskSpec` before spawning; returns `Err(reason)` if something is missing/invalid.
@@ -983,7 +998,7 @@ pub struct CrawlTargets {
     pub requests: Vec<AuditRequest>,
     /// Those of `requests` that a form on a page makes.
     pub forms: Vec<AuditRequest>,
-    /// Forms not to submit, each by its method and action, and why.
+    /// What not to send, each by its method and address, and why.
     pub held: Vec<(AuditRequest, UntestedReason)>,
 }
 
@@ -1006,18 +1021,13 @@ impl CrawlTargets {
             (as_account && !get).then_some(UntestedReason::FormAsAccount)
         };
         if let Some(reason) = reason {
-            let form = (
-                AuditRequest {
-                    method: method.to_ascii_uppercase(),
-                    url: action.to_string(),
-                    headers: HeaderList::new(),
-                    body: String::new(),
-                },
-                reason,
-            );
-            if !self.held.contains(&form) {
-                self.held.push(form);
-            }
+            let form = AuditRequest {
+                method: method.to_ascii_uppercase(),
+                url: action.to_string(),
+                headers: HeaderList::new(),
+                body: Vec::new(),
+            };
+            self.hold(form, reason);
             return;
         }
         let query = form_query(fields, values);
@@ -1029,7 +1039,7 @@ impl CrawlTargets {
                     "Content-Type",
                     "application/x-www-form-urlencoded",
                 )]),
-                body: query,
+                body: query.into_bytes(),
             }
         } else {
             let sep = if action.contains('?') { '&' } else { '?' };
@@ -1037,6 +1047,23 @@ impl CrawlTargets {
         };
         self.forms.push(request.clone());
         self.requests.push(request);
+    }
+
+    /// A crawled address or a script's request as the audit sends it, or held back when it
+    /// may sign out or delete.
+    fn add_request(&mut self, request: AuditRequest) {
+        if may_sign_out_or_destroy(&request) {
+            self.hold(request, UntestedReason::RequestDestroys);
+        } else {
+            self.requests.push(request);
+        }
+    }
+
+    fn hold(&mut self, request: AuditRequest, reason: UntestedReason) {
+        let held = (request, reason);
+        if !self.held.contains(&held) {
+            self.held.push(held);
+        }
     }
 
     /// Each request once, in the order given.
@@ -1053,7 +1080,7 @@ fn get_request(url: &str) -> AuditRequest {
         method: "GET".into(),
         url: url.to_string(),
         headers: HeaderList::new(),
-        body: String::new(),
+        body: Vec::new(),
     }
 }
 
@@ -1067,7 +1094,7 @@ pub fn requests_from_crawl(
     let mut out = CrawlTargets::default();
     for url in seeds.iter().chain(&report.discovered_urls) {
         if thorough || url.contains('?') || seeds.contains(url) {
-            out.requests.push(get_request(url));
+            out.add_request(get_request(url));
         }
     }
     for form in &report.forms_discovered {
@@ -1087,13 +1114,11 @@ pub fn requests_from_crawl(
 /// Audit targets from a browser crawl: seeds, pages with parameters, forms and XHR/fetch calls.
 pub fn requests_from_browser_crawl(report: &BrowserCrawlReport, seeds: &[String]) -> CrawlTargets {
     let mut out = CrawlTargets::default();
-    out.requests.extend(
-        report
-            .pages
-            .iter()
-            .filter(|p| p.url.contains('?') || seeds.contains(&p.url))
-            .map(|p| get_request(&p.url)),
-    );
+    for page in &report.pages {
+        if page.url.contains('?') || seeds.contains(&page.url) {
+            out.add_request(get_request(&page.url));
+        }
+    }
     for form in &report.forms {
         out.add_form(
             &form.method,
@@ -1104,8 +1129,8 @@ pub fn requests_from_browser_crawl(report: &BrowserCrawlReport, seeds: &[String]
             false,
         );
     }
-    out.requests.extend(report.script_requests.iter().map(|r| {
-        AuditRequest {
+    for r in &report.script_requests {
+        out.add_request(AuditRequest {
             method: r.method.clone(),
             url: r.url.clone(),
             headers: r
@@ -1114,9 +1139,9 @@ pub fn requests_from_browser_crawl(report: &BrowserCrawlReport, seeds: &[String]
                 .filter(|(k, _)| !k.starts_with(':') && !k.eq_ignore_ascii_case("content-length"))
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
-            body: r.body.clone(),
-        }
-    }));
+            body: r.body.clone().into_bytes(),
+        });
+    }
     out.once()
 }
 

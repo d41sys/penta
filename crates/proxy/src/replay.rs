@@ -3,6 +3,7 @@
 //! Enforces `ScopePolicy` + `PinnedResolver` dial-time DNS pinning on every replay and persists
 //! replayed exchanges directly into SQLite + BLAKE3 blobs + FTS5.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -17,7 +18,7 @@ use hyper::Request;
 use hyper::client::conn::http1;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use policy::{ActionRisk, PaceSlot, PinnedResolver, PolicyDecision, ScopePolicy};
-use protect::{AgentVaultBroker, AgentVaultError};
+use protect::{AgentVaultBroker, AgentVaultError, WrittenHandles};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use thiserror::Error;
@@ -91,9 +92,9 @@ impl From<RouteError> for ReplayError {
 /// How a send reports the vault's refusal.
 pub(crate) fn vault_refusal(err: AgentVaultError) -> ReplayError {
     match err {
-        AgentVaultError::SecretNotFound(_) | AgentVaultError::SecretRevoked(_) => {
-            ReplayError::Vault(err.to_string())
-        }
+        AgentVaultError::SecretNotFound(_)
+        | AgentVaultError::SecretRevoked(_)
+        | AgentVaultError::NotWritten(_) => ReplayError::Vault(err.to_string()),
         _ => ReplayError::PolicyDenied(err.to_string()),
     }
 }
@@ -322,6 +323,19 @@ pub async fn replay_with_options(
     store: &WorkspaceStore,
     options: ReplayOptions<'_>,
 ) -> Result<ReplayResponse, ReplayError> {
+    let written = WrittenHandles::of(&req.url, &req.headers, &req.body);
+    replay_written(req, policy, store, options, written).await
+}
+
+/// [`replay_with_options`] for a request whose handles are `written`: a redirect hop, whose
+/// address and new cookies are the server's.
+pub(crate) async fn replay_written(
+    req: &ReplayRequest,
+    policy: &ScopePolicy,
+    store: &WorkspaceStore,
+    options: ReplayOptions<'_>,
+    written: WrittenHandles,
+) -> Result<ReplayResponse, ReplayError> {
     stoppable(async {
         if options.tool_source == ToolSource::Agent
             && let Some(why) = crate::authz::roles::refused_range(&req.url, &req.headers)
@@ -330,9 +344,9 @@ pub async fn replay_with_options(
         }
         if options.login != LoginUse::Off {
             // Boxed: signing in sends requests of its own, and most senders never come here.
-            return Box::pin(crate::login::send(req, policy, store, options)).await;
+            return Box::pin(crate::login::send(req, policy, store, options, written)).await;
         }
-        replay_once(req, policy, store, options, Wire::default())
+        replay_once(req, policy, store, options, Wire::default(), written)
             .await
             .map(|(response, _)| response)
     })
@@ -409,9 +423,10 @@ pub(crate) async fn replay_once(
     store: &WorkspaceStore,
     options: ReplayOptions<'_>,
     wire: Wire<'_>,
+    written: WrittenHandles,
 ) -> Result<(ReplayResponse, Option<Received>), ReplayError> {
     let limit = options.timeout;
-    let send = Box::pin(exchange(req, policy, store, options, wire));
+    let send = Box::pin(exchange(req, policy, store, options, wire, written));
     match limit {
         Some(limit) => egress::timeout_paced(limit, send)
             .await
@@ -426,6 +441,7 @@ async fn exchange(
     store: &WorkspaceStore,
     options: ReplayOptions<'_>,
     wire: Wire<'_>,
+    mut written: WrittenHandles,
 ) -> Result<(ReplayResponse, Option<Received>), ReplayError> {
     let (saved, as_given);
     let workspace = egress::workspace_controls();
@@ -515,6 +531,11 @@ async fn exchange(
     let mut working_url = req.url.clone();
 
     if let Some(pipeline) = options.pipeline {
+        let given = WrittenHandles::of(
+            &format!("{working_url} {working_path_and_query}"),
+            &working_headers,
+            &working_body,
+        );
         let hook_req = HookHttpRequest {
             method: working_method,
             scheme: working_url
@@ -534,6 +555,10 @@ async fn exchange(
         working_path_and_query = hook_req.path;
         working_headers = hook_req.headers;
         working_body = hook_req.body;
+        written.add_changes(
+            &given,
+            &WrittenHandles::of(&working_path_and_query, &working_headers, &working_body),
+        );
         if working_path_and_query != orig_path_and_query {
             working_url = format!("{orig_scheme}://{orig_host_port}{working_path_and_query}");
         }
@@ -555,6 +580,7 @@ async fn exchange(
                     &working_body,
                     policy,
                     options.bus,
+                    &written,
                 )
                 .map_err(vault_refusal)?,
         ),
@@ -627,12 +653,8 @@ async fn exchange(
             }
         },
     );
-    // `Url` encodes the braces of a handle in a path; a resend of this row has to see them.
     if url_filled {
-        stored_path_and_query = stored_path_and_query
-            .replace("%7B%7Bvault:", "{{vault:")
-            .replace("%7B%7Bsecret:", "{{secret:")
-            .replace("%7D%7D", "}}");
+        stored_path_and_query = with_typed_handles(&stored_path_and_query, &working_url);
     }
 
     let risk = match working_method.to_ascii_uppercase().as_str() {
@@ -1612,8 +1634,18 @@ impl Attempt<'_> {
     pub(crate) fn failed(mut self, err: &ReplayError) {
         self.armed = false;
         if matches!(err, ReplayError::Transport(_) | ReplayError::Dns(_)) {
-            self.record(&err.to_string());
+            // A row that cannot be written is counted by the store; the send's error stands.
+            let _ = self.record(&err.to_string());
         }
+    }
+
+    /// Nothing answered: record the send as failed and give the row's id.
+    ///
+    /// # Errors
+    /// [`ReplayError::Unrecorded`] when the row cannot be written.
+    pub(crate) fn unanswered(mut self, reason: &str) -> Result<i64, ReplayError> {
+        self.armed = false;
+        self.record(reason)
     }
 
     /// The answer is in History, or nothing was sent.
@@ -1621,7 +1653,7 @@ impl Attempt<'_> {
         self.armed = false;
     }
 
-    fn record(&self, reason: &str) {
+    fn record(&self, reason: &str) -> Result<i64, ReplayError> {
         let reason = self
             .redactor
             .map_or_else(|| reason.to_string(), |r| r.redact_text(reason));
@@ -1647,8 +1679,7 @@ impl Attempt<'_> {
             request_body_missing: false,
         };
         let duration_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        // A row that cannot be written is counted by the store; the send's own error stands.
-        let Ok((traffic_id, _)) = record_sent(
+        let (traffic_id, _) = record_sent(
             self.store,
             self.blobs,
             record,
@@ -1656,9 +1687,7 @@ impl Attempt<'_> {
             &[],
             "",
             duration_ms,
-        ) else {
-            return;
-        };
+        )?;
         if let Some(bus) = self.bus {
             bus.publish_with_payload(
                 Actor::System,
@@ -1677,13 +1706,14 @@ impl Attempt<'_> {
                 }),
             );
         }
+        Ok(traffic_id)
     }
 }
 
 impl Drop for Attempt<'_> {
     fn drop(&mut self) {
         if self.armed {
-            self.record("no answer before the send was given up (timed out or stopped)");
+            let _ = self.record("no answer before the send was given up (timed out or stopped)");
         }
     }
 }
@@ -1801,6 +1831,9 @@ pub(crate) async fn follow_redirects_from(
     rules: FollowRules,
 ) -> RedirectChain {
     let mut hops: Vec<RedirectHop> = Vec::new();
+    // A hop's address and new cookies are the server's: only what the person wrote in the
+    // headers and body of the first request is filled on the way.
+    let written = WrittenHandles::of(&current.url, &current.headers, &current.body).without_url();
     loop {
         let step = next_hop(
             &current,
@@ -1830,7 +1863,7 @@ pub(crate) async fn follow_redirects_from(
         if !crate::login::covers_hop(store, hop_options.login, &next.method, &next.url) {
             hop_options.login = LoginUse::Off;
         }
-        match replay_with_options(&next, policy, store, hop_options).await {
+        match replay_written(&next, policy, store, hop_options, written.clone()).await {
             Ok(next_response) => {
                 current = next;
                 response = next_response;
@@ -1921,7 +1954,9 @@ fn carry_set_cookies(headers: &mut HeaderList, response: &HeaderList, secure_ok:
         })
         .filter_map(|line| line.split(';').next()?.split_once('='))
         .map(|(name, value)| (name.trim(), value.trim()))
-        .filter(|(name, _)| !name.is_empty())
+        .filter(|(name, value)| {
+            !name.is_empty() && !crate::session::names_a_secret(&format!("{name}={value}"))
+        })
         .collect();
     if set.is_empty() {
         return;
@@ -2017,6 +2052,45 @@ impl Refusals {
     }
 }
 
+/// `Url` encodes the braces of a handle in a path, and a resend of the recorded row has to see
+/// them: `recorded` with each handle that `url` spells out in its path put back. Any other text
+/// that reads as a handle once decoded is not one the request wrote, and stays encoded.
+fn with_typed_handles(recorded: &str, url: &str) -> String {
+    const OPEN: &str = "%7B%7B";
+    const CLOSE: &str = "%7D%7D";
+    let path = url.split(['?', '#']).next().unwrap_or_default();
+    let typed: HashSet<&str> = ["{{vault:", "{{secret:"]
+        .iter()
+        .flat_map(|open| path.match_indices(open))
+        .filter_map(|(at, _)| {
+            let rest = &path[at + "{{".len()..];
+            let name = &rest[..rest.find(['{', '}'])?];
+            rest[name.len()..].starts_with("}}").then_some(name)
+        })
+        .collect();
+    let mut out = String::with_capacity(recorded.len());
+    let mut rest = recorded;
+    while let Some(at) = rest.find(OPEN) {
+        let inside = &rest[at + OPEN.len()..];
+        let name = &inside[..inside.find("%7").unwrap_or(inside.len())];
+        let after = &inside[name.len()..];
+        if after.starts_with(CLOSE) && typed.contains(name) {
+            out.push_str(&rest[..at]);
+            out.push_str("{{");
+            out.push_str(name);
+            out.push_str("}}");
+            rest = &after[CLOSE.len()..];
+        } else {
+            // One brace on, so that three in a row still open a handle.
+            let (before, next) = rest.split_at(at + OPEN.len() / 2);
+            out.push_str(before);
+            rest = next;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// 303, and 301/302 after POST, become a bodiless GET (HEAD stays HEAD); 307/308 resend as-is.
 /// `Host` is dropped so it follows the new URL; on a hop to another origin (a scheme downgrade
 /// or a port change too) only [`is_portable_header`]'s headers go along, so credentials of any
@@ -2064,6 +2138,11 @@ fn next_redirect_request(
     };
     let mut next_url = next;
     next_url.set_fragment(None);
+    // The server wrote this address: it may not name a login password. A vault handle in it is
+    // refused where it would be filled, as one the request did not write.
+    if next_url.as_str().contains("{{secret:") {
+        return None;
+    }
     Some((
         ReplayRequest {
             method: if to_get {
@@ -2295,6 +2374,56 @@ mod redirect_tests {
 
     fn statuses(chain: &RedirectChain) -> Vec<u16> {
         chain.hops.iter().map(|h| h.response.status_code).collect()
+    }
+
+    #[test]
+    fn only_a_handle_spelt_out_in_the_path_is_put_back() {
+        for (typed, recorded) in [
+            ("/{{vault:a}}{{secret:b}}/", "/{{vault:a}}{{secret:b}}/"),
+            ("/{{{vault:a}}}", "/%7B{{vault:a}}%7D"),
+            (
+                "/{{vault:a}}/%7B%7Bvault:b%7D%7D",
+                "/{{vault:a}}/%7B%7Bvault:b%7D%7D",
+            ),
+            ("/{%7Bvault:b}}/%7Bx", "/%7B%7Bvault:b%7D%7D/%7Bx"),
+            ("/{{name}}/{{vault:a", "/%7B%7Bname%7D%7D/%7B%7Bvault:a"),
+        ] {
+            let url = format!("http://a.test{typed}");
+            let sent = Url::parse(&url).map(|u| u.path().to_string());
+            assert_eq!(
+                sent.map(|path| with_typed_handles(&path, &url)).as_deref(),
+                Ok(recorded)
+            );
+        }
+        // Each opening is looked at once, whatever follows it.
+        let hostile = format!("/{}}}}}", "{{secret:".repeat(400_000));
+        let encoded = hostile.replace('{', "%7B").replace('}', "%7D");
+        let started = Instant::now();
+        assert_eq!(
+            with_typed_handles(&encoded, &hostile).len(),
+            encoded.len() - 8
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_redirect_and_its_cookies_name_no_secret() {
+        let current = ReplayRequest {
+            method: "GET".to_string(),
+            url: "http://app.test/a".to_string(),
+            headers: [("Cookie", "own=1")].into_iter().collect(),
+            body: Vec::new(),
+        };
+        assert!(next_redirect_request(&current, 302, "/b?k={{secret:password}}").is_none());
+        let answer: HeaderList = [
+            ("Set-Cookie", "a={{vault:prod/api/key}}"),
+            ("Set-Cookie", "b=2"),
+        ]
+        .into_iter()
+        .collect();
+        let mut headers = current.headers.clone();
+        carry_set_cookies(&mut headers, &answer, true);
+        assert_eq!(headers.get("cookie"), Some("own=1; b=2"));
     }
 
     #[tokio::test]
