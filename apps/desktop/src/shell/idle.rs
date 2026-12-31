@@ -106,6 +106,11 @@ fn an_idle_window_runs_no_view_and_draws_no_frame_with_any_pane_open() {
         let mut last = Instant::now();
         let mut still = 0;
         for _ in 0..WARM_STEPS {
+            // A pane may open with the cursor in a field, where it blinks for as long as it is
+            // there: that is the caret's, and it would hide what the pane itself does.
+            if rt.blink_delay().is_some() {
+                rt.blur();
+            }
             if step(&mut rt, dt) || !rt.state().toasts.shown().is_empty() {
                 last = Instant::now();
                 still = 0;

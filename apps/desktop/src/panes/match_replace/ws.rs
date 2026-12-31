@@ -370,7 +370,7 @@ pub fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
             Kind::Quiet,
         )
         .icon(Builtin::Plus)
-        .on_press(|s: &mut App, _| add_rule(s))
+        .on_press(super::add_rule)
         .build(cx);
         return ui::empty_state(
             cx,

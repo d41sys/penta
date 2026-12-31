@@ -343,6 +343,8 @@ struct VarRow {
 pub struct State {
     /// Saved rules, in the order the proxy applies them.
     pub rules: Vec<RewriteRule>,
+    /// The rules were read: before that the pane has no list and no search.
+    read: bool,
     /// Saved rules the proxy cannot use.
     problems: Vec<RewriteProblem>,
     vars: Vec<VarRow>,
@@ -368,11 +370,14 @@ pub struct State {
 /// Read the rules and, unless they are being edited, the variables.
 pub fn load(app: &mut App) {
     let Some(host) = app.host.clone() else { return };
-    app.spawn(host.rewrite_rules(), |app, _, result| match result {
+    app.spawn(host.rewrite_rules(), |app, act, result| match result {
         Ok(view) => {
             let s = &mut app.match_replace.http;
             s.rules = view.rules;
             s.problems = view.problems;
+            if !std::mem::replace(&mut s.read, true) && s.editor.is_none() {
+                super::focus_search(app, act);
+            }
         }
         Err(e) => {
             let s = &mut app.match_replace.http;
@@ -1328,7 +1333,7 @@ pub fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
             Button::Quiet,
         )
         .icon(Builtin::Plus)
-        .on_press(|s: &mut App, _| add_rule(s))
+        .on_press(super::add_rule)
         .build(cx);
         return ui::empty_state(
             cx,

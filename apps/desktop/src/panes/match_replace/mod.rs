@@ -46,22 +46,29 @@ fn load(app: &mut App) {
 
 pub fn opened(app: &mut App, act: &mut Act) {
     load(app);
-    act.focus("match-replace-search");
+    focus_search(app, act);
+}
+
+/// The cursor in the search, when this pane is the one being used.
+fn focus_search(app: &App, act: &mut Act) {
+    if app.shell.in_front(Pane::MatchReplace) {
+        act.focus("match-replace-search:input");
+    }
 }
 
 fn add_rule(app: &mut App, act: &mut Act) {
     match app.match_replace.mode {
         Mode::Http => {
             http::add_rule(app);
-            act.focus("intercept-rewrite-name");
+            act.focus("intercept-rewrite-name:input");
         }
         Mode::WebSocket => {
             ws::add_rule(app);
-            act.focus("websockets-rule-pattern");
+            act.focus("websockets-rule-pattern:input");
         }
         Mode::Script => {
             script::add(app);
-            act.focus("intercept-hook-name");
+            act.focus("intercept-hook-name:input");
         }
     }
 }
@@ -312,6 +319,64 @@ mod tests {
             rt.frame();
         }
         (temp, rt)
+    }
+
+    fn focused(rt: &Runtime<App>) -> Option<String> {
+        rt.focused().map(|key| key.as_str().to_string())
+    }
+
+    #[test]
+    fn a_new_rule_of_every_kind_has_the_cursor_in_its_first_field() {
+        for (mode, field) in [
+            (0, "intercept-rewrite-name:input"),
+            (1, "websockets-rule-pattern:input"),
+            (2, "intercept-hook-name:input"),
+        ] {
+            let (_t, mut rt) = window((1600.0, 900.0));
+            rt.update(|app, _| set_mode(app, mode));
+            rt.advance(0.1);
+            rt.blur();
+            rt.update(add_rule);
+            rt.advance(0.1);
+            assert_eq!(focused(&rt).as_deref(), Some(field));
+        }
+    }
+
+    #[test]
+    fn the_pane_opens_with_the_cursor_in_its_search_the_first_time_too() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = create_workspace_dir(&temp.path().join("w"), "W").unwrap();
+        let app = App::new(&dir, true);
+        let mut rt = Runtime::new(app, crate::view, (1600.0, 900.0), 1.0, false);
+        crate::setup(&mut rt, true);
+        // Saved, and not read by the pane yet.
+        let rule = http::default_rules().remove(0);
+        let host = rt.state().host.clone().unwrap();
+        let save = host.upsert_rewrite_rules(vec![rule]);
+        host.runtime().block_on(save).unwrap();
+        // On screen the pane is drawn before its rules are read: there is no search yet.
+        let host = rt.update(|app, act| {
+            let host = app.host.take();
+            app.open_pane(act, Pane::MatchReplace);
+            host
+        });
+        rt.advance(0.1);
+        assert_eq!(focused(&rt), None);
+        rt.update(|app, _| {
+            app.host = host;
+            load(app);
+        });
+        rt.advance(0.1);
+        assert_eq!(focused(&rt).as_deref(), Some("match-replace-search:input"));
+
+        // Read again, it leaves the cursor where the person put it; opened again, it does not.
+        rt.blur();
+        rt.update(|app, _| load(app));
+        rt.advance(0.1);
+        assert_eq!(focused(&rt), None);
+        rt.update(|app, act| app.open_pane(act, Pane::MatchReplace));
+        rt.advance(0.1);
+        assert_eq!(focused(&rt).as_deref(), Some("match-replace-search:input"));
     }
 
     #[test]

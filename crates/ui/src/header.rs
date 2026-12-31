@@ -442,16 +442,14 @@ impl<S: UiState> HeaderTools<S> {
                     out.push(search_field(cx, s).w(w).shrink(0.0));
                 }
                 SearchAt::Button => {
-                    let (toggle, input) = (pop.clone(), s.key.clone());
+                    let toggle = pop.clone();
+                    // The panel gives the field the cursor as it opens.
                     out.push(
                         chrome_button(&anchor, &s.label, Builtin::Search)
                             .selected(open || !s.value.is_empty())
                             .expanded(open)
-                            .on_press(move |s: &mut S, a| {
+                            .on_press(move |s: &mut S, _| {
                                 s.set_open_overflow((!open).then(|| toggle.clone()));
-                                if !open {
-                                    a.focus(input.clone());
-                                }
                             })
                             .build(cx)
                             .shrink(0.0),
@@ -461,13 +459,12 @@ impl<S: UiState> HeaderTools<S> {
                     }
                 }
                 SearchAt::More => {
-                    let (toggle, input) = (pop.clone(), s.key.clone());
+                    let toggle = pop.clone();
                     folded.push(
                         MenuOption::new(s.label.clone())
                             .icon(Builtin::Search)
-                            .on_press(move |s: &mut S, a| {
+                            .on_press(move |s: &mut S, _| {
                                 s.set_open_overflow(Some(toggle.clone()));
-                                a.focus(input.clone());
                             }),
                     );
                     if open {
@@ -783,6 +780,34 @@ mod tests {
         if rt.rect_of("t-search").is_some() {
             seen.insert("search".into());
         }
+    }
+
+    #[test]
+    fn a_folded_search_opens_with_the_cursor_in_it() {
+        let (mut button, mut more) = (0, 0);
+        for w in (120..900).step_by(20) {
+            let mut rt = open(w as f32);
+            if click(&mut rt, "t-search-open") {
+                button += 1;
+                assert_eq!(rt.focused(), Some("t-search:input".into()), "{w}");
+                continue;
+            }
+            if rt.rect_of("t-search").is_some() {
+                continue;
+            }
+            for i in 0..12 {
+                let mut rt = open(w as f32);
+                if click(&mut rt, "t-more")
+                    && click(&mut rt, &format!("t-more:menu:{i}"))
+                    && rt.rect_of("t-search").is_some()
+                {
+                    more += 1;
+                    assert_eq!(rt.focused(), Some("t-search:input".into()), "{w}");
+                    break;
+                }
+            }
+        }
+        assert!(button > 0 && more > 0, "button {button}, more {more}");
     }
 
     #[test]

@@ -259,7 +259,9 @@ pub fn opened(app: &mut App, act: &mut Act) {
     history::reword_payload(app);
     refresh(app);
     history::load_wrap(app);
-    act.focus("websockets-search");
+    if app.shell.in_front(Pane::WebSockets) {
+        act.focus("websockets-search:input");
+    }
 }
 
 /// The proxy started or stopped: Intercept's held frames follow it.
@@ -746,6 +748,28 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn the_search_has_the_cursor_when_the_pane_opens_but_not_from_a_dock() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir =
+            crate::backend::workspace_catalog::create_workspace_dir(&temp.path().join("w"), "W")
+                .unwrap();
+        let app = App::new(&dir, true);
+        let mut rt = weft::Runtime::new(app, crate::view, (1600.0, 900.0), 1.0, false);
+        crate::setup(&mut rt, true);
+        rt.update(|app, act| app.open_pane(act, Pane::WebSockets));
+        rt.advance(0.1);
+        assert_eq!(rt.focused(), Some("websockets-search:input".into()));
+
+        rt.update(|app, act| app.dock_focused_pane(act, ::workspace::Edge::Bottom));
+        rt.advance(0.1);
+        rt.blur();
+        rt.update(|app, act| app.open_pane(act, Pane::Decoder));
+        rt.advance(0.1);
+        assert!(rt.rect_of("websockets-search:input").is_some(), "in view");
+        assert_ne!(rt.focused(), Some("websockets-search:input".into()));
+    }
 
     #[test]
     fn ws_rewrite_rules_validate_and_round_trip_through_store() {

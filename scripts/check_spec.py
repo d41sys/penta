@@ -90,6 +90,23 @@ for ui_cargo in UI_CARGOS:
         if dep_name in deps and deps[dep_name] != {"workspace": True}:
             errors.append(f"{ui_cargo} must take {dep_name} from the workspace, so there is one pin")
 
+# A text field is keyed `<key>:input` (`:area` when it has several lines): its box has the bare key
+# and takes no focus, so asking for that one does nothing and says nothing. (A test's `rt.focus`
+# returns whether it worked.)
+for ui_cargo in UI_CARGOS:
+    sources = {p: p.read_text(encoding="utf-8") for p in sorted(ui_cargo.parent.glob("src/**/*.rs"))}
+    every_line = "\n".join(sources.values())
+    for source_path, source in sources.items():
+        for key in re.findall(r'(?<!\brt)\.(?:initial_)?focus\(\s*"([^":]+)"', source):
+            takes_focus = (
+                r'(?:\b(?:text_field|\w*button|\w*scroll_y)|\.key)\(\s*(?:cx,\s*)?"' + re.escape(key) + '"'
+            )
+            if not re.search(takes_focus, every_line):
+                errors.append(
+                    f'{source_path} focuses "{key}", which is no button, list or bare text field: '
+                    f'a field takes the focus as "{key}:input" or "{key}:area"'
+                )
+
 # Gold-standard workspace hygiene: flat, prefix-free crates/ and apps/, no `penta-` package names.
 crates_dir = pathlib.Path("crates")
 for root_dir in (crates_dir, pathlib.Path("apps")):

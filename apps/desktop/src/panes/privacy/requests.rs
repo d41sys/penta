@@ -1195,7 +1195,7 @@ pub(super) fn dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                 .color(t.colors.text_muted)
                 .max_lines(4),
         )
-        .focus("privacy-new-subject")
+        .focus("privacy-new-subject:input")
         .primary(cx.text("privacy.requests.create"), |app: &mut App, _| {
             create(app)
         })
