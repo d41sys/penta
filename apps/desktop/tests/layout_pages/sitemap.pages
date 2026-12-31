@@ -1,3 +1,23 @@
+== javascript-no-host
+press sitemap-view:1
+tick 100
+settle
+== javascript-none
+press sitemap-node-https://shop.example:443/
+tick 300
+settle
+== javascript
+press sitemap-node-https://zz.example:443/
+tick 300
+settle
+== javascript-chosen
+press sitemap-js-row-1
+tick 300
+settle
+== javascript-left
+press sitemap-view:0
+tick 100
+settle
 == selected
 press sitemap-node-https://shop.example:443/
 tick 300

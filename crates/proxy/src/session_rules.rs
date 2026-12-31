@@ -706,6 +706,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_jar_cookie_naming_a_secret_is_never_sent() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let addr = start_app().await?;
+        let store = WorkspaceStore::open_in_memory()?;
+        record_set_cookie(
+            &store,
+            &addr.to_string(),
+            "a={{vault:prod/api/key}}\nb={{secret:password}}\n{{vault:prod/x}}=1\ntheme=dark",
+        )?;
+        save_session_rules(
+            &store,
+            &[rule(
+                vec![SessionRuleTool::Repeater],
+                vec![SessionAction::UseCookieJar],
+            )],
+        )?;
+        // With no vault, a handle left in the request would refuse the send.
+        let resp = send(addr, &store, "/echo", ToolSource::Repeater).await?;
+        let cookie_line = resp
+            .body_utf8
+            .lines()
+            .find(|l| l.starts_with("cookie:"))
+            .ok_or("request carried no Cookie header")?;
+        assert_eq!(cookie_line.trim(), "cookie: theme=dark");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn rules_apply_only_to_their_tools() -> Result<(), Box<dyn std::error::Error>> {
         let addr = start_app().await?;
         let store = WorkspaceStore::open_in_memory()?;

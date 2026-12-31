@@ -8,6 +8,7 @@ mod backup_cmd;
 pub mod bench_cmd;
 pub mod describe_cmd;
 pub mod doctor;
+mod js_cmd;
 mod local_cmd;
 pub mod openapi_cmd;
 pub mod proof_verifier;
@@ -161,6 +162,18 @@ enum Commands {
         /// Confirm the link with this number.
         #[arg(long, value_name = "LINK")]
         confirm: Option<i64>,
+    },
+    /// What a host's recorded JavaScript says: endpoints nobody has called, secrets (masked),
+    /// packages and source maps. Reads History; sends nothing.
+    Js {
+        #[arg(long)]
+        workspace: PathBuf,
+        /// `name`, `name:port` or an origin.
+        #[arg(long)]
+        host: String,
+        /// Print the report as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Manage built-in 1-click legal practice labs (zero Docker required).
     Lab {
@@ -3287,6 +3300,7 @@ fn writer_workspace(command: &Commands) -> Option<Writes<'_>> {
         | Commands::Skill { .. }
         | Commands::Export { .. }
         | Commands::Search { .. }
+        | Commands::Js { .. }
         | Commands::VerifyIntegrity { .. }
         | Commands::Protect { .. }
         | Commands::Suite { .. }
@@ -3590,6 +3604,14 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             judged
                 .and_then(|()| open_reader(&layout))
                 .and_then(|store| tries_cmd::run(&store, host.as_deref(), as_json, all))
+        }
+        Commands::Js {
+            workspace,
+            host,
+            json: as_json,
+        } => {
+            let layout = WorkspaceLayout::from_root(&workspace);
+            open_reader(&layout).and_then(|store| js_cmd::run(&store, &layout, &host, as_json))
         }
         Commands::Version => {
             println!("penta-cli {}", env!("CARGO_PKG_VERSION"));

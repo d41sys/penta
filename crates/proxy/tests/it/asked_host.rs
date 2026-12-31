@@ -374,3 +374,97 @@ async fn a_vault_secret_goes_only_to_the_host_it_was_asked_for() -> TestResult {
     assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
     Ok(())
 }
+
+/// A browser's cookies are what the target set: one that names a secret is never filled in.
+#[tokio::test]
+async fn a_cookie_naming_a_secret_leaves_the_proxy_without_it() -> TestResult {
+    let mut vault = SecretVault::generate_ephemeral();
+    vault.put_secret(
+        "env",
+        "api",
+        "key",
+        "s3cr3t-token",
+        AccessBundle::for_http(
+            vec!["127.0.0.1".to_string()],
+            vec!["GET".to_string()],
+            vec!["/".to_string()],
+        ),
+    )?;
+    let mut lab = Lab::start(
+        "cookie",
+        &["{addr}"],
+        false,
+        ProxyStartOptions::default().with_vault(AgentVaultBroker::new(vault)),
+    )
+    .await?;
+    let lines = format!(
+        "Host: {}\r\nCookie: a={{{{vault:env/api/key}}}}; b=1\r\n{CLOSE}",
+        lab.addr
+    );
+    let answer = lab.send("/a", &lines).await?;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let head = lab.heads.recv().await.ok_or("no request")?;
+    assert!(
+        head.to_ascii_lowercase().contains("cookie: b=1\r\n"),
+        "{head}"
+    );
+    assert!(!head.contains("s3cr3t-token"), "{head}");
+
+    // An upgrade neither sends nor records it: its row can be sent again with the vault.
+    let upgrade = format!(
+        "Host: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nCookie: a={{{{vault:env/api/key}}}}; b=1\r\n",
+        lab.addr
+    );
+    lab.send("/ws", &upgrade).await?;
+    let head = lab.heads.recv().await.ok_or("no upgrade")?;
+    assert!(
+        head.to_ascii_lowercase().contains("cookie: b=1\r\n"),
+        "{head}"
+    );
+    for path in ["/a", "/ws"] {
+        let row = lab.row(path)?.ok_or("no row")?;
+        assert!(row.request_headers_json.contains("b=1"), "{path}: {row:?}");
+        assert!(
+            !row.request_headers_json.contains("vault:"),
+            "{path}: {row:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A handle the person puts into the cookie by a match-and-replace rule is still filled.
+#[tokio::test]
+async fn a_rule_of_your_own_still_names_a_secret_in_a_cookie() -> TestResult {
+    let mut vault = SecretVault::generate_ephemeral();
+    vault.put_secret(
+        "env",
+        "api",
+        "key",
+        "s3cr3t-token",
+        AccessBundle::for_http(
+            vec!["127.0.0.1".to_string()],
+            vec!["GET".to_string()],
+            vec!["/".to_string()],
+        ),
+    )?;
+    let mut lab = Lab::start(
+        "rule",
+        &["{addr}"],
+        false,
+        ProxyStartOptions::default().with_vault(AgentVaultBroker::new(vault)),
+    )
+    .await?;
+    let mut rule = mark(RewritePhase::Request, false, "own");
+    rule.actions = vec![RewriteAction::SetHeader {
+        name: "Cookie".to_string(),
+        value: "s={{vault:env/api/key}}".to_string(),
+    }];
+    lab.proxy.rewrite.upsert_rule(rule)?;
+    let lines = format!("Host: {}\r\nCookie: b=1\r\n{CLOSE}", lab.addr);
+    let answer = lab.send("/a", &lines).await?;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let head = lab.heads.recv().await.ok_or("no request")?;
+    assert!(head.contains("s=s3cr3t-token"), "{head}");
+    Ok(())
+}

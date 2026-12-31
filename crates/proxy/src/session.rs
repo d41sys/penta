@@ -298,7 +298,14 @@ pub fn parse_set_cookie(
     })
 }
 
-/// Build the `Cookie` header value matching `target_url` from stored jar cookies.
+/// Whether `text` holds what a send fills with a secret: a vault handle, or a login step's
+/// placeholder. What a target wrote must never go out holding one.
+pub(crate) fn names_a_secret(text: &str) -> bool {
+    !protect::extract_vault_handles(text).is_empty() || text.contains("{{secret:")
+}
+
+/// Build the `Cookie` header value matching `target_url` from stored jar cookies. A cookie
+/// whose name or value names a secret is left out: the target sets cookies.
 #[must_use]
 pub fn build_cookie_header_for_url(
     cookies: &[SessionCookieRecord],
@@ -324,6 +331,7 @@ pub fn build_cookie_header_for_url(
             dom_ok && path_ok
         })
         .map(|c| format!("{}={}", c.name, c.value))
+        .filter(|pair| !names_a_secret(pair))
         .collect();
     if matched.is_empty() {
         None
@@ -460,6 +468,10 @@ pub async fn execute_auth_macro_with_headers(
         &resp.headers,
         &resp.body_utf8,
     )?;
+    // The answer is the target's; a handle in it would be filled in by the next send.
+    if names_a_secret(&token) {
+        return Err("Auth macro token names a vault secret and is not used".to_string());
+    }
     let inject_value = format!("{}{}", m.inject_prefix, token);
     if contains_crlf_or_nul(&inject_value) {
         return Err("Auth macro injected header value contains forbidden characters".to_string());
@@ -658,6 +670,45 @@ fn is_valid_cookie_value(val: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_macro_token_naming_a_secret_is_refused() -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let _ = sock.read(&mut [0_u8; 4096]).await;
+                let body = r#"{"token":"{{vault:prod/api/key}}"}"#;
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(answer.as_bytes()).await;
+            }
+        });
+        let login = AuthMacroRecord {
+            id: "m".to_string(),
+            name: "m".to_string(),
+            login_method: "GET".to_string(),
+            login_url: format!("http://{addr}/login"),
+            login_body: String::new(),
+            extract_kind: "json_key".to_string(),
+            extract_pattern: "token".to_string(),
+            inject_header: "Authorization".to_string(),
+            inject_prefix: "Bearer ".to_string(),
+            enabled: true,
+            updated_at_ms: 0,
+        };
+        let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+        let store = WorkspaceStore::open_in_memory()?;
+        let refused = execute_auth_macro(&login, &policy, &store, None, None).await;
+        assert!(
+            refused.as_ref().is_err_and(|e| e.contains("vault secret")),
+            "{refused:?}"
+        );
+        Ok(())
+    }
 
     #[test]
     fn cookie_jar_and_macro_token_extraction_work() -> Result<(), String> {
