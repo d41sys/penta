@@ -992,7 +992,20 @@ impl AgentVaultBroker {
             (&sent.body, &written.body),
         ] {
             if let Some(handle) = now.difference(typed).next() {
-                return Err(AgentVaultError::NotWritten(handle.clone()));
+                let refusal = AgentVaultError::NotWritten(handle.clone());
+                let url = Url::parse(url_str).ok();
+                self.record_block(
+                    &AuditTarget {
+                        actor: actor_label,
+                        handle,
+                        target: url.as_ref().and_then(Url::host_str).unwrap_or_default(),
+                        method,
+                        path: url.as_ref().map_or("", Url::path),
+                    },
+                    "not written by the person who sends it",
+                    bus,
+                );
+                return Err(refusal);
             }
         }
         let mut handles = BTreeSet::new();
@@ -1408,12 +1421,31 @@ impl WrittenHandles {
             .extend(after.body.difference(&before.body).cloned());
     }
 
+    /// The handles match-and-replace rules put into a request: of `named`, which the text of the
+    /// rules holds, those `after` has and `before` has not.
+    #[must_use]
+    pub fn from_rules(before: &Self, after: &Self, named: &BTreeSet<String>) -> Self {
+        let mut added = Self::default();
+        added.add_changes(before, after);
+        for part in [&mut added.url, &mut added.headers, &mut added.body] {
+            part.retain(|handle| named.contains(handle));
+        }
+        added
+    }
+
     /// For a request whose address an answer chose: none of its handles are the person's.
     #[must_use]
     pub fn without_url(mut self) -> Self {
         self.url.clear();
         self
     }
+}
+
+/// Whether the vault key `key` is that of a role or a saved identity, not of a stored secret.
+#[must_use]
+pub fn is_account_handle(key: &str) -> bool {
+    key.split_once('/')
+        .is_some_and(|(env, _)| env == ROLE_ENV || env == IDENTITY_ENV)
 }
 
 /// Extract all `{{vault:<key>}}` handles present in `text`.

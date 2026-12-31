@@ -191,8 +191,9 @@ enum Commands {
         #[arg(long)]
         reset_settings: bool,
         /// Fill `{{vault:env/name}}` handles from the workspace vault into requests to the hosts
-        /// each secret allows, and keep the secrets out of what is recorded. A page you open
-        /// through this proxy can write a handle too: allow each secret only hosts you trust.
+        /// each secret allows, and keep the secrets out of what is recorded. Only for clients set
+        /// to the address with a key that is printed at the start; do not give it to a browser.
+        /// A handle written in a match-and-replace rule is filled for every client.
         #[arg(long)]
         vault: bool,
         /// Read the vault's passphrase from this environment variable instead of the OS
@@ -3856,6 +3857,13 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             .await
             .map_err(|e| e.to_string())?;
             println!("Penta MITM Proxy listening on http://{}", running.addr);
+            if vault {
+                println!(
+                    "Vault handles are filled for clients set to {}. The key is new each run; do \
+                     not give it to a browser, or the pages it opens could use your secrets.",
+                    running.vault_url()
+                );
+            }
             println!("Press Ctrl+C to stop.");
             // Why there is no traffic, said once for each host.
             let reporting = tokio::spawn(async move {
