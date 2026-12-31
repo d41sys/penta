@@ -652,13 +652,8 @@ async fn exchange(
             }
         },
     );
-    // `Url` encodes the braces of a handle in a path; a resend of this row has to see them.
-    // Braces the request itself wrote encoded are text and stay so, or the resend would fill them.
-    if url_filled && !working_url.contains("%7B%7B") {
-        stored_path_and_query = stored_path_and_query
-            .replace("%7B%7Bvault:", "{{vault:")
-            .replace("%7B%7Bsecret:", "{{secret:")
-            .replace("%7D%7D", "}}");
+    if url_filled {
+        stored_path_and_query = with_typed_handles(&stored_path_and_query, &working_url);
     }
 
     let risk = match working_method.to_ascii_uppercase().as_str() {
@@ -2054,6 +2049,25 @@ impl Refusals {
             format!("{count} request(s) were not sent: {reason}")
         })
     }
+}
+
+/// `Url` encodes the braces of a handle in a path, and a resend of the recorded row has to see
+/// them: `recorded` with each handle that `url` spells out in its path put back. Any other text
+/// that reads as a handle once decoded is not one the request wrote, and stays encoded.
+fn with_typed_handles(recorded: &str, url: &str) -> String {
+    let path = url.split(['?', '#']).next().unwrap_or_default();
+    let mut out = recorded.to_string();
+    for opening in ["{{vault:", "{{secret:"] {
+        for (at, _) in path.match_indices(opening) {
+            let Some(end) = path[at..].find("}}") else {
+                break;
+            };
+            let handle = &path[at..at + end + 2];
+            let encoded = handle.replace('{', "%7B").replace('}', "%7D");
+            out = out.replace(&encoded, handle);
+        }
+    }
+    out
 }
 
 /// 303, and 301/302 after POST, become a bodiless GET (HEAD stays HEAD); 307/308 resend as-is.

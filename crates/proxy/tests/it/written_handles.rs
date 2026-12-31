@@ -228,9 +228,23 @@ async fn a_redirect_cannot_name_a_secret_to_be_filled() -> TestResult {
 async fn an_encoded_handle_beside_a_filled_one_is_recorded_encoded() -> TestResult {
     let mut lab = lab().await?;
     let encoded = HANDLE.replace("{{", "%7B%7B").replace("}}", "%7D%7D");
+    let inner = &HANDLE[2..];
     for (target, kept, live) in [
         (format!("/i/{encoded}?k={HANDLE}"), encoded.as_str(), 1),
+        (format!("/i/{{%7B{inner}?k={HANDLE}"), encoded.as_str(), 1),
+        (format!("/i/%7B{{{inner}?k={HANDLE}"), encoded.as_str(), 1),
+        (
+            format!("/i/%7B\t%7B{inner}?k={HANDLE}"),
+            encoded.as_str(),
+            1,
+        ),
         (format!("/i/{HANDLE}"), HANDLE, 1),
+        // A handle typed in the path stays one beside text that is not.
+        (
+            format!("/i/%7B%7Bvault:b%7D%7D/{HANDLE}"),
+            "%7B%7Bvault:b%7D%7D/",
+            1,
+        ),
     ] {
         let request = lab.request(&target, None, "");
         proxy::replay_with_options(&request, &lab.policy, &lab.store, lab.options()).await?;
