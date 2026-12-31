@@ -200,9 +200,11 @@ pub fn workspace_gate(app: &App, cx: &Cx) -> Vec<El<App>> {
     }
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let inner = DIALOG_W - 2.0 * t.spacing.s5;
+    // The body is as wide as the dialog, which a narrow window makes narrower.
+    let width = DIALOG_W.min(cx.size().0 - 32.0);
+    let inner = width - 2.0 * t.spacing.s5;
     // The path beside the tile, the time and the buttons.
-    let path_w = inner - 2.0 * space::SM - tk.chrome_h - 3.0 * space::MD - 200.0;
+    let path_w = (inner - 2.0 * space::SM - tk.chrome_h - 3.0 * space::MD - 200.0).max(80.0);
     let err = app.shell.workspace_gate_error.as_ref();
 
     let mut list = col()
@@ -375,10 +377,7 @@ pub fn workspace_gate(app: &App, cx: &Cx) -> Vec<El<App>> {
                         app.shell.workspace_create_path.clone(),
                     )
                     .placeholder("/path/to/empty-folder")
-                    .on_change(|s: &mut App, _, v| {
-                        s.shell.workspace_create_path = v;
-                        s.shell.workspace_gate_error = None;
-                    })
+                    .on_change(|s: &mut App, _, v| s.set_new_workspace_path(v))
                     .build(cx)
                     .grow(1.0)
                     .min_w(0.0),
@@ -422,10 +421,7 @@ pub fn workspace_gate(app: &App, cx: &Cx) -> Vec<El<App>> {
                 app.shell.workspace_create_name.clone(),
             )
             .placeholder(cx.text("shell.workspace.name"))
-            .on_change(|s: &mut App, _, v| {
-                s.shell.workspace_create_name = v;
-                s.shell.workspace_gate_error = None;
-            })
+            .on_change(|s: &mut App, _, v| s.set_new_workspace_name(v))
             .on_submit(|s: &mut App, act| s.create_and_open_workspace(act))
             .build(cx)
             .w_full(),
@@ -445,8 +441,8 @@ pub fn workspace_gate(app: &App, cx: &Cx) -> Vec<El<App>> {
                 .key("shell-gate-create")
                 .w_full()
                 .gap(space::SM)
-                .child(path_col)
                 .child(name_col)
+                .child(path_col)
                 .child(
                     row().w_full().justify(weft::Justify::End).child(
                         ui::button(
@@ -474,7 +470,7 @@ pub fn workspace_gate(app: &App, cx: &Cx) -> Vec<El<App>> {
     };
     Dialog::new("shell-workspace-gate", cx.text("shell.workspace.workspace"))
         .close_label(cx.text("shell.workspace.close"))
-        .size(DIALOG_W)
+        .size(width)
         .on_dismiss(|s: &mut App, _| s.close_workspace_gate())
         .child(body)
         .build(cx)
@@ -514,5 +510,63 @@ mod tests {
             "opening still checks"
         );
         assert_eq!(saved_tab_count(folder.path()), Some(2));
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    fn a_first_run_has_a_browser_button_and_a_new_workspace_needs_only_a_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir =
+            crate::backend::workspace_catalog::create_workspace_dir(&temp.path().join("w"), "W")
+                .unwrap();
+        let mut rt = weft::Runtime::new(
+            crate::App::new(&dir, true),
+            crate::view,
+            (480.0, 820.0),
+            1.0,
+            false,
+        );
+        crate::setup(&mut rt, true);
+        let mut opts = weft::script::Options::new("first-run", temp.path());
+        opts.pictures = false;
+        let run = |rt: &mut weft::Runtime<crate::App>, script: &str| {
+            weft::script::run(rt, script, &opts).unwrap();
+        };
+        run(&mut rt, "size 480 820\ntick 100\nsettle");
+        // Nothing was captured: History, which opens first, offers the browser, and so does
+        // Intercept.
+        assert!(rt.rect_of("history-empty-browser").is_some());
+        run(&mut rt, "key 2 cmd\ntick 100\nsettle");
+        assert!(rt.rect_of("intercept-open-browser").is_some());
+
+        rt.update(|app, _| {
+            app.open_workspace_gate();
+            app.set_new_workspace_name("Acme web".into());
+        });
+        run(&mut rt, "tick 500\nsettle");
+        let folder = rt.state().shell.workspace_create_path.clone();
+        assert!(
+            std::path::Path::new(&folder).ends_with("Penta/Acme web"),
+            "{folder}"
+        );
+        let create = rt
+            .rect_of("shell-gate-create-submit")
+            .expect("the create button");
+        assert!(create.x + create.w <= 480.0, "{create:?} is off the window");
+
+        // A folder the person chose stays; an emptied one is proposed again.
+        rt.update(|app, _| {
+            app.set_new_workspace_path("/chosen".into());
+            app.set_new_workspace_name("Other".into());
+        });
+        assert_eq!(rt.state().shell.workspace_create_path, "/chosen");
+        rt.update(|app, _| {
+            app.set_new_workspace_path(String::new());
+            app.set_new_workspace_name("Other".into());
+        });
+        assert!(rt.state().shell.workspace_create_path.ends_with("Other"));
+        rt.update(|app, _| app.set_new_workspace_name("a".repeat(300)));
+        assert!(rt.state().shell.workspace_create_path.is_empty());
+        assert!(rt.state().shell.workspace_gate_error.is_some());
     }
 }

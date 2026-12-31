@@ -4,6 +4,16 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 
 ## Unreleased
 
+### Changed
+
+- **A crawl and audit no longer replays what may sign out or delete.** Addresses a crawl visits, the start addresses you type among them, and requests a page's script made (`DELETE`, method overrides, such paths, query pairs, form or JSON action fields, GraphQL mutations) are listed as not tested. This goes by names, so other words pass, and a browser crawl itself has already let the page send its requests once. To test one, send it from History.
+- **Request smuggling results say what was seen.** A probe that only timed out is Tentative and Medium, a CL.0 answer is Firm and High, and each finding opens the exchange of its own probe; timed-out probes are in History. A finding stored before takes the new title and severity on a rescan unless you renamed or judged it.
+- An empty Intercept or History has an Open browser button, a new workspace needs only a name (a folder under `~/Penta` is proposed), and the workspace opened in your home folder is no longer named after your login. The Workspace dialog fits a narrow window.
+
+### Fixed
+
+- Server-side template injection, open redirection, header injection, out-of-band, cache poisoning and request smuggling findings, and the scan detail of every built-in active check, now have their own remediation instead of a generic line or none.
+
 ## 0.1.0 - 2026-12-30
 
 The first release.

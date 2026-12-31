@@ -202,6 +202,58 @@ impl CreateError {
     }
 }
 
+/// The person's home: the folder Penta's own folder is in.
+pub fn home_folder() -> Option<PathBuf> {
+    desktop_config_path()?
+        .parent()?
+        .parent()
+        .map(Path::to_path_buf)
+}
+
+/// Where a new workspace named `name` goes unless the person says otherwise: a folder of
+/// that name under `root`, numbered until it is one [`create_workspace_dir`] takes. `None`
+/// when the name leaves nothing to name a folder with.
+///
+/// # Errors
+/// Why no folder can be proposed: the name is too long, `root` is a file, or every numbered
+/// folder holds something.
+pub fn proposed_folder(root: &Path, name: &str) -> Result<Option<PathBuf>, String> {
+    let safe: String = name
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '-',
+            c if c.is_control() => '-',
+            c => c,
+        })
+        .collect();
+    let safe = safe.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    if safe.is_empty() {
+        return Ok(None);
+    }
+    // What file systems take for one name, less the room for a number. Asked here: while
+    // `root` does not exist yet, looking the folder up does not say.
+    if safe.len() > 250 {
+        return Err("The name is too long for a folder.".to_owned());
+    }
+    if root.is_file() {
+        return Err(format!("'{}' is a file, not a folder.", root.display()));
+    }
+    let mut last = String::new();
+    for n in 1..100 {
+        let folder = match n {
+            1 => root.join(safe),
+            n => root.join(format!("{safe} {n}")),
+        };
+        match require_empty_dir(&folder) {
+            Ok(()) => return Ok(Some(folder)),
+            // Taken: try the next number.
+            Err(err) if folder.exists() => last = err,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last)
+}
+
 /// Create and initialize a named Penta workspace at `path`, returning its canonical path.
 pub fn create_workspace_dir(path: &Path, name: &str) -> Result<PathBuf, CreateError> {
     if !path.is_absolute() {
@@ -226,6 +278,35 @@ pub fn create_workspace_dir(path: &Path, name: &str) -> Result<PathBuf, CreateEr
 mod tests {
     use super::*;
     use domain::{WorkspaceLayout, load_manifest};
+
+    #[test]
+    fn a_proposed_folder_stays_under_its_root_and_is_never_one_that_holds_something() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("Penta");
+        assert_eq!(
+            proposed_folder(&root, "Acme web"),
+            Ok(Some(root.join("Acme web")))
+        );
+        assert_eq!(
+            proposed_folder(&root, "../a/b"),
+            Ok(Some(root.join("-a-b")))
+        );
+        assert_eq!(proposed_folder(&root, " .. "), Ok(None));
+        assert!(proposed_folder(&root, &"a".repeat(300)).is_err());
+        let file = temp.path().join("file");
+        std::fs::write(&file, "x").unwrap();
+        assert!(
+            proposed_folder(&file, "Acme")
+                .unwrap_err()
+                .contains("is a file")
+        );
+
+        create_workspace_dir(&root.join("Acme web"), "Acme web").unwrap();
+        assert_eq!(
+            proposed_folder(&root, "Acme web"),
+            Ok(Some(root.join("Acme web 2")))
+        );
+    }
 
     #[test]
     fn catalog_round_trips_with_private_permissions() {
