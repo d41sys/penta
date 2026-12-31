@@ -15,28 +15,8 @@ concurrency:
 
 jobs:
   build-cli:
-    name: Build penta CLI (${{ matrix.target_label }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target_label: macos-arm64
-            os: macos-latest
-            bin: penta-cli
-            archive: penta-cli-macos-arm64.tar.gz
-            archive_format: tar.gz
-          - target_label: linux-x86_64
-            # The glibc of the build machine is the oldest the binary runs on.
-            os: ubuntu-24.04
-            bin: penta-cli
-            archive: penta-cli-linux-x86_64.tar.gz
-            archive_format: tar.gz
-          - target_label: windows-x86_64
-            os: windows-latest
-            bin: penta-cli.exe
-            archive: penta-cli-windows-x86_64.zip
-            archive_format: zip
+    name: Build penta-cli (macos-arm64)
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
       - name: Install the pinned Rust toolchain (rust-toolchain.toml)
@@ -45,95 +25,45 @@ jobs:
       - name: Build release CLI binary
         run: cargo build --release --locked -p cli
       - name: Start it and make a workspace
-        shell: bash
-        env:
-          BIN_NAME: ${{ matrix.bin }}
         run: |
           set -euo pipefail
-          "target/release/${BIN_NAME}" version
-          "target/release/${BIN_NAME}" init --scope shop.example "${RUNNER_TEMP}/ws"
-          "target/release/${BIN_NAME}" doctor --workspace "${RUNNER_TEMP}/ws"
+          target/release/penta-cli version
+          target/release/penta-cli init --scope shop.example "${RUNNER_TEMP}/ws"
+          target/release/penta-cli doctor --workspace "${RUNNER_TEMP}/ws"
       # Every archive carries Penta's licence and those of the fonts built into its binary.
       - name: Gather licence files
-        shell: bash
         run: |
           mkdir -p dist/licenses
           cp LICENSE dist/licenses/LICENSE
           cp crates/domain/fonts/OFL.txt dist/licenses/Noto-OFL.txt
       # Laid out as in the repository: the registry names each bundle by its path from the root.
       - name: Gather the plugins
-        shell: bash
         run: |
           mkdir -p dist/resources/examples
           cp -R registry dist/resources/registry
           cp -R examples/plugins dist/resources/examples/plugins
-      - name: Package CLI (Unix tar.gz)
-        if: matrix.archive_format == 'tar.gz'
-        env:
-          ARCHIVE_NAME: ${{ matrix.archive }}
-          BIN_NAME: ${{ matrix.bin }}
-        run: |
-          tar -czf "dist/${ARCHIVE_NAME}" -C target/release "${BIN_NAME}" -C "${PWD}/dist" licenses resources
-      - name: Package CLI (Windows zip)
-        if: matrix.archive_format == 'zip'
-        shell: pwsh
-        env:
-          ARCHIVE_NAME: ${{ matrix.archive }}
-          BIN_NAME: ${{ matrix.bin }}
-        run: |
-          Compress-Archive -Force -Path "target\release\$env:BIN_NAME", "dist\licenses", "dist\resources" -DestinationPath "dist\$env:ARCHIVE_NAME"
+      - name: Package it
+        run: tar -czf dist/penta-cli-macos-arm64.tar.gz -C target/release penta-cli -C "${PWD}/dist" licenses resources
       - name: Unpack it and list the plugins it came with
-        shell: bash
-        env:
-          ARCHIVE_NAME: ${{ matrix.archive }}
-          BIN_NAME: ${{ matrix.bin }}
         run: |
           set -euo pipefail
           mkdir -p "${RUNNER_TEMP}/unpacked"
-          case "${ARCHIVE_NAME}" in
-            *.zip) 7z x -y "-o${RUNNER_TEMP}/unpacked" "dist/${ARCHIVE_NAME}" > /dev/null ;;
-            *) tar -xzf "dist/${ARCHIVE_NAME}" -C "${RUNNER_TEMP}/unpacked" ;;
-          esac
+          tar -xzf dist/penta-cli-macos-arm64.tar.gz -C "${RUNNER_TEMP}/unpacked"
           cd "${RUNNER_TEMP}"
-          "unpacked/${BIN_NAME}" plugin list > plugins.txt
+          unpacked/penta-cli plugin list > plugins.txt
           cat plugins.txt
           grep -q nmap plugins.txt
       - uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.archive }}
-          path: dist/${{ matrix.archive }}
+          name: penta-cli-macos-arm64.tar.gz
+          path: dist/penta-cli-macos-arm64.tar.gz
           if-no-files-found: error
 
   build-desktop:
-    name: Build Penta Desktop (${{ matrix.target_label }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target_label: macos-arm64
-            os: macos-latest
-            platform: macos
-          - target_label: linux-x86_64
-            # The glibc of the build machine is the oldest the binary runs on.
-            os: ubuntu-24.04
-            platform: linux
-          - target_label: windows-x86_64
-            os: windows-latest
-            platform: windows
+    name: Build Penta Desktop (macos-arm64)
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Install Linux desktop build dependencies
-        if: matrix.platform == 'linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            dpkg-dev \
-            libfontconfig1-dev \
-            libvulkan-dev \
-            libwayland-dev \
-            libxkbcommon-dev \
-            pkg-config
       - name: Install the pinned Rust toolchain (rust-toolchain.toml)
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
@@ -142,7 +72,6 @@ jobs:
         run: cargo build --release --locked -p penta -p cli
 
       - name: Gather licence files
-        shell: bash
         run: |
           mkdir -p dist/licenses
           cp LICENSE dist/licenses/LICENSE
@@ -151,14 +80,12 @@ jobs:
 
       # Laid out as in the repository: the registry names each bundle by its path from the root.
       - name: Gather the plugins
-        shell: bash
         run: |
           mkdir -p dist/resources/examples
           cp -R registry dist/resources/registry
           cp -R examples/plugins dist/resources/examples/plugins
 
-      - name: Stage macOS tarball, .app bundle, optional Apple codesign, and .dmg
-        if: matrix.platform == 'macos'
+      - name: Stage tarball, .app bundle, optional Apple codesign, and .dmg
         env:
           RELEASE_TAG: ${{ github.ref_name }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
@@ -266,98 +193,23 @@ jobs:
           fi
 
       - name: Clean up temporary macOS signing keychain
-        if: always() && matrix.platform == 'macos'
+        if: always()
         run: |
           if [ -f "${RUNNER_TEMP}/penta-signing.keychain-db" ]; then
             security delete-keychain "${RUNNER_TEMP}/penta-signing.keychain-db" || true
           fi
           rm -f "${RUNNER_TEMP}/penta-cert.p12"
 
-      - name: Package Linux desktop tarball and .deb
-        if: matrix.platform == 'linux'
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          mkdir -p dist
-          VERSION="${RELEASE_TAG#v}"
-          if ! [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
-            VERSION="0.1.0"
-          fi
-
-          tar -czf dist/penta-desktop-linux-x86_64.tar.gz -C target/release penta penta-cli -C "${PWD}/dist" licenses resources
-
-          DEB_ROOT="dist/deb-root"
-          mkdir -p "${DEB_ROOT}/DEBIAN" "${DEB_ROOT}/usr/bin" "${DEB_ROOT}/usr/share/applications"
-          install -m 0755 target/release/penta target/release/penta-cli "${DEB_ROOT}/usr/bin/"
-          install -d "${DEB_ROOT}/usr/share/doc/penta-desktop"
-          install -m 0644 dist/licenses/* "${DEB_ROOT}/usr/share/doc/penta-desktop/"
-          cp -R dist/resources "${DEB_ROOT}/usr/share/penta"
-
-          cat > "${DEB_ROOT}/DEBIAN/control" <<EOF
-          Package: penta-desktop
-          Version: ${VERSION}
-          Section: utils
-          Priority: optional
-          Architecture: amd64
-          Depends: libc6 (>= 2.39), libgcc-s1, libstdc++6, libdbus-1-3, libegl1, libvulkan1, libwayland-client0, libwayland-egl1, libx11-6, libx11-xcb1, libxcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0
-          Maintainer: Penta Maintainers <maintainers@penta.dev>
-          Description: Penta GPU-accelerated security workbench desktop application
-           Policy-gated local security workbench built with Rust and Weft.
-          EOF
-
-          cat > "${DEB_ROOT}/usr/share/applications/penta.desktop" <<EOF
-          [Desktop Entry]
-          Type=Application
-          Name=Penta
-          Comment=Penta Security Workbench
-          Exec=/usr/bin/penta
-          Categories=Development;Security;
-          Terminal=false
-          EOF
-
-          dpkg-deb --root-owner-group --build "${DEB_ROOT}" dist/penta-desktop-linux-x86_64.deb
-
-      - name: Package Windows desktop zip (with optional Authenticode signing)
-        if: matrix.platform == 'windows'
-        shell: pwsh
-        env:
-          WINDOWS_CERT_BASE64: ${{ secrets.WINDOWS_CERT_BASE64 }}
-          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
-        run: |
-          $ErrorActionPreference = "Stop"
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          $binPaths = "target\release\penta.exe", "target\release\penta-cli.exe"
-
-          if ($env:WINDOWS_CERT_BASE64 -and $env:WINDOWS_CERT_PASSWORD) {
-            $pfxPath = Join-Path $env:RUNNER_TEMP "penta-codesign.pfx"
-            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CERT_BASE64))
-            try {
-              signtool sign /fd SHA256 /f $pfxPath /p $env:WINDOWS_CERT_PASSWORD /tr http://timestamp.digicert.com /td SHA256 $binPaths
-              if ($LASTEXITCODE -ne 0) {
-                throw "signtool exited with code $LASTEXITCODE"
-              }
-            } finally {
-              Remove-Item -Force -ErrorAction SilentlyContinue $pfxPath
-            }
-          } else {
-            Write-Host "WINDOWS_CERT_BASE64 not set; packaging unsigned Windows binaries."
-          }
-
-          Compress-Archive -Force -Path ($binPaths + "dist\licenses" + "dist\resources") -DestinationPath "dist\penta-desktop-windows-x86_64.zip"
-
       - uses: actions/upload-artifact@v7
         with:
-          name: penta-desktop-${{ matrix.target_label }}
+          name: penta-desktop-macos-arm64
           path: |
             dist/penta-desktop-*.tar.gz
             dist/penta-desktop-*.dmg
-            dist/penta-desktop-*.deb
-            dist/penta-desktop-*.zip
           if-no-files-found: error
 
   publish:
-    name: Publish Cross-OS Binaries & Checksums
+    name: Publish Binaries & Checksums
     needs: [build-cli, build-desktop]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
@@ -378,9 +230,9 @@ jobs:
           cat SHA256SUMS.txt
       - uses: softprops/action-gh-release@v3
         with:
-          # Stands above the generated notes. Drop the Windows line once someone has used the app there.
+          # Stands above the generated notes.
           body: |
-            **The desktop app for Windows has not been tried.** It builds, and nobody has opened it yet.
+            Penta runs on macOS 13 or later on Apple silicon.
 
             What is in this release: [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/CHANGELOG.md).
           generate_release_notes: true
