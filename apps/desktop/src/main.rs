@@ -693,6 +693,7 @@ impl App {
         self.shell.workspace_create_name.clear();
 
         shell::footer::refresh(self);
+        shell::refresh_accounts(self);
         if let Some(ui) = self.ui.as_ref() {
             start_bus_bridge(&new_host, ui, self.workspace_epoch);
             if !self.inline {
@@ -1300,6 +1301,7 @@ fn setup(rt: &mut Runtime<App>, headless: bool) {
             crash_notice::check(app);
         }
         shell::footer::refresh(app);
+        shell::refresh_accounts(app);
         if let Some((open, w)) = app.host.as_ref().and_then(|h| h.saved_files_panel()) {
             panes::files::restore_panel(app, open, w);
         }

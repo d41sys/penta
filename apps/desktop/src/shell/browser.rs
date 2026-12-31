@@ -436,7 +436,7 @@ pub fn save_prefs(
 }
 
 #[cfg(unix)]
-fn write_owner_only(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_owner_only(path: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let mut file = std::fs::OpenOptions::new()
@@ -450,7 +450,7 @@ fn write_owner_only(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 #[cfg(not(unix))]
-fn write_owner_only(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_owner_only(path: &Path, bytes: &[u8]) -> Result<(), String> {
     std::fs::write(path, bytes).map_err(|e| e.to_string())
 }
 
@@ -474,6 +474,15 @@ pub fn already_running(name: &str, words: &Strings) -> String {
     words.format("shell.browser.already_running", &[("name", &name)])
 }
 
+/// What a launch opens.
+#[derive(Debug, Clone, Copy)]
+pub enum Start<'a> {
+    Page(&'a str),
+    /// An account's own profile: the tabs and cookies of its last run come back, which is what
+    /// keeps a session cookie, and with it the sign-in, between runs. The page is opened too.
+    Account(Option<&'a str>),
+}
+
 /// Chromium arguments for a launch through the proxy at `proxy_addr`
 /// (`testing_browser_args` + `proxy_browser_flags`).
 ///
@@ -484,7 +493,7 @@ pub fn launch_args(
     ca_spki_sha256: &str,
     user_data_dir: &Path,
     profile_directory: Option<&str>,
-    start_url: &str,
+    start: Start<'_>,
 ) -> Vec<String> {
     // The CA pin is honoured only with an explicit `--user-data-dir`, even for the real one.
     let mut args = vec![format!("--user-data-dir={}", user_data_dir.display())];
@@ -517,9 +526,16 @@ pub fn launch_args(
             .map(str::to_string),
         );
     }
+    let page = match start {
+        Start::Page(url) => Some(url),
+        Start::Account(url) => {
+            args.push("--restore-last-session".to_string());
+            url
+        }
+    };
     // Everything after `--` is a page to open, never a switch, whatever the URL starts with.
     args.push("--".to_string());
-    args.push(start_url.to_string());
+    args.extend(page.map(str::to_string));
     args
 }
 
@@ -534,8 +550,9 @@ mod tests {
             "spki",
             Path::new("/ws/browser-profile"),
             None,
-            "about:blank",
+            Start::Page("about:blank"),
         );
+        assert!(!isolated.contains(&"--restore-last-session".to_string()));
         assert!(isolated.contains(&"--user-data-dir=/ws/browser-profile".to_string()));
         assert!(isolated.contains(&"--disable-sync".to_string()));
         assert!(isolated.contains(&"--proxy-server=http://127.0.0.1:8788".to_string()));
@@ -546,7 +563,7 @@ mod tests {
             "spki",
             Path::new("/ws/browser-profile"),
             None,
-            "--remote-debugging-port=9222",
+            Start::Page("--remote-debugging-port=9222"),
         );
         let end = hostile.iter().position(|a| a == "--");
         assert_eq!(
@@ -560,7 +577,7 @@ mod tests {
             "spki",
             Path::new("/home/me/chrome"),
             Some("Profile 1"),
-            "about:blank",
+            Start::Page("about:blank"),
         );
         assert!(personal.contains(&"--profile-directory=Profile 1".to_string()));
         assert!(personal.contains(&"--ignore-certificate-errors-spki-list=spki".to_string()));

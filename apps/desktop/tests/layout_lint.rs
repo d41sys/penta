@@ -267,6 +267,10 @@ fn workspace(case: &str, look: Look) -> PathBuf {
     if case.ends_with("sitemap") {
         seed_scripts(&folder, &store);
     }
+    // The account column, its filter and the Open browser menu only show with accounts.
+    if case.ends_with("history") || case.ends_with("shell") {
+        seed_accounts(&store);
+    }
     if case.starts_with(WEB_API) {
         store.set_kv("weft_profile", "web_api", T0).unwrap();
     }
@@ -339,6 +343,35 @@ fn seed_scripts(folder: &Path, store: &WorkspaceStore) {
         };
         store
             .record_traffic_timed(&record, "", body, Some(5))
+            .unwrap();
+    }
+}
+
+/// Two saved identities and an exchange from each one's browser.
+fn seed_accounts(store: &WorkspaceStore) {
+    let names = ["admin", "a-viewer-with-a-rather-long-name@customer.example"];
+    let identities: Vec<Value> = names
+        .iter()
+        .map(|name| serde_json::json!({ "name": name, "headers": { "Cookie": "sid=1" } }))
+        .collect();
+    let settings = serde_json::json!({ "config": { "identities": identities } }).to_string();
+    store
+        .set_kv(domain::AUTHZ_SETTINGS_KEY, &settings, T0)
+        .unwrap();
+    for name in names {
+        let record = domain::TrafficRecord {
+            timestamp_ms: T0,
+            method: "GET".to_string(),
+            host: "shop.example:443".to_string(),
+            path: "/account".to_string(),
+            status_code: 200,
+            scheme: domain::TrafficScheme::Https,
+            state: domain::TrafficState::Complete,
+            ..domain::TrafficRecord::default()
+        };
+        store
+            .recording_as(name)
+            .record_traffic_timed(&record, "", "", Some(5))
             .unwrap();
     }
 }

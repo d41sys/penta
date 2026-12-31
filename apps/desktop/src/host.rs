@@ -42,6 +42,8 @@ use proxy::{
 use proxy::{LoginUse, SessionRegistry};
 use pty::PtySession;
 use serde::{Deserialize, Serialize};
+
+use crate::shell::account_browser::OpenBrowsers;
 use tokio::runtime::Runtime;
 use tokio::sync::Mutex;
 
@@ -83,6 +85,8 @@ pub struct Host {
     pub(crate) mentor: Arc<Mutex<MentorLens>>,
     pub(crate) llm_breakers: BreakerRegistry,
     pub(crate) proxy: Arc<Mutex<Option<RunningProxy>>>,
+    /// The testing browsers of accounts that are open.
+    pub(crate) account_browsers: OpenBrowsers,
     pub(crate) active_lab: Arc<Mutex<Option<RunningLab>>>,
     pub(crate) active_socks5: Arc<Mutex<Option<RunningSocks5Proxy>>>,
     pub(crate) active_oast: Arc<Mutex<Option<RunningOastCatcher>>>,
@@ -277,6 +281,7 @@ impl Host {
             mentor: Arc::new(Mutex::new(MentorLens::new())),
             llm_breakers,
             proxy,
+            account_browsers: OpenBrowsers::default(),
             active_lab: Arc::new(Mutex::new(None)),
             active_socks5,
             active_oast: Arc::new(Mutex::new(None)),
@@ -322,6 +327,7 @@ impl Host {
         // credential by writing its handle.
         let vault = self.vault.clone();
         let workspace_dir = self.workspace_dir.clone();
+        let browsers = self.account_browsers.clone();
         async move {
             let listen_addr = ListenerSettings::load(&store)?.listen_addr()?;
             let policy = proxy_scope(&store, &*scope.lock().await);
@@ -352,6 +358,7 @@ impl Host {
             .await
             .map_err(|e| e.to_string())?;
             restore_intercept_rules(&workspace_dir, &running.intercept);
+            browsers.listen_again(&running).await;
             let addr = running.addr.to_string();
             *guard = Some(running);
             Ok(addr)

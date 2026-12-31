@@ -211,6 +211,8 @@ pub struct State {
     pub shown: grid::Shown,
     pub sort: TrafficSort,
     pub filter: HistoryFilter,
+    /// The accounts whose browsers the log has exchanges from.
+    pub accounts: BTreeSet<String>,
     pub panel: Panel,
     /// The selected exchange, once read.
     detail: Option<HistoryDetail>,
@@ -290,6 +292,7 @@ impl State {
             shown,
             sort: TrafficSort::default(),
             filter: HistoryFilter::default(),
+            accounts: BTreeSet::new(),
             panel: Panel::None,
             detail: None,
             detail_rev: 0,
@@ -359,6 +362,9 @@ impl State {
     }
 
     fn wrap(&mut self, data: TrafficQueryRow) -> Rc<GridRow> {
+        if !data.account.is_empty() && !self.accounts.contains(&data.account) {
+            self.accounts.insert(data.account.clone());
+        }
         self.next_rev += 1;
         Rc::new(GridRow {
             data,
@@ -1090,6 +1096,35 @@ mod tests {
             parse_presets(&saved)[0].filter.mime_classes,
             vec![MimeClass::Other]
         );
+    }
+
+    #[test]
+    fn the_account_column_and_filter_are_kept_as_chosen() {
+        use super::filter::{FilterPreset, HistoryFilter, parse_presets};
+        use super::grid::{self, ACCOUNT, COLS};
+        let preset = FilterPreset {
+            name: "Alice".to_string(),
+            filter: HistoryFilter {
+                accounts: vec!["alice".to_string()],
+                ..HistoryFilter::default()
+            },
+        };
+        let saved = serde_json::to_string(&vec![preset]).unwrap();
+        let read = &parse_presets(&saved)[0].filter;
+        assert_eq!(read.accounts, ["alice"]);
+        assert_eq!(read.to_native().accounts, ["alice"]);
+
+        // A column list saved before there was an account column shows it; turned off, it
+        // stays off.
+        let mut shown = [false; COLS.len()];
+        grid::apply_columns(&mut shown, &["id".to_string(), "url".to_string()]);
+        assert!(shown[ACCOUNT]);
+        assert_eq!(grid::shown_columns(&shown), ["id", "account", "url"]);
+        shown[ACCOUNT] = false;
+        let off = grid::shown_columns(&shown);
+        let mut again = [false; COLS.len()];
+        grid::apply_columns(&mut again, &off);
+        assert_eq!(again, shown);
     }
 
     #[test]
