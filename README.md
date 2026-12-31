@@ -4,9 +4,18 @@ Security workbench and CLI for macOS, built with Rust and Weft.
 
 ## Install
 
-Penta runs on macOS 13 or later on Apple silicon. Download `penta-desktop-macos-arm64.dmg` from the [latest release](https://github.com/d41sys/penta/releases/latest), open it, and copy Penta to Applications.
+Penta runs on macOS 13 or later on Apple silicon. It is not notarized by Apple, so macOS blocks a copy that a browser downloaded. A copy downloaded in Terminal opens right away:
 
-Penta is not notarized by Apple, so macOS blocks it the first time:
+```bash
+curl -LO https://github.com/d41sys/penta/releases/latest/download/penta-desktop-macos-arm64.dmg
+hdiutil attach penta-desktop-macos-arm64.dmg
+ditto /Volumes/Penta/Penta.app /Applications/Penta.app
+hdiutil detach /Volumes/Penta
+```
+
+To update, move the old Penta to the Trash first.
+
+To use a browser instead, download the same file from the [latest release](https://github.com/d41sys/penta/releases/latest), open it, and copy Penta to Applications. The first time:
 
 1. Open Penta. macOS says that it cannot check the app. Close that message.
 2. Open **System Settings › Privacy & Security**, scroll down to **Security**, and choose **Open Anyway**.

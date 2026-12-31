@@ -22,8 +22,28 @@ jobs:
       - name: Install the pinned Rust toolchain (rust-toolchain.toml)
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
+      # What the secrets are: scripts/macos_sign.sh. They are given to these steps only.
+      - name: Check the Apple secrets
+        env: &apple
+          APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_NOTARY_KEY_BASE64: ${{ secrets.APPLE_NOTARY_KEY_BASE64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: scripts/macos_sign.sh check
       - name: Build release CLI binary
         run: cargo build --release --locked -p cli
+      # A ticket cannot be attached to a bare program: macOS asks Apple for it.
+      - name: Sign and notarize it
+        env: *apple
+        run: |
+          set -euo pipefail
+          scripts/macos_sign.sh sign dev.penta.cli target/release/penta-cli
+          ditto -c -k target/release/penta-cli "${RUNNER_TEMP}/penta-cli.zip"
+          scripts/macos_sign.sh notarize "${RUNNER_TEMP}/penta-cli.zip"
+      - name: Delete the signing keychain
+        if: always()
+        run: scripts/macos_sign.sh clean
       - name: Start it and make a workspace
         run: |
           set -euo pipefail
@@ -62,11 +82,17 @@ jobs:
   build-desktop:
     name: Build Penta Desktop (macos-arm64)
     runs-on: macos-latest
+    outputs:
+      notarized: ${{ steps.apple.outputs.notarized }}
     steps:
       - uses: actions/checkout@v7
       - name: Install the pinned Rust toolchain (rust-toolchain.toml)
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
+      - name: Check the Apple secrets
+        id: apple
+        env: *apple
+        run: scripts/macos_sign.sh check >> "${GITHUB_OUTPUT}"
       - name: Build release desktop binary
         # The app starts the command line that lies beside it to give agents Penta's tools.
         run: cargo build --release --locked -p penta -p cli
@@ -85,12 +111,9 @@ jobs:
           cp -R registry dist/resources/registry
           cp -R examples/plugins dist/resources/examples/plugins
 
-      - name: Stage tarball, .app bundle, optional Apple codesign, and .dmg
+      - name: Lay out Penta.app
         env:
           RELEASE_TAG: ${{ github.ref_name }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
         run: |
           set -euo pipefail
           mkdir -p dist/dmg-root
@@ -99,11 +122,9 @@ jobs:
             VERSION="0.1.0"
           fi
 
-          tar -czf dist/penta-desktop-macos-arm64.tar.gz -C target/release penta penta-cli -C "${PWD}/dist" licenses resources
-
           APP_DIR="dist/dmg-root/Penta.app"
+          echo "APP_DIR=${APP_DIR}" >> "${GITHUB_ENV}"
           mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
-          install -m 0755 target/release/penta target/release/penta-cli "${APP_DIR}/Contents/MacOS/"
           cp -R dist/licenses dist/resources/registry dist/resources/examples "${APP_DIR}/Contents/Resources/"
 
           cat > "${APP_DIR}/Contents/Info.plist" <<EOF
@@ -135,33 +156,20 @@ jobs:
           </plist>
           EOF
 
-          if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
-            if [ -n "${APPLE_CERTIFICATE_BASE64:-}" ] && [ -n "${APPLE_CERTIFICATE_PASSWORD:-}" ]; then
-              KEYCHAIN_PATH="${RUNNER_TEMP}/penta-signing.keychain-db"
-              KEYCHAIN_PASS="$(openssl rand -hex 24)"
-              CERT_P12="${RUNNER_TEMP}/penta-cert.p12"
-              printf '%s' "${APPLE_CERTIFICATE_BASE64}" | base64 --decode > "${CERT_P12}"
-              security create-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
-              security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
-              security unlock-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
-              security import "${CERT_P12}" -P "${APPLE_CERTIFICATE_PASSWORD}" -A -t cert -f pkcs12 -k "${KEYCHAIN_PATH}"
-              security list-keychains -d user -s "${KEYCHAIN_PATH}"
-              security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
-              rm -f "${CERT_P12}"
-            fi
+      # The inner program first: the app's signature covers it.
+      - name: Sign the programs and the app
+        env: *apple
+        run: |
+          set -euo pipefail
+          scripts/macos_sign.sh sign dev.penta.cli target/release/penta-cli
+          scripts/macos_sign.sh sign dev.penta.desktop target/release/penta
+          install -m 0755 target/release/penta target/release/penta-cli "${APP_DIR}/Contents/MacOS/"
+          scripts/macos_sign.sh sign dev.penta.desktop "${APP_DIR}"
+          tar -czf dist/penta-desktop-macos-arm64.tar.gz -C target/release penta penta-cli -C "${PWD}/dist" licenses resources
 
-            codesign --force --deep --options runtime --timestamp \
-              --sign "${APPLE_SIGNING_IDENTITY}" "${APP_DIR}"
-            codesign --verify --deep --strict --verbose=2 "${APP_DIR}"
-          else
-            # The linker signs the bare binary only. A bundle whose resources that signature does
-            # not cover is "damaged" to Gatekeeper, which offers no way to open it.
-            codesign --force --deep --sign - "${APP_DIR}"
-            codesign --verify --deep --strict --verbose=2 "${APP_DIR}"
-            echo "APPLE_SIGNING_IDENTITY not set; Penta.app is signed ad hoc."
-          fi
-
-          # The app as people get it lists the plugins it was packed with.
+      - name: Start the app and list the plugins it was packed with
+        run: |
+          set -euo pipefail
           cat > "${RUNNER_TEMP}/plugins.weft" <<EOF
           size 1280 800
           settle
@@ -179,6 +187,19 @@ jobs:
           (cd "${RUNNER_TEMP}/look" && PENTA_HOME="${RUNNER_TEMP}/look-home" PENTA_WEFT_WORKSPACE="${RUNNER_TEMP}/look" \
             "${GITHUB_WORKSPACE}/${APP_DIR}/Contents/MacOS/penta" --script "${RUNNER_TEMP}/plugins.weft")
 
+      # The app and the bare programs of the archive go to Apple first, so that the disk image holds
+      # an app with its ticket.
+      - name: Notarize the app and make the disk image
+        env: *apple
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/notarize"
+          ditto "${APP_DIR}" "${RUNNER_TEMP}/notarize/Penta.app"
+          ditto target/release/penta target/release/penta-cli "${RUNNER_TEMP}/notarize/"
+          ditto -c -k "${RUNNER_TEMP}/notarize" "${RUNNER_TEMP}/notarize.zip"
+          scripts/macos_sign.sh notarize "${RUNNER_TEMP}/notarize.zip"
+          scripts/macos_sign.sh staple "${APP_DIR}"
+
           ln -s /Applications dist/dmg-root/Applications
           hdiutil create \
             -volname "Penta" \
@@ -187,18 +208,13 @@ jobs:
             -format UDZO \
             dist/penta-desktop-macos-arm64.dmg
 
-          if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
-            codesign --force --timestamp \
-              --sign "${APPLE_SIGNING_IDENTITY}" dist/penta-desktop-macos-arm64.dmg
-          fi
+          scripts/macos_sign.sh sign dev.penta.desktop.dmg dist/penta-desktop-macos-arm64.dmg
+          scripts/macos_sign.sh notarize dist/penta-desktop-macos-arm64.dmg
+          scripts/macos_sign.sh staple dist/penta-desktop-macos-arm64.dmg
 
-      - name: Clean up temporary macOS signing keychain
+      - name: Delete the signing keychain
         if: always()
-        run: |
-          if [ -f "${RUNNER_TEMP}/penta-signing.keychain-db" ]; then
-            security delete-keychain "${RUNNER_TEMP}/penta-signing.keychain-db" || true
-          fi
-          rm -f "${RUNNER_TEMP}/penta-cert.p12"
+        run: scripts/macos_sign.sh clean
 
       - uses: actions/upload-artifact@v7
         with:
@@ -228,14 +244,23 @@ jobs:
           find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' | LC_ALL=C sort | xargs sha256sum > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
           cat SHA256SUMS.txt
+      # Stands above the generated notes.
+      - name: Write the release text
+        env:
+          NOTARIZED: ${{ needs.build-desktop.outputs.notarized }}
+          REPO: https://github.com/${{ github.repository }}
+        run: |
+          {
+            echo "Penta runs on macOS 13 or later on Apple silicon."
+            echo
+            if [ "${NOTARIZED}" != true ]; then
+              echo "**Opening it the first time.** Penta is not notarized by Apple, so macOS blocks a copy that a browser downloaded. [Install](${REPO}#install) has two ways around it: install it from Terminal, or choose **Open Anyway** in **System Settings › Privacy & Security**."
+              echo
+            fi
+            echo "What is in this release: [CHANGELOG.md](${REPO}/blob/${GITHUB_REF_NAME}/CHANGELOG.md)."
+          } > release.md
       - uses: softprops/action-gh-release@v3
         with:
-          # Stands above the generated notes.
-          body: |
-            Penta runs on macOS 13 or later on Apple silicon.
-
-            **Opening it the first time.** Penta is not notarized by Apple, so macOS blocks it. Try to open it once, then choose **Open Anyway** in **System Settings › Privacy & Security**. [Install](https://github.com/${{ github.repository }}#install) has the steps, and those for `penta-cli`.
-
-            What is in this release: [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/CHANGELOG.md).
+          body_path: release.md
           generate_release_notes: true
           files: dist/*
