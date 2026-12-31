@@ -1394,3 +1394,146 @@ fn explaining_asks_beside_the_chat_with_the_attached_request() {
     assert!(rt.rect_of("agent-side-dropped").is_some(), "said on screen");
     assert!(!ask(&mut rt, true, 5), "another chat does not get it");
 }
+
+/// A chat on the fake agent, which runs `on_prompt` when it is sent a message.
+fn acp_prompted(name: &str, on_prompt: &str) -> (Runtime<App>, PathBuf) {
+    let (addr, _seen) = provider();
+    let (folder, log) = acp_workspace(name, addr);
+    let script = log.with_extension("sh");
+    let source = std::fs::read_to_string(&script).unwrap().replace(
+        "*'\"method\":\"session/prompt\"'*)\n",
+        &format!("*'\"method\":\"session/prompt\"'*)\n      {on_prompt}\n"),
+    );
+    std::fs::write(&script, source).unwrap();
+    let (mut rt, shots) = open(&folder);
+    step(
+        &mut rt,
+        &shots,
+        "press agent-model\ntick 100\npress agent-model:menu:3\ntick 100",
+    );
+    run_beside(&mut rt);
+    send(&mut rt, &shots, "work");
+    (rt, shots)
+}
+
+/// From here work runs beside the window, as in a real one: headless, the app waits for each
+/// piece of it, and there would be nothing left to stop.
+fn run_beside(rt: &mut Runtime<App>) {
+    rt.update(|app, _| app.inline = false);
+}
+
+fn endings(app: &App) -> Vec<(FinishReason, String)> {
+    let open = app.agent.autonomous.open.as_ref();
+    open.into_iter()
+        .flat_map(|c| &c.entries)
+        .filter_map(|e| match e {
+            AgentEntry::Finished { reason, detail, .. } => Some((*reason, detail.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Both the turn's answer and the agent's end were heard, whichever came first.
+fn agent_is_gone(rt: &mut Runtime<App>) {
+    until(rt, "the end of the turn", |a| !endings(a).is_empty());
+    until(rt, "the agent's end", |a| a.agent.acp.session.is_none());
+    linger(rt);
+}
+
+/// What the fake agent says when it starts a tool.
+const TOOL_STARTS: &str = r#"printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call","toolCallId":"t9","title":"work","kind":"execute","status":"in_progress"}}}\n'"#;
+
+/// Makes the fake agent answer the turn as cancelled before a stop ends it.
+const ANSWERS_A_STOP: &str = r#"bye() { printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled"}}\n' "$id"; exit 0; }; trap bye TERM"#;
+
+/// Starts a turn that a tool keeps busy, stops everything, and checks the chat says so once.
+fn stop_all_ends_the_turn_once(name: &str, on_prompt: &str) {
+    let (mut rt, shots) = acp_prompted(name, on_prompt);
+    let tool = |a: &App| {
+        let open = a.agent.autonomous.open.as_ref()?;
+        open.entries.iter().find_map(|e| match e {
+            AgentEntry::Tool { status, .. } => Some(*status),
+            _ => None,
+        })
+    };
+    until(&mut rt, "the tool", |a| tool(a).is_some());
+    assert!(rt.press_key("shell-footer-stop-all"));
+    agent_is_gone(&mut rt);
+    let cancelled = (FinishReason::Cancelled, String::new());
+    assert_eq!(endings(rt.state()), [cancelled]);
+    assert_eq!(tool(rt.state()), Some(super::model::ToolStatus::Cancelled));
+
+    // The stop holds for that turn only.
+    send(&mut rt, &shots, "again");
+    until(&mut rt, "the next session", |a| {
+        a.agent.acp.session.is_some()
+    });
+    linger(&mut rt);
+    assert_eq!(endings(rt.state()).len(), 1);
+}
+
+#[test]
+fn stop_all_ends_an_acp_turn_as_cancelled_when_the_agent_just_goes() {
+    stop_all_ends_the_turn_once("acp-stop-gone", &format!("{TOOL_STARTS}; sleep 600"));
+}
+
+#[test]
+fn stop_all_ends_an_acp_turn_as_cancelled_when_the_agent_answers_first() {
+    stop_all_ends_the_turn_once(
+        "acp-stop-answers",
+        &format!("{ANSWERS_A_STOP}; {TOOL_STARTS}; sleep 600 & wait"),
+    );
+}
+
+#[test]
+fn stop_all_takes_back_what_an_acp_agent_was_asking() {
+    let asks = r#"printf '{"jsonrpc":"2.0","id":9,"method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"t9","title":"work","kind":"execute","rawInput":{"command":"work"}},"options":[{"optionId":"y","name":"Yes","kind":"allow_once"},{"optionId":"n","name":"No","kind":"reject_once"}]}}\n'"#;
+    let (mut rt, _shots) = acp_prompted(
+        "acp-stop-asking",
+        &format!("{ANSWERS_A_STOP}; {asks}; sleep 600 & wait"),
+    );
+    until(&mut rt, "the question", |a| {
+        !a.agent.acp.permissions.is_empty()
+    });
+    assert!(rt.press_key("shell-footer-stop-all"));
+    agent_is_gone(&mut rt);
+    let cancelled = (FinishReason::Cancelled, String::new());
+    assert_eq!(endings(rt.state()), [cancelled]);
+    assert!(rt.state().agent.acp.permissions.is_empty());
+    let open = rt.state().agent.autonomous.open.as_ref().unwrap();
+    assert_eq!(open.state, AgentTaskState::Idle);
+}
+
+#[test]
+fn stop_all_between_turns_leaves_the_chat_as_it_was() {
+    let (mut rt, _shots, _log) = acp_chat("acp-stop-idle");
+    until(&mut rt, "the answer", |a| !endings(a).is_empty());
+    let before = endings(rt.state());
+    run_beside(&mut rt);
+    assert!(rt.press_key("shell-footer-stop-all"));
+    agent_is_gone(&mut rt);
+    assert_eq!(endings(rt.state()), before);
+}
+
+#[test]
+fn an_acp_agent_that_exits_in_a_turn_is_told_once() {
+    let (mut rt, _shots) = acp_prompted("acp-exits", "exit 3");
+    agent_is_gone(&mut rt);
+    let ends = endings(rt.state());
+    assert_eq!(ends.len(), 1, "{ends:?}");
+    assert_eq!(ends[0].0, FinishReason::Error);
+}
+
+/// Try again writes no new message: how the earlier turn ended is not taken for the end of this one.
+#[test]
+fn a_turn_tried_again_ends_though_the_last_one_has() {
+    let (mut rt, _shots, _log) = acp_chat("acp-retry");
+    assert_eq!(endings(rt.state()).len(), 1);
+    let id = rt.state().agent.autonomous.selected_id.unwrap();
+    run_beside(&mut rt);
+    rt.update(|app, _| super::autonomous::retry_last(app, id));
+    until(&mut rt, "the end of the second turn", |a| {
+        endings(a).len() == 2
+    });
+    assert!(chat_is_over(rt.state()));
+}
