@@ -275,13 +275,13 @@ fn field_signs_out_or_destroys(name: &str, value: &str) -> bool {
     let action = is_action_name(name);
     plain == "query" && mutation_signs_out_or_destroys(value)
         || action && short_value_signs_out_or_destroys(value)
-        || (action || ROUTE_PARAMS.contains(&plain.as_str()))
-            && value.contains('/')
+        // A route is judged as the path it stands for, `page=logout` as `/logout`.
+        || (ROUTE_PARAMS.contains(&plain.as_str()) || action && value.contains('/'))
             && value.split('/').any(segment_signs_out_or_destroys)
 }
 
-/// [`field_signs_out_or_destroys`], or a name that says it by itself: `?logout`, `delete=5`.
-fn pair_signs_out_or_destroys(name: &str, value: &str) -> bool {
+/// Whether a parameter's name says it by itself: `?logout`, `delete=5`.
+fn name_signs_out_or_destroys(name: &str) -> bool {
     let words = value_words(name);
     let signs_out = |word: &str| SIGN_OUT.iter().any(|out| word.starts_with(out));
     ["delete", "destroy"].contains(&normalized_name(name).as_str())
@@ -289,7 +289,11 @@ fn pair_signs_out_or_destroys(name: &str, value: &str) -> bool {
         || words
             .last_chunk::<2>()
             .is_some_and(|two| signs_out(&two.concat()))
-        || field_signs_out_or_destroys(name, value)
+}
+
+/// [`name_signs_out_or_destroys`], or [`field_signs_out_or_destroys`].
+fn pair_signs_out_or_destroys(name: &str, value: &str) -> bool {
+    name_signs_out_or_destroys(name) || field_signs_out_or_destroys(name, value)
 }
 
 /// Whether the pairs of one query or body say the request signs out or deletes. A saved
@@ -364,6 +368,18 @@ fn holds_document(body: &[u8]) -> bool {
         .is_ok_and(|json| json.as_object().is_some_and(has_document))
 }
 
+/// Whether a JSON member's value turns off what its name says, as in `"delete": false`.
+fn says_no(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::Bool(on) => !on,
+        Value::Number(number) => number.as_f64() == Some(0.0),
+        Value::String(text) => ["", "0", "false"].contains(&text.trim()),
+        Value::Array(items) => items.is_empty(),
+        Value::Object(members) => members.is_empty(),
+    }
+}
+
 fn json_signs_out_or_destroys(value: &Value, depth: usize) -> bool {
     let Some(below) = depth.checked_sub(1) else {
         return false;
@@ -377,6 +393,7 @@ fn json_signs_out_or_destroys(value: &Value, depth: usize) -> bool {
             Value::String(text) if name == "operationName" => {
                 !has_document(members) && command_signs_out_or_destroys(text)
             }
+            _ if name_signs_out_or_destroys(name) && !says_no(value) => true,
             Value::String(text) => field_signs_out_or_destroys(name, text),
             _ => json_signs_out_or_destroys(value, below),
         }),
@@ -508,6 +525,41 @@ mod tests {
             ("GET", "/items?action=undelete", ""),
         ] {
             assert!(!unsafe_to(method, path, body), "{method} {path} {body}");
+        }
+    }
+
+    #[test]
+    fn a_route_or_a_json_name_that_signs_out_or_deletes_is_held_back() {
+        let held = |path: &str, body: &str| {
+            may_sign_out_or_destroy(&AuditRequest {
+                method: if body.is_empty() { "GET" } else { "POST" }.to_string(),
+                url: format!("http://app.test{path}"),
+                headers: [("Content-Type", "application/json")].into_iter().collect(),
+                body: body.as_bytes().to_vec(),
+            })
+        };
+        for (path, body) in [
+            ("/index.php?page=logout", ""),
+            ("/index.php?r=signout", ""),
+            ("/?controller=delete-user", ""),
+            ("/?route=account/logout", ""),
+            ("/items", r#"{"delete":[1,2]}"#),
+            ("/items", r#"{"delete":5}"#),
+            ("/items", r#"{"delete":"5"}"#),
+            ("/items", r#"{"logout":true}"#),
+            ("/items", r#"{"item":{"id":5,"_destroy":1}}"#),
+        ] {
+            assert!(held(path, body), "{path} {body}");
+        }
+        for (path, body) in [
+            ("/index.php?page=2", ""),
+            ("/index.php?page=login", ""),
+            ("/?path=/docs/undelete", ""),
+            ("/items", r#"{"delete":false,"_destroy":0,"logout":null}"#),
+            ("/items", r#"{"delete":[],"_destroy":"false"}"#),
+            ("/items", r#"{"canDelete":true,"deletedAt":5}"#),
+        ] {
+            assert!(!held(path, body), "{path} {body}");
         }
     }
 }

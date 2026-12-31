@@ -10,8 +10,8 @@ use std::rc::Rc;
 use weft::kit::Tone;
 use weft::{Align, Builtin, Cx, El, col, row};
 
-use super::autonomous::{Resolved, resolve_provider};
-use super::backend::provider_error_words;
+use super::autonomous::{FALLBACK_MODEL, Resolved, resolve_provider};
+use super::backend::{ProviderView, provider_error_words};
 use super::model::{Backend, ChatId};
 use super::said::said;
 use super::{chat, composer, settings};
@@ -105,11 +105,14 @@ pub fn question_of(raw: &str) -> Option<String> {
 
 /// Opens the panel and asks `question` in it. It is a new question, so what an earlier one
 /// had attached is left behind; `attachment` goes with this one and the ones typed after it.
-pub fn open_and_ask(app: &mut App, question: String, attachment: Option<Attachment>) {
+///
+/// An external agent does not answer here, a linked model does: beside such a chat a question
+/// with an attachment is only typed, for the person to send. Returns whether it was.
+pub fn open_and_ask(app: &mut App, question: String, attachment: Option<Attachment>) -> bool {
     app.agent.side.open = true;
     if app.agent.side.busy {
         app.toast(Tone::Neutral, app.text("agent.side.still_answering"));
-        return;
+        return false;
     }
     app.agent.side.dropped = (attachment.is_none() && app.agent.side.attached.is_some())
         .then_some("agent.side.dropped_new");
@@ -119,7 +122,48 @@ pub fn open_and_ask(app: &mut App, question: String, attachment: Option<Attachme
         backend: app.agent.autonomous.setup().backend.clone(),
         model: None,
     });
+    if outside_model(app).is_some() {
+        let input = &mut app.agent.side.input;
+        if input.trim().is_empty() {
+            *input = question;
+        } else if !input.ends_with(&question) {
+            input.push(' ');
+            input.push_str(&question);
+        }
+        return true;
+    }
     ask(app, question, false);
+    false
+}
+
+/// The model that gets the attachment, when it is not the chat's own: beside an external
+/// agent's chat the default linked model answers, as [`resolve_provider`] picks it, and the
+/// fallbacks when it fails.
+pub(super) fn outside_model(app: &App) -> Option<String> {
+    let attached = app.agent.side.attached.as_ref()?;
+    if !attached.backend.as_ref().is_some_and(Backend::is_acp) {
+        return None;
+    }
+    let linked = &app.agent.linked;
+    let named = |p: &ProviderView| format!("{} ({})", p.model, p.name);
+    let Some(first) = linked.provider_for(None) else {
+        return Some(if linked.loaded {
+            format!("{FALLBACK_MODEL} (Ollama)")
+        } else {
+            app.text("agent.models.loading")
+        });
+    };
+    let others = linked.providers.iter();
+    let others = others.filter(|p| p.fallback && p.id != first.id).map(named);
+    let others = others.collect::<Vec<_>>().join(", ");
+    Some(if others.is_empty() {
+        named(first)
+    } else {
+        app.format(
+            "agent.side.outside_or",
+            &[("model", &named(first)), ("others", &others)],
+        )
+    })
 }
 
 /// Takes the attachment off when the chat or the model it was made for is not the one now.
@@ -335,7 +379,12 @@ pub fn side_part(app: &App, cx: &Cx, width: f32) -> El<App> {
             width,
             &app.text("agent.side.title"),
             &app.text("agent.side.sentence"),
-            &starters,
+            // They ask about the workspace, and would replace what was typed for the request.
+            if side.attached.is_some() {
+                &[]
+            } else {
+                &starters
+            },
             fill,
         )
     } else {
@@ -397,7 +446,12 @@ pub fn side_part(app: &App, cx: &Cx, width: f32) -> El<App> {
             .wrap(true)
             .max_lines(4)
     };
+    let outside = outside_model(app);
     let attached = side.attached.as_ref().map(|a| {
+        let goes = match &outside {
+            Some(model) => cx.format("agent.side.outside", &[("model", model)]),
+            None => cx.text("agent.side.attached").to_string(),
+        };
         col()
             .key("agent-side-attached")
             .w_full()
@@ -411,10 +465,7 @@ pub fn side_part(app: &App, cx: &Cx, width: f32) -> El<App> {
                 &a.attachment.label,
                 Rc::new(|app: &mut App| app.agent.side.attached = None),
             )))
-            .child(note(
-                "agent-side-attached-note",
-                cx.text("agent.side.attached"),
-            ))
+            .child(note("agent-side-attached-note", &goes))
     });
     let dropped = side.dropped.map(|why| {
         row()

@@ -278,3 +278,33 @@ fn a_cookie_a_server_set_names_no_secret() {
         Some("kept=1")
     );
 }
+
+#[tokio::test]
+async fn a_handle_you_saved_in_the_cookie_jar_is_filled() -> TestResult {
+    let mut lab = lab().await?;
+    let jar = proxy::SessionJarStore::with_cookies(vec![domain::SessionCookieRecord {
+        id: "127.0.0.1:/:sid".to_string(),
+        domain: "127.0.0.1".to_string(),
+        path: "/".to_string(),
+        name: "sid".to_string(),
+        value: HANDLE.to_string(),
+        secure: false,
+        http_only: true,
+        updated_at_ms: 0,
+    }]);
+    let pipeline = proxy::ProxyPipelineControls::default().with_saved_session_jar(jar.into());
+    let options = ReplayOptions {
+        pipeline: Some(&pipeline),
+        ..lab.options()
+    };
+    let request = lab.request("/a", None, "");
+    proxy::replay_with_options(&request, &lab.policy, &lab.store, options).await?;
+    let heads = lab.heads().concat();
+    assert!(heads.contains(&format!("sid={SECRET}")), "{heads}");
+    let rows = lab.store.list_traffic(10)?;
+    assert!(
+        rows.iter()
+            .all(|row| !row.request_headers_json.contains(SECRET))
+    );
+    Ok(())
+}

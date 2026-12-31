@@ -17,6 +17,8 @@ pub(crate) struct ProviderView {
     pub base_url: String,
     /// Whether an API key is stored for it (a local model needs none).
     pub key_set: bool,
+    /// It answers when the model that was asked fails.
+    pub fallback: bool,
 }
 
 impl ProviderView {
@@ -50,6 +52,7 @@ impl Linked {
                     model: p.model.clone(),
                     base_url: p.base_url.clone(),
                     key_set: view.secrets_set.contains(&format!("llm:{}", p.id)),
+                    fallback: p.fallback,
                 })
                 .collect(),
             default_provider: view.settings.default_provider.clone(),

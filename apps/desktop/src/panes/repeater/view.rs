@@ -11,7 +11,7 @@ use proxy::replay::{HttpVersion, RedirectStop};
 use weft::kit::ContextMenuModel;
 use weft::{Act, Align, Cx, El, Shortcuts, col, el, wrap_row};
 
-use super::wire::{content_length_mismatch, origin_of};
+use super::wire::{content_length_mismatch, origin_of, unedited_bytes};
 use super::{
     Hop, Restored, SAVE_DELAY, Sent, Tab, dialog, flush, race, send, set_text, show_hop, strip,
 };
@@ -204,6 +204,26 @@ fn request_message(tab: &Tab) -> Message {
     };
     let mut msg = Message::from_raw(&url, tab.text.clone(), None, "Repeater");
     msg.record = sent.map(|hop| hop.traffic_id);
+    msg.request_body = unedited_bytes(&tab.text, tab.held.as_ref());
+    msg
+}
+
+/// The shown `hop` of a send as the message menu takes it.
+fn response_message(tab: &Tab, sent: &Sent, hop: &Hop) -> Message {
+    let mut msg = Message::from_raw(
+        &hop.url,
+        sent.raw.clone(),
+        Some(response_text(
+            hop.status,
+            version_text(hop.version),
+            &hop.headers,
+            &hop.body_text,
+        )),
+        "Repeater",
+    );
+    msg.method = hop.method.clone();
+    msg.record = Some(hop.traffic_id);
+    msg.request_body = unedited_bytes(&sent.raw, tab.held.as_ref());
     msg
 }
 
@@ -303,26 +323,16 @@ fn response_half<'a>(
             let get: fn(&mut App) -> &mut ContextMenuModel = |s| &mut s.repeater.response_menu;
             // The message's menu is built only while it is open.
             match tab.shown().filter(|_| r.response_menu.is_open()) {
-                Some(sent) => {
-                    let mut msg = Message::from_raw(
-                        &hop.url,
-                        sent.raw.clone(),
-                        Some(response_text(
-                            hop.status,
-                            version_text(hop.version),
-                            &hop.headers,
-                            &hop.body_text,
-                        )),
-                        "Repeater",
-                    );
-                    msg.method = hop.method.clone();
-                    msg.record = Some(hop.traffic_id);
-                    half.menu(
-                        &r.response_menu,
-                        get,
-                        message::menu(app, cx, &msg, MenuKind::default()),
-                    )
-                }
+                Some(sent) => half.menu(
+                    &r.response_menu,
+                    get,
+                    message::menu(
+                        app,
+                        cx,
+                        &response_message(tab, sent, hop),
+                        MenuKind::default(),
+                    ),
+                ),
                 None => half.menu(&r.response_menu, get, Vec::new()),
             }
         }
@@ -456,6 +466,54 @@ mod tests {
         assert_eq!(bytes(1234567), "1,234,567 B");
         assert_eq!(bytes(12), "12 B");
         assert_eq!(hop_path("https://a.test/x?y"), "a.test/x?y");
+    }
+
+    #[test]
+    fn the_menus_hand_on_the_exact_bytes_of_an_unedited_body() {
+        use crate::panes::repeater::wire::HeldBody;
+
+        let raw = "POST /up HTTP/1.1\nHost: a.test\n\n[Binary body, 3 bytes]";
+        let mut tab = Tab::new("t".into(), "T".into());
+        tab.target = "https://a.test".into();
+        tab.text = raw.into();
+        tab.held = Some(HeldBody {
+            text: "[Binary body, 3 bytes]".into(),
+            bytes: vec![0x00, 0xff, 0xfe],
+        });
+        let sent = |raw: &str| Sent {
+            sent_at_ms: 0,
+            target: "https://a.test".into(),
+            raw: raw.into(),
+            hops: Vec::new(),
+            stop: RedirectStop::Final,
+            error: None,
+        };
+        let hop = Hop {
+            method: "POST".into(),
+            url: "https://a.test/up".into(),
+            traffic_id: 7,
+            status: 200,
+            headers: HeaderList::new(),
+            body_text: String::new(),
+            body: Vec::new(),
+            body_len: 0,
+            duration_ms: 1,
+            version: None,
+            reused: None,
+            restored: Restored::Live,
+        };
+        let exact = Some(vec![0x00, 0xff, 0xfe]);
+        assert_eq!(request_message(&tab).request_body, exact);
+        assert_eq!(response_message(&tab, &sent(raw), &hop).request_body, exact);
+
+        // An edited body is what the text says.
+        let edited = raw.replace("[Binary body, 3 bytes]", "typed");
+        tab.text = edited.clone();
+        assert_eq!(request_message(&tab).request_body, None);
+        assert_eq!(
+            response_message(&tab, &sent(&edited), &hop).request_body,
+            None
+        );
     }
 
     fn window() -> (tempfile::TempDir, Runtime<App>) {

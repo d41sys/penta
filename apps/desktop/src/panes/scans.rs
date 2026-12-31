@@ -660,6 +660,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_recorded_request_too_large_to_read_is_counted_as_not_tested() {
+        use proxy::scan_report::UntestedReason;
+
+        let (deps, dir) = test_deps(ScopePolicy::new(vec![], vec![], true));
+        let body = vec![b'a'; proxy::DEFAULT_MAX_DECODED_BYTES + 1];
+        let hash = deps.blobs.put(&body, &domain::blobs::pin()).unwrap();
+        let traffic = deps
+            .store
+            .record_traffic(&domain::TrafficRecord {
+                id: 0,
+                timestamp_ms: 1,
+                method: "POST".into(),
+                host: "127.0.0.1:9".into(),
+                path: "/upload?q=1".into(),
+                status_code: 200,
+                request_blob_hash: Some(hash),
+                response_blob_hash: None,
+                request_headers_json: "[]".into(),
+                response_headers_json: "[]".into(),
+                scheme: domain::TrafficScheme::Http,
+                tool: domain::TrafficTool::Proxy,
+                http_version: String::new(),
+                state: domain::TrafficState::Complete,
+                state_reason: String::new(),
+                request_body_missing: false,
+            })
+            .unwrap();
+        let reg = Arc::new(ScanRegistry::new());
+        for (kind, active_audit, stopped) in [
+            (ScanKind::Audit, false, false),
+            (ScanKind::Api, false, false),
+            (ScanKind::Api, true, false),
+            (ScanKind::ParamDiscovery, false, false),
+            (ScanKind::Desync, false, false),
+            (ScanKind::Api, false, true),
+            (ScanKind::Desync, false, true),
+        ] {
+            let mut spec = ScanTaskSpec::default_for(kind);
+            spec.traffic_ids = vec![traffic];
+            spec.api.active_audit = active_audit;
+            let (id, _, control) = reg.insert_task(spec.clone()).unwrap();
+            let mut ends = ScanState::Incomplete;
+            if stopped {
+                control.stop();
+                ends = ScanState::Stopped;
+            }
+            let deps = deps.clone();
+            run_task_in_registry(Arc::clone(&reg), None, deps, id, spec, Vec::new(), control).await;
+            let detail = reg.get(id).unwrap();
+            assert_eq!(detail.summary.state, ends, "{kind:?}");
+            assert_eq!(detail.summary.untested, 1, "{kind:?}");
+            assert_eq!(detail.untested.count(UntestedReason::Unreadable), 1);
+            assert!(detail.untested.listed()[0].url.ends_with("/upload?q=1"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn a_scan_that_left_inputs_untested_ends_incomplete() {
         use proxy::scan_report::UntestedReason;
         use weft::kit::Tone;

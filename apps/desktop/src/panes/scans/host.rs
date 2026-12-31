@@ -413,11 +413,13 @@ fn proxy_browser_flags(proxy_addr: SocketAddr, ca_spki_sha256: &str) -> Vec<Stri
     ]
 }
 
+/// The request History holds under `id`; `Err` is one whose body is larger than
+/// [`DEFAULT_MAX_DECODED_BYTES`], without it.
 fn request_from_traffic(
     store: &WorkspaceStore,
     blobs: &BlobStore,
     id: i64,
-) -> Option<Result<AuditRequest, String>> {
+) -> Option<Result<AuditRequest, AuditRequest>> {
     let record = store.get_traffic_by_id(id).ok()??;
     let url = crate::host::record_url(&record);
     let request_headers = HeaderList::from_json(&record.request_headers_json).unwrap_or_default();
@@ -432,12 +434,13 @@ fn request_from_traffic(
     let (body, decoded) =
         match decode_http_body(coding.as_deref(), &raw_body, DEFAULT_MAX_DECODED_BYTES) {
             Ok(decoded) => (decoded.bytes, true),
-            Err(EncodingError::LimitExceeded { limit }) => {
-                return Some(Err(format!(
-                    "{} {}: its body is larger than {limit} bytes, so it is not tested",
-                    record.method,
-                    proxy::shown_url(&url)
-                )));
+            Err(EncodingError::LimitExceeded { .. }) => {
+                return Some(Err(AuditRequest {
+                    method: record.method,
+                    url,
+                    headers: request_headers,
+                    body: Vec::new(),
+                }));
             }
             Err(_) => (raw_body, false),
         };
@@ -757,6 +760,15 @@ fn run_passive_scan(
     }
 }
 
+/// How a phase whose report names no ending of its own ended.
+fn ending_of(control: &AttackControl) -> ScanEnding {
+    if control.is_stopped() {
+        ScanEnding::Stopped
+    } else {
+        ScanEnding::Completed
+    }
+}
+
 pub(crate) async fn run_task_in_registry(
     registry: Arc<ScanRegistry>,
     ui: Option<Proxy<App>>,
@@ -774,12 +786,25 @@ pub(crate) async fn run_task_in_registry(
         run_passive_scan(&registry, &ui, &deps, id, &spec);
     }
     let mut requests: Vec<AuditRequest> = Vec::new();
+    // What was left out before the last phase, listed with what that one leaves.
+    let mut held_back = Untested::default();
     if spec.kind != ScanKind::Passive {
         for tid in &spec.traffic_ids {
             match request_from_traffic(&deps.store, &deps.blobs, *tid) {
                 Some(Ok(request)) => requests.push(request),
                 Some(Err(left)) => {
-                    update_and_emit(&registry, &ui, id, |e| e.log("error", left));
+                    held_back.add_request(&left, UntestedReason::Unreadable);
+                    update_and_emit(&registry, &ui, id, |e| {
+                        e.log(
+                            "error",
+                            format!(
+                                "{} {}: its body is larger than {DEFAULT_MAX_DECODED_BYTES} \
+                                 bytes, so it is not tested",
+                                left.method,
+                                proxy::shown_url(&left.url)
+                            ),
+                        );
+                    });
                 }
                 None => {}
             }
@@ -816,8 +841,6 @@ pub(crate) async fn run_task_in_registry(
     let mut signed_out = false;
     // One limit of sign-ins for the crawl and the audit after it.
     let budget = Arc::new(LoginBudget::default());
-    // What the phases before the audit left out, listed with what the audit leaves.
-    let mut held_back = Untested::default();
     // The requests among the audit's that a crawled form makes.
     let mut form_requests = Vec::new();
     if matches!(spec.kind, ScanKind::Crawl | ScanKind::CrawlAndAudit) {
@@ -1083,7 +1106,6 @@ pub(crate) async fn run_task_in_registry(
     }
 
     let mut api_sent = 0usize;
-    // What the API phase left out, which the audit phase's report must not replace.
     if spec.kind == ScanKind::Api {
         update_and_emit(&registry, &ui, id, |e| {
             e.summary.items_total = requests.len();
@@ -1118,7 +1140,7 @@ pub(crate) async fn run_task_in_registry(
         api_sent = report.requests_sent;
         failed = report.error.is_some();
         signed_out = report.signed_out;
-        held_back = report.untested.clone();
+        held_back.merge(report.untested);
         update_and_emit(&registry, &ui, id, |e| {
             e.summary.items_done = report.items_done;
             e.summary.requests_sent = report.requests_sent;
@@ -1138,10 +1160,9 @@ pub(crate) async fn run_task_in_registry(
                     ),
                 );
             }
-            if (signed_out || !spec.kind.uses_audit(spec.api.active_audit))
-                && report.untested.total() > 0
+            if (signed_out || !spec.kind.uses_audit(spec.api.active_audit)) && held_back.total() > 0
             {
-                e.end(ScanEnding::Completed, report.untested);
+                e.end(ending_of(&control), held_back.clone());
             }
         });
     }
@@ -1199,6 +1220,9 @@ pub(crate) async fn run_task_in_registry(
                 e.summary.error = Some(err.clone());
                 e.log("error", err.clone());
             }
+            if held_back.total() > 0 {
+                e.end(ending_of(&control), held_back.clone());
+            }
         });
     }
 
@@ -1218,7 +1242,7 @@ pub(crate) async fn run_task_in_registry(
             bus: Some(&deps.bus),
             sessions: Some(&deps.sessions),
         };
-        let report = run_param_miner(
+        let mut report = run_param_miner(
             &requests,
             &spec.params,
             ctx,
@@ -1251,6 +1275,7 @@ pub(crate) async fn run_task_in_registry(
             },
         )
         .await;
+        report.untested.merge(held_back.clone());
         update_and_emit(&registry, &ui, id, |e| {
             e.summary.items_done = report.items_done;
             e.summary.requests_sent = report.requests_sent;
