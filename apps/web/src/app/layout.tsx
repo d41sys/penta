@@ -5,7 +5,7 @@ import "./globals.css";
 export const metadata: Metadata = {
   title: "Penta, AI-Native Security Desktop Workbench",
   description:
-    "Autonomous security agents with inline approval gates, live Dual Attack Graph, 20 hybrid DAG workflows, white-box Code Review, Secret Vault, and native HTTP Proxy in one desktop app. Join Wave 1 on oursnerver.com.",
+    "Autonomous security agents with inline approval gates, live Dual Attack Graph, 20 hybrid DAG workflows, white-box Code Review, Secret Vault, and native HTTP Proxy in one desktop app. For macOS on Apple silicon.",
 };
 
 export default function RootLayout({

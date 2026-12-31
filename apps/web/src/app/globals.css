@@ -415,7 +415,7 @@ code,
   padding-top: var(--section-gap-l);
 }
 
-.section--whitelist {
+.section--download {
   padding-top: var(--section-gap);
   padding-bottom: var(--section-gap);
   border-bottom: var(--rule-hair) solid var(--color-rule);
@@ -999,22 +999,22 @@ code,
   color: var(--color-muted);
 }
 
-/* Section 6: Wave 1 Whitelist beside Target Scope screen + FAQ */
-.wl-split {
+/* Section 6: Download, Target Scope screen and FAQ beside the release news form */
+.download-split {
   display: grid;
   grid-template-columns: minmax(0, 6fr) minmax(0, 6fr);
   gap: var(--space-2xl);
   align-items: start;
 }
 
-.wl-left {
+.download-left {
   display: flex;
   flex-direction: column;
   gap: var(--space-md);
   min-width: 0;
 }
 
-.wl-head {
+.download-head {
   margin-bottom: var(--space-sm);
 }
 
@@ -1066,14 +1066,14 @@ code,
   max-width: 56ch;
 }
 
-.wl-right {
+.download-right {
   min-width: 0;
   position: sticky;
   top: var(--space-3xl);
   z-index: var(--z-sticky);
 }
 
-.wl-panel {
+.news-panel {
   padding: var(--space-xl);
   border-radius: var(--radius-card);
   outline: var(--rule-hair) solid var(--color-rule-2);
@@ -1085,21 +1085,21 @@ code,
   gap: var(--space-lg);
 }
 
-.wl-field {
+.news-field {
   display: flex;
   flex-direction: column;
   gap: var(--space-xs);
   min-width: 0;
 }
 
-.wl-field label {
+.news-field label {
   font-size: var(--text-sm);
   font-weight: 500;
   color: var(--color-ink-2);
 }
 
-.wl-field input,
-.wl-field select {
+.news-field input,
+.news-field select {
   width: 100%;
   min-height: 50px;
   padding: 0 var(--space-md);
@@ -1112,54 +1112,60 @@ code,
   outline-offset: -3px;
 }
 
-.wl-field input::placeholder {
+/* The browser's own select insets its words and arrow differently from an input */
+.news-field select {
+  appearance: none;
+  padding-right: calc(var(--space-md) * 2 + 12px);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%239aa3b2' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2 4l4 4 4-4'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right var(--space-md) center;
+  background-size: 12px 12px;
+}
+
+.news-field input::placeholder {
   color: var(--color-muted);
 }
 
-.wl-field input:focus-visible,
-.wl-field select:focus-visible {
+.news-field input:focus-visible,
+.news-field select:focus-visible {
   outline-color: var(--color-focus);
 }
 
-.wl-field input[aria-invalid="true"] {
+.news-field input[aria-invalid="true"] {
   border-color: var(--color-error);
 }
 
-.wl-field input:disabled,
-.wl-field select:disabled {
+.news-field input:disabled,
+.news-field select:disabled {
   opacity: 0.55;
   cursor: not-allowed;
 }
 
-.wl-row {
+.news-row {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: var(--space-md);
 }
 
-.wl-submit-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-md);
+.news-submit {
+  align-self: flex-start;
 }
 
-.wl-note {
-  font-size: var(--text-sm);
-  color: var(--color-muted);
+/* An empty message takes no room, and stays in the page so a screen reader hears it change */
+.news-status:empty {
+  margin-top: calc(var(--space-lg) * -1);
 }
 
-.wl-status {
-  min-height: 1lh;
+.news-status {
   font-size: var(--text-sm);
   color: var(--color-ink-2);
 }
 
-.wl-status.is-error {
+.news-status.is-error {
   color: var(--color-error);
 }
 
-.wl-status.is-success {
+.news-status.is-success {
   color: var(--color-success);
 }
 
@@ -1227,8 +1233,8 @@ code,
   .spec-rows__item,
   .walkthrough,
   .suite-panel,
-  .wl-split,
-  .wl-row {
+  .download-split,
+  .news-row {
     grid-template-columns: minmax(0, 1fr);
     gap: var(--space-lg);
   }
@@ -1256,7 +1262,7 @@ code,
     display: block;
   }
 
-  .wl-right {
+  .download-right {
     position: static;
   }
 
@@ -1376,7 +1382,7 @@ code,
   }
 
   .suite-panel,
-  .wl-panel {
+  .news-panel {
     padding: var(--space-lg);
   }
 }

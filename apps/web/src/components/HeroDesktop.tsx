@@ -2,6 +2,7 @@
 
 import { useRef, useState } from "react";
 import { motion, useScroll, useTransform } from "framer-motion";
+import { RELEASE } from "@/lib/release";
 
 const EASE_OUT: [number, number, number, number] = [0.16, 1, 0.3, 1];
 
@@ -99,8 +100,8 @@ export function HeroDesktop() {
             animate={{ opacity: 1, y: 0 }}
             transition={{ duration: 0.6, delay: 0.16, ease: EASE_OUT }}
           >
-            <a href="#whitelist" className="btn btn--primary">
-              Join Wave 1 whitelist
+            <a href={RELEASE.dmg} className="btn btn--primary">
+              Download v{RELEASE.version} for macOS
             </a>
             <a href="#platform" className="btn btn--quiet">
               Tour the platform

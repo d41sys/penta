@@ -47,7 +47,7 @@ This page lists what Penta does, with a pointer to the code that backs each clai
 | Desktop | 37 panes in tabs, splits and docks, with a palette and themes | [`apps/desktop/src/panes/mod.rs`](apps/desktop/src/panes/mod.rs) |
 | CLI | Headless workspace, proxy, export, gate and MCP commands | [`apps/cli/src/main.rs`](apps/cli/src/main.rs) |
 | Daemon | Keeps sessions alive across window restarts | [`apps/daemon/src/main.rs`](apps/daemon/src/main.rs) |
-| Web | The marketing site with a whitelist form | [`apps/web`](apps/web/package.json) |
+| Web | The marketing site with a download button and a sign-up form for release news | [`apps/web`](apps/web/package.json) |
 | Engineering | `just check`, nextest, a layout lint, script goldens, a layer checker | [`justfile`](justfile) |
 
 ## The proxy
@@ -300,7 +300,7 @@ Tests live in [`apps/cli/tests/it`](apps/cli/tests/it/main.rs).
 
 ## The web site
 
-[`apps/web`](apps/web/package.json) is a Next.js site that introduces Penta, with a suite explorer, a theme comparison and a whitelist form that stores sign-ups through an API route ([`apps/web/src/app/page.tsx`](apps/web/src/app/page.tsx), [`apps/web/src/lib/whitelist-store.ts`](apps/web/src/lib/whitelist-store.ts)).
+[`apps/web`](apps/web/package.json) is a Next.js site that introduces Penta, with a suite explorer, a theme comparison, a download button for the current release ([`apps/web/src/lib/release.ts`](apps/web/src/lib/release.ts)) and a form for release news that stores sign-ups through an API route ([`apps/web/src/app/page.tsx`](apps/web/src/app/page.tsx), [`apps/web/src/lib/release-news-store.ts`](apps/web/src/lib/release-news-store.ts)).
 
 ## Operating systems
 

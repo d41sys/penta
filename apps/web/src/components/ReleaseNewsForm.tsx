@@ -2,18 +2,17 @@
 
 import { useRef, useState, type FormEvent } from "react";
 import { EncryptedText } from "@/components/EncryptedText";
-import { ALLOWED_WORKFLOWS, type TargetWorkflow } from "@/lib/whitelist-types";
+import { ALLOWED_WORKFLOWS, type TargetWorkflow } from "@/lib/release-news-types";
 
 interface SubmitResponse {
   ok: boolean;
   alreadyRegistered?: boolean;
-  id?: string;
   message?: string;
   error?: string;
   field?: "email" | "workflow" | "handle";
 }
 
-export function WhitelistForm() {
+export function ReleaseNewsForm() {
   const [email, setEmail] = useState("");
   const [workflow, setWorkflow] = useState<TargetWorkflow>(ALLOWED_WORKFLOWS[0]);
   const [handle, setHandle] = useState("");
@@ -45,7 +44,7 @@ export function WhitelistForm() {
     setStatus({ kind: "idle", message: "" });
 
     try {
-      const res = await fetch("/api/whitelist", {
+      const res = await fetch("/api/release-news", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
@@ -62,7 +61,7 @@ export function WhitelistForm() {
           field: data.field,
           message:
             data.error ||
-            "Could not record your request. Check your details and try again.",
+            "Could not save your sign-up. Check your details and try again.",
         });
         if (data.field === "workflow") workflowRef.current?.focus();
         else if (data.field === "handle") handleRef.current?.focus();
@@ -72,8 +71,7 @@ export function WhitelistForm() {
 
       setStatus({
         kind: "success",
-        message:
-          data.message || `Queued for Wave 1 (${data.id || "recorded"}).`,
+        message: data.message || "You are on the list for new releases.",
       });
       if (!data.alreadyRegistered) {
         setEmail("");
@@ -83,7 +81,7 @@ export function WhitelistForm() {
       setStatus({
         kind: "error",
         message:
-          "Could not reach the local whitelist endpoint. Confirm the server is running.",
+          "Could not reach the server. Check your connection and try again.",
       });
     } finally {
       setBusy(false);
@@ -92,16 +90,17 @@ export function WhitelistForm() {
 
   return (
     <form
-      className="wl-panel"
+      className="news-panel"
       onSubmit={handleSubmit}
       noValidate
-      aria-labelledby="whitelist-heading"
+      aria-labelledby="news-heading"
     >
-      <div className="wl-field">
-        <label htmlFor="wl-email">Work or research email</label>
+      <h3 id="news-heading">Get an email when a new version is out</h3>
+      <div className="news-field">
+        <label htmlFor="news-email">Email</label>
         <input
           ref={emailRef}
-          id="wl-email"
+          id="news-email"
           name="email"
           type="email"
           autoComplete="email"
@@ -115,17 +114,17 @@ export function WhitelistForm() {
               ? "true"
               : undefined
           }
-          aria-describedby="wl-status"
+          aria-describedby="news-status"
           disabled={busy}
         />
       </div>
 
-      <div className="wl-row">
-        <div className="wl-field">
-          <label htmlFor="wl-workflow">Primary workflow</label>
+      <div className="news-row">
+        <div className="news-field">
+          <label htmlFor="news-workflow">Primary workflow</label>
           <select
             ref={workflowRef}
-            id="wl-workflow"
+            id="news-workflow"
             name="workflow"
             value={workflow}
             onChange={(e) => setWorkflow(e.target.value as TargetWorkflow)}
@@ -139,11 +138,11 @@ export function WhitelistForm() {
           </select>
         </div>
 
-        <div className="wl-field">
-          <label htmlFor="wl-handle">GitHub or X handle (optional)</label>
+        <div className="news-field">
+          <label htmlFor="news-handle">GitHub or X handle (optional)</label>
           <input
             ref={handleRef}
-            id="wl-handle"
+            id="news-handle"
             name="handle"
             type="text"
             autoComplete="username"
@@ -156,23 +155,18 @@ export function WhitelistForm() {
         </div>
       </div>
 
-      <div className="wl-submit-row">
-        <button
-          type="submit"
-          className="btn btn--primary"
-          disabled={busy}
-          aria-busy={busy}
-        >
-          {busy ? "Recording request…" : "Request Wave 1 invite"}
-        </button>
-        <span className="wl-note">
-          Small-batch early access before oursnerver.com release.
-        </span>
-      </div>
+      <button
+        type="submit"
+        className="btn news-submit"
+        disabled={busy}
+        aria-busy={busy}
+      >
+        {busy ? "Signing up…" : "Sign up"}
+      </button>
 
       <p
-        id="wl-status"
-        className={`wl-status ${
+        id="news-status"
+        className={`news-status ${
           status.kind === "error"
             ? "is-error"
             : status.kind === "success"
