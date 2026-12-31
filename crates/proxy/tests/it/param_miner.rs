@@ -109,7 +109,7 @@ async fn hidden_query_header_and_json_names_are_found() -> TestResult {
             method: "GET".into(),
             url: format!("http://{addr}/search?q=shoes"),
             headers: HeaderList::new(),
-            body: String::new(),
+            body: Vec::new(),
         },
         AuditRequest {
             method: "POST".into(),
@@ -121,7 +121,7 @@ async fn hidden_query_header_and_json_names_are_found() -> TestResult {
             method: "GET".into(),
             url: format!("http://{addr}/echo?a=1"),
             headers: HeaderList::new(),
-            body: String::new(),
+            body: Vec::new(),
         },
     ];
     let report = run_param_miner(
@@ -184,7 +184,7 @@ async fn a_spent_budget_or_a_silent_server_leaves_mining_unfinished() -> TestRes
         method: "GET".into(),
         url: format!("http://{addr}{path}"),
         headers: HeaderList::new(),
-        body: String::new(),
+        body: Vec::new(),
     };
     let control = AttackControl::default();
 

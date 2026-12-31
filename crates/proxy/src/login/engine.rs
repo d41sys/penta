@@ -1,5 +1,6 @@
 //! Running a login's steps and its check, and the session they give.
 
+use protect::WrittenHandles;
 use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
@@ -454,7 +455,14 @@ async fn run_steps(
         };
         let sent = crate::egress::timeout_paced(
             registry.step_timeout,
-            replay_once(&request, policy, ctx.store, step_options(ctx), wire),
+            replay_once(
+                &request,
+                policy,
+                ctx.store,
+                step_options(ctx),
+                wire,
+                WrittenHandles::of(&request.url, &request.headers, &request.body),
+            ),
         )
         .await;
         let (response, received) = match sent {
@@ -544,7 +552,14 @@ pub(crate) async fn ask(
     };
     let sent = crate::egress::timeout_paced(
         registry.step_timeout,
-        replay_once(&request, policy, ctx.store, step_options(ctx), wire),
+        replay_once(
+            &request,
+            policy,
+            ctx.store,
+            step_options(ctx),
+            wire,
+            WrittenHandles::of(&request.url, &request.headers, &request.body),
+        ),
     )
     .await;
     let Ok(Ok((response, received))) = sent else {

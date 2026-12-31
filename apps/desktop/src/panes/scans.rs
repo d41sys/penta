@@ -217,7 +217,7 @@ fn message_spec(msg: &Message, active: bool) -> Result<ScanTaskSpec, String> {
             .filter(|(n, _)| !skip.iter().any(|s| n.eq_ignore_ascii_case(s)))
             .map(|(n, v)| (n.to_string(), v.to_string()))
             .collect(),
-        body: raw.body,
+        body: raw.body.into_bytes(),
     }];
     spec.response.clone_from(&msg.response);
     Ok(spec)
@@ -625,7 +625,7 @@ mod tests {
             method: "GET".to_string(),
             url: format!("http://{addr}/api?q=1"),
             headers: Default::default(),
-            body: String::new(),
+            body: Vec::new(),
         }];
         api.api.active_audit = true;
 
@@ -683,7 +683,7 @@ mod tests {
             method: "GET".to_string(),
             url: format!("http://{addr}{target}"),
             headers: Default::default(),
-            body: String::new(),
+            body: Vec::new(),
         };
         let spec = |requests, budget| {
             let mut spec = ScanTaskSpec::default_for(ScanKind::Audit);
@@ -869,15 +869,15 @@ mod tests {
             base_url: "http://127.0.0.1:9".into(),
             ..ApiOptions::default()
         };
-        let (safe, skipped) = api_spec_requests(&api)?;
-        assert_eq!(safe.len(), 1);
-        assert_eq!(safe[0].method, "GET");
-        assert_eq!(skipped.len(), 2);
+        let held = api_spec_requests(&api)?;
+        assert_eq!(held.requests.len(), 1);
+        assert_eq!(held.requests[0].method, "GET");
+        assert_eq!(held.unsafe_skipped.len(), 2);
 
         api.include_unsafe_methods = true;
-        let (all, skipped_after) = api_spec_requests(&api)?;
-        assert_eq!(all.len(), 3);
-        assert!(skipped_after.is_empty());
+        let all = api_spec_requests(&api)?;
+        assert_eq!(all.requests.len(), 3);
+        assert!(all.unsafe_skipped.is_empty());
         Ok(())
     }
 
@@ -910,7 +910,7 @@ mod tests {
         let fast = requests_from_crawl(&crawl, &["http://t/".into()], false, false).requests;
         assert_eq!(fast.len(), 4);
         assert_eq!(fast[2].method, "POST");
-        assert_eq!(fast[2].body, "user=1&pass%20word=1");
+        assert_eq!(fast[2].body, b"user=1&pass%20word=1");
         assert_eq!(
             requests_from_crawl(&crawl, &["http://t/".into()], true, false)
                 .requests
@@ -1187,16 +1187,16 @@ mod tests {
         };
 
         let targets = requests_from_browser_crawl(&report, &[]);
-        let sent: Vec<(&str, &str, &str)> = targets
+        let sent: Vec<(&str, &str, &[u8])> = targets
             .requests
             .iter()
-            .map(|r| (r.method.as_str(), r.url.as_str(), r.body.as_str()))
+            .map(|r| (r.method.as_str(), r.url.as_str(), r.body.as_slice()))
             .collect();
-        let mut expected = vec![("GET", "http://t/list?page=2", "")];
+        let mut expected = vec![("GET", "http://t/list?page=2", b"".as_slice())];
         expected.extend(
             audited
                 .iter()
-                .map(|r| (r.method.as_str(), r.url.as_str(), r.body.as_str())),
+                .map(|r| (r.method.as_str(), r.url.as_str(), r.body.as_bytes())),
         );
         assert_eq!(sent, expected);
         assert_eq!(targets.held.len(), held.len() + 1);
@@ -1237,7 +1237,7 @@ mod tests {
             ..CrawlReport::default()
         };
         let requests = requests_from_crawl(&crawl, &[], false, false).requests;
-        assert_eq!(requests[0].body, "_token=a%2Bb%3D&body=1");
+        assert_eq!(requests[0].body, b"_token=a%2Bb%3D&body=1");
     }
 
     #[tokio::test]
@@ -1586,7 +1586,7 @@ mod tests {
             (req.method.as_str(), req.url.as_str()),
             ("POST", "https://shop.test/cart?x=1")
         );
-        assert_eq!(req.body, "q=1");
+        assert_eq!(req.body, b"q=1");
         assert_eq!(req.headers.get("cookie"), Some("a=1"));
         assert_eq!(req.headers.get("host"), None);
         assert_eq!(req.headers.get("content-length"), None);
@@ -1715,7 +1715,7 @@ mod tests {
                 method: method.into(),
                 url: format!("http://{addr}{path}"),
                 headers: domain::HeaderList::new(),
-                body: String::new(),
+                body: Vec::new(),
             }],
             account: Some("alice".into()),
             ..ScanTaskSpec::default_for(kind)

@@ -524,6 +524,13 @@ pub fn build_capability_manifest() -> CapabilityManifest {
             false,
         ),
         cmd(
+            "import-api",
+            "Import an API description (OpenAPI, GraphQL, Postman, WSDL or a URL list); sends nothing.",
+            true,
+            true,
+            false,
+        ),
+        cmd(
             "import-burp",
             "Import a Burp Suite items XML export, or the target scope of a Burp options file.",
             true,

@@ -16,6 +16,7 @@ use super::model::{
     parse_lines, parse_seeds, parse_traffic_ids, strategy_help_key, validate_spec,
 };
 use crate::App;
+use crate::panes::api_file;
 use crate::panes::authz::{SignsIn, login_of};
 use crate::panes::sessions::login_words;
 use proxy::LoginState;
@@ -856,16 +857,25 @@ fn target_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
             "scans-api-spec-row",
             cx.text("scans.wizard.api_definition"),
             cx.text("scans.wizard.api_definition_help"),
-            ui::text_area(
-                "scans-api-spec",
-                cx.text("scans.wizard.api_definition"),
-                &w.api_spec_text,
-            )
-            .placeholder("openapi: 3.0.0\ninfo:\n  title: API\n  version: '1.0'\npaths: {}")
-            .mono()
-            .min_height(SEEDS_H * 2.0)
-            .on_change(|app: &mut App, _, v| app.scans.wizard.api_spec_text = v)
-            .build(cx),
+            weft::col()
+                .gap(space::SM)
+                .w_full()
+                .child(ui::controls(
+                    cx,
+                    [api_file::button(cx, api_file::Target::Scan)],
+                ))
+                .child(
+                    ui::text_area(
+                        "scans-api-spec",
+                        cx.text("scans.wizard.api_definition"),
+                        &w.api_spec_text,
+                    )
+                    .placeholder("openapi: 3.0.0\ninfo:\n  title: API\n  version: '1.0'\npaths: {}")
+                    .mono()
+                    .min_height(SEEDS_H * 2.0)
+                    .on_change(|app: &mut App, _, v| app.scans.wizard.api_spec_text = v)
+                    .build(cx),
+                ),
         ));
         rows.push(form::row(
             cx,

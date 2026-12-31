@@ -191,7 +191,8 @@ enum Commands {
         #[arg(long)]
         reset_settings: bool,
         /// Fill `{{vault:env/name}}` handles from the workspace vault into requests to the hosts
-        /// each secret allows, and keep the secrets out of what is recorded.
+        /// each secret allows, and keep the secrets out of what is recorded. A page you open
+        /// through this proxy can write a handle too: allow each secret only hosts you trust.
         #[arg(long)]
         vault: bool,
         /// Read the vault's passphrase from this environment variable instead of the OS
@@ -291,6 +292,21 @@ enum Commands {
         workspace: PathBuf,
         #[arg(long)]
         file: PathBuf,
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Import a description of an API (OpenAPI or Swagger, GraphQL introspection, a Postman
+    /// collection, WSDL 1.1 or a list of URLs) into the asset graph and the API map. Nothing is
+    /// sent, no script is run and the scope is unchanged.
+    ImportApi {
+        #[arg(long)]
+        workspace: PathBuf,
+        #[arg(long)]
+        file: PathBuf,
+        /// The server for what the file names none for.
+        #[arg(long)]
+        base_url: Option<String>,
         /// Emit machine-readable JSON output.
         #[arg(long, default_value_t = false)]
         json: bool,
@@ -2606,6 +2622,99 @@ fn execute_import_cmd(
     Ok(())
 }
 
+fn execute_import_api_cmd(
+    workspace: &Path,
+    file: &Path,
+    base_url: Option<&str>,
+    as_json: bool,
+) -> Result<(), String> {
+    let cannot = |e: String| format!("cannot import '{}': {e}", file.display());
+    let text = proxy::read_api_file(file).map_err(cannot)?;
+    let layout = WorkspaceLayout::from_root(workspace);
+    let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
+    let store = open_store(&layout.db_file)?;
+    let policy = scope_policy(&manifest, &store)?;
+    let found = proxy::import_api_schema(&text, base_url.unwrap_or_default(), Some(&store))
+        .map_err(cannot)?;
+    let outside = proxy::out_of_scope(
+        &policy,
+        found
+            .endpoints
+            .iter()
+            .map(|e| (e.method.as_str(), e.url.as_str())),
+    );
+    let unresolved = found
+        .endpoints
+        .iter()
+        .filter(|e| !e.unresolved.is_empty())
+        .count();
+    // Never the headers, bodies or queries: a file's credentials are in them.
+    if as_json {
+        let endpoints: Vec<_> = found
+            .endpoints
+            .iter()
+            .map(|e| {
+                serde_json::json!({
+                    "method": e.method,
+                    "url": proxy::shown_url(&e.url),
+                    "unresolved": e.unresolved,
+                })
+            })
+            .collect();
+        let report = serde_json::json!({
+            "kind": found.schema_kind,
+            "endpoints": endpoints,
+            "nodes_added": found.nodes_added,
+            "cut": found.cut,
+            "out_of_scope": outside,
+            "notes": found.notes.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "{} into {} ({}): endpoints: {}, graph nodes: {}",
+            file.display(),
+            layout.root.display(),
+            found.schema_kind,
+            found.endpoints.len(),
+            found.nodes_added
+        );
+        for e in &found.endpoints {
+            let needs = match e.unresolved.as_slice() {
+                [] => String::new(),
+                names => format!("  (needs {})", names.join(", ")),
+            };
+            println!(
+                "  {} {}",
+                e.method,
+                printable(&format!("{}{needs}", proxy::shown_url(&e.url)))
+            );
+        }
+        for url in &outside {
+            println!("  out of scope, will not be tested: {}", printable(url));
+        }
+        for note in &found.notes {
+            println!("  note: {}", printable(&note.to_string()));
+        }
+        if found.cut > 0 {
+            println!(
+                "  note: requests past the limit of one import, not taken: {}",
+                found.cut
+            );
+        }
+    }
+    if found.cut > 0 || unresolved > 0 {
+        return Err(format!(
+            "not everything in the file was imported: {} past the limit, {unresolved} with a variable that has no value",
+            found.cut
+        ));
+    }
+    Ok(())
+}
+
 fn execute_import_burp_cmd(
     workspace: &Path,
     file: &Path,
@@ -3223,6 +3332,7 @@ fn writer_workspace(command: &Commands) -> Option<Writes<'_>> {
         | Commands::Retest { workspace, .. }
         | Commands::Replay { workspace, .. }
         | Commands::ImportHar { workspace, .. }
+        | Commands::ImportApi { workspace, .. }
         | Commands::ImportBurp { workspace, .. }
         | Commands::Agent { workspace, .. }
         | Commands::Ingest { workspace, .. }
@@ -3478,7 +3588,8 @@ fn entry(command: &Commands) -> Entry {
         | Commands::Retest { .. }
         | Commands::Agent { .. }
         | Commands::Script { .. }
-        | Commands::Ingest { .. } => Entry::Guest,
+        | Commands::Ingest { .. }
+        | Commands::ImportApi { .. } => Entry::Guest,
         // Deletes or replaces the database, or writes more than others could wait for.
         Commands::Storage { .. } | Commands::ImportHar { .. } | Commands::ImportBurp { .. } => {
             Entry::Alone
@@ -4036,6 +4147,12 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             file,
             json,
         } => execute_import_cmd(&workspace, &file, json, Source::Har),
+        Commands::ImportApi {
+            workspace,
+            file,
+            base_url,
+            json,
+        } => execute_import_api_cmd(&workspace, &file, base_url.as_deref(), json),
         Commands::ImportBurp {
             workspace,
             file,

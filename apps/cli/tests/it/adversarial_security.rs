@@ -154,6 +154,11 @@ fn adversarial_prompt_injection_luau_escape_tampered_sha256_and_vault_aad()
         handle.as_bytes(),
         &scope,
         None,
+        &protect::WrittenHandles::of(
+            "http://127.0.0.1:3000/echo",
+            &HeaderList::new(),
+            handle.as_bytes(),
+        ),
     );
     assert!(matches!(smuggled, Err(AgentVaultError::BindingDenied(..))));
 

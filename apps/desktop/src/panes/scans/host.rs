@@ -30,13 +30,16 @@ use proxy::oast_dns::RunningDnsCatcher;
 use proxy::param_miner::{DiscoveredParam, ParamMinerEvent, run_param_miner};
 use proxy::replay::ReplayRequest;
 use proxy::scan_report::{ScanEnding, Untested, UntestedReason};
-use proxy::{AuditTemplate, RunningProxy, decode_body_for_text, parse_yaml_template};
+use proxy::{
+    AuditTemplate, DEFAULT_MAX_DECODED_BYTES, EncodingError, RunningProxy, decode_body_for_text,
+    decode_http_body, out_of_scope, parse_yaml_template,
+};
 use serde::Deserialize;
 use tokio::sync::Mutex;
 use weft::Proxy;
 
 use super::model::{
-    ScanControlAction, ScanKind, ScanLogLine, ScanState, ScanTaskDetail, ScanTaskSpec,
+    ApiRequests, ScanControlAction, ScanKind, ScanLogLine, ScanState, ScanTaskDetail, ScanTaskSpec,
     ScanTaskSummary, ScanUiEvent, api_spec_requests, now_ms, requests_from_browser_crawl,
     requests_from_crawl, scope_to_seed_urls, seed_requests, severity_name_from_api, validate_spec,
 };
@@ -414,7 +417,7 @@ fn request_from_traffic(
     store: &WorkspaceStore,
     blobs: &BlobStore,
     id: i64,
-) -> Option<AuditRequest> {
+) -> Option<Result<AuditRequest, String>> {
     let record = store.get_traffic_by_id(id).ok()??;
     let url = crate::host::record_url(&record);
     let request_headers = HeaderList::from_json(&record.request_headers_json).unwrap_or_default();
@@ -423,30 +426,46 @@ fn request_from_traffic(
         .as_deref()
         .and_then(|h| blobs.get(h).ok())
         .unwrap_or_default();
-    let body = decode_body_for_text(
-        request_headers.get_joined("content-encoding").as_deref(),
-        &raw_body,
-    );
+    // The bytes as the application reads them: decompressed where that can be done, and as
+    // they were sent, still saying how they are coded, where it cannot.
+    let coding = request_headers.get_joined("content-encoding");
+    let (body, decoded) =
+        match decode_http_body(coding.as_deref(), &raw_body, DEFAULT_MAX_DECODED_BYTES) {
+            Ok(decoded) => (decoded.bytes, true),
+            Err(EncodingError::LimitExceeded { limit }) => {
+                return Some(Err(format!(
+                    "{} {}: its body is larger than {limit} bytes, so it is not tested",
+                    record.method,
+                    proxy::shown_url(&url)
+                )));
+            }
+            Err(_) => (raw_body, false),
+        };
     let headers = request_headers
         .into_iter()
         .filter(|(k, _)| {
-            ![
-                "host",
-                "content-length",
-                "transfer-encoding",
-                "connection",
-                "content-encoding",
-            ]
-            .iter()
-            .any(|skip| k.eq_ignore_ascii_case(skip))
+            !(["host", "content-length", "transfer-encoding", "connection"]
+                .iter()
+                .any(|skip| k.eq_ignore_ascii_case(skip))
+                || decoded && k.eq_ignore_ascii_case("content-encoding"))
         })
         .collect();
-    Some(AuditRequest {
+    Some(Ok(AuditRequest {
         method: record.method,
         url,
         headers,
         body,
-    })
+    }))
+}
+
+/// The first of `items`, and how many are not named.
+fn listed(items: &[String]) -> String {
+    const NAMED: usize = 20;
+    let mut said = items[..items.len().min(NAMED)].join(", ");
+    if items.len() > NAMED {
+        said.push_str(&format!(" and {} more", items.len() - NAMED));
+    }
+    said
 }
 
 #[derive(Clone)]
@@ -754,14 +773,36 @@ pub(crate) async fn run_task_in_registry(
     if spec.kind == ScanKind::Passive {
         run_passive_scan(&registry, &ui, &deps, id, &spec);
     }
-    let mut requests: Vec<AuditRequest> = if spec.kind == ScanKind::Passive {
-        Vec::new()
-    } else {
-        spec.traffic_ids
+    let mut requests: Vec<AuditRequest> = Vec::new();
+    if spec.kind != ScanKind::Passive {
+        for tid in &spec.traffic_ids {
+            match request_from_traffic(&deps.store, &deps.blobs, *tid) {
+                Some(Ok(request)) => requests.push(request),
+                Some(Err(left)) => {
+                    update_and_emit(&registry, &ui, id, |e| e.log("error", left));
+                }
+                None => {}
+            }
+        }
+    }
+    let outside = out_of_scope(
+        &policy,
+        spec_requests
             .iter()
-            .filter_map(|tid| request_from_traffic(&deps.store, &deps.blobs, *tid))
-            .collect()
-    };
+            .map(|r| (r.method.as_str(), r.url.as_str())),
+    );
+    if !outside.is_empty() {
+        update_and_emit(&registry, &ui, id, |e| {
+            e.log(
+                "info",
+                format!(
+                    "{} endpoint(s) of the API definition are out of scope and are not tested: {}",
+                    outside.len(),
+                    listed(&outside)
+                ),
+            );
+        });
+    }
     requests.extend(spec.requests.iter().cloned());
     requests.extend(spec_requests);
     if spec.kind.is_request_based() && !spec.seeds.is_empty() {
@@ -1112,7 +1153,7 @@ pub(crate) async fn run_task_in_registry(
                 method: r.method.clone(),
                 url: r.url.clone(),
                 headers: r.headers.clone(),
-                body: r.body.clone().into_bytes(),
+                body: r.body.clone(),
             })
             .collect();
         update_and_emit(&registry, &ui, id, |e| {
@@ -1378,13 +1419,19 @@ impl Host {
         validate_spec(&spec)?;
         let has_manual =
             !spec.traffic_ids.is_empty() || !spec.requests.is_empty() || !spec.seeds.is_empty();
-        let (spec_requests, skipped) = if spec.kind == ScanKind::Api {
+        let api = if spec.kind == ScanKind::Api {
             api_spec_requests(&spec.api)?
         } else {
-            (Vec::new(), Vec::new())
+            ApiRequests::default()
         };
-        if spec.kind == ScanKind::Api && !has_manual && spec_requests.is_empty() {
-            return Err(if skipped.is_empty() {
+        let skipped = &api.unsafe_skipped;
+        if spec.kind == ScanKind::Api && !has_manual && api.requests.is_empty() {
+            return Err(if !api.unresolved.is_empty() {
+                crate::i18n::format(
+                    "scans.error.all_unresolved",
+                    &[("list", &listed(&api.unresolved))],
+                )
+            } else if skipped.is_empty() {
                 crate::i18n::text("scans.error.no_endpoints")
             } else {
                 crate::i18n::format("scans.error.all_unsafe", &[("count", &skipped.len())])
@@ -1392,16 +1439,34 @@ impl Host {
         }
 
         let (id, summary, control) = self.scan_tasks.insert_task(spec.clone())?;
+        let mut left_out = Vec::new();
         if !skipped.is_empty() {
+            left_out.push(format!(
+                "State-changing endpoints skipped (unsafe methods off): {}: {}",
+                skipped.len(),
+                listed(skipped)
+            ));
+        }
+        if !api.unresolved.is_empty() {
+            left_out.push(format!(
+                "Endpoints not sent because they need a variable the file gives no value: {}: {}",
+                api.unresolved.len(),
+                listed(&api.unresolved)
+            ));
+        }
+        if api.cut > 0 {
+            left_out.push(format!(
+                "Endpoints past the limit of one import, not tested: {}",
+                api.cut
+            ));
+        }
+        left_out.extend(api.notes.iter().map(ToString::to_string));
+        let spec_requests = api.requests;
+        if !left_out.is_empty() {
             update_and_emit(&self.scan_tasks, &ui, id, |e| {
-                e.log(
-                    "info",
-                    format!(
-                        "{} state-changing endpoint(s) skipped (unsafe methods off): {}",
-                        skipped.len(),
-                        skipped.join(", ")
-                    ),
-                );
+                for line in left_out {
+                    e.log("info", line);
+                }
             });
         }
         emit_ui(&ui, ScanUiEvent::Updated { task: summary });

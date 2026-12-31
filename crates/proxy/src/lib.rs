@@ -15,6 +15,7 @@ pub mod authz;
 pub mod browser;
 pub mod ca;
 mod ca_store;
+mod xml;
 pub use ca_store::{NoSharedCa, shared_ca_dir};
 pub mod codegen;
 pub mod comparer;
@@ -128,7 +129,10 @@ pub use api_audit::{
     OwaspApiCategory, UNTRUSTED_CORS_PROBE_ORIGIN, analyze_api_exchange_passive,
     analyze_graphql_document, run_api_active_probes, run_api_active_probes_with_resolver,
 };
-pub use api_import::{ApiImportResult, ImportedApiEndpoint, import_api_schema};
+pub use api_import::{
+    ApiImportResult, ImportNote, ImportedApiEndpoint, MAX_SPEC_BYTES, defuse_handles,
+    import_api_schema, out_of_scope, read_api_file, shown_url,
+};
 pub use audit_config::{
     AuditConfigError, AuditExecutionConfig, AuditRoute, AuditStrategy,
     FrequentInsertionPointTracker, MAX_AUDIT_CONSECUTIVE_TIMEOUTS_PER_HOST,
@@ -1544,6 +1548,9 @@ async fn forward_http_exchange(
             &req_bytes,
             &policy,
             Some(&state.bus),
+            // What the client sent counts as written, a page's own script included: a secret
+            // goes no further than the hosts it is bound to.
+            &protect::WrittenHandles::of(&full_target_url, &req_headers, &req_bytes),
         ) {
             Ok(inj) => Some(inj),
             Err(err) => {

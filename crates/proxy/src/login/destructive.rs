@@ -16,7 +16,7 @@ use crate::graphql_doc::graphql_operations_with_fields;
 use crate::intercept::STATIC_FILE_EXTENSIONS;
 
 /// Headers by which a server takes a request for another method.
-const METHOD_OVERRIDES: &[&str] = &[
+pub(crate) const METHOD_OVERRIDES: &[&str] = &[
     "x-http-method-override",
     "x-http-method",
     "x-method-override",
@@ -399,16 +399,10 @@ fn body_signs_out_or_destroys(headers: &HeaderList, body: &[u8]) -> bool {
             .is_ok_and(|json| json_signs_out_or_destroys(&json, MAX_JSON_DEPTH));
     }
     if kind.contains("multipart/") {
+        let written = headers.get("content-type").unwrap_or_default();
         return pairs_sign_out_or_destroy(
             false,
-            text.split("name=\"").skip(1).filter_map(|part| {
-                let (name, rest) = part.split_once('"')?;
-                let value = rest
-                    .split_once("\r\n\r\n")
-                    .and_then(|(_, value)| value.split("\r\n").next())
-                    .unwrap_or_default();
-                Some((name.into(), value.into()))
-            }),
+            crate::active::multipart_fields(written, text.as_bytes()).into_iter(),
         );
     }
     // A script often sends a form's fields under no form content type.
@@ -443,12 +437,7 @@ fn may_sign_out_or_destroy_parts(
 #[must_use]
 pub fn may_sign_out_or_destroy(request: &AuditRequest) -> bool {
     Url::parse(&request.url).is_ok_and(|url| {
-        may_sign_out_or_destroy_parts(
-            &request.method,
-            &url,
-            &request.headers,
-            request.body.as_bytes(),
-        )
+        may_sign_out_or_destroy_parts(&request.method, &url, &request.headers, &request.body)
     })
 }
 

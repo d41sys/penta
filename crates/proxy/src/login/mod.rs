@@ -31,7 +31,7 @@ pub use account::{
     recorded_account, send_as, strip_all_sessions, two_rules_named,
 };
 pub(crate) use destructive::{
-    DESTRUCTIVE_WORDS, form_signs_out_or_destroys, request_unsafe_to_follow,
+    DESTRUCTIVE_WORDS, METHOD_OVERRIDES, form_signs_out_or_destroys, request_unsafe_to_follow,
 };
 pub use destructive::{may_sign_out_or_destroy, unsafe_to_follow};
 pub(crate) use engine::Session;

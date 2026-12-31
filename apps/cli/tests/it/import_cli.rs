@@ -499,3 +499,37 @@ fn replay_and_race_send_the_host_typed_on_the_command_line() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn import_api_takes_a_collection_without_printing_its_credentials() -> TestResult {
+    let work = Work::new("api")?;
+    let collection = r#"{"info":{"name":"c"},
+        "auth":{"type":"bearer","bearer":[{"key":"token","value":"tok-s3cret"}]},
+        "item":[
+            {"name":"in","request":{"method":"GET","url":"http://127.0.0.1:9/in?key=q-s3cret"}},
+            {"name":"out","request":{"method":"POST","url":"https://elsewhere.test/out",
+                "body":{"mode":"raw","raw":"{\"password\":\"b-s3cret\"}"}}},
+            {"name":"var","request":{"url":"http://127.0.0.1:9/{{missing}}"}}
+        ]}"#;
+    let file = work.file("c.json", collection)?;
+    for extra in [&[][..], &["--json"]] {
+        let args = [
+            &["import-api", "--workspace", &work.ws, "--file", &file],
+            extra,
+        ]
+        .concat();
+        let out = run(&args)?;
+        let said = text(&out);
+        assert!(
+            !out.status.success(),
+            "one request was not taken into the map: {said}"
+        );
+        assert!(!said.contains("s3cret"), "{said}");
+        assert!(said.contains("POST https://elsewhere.test/out"), "{said}");
+        assert!(said.contains("missing"), "{said}");
+    }
+    let graph = format!("{:?}", work.store()?.load_asset_graph()?);
+    assert!(graph.contains("endpoint:127.0.0.1:9:GET:/in"), "{graph}");
+    assert!(!graph.contains("s3cret"), "{graph}");
+    Ok(())
+}

@@ -86,7 +86,7 @@ async fn a_dead_host_a_lost_session_and_a_live_flaw_are_told_apart() -> TestResu
             method: "GET".into(),
             url,
             headers: HeaderList::from_iter(cookie),
-            body: String::new(),
+            body: Vec::new(),
         }
     })
     .collect();
@@ -191,7 +191,7 @@ async fn a_gateway_that_answers_the_probes_leaves_nothing_clean() -> TestResult 
             method: "GET".into(),
             url: format!("http://{app}/{path}?q=1"),
             headers: HeaderList::default(),
-            body: String::new(),
+            body: Vec::new(),
         })
         .collect();
     let cfg = ActiveAuditConfig {
@@ -303,7 +303,7 @@ async fn out_of_band(
         method: "GET".into(),
         url,
         headers: HeaderList::default(),
-        body: String::new(),
+        body: Vec::new(),
     }];
     let cfg = ActiveAuditConfig {
         checks: vec![CheckId::OutOfBand],

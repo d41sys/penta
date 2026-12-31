@@ -149,7 +149,7 @@ async fn audit(
             method: "GET".into(),
             url: format!("http://{addr}{target}"),
             headers: HeaderList::new(),
-            body: String::new(),
+            body: Vec::new(),
         })
         .collect();
     run_active_audit(&requests, &cfg, ctx, &AttackControl::default(), |_| {}).await
@@ -439,7 +439,7 @@ async fn evidence_that_cannot_be_stored_is_told_and_the_finding_stays() -> TestR
         method: "GET".into(),
         url: format!("http://{addr}/string?id=7"),
         headers: HeaderList::new(),
-        body: String::new(),
+        body: Vec::new(),
     };
     let mut told = Vec::new();
     run_active_audit(

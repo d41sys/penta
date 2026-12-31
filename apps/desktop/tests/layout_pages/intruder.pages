@@ -184,6 +184,18 @@ type user=alice&pass=pw
 press intruder-auto-marker
 tick 100
 settle
+== auto-marked-coded-body
+focus intruder-template-code:area
+select-all
+type POST /a/b?x=1 HTTP/1.1
+key Enter
+type Content-Encoding: br
+key Enter
+key Enter
+type abc
+press intruder-auto-marker
+tick 100
+settle
 == template-invalid
 focus intruder-template-code:area
 select-all

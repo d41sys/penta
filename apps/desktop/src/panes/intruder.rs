@@ -16,6 +16,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use domain::HeaderList;
+use proxy::active::{ValueSpans, body_value_spans, cookie_value_spans, target_value_spans};
 use proxy::payloads::PayloadSet;
 use proxy::replay::RedirectMode;
 use proxy::{
@@ -633,7 +634,7 @@ pub fn receive(app: &mut App, act: &mut Act, msg: &Message) {
     if let Ok(origin) = parse_target_origin(&s.target) {
         s.target_origin = origin;
     }
-    s.raw = auto_markers(&request);
+    s.raw = auto_markers(&request).0;
     s.tab = Tab::Positions;
     s.refresh_preview();
     app.open_pane(act, Pane::Intruder);
@@ -803,176 +804,84 @@ pub fn insert_marker_in_template(raw: &str) -> String {
     format!("{method} {new_target} {rest}{eol}{}", &raw[first_nl..])
 }
 
-/// Mark query values, Cookie values, and top-level form or JSON body values with `§...§`.
-pub fn auto_markers(raw: &str) -> String {
-    let clean = clear_markers(raw);
-    let (head, sep, body) = if let Some(pos) = clean.find("\r\n\r\n") {
-        (&clean[..pos], "\r\n\r\n", &clean[pos + 4..])
-    } else if let Some(pos) = clean.find("\n\n") {
-        (&clean[..pos], "\n\n", &clean[pos + 2..])
-    } else {
-        (clean.as_str(), "", "")
-    };
-    let eol = if head.contains("\r\n") { "\r\n" } else { "\n" };
-
-    let mut lines: Vec<String> = head
-        .split('\n')
-        .map(|l| l.trim_end_matches('\r').to_string())
-        .collect();
-    if let Some(first) = lines.first_mut() {
-        let mut parts = first.splitn(3, ' ');
-        if let (Some(method), Some(target), Some(ver)) = (parts.next(), parts.next(), parts.next())
-            && let Some((path, query)) = target.split_once('?')
-        {
-            let marked_q: Vec<String> = query
-                .split('&')
-                .map(|pair| match pair.split_once('=') {
-                    Some((k, v)) => format!("{k}=§{v}§"),
-                    None => pair.to_string(),
-                })
-                .collect();
-            *first = format!("{method} {path}?{} {ver}", marked_q.join("&"));
-        }
+/// `text` with each of `spans`, which are in order and apart, between `§`.
+fn marked_at(text: &str, spans: &[std::ops::Range<usize>]) -> String {
+    let mut out = String::with_capacity(text.len() + spans.len() * 4);
+    let mut from = 0;
+    for span in spans {
+        out.push_str(&text[from..span.start]);
+        out.push('§');
+        out.push_str(&text[span.clone()]);
+        out.push('§');
+        from = span.end;
     }
-    for line in lines.iter_mut().skip(1) {
-        if let Some((name, val)) = line.split_once(':')
-            && name.trim().eq_ignore_ascii_case("cookie")
-        {
-            let marked: Vec<String> = val
-                .split(';')
-                .map(|pair| {
-                    let trimmed = pair.trim();
-                    match trimmed.split_once('=') {
-                        Some((k, v)) => format!("{k}=§{v}§"),
-                        None => trimmed.to_string(),
-                    }
-                })
-                .collect();
-            *line = format!("{name}: {}", marked.join("; "));
-        }
-    }
-
-    let trimmed_body = body.trim();
-    let marked_body = if trimmed_body.starts_with('{') {
-        auto_mark_json_body(body)
-    } else if !trimmed_body.is_empty()
-        && trimmed_body.contains('=')
-        && !trimmed_body.contains('\n')
-        && !trimmed_body.contains(' ')
-    {
-        // The body's closing line break stays outside the last marker.
-        let form = body.trim_end_matches(['\r', '\n']);
-        let marked = form
-            .split('&')
-            .map(|pair| match pair.split_once('=') {
-                Some((k, v)) => format!("{k}=§{v}§"),
-                None => pair.to_string(),
-            })
-            .collect::<Vec<_>>()
-            .join("&");
-        format!("{marked}{}", &body[form.len()..])
-    } else {
-        body.to_string()
-    };
-
-    format!("{}{sep}{marked_body}", lines.join(eol))
+    out.push_str(&text[from..]);
+    out
 }
 
-/// Mark the string, number and boolean values of a top-level JSON object where they stand, so
-/// the body keeps its key order, spacing and nested values.
-fn auto_mark_json_body(body: &str) -> String {
-    if !matches!(
-        serde_json::from_str::<serde_json::Value>(body),
-        Ok(serde_json::Value::Object(_))
-    ) {
-        return body.to_string();
-    }
-    let b = body.as_bytes();
-    let skip_ws = |mut i: usize| {
-        while b.get(i).is_some_and(u8::is_ascii_whitespace) {
-            i += 1;
-        }
-        i
+/// Mark between `§` every value the active audit tests: path segments, query, `Cookie` and body
+/// values (form, JSON at any depth, XML, multipart). Returns the template and how many values
+/// past the limit of one request are left unmarked, and whether the body is in a coding, where
+/// nothing is marked.
+pub fn auto_markers(raw: &str) -> (String, usize, bool) {
+    let clean = clear_markers(raw);
+    // The head ends at the first empty line; a body may use other line endings than it.
+    let body_at = [("\n\n", 2), ("\n\r\n", 3)]
+        .into_iter()
+        .filter_map(|(blank, length)| clean.find(blank).map(|at| at + length))
+        .min()
+        .unwrap_or(clean.len());
+    let (head, body) = clean.split_at(body_at);
+    let mut left_out = 0;
+    let mut mark = |text: &str, found: ValueSpans| {
+        left_out += found.left_out;
+        marked_at(text, &found.spans)
     };
-    // The index just past the string that opens at `i`.
-    let string_end = |mut i: usize| {
-        i += 1;
-        while let Some(&c) = b.get(i) {
-            i += match c {
-                b'\\' => 2,
-                b'"' => return i + 1,
-                _ => 1,
-            };
-        }
-        i
-    };
-    let mut out = String::with_capacity(body.len() + 16);
-    let mut last = 0;
-    let mut i = skip_ws(0) + 1;
-    loop {
-        i = skip_ws(i);
-        if b.get(i) != Some(&b'"') {
-            break;
-        }
-        i = skip_ws(string_end(i));
-        i = skip_ws(i + 1);
-        let start = i;
-        let (end, quoted) = match b.get(i) {
-            Some(b'"') => (string_end(i), true),
-            Some(b'{' | b'[') => {
-                let mut depth = 0usize;
-                loop {
-                    match b.get(i) {
-                        Some(b'"') => {
-                            i = string_end(i);
-                            continue;
-                        }
-                        Some(b'{' | b'[') => depth += 1,
-                        Some(b'}' | b']') => {
-                            depth -= 1;
-                            if depth == 0 {
-                                break;
-                            }
-                        }
-                        None => break,
-                        Some(_) => {}
-                    }
-                    i += 1;
+    let mut content_type = "";
+    let mut encoded = false;
+    let mut out = String::with_capacity(clean.len());
+    for (number, line) in head.split_inclusive('\n').enumerate() {
+        let text = line.trim_end_matches(['\r', '\n']);
+        let eol = &line[text.len()..];
+        let header = text.split_once(':');
+        if number == 0 {
+            let mut parts = text.splitn(3, ' ');
+            match (parts.next(), parts.next(), parts.next()) {
+                (Some(method), Some(target), Some(version)) => {
+                    let target = mark(target, target_value_spans(target));
+                    out.push_str(&format!("{method} {target} {version}"));
                 }
-                i += 1;
-                i = skip_ws(i);
-                i += usize::from(b.get(i) == Some(&b','));
-                continue;
+                _ => out.push_str(text),
             }
-            _ => {
-                while b
-                    .get(i)
-                    .is_some_and(|c| !matches!(c, b',' | b'}') && !c.is_ascii_whitespace())
-                {
-                    i += 1;
-                }
-                (i, false)
+        } else if let Some((name, value)) = header
+            && name.trim().eq_ignore_ascii_case("cookie")
+        {
+            out.push_str(name);
+            out.push(':');
+            out.push_str(&mark(value, cookie_value_spans(value)));
+        } else {
+            if let Some((name, value)) = header
+                && name.trim().eq_ignore_ascii_case("content-type")
+            {
+                content_type = value.trim();
             }
-        };
-        let value = &body[start..end];
-        if quoted {
-            out.push_str(&body[last..=start]);
-            out.push('§');
-            out.push_str(&body[start + 1..end - 1]);
-            out.push_str("§\"");
-            last = end;
-        } else if value != "null" {
-            out.push_str(&body[last..start]);
-            out.push('§');
-            out.push_str(value);
-            out.push('§');
-            last = end;
+            if let Some((name, value)) = header
+                && name.trim().eq_ignore_ascii_case("content-encoding")
+            {
+                encoded |= proxy::active::is_encoded(Some(value));
+            }
+            out.push_str(text);
         }
-        i = skip_ws(end);
-        i += usize::from(b.get(i) == Some(&b','));
+        out.push_str(eol);
     }
-    out.push_str(&body[last..]);
-    out
+    // A position in the bytes of a coding would only break them.
+    let coded = encoded && !body.is_empty();
+    if coded {
+        out.push_str(body);
+    } else if !body.is_empty() {
+        out.push_str(&mark(body, body_value_spans(content_type, body)));
+    }
+    (out, left_out, coded)
 }
 
 fn parse_target_origin(raw: &str) -> Result<String, BuildError> {
@@ -1351,14 +1260,55 @@ mod tests {
     #[test]
     fn auto_markers_keep_crlf_and_json_layout() {
         assert_eq!(
-            auto_markers("GET /s?a=1&b HTTP/1.1\r\nHost: x\r\nCookie: k=v\r\n\r\n"),
-            "GET /s?a=§1§&b HTTP/1.1\r\nHost: x\r\nCookie: k=§v§\r\n\r\n"
+            auto_markers("GET /s?a=1&b HTTP/1.1\r\nHost: x\r\nCookie: k=v\r\n\r\n").0,
+            "GET /§s§?a=§1§&b HTTP/1.1\r\nHost: x\r\nCookie: k=§v§\r\n\r\n"
         );
-        let body = "{\n  \"zeta\": \"a\\\"b\",\n  \"alpha\": 7,\n  \"nested\": {\"x\": [1, \"]\"]},\n  \"ok\": true,\n  \"none\": null\n}";
-        let marked = auto_markers(&format!("POST /j HTTP/1.1\nHost: x\n\n{body}"));
+        let body = "{\n  \"zeta\": \"a\\\"b\",\n  \"alpha\": 7,\n  \"nested\": {\"x\": [1, \"]\"]},\n  \"ok\": true\n}";
+        let marked = auto_markers(&format!("POST / HTTP/1.1\nHost: x\n\n{body}")).0;
         assert_eq!(
             marked.split_once("\n\n").unwrap().1,
-            "{\n  \"zeta\": \"§a\\\"b§\",\n  \"alpha\": §7§,\n  \"nested\": {\"x\": [1, \"]\"]},\n  \"ok\": §true§,\n  \"none\": null\n}"
+            "{\n  \"zeta\": \"§a\\\"b§\",\n  \"alpha\": §7§,\n  \"nested\": {\"x\": [§1§, \"§]§\"]},\n  \"ok\": §true§\n}"
+        );
+    }
+
+    #[test]
+    fn auto_marks_xml_multipart_and_nested_json_as_the_audit_tests_them() {
+        let after = |template: &str| {
+            let (marked, left_out, _) = auto_markers(template);
+            assert_eq!(left_out, 0, "{template}");
+            marked
+        };
+        assert_eq!(
+            after("POST / HTTP/1.1\nContent-Type: text/xml\n\n<a id=\"1\"><b>two</b></a>"),
+            "POST / HTTP/1.1\nContent-Type: text/xml\n\n<a id=\"§1§\"><b>§two§</b></a>"
+        );
+        let head = "POST / HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=B\r\n\r\n";
+        let part = |name: &str, value: &str| {
+            format!("--B\r\nContent-Disposition: form-data; {name}\r\n\r\n{value}\r\n")
+        };
+        assert_eq!(
+            after(&format!(
+                "{head}{}{}--B--\r\n",
+                part("name=\"t\"", "hi"),
+                part("name=\"f\"; filename=\"a.txt\"", "data")
+            )),
+            format!(
+                "{head}{}{}--B--\r\n",
+                part("name=\"t\"", "§hi§"),
+                part("name=\"f\"; filename=\"§a.txt§\"", "§data§")
+            )
+        );
+        assert_eq!(
+            after("POST / HTTP/1.1\n\nq=%7B%22id%22%3A5%7D"),
+            "POST / HTTP/1.1\n\nq=%7B%22id%22%3A§5§%7D"
+        );
+        let many = format!("POST / HTTP/1.1\n\n[{}]", ["1"; 12].join(","));
+        assert_eq!(auto_markers(&many).1, 4, "items past the array limit");
+        let coded = "POST / HTTP/1.1\nContent-Encoding: gzip\n\na=1";
+        assert_eq!(
+            auto_markers(coded),
+            (coded.to_string(), 0, true),
+            "a coded body"
         );
     }
 
@@ -1393,13 +1343,12 @@ mod tests {
         assert!(inserted.contains("/api/users/§42§"));
 
         let auto_q =
-            auto_markers("GET /search?q=hello&page=2 HTTP/1.1\nCookie: sid=abc; role=user\n\n");
-        assert_eq!(marker_count(&auto_q), 4);
+            auto_markers("GET /search?q=hello&page=2 HTTP/1.1\nCookie: sid=abc; role=user\n\n").0;
+        assert_eq!(marker_count(&auto_q), 5);
         assert!(auto_q.contains("q=§hello§"));
         assert!(auto_q.contains("role=§user§"));
 
-        let auto_json =
-            auto_markers("POST /login HTTP/1.1\nHost: a\n\n{\"user\":\"alice\",\"id\":7}");
+        let auto_json = auto_markers("POST / HTTP/1.1\nHost: a\n\n{\"user\":\"alice\",\"id\":7}").0;
         assert_eq!(marker_count(&auto_json), 2);
         assert!(auto_json.contains("\"§alice§\""));
         assert!(auto_json.contains("§7§"));
@@ -1431,10 +1380,10 @@ mod tests {
         assert_eq!(s.target, "https://shop.test:8443");
         assert_eq!(
             s.raw,
-            "GET /search?q=§oldshoes§ HTTP/1.1\nHost: shop.test:8443\n\n"
+            "GET /§search§?q=§oldshoes§ HTTP/1.1\nHost: shop.test:8443\n\n"
         );
         assert_eq!(s.tab, Tab::Positions);
-        assert_eq!(s.position_count(), 1);
+        assert_eq!(s.position_count(), 2);
         assert!(s.build_error.is_none());
         assert_eq!(
             app.shell.tabs[app.shell.active].focus,
@@ -1450,7 +1399,7 @@ mod tests {
         receive(&mut app, &mut Act::default(), &binary);
         assert_eq!(
             app.intruder.raw,
-            "GET /search?q=§oldshoes§ HTTP/1.1\nHost: shop.test:8443\n\n"
+            "GET /§search§?q=§oldshoes§ HTTP/1.1\nHost: shop.test:8443\n\n"
         );
     }
 
@@ -1726,17 +1675,19 @@ mod tests {
         let s = &app.intruder;
         assert_eq!(
             s.raw,
-            "POST /login?next=§home§&lang=§en§ HTTP/1.1\nHost: 127.0.0.1:3000\nCookie: sid=§abc§; theme=§dark§\nContent-Type: application/x-www-form-urlencoded\n\nuser=§alice§&pass=§pw§\n"
+            "POST /§login§?next=§home§&lang=§en§ HTTP/1.1\nHost: 127.0.0.1:3000\nCookie: sid=§abc§; theme=§dark§\nContent-Type: application/x-www-form-urlencoded\n\nuser=§alice§&pass=§pw§\n"
         );
-        assert_eq!(s.position_count(), 6);
-        assert_eq!(s.preview.as_ref().unwrap().positions.len(), 6);
-        assert_eq!(s.marker_note.as_deref(), Some("6 values marked"));
+        assert_eq!(s.position_count(), 7);
+        assert_eq!(s.preview.as_ref().unwrap().positions.len(), 7);
+        assert_eq!(s.marker_note.as_deref(), Some("7 values marked"));
     }
 
     #[test]
     fn auto_leaves_a_request_with_nothing_to_mark_as_it_is() {
         let temp = tempfile::tempdir().unwrap();
         let mut app = app_in(&temp);
+        app.intruder.raw = "GET / HTTP/1.1\nHost: §a§\n\n".to_string();
+        app.intruder.refresh_preview();
         let before = app.intruder.raw.clone();
         assert_eq!(
             app.intruder.position_count(),
@@ -1750,7 +1701,7 @@ mod tests {
         assert_eq!(app.intruder.position_count(), 1);
         let said = app.shell.app_logs.query(
             domain::AppLogLevel::Info,
-            "No query, cookie or body values",
+            "No path, query, cookie or body values",
             1,
         );
         assert_eq!(said.len(), 1, "the toast says why nothing was marked");

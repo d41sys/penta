@@ -14,7 +14,7 @@ use domain::{
     is_csrf_name,
 };
 use policy::{Effect, ScopePolicy};
-use protect::AgentVaultBroker;
+use protect::{AgentVaultBroker, WrittenHandles};
 use proxy::LoginUsers;
 use proxy::ReplayRequest;
 use proxy::authz::{
@@ -412,6 +412,7 @@ fn on_the_wire(held: &Held<'_>, request: ReplayRequest) -> Result<ReplayRequest,
             &request.body,
             held.policy,
             None,
+            &WrittenHandles::of(&request.url, &request.headers, &request.body),
         )
         .map_err(|e| VerifyError::PolicyDenied(e.to_string()))?;
     Ok(ReplayRequest {
