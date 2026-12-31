@@ -127,6 +127,62 @@ fn a_postman_collection_gives_its_requests_with_variables_and_auth() -> TestResu
     Ok(())
 }
 
+/// Small files whose variables or authorization are read again and again. Each would keep an
+/// import busy for seconds or more, or fill the memory.
+#[test]
+fn a_collection_that_repeats_itself_without_end_is_refused() -> TestResult {
+    let info = json!({"name": "c",
+        "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"});
+    let get = |url: &str| json!({"name": "a", "request": {"method": "GET", "url": url}});
+    let long = json!([{"key": "v", "value": "x".repeat(60_000)}]);
+    let cases = [
+        (
+            "a variable that is mostly spaces",
+            json!({"info": info, "item": [get("http://lab.test/{{a}}")], "variable": [
+                {"key": "x", "value": "y"},
+                {"key": "v", "value": format!("{{{{{}x}}}}", " ".repeat(100_000))},
+                {"key": "a", "value": "{{v}}".repeat(1000)},
+            ]}),
+        ),
+        (
+            "a long value in every header of one request",
+            json!({"info": info, "variable": long, "item": [{"name": "a", "request": {
+                "url": "http://lab.test/",
+                "header": vec![json!({"key": "h", "value": "{{v}}"}); 1000],
+            }}]}),
+        ),
+        (
+            "a long value in every segment of one address",
+            json!({"info": info, "variable": long, "item": [{"name": "a", "request": {"url": {
+                "raw": format!("http://lab.test{}", "/:s".repeat(1000)),
+                "variable": [{"key": "s", "value": "{{v}}"}],
+            }}}]}),
+        ),
+        (
+            "an inherited authorization of many entries",
+            json!({"info": info, "auth": {"type": "bearer", "bearer": vec![json!({}); 100_000]},
+                "item": vec![get("http://lab.test/"); 400]}),
+        ),
+        (
+            "empty parts of a form",
+            json!({"info": info, "item": [{"name": "a", "request": {
+                "url": "http://lab.test/",
+                "body": {"mode": "formdata", "formdata": vec![json!({}); 400_000]},
+            }}]}),
+        ),
+    ];
+    for (what, collection) in cases {
+        let said = build_repeater_seeds_from_spec(&collection.to_string(), None)
+            .err()
+            .ok_or(what)?;
+        assert!(
+            said.contains("variables of the collection"),
+            "{what}: {said}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn a_version_2_0_collection_writes_auth_as_an_object() -> TestResult {
     let spec = json!({

@@ -2,6 +2,7 @@
 //! read, and a `{{variable}}` without a value stays as written so that the request is listed
 //! and not sent.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 
 use base64::Engine as _;
@@ -16,6 +17,11 @@ const MAX_FOLDER_DEPTH: usize = 32;
 const MAX_FIELD_BYTES: usize = 64 * 1024;
 /// Bytes of every request together: variables that repeat cannot grow past this.
 const MAX_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+/// Bytes read to fill in variables, a value counted each time it is used. Bounds the time an
+/// import takes, and what it holds before [`MAX_TOTAL_BYTES`] is checked.
+const MAX_READ_BYTES: usize = 32 * 1024 * 1024;
+/// Bytes a part of a multipart body takes besides its name and value.
+const PART_FRAME_BYTES: usize = 100;
 /// Variables a variable's value may go through.
 const MAX_VARIABLE_DEPTH: usize = 5;
 
@@ -73,6 +79,7 @@ struct Build<'a> {
     force: bool,
     out: Parsed,
     bytes: usize,
+    read: Cell<usize>,
     scripts: usize,
     files: usize,
     bad_urls: usize,
@@ -82,38 +89,57 @@ struct Build<'a> {
 }
 
 impl Build<'_> {
+    /// Count `bytes` as read.
+    fn charge(&self, bytes: usize) -> Result<(), String> {
+        self.read.set(self.read.get().saturating_add(bytes));
+        if self.read.get() > MAX_READ_BYTES {
+            return Err(format!(
+                "filling in the variables of the collection takes more than {MAX_READ_BYTES} bytes"
+            ));
+        }
+        Ok(())
+    }
+
     /// `text` with the variables that have a value filled in.
     fn fill(&self, text: &str, vars: &Scope<'_>) -> Result<String, String> {
-        fn go(out: &mut String, text: &str, vars: &Scope<'_>, depth: usize) -> Result<(), String> {
-            let mut rest = text;
-            while let Some(open) = rest.find("{{") {
-                let Some(length) = rest[open + 2..].find("}}") else {
-                    break;
-                };
-                let end = open + 2 + length + 2;
-                out.push_str(&rest[..open]);
-                match vars.get(rest[open + 2..end - 2].trim()) {
-                    Some(value) if depth < MAX_VARIABLE_DEPTH => {
-                        go(out, value, vars, depth + 1)?;
-                    }
-                    _ => out.push_str(&rest[open..end]),
-                }
-                rest = &rest[end..];
-                if out.len() > MAX_FIELD_BYTES {
-                    break;
-                }
-            }
-            out.push_str(rest);
-            if out.len() > MAX_FIELD_BYTES {
-                return Err(format!(
-                    "a value of the collection is longer than {MAX_FIELD_BYTES} bytes"
-                ));
-            }
-            Ok(())
-        }
-        let mut out = String::with_capacity(text.len());
-        go(&mut out, text, vars, 0)?;
+        let mut out = String::new();
+        self.fill_into(&mut out, text, vars, 0)?;
         Ok(out)
+    }
+
+    fn fill_into(
+        &self,
+        out: &mut String,
+        text: &str,
+        vars: &Scope<'_>,
+        depth: usize,
+    ) -> Result<(), String> {
+        self.charge(text.len())?;
+        let mut rest = text;
+        while let Some(open) = rest.find("{{") {
+            let Some(length) = rest[open + 2..].find("}}") else {
+                break;
+            };
+            let end = open + 2 + length + 2;
+            out.push_str(&rest[..open]);
+            match vars.get(rest[open + 2..end - 2].trim()) {
+                Some(value) if depth < MAX_VARIABLE_DEPTH => {
+                    self.fill_into(out, value, vars, depth + 1)?;
+                }
+                _ => out.push_str(&rest[open..end]),
+            }
+            rest = &rest[end..];
+            if out.len() > MAX_FIELD_BYTES {
+                break;
+            }
+        }
+        out.push_str(rest);
+        if out.len() > MAX_FIELD_BYTES {
+            return Err(format!(
+                "a value of the collection is longer than {MAX_FIELD_BYTES} bytes"
+            ));
+        }
+        Ok(())
     }
 
     fn items(
@@ -127,9 +153,10 @@ impl Build<'_> {
         for item in items.as_array().into_iter().flatten() {
             self.scripts += item["event"].as_array().map_or(0, Vec::len);
             let name = item["name"].as_str().unwrap_or_default();
-            let path = match folder {
-                "" => name.to_string(),
-                _ => format!("{folder}/{name}"),
+            // Clipped here: every item below holds it again.
+            let path = || match folder {
+                "" => super::clipped(name),
+                _ => super::clipped(&format!("{folder}/{name}")),
             };
             let auth = if item["auth"].is_object() {
                 &item["auth"]
@@ -146,9 +173,9 @@ impl Build<'_> {
                     outer: Some(vars),
                 };
                 add_variables(&mut scope.own, &item["variable"]);
-                self.items(&item["item"], &path, &scope, auth, depth + 1)?;
+                self.items(&item["item"], &path(), &scope, auth, depth + 1)?;
             } else if !item["request"].is_null() {
-                self.request(&item["request"], &path, vars, auth)?;
+                self.request(&item["request"], path(), vars, auth)?;
             }
         }
         Ok(())
@@ -157,7 +184,7 @@ impl Build<'_> {
     fn request(
         &mut self,
         request: &Value,
-        name: &str,
+        summary: String,
         vars: &Scope<'_>,
         inherited: &Value,
     ) -> Result<(), String> {
@@ -227,7 +254,7 @@ impl Build<'_> {
             method,
             path: super::path_of(&url),
             url,
-            summary: super::clipped(name),
+            summary,
             headers,
             sample_body: body,
             unresolved,
@@ -391,6 +418,7 @@ impl Build<'_> {
                         self.files += 1;
                         continue;
                     }
+                    self.charge(PART_FRAME_BYTES)?;
                     let name = self
                         .fill(entry["key"].as_str().unwrap_or_default(), vars)?
                         .replace('"', "%22")
@@ -454,21 +482,24 @@ impl Build<'_> {
             return Ok(());
         };
         // v2.1 writes a list of key and value, v2.0 an object.
-        let field = |name: &str| -> String {
-            match &auth[kind] {
-                Value::Array(list) => list
-                    .iter()
-                    .find(|e| e["key"].as_str() == Some(name))
-                    .map(|e| string_of(&e["value"]))
-                    .unwrap_or_default(),
+        let field = |name: &str| -> Result<String, String> {
+            Ok(match &auth[kind] {
+                Value::Array(list) => {
+                    // Read again for every request that inherits it.
+                    self.charge(list.len())?;
+                    list.iter()
+                        .find(|e| e["key"].as_str() == Some(name))
+                        .map(|e| string_of(&e["value"]))
+                        .unwrap_or_default()
+                }
                 object => string_of(&object[name]),
-            }
+            })
         };
-        let filled = |name: &str| self.fill(&field(name), vars);
+        let filled = |name: &str| self.fill(&field(name)?, vars);
         let authorization = match kind {
             "noauth" => return Ok(()),
             "bearer" => format!("Bearer {}", filled("token")?),
-            "oauth2" if !field("accessToken").is_empty() => {
+            "oauth2" if !field("accessToken")?.is_empty() => {
                 format!("Bearer {}", filled("accessToken")?)
             }
             "basic" => {
@@ -483,7 +514,7 @@ impl Build<'_> {
             }
             "apikey" => {
                 let (key, value) = (filled("key")?, filled("value")?);
-                if field("in") == "query" {
+                if filled("in")? == "query" {
                     let separator = if url.contains('?') { '&' } else { '?' };
                     let fragment = url.find('#').map(|at| url.split_off(at));
                     url.push(separator);
@@ -536,6 +567,7 @@ pub(super) fn parse(doc: &Value, base: Option<&str>, force: bool) -> Result<Pars
         force,
         out: Parsed::new(SpecKind::Postman),
         bytes: 0,
+        read: Cell::new(0),
         scripts: doc["event"].as_array().map_or(0, Vec::len),
         files: 0,
         bad_urls: 0,

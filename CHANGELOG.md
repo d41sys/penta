@@ -19,6 +19,7 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 
 ### Fixed
 
+- A Postman collection whose variables repeat without end is refused with the reason; a file of 1 MB could freeze the window for 20 seconds when an API scan started.
 - Server-side template injection, open redirection, header injection, out-of-band, cache poisoning and request smuggling findings, and the scan detail of every built-in active check, now have their own remediation instead of a generic line or none.
 - A request written with CRLF line ends, with a body and no Content-Length, gets the header on a line of its own.
 - A cookie a target set, the address of a redirect Penta itself follows and an auth macro's token can no longer pull a vault secret or login password into a request: the cookie is left out, the redirect is not followed and the token is refused. A handle that appears only once Penta changes the text, by taking a session marker out of it for one, is refused as well. In live proxy traffic only the browser's cookies are removed, one you put there yourself included; addresses, headers and bodies a page writes are still filled for the hosts the secret allows, and so is a handle in a recorded request you send again.
