@@ -15,6 +15,7 @@ pub mod authz;
 pub mod browser;
 pub mod ca;
 mod ca_store;
+mod client_key;
 mod xml;
 pub use ca_store::{NoSharedCa, shared_ca_dir};
 pub mod codegen;
@@ -80,6 +81,7 @@ pub mod wordlists;
 mod ws_deflate;
 pub mod ws_workbench;
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -98,7 +100,7 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode, Uri, Version};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use policy::{ActionRisk, DnsPinError, PinnedResolver, PolicyDecision, ScopePolicy};
-use protect::AgentVaultBroker;
+use protect::{AgentVaultBroker, AgentVaultError, WrittenHandles};
 use serde_json::json;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -444,6 +446,8 @@ struct ProxyState {
     intercept: InterceptController,
     ws: WsInterceptController,
     vault_broker: Option<AgentVaultBroker>,
+    /// What a client gives to have `vault_broker` fill the handles it writes.
+    client_key: client_key::ClientKey,
     pipeline: Arc<RwLock<Arc<ProxyPipelineControls>>>,
     passthrough_out_of_scope: bool,
     upstream: Arc<RwLock<Arc<Upstream>>>,
@@ -538,6 +542,13 @@ impl Drop for LoopbackListener {
 }
 
 impl RunningProxy {
+    /// The proxy address for a client whose `{{vault:…}}` handles the vault fills. It holds a key
+    /// of this run; a browser must not be given it, or the pages it opens could name a secret.
+    #[must_use]
+    pub fn vault_url(&self) -> String {
+        self.state.client_key.proxy_url(self.addr)
+    }
+
     /// Whether some traffic leaves through an upstream proxy rather than straight to its target.
     #[must_use]
     pub fn chains_upstream(&self) -> bool {
@@ -683,9 +694,9 @@ pub async fn start_proxy(
 
 /// Start the local scoped MITM recording proxy with an optional Zero-Leak `AgentVaultBroker`.
 ///
-/// Any `{{vault:<key>}}` handles sent by terminal commands, plugins, or ACP agents through this
-/// proxy are validated against `ScopePolicy` + `AccessBundle`, injected strictly on the wire,
-/// and scrubbed from returned responses, SQLite FTS5, and BLAKE3 blobs.
+/// Any `{{vault:<key>}}` handles sent through this proxy by a client that gives its key
+/// ([`RunningProxy::vault_url`]) are validated against `ScopePolicy` + `AccessBundle`, injected
+/// strictly on the wire, and scrubbed from returned responses, SQLite FTS5, and BLAKE3 blobs.
 pub async fn start_proxy_with_vault(
     config: ProxyConfig,
     policy: ScopePolicy,
@@ -799,6 +810,7 @@ pub async fn start_proxy_with_options(
         intercept: intercept.clone(),
         ws: ws.clone(),
         vault_broker: options.vault_broker,
+        client_key: client_key::ClientKey::generate()?,
         pipeline: Arc::clone(&pipeline),
         passthrough_out_of_scope: options.passthrough_out_of_scope,
         upstream: Arc::clone(&upstream),
@@ -901,7 +913,7 @@ async fn serve_listener_connection(stream: TcpStream, peer: SocketAddr, state: A
 }
 
 async fn handle_proxy_request(
-    req: Request<Incoming>,
+    mut req: Request<Incoming>,
     state: Arc<ProxyState>,
     pool: Arc<pool::Pool>,
     peer: SocketAddr,
@@ -909,7 +921,10 @@ async fn handle_proxy_request(
     if req.method() == Method::CONNECT {
         return Ok(handle_connect(req, state, peer).await);
     }
-    Ok(forward_http_request(req, state, &pool, None, false).await)
+    let has_key = state.client_key.is_in(req.headers());
+    // It is for this proxy: neither the target nor History sees it.
+    req.headers_mut().remove(hyper::header::PROXY_AUTHORIZATION);
+    Ok(forward_http_request(req, state, &pool, None, false, has_key).await)
 }
 
 /// A TLS client that connected straight to the listener: the target host is the ClientHello's
@@ -951,7 +966,9 @@ async fn serve_invisible_tls(mut stream: TcpStream, peer: SocketAddr, state: Arc
                 inner: stream,
             };
             let client_name = peer.ip().to_string();
-            serve_mitm(client, server_cfg, state, host, port, client_name).await;
+            // A connection with no CONNECT has nowhere to give the key.
+            let target = (host, port);
+            serve_mitm(client, server_cfg, state, target, client_name, false).await;
         }
         Err(refusal) => {
             log_invisible_tls_refusal(
@@ -1079,10 +1096,19 @@ async fn forward_http_request(
     pool: &Arc<pool::Pool>,
     mitm_host: Option<(String, u16)>,
     upstream_tls: bool,
+    has_key: bool,
 ) -> Response<ProxyBody> {
     let mut in_flight = InFlightSlot::default();
-    let resp =
-        forward_http_exchange(req, state, pool, mitm_host, upstream_tls, &mut in_flight).await;
+    let resp = forward_http_exchange(
+        req,
+        state,
+        pool,
+        mitm_host,
+        upstream_tls,
+        has_key,
+        &mut in_flight,
+    )
+    .await;
     in_flight.fail_with_response(resp).await
 }
 
@@ -1092,6 +1118,7 @@ async fn forward_http_exchange(
     pool: &Arc<pool::Pool>,
     mitm_host: Option<(String, u16)>,
     upstream_tls: bool,
+    has_key: bool,
     in_flight: &mut InFlightSlot,
 ) -> Response<ProxyBody> {
     let mut method_str = req.method().as_str().to_string();
@@ -1342,6 +1369,16 @@ async fn forward_http_exchange(
             format!("{host_port}{path_and_query}: request body rules skipped, the body could not be decoded"),
         );
     }
+    // Without the key only a handle the text of a rule holds is filled. One that appears any
+    // other way may be the page's own text, decoded or put together by a rule or a hook.
+    let url_of = |path: &str| format!("{scheme_str}://{host_port}{path}");
+    let rule_handles = if state.vault_broker.is_some() && !has_key {
+        rewrite.request_handles()
+    } else {
+        BTreeMap::new()
+    };
+    let before_rules = (!rule_handles.is_empty())
+        .then(|| WrittenHandles::of(&url_of(&path_and_query), &req_headers, &req_bytes));
     let req_trace = rewrite.apply_request(
         &mut method_str,
         &host_port,
@@ -1350,6 +1387,13 @@ async fn forward_http_exchange(
         &mut req_bytes,
         rewrite_in_scope,
     );
+    let from_rules = before_rules.map(|before| {
+        let after = WrittenHandles::of(&url_of(&path_and_query), &req_headers, &req_bytes);
+        let applied = req_trace
+            .iter()
+            .filter_map(|ran| rule_handles.get(&ran.rule_id));
+        WrittenHandles::from_rules(&before, &after, &applied.flatten().cloned().collect())
+    });
     let mut edited = !req_trace.is_empty();
     emit_rewrite_trace(&state.bus, &host_port, &path_and_query, &req_trace);
 
@@ -1527,7 +1571,7 @@ async fn forward_http_exchange(
         req_bytes.len(),
         parts.version,
     );
-    let full_target_url = format!("{scheme_str}://{host_port}{path_and_query}");
+    let full_target_url = url_of(&path_and_query);
 
     // Interception may outlast a scope change, and rewrite/hooks/intercept can change method or path.
     let policy = state.scope_snapshot();
@@ -1584,6 +1628,11 @@ async fn forward_http_exchange(
         ));
     }
     let vault_injected = if let Some(ref broker) = state.vault_broker {
+        let written = if has_key {
+            WrittenHandles::of(&full_target_url, &req_headers, &req_bytes)
+        } else {
+            from_rules.unwrap_or_default()
+        };
         match broker.inject_http_request(
             "mitm-proxy",
             &method_str,
@@ -1592,11 +1641,18 @@ async fn forward_http_exchange(
             &req_bytes,
             &policy,
             Some(&state.bus),
-            // What the client sent counts as written, a page's own script included: a secret
-            // goes no further than the hosts it is bound to.
-            &protect::WrittenHandles::of(&full_target_url, &req_headers, &req_bytes),
+            &written,
         ) {
             Ok(inj) => Some(inj),
+            Err(AgentVaultError::NotWritten(handle)) if !has_key => {
+                let how = if protect::is_account_handle(&handle) {
+                    "name the role to send as in the call (`role`) instead of writing its handle"
+                } else {
+                    "it is filled only for a client that gives the key in the address \
+                     `penta-cli proxy --vault` prints, or from a match-and-replace rule"
+                };
+                return denied_response(&format!("secret '{handle}' was not filled: {how}"));
+            }
             Err(err) => {
                 return error_response(
                     StatusCode::FORBIDDEN,
@@ -2588,10 +2644,12 @@ where
 }
 
 async fn handle_connect(
-    req: Request<Incoming>,
+    mut req: Request<Incoming>,
     state: Arc<ProxyState>,
     peer: SocketAddr,
 ) -> Response<ProxyBody> {
+    let has_key = state.client_key.is_in(req.headers());
+    req.headers_mut().remove(hyper::header::PROXY_AUTHORIZATION);
     let Some(authority) = req.uri().authority() else {
         return error_response(StatusCode::BAD_REQUEST, "CONNECT missing authority");
     };
@@ -2643,7 +2701,8 @@ async fn handle_connect(
                 let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
             }
             TlsPlan::Mitm(server_cfg) => {
-                serve_mitm(client, server_cfg, state, host, port, client_name).await;
+                let target = (host, port);
+                serve_mitm(client, server_cfg, state, target, client_name, has_key).await;
             }
         }
     });
@@ -2732,13 +2791,14 @@ async fn serve_mitm<S>(
     client: S,
     server_cfg: Arc<rustls::ServerConfig>,
     state: Arc<ProxyState>,
-    host: String,
-    port: u16,
+    target: (String, u16),
     client_name: String,
+    has_key: bool,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let bare = host.trim_matches(['[', ']']);
+    let port = target.1;
+    let bare = target.0.trim_matches(['[', ']']);
     let tls = match TlsAcceptor::from(server_cfg).accept(client).await {
         Ok(tls) => tls,
         Err(err) => {
@@ -2749,14 +2809,18 @@ async fn serve_mitm<S>(
         }
     };
     state.tls_refusals.accepted(bare, port, &client_name);
-    let target = (host, port);
     let pool = Arc::new(pool::Pool::default());
-    let svc = service_fn(move |req| {
+    let svc = service_fn(move |mut req: Request<Incoming>| {
         let state = Arc::clone(&state);
         let target = target.clone();
         let pool = Arc::clone(&pool);
+        // Some clients repeat it inside the tunnel. Another one is the target's business.
+        if state.client_key.is_in(req.headers()) {
+            req.headers_mut().remove(hyper::header::PROXY_AUTHORIZATION);
+        }
         async move {
-            Ok::<_, hyper::Error>(forward_http_request(req, state, &pool, Some(target), true).await)
+            let resp = forward_http_request(req, state, &pool, Some(target), true, has_key).await;
+            Ok::<_, hyper::Error>(resp)
         }
     });
     let builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
@@ -2842,7 +2906,6 @@ async fn passthrough_http(
         Err(err) => return error_response(StatusCode::BAD_REQUEST, &err.to_string()),
     };
     parts.headers.remove("proxy-connection");
-    parts.headers.remove(hyper::header::PROXY_AUTHORIZATION);
     if !parts.headers.contains_key(hyper::header::HOST)
         && let Ok(value) = hyper::header::HeaderValue::from_str(host_port)
     {

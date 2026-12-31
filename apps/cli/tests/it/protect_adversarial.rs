@@ -18,6 +18,20 @@ use proxy::{ReplayRequest, replay_request_with_vault};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
+/// The header line of a client that gives the key of `proxy`'s vault.
+fn key_line(proxy: &proxy::RunningProxy) -> String {
+    let url = proxy.vault_url();
+    let pair = url
+        .trim_start_matches("http://")
+        .split('@')
+        .next()
+        .unwrap_or_default();
+    format!(
+        "Proxy-Authorization: Basic {}\r\n",
+        proxy::encode_body_b64(pair.as_bytes())
+    )
+}
+
 #[tokio::test]
 async fn adversarial_zero_leak_agent_vault_over_live_http_proxy()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -326,7 +340,8 @@ async fn live_mitm_proxy_enforces_agent_vault_and_infisical_http_sync_works()
     // Send an HTTP request THROUGH the live MITM proxy using only the opaque {{vault:...}} handle
     let mut proxy_conn = tokio::net::TcpStream::connect(proxy.addr).await?;
     let raw_http = format!(
-        "GET http://{tgt_addr}/v1/charges HTTP/1.1\r\nHost: {tgt_addr}\r\nAuthorization: Bearer {{{{vault:prod/payments/stripe_prod}}}}\r\nConnection: close\r\n\r\n"
+        "GET http://{tgt_addr}/v1/charges HTTP/1.1\r\nHost: {tgt_addr}\r\n{}Authorization: Bearer {{{{vault:prod/payments/stripe_prod}}}}\r\nConnection: close\r\n\r\n",
+        key_line(&proxy)
     );
     proxy_conn.write_all(raw_http.as_bytes()).await?;
     let mut proxy_resp = Vec::new();
@@ -633,7 +648,8 @@ async fn adversarial_mixed_case_encoded_gzip_binary_and_header_name_scrubbing()
     .await?;
     let mut proxy_conn = tokio::net::TcpStream::connect(proxy.addr).await?;
     let raw_http = format!(
-        "GET http://{addr}/api/data/binary-mitm HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {{{{vault:Prod/API/Key}}}}\r\nConnection: close\r\n\r\n"
+        "GET http://{addr}/api/data/binary-mitm HTTP/1.1\r\nHost: {addr}\r\n{}Authorization: Bearer {{{{vault:Prod/API/Key}}}}\r\nConnection: close\r\n\r\n",
+        key_line(&proxy)
     );
     proxy_conn.write_all(raw_http.as_bytes()).await?;
     let mut mitm_resp = Vec::new();

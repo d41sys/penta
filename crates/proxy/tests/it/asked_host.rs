@@ -120,6 +120,20 @@ impl Lab {
     }
 }
 
+/// The header line of a client that gives the key of `proxy`'s vault.
+pub(crate) fn key_line(proxy: &RunningProxy) -> String {
+    let url = proxy.vault_url();
+    let pair = url
+        .trim_start_matches("http://")
+        .split('@')
+        .next()
+        .unwrap_or_default();
+    format!(
+        "Proxy-Authorization: Basic {}\r\n",
+        proxy::encode_body_b64(pair.as_bytes())
+    )
+}
+
 const CLOSE: &str = "Connection: close\r\n";
 const UPGRADE: &str = "Connection: Upgrade, close\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
 
@@ -357,7 +371,9 @@ async fn a_vault_secret_goes_only_to_the_host_it_was_asked_for() -> TestResult {
     let options = ProxyStartOptions::default().with_vault(AgentVaultBroker::new(vault));
     let mut lab = Lab::start("vault", &["{addr}", "also.example"], false, options).await?;
     let own = lab.addr.to_string();
-    let keyed = |host: &str| format!("Host: {host}\r\nX-Key: {{{{vault:e/api/key}}}}\r\n{CLOSE}");
+    let key = key_line(&lab.proxy);
+    let keyed =
+        |host: &str| format!("Host: {host}\r\n{key}X-Key: {{{{vault:e/api/key}}}}\r\n{CLOSE}");
 
     let answer = lab.send("/x", &keyed("also.example")).await?;
     assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
@@ -466,5 +482,127 @@ async fn a_rule_of_your_own_still_names_a_secret_in_a_cookie() -> TestResult {
     assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
     let head = lab.heads.recv().await.ok_or("no request")?;
     assert!(head.contains("s=s3cr3t-token"), "{head}");
+    Ok(())
+}
+
+/// A vault with one secret for the lab's server, any path, GET and POST.
+fn one_secret() -> Result<ProxyStartOptions, Box<dyn Error>> {
+    let mut vault = SecretVault::generate_ephemeral();
+    vault.put_secret(
+        "env",
+        "api",
+        "key",
+        "s3cr3t-token",
+        AccessBundle::for_http(
+            vec!["127.0.0.1".to_string()],
+            vec!["GET".to_string(), "POST".to_string()],
+            vec!["/".to_string()],
+        ),
+    )?;
+    Ok(ProxyStartOptions::default().with_vault(AgentVaultBroker::new(vault)))
+}
+
+/// A page writes requests as freely as a client does; only the key tells them apart.
+#[tokio::test]
+async fn only_a_client_with_the_key_names_a_secret() -> TestResult {
+    const HANDLE: &str = "{{vault:env/api/key}}";
+    let mut lab = Lab::start("key", &["{addr}"], false, one_secret()?).await?;
+    let own = lab.addr.to_string();
+    let key = key_line(&lab.proxy);
+    let length = HANDLE.len();
+    let written = [
+        ("/url?k={{vault:env/api/key}}", format!("{CLOSE}\r\n")),
+        ("/header", format!("X-Key: {HANDLE}\r\n{CLOSE}\r\n")),
+        (
+            "/body",
+            format!("Content-Length: {length}\r\n{CLOSE}\r\n{HANDLE}"),
+        ),
+    ];
+    let wrong = "Proxy-Authorization: Basic cGVudGE6MDAwMA==\r\n";
+    for (path, rest) in &written {
+        for no_key in ["", wrong] {
+            let answer = lab
+                .send(path, &format!("Host: {own}\r\n{no_key}{rest}"))
+                .await?;
+            assert!(answer.starts_with("HTTP/1.1 403"), "{path}: {answer}");
+            assert!(answer.contains("proxy --vault"), "{path}: {answer}");
+        }
+    }
+    assert!(lab.heads.try_recv().is_err(), "nothing reached the server");
+
+    for (path, rest) in &written {
+        let answer = lab
+            .send(path, &format!("Host: {own}\r\n{key}{rest}"))
+            .await?;
+        assert!(answer.starts_with("HTTP/1.1 200"), "{path}: {answer}");
+        let head = lab.heads.recv().await.ok_or("no request")?;
+        assert!(head.contains("s3cr3t-token"), "{path}: {head}");
+        // The key is for the proxy alone.
+        let lower = head.to_ascii_lowercase();
+        assert!(!lower.contains("proxy-authorization"), "{path}: {head}");
+    }
+    for row in lab.store.list_traffic(9)? {
+        let headers = row.request_headers_json.to_ascii_lowercase();
+        assert!(!headers.contains("proxy-authorization"), "{headers}");
+    }
+    Ok(())
+}
+
+/// Turns what a request says in `%7B` and `%7D` into the braces they stand for.
+#[derive(Debug)]
+struct Decode;
+
+impl proxy::RequestResponseHook for Decode {
+    fn on_request(&self, req: &mut proxy::HookHttpRequest) -> Result<(), String> {
+        let body = String::from_utf8_lossy(&req.body);
+        req.body = body.replace("%7B", "{").replace("%7D", "}").into_bytes();
+        Ok(())
+    }
+
+    fn on_response(&self, _: &mut proxy::HookHttpResponse) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// A page can write text that a hook or a rule of the person's makes a handle of.
+#[tokio::test]
+async fn a_handle_made_of_the_page_s_own_text_is_not_filled() -> TestResult {
+    let pipeline = ProxyPipelineControls::default().with_hooks(std::sync::Arc::new(Decode));
+    let options = one_secret()?.with_pipeline(pipeline);
+    let mut lab = Lab::start("made", &["{addr}"], false, options).await?;
+    let mut cutting = mark(RewritePhase::Request, false, "cut");
+    cutting.actions = vec![RewriteAction::ReplaceHeaderRegex {
+        pattern: "CUT".to_string(),
+        replacement: String::new(),
+        literal: true,
+    }];
+    lab.proxy.rewrite.upsert_rule(cutting)?;
+    let mut naming = mark(RewritePhase::Both, false, "name");
+    naming.matcher.path_regex = Some("^/mine".to_string());
+    naming.actions = vec![RewriteAction::SetHeader {
+        name: "X-Mine".to_string(),
+        value: "{{vault:env/api/key}}".to_string(),
+    }];
+    lab.proxy.rewrite.upsert_rule(naming)?;
+    let own = lab.addr.to_string();
+    let hidden = "%7B%7Bvault:env/api/key%7D%7D";
+    let body = format!("Content-Length: {}\r\n{CLOSE}\r\n{hidden}", hidden.len());
+    let cut = format!("X-A: {{{{vaCUTult:env/api/key}}}}\r\n{CLOSE}\r\n");
+    for rest in [&body, &cut] {
+        let answer = lab.send("/made", &format!("Host: {own}\r\n{rest}")).await?;
+        assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
+        assert!(answer.contains("was not filled"), "{answer}");
+    }
+    assert!(lab.heads.try_recv().is_err(), "nothing reached the server");
+    // What the rule itself holds is the person's.
+    let answer = lab
+        .send("/mine", &format!("Host: {own}\r\n{CLOSE}\r\n"))
+        .await?;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let head = lab.heads.recv().await.ok_or("no request")?;
+    assert!(
+        head.to_ascii_lowercase().contains("x-mine: s3cr3t-token"),
+        "{head}"
+    );
     Ok(())
 }
