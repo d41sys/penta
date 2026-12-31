@@ -149,8 +149,9 @@ async fn an_undecodable_proxied_response_reaches_neither_client_nor_history() ->
     client
         .write_all(
             format!(
-                "GET http://{addr}/ HTTP/1.1\r\nHost: {addr}\r\nX-Key: {{{{vault:env/key}}}}\r\n\
-                 Connection: close\r\n\r\n"
+                "GET http://{addr}/ HTTP/1.1\r\nHost: {addr}\r\n{}X-Key: {{{{vault:env/key}}}}\r\n\
+                 Connection: close\r\n\r\n",
+                crate::asked_host::key_line(&running)
             )
             .as_bytes(),
         )

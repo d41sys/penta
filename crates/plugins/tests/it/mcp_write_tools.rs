@@ -2025,6 +2025,34 @@ async fn a_role_goes_only_where_it_is_bound() -> TestResult {
 }
 
 #[tokio::test]
+async fn a_redirect_that_names_a_secret_ends_the_chain() -> TestResult {
+    let h = Harness::new("role-named")?;
+    for named in [
+        "{{vault:env/api/key}}",
+        "{{v\tault:env/api/key}}",
+        "{{secret:pw}}",
+    ] {
+        let (port, seen) = echo_target(Some(format!("/x?k={named}"))).await?;
+        h.roles(&["alice"], &[format!("http://127.0.0.1:{port}")])?;
+        let ctx = h.ctx(lab_scope(), None)?;
+        let (err, out) = call(
+            &ctx,
+            "send_http",
+            json!({
+                "url": format!("http://127.0.0.1:{port}/go"),
+                "role": "alice",
+                "follow_redirects": true,
+            }),
+        )
+        .await;
+        assert!(!err, "{named}: {out}");
+        assert_eq!(out["status_code"], 302, "{named}: {out}");
+        assert_eq!(seen.lock().map_err(|_| "lock")?.len(), 1, "{named}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_write_as_a_role_needs_the_same_grant_as_any_write() -> TestResult {
     let h = Harness::new("role-write")?;
     let (port, seen) = echo_target(None).await?;
