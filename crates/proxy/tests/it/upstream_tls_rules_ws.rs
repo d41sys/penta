@@ -131,9 +131,13 @@ async fn assert_origin_saw_nothing(seen: &mut mpsc::UnboundedReceiver<String>) {
 }
 
 fn https_client(proxy: &RunningProxy) -> reqwest::Result<reqwest::Client> {
+    https_client_at(proxy, &format!("http://{}", proxy.addr))
+}
+
+fn https_client_at(proxy: &RunningProxy, address: &str) -> reqwest::Result<reqwest::Client> {
     reqwest::Client::builder()
         .timeout(WAIT)
-        .proxy(reqwest::Proxy::all(format!("http://{}", proxy.addr))?)
+        .proxy(reqwest::Proxy::all(address)?)
         .add_root_certificate(reqwest::Certificate::from_pem(proxy.ca_pem.as_bytes())?)
         .build()
 }
@@ -218,8 +222,18 @@ async fn vault_secrets_are_never_sent_over_unverified_tls() -> TestResult {
     let client = https_client(&running)?;
     let url = format!("https://localhost:{}/api/data", origin.port());
 
-    // Proxy: the handle would be swapped for the secret, so the request is refused.
+    // A client without the key names no secret inside its tunnel either.
     let refused = client
+        .get(&url)
+        .header("Authorization", format!("Bearer {VAULT_HANDLE}"))
+        .send()
+        .await?;
+    assert_eq!(refused.status().as_u16(), 403);
+    assert!(refused.text().await?.contains("proxy --vault"));
+    assert_origin_saw_nothing(&mut seen).await;
+
+    // Proxy: the handle would be swapped for the secret, so the request is refused.
+    let refused = https_client_at(&running, &running.vault_url())?
         .get(&url)
         .header("Authorization", format!("Bearer {VAULT_HANDLE}"))
         .send()
@@ -230,13 +244,24 @@ async fn vault_secrets_are_never_sent_over_unverified_tls() -> TestResult {
     assert!(!body.contains("s3cr3t-token"), "{body}");
     assert_origin_saw_nothing(&mut seen).await;
 
-    // The same request without a handle carries no secret and goes through.
-    let sent = client.get(&url).send().await?;
+    // The same request without a handle carries no secret and goes through. The key a client
+    // repeats inside the tunnel stays with the proxy.
+    let keyed = crate::asked_host::key_line(&running);
+    let (_, credential) = keyed.trim().split_once(": ").ok_or("no key")?;
+    let sent = client
+        .get(&url)
+        .header("Proxy-Authorization", credential)
+        .send()
+        .await?;
     assert_eq!(sent.status().as_u16(), 200);
     let head = tokio::time::timeout(WAIT, seen.recv())
         .await?
         .ok_or("origin saw nothing")?;
     assert!(head.starts_with("GET /api/data"), "{head}");
+    assert!(
+        !head.to_ascii_lowercase().contains("proxy-authorization"),
+        "{head}"
+    );
 
     // Repeater: refused before the request is written.
     let mut headers = HeaderList::new();

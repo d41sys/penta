@@ -334,7 +334,8 @@ async fn a_response_that_cannot_be_searched_for_a_secret_is_withheld() -> TestRe
     client
         .write_all(
             format!(
-                "GET http://{target}/ HTTP/1.1\r\nHost: {target}\r\nX-Key: {{{{vault:env/key}}}}\r\nConnection: close\r\n\r\n"
+                "GET http://{target}/ HTTP/1.1\r\nHost: {target}\r\n{}X-Key: {{{{vault:env/key}}}}\r\nConnection: close\r\n\r\n",
+                crate::asked_host::key_line(&proxy)
             )
             .as_bytes(),
         )

@@ -6,7 +6,7 @@
 //! as written.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, RwLock};
 
 use domain::{HeaderList, WorkspaceStore};
@@ -96,6 +96,28 @@ pub enum RewriteAction {
     SetStatus {
         code: u16,
     },
+}
+
+impl RewriteAction {
+    /// The text the action puts into a message.
+    fn text(&self) -> Option<&str> {
+        match self {
+            Self::SetHeader { value: text, .. }
+            | Self::ReplaceBodyRegex {
+                replacement: text, ..
+            }
+            | Self::ReplacePathRegex {
+                replacement: text, ..
+            }
+            | Self::ReplaceHeaderRegex {
+                replacement: text, ..
+            }
+            | Self::ReplaceFirstLine {
+                replacement: text, ..
+            } => Some(text),
+            Self::RemoveHeader { .. } | Self::SetStatus { .. } => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -578,6 +600,32 @@ impl RewriteEngine {
             }
         }
         trace
+    }
+
+    /// The `{{vault:…}}` handles each enabled rule for requests has in its own text, by rule ID.
+    #[must_use]
+    pub(crate) fn request_handles(&self) -> BTreeMap<String, BTreeSet<String>> {
+        let rules = self
+            .rules
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let vars = self.variables();
+        let mut by_rule = BTreeMap::new();
+        for rule in rules.iter().map(|rule| &rule.raw) {
+            if !rule.enabled || rule.phase == RewritePhase::Response {
+                continue;
+            }
+            let handles: BTreeSet<String> = rule
+                .actions
+                .iter()
+                .filter_map(RewriteAction::text)
+                .flat_map(|text| protect::extract_vault_handles(&expand(text, &vars, false)))
+                .collect();
+            if !handles.is_empty() {
+                by_rule.insert(rule.id.clone(), handles);
+            }
+        }
+        by_rule
     }
 
     /// Whether an enabled request rule that reads or writes the body matches this request, so
