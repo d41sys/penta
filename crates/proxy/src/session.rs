@@ -231,7 +231,8 @@ pub struct AuthMacroOutcome {
 ///
 /// Enforces RFC 6265 §5.3 domain-match validation, rejects control/CRLF characters,
 /// honors `Max-Age <= 0` expiry, and encodes domain-scoped cookies with a leading `.`
-/// while preserving host-only cookies without a leading `.`.
+/// while preserving host-only cookies without a leading `.`. A cookie that names a secret is
+/// refused: a target wrote it, and what a jar holds is sent with its handles filled in.
 #[must_use]
 pub fn parse_set_cookie(
     domain: &str,
@@ -246,7 +247,10 @@ pub fn parse_set_cookie(
     let (name, value) = first.split_once('=')?;
     let clean_name = name.trim();
     let clean_value = value.trim();
-    if !is_valid_cookie_name(clean_name) || !is_valid_cookie_value(clean_value) {
+    if !is_valid_cookie_name(clean_name)
+        || !is_valid_cookie_value(clean_value)
+        || names_a_secret(first)
+    {
         return None;
     }
 
@@ -304,8 +308,8 @@ pub(crate) fn names_a_secret(text: &str) -> bool {
     !protect::extract_vault_handles(text).is_empty() || text.contains("{{secret:")
 }
 
-/// Build the `Cookie` header value matching `target_url` from stored jar cookies. A cookie
-/// whose name or value names a secret is left out: the target sets cookies.
+/// Build the `Cookie` header value matching `target_url` from stored jar cookies. A vault
+/// handle in one is the person's own: [`parse_set_cookie`] takes none from a target.
 #[must_use]
 pub fn build_cookie_header_for_url(
     cookies: &[SessionCookieRecord],
@@ -331,7 +335,6 @@ pub fn build_cookie_header_for_url(
             dom_ok && path_ok
         })
         .map(|c| format!("{}={}", c.name, c.value))
-        .filter(|pair| !names_a_secret(pair))
         .collect();
     if matched.is_empty() {
         None
