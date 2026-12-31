@@ -39,7 +39,9 @@ use policy::{
 };
 use proxy::api_map::API_MAP_TOOL;
 use proxy::authz::roles::{self, Applied};
-use proxy::replay::{ReplayOptions, ReplayRequest, ReplayResponse, replay_with_options};
+use proxy::replay::{
+    ReplayOptions, ReplayRequest, ReplayResponse, names_secret, replay_with_options,
+};
 use proxy::suite::ToolSource;
 use proxy::{
     AccountLogin, AccountSend, Caller, LoginBudget, LoginContext, SessionRegistry, SignInMode,
@@ -1045,7 +1047,8 @@ fn origin(url: &str) -> Option<url::Origin> {
 
 /// The request a passive request's redirect asks for: the `Location` resolved against the
 /// current URL and normalized, with no body. A `303` becomes a GET. Headers are carried only
-/// to the same origin, so credentials never follow a redirect to another host.
+/// to the same origin, so credentials never follow a redirect to another host. The server wrote
+/// the address: one that names a vault secret or a login password is not followed.
 fn redirect_hop(current: &ReplayRequest, response: &ReplayResponse) -> Option<ReplayRequest> {
     if !matches!(response.status_code, 301 | 302 | 303 | 307 | 308) {
         return None;
@@ -1053,6 +1056,10 @@ fn redirect_hop(current: &ReplayRequest, response: &ReplayResponse) -> Option<Re
     let location = response.headers.get("location")?;
     let base = url::Url::parse(&current.url).ok()?;
     let target = base.join(location.trim()).ok()?;
+    let url = canonical_url(target.as_str()).ok()?;
+    if names_secret(&url) {
+        return None;
+    }
     let method = if response.status_code == 303 && !current.method.eq_ignore_ascii_case("HEAD") {
         "GET".to_string()
     } else {
@@ -1065,7 +1072,7 @@ fn redirect_hop(current: &ReplayRequest, response: &ReplayResponse) -> Option<Re
     };
     Some(ReplayRequest {
         method,
-        url: canonical_url(target.as_str()).ok()?,
+        url,
         headers,
         body: Vec::new(),
     })
