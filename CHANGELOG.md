@@ -4,6 +4,10 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 
 ## Unreleased
 
+### Added
+
+- **A Luau script can send requests and record findings when you run it.** `penta.send` and `penta.finding` work from Extensions › Luau Scripts › Run and `penta-cli script run`, never in traffic hooks: every request is checked against scope, paced and kept in History, a run has limits and a Stop, and findings are candidates.
+
 ### Changed
 
 - **A crawl and audit no longer replays what may sign out or delete.** Addresses a crawl visits, the start addresses you type among them, and requests a page's script made (`DELETE`, method overrides, such paths, query pairs, form or JSON action fields, GraphQL mutations) are listed as not tested. This goes by names, so other words pass, and a browser crawl itself has already let the page send its requests once. To test one, send it from History.
