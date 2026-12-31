@@ -1929,7 +1929,9 @@ fn carry_set_cookies(headers: &mut HeaderList, response: &HeaderList, secure_ok:
         })
         .filter_map(|line| line.split(';').next()?.split_once('='))
         .map(|(name, value)| (name.trim(), value.trim()))
-        .filter(|(name, _)| !name.is_empty())
+        .filter(|(name, value)| {
+            !name.is_empty() && !crate::session::names_a_secret(&format!("{name}={value}"))
+        })
         .collect();
     if set.is_empty() {
         return;
@@ -2072,6 +2074,15 @@ fn next_redirect_request(
     };
     let mut next_url = next;
     next_url.set_fragment(None);
+    // The server wrote this address: it may not name a secret the request did not.
+    let named = protect::extract_vault_handles(&current.url);
+    if protect::extract_vault_handles(next_url.as_str())
+        .iter()
+        .any(|handle| !named.contains(handle))
+        || next_url.as_str().contains("{{secret:") && !current.url.contains("{{secret:")
+    {
+        return None;
+    }
     Some((
         ReplayRequest {
             method: if to_get {
@@ -2303,6 +2314,31 @@ mod redirect_tests {
 
     fn statuses(chain: &RedirectChain) -> Vec<u16> {
         chain.hops.iter().map(|h| h.response.status_code).collect()
+    }
+
+    #[test]
+    fn a_redirect_brings_no_secret_the_request_did_not_name() {
+        let current = ReplayRequest {
+            method: "GET".to_string(),
+            url: "http://app.test/a".to_string(),
+            headers: [("Cookie", "own=1")].into_iter().collect(),
+            body: Vec::new(),
+        };
+        for location in ["/b?k={{vault:prod/api/key}}", "/b?k={{secret:password}}"] {
+            assert!(
+                next_redirect_request(&current, 302, location).is_none(),
+                "{location}"
+            );
+        }
+        let answer: HeaderList = [
+            ("Set-Cookie", "a={{vault:prod/api/key}}"),
+            ("Set-Cookie", "b=2"),
+        ]
+        .into_iter()
+        .collect();
+        let mut headers = current.headers.clone();
+        carry_set_cookies(&mut headers, &answer, true);
+        assert_eq!(headers.get("cookie"), Some("own=1; b=2"));
     }
 
     #[tokio::test]

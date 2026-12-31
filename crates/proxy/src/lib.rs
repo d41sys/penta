@@ -36,6 +36,7 @@ pub mod intercept;
 pub mod intruder;
 mod intruder_rank;
 pub mod issue_defs;
+pub mod js_report;
 pub mod jwt_attack;
 pub mod linkfinder;
 mod listener_task;
@@ -1058,6 +1059,11 @@ async fn forward_http_exchange(
     let initial_policy = state.scope_snapshot();
     let pipeline = state.pipeline_snapshot();
     let pipeline_judged = Arc::clone(&pipeline);
+    // A browser's cookies are the target's writing: one that names a secret is not sent. Taken
+    // out here, before rules, hooks and Intercept, where a handle is the person's own.
+    if state.vault_broker.is_some() {
+        drop_secret_cookies(req.headers_mut());
+    }
     let mut req_headers = capture_headers(req.headers());
     asked_host::name_authority(&mut req_headers, req.uri(), &host, port);
     let asked_hosts = |headers: &HeaderList| {
@@ -2972,6 +2978,32 @@ pub(crate) fn capture_headers(headers: &hyper::HeaderMap) -> HeaderList {
 /// a challenge or a created resource.
 fn headers_suffice(status: u16) -> bool {
     (300..400).contains(&status) || matches!(status, 201 | 401 | 407)
+}
+
+/// Take out of the `Cookie` lines every cookie that names a secret; what is kept goes in one
+/// line, where the first stood.
+fn drop_secret_cookies(headers: &mut hyper::HeaderMap) {
+    use hyper::header::{COOKIE, HeaderValue};
+    let names = |cookie: &[u8]| session::names_a_secret(&String::from_utf8_lossy(cookie));
+    if !headers.get_all(COOKIE).iter().any(|v| names(v.as_bytes())) {
+        return;
+    }
+    let kept = headers
+        .get_all(COOKIE)
+        .iter()
+        .flat_map(|line| line.as_bytes().split(|byte| *byte == b';'))
+        .map(<[u8]>::trim_ascii)
+        .filter(|cookie| !cookie.is_empty() && !names(cookie))
+        .collect::<Vec<_>>()
+        .join(&b"; "[..]);
+    match HeaderValue::from_bytes(&kept) {
+        Ok(line) if !line.is_empty() => {
+            headers.insert(COOKIE, line);
+        }
+        _ => {
+            headers.remove(COOKIE);
+        }
+    }
 }
 
 /// Request framing for a forwarded or edited body: every `Content-Length`/`Transfer-Encoding`
