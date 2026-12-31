@@ -220,6 +220,13 @@ impl State {
         self.tabs.get(self.active)
     }
 
+    /// The pane is the one with focus in the active tab: it may take the keys when it opens. One
+    /// beside another, floating or docked may not, as it is told so at every change of tab.
+    pub fn in_front(&self, pane: impl Into<Block>) -> bool {
+        let pane = pane.into();
+        self.active_tab().is_some_and(|tab| tab.focus == pane)
+    }
+
     /// The pane is out of the tabs and in view with every one of them: it floats or is docked.
     pub fn aside(&self, pane: impl Into<Block>) -> bool {
         let pane = pane.into();

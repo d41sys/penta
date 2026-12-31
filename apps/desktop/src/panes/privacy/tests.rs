@@ -668,6 +668,7 @@ fn rules_and_deadlines_persist_across_a_reload() {
     let mut w = window(|_, _| {});
     w.press("privacy-tabs:2");
     w.press("privacy-req-new-empty");
+    assert_eq!(w.rt.focused(), Some("privacy-new-subject:input".into()));
     w.fill("privacy-new-subject", "CASE-1042");
     w.fill("privacy-new-received", "2026-01-31");
     w.press("privacy-new-primary");

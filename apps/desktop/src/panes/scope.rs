@@ -640,7 +640,7 @@ fn add_rule(app: &mut App, act: &mut Act) {
     s.rules.push(empty_rule());
     s.rule_ports.push(String::new());
     s.editing = Some(s.rules.len() - 1);
-    act.focus("scope-rule-host");
+    act.focus("scope-rule-host:input");
 }
 
 fn delete_rule(app: &mut App, at: usize) {
@@ -1419,6 +1419,29 @@ mod tests {
             deny: deny.iter().map(|h| (*h).to_string()).collect(),
             allow_loopback_lab: false,
         }
+    }
+
+    #[test]
+    fn a_new_rule_has_the_cursor_in_its_host() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir =
+            crate::backend::workspace_catalog::create_workspace_dir(&temp.path().join("w"), "W")
+                .unwrap();
+        let app = App::new(&dir, true);
+        let mut rt = weft::Runtime::new(app, crate::view, (1280.0, 800.0), 1.0, false);
+        crate::setup(&mut rt, true);
+        rt.update(|app, act| app.open_pane(act, Pane::Scope));
+        for _ in 0..50 {
+            rt.run_proxied();
+            rt.advance(0.1);
+            if rt.state().target_scope.saved.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        rt.update(add_rule);
+        rt.advance(0.5);
+        assert_eq!(rt.focused(), Some("scope-rule-host:input".into()));
     }
 
     #[test]
