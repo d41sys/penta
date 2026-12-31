@@ -402,9 +402,7 @@ fn body_signs_out_or_destroys(headers: &HeaderList, body: &[u8]) -> bool {
         let written = headers.get("content-type").unwrap_or_default();
         return pairs_sign_out_or_destroy(
             false,
-            crate::active::multipart_fields(written, text.as_bytes())
-                .into_iter()
-                .map(|(name, value)| (name.into(), value.into())),
+            crate::active::multipart_fields(written, text.as_bytes()).into_iter(),
         );
     }
     // A script often sends a form's fields under no form content type.

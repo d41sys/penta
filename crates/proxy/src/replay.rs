@@ -2102,13 +2102,9 @@ fn next_redirect_request(
     };
     let mut next_url = next;
     next_url.set_fragment(None);
-    // The server wrote this address: it may not name a secret the request did not.
-    let named = protect::extract_vault_handles(&current.url);
-    if protect::extract_vault_handles(next_url.as_str())
-        .iter()
-        .any(|handle| !named.contains(handle))
-        || next_url.as_str().contains("{{secret:") && !current.url.contains("{{secret:")
-    {
+    // The server wrote this address: it may not name a login password. A vault handle in it is
+    // refused where it would be filled, as one the request did not write.
+    if next_url.as_str().contains("{{secret:") {
         return None;
     }
     Some((
@@ -2345,19 +2341,14 @@ mod redirect_tests {
     }
 
     #[test]
-    fn a_redirect_brings_no_secret_the_request_did_not_name() {
+    fn a_redirect_and_its_cookies_name_no_secret() {
         let current = ReplayRequest {
             method: "GET".to_string(),
             url: "http://app.test/a".to_string(),
             headers: [("Cookie", "own=1")].into_iter().collect(),
             body: Vec::new(),
         };
-        for location in ["/b?k={{vault:prod/api/key}}", "/b?k={{secret:password}}"] {
-            assert!(
-                next_redirect_request(&current, 302, location).is_none(),
-                "{location}"
-            );
-        }
+        assert!(next_redirect_request(&current, 302, "/b?k={{secret:password}}").is_none());
         let answer: HeaderList = [
             ("Set-Cookie", "a={{vault:prod/api/key}}"),
             ("Set-Cookie", "b=2"),
