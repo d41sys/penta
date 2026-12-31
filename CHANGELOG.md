@@ -23,7 +23,7 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 - A request written with CRLF line ends, with a body and no Content-Length, gets the header on a line of its own.
 - A cookie a target set, the address of a redirect Penta itself follows and an auth macro's token can no longer pull a vault secret or login password into a request: the cookie is left out, the redirect is not followed and the token is refused. A handle that appears only once Penta changes the text, by taking a session marker out of it for one, is refused as well. In live proxy traffic only the browser's cookies are removed, one you put there yourself included; addresses, headers and bodies a page writes are still filled for the hosts the secret allows, and so is a handle in a recorded request you send again.
 
-## 0.1.0 - 2026-12-30
+## 0.1.0 - 2026-12-31
 
 The first release.
 
