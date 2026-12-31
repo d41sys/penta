@@ -1,15 +1,10 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { ALLOWED_WORKFLOWS, type TargetWorkflow } from "@/lib/release-news-types";
-
-export { ALLOWED_WORKFLOWS, type TargetWorkflow };
 
 export interface Signup {
   id: string;
   email: string;
-  workflow: TargetWorkflow;
-  handle: string;
   /** What the person signed up for. "wave-1" entries asked for early access, not for release news. */
   wave: "wave-1" | "releases";
   source: string;
@@ -32,18 +27,14 @@ export function normalizeEmail(raw: string): string {
 
 export function validateSignup(input: unknown): {
   ok: true;
-  data: {
-    email: string;
-    workflow: TargetWorkflow;
-    handle: string;
-  };
+  data: { email: string };
 } | {
   ok: false;
-  field: "email" | "workflow" | "handle";
+  field: "email";
   error: string;
 } {
   if (!input || typeof input !== "object") {
-    return { ok: false, field: "email", error: "Submit a valid email and workflow." };
+    return { ok: false, field: "email", error: "Enter an email address." };
   }
 
   const record = input as Record<string, unknown>;
@@ -57,32 +48,7 @@ export function validateSignup(input: unknown): {
     };
   }
 
-  const workflowRaw = typeof record.workflow === "string" ? record.workflow.trim() : "";
-  if (!ALLOWED_WORKFLOWS.includes(workflowRaw as TargetWorkflow)) {
-    return {
-      ok: false,
-      field: "workflow",
-      error: "Select your primary security workflow.",
-    };
-  }
-
-  const handleRaw = typeof record.handle === "string" ? record.handle.trim() : "";
-  if (handleRaw.length > 120) {
-    return {
-      ok: false,
-      field: "handle",
-      error: "Keep your handle or note under 120 characters.",
-    };
-  }
-
-  return {
-    ok: true,
-    data: {
-      email,
-      workflow: workflowRaw as TargetWorkflow,
-      handle: handleRaw,
-    },
-  };
+  return { ok: true, data: { email } };
 }
 
 async function readStore(): Promise<SignupFile> {
@@ -108,8 +74,6 @@ async function writeStore(store: SignupFile): Promise<void> {
 
 export async function addSignup(params: {
   email: string;
-  workflow: TargetWorkflow;
-  handle: string;
   source: string;
 }): Promise<{ status: "created" | "existing"; entry: Signup }> {
   const store = await readStore();
@@ -123,8 +87,6 @@ export async function addSignup(params: {
   const entry: Signup = {
     id: `rel_${crypto.randomBytes(4).toString("hex")}`,
     email: params.email,
-    workflow: params.workflow,
-    handle: params.handle,
     wave: "releases",
     source: params.source,
     createdAt: new Date().toISOString(),

@@ -1098,8 +1098,7 @@ code,
   color: var(--color-ink-2);
 }
 
-.news-field input,
-.news-field select {
+.news-field input {
   width: 100%;
   min-height: 50px;
   padding: 0 var(--space-md);
@@ -1112,22 +1111,11 @@ code,
   outline-offset: -3px;
 }
 
-/* The browser's own select insets its words and arrow differently from an input */
-.news-field select {
-  appearance: none;
-  padding-right: calc(var(--space-md) * 2 + 12px);
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%239aa3b2' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2 4l4 4 4-4'/%3E%3C/svg%3E");
-  background-repeat: no-repeat;
-  background-position: right var(--space-md) center;
-  background-size: 12px 12px;
-}
-
 .news-field input::placeholder {
   color: var(--color-muted);
 }
 
-.news-field input:focus-visible,
-.news-field select:focus-visible {
+.news-field input:focus-visible {
   outline-color: var(--color-focus);
 }
 
@@ -1135,16 +1123,9 @@ code,
   border-color: var(--color-error);
 }
 
-.news-field input:disabled,
-.news-field select:disabled {
+.news-field input:disabled {
   opacity: 0.55;
   cursor: not-allowed;
-}
-
-.news-row {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  gap: var(--space-md);
 }
 
 .news-submit {
@@ -1233,8 +1214,7 @@ code,
   .spec-rows__item,
   .walkthrough,
   .suite-panel,
-  .download-split,
-  .news-row {
+  .download-split {
     grid-template-columns: minmax(0, 1fr);
     gap: var(--space-lg);
   }

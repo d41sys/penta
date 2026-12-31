@@ -31,7 +31,6 @@ export async function POST(request: Request) {
           alreadyRegistered: true,
           id: result.entry.id,
           email: result.entry.email,
-          workflow: result.entry.workflow,
           message: `${result.entry.email} is already on the list for new releases.`,
         },
         { status: 200 }
@@ -44,7 +43,6 @@ export async function POST(request: Request) {
         alreadyRegistered: false,
         id: result.entry.id,
         email: result.entry.email,
-        workflow: result.entry.workflow,
         message: `You are on the list. News of new releases goes to ${result.entry.email}.`,
       },
       { status: 201 }

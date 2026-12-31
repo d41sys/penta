@@ -2,30 +2,25 @@
 
 import { useRef, useState, type FormEvent } from "react";
 import { EncryptedText } from "@/components/EncryptedText";
-import { ALLOWED_WORKFLOWS, type TargetWorkflow } from "@/lib/release-news-types";
 
 interface SubmitResponse {
   ok: boolean;
   alreadyRegistered?: boolean;
   message?: string;
   error?: string;
-  field?: "email" | "workflow" | "handle";
+  field?: "email";
 }
 
 export function ReleaseNewsForm() {
   const [email, setEmail] = useState("");
-  const [workflow, setWorkflow] = useState<TargetWorkflow>(ALLOWED_WORKFLOWS[0]);
-  const [handle, setHandle] = useState("");
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<{
     kind: "idle" | "error" | "success";
     message: string;
-    field?: string;
+    field?: "email";
   }>({ kind: "idle", message: "" });
 
   const emailRef = useRef<HTMLInputElement | null>(null);
-  const workflowRef = useRef<HTMLSelectElement | null>(null);
-  const handleRef = useRef<HTMLInputElement | null>(null);
 
   const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -47,11 +42,7 @@ export function ReleaseNewsForm() {
       const res = await fetch("/api/release-news", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          email: trimmed,
-          workflow,
-          handle: handle.trim(),
-        }),
+        body: JSON.stringify({ email: trimmed }),
       });
       const data = (await res.json()) as SubmitResponse;
 
@@ -61,11 +52,9 @@ export function ReleaseNewsForm() {
           field: data.field,
           message:
             data.error ||
-            "Could not save your sign-up. Check your details and try again.",
+            "Could not save your sign-up. Try again in a moment.",
         });
-        if (data.field === "workflow") workflowRef.current?.focus();
-        else if (data.field === "handle") handleRef.current?.focus();
-        else emailRef.current?.focus();
+        emailRef.current?.focus();
         return;
       }
 
@@ -73,10 +62,7 @@ export function ReleaseNewsForm() {
         kind: "success",
         message: data.message || "You are on the list for new releases.",
       });
-      if (!data.alreadyRegistered) {
-        setEmail("");
-        setHandle("");
-      }
+      if (!data.alreadyRegistered) setEmail("");
     } catch {
       setStatus({
         kind: "error",
@@ -117,42 +103,6 @@ export function ReleaseNewsForm() {
           aria-describedby="news-status"
           disabled={busy}
         />
-      </div>
-
-      <div className="news-row">
-        <div className="news-field">
-          <label htmlFor="news-workflow">Primary workflow</label>
-          <select
-            ref={workflowRef}
-            id="news-workflow"
-            name="workflow"
-            value={workflow}
-            onChange={(e) => setWorkflow(e.target.value as TargetWorkflow)}
-            disabled={busy}
-          >
-            {ALLOWED_WORKFLOWS.map((item) => (
-              <option key={item} value={item}>
-                {item}
-              </option>
-            ))}
-          </select>
-        </div>
-
-        <div className="news-field">
-          <label htmlFor="news-handle">GitHub or X handle (optional)</label>
-          <input
-            ref={handleRef}
-            id="news-handle"
-            name="handle"
-            type="text"
-            autoComplete="username"
-            placeholder="@handle"
-            maxLength={120}
-            value={handle}
-            onChange={(e) => setHandle(e.target.value)}
-            disabled={busy}
-          />
-        </div>
       </div>
 
       <button
