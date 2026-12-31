@@ -741,7 +741,9 @@ pub(crate) fn ask_agent(app: &mut App, id: i64, what: Agent) {
                     text: doc.text,
                 },
             };
-            side::open_and_ask(app, question, Some(attachment));
+            if side::open_and_ask(app, question, Some(attachment)) {
+                act.focus("agent-side-input:input");
+            }
         }),
         Agent::Prove => attach::attach_then(app, DocKind::Request, source, move |app, act, _| {
             app.open_pane(act, Pane::Agent);

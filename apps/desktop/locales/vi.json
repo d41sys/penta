@@ -1994,6 +1994,8 @@
   "agent.scope.comments": "ghi chú thích trong dự án dịch ngược {id}",
   "agent.data_local": "Dữ liệu ở lại máy",
   "agent.side.attached": "Được gửi kèm mỗi câu hỏi bạn gõ ở đây, đến khi bạn bỏ đi hoặc đổi cuộc trò chuyện hay model.",
+  "agent.side.outside": "Agent của cuộc trò chuyện này không trả lời ở đây. Request được gửi tới {model} cùng mỗi câu hỏi bạn gửi, đến khi bạn bỏ đi hoặc đổi cuộc trò chuyện hay model.",
+  "agent.side.outside_or": "{model} (nếu lỗi thì tới {others})",
   "agent.side.dropped": "Đã bỏ tệp đính kèm vì cuộc trò chuyện hoặc model đã đổi.",
   "agent.side.dropped_new": "/btw là một câu hỏi mới nên request đính kèm trước đó không còn được đính kèm.",
   "agent.side.retry_gone": "Request đi kèm câu hỏi này không còn được đính kèm nên câu hỏi không được gửi lại.",
