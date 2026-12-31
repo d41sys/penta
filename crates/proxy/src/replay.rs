@@ -3,6 +3,7 @@
 //! Enforces `ScopePolicy` + `PinnedResolver` dial-time DNS pinning on every replay and persists
 //! replayed exchanges directly into SQLite + BLAKE3 blobs + FTS5.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -2055,18 +2056,38 @@ impl Refusals {
 /// them: `recorded` with each handle that `url` spells out in its path put back. Any other text
 /// that reads as a handle once decoded is not one the request wrote, and stays encoded.
 fn with_typed_handles(recorded: &str, url: &str) -> String {
+    const OPEN: &str = "%7B%7B";
+    const CLOSE: &str = "%7D%7D";
     let path = url.split(['?', '#']).next().unwrap_or_default();
-    let mut out = recorded.to_string();
-    for opening in ["{{vault:", "{{secret:"] {
-        for (at, _) in path.match_indices(opening) {
-            let Some(end) = path[at..].find("}}") else {
-                break;
-            };
-            let handle = &path[at..at + end + 2];
-            let encoded = handle.replace('{', "%7B").replace('}', "%7D");
-            out = out.replace(&encoded, handle);
+    let typed: HashSet<&str> = ["{{vault:", "{{secret:"]
+        .iter()
+        .flat_map(|open| path.match_indices(open))
+        .filter_map(|(at, _)| {
+            let rest = &path[at + "{{".len()..];
+            let name = &rest[..rest.find(['{', '}'])?];
+            rest[name.len()..].starts_with("}}").then_some(name)
+        })
+        .collect();
+    let mut out = String::with_capacity(recorded.len());
+    let mut rest = recorded;
+    while let Some(at) = rest.find(OPEN) {
+        let inside = &rest[at + OPEN.len()..];
+        let name = &inside[..inside.find("%7").unwrap_or(inside.len())];
+        let after = &inside[name.len()..];
+        if after.starts_with(CLOSE) && typed.contains(name) {
+            out.push_str(&rest[..at]);
+            out.push_str("{{");
+            out.push_str(name);
+            out.push_str("}}");
+            rest = &after[CLOSE.len()..];
+        } else {
+            // One brace on, so that three in a row still open a handle.
+            let (before, next) = rest.split_at(at + OPEN.len() / 2);
+            out.push_str(before);
+            rest = next;
         }
     }
+    out.push_str(rest);
     out
 }
 
@@ -2353,6 +2374,36 @@ mod redirect_tests {
 
     fn statuses(chain: &RedirectChain) -> Vec<u16> {
         chain.hops.iter().map(|h| h.response.status_code).collect()
+    }
+
+    #[test]
+    fn only_a_handle_spelt_out_in_the_path_is_put_back() {
+        for (typed, recorded) in [
+            ("/{{vault:a}}{{secret:b}}/", "/{{vault:a}}{{secret:b}}/"),
+            ("/{{{vault:a}}}", "/%7B{{vault:a}}%7D"),
+            (
+                "/{{vault:a}}/%7B%7Bvault:b%7D%7D",
+                "/{{vault:a}}/%7B%7Bvault:b%7D%7D",
+            ),
+            ("/{%7Bvault:b}}/%7Bx", "/%7B%7Bvault:b%7D%7D/%7Bx"),
+            ("/{{name}}/{{vault:a", "/%7B%7Bname%7D%7D/%7B%7Bvault:a"),
+        ] {
+            let url = format!("http://a.test{typed}");
+            let sent = Url::parse(&url).map(|u| u.path().to_string());
+            assert_eq!(
+                sent.map(|path| with_typed_handles(&path, &url)).as_deref(),
+                Ok(recorded)
+            );
+        }
+        // Each opening is looked at once, whatever follows it.
+        let hostile = format!("/{}}}}}", "{{secret:".repeat(400_000));
+        let encoded = hostile.replace('{', "%7B").replace('}', "%7D");
+        let started = Instant::now();
+        assert_eq!(
+            with_typed_handles(&encoded, &hostile).len(),
+            encoded.len() - 8
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
