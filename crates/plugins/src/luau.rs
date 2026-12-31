@@ -47,12 +47,19 @@ fn map_luau_err(err: mlua::Error) -> LuauError {
 }
 
 fn new_sandboxed_lua() -> Result<Lua, LuauError> {
+    new_sandboxed_lua_until(None)
+}
+
+/// [`new_sandboxed_lua`], with a time of day the script also has to be done by.
+fn new_sandboxed_lua_until(deadline: Option<std::time::Instant>) -> Result<Lua, LuauError> {
     let lua = sandboxed_lua(DEFAULT_LUAU_MEMORY_LIMIT, |_| Ok(()))?;
     let ticks = Arc::new(AtomicU64::new(0));
     let ticks_hook = Arc::clone(&ticks);
     lua.set_interrupt(move |_| {
         let count = ticks_hook.fetch_add(1, Ordering::Relaxed);
-        if count > DEFAULT_MAX_INTERRUPT_TICKS {
+        if count > DEFAULT_MAX_INTERRUPT_TICKS
+            || deadline.is_some_and(|d| std::time::Instant::now() >= d)
+        {
             return Err(mlua::Error::RuntimeError(
                 "Luau execution budget exceeded".to_string(),
             ));
@@ -457,6 +464,43 @@ pub fn run_luau_http_hook(
         normalize_header_field(resp);
     }
     Ok(out)
+}
+
+/// The time one `on_view` has, loading its script included. It is looked at between
+/// instructions, so one long call of a helper ends first.
+const VIEW_DEADLINE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Execute a sandboxed `on_view(msg)`: `msg` is `payload` with `body` set to the message's
+/// bytes. Returns the text it returned, `None` for nil.
+pub(crate) fn run_luau_view_hook(
+    script: &str,
+    payload: &JsonValue,
+    body: &[u8],
+) -> Result<Option<String>, LuauError> {
+    let deadline = std::time::Instant::now() + VIEW_DEADLINE;
+    let lua = new_sandboxed_lua_until(Some(deadline))?;
+    lua.load(script)
+        .set_name("view_hook.luau")
+        .exec()
+        .map_err(map_luau_err)?;
+    let hook_fn: mlua::Function = lua.globals().get("on_view")?;
+    let msg = lua.create_table()?;
+    if let Some(fields) = payload.as_object() {
+        for (key, value) in fields {
+            msg.raw_set(key.as_str(), lua.to_value(value)?)?;
+        }
+    }
+    attach_header_list(&lua, &msg, payload.get("headers"))?;
+    msg.raw_set("body", lua.create_string(body)?)?;
+    match hook_fn.call(msg).map_err(map_luau_err)? {
+        LuaValue::Nil => Ok(None),
+        LuaValue::String(text) => Ok(Some(String::from_utf8_lossy(&text.as_bytes()).into_owned())),
+        other => Err(mlua::Error::RuntimeError(format!(
+            "on_view returns text or nil, not a {}",
+            other.type_name()
+        ))
+        .into()),
+    }
 }
 
 /// Replace `owner.headers` with the script view of a header list: an ordered array of

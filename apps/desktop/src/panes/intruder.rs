@@ -700,12 +700,12 @@ pub(crate) fn find_text(app: &App, request: bool) -> Option<impl Fn() -> String 
             .row(s.selected_row.unwrap_or(usize::MAX))
             .is_some_and(|r| r.traffic_id == Some(d.detail.record.id))
     })?;
-    let (side, mode) = if request {
-        (&d.view.request, s.pair.request)
+    let (which, side) = if request {
+        (pair::Which::Request, &d.view.request)
     } else {
-        (&d.view.response, s.pair.response)
+        (pair::Which::Response, &d.view.response)
     };
-    (!side.empty).then_some(move || side.find_text(mode))
+    (!side.empty).then_some(move || s.pair.find_text(which, &d.view))
 }
 
 /// Whether the attack as configured can start.

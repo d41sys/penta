@@ -1,4 +1,4 @@
-//! Persistent 1-OS-thread-per-plugin Luau worker: inspectors and panes returning a bounded
+//! Persistent 1-OS-thread-per-plugin Luau worker: panes returning a bounded
 //! `UiNode` with credit-based flow control, behind capability gates; and the `penta.d.luau`
 //! type definitions.
 
@@ -145,17 +145,6 @@ impl LuauPluginWorker {
         reply_rx
             .recv()
             .map_err(|_| PluginWorkerError::WorkerUnavailable(self.plugin_id.clone()))?
-    }
-
-    /// Run an `on_inspect` HTTP/hex message inspector returning a bounded [`UiNode`].
-    pub fn run_inspector(&self, message: Value) -> Result<UiNode, PluginWorkerError> {
-        self.require(PluginCapability::EditorInspector)?;
-        let out = self.call_json("on_inspect", message)?;
-        let node: UiNode =
-            serde_json::from_value(out).map_err(|e| PluginWorkerError::InvalidUi(e.to_string()))?;
-        node.validate_bounds(UiLimits::default())
-            .map_err(|e| PluginWorkerError::InvalidUi(e.to_string()))?;
-        Ok(node)
     }
 
     /// Render a custom plugin pane (`render`) honoring credit-based UI backpressure (`credits = 2`).
@@ -366,7 +355,7 @@ declare penta: {
     json_decode: (raw: string) -> any,
 
     -- The rest exists only while a person runs a script (`run(msg)`), never in a traffic
-    -- hook, an output parser, an inspector or a pane.
+    -- hook, a view hook, an output parser or a pane.
 
     -- Send one request, recorded in History, under the workspace's scope and traffic
     -- settings. Redirects are not followed. `nil` and a reason when it was refused or failed.
@@ -392,39 +381,28 @@ mod tests {
     #[test]
     fn a_worker_gates_by_capability_has_the_helpers_and_waits_for_frames_to_be_acked() {
         let script = r#"
-            function on_inspect(msg)
-                return { kind = "text", label = penta.hex_encode(msg.bytes) }
-            end
             function render(state)
-                return { kind = "text", label = "hello " .. tostring(state.count) }
+                return { kind = "text", label = penta.hex_encode("A") .. tostring(state.count) }
             end
         "#;
-        let mut worker = LuauPluginWorker::spawn(
-            "viewer",
-            script.to_string(),
-            BTreeSet::from([PluginCapability::UiPane]),
-        )
-        .expect("spawn");
+        let mut worker =
+            LuauPluginWorker::spawn("viewer", script.to_string(), BTreeSet::new()).expect("spawn");
         assert!(matches!(
-            worker.run_inspector(json!({ "bytes": "A" })),
+            worker.render_pane(json!({ "count": 0 })),
             Err(PluginWorkerError::CapabilityDenied { .. })
         ));
-        worker
-            .capabilities
-            .insert(PluginCapability::EditorInspector);
-        let node = worker
-            .run_inspector(json!({ "bytes": "A" }))
-            .expect("inspect");
-        assert_eq!(node.label.as_deref(), Some("41"));
+        worker.capabilities.insert(PluginCapability::UiPane);
 
         // Two frames may be out; the third waits for an ack.
         let mut frame = |count| {
             worker
                 .render_pane(json!({ "count": count }))
                 .expect("render")
-                .is_some()
+                .map(|node| node.label)
         };
-        assert_eq!([frame(1), frame(2), frame(3)], [true, true, false]);
+        assert_eq!(frame(1), Some(Some("411".to_string())));
+        assert!(frame(2).is_some());
+        assert!(frame(3).is_none());
         worker.ack_frame();
         assert!(
             worker

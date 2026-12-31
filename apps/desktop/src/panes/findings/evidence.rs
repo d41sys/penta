@@ -108,7 +108,7 @@ pub(super) fn exchange_pair(app: &App, cx: &Cx, width: f32, none: &str) -> El<Ap
         .width(width)
         .request(half(Which::Request))
         .response(half(Which::Response))
-        .build(cx)
+        .build(app, cx)
         .grow(1.0)
         .h(0.0)
 }

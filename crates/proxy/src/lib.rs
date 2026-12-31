@@ -75,6 +75,7 @@ mod tls_refusals;
 pub mod traffic_schema;
 pub mod upstream;
 mod upstream_tls;
+pub mod viewers;
 pub mod websocket;
 pub mod wordlists;
 mod ws_deflate;
