@@ -65,8 +65,8 @@ export function SiteHeader() {
           >
             {menuOpen ? "Close" : "Menu"}
           </button>
-          <a href="#whitelist" className="btn btn--quiet btn--sm">
-            Wave 1 access
+          <a href="#download" className="btn btn--quiet btn--sm">
+            Download
           </a>
         </div>
       </div>
