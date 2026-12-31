@@ -255,6 +255,8 @@ pub struct AcpState {
     /// A message to send as soon as the session being started is ready.
     pub queued: Option<String>,
     pub probing: bool,
+    /// Taken as the session was started: a Stop all since then ended its agent.
+    started: policy::stop::Ticket,
 }
 
 impl Default for AcpState {
@@ -268,6 +270,7 @@ impl Default for AcpState {
             chat_id: None,
             queued: None,
             probing: false,
+            started: policy::stop::Ticket::now(),
         }
     }
 }
@@ -316,6 +319,26 @@ fn end_turn(app: &mut App, id: ChatId, reason: FinishReason, detail: String) {
     });
     sync(app);
     persist(app, id);
+}
+
+/// Ends the running turn of chat `id` as cancelled: Stop all ended its agent, so no tool of it
+/// runs or waits for an answer any more.
+fn end_stopped_turn(app: &mut App, id: ChatId) {
+    app.agent.acp.permissions.clear();
+    with_chat(app, id, |t| super::chats::cancel_open_tools(&mut t.entries));
+    end_turn(app, id, FinishReason::Cancelled, String::new());
+}
+
+/// How the last turn of `entries` ended; `None` while it has not.
+fn ending(entries: &[AgentEntry]) -> Option<FinishReason> {
+    entries
+        .iter()
+        .rev()
+        .take_while(|e| !matches!(e, AgentEntry::User { .. }))
+        .find_map(|e| match e {
+            AgentEntry::Finished { reason, .. } => Some(*reason),
+            _ => None,
+        })
 }
 
 /// Outside Act mode an agent's request to run something is declined without asking.
@@ -383,10 +406,23 @@ fn apply_event(app: &mut App, event: AcpUiEvent) {
             acp.status = BridgeStatus::Idle;
             acp.permissions.clear();
             acp.chat_id = None;
+            let stopped = acp.started.is_stopped();
             if let Some(id) = chat {
-                let had_turn = with_chat(app, id, |t| std::mem::replace(&mut t.running, false))
-                    .unwrap_or(false);
-                if had_turn || !reason.trim().is_empty() {
+                let (had_turn, ended) = with_chat(app, id, |t| {
+                    (std::mem::replace(&mut t.running, false), ending(&t.entries))
+                })
+                .unwrap_or_default();
+                if stopped {
+                    // Between turns the toast of the stop says it all.
+                    if had_turn {
+                        end_stopped_turn(app, id);
+                    } else {
+                        sync(app);
+                    }
+                } else if had_turn
+                    // The turn's own answer may have told of it already.
+                    || (ended != Some(FinishReason::Error) && !reason.trim().is_empty())
+                {
                     end_turn(
                         app,
                         id,
@@ -1113,6 +1149,8 @@ pub fn start_session(app: &mut App, agent_id: String, chat_id: ChatId) {
     acp.session = None;
     acp.permissions.clear();
     acp.chat_id = Some(chat_id);
+    let started = policy::stop::Ticket::now();
+    acp.started = started;
     let registry = Arc::clone(&app.agent.autonomous.registry);
     let resume = registry.lock().get(&chat_id).and_then(|t| {
         t.acp_session
@@ -1284,7 +1322,11 @@ pub fn start_session(app: &mut App, agent_id: String, chat_id: ChatId) {
                     acp.chat_id = None;
                 }
                 acp.queued = None;
-                end_turn(app, chat_id, FinishReason::Error, err);
+                if started.is_stopped() {
+                    end_stopped_turn(app, chat_id);
+                } else {
+                    end_turn(app, chat_id, FinishReason::Error, err);
+                }
             }
         },
     );
@@ -1417,6 +1459,7 @@ pub fn send_chat_message(app: &mut App, chat_id: ChatId, agent_id: String, words
 
 fn send_text(app: &mut App, chat_id: ChatId, prompt: String) {
     app.agent.acp.status = BridgeStatus::Running;
+    let started = app.agent.acp.started;
     let runtime = Arc::clone(&app.agent.acp.runtime);
     let host = app.host.clone();
     app.spawn(
@@ -1442,6 +1485,16 @@ fn send_text(app: &mut App, chat_id: ChatId, prompt: String) {
                 } else {
                     BridgeStatus::Idle
                 };
+            }
+            // The agent's end, heard first, has ended the turn.
+            let ended = with_chat(app, chat_id, |t| !t.running && ending(&t.entries).is_some());
+            if ended == Some(true) {
+                return;
+            }
+            // Agents answer a stop in their own ways: with an end, an error, or nothing.
+            if started.is_stopped() && result.as_ref().map_or(true, |stop| stop != "end_turn") {
+                end_stopped_turn(app, chat_id);
+                return;
             }
             let (reason, detail) = match result {
                 Ok(stop) => match stop.as_str() {

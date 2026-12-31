@@ -197,13 +197,7 @@ impl TaskRecord {
     /// A chat restored from disk: nothing of it is running, so a tool that was is cancelled.
     fn restored(saved: SavedChat) -> Self {
         let mut entries = saved.entries;
-        for entry in &mut entries {
-            if let AgentEntry::Tool { status, .. } = entry
-                && matches!(status, ToolStatus::Running | ToolStatus::PendingApproval)
-            {
-                *status = ToolStatus::Cancelled;
-            }
-        }
+        cancel_open_tools(&mut entries);
         Self {
             meta: saved.meta,
             setup: saved.setup,
@@ -215,6 +209,17 @@ impl TaskRecord {
             cancel: Arc::new(AtomicBool::new(false)),
             running: false,
             stream_text: String::new(),
+        }
+    }
+}
+
+/// Marks every tool call that has no end as cancelled: what ran it is gone.
+pub(super) fn cancel_open_tools(entries: &mut [AgentEntry]) {
+    for entry in entries {
+        if let AgentEntry::Tool { status, .. } = entry
+            && matches!(status, ToolStatus::Running | ToolStatus::PendingApproval)
+        {
+            *status = ToolStatus::Cancelled;
         }
     }
 }

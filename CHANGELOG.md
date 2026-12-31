@@ -19,6 +19,7 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 
 ### Fixed
 
+- Stop all ends the turn of an agent such as Claude Code, Codex or omp as Cancelled. The chat no longer reports it as an error, and an agent that exits by itself is told once, not twice.
 - A new match and replace rule, scope rule or privacy request opens with the cursor in the first field to fill in, and Match and replace and WebSockets open with it in their search.
 - A recorded request whose body is larger than 4 MB is counted as not tested, and the scan ends Incomplete; it was left out with only a line in the log.
 - Send to in Repeater's message menus hands on a binary or compressed body byte for byte, not the text the editor shows for it.
