@@ -100,7 +100,7 @@ fn audit_get(addr: SocketAddr, path: &str) -> AuditRequest {
         method: "GET".to_string(),
         url: format!("http://{addr}{path}"),
         headers: HeaderList::new(),
-        body: String::new(),
+        body: Vec::new(),
     }
 }
 

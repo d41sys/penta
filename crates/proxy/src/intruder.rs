@@ -5,6 +5,7 @@
 //! every generated request, and ranks the responses once the attack has ended by how unlike
 //! the others each is.
 
+use protect::WrittenHandles;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{BuildHasher as _, RandomState};
 use std::sync::Mutex;
@@ -29,7 +30,7 @@ use crate::payloads::{
 };
 use crate::replay::{
     FollowRules, MAX_REDIRECT_HOPS, NextHop, RedirectMode, RedirectStop, ReplayError,
-    ReplayOptions, ReplayRequest, ReplayResponse, next_hop, replay_with_options,
+    ReplayOptions, ReplayRequest, ReplayResponse, next_hop, replay_with_options, replay_written,
 };
 use crate::suite::ToolSource;
 
@@ -1574,6 +1575,8 @@ async fn follow_redirects(
         cookies: ReplayOptions::default().redirect_cookies,
     };
     let (mut current, mut response) = (req.clone(), first);
+    // What a redirect may fill: the address and new cookies are the server's.
+    let written = WrittenHandles::of(&req.url, &req.headers, &req.body).without_url();
     let mut hops = 0;
     loop {
         hops += 1;
@@ -1628,7 +1631,13 @@ async fn follow_redirects(
         let options = send_options(ctx, tested);
         match shared
             .control
-            .in_flight(replay_with_options(&next, ctx.policy, ctx.store, options))
+            .in_flight(replay_written(
+                &next,
+                ctx.policy,
+                ctx.store,
+                options,
+                written.clone(),
+            ))
             .await
         {
             Ok(answer) => {

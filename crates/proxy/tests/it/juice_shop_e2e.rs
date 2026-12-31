@@ -807,7 +807,7 @@ async fn jwt_forgeries_are_tried_and_alg_none_is_caught() -> TestResult {
             method: "GET".to_string(),
             url: ws.url(path),
             headers: headers(&[(header, &value)]),
-            body: String::new(),
+            body: Vec::new(),
         };
         let report = run_jwt_attack(
             &req,
@@ -861,7 +861,7 @@ async fn audit_search(ws: &Workspace) -> proxy::active::AuditReport {
         method: "GET".to_string(),
         url: ws.url("/rest/products/search?q=apple"),
         headers: HeaderList::new(),
-        body: String::new(),
+        body: Vec::new(),
     };
     run_active_audit(&[req], &cfg, ws.ctx(), &AttackControl::default(), |_| {}).await
 }
@@ -1040,13 +1040,13 @@ async fn api_scan_flags_sequential_user_ids_only() -> TestResult {
             method: "GET".to_string(),
             url: ws.url("/api/Products"),
             headers: HeaderList::new(),
-            body: String::new(),
+            body: Vec::new(),
         },
         AuditRequest {
             method: "GET".to_string(),
             url: ws.url("/api/Users/1"),
             headers: headers(&[("Authorization", &auth)]),
-            body: String::new(),
+            body: Vec::new(),
         },
     ];
     let mut findings = Vec::new();
@@ -1100,7 +1100,7 @@ async fn param_discovery_finds_search_query_parameter() -> TestResult {
         method: "GET".to_string(),
         url: ws.url("/rest/products/search"),
         headers: HeaderList::new(),
-        body: String::new(),
+        body: Vec::new(),
     };
     let report = run_param_miner(
         &[req],

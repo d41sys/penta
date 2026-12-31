@@ -54,6 +54,17 @@ tick 600
 settle
 tick 10000
 settle
+== ingest-api-notes
+focus graph-ingest-payload:area
+select-all
+type {"info":{"name":"c"},"event":[{}],"item":[{"name":"b","request":{"url":"https://elsewhere.test/a/long/path/that/goes/on/{{missing_variable_name}}"}}]}
+press graph-ingest-run
+tick 600
+settle
+tick 10000
+settle
+scroll-to-end graph-ingest-scroll
+settle
 == ingest-nmap-done
 press graph-ingest-kind
 tick 100

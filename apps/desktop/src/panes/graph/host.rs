@@ -103,11 +103,21 @@ impl Host {
         &self,
         raw_spec: String,
         default_base_url: String,
-    ) -> impl Future<Output = Result<ApiImportResult, String>> + Send + 'static {
+    ) -> impl Future<Output = Result<(ApiImportResult, Vec<String>), String>> + Send + 'static {
         let store = self.store.clone();
+        let scope = self.scope.clone();
         async move {
+            let policy = scope.lock().await.for_operator();
             tokio::task::spawn_blocking(move || {
-                import_api_schema(&raw_spec, &default_base_url, Some(&store))
+                let found = import_api_schema(&raw_spec, &default_base_url, Some(&store))?;
+                let outside = proxy::out_of_scope(
+                    &policy,
+                    found
+                        .endpoints
+                        .iter()
+                        .map(|e| (e.method.as_str(), e.url.as_str())),
+                );
+                Ok((found, outside))
             })
             .await
             .map_err(|e| e.to_string())?

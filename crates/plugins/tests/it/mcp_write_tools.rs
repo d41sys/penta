@@ -1500,7 +1500,7 @@ async fn scan_for_xss(h: &Harness, port: u16) -> Result<String, Box<dyn Error>> 
             method: "GET".into(),
             url: format!("http://127.0.0.1:{port}/search?item[name]=shoes&page=1"),
             headers: domain::HeaderList::new(),
-            body: String::new(),
+            body: Vec::new(),
         }],
         &ActiveAuditConfig {
             checks: vec![CheckId::XssReflected],

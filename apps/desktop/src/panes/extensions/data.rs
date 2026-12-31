@@ -343,7 +343,7 @@ pub fn build_audit_request(raw: &str, target_origin: &str) -> Result<AuditReques
         method: parsed.method,
         url,
         headers: parsed.headers,
-        body: parsed.body,
+        body: parsed.body.into_bytes(),
     })
 }
 

@@ -4,10 +4,11 @@ use weft::{Align, Builtin, ContextEvent, Cx, El, col, el, row};
 
 use super::OpenMenu;
 use super::actions::{
-    endpoint_message, enrich_host, open_menu, run_ingest, send_to_repeater, set_auto_enrich,
+    enrich_host, imported_message, open_menu, run_ingest, send_to_repeater, set_auto_enrich,
 };
 use super::model::IngestKind;
 use crate::App;
+use crate::panes::api_file;
 use ui::{self, FadeScroll, Kind, Surface, Tokens, form, space, text as role};
 
 /// The format of a report in the words the Format choice uses.
@@ -101,6 +102,11 @@ pub fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
             })
             .build(cx),
         )
+        .child(if g.ingest_kind == IngestKind::ApiSchema {
+            api_file::button(cx, api_file::Target::Graph)
+        } else {
+            el()
+        })
         .child(el().grow(1.0))
         .child(
             ui::button(
@@ -167,10 +173,25 @@ pub fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
             ],
         ));
     }
+    if !g.import_notes.is_empty() {
+        let notes: Vec<_> = g
+            .import_notes
+            .iter()
+            .map(|note| role::body(t, note.clone()).w_full())
+            .collect();
+        parts.push(form::group(
+            cx,
+            "graph-ingest-notes",
+            cx.text("graph.ingest.notes"),
+            None,
+            notes,
+        ));
+    }
     if !g.imported_endpoints.is_empty() {
         let mut rows = Vec::new();
         for (idx, ep) in g.imported_endpoints.iter().enumerate() {
-            let msg = endpoint_message(&ep.method, &ep.url, &ep.sample_body);
+            let msg = imported_message(ep);
+            let shown = proxy::shown_url(&ep.url);
             let mut line = row()
                 .key(format!("graph-imported-ep-{idx}"))
                 .w_full()
@@ -179,11 +200,18 @@ pub fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
                 .align(Align::Center)
                 .child(role::method(t, &ep.method).w(56.0).shrink(0.0))
                 .child(
-                    role::data(t, ep.url.clone())
-                        .tooltip(ep.url.clone())
+                    role::data(t, shown.clone())
+                        .tooltip(shown)
                         .min_w(0.0)
                         .grow(1.0),
                 );
+            if !ep.unresolved.is_empty() {
+                let needs = app.format(
+                    "graph.ingest.needs",
+                    &[("names", &ep.unresolved.join(", "))],
+                );
+                line = line.child(role::data(t, needs.clone()).tooltip(needs).min_w(0.0));
+            }
             if let Some(msg) = msg {
                 let (send, menu) = (msg.clone(), msg);
                 line = line

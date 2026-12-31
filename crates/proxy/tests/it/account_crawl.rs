@@ -681,7 +681,7 @@ fn audit_request(method: &str, url: &str, headers: &[(&str, &str)], body: &str) 
         method: method.to_string(),
         url: url.to_string(),
         headers: headers.iter().copied().collect(),
-        body: body.to_string(),
+        body: body.as_bytes().to_vec(),
     }
 }
 

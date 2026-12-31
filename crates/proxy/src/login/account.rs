@@ -3,6 +3,7 @@
 //! session off the request, puts the account's own on at the wire, and says what is known of that
 //! session after the answer.
 
+use protect::WrittenHandles;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -1007,8 +1008,15 @@ async fn act(
                 .then_some(&TokenExtractor::SetCookieOnly),
             ..Wire::default()
         };
-        let (response, received) =
-            replay_once(&prepared, ctx.policy, ctx.store, options.clone(), wire).await?;
+        let (response, received) = replay_once(
+            &prepared,
+            ctx.policy,
+            ctx.store,
+            options.clone(),
+            wire,
+            WrittenHandles::of(&request.url, &request.headers, &request.body),
+        )
+        .await?;
         if let Some(received) = received {
             lease.absorb(&received.headers, registry.now());
         }

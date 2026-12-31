@@ -14,16 +14,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
 
-use crate::active::{AuditRequest, Confidence};
+use crate::active::{AuditRequest, Confidence, insertion_points};
 use crate::api_audit::{
     ApiAuditFinding, ApiAuditSeverity, ApiExchange, GRAPHQL_INTROSPECTION_PROBE_BODY,
     GraphQlAuditLimits, UNTRUSTED_CORS_PROBE_ORIGIN, analyze_api_exchange_passive,
     analyze_graphql_document, cors_probe_findings, graphql_introspection_findings,
 };
-use crate::api_import::build_repeater_seeds_from_spec;
+use crate::api_import::{ImportNote, build_repeater_seeds_from_spec, shown_url};
 use crate::audit_config::action_risk_for_method;
 use crate::intruder::{AttackContext, AttackControl};
-use crate::login::LoginUse;
+use crate::login::{LoginUse, METHOD_OVERRIDES};
 use crate::replay::{
     ForeignHost, Refusals, ReplayError, ReplayOptions, ReplayRequest, ReplayResponse,
     replay_with_options,
@@ -106,36 +106,86 @@ pub struct ApiScanReport {
     pub signed_out: bool,
 }
 
+/// The requests an API description gives, and what of it gives none.
+#[derive(Debug, Default)]
+pub struct SpecRequests {
+    pub requests: Vec<AuditRequest>,
+    /// Requests that need a variable the file gives no value, as they are said.
+    pub unresolved: Vec<String>,
+    /// Requests past the limit of one import.
+    pub cut: usize,
+    pub notes: Vec<ImportNote>,
+}
+
 /// Requests for every endpoint in `spec` (`base_url` overrides the spec's servers when set),
 /// each with `headers` added.
 pub fn requests_from_spec(
     spec: &str,
     base_url: &str,
     headers: &HeaderList,
-) -> Result<Vec<AuditRequest>, String> {
+) -> Result<SpecRequests, String> {
     let base = Some(base_url.trim()).filter(|b| !b.is_empty());
-    Ok(build_repeater_seeds_from_spec(spec, base)?
-        .into_iter()
-        .map(|seed| {
-            let mut all: HeaderList = seed.headers.into_iter().collect();
-            for (k, v) in headers.iter() {
-                all.set(k, v);
-            }
-            AuditRequest {
-                method: seed.method,
-                url: seed.url,
-                headers: all,
-                body: seed.body,
-            }
+    let found = build_repeater_seeds_from_spec(spec, base)?;
+    let mut out = SpecRequests {
+        cut: found.cut,
+        notes: found.notes,
+        ..SpecRequests::default()
+    };
+    for seed in found.seeds {
+        if !seed.unresolved.is_empty() {
+            out.unresolved.push(format!(
+                "{} {} needs {}",
+                seed.method,
+                shown_url(&seed.url),
+                seed.unresolved.join(", ")
+            ));
+            continue;
+        }
+        let mut all: HeaderList = seed.headers.into_iter().collect();
+        for (k, v) in headers.iter() {
+            all.set(k, v);
+        }
+        out.requests.push(AuditRequest {
+            method: seed.method,
+            url: seed.url,
+            headers: all,
+            body: seed.body.into_bytes(),
+        });
+    }
+    Ok(out)
+}
+
+/// Whether sending `request` may change something: its method is not GET, HEAD or OPTIONS, or a
+/// method-override header or a `_method` parameter names one that is not.
+#[must_use]
+pub fn changes_state(request: &AuditRequest) -> bool {
+    let unsafe_ = |method: &str| {
+        !["GET", "HEAD", "OPTIONS"]
+            .iter()
+            .any(|safe| method.trim().eq_ignore_ascii_case(safe))
+    };
+    // An override that names nothing overrides nothing.
+    let names_unsafe = |method: &str| !method.trim().is_empty() && unsafe_(method);
+    unsafe_(&request.method)
+        || request.headers.iter().any(|(name, value)| {
+            METHOD_OVERRIDES
+                .iter()
+                .any(|header| name.eq_ignore_ascii_case(header))
+                && names_unsafe(value)
         })
-        .collect())
+        || insertion_points(request, &[], usize::MAX)
+            .iter()
+            .any(|point| {
+                matches!(point.name.as_str(), "_method" | "/_method")
+                    && names_unsafe(&point.base_value)
+            })
 }
 
 /// Whether the request is a GraphQL call: a `graphql` path, or a JSON body carrying a `query`.
 fn is_graphql(req: &AuditRequest) -> bool {
     let path_hit =
         Url::parse(&req.url).is_ok_and(|u| u.path().to_ascii_lowercase().contains("graphql"));
-    let body_hit = serde_json::from_str::<Value>(&req.body).is_ok_and(|v| {
+    let body_hit = serde_json::from_slice::<Value>(&req.body).is_ok_and(|v| {
         let has_query = |o: &Value| o.get("query").is_some_and(Value::is_string);
         has_query(&v) || v.as_array().is_some_and(|a| a.iter().any(has_query))
     });
@@ -233,7 +283,7 @@ impl Sender<'_, '_> {
             method: req.method.clone(),
             url: req.url.clone(),
             headers: req.headers.clone(),
-            body: req.body.clone().into_bytes(),
+            body: req.body.clone(),
         };
         let dead = AtomicBool::new(false);
         let options = ReplayOptions {
@@ -356,7 +406,9 @@ where
         let graphql = is_graphql(req);
         if graphql {
             graphql_targets.insert(without_query(&req.url));
-            if let Ok(analysis) = analyze_graphql_document(&req.body, &limits) {
+            if let Ok(analysis) =
+                analyze_graphql_document(&String::from_utf8_lossy(&req.body), &limits)
+            {
                 emit(
                     ctx,
                     analysis.findings,
@@ -379,7 +431,7 @@ where
                 method: req.method.clone(),
                 url: req.url.clone(),
                 request_headers: req.headers.clone(),
-                request_body: req.body.clone().into_bytes(),
+                request_body: req.body.clone(),
                 response_status: resp.status_code,
                 response_headers: resp.headers.clone(),
                 response_body: resp.body.clone(),
@@ -522,7 +574,7 @@ mod tests {
             "servers":[{"url":"https://prod.example"}],
             "paths":{"/users/{id}":{"get":{"summary":"user"},"delete":{}}}}"#;
         let headers: HeaderList = [("Authorization", "Bearer t")].into_iter().collect();
-        let reqs = requests_from_spec(spec, "http://127.0.0.1:9", &headers)?;
+        let reqs = requests_from_spec(spec, "http://127.0.0.1:9", &headers)?.requests;
         assert_eq!(reqs.len(), 2);
         assert!(
             reqs.iter()

@@ -280,7 +280,7 @@ fn audit(addr: std::net::SocketAddr) -> AuditRequest {
         method: "GET".to_string(),
         url: format!("http://{addr}/?q=1"),
         headers: Default::default(),
-        body: String::new(),
+        body: Vec::new(),
     }
 }
 

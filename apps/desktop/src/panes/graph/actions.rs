@@ -12,6 +12,7 @@ use super::{GraphTab, Panel, rebuild, refresh};
 use crate::App;
 use crate::panes::Pane;
 use crate::panes::message::{self, Message, Part};
+use proxy::{ApiImportResult, ImportNote, ImportedApiEndpoint};
 
 pub fn run_dsl_filter(app: &mut App) {
     let q = app.graph.dsl_query.trim().to_string();
@@ -247,6 +248,8 @@ pub fn run_ingest(app: &mut App) {
         return;
     }
     app.graph.ingest_busy = true;
+    // The notes of the import before say nothing of this one.
+    app.graph.import_notes.clear();
     match app.graph.ingest_kind.scan_format() {
         None => {
             let base = app.graph.ingest_base_url.trim().to_string();
@@ -255,7 +258,8 @@ pub fn run_ingest(app: &mut App) {
                 |app, _, result| {
                     app.graph.ingest_busy = false;
                     match result {
-                        Ok(res) => {
+                        Ok((res, outside)) => {
+                            app.graph.import_notes = import_notes(app, &res, &outside);
                             let count = res.endpoints.len();
                             let added = res.nodes_added;
                             let kind = schema_kind_name(&res.schema_kind);
@@ -356,13 +360,76 @@ fn schema_kind_name(kind: &str) -> String {
         "openapi" => "OpenAPI".to_string(),
         "swagger" => "Swagger".to_string(),
         "graphql" => "GraphQL".to_string(),
+        "postman" => "Postman".to_string(),
+        "wsdl" => "WSDL".to_string(),
+        "url_list" => crate::i18n::text("graph.ingest.url_list"),
         _ => kind.to_ascii_uppercase(),
     }
 }
 
+/// What of an import has to be said besides how much it took.
+fn import_notes(app: &App, res: &ApiImportResult, outside: &[String]) -> Vec<String> {
+    let mut notes = Vec::new();
+    let counted = |key: &str, count: usize| app.plural(key, count as f64, &[("count", &count)]);
+    if res.cut > 0 {
+        notes.push(counted("graph.ingest.cut", res.cut));
+    }
+    if !outside.is_empty() {
+        notes.push(counted("graph.ingest.outside", outside.len()));
+        notes.extend(outside.iter().take(NAMED_OUTSIDE).cloned());
+    }
+    notes.extend(res.notes.iter().map(|note| note_text(app, note)));
+    notes
+}
+
+/// `note` in the window's language.
+fn note_text(app: &App, note: &ImportNote) -> String {
+    let counted = |key: &str, count: usize| app.plural(key, count as f64, &[("count", &count)]);
+    match note {
+        ImportNote::HandlesDefused { count } => counted("graph.note.handles", *count),
+        ImportNote::ScriptsNotRun { count } => counted("graph.note.scripts", *count),
+        ImportNote::FilesNotRead { count } => counted("graph.note.files", *count),
+        ImportNote::RequestsLeftOut { count } => counted("graph.note.requests", *count),
+        ImportNote::HeadersLeftOut { count } => counted("graph.note.headers", *count),
+        ImportNote::FoldersLeftOut { count } => counted("graph.note.folders", *count),
+        ImportNote::UnknownAuth { name, count } => app.plural(
+            "graph.note.auth",
+            *count as f64,
+            &[("count", count), ("name", name)],
+        ),
+        ImportNote::BadLines { count, lines } => app.plural(
+            "graph.note.lines",
+            *count as f64,
+            &[("count", count), ("lines", lines)],
+        ),
+        ImportNote::NotFetched { location } => {
+            app.format("graph.note.not_fetched", &[("location", location)])
+        }
+        ImportNote::Undefined { name } => app.format("graph.note.undefined", &[("name", name)]),
+        ImportNote::BodiesCut => app.text("graph.note.bodies_cut"),
+        ImportNote::TooMuchWork => app.text("graph.note.too_much_work"),
+        ImportNote::OtherPorts { count } => counted("graph.note.ports", *count),
+        ImportNote::NoAddress { count } => counted("graph.note.no_address", *count),
+        ImportNote::MoreNotes { count } => counted("graph.note.more", *count),
+    }
+}
+
+/// Out-of-scope addresses named one by one; the count is of all of them.
+const NAMED_OUTSIDE: usize = 20;
+
+/// The request an imported endpoint makes; none while it needs a variable.
+pub fn imported_message(ep: &ImportedApiEndpoint) -> Option<Message> {
+    if !ep.unresolved.is_empty() {
+        return None;
+    }
+    let (full_url, req_text, _) =
+        build_http_request_for_endpoint(&ep.method, &ep.url, &ep.headers, &ep.sample_body)?;
+    Some(Message::from_raw(&full_url, req_text, None, "Attack graph"))
+}
+
 /// The request an endpoint makes, as a message the shared menu and Repeater take.
 pub fn endpoint_message(method: &str, url: &str, body: &str) -> Option<Message> {
-    let (full_url, req_text, _) = build_http_request_for_endpoint(method, url, body)?;
+    let (full_url, req_text, _) = build_http_request_for_endpoint(method, url, &[], body)?;
     Some(Message::from_raw(&full_url, req_text, None, "Attack graph"))
 }
 

@@ -149,7 +149,7 @@ fn get(url: String) -> AuditRequest {
         method: "GET".into(),
         url,
         headers: HeaderList::new(),
-        body: String::new(),
+        body: Vec::new(),
     }
 }
 

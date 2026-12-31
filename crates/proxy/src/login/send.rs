@@ -1,6 +1,7 @@
 //! A replay that is signed in: the rules' actions, the session put on, the answer judged and,
 //! once, the request sent again.
 
+use protect::WrittenHandles;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -42,6 +43,7 @@ pub(crate) async fn send(
     policy: &ScopePolicy,
     store: &WorkspaceStore,
     options: ReplayOptions<'_>,
+    mut written: WrittenHandles,
 ) -> Result<ReplayResponse, ReplayError> {
     let rules = load_session_rules(store).map_err(ReplayError::Store)?;
     let tool = SessionRuleTool::of(&options.tool_source);
@@ -64,7 +66,13 @@ pub(crate) async fn send(
         headers
     });
     let mut prepared = req.clone();
-    apply_pre_send(store, &applicable, &mut prepared, options.tested)?;
+    apply_pre_send(
+        store,
+        &applicable,
+        &mut prepared,
+        options.tested,
+        &mut written,
+    )?;
     let marked = holds_marker(&prepared.url, &prepared.headers, &prepared.body);
     if marked {
         strip_markers(&mut prepared.url, &mut prepared.headers, &mut prepared.body);
@@ -82,7 +90,7 @@ pub(crate) async fn send(
         )?
     };
     let Some(login) = login else {
-        return replay_once(&prepared, policy, store, options, Wire::default())
+        return replay_once(&prepared, policy, store, options, Wire::default(), written)
             .await
             .map(|(response, _)| response);
     };
@@ -131,8 +139,15 @@ pub(crate) async fn send(
             must_verify: overlay.sends() && lease.must_verify(),
             ..Wire::default()
         };
-        let (response, received) =
-            replay_once(&prepared, policy, store, options.clone(), wire).await?;
+        let (response, received) = replay_once(
+            &prepared,
+            policy,
+            store,
+            options.clone(),
+            wire,
+            written.clone(),
+        )
+        .await?;
         if let Some(received) = received {
             lease.absorb(&received.headers, registry.now());
         }

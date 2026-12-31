@@ -485,18 +485,16 @@ fn with_params(
             }
         }
         ParamLocation::Form => {
-            let mut body = req.body.clone();
             let encoded: String = url::form_urlencoded::Serializer::new(String::new())
                 .extend_pairs(names.iter().map(|n| (*n, value_of(n))))
                 .finish();
-            if !body.is_empty() {
-                body.push('&');
+            if !out.body.is_empty() {
+                out.body.push(b'&');
             }
-            body.push_str(&encoded);
-            out.body = body;
+            out.body.extend_from_slice(encoded.as_bytes());
         }
         ParamLocation::Json => {
-            let mut json: serde_json::Value = serde_json::from_str(&req.body).ok()?;
+            let mut json: serde_json::Value = serde_json::from_slice(&req.body).ok()?;
             let obj = json.as_object_mut()?;
             for name in names {
                 obj.insert(
@@ -504,7 +502,7 @@ fn with_params(
                     serde_json::Value::String(value_of(name)),
                 );
             }
-            out.body = json.to_string();
+            out.body = json.to_string().into_bytes();
         }
     }
     Some(out)
@@ -541,7 +539,7 @@ fn locations(req: &AuditRequest, cfg: &ParamMinerConfig) -> Vec<(ParamLocation, 
             .unwrap_or_default()
             .to_ascii_lowercase();
         if ct.contains("json") {
-            if let Ok(serde_json::Value::Object(obj)) = serde_json::from_str(&req.body) {
+            if let Ok(serde_json::Value::Object(obj)) = serde_json::from_slice(&req.body) {
                 out.push((
                     ParamLocation::Json,
                     obj.keys().map(|k| k.to_ascii_lowercase()).collect(),
@@ -550,7 +548,7 @@ fn locations(req: &AuditRequest, cfg: &ParamMinerConfig) -> Vec<(ParamLocation, 
         } else if ct.contains("x-www-form-urlencoded") {
             out.push((
                 ParamLocation::Form,
-                url::form_urlencoded::parse(req.body.as_bytes())
+                url::form_urlencoded::parse(&req.body)
                     .map(|(k, _)| k.to_ascii_lowercase())
                     .collect(),
             ));
@@ -807,13 +805,16 @@ mod tests {
             method: "POST".into(),
             url: "http://h/p?a=1".into(),
             headers: [("Content-Type", "application/json")].into_iter().collect(),
-            body: r#"{"a":1}"#.into(),
+            body: br#"{"a":1}"#.to_vec(),
         };
         let v = |n: &str| format!("v{n}");
         let q = with_params(&req, ParamLocation::Query, &["x", "y z"], &v).map(|r| r.url);
         assert_eq!(q.as_deref(), Some("http://h/p?a=1&x=vx&y+z=vy+z"));
         let j = with_params(&req, ParamLocation::Json, &["debug"], &v).map(|r| r.body);
-        assert_eq!(j.as_deref(), Some(r#"{"a":1,"debug":"vdebug"}"#));
+        assert_eq!(
+            j.as_deref(),
+            Some(br#"{"a":1,"debug":"vdebug"}"#.as_slice())
+        );
         let h = with_params(&req, ParamLocation::Header, &["X-Debug"], &v);
         assert_eq!(
             h.and_then(|r| r.headers.get("X-Debug").map(str::to_string))

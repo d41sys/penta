@@ -688,7 +688,7 @@ async fn dead_answers_leave_the_miner_and_the_audit_incomplete() -> TestResult {
         method: "GET".into(),
         url: rig.url("/api?a=1"),
         headers: HeaderList::new(),
-        body: String::new(),
+        body: Vec::new(),
     }];
     let ctx = AttackContext {
         policy: &rig.policy,

@@ -6,6 +6,7 @@
 //! the same host and set header or cookie values. Its login macro is the rule's login, which
 //! [`crate::SessionRegistry`] runs and keeps signed in.
 
+use protect::WrittenHandles;
 use std::collections::{BTreeMap, BTreeSet};
 
 use domain::{HeaderList, SessionCookieRecord, WorkspaceStore};
@@ -476,7 +477,8 @@ fn apply_cookie_jar(
     let cookies: Vec<SessionCookieRecord> = jar.into_values().collect();
     if let Some(header) = build_cookie_header_for_url(&cookies, &req.url) {
         for (name, value) in cookie_pairs(&header) {
-            if !cookie_tested(tested, name) {
+            // A server chose the value: it names none of the person's secrets.
+            if !cookie_tested(tested, name) && protect::extract_vault_handles(value).is_empty() {
                 set_request_cookie(&mut req.headers, name, value);
             }
         }
@@ -499,6 +501,7 @@ pub(crate) fn apply_pre_send(
     rules: &[SessionRule],
     req: &mut ReplayRequest,
     tested: &[Slot],
+    written: &mut WrittenHandles,
 ) -> Result<(), ReplayError> {
     for action in rules.iter().flat_map(|r| &r.actions) {
         match action {
@@ -508,11 +511,13 @@ pub(crate) fn apply_pre_send(
                     .iter()
                     .any(|slot| matches!(slot, Slot::Header(t) if t.eq_ignore_ascii_case(name)))
                 {
+                    written.add_header(value);
                     set_header_ci(&mut req.headers, name, value);
                 }
             }
             SessionAction::SetCookie { name, value } => {
                 if !cookie_tested(tested, name) {
+                    written.add_header(value);
                     set_request_cookie(&mut req.headers, name, value);
                 }
             }

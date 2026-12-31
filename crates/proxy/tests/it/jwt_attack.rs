@@ -149,7 +149,7 @@ async fn forged_tokens_the_server_accepts_are_reported() -> TestResult {
         method: "GET".into(),
         url: format!("http://{addr}{path}"),
         headers: HeaderList::from_iter([("Authorization".to_string(), format!("Bearer {token}"))]),
-        body: String::new(),
+        body: Vec::new(),
     };
 
     let report = run_jwt_attack(

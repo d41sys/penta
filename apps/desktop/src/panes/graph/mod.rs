@@ -171,9 +171,11 @@ pub struct State {
     // Ingest form
     ingest_kind: IngestKind,
     ingest_base_url: String,
-    ingest_payload: String,
+    pub(in crate::panes) ingest_payload: String,
     ingest_busy: bool,
     imported_endpoints: Vec<ImportedApiEndpoint>,
+    /// What the last API import left out, could not read or found outside the scope.
+    import_notes: Vec<String>,
     last_ingest_report: Option<ScanIngestionReport>,
     // What the canvases draw, kept while it stays the same
     /// Changes when the graph or the search does.
@@ -234,6 +236,7 @@ impl Default for State {
             ingest_payload: IngestKind::ApiSchema.sample_payload().to_string(),
             ingest_busy: false,
             imported_endpoints: Vec::new(),
+            import_notes: Vec::new(),
             last_ingest_report: None,
             rev: 0,
             scene_seq: 0,

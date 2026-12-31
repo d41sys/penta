@@ -7,7 +7,7 @@ use proxy::active::{
     ActiveAuditConfig, AuditIssue, AuditRequest, CheckId, FoldedAlert, InsertionKind,
 };
 use proxy::api_audit::ApiAuditSeverity;
-use proxy::api_scan::{EndpointFinding, requests_from_spec};
+use proxy::api_scan::{EndpointFinding, changes_state, requests_from_spec};
 use proxy::audit_config::AuditStrategy;
 use proxy::browser::{BrowserCrawlConfig, BrowserCrawlReport};
 use proxy::crawler::{CrawlConfig, CrawlReport};
@@ -607,6 +607,7 @@ pub const fn untested_key(reason: UntestedReason) -> &'static str {
         UntestedReason::Refused => "scans.untested.refused",
         UntestedReason::FormDestroys => "scans.untested.form_destroys",
         UntestedReason::RequestDestroys => "scans.untested.request_destroys",
+        UntestedReason::Unreadable => "scans.untested.unreadable",
     }
 }
 
@@ -616,6 +617,7 @@ pub const fn insertion_kind_label(kind: InsertionKind) -> &'static str {
         InsertionKind::Form => "Form",
         InsertionKind::Json => "JSON",
         InsertionKind::Xml => "XML",
+        InsertionKind::Multipart => "Multipart",
         InsertionKind::Cookie => "Cookie",
         InsertionKind::Header => "Header",
         InsertionKind::PathSegment => "Path",
@@ -855,34 +857,45 @@ pub fn seed_requests(seeds: &[String]) -> Vec<AuditRequest> {
                 method: "GET".to_string(),
                 url: url.clone(),
                 headers: HeaderList::new(),
-                body: String::new(),
+                body: Vec::new(),
             });
         }
     }
     out
 }
 
-/// The spec endpoints an API task sends, and descriptions of skipped unsafe-method endpoints.
-pub fn api_spec_requests(api: &ApiOptions) -> Result<(Vec<AuditRequest>, Vec<String>), String> {
+/// What an API task sends of its definition, and what of the definition it does not.
+#[derive(Debug, Default)]
+pub struct ApiRequests {
+    pub requests: Vec<AuditRequest>,
+    /// State-changing endpoints left out while unsafe methods are off.
+    pub unsafe_skipped: Vec<String>,
+    /// Endpoints that need a variable the file gives no value.
+    pub unresolved: Vec<String>,
+    /// Endpoints past the limit of one import.
+    pub cut: usize,
+    pub notes: Vec<proxy::ImportNote>,
+}
+
+pub fn api_spec_requests(api: &ApiOptions) -> Result<ApiRequests, String> {
     if api.spec.trim().is_empty() {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok(ApiRequests::default());
     }
-    let all = requests_from_spec(&api.spec, &api.base_url, &api.headers)?;
-    if api.include_unsafe_methods {
-        return Ok((all, Vec::new()));
-    }
-    let (safe, unsafe_): (Vec<_>, Vec<_>) = all.into_iter().partition(|r| {
-        ["GET", "HEAD", "OPTIONS"]
+    let found = requests_from_spec(&api.spec, &api.base_url, &api.headers)?;
+    let (requests, unsafe_): (Vec<_>, Vec<_>) = found
+        .requests
+        .into_iter()
+        .partition(|r| api.include_unsafe_methods || !changes_state(r));
+    Ok(ApiRequests {
+        requests,
+        unsafe_skipped: unsafe_
             .iter()
-            .any(|m| r.method.eq_ignore_ascii_case(m))
-    });
-    Ok((
-        safe,
-        unsafe_
-            .into_iter()
-            .map(|r| format!("{} {}", r.method, r.url))
+            .map(|r| format!("{} {}", r.method, proxy::shown_url(&r.url)))
             .collect(),
-    ))
+        unresolved: found.unresolved,
+        cut: found.cut,
+        notes: found.notes,
+    })
 }
 
 /// Validate a `ScanTaskSpec` before spawning; returns `Err(reason)` if something is missing/invalid.
@@ -1012,7 +1025,7 @@ impl CrawlTargets {
                 method: method.to_ascii_uppercase(),
                 url: action.to_string(),
                 headers: HeaderList::new(),
-                body: String::new(),
+                body: Vec::new(),
             };
             self.hold(form, reason);
             return;
@@ -1026,7 +1039,7 @@ impl CrawlTargets {
                     "Content-Type",
                     "application/x-www-form-urlencoded",
                 )]),
-                body: query,
+                body: query.into_bytes(),
             }
         } else {
             let sep = if action.contains('?') { '&' } else { '?' };
@@ -1067,7 +1080,7 @@ fn get_request(url: &str) -> AuditRequest {
         method: "GET".into(),
         url: url.to_string(),
         headers: HeaderList::new(),
-        body: String::new(),
+        body: Vec::new(),
     }
 }
 
@@ -1126,7 +1139,7 @@ pub fn requests_from_browser_crawl(report: &BrowserCrawlReport, seeds: &[String]
                 .filter(|(k, _)| !k.starts_with(':') && !k.eq_ignore_ascii_case("content-length"))
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
-            body: r.body.clone(),
+            body: r.body.clone().into_bytes(),
         });
     }
     out.once()

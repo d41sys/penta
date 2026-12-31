@@ -648,7 +648,7 @@ fn build_audit_request(origin: &str, raw: &str, need_origin: &str) -> Result<Aud
         method: parsed.method,
         url,
         headers: parsed.headers,
-        body: parsed.body,
+        body: parsed.body.into_bytes(),
     })
 }
 

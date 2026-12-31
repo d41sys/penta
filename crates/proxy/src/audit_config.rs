@@ -296,7 +296,8 @@ impl FrequentInsertionPointTracker {
             | InsertionKind::Form
             | InsertionKind::Json
             | InsertionKind::Xml
-            | InsertionKind::PathSegment => {
+            | InsertionKind::PathSegment
+            | InsertionKind::Multipart => {
                 format!(
                     "{origin}\n{method}\n{path}\n{:?}\n{}",
                     point.kind, point.name
@@ -393,7 +394,8 @@ impl RelocationPlace {
             InsertionKind::Xml
             | InsertionKind::Cookie
             | InsertionKind::Header
-            | InsertionKind::PathSegment => return None,
+            | InsertionKind::PathSegment
+            | InsertionKind::Multipart => return None,
         };
         let target = match self {
             Self::Query if point.kind != InsertionKind::Query => {

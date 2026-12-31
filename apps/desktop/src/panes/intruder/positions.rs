@@ -20,17 +20,32 @@ fn add_marker(app: &mut App) {
     recompute_preview(app);
 }
 
-/// Auto §: every query, cookie and form or JSON body value becomes a position. A request with
-/// none of those keeps its template (and the positions already in it), and a toast says why.
+/// Auto §: every path segment, query and cookie value and every value of a form, JSON, XML or
+/// multipart body becomes a position. A request with none of those keeps its template (and the
+/// positions already in it), and a toast says why.
 pub(super) fn auto_mark(app: &mut App) {
-    let marked = auto_markers(&app.intruder.raw);
+    let (marked, left_out, coded) = auto_markers(&app.intruder.raw);
     let found = marked.matches('§').count() / 2;
     if found == 0 {
-        app.toast(Tone::Neutral, app.text("intruder.toast.nothing_to_mark"));
+        let why = if coded {
+            "intruder.toast.coded_body"
+        } else {
+            "intruder.toast.nothing_to_mark"
+        };
+        app.toast(Tone::Neutral, app.text(why));
         return;
     }
     app.intruder.raw = marked;
-    app.intruder.marker_note = Some(app.plural("intruder.marked", found as f64, &[("n", &found)]));
+    let mut note = app.plural("intruder.marked", found as f64, &[("n", &found)]);
+    if left_out > 0 {
+        note.push_str("; ");
+        note.push_str(&app.format("intruder.marked.left_out", &[("n", &left_out)]));
+    }
+    if coded {
+        note.push_str("; ");
+        note.push_str(&app.text("intruder.marked.coded_body"));
+    }
+    app.intruder.marker_note = Some(note);
     recompute_preview(app);
 }
 

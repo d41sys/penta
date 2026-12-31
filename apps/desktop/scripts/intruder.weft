@@ -1,5 +1,5 @@
 # Intruder against the practice lab (tests/scripts.rs, `intruder`, which fills in {lab}, the port
-# of a running lab): Auto marks the values of a request, a Pitchfork attack sends two payload
+# of a running lab): Auto marks the values of a request, a Pitchfork attack sends three payload
 # sets, and each result row shows its own request and response in the shared pair.
 size 1280 800
 a11y on
@@ -27,9 +27,9 @@ tick 100
 press intruder-auto-marker
 tick 100
 settle
-expect intruder-summary label contains 2 positions
+expect intruder-summary label contains 3 positions
 
-# Pitchfork: the first set feeds the first position, the second set the second.
+# Pitchfork: each set feeds one position; the path segment is the first.
 press intruder-mode
 tick 100
 press intruder-mode:list:2
@@ -39,12 +39,19 @@ press intruder-node-payloads
 tick 100
 focus intruder-payload-list-0:area
 select-all
-type alpha
+type search
 key Enter
-type beta
+type search
 press intruder-payload-set:1
 tick 100
 focus intruder-payload-list-1:area
+select-all
+type alpha
+key Enter
+type beta
+press intruder-payload-set:2
+tick 100
+focus intruder-payload-list-2:area
 select-all
 type one
 key Enter

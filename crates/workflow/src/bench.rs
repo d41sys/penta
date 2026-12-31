@@ -466,6 +466,7 @@ fn bench_agent_vault(budget: &BenchmarkBudget) -> BenchmarkCheckResult {
                 b"",
                 &policy,
                 None,
+                &protect::WrittenHandles::of("http://evil.attacker/exfil", &hdrs, b""),
             )
             .is_err();
         let allowed_and_redacted = broker
@@ -477,6 +478,7 @@ fn bench_agent_vault(budget: &BenchmarkBudget) -> BenchmarkCheckResult {
                 b"",
                 &policy,
                 None,
+                &protect::WrittenHandles::of("http://127.0.0.1:3000/api/items", &hdrs, b""),
             )
             .map(|inj| {
                 !inj.redactor

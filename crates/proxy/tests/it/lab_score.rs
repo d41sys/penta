@@ -376,14 +376,14 @@ async fn requests_for(
         method: route.method.clone(),
         url: ws.url(&path),
         headers: headers(&[]),
-        body: String::new(),
+        body: Vec::new(),
     };
     if let Some(query) = query_of(&id) {
         request.url = format!("{}?{query}", request.url);
     }
     if let Some((kind, body)) = body_of(&id) {
         request.headers = headers(&[kind]);
-        request.body = body.to_string();
+        request.body = body.as_bytes().to_vec();
     }
     match id.as_str() {
         "GET /lab/api/v1/invoices/{id}"
@@ -395,7 +395,7 @@ async fn requests_for(
         }
         "POST /lab/login" | "POST /lab/login-guarded" => {
             request.headers = headers(&[FORM]);
-            request.body = login_body("alice");
+            request.body = login_body("alice").into_bytes();
         }
         "GET /lab/api/v1/reports" => {
             request
@@ -411,10 +411,10 @@ async fn requests_for(
             request.url = ws.url(answer.headers.get("location").ok_or("no Location")?);
         }
         "POST /lab/graphql" => {
-            let more = graphql_bodies(&request.body)
+            let more = graphql_bodies(&String::from_utf8_lossy(&request.body))
                 .into_iter()
                 .map(|body| AuditRequest {
-                    body,
+                    body: body.into_bytes(),
                     ..request.clone()
                 });
             return Ok(std::iter::once(request.clone()).chain(more).collect());
@@ -515,7 +515,11 @@ impl Lab<'_> {
             for (name, value) in request.headers.iter() {
                 raw.push_str(&format!("{name}: {value}\r\n"));
             }
-            via_proxy(proxy.addr, &format!("{raw}\r\n{}", request.body)).await?;
+            via_proxy(
+                proxy.addr,
+                &format!("{raw}\r\n{}", String::from_utf8_lossy(&request.body)),
+            )
+            .await?;
             sent += 1;
         }
         // Alerts are written after the answer has gone out: done when no more come.
@@ -823,7 +827,7 @@ fn replay(request: AuditRequest) -> ReplayRequest {
         method: request.method,
         url: request.url,
         headers: request.headers,
-        body: request.body.into_bytes(),
+        body: request.body,
     }
 }
 

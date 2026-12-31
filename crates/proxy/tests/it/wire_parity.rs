@@ -855,7 +855,7 @@ async fn a_scan_and_an_authz_test_name_the_host_they_refuse() -> TestResult {
         method: "GET".to_string(),
         url: format!("http://{addr}/?q=1"),
         headers: HeaderList::from_iter([("Host", host)]),
-        body: String::new(),
+        body: Vec::new(),
     };
     let config = ActiveAuditConfig {
         max_requests: 4,
@@ -1020,7 +1020,7 @@ async fn one_excluded_path_warns_and_does_not_fail_a_scan() -> TestResult {
         method: "GET".to_string(),
         url: format!("http://{addr}{path}"),
         headers: HeaderList::default(),
-        body: String::new(),
+        body: Vec::new(),
     });
     let config = ActiveAuditConfig::default();
     let audit = run_active_audit(&requests, &config, ctx, &control, |_| {}).await;

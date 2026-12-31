@@ -443,7 +443,8 @@ pub async fn execute_auth_macro_with_headers(
             rules.push(rule);
         }
     }
-    crate::session_rules::apply_pre_send(store, &rules, &mut req, &[])
+    // The send fills what the request then holds, so what the rules add needs no noting.
+    crate::session_rules::apply_pre_send(store, &rules, &mut req, &[], &mut Default::default())
         .map_err(|e| e.to_string())?;
     let options = ReplayOptions {
         blobs,

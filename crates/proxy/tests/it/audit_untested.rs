@@ -75,7 +75,7 @@ fn get(addr: SocketAddr, target: &str) -> AuditRequest {
         method: "GET".into(),
         url: format!("http://{addr}{target}"),
         headers: HeaderList::new(),
-        body: String::new(),
+        body: Vec::new(),
     }
 }
 
@@ -482,7 +482,7 @@ async fn the_inputs_of_a_refused_form_are_not_reported_as_tested() -> TestResult
             method: "POST".into(),
             url: format!("http://{addr}/comment"),
             headers: HeaderList::from_iter([("Content-Type", "application/x-www-form-urlencoded")]),
-            body: format!("csrf_token={token}&comment=1"),
+            body: format!("csrf_token={token}&comment=1").into_bytes(),
         };
         let store = WorkspaceStore::open_in_memory()?;
         let config = ActiveAuditConfig {
@@ -515,7 +515,7 @@ async fn a_422_to_a_request_no_form_made_is_not_a_refusal() -> TestResult {
         method: "GET".into(),
         url: format!("http://{addr}/users?id=1"),
         headers: HeaderList::new(),
-        body: String::new(),
+        body: Vec::new(),
     };
     let store = WorkspaceStore::open_in_memory()?;
     let report = audit(&store, &[call], &xss_only()).await;

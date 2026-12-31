@@ -45,7 +45,7 @@ fn audit(
         method: method.to_string(),
         url: ws.url(path),
         headers: headers(content),
-        body: body.to_string(),
+        body: body.as_bytes().to_vec(),
     }
 }
 
@@ -461,7 +461,7 @@ async fn each_jwt_flaw_accepts_only_its_own_forgery() -> TestResult {
             method: "GET".to_string(),
             url: ws.url(&format!("/lab/jwt/{name}")),
             headers: headers(&[("Authorization", &format!("Bearer {token}"))]),
-            body: String::new(),
+            body: Vec::new(),
         };
         let report = run_jwt_attack(
             &request,

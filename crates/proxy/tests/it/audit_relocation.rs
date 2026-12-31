@@ -69,7 +69,7 @@ fn get(addr: SocketAddr, target: &str) -> AuditRequest {
         method: "GET".into(),
         url: format!("http://{addr}{target}"),
         headers: HeaderList::new(),
-        body: String::new(),
+        body: Vec::new(),
     }
 }
 

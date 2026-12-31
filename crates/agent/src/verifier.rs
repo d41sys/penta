@@ -20,7 +20,7 @@ use policy::{
     ActionRisk, DnsPinError, PinnedResolver, PolicyDecision, ScopePolicy, generate_run_nonce,
     validate_upstream_proxy_url,
 };
-use protect::{AgentVaultBroker, extract_vault_handles};
+use protect::{AgentVaultBroker, WrittenHandles, extract_vault_handles};
 use proxy::Upstream;
 use proxy::authz::roles::refused_range;
 use proxy::browser::{OfflineRenderer, RecordedPage, ScriptSource, find_chromium};
@@ -1293,6 +1293,11 @@ async fn send_vaulted(
             req.body.as_deref().unwrap_or_default().as_bytes(),
             policy,
             None,
+            &WrittenHandles::of(
+                &req.url,
+                &headers,
+                req.body.as_deref().unwrap_or_default().as_bytes(),
+            ),
         )
         .map_err(|e| VerifyError::PolicyDenied(e.to_string()))?;
     if injected.injected_handles.is_empty() {

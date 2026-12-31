@@ -17,7 +17,7 @@ use hyper::Request;
 use hyper::client::conn::http1;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use policy::{ActionRisk, PaceSlot, PinnedResolver, PolicyDecision, ScopePolicy};
-use protect::{AgentVaultBroker, AgentVaultError};
+use protect::{AgentVaultBroker, AgentVaultError, WrittenHandles};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use thiserror::Error;
@@ -91,9 +91,9 @@ impl From<RouteError> for ReplayError {
 /// How a send reports the vault's refusal.
 pub(crate) fn vault_refusal(err: AgentVaultError) -> ReplayError {
     match err {
-        AgentVaultError::SecretNotFound(_) | AgentVaultError::SecretRevoked(_) => {
-            ReplayError::Vault(err.to_string())
-        }
+        AgentVaultError::SecretNotFound(_)
+        | AgentVaultError::SecretRevoked(_)
+        | AgentVaultError::NotWritten(_) => ReplayError::Vault(err.to_string()),
         _ => ReplayError::PolicyDenied(err.to_string()),
     }
 }
@@ -322,6 +322,19 @@ pub async fn replay_with_options(
     store: &WorkspaceStore,
     options: ReplayOptions<'_>,
 ) -> Result<ReplayResponse, ReplayError> {
+    let written = WrittenHandles::of(&req.url, &req.headers, &req.body);
+    replay_written(req, policy, store, options, written).await
+}
+
+/// [`replay_with_options`] for a request whose handles are `written`: a redirect hop, whose
+/// address and new cookies are the server's.
+pub(crate) async fn replay_written(
+    req: &ReplayRequest,
+    policy: &ScopePolicy,
+    store: &WorkspaceStore,
+    options: ReplayOptions<'_>,
+    written: WrittenHandles,
+) -> Result<ReplayResponse, ReplayError> {
     stoppable(async {
         if options.tool_source == ToolSource::Agent
             && let Some(why) = crate::authz::roles::refused_range(&req.url, &req.headers)
@@ -330,9 +343,9 @@ pub async fn replay_with_options(
         }
         if options.login != LoginUse::Off {
             // Boxed: signing in sends requests of its own, and most senders never come here.
-            return Box::pin(crate::login::send(req, policy, store, options)).await;
+            return Box::pin(crate::login::send(req, policy, store, options, written)).await;
         }
-        replay_once(req, policy, store, options, Wire::default())
+        replay_once(req, policy, store, options, Wire::default(), written)
             .await
             .map(|(response, _)| response)
     })
@@ -409,9 +422,10 @@ pub(crate) async fn replay_once(
     store: &WorkspaceStore,
     options: ReplayOptions<'_>,
     wire: Wire<'_>,
+    written: WrittenHandles,
 ) -> Result<(ReplayResponse, Option<Received>), ReplayError> {
     let limit = options.timeout;
-    let send = Box::pin(exchange(req, policy, store, options, wire));
+    let send = Box::pin(exchange(req, policy, store, options, wire, written));
     match limit {
         Some(limit) => egress::timeout_paced(limit, send)
             .await
@@ -426,6 +440,7 @@ async fn exchange(
     store: &WorkspaceStore,
     options: ReplayOptions<'_>,
     wire: Wire<'_>,
+    mut written: WrittenHandles,
 ) -> Result<(ReplayResponse, Option<Received>), ReplayError> {
     let (saved, as_given);
     let workspace = egress::workspace_controls();
@@ -515,6 +530,11 @@ async fn exchange(
     let mut working_url = req.url.clone();
 
     if let Some(pipeline) = options.pipeline {
+        let given = WrittenHandles::of(
+            &format!("{working_url} {working_path_and_query}"),
+            &working_headers,
+            &working_body,
+        );
         let hook_req = HookHttpRequest {
             method: working_method,
             scheme: working_url
@@ -534,6 +554,10 @@ async fn exchange(
         working_path_and_query = hook_req.path;
         working_headers = hook_req.headers;
         working_body = hook_req.body;
+        written.add_changes(
+            &given,
+            &WrittenHandles::of(&working_path_and_query, &working_headers, &working_body),
+        );
         if working_path_and_query != orig_path_and_query {
             working_url = format!("{orig_scheme}://{orig_host_port}{working_path_and_query}");
         }
@@ -555,6 +579,7 @@ async fn exchange(
                     &working_body,
                     policy,
                     options.bus,
+                    &written,
                 )
                 .map_err(vault_refusal)?,
         ),
@@ -1809,6 +1834,9 @@ pub(crate) async fn follow_redirects_from(
     rules: FollowRules,
 ) -> RedirectChain {
     let mut hops: Vec<RedirectHop> = Vec::new();
+    // A hop's address and new cookies are the server's: only what the person wrote in the
+    // headers and body of the first request is filled on the way.
+    let written = WrittenHandles::of(&current.url, &current.headers, &current.body).without_url();
     loop {
         let step = next_hop(
             &current,
@@ -1838,7 +1866,7 @@ pub(crate) async fn follow_redirects_from(
         if !crate::login::covers_hop(store, hop_options.login, &next.method, &next.url) {
             hop_options.login = LoginUse::Off;
         }
-        match replay_with_options(&next, policy, store, hop_options).await {
+        match replay_written(&next, policy, store, hop_options, written.clone()).await {
             Ok(next_response) => {
                 current = next;
                 response = next_response;
@@ -1929,7 +1957,9 @@ fn carry_set_cookies(headers: &mut HeaderList, response: &HeaderList, secure_ok:
         })
         .filter_map(|line| line.split(';').next()?.split_once('='))
         .map(|(name, value)| (name.trim(), value.trim()))
-        .filter(|(name, _)| !name.is_empty())
+        .filter(|(name, value)| {
+            !name.is_empty() && protect::extract_vault_handles(value).is_empty()
+        })
         .collect();
     if set.is_empty() {
         return;

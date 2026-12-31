@@ -76,7 +76,7 @@ async fn spec_endpoints_are_sent_recorded_and_probed() -> TestResult {
           "/graphql":{"post":{"requestBody":{"content":{"application/json":{"example":{"query":"{ me { id } }"}}}}}}
         }}"#;
     let headers = HeaderList::from_iter([("Authorization", "Bearer t")]);
-    let requests = requests_from_spec(spec, &format!("http://{addr}"), &headers)?;
+    let requests = requests_from_spec(spec, &format!("http://{addr}"), &headers)?.requests;
     assert_eq!(requests.len(), 2, "{requests:?}");
 
     let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
@@ -140,7 +140,8 @@ async fn out_of_scope_endpoints_are_not_sent() -> TestResult {
     let addr = start_api().await?;
     let spec = r#"{"openapi":"3.0.0","info":{"title":"t","version":"1"},
         "paths":{"/users/1":{"get":{}}}}"#;
-    let requests = requests_from_spec(spec, &format!("http://{addr}"), &HeaderList::new())?;
+    let requests =
+        requests_from_spec(spec, &format!("http://{addr}"), &HeaderList::new())?.requests;
     let policy = ScopePolicy::new(vec!["elsewhere.test".into()], vec![], true);
     let pacer = EgressPacer::from_profile(NoiseProfile::Off);
     let store = WorkspaceStore::open_in_memory()?;
