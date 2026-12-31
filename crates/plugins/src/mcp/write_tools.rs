@@ -39,9 +39,7 @@ use policy::{
 };
 use proxy::api_map::API_MAP_TOOL;
 use proxy::authz::roles::{self, Applied};
-use proxy::replay::{
-    ReplayOptions, ReplayRequest, ReplayResponse, names_secret, replay_with_options,
-};
+use proxy::replay::{ReplayOptions, ReplayRequest, ReplayResponse, replay_with_options};
 use proxy::suite::ToolSource;
 use proxy::{
     AccountLogin, AccountSend, Caller, LoginBudget, LoginContext, SessionRegistry, SignInMode,
@@ -1057,7 +1055,7 @@ fn redirect_hop(current: &ReplayRequest, response: &ReplayResponse) -> Option<Re
     let base = url::Url::parse(&current.url).ok()?;
     let target = base.join(location.trim()).ok()?;
     let url = canonical_url(target.as_str()).ok()?;
-    if names_secret(&url) {
+    if proxy::session::names_a_secret(&url) {
         return None;
     }
     let method = if response.status_code == 303 && !current.method.eq_ignore_ascii_case("HEAD") {

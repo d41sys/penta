@@ -2158,12 +2158,6 @@ fn next_redirect_request(
     ))
 }
 
-/// Whether `text` names a vault secret or a login password for Penta to fill in.
-#[must_use]
-pub fn names_secret(text: &str) -> bool {
-    text.contains("{{secret:") || !protect::extract_vault_handles(text).is_empty()
-}
-
 /// The headers a hop to another origin keeps: what a browser sends again there, plus what
 /// keeps it the same request (its body's type, encoding and language). Every other header,
 /// a custom one too, may hold a credential and stays with its origin.
