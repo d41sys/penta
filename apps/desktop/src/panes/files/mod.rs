@@ -15,6 +15,7 @@ use weft::{Act, Cx, El};
 
 use crate::App;
 use crate::panes::Pane;
+use crate::panes::editor::field::InField;
 use crate::panes::notes::{
     create_confined_workspace_file, delete_confined_workspace_file, write_confined_workspace_file,
 };
@@ -420,7 +421,7 @@ fn show_line(doc: &mut Doc, act: &mut Act) {
     let Some(line) = doc.line.take() else { return };
     doc.editing = true;
     let (from, to) = line_range(&doc.text, line);
-    act.set_selection("files-code:input", from, to);
+    InField::of(&doc.text, from..to).select(act, "files-code:input");
 }
 
 fn read_doc(app: &mut App, path: &str) {

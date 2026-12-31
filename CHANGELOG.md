@@ -7,6 +7,7 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 ### Added
 
 - **A Luau script can send requests and record findings when you run it.** `penta.send` and `penta.finding` work from Extensions › Luau Scripts › Run and `penta-cli script run`, never in traffic hooks: every request is checked against scope, paced and kept in History, a run has limits and a Stop, and findings are candidates.
+- **Work on a request where it stands.** JWTs in a request show in its Headers view with their times spelled out; in the Repeater, Intercept and Organizer editors their header and claims can be edited and signed again, changing the token and a Content-Length that counted it. Repeater, Intercept and Organizer have an Edit menu that converts a selection, or edits it decoded and encodes it back. The message menu has Agent › Ask, Explain and Prove.
 
 ### Changed
 
@@ -17,6 +18,7 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 ### Fixed
 
 - Server-side template injection, open redirection, header injection, out-of-band, cache poisoning and request smuggling findings, and the scan detail of every built-in active check, now have their own remediation instead of a generic line or none.
+- A request written with CRLF line ends, with a body and no Content-Length, gets the header on a line of its own.
 
 ## 0.1.0 - 2026-12-30
 

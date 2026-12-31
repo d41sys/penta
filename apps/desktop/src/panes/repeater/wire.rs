@@ -252,12 +252,14 @@ pub fn sync_content_length(raw: &str) -> Option<String> {
             if length == 0 {
                 return None;
             }
-            let cr = if lines.first().is_some_and(|l| l.ends_with('\r')) {
-                "\r"
-            } else {
-                ""
-            };
-            lines.push(format!("Content-Length: {length}{cr}"));
+            // The last line's `\r` is part of the separator: it gets one of its own, and the
+            // new line takes its place before the separator.
+            if separator.starts_with('\r')
+                && let Some(last) = lines.last_mut()
+            {
+                last.push('\r');
+            }
+            lines.push(format!("Content-Length: {length}"));
         }
         Some(at) => {
             let line = &lines[at + 1];
@@ -272,6 +274,15 @@ pub fn sync_content_length(raw: &str) -> Option<String> {
     Some(format!("{}{separator}{body}", lines.join("\n")))
 }
 
+/// The length of an edited body as it is sent: every line of it ends in `\r\n`.
+pub fn wire_len(body: &str) -> usize {
+    let bytes = body.as_bytes();
+    let bare = (0..bytes.len())
+        .filter(|&i| bytes[i] == b'\n' && (i == 0 || bytes[i - 1] != b'\r'))
+        .count();
+    bytes.len() + bare
+}
+
 /// Declared and actual body length when they disagree (`contentLengthMismatch`); the actual
 /// length is that of the body a verbatim send writes.
 pub fn content_length_mismatch(raw: &str, held: Option<&HeldBody>) -> Option<(u64, usize)> {
@@ -283,7 +294,7 @@ pub fn content_length_mismatch(raw: &str, held: Option<&HeldBody>) -> Option<(u6
     let declared: u64 = line.split(':').nth(1)?.trim().parse().ok()?;
     let actual = match held {
         Some(held) if body_text_unedited(body, &held.text) => held.bytes.len(),
-        _ => body.replace("\r\n", "\n").replace('\n', "\r\n").len(),
+        _ => wire_len(body),
     };
     (declared != actual as u64).then_some((declared, actual))
 }
@@ -443,6 +454,10 @@ mod tests {
         assert_eq!(
             sync_content_length("POST / HTTP/1.1\r\ncontent-length : 1\r\n\r\néé").as_deref(),
             Some("POST / HTTP/1.1\r\ncontent-length: 4\r\n\r\néé")
+        );
+        assert_eq!(
+            sync_content_length("POST / HTTP/1.1\r\nHost: a\r\n\r\nhi").as_deref(),
+            Some("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\nhi")
         );
         assert_eq!(sync_content_length("GET / HTTP/1.1\nHost: a\n\n"), None);
         assert_eq!(

@@ -695,6 +695,7 @@ async fn nothing_in_the_system_prompt_carries_a_credential() -> TestResult {
         goal: Some(text.clone()),
         context_documents: vec![agent::ContextDocument {
             name: "login".into(),
+            history_id: None,
             text: text.clone(),
         }],
         ..AutonomousRunOptions::default()
@@ -1152,6 +1153,7 @@ fn an_open_quote_in_framed_text_leaves_the_frame_and_what_follows() -> TestResul
         let options = AutonomousRunOptions {
             context_documents: vec![agent::ContextDocument {
                 name: "page".into(),
+                history_id: None,
                 text: body.into(),
             }],
             history: vec![
@@ -1223,6 +1225,7 @@ async fn an_apostrophe_or_a_cut_off_string_shows_the_model_no_password() -> Test
         let options = AutonomousRunOptions {
             context_documents: vec![agent::ContextDocument {
                 name: "log".into(),
+                history_id: None,
                 text: body.into(),
             }],
             history: vec![

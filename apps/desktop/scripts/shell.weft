@@ -29,9 +29,9 @@ expect history-menu:menu x = 600
 expect history-menu:menu y = 180
 expect history-menu:menu w > 262
 expect history-menu:menu w < 264
-expect history-menu:menu h = 263
+expect history-menu:menu h = 291
 # This row has a response, so its own entries (links, save, delete) fold under the source.
-expect history-menu:menu:11 label = Proxy
+expect history-menu:menu:12 label = Proxy
 hover history-menu:menu:2
 tick 200
 settle
@@ -39,7 +39,7 @@ expect history-menu:menu x = 600
 expect history-menu:menu y = 180
 expect history-menu:menu w > 262
 expect history-menu:menu w < 264
-expect history-menu:menu h = 263
+expect history-menu:menu h = 291
 hover history-menu:menu:4
 tick 200
 settle
@@ -47,7 +47,7 @@ expect history-menu:menu x = 600
 expect history-menu:menu y = 180
 expect history-menu:menu w > 262
 expect history-menu:menu w < 264
-expect history-menu:menu h = 263
+expect history-menu:menu h = 291
 hover history-menu:menu:5
 tick 200
 settle
@@ -55,15 +55,7 @@ expect history-menu:menu x = 600
 expect history-menu:menu y = 180
 expect history-menu:menu w > 262
 expect history-menu:menu w < 264
-expect history-menu:menu h = 263
-hover history-menu:menu:7
-tick 200
-settle
-expect history-menu:menu x = 600
-expect history-menu:menu y = 180
-expect history-menu:menu w > 262
-expect history-menu:menu w < 264
-expect history-menu:menu h = 263
+expect history-menu:menu h = 291
 hover history-menu:menu:8
 tick 200
 settle
@@ -71,39 +63,7 @@ expect history-menu:menu x = 600
 expect history-menu:menu y = 180
 expect history-menu:menu w > 262
 expect history-menu:menu w < 264
-expect history-menu:menu h = 263
-hover history-menu:menu:8:sub:0
-tick 200
-settle
-expect history-menu:menu x = 600
-expect history-menu:menu y = 180
-expect history-menu:menu w > 262
-expect history-menu:menu w < 264
-expect history-menu:menu h = 263
-hover history-menu:menu:8:sub:1
-tick 200
-settle
-expect history-menu:menu x = 600
-expect history-menu:menu y = 180
-expect history-menu:menu w > 262
-expect history-menu:menu w < 264
-expect history-menu:menu h = 263
-hover history-menu:menu:8:sub:2
-tick 200
-settle
-expect history-menu:menu x = 600
-expect history-menu:menu y = 180
-expect history-menu:menu w > 262
-expect history-menu:menu w < 264
-expect history-menu:menu h = 263
-hover history-menu:menu:8:sub:3
-tick 200
-settle
-expect history-menu:menu x = 600
-expect history-menu:menu y = 180
-expect history-menu:menu w > 262
-expect history-menu:menu w < 264
-expect history-menu:menu h = 263
+expect history-menu:menu h = 291
 hover history-menu:menu:9
 tick 200
 settle
@@ -111,7 +71,7 @@ expect history-menu:menu x = 600
 expect history-menu:menu y = 180
 expect history-menu:menu w > 262
 expect history-menu:menu w < 264
-expect history-menu:menu h = 263
+expect history-menu:menu h = 291
 hover history-menu:menu:9:sub:0
 tick 200
 settle
@@ -119,7 +79,7 @@ expect history-menu:menu x = 600
 expect history-menu:menu y = 180
 expect history-menu:menu w > 262
 expect history-menu:menu w < 264
-expect history-menu:menu h = 263
+expect history-menu:menu h = 291
 hover history-menu:menu:9:sub:1
 tick 200
 settle
@@ -127,15 +87,55 @@ expect history-menu:menu x = 600
 expect history-menu:menu y = 180
 expect history-menu:menu w > 262
 expect history-menu:menu w < 264
-expect history-menu:menu h = 263
-hover history-menu:menu:11
+expect history-menu:menu h = 291
+hover history-menu:menu:9:sub:2
 tick 200
 settle
 expect history-menu:menu x = 600
 expect history-menu:menu y = 180
 expect history-menu:menu w > 262
 expect history-menu:menu w < 264
-expect history-menu:menu h = 263
+expect history-menu:menu h = 291
+hover history-menu:menu:9:sub:3
+tick 200
+settle
+expect history-menu:menu x = 600
+expect history-menu:menu y = 180
+expect history-menu:menu w > 262
+expect history-menu:menu w < 264
+expect history-menu:menu h = 291
+hover history-menu:menu:10
+tick 200
+settle
+expect history-menu:menu x = 600
+expect history-menu:menu y = 180
+expect history-menu:menu w > 262
+expect history-menu:menu w < 264
+expect history-menu:menu h = 291
+hover history-menu:menu:10:sub:0
+tick 200
+settle
+expect history-menu:menu x = 600
+expect history-menu:menu y = 180
+expect history-menu:menu w > 262
+expect history-menu:menu w < 264
+expect history-menu:menu h = 291
+hover history-menu:menu:10:sub:1
+tick 200
+settle
+expect history-menu:menu x = 600
+expect history-menu:menu y = 180
+expect history-menu:menu w > 262
+expect history-menu:menu w < 264
+expect history-menu:menu h = 291
+hover history-menu:menu:12
+tick 200
+settle
+expect history-menu:menu x = 600
+expect history-menu:menu y = 180
+expect history-menu:menu w > 262
+expect history-menu:menu w < 264
+expect history-menu:menu h = 291
 key Escape
 tick 200
 settle

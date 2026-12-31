@@ -48,7 +48,7 @@ pub struct Raw {
 
 /// A head line's header name and value (trimmed), or `None` for a line that is not a header:
 /// one without a colon, or a folded continuation (it starts with a space or a tab).
-fn header_field(line: &str) -> Option<(&str, &str)> {
+pub(super) fn header_field(line: &str) -> Option<(&str, &str)> {
     if line.starts_with([' ', '\t']) {
         return None;
     }
@@ -638,9 +638,9 @@ pub struct BodyParam {
 /// Byte spans of one top-level member of a JSON object: the key (with its quotes) and the
 /// value as written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Member {
-    key: (usize, usize),
-    value: (usize, usize),
+pub(super) struct Member {
+    pub key: (usize, usize),
+    pub value: (usize, usize),
 }
 
 fn skip_ws(b: &[u8], mut i: usize) -> usize {
@@ -699,7 +699,7 @@ fn value_end(b: &[u8], start: usize) -> Option<usize> {
 }
 
 /// The members of a top-level JSON object, `None` when the text is not one.
-fn members(text: &str) -> Option<Vec<Member>> {
+pub(super) fn members(text: &str) -> Option<Vec<Member>> {
     let b = text.as_bytes();
     let mut i = skip_ws(b, 0);
     if b.get(i) != Some(&b'{') {
