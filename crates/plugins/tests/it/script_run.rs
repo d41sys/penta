@@ -264,6 +264,32 @@ async fn a_refused_send_reaches_nothing_and_the_script_goes_on() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn headers_that_share_one_long_string_are_not_copied_without_end() {
+    let (port, seen) = server();
+    let ws = Workspace::new();
+    let (report, _) = ws
+        .run(
+            &format!(
+                r#"local entry = {{ "X", string.rep("a", 100000) }}
+                local ok, why = pcall(penta.send, {{ url = "http://127.0.0.1:{port}/",
+                    headers = table.create(1000, entry) }})
+                return {{ ok, tostring(why) }}"#
+            ),
+            ScriptLimits::default(),
+        )
+        .await;
+    let out = value(&report);
+    assert_eq!(out[0], json!(false), "{out}");
+    assert!(
+        out[1]
+            .as_str()
+            .is_some_and(|why| why.contains("penta.send's headers")),
+        "{out}"
+    );
+    assert!(seen.lock().expect("seen").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_request_limit_ends_a_run_that_catches_it() {
     let (port, seen) = server();
     let ws = Workspace::new();

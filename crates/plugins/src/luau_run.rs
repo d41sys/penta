@@ -617,6 +617,8 @@ fn read_request(args: &mlua::Table) -> Result<ReplayRequest, mlua::Error> {
 /// Headers as an ordered list of `{ name =, value = }` or `{ name, value }` entries, or as a
 /// map of name to value (sent in name order).
 fn read_headers(table: &mlua::Table) -> Result<HeaderList, mlua::Error> {
+    // A string many entries share is one in the VM and one for each in the copy.
+    validate_lua_value_bounds("penta.send's headers", &LuaValue::Table(table.clone()))?;
     let bad = || lua_error("'headers' is a map of name to value, or a list of {name, value}");
     let mut headers = HeaderList::new();
     if table.raw_len() > 0 {
