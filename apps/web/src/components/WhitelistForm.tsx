@@ -2,12 +2,7 @@
 
 import { useRef, useState, type FormEvent } from "react";
 import { EncryptedText } from "@/components/EncryptedText";
-import {
-  ALLOWED_OS,
-  ALLOWED_WORKFLOWS,
-  type TargetOs,
-  type TargetWorkflow,
-} from "@/lib/whitelist-types";
+import { ALLOWED_WORKFLOWS, type TargetWorkflow } from "@/lib/whitelist-types";
 
 interface SubmitResponse {
   ok: boolean;
@@ -15,12 +10,11 @@ interface SubmitResponse {
   id?: string;
   message?: string;
   error?: string;
-  field?: "email" | "os" | "workflow" | "handle";
+  field?: "email" | "workflow" | "handle";
 }
 
 export function WhitelistForm() {
   const [email, setEmail] = useState("");
-  const [os, setOs] = useState<TargetOs>("macOS");
   const [workflow, setWorkflow] = useState<TargetWorkflow>(ALLOWED_WORKFLOWS[0]);
   const [handle, setHandle] = useState("");
   const [busy, setBusy] = useState(false);
@@ -56,7 +50,6 @@ export function WhitelistForm() {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           email: trimmed,
-          os,
           workflow,
           handle: handle.trim(),
         }),
@@ -126,28 +119,6 @@ export function WhitelistForm() {
           disabled={busy}
         />
       </div>
-
-      <fieldset className="wl-fieldset" disabled={busy}>
-        <legend>Desktop operating system</legend>
-        <div className="seg">
-          {ALLOWED_OS.map((item) => {
-            const id = `wl-os-${item.toLowerCase()}`;
-            return (
-              <div key={item} className="seg__item">
-                <input
-                  id={id}
-                  type="radio"
-                  name="os"
-                  value={item}
-                  checked={os === item}
-                  onChange={() => setOs(item)}
-                />
-                <label htmlFor={id}>{item}</label>
-              </div>
-            );
-          })}
-        </div>
-      </fieldset>
 
       <div className="wl-row">
         <div className="wl-field">

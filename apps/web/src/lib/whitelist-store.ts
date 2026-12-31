@@ -1,19 +1,13 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import {
-  ALLOWED_OS,
-  ALLOWED_WORKFLOWS,
-  type TargetOs,
-  type TargetWorkflow,
-} from "@/lib/whitelist-types";
+import { ALLOWED_WORKFLOWS, type TargetWorkflow } from "@/lib/whitelist-types";
 
-export { ALLOWED_OS, ALLOWED_WORKFLOWS, type TargetOs, type TargetWorkflow };
+export { ALLOWED_WORKFLOWS, type TargetWorkflow };
 
 export interface WhitelistEntry {
   id: string;
   email: string;
-  os: TargetOs;
   workflow: TargetWorkflow;
   handle: string;
   wave: "wave-1";
@@ -39,17 +33,16 @@ export function validateWhitelistPayload(input: unknown): {
   ok: true;
   data: {
     email: string;
-    os: TargetOs;
     workflow: TargetWorkflow;
     handle: string;
   };
 } | {
   ok: false;
-  field: "email" | "os" | "workflow" | "handle";
+  field: "email" | "workflow" | "handle";
   error: string;
 } {
   if (!input || typeof input !== "object") {
-    return { ok: false, field: "email", error: "Submit a valid email, OS, and workflow." };
+    return { ok: false, field: "email", error: "Submit a valid email and workflow." };
   }
 
   const record = input as Record<string, unknown>;
@@ -60,15 +53,6 @@ export function validateWhitelistPayload(input: unknown): {
       ok: false,
       field: "email",
       error: "That email address looks incomplete. Use name@domain.tld.",
-    };
-  }
-
-  const osRaw = typeof record.os === "string" ? record.os.trim() : "";
-  if (!ALLOWED_OS.includes(osRaw as TargetOs)) {
-    return {
-      ok: false,
-      field: "os",
-      error: "Choose macOS, Linux, or Windows.",
     };
   }
 
@@ -94,7 +78,6 @@ export function validateWhitelistPayload(input: unknown): {
     ok: true,
     data: {
       email,
-      os: osRaw as TargetOs,
       workflow: workflowRaw as TargetWorkflow,
       handle: handleRaw,
     },
@@ -127,7 +110,6 @@ async function writeStore(store: WhitelistFile): Promise<void> {
 
 export async function addWhitelistEntry(params: {
   email: string;
-  os: TargetOs;
   workflow: TargetWorkflow;
   handle: string;
   source: string;
@@ -141,7 +123,6 @@ export async function addWhitelistEntry(params: {
   const entry: WhitelistEntry = {
     id: `w1_${crypto.randomBytes(4).toString("hex")}`,
     email: params.email,
-    os: params.os,
     workflow: params.workflow,
     handle: params.handle,
     wave: "wave-1",
