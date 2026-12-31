@@ -1092,8 +1092,7 @@ code,
   min-width: 0;
 }
 
-.wl-field label,
-.wl-fieldset legend {
+.wl-field label {
   font-size: var(--text-sm);
   font-weight: 500;
   color: var(--color-ink-2);
@@ -1130,62 +1129,6 @@ code,
 .wl-field select:disabled {
   opacity: 0.55;
   cursor: not-allowed;
-}
-
-.wl-fieldset {
-  margin: 0;
-  padding: 0;
-  border: 0;
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-xs);
-}
-
-.seg {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: var(--space-xs);
-}
-
-.seg__item {
-  position: relative;
-}
-
-.seg__item input {
-  position: absolute;
-  opacity: 0;
-  width: 1px;
-  height: 1px;
-}
-
-.seg__item label {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  min-height: 48px;
-  padding: 0 var(--space-md);
-  border: var(--rule-hair) solid var(--color-rule-2);
-  border-radius: var(--radius-part);
-  background: var(--color-paper);
-  color: var(--color-muted);
-  font-size: var(--text-sm);
-  font-weight: 500;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: border-color var(--dur-short) var(--ease-out),
-    background-color var(--dur-short) var(--ease-out),
-    color var(--dur-short) var(--ease-out);
-}
-
-.seg__item input:checked + label {
-  background: var(--color-accent-soft);
-  border-color: var(--color-accent);
-  color: var(--color-ink);
-}
-
-.seg__item input:focus-visible + label {
-  outline: 2px solid var(--color-focus);
-  outline-offset: 2px;
 }
 
 .wl-row {

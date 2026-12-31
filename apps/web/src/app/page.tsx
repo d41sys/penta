@@ -77,7 +77,7 @@ const FAQS = [
   },
   {
     q: "Why join Wave 1 early access?",
-    a: "Get early macOS, Windows, and Linux builds ahead of public release on oursnerver.com and help shape agent gates, Attack Graph views, and workflow presets.",
+    a: "Get early macOS builds ahead of public release on oursnerver.com and help shape agent gates, Attack Graph views, and workflow presets.",
   },
 ];
 
@@ -244,8 +244,8 @@ export default function HomePage() {
                   <h2 id="whitelist-heading">Get into Wave 1 early access</h2>
                   <p className="lead">
                     Opening a small first wave for pentesters, red teamers,
-                    AppSec engineers, and researchers on macOS, Windows, and
-                    Linux.
+                    AppSec engineers, and researchers on macOS. Penta needs
+                    macOS 13 or later on Apple silicon.
                   </p>
                 </div>
 
