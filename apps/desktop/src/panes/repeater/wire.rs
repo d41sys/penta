@@ -21,6 +21,13 @@ pub fn body_text_unedited(edited: &str, original: &str) -> bool {
     edited == original || edited == original.replace("\r\n", "\n").replace('\r', "\n")
 }
 
+/// The held bytes a send puts for the body of the editor's text `raw`: `None` once it is edited.
+pub fn unedited_bytes(raw: &str, held: Option<&HeldBody>) -> Option<Vec<u8>> {
+    let held = held?;
+    let body = parse_request(raw).ok()?.body;
+    body_text_unedited(&body, &held.text).then(|| held.bytes.clone())
+}
+
 /// `scheme://authority` of an absolute URL; the whole text when it has no scheme.
 pub fn origin_of(url: &str) -> &str {
     let Some(at) = url.find("://") else {
