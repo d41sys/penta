@@ -609,6 +609,7 @@ fn parse_within(
                 method: "POST".into(),
                 path: format!("{}#{name}", super::path_of(&url)),
                 url,
+                named: None,
                 summary: format!("SOAP {} {name}", if soap12 { "1.2" } else { "1.1" }),
                 headers,
                 sample_body: xml_body,

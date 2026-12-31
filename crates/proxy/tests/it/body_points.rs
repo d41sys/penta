@@ -235,6 +235,36 @@ fn xml_text_and_attributes_are_points_and_stay_well_formed() {
 }
 
 #[test]
+fn a_second_text_and_an_element_called_text_are_two_places() {
+    let request = post(
+        "http://t/x",
+        "text/xml",
+        "<p>a<text>1</text>b<text>2</text></p>",
+    );
+    let points = insertion_points(&request, &[], 100);
+    let named_so: Vec<_> = points
+        .iter()
+        .filter(|p| p.kind == InsertionKind::Xml)
+        .map(|p| (p.name.as_str(), p.base_value.as_str()))
+        .collect();
+    assert_eq!(
+        named_so,
+        [
+            ("/p", "a"),
+            ("/p/text", "1"),
+            ("/p/#text[2]", "b"),
+            ("/p/text[2]", "2")
+        ]
+    );
+    for (name, expected) in [
+        ("/p/#text[2]", "<p>a<text>1</text>Z<text>2</text></p>"),
+        ("/p/text[2]", "<p>a<text>1</text>b<text>Z</text></p>"),
+    ] {
+        assert_eq!(text(inject(&request, named(&points, name), "Z")), expected);
+    }
+}
+
+#[test]
 fn json_keeps_its_types_where_nothing_was_put() {
     let body = r#"{"n":5,"ok":true,"deep":{"s":"a"}}"#;
     let request = post("http://t/j", "application/json", body);

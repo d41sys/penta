@@ -304,7 +304,8 @@ pub fn parse_set_cookie(
 
 /// Whether `text` holds what a send fills with a secret: a vault handle, or a login step's
 /// placeholder. What a target wrote must never go out holding one.
-pub(crate) fn names_a_secret(text: &str) -> bool {
+#[must_use]
+pub fn names_a_secret(text: &str) -> bool {
     !protect::extract_vault_handles(text).is_empty() || text.contains("{{secret:")
 }
 

@@ -10,7 +10,11 @@ use serde::{Deserialize, Serialize};
 pub struct ImportedApiEndpoint {
     pub method: String,
     pub path: String,
+    /// The address its request is sent to. What may be said of it is `shown`.
     pub url: String,
+    /// The address without its query and login, and with `{name}` for what a variable of the
+    /// file put in its path, any of which may be a credential. `path` is written the same way.
+    pub shown: String,
     pub summary: String,
     pub sample_body: String,
     /// The headers its request is sent with. A credential may be among them, so they are never
@@ -40,6 +44,8 @@ pub(super) struct Written {
     pub method: String,
     pub path: String,
     pub url: String,
+    /// The address with the names of the variables in its path, when there are any.
+    pub named: Option<String>,
     pub summary: String,
     pub sample_body: String,
     pub headers: Vec<(String, String)>,
@@ -57,6 +63,7 @@ impl Written {
             method,
             path,
             url,
+            named,
             summary,
             mut sample_body,
             mut headers,
@@ -68,8 +75,13 @@ impl Written {
             .chars()
             .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
             .collect();
-        let [mut method, mut path, mut url, mut summary] =
-            [method, path, url, summary].map(|text| sanitize_re_text(&text));
+        let shown = super::shown_url(named.as_deref().unwrap_or(&url));
+        let path = match named {
+            Some(_) => super::path_as_written(&shown).to_string(),
+            None => path,
+        };
+        let [mut method, mut path, mut url, mut shown, mut summary] =
+            [method, path, url, shown, summary].map(|text| sanitize_re_text(&text));
 
         let mut defused = false;
         let mut defuse = |text: &mut String| {
@@ -82,6 +94,7 @@ impl Written {
             &mut method,
             &mut path,
             &mut url,
+            &mut shown,
             &mut summary,
             &mut sample_body,
         ] {
@@ -108,6 +121,7 @@ impl Written {
             method,
             path,
             url,
+            shown,
             summary,
             sample_body,
             headers,

@@ -210,7 +210,7 @@ fn an_import_stores_no_credential_and_names_what_is_out_of_scope() -> TestResult
     let graph = store.load_asset_graph()?;
     let stored = format!("{graph:?}");
     assert!(
-        stored.contains("endpoint:api.lab.test:GET:/v2/users/42"),
+        stored.contains("endpoint:api.lab.test:GET:/{v}/users/{id}"),
         "{stored}"
     );
     for secret in ["tok-123", "v+w", "missing"] {
@@ -225,13 +225,187 @@ fn an_import_stores_no_credential_and_names_what_is_out_of_scope() -> TestResult
         result
             .endpoints
             .iter()
-            .map(|e| (e.method.as_str(), e.url.as_str())),
+            .map(|e| (e.method.as_str(), e.url.as_str(), e.shown.as_str())),
     );
     assert_eq!(outside.len(), 6, "every address with a server");
     assert!(outside.contains(&"POST https://api.lab.test/graphql".to_string()));
     assert_eq!(
         shown_url("https://u:pw@h.test/p?key=1#f"),
         "https://h.test/p"
+    );
+    Ok(())
+}
+
+/// The addresses of a collection of one GET for each of `urls`, with `variables`.
+fn one_of_each(variables: &serde_json::Value, urls: &[serde_json::Value]) -> String {
+    let items: Vec<_> = urls
+        .iter()
+        .map(|url| json!({"name": "r", "request": {"method": "GET", "url": url}}))
+        .collect();
+    json!({
+        "info": {"name": "c", "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},
+        "variable": variables,
+        "item": items,
+    })
+    .to_string()
+}
+
+#[test]
+fn what_a_variable_puts_in_a_path_is_sent_and_never_said() -> TestResult {
+    let variables = json!([
+        {"key": "base", "value": "https://u:s3cret@api.lab.test/v1"},
+        {"key": "hook", "value": "https://api.lab.test/bot{{token}}/"},
+        {"key": "slack", "value": "https://api.lab.test/services/T0/B0/s3cretX?k=s3cret/s3cret"},
+        {"key": "tg", "value": "https://api.lab.test/api/v2.1/bot123:s3cret"},
+        {"key": "outer", "value": "{{tg}}/me"},
+        {"key": "bare", "value": "api.lab.test"},
+        {"key": "path", "value": "/bot123:s3cret"},
+        {"key": "query", "value": "?k=s3cret"},
+        {"key": "a/b", "value": "s3cret"},
+        {"key": "more", "value": "{{query1}}"},
+        {"key": "query1", "value": "?x=1"},
+        {"key": "token", "value": "123:s3cret"},
+    ]);
+    let cases = [
+        (
+            json!("{{base}}/bot{{token}}/send?k={{token}}"),
+            "/v1/bot123:s3cret/send?k=123:s3cret",
+            "/v1/bot{token}/send",
+        ),
+        (
+            json!("{{hook}}send"),
+            "/bot123:s3cret/send",
+            "/bot{token}/send",
+        ),
+        (
+            json!("{{slack}}"),
+            "/services/T0/B0/s3cretX?k=s3cret/s3cret",
+            "/services/{slack}/{slack}/{slack}",
+        ),
+        (
+            json!("{{outer}}/send"),
+            "/api/v2.1/bot123:s3cret/me/send",
+            "/api/v2.1/{tg}/me/send",
+        ),
+        (json!("{{bare}}/{{token}}"), "/123:s3cret", "/{token}"),
+        (
+            json!("https://api.lab.test{{path}}/x"),
+            "/bot123:s3cret/x",
+            "/{path}/x",
+        ),
+        (json!("https://api.lab.test{{query}}"), "/?k=s3cret", "/"),
+        (
+            json!("{{bare}}/search{{more}}&key={{token}}s3cret/s3cret"),
+            "/search?x=1&key=123:s3crets3cret/s3cret",
+            "/search{more}",
+        ),
+        (json!("https://api.lab.test/{{a/b}}"), "/s3cret", "/{a_b}"),
+        (
+            json!({"raw": "https://api.lab.test/t/:token/me", "variable": [{"key": "token", "value": "{{token}}"}]}),
+            "/t/123:s3cret/me",
+            "/t/{token}/me",
+        ),
+        (
+            json!("https://api.lab.test/plain?k={{token}}"),
+            "/plain?k=123:s3cret",
+            "/plain",
+        ),
+    ];
+    let urls: Vec<_> = cases.iter().map(|(url, ..)| url.clone()).collect();
+    let spec = one_of_each(&variables, &urls);
+    let dir = tempfile::tempdir()?;
+    let store = WorkspaceStore::open(dir.path().join("workspace.db"))?;
+    let found = import_api_schema(&spec, "", Some(&store))?;
+    assert_eq!(found.endpoints.len(), cases.len());
+    for (endpoint, (written, sent, said)) in found.endpoints.iter().zip(&cases) {
+        assert!(
+            endpoint.url.ends_with(&format!("api.lab.test{sent}")),
+            "{written}: {}",
+            endpoint.url
+        );
+        let place = endpoint
+            .shown
+            .strip_prefix("https://")
+            .or(endpoint.shown.strip_prefix("http://"));
+        assert_eq!(
+            place.map(|p| p.trim_end_matches('/')),
+            Some(format!("api.lab.test{said}").trim_end_matches('/')),
+            "{written}"
+        );
+        assert_eq!(&endpoint.path, said, "{written}");
+    }
+
+    let policy = ScopePolicy::new(vec!["other.test".into()], vec![], true);
+    let outside = out_of_scope(
+        &policy,
+        found
+            .endpoints
+            .iter()
+            .map(|e| (e.method.as_str(), e.url.as_str(), e.shown.as_str())),
+    );
+    assert_eq!(outside.len(), cases.len());
+    assert!(!format!("{outside:?}").contains("s3cret"), "{outside:?}");
+    // Nor stored: neither in the graph nor among the declared routes.
+    let mut stored = Vec::new();
+    for file in std::fs::read_dir(dir.path())? {
+        stored.extend(std::fs::read(file?.path())?);
+    }
+    let stored = String::from_utf8_lossy(&stored);
+    assert!(stored.contains("/bot{token}/send"));
+    assert!(!stored.contains("s3cret"));
+    Ok(())
+}
+
+#[test]
+fn a_base_address_serves_a_server_variable_without_a_value() -> TestResult {
+    let written = [
+        "{{baseUrl}}/users?a=1",
+        "https://{{host}}:{{port}}/users",
+        "{{scheme}}://{{host}}:8080/users",
+        "{{baseUrl}}/x/{{id}}",
+        "https://{{tenant}}.shop.test/users",
+        "https://named.test/users",
+        "{{given}}/users",
+    ];
+    let urls: Vec<_> = written.iter().map(|url| json!(url)).collect();
+    let spec = one_of_each(
+        &json!([{"key": "given", "value": "http://given.test"}]),
+        &urls,
+    );
+    let found = import_api_schema(&spec, "http://lab.test:81/", None)?;
+    let got: Vec<_> = found
+        .endpoints
+        .iter()
+        .map(|e| (e.url.as_str(), e.unresolved.join(",")))
+        .collect();
+    let none = String::new;
+    assert_eq!(
+        got,
+        [
+            ("http://lab.test:81/users?a=1", none()),
+            ("http://lab.test:81/users", none()),
+            ("http://lab.test:81/users", none()),
+            ("http://lab.test:81/x/{{id}}", "id".to_string()),
+            (written[4], "tenant".to_string()),
+            (written[5], none()),
+            ("http://given.test/users", none()),
+        ]
+    );
+
+    // Without a base nothing is made up, also not by an API scan, which would send there.
+    let found = import_api_schema(&spec, "", None)?;
+    assert_eq!(found.endpoints[0].unresolved, ["baseUrl"]);
+    let no_server = r#"{"openapi":"3.0.0","paths":{"/a":{"get":{}}}}"#;
+    let why = import_api_schema(no_server, " ", None)
+        .err()
+        .unwrap_or_default();
+    assert_eq!(why, "the file names no server: give a base URL");
+    let scan = requests_from_spec(&spec, "", &HeaderList::new())?;
+    assert_eq!(scan.requests.len(), 2, "{:?}", scan.requests);
+    assert!(
+        scan.unresolved[0].contains("baseUrl"),
+        "{:?}",
+        scan.unresolved
     );
     Ok(())
 }

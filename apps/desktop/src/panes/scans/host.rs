@@ -814,7 +814,7 @@ pub(crate) async fn run_task_in_registry(
         &policy,
         spec_requests
             .iter()
-            .map(|r| (r.method.as_str(), r.url.as_str())),
+            .map(|r| (r.method.as_str(), r.url.as_str(), r.url.as_str())),
     );
     if !outside.is_empty() {
         update_and_emit(&registry, &ui, id, |e| {

@@ -90,6 +90,7 @@ pub(crate) fn sandboxed_lua(
         globals.set(forbidden, LuaValue::Nil)?;
     }
     register_penta_stdlib(&lua)?;
+    crate::luau_search::bound_plain_search(&lua)?;
     add(&lua)?;
     lua.sandbox(true)?;
     lua.set_memory_limit(memory)?;
@@ -658,6 +659,23 @@ end
         assert_eq!(headers.get("X-Penta-B64"), Some("b2s="));
         assert_eq!(headers.get("X-Penta-Sig").map(str::len), Some(64));
         assert_eq!(out["body"], "{\"role\":\"auditor\"}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_hook_on_a_long_body_searches_it_in_time() -> Result<(), Box<dyn std::error::Error>> {
+        let script = r#"
+function run(msg)
+  local text = string.rep("a", 2000000)
+  return { found = text:find(string.rep("a", 1000000) .. "b", 1, true) ~= nil }
+end
+"#;
+        let started = std::time::Instant::now();
+        assert_eq!(
+            run_luau_http_hook(script, "run", &json!({}))?["found"],
+            false
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
         Ok(())
     }
 

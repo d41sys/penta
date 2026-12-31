@@ -4766,6 +4766,7 @@ dependencies = [
  "ed25519-dalek",
  "flate2",
  "hex",
+ "memchr",
  "mlua",
  "os",
  "policy",

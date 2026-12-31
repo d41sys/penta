@@ -20,7 +20,7 @@ use crate::api_audit::{
     GraphQlAuditLimits, UNTRUSTED_CORS_PROBE_ORIGIN, analyze_api_exchange_passive,
     analyze_graphql_document, cors_probe_findings, graphql_introspection_findings,
 };
-use crate::api_import::{ImportNote, build_repeater_seeds_from_spec, shown_url};
+use crate::api_import::{ImportNote, build_repeater_seeds_from_spec};
 use crate::audit_config::action_risk_for_method;
 use crate::intruder::{AttackContext, AttackControl};
 use crate::login::{LoginUse, METHOD_OVERRIDES};
@@ -136,7 +136,7 @@ pub fn requests_from_spec(
             out.unresolved.push(format!(
                 "{} {} needs {}",
                 seed.method,
-                shown_url(&seed.url),
+                seed.shown,
                 seed.unresolved.join(", ")
             ));
             continue;

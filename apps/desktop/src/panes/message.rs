@@ -742,7 +742,7 @@ pub(crate) fn ask_agent(app: &mut App, id: i64, what: Agent) {
                 },
             };
             if side::open_and_ask(app, question, Some(attachment)) {
-                act.focus("agent-side-input:input");
+                act.focus("agent-side-input:area");
             }
         }),
         Agent::Prove => attach::attach_then(app, DocKind::Request, source, move |app, act, _| {
