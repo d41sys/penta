@@ -14,6 +14,7 @@ pub mod openapi_cmd;
 pub mod proof_verifier;
 mod recording_notes;
 mod restore_notes;
+mod script_cmd;
 mod traffic_cmd;
 mod tries_cmd;
 
@@ -202,6 +203,11 @@ enum Commands {
     Hook {
         #[command(subcommand)]
         action: traffic_cmd::HookAction,
+    },
+    /// Luau scripts a person runs, which send requests and record findings.
+    Script {
+        #[command(subcommand)]
+        action: script_cmd::ScriptAction,
     },
     /// Rules that refuse hosts and addresses inside the scope.
     HostRule {
@@ -3227,6 +3233,7 @@ fn writer_workspace(command: &Commands) -> Option<Writes<'_>> {
             action: SkillCommands::Allow { workspace, .. },
         } => Some(Existing(workspace)),
         Commands::Hook { action } => action.writes().map(Existing),
+        Commands::Script { action } => Some(Existing(action.workspace())),
         Commands::HostRule { action } => action.writes().map(Existing),
         Commands::Tries {
             workspace,
@@ -3470,6 +3477,7 @@ fn entry(command: &Commands) -> Entry {
         | Commands::Replay { .. }
         | Commands::Retest { .. }
         | Commands::Agent { .. }
+        | Commands::Script { .. }
         | Commands::Ingest { .. } => Entry::Guest,
         // Deletes or replaces the database, or writes more than others could wait for.
         Commands::Storage { .. } | Commands::ImportHar { .. } | Commands::ImportBurp { .. } => {
@@ -3643,6 +3651,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             Ok(())
         }
         Commands::Hook { action } => traffic_cmd::hook(action),
+        Commands::Script { action } => script_cmd::run(action).await,
         Commands::HostRule { action } => traffic_cmd::host_rule(action),
         Commands::LocalOnly { workspace, action } => local_cmd::run(&workspace, action),
         Commands::ModelLog {
@@ -3773,7 +3782,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                     refusal.reason
                 );
             }
-            running.shutdown();
+            running.shutdown().await;
             drop(serving);
             recording.abort();
             backups.abort();
@@ -4760,7 +4769,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 ),
                 (
                     "plugins",
-                    "Run `penta-cli plugin list|search|types` for declarative Tier 0-3 tools and sandboxed Luau workers with `plugins.lock` capability pinning.",
+                    "Run `penta-cli plugin list|search|types` for declarative Tier 0-3 tools and sandboxed Luau workers gated by the capabilities they declare.",
                 ),
                 (
                     "lenses",
@@ -5138,6 +5147,8 @@ fn stoppable(command: &Commands) -> Stoppable {
     match command {
         Commands::Agent { .. }
         | Commands::Proxy { .. }
+        // Its run is work of its own, which ends at a stop and says what it had done.
+        | Commands::Script { .. }
         | Commands::Lab {
             action: LabCommands::Start { .. },
         } => Stoppable::Itself,

@@ -12,7 +12,8 @@ use std::sync::Arc;
 
 use weft::{Align, Color, Cx, El, Family, Theme, col, list, memo, rich, row, span, text};
 
-use super::headers;
+use super::token::{self, Found};
+use super::{StateOf, headers, jwt};
 use crate::App;
 use ui::theme::{self, Syntax};
 use ui::{self, FadeScroll, Tokens};
@@ -66,6 +67,8 @@ pub struct SideView {
     pub binary_note: Option<String>,
     /// The longest line of Pretty, Raw and Hex: what the lines' scroller must reach sideways.
     pub widest: [String; 3],
+    /// The JWTs of a request: the Headers view starts with their section.
+    pub tokens: Vec<Found>,
 }
 
 pub struct DetailView {
@@ -146,7 +149,14 @@ impl SideView {
             hex.first().cloned().unwrap_or_default(),
         ];
 
+        let tokens = if start_line.starts_with("HTTP/") {
+            Vec::new()
+        } else {
+            token::find(&raw_text)
+        };
+
         SideView {
+            tokens,
             empty: false,
             pretty,
             raw,
@@ -514,9 +524,9 @@ pub fn message(
     keys: Keys,
     view: Arc<DetailView>,
     request: bool,
-    (mode, wrap): (Mode, bool),
-    version: u64,
+    (mode, wrap, version): (Mode, bool, u64),
     marks: Option<ui::Marks>,
+    jwt: Option<(jwt::State, StateOf)>,
 ) -> El<App> {
     let t = cx.theme();
     let side = if request {
@@ -549,7 +559,10 @@ pub fn message(
     };
     let ink = Ink::of(t, wrap, name_w);
     let tk = Tokens::of(t);
-    let count = side.lines(mode);
+    // The JWT section is the Headers list's first row, over the table.
+    let jwt = jwt.filter(|_| mode == Mode::Headers && !side.tokens.is_empty());
+    let lead = usize::from(jwt.is_some());
+    let count = side.lines(mode) + lead;
     let widest = side.widest(mode);
     let content_w = if widest.is_empty() || (wrap && mode != Mode::Hex) {
         0.0
@@ -575,6 +588,7 @@ pub fn message(
                 .child(ui::text::caption(t, note.clone()).tooltip(note)),
         );
     }
+    let jwt_key = format!("{}-jwt", keys.well);
     let Keys {
         scroll,
         list: list_key,
@@ -599,8 +613,30 @@ pub fn message(
             list(
                 list_key,
                 count,
+                // Keyed by place, the section the first row: the list holds its place by key, and
+                // a view switched to Headers starts at its top.
                 move |i| format!("{row_key}{i}"),
-                move |_: &App, _: &Cx, i| {
+                move |_: &App, cx: &Cx, i| {
+                    let Some(i) = i.checked_sub(lead) else {
+                        let side = if request {
+                            &view.request
+                        } else {
+                            &view.response
+                        };
+                        let tk = Tokens::of(cx.theme());
+                        return col()
+                            .w_full()
+                            .pad_xy(tk.inset, tk.gap)
+                            .children(jwt.as_ref().map(|(state, of)| {
+                                jwt::section(
+                                    cx,
+                                    &jwt_key,
+                                    &side.tokens,
+                                    (state, Arc::clone(of)),
+                                    None,
+                                )
+                            }));
+                    };
                     let view = Arc::clone(&view);
                     let text_key = format!("{text_key}{i}");
                     let on = marks
@@ -675,10 +711,13 @@ impl SideView {
                 .join("\n"),
             Mode::Raw => self.raw.join("\n"),
             Mode::Hex => self.hex.join("\n"),
-            Mode::Headers => std::iter::once(self.start_line.clone())
-                .chain(self.headers.iter().map(|(k, v)| format!("{k}: {v}")))
-                .collect::<Vec<_>>()
-                .join("\n"),
+            Mode::Headers => {
+                std::iter::repeat_n(String::new(), usize::from(!self.tokens.is_empty()))
+                    .chain(std::iter::once(self.start_line.clone()))
+                    .chain(self.headers.iter().map(|(k, v)| format!("{k}: {v}")))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
         }
     }
 }

@@ -558,11 +558,13 @@ fn give_files(
                 readable += text.len();
                 ContextDocument {
                     name: file.clone(),
+                    history_id: None,
                     text,
                 }
             }
             None => ContextDocument {
                 name: file.clone(),
+                history_id: None,
                 text: "(a binary or large file: its contents are not shown to you)".into(),
             },
         });

@@ -215,7 +215,7 @@ async fn repeated_response_headers_reach_client_and_store_in_order() -> TestResu
         stored.get_all("set-cookie").collect::<Vec<_>>(),
         ["a=1; Path=/", "b=2; Path=/"]
     );
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -255,7 +255,7 @@ async fn request_emptied_at_breakpoint_arrives_without_stale_content_length() ->
     assert_eq!(sent.values("content-length"), ["0"]);
     let resp = tokio::time::timeout(STEP, client).await???;
     assert!(resp.start_line.contains("200"), "{}", resp.start_line);
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -289,7 +289,7 @@ async fn gzip_response_is_held_unpacked_and_forwarded_unpacked() -> TestResult {
         resp.values("content-length"),
         [text.len().to_string().as_str()]
     );
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -316,7 +316,7 @@ async fn response_body_rule_rewrites_gzip_text() -> TestResult {
     assert_eq!(resp.body, b"hello plain world");
     assert!(resp.values("content-encoding").is_empty());
     assert_eq!(resp.values("content-length"), ["17"]);
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -364,7 +364,7 @@ async fn header_only_modify_forwards_exact_binary_body() -> TestResult {
         [body.len().to_string().as_str()]
     );
     tokio::time::timeout(STEP, client).await???;
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 

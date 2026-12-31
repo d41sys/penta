@@ -276,7 +276,7 @@ async fn a_relayed_tunnel_crosses_an_https_proxy() -> TestResult {
     let mut back = [0_u8; 4];
     conn.read_exact(&mut back).await?;
     assert_eq!(&back, b"ping");
-    running.shutdown();
+    running.shutdown().await;
     Ok(())
 }
 

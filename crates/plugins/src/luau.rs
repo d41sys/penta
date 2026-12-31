@@ -25,6 +25,8 @@ pub const MAX_STDLIB_OUTPUT_BYTES: usize = 1024 * 1024;
 pub const MAX_JSON_DEPTH: usize = 32;
 /// Maximum total JSON / Lua table nodes traversed by `penta.json_encode` / `penta.json_decode`.
 const MAX_JSON_NODES: usize = 16_384;
+/// The most text one value copied out of the VM holds.
+const MAX_JSON_TEXT_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum LuauError {
@@ -45,6 +47,27 @@ fn map_luau_err(err: mlua::Error) -> LuauError {
 }
 
 fn new_sandboxed_lua() -> Result<Lua, LuauError> {
+    let lua = sandboxed_lua(DEFAULT_LUAU_MEMORY_LIMIT, |_| Ok(()))?;
+    let ticks = Arc::new(AtomicU64::new(0));
+    let ticks_hook = Arc::clone(&ticks);
+    lua.set_interrupt(move |_| {
+        let count = ticks_hook.fetch_add(1, Ordering::Relaxed);
+        if count > DEFAULT_MAX_INTERRUPT_TICKS {
+            return Err(mlua::Error::RuntimeError(
+                "Luau execution budget exceeded".to_string(),
+            ));
+        }
+        Ok(VmState::Continue)
+    });
+    Ok(lua)
+}
+
+/// A VM with the `penta` helpers, no way out and at most `memory` bytes. `add` puts more in
+/// before the globals are frozen. The caller sets the interrupt that bounds its running time.
+pub(crate) fn sandboxed_lua(
+    memory: usize,
+    add: impl FnOnce(&Lua) -> Result<(), mlua::Error>,
+) -> Result<Lua, mlua::Error> {
     let lua = Lua::new();
     // Explicitly remove dangerous globals before freezing `_G` with `lua.sandbox(true)`.
     let globals = lua.globals();
@@ -60,20 +83,9 @@ fn new_sandboxed_lua() -> Result<Lua, LuauError> {
         globals.set(forbidden, LuaValue::Nil)?;
     }
     register_penta_stdlib(&lua)?;
+    add(&lua)?;
     lua.sandbox(true)?;
-    lua.set_memory_limit(DEFAULT_LUAU_MEMORY_LIMIT)?;
-
-    let ticks = Arc::new(AtomicU64::new(0));
-    let ticks_hook = Arc::clone(&ticks);
-    lua.set_interrupt(move |_| {
-        let count = ticks_hook.fetch_add(1, Ordering::Relaxed);
-        if count > DEFAULT_MAX_INTERRUPT_TICKS {
-            return Err(mlua::Error::RuntimeError(
-                "Luau execution budget exceeded".to_string(),
-            ));
-        }
-        Ok(VmState::Continue)
-    });
+    lua.set_memory_limit(memory)?;
     Ok(lua)
 }
 
@@ -96,34 +108,51 @@ fn check_output_len(op: &str, len: usize) -> Result<(), mlua::Error> {
     Ok(())
 }
 
-fn validate_lua_value_bounds(
-    val: &LuaValue,
-    depth: usize,
-    nodes: &mut usize,
-) -> Result<(), mlua::Error> {
-    if depth > MAX_JSON_DEPTH {
-        return Err(mlua::Error::RuntimeError(format!(
-            "penta.json_encode nesting depth exceeds limit of {MAX_JSON_DEPTH}"
-        )));
-    }
-    *nodes = nodes.saturating_add(1);
-    if *nodes > MAX_JSON_NODES {
-        return Err(mlua::Error::RuntimeError(format!(
-            "penta.json_encode node count exceeds limit of {MAX_JSON_NODES}"
-        )));
-    }
-    match val {
-        LuaValue::String(s) => check_input_len("json_encode", &s.as_bytes()),
-        LuaValue::Table(tbl) => {
-            for pair in tbl.pairs::<LuaValue, LuaValue>() {
-                let (k, v) = pair?;
-                validate_lua_value_bounds(&k, depth + 1, nodes)?;
-                validate_lua_value_bounds(&v, depth + 1, nodes)?;
-            }
-            Ok(())
+/// Refuse `val`, called `what` in the error, when it is too deep or too large to copy out of
+/// the VM. A string counts at each place that holds it: the copy has one for each.
+pub(crate) fn validate_lua_value_bounds(what: &str, val: &LuaValue) -> Result<(), mlua::Error> {
+    fn walk(
+        what: &str,
+        val: &LuaValue,
+        depth: usize,
+        nodes: &mut usize,
+        bytes: &mut usize,
+    ) -> Result<(), mlua::Error> {
+        let over = |limit: &str, most: usize| {
+            Err(mlua::Error::RuntimeError(format!(
+                "{what} {limit} exceeds limit of {most}"
+            )))
+        };
+        if depth > MAX_JSON_DEPTH {
+            return over("nesting depth", MAX_JSON_DEPTH);
         }
-        _ => Ok(()),
+        *nodes = nodes.saturating_add(1);
+        if *nodes > MAX_JSON_NODES {
+            return over("node count", MAX_JSON_NODES);
+        }
+        match val {
+            LuaValue::String(s) => {
+                let len = s.as_bytes().len();
+                *bytes = bytes.saturating_add(len);
+                if len > MAX_STDLIB_INPUT_BYTES {
+                    return over("string length in bytes", MAX_STDLIB_INPUT_BYTES);
+                }
+                if *bytes > MAX_JSON_TEXT_BYTES {
+                    return over("text in bytes", MAX_JSON_TEXT_BYTES);
+                }
+            }
+            LuaValue::Table(table) => {
+                for pair in table.pairs::<LuaValue, LuaValue>() {
+                    let (key, value) = pair?;
+                    walk(what, &key, depth + 1, nodes, bytes)?;
+                    walk(what, &value, depth + 1, nodes, bytes)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
+    walk(what, val, 0, &mut 0, &mut 0)
 }
 
 fn validate_json_value_bounds(
@@ -159,7 +188,7 @@ fn validate_json_value_bounds(
     }
 }
 
-fn register_penta_stdlib(lua: &Lua) -> Result<(), mlua::Error> {
+pub(crate) fn register_penta_stdlib(lua: &Lua) -> Result<(), mlua::Error> {
     let tbl = lua.create_table()?;
 
     tbl.set(
@@ -173,39 +202,12 @@ fn register_penta_stdlib(lua: &Lua) -> Result<(), mlua::Error> {
         })?,
     )?;
     tbl.set(
-        "base64_decode",
-        lua.create_function(|_, input: mlua::String| {
-            let raw = input.as_bytes();
-            check_input_len("base64_decode", &raw)?;
-            let text = std::str::from_utf8(&raw)
-                .map_err(|e| mlua::Error::RuntimeError(format!("base64 UTF-8 error: {e}")))?;
-            let bytes = BASE64_STD
-                .decode(text.trim())
-                .map_err(|e| mlua::Error::RuntimeError(format!("base64 decode error: {e}")))?;
-            check_output_len("base64_decode", bytes.len())?;
-            Ok(String::from_utf8_lossy(&bytes).to_string())
-        })?,
-    )?;
-    tbl.set(
         "hex_encode",
         lua.create_function(|_, input: mlua::String| {
             let raw = input.as_bytes();
             check_input_len("hex_encode", &raw)?;
             check_output_len("hex_encode", raw.len().saturating_mul(2))?;
             Ok(hex::encode(&*raw))
-        })?,
-    )?;
-    tbl.set(
-        "hex_decode",
-        lua.create_function(|_, input: mlua::String| {
-            let raw = input.as_bytes();
-            check_input_len("hex_decode", &raw)?;
-            let text = std::str::from_utf8(&raw)
-                .map_err(|e| mlua::Error::RuntimeError(format!("hex UTF-8 error: {e}")))?;
-            let bytes = hex::decode(text.trim())
-                .map_err(|e| mlua::Error::RuntimeError(format!("hex decode error: {e}")))?;
-            check_output_len("hex_decode", bytes.len())?;
-            Ok(String::from_utf8_lossy(&bytes).to_string())
         })?,
     )?;
     tbl.set(
@@ -237,20 +239,9 @@ fn register_penta_stdlib(lua: &Lua) -> Result<(), mlua::Error> {
         })?,
     )?;
     tbl.set(
-        "url_decode",
-        lua.create_function(|_, input: mlua::String| {
-            let raw = input.as_bytes();
-            check_input_len("url_decode", &raw)?;
-            let decoded = percent_decode(&raw);
-            check_output_len("url_decode", decoded.len())?;
-            Ok(decoded)
-        })?,
-    )?;
-    tbl.set(
         "json_encode",
         lua.create_function(|lua_ctx, val: LuaValue| {
-            let mut nodes = 0;
-            validate_lua_value_bounds(&val, 0, &mut nodes)?;
+            validate_lua_value_bounds("penta.json_encode", &val)?;
             let j: JsonValue = lua_ctx.from_value(val)?;
             let encoded = serde_json::to_string(&j)
                 .map_err(|e| mlua::Error::RuntimeError(format!("json encode error: {e}")))?;
@@ -272,6 +263,8 @@ fn register_penta_stdlib(lua: &Lua) -> Result<(), mlua::Error> {
             lua_ctx.to_value(&j)
         })?,
     )?;
+
+    set_decoders(lua, &tbl, Decoded::Text)?;
 
     lua.globals().set("penta", tbl)?;
     Ok(())
@@ -325,7 +318,7 @@ fn percent_encode_bounded(input: &[u8]) -> Result<String, mlua::Error> {
     Ok(out)
 }
 
-fn percent_decode(bytes: &[u8]) -> String {
+fn percent_decode(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
@@ -345,7 +338,62 @@ fn percent_decode(bytes: &[u8]) -> String {
         }
         i += 1;
     }
-    String::from_utf8_lossy(&out).to_string()
+    out
+}
+
+/// What the decoding helpers give back.
+#[derive(Clone, Copy)]
+pub(crate) enum Decoded {
+    /// Text, with what is not UTF-8 replaced: what a hook or a parser returns is read as text.
+    Text,
+    /// Exactly the bytes, which may be a body to send.
+    Bytes,
+}
+
+/// Put `base64_decode`, `hex_decode` and `url_decode` into `tbl`.
+pub(crate) fn set_decoders(lua: &Lua, tbl: &mlua::Table, give: Decoded) -> Result<(), mlua::Error> {
+    let string = move |lua: &Lua, bytes: Vec<u8>| match give {
+        Decoded::Text => lua.create_string(String::from_utf8_lossy(&bytes).as_bytes()),
+        Decoded::Bytes => lua.create_string(bytes),
+    };
+    tbl.set(
+        "base64_decode",
+        lua.create_function(move |lua, input: mlua::String| {
+            let raw = input.as_bytes();
+            check_input_len("base64_decode", &raw)?;
+            let text = std::str::from_utf8(&raw)
+                .map_err(|e| mlua::Error::RuntimeError(format!("base64 UTF-8 error: {e}")))?;
+            let bytes = BASE64_STD
+                .decode(text.trim())
+                .map_err(|e| mlua::Error::RuntimeError(format!("base64 decode error: {e}")))?;
+            check_output_len("base64_decode", bytes.len())?;
+            string(lua, bytes)
+        })?,
+    )?;
+    tbl.set(
+        "hex_decode",
+        lua.create_function(move |lua, input: mlua::String| {
+            let raw = input.as_bytes();
+            check_input_len("hex_decode", &raw)?;
+            let text = std::str::from_utf8(&raw)
+                .map_err(|e| mlua::Error::RuntimeError(format!("hex UTF-8 error: {e}")))?;
+            let bytes = hex::decode(text.trim())
+                .map_err(|e| mlua::Error::RuntimeError(format!("hex decode error: {e}")))?;
+            check_output_len("hex_decode", bytes.len())?;
+            string(lua, bytes)
+        })?,
+    )?;
+    tbl.set(
+        "url_decode",
+        lua.create_function(move |lua, input: mlua::String| {
+            let raw = input.as_bytes();
+            check_input_len("url_decode", &raw)?;
+            let bytes = percent_decode(&raw);
+            check_output_len("url_decode", bytes.len())?;
+            string(lua, bytes)
+        })?,
+    )?;
+    Ok(())
 }
 
 /// Run a sandboxed Luau parser script exposing `parse(input)` against raw tool output.
@@ -357,8 +405,7 @@ pub fn run_sandboxed_parser(script: &str, raw_input: &str) -> Result<JsonValue, 
         .map_err(map_luau_err)?;
     let parse_fn: mlua::Function = lua.globals().get("parse")?;
     let result: LuaValue = parse_fn.call(raw_input).map_err(map_luau_err)?;
-    let mut nodes = 0;
-    validate_lua_value_bounds(&result, 0, &mut nodes)?;
+    validate_lua_value_bounds("the returned value's", &result)?;
     let json: JsonValue = lua.from_value(result)?;
     Ok(json)
 }
@@ -403,8 +450,7 @@ pub fn run_luau_http_hook(
         }
     }
     let result: LuaValue = hook_fn.call(arg).map_err(map_luau_err)?;
-    let mut nodes = 0;
-    validate_lua_value_bounds(&result, 0, &mut nodes)?;
+    validate_lua_value_bounds("the returned value's", &result)?;
     let mut out: JsonValue = lua.from_value(result)?;
     normalize_header_field(&mut out);
     if let Some(resp) = out.get_mut("response") {
@@ -418,7 +464,7 @@ pub fn run_luau_http_hook(
 /// `headers["Host"]` with the first value of that name (case-insensitive). Assigning
 /// `headers["X-Name"] = v` replaces the first line of that name and drops later repeats, or
 /// appends a line; assigning `nil` removes every line of that name.
-fn attach_header_list(
+pub(crate) fn attach_header_list(
     lua: &Lua,
     owner: &mlua::Table,
     headers: Option<&JsonValue>,

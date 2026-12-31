@@ -39,13 +39,13 @@ secondary-press-at 60 244
 tick 100
 settle
 == row-menu-site-map
-expect sitemap-context-menu:menu:8 label = {word:pane.site_map}
-hover sitemap-context-menu:menu:8
+expect sitemap-context-menu:menu:9 label = {word:pane.site_map}
+hover sitemap-context-menu:menu:9
 tick 600
 settle
 == delete-host
-expect sitemap-context-menu:menu:8:sub:5 label = {word:sitemap.menu.delete_host}
-press sitemap-context-menu:menu:8:sub:5
+expect sitemap-context-menu:menu:9:sub:5 label = {word:sitemap.menu.delete_host}
+press sitemap-context-menu:menu:9:sub:5
 tick 100
 settle
 == expanded-all
@@ -53,11 +53,11 @@ key Escape
 tick 100
 secondary-press-at 60 244
 tick 100
-expect sitemap-context-menu:menu:8 label = {word:pane.site_map}
-hover sitemap-context-menu:menu:8
+expect sitemap-context-menu:menu:9 label = {word:pane.site_map}
+hover sitemap-context-menu:menu:9
 tick 600
-expect sitemap-context-menu:menu:8:sub:3 label = {word:sitemap.menu.expand}
-press sitemap-context-menu:menu:8:sub:3
+expect sitemap-context-menu:menu:9:sub:3 label = {word:sitemap.menu.expand}
+press sitemap-context-menu:menu:9:sub:3
 tick 100
 settle
 == expanded

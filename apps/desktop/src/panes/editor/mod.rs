@@ -10,16 +10,19 @@
 //!
 //! How a pane takes them in (Organizer's request and response views do):
 //! - **Inspector.** [`inspector`]`(cx, key, msg, selected, edits)` beside or instead of the raw
-//!   view. `selected` is the text selected in the raw view ([`selected_text`] reads it from the
+//!   view. `selected` is the text selected in the raw view ([`field::selected_text`] reads it from the
 //!   text area's key). `edits` is `None` for a read-only Inspector; [`Edits::new`] over the
 //!   caller's [`InspectorState`] names who takes an edited request ([`Edits::on_request`]) and,
 //!   where the response is editable (Intercept's held response), an edited response
 //!   ([`Edits::on_response`]). A half with no taker shows its tables read-only. Each edit is
 //!   one rewrite of the raw text through [`raw`], handed to the same taker as a raw view edit.
-//! - **Convert selection and the request edits.** [`edit_menu`]`(text, area, apply, paste)`
+//! - **Convert selection and the request edits.** [`edit_menu`]`(text, field, apply, paste)`
 //!   gives the items of an Edit dropdown (one level of submenus, as the kit's menus allow);
-//!   [`edit_dropdown`] builds the dropdown itself with the shell's overflow key. `area` is the
-//!   raw view's text area key: a conversion replaces its selection and selects the result.
+//!   [`edit_dropdown`] builds the dropdown itself with the shell's overflow key. `field` is the
+//!   raw view's field key: a conversion replaces its selection and selects the result. Edit
+//!   selection decoded opens [`decoded`]'s dialog.
+//! - **JWT.** The Inspector and the read-only Headers view show the tokens [`token`] finds in a
+//!   request ([`jwt::section`]).
 //! - **Paste URL as request.** Weft cannot read the clipboard, so the item opens the caller's
 //!   URL field (`paste`); [`raw::request_for_url`] makes the request from what is typed there.
 //! - **Render.** [`Rendered::of`]`(content_type, body, picture_bytes)` once per response (the
@@ -28,12 +31,18 @@
 //!   picture's bytes; the caller passes the real ones when it can read them.
 
 pub mod convert;
+pub mod decoded;
+pub mod field;
 pub mod headers;
+pub mod jwt;
 pub mod pair;
 pub mod raw;
 pub mod render;
+pub mod token;
 pub mod view;
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -136,9 +145,11 @@ pub struct InspectorState {
     adding: [(String, String); Section::COUNT],
     /// The section whose last edit was refused, and why. Cleared by the next edit made.
     refused: Option<(Section, Refused)>,
+    /// The JWT section: which token, what is typed for it and the key it is signed with.
+    pub(crate) jwt: jwt::State,
 }
 
-type StateOf = Rc<dyn Fn(&mut App) -> &mut InspectorState>;
+type StateOf = Arc<dyn Fn(&mut App) -> &mut InspectorState + Send + Sync>;
 
 /// Where the Inspector's edits go: the state it keeps (the caller's) and a taker per half;
 /// a half with no taker is read-only.
@@ -154,11 +165,11 @@ impl<'a> Edits<'a> {
     /// Edits over `state`, which `of` reaches in the app.
     pub fn new(
         state: &'a InspectorState,
-        of: impl Fn(&mut App) -> &mut InspectorState + 'static,
+        of: impl Fn(&mut App) -> &mut InspectorState + Send + Sync + 'static,
     ) -> Self {
         Self {
             state,
-            of: Rc::new(of),
+            of: Arc::new(of),
             request: None,
             response: None,
         }
@@ -185,7 +196,7 @@ impl<'a> Edits<'a> {
     fn taker(&self, on: Option<&OnText>) -> Option<Taker<'a>> {
         on.map(|on| Taker {
             state: self.state,
-            of: Rc::clone(&self.of),
+            of: Arc::clone(&self.of),
             on: Arc::clone(on),
         })
     }
@@ -206,7 +217,7 @@ impl Taker<'_> {
         section: Option<Section>,
         edit: impl Fn(&mut App) -> Edit + 'static,
     ) -> impl Fn(&mut App, &mut Act) + 'static {
-        let (of, on) = (Rc::clone(&self.of), Arc::clone(&self.on));
+        let (of, on) = (Arc::clone(&self.of), Arc::clone(&self.on));
         move |s: &mut App, act: &mut Act| {
             let edit = edit(s);
             take(s, act, &of, &on, section, edit);
@@ -235,26 +246,24 @@ fn take(
     }
 }
 
-/// The selected bytes of the text area keyed `area` (its `<area>:area` field) within `text`,
-/// on character boundaries; `None` when nothing is selected.
-pub fn selection(cx: &Cx, area: &str, text: &str) -> Option<Range<usize>> {
-    let s = cx.selection(&format!("{area}:area"))?;
-    let (from, to) = (s.anchor.min(s.head), s.anchor.max(s.head));
-    (from < to && to <= text.len() && text.is_char_boundary(from) && text.is_char_boundary(to))
-        .then_some(from..to)
+/// The tokens found for each Inspector, with the hash of the request they were found in.
+type Searched = HashMap<String, (u64, Rc<Vec<token::Found>>)>;
+
+thread_local! {
+    static SEARCHED: RefCell<Searched> = RefCell::default();
 }
 
-/// Where the caret of the text area keyed `area` is in `text` (the end when unknown).
-pub fn caret(cx: &Cx, area: &str, text: &str) -> usize {
-    cx.selection(&format!("{area}:area"))
-        .map(|s| s.head)
-        .filter(|&at| at <= text.len() && text.is_char_boundary(at))
-        .unwrap_or(text.len())
-}
-
-/// The text selected in the text area keyed `area`.
-pub fn selected_text<'a>(cx: &Cx, area: &str, text: &'a str) -> Option<&'a str> {
-    selection(cx, area, text).map(|r| &text[r])
+/// [`token::find`] for the Inspector keyed `key`: searched again only when the request changed.
+fn tokens_of(key: &str, request: &str) -> Rc<Vec<token::Found>> {
+    let revision = ui::text_version(request);
+    SEARCHED.with_borrow_mut(|cache| match cache.get(key) {
+        Some((have, found)) if *have == revision => Rc::clone(found),
+        _ => {
+            let found = Rc::new(token::find(request));
+            cache.insert(key.to_string(), (revision, Rc::clone(&found)));
+            found
+        }
+    })
 }
 
 /// Characters of the selected text the Inspector decodes.
@@ -279,6 +288,21 @@ pub fn inspector(
     if !msg.request.is_empty() {
         let request = Rc::new(Raw::parse(&msg.request));
         let taker = edits.as_ref().and_then(|e| e.taker(e.request.as_ref()));
+        if let Some(edits) = &edits {
+            let tokens = tokens_of(key, &msg.request);
+            if !tokens.is_empty() {
+                let edit = taker
+                    .as_ref()
+                    .map(|t| (msg.request.as_str(), Arc::clone(&t.on)));
+                parts.push(jwt::section(
+                    cx,
+                    &format!("{key}-jwt"),
+                    &tokens,
+                    (&edits.state.jwt, Arc::clone(&edits.of)),
+                    edit,
+                ));
+            }
+        }
         parts.extend(request_sections(cx, key, &request, taker.as_ref()));
     }
     if let Some(resp) = msg.response.as_deref().filter(|r| !r.is_empty()) {
@@ -408,7 +432,7 @@ fn edit_row(
         (None, None)
     };
     let cell = |k: String, label: &str, text: &str, ink, set: Rewrite| -> El<App> {
-        let (raw, of, on) = (Rc::clone(raw), Rc::clone(&taker.of), Arc::clone(&taker.on));
+        let (raw, of, on) = (Rc::clone(raw), Arc::clone(&taker.of), Arc::clone(&taker.on));
         headers::cell(&k, label, text, ink, move |s: &mut App, act, typed| {
             take(s, act, &of, &on, section, set(&raw, typed))
         })
@@ -465,7 +489,7 @@ fn add_row(
     let (name, value) = &taker.state.adding[slot];
     let add = {
         let raw = Rc::clone(raw);
-        let of = Rc::clone(&taker.of);
+        let of = Arc::clone(&taker.of);
         move |s: &mut App| {
             let (name, value) = &of(s).adding[slot];
             let edit = section.add(&raw, name, value);
@@ -484,7 +508,7 @@ fn add_row(
                  text: &str,
                  ink,
                  submit: Option<headers::Submit>| {
-        let of = Rc::clone(&taker.of);
+        let of = Arc::clone(&taker.of);
         let cell = headers::cell(k, label, text, ink, move |s: &mut App, _, typed| {
             let row = &mut of(s).adding[slot];
             *if i == 0 { &mut row.0 } else { &mut row.1 } = typed.to_string();
@@ -666,19 +690,19 @@ fn request_sections(cx: &Cx, key: &str, req: &Rc<Raw>, taker: Option<&Taker>) ->
 
 /// Convert selection: a submenu per group (URL, HTML, Base64, Construct string). Each item
 /// replaces the selection of `text` with its conversion through `apply`, then selects the
-/// result in the text area keyed `area`. Disabled while nothing is selected.
+/// result in the field keyed `field`. Disabled while nothing is selected.
 pub fn convert_menu(
     text: &str,
-    area: &str,
+    field: &str,
     sel: Option<Range<usize>>,
-    apply: &OnText,
+    (apply, current): (&OnText, &decoded::Current),
 ) -> Vec<MenuOption<App>> {
     GROUPS
         .iter()
         .map(|(group, items)| {
             let subs = items
                 .iter()
-                .map(|&c| convert_item(text, area, sel.clone(), apply, c))
+                .map(|&c| convert_item(text, field, sel.clone(), (apply, current), c))
                 .collect();
             let group = if *group == "Construct string" {
                 crate::i18n::text("editor.construct_string")
@@ -692,15 +716,16 @@ pub fn convert_menu(
 
 fn convert_item(
     text: &str,
-    area: &str,
+    field: &str,
     sel: Option<Range<usize>>,
-    apply: &OnText,
+    (apply, current): (&OnText, &decoded::Current),
     c: Conversion,
 ) -> MenuOption<App> {
     let Some(range) = sel else {
         return MenuOption::new(crate::i18n::text(c.key())).disabled(true);
     };
-    let (text, area, apply) = (text.to_string(), format!("{area}:area"), Arc::clone(apply));
+    let (text, area) = (text.to_string(), field.to_string());
+    let (apply, current) = (Arc::clone(apply), Arc::clone(current));
     MenuOption::new(crate::i18n::text(c.key())).on_press(move |s: &mut App, act| {
         match c.apply(&text[range.clone()]) {
             Ok(out) => {
@@ -708,21 +733,34 @@ fn convert_item(
                 next.push_str(&text[..range.start]);
                 next.push_str(&out);
                 next.push_str(&text[range.end..]);
-                apply(s, act, next);
-                act.set_selection(area.clone(), range.start, range.start + out.len());
+                let written = range.start..range.start + out.len();
+                write_and_select(s, act, (&apply, &current), next, written, &area);
             }
             Err(e) => s.toast(Tone::Warning, format!("{}: {e}", s.text(c.key()))),
         }
     })
 }
 
+/// Writes `next` into the pane and selects `written` of it where the pane now has it.
+fn write_and_select(
+    app: &mut App,
+    act: &mut Act,
+    (apply, current): (&OnText, &decoded::Current),
+    next: String,
+    written: Range<usize>,
+    field: &str,
+) {
+    let before = next.clone();
+    apply(app, act, next);
+    if let Some(now) = current(app) {
+        let written = field::moved(&before, now, written);
+        field::InField::of(now, written).select(act, field.to_string());
+    }
+}
+
 /// The request edits: Change request method, Change body encoding › the three encodings (the
 /// current one checked), Paste URL as request… (opens the caller's URL field).
-pub fn request_menu(
-    text: &str,
-    apply: &OnText,
-    paste: impl Fn(&mut App, &mut Act) + 'static,
-) -> Vec<MenuOption<App>> {
+pub fn request_menu(text: &str, apply: &OnText, paste: Option<Paste>) -> Vec<MenuOption<App>> {
     let req = Raw::parse(text);
     let is_request = req.request_line().2.starts_with("HTTP/");
     let current = raw::body_kind(&req);
@@ -747,50 +785,84 @@ pub fn request_menu(
                 )
         })
         .collect();
-    vec![
+    let mut items = vec![
         method,
         MenuOption::new(crate::i18n::text("editor.change_encoding")).submenu(encodings),
-        MenuOption::new(crate::i18n::text("editor.paste_url"))
-            .on_press(move |s: &mut App, act| paste(s, act)),
-    ]
+    ];
+    items.extend(
+        paste.map(|paste| MenuOption::new(crate::i18n::text("editor.paste_url")).on_press(paste)),
+    );
+    items
 }
 
-/// Every edit of a request's raw view: Convert selection's groups, Insert Collaborator
-/// payload, then the request edits.
+/// Edit selection decoded…: the dialog of [`decoded`] over the selection.
+fn decoded_item(
+    text: &str,
+    field: &str,
+    sel: Option<Range<usize>>,
+    (apply, current): (&OnText, &decoded::Current),
+) -> MenuOption<App> {
+    let item = MenuOption::new(crate::i18n::text("editor.decoded.edit"));
+    let Some(range) = sel else {
+        return item.disabled(true);
+    };
+    let (text, field) = (text.to_string(), field.to_string());
+    let (apply, current) = (Arc::clone(apply), Arc::clone(current));
+    item.on_press(move |s: &mut App, _| {
+        decoded::open(
+            s,
+            (&text, &field, range.clone()),
+            (Arc::clone(&apply), Arc::clone(&current)),
+        );
+    })
+}
+
+/// Where Paste URL as request opens its field, for a pane that has one.
+pub type Paste = fn(&mut App, &mut Act);
+
+/// Every edit of a request's raw view: Edit selection decoded, Convert selection's groups,
+/// Insert Collaborator payload, then the request edits. `field` is the raw view's field.
 pub fn edit_menu(
     cx: &Cx,
     text: &str,
-    area: &str,
-    apply: &OnText,
-    paste: impl Fn(&mut App, &mut Act) + 'static,
+    key: &str,
+    (apply, current): (&OnText, &decoded::Current),
+    paste: Option<Paste>,
 ) -> Vec<MenuOption<App>> {
-    let sel = selection(cx, area, text);
+    let sel = field::selection(cx, key, text);
     let at = sel.clone().unwrap_or_else(|| {
-        let c = caret(cx, area, text);
+        let c = field::caret(cx, key, text);
         c..c
     });
-    let mut items = convert_menu(text, area, sel, apply);
+    let mut items = vec![decoded_item(text, key, sel.clone(), (apply, current))];
+    items.extend(convert_menu(text, key, sel, (apply, current)));
     items.push(MenuOption::separator());
-    items.push(insert_payload(text, area, at, apply));
+    items.push(insert_payload(text, key, at, (apply, current)));
     items.extend(request_menu(text, apply, paste));
     items
 }
 
 /// Insert Collaborator payload: a fresh payload URL (`collaborator::payload`) in place of the
 /// selection or at the caret, then selected.
-fn insert_payload(text: &str, area: &str, at: Range<usize>, apply: &OnText) -> MenuOption<App> {
-    let (text, area, apply) = (text.to_string(), format!("{area}:area"), Arc::clone(apply));
+fn insert_payload(
+    text: &str,
+    field: &str,
+    at: Range<usize>,
+    (apply, current): (&OnText, &decoded::Current),
+) -> MenuOption<App> {
+    let (text, area) = (text.to_string(), field.to_string());
+    let (apply, current) = (Arc::clone(apply), Arc::clone(current));
     MenuOption::new(crate::i18n::text("editor.insert_collaborator")).on_press(
         move |s: &mut App, _| {
-            let (text, area, apply, at) =
-                (text.clone(), area.clone(), Arc::clone(&apply), at.clone());
+            let (text, area, at) = (text.clone(), area.clone(), at.clone());
+            let (apply, current) = (Arc::clone(&apply), Arc::clone(&current));
             crate::panes::collaborator::payload(s, move |s, act, url| {
                 let mut next = String::with_capacity(text.len() + url.len());
                 next.push_str(&text[..at.start]);
                 next.push_str(&url);
                 next.push_str(&text[at.end..]);
-                apply(s, act, next);
-                act.set_selection(area, at.start, at.start + url.len());
+                let written = at.start..at.start + url.len();
+                write_and_select(s, act, (&apply, &current), next, written, &area);
             });
         },
     )

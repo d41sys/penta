@@ -112,19 +112,23 @@ generic #shell @0,0,1512,949
           generic #repeater-request @0,123,755.5,804
            generic #repeater-request-strip @0,123,755.5,40
             heading @16,134,51.85,18 t="Request"
-            generic @75.85,143,3.53,0
-            generic #repeater-request-facts @87.38,143,353.12,0 tip=""
-            generic @448.5,127,259,32
-             radiogroup #repeater-request-mode @448.5,127,259,32 lb="Request view"
-              radio #repeater-request-mode:0 @452.5,131,65,24 lb="Pretty" ck=false tab
-               text @466.75,135,36.49,16 t="Pretty"
-              radio #repeater-request-mode:1 @518.5,131,79,24 lb="Headers" ck=false tab
-               text @532.62,135,50.76,16 t="Headers"
-              radio #repeater-request-mode:2 @598.5,131,53,24 lb="Raw" ck tab
-               generic #repeater-request-mode:pill:2 @598.5,131,53,24
-               text @612.41,135,25.19,16 t="Raw"
-              radio #repeater-request-mode:3 @652.5,131,51,24 lb="Hex" ck=false tab
-               text @666.29,135,23.41,16 t="Hex"
+            generic @75.85,143,2.79,0
+            generic #repeater-request-facts @86.64,143,278.5,0 tip=""
+            generic @373.14,127,259,32
+             radiogroup #repeater-request-mode @373.14,127,259,32 lb="Request view"
+              radio #repeater-request-mode:0 @377.14,131,65,24 lb="Pretty" ck=false tab
+               text @391.39,135,36.49,16 t="Pretty"
+              radio #repeater-request-mode:1 @443.14,131,79,24 lb="Headers" ck=false tab
+               text @457.26,135,50.76,16 t="Headers"
+              radio #repeater-request-mode:2 @523.14,131,53,24 lb="Raw" ck tab
+               generic #repeater-request-mode:pill:2 @523.14,131,53,24
+               text @537.05,135,25.19,16 t="Raw"
+              radio #repeater-request-mode:3 @577.14,131,51,24 lb="Hex" ck=false tab
+               text @590.94,135,23.41,16 t="Hex"
+            generic @640.14,127,67.36,32
+             button #repeater-req-edit-menu @640.14,127,67.36,32 lb="Edit" tab
+              image @652.14,136,14,14 deco
+              text @672.14,135,23.36,16 t="Edit"
             button #repeater-request-copy @715.5,127,32,32 lb="Copy request" tab tip="Copy request"
              image @724.5,136,14,14 deco
            generic #repeater-request-body @0,163,755.5,764

@@ -114,7 +114,7 @@ async fn a_refused_certificate_is_counted_and_an_early_close_is_not() -> TestRes
         .connect(ServerName::try_from("localhost")?, tcp)
         .await;
     assert!(through.is_err(), "Penta still answered for the host");
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }
 
@@ -139,6 +139,6 @@ async fn a_client_that_comes_to_trust_the_certificate_is_no_longer_listed() -> T
         "{:?}",
         proxy.tls_refusals()
     );
-    proxy.shutdown();
+    proxy.shutdown().await;
     Ok(())
 }

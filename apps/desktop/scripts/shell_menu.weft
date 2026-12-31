@@ -23,14 +23,14 @@ expect history-menu:menu x = 500
 expect history-menu:menu:5 y = 279
 expect history-menu:menu:5:sub x > 700
 expect-missing history-menu:menu:4:sub
-hover history-menu:menu:9
+hover history-menu:menu:10
 tick 700
 expect history-menu:menu x = 500
 expect history-menu:menu y = 178
 expect history-menu:menu:5 y = 279
-expect history-menu:menu:9:sub x > 700
+expect history-menu:menu:10:sub x > 700
 hover history-menu:menu:2
 tick 700
 expect history-menu:menu x = 500
 expect history-menu:menu y = 178
-expect history-menu:menu:9 y = 372
+expect history-menu:menu:10 y = 400

@@ -1187,6 +1187,8 @@ pub enum TrafficTool {
     Authz,
     /// A step of a session rule's login.
     Login,
+    /// A request of a script a person ran.
+    Script,
     #[default]
     Unknown,
 }
@@ -1205,6 +1207,7 @@ impl TrafficTool {
             Self::Agent => "agent",
             Self::Authz => "authz",
             Self::Login => "login",
+            Self::Script => "script",
             Self::Unknown => "",
         }
     }
@@ -1224,6 +1227,7 @@ impl rusqlite::types::FromSql for TrafficTool {
             "agent" => Self::Agent,
             "authz" => Self::Authz,
             "login" => Self::Login,
+            "script" => Self::Script,
             _ => Self::Unknown,
         })
     }

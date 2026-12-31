@@ -18,6 +18,7 @@
 
 use std::rc::Rc;
 
+use agent::ContextDocument;
 use domain::store::TrafficAnnotationPatch;
 use domain::{BlobStore, HeaderList, TrafficRecord, WorkspaceStore};
 use proxy::codegen::{pastes_as_typed, printf_command, shell_escape, shell_line};
@@ -30,6 +31,8 @@ use policy::{ScopePolicy, ScopeRule, ScopeRuleKind};
 
 use crate::App;
 use crate::host::{Detail, record_url};
+use crate::panes::agent::model::DocKind;
+use crate::panes::agent::{attach, composer, side};
 use crate::panes::organizer::OrganizerItemDetail;
 use crate::panes::poc::PocTab;
 use crate::panes::{
@@ -621,6 +624,7 @@ pub fn menu(app: &App, _cx: &Cx, msg: &Message, kind: MenuKind) -> Vec<MenuOptio
             .submenu(send_to(app, &msg)),
     );
     items.push(MenuOption::new(app.text("message.engagement")).submenu(engagement(app, &msg)));
+    items.push(agent_item(app, &msg));
     let MenuKind {
         highlight,
         note,
@@ -678,6 +682,81 @@ pub fn menu(app: &App, _cx: &Cx, msg: &Message, kind: MenuKind) -> Vec<MenuOptio
         }
     }
     items
+}
+
+/// Agent › Ask, Explain, Prove, over the recorded exchange, read as the chat's request
+/// documents are (credentials left out); only once it is read does anything follow. Ask and
+/// Prove attach it to the chat and send nothing; Explain hands it to a side question. A message
+/// that is not in History cannot be handed over, and the item says so.
+fn agent_item(app: &App, msg: &Message) -> MenuOption<App> {
+    let item = MenuOption::new(app.text("pane.agent"));
+    let Some(id) = msg.record.filter(|&id| id > 0) else {
+        return item
+            .disabled(true)
+            .hint(app.text(if msg.source == "Repeater" {
+                "message.agent.send_first"
+            } else {
+                "message.agent.not_recorded"
+            }));
+    };
+    item.submenu(
+        [
+            ("message.agent.ask", Agent::Ask),
+            ("message.agent.explain", Agent::Explain),
+            ("message.agent.prove", Agent::Prove),
+        ]
+        .map(|(key, what)| {
+            MenuOption::new(app.text(key)).on_press(move |s: &mut App, _| ask_agent(s, id, what))
+        })
+        .into(),
+    )
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Agent {
+    /// The request attached and the words field ready.
+    Ask,
+    /// The request attached and asked about beside the chat.
+    Explain,
+    /// The request attached and the instruction typed, for the person to send.
+    Prove,
+}
+
+pub(crate) fn ask_agent(app: &mut App, id: i64, what: Agent) {
+    let source = format!("request:{id}");
+    match what {
+        Agent::Ask => attach::attach_then(app, DocKind::Request, source, |app, act, _| {
+            app.open_pane(act, Pane::Agent);
+            act.focus("agent-prompt:area");
+        }),
+        // A side question carries the request itself: the chat's next message does not.
+        Agent::Explain => attach::read_then(app, DocKind::Request, source, move |app, act, doc| {
+            app.open_pane(act, Pane::Agent);
+            let question = app.text("message.agent.explain_question");
+            let attachment = side::Attachment {
+                label: doc.label.clone(),
+                document: ContextDocument {
+                    name: doc.label,
+                    history_id: Some(id),
+                    text: doc.text,
+                },
+            };
+            side::open_and_ask(app, question, Some(attachment));
+        }),
+        Agent::Prove => attach::attach_then(app, DocKind::Request, source, move |app, act, _| {
+            app.open_pane(act, Pane::Agent);
+            // The instruction names the request; what was captured stays in the document.
+            let words = app.format("message.agent.prove_prompt", &[("id", &id)]);
+            let typed = app.agent.autonomous.prompt_text.trim_end();
+            let words = if typed.is_empty() {
+                words
+            } else {
+                format!("{typed}\n\n{words}")
+            };
+            composer::fill(app, words);
+            act.focus("agent-prompt:area");
+        }),
+    }
 }
 
 /// Engagement tools › a passive scan (the passive rules over the response, nothing sent) and
@@ -1085,7 +1164,7 @@ fn open_staged(app: &mut App, staged: Result<String, NotStaged>) {
     let Some(host) = app.host.clone() else { return };
     let error = match staged {
         Ok(link) => {
-            app.spawn(host.open_testing_browser_url(link), |app, _, result| {
+            app.launch_browser(host.open_testing_browser_url(link), |app, result| {
                 if let Err(e) = result {
                     browser_not_opened(app, &e.to_string());
                 }
@@ -1196,9 +1275,9 @@ fn request_in_browser(app: &mut App, method: &str, url: &str) {
         return;
     }
     let Some(host) = app.host.clone() else { return };
-    app.spawn(
+    app.launch_browser(
         host.open_testing_browser_url(url.to_string()),
-        |app, _, result| {
+        |app, result| {
             if let Err(e) = result {
                 browser_not_opened(app, &e.to_string());
             }

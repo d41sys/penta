@@ -123,6 +123,7 @@ fn kind_key(kind: WorkKind) -> &'static str {
         WorkKind::Workflow => "toast.stop.kind.workflow",
         WorkKind::Bench => "toast.stop.kind.bench",
         WorkKind::Analysis => "toast.stop.kind.analysis",
+        WorkKind::Script => "toast.stop.kind.script",
         WorkKind::CliCommand => "toast.stop.kind.cli_command",
     }
 }

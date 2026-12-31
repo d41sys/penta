@@ -108,6 +108,7 @@ pub fn context_documents(cards: &[MentorCard]) -> Vec<ContextDocument> {
         .collect::<Vec<_>>()
         .join("\n\n");
     vec![ContextDocument {
+        history_id: None,
         name: "Mentor cards: what the workspace showed lately".to_string(),
         text,
     }]

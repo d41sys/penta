@@ -84,10 +84,10 @@ secondary-press-at 600 200
 tick 100
 settle
 == logger-row-menu-highlight
-hover dashboard-logger-menu:menu:8
+hover dashboard-logger-menu:menu:9
 tick 600
 settle
-expect dashboard-logger-menu:menu:8 label = {word:message.highlight}
+expect dashboard-logger-menu:menu:9 label = {word:message.highlight}
 == logger-body-menu
 key Escape
 tick 100
