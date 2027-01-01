@@ -51,6 +51,8 @@ pub(super) struct WorkspacePageState {
     usage: Option<domain::BlobUsage>,
     /// The bodies are being counted.
     counting: bool,
+    /// They changed since that count began.
+    count_again: bool,
 
     // Database backups
     pub backup: Option<domain::BackupSettings>,
@@ -188,8 +190,13 @@ pub(super) fn load_usage(app: &mut App) {
                 .ok()
         },
         |app, _, usage| {
-            app.scope.workspace_page.counting = false;
-            app.scope.workspace_page.usage = usage;
+            let page = &mut app.scope.workspace_page;
+            page.counting = false;
+            if std::mem::take(&mut page.count_again) {
+                load_usage(app);
+            } else {
+                page.usage = usage;
+            }
         },
     );
 }
@@ -526,7 +533,9 @@ fn compact_and_gc(app: &mut App) {
                         ],
                     );
                     app.scope.workspace_page.gc_summary = Some((Tone::Success, msg));
-                    app.scope.workspace_page.usage = None;
+                    let page = &mut app.scope.workspace_page;
+                    page.usage = None;
+                    page.count_again = page.counting;
                     load_usage(app);
                     app.toast(
                         Tone::Success,
