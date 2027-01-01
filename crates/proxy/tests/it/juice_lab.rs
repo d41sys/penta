@@ -941,7 +941,10 @@ async fn param_miner_finds_the_hidden_names_and_nothing_else() -> TestResult {
         audit(&ws, "POST", "/lab/hidden", &[FORM], "name=lamp"),
         audit(&ws, "POST", "/lab/hidden", &[JSON], r#"{"name":"lamp"}"#),
     ];
-    let config = ParamMinerConfig::default();
+    let config = ParamMinerConfig {
+        confirmed: true,
+        ..ParamMinerConfig::default()
+    };
     let report = run_param_miner(
         &requests,
         &config,

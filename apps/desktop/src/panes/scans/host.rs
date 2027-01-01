@@ -1,7 +1,7 @@
 //! Pure-Rust scan task orchestrator and `impl Host` methods for the Scans pane.
 //!
 //! Manages up to `MAX_TASKS` (64) session scan tasks with per-task `AttackControl`, bounded
-//! `MAX_LOG_LINES` (500) live logs, and real execution across all 9 `penta-proxy` scan engines
+//! `MAX_LOG_LINES` (500) live logs, and real execution across all `penta-proxy` scan engines
 //! while strictly enforcing `host.scope.lock().await.for_operator()` and `host.pacer`.
 
 use std::collections::BTreeMap;
@@ -23,21 +23,22 @@ use proxy::browser::{
 };
 use proxy::crawler::{CrawlAccount, CrawlConfig, CrawlOptions, CrawlReport, crawl_targets};
 use proxy::desync::{DesyncEvent, run_desync_scan};
-use proxy::discovery::{DiscoveredPath, DiscoveryConfig, DiscoveryEvent, run_content_discovery};
+use proxy::discovery::DiscoveredPath;
 use proxy::intruder::{AttackContext, AttackControl};
 use proxy::oast::RunningOastCatcher;
 use proxy::oast_dns::RunningDnsCatcher;
-use proxy::param_miner::{DiscoveredParam, ParamMinerEvent, run_param_miner};
+use proxy::param_miner::DiscoveredParam;
 use proxy::replay::ReplayRequest;
 use proxy::scan_report::{ScanEnding, Untested, UntestedReason};
 use proxy::{
-    AuditTemplate, DEFAULT_MAX_DECODED_BYTES, EncodingError, RunningProxy, decode_body_for_text,
-    decode_http_body, out_of_scope, parse_yaml_template,
+    AuditTemplate, DEFAULT_MAX_DECODED_BYTES, EncodingError, RunningProxy, asks_for_host,
+    decode_body_for_text, decode_http_body, out_of_scope, parse_yaml_template,
 };
 use serde::Deserialize;
 use tokio::sync::Mutex;
 use weft::Proxy;
 
+use super::guess_run::{self, Guessed};
 use super::model::{
     ApiRequests, ScanControlAction, ScanKind, ScanLogLine, ScanState, ScanTaskDetail, ScanTaskSpec,
     ScanTaskSummary, ScanUiEvent, api_spec_requests, now_ms, requests_from_browser_crawl,
@@ -66,13 +67,14 @@ pub(crate) struct TaskEntry {
     pub(crate) log: Vec<ScanLogLine>,
     pub(crate) issues: Vec<proxy::active::AuditIssue>,
     pub(crate) crawl: Option<CrawlReport>,
-    pub(crate) discovered: Vec<DiscoveredPath>,
+    pub(crate) discovered: Vec<Arc<DiscoveredPath>>,
     pub(crate) endpoint_findings: Vec<EndpointFinding>,
     pub(crate) browser: Option<BrowserCrawlReport>,
-    pub(crate) params: Vec<DiscoveredParam>,
+    pub(crate) params: Vec<Arc<DiscoveredParam>>,
     pub(crate) untested: Untested,
     pub(crate) folded: Vec<FoldedAlert>,
-    /// How the audit or the parameter mining ended, once one did.
+    pub(super) guessed: Guessed,
+    /// How the audit or the guessing of names ended, once one did.
     pub(crate) ending: Option<ScanEnding>,
     /// A crawl as an account could not stay signed in.
     pub(crate) signed_out: bool,
@@ -88,6 +90,7 @@ impl TaskEntry {
         if self.running && self.control.is_paused() {
             summary.state = ScanState::Paused;
         }
+        summary.can_go_on = !self.running && self.guessed.can_go_on();
         summary
     }
 
@@ -99,6 +102,10 @@ impl TaskEntry {
             issues: self.issues.clone(),
             crawl: self.crawl.clone(),
             discovered: self.discovered.clone(),
+            nothing: self.guessed.nothing(),
+            learned: self.guessed.learned(),
+            tally: self.guessed.tally(),
+            unlisted: self.guessed.unlisted(),
             endpoint_findings: self.endpoint_findings.clone(),
             browser: self.browser.clone(),
             params: self.params.clone(),
@@ -108,11 +115,15 @@ impl TaskEntry {
         }
     }
 
-    /// Take over how an audit or a parameter mining run ended and what it left out.
-    fn end(&mut self, ending: ScanEnding, untested: Untested) {
+    /// Take over how an audit or a run that guesses names ended and what it left out.
+    pub(super) fn end(&mut self, ending: ScanEnding, untested: Untested) {
         if let Some(err) = ending.error() {
             self.summary.error = Some(err.to_string());
             self.log("error", err);
+        }
+        if let ScanEnding::Halted { halt } = ending {
+            self.summary.halt = Some(halt);
+            self.log("warn", format!("Ended early: {halt}"));
         }
         self.summary.untested = untested.total();
         if self.summary.untested > 0 {
@@ -134,9 +145,13 @@ impl TaskEntry {
             Some(ScanEnding::HistoryFailed { .. } | ScanEnding::Refused { .. }) => {
                 ScanState::Failed
             }
-            Some(ScanEnding::BudgetSpent) => ScanState::Incomplete,
+            Some(ScanEnding::BudgetSpent | ScanEnding::Halted { .. }) => ScanState::Incomplete,
             Some(ScanEnding::Stopped) => ScanState::Stopped,
-            Some(ScanEnding::Completed) if self.untested.is_incomplete() => ScanState::Incomplete,
+            Some(ScanEnding::Completed)
+                if self.untested.is_incomplete() || self.summary.unanswered > 0 =>
+            {
+                ScanState::Incomplete
+            }
             Some(ScanEnding::Completed) => ScanState::Finished,
             None if self.control.is_stopped() => ScanState::Stopped,
             None => ScanState::Finished,
@@ -215,23 +230,14 @@ impl ScanRegistry {
             },
             target: super::model::target_label(&spec),
             kind: spec.kind,
-            state: match spec.kind {
-                ScanKind::Audit
-                | ScanKind::Api
-                | ScanKind::Desync
-                | ScanKind::ParamDiscovery
-                | ScanKind::Passive => ScanState::Auditing,
-                ScanKind::Discovery => ScanState::Discovering,
-                ScanKind::Crawl
-                | ScanKind::CrawlAndAudit
-                | ScanKind::BrowserCrawl
-                | ScanKind::BrowserCrawlAndAudit => ScanState::Crawling,
-            },
+            state: spec.kind.first_state(),
             created_at_ms: now_ms(),
             finished_at_ms: None,
             pages_crawled: 0,
             paths_found: 0,
-            items_total: if spec.kind == ScanKind::Discovery {
+            hidden: 0,
+            unanswered: 0,
+            items_total: if spec.kind.guesses_names() {
                 spec.seeds.len()
             } else {
                 0
@@ -241,6 +247,8 @@ impl ScanRegistry {
             current_url: None,
             issue_counts: BTreeMap::new(),
             untested: 0,
+            halt: None,
+            can_go_on: false,
             error: None,
         };
         let mut guard = self.lock();
@@ -268,6 +276,7 @@ impl ScanRegistry {
                 params: Vec::new(),
                 untested: Untested::default(),
                 folded: Vec::new(),
+                guessed: Guessed::default(),
                 ending: None,
                 signed_out: false,
                 audit_signed_out: None,
@@ -276,6 +285,33 @@ impl ScanRegistry {
             },
         );
         Ok((id, summary, control))
+    }
+
+    /// A task that ended early runs again from where it was; `None` when it cannot.
+    pub(super) fn go_on(
+        &self,
+        id: u64,
+    ) -> Option<(ScanTaskSpec, ScanTaskSummary, Arc<AttackControl>)> {
+        let mut guard = self.lock();
+        let entry = guard.get_mut(&id)?;
+        if entry.running || !entry.guessed.can_go_on() {
+            return None;
+        }
+        entry.control = Arc::new(AttackControl::default());
+        entry.running = true;
+        entry.ending = None;
+        entry.untested = Untested::default();
+        entry.summary.state = entry.spec.kind.first_state();
+        entry.summary.finished_at_ms = None;
+        entry.summary.untested = 0;
+        entry.summary.halt = None;
+        entry.summary.error = None;
+        entry.log("info", "Going on where it ended");
+        Some((
+            entry.spec.clone(),
+            entry.snapshot(),
+            Arc::clone(&entry.control),
+        ))
     }
 
     pub(crate) fn update(
@@ -333,14 +369,19 @@ fn emit_ui(ui: &Option<Proxy<App>>, event: ScanUiEvent) {
     }
 }
 
-fn update_and_emit(
+pub(super) fn update_and_emit(
     registry: &ScanRegistry,
     ui: &Option<Proxy<App>>,
     id: u64,
     change: impl FnOnce(&mut TaskEntry),
 ) {
     if let Some(summary) = registry.update(id, change) {
-        emit_ui(ui, ScanUiEvent::Updated { task: summary });
+        emit_ui(
+            ui,
+            ScanUiEvent::Updated {
+                task: Box::new(summary),
+            },
+        );
     }
 }
 
@@ -415,7 +456,7 @@ fn proxy_browser_flags(proxy_addr: SocketAddr, ca_spki_sha256: &str) -> Vec<Stri
 
 /// The request History holds under `id`; `Err` is one whose body is larger than
 /// [`DEFAULT_MAX_DECODED_BYTES`], without it.
-fn request_from_traffic(
+pub(super) fn request_from_traffic(
     store: &WorkspaceStore,
     blobs: &BlobStore,
     id: i64,
@@ -444,10 +485,20 @@ fn request_from_traffic(
             }
             Err(_) => (raw_body, false),
         };
+    // A virtual host found at an address is only reached by its `Host`.
+    let virtual_host = record.tool == domain::TrafficTool::Discovery
+        && url::Url::parse(&url).is_ok_and(|url| {
+            url.host_str()
+                .zip(url.port_or_known_default())
+                .is_some_and(|(host, port)| !asks_for_host(&request_headers, host, port))
+        });
     let headers = request_headers
         .into_iter()
         .filter(|(k, _)| {
-            !(["host", "content-length", "transfer-encoding", "connection"]
+            if k.eq_ignore_ascii_case("host") {
+                return virtual_host;
+            }
+            !(["content-length", "transfer-encoding", "connection"]
                 .iter()
                 .any(|skip| k.eq_ignore_ascii_case(skip))
                 || decoded && k.eq_ignore_ascii_case("content-encoding"))
@@ -602,7 +653,7 @@ async fn run_browser_crawl_task(
 
 /// One response a passive scan reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct PassiveInput {
+pub(super) struct PassiveInput {
     traffic_id: Option<i64>,
     host: String,
     path: String,
@@ -610,7 +661,7 @@ struct PassiveInput {
     https: bool,
     origin: Option<String>,
     headers: HeaderList,
-    body: String,
+    pub(super) body: String,
 }
 
 /// A History exchange's response, for the passive rules.
@@ -1034,7 +1085,7 @@ pub(crate) async fn run_task_in_registry(
         }
     }
 
-    if spec.kind == ScanKind::Discovery {
+    if spec.kind.guesses_names() {
         let ctx = AttackContext {
             policy: &policy,
             pacer: &pacer,
@@ -1043,66 +1094,7 @@ pub(crate) async fn run_task_in_registry(
             bus: Some(&deps.bus),
             sessions: Some(&deps.sessions),
         };
-        let mut sent_before = 0usize;
-        for base in &spec.seeds {
-            if control.is_stopped() {
-                break;
-            }
-            let cfg = DiscoveryConfig {
-                base_url: base.clone(),
-                wordlist: spec.discovery.wordlist.clone(),
-                extensions: spec.discovery.extensions.clone(),
-                max_depth: spec.discovery.max_depth,
-                max_requests: spec.discovery.max_requests,
-                concurrency: spec.discovery.concurrency,
-            };
-            let report = run_content_discovery(&cfg, ctx, &control, |event| match event {
-                DiscoveryEvent::Directory { url, candidates } => {
-                    update_and_emit(&registry, &ui, id, |e| {
-                        e.summary.current_url = Some(url.clone());
-                        e.log("info", format!("Searching {url} ({candidates} names)"));
-                    })
-                }
-                DiscoveryEvent::Found { item } => update_and_emit(&registry, &ui, id, |e| {
-                    e.summary.paths_found += 1;
-                    e.log(
-                        "issue",
-                        format!(
-                            "{} {}{}",
-                            item.status,
-                            item.url,
-                            if item.is_directory {
-                                " (directory)"
-                            } else {
-                                ""
-                            }
-                        ),
-                    );
-                    e.discovered.push(item);
-                }),
-                DiscoveryEvent::Progress { requests_sent } => {
-                    update_and_emit(&registry, &ui, id, |e| {
-                        e.summary.requests_sent = sent_before + requests_sent;
-                    })
-                }
-            })
-            .await;
-            sent_before += report.requests_sent;
-            update_and_emit(&registry, &ui, id, |e| {
-                e.summary.items_done += 1;
-                e.summary.requests_sent = sent_before;
-                if let Some(warning) = &report.warning {
-                    e.log("warn", format!("{base}: {warning}"));
-                }
-                if let Some(err) = &report.error {
-                    e.log("error", format!("{base}: {err}"));
-                    e.summary.error = Some(err.clone());
-                }
-            });
-            if report.history_failed {
-                break;
-            }
-        }
+        guess_run::search(&registry, &ui, id, &spec, ctx, &control).await;
     }
 
     let mut api_sent = 0usize;
@@ -1227,13 +1219,6 @@ pub(crate) async fn run_task_in_registry(
     }
 
     if spec.kind == ScanKind::ParamDiscovery {
-        update_and_emit(&registry, &ui, id, |e| {
-            e.summary.items_total = requests.len();
-            e.log(
-                "info",
-                format!("Mining hidden parameters on {} request(s)", requests.len()),
-            );
-        });
         let ctx = AttackContext {
             policy: &policy,
             pacer: &pacer,
@@ -1242,48 +1227,17 @@ pub(crate) async fn run_task_in_registry(
             bus: Some(&deps.bus),
             sessions: Some(&deps.sessions),
         };
-        let mut report = run_param_miner(
-            &requests,
-            &spec.params,
+        let held_back = held_back.clone();
+        guess_run::mine(
+            &registry,
+            &ui,
+            id,
+            &spec,
+            (&requests, held_back),
             ctx,
             &control,
-            |event| match event {
-                ParamMinerEvent::Item { index, total, url } => {
-                    update_and_emit(&registry, &ui, id, |e| {
-                        e.summary.items_done = index;
-                        e.summary.items_total = total;
-                        e.summary.current_url = Some(url.clone());
-                        e.log("debug", format!("[{}/{total}] {url}", index + 1));
-                    })
-                }
-                ParamMinerEvent::Found { param } => update_and_emit(&registry, &ui, id, |e| {
-                    e.log(
-                        "issue",
-                        format!(
-                            "{:?} parameter `{}` on {} {} ({})",
-                            param.location, param.name, param.method, param.url, param.reason
-                        ),
-                    );
-                    e.summary.paths_found += 1;
-                    e.params.push(param);
-                }),
-                ParamMinerEvent::Progress { requests_sent } => {
-                    update_and_emit(&registry, &ui, id, |e| {
-                        e.summary.requests_sent = requests_sent;
-                    })
-                }
-            },
         )
         .await;
-        report.untested.merge(held_back.clone());
-        update_and_emit(&registry, &ui, id, |e| {
-            e.summary.items_done = report.items_done;
-            e.summary.requests_sent = report.requests_sent;
-            if let Some(warning) = &report.warning {
-                e.log("warn", warning.clone());
-            }
-            e.end(report.ending, report.untested);
-        });
     }
 
     if spec.kind.uses_audit(spec.api.active_audit) && failed {
@@ -1442,6 +1396,9 @@ impl Host {
         ui: Option<Proxy<App>>,
     ) -> Result<u64, String> {
         validate_spec(&spec)?;
+        if spec.unconfirmed() {
+            return Err(crate::i18n::text("scans.error.confirm"));
+        }
         let has_manual =
             !spec.traffic_ids.is_empty() || !spec.requests.is_empty() || !spec.seeds.is_empty();
         let api = if spec.kind == ScanKind::Api {
@@ -1494,7 +1451,12 @@ impl Host {
                 }
             });
         }
-        emit_ui(&ui, ScanUiEvent::Updated { task: summary });
+        emit_ui(
+            &ui,
+            ScanUiEvent::Updated {
+                task: Box::new(summary),
+            },
+        );
 
         let deps = ScanDeps::from_host(self);
         let registry = Arc::clone(&self.scan_tasks);
@@ -1510,6 +1472,30 @@ impl Host {
         Ok(id)
     }
 
+    /// The task goes on where it ended early, with a request limit of its own.
+    pub fn go_on_scan_task(&self, task_id: u64, ui: Option<Proxy<App>>) -> Result<(), String> {
+        let (spec, summary, control) = self
+            .scan_tasks
+            .go_on(task_id)
+            .ok_or_else(|| crate::i18n::text("scans.error.cannot_go_on"))?;
+        emit_ui(
+            &ui,
+            ScanUiEvent::Updated {
+                task: Box::new(summary),
+            },
+        );
+        self.runtime.spawn(run_task_in_registry(
+            Arc::clone(&self.scan_tasks),
+            ui,
+            ScanDeps::from_host(self),
+            task_id,
+            spec,
+            Vec::new(),
+            control,
+        ));
+        Ok(())
+    }
+
     pub fn control_scan_task(
         &self,
         task_id: Option<u64>,
@@ -1517,13 +1503,23 @@ impl Host {
         ui: Option<Proxy<App>>,
     ) {
         for task in self.scan_tasks.control(task_id, action) {
-            emit_ui(&ui, ScanUiEvent::Updated { task });
+            emit_ui(
+                &ui,
+                ScanUiEvent::Updated {
+                    task: Box::new(task),
+                },
+            );
         }
     }
 
     pub fn rename_scan_task(&self, task_id: u64, name: String, ui: Option<Proxy<App>>) {
         if let Some(task) = self.scan_tasks.rename(task_id, &name) {
-            emit_ui(&ui, ScanUiEvent::Updated { task });
+            emit_ui(
+                &ui,
+                ScanUiEvent::Updated {
+                    task: Box::new(task),
+                },
+            );
         }
     }
 

@@ -12,6 +12,7 @@ use hyper_util::rt::TokioIo;
 use policy::{EgressPacer, NoiseProfile, PaceConfig, ScopePolicy};
 use proxy::discovery::{DiscoveryConfig, run_content_discovery};
 use proxy::intruder::{AttackContext, AttackControl};
+use proxy::wordlists::WordSource;
 use tokio::net::TcpListener;
 
 fn route(path: &str) -> (u16, Option<&'static str>, String) {
@@ -77,13 +78,16 @@ async fn finds_real_paths_recurses_into_directories_and_ignores_soft_404s()
     };
     let cfg = DiscoveryConfig {
         base_url: format!("http://{addr}"),
-        wordlist: ["admin", "robots.txt", "private", "db", "missing", "backup"]
-            .map(String::from)
-            .to_vec(),
+        wordlist: WordSource::Words(
+            ["admin", "robots.txt", "private", "db", "missing", "backup"]
+                .map(String::from)
+                .to_vec(),
+        ),
         extensions: vec!["bak".into()],
         max_depth: 1,
         max_requests: 500,
         concurrency: 4,
+        ..DiscoveryConfig::default()
     };
     let report = run_content_discovery(&cfg, ctx, &AttackControl::default(), |_| {}).await;
     assert_eq!(report.error, None);
@@ -93,7 +97,7 @@ async fn finds_real_paths_recurses_into_directories_and_ignores_soft_404s()
         .map(|f| {
             (
                 f.url.replace(&format!("http://{addr}"), ""),
-                f.status,
+                f.shape.status,
                 f.is_directory,
             )
         })
@@ -133,11 +137,11 @@ async fn refuses_an_out_of_scope_base() -> Result<(), Box<dyn std::error::Error>
     };
     let cfg = DiscoveryConfig {
         base_url: format!("http://{addr}/"),
-        wordlist: vec!["admin".into()],
-        extensions: Vec::new(),
+        wordlist: WordSource::Words(vec!["admin".into()]),
         max_depth: 0,
         max_requests: 10,
         concurrency: 1,
+        ..DiscoveryConfig::default()
     };
     let report = run_content_discovery(&cfg, ctx, &AttackControl::default(), |_| {}).await;
     assert!(report.error.is_some_and(|e| e.contains("out of scope")));

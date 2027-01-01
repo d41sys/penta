@@ -139,6 +139,7 @@ pub(crate) struct ReuseKey {
     /// The certificate presented, by its digest.
     client_cert: Option<String>,
     strict_tls: bool,
+    named: Option<String>,
 }
 
 /// A checked, pinned way to one `host:port`.
@@ -157,6 +158,8 @@ pub struct Route {
     /// The upstream proxy is asked for the checked address, not the name (see
     /// [`Self::asking_for_checked_address`]).
     checked_address: bool,
+    /// The host the TLS handshake asks for instead of `host` (see [`Self::naming`]).
+    named: Option<String>,
 }
 
 /// `pipeline` with the host rules `upstream` carries added to its own.
@@ -297,6 +300,7 @@ async fn finish(
         strict_tls: way.strict_tls,
         host_rules: pipeline.intercept_rules.clone(),
         checked_address: false,
+        named: None,
     })
 }
 
@@ -381,6 +385,7 @@ impl Route {
             proxy: self.proxy().map(ToString::to_string),
             client_cert: self.identity().map(|i| i.leaf_sha256().to_string()),
             strict_tls: self.strict_tls(),
+            named: self.named.clone(),
         }
     }
 
@@ -408,6 +413,17 @@ impl Route {
     pub(crate) fn without_identity(mut self) -> Self {
         self.identity = None;
         self
+    }
+
+    /// This route asking the server it goes to for `host` in the TLS handshake, as a client of
+    /// that virtual host does; the certificate is checked for that name. The client certificate
+    /// saved for the destination is not shown to it. The caller has checked `host`.
+    #[must_use]
+    pub(crate) fn naming(self, host: &str) -> Self {
+        Self {
+            named: Some(host.to_string()),
+            ..self.without_identity()
+        }
     }
 
     pub(crate) fn identity(&self) -> Option<&Arc<ClientIdentity>> {
@@ -471,7 +487,7 @@ impl Route {
     ) -> std::io::Result<UpstreamTls> {
         connect_upstream_tls(
             tcp,
-            &self.host,
+            self.named.as_deref().unwrap_or(&self.host),
             alpn,
             self.identity.as_deref(),
             self.strict_tls,

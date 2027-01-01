@@ -19,6 +19,7 @@ use proxy::discovery::{DiscoveryConfig, run_content_discovery};
 use proxy::intruder::{AttackContext, AttackControl};
 use proxy::param_miner::{ParamMinerConfig, run_param_miner};
 use proxy::scan_report::{ScanEnding, UntestedReason};
+use proxy::wordlists::WordSource;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -380,7 +381,10 @@ async fn no_probe_names_penta() -> Result<(), Box<dyn std::error::Error>> {
     let audited = seen.lock().map_err(|_| "poisoned")?.len();
     run_param_miner(
         &requests,
-        &ParamMinerConfig::default(),
+        &ParamMinerConfig {
+            confirmed: true,
+            ..ParamMinerConfig::default()
+        },
         ctx,
         &control,
         |_| {},
@@ -389,11 +393,11 @@ async fn no_probe_names_penta() -> Result<(), Box<dyn std::error::Error>> {
     let mined = seen.lock().map_err(|_| "poisoned")?.len();
     let discovery = DiscoveryConfig {
         base_url: format!("http://{addr}"),
-        wordlist: vec!["admin".into()],
-        extensions: Vec::new(),
+        wordlist: WordSource::Words(vec!["admin".into()]),
         max_depth: 0,
         max_requests: 50,
         concurrency: 1,
+        ..DiscoveryConfig::default()
     };
     run_content_discovery(&discovery, ctx, &control, |_| {}).await;
 

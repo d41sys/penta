@@ -1,19 +1,37 @@
 //! Hidden parameter discovery: guess query, header and body parameter names in batches and
-//! binary-search the batches that change the response. A name counts when its unique value is
-//! reflected, or when it alone changes the status or length beyond the baseline's own variance,
-//! confirmed by a second request.
+//! binary-search the batches that change the response. What names that cannot exist do to the
+//! response is learned first ([`crate::calibrate`]). A name counts when its unique value is
+//! reflected, or when it alone changes the response beyond that, confirmed by a second request
+//! and by a name that cannot exist, sent right after: a server that changed half way is no
+//! parameter.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet, VecDeque};
 
 use policy::{ActionRisk, PolicyDecision};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::active::{AuditRequest, Probe, Scan, canary};
+use crate::calibrate::{
+    AnswerFilter, CompiledFilter, Learned, Look, Nothing, Shape, is_throttled, turns_away,
+};
+use crate::discovery::{MAX_REMEMBERED, Tally, only_reads};
 use crate::intruder::{AttackContext, AttackControl};
-use crate::scan_report::{ScanEnding, Untested, UntestedReason};
+use crate::intruder_rank::hash64;
+use crate::scan_report::{Halt, ScanEnding, Untested, UntestedReason};
+use crate::wordlists::{FileState, WordSource, unreadable};
 
 const MAX_MINER_REQUESTS: usize = 20_000;
+/// The times a request is sent that the server turns away for being one too many.
+const THROTTLED_TRIES: usize = 3;
+/// The times a request is sent that gets no answer, when nothing else says whether the server
+/// is there, and when it carries names that may be why.
+const SILENT_TRIES: usize = 3;
+const SILENT_NAME_TRIES: usize = 2;
+/// The times what is learned about one request may change.
+const MAX_RELEARNED: usize = 5;
+/// The longest name tried.
+const MAX_NAME: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -34,9 +52,17 @@ pub struct ParamMinerConfig {
     /// Form or JSON body names, for requests that carry such a body.
     #[serde(default = "yes")]
     pub body: bool,
-    /// Names tried in addition to the built-in list.
+    /// The names tried; `None` is the built-in list for the place a name goes.
+    #[serde(default)]
+    pub wordlist: Option<WordSource>,
+    /// Names tried in addition to the list.
     #[serde(default)]
     pub extra_words: Vec<String>,
+    /// A person agreed to repeat requests that may change or delete data.
+    #[serde(default)]
+    pub confirmed: bool,
+    #[serde(default)]
+    pub filter: AnswerFilter,
     #[serde(default = "default_batch")]
     pub batch_size: usize,
     #[serde(default = "default_max_requests")]
@@ -59,7 +85,10 @@ impl Default for ParamMinerConfig {
             query: true,
             headers: true,
             body: true,
+            wordlist: None,
             extra_words: Vec::new(),
+            confirmed: false,
+            filter: AnswerFilter::default(),
             batch_size: default_batch(),
             max_requests: default_max_requests(),
         }
@@ -73,14 +102,19 @@ pub struct DiscoveredParam {
     pub url: String,
     pub location: ParamLocation,
     pub name: String,
-    /// `reflected`, `status` or `length`.
+    /// `reflected`, `status`, `redirect`, `length` or `content`.
     pub reason: String,
     pub detail: String,
+    /// The answer to the request with this name alone.
+    #[serde(flatten)]
+    pub shape: Shape,
+    /// The person's filter does not show that answer.
+    #[serde(default)]
+    pub hidden: bool,
     pub traffic_id: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct ParamMinerReport {
     pub discovered: Vec<DiscoveredParam>,
     pub requests_sent: usize,
@@ -90,8 +124,73 @@ pub struct ParamMinerReport {
     pub untested: Untested,
     pub ending: ScanEnding,
     /// Why a login could not sign in.
-    #[serde(default)]
     pub warning: Option<String>,
+    /// What names that cannot exist do to each request, and how many names did no more.
+    pub learned: Vec<Learned>,
+    /// How many names did what, over every part of a run that went on.
+    pub tally: Tally,
+    /// Where the run goes on from; `None` when every name of every request got an answer.
+    pub checkpoint: Option<Box<ParamMinerCheckpoint>>,
+}
+
+/// Where a run was when it ended early.
+#[derive(Debug, Clone)]
+pub struct ParamMinerCheckpoint {
+    left: VecDeque<Left>,
+    items_done: usize,
+    /// What earlier requests left out.
+    untested: Untested,
+    learned: Vec<Learned>,
+    tally: Tally,
+    /// The page the run was turned away with.
+    block: Vec<Nothing>,
+    file: Option<FileState>,
+}
+
+/// A request that is not worked through, and where it was.
+#[derive(Debug, Clone)]
+struct Left {
+    /// Its index among the run's requests, and what is there: the next part of a run may be
+    /// given others.
+    request: usize,
+    mark: u64,
+    method: String,
+    url: String,
+    /// Of the request's places for names.
+    place: usize,
+    /// Names done there.
+    names: usize,
+    /// The names to try, all at `place`, when only those that got no answer are left.
+    only: Option<Vec<String>>,
+}
+
+impl Left {
+    /// The request, as a list of what was not tested names it.
+    fn request(&self) -> AuditRequest {
+        AuditRequest {
+            method: self.method.clone(),
+            url: self.url.clone(),
+            headers: domain::HeaderList::new(),
+            body: Vec::new(),
+        }
+    }
+
+    /// How many names of a list of its own are not done.
+    fn unheard(&self) -> usize {
+        self.only
+            .as_ref()
+            .map_or(0, |only| only.len().saturating_sub(self.names))
+    }
+}
+
+fn mark(req: &AuditRequest) -> u64 {
+    let headers: Vec<_> = req.headers.iter().collect();
+    hash64((&req.method, &req.url, headers, &req.body))
+}
+
+/// Where `url` is sent: a server that does not answer one request does not answer the others.
+fn origin(url: &str) -> Option<url::Origin> {
+    Url::parse(url).ok().map(|url| url.origin())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -107,6 +206,8 @@ pub enum ParamMinerEvent {
     },
     Progress {
         requests_sent: usize,
+        tally: Tally,
+        learned: Vec<Learned>,
     },
 }
 
@@ -427,39 +528,6 @@ const HEADER_WORDS: &[&str] = &[
     "X-Environment",
 ];
 
-/// Response features compared against the baseline.
-struct Fingerprint {
-    status: u16,
-    min_len: usize,
-    max_len: usize,
-}
-
-impl Fingerprint {
-    /// Status or length (with reflected values removed) outside the baseline.
-    fn differs(&self, probe: &Probe, values: &[String]) -> Option<(&'static str, String)> {
-        if probe.status != self.status {
-            return Some((
-                "status",
-                format!("status {} instead of {}", probe.status, self.status),
-            ));
-        }
-        let len = values.iter().fold(probe.body.len(), |len, v| {
-            len.saturating_sub(probe.body.matches(v.as_str()).count() * v.len())
-        });
-        let slack = 16.max(self.max_len / 100);
-        if len + slack < self.min_len || len > self.max_len + slack {
-            return Some((
-                "length",
-                format!(
-                    "body length {len} outside the baseline {}..{}",
-                    self.min_len, self.max_len
-                ),
-            ));
-        }
-        None
-    }
-}
-
 /// Request with `names` (each set to its own canary value) added at `location`.
 fn with_params(
     req: &AuditRequest,
@@ -512,7 +580,8 @@ fn header_value<'a>(req: &'a AuditRequest, name: &str) -> Option<&'a str> {
     req.headers.get(name)
 }
 
-/// Locations that apply to `req`, with the names it already carries there.
+/// Locations that apply to `req`, with the names it already carries there; those of headers in
+/// lower case.
 fn locations(req: &AuditRequest, cfg: &ParamMinerConfig) -> Vec<(ParamLocation, BTreeSet<String>)> {
     let mut out = Vec::new();
     if cfg.query
@@ -520,9 +589,7 @@ fn locations(req: &AuditRequest, cfg: &ParamMinerConfig) -> Vec<(ParamLocation, 
     {
         out.push((
             ParamLocation::Query,
-            url.query_pairs()
-                .map(|(k, _)| k.to_ascii_lowercase())
-                .collect(),
+            url.query_pairs().map(|(k, _)| k.into_owned()).collect(),
         ));
     }
     if cfg.headers {
@@ -540,21 +607,25 @@ fn locations(req: &AuditRequest, cfg: &ParamMinerConfig) -> Vec<(ParamLocation, 
             .to_ascii_lowercase();
         if ct.contains("json") {
             if let Ok(serde_json::Value::Object(obj)) = serde_json::from_slice(&req.body) {
-                out.push((
-                    ParamLocation::Json,
-                    obj.keys().map(|k| k.to_ascii_lowercase()).collect(),
-                ));
+                out.push((ParamLocation::Json, obj.keys().cloned().collect()));
             }
         } else if ct.contains("x-www-form-urlencoded") {
             out.push((
                 ParamLocation::Form,
                 url::form_urlencoded::parse(&req.body)
-                    .map(|(k, _)| k.to_ascii_lowercase())
+                    .map(|(k, _)| k.into_owned())
                     .collect(),
             ));
         }
     }
     out
+}
+
+/// Whether mining `req` takes a person's word first: it sends the request many times, and its
+/// method does more than read, or it may sign out or delete.
+#[must_use]
+pub fn needs_confirming(req: &AuditRequest) -> bool {
+    !only_reads(&req.method.trim().to_ascii_uppercase()) || crate::may_sign_out_or_destroy(req)
 }
 
 /// Guess hidden parameters on each request. Discovered names are reported, not persisted as
@@ -564,17 +635,23 @@ pub async fn run_param_miner(
     cfg: &ParamMinerConfig,
     ctx: AttackContext<'_>,
     control: &AttackControl,
+    on_event: impl FnMut(ParamMinerEvent),
+) -> ParamMinerReport {
+    resume_param_miner(requests, cfg, None, ctx, control, on_event).await
+}
+
+/// [`run_param_miner`] from where an earlier run of the same requests and configuration ended,
+/// with a budget of its own. A name found in the batch that run was in may be found again. A
+/// request that is no longer among `requests` is listed as not tested.
+pub async fn resume_param_miner(
+    requests: &[AuditRequest],
+    cfg: &ParamMinerConfig,
+    from: Option<ParamMinerCheckpoint>,
+    ctx: AttackContext<'_>,
+    control: &AttackControl,
     mut on_event: impl FnMut(ParamMinerEvent),
 ) -> ParamMinerReport {
     let _work = policy::stop::begin(policy::stop::WorkKind::Scan);
-    let mut report = ParamMinerReport {
-        discovered: Vec::new(),
-        requests_sent: 0,
-        items_done: 0,
-        untested: Untested::default(),
-        ending: ScanEnding::Completed,
-        warning: None,
-    };
     let mut scan = Scan::new(ctx, control, cfg.max_requests.clamp(1, MAX_MINER_REQUESTS));
     if let PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } = ctx
         .policy
@@ -582,217 +659,744 @@ pub async fn run_param_miner(
     {
         scan.halted = Some(ScanEnding::Refused { reason });
     }
-    let extra: Vec<String> = cfg
-        .extra_words
-        .iter()
-        .map(|w| w.trim().to_string())
-        .filter(|w| !w.is_empty() && w.len() <= 64)
-        .collect();
+    let file = cfg.wordlist.as_ref().map_or(Ok(None), WordSource::state);
+    let file = refuse(&mut scan, file).flatten();
+    let filter = refuse(&mut scan, cfg.filter.compile());
+    let resumed = from.is_some();
+    let mut state = from.unwrap_or_else(|| ParamMinerCheckpoint {
+        left: requests
+            .iter()
+            .enumerate()
+            .map(|(request, req)| Left {
+                request,
+                mark: mark(req),
+                method: req.method.clone(),
+                url: req.url.clone(),
+                place: 0,
+                names: 0,
+                only: None,
+            })
+            .collect(),
+        items_done: 0,
+        untested: Untested::default(),
+        learned: Vec::new(),
+        tally: Tally::default(),
+        block: Vec::new(),
+        file: file.clone(),
+    });
+    if state.file != file {
+        refuse::<()>(
+            &mut scan,
+            Err("the wordlist changed since the run stopped, so it cannot go on".into()),
+        );
+    }
+    let gone = if resumed && scan.over().is_none() {
+        find_again(&mut state, requests)
+    } else {
+        0
+    };
+    let mut discovered = Vec::new();
     let mut unheard = false;
-    for (index, req) in requests.iter().enumerate() {
-        if let Some(reason) = scan.over() {
-            report.untested.add_request(req, reason);
+    // What waits for the run to go on: names without an answer, and every request to a server
+    // that gave none.
+    let mut waiting: VecDeque<Left> = VecDeque::new();
+    let mut silent: Vec<Option<url::Origin>> = Vec::new();
+    while let (None, Some(filter)) = (scan.over(), filter.as_ref()) {
+        let Some(mut left) = state.left.pop_front() else {
+            break;
+        };
+        let Some(req) = requests.get(left.request) else {
+            continue;
+        };
+        let server = origin(&req.url);
+        if silent.contains(&server) {
+            waiting.push_back(left);
             continue;
         }
         on_event(ParamMinerEvent::Item {
-            index,
+            index: requests.len().saturating_sub(state.left.len() + 1),
             total: requests.len(),
             url: req.url.clone(),
         });
-        for (location, existing) in locations(req, cfg) {
-            if let Some(reason) = scan.over() {
-                scan.missed = Some(reason);
-                break;
+        if !cfg.confirmed && needs_confirming(req) {
+            state
+                .untested
+                .add_request(req, UntestedReason::RequestDestroys);
+            continue;
+        }
+        let places = locations(req, cfg);
+        // They are counted again by what they get now.
+        state.tally.unanswered -= left.unheard().min(state.tally.unanswered);
+        let mut dead = false;
+        while let Some((location, existing)) = places.get(left.place) {
+            let names = match names(cfg, *location, existing, left.only.clone()) {
+                Ok(names) => names,
+                Err(why) => {
+                    refuse::<()>(&mut scan, Err(why));
+                    break;
+                }
+            };
+            let limit = if *location == ParamLocation::Header {
+                12
+            } else {
+                128
+            };
+            let mined = Mining {
+                scan: &mut scan,
+                req,
+                location: *location,
+                seed: format!("{}{}{location:?}", req.method, req.url),
+                filter,
+                learned: &mut state.learned,
+                block: &mut state.block,
+                tally: &mut state.tally,
+                done: &mut left.names,
+                nothing: Vec::new(),
+                learned_at: 0,
+                repeats: false,
             }
-            let builtin: &[&str] = if location == ParamLocation::Header {
-                HEADER_WORDS
-            } else {
-                QUERY_WORDS
-            };
-            let mut seen = BTreeSet::new();
-            let words: Vec<&str> = builtin
-                .iter()
-                .copied()
-                .chain(extra.iter().map(String::as_str))
-                .filter(|w| !existing.contains(&w.to_ascii_lowercase()))
-                .filter(|w| seen.insert(w.to_ascii_lowercase()))
-                .collect();
-            let batch = if location == ParamLocation::Header {
-                cfg.batch_size.clamp(1, 12)
-            } else {
-                cfg.batch_size.clamp(1, 128)
-            };
-            let found = mine_location(&mut scan, req, location, &words, batch).await;
-            for param in found {
+            .mine(names, cfg.batch_size.clamp(1, limit))
+            .await;
+            if !mined.silent.is_empty() {
+                state.tally.unanswered += mined.silent.len();
+                waiting.push_back(Left {
+                    names: 0,
+                    only: Some(mined.silent),
+                    ..left.clone()
+                });
+            }
+            for param in mined.found {
                 on_event(ParamMinerEvent::Found {
                     param: param.clone(),
                 });
-                report.discovered.push(param);
+                discovered.push(param);
             }
             on_event(ParamMinerEvent::Progress {
                 requests_sent: scan.sent,
+                tally: state.tally,
+                learned: state.learned.clone(),
             });
+            dead = mined.dead;
+            if dead || scan.over().is_some() || left.only.is_some() {
+                break;
+            }
+            left.place += 1;
+            left.names = 0;
         }
+        if dead || scan.over().is_some() {
+            state.tally.unanswered += left.unheard();
+            if dead {
+                silent.push(server);
+                waiting.push_back(left);
+                continue;
+            }
+            state.left.push_front(left);
+            break;
+        }
+        let waits = |other: &Left| other.request == left.request;
         match scan.missed.take() {
-            Some(reason) => report.untested.add_request(req, reason),
-            None => report.items_done += 1,
+            Some(reason) => state.untested.add_request(req, reason),
+            None if state.left.iter().chain(&waiting).any(waits) => {}
+            None => state.items_done += 1,
         }
         // A dead baseline and dead guesses look alike: nothing found says nothing.
         if std::mem::take(&mut scan.dead) {
             unheard = true;
-            report
+            state
                 .untested
                 .add_request(req, UntestedReason::SignInFailed);
         }
     }
-    report.requests_sent = scan.sent;
-    report.ending = scan.ending();
-    report.warning = scan.signed_out.take().or_else(|| {
+    let mut untested = state.untested.clone();
+    // Names that got no answer are counted, and their requests were tested.
+    let whole = |left: &&Left| left.only.is_none();
+    let reason = scan.over().unwrap_or(UntestedReason::Stopped);
+    for left in state.left.iter().filter(whole) {
+        untested.add_request(&left.request(), reason);
+    }
+    for left in waiting.iter().filter(whole) {
+        untested.add_request(&left.request(), UntestedReason::NoAnswer);
+    }
+    if !silent.is_empty() && scan.over().is_none() {
+        scan.halted = Some(ScanEnding::Halted {
+            halt: Halt::NoAnswer,
+        });
+    }
+    state.left.extend(waiting);
+    let ending = scan.ending();
+    let begun = resumed || scan.sent > 0 || !matches!(ending, ScanEnding::Refused { .. });
+    let warnings: Vec<String> = [
+        scan.signed_out.take(),
         unheard.then(|| {
             "Answers failed the login's check, so hidden parameters may be missed".to_string()
-        })
-    });
-    report
+        }),
+        (gone > 0).then(|| {
+            format!("{gone} request(s) left to try are no longer in History, so they were not sent")
+        }),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    ParamMinerReport {
+        discovered,
+        requests_sent: scan.sent,
+        items_done: state.items_done,
+        untested,
+        ending,
+        warning: (!warnings.is_empty()).then(|| warnings.join(". ")),
+        learned: state.learned.clone(),
+        tally: state.tally,
+        checkpoint: (begun && !state.left.is_empty()).then(|| Box::new(state)),
+    }
 }
 
-async fn mine_location(
-    scan: &mut Scan<'_, '_>,
-    req: &AuditRequest,
-    location: ParamLocation,
-    words: &[&str],
-    batch: usize,
-) -> Vec<DiscoveredParam> {
-    let seed = format!("{}{}{location:?}", req.method, req.url);
-    let value_of = |name: &str| canary(&format!("{seed}{name}"));
-    // Baseline: the request as-is three times, then a full batch of junk names: if those change
-    // the response, any name would, so nothing can be told apart; if their values come back,
-    // reflection is no signal.
-    let mut statuses = BTreeSet::new();
-    let (mut min_len, mut max_len) = (usize::MAX, 0);
-    for _ in 0..3 {
-        let Some(p) = scan.send(req).await else {
-            return Vec::new();
-        };
-        statuses.insert(p.status);
-        min_len = min_len.min(p.body.len());
-        max_len = max_len.max(p.body.len());
-    }
-    if statuses.len() != 1 {
-        return Vec::new();
-    }
-    let base = Fingerprint {
-        status: statuses.into_iter().next().unwrap_or_default(),
-        min_len,
-        max_len,
-    };
-    let junk: Vec<String> = (0..batch.min(words.len()).max(1))
-        .map(|i| canary(&format!("{seed}junk{i}")))
-        .collect();
-    let junk_names: Vec<&str> = junk.iter().map(String::as_str).collect();
-    let Some(junk_req) = with_params(req, location, &junk_names, &value_of) else {
-        return Vec::new();
-    };
-    let Some(junk_probe) = scan.send(&junk_req).await else {
-        return Vec::new();
-    };
-    let junk_values: Vec<String> = junk.iter().map(|n| value_of(n)).collect();
-    let echoes_everything = junk_values
-        .iter()
-        .any(|v| junk_probe.body.contains(v.as_str()));
-    if base.differs(&junk_probe, &junk_values).is_some() {
-        return Vec::new();
-    }
-
-    let mut found = Vec::new();
-    let mut stack: Vec<Vec<&str>> = words.chunks(batch).rev().map(<[&str]>::to_vec).collect();
-    while let Some(group) = stack.pop() {
-        let Some(probe_req) = with_params(req, location, &group, &value_of) else {
-            continue;
-        };
-        let Some(probe) = scan.send(&probe_req).await else {
-            break;
-        };
-        let values: Vec<String> = group.iter().map(|n| value_of(n)).collect();
-        let reflected: Vec<&str> = if echoes_everything {
-            Vec::new()
-        } else {
-            group
-                .iter()
-                .zip(&values)
-                .filter(|(_, v)| {
-                    probe.body.contains(v.as_str())
-                        || probe.headers.iter().any(|(_, h)| h.contains(v.as_str()))
-                })
-                .map(|(n, _)| *n)
-                .collect()
-        };
-        for name in &reflected {
-            found.push(DiscoveredParam {
-                method: req.method.clone(),
-                url: req.url.clone(),
-                location,
-                name: (*name).to_string(),
-                reason: "reflected".into(),
-                detail: format!("The value sent as {name} appears in the response."),
-                traffic_id: probe.traffic_id,
-            });
-        }
-        let rest: Vec<&str> = group
-            .iter()
-            .copied()
-            .filter(|n| !reflected.contains(n))
-            .collect();
-        if rest.is_empty() {
-            continue;
-        }
-        // Oversized batches are rejected wholesale; split them without counting a change.
-        if matches!(probe.status, 413 | 414 | 431) && rest.len() > 1 {
-            let (a, b) = rest.split_at(rest.len() / 2);
-            stack.push(b.to_vec());
-            stack.push(a.to_vec());
-            continue;
-        }
-        // Re-measure the rest when reflections were removed from the group.
-        let changed = if reflected.is_empty() {
-            base.differs(&probe, &values)
-        } else {
-            let Some(again) = with_params(req, location, &rest, &value_of) else {
+/// Points what is left at the same requests among `requests`, and lists as not tested those
+/// that are not there any more, which it counts.
+fn find_again(state: &mut ParamMinerCheckpoint, requests: &[AuditRequest]) -> usize {
+    let marks: Vec<u64> = requests.iter().map(mark).collect();
+    let mut gone = BTreeSet::new();
+    for mut left in std::mem::take(&mut state.left) {
+        if marks.get(left.request) != Some(&left.mark) {
+            let Some(at) = marks.iter().position(|mark| *mark == left.mark) else {
+                state.tally.unanswered -= left.unheard().min(state.tally.unanswered);
+                if gone.insert(left.mark) {
+                    state
+                        .untested
+                        .add_request(&left.request(), UntestedReason::NotSent);
+                }
                 continue;
             };
-            let Some(p) = scan.send(&again).await else {
-                break;
-            };
-            base.differs(&p, &values)
-        };
-        let Some((reason, detail)) = changed else {
-            continue;
-        };
-        if rest.len() > 1 {
-            let (a, b) = rest.split_at(rest.len() / 2);
-            stack.push(b.to_vec());
-            stack.push(a.to_vec());
-            continue;
+            left.request = at;
         }
-        // A single name: confirm once so a flaky response does not count.
-        let Some(confirm_req) = with_params(req, location, &rest, &value_of) else {
-            continue;
+        state.left.push_back(left);
+    }
+    gone.len()
+}
+
+/// What `tried` gave; why not ends the run.
+fn refuse<T>(scan: &mut Scan<'_, '_>, tried: Result<T, String>) -> Option<T> {
+    tried
+        .map_err(|reason| {
+            scan.halted.get_or_insert(ScanEnding::Refused { reason });
+        })
+        .ok()
+}
+
+/// Names, and `None` for each line of a list that cannot be one.
+type Names = Box<dyn Iterator<Item = std::io::Result<Option<String>>> + Send>;
+
+/// The names to try at `location`, which has `existing` ones, each once; `only` are those left
+/// of an earlier part of the run.
+fn names(
+    cfg: &ParamMinerConfig,
+    location: ParamLocation,
+    existing: &BTreeSet<String>,
+    only: Option<Vec<String>>,
+) -> Result<Names, String> {
+    if let Some(only) = only {
+        return Ok(Box::new(only.into_iter().map(|name| Ok(Some(name)))));
+    }
+    let list: Names = match &cfg.wordlist {
+        // A name that is not text is none a request of ours can carry.
+        Some(source) => Box::new(
+            source
+                .open()?
+                .map(|word| word.map(|word| String::from_utf8(word).ok())),
+        ),
+        None => {
+            let words = if location == ParamLocation::Header {
+                HEADER_WORDS
+            } else {
+                QUERY_WORDS
+            };
+            Box::new(words.iter().map(|word| Ok(Some((*word).to_string()))))
+        }
+    };
+    let extra = cfg
+        .extra_words
+        .clone()
+        .into_iter()
+        .map(|name| Ok(Some(name)));
+    let existing = existing.clone();
+    let mut seen = HashSet::new();
+    Ok(Box::new(list.chain(extra).filter_map(move |name| {
+        let name = match name {
+            Ok(Some(name)) => name.trim().to_string(),
+            other => return Some(other),
         };
-        let Some(confirm) = scan.send(&confirm_req).await else {
-            break;
+        if name.is_empty() {
+            return None;
+        }
+        // Only the names of headers are the same in another case.
+        let known = if location == ParamLocation::Header {
+            name.to_ascii_lowercase()
+        } else {
+            name.clone()
         };
-        if base.differs(&confirm, &values).is_some() {
-            found.push(DiscoveredParam {
-                method: req.method.clone(),
-                url: req.url.clone(),
-                location,
-                name: rest[0].to_string(),
-                reason: reason.into(),
-                detail: format!("Adding {} changes the response: {detail}.", rest[0]),
-                traffic_id: confirm.traffic_id,
-            });
+        let hash = hash64(&known);
+        if existing.contains(&known)
+            || seen.contains(&hash)
+            || (seen.len() < MAX_REMEMBERED && !seen.insert(hash))
+        {
+            return None;
+        }
+        let fits = name.len() <= MAX_NAME
+            && (location != ParamLocation::Header
+                || name
+                    .parse::<hyper::header::HeaderName>()
+                    .is_ok_and(|name| !is_framing(&name)));
+        Some(Ok(fits.then_some(name)))
+    })))
+}
+
+/// The headers that say where a request goes and where it ends, which are not guessed at.
+fn is_framing(name: &hyper::header::HeaderName) -> bool {
+    use hyper::header::{CONNECTION, CONTENT_LENGTH, HOST, TE, TRANSFER_ENCODING, UPGRADE};
+    [
+        HOST,
+        CONTENT_LENGTH,
+        TRANSFER_ENCODING,
+        CONNECTION,
+        TE,
+        UPGRADE,
+    ]
+    .contains(name)
+}
+
+/// The names of one place of one request being tried.
+struct Mining<'m, 'a, 'c> {
+    scan: &'m mut Scan<'a, 'c>,
+    req: &'m AuditRequest,
+    location: ParamLocation,
+    seed: String,
+    filter: &'m CompiledFilter,
+    learned: &'m mut Vec<Learned>,
+    block: &'m mut Vec<Nothing>,
+    tally: &'m mut Tally,
+    /// How many names were done, here and by a run before this one.
+    done: &'m mut usize,
+    /// What the response is with names that cannot exist.
+    nothing: Vec<Nothing>,
+    /// Where `nothing` stands in `learned`.
+    learned_at: usize,
+    /// Values come back whatever the name, so that is no sign.
+    repeats: bool,
+}
+
+/// What trying the names of one place gave.
+#[derive(Default)]
+struct Mined {
+    found: Vec<DiscoveredParam>,
+    /// Names that got no answer while others did.
+    silent: Vec<String>,
+    /// The server answers nothing any more.
+    dead: bool,
+}
+
+/// Adds `param` unless its batch, which was tried again, gave it already.
+fn add(found: &mut Vec<DiscoveredParam>, param: DiscoveredParam) {
+    if !found.iter().any(|held| held.name == param.name) {
+        found.push(param);
+    }
+}
+
+impl Mining<'_, '_, '_> {
+    fn value_of(&self, name: &str) -> String {
+        canary(&format!("{}{name}", self.seed))
+    }
+
+    fn junk(&self, count: usize) -> Vec<String> {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        (0..count)
+            .map(|_| {
+                let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                canary(&format!("{}junk{n}", self.seed))
+            })
+            .collect()
+    }
+
+    /// The last request got no answer, and the run is not over for another reason.
+    fn unheard(&self) -> bool {
+        self.scan.missed == Some(UntestedReason::NoAnswer) && self.scan.over().is_none()
+    }
+
+    /// The answer to `req`, which is sent up to `tries` times when none comes.
+    async fn heard(&mut self, req: &AuditRequest, tries: usize) -> Option<Probe> {
+        for _ in 1..tries {
+            if let Some(probe) = self.scan.send(req).await {
+                return Some(probe);
+            }
+            if !self.unheard() {
+                return None;
+            }
+            self.scan.missed = None;
+        }
+        self.scan.send(req).await
+    }
+
+    /// The answer to the request with `names` in it, and how it looks.
+    async fn ask(&mut self, names: &[String]) -> Option<(Probe, Look)> {
+        self.ask_up_to(SILENT_NAME_TRIES, names).await
+    }
+
+    async fn ask_up_to(&mut self, tries: usize, names: &[String]) -> Option<(Probe, Look)> {
+        let asked: Vec<&str> = names.iter().map(String::as_str).collect();
+        let req = if asked.is_empty() {
+            self.req.clone()
+        } else {
+            with_params(self.req, self.location, &asked, &|name| self.value_of(name))?
+        };
+        let mut probe = self.heard(&req, tries).await?;
+        for _ in 1..THROTTLED_TRIES {
+            if !throttled(&probe) {
+                break;
+            }
+            probe = self.heard(&req, tries).await?;
+        }
+        let mut sent = names.to_vec();
+        sent.extend(names.iter().map(|name| self.value_of(name)));
+        let look = Look::of(
+            probe.status,
+            probe.headers.get("location"),
+            &probe.body,
+            probe.body.len(),
+            &sent,
+        );
+        Some((probe, look))
+    }
+
+    /// [`Self::ask`] for `count` names that cannot exist. A server that turns those away too
+    /// limits requests as a whole, which ends the run.
+    async fn ask_junk(&mut self, count: usize) -> Option<(Probe, Look)> {
+        let junk = self.junk(count);
+        let (probe, look) = self.ask_up_to(SILENT_TRIES, &junk).await?;
+        if throttled(&probe) {
+            self.end(Halt::RateLimited);
+            return None;
+        }
+        self.repeats |= junk
+            .iter()
+            .any(|name| appears(&probe, &self.value_of(name)));
+        Some((probe, look))
+    }
+
+    fn end(&mut self, halt: Halt) {
+        self.scan.halted.get_or_insert(ScanEnding::Halted { halt });
+    }
+
+    fn is_nothing(&self, look: &Look) -> bool {
+        self.nothing.iter().any(|n| n.matches(look))
+    }
+
+    fn difference(&self, look: &Look) -> Option<(&'static str, String)> {
+        if self.is_nothing(look) {
+            return None;
+        }
+        self.nothing.first().and_then(|n| n.difference(look))
+    }
+
+    fn learn(&mut self, nothing: Vec<Nothing>) {
+        self.learned_at = self.learned.len();
+        let place = format!("{} {}", self.req.method, self.req.url);
+        let names = match self.location {
+            ParamLocation::Query => "query",
+            ParamLocation::Header => "header",
+            ParamLocation::Form => "form",
+            ParamLocation::Json => "json",
+        };
+        self.learned
+            .extend(nothing.first().map(|n| n.learned(place, names.to_string())));
+        self.nothing = nothing;
+    }
+
+    /// Learns what names that cannot exist do, and how many names go in one request. `None`:
+    /// there is nothing to compare with.
+    async fn calibrate(&mut self, mut batch: usize) -> Option<usize> {
+        let (_, as_is) = self.ask_up_to(SILENT_TRIES, &[]).await?;
+        if let Some(block) = self.block.iter().find(|n| n.matches(&as_is)) {
+            let status = block.status();
+            self.end(Halt::Blocked { status });
+            return None;
+        }
+        let whole = loop {
+            match self.ask_junk(batch).await {
+                Some((probe, look)) if !is_too_big(probe.status) || batch == 1 => break look,
+                Some(_) => batch /= 2,
+                // It answered without names: so many at once may be what it does not answer.
+                None if batch > 1 && self.unheard() => {
+                    self.scan.missed = None;
+                    batch = 1;
+                }
+                None => return None,
+            }
+        };
+        let (_, one) = self.ask_junk(1).await?;
+        let (_, half) = self.ask_junk(batch.div_ceil(2)).await?;
+        let mut nothing = Nothing::of(&[one, half, whole]);
+        if nothing.len() > 1 {
+            // Many names are answered otherwise than one, so they go one by one.
+            batch = 1;
+            nothing.truncate(1);
+        }
+        match nothing.iter_mut().find(|n| n.matches(&as_is)) {
+            Some(known) => known.absorb(&as_is),
+            // An unknown name changes the response by itself: beside one, no other shows.
+            None => batch = 1,
+        }
+        self.learn(nothing);
+        Some(batch)
+    }
+
+    /// The names that do something, from the `done`th on.
+    async fn mine(mut self, names: Names, batch: usize) -> Mined {
+        let mut mined = Mined::default();
+        let mut due = names.skip(*self.done);
+        // The next names, and how many lines beside them are none.
+        let mut next = |count: usize| -> Result<(Vec<String>, usize), String> {
+            let (mut group, mut unusable) = (Vec::new(), 0);
+            while group.len() < count {
+                match due.next() {
+                    Some(Ok(Some(name))) => group.push(name),
+                    Some(Ok(None)) => unusable += 1,
+                    Some(Err(e)) => return Err(unreadable(&e)),
+                    None => break,
+                }
+            }
+            Ok((group, unusable))
+        };
+        let Some((mut group, mut unusable)) = refuse(self.scan, next(batch)) else {
+            return mined;
+        };
+        if group.is_empty() {
+            self.pass(0, unusable, 0, 0);
+            return mined;
+        }
+        let Some(batch) = self.calibrate(group.len()).await else {
+            mined.dead = self.is_dead();
+            return mined;
+        };
+        let mut relearned = 0;
+        loop {
+            let found_before = mined.found.len();
+            // Kept apart until the group is done: one that is not is tried again whole.
+            let mut silent = Vec::new();
+            let mut stack: Vec<Vec<String>> =
+                group.chunks(batch).rev().map(<[String]>::to_vec).collect();
+            while let Some(names) = stack.pop() {
+                match self.test(&names, &mut mined.found).await {
+                    None => {
+                        if !self.unheard() {
+                            return mined;
+                        }
+                        self.scan.missed = None;
+                        // It is these names when the server answers others.
+                        if self.ask_junk(1).await.is_none() {
+                            mined.dead = self.is_dead();
+                            return mined;
+                        }
+                        if names.len() > 1 {
+                            let (a, b) = names.split_at(names.len() / 2);
+                            stack.push(b.to_vec());
+                            stack.push(a.to_vec());
+                        } else if !mined.found.iter().any(|held| held.name == names[0]) {
+                            silent.extend(names);
+                        }
+                    }
+                    Some(Tested::Done) => {}
+                    Some(Tested::Split(rest)) => {
+                        let (a, b) = rest.split_at(rest.len() / 2);
+                        stack.push(b.to_vec());
+                        stack.push(a.to_vec());
+                    }
+                    Some(Tested::Again) => {
+                        relearned += 1;
+                        if relearned > MAX_RELEARNED {
+                            self.end(Halt::Changing);
+                            return mined;
+                        }
+                        stack.push(names);
+                    }
+                }
+            }
+            let found = mined.found.len() - found_before;
+            self.pass(group.len(), unusable, found, silent.len());
+            mined.silent.append(&mut silent);
+            match refuse(self.scan, next(batch)) {
+                Some((more, rest)) if !more.is_empty() => (group, unusable) = (more, rest),
+                Some((_, rest)) => {
+                    self.pass(0, rest, 0, 0);
+                    return mined;
+                }
+                None => return mined,
+            }
         }
     }
-    found
+
+    /// The server gives no answer, also not without the names it was asked with.
+    fn is_dead(&mut self) -> bool {
+        let dead = self.unheard();
+        if dead {
+            self.scan.missed = None;
+        }
+        dead
+    }
+
+    /// Counts a group of `tried` names that is done, and the lines passed over with it.
+    fn pass(&mut self, tried: usize, unusable: usize, found: usize, silent: usize) {
+        let nothing = tried.saturating_sub(found + silent);
+        *self.done += tried + unusable;
+        self.tally.tried += tried - silent + unusable;
+        self.tally.unusable += unusable;
+        self.tally.nothing += nothing;
+        if let Some(learned) = self.learned.get_mut(self.learned_at) {
+            learned.hidden += nothing;
+        }
+    }
+
+    fn param(&self, name: &str, reason: &str, detail: String, probe: &Probe) -> DiscoveredParam {
+        let shape = Shape::of(
+            probe.status,
+            &probe.body,
+            probe.body.len(),
+            probe.duration_ms,
+        );
+        DiscoveredParam {
+            method: self.req.method.clone(),
+            url: self.req.url.clone(),
+            location: self.location,
+            name: name.to_string(),
+            reason: reason.to_string(),
+            detail,
+            shape,
+            hidden: !self.filter.shows(&shape, &probe.body),
+            traffic_id: probe.traffic_id,
+        }
+    }
+
+    /// Tries `names` in one request. `None`: a request got no answer, or the run is over.
+    async fn test(&mut self, names: &[String], found: &mut Vec<DiscoveredParam>) -> Option<Tested> {
+        let (probe, look) = self.ask(names).await?;
+        if throttled(&probe) {
+            // One name can have a limit of its own; this ends the run when the server has one.
+            self.ask_junk(1).await?;
+        }
+        let reflected: Vec<&String> = if self.repeats {
+            Vec::new()
+        } else {
+            names
+                .iter()
+                .filter(|name| appears(&probe, &self.value_of(name)))
+                .collect()
+        };
+        let rest: Vec<String> = names
+            .iter()
+            .filter(|name| !reflected.contains(name))
+            .cloned()
+            .collect();
+        for name in &reflected {
+            let detail = format!("The value sent as {name} appears in the response.");
+            // On its own, so that the exchange shown is the one of this name.
+            let alone = if names.len() > 1 {
+                Some(self.ask(std::slice::from_ref(name)).await?.0)
+            } else {
+                None
+            };
+            let shown = alone
+                .as_ref()
+                .filter(|p| appears(p, &self.value_of(name)))
+                .unwrap_or(&probe);
+            add(found, self.param(name, "reflected", detail, shown));
+        }
+        if rest.is_empty() {
+            return Some(Tested::Done);
+        }
+        // Oversized batches are rejected wholesale; split them without counting a change.
+        if is_too_big(probe.status) && rest.len() > 1 {
+            return Some(Tested::Split(rest));
+        }
+        // Re-measure the rest when reflections were removed from the group.
+        let look = if reflected.is_empty() {
+            look
+        } else {
+            self.ask(&rest).await?.1
+        };
+        if self.difference(&look).is_none() {
+            return Some(Tested::Done);
+        }
+        if rest.len() > 1 {
+            return Some(Tested::Split(rest));
+        }
+        // A single name: confirm once so a flaky response does not count.
+        let (confirm, look) = self.ask(&rest).await?;
+        let Some((reason, detail)) = self.difference(&look) else {
+            return Some(Tested::Done);
+        };
+        let (_, control) = self.ask_junk(1).await?;
+        if !self.is_nothing(&control) {
+            return self.relearn(control).await.then_some(Tested::Again);
+        }
+        let detail = format!("Adding {} changes the response: {detail}.", rest[0]);
+        add(found, self.param(&rest[0], reason, detail, &confirm));
+        Some(Tested::Done)
+    }
+
+    /// A name that cannot exist got the answer `first`, unlike before: learns what such names do
+    /// now. False when the server turns the run away, which ends it.
+    async fn relearn(&mut self, first: Look) -> bool {
+        let mut looks = vec![first];
+        for _ in 0..2 {
+            let Some((_, look)) = self.ask_junk(1).await else {
+                return false;
+            };
+            if self.is_nothing(&look) {
+                // Both answers stand for nothing.
+                let new = Nothing::of(&looks);
+                self.nothing.extend(new);
+                return true;
+            }
+            looks.push(look);
+        }
+        let new = Nothing::of(&looks);
+        let known = |status| self.nothing.iter().any(|n| n.status() == status);
+        let turned_away = new
+            .iter()
+            .all(|n| turns_away(n.status()) && !known(n.status()));
+        let blocked = turned_away || {
+            let Some((_, as_is)) = self.ask_up_to(SILENT_TRIES, &[]).await else {
+                return false;
+            };
+            !self.is_nothing(&as_is) && new.iter().any(|n| n.matches(&as_is))
+        };
+        if blocked {
+            let status = new.first().map_or(0, Nothing::status);
+            self.block.extend(new);
+            self.end(Halt::Blocked { status });
+            return false;
+        }
+        self.learn(new);
+        true
+    }
+}
+
+/// What became of a group of names.
+enum Tested {
+    Done,
+    /// One of these does something.
+    Split(Vec<String>),
+    /// What nothing looks like was learned anew.
+    Again,
+}
+
+fn throttled(probe: &Probe) -> bool {
+    is_throttled(probe.status, probe.headers.get("retry-after"))
+}
+
+const fn is_too_big(status: u16) -> bool {
+    matches!(status, 413 | 414 | 431)
+}
+
+fn appears(probe: &Probe, value: &str) -> bool {
+    probe.body.contains(value) || probe.headers.iter().any(|(_, h)| h.contains(value))
 }
 
 #[cfg(test)]

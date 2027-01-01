@@ -22,6 +22,7 @@ use proxy::jwt_attack::run_jwt_attack;
 use proxy::param_miner::{ParamMinerConfig, run_param_miner};
 use proxy::race::run_last_byte_race;
 use proxy::replay::{RedirectMode, ReplayOptions, ReplayRequest, replay_request};
+use proxy::wordlists::WordSource;
 use proxy::{
     GrepSettings, IntruderAttack, IntruderConfig, IntruderMode, ProxyConfig, ResourcePool,
     run_intruder_attack, run_race_burst, start_proxy,
@@ -343,11 +344,11 @@ async fn content_discovery_stops_and_says_history_failed() -> TestResult {
     let report = run_content_discovery(
         &DiscoveryConfig {
             base_url: format!("http://{}/", lab.addr),
-            wordlist: vec!["admin".into(), "login".into()],
-            extensions: Vec::new(),
+            wordlist: WordSource::Words(vec!["admin".into(), "login".into()]),
             max_depth: 1,
             max_requests: 20,
             concurrency: 1,
+            ..DiscoveryConfig::default()
         },
         lab.ctx(),
         &AttackControl::default(),
@@ -585,11 +586,11 @@ async fn discover(lab: &Lab) -> proxy::discovery::DiscoveryReport {
     run_content_discovery(
         &DiscoveryConfig {
             base_url: format!("http://{}/", lab.addr),
-            wordlist: vec!["big.bin".into(), "later".into()],
-            extensions: Vec::new(),
+            wordlist: WordSource::Words(vec!["big.bin".into(), "later".into()]),
             max_depth: 0,
             max_requests: 20,
             concurrency: 1,
+            ..DiscoveryConfig::default()
         },
         lab.ctx(),
         &AttackControl::default(),

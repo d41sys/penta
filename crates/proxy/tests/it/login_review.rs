@@ -18,6 +18,7 @@ use proxy::scan_report::UntestedReason;
 use proxy::session_rules::{SessionRule, load_session_rules, save_session_rules};
 use proxy::suite::ToolSource;
 use proxy::templates::{parse_yaml_template, sample_active_template_yaml};
+use proxy::wordlists::WordSource;
 use proxy::{
     AccountSend, Caller, HookHttpRequest, HookHttpResponse, LoginContext, LoginState, LoginUse,
     Proof, ProxyPipelineControls, ReplayError, ReplayOptions, ReplayRequest, ReplayResponse,
@@ -839,11 +840,11 @@ async fn senders_that_are_off_sign_in_for_nobody() -> TestResult {
     let _ = run_content_discovery(
         &DiscoveryConfig {
             base_url: rig.url("/"),
-            wordlist: vec!["api".into()],
-            extensions: Vec::new(),
+            wordlist: WordSource::Words(vec!["api".into()]),
             max_depth: 0,
             max_requests: 5,
             concurrency: 1,
+            ..DiscoveryConfig::default()
         },
         ctx,
         &AttackControl::default(),

@@ -769,6 +769,8 @@ pub fn on_file_choice(app: &mut App, act: &mut Act, choice: &FileChoice) {
         policy_grc::on_file_choice(app, act, choice);
     } else if choice.tag.starts_with("api-file-") {
         api_file::on_file_choice(app, choice);
+    } else if choice.tag.starts_with("scans-") {
+        scans::on_file_choice(app, choice);
     }
 }
 

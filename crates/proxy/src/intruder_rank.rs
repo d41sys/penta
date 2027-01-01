@@ -110,7 +110,7 @@ pub(crate) struct Verdict {
     pub flagged: bool,
 }
 
-fn hash64(parts: impl std::hash::Hash) -> u64 {
+pub(crate) fn hash64(parts: impl std::hash::Hash) -> u64 {
     let mut hasher = DefaultHasher::new();
     parts.hash(&mut hasher);
     hasher.finish()
@@ -199,7 +199,7 @@ impl Iterator for Words<'_> {
 }
 
 /// The forms a payload may come back in: as sent, and URL-decoded.
-fn echo_forms(payloads: &[String]) -> Vec<String> {
+pub(crate) fn echo_forms(payloads: &[String]) -> Vec<String> {
     let mut forms: Vec<String> = Vec::new();
     for payload in payloads {
         let decoded = url::form_urlencoded::parse(format!("v={payload}").as_bytes())
@@ -218,7 +218,7 @@ fn echo_forms(payloads: &[String]) -> Vec<String> {
 
 /// `body` with [`ECHO`] in place of each of `forms` that stands there as a whole word, and what
 /// was taken out, in order.
-fn strip<'a>(body: &str, forms: &'a [String]) -> (String, Vec<&'a str>) {
+pub(crate) fn strip<'a>(body: &str, forms: &'a [String]) -> (String, Vec<&'a str>) {
     let mut found: Vec<Words> = forms.iter().map(|form| Words::new(body, form)).collect();
     let mut next: Vec<Option<usize>> = found.iter_mut().map(Iterator::next).collect();
     let mut out = String::with_capacity(body.len());

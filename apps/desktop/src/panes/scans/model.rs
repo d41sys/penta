@@ -1,6 +1,7 @@
 //! Pure-Rust data model, spec validation, target extraction, and formatting helpers for Scans.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use domain::HeaderList;
 use proxy::active::{
@@ -10,12 +11,14 @@ use proxy::api_audit::ApiAuditSeverity;
 use proxy::api_scan::{EndpointFinding, changes_state, requests_from_spec};
 use proxy::audit_config::AuditStrategy;
 use proxy::browser::{BrowserCrawlConfig, BrowserCrawlReport};
+use proxy::calibrate::{AnswerFilter, Learned};
 use proxy::crawler::{CrawlConfig, CrawlReport};
 use proxy::desync::DesyncOptions;
-use proxy::discovery::DiscoveredPath;
+use proxy::discovery::{DiscoveredPath, DiscoveryConfig, Tally, is_host_pattern, only_reads};
 use proxy::may_sign_out_or_destroy;
 use proxy::param_miner::{DiscoveredParam, ParamLocation, ParamMinerConfig};
-use proxy::scan_report::{Untested, UntestedReason};
+use proxy::scan_report::{Halt, Untested, UntestedReason};
+use proxy::wordlists::WordSource;
 use serde::{Deserialize, Serialize};
 use weft::kit::Tone;
 
@@ -31,13 +34,14 @@ pub enum ScanKind {
     BrowserCrawl,
     BrowserCrawlAndAudit,
     ParamDiscovery,
+    VirtualHosts,
     /// The passive rules over exchanges already made: nothing is sent. Started from the
     /// message menu's Scan ›, not offered by the wizard (not in [`ScanKind::ALL`]).
     Passive,
 }
 
 impl ScanKind {
-    pub const ALL: [ScanKind; 9] = [
+    pub const ALL: [ScanKind; 10] = [
         ScanKind::Crawl,
         ScanKind::CrawlAndAudit,
         ScanKind::Audit,
@@ -47,7 +51,29 @@ impl ScanKind {
         ScanKind::BrowserCrawl,
         ScanKind::BrowserCrawlAndAudit,
         ScanKind::ParamDiscovery,
+        ScanKind::VirtualHosts,
     ];
+
+    /// Whether this kind sends a wordlist to each of its seeds.
+    pub const fn guesses_names(self) -> bool {
+        matches!(self, ScanKind::Discovery | ScanKind::VirtualHosts)
+    }
+
+    /// What a task of this kind does first.
+    pub const fn first_state(self) -> ScanState {
+        match self {
+            ScanKind::Audit
+            | ScanKind::Api
+            | ScanKind::Desync
+            | ScanKind::ParamDiscovery
+            | ScanKind::Passive => ScanState::Auditing,
+            ScanKind::Discovery | ScanKind::VirtualHosts => ScanState::Discovering,
+            ScanKind::Crawl
+            | ScanKind::CrawlAndAudit
+            | ScanKind::BrowserCrawl
+            | ScanKind::BrowserCrawlAndAudit => ScanState::Crawling,
+        }
+    }
 
     /// Whether this kind can run as a saved account.
     pub const fn takes_account(self) -> bool {
@@ -68,6 +94,7 @@ impl ScanKind {
             ScanKind::BrowserCrawl => "Browser crawl",
             ScanKind::BrowserCrawlAndAudit => "Browser crawl and audit",
             ScanKind::ParamDiscovery => "Parameter discovery",
+            ScanKind::VirtualHosts => "Virtual host discovery",
             ScanKind::Passive => "Passive scan",
         }
     }
@@ -84,6 +111,7 @@ impl ScanKind {
             ScanKind::BrowserCrawl => "scans.kind.browser",
             ScanKind::BrowserCrawlAndAudit => "scans.kind.browser_audit",
             ScanKind::ParamDiscovery => "scans.kind.params",
+            ScanKind::VirtualHosts => "scans.kind.hosts",
             ScanKind::Passive => "scans.kind.passive",
         }
     }
@@ -99,6 +127,7 @@ impl ScanKind {
             ScanKind::BrowserCrawl => "scans.short.browser",
             ScanKind::BrowserCrawlAndAudit => "scans.short.browser_audit",
             ScanKind::ParamDiscovery => "scans.short.params",
+            ScanKind::VirtualHosts => "scans.short.hosts",
             ScanKind::Passive => "scans.short.passive",
         }
     }
@@ -114,6 +143,7 @@ impl ScanKind {
             ScanKind::BrowserCrawl => "scans.about.browser",
             ScanKind::BrowserCrawlAndAudit => "scans.about.browser_audit",
             ScanKind::ParamDiscovery => "scans.about.params",
+            ScanKind::VirtualHosts => "scans.about.hosts",
             ScanKind::Passive => "scans.about.passive",
         }
     }
@@ -172,28 +202,6 @@ impl Default for ApiOptions {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct DiscoveryOptions {
-    pub wordlist: Vec<String>,
-    pub extensions: Vec<String>,
-    pub max_depth: usize,
-    pub max_requests: usize,
-    pub concurrency: usize,
-}
-
-impl Default for DiscoveryOptions {
-    fn default() -> Self {
-        Self {
-            wordlist: Vec::new(),
-            extensions: Vec::new(),
-            max_depth: 1,
-            max_requests: 5_000,
-            concurrency: 8,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
 pub struct CrawlLimits {
     pub max_depth: usize,
     pub max_pages: usize,
@@ -234,8 +242,9 @@ pub struct ScanTaskSpec {
     pub audit: ActiveAuditConfig,
     #[serde(default)]
     pub use_oast: bool,
+    /// Its `base_url` is each of `seeds` in turn.
     #[serde(default)]
-    pub discovery: DiscoveryOptions,
+    pub discovery: DiscoveryConfig,
     #[serde(default)]
     pub api: ApiOptions,
     #[serde(default)]
@@ -267,12 +276,35 @@ impl ScanTaskSpec {
             crawl: CrawlLimits::default(),
             audit: ActiveAuditConfig::default(),
             use_oast: false,
-            discovery: DiscoveryOptions::default(),
+            discovery: DiscoveryConfig::default(),
             api: ApiOptions::default(),
             desync: DesyncOptions::default(),
             browser: BrowserCrawlConfig::default(),
             params: ParamMinerConfig::default(),
             account: None,
+        }
+    }
+
+    /// Whether it sends a method that may change data and nobody agreed to that.
+    pub fn unconfirmed(&self) -> bool {
+        self.kind.guesses_names()
+            && !only_reads(&self.discovery.method)
+            && !self.discovery.confirmed
+    }
+
+    /// Whether a person agreed to send what may change data; they are asked again each time it
+    /// is sent again.
+    pub fn is_confirmed(&self) -> bool {
+        (self.kind.guesses_names() && self.discovery.confirmed)
+            || (self.kind == ScanKind::ParamDiscovery && self.params.confirmed)
+    }
+
+    /// The filter over the answers to guessed names.
+    pub fn filter(&self) -> &AnswerFilter {
+        if self.kind == ScanKind::ParamDiscovery {
+            &self.params.filter
+        } else {
+            &self.discovery.filter
         }
     }
 }
@@ -349,6 +381,12 @@ pub struct ScanTaskSummary {
     pub finished_at_ms: Option<i64>,
     pub pages_crawled: usize,
     pub paths_found: usize,
+    /// Guessed names whose answers look like nothing is there.
+    #[serde(default)]
+    pub hidden: usize,
+    /// Guessed names that got no answer; they are tried again when the scan goes on.
+    #[serde(default)]
+    pub unanswered: usize,
     pub items_total: usize,
     pub items_done: usize,
     pub requests_sent: usize,
@@ -357,6 +395,12 @@ pub struct ScanTaskSummary {
     /// Inputs (requests, for parameter mining) that were not tested, whatever the reason.
     #[serde(default)]
     pub untested: usize,
+    /// Why the run ended itself.
+    #[serde(default)]
+    pub halt: Option<Halt>,
+    /// It ended early and can go on where it was.
+    #[serde(default)]
+    pub can_go_on: bool,
     pub error: Option<String>,
 }
 
@@ -377,10 +421,19 @@ pub struct ScanTaskDetail {
     pub log: Vec<ScanLogLine>,
     pub issues: Vec<AuditIssue>,
     pub crawl: Option<CrawlReport>,
-    pub discovered: Vec<DiscoveredPath>,
+    /// What answered as if it is there, also where the filter hides it.
+    pub discovered: Vec<Arc<DiscoveredPath>>,
+    /// What answered as if nothing is there.
+    pub nothing: Vec<Arc<DiscoveredPath>>,
+    /// What the servers answer for names that do not exist.
+    pub learned: Vec<Learned>,
+    pub tally: Tally,
+    /// How many answers the filter hid during the run that are only in History.
+    #[serde(default)]
+    pub unlisted: usize,
     pub endpoint_findings: Vec<EndpointFinding>,
     pub browser: Option<BrowserCrawlReport>,
-    pub params: Vec<DiscoveredParam>,
+    pub params: Vec<Arc<DiscoveredParam>>,
     /// Why an audit as an account could not stay signed in.
     #[serde(default)]
     pub audit_signed_out: Option<String>,
@@ -392,7 +445,7 @@ pub struct ScanTaskDetail {
 /// Live events pushed from the scan orchestrator to the UI via `Proxy<App>`.
 #[derive(Debug, Clone)]
 pub enum ScanUiEvent {
-    Updated { task: ScanTaskSummary },
+    Updated { task: Box<ScanTaskSummary> },
     Removed { task_id: u64 },
 }
 
@@ -624,9 +677,48 @@ pub const fn insertion_kind_label(kind: InsertionKind) -> &'static str {
     }
 }
 
-/// What a scan that just ended tells in a toast: how much it did not test.
+/// Why a run ended itself, in the window's words.
+pub fn halt_words(halt: Halt) -> String {
+    match halt {
+        Halt::RateLimited => crate::i18n::text("scans.halt.limited"),
+        Halt::Blocked { status } => {
+            crate::i18n::format("scans.halt.blocked", &[("status", &status)])
+        }
+        Halt::Changing => crate::i18n::text("scans.halt.changing"),
+        Halt::NoAnswer => crate::i18n::text("scans.halt.silent"),
+    }
+}
+
+/// What a scan that just ended tells in a toast: what a run that guesses names found and hid,
+/// or why it ended itself, and how much another one did not test.
 pub fn ending_toast(task: &ScanTaskSummary) -> Option<(Tone, String)> {
+    let counted = |key: &str| {
+        let counts: [(&str, &dyn std::fmt::Display); 2] =
+            [("found", &task.paths_found), ("hidden", &task.hidden)];
+        let mut words = crate::i18n::format(key, &counts);
+        if task.unanswered > 0 {
+            let silent = task.unanswered;
+            words.push(' ');
+            words.push_str(&crate::i18n::plural(
+                "scans.guessed.unanswered",
+                silent as f64,
+                &[("count", &silent)],
+            ));
+        }
+        words
+    };
+    if let Some(halt) = task.halt {
+        let found = counted("scans.ending.guessed");
+        return Some((Tone::Warning, format!("{} {found}", halt_words(halt))));
+    }
     let n = task.untested;
+    if task.kind.guesses_names() || (n == 0 && task.unanswered > 0) {
+        return match task.state {
+            ScanState::Finished => Some((Tone::Success, counted("scans.ending.guessed"))),
+            ScanState::Incomplete => Some((Tone::Warning, counted("scans.ending.limit"))),
+            _ => None,
+        };
+    }
     if n == 0 {
         return None;
     }
@@ -898,6 +990,23 @@ pub fn api_spec_requests(api: &ApiOptions) -> Result<ApiRequests, String> {
     })
 }
 
+/// What is wrong with the names a run is to guess, or with its filter.
+fn validate_guessing(words: Option<&WordSource>, filter: &AnswerFilter) -> Result<(), String> {
+    match words {
+        Some(WordSource::File(path)) if path.as_os_str().is_empty() => {
+            return Err(crate::i18n::text("scans.error.no_file"));
+        }
+        Some(WordSource::Words(words)) if words.is_empty() => {
+            return Err(crate::i18n::text("scans.error.no_words"));
+        }
+        _ => {}
+    }
+    filter
+        .compile()
+        .map(|_| ())
+        .map_err(|why| crate::i18n::format("scans.error.filter_regex", &[("error", &why)]))
+}
+
 /// Validate a `ScanTaskSpec` before spawning; returns `Err(reason)` if something is missing/invalid.
 pub fn validate_spec(spec: &ScanTaskSpec) -> Result<(), String> {
     // Another kind would send as nobody while saying it ran as the account.
@@ -909,12 +1018,21 @@ pub fn validate_spec(spec: &ScanTaskSpec) -> Result<(), String> {
     match spec.kind {
         ScanKind::Crawl
         | ScanKind::CrawlAndAudit
-        | ScanKind::Discovery
         | ScanKind::BrowserCrawl
         | ScanKind::BrowserCrawlAndAudit => {
             if spec.seeds.is_empty() {
                 return Err(crate::i18n::text("scans.error.seed"));
             }
+        }
+        ScanKind::Discovery | ScanKind::VirtualHosts => {
+            if spec.seeds.is_empty() {
+                return Err(crate::i18n::text("scans.error.seed"));
+            }
+            let pattern = spec.discovery.hosts.as_deref();
+            if spec.kind == ScanKind::VirtualHosts && !pattern.is_some_and(is_host_pattern) {
+                return Err(crate::i18n::text("scans.error.host_pattern"));
+            }
+            validate_guessing(Some(&spec.discovery.wordlist), &spec.discovery.filter)?;
         }
         ScanKind::Audit => {
             if !has_requests {
@@ -960,6 +1078,7 @@ pub fn validate_spec(spec: &ScanTaskSpec) -> Result<(), String> {
             if !(1..=20_000).contains(&spec.params.max_requests) {
                 return Err(crate::i18n::text("scans.error.max_requests"));
             }
+            validate_guessing(spec.params.wordlist.as_ref(), &spec.params.filter)?;
         }
     }
     Ok(())

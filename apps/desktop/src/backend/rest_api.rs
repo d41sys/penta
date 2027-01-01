@@ -142,7 +142,7 @@ impl RestBackend for HostBackend {
     }
 
     fn start_scan(&self, spec: Value) -> Result<u64, String> {
-        let spec = serde_json::from_value(spec).map_err(|e| format!("Invalid scan spec: {e}"))?;
+        let spec = crate::panes::scans::spec_of_api(spec, &self.host.store, &self.host.blobs)?;
         self.host.start_scan_task(spec, None)
     }
 

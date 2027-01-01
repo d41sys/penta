@@ -22,6 +22,7 @@ use proxy::payloads::{PayloadSet, PayloadSource};
 use proxy::race::run_last_byte_race;
 use proxy::replay::RedirectMode;
 use proxy::scan_report::{ScanEnding, UntestedReason};
+use proxy::wordlists::WordSource;
 use proxy::{
     ForeignHost, ProxyConfig, RaceConfig, ReplayError, ReplayOptions, ReplayRequest,
     ReplayResponse, RewriteAction, RewriteMatcher, RewritePhase, RewriteRule,
@@ -1042,11 +1043,11 @@ async fn one_excluded_path_warns_and_does_not_fail_a_scan() -> TestResult {
 
     let discovery = DiscoveryConfig {
         base_url: format!("http://{addr}/"),
-        wordlist: vec!["logout".to_string()],
-        extensions: Vec::new(),
+        wordlist: WordSource::Words(vec!["logout".to_string()]),
         max_depth: 0,
         max_requests: 10,
         concurrency: 1,
+        ..DiscoveryConfig::default()
     };
     let found = run_content_discovery(&discovery, ctx, &control, |_| {}).await;
     assert_eq!(found.error, None);

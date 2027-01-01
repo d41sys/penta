@@ -1,19 +1,23 @@
 //! The new-scan page: one scrolling form in four sections (Target, What to check, Limits,
-//! Review) for all nine scan types, with presets, Fill from scope, the latest History
+//! Review) for all scan types, with presets, Fill from scope, the latest History
 //! exchanges, the Collaborator probe switch and live validation.
 
 use proxy::active::{ActiveAuditConfig, CheckId};
 use proxy::audit_config::{AuditStrategy, RelocationPlace, validate_custom_header_name};
 use proxy::browser::BrowserCrawlConfig;
+use proxy::calibrate::AnswerFilter;
 use proxy::desync::DesyncOptions;
+use proxy::discovery::{DiscoveryConfig, MAX_DISCOVERY_REQUESTS, only_reads};
 use proxy::param_miner::ParamMinerConfig;
 use weft::kit::Tone;
 use weft::{Align, Cx, El, col, row};
 
+use super::guess_form::{FilterText, METHODS, Words, filter_fields, method_row, words_rows};
+use super::guess_results;
 use super::model::{
-    ApiOptions, CHECK_GROUPS, CrawlLimits, DiscoveryOptions, LIGHT_CHECKS, STRATEGIES, ScanKind,
-    ScanTaskSpec, check_about_key, check_key, parse_csv_list, parse_extensions, parse_header_lines,
-    parse_lines, parse_seeds, parse_traffic_ids, strategy_help_key, validate_spec,
+    ApiOptions, CHECK_GROUPS, CrawlLimits, LIGHT_CHECKS, STRATEGIES, ScanKind, ScanTaskSpec,
+    check_about_key, check_key, parse_csv_list, parse_extensions, parse_header_lines, parse_lines,
+    parse_seeds, parse_traffic_ids, strategy_help_key, validate_spec,
 };
 use crate::App;
 use crate::panes::api_file;
@@ -47,7 +51,16 @@ pub struct WizardState {
     pub browser_click_elements: bool,
     pub browser_dom_hooks: bool,
     // Discovery options
-    pub discovery_wordlist_text: String,
+    /// The method names are guessed with, a place in [`METHODS`].
+    pub method: usize,
+    pub method_open: bool,
+    /// The virtual hosts to guess, `FUZZ` where a name goes.
+    pub host_pattern: String,
+    pub path_words: Words,
+    pub host_words: Words,
+    pub param_words: Words,
+    /// The filter over the answers to guessed names.
+    pub filter: FilterText,
     pub discovery_extensions_text: String,
     pub discovery_max_depth: String,
     pub discovery_max_requests: String,
@@ -111,7 +124,13 @@ impl Default for WizardState {
             browser_page_timeout_ms: base.browser.page_timeout_ms.to_string(),
             browser_click_elements: base.browser.click_elements,
             browser_dom_hooks: base.browser.dom_hooks,
-            discovery_wordlist_text: String::new(),
+            method: 0,
+            method_open: false,
+            host_pattern: String::new(),
+            path_words: Words::default(),
+            host_words: Words::default(),
+            param_words: Words::default(),
+            filter: FilterText::default(),
             discovery_extensions_text: String::new(),
             discovery_max_depth: base.discovery.max_depth.to_string(),
             discovery_max_requests: base.discovery.max_requests.to_string(),
@@ -152,6 +171,23 @@ impl Default for WizardState {
 }
 
 impl WizardState {
+    /// The wordlist of the chosen scan type.
+    pub fn words(&self) -> &Words {
+        match self.kind {
+            ScanKind::VirtualHosts => &self.host_words,
+            ScanKind::ParamDiscovery => &self.param_words,
+            _ => &self.path_words,
+        }
+    }
+
+    pub fn words_mut(&mut self) -> &mut Words {
+        match self.kind {
+            ScanKind::VirtualHosts => &mut self.host_words,
+            ScanKind::ParamDiscovery => &mut self.param_words,
+            _ => &mut self.path_words,
+        }
+    }
+
     pub fn build_spec(&self) -> Result<ScanTaskSpec, String> {
         let (seeds, _) = parse_seeds(&self.seeds_text);
         let traffic_ids = parse_traffic_ids(&self.traffic_ids_text);
@@ -196,16 +232,35 @@ impl WizardState {
             dom_hooks: self.browser_dom_hooks,
         };
 
-        let discovery = DiscoveryOptions {
-            wordlist: parse_lines(&self.discovery_wordlist_text),
-            extensions: parse_extensions(&self.discovery_extensions_text),
+        let filter = if guess_results::shows(self.kind) {
+            self.filter.parse()?
+        } else {
+            AnswerFilter::default()
+        };
+        let hosts = self.kind == ScanKind::VirtualHosts;
+        let discovery = DiscoveryConfig {
+            base_url: String::new(),
+            hosts: hosts.then(|| self.host_pattern.trim().to_string()),
+            method: METHODS
+                .get(self.method)
+                .copied()
+                .unwrap_or(METHODS[0])
+                .to_string(),
+            confirmed: false,
+            wordlist: self.words().source(self.kind).unwrap_or_default(),
+            extensions: if hosts {
+                Vec::new()
+            } else {
+                parse_extensions(&self.discovery_extensions_text)
+            },
+            filter: filter.clone(),
             max_depth: self.discovery_max_depth.trim().parse().unwrap_or(1).min(5),
             max_requests: self
                 .discovery_max_requests
                 .trim()
                 .parse()
                 .unwrap_or(5_000)
-                .clamp(1, 100_000),
+                .clamp(1, MAX_DISCOVERY_REQUESTS),
             concurrency: self
                 .discovery_concurrency
                 .trim()
@@ -239,7 +294,10 @@ impl WizardState {
             query: self.param_query,
             headers: self.param_headers,
             body: self.param_body,
+            wordlist: self.param_words.source(ScanKind::ParamDiscovery),
             extra_words: parse_lines(&self.param_extra_words_text),
+            confirmed: false,
+            filter,
             batch_size: self.param_batch_size.trim().parse().unwrap_or(48),
             max_requests: self.param_max_requests.trim().parse().unwrap_or(3_000),
         };
@@ -640,7 +698,7 @@ pub fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
         "scans-wizard-sections",
         [
             target_section(cx, w, size),
-            checks_section(cx, w, size),
+            checks_section(cx, w, size, form::group_w(cx.theme(), width)),
             limits_section(cx, w, size),
             review_section(cx, w, size, problem.as_deref()),
         ],
@@ -766,6 +824,7 @@ fn target_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
     let (parsed, rejected) = parse_seeds(&w.seeds_text);
     let help = cx.text(match w.kind {
         ScanKind::Discovery => "scans.wizard.seeds.discovery",
+        ScanKind::VirtualHosts => "scans.wizard.seeds.hosts",
         ScanKind::Audit | ScanKind::Desync | ScanKind::ParamDiscovery => {
             "scans.wizard.seeds.requests"
         }
@@ -928,7 +987,8 @@ fn target_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
         .children(rows)
 }
 
-fn checks_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
+/// `inner` is the room inside the section.
+fn checks_section(cx: &Cx, w: &WizardState, size: Size, inner: f32) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let two = size == Size::Wide;
@@ -1100,6 +1160,30 @@ fn checks_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
         );
     }
 
+    if w.kind == ScanKind::VirtualHosts {
+        rows.push(form::row(
+            cx,
+            "scans-host-pattern-row",
+            size,
+            cx.text("scans.wizard.hosts"),
+            cx.text("scans.wizard.hosts_help"),
+            ui::field(
+                cx,
+                "scans-host-pattern",
+                cx.text("scans.wizard.hosts"),
+                &w.host_pattern,
+            )
+            .placeholder("FUZZ.example.test")
+            .on_change(|app: &mut App, _, v| app.scans.wizard.host_pattern = v)
+            .build(cx)
+            .w(WIDE_W),
+        ));
+    }
+    if w.kind.guesses_names() {
+        rows.push(method_row(cx, w.method, w.method_open));
+        rows.extend(words_rows(cx, w.kind, w.words(), size));
+    }
+
     if w.kind == ScanKind::ParamDiscovery {
         rows.push(
             col().w_full().pad_xy(0.0, tk.block).child(
@@ -1133,6 +1217,7 @@ fn checks_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
                     .build(cx),
             ),
         );
+        rows.extend(words_rows(cx, w.kind, w.words(), size));
         rows.push(form::stacked(
             cx,
             "scans-param-words-row",
@@ -1151,22 +1236,6 @@ fn checks_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
     }
 
     if w.kind == ScanKind::Discovery {
-        rows.push(form::stacked(
-            cx,
-            "scans-discovery-wordlist-row",
-            cx.text("scans.wizard.wordlist"),
-            cx.text("scans.wizard.wordlist_help"),
-            ui::text_area(
-                "scans-discovery-wordlist",
-                cx.text("scans.wizard.discovery_wordlist"),
-                &w.discovery_wordlist_text,
-            )
-            .placeholder("admin\n.env\nbackup.zip")
-            .mono()
-            .min_height(SEEDS_H)
-            .on_change(|app: &mut App, _, v| app.scans.wizard.discovery_wordlist_text = v)
-            .build(cx),
-        ));
         rows.push(form::row(
             cx,
             "scans-discovery-ext-row",
@@ -1183,6 +1252,18 @@ fn checks_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
             .on_change(|app: &mut App, _, v| app.scans.wizard.discovery_extensions_text = v)
             .build(cx)
             .w(WIDE_W),
+        ));
+    }
+
+    if guess_results::shows(w.kind) {
+        rows.push(form::stacked(
+            cx,
+            "scans-wizard-filter-row",
+            cx.text("scans.filter.title"),
+            cx.text("scans.filter.help"),
+            filter_fields(cx, "scans-wizard-filter", inner, &w.filter, |app| {
+                &mut app.scans.wizard.filter
+            }),
         ));
     }
 
@@ -1396,7 +1477,8 @@ fn limits_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
             |w, v| w.browser_page_timeout_ms = v,
         );
     }
-    if w.kind == ScanKind::Discovery {
+    // What a request that may change data finds is not gone into.
+    if w.kind == ScanKind::Discovery && METHODS.get(w.method).is_some_and(|m| only_reads(m)) {
         num(
             "scans-discovery-depth",
             cx.text("scans.wizard.depth"),
@@ -1404,6 +1486,8 @@ fn limits_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
             &w.discovery_max_depth,
             |w, v| w.discovery_max_depth = v,
         );
+    }
+    if w.kind.guesses_names() {
         num(
             "scans-discovery-maxreq",
             cx.text("scans.wizard.requests"),

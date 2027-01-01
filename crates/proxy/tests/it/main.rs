@@ -34,6 +34,7 @@ mod crawler_discovery;
 mod custom_checks;
 mod desync_race;
 mod erasure_proof;
+mod fuzzing;
 mod global_stop;
 mod h2_race;
 mod http2_invisible;

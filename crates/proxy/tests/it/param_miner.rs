@@ -15,7 +15,7 @@ use policy::{EgressPacer, NoiseProfile, ScopePolicy};
 use proxy::active::AuditRequest;
 use proxy::intruder::{AttackContext, AttackControl};
 use proxy::param_miner::{ParamLocation, ParamMinerConfig, run_param_miner};
-use proxy::scan_report::{ScanEnding, UntestedReason};
+use proxy::scan_report::{Halt, ScanEnding, UntestedReason};
 use tokio::net::TcpListener;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -126,7 +126,10 @@ async fn hidden_query_header_and_json_names_are_found() -> TestResult {
     ];
     let report = run_param_miner(
         &requests,
-        &ParamMinerConfig::default(),
+        &ParamMinerConfig {
+            confirmed: true,
+            ..ParamMinerConfig::default()
+        },
         ctx,
         &AttackControl::default(),
         |_| {},
@@ -207,7 +210,12 @@ async fn a_spent_budget_or_a_silent_server_leaves_mining_unfinished() -> TestRes
         |_| {},
     )
     .await;
-    assert_eq!(report.ending, ScanEnding::Completed);
+    assert_eq!(
+        report.ending,
+        ScanEnding::Halted {
+            halt: Halt::NoAnswer
+        }
+    );
     assert_eq!(report.items_done, 1);
     assert_eq!(report.untested.count(UntestedReason::NoAnswer), 1);
     assert!(report.untested.is_incomplete());

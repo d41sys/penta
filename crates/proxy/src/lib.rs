@@ -15,6 +15,7 @@ pub mod authz;
 pub mod browser;
 pub mod ca;
 mod ca_store;
+pub mod calibrate;
 mod client_key;
 mod xml;
 pub use ca_store::{NoSharedCa, shared_ca_dir};

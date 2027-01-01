@@ -861,6 +861,8 @@ pub struct State {
     loading: bool,
     load_error: Option<String>,
     pending_reload: bool,
+    /// An exchange another pane asked to show, until the rows hold it.
+    reveal: Option<i64>,
     pub(crate) refresh: Refresh,
     exchange: Option<Exchange>,
     /// Moves whenever `exchange` is replaced, for the pair's memoised lines.
@@ -901,6 +903,7 @@ impl Default for State {
             loading: false,
             load_error: None,
             pending_reload: false,
+            reveal: None,
             refresh: Refresh::default(),
             exchange: None,
             exchange_rev: 0,
@@ -1001,6 +1004,35 @@ impl State {
         }
     }
 
+    /// Chooses the folder of exchange `id` and the exchange, opening what is above it. A filter
+    /// that hides it is cleared. `false` when no row is that exchange.
+    fn choose_exchange(&mut self, id: i64) -> bool {
+        let Some(row) = self.rows_by_id.get(&id).and_then(|&i| self.rows.get(i)) else {
+            return false;
+        };
+        let needle = self.filter.text.trim().to_ascii_lowercase();
+        let hidden = !keeps(row, &self.filter, &needle);
+        let origin = format!("{}://{}", row.scheme, row.host);
+        let mut key = format!("{origin}/");
+        let mut path = String::new();
+        for seg in path_segments(&row.path) {
+            self.expanded.insert(std::mem::take(&mut key));
+            path.push('/');
+            path.push_str(seg);
+            key = format!("{origin}{path}");
+        }
+        self.section = Section::default();
+        self.selected_key = Some(key);
+        if hidden {
+            self.filter = MapFilter::default();
+            self.rebuild_tree();
+        } else {
+            self.rebuild_visible();
+        }
+        self.selected_exchange = self.selected_key.is_some().then_some(id);
+        true
+    }
+
     fn on_javascript(&self) -> bool {
         self.section == Section::Javascript
     }
@@ -1029,7 +1061,7 @@ impl State {
 
     /// The request the operator picked in the chosen branch; the pair shows it. None until a
     /// row is chosen.
-    fn chosen_exchange(&self) -> Option<i64> {
+    pub(super) fn chosen_exchange(&self) -> Option<i64> {
         if self.on_javascript() {
             self.selected_node()?;
             return self.js.exchange();
@@ -1079,6 +1111,17 @@ pub fn on_lag(app: &mut App) {
     }
 }
 
+/// Opens the map on exchange `id`, in its folder.
+pub fn reveal(app: &mut App, act: &mut Act, id: i64) {
+    app.open_pane(act, Pane::SiteMap);
+    if app.sitemap.choose_exchange(id) {
+        load_chosen(app);
+    } else {
+        app.sitemap.reveal = Some(id);
+        read_again(app);
+    }
+}
+
 fn read_again(app: &mut App) {
     if app.sitemap.loading {
         app.sitemap.pending_reload = true;
@@ -1101,6 +1144,9 @@ fn reload(app: &mut App) {
                 s.load_error = None;
                 s.host_issues = host_issues;
                 s.apply_rows(rows);
+                if let Some(id) = s.reveal.take() {
+                    s.choose_exchange(id);
+                }
                 load_chosen(app);
                 js::refresh(app);
             }
@@ -2340,6 +2386,25 @@ mod tests {
             indent_of(0.0, 3) < indent_of(0.0, 4),
             "shallow levels still step in"
         );
+    }
+
+    #[test]
+    fn an_exchange_shown_from_another_pane_is_chosen_in_its_folder() {
+        let mut s = State::default();
+        let url = |path| ("https", "b.test:443", path);
+        s.apply_rows(vec![
+            row(1, 1, url("/app/admin/keys?x=1"), 200, true, 0),
+            row(2, 2, url("/app"), 200, true, 0),
+        ]);
+        // A filter that hides it does not keep it from being shown.
+        s.filter.text = "nothing like it".to_string();
+        s.rebuild_tree();
+        assert!(s.choose_exchange(1));
+        assert_eq!(s.chosen_exchange(), Some(1));
+        let chosen = s.selected_key.clone().unwrap();
+        assert!(s.visible.iter().any(|v| v.key == chosen));
+        assert!(!s.choose_exchange(9));
+        assert_eq!(s.chosen_exchange(), Some(1), "one it does not hold");
     }
 
     #[test]

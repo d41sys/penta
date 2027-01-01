@@ -214,6 +214,10 @@ pub struct ReplayOptions<'a> {
     /// What becomes of a `Host` header that names another host than the URL. A
     /// `typed_target` send is a person's own, whatever this says.
     pub foreign_host: ForeignHost,
+    /// A `Host` header that names another host than the URL is also the name the TLS handshake
+    /// asks for, and an HTTP upstream proxy is asked for a tunnel to the URL's host: it would
+    /// put that one into `Host` of a request it forwards itself. Opens its own connection.
+    pub host_in_tls: bool,
     /// Where logins keep their sessions. `None`: a login lives for this one send.
     pub sessions: Option<&'a SessionRegistry>,
     /// Whether the send is signed in. The session rules' cookie and header actions apply only
@@ -249,6 +253,7 @@ impl Default for ReplayOptions<'_> {
             connection: None,
             typed_target: false,
             foreign_host: ForeignHost::Refused,
+            host_in_tls: false,
             sessions: None,
             login: LoginUse::Off,
             tested: &[],
@@ -749,11 +754,21 @@ async fn exchange(
     const REPLAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
     let https = scheme == "https";
+    let named = wire_headers
+        .get("host")
+        .filter(|value| options.host_in_tls && !names_host(value, &host, port))
+        .and_then(|value| bare_authority(value.trim()));
+    // Nothing is opened before the name is checked below.
+    let route = match &named {
+        Some(named) => route.naming(named.host()),
+        None => route,
+    };
+    let tunnel = https || named.is_some();
     // Plain HTTP through an HTTP proxy is an absolute-form request on the proxy connection;
     // everything else runs over a tunnel to the destination.
     let absolute_form = route
         .proxy()
-        .is_some_and(|proxy| proxy.forwards_absolute_form(https));
+        .is_some_and(|proxy| proxy.forwards_absolute_form(tunnel));
     let (wire_uri, proxy_auth_hdr) = match route.proxy() {
         Some(proxy) if absolute_form => (
             format!("http://{host_port}{path_and_query}"),
@@ -880,7 +895,7 @@ async fn exchange(
 
     // A connection along the route picked above, with TLS done for https.
     let dial = async || -> Result<Dialed, ReplayError> {
-        let tcp = tokio::time::timeout(REPLAY_CONNECT_TIMEOUT, route.connect(https))
+        let tcp = tokio::time::timeout(REPLAY_CONNECT_TIMEOUT, route.connect(tunnel))
             .await
             .map_err(|_| ReplayError::Transport("connect timed out".to_string()))?
             .map_err(|e| ReplayError::Transport(format!("connect failed: {e}")))?;
@@ -906,7 +921,9 @@ async fn exchange(
 
     // Everything above ran for this send whether or not a connection is reused: only the
     // socket below may be the one an earlier send of the slot left open.
-    let slot = options.connection.filter(|_| !own_writer);
+    let slot = options
+        .connection
+        .filter(|_| !own_writer && named.is_none());
     let key = ConnectionKey {
         https,
         host: host.clone(),
