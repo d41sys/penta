@@ -489,7 +489,7 @@ fn a_verdict_on_the_finding_ends_the_issue_it_came_from_and_a_reopening_restores
             status: "dismissed".into(),
             ..finding
         },
-        cvss4_vector: "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:N/VI:N/VA:N/SC:N/SI:N/SA:N",
+        cvss4_vector: Some("CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:N/VI:N/VA:N/SC:N/SI:N/SA:N"),
         lane: crate::FindingLane::Refuted,
         triage: &triage,
         evidence: &[],
@@ -625,7 +625,7 @@ fn a_proof_of_a_fixed_finding_brings_its_issue_back() -> Outcome {
     store.record_finding_retest_with_events(&run, None)?;
     store.record_proven_finding(&ProvenFinding {
         finding: &finding("f-1", "verified"),
-        cvss4_vector: "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:N/VI:N/VA:N/SC:N/SI:N/SA:N",
+        cvss4_vector: Some("CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:N/VI:N/VA:N/SC:N/SI:N/SA:N"),
         lane: crate::FindingLane::Exploited,
         triage: &FindingTriageRecord {
             finding_id: "f-1".into(),

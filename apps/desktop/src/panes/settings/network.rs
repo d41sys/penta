@@ -24,6 +24,8 @@ pub(super) fn load(app: &mut App) {
         load_proxy(app);
     }
     workspace_page::load(app);
+    crate::shell::phone::read_addresses(app);
+    crate::shell::phone::refresh(app);
 }
 
 pub(super) fn load_proxy(app: &mut App) {
@@ -564,6 +566,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                 trust_rows(cx, page),
             ),
         );
+        groups.insert(2, super::phone::group(app, cx, page));
     }
     // After the listener and its certificate, before SOCKS5.
     let at = groups.len() - 2;
