@@ -5,6 +5,8 @@
 //! written after each run and each budget change, both off the UI thread; what the store
 //! holds is untrusted input and is bounded and checked before it is shown. A run can be all
 //! the cases or only the failed ones of the chosen run, and can be stopped between cases.
+//! A passing run of all the cases can be kept as the workspace's baseline; every other run is
+//! then compared with it, here and in `penta-cli bench run`.
 
 mod view;
 
@@ -18,7 +20,8 @@ use domain::WorkspaceStore;
 use serde::{Deserialize, Serialize};
 use weft::kit::Tone;
 use workflow::{
-    BenchmarkBudget, BenchmarkCheckResult, REGRESSION_CHECK_IDS, run_regression_checks,
+    BenchRegression, BenchmarkBaseline, BenchmarkBudget, BenchmarkCheckResult,
+    REGRESSION_CHECK_IDS, Regression, run_regression_checks,
 };
 
 use crate::App;
@@ -92,6 +95,11 @@ impl Run {
                     && c.name.len() <= MAX_NAME_BYTES
                     && c.detail.len() <= MAX_DETAIL_BYTES
             })
+    }
+
+    /// The baseline this run makes, if it may be one.
+    fn baseline(&self) -> Option<BenchmarkBaseline> {
+        BenchmarkBaseline::from_checks(&self.cases, self.finished_ms)
     }
 
     /// The failed cases' ids, in the suite's order.
@@ -169,6 +177,9 @@ pub struct State {
     pub(super) error: Option<String>,
     pub(super) budget: BenchmarkBudget,
     pub(super) dialog: Option<BudgetDraft>,
+    pub(super) baseline: Option<BenchmarkBaseline>,
+    /// Where the chosen run is worse than the baseline.
+    pub(super) regressions: Vec<BenchRegression>,
 }
 
 impl State {
@@ -199,6 +210,54 @@ impl State {
             .or(run.cases.first())
             .map(|c| c.id.clone());
         self.chosen_run = Some(id);
+        self.compare();
+    }
+
+    /// Whether `run` is the one the baseline was made from.
+    pub(super) fn is_baseline(&self, run: &Run) -> bool {
+        self.baseline
+            .as_ref()
+            .is_some_and(|b| b.run_ms == run.finished_ms)
+    }
+
+    /// Whether the chosen run can take the baseline's place.
+    pub(super) fn can_be_baseline(&self) -> bool {
+        self.chosen()
+            .is_some_and(|r| !self.is_baseline(r) && r.baseline().is_some())
+    }
+
+    /// Holds the chosen run against the baseline.
+    fn compare(&mut self) {
+        self.regressions = match (&self.baseline, self.chosen()) {
+            (Some(baseline), Some(run)) if !self.is_baseline(run) => {
+                baseline.regressions(&run.cases, run.kind == RunKind::All && !run.stopped)
+            }
+            _ => Vec::new(),
+        };
+    }
+}
+
+/// How a case is worse than the baseline, in words.
+pub(super) fn worse_words(what: &Regression) -> String {
+    use crate::i18n::{format, text};
+    match what {
+        Regression::DidNotRun => text("workflows.worse.did_not_run"),
+        Regression::Failed => text("workflows.worse.failed"),
+        Regression::NotDeterministic => text("workflows.worse.not_deterministic"),
+        Regression::Slower { ms, max_ms } => {
+            format("workflows.worse.slower", &[("ms", ms), ("max", max_ms)])
+        }
+        Regression::LargerContext { bytes, max_bytes } => format(
+            "workflows.worse.larger_context",
+            &[("bytes", bytes), ("max", max_bytes)],
+        ),
+        Regression::LowerF1 { was, now } => format(
+            "workflows.worse.lower_f1",
+            &[("was", &format!("{was:.3}")), ("now", &format!("{now:.3}"))],
+        ),
+        Regression::MoreMissed { was, now } => {
+            format("workflows.worse.more_missed", &[("was", was), ("now", now)])
+        }
     }
 }
 
@@ -475,6 +534,56 @@ pub(super) fn load(app: &mut App) {
     app.spawn(read(host.store.clone()), |app, _, result| {
         loaded(app, result);
     });
+    app.spawn(read_baseline(host.store.clone()), |app, _, result| {
+        baseline_loaded(app, result);
+    });
+}
+
+async fn read_baseline(store: WorkspaceStore) -> Result<Option<BenchmarkBaseline>, String> {
+    tokio::task::spawn_blocking(move || BenchmarkBaseline::load(&store))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn baseline_loaded(app: &mut App, result: Result<Option<BenchmarkBaseline>, String>) {
+    match result {
+        Ok(baseline) => {
+            app.workflows.regression.baseline = baseline;
+            app.workflows.regression.compare();
+        }
+        Err(e) => app.toast(
+            Tone::Warning,
+            app.format("workflows.bench.baseline_not_read", &[("error", &e)]),
+        ),
+    }
+}
+
+/// Keeps the chosen run as the baseline, and says so once it is stored.
+pub(super) fn save_baseline(app: &mut App) {
+    let (Some(host), Some(baseline)) = (
+        app.host.clone(),
+        app.workflows.regression.chosen().and_then(Run::baseline),
+    ) else {
+        return;
+    };
+    let held = baseline.clone();
+    app.spawn(
+        async move {
+            tokio::task::spawn_blocking(move || held.save(&host.store))
+                .await
+                .map_err(|e| e.to_string())?
+        },
+        move |app, _, result| match result {
+            Ok(()) => {
+                baseline_loaded(app, Ok(Some(baseline)));
+                app.toast(Tone::Success, app.text("workflows.bench.baseline_saved"));
+            }
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format("workflows.bench.baseline_not_saved", &[("error", &e)]),
+            ),
+        },
+    );
 }
 
 fn loaded(app: &mut App, result: Result<Option<Loaded>, String>) {
@@ -649,7 +758,8 @@ fn finish(app: &mut App, kind: RunKind, budget: BenchmarkBudget, result: Result<
                 st.runs.remove(0);
             }
             st.choose_run(id);
-            let tone = if passed == total {
+            let worse = st.regressions.len();
+            let tone = if passed == total && worse == 0 {
                 Tone::Success
             } else {
                 Tone::Danger
@@ -659,10 +769,17 @@ fn finish(app: &mut App, kind: RunKind, budget: BenchmarkBudget, result: Result<
             } else {
                 "workflows.bench.finished_toast"
             };
-            (
-                tone,
-                crate::i18n::format(key, &[("passed", &passed), ("all", &total), ("ms", &ms)]),
-            )
+            let mut words =
+                crate::i18n::format(key, &[("passed", &passed), ("all", &total), ("ms", &ms)]);
+            if worse > 0 {
+                words.push(' ');
+                words.push_str(&crate::i18n::plural(
+                    "workflows.bench.worse_toast",
+                    worse as f64,
+                    &[("count", &worse)],
+                ));
+            }
+            (tone, words)
         }
     };
     app.toast(note.0, note.1);
@@ -948,6 +1065,37 @@ mod tests {
         let back = decode(&stored);
         assert_eq!(back.runs.len(), 2);
         assert_eq!(back.dropped, 0);
+    }
+
+    #[test]
+    fn a_run_worse_than_the_saved_baseline_is_reported_in_the_next_session_too() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = workspace(tmp.path());
+        let budget = BenchmarkBudget::default();
+        let good = Run {
+            cases: run_with(&budget, &REGRESSION_CHECK_IDS, false).cases,
+            ..a_run(1, &budget)
+        };
+        let host = App::new(&folder, true).host.clone().unwrap();
+        good.baseline().unwrap().save(&host.store).unwrap();
+
+        let mut app = App::new(&folder, true);
+        let host = app.host.clone().unwrap();
+        let baseline = host.runtime().block_on(read_baseline(host.store.clone()));
+        baseline_loaded(&mut app, baseline);
+        let mut out = run_with(&budget, &REGRESSION_CHECK_IDS, false);
+        // Still within its budget, so the case itself passes.
+        let distiller = out.cases.iter_mut().find(|c| c.id == "BENCH-04").unwrap();
+        distiller.context_bytes = distiller.context_bytes.map(|b| b * 2);
+        finish(&mut app, RunKind::All, budget, Ok(out));
+
+        let st = &app.workflows.regression;
+        assert!(st.chosen().unwrap().failed() == 0 && st.can_be_baseline());
+        let worse: Vec<&str> = st.regressions.iter().map(|r| r.check_id.as_str()).collect();
+        assert_eq!(worse, ["BENCH-04"]);
+        let told = app.toasts.shown().iter().last().unwrap();
+        assert_eq!(told.tone, Tone::Danger);
+        assert!(told.text.contains("baseline"), "{}", told.text);
     }
 
     #[test]

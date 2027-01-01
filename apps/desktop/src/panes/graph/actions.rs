@@ -4,6 +4,7 @@
 use weft::kit::Tone;
 use weft::{Act, ContextEvent};
 
+use super::host::{IdentityImport, IdentitySource};
 use super::model::{
     HypothesisError, build_http_request_for_endpoint, extract_asset_repeater_seed,
     filter_asset_snapshot_dsl, validate_hypothesis,
@@ -13,6 +14,7 @@ use crate::App;
 use crate::panes::Pane;
 use crate::panes::message::{self, Message, Part};
 use proxy::{ApiImportResult, ImportNote, ImportedApiEndpoint};
+use workflow::IdentityFormat;
 
 pub fn run_dsl_filter(app: &mut App) {
     let q = app.graph.dsl_query.trim().to_string();
@@ -247,6 +249,10 @@ pub fn run_ingest(app: &mut App) {
         app.toast(Tone::Warning, app.text("graph.ingest.need_payload"));
         return;
     }
+    if let Some(format) = app.graph.ingest_kind.identity_format() {
+        import_identity(app, format, IdentitySource::Pasted(payload));
+        return;
+    }
     app.graph.ingest_busy = true;
     // The notes of the import before say nothing of this one.
     app.graph.import_notes.clear();
@@ -328,6 +334,152 @@ pub fn run_ingest(app: &mut App) {
                 },
             );
         }
+    }
+}
+
+/// The file panel's tag for an identity file.
+pub const IDENTITY_FILE: &str = "graph-identity-file";
+
+/// Imports the identity file chosen for the format on show; none chosen changes nothing.
+pub fn on_file_choice(app: &mut App, choice: &weft::FileChoice) {
+    if choice.tag == IDENTITY_FILE
+        && let Some(format) = app.graph.ingest_kind.identity_format()
+        && let Some(path) = choice.paths.first()
+    {
+        import_identity(app, format, IdentitySource::File(path.clone()));
+    }
+}
+
+fn import_identity(app: &mut App, format: IdentityFormat, source: IdentitySource) {
+    let Some(host) = app.host.clone() else {
+        return;
+    };
+    if app.graph.ingest_busy {
+        return;
+    }
+    app.graph.ingest_busy = true;
+    app.graph.import_notes.clear();
+    app.graph.last_ingest_report = None;
+    let principal = app.graph.ingest_principal.trim().to_string();
+    app.spawn(
+        host.graph_import_identity(format, principal, source),
+        |app, _, result| {
+            app.graph.ingest_busy = false;
+            match result {
+                Ok(added) => {
+                    let (tone, words) = imported_words(app, &added);
+                    app.toast(tone, words);
+                    refresh(app);
+                }
+                Err(e) => app.toast(
+                    Tone::Danger,
+                    app.format("graph.ingest.identity_failed", &[("error", &e)]),
+                ),
+            }
+        },
+    );
+}
+
+fn imported_words(app: &App, added: &IdentityImport) -> (Tone, String) {
+    let counted = |key: &str, count: usize| app.plural(key, count as f64, &[("count", &count)]);
+    let mut words = app.format(
+        "graph.ingest.identity_done",
+        &[
+            ("nodes", &counted("graph.count.nodes", added.nodes)),
+            ("edges", &counted("graph.count.edges", added.edges)),
+        ],
+    );
+    if added.missing_roles == 0 {
+        return (Tone::Success, words);
+    }
+    words.push(' ');
+    words.push_str(&counted("graph.ingest.missing_roles", added.missing_roles));
+    (Tone::Warning, words)
+}
+
+/// Which end of the attack path a node is made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathEnd {
+    Start,
+    Goal,
+}
+
+/// Makes the node `id` an end of the attack path and looks for the path once both are set.
+pub fn set_path_end(app: &mut App, end: PathEnd, id: String) {
+    let route = &mut app.graph.route;
+    let (this, other) = match end {
+        PathEnd::Start => (&mut route.start, &mut route.goal),
+        PathEnd::Goal => (&mut route.goal, &mut route.start),
+    };
+    if other.as_ref() == Some(&id) {
+        *other = None;
+    }
+    *this = Some(id);
+    find_path(app, true);
+}
+
+pub fn clear_path(app: &mut App) {
+    app.graph.route = super::Route::default();
+    app.graph.touched();
+    rebuild(app);
+}
+
+/// Draws only the nodes of the path, or every node again.
+pub fn show_path_only(app: &mut App, only: bool) {
+    app.graph.route.only = only;
+    app.graph.asset_view.fit();
+    app.graph.touched();
+    rebuild(app);
+}
+
+/// Looks for the path between the two ends, off the UI thread; `told` says how it went.
+pub fn find_path(app: &mut App, told: bool) {
+    let (Some(host), Some(start), Some(goal)) = (
+        app.host.clone(),
+        app.graph.route.start.clone(),
+        app.graph.route.goal.clone(),
+    ) else {
+        path_found(app, None);
+        return;
+    };
+    let ends = (Some(start.clone()), Some(goal.clone()));
+    app.spawn(host.graph_path(start, goal), move |app, _, result| {
+        let route = &app.graph.route;
+        if (&route.start, &route.goal) != (&ends.0, &ends.1) {
+            return;
+        }
+        match result {
+            Ok(found) => {
+                if told {
+                    let words = found.as_ref().map_or_else(
+                        || app.text("graph.path.none"),
+                        |hops| {
+                            let steps = hops.len().saturating_sub(1);
+                            app.plural("graph.path.found", steps as f64, &[("count", &steps)])
+                        },
+                    );
+                    app.toast(Tone::Neutral, words);
+                }
+                path_found(app, Some(found));
+            }
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format("graph.path.failed", &[("error", &e)]),
+            ),
+        }
+    });
+}
+
+/// Keeps what was found; a canvas that draws the path only is made again when it changed.
+fn path_found(app: &mut App, found: Option<Option<Vec<workflow::PathHop>>>) {
+    let route = &mut app.graph.route;
+    if route.found == found {
+        return;
+    }
+    route.found = found;
+    if route.only {
+        app.graph.touched();
+        rebuild(app);
     }
 }
 

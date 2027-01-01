@@ -10,7 +10,7 @@
 Penta checks out `sigma-cli` at a pinned commit (tag v4.2.0). Run `create_venv`, then `install_requirements`, once. Conversion needs a pySigma backend: run `install_backend` once per backend (for example `splunk`); both download steps connect to PyPI and GitHub directly, because those hosts are not in your scope. Python 3.9 or newer is required. Rule linting and conversion themselves make no network request. The Python packages are resolved at install time and are not hash-pinned; only the `sigma-cli` source is.
 
 ## When to Use
-- Validating custom or imported Sigma YAML detection packs before committing them to a Purple Team coverage matrix.
+- Validating custom or imported Sigma YAML rules before running them in Penta's Detection tab, whose results feed the Coverage table of ATT&CK techniques.
 - Translating ATT&CK-mapped Sigma rules into backend-specific SIEM queries during air-gapped DFIR reviews.
 - Running deterministic detection-as-code quality gates when `passive_only_lock` is enabled.
 

@@ -147,6 +147,75 @@ type status_code >= nope
 key Enter
 tick 200
 settle
+== ingest-kubernetes
+key a cmd
+key Backspace
+key Enter
+press graph-tabs:3
+tick 100
+press graph-ingest-kind
+tick 100
+press graph-ingest-kind:list:9
+tick 100
+press graph-ingest-sample
+press graph-ingest-run
+tick 600
+settle
+tick 10000
+settle
+== ingest-aws
+press graph-ingest-kind
+tick 100
+press graph-ingest-kind:list:10
+tick 100
+press graph-ingest-sample
+tick 100
+settle
+== path-start
+press graph-tabs:0
+tick 300
+focus graph-dsl-query:input
+type id=k8s
+key Enter
+tick 300
+settle
+press graph-asset-view-node-0
+tick 100
+settle
+press graph-path-start
+tick 300
+settle
+tick 10000
+settle
+== path-found
+press graph-asset-view-node-2
+tick 100
+settle
+press graph-path-goal
+tick 300
+settle
+tick 10000
+settle
+== path-only
+press graph-path-only
+tick 300
+settle
+== path-none
+press graph-path-start
+tick 100
+press graph-path-step-0
+tick 300
+settle
+== path-cleared
+press graph-path-clear
+tick 300
+settle
+focus graph-dsl-query:input
+key a cmd
+type status_code >= nope
+key Enter
+tick 200
+settle
 == more-open
 press graph-toolbar-more
 tick 100

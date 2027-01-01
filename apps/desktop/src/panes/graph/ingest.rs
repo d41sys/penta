@@ -4,7 +4,8 @@ use weft::{Align, Builtin, ContextEvent, Cx, El, col, el, row};
 
 use super::OpenMenu;
 use super::actions::{
-    enrich_host, imported_message, open_menu, run_ingest, send_to_repeater, set_auto_enrich,
+    IDENTITY_FILE, enrich_host, imported_message, open_menu, run_ingest, send_to_repeater,
+    set_auto_enrich,
 };
 use super::model::IngestKind;
 use crate::App;
@@ -74,6 +75,23 @@ pub fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
             ),
         ));
     }
+    if g.ingest_kind == IngestKind::AwsIam {
+        let label = cx.text("graph.ingest.principal");
+        let principal = ui::field(
+            cx,
+            "graph-ingest-principal",
+            label,
+            g.ingest_principal.clone(),
+        )
+        .placeholder("arn:aws:iam::123456789012:role/payments")
+        .on_change(|app: &mut App, _, v| app.graph.ingest_principal = v)
+        .build(cx)
+        .w_full();
+        cells.push((
+            form::Width::Medium,
+            form::field(cx, "graph-ingest-principal-row", label, principal),
+        ));
+    }
     let payload = ui::text_area("graph-ingest-payload", "Payload", g.ingest_payload.clone())
         .placeholder(cx.text("graph.ingest.payload_hint"))
         .mono()
@@ -104,6 +122,19 @@ pub fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
         )
         .child(if g.ingest_kind == IngestKind::ApiSchema {
             api_file::button(cx, api_file::Target::Graph)
+        } else if g.ingest_kind.identity_format().is_some() {
+            ui::button(
+                cx,
+                IDENTITY_FILE,
+                cx.text("graph.ingest.import_file"),
+                Kind::Quiet,
+            )
+            .disabled(g.ingest_busy)
+            .on_press(|app: &mut App, act| {
+                let title = app.text("graph.ingest.import_file");
+                act.open_panel(IDENTITY_FILE, weft::OpenOptions::new().title(title));
+            })
+            .build(cx)
         } else {
             el()
         })

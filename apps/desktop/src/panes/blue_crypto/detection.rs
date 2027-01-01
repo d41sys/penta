@@ -20,7 +20,7 @@ use workflow::traffic_detection::{
 };
 use workflow::{
     DetectionRuleInput, DetectionRuleKind, DetectionTestCase, DetectionTestReport, MissingCases,
-    RuleOutcome, export_detection_rule_pack, run_detection_test_suite,
+    RuleOutcome, RuleProof, export_detection_rule_pack, run_detection_test_suite,
 };
 
 use super::inset;
@@ -162,8 +162,10 @@ pub(super) fn run(app: &mut App) {
                     st.busy = false;
                     match result {
                         Ok(run) => {
+                            let proofs = RuleProof::of_run(&run, crate::host::now_ms());
                             st.run = Some(Held::new(run));
                             st.new_rule = 0;
+                            super::coverage::record(app, proofs);
                         }
                         Err(e) => {
                             st.run = None;
@@ -196,8 +198,10 @@ fn run_subset(app: &mut App, kind: DetectionRuleKind) {
                     serde_json::from_str(&fixtures)
                         .map_err(|e| not_cases.replace("{error}", &e.to_string()))?
                 };
-                run_detection_test_suite(&DetectionRuleInput { kind, source }, &cases)
-                    .map_err(|e| e.to_string())
+                let rule = DetectionRuleInput { kind, source };
+                let report = run_detection_test_suite(&rule, &cases).map_err(|e| e.to_string())?;
+                let proof = RuleProof::of_report(&report, &rule.source, crate::host::now_ms());
+                Ok((report, proof))
             })
             .await
             .map_err(|e| e.to_string())?
@@ -209,7 +213,10 @@ fn run_subset(app: &mut App, kind: DetectionRuleKind) {
             }
             st.busy = false;
             match result {
-                Ok(report) => st.subset_report = Some(report),
+                Ok((report, proof)) => {
+                    st.subset_report = Some(report);
+                    super::coverage::record(app, vec![proof]);
+                }
                 Err(e) => {
                     st.subset_report = None;
                     st.error = Some(e);

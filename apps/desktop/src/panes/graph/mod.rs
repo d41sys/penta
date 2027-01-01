@@ -3,7 +3,8 @@
 //! zoom and fit, a legend, a side part for the chosen node), Asset DSL search, scope-gated host
 //! enrichment, planner hypotheses with enforced close reasons, and deterministic OpenAPI /
 //! GraphQL / scanner ingestion (`nmap_xml`, `nuclei_jsonl`, `httpx_json`, `ffuf_json`, `sarif`,
-//! `trivy_json`, `capa_json`, `floss_json`).
+//! `trivy_json`, `capa_json`, `floss_json`). Kubernetes RBAC, AWS IAM and BloodHound files add who
+//! can become whom, and the chosen node's part finds the path from one node to another.
 
 mod actions;
 mod canvas;
@@ -29,6 +30,7 @@ use domain::{AssetNode, ExplorationNode, GraphSnapshot, HypothesisRecord, Search
 use proxy::ImportedApiEndpoint;
 use weft::kit::{ContextMenu, ContextMenuModel};
 use weft::{Act, Cx, El, KeyEvent, Path, Strings, col, el};
+use workflow::PathHop;
 
 use crate::App;
 use crate::host::now_ms;
@@ -36,6 +38,7 @@ use crate::panes::Pane;
 use crate::panes::message::{self, MenuKind, Message};
 use ui::{self, Size, color};
 
+pub use actions::on_file_choice;
 use actions::{asset_message, open_menu};
 use model::{
     GraphTab, Group, IngestKind, Shape, asset_group, build_asset_node_graph,
@@ -122,6 +125,29 @@ impl Job {
 /// The dots of a canvas, kept with the spacing and the view they were made for.
 type Dots = RefCell<Option<((u32, u32, u32), Arc<Path>, (f32, f32))>>;
 
+/// The attack path asked for: where it starts, where it should end, and what was found.
+#[derive(Default)]
+struct Route {
+    start: Option<String>,
+    goal: Option<String>,
+    /// None while it is not known; then the steps, or that there is no path.
+    found: Option<Option<Vec<PathHop>>>,
+    /// The canvas draws only the nodes of the path.
+    only: bool,
+}
+
+impl Route {
+    fn hops(&self) -> Option<&[PathHop]> {
+        self.found.as_ref()?.as_deref()
+    }
+
+    /// The ids the canvas is held to, when it draws the path only.
+    fn held_to(&self) -> Option<impl Iterator<Item = &str>> {
+        let hops = self.hops().filter(|_| self.only)?;
+        Some(hops.iter().map(|h| h.id.as_str()))
+    }
+}
+
 pub struct State {
     tab: GraphTab,
     open_menu: Option<OpenMenu>,
@@ -132,6 +158,7 @@ pub struct State {
     selected_asset_id: Option<String>,
     selected_exploration_id: Option<String>,
     selected_hypothesis: Option<String>,
+    route: Route,
     /// The canvas's share of the body beside (or over) the chosen node's part.
     canvas_split: ui::SplitState,
     /// The hypothesis list's share of the width beside the form.
@@ -171,6 +198,8 @@ pub struct State {
     // Ingest form
     ingest_kind: IngestKind,
     ingest_base_url: String,
+    /// Who the IAM policy to import is attached to.
+    ingest_principal: String,
     pub(in crate::panes) ingest_payload: String,
     ingest_busy: bool,
     imported_endpoints: Vec<ImportedApiEndpoint>,
@@ -210,6 +239,7 @@ impl Default for State {
             selected_asset_id: None,
             selected_exploration_id: None,
             selected_hypothesis: None,
+            route: Route::default(),
             canvas_split: ui::SplitState::default(),
             hyp_split: ui::SplitState::default(),
             asset_view: Viewport::default(),
@@ -233,6 +263,7 @@ impl Default for State {
             hyp_busy: false,
             ingest_kind: IngestKind::ApiSchema,
             ingest_base_url: String::new(),
+            ingest_principal: String::new(),
             ingest_payload: IngestKind::ApiSchema.sample_payload().to_string(),
             ingest_busy: false,
             imported_endpoints: Vec::new(),
@@ -281,10 +312,13 @@ impl State {
         match tab {
             GraphTab::AssetGraph => Some(Job::Asset {
                 snap: Arc::clone(&self.asset),
-                allowed: self
-                    .dsl_matches
-                    .as_ref()
-                    .map(|m| m.iter().map(|m| m.id.clone()).collect()),
+                allowed: match self.route.held_to() {
+                    Some(path) => Some(path.map(str::to_string).collect()),
+                    None => self
+                        .dsl_matches
+                        .as_ref()
+                        .map(|m| m.iter().map(|m| m.id.clone()).collect()),
+                },
                 groups: self.asset_groups,
             }),
             GraphTab::ExplorationGraph => Some(Job::Exploration {
@@ -412,7 +446,10 @@ impl State {
                 usize::from(self.exploration_kinds.contains(&false))
                     + usize::from(self.exploration_statuses.contains(&false))
             }
-            _ => usize::from(self.asset_groups.contains(&false)),
+            _ => {
+                usize::from(self.asset_groups.contains(&false))
+                    + usize::from(self.route.held_to().is_some())
+            }
         }
     }
 }
@@ -466,6 +503,7 @@ pub fn refresh(app: &mut App) {
                     g.selected_exploration_id = None;
                 }
                 g.touched();
+                actions::find_path(app, false);
             }
             Err(e) => {
                 app.graph.load_error = Some(e);

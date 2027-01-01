@@ -5,16 +5,16 @@ use std::hash::{Hash, Hasher};
 
 use domain::GraphEdgeView;
 use weft::kit::Tone;
-use weft::{Align, Builtin, Cursor, Cx, Edges, El, col, memo, row};
+use weft::{Align, Builtin, Cursor, Cx, Edges, El, col, memo, row, wrap_row};
 
-use super::actions::{self, send_to_repeater};
+use super::actions::{self, PathEnd, send_to_repeater};
 use super::model::{
     ASSET_GROUPS, EXPLORATION_GROUPS, GraphTab, asset_group, asset_kind_key, exploration_group,
     exploration_status_key,
 };
 use super::{asset_message, drawn_count, marker};
 use crate::App;
-use ui::{self, FadeScroll, Parts, Surface, Tokens, grid, space, text as role};
+use ui::{self, FadeScroll, Kind, Parts, Surface, Tokens, grid, space, text as role};
 
 /// How many connections the part lists before it says how many more there are.
 const CONNECTIONS_MAX: usize = 24;
@@ -213,7 +213,160 @@ fn asset(app: &App, cx: &Cx, id: &str) -> Option<NodePage> {
             .find(|n| n.id == other)
             .map(|n| n.label.clone())
     });
-    Some((head, vec![metadata, connections], actions))
+    Some((
+        head,
+        vec![path_section(app, cx, id), metadata, connections],
+        actions,
+    ))
+}
+
+/// The attack path: this node as its start or its goal, and the steps between the two, each
+/// with the right that leads to it. Pressing a step chooses its node.
+fn path_section(app: &App, cx: &Cx, id: &str) -> El<App> {
+    let t = cx.theme();
+    let g = &app.graph;
+    let route = &g.route;
+    let end = |key: &str, words: &str, end: PathEnd, held: &Option<String>| {
+        let id = id.to_string();
+        ui::button(cx, key, cx.text(words), Kind::Quiet)
+            .disabled(held.as_deref() == Some(id.as_str()))
+            .on_press(move |app: &mut App, _| actions::set_path_end(app, end, id.clone()))
+            .build(cx)
+    };
+    let mut choices = wrap_row()
+        .w_full()
+        .gap(space::SM)
+        .child(end(
+            "graph-path-start",
+            "graph.path.start_here",
+            PathEnd::Start,
+            &route.start,
+        ))
+        .child(end(
+            "graph-path-goal",
+            "graph.path.goal_here",
+            PathEnd::Goal,
+            &route.goal,
+        ));
+    if route.start.is_some() || route.goal.is_some() {
+        choices = choices.child(
+            ui::button(
+                cx,
+                "graph-path-clear",
+                cx.text("graph.path.clear"),
+                Kind::Ghost,
+            )
+            .on_press(|app: &mut App, _| actions::clear_path(app))
+            .build(cx),
+        );
+    }
+    let mut lines = vec![choices];
+    let name = |id: &str| {
+        g.asset
+            .nodes
+            .iter()
+            .find(|n| n.id == id)
+            .map_or_else(|| id.to_string(), |n| n.label.clone())
+    };
+    // With a path its first and last steps say the two ends.
+    if route.hops().is_none() {
+        for (label, held) in [
+            ("graph.path.start", &route.start),
+            ("graph.path.goal", &route.goal),
+        ] {
+            if let Some(held) = held {
+                lines.push(ui::form::fact(t, cx.text(label), name(held)));
+            }
+        }
+    }
+    if matches!(route.found, Some(None)) {
+        lines.push(role::body(t, cx.text("graph.path.none")).w_full());
+    }
+    let mut content = col()
+        .w_full()
+        .child(on_inset(cx, "graph-path-choices", lines));
+    let mut count = None;
+    if let Some(hops) = route.hops() {
+        let steps = hops.len().saturating_sub(1);
+        count = Some(cx.plural("graph.path.steps", steps as f64, &[("count", &steps)]));
+        let only = route.only;
+        content = content
+            .children(hops.iter().enumerate().map(|(i, hop)| {
+                link_row(
+                    cx,
+                    format!("graph-path-step-{i}"),
+                    &(i + 1).to_string(),
+                    hop.label.clone(),
+                    hop.relation
+                        .as_deref()
+                        .map_or_else(String::new, super::scene::relation_label),
+                    hop.id.clone(),
+                )
+            }))
+            .child(on_inset(
+                cx,
+                "graph-path-show",
+                vec![
+                    row().w_full().child(
+                        ui::button(
+                            cx,
+                            "graph-path-only",
+                            cx.text(if only {
+                                "graph.path.show_all"
+                            } else {
+                                "graph.path.show_only"
+                            }),
+                            Kind::Quiet,
+                        )
+                        .on_press(move |app: &mut App, _| actions::show_path_only(app, !only))
+                        .build(cx),
+                    ),
+                ],
+            ));
+    }
+    section(
+        cx,
+        "graph-path",
+        cx.text("graph.path.title"),
+        count.as_deref(),
+        content,
+    )
+}
+
+/// A row that names a node, with `lead` before it and how it is linked after it; pressing it
+/// chooses the node.
+fn link_row(
+    cx: &Cx,
+    key: String,
+    lead: &str,
+    name: String,
+    relation: String,
+    pick: String,
+) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    row()
+        .key(key)
+        .w_full()
+        .h(tk.row_h)
+        .pad_xy(tk.inset, 0.0)
+        .gap(space::SM)
+        .align(Align::Center)
+        .cursor(Cursor::Pointer)
+        .hover_fill(ui::color::hover(t))
+        .on_press(move |app: &mut App| actions::choose_node(app, pick.clone()))
+        .child(role::label(t, lead).w(40.0).shrink(0.0))
+        .child(
+            role::data(t, name.clone())
+                .tooltip(name)
+                .min_w(0.0)
+                .grow(1.0),
+        )
+        .child(
+            role::label(t, relation)
+                .color(t.colors.text_muted)
+                .shrink(0.0),
+        )
 }
 
 fn exploration(app: &App, cx: &Cx, id: &str) -> Option<NodePage> {
@@ -312,49 +465,22 @@ fn connections(
         }
         let other = if out { &e.target } else { &e.source };
         let name = name_of(other).unwrap_or_else(|| other.clone());
-        let pick = other.clone();
-        rows.push(
-            row()
-                .key(format!("graph-link-{}", e.id))
-                .w_full()
-                .h(tk.row_h)
-                .pad_xy(tk.inset, 0.0)
-                .gap(space::SM)
-                .align(Align::Center)
-                .cursor(Cursor::Pointer)
-                .hover_fill(ui::color::hover(t))
-                .on_press(move |app: &mut App| actions::choose_node(app, pick.clone()))
-                .child(
-                    role::label(
-                        t,
-                        cx.text(if out {
-                            "graph.link.to"
-                        } else {
-                            "graph.link.from"
-                        }),
-                    )
-                    .w(40.0)
-                    .shrink(0.0),
-                )
-                .child(
-                    role::data(t, name.clone())
-                        .tooltip(name)
-                        .min_w(0.0)
-                        .grow(1.0),
-                )
-                .child(
-                    role::label(
-                        t,
-                        if e.relation.trim().is_empty() {
-                            cx.text("graph.link.linked").to_string()
-                        } else {
-                            super::scene::relation_label(&e.relation)
-                        },
-                    )
-                    .color(t.colors.text_muted)
-                    .shrink(0.0),
-                ),
-        );
+        rows.push(link_row(
+            cx,
+            format!("graph-link-{}", e.id),
+            cx.text(if out {
+                "graph.link.to"
+            } else {
+                "graph.link.from"
+            }),
+            name,
+            if e.relation.trim().is_empty() {
+                cx.text("graph.link.linked").to_string()
+            } else {
+                super::scene::relation_label(&e.relation)
+            },
+            other.clone(),
+        ));
     }
     let inset = |el: El<App>| el.pad_xy(tk.inset, space::SM);
     if rows.is_empty() {
