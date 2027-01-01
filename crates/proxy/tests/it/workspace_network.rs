@@ -1176,6 +1176,35 @@ async fn an_answer_longer_than_is_read_is_judged_on_its_start() -> TestResult {
 }
 
 #[tokio::test]
+async fn the_start_of_a_long_compressed_answer_is_read() -> TestResult {
+    // Not made smaller, so that it is over the limit on the wire.
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::none());
+    std::io::Write::write_all(&mut gzip, b"<h1>shoes</h1>")?;
+    std::io::Write::write_all(&mut gzip, &vec![b'a'; 3_000_000])?;
+    let body = gzip.finish()?;
+    let mut answer = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Encoding: gzip\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    answer.extend(body);
+    let (addr, _) = plain(answer.leak()).await?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+    let sent = replay_with_options(
+        &get(format!("http://{addr}/a<b")),
+        &policy,
+        &store,
+        ReplayOptions::default(),
+    )
+    .await?;
+    assert!(matches!(sent.cut, Some(Cut::TooLong { .. })));
+    assert!(sent.body_utf8.starts_with("<h1>shoes</h1>aaa"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_group_keeps_the_status_and_history_of_a_cut_answer() -> TestResult {
     let (addr, _) = plain(b"HTTP/1.1 200 OK\r\n\r\nhalf").await?;
     for mode in [GroupSendMode::SingleConnection, GroupSendMode::Parallel] {

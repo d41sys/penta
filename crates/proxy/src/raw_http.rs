@@ -850,10 +850,11 @@ pub(crate) async fn send_verbatim(
         duration_ms,
         String::new(),
     )?;
-    let body_utf8 = crate::encoding::decode_body_for_text(
-        resp.headers.get_joined("content-encoding").as_deref(),
-        &resp.body,
-    );
+    let encoding = resp.headers.get_joined("content-encoding");
+    let body_utf8 = match &resp.cut {
+        Some(_) => crate::encoding::decode_cut_body_for_text(encoding.as_deref(), &resp.body),
+        None => crate::encoding::decode_body_for_text(encoding.as_deref(), &resp.body),
+    };
     Ok((
         req,
         ReplayResponse {

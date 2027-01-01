@@ -1234,10 +1234,12 @@ async fn exchange(
         resp_bytes = hook_resp.body;
     }
 
-    let mut body_utf8 = crate::encoding::decode_body_for_text(
-        resp_headers.get_joined("content-encoding").as_deref(),
-        &resp_bytes,
-    );
+    let encoding = resp_headers.get_joined("content-encoding");
+    // A compressed body that ends early does not unpack whole: its start is what there is.
+    let mut body_utf8 = match &cut {
+        Some(_) => crate::encoding::decode_cut_body_for_text(encoding.as_deref(), &resp_bytes),
+        None => crate::encoding::decode_body_for_text(encoding.as_deref(), &resp_bytes),
+    };
     if let Some(ref inj) = injected
         && !inj.injected_handles.is_empty()
     {
