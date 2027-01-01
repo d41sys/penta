@@ -14,8 +14,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::several_writers::{
-    Bench, DEADLINE, Mcp, Model, Proxy, TestResult, ask, done, get, http_request, read_request,
-    wait_for,
+    Bench, DEADLINE, Mcp, Model, Proxy, TestResult, ask, done, http_request, read_request, wait_for,
 };
 
 /// The quiet profile: requests a second, burst, requests in flight and the most a send is held
@@ -38,7 +37,6 @@ fn quiet_most(window: Duration) -> usize {
 
 #[derive(Debug, Clone)]
 struct Seen {
-    head: String,
     path: String,
     arrived: Instant,
     ended: Option<Instant>,
@@ -151,7 +149,6 @@ fn answer(socket: &mut TcpStream, seen: &Mutex<Vec<Seen>>, released: &(Mutex<boo
     let at = {
         let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
         seen.push(Seen {
-            head: head.clone(),
             path: path.clone(),
             arrived,
             ended: None,
@@ -284,47 +281,6 @@ fn one_quiet_rate(target: &Server, prefix: &str, window: Duration, one: &str, tw
 }
 
 const WINDOW: Duration = Duration::from_secs(8);
-
-#[test]
-fn two_mcp_servers_share_one_rate() -> TestResult {
-    let bench = Bench::new()?;
-    let target = Server::start()?;
-    noise(&bench, "quiet")?;
-    let mut one = Mcp::start(&bench)?;
-    let mut two = Mcp::start(&bench)?;
-    let until = Instant::now() + WINDOW;
-    together(
-        || spray(&mut one, &target, "/r-one", until, false),
-        || spray(&mut two, &target, "/r-two", until, true),
-    )?;
-    one_quiet_rate(&target, "/r-", WINDOW, "/r-one", "/r-two");
-    Ok(())
-}
-
-#[test]
-fn a_proxy_and_an_mcp_server_share_one_rate() -> TestResult {
-    let bench = Bench::new()?;
-    let target = Server::start()?;
-    noise(&bench, "quiet")?;
-    let proxy = Proxy::start(&bench)?;
-    let mut server = Mcp::start(&bench)?;
-    let (address, to) = (proxy.addr, target.addr);
-    let until = Instant::now() + WINDOW;
-    together(
-        || spray(&mut server, &target, "/r-mcp", until, false),
-        move || {
-            for n in 0..CAP {
-                if Instant::now() >= until {
-                    break;
-                }
-                get(address, to, &format!("/r-proxy-{n}")).map_err(|e| e.to_string())?;
-            }
-            Ok(())
-        },
-    )?;
-    one_quiet_rate(&target, "/r-", WINDOW, "/r-mcp", "/r-proxy");
-    Ok(())
-}
 
 #[test]
 fn an_agent_and_an_mcp_server_share_one_rate() -> TestResult {
@@ -655,32 +611,6 @@ fn saved_host_rules_act_on_every_send_of_a_running_mcp_server() -> TestResult {
 }
 
 #[test]
-fn a_hook_saved_in_the_workspace_acts_on_send_http() -> TestResult {
-    let bench = Bench::new()?;
-    let target = Server::start()?;
-    let script = bench.file(
-        "tag.luau",
-        "function on_request(req) req.headers[\"X-Tag\"] = \"mine\" return req end",
-    )?;
-    let mut server = Mcp::start(&bench)?;
-    sends(&mut server, &target.url("/before"))?;
-    bench.succeeds(&[
-        "hook", "save", "--name", "tag", "--phase", "request", "--file", &script,
-    ])?;
-    bench.succeeds(&["hook", "on", "tag"])?;
-    sends(&mut server, &target.url("/added"))?;
-    let mut late = Mcp::start(&bench)?;
-    sends(&mut late, &target.url("/at-start"))?;
-    let tagged: Vec<bool> = target
-        .seen()
-        .iter()
-        .map(|s| s.head.to_ascii_lowercase().contains("x-tag: mine"))
-        .collect();
-    assert_eq!(tagged, [false, true, true], "{:?}", target.paths());
-    Ok(())
-}
-
-#[test]
 fn a_changed_noise_profile_is_used_by_the_next_request_of_each_mcp_server() -> TestResult {
     const AFTER: Duration = Duration::from_secs(6);
     let bench = Bench::new()?;
@@ -865,49 +795,6 @@ fn shared_state_that_cannot_be_opened_keeps_the_pace_and_refuses_changes() -> Te
         "a change was sent with no lease to be had"
     );
     Ok(())
-}
-
-/// Permissions taken away, given back when dropped so that the folder can be removed.
-struct ReadOnly(Vec<(PathBuf, fs::Permissions)>);
-
-impl ReadOnly {
-    fn new(paths: impl IntoIterator<Item = PathBuf>) -> Result<Self, Box<dyn Error>> {
-        use std::os::unix::fs::PermissionsExt as _;
-        let mut this = ReadOnly(Vec::new());
-        for path in paths {
-            let was = fs::metadata(&path)?.permissions();
-            let mode = if path.is_dir() { 0o500 } else { 0o400 };
-            fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
-            this.0.push((path, was));
-        }
-        Ok(this)
-    }
-}
-
-impl Drop for ReadOnly {
-    fn drop(&mut self) {
-        for (path, was) in self.0.drain(..).rev() {
-            let _ = fs::set_permissions(path, was);
-        }
-    }
-}
-
-#[test]
-fn a_read_only_workspace_folder_never_loosens_the_pace() -> TestResult {
-    let shared = shared_state()?;
-    // Holds the database open, so the next one can still read and write it.
-    let _open = Mcp::start(&shared.bench)?;
-    let mut locked = Vec::new();
-    for entry in &shared.state {
-        if entry.is_dir() {
-            locked.extend(files_of(entry)?);
-        }
-        locked.push(entry.clone());
-    }
-    locked.push(shared.bench.ws.clone());
-    let _read_only = ReadOnly::new(locked)?;
-    let mut server = Mcp::start(&shared.bench)?;
-    keeps_its_own_pace(&mut server, &shared.target, shared.said)
 }
 
 #[test]

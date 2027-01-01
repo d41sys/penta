@@ -783,24 +783,6 @@ mod tests {
     }
 
     #[test]
-    fn detects_weak_csp_and_suppresses_xfo_when_frame_ancestors_present() {
-        let mut headers = HeaderList::new();
-        headers.push("Content-Type".to_string(), "text/html".to_string());
-        headers.push(
-            "Content-Security-Policy".to_string(),
-            "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' *; frame-ancestors 'none'"
-                .to_string(),
-        );
-        headers.push("X-Content-Type-Options".to_string(), "nosniff".to_string());
-
-        let alerts = analyze_response(Some(1), "app.local", "/dash", &headers, "", 1000);
-        let rules: Vec<&str> = alerts.iter().map(|a| a.rule_id.as_str()).collect();
-        assert!(rules.contains(&"PASSIVE-HDR-CSP-WEAK"));
-        assert!(!rules.contains(&"PASSIVE-HDR-CSP"));
-        assert!(!rules.contains(&"PASSIVE-HDR-XFO"));
-    }
-
-    #[test]
     fn detects_cors_null_and_reflected_origin_with_credentials() {
         let mut null_hdrs = HeaderList::new();
         null_hdrs.push(

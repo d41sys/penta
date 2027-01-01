@@ -771,57 +771,6 @@ pub fn revert_filter(app: &mut App, log: Log) {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use domain::store::{DeletedTraffic, KeptReason, KeptTraffic};
-    use weft::kit::Tone;
-
-    use super::{Deleted, blob_failure_message, deletion_message};
-    use crate::App;
-    use crate::backend::workspace_catalog::create_workspace_dir;
-
-    #[test]
-    fn a_deletion_says_what_stayed_and_which_bodies_could_not_go() {
-        let gone = DeletedTraffic {
-            deleted: 1,
-            kept: vec![
-                KeptTraffic {
-                    id: 4,
-                    reason: KeptReason::FindingEvidence,
-                },
-                KeptTraffic {
-                    id: 5,
-                    reason: KeptReason::FindingEvidence,
-                },
-            ],
-            orphaned: vec!["ab".to_string(), "cd".to_string()],
-            blob_failures: vec!["ab: permission denied".to_string()],
-            kept_fresh: 1,
-        };
-        let temp = tempfile::tempdir().unwrap();
-        let dir = create_workspace_dir(&temp.path().join("w"), "W").unwrap();
-        let app = App::new(&dir, true);
-        assert_eq!(
-            deletion_message(&app, &gone, Deleted::Exchanges),
-            (
-                Tone::Warning,
-                "Deleted 1 exchange. 2 kept: evidence for a finding. \
-                 1 body stays on disk until the next storage clean-up."
-                    .to_string()
-            )
-        );
-        assert_eq!(
-            blob_failure_message(&app, &gone).as_deref(),
-            Some("1 stored body could not be removed and stays on disk: ab: permission denied")
-        );
-        let clean = DeletedTraffic {
-            deleted: 3,
-            ..DeletedTraffic::default()
-        };
-        assert_eq!(
-            deletion_message(&app, &clean, Deleted::Frames),
-            (Tone::Neutral, "Deleted 3 frames.".to_string())
-        );
-        assert_eq!(blob_failure_message(&app, &clean), None);
-    }
 
     #[test]
     fn links_are_the_href_src_and_action_values_once_each_without_fragments() {

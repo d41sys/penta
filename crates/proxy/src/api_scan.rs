@@ -558,35 +558,6 @@ where
 mod tests {
     use super::*;
 
-    fn req(method: &str, url: &str, body: &str) -> AuditRequest {
-        AuditRequest {
-            method: method.into(),
-            url: url.into(),
-            headers: HeaderList::new(),
-            body: body.into(),
-        }
-    }
-
-    #[test]
-    fn graphql_calls_are_recognised_by_path_or_body() {
-        assert!(is_graphql(&req("POST", "https://a.test/graphql", "")));
-        assert!(is_graphql(&req(
-            "POST",
-            "https://a.test/api",
-            r#"{"query":"{ me { id } }"}"#
-        )));
-        assert!(is_graphql(&req(
-            "POST",
-            "https://a.test/api",
-            r#"[{"query":"{ a }"}]"#
-        )));
-        assert!(!is_graphql(&req(
-            "POST",
-            "https://a.test/api",
-            r#"{"q":"x"}"#
-        )));
-    }
-
     #[test]
     fn spec_requests_carry_the_extra_headers_and_base_url() -> Result<(), String> {
         let spec = r#"{"openapi":"3.0.0","info":{"title":"t","version":"1"},

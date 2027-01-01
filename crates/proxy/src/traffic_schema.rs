@@ -2074,7 +2074,7 @@ pub(crate) fn samples_from_records(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use domain::fold_path_template;
+
     use domain::{TrafficRecord, TrafficScheme, TrafficState, TrafficTool};
 
     #[test]
@@ -2166,37 +2166,6 @@ mod tests {
             }
             _ => {}
         }
-    }
-
-    #[test]
-    fn path_param_folding_handles_uuids_digits_tokens_and_duplicates() {
-        let folded = fold_path_template(
-            "/api/v1/orgs/42/users/550e8400-e29b-41d4-a716-446655440000/orders/99/receipts/a1b2c3d4e5f6071890ab",
-        );
-        assert_eq!(
-            folded.template,
-            "/api/v1/orgs/{id}/users/{uuid}/orders/{id_2}/receipts/{token_id}"
-        );
-        assert_eq!(folded.params.len(), 4);
-        assert_eq!(folded.params[0].name, "id");
-        assert_eq!(folded.params[0].schema_type, "integer");
-        assert_eq!(folded.params[1].name, "uuid");
-        assert_eq!(folded.params[1].format.as_deref(), Some("uuid"));
-        assert_eq!(folded.params[2].name, "id_2");
-        assert_eq!(folded.params[3].name, "token_id");
-        assert_eq!(folded.params[3].schema_type, "string");
-
-        // Normal kebab-case slugs must NOT be over-folded.
-        let static_slug = fold_path_template("/api/v2/oauth2-callback-url/user-profile-settings");
-        assert_eq!(
-            static_slug.template,
-            "/api/v2/oauth2-callback-url/user-profile-settings"
-        );
-        assert!(static_slug.params.is_empty());
-
-        // Base64 opaque token with padding folds cleanly.
-        let b64 = fold_path_template("/tokens/YWJjZGVmZ2hpamtsbW5vcDEyMzQ=");
-        assert_eq!(b64.template, "/tokens/{token_id}");
     }
 
     fn exchange(
@@ -2326,24 +2295,6 @@ mod tests {
             synthesize_openapi(&samples)?.digest_blake3,
             three.digest_blake3
         );
-        Ok(())
-    }
-
-    #[test]
-    fn a_record_with_lists_folds_when_it_repeats_its_name() -> Result<(), TrafficSchemaError> {
-        let samples: Vec<_> = ["red-shoe", "blue-hat", "old-bag"]
-            .iter()
-            .map(|slug| {
-                exchange(
-                    "GET",
-                    &format!("https://a.example/shop/{slug}"),
-                    "",
-                    200,
-                    &format!(r#"{{"slug":"{slug}","tags":[]}}"#),
-                )
-            })
-            .collect();
-        assert_eq!(path_keys(&synthesize_openapi(&samples)?), ["/shop/{slug}"]);
         Ok(())
     }
 

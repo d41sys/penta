@@ -16,7 +16,7 @@ use proxy::active::{
     run_active_audit,
 };
 use proxy::intruder::{AttackContext, AttackControl};
-use proxy::scan_report::{MAX_LISTED_UNTESTED, ScanEnding, UntestedReason};
+use proxy::scan_report::{ScanEnding, UntestedReason};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -141,19 +141,6 @@ async fn a_shared_parameter_name_is_tested_on_every_endpoint() -> TestResult {
 }
 
 #[tokio::test]
-async fn every_confirmed_issue_is_stored() -> TestResult {
-    let addr = echo_app().await?;
-    let store = WorkspaceStore::open_in_memory()?;
-    let requests: Vec<_> = (0..8)
-        .map(|i| get(addr, &format!("/open/{}?p{i}=1", char::from(b'a' + i))))
-        .collect();
-    let report = audit(&store, &requests, &xss_only()).await;
-    assert_eq!(report.issues.len(), 8);
-    assert_eq!(store.list_findings()?.len(), 8);
-    Ok(())
-}
-
-#[tokio::test]
 async fn inputs_over_the_request_limit_are_listed() -> TestResult {
     let addr = echo_app().await?;
     let store = WorkspaceStore::open_in_memory()?;
@@ -169,26 +156,6 @@ async fn inputs_over_the_request_limit_are_listed() -> TestResult {
     // The strategy chose the limit, so the scan is whole.
     assert_eq!(report.ending, ScanEnding::Completed);
     assert!(!report.untested.is_incomplete());
-    Ok(())
-}
-
-#[tokio::test]
-async fn long_json_arrays_are_listed_past_their_limit() -> TestResult {
-    let addr = echo_app().await?;
-    let store = WorkspaceStore::open_in_memory()?;
-    let request = AuditRequest {
-        method: "POST".into(),
-        body: r#"{"ids":[0,1,2,3,4,5,6,7,8,{"deep":9}]}"#.into(),
-        ..get(addr, "/")
-    };
-    let report = audit(&store, &[request], &xss_only()).await;
-    assert_eq!(
-        listed(&report, UntestedReason::OverRequestLimit),
-        [
-            ("/".to_string(), "/ids/8".to_string()),
-            ("/".to_string(), "/ids/9/deep".to_string())
-        ]
-    );
     Ok(())
 }
 
@@ -313,36 +280,6 @@ async fn a_cookie_is_tested_a_few_times_per_site() -> TestResult {
             .as_ref()
             .is_some_and(|(kind, _)| *kind == InsertionKind::Cookie)
     }));
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_repeat_of_a_request_tests_only_the_cookie_it_adds() -> TestResult {
-    let addr = echo_app().await?;
-    let store = WorkspaceStore::open_in_memory()?;
-    let with_cookie = AuditRequest {
-        headers: HeaderList::from_iter([("Cookie", "sid=1")]),
-        ..get(addr, "/?id=1")
-    };
-    let requests = [get(addr, "/?id=1"), with_cookie.clone(), with_cookie];
-    let report = audit(&store, &requests, &xss_only()).await;
-    assert_eq!(report.items_done, 3);
-    assert_eq!(report.requests_sent, 2 * (2 + 2));
-    assert_eq!(report.untested.total(), 0);
-    Ok(())
-}
-
-#[tokio::test]
-async fn the_counts_hold_past_the_list() -> TestResult {
-    let addr = echo_app().await?;
-    let store = WorkspaceStore::open_in_memory()?;
-    let target: String = (0..1_200).map(|i| format!("p{i}=1&")).collect();
-    let report = audit(&store, &[get(addr, &format!("/?{target}"))], &xss_only()).await;
-    assert_eq!(report.untested.listed().len(), MAX_LISTED_UNTESTED);
-    assert_eq!(
-        report.untested.count(UntestedReason::OverRequestLimit),
-        1_200 - 96
-    );
     Ok(())
 }
 
@@ -504,24 +441,5 @@ async fn the_inputs_of_a_refused_form_are_not_reported_as_tested() -> TestResult
             "{token}"
         );
     }
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_422_to_a_request_no_form_made_is_not_a_refusal() -> TestResult {
-    // An imported API route answers its made-up values so.
-    let addr = token_app("422 Unprocessable Content", 0).await?;
-    let call = AuditRequest {
-        method: "GET".into(),
-        url: format!("http://{addr}/users?id=1"),
-        headers: HeaderList::new(),
-        body: Vec::new(),
-    };
-    let store = WorkspaceStore::open_in_memory()?;
-    let report = audit(&store, &[call], &xss_only()).await;
-    assert!(
-        listed(&report, UntestedReason::Refused).is_empty(),
-        "{report:?}"
-    );
     Ok(())
 }

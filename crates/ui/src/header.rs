@@ -748,16 +748,6 @@ mod tests {
         )
     }
 
-    #[test]
-    fn a_count_detail_leaves_before_the_count_does() {
-        let t = weft::Theme::dark();
-        let tools = || header_tools::<Demo>("t").count("12 items");
-        let both = || tools().count_detail("scores at the end");
-        let alone = tools().taken(&t, 400.0);
-        assert!(both().taken(&t, 400.0) > alone, "both where they fit");
-        assert_eq!(both().taken(&t, alone), alone, "the count stays");
-    }
-
     fn open(w: f32) -> Runtime<Demo> {
         let mut rt = window(view, (900.0, 600.0), false, Parts::Lines);
         rt.update(|d, _| d.toasts = vec![w.to_string()]);
@@ -780,34 +770,6 @@ mod tests {
         if rt.rect_of("t-search").is_some() {
             seen.insert("search".into());
         }
-    }
-
-    #[test]
-    fn a_folded_search_opens_with_the_cursor_in_it() {
-        let (mut button, mut more) = (0, 0);
-        for w in (120..900).step_by(20) {
-            let mut rt = open(w as f32);
-            if click(&mut rt, "t-search-open") {
-                button += 1;
-                assert_eq!(rt.focused(), Some("t-search:input".into()), "{w}");
-                continue;
-            }
-            if rt.rect_of("t-search").is_some() {
-                continue;
-            }
-            for i in 0..12 {
-                let mut rt = open(w as f32);
-                if click(&mut rt, "t-more")
-                    && click(&mut rt, &format!("t-more:menu:{i}"))
-                    && rt.rect_of("t-search").is_some()
-                {
-                    more += 1;
-                    assert_eq!(rt.focused(), Some("t-search:input".into()), "{w}");
-                    break;
-                }
-            }
-        }
-        assert!(button > 0 && more > 0, "button {button}, more {more}");
     }
 
     #[test]

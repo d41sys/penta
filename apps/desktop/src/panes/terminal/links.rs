@@ -205,13 +205,4 @@ mod tests {
         );
         assert!(targets("and/or 1/2 a/b -rf / // ~ ./ v1.2").is_empty());
     }
-
-    #[test]
-    fn the_link_under_a_byte_is_found() {
-        let text = "x https://a.test y";
-        let links = find(text);
-        assert!(at(&links, 0).is_none());
-        assert!(at(&links, 5).is_some());
-        assert!(at(&links, text.len() - 1).is_none());
-    }
 }

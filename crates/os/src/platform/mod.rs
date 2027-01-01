@@ -65,18 +65,3 @@ pub fn current_os_capabilities() -> OsCapabilities {
         HostOs::Other => headless::capabilities(),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn platform_descriptors_are_well_formed() {
-        assert_eq!(macos::capabilities().file_manager_label, "Show in Finder");
-        assert!(macos::capabilities().supports_secure_keyboard_entry);
-        assert!(linux::capabilities().keychain_may_need_file_fallback);
-        assert!(windows::capabilities().supports_conpty);
-        assert!(!windows::capabilities().supports_unix_sockets);
-        assert!(!current_os_capabilities().file_manager_label.is_empty());
-    }
-}

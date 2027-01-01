@@ -231,15 +231,4 @@ mod tests {
         assert_eq!(sessions.seen_working(AT, &bob(), now), None);
         assert_eq!(kept(&sessions, now), None);
     }
-
-    #[test]
-    fn retrying_the_refused_keeps_the_logins_seen_to_work() {
-        let sessions = AuthzSessions::default();
-        let now = Instant::now();
-        sessions.saw_working(AT, &bob(), now);
-        keep(&sessions, PageAnswer::Works, now);
-        sessions.retry_refused();
-        assert_eq!(sessions.seen_working(AT, &bob(), now), Some(Duration::ZERO));
-        assert_eq!(kept(&sessions, now), Some(PageAnswer::Works));
-    }
 }

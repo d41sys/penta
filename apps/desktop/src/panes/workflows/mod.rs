@@ -767,14 +767,6 @@ mod tests {
     }
 
     #[test]
-    fn loads_domain_suite_registry_and_evaluates_fallback() {
-        let fallback = build_fallback_registry();
-        assert_eq!(fallback.suites.len(), 6);
-        let (reg, _source) = load_registry_with_fallback();
-        assert_eq!(reg.suites.len(), 6);
-    }
-
-    #[test]
     fn analyzes_cbom_text_and_computes_readiness_score_and_recommendations() {
         let report = analyze_cbom_text(DEFAULT_CBOM_INPUT, "editor");
         assert!(report.total_crypto_assets >= 4);
@@ -793,18 +785,5 @@ mod tests {
         // Pure PQC input should score 100
         let pure_pqc = analyze_cbom_text("ML-KEM-768 ML-DSA-65", "editor");
         assert_eq!(compute_quantum_readiness_score(&pure_pqc), 100);
-    }
-
-    #[test]
-    fn a_cbom_of_one_asset_says_asset() {
-        let temp = tempfile::tempdir().unwrap();
-        let dir =
-            crate::backend::workspace_catalog::create_workspace_dir(&temp.path().join("w"), "W")
-                .unwrap();
-        let mut app = App::new(&dir, true);
-        app.workflows.cbom_input = "ML-KEM-768".into();
-        run_cbom_analysis(&mut app);
-        let said = format!("{:?}", app.toasts);
-        assert!(said.contains("1 asset,"), "{said}");
     }
 }

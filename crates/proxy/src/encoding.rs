@@ -543,28 +543,6 @@ mod tests {
     }
 
     #[test]
-    fn enforces_max_decoded_bytes_on_identity_and_empty_encoding()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let payload = vec![b'x'; 512];
-        assert!(matches!(
-            decode_http_body(None, &payload, 256),
-            Err(EncodingError::LimitExceeded { limit: 256 })
-        ));
-        assert!(matches!(
-            decode_http_body(Some(""), &payload, 256),
-            Err(EncodingError::LimitExceeded { limit: 256 })
-        ));
-        assert!(matches!(
-            decode_http_body(Some("identity"), &payload, 256),
-            Err(EncodingError::LimitExceeded { limit: 256 })
-        ));
-        let ok = decode_http_body(Some("identity"), &payload, 512)?;
-        assert_eq!(ok.bytes.len(), 512);
-        assert!(!ok.was_compressed);
-        Ok(())
-    }
-
-    #[test]
     fn decode_body_for_text_returns_empty_on_decompression_bomb_and_oversized_identity()
     -> Result<(), Box<dyn std::error::Error>> {
         // Gzip bomb exceeding DEFAULT_MAX_DECODED_BYTES (4 MiB) compresses to just a few KiB

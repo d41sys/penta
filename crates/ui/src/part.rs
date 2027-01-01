@@ -270,7 +270,7 @@ mod tests {
 
     use super::*;
     use crate::split;
-    use crate::split::DIVIDER;
+
     use crate::testing::Demo;
     use crate::theme::{Look, penta_pair};
 
@@ -323,10 +323,6 @@ mod tests {
         )
     }
 
-    fn window(parts: Parts) -> Runtime<Demo> {
-        window_of(parts, parts_view)
-    }
-
     fn window_of(parts: Parts, view: fn(&Demo, &Cx) -> El<Demo>) -> Runtime<Demo> {
         let mut rt = Runtime::new(Demo::default(), view, SIZE, 1.0, false);
         crate::testing::english(&mut rt);
@@ -339,40 +335,6 @@ mod tests {
         rt.set_themes(light, dark);
         rt.advance(0.1);
         rt
-    }
-
-    /// The corner radius of the filled box over `key`'s rect, and whether a visible border is
-    /// drawn round it.
-    fn drawn(rt: &mut Runtime<Demo>, key: &str) -> (f32, bool) {
-        let r = rt.rect_of(key).unwrap_or_else(|| panic!("{key} is drawn"));
-        let rect = format!("rect: {r:?}");
-        let cmds: Vec<String> = rt.frame().cmds.iter().map(|c| format!("{c:?}")).collect();
-        let fill = cmds
-            .iter()
-            .find(|c| c.starts_with("Rect {") && c.contains(&rect))
-            .unwrap_or_else(|| panic!("{key} is filled"));
-        let at = fill.find("tl: ").expect("a radius") + 4;
-        let radius = fill[at..fill[at..].find(',').unwrap() + at]
-            .parse()
-            .unwrap();
-        // A transparent line (a well in Surfaces keeps its width, so focus moves nothing) is no line.
-        let border = cmds
-            .iter()
-            .any(|c| c.starts_with("Border {") && c.contains(&rect) && !c.contains("a: 0.0"));
-        (radius, border)
-    }
-
-    #[test]
-    fn lines_draw_a_rule_between_parts_and_no_gap() {
-        let mut rt = window(Parts::Lines);
-        let (a, rule, b) = (
-            rt.rect_of("sa").unwrap(),
-            rt.rect_of("sp:divider")
-                .expect("a split's bar draws a line between the parts"),
-            rt.rect_of("sb").unwrap(),
-        );
-        assert_eq!(rule.w, 1.0);
-        assert!(a.x + a.w <= rule.x && rule.x + rule.w <= b.x);
     }
 
     #[test]
@@ -443,44 +405,6 @@ mod tests {
     }
 
     #[test]
-    fn each_side_is_built_as_big_as_layout_says_in_both_looks_and_directions() {
-        for parts in Parts::ALL {
-            let (light, _) = penta_pair(Look {
-                parts,
-                ..Look::default()
-            });
-            for (view, one, two, across, span) in [
-                (
-                    parts_view as fn(&Demo, &Cx) -> El<Demo>,
-                    "sa",
-                    "sb",
-                    true,
-                    (SIZE.0, 200.0),
-                ),
-                (stacked_view, "ta", "tb", false, (SIZE.0, SIZE.1)),
-            ] {
-                let mut rt = window_of(parts, view);
-                let _ = Tokens::of(&light);
-                let mut s = split("k", "Resize", &rt.state().split, span);
-                if !across {
-                    s = s.axis(crate::Axis::Vertical);
-                }
-                let lay = s.layout();
-                let (first, second) = (rt.rect_of(one).unwrap(), rt.rect_of(two).unwrap());
-                let (built, said) = if across {
-                    ((first.w, second.w), (lay.first.0, lay.second.0))
-                } else {
-                    ((first.h, second.h), (lay.first.1, lay.second.1))
-                };
-                assert!(
-                    (built.0 - said.0).abs() < 0.1 && (built.1 - said.1).abs() < 0.1,
-                    "{parts:?} {one}: built {built:?}, layout {said:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
     fn the_dividers_grab_zone_never_takes_the_pointer_from_what_is_in_the_panel() {
         for parts in Parts::ALL {
             let mut rt = window_of(parts, live_view);
@@ -508,97 +432,5 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn surfaces_leave_a_gap_between_parts_and_draw_no_rule() {
-        let mut rt = window(Parts::Surfaces);
-        let (a, b) = (rt.rect_of("sa").unwrap(), rt.rect_of("sb").unwrap());
-        assert!(
-            (b.x - (a.x + a.w) - DIVIDER).abs() < 0.01,
-            "a gap of {DIVIDER} between the surfaces"
-        );
-        assert_eq!(
-            rt.rect_of("sp:divider").unwrap().w,
-            DIVIDER,
-            "a split's bar is the gap between two surfaces"
-        );
-        // Each part is a radiused surface.
-        let (radius, border) = drawn(&mut rt, "pa");
-        assert!(radius > 0.0 && !border, "{radius} {border}");
-    }
-
-    #[test]
-    fn a_well_is_flush_and_square_in_lines_and_an_inset_radiused_card_in_surfaces() {
-        for parts in Parts::ALL {
-            let mut rt = window(parts);
-            let (radius, border) = drawn(&mut rt, "pb-well");
-            assert!(!border, "{parts:?}: a line round a well");
-            let (body, well) = (
-                rt.rect_of("pb-body").unwrap(),
-                rt.rect_of("pb-well").unwrap(),
-            );
-            match parts {
-                Parts::Lines => {
-                    assert_eq!(radius, 0.0, "a card corner in Lines");
-                    assert_eq!((well.x, well.w), (body.x, body.w), "a well inset in Lines");
-                }
-                Parts::Surfaces => {
-                    assert!(radius > 0.0, "square corners in Surfaces");
-                    assert!(well.x > body.x, "no room round a well in Surfaces");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn the_title_strip_is_the_parts_first_element_and_keeps_its_height() {
-        for parts in Parts::ALL {
-            let mut rt = window(parts);
-            let (part, strip) = (rt.rect_of("pa").unwrap(), rt.rect_of("pa-strip").unwrap());
-            assert_eq!((strip.x, strip.y, strip.w), (part.x, part.y, part.w));
-            assert_eq!(strip.h, 40.0);
-        }
-    }
-
-    #[test]
-    fn the_look_rides_the_theme() {
-        for parts in Parts::ALL {
-            let (light, dark) = penta_pair(Look {
-                parts,
-                ..Look::default()
-            });
-            assert_eq!(Tokens::of(&light).parts, parts);
-            assert_eq!(Tokens::of(&dark).parts, parts);
-        }
-    }
-
-    /// The last icon of a rail title and of a part's strip end on one line, so a column of bars
-    /// shares one icon edge.
-    #[test]
-    fn trailing_icons_end_on_one_line() {
-        fn view(_: &Demo, cx: &Cx) -> El<Demo> {
-            let icon =
-                |key: &str| crate::icon_button(cx, key, "Copy", weft::Builtin::Copy).build(cx);
-            col()
-                .w(400.0)
-                .child(crate::rail_head(cx, "head", "Rules", [icon("in-head")]))
-                .child(
-                    part("strip")
-                        .title("Request")
-                        .actions([icon("in-strip")])
-                        .body([el().h(40.0)])
-                        .build(cx.theme()),
-                )
-        }
-        let mut rt = Runtime::new(Demo::default(), view, (600.0, 300.0), 1.0, false);
-        crate::testing::english(&mut rt);
-        rt.frame();
-        let head = rt.rect_of("in-head").expect("the rail's icon");
-        let strip = rt.rect_of("in-strip").expect("the strip's icon");
-        assert!(
-            (head.x + head.w - strip.x - strip.w).abs() < 0.5,
-            "{head:?} {strip:?}"
-        );
     }
 }

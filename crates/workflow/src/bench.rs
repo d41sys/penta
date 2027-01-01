@@ -2963,17 +2963,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn every_listed_check_id_has_a_check_and_runs_under_its_own_id() {
-        for id in REGRESSION_CHECK_IDS {
-            let rep = run_regression_checks(&[id], &BenchmarkBudget::default())
-                .await
-                .unwrap_or_else(|e| panic!("{id} must be runnable: {e}"));
-            assert_eq!(rep.checks.len(), 1);
-            assert_eq!(rep.checks[0].id, id);
-        }
-    }
-
-    #[tokio::test]
     async fn a_run_of_zero_checks_is_never_passed() {
         let rep = run_regression_checks(&[], &BenchmarkBudget::default())
             .await

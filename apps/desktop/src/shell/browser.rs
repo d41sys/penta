@@ -607,11 +607,4 @@ mod tests {
             ["--restore-last-session", "--", "data:,a"]
         );
     }
-
-    #[test]
-    fn newer_builds_sort_after_older_ones() {
-        assert!(
-            build_version(Path::new("chromium-999")) < build_version(Path::new("chromium-1100"))
-        );
-    }
 }

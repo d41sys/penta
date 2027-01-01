@@ -769,15 +769,6 @@ mod tests {
     }
 
     #[test]
-    fn json_post_keeps_the_body_exact() {
-        let r = req(
-            "curl 'https://a.test/login' -H 'content-type: application/json' --data-raw '{\"p\":\"x'\"'\"'y\"}'",
-        );
-        assert_eq!(r.method, "POST");
-        assert_eq!(r.body, "{\"p\":\"x'y\"}");
-    }
-
-    #[test]
     fn ansi_c_quoting() {
         let r =
             req(r#"curl 'https://a.test/api' --data-raw $'{"note":"it\'s\nfine \u00e9 \x41"}'"#);

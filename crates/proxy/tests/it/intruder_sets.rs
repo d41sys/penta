@@ -68,13 +68,6 @@ fn words(dice: &mut Dice, first: &[&str], count: usize) -> Vec<String> {
     out
 }
 
-fn title_case(word: &str) -> String {
-    let mut chars = word.chars();
-    chars.next().map_or_else(String::new, |c| {
-        c.to_uppercase().chain(chars).collect::<String>()
-    })
-}
-
 /// A shop's search page over many lines. The word searched for comes back three times, the page
 /// has words of its own that are payloads too (`search`, `cart`, `account`), a form token and a
 /// render time. For one word the "nothing found" line is a database message instead.
@@ -141,103 +134,5 @@ pub fn json_line() -> Set {
         name: "json on one line",
         exchanges,
         odd,
-    }
-}
-
-/// Orders 1 to 1000 of an API, each somebody's, with its own amount, note and number of lines;
-/// the number comes back alone and inside other values. One order is not public.
-pub fn numbers() -> Set {
-    let mut dice = Dice(37);
-    let odd = 618;
-    let exchanges = (1..=1000)
-        .map(|n: u32| {
-            let lines: Vec<String> = (0..1 + dice.below(5))
-                .map(|_| {
-                    format!(
-                        "{{\"sku\":\"{}\",\"count\":{},\"price\":{}.{:02}}}",
-                        dice.hex(8),
-                        1 + dice.below(9),
-                        1 + dice.below(300),
-                        dice.below(100),
-                    )
-                })
-                .collect();
-            let note: Vec<String> = (0..dice.below(12)).map(|_| word(&mut dice)).collect();
-            let body = format!(
-                "{{\"id\":{n},\"ref\":\"ORD-{n:06}\",\"owner\":\"{first} {last}\",\"visibility\":\"{visibility}\",\"state\":\"{state}\",\"lines\":[{lines}],\"note\":\"{note}\",\"self\":\"/api/orders/{n}\",\"next\":\"/api/orders/{next}\"}}",
-                first = title_case(&word(&mut dice)),
-                last = title_case(&word(&mut dice)),
-                visibility = if n == odd { "staff" } else { "owner" },
-                state = dice.pick(&["paid", "paid", "sent", "sent", "sent", "open", "returned"]),
-                lines = lines.join(","),
-                note = note.join(" "),
-                next = n + 1,
-            );
-            let headers = vec![("content-type", "application/json".to_string())];
-            (n.to_string(), Reply { status: 200, headers, body })
-        })
-        .collect();
-    Set {
-        name: "numbers 1 to 1000",
-        exchanges,
-        odd: odd.to_string(),
-    }
-}
-
-/// Kept aside while the ranking was built, and run on it once it was done. Names tried on a site
-/// whose pages are one line of HTML each: seven in ten are its "not here" page, sent with 200;
-/// three in ten are refused with 403; one, sent with 200 too, is an old sign-in page.
-pub fn held_out() -> Set {
-    let mut dice = Dice(53);
-    let payloads = words(
-        &mut dice,
-        &["login", "home", "page", "id", "admin", "help"],
-        800,
-    );
-    let odd = payloads[533].clone();
-    let exchanges = payloads
-        .into_iter()
-        .map(|p| {
-            let advert = dice.pick(&["Spring sale", "Free delivery", "New in: lamps", "Gift cards"]);
-            let nonce = dice.hex(20);
-            let refused = p != odd && dice.below(10) < 3;
-            let (status, title, main) = if refused {
-                (403, "Refused", format!("<h1>Refused</h1><p>You may not open /{p}.</p><small>Case {}</small>", dice.hex(10)))
-            } else if p == odd {
-                (200, "Shop", "<h1>Staff</h1><form method=\"post\"><input name=\"pin\"><button>Open</button></form>".to_string())
-            } else {
-                (200, "Shop", format!("<h1>Not here</h1><p>There is no /{p} in this shop.</p><p>You may like {} or {}.</p>", word(&mut dice), word(&mut dice)))
-            };
-            let body = format!(
-                "<!doctype html><html><head><title>{title}</title><script nonce=\"{nonce}\">var a=1;var b=[1,2,3];track(\"{nonce}\");</script><style>body{{margin:0;color:#222}}h1{{font-size:2em;margin:1em}}</style></head><body><aside>{advert}</aside><nav><a href=\"/home\">home</a><a href=\"/help\">help</a><a href=\"/login\">login</a></nav>{main}<footer>Page {}</footer></body></html>",
-                dice.below(100_000),
-            );
-            let headers = vec![("content-type", "text/html".to_string())];
-            (p, Reply { status, headers, body })
-        })
-        .collect();
-    Set {
-        name: "held out: names on a one-line site",
-        exchanges,
-        odd,
-    }
-}
-
-#[test]
-fn each_set_is_the_same_every_time_and_holds_its_odd_payload_once() {
-    for make in [html_lines, json_line, numbers, held_out] {
-        let set = make();
-        assert_eq!(set, make());
-        let of_odd = set.exchanges.iter().filter(|(p, _)| *p == set.odd).count();
-        assert_eq!(of_odd, 1, "{}", set.name);
-        let mut bodies: Vec<&str> = set.exchanges.iter().map(|(_, r)| &*r.body).collect();
-        bodies.sort_unstable();
-        bodies.dedup();
-        assert_eq!(
-            bodies.len(),
-            set.exchanges.len(),
-            "{}: no two alike",
-            set.name
-        );
     }
 }

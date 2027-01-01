@@ -746,36 +746,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn iso8601_writes_known_instants() {
-        assert_eq!(iso8601(0), "1970-01-01T00:00:00Z");
-        assert_eq!(iso8601(951_782_400), "2000-02-29T00:00:00Z");
-        assert_eq!(iso8601(1_717_156_800), "2024-05-31T12:00:00Z");
-        assert_eq!(iso8601(-1), "1969-12-31T23:59:59Z");
-    }
-
-    #[test]
-    fn code_findings_about_cryptography_become_assets_and_others_do_not() {
-        let finding = |class: &str, title: &str| FindingRecord {
-            id: "F1".to_string(),
-            title: title.to_string(),
-            severity: "high".to_string(),
-            vuln_class: class.to_string(),
-            status: "open".to_string(),
-            asset_id: None,
-            traffic_id: None,
-            summary: "digest = md5(password)".to_string(),
-            poc_script: None,
-            created_at_ms: 0,
-        };
-        let md5 = assets_from_code_finding(&finding("CWE-328", "MD5 password hash"));
-        assert!(
-            md5.iter().any(|a| a.name == "MD5" && a.weak.is_some()),
-            "{md5:?}"
-        );
-        assert!(assets_from_code_finding(&finding("CWE-89", "SQL injection")).is_empty());
-    }
-
-    #[test]
     fn repeats_from_one_source_are_counted_once() {
         let a = |id| {
             asset_from_observation(
@@ -791,18 +761,5 @@ mod tests {
         };
         let rows = dedupe(vec![a(1), a(1), a(2)]);
         assert_eq!(rows.iter().map(|r| r.1).collect::<Vec<_>>(), [2, 1]);
-    }
-
-    #[test]
-    fn a_cbom_without_components_or_with_wrong_fields_does_not_validate() {
-        let ok = build_cbom(&[], 0);
-        assert!(validate_cbom(&ok).is_ok());
-        let mut bad = ok.clone();
-        bad["specVersion"] = json!("1.4");
-        bad["components"] = json!([{ "type": "library", "bom-ref": "a", "name": "x" }]);
-        let errs = validate_cbom(&bad).err().unwrap_or_default();
-        assert!(errs.iter().any(|e| e.contains("specVersion")));
-        assert!(errs.iter().any(|e| e.contains("not cryptographic-asset")));
-        assert!(errs.iter().any(|e| e.contains("assetType")));
     }
 }

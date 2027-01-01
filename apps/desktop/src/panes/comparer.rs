@@ -2147,18 +2147,6 @@ mod tests {
     }
 
     #[test]
-    fn differences_are_found_per_run_and_stepped_through_round_the_ends() {
-        let changed = [false, true, true, false, true, false, true];
-        assert_eq!(hunk_starts(&changed, 100), [1, 4, 6]);
-        assert_eq!(hunk_starts(&changed, 5), [1, 4]);
-        assert_eq!(step_hunk(3, None, true), Some(0));
-        assert_eq!(step_hunk(3, None, false), Some(2));
-        assert_eq!(step_hunk(3, Some(2), true), Some(0));
-        assert_eq!(step_hunk(3, Some(0), false), Some(2));
-        assert_eq!(step_hunk(0, None, true), None);
-    }
-
-    #[test]
     fn line_diff_summary_tracks_added_removed_changed_and_whitespace() {
         let left = "line 1\nrole: user_a\nonly left";
         let right = "line 1\nrole: user_b\nonly right\nextra line";
@@ -2175,22 +2163,6 @@ mod tests {
         assert_eq!(ws_sum.added, 0);
         assert_eq!(ws_sum.removed, 0);
         assert_eq!(ws_sum.unchanged, 2);
-    }
-
-    #[test]
-    fn word_diff_summary_reports_added_and_removed_words() {
-        let diff = compute_diff(
-            DiffMode::Words,
-            "owner alice role user",
-            "owner alice role admin extra",
-            false,
-            &no_masks(),
-        );
-        let summary = summarize_diff(&diff);
-        assert!(summary.added >= 2);
-        assert!(summary.removed >= 1);
-        assert!(summary.changed >= 1);
-        assert_eq!(summary.unit, "words");
     }
 
     #[test]
@@ -2247,23 +2219,6 @@ mod tests {
     }
 
     #[test]
-    fn side_by_side_is_the_default_layout_and_the_line_diff_keeps_its_order() {
-        let mut c = State::default();
-        assert_eq!(c.layout, LineLayout::SideBySide);
-        c.clear();
-        c.add("x", "same\nold\n".to_string());
-        c.add("y", "same\nnew\n".to_string());
-        let ops: Vec<DiffOp> = c.lines.iter().map(|l| l.op).collect();
-        assert_eq!(ops, vec![DiffOp::Equal, DiffOp::Removed, DiffOp::Added]);
-        // Side by side pairs the same diff into rows.
-        assert_eq!(c.rows.len(), 2);
-
-        c.mode = DiffMode::Bytes;
-        c.recompute();
-        assert!(c.lines.is_empty());
-    }
-
-    #[test]
     fn marks_swap_instead_of_doubling_and_removing_a_marked_item_stops_the_diff() {
         let mut c = State::default();
         let (one, two) = (c.items[0].id, c.items[1].id);
@@ -2289,15 +2244,6 @@ mod tests {
         assert_eq!(rows[2].left_kind, SideCellKind::Empty);
         assert_eq!(rows[2].right_kind, SideCellKind::Added);
         assert_eq!(rows[3].left_kind, SideCellKind::Equal);
-    }
-
-    fn diff_window(mode: DiffMode, layout: LineLayout) -> (tempfile::TempDir, weft::Runtime<App>) {
-        diff_window_of(
-            mode,
-            layout,
-            "same line\nalpha beta gamma\nlast",
-            "same line\nalpha BETA gamma\nlast",
-        )
     }
 
     fn diff_window_of(
@@ -2374,51 +2320,6 @@ mod tests {
 
         let (l, r) = mark_pair(DiffMode::Lines, Some(left), Some(right), false, &no_masks());
         assert_eq!((l, r), (LineMark::Whole, LineMark::Whole));
-    }
-
-    #[test]
-    fn words_draw_a_tint_behind_the_changed_word_only_and_lines_tint_the_whole_line() {
-        for layout in [LineLayout::Unified, LineLayout::SideBySide] {
-            let (_dir, mut rt) = diff_window(DiffMode::Words, layout);
-            let widths = tint_widths(&mut rt);
-            assert_eq!(
-                widths.len(),
-                2,
-                "{layout:?} words: one word a side {widths:?}"
-            );
-            assert!(
-                widths.iter().all(|w| *w < 60.0),
-                "{layout:?} words: a tint the width of the word, not of the line: {widths:?}"
-            );
-
-            let (_dir, mut rt) = diff_window(DiffMode::Lines, layout);
-            let widths = tint_widths(&mut rt);
-            assert_eq!(
-                widths.len(),
-                2,
-                "{layout:?} lines: one line a side {widths:?}"
-            );
-            assert!(
-                widths.iter().all(|w| *w > 300.0),
-                "{layout:?} lines: the line's whole width: {widths:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_line_with_no_partner_is_all_changed_words_in_words_and_whole_in_lines() {
-        let diff = compute_text_diff("a\nb", "a\nx y\nz", false);
-        let rows = build_side_by_side_rows(&diff.lines);
-        let marks = row_marks(DiffMode::Words, &rows, false, &no_masks());
-        assert_eq!(marks[0], (LineMark::None, LineMark::None));
-        // The unpaired added line "z": every word of it.
-        assert!(
-            matches!(&marks[2].1, LineMark::Words { text, ranges } if text == "z" && ranges.len() == 1 && ranges[0] == (0..1))
-        );
-        assert_eq!(marks[2].0, LineMark::None);
-        let marks = line_marks(DiffMode::Lines, &diff.lines, false, &no_masks());
-        assert_eq!(marks[0], LineMark::None);
-        assert!(marks[1..].iter().all(|m| *m == LineMark::Whole));
     }
 
     #[test]

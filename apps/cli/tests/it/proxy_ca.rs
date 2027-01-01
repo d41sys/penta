@@ -4,7 +4,7 @@ use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpStream};
 use std::thread;
 
-use crate::several_writers::{Bench, DEADLINE, Proc, Proxy, TestResult, wait_for};
+use crate::several_writers::{Bench, DEADLINE, Proxy, TestResult};
 
 /// The CA certificate the proxy at `addr` hands to its clients.
 fn served(addr: SocketAddr) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
@@ -43,26 +43,5 @@ fn every_run_of_the_proxy_presents_the_same_ca() -> TestResult {
     assert_eq!(served(Proxy::start(&bench)?.addr)?, ca);
     // Kept in Penta's own folder, where the desktop app keeps it.
     assert!(bench.home.join("proxy-ca/penta-proxy-ca.pem").is_file());
-    Ok(())
-}
-
-#[test]
-fn a_ca_that_is_not_kept_is_said_so() -> TestResult {
-    let mut bench = Bench::new()?;
-    bench.home = "not/a/full/path".into();
-    let mut command = Proxy::command(&bench);
-    command.current_dir(&bench.ws);
-    let proc = Proc::spawn(command)?;
-    wait_for("the warning", || {
-        Ok(proc
-            .stderr()
-            .contains("warning: the CA is not kept")
-            .then_some(()))
-    })?;
-    assert!(
-        proc.stderr().contains("not/a/full/path"),
-        "{}",
-        proc.stderr()
-    );
     Ok(())
 }

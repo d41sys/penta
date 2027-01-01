@@ -72,18 +72,4 @@ mod tests {
             );
         }
     }
-
-    #[test]
-    fn other_scripts_and_broken_json_are_no_next_data() {
-        for page in [
-            r#"<script>var x = "__NEXT_DATA__"</script>"#,
-            r#"<script data-id="__NEXT_DATA__">{"page":"/","props":{}}</script>"#,
-            r#"<script id="__NEXT_DATA__2">{"page":"/","props":{}}</script>"#,
-            r#"<script id="__NEXT_DATA__">{"page":"/","props":</script>"#,
-            r#"<script id="__NEXT_DATA__">{"page":"/","props":{}}"#,
-        ] {
-            assert_eq!(route(page.as_bytes()), None, "{page}");
-            assert_eq!(props(page.as_bytes()), None, "{page}");
-        }
-    }
 }

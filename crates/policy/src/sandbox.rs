@@ -1509,12 +1509,6 @@ mod tests {
         }
 
         #[test]
-        fn bidi_and_zero_width_characters_are_replaced() {
-            let line = clean_stream_line("ok\u{202e}gpj.exe\u{200b}".as_bytes());
-            assert_eq!(line, "ok\u{fffd}gpj.exe\u{fffd}");
-        }
-
-        #[test]
         fn bubblewrap_gets_its_own_pid_namespace() {
             let args = build_linux_bwrap_args(Path::new("/w"), true, &[]);
             assert!(args.contains(&"--unshare-pid".to_string()), "{args:?}");

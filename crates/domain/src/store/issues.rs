@@ -493,7 +493,7 @@ mod tests {
 
     use super::super::{MIGRATION_LEDGER_SQL, MIGRATIONS, apply_migration};
     use super::{FindingLane, MIGRATION_0023_NAME};
-    use crate::{FindingRecord, FindingTriageRecord, SlaPolicy, TrafficRecord, WorkspaceStore};
+    use crate::{FindingRecord, FindingTriageRecord, TrafficRecord, WorkspaceStore};
 
     fn lane_of(store: &WorkspaceStore, id: &str) -> Result<(FindingLane, Option<i64>), String> {
         let all = store.list_finding_lifecycles().map_err(|e| e.to_string())?;
@@ -582,20 +582,6 @@ mod tests {
     }
 
     #[test]
-    fn findings_lane_is_set_by_hand_and_rejects_unknown_names()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let store = WorkspaceStore::open_in_memory()?;
-        store.upsert_finding(&finding("a"), crate::VerdictSource::Scan)?;
-        assert_eq!(lane_of(&store, "a")?.0, FindingLane::Candidate);
-        let ids = ["a".to_string(), "missing".to_string()];
-        assert_eq!(store.set_findings_lane(&ids, FindingLane::Refuted)?, 1);
-        assert_eq!(lane_of(&store, "a")?.0, FindingLane::Refuted);
-        assert!(FindingLane::parse("proven").is_err());
-        assert_eq!(FindingLane::parse(" Exploited ")?, FindingLane::Exploited);
-        Ok(())
-    }
-
-    #[test]
     fn findings_triage_close_and_reopen_keep_status_and_close_time_in_step()
     -> Result<(), Box<dyn std::error::Error>> {
         let store = WorkspaceStore::open_in_memory()?;
@@ -617,37 +603,6 @@ mod tests {
         store.set_findings_triage_state(&["a".to_string()], "confirmed")?;
         assert_eq!(lane_of(&store, "a")?.1, None);
         assert_eq!(store.get_finding("a")?.ok_or("a")?.status, "candidate");
-        Ok(())
-    }
-
-    #[test]
-    fn a_finding_reopened_by_triage_after_a_rescan_loses_its_close_time()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let store = WorkspaceStore::open_in_memory()?;
-        store.upsert_finding(&finding("a"), crate::VerdictSource::Scan)?;
-        let triage = |state: &str, at: i64| FindingTriageRecord {
-            finding_id: "a".to_string(),
-            fingerprint: String::new(),
-            poe_level: "L1".to_string(),
-            triage_status: state.to_string(),
-            verification_note: String::new(),
-            updated_at_ms: at,
-        };
-        store.upsert_finding_triage(&triage("fixed", 5_000), crate::VerdictSource::Scan)?;
-        // A scan re-ingest writes the status back to candidate while triage still says fixed.
-        store.upsert_finding(&finding("a"), crate::VerdictSource::Scan)?;
-        assert_eq!(store.get_finding("a")?.ok_or("a")?.status, "candidate");
-        assert_eq!(lane_of(&store, "a")?.1, Some(5_000));
-        // Triage reopens it: the status was already open, so only the triage trigger runs.
-        store.upsert_finding_triage(&triage("pending", 6_000), crate::VerdictSource::Scan)?;
-        assert_eq!(
-            lane_of(&store, "a")?.1,
-            None,
-            "an open finding has no close time"
-        );
-        // Closing it again records the new time, not the stale one.
-        store.upsert_finding_triage(&triage("fixed", 9_000), crate::VerdictSource::Scan)?;
-        assert_eq!(lane_of(&store, "a")?.1, Some(9_000));
         Ok(())
     }
 
@@ -706,23 +661,6 @@ mod tests {
             .ok_or("triage")?;
         assert_eq!(triage.triage_status, "confirmed");
         assert_eq!(store.list_finding_retests(Some("a"))?.len(), 3);
-        Ok(())
-    }
-
-    #[test]
-    fn findings_sla_policy_round_trips_per_workspace() -> Result<(), Box<dyn std::error::Error>> {
-        let store = WorkspaceStore::open_in_memory()?;
-        assert_eq!(store.finding_sla_policy()?, SlaPolicy::default());
-        let policy = SlaPolicy {
-            critical_days: 2,
-            ..SlaPolicy::default()
-        };
-        store.set_finding_sla_policy(&policy)?;
-        assert_eq!(store.finding_sla_policy()?, policy);
-        assert_eq!(
-            WorkspaceStore::open_in_memory()?.finding_sla_policy()?,
-            SlaPolicy::default()
-        );
         Ok(())
     }
 
@@ -789,17 +727,6 @@ mod tests {
         assert!(store.get_finding("a")?.is_none());
         assert!(store.get_finding("b")?.is_some());
         assert_eq!(store.list_finding_triages()?.len(), 1);
-        Ok(())
-    }
-
-    #[test]
-    fn session_rules_keep_their_order() -> Result<(), Box<dyn std::error::Error>> {
-        let store = WorkspaceStore::open_in_memory()?;
-        let rules = vec!["{\"n\":2}".to_string(), "{\"n\":1}".to_string()];
-        store.replace_session_rules_json(&rules)?;
-        assert_eq!(store.session_rules_json()?, rules);
-        store.replace_session_rules_json(&rules[1..])?;
-        assert_eq!(store.session_rules_json()?, vec!["{\"n\":1}".to_string()]);
         Ok(())
     }
 

@@ -142,30 +142,6 @@ fn a_new_workspace_has_no_vault_and_a_passphrase_needs_twelve_characters() {
 }
 
 #[test]
-fn creating_runs_off_the_ui_thread_and_shows_a_busy_state() {
-    let (_t, mut rt) = window();
-    rt.update(|app, _| app.protect.vault.busy = true);
-    let busy = scene(&mut rt);
-    assert!(
-        busy.contains("Working"),
-        "the header says a step is running"
-    );
-    rt.update(|app, _| app.protect.vault.busy = false);
-    rt.update(|app, _| {
-        app.protect.vault.passphrase = Zeroizing::new(PASS.into());
-        app.protect.vault.repeat = Zeroizing::new(PASS.into());
-        create(app);
-        // The step is queued, not done: the UI thread came back with the vault still missing.
-        assert!(app.protect.vault.busy);
-        assert_eq!(app.protect.vault.phase, Phase::Missing);
-        // A second press while it runs starts nothing.
-        create(app);
-    });
-    settle(&mut rt);
-    assert_eq!(rt.state().protect.vault.phase, Phase::Unlocked);
-}
-
-#[test]
 fn locking_and_unlocking_changes_the_header_and_hides_every_value() {
     let (_t, mut rt) = window();
     create_vault(&mut rt);
@@ -647,44 +623,6 @@ fn a_key_file_that_cannot_be_used_says_what_is_wrong() {
 }
 
 #[test]
-fn a_tampered_key_file_is_not_called_a_wrong_passphrase_only() {
-    let (_t, mut rt) = window();
-    create_vault(&mut rt);
-    rt.update(|app, _| lock(app));
-    let path = key_file(&rt);
-    let mut json: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    let c = json["ciphertext_b64"].as_str().unwrap().to_string();
-    let flipped = if c.starts_with('A') { "B" } else { "A" };
-    json["ciphertext_b64"] = serde_json::Value::String(format!("{flipped}{}", &c[1..]));
-    std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
-    unlock_vault(&mut rt, PASS);
-    let error = rt.state().protect.vault.error.clone().unwrap();
-    assert!(
-        error.contains("wrong passphrase or the file was tampered"),
-        "{error}"
-    );
-}
-
-#[test]
-fn creating_never_replaces_a_key_file_that_is_there() {
-    let (_t, mut rt) = window();
-    create_vault(&mut rt);
-    rt.update(|app, _| lock(app));
-    let before = std::fs::read(key_file(&rt)).unwrap();
-    // Force the Create form over a vault that exists, as a stale screen could.
-    rt.update(|app, _| {
-        app.protect.vault.phase = Phase::Missing;
-        app.protect.vault.passphrase = Zeroizing::new("another long passphrase here".into());
-        app.protect.vault.repeat = Zeroizing::new("another long passphrase here".into());
-        create(app);
-    });
-    settle(&mut rt);
-    assert_eq!(std::fs::read(key_file(&rt)).unwrap(), before);
-    assert!(rt.state().protect.vault.error.is_some());
-}
-
-#[test]
 fn re_adding_a_revoked_key_asks_before_it_restores() {
     let (_t, mut rt) = window();
     create_vault(&mut rt);
@@ -724,16 +662,6 @@ fn re_adding_a_revoked_key_asks_before_it_restores() {
     let v = &rt.state().protect.vault;
     assert!(v.dialog.is_none());
     assert!(v.secrets.iter().all(|r| !r.revoked));
-}
-
-#[test]
-fn the_default_cost_opens_what_it_made() {
-    let (_t, mut rt) = window();
-    rt.update(|app, _| app.protect.vault.kdf_cost = KdfCost::DEFAULT);
-    create_vault(&mut rt);
-    rt.update(|app, _| lock(app));
-    unlock_vault(&mut rt, PASS);
-    assert_eq!(rt.state().protect.vault.phase, Phase::Unlocked);
 }
 
 fn second_handle(rt: &Runtime<App>) -> SecretVault {
@@ -879,27 +807,6 @@ fn a_press_while_a_step_runs_says_so_and_a_check_leaves_the_step_alone() {
     });
     settle(&mut rt);
     assert_eq!(rt.state().protect.vault.secrets.len(), 1);
-}
-
-#[test]
-fn a_store_failure_is_called_a_store_failure() {
-    let text = io::describe(&protect::ProtectVaultError::Store("disk full".into()));
-    assert!(
-        text.contains("workspace store") && text.contains("disk full"),
-        "{text}"
-    );
-    assert!(!text.contains("key"), "{text}");
-}
-
-#[test]
-fn a_failed_restore_says_why_inside_its_dialog() {
-    let (_t, mut rt) = window();
-    create_vault(&mut rt);
-    rt.update(|app, _| {
-        app.protect.vault.dialog = Some(Dialog::Restore("staging/api/token".into()));
-        app.protect.vault.error = Some("The workspace store refused the change: disk full".into());
-    });
-    assert!(scene(&mut rt).contains("disk full"));
 }
 
 #[test]

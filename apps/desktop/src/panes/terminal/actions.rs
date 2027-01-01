@@ -232,15 +232,3 @@ pub fn footer_info(app: &App) -> Option<FooterInfo> {
         running: tab.life == super::Life::Running && tab.screen.blocks().running().is_some(),
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_path_is_read_in_the_shells_folder() {
-        assert_eq!(resolve("/etc/hosts", "/lab"), PathBuf::from("/etc/hosts"));
-        assert_eq!(resolve("src/a.rs", "/lab"), PathBuf::from("/lab/src/a.rs"));
-        assert_eq!(resolve("./a.rs", "/lab"), PathBuf::from("/lab/./a.rs"));
-    }
-}

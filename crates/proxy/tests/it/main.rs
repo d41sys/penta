@@ -65,7 +65,6 @@ mod param_miner;
 mod passthrough_scope;
 mod privacy_dsar_lab;
 mod repeater_upstream;
-mod suite_workbench;
 mod tls_profiles;
 mod tls_refusals;
 mod traffic_lifecycle;

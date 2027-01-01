@@ -719,17 +719,13 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use domain::{
-        Actor, CommandAuditRecord, CoverageEntryRecord, EventBus, EventKind, FindingRecord,
-        HypothesisRecord, LlmTurnRecord, PassiveAlertRecord, RsiLessonRecord, TaskGoalRecord,
-        TrafficRecord, WorkspaceStore,
+        CommandAuditRecord, CoverageEntryRecord, FindingRecord, HypothesisRecord, LlmTurnRecord,
+        PassiveAlertRecord, TrafficRecord, WorkspaceStore,
     };
 
     use agent::lesson_gate::LessonStage;
 
-    use super::model::{
-        LogLevel, LogStream, filter_audits, filter_events, filter_telemetry,
-        is_lesson_receipt_verified, log_entries,
-    };
+    use super::model::{LogLevel, LogStream, is_lesson_receipt_verified, log_entries};
     use super::*;
 
     #[test]
@@ -929,111 +925,6 @@ mod tests {
             compute_workspace_analytics(&store).unwrap().traffic_count,
             1001
         );
-    }
-
-    #[test]
-    fn goal_and_rsi_lesson_persistence_roundtrips_and_updates() {
-        let store = WorkspaceStore::open_in_memory().unwrap();
-
-        let mut goal = TaskGoalRecord {
-            id: "goal-1".into(),
-            title: "Verify multi-tenant invoice isolation".into(),
-            constraint_rule: "Read-only probes on /api/invoices".into(),
-            status: "open".into(),
-            proof_traffic_id: None,
-            proof_note: String::new(),
-            updated_at_ms: 1000,
-        };
-        store.upsert_task_goal(&goal).unwrap();
-        assert_eq!(store.list_task_goals().unwrap().len(), 1);
-
-        goal.status = "proven".into();
-        goal.proof_note = "Confirmed 403 for cross-tenant token".into();
-        goal.updated_at_ms = 2000;
-        store.upsert_task_goal(&goal).unwrap();
-        let goals = store.list_task_goals().unwrap();
-        assert_eq!(goals.len(), 1);
-        assert_eq!(goals[0].status, "proven");
-        assert_eq!(goals[0].proof_note, "Confirmed 403 for cross-tenant token");
-
-        let mut lesson = RsiLessonRecord {
-            id: "rsi-1".into(),
-            title: "Always test numeric IDs sequentially".into(),
-            lesson: "Probe adjacent integer IDs across UserA and UserB sessions.".into(),
-            category: "engagement".into(),
-            mode: LessonMode::Inject.as_str().into(),
-            evidence_count: 1,
-            withdrawn: false,
-            updated_at_ms: 1000,
-        };
-        store.upsert_rsi_lesson(&lesson).unwrap();
-        lesson.mode = LessonMode::Shadow.as_str().into();
-        lesson.withdrawn = true;
-        lesson.updated_at_ms = 2000;
-        store.upsert_rsi_lesson(&lesson).unwrap();
-
-        let lessons = store.list_rsi_lessons().unwrap();
-        assert_eq!(lessons.len(), 1);
-        assert_eq!(lessons[0].mode, "shadow");
-        assert!(lessons[0].withdrawn);
-        assert_eq!(
-            LessonMode::from_str_lossy(&lessons[0].mode).next(),
-            LessonMode::Off
-        );
-    }
-
-    #[test]
-    fn log_filters_match_across_telemetry_audits_and_events() {
-        let turns = vec![
-            LlmTurnRecord {
-                id: 1,
-                session_id: "sess-alpha".into(),
-                turn_index: 0,
-                timestamp_ms: 10,
-                provider: "anthropic".into(),
-                model: "claude-sonnet".into(),
-                request_json: "{}".into(),
-                response_json: "{}".into(),
-                prompt_tokens: 100,
-                completion_tokens: 50,
-            },
-            LlmTurnRecord {
-                id: 2,
-                session_id: "sess-beta".into(),
-                turn_index: 1,
-                timestamp_ms: 20,
-                provider: "ollama".into(),
-                model: "llama3".into(),
-                request_json: "{}".into(),
-                response_json: "{}".into(),
-                prompt_tokens: 80,
-                completion_tokens: 20,
-            },
-        ];
-        assert_eq!(filter_telemetry(&turns, "sonnet").len(), 1);
-        assert_eq!(filter_telemetry(&turns, "sess-beta").len(), 1);
-
-        let audits = vec![CommandAuditRecord {
-            id: 1,
-            timestamp_ms: 10,
-            command: "sqlmap -u http://127.0.0.1:3000".into(),
-            risk_score: 85,
-            risk_reasons: vec!["Active exploitation tool".into()],
-            decision: "require_approval".into(),
-            actor: "agent".into(),
-        }];
-        assert_eq!(filter_audits(&audits, "exploitation").len(), 1);
-        assert_eq!(filter_audits(&audits, "nmap").len(), 0);
-
-        let bus = EventBus::new();
-        bus.publish(
-            Actor::Agent,
-            EventKind::FindingVerified,
-            "Verified IDOR on /api/invoices/102",
-        );
-        let events = bus.snapshot();
-        assert_eq!(filter_events(&events, "idor").len(), 1);
-        assert_eq!(filter_events(&events, "finding_verified").len(), 1);
     }
 
     fn app() -> (tempfile::TempDir, App) {

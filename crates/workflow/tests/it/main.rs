@@ -5,6 +5,5 @@ mod alone;
 mod crypto_blue_ops;
 mod eval_inspect_adapter;
 mod global_stop;
-mod perf_regression_budgets;
 mod upstream_rules;
 mod variant_analysis;

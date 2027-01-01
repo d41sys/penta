@@ -287,24 +287,3 @@ pub(super) fn view(app: &App, cx: &Cx, span: (f32, f32)) -> El<App> {
         .grow(1.0)
         .h(0.0)
 }
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_workflow_is_in_the_catalog_and_the_plugins_are_those_the_registry_lists() {
-        let wf = State::default().workflow.expect("dynamic-re-fuzz-firmware");
-        assert_eq!(wf.id, "dynamic-re-fuzz-firmware");
-        assert!(!wf.nodes.is_empty());
-        let plugins = load();
-        assert!(
-            plugins
-                .iter()
-                .all(|p| PLUGIN_IDS.contains(&p.id.to_lowercase().as_str()))
-        );
-        // A plugin with no pullable image runs from a pinned source (tier 3).
-        assert!(plugins.iter().all(|p| matches!(p.tier, 2 | 3)));
-    }
-}

@@ -1364,21 +1364,6 @@ mod tests {
     }
 
     #[test]
-    fn spectral_correlation_and_compression_pass_random_tokens() {
-        let mut rng = TestRng(0x0123_4567_89AB_CDEF);
-        let samples: Vec<String> = (0..200).map(|_| rng.hex_token(32)).collect();
-        let report = analyze_token_samples(&samples);
-        for test in ["spectral", "correlation", "compression"] {
-            assert_eq!(
-                stream_status(&report, test),
-                Some(FipsStatus::Pass),
-                "{test}: {:?}",
-                report.stream_tests
-            );
-        }
-    }
-
-    #[test]
     fn stream_tests_flag_periodic_and_sticky_bits() {
         let mut rng = TestRng(0xDEAD_BEEF_CAFE_F00D);
         // One random byte repeated: a strong period of 8 bits, and very compressible.

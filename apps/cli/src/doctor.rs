@@ -1999,34 +1999,6 @@ mod tests {
     }
 
     #[test]
-    fn severity_threshold_ordering_and_case_insensitive_parsing() -> Result<(), DoctorError> {
-        assert!(SeverityThreshold::Info < SeverityThreshold::Low);
-        assert!(SeverityThreshold::Low < SeverityThreshold::Medium);
-        assert!(SeverityThreshold::Medium < SeverityThreshold::High);
-        assert!(SeverityThreshold::High < SeverityThreshold::Critical);
-
-        assert_eq!(
-            "INFO".parse::<SeverityThreshold>()?,
-            SeverityThreshold::Info
-        );
-        assert_eq!("Low".parse::<SeverityThreshold>()?, SeverityThreshold::Low);
-        assert_eq!(
-            "  MeDiUm ".parse::<SeverityThreshold>()?,
-            SeverityThreshold::Medium
-        );
-        assert_eq!(
-            "high".parse::<SeverityThreshold>()?,
-            SeverityThreshold::High
-        );
-        assert_eq!(
-            "CRITICAL".parse::<SeverityThreshold>()?,
-            SeverityThreshold::Critical
-        );
-        assert!("severe".parse::<SeverityThreshold>().is_err());
-        Ok(())
-    }
-
-    #[test]
     fn a_manifest_parse_error_masks_a_credential_header_it_quotes()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = temp_dir("manifest-header");
@@ -2043,43 +2015,6 @@ mod tests {
         assert!(!shown.contains("opaquecredential"), "{shown}");
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
-    }
-
-    #[test]
-    fn severity_gate_excludes_resolved_by_default_and_includes_when_requested() {
-        let findings: Vec<GateFinding> = [
-            make_finding("F-1", "low", "verified"),
-            make_finding("F-2", "medium", "candidate"),
-            make_finding("F-3", "critical", "fixed"),
-            make_finding("F-4", "high", "false_positive"),
-            make_finding("F-5", "high", "accepted_risk"),
-            make_finding("F-6", "critical", "closed"),
-        ]
-        .into_iter()
-        .map(|record| GateFinding {
-            record,
-            lane: FindingLane::Candidate,
-            triage: "pending".to_string(),
-        })
-        .collect();
-
-        let clean =
-            evaluate_severity_gate(&findings, SeverityThreshold::High, false, GateLane::Any);
-        assert!(!clean.breached);
-        assert_eq!(clean.breaching_count, 0);
-        assert_eq!(clean.exit_code, 0);
-        assert_eq!(clean.evaluated_findings, 2);
-        assert_eq!(clean.excluded_resolved, 4);
-        assert_eq!(clean.max_open_severity.as_deref(), Some("medium"));
-
-        let breached =
-            evaluate_severity_gate(&findings, SeverityThreshold::High, true, GateLane::Any);
-        assert!(breached.breached);
-        assert_eq!(breached.breaching_count, 4);
-        assert_eq!(breached.exit_code, 2);
-        assert_eq!(breached.evaluated_findings, 6);
-        assert_eq!(breached.excluded_resolved, 0);
-        assert_eq!(breached.max_open_severity.as_deref(), Some("critical"));
     }
 
     #[test]

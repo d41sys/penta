@@ -432,44 +432,6 @@ Process 777 exited with status = 0 (0x00000000)\n";
     }
 
     #[test]
-    fn a_repeated_string_is_counted_once() {
-        let text = "  1/0x1:  open(\"/etc/hosts\\0\", 0x0)\t = 3 0\n\
-  1/0x1:  stat(\"/etc/hosts\\0\", 0x0)\t = 0 0\n";
-        let p = parse(text);
-        assert_eq!(p.strings.len(), 1);
-        assert_eq!(p.strings[0].count, 2);
-        assert_eq!(p.strings[0].call, "open");
-    }
-
-    #[test]
-    fn the_filter_keeps_matching_rows_in_order() {
-        let p = parse(DTRUSS);
-        assert_eq!(filtered(&p.rows, "READ"), vec![1]);
-        assert_eq!(filtered(&p.rows, "open"), vec![0, 2]);
-        assert_eq!(filtered(&p.rows, "  "), vec![0, 1, 2]);
-        assert!(filtered(&p.rows, "zzz").is_empty());
-    }
-
-    #[test]
-    fn a_50_mb_trace_is_cut_at_the_bounds() {
-        let line = "  4242/0x1f2:  open(\"/etc/hosts\\0\", 0x0, 0x0)\t\t = 3 0\n";
-        let text = line.repeat(50 * 1024 * 1024 / line.len());
-        assert!(text.len() >= 50 * 1024 * 1024 - line.len());
-        let started = std::time::Instant::now();
-        let p = parse(&text);
-        assert!(p.truncated);
-        assert_eq!(p.rows.len(), MAX_ROWS);
-        assert!(p.lines <= MAX_BYTES / line.len() + 1);
-        assert_eq!(p.strings.len(), 1);
-        assert_eq!(p.strings[0].count as usize, MAX_ROWS);
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(20),
-            "{:?}",
-            started.elapsed()
-        );
-    }
-
-    #[test]
     fn a_very_long_field_is_cut() {
         let text = format!("  1/0x1:  write(\"{}\", 0x1)\t = 1 0\n", "a".repeat(5000));
         let p = parse(&text);

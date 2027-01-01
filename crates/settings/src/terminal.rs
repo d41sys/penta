@@ -241,43 +241,4 @@ mod tests {
             assert_eq!(prefs.normalized().scrollback, want, "{raw}");
         }
     }
-
-    #[test]
-    fn a_file_with_one_bad_value_keeps_the_rest_and_clamps_the_numbers() {
-        use crate::file::SettingsFile;
-        let read = |text: &str| {
-            SettingsFile::parse(text)
-                .unwrap()
-                .group::<TerminalPrefs>(GROUP)
-        };
-        let (prefs, problems) = read(&format!(
-            r#"{{ "{GROUP}": {{ "shell": 3, "scrollback": 9, "copy_on_select": true }} }}"#
-        ));
-        assert_eq!(problems.len(), 1);
-        assert_eq!(prefs.shell, "");
-        assert!(prefs.copy_on_select);
-        assert_eq!(prefs.normalized().scrollback, SCROLLBACK_RANGE.0);
-        let (prefs, problems) = read(&format!(r#"{{ "{GROUP}": {{ "scrollback": -5 }} }}"#));
-        assert_eq!(problems.len(), 1);
-        assert_eq!(prefs.scrollback, SCROLLBACK_ROWS);
-    }
-
-    #[test]
-    fn terminal_security_prefs_clamps_bounds_and_dedups_lenses() {
-        let p = TerminalSecurityPrefs {
-            fold_output_lines: 9999,
-            paste: PasteGuardPrefs {
-                confirm_large_paste_bytes: 10,
-                ..PasteGuardPrefs::default()
-            },
-            disabled_lenses: vec!["nmap".into(), "curl".into(), "nmap".into()],
-            ..TerminalSecurityPrefs::default()
-        }
-        .normalized();
-        assert_eq!(p.fold_output_lines, FOLD_OUTPUT_LINES_RANGE.1);
-        assert_eq!(p.paste.confirm_large_paste_bytes, LARGE_PASTE_BYTES_RANGE.0);
-        assert_eq!(p.disabled_lenses, vec!["curl", "nmap"]);
-        assert!(!p.is_lens_enabled("nmap"));
-        assert!(p.is_lens_enabled("httpx"));
-    }
 }

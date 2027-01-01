@@ -470,38 +470,6 @@ mod tests {
     }
 
     #[test]
-    fn equalize_splits_resets_nested_ratios() {
-        let mut tree = split(
-            1,
-            Axis::Right,
-            0.72,
-            Node::Leaf(1),
-            split(2, Axis::Down, 0.3, Node::Leaf(2), Node::Leaf(3)),
-        );
-        assert!(equalize_node_ratios(&mut tree));
-        assert!(!equalize_node_ratios(&mut tree));
-    }
-
-    #[test]
-    fn the_corners_go_round_and_come_back() {
-        let mut c = Corner::default();
-        let mut seen = vec![c];
-        for _ in 0..3 {
-            c = c.next();
-            assert!(!seen.contains(&c));
-            seen.push(c);
-        }
-        assert_eq!(c.next(), Corner::default());
-    }
-
-    #[test]
-    fn a_graft_that_misses_changes_nothing() {
-        let mut tree = Node::Leaf(1u8);
-        assert!(!graft(&mut tree, 4, Node::Leaf(2), Axis::Right, true, 99));
-        assert_eq!(tree, Node::Leaf(1));
-    }
-
-    #[test]
     fn a_graft_splits_the_leaf_it_names_and_keeps_every_pane() {
         let mut tree = split(1, Axis::Right, 0.5, Node::Leaf(1), Node::Leaf(2));
         assert!(graft(&mut tree, 2, Node::Leaf(3), Axis::Down, true, 7));

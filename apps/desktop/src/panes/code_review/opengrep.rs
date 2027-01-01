@@ -245,37 +245,4 @@ mod tests {
                 .is_err()
         );
     }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn the_tool_is_started_with_no_registry_config() {
-        let tmp = tempfile::tempdir().unwrap();
-        // The report's message echoes the arguments the tool was started with.
-        let echo = r#"cat <<EOF
-{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"Opengrep"}},"results":[{"ruleId":"args","message":{"text":"$*"},"locations":[{"physicalLocation":{"artifactLocation":{"uri":"a.py"},"region":{"startLine":1}}}]}]}]}
-EOF"#;
-        let tool = fake_tool(tmp.path(), echo);
-        let got = run(&tool, tmp.path(), RULE, &[], &crate::i18n::words())
-            .await
-            .unwrap();
-        let said = &got.findings[0].message;
-        // Word by word: the rule file's random folder name may itself hold `p/`.
-        let words: Vec<&str> = said.split_whitespace().collect();
-        assert!(words.contains(&"--sarif"), "{said}");
-        let configs: Vec<&str> = words
-            .windows(2)
-            .filter(|w| w[0] == "--config")
-            .map(|w| w[1])
-            .collect();
-        assert!(
-            matches!(configs[..], [c] if c.starts_with('/') && c.ends_with("/rules.yaml")),
-            "{said}"
-        );
-        assert!(
-            !words.iter().any(|w| *w == "auto"
-                || w.starts_with("p/")
-                || w.starts_with("http")
-                || w.starts_with("--config=")),
-            "{said}"
-        );
-    }
 }

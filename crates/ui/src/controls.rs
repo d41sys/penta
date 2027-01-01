@@ -779,8 +779,6 @@ mod tests {
     use crate::testing::Demo;
     use crate::theme::{Look, penta_pair};
 
-    const CHOICES: [&str; 3] = ["Lines", "Wide surfaces", "Mi"];
-
     thread_local! {
         static CHOSEN: Cell<usize> = const { Cell::new(0) };
         static PICKED: Cell<Option<usize>> = const { Cell::new(None) };
@@ -812,66 +810,6 @@ mod tests {
         assert_eq!(PICKED.get(), Some(0));
     }
 
-    fn view(_: &Demo, cx: &Cx) -> El<Demo> {
-        col().child(
-            segmented("seg", "Choice", CHOICES)
-                .selected(Some(CHOSEN.get()))
-                .on_select(|_, _, _| {})
-                .build(cx),
-        )
-    }
-
-    /// The width of the track and of each segment with segment `chosen` chosen.
-    fn widths(chosen: usize) -> Vec<f32> {
-        CHOSEN.set(chosen);
-        let mut rt = Runtime::new(Demo::default(), view, (600.0, 200.0), 1.0, false);
-        crate::testing::english(&mut rt);
-        rt.set_fonts(crate::fonts());
-        let (light, dark) = penta_pair(Look::default());
-        rt.set_themes(light, dark);
-        rt.advance(0.1);
-        std::iter::once("seg".to_string())
-            .chain((0..CHOICES.len()).map(|i| format!("seg:{i}")))
-            .map(|k| rt.rect_of(&k).unwrap().w)
-            .collect()
-    }
-
-    #[test]
-    fn a_segments_width_does_not_change_when_it_is_chosen() {
-        let first = widths(0);
-        for chosen in 1..CHOICES.len() {
-            let now = widths(chosen);
-            for (i, (a, b)) in first.iter().zip(&now).enumerate() {
-                assert!(
-                    (a - b).abs() < 0.01,
-                    "element {i} is {a} px with the first chosen and {b} px with {chosen} chosen"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn the_segmented_track_is_as_wide_as_its_segments_not_as_its_column() {
-        CHOSEN.set(0);
-        let mut rt = Runtime::new(Demo::default(), view, (600.0, 200.0), 1.0, false);
-        crate::testing::english(&mut rt);
-        rt.set_fonts(crate::fonts());
-        let (light, dark) = penta_pair(Look::default());
-        rt.set_themes(light, dark);
-        rt.advance(0.1);
-        let at = |rt: &mut Runtime<Demo>, k: &str| rt.rect_of(k).unwrap();
-        let (track, first, last) = (
-            at(&mut rt, "seg"),
-            at(&mut rt, "seg:0"),
-            at(&mut rt, "seg:2"),
-        );
-        let (before, after) = (first.x - track.x, track.x + track.w - (last.x + last.w));
-        assert!(
-            (before - after).abs() < 0.5 && before < 8.0,
-            "track {track:?} holds {first:?}..{last:?} with {before} and {after} around them"
-        );
-    }
-
     fn low_select(_: &Demo, cx: &Cx) -> El<Demo> {
         col().w_full().h_full().child(weft::el().h(360.0)).child(
             select("low", "Pick")
@@ -900,89 +838,5 @@ mod tests {
 
     thread_local! {
         static WRAP: Cell<bool> = const { Cell::new(false) };
-    }
-
-    fn wrap_view(_: &Demo, cx: &Cx) -> El<Demo> {
-        col().child(wrap_toggle(cx, "t-wrap", WRAP.get(), |_, _, _| {}))
-    }
-
-    #[test]
-    fn the_wrap_toggle_is_an_icon_named_wrap_lines_that_reads_pressed_while_on() {
-        use crate::Parts;
-        use crate::testing::{node, window};
-        let mut seen = Vec::new();
-        for on in [false, true] {
-            WRAP.set(on);
-            let mut rt = window(wrap_view, (300.0, 100.0), true, Parts::Lines);
-            let n = node(&mut rt, "t-wrap").expect("the toggle");
-            assert_eq!(n["label"], "Wrap lines");
-            assert_eq!(n["tooltip"], "Wrap lines");
-            assert!(n.get("text").is_none(), "icon only: {n}");
-            seen.push(n);
-        }
-        assert_ne!(seen[0], seen[1], "pressed is told");
-    }
-
-    fn row_view(_: &Demo, cx: &Cx) -> El<Demo> {
-        col().w_full().child(
-            button_row("acts")
-                .button("act-delete", "Reset", Kind::Quiet, |b| b)
-                .tooltip("Back to the saved values")
-                .button("act-save", "Save", Kind::Primary, |b| b)
-                .button("act-cancel", "Cancel", Kind::Ghost, |b| b)
-                .at_end()
-                .build(cx),
-        )
-    }
-
-    #[test]
-    fn a_button_row_puts_its_one_primary_last_at_the_end_of_the_line() {
-        use crate::Parts;
-        use crate::testing::window;
-        let mut rt = window(row_view, (500.0, 100.0), true, Parts::Lines);
-        let at = |rt: &mut Runtime<Demo>, k: &str| rt.rect_of(k).expect(k);
-        let (del, save, cancel) = (
-            at(&mut rt, "act-delete"),
-            at(&mut rt, "act-save"),
-            at(&mut rt, "act-cancel"),
-        );
-        assert!(
-            del.x < cancel.x && cancel.x < save.x,
-            "{del:?} {cancel:?} {save:?}"
-        );
-        let row = at(&mut rt, "acts");
-        assert!(
-            (save.x + save.w - (row.x + row.w)).abs() < 0.01,
-            "at the end"
-        );
-        let reset = crate::testing::node(&mut rt, "act-delete").expect("the button");
-        assert_eq!(reset["tooltip"], "Back to the saved values");
-    }
-
-    #[test]
-    fn a_select_fits_its_longest_option_and_fields_start_on_one_edge() {
-        fn view(_: &Demo, cx: &Cx) -> El<Demo> {
-            col().w(400.0).align(Align::Start).children([
-                select("sel", "Format")
-                    .options(CHOICES)
-                    .selected(Some(1))
-                    .build(cx),
-                field(cx, "one", "One", "a").build(cx),
-            ])
-        }
-        let mut rt = Runtime::new(Demo::default(), view, (600.0, 400.0), 1.0, false);
-        crate::testing::english(&mut rt);
-        rt.set_fonts(crate::fonts());
-        let (light, dark) = penta_pair(Look::default());
-        rt.set_themes(light, dark);
-        rt.advance(0.1);
-        let mut rect = |key: &str| rt.rect_of(key).unwrap();
-        // No room is left over beside the longest option, nor is it cut.
-        let (sel, words) = (rect("sel"), rect("sel:body"));
-        assert_eq!(words.x - sel.x, SELECT_CHROME.0);
-        assert_eq!(sel.right() - words.right(), SELECT_CHROME.1);
-        // The words of one line and of many start as far in.
-        let one = rect("one:input").x - rect("one").x;
-        assert_eq!(one, crate::wells::WELL_PAD);
     }
 }

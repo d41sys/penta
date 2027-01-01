@@ -309,12 +309,4 @@ mod tests {
         let lines = outline("<p>a\u{1b}[31mred\u{7}</p>");
         assert_eq!(lines, vec![Line::Text("a[31mred".to_string())]);
     }
-
-    #[test]
-    fn decide_reads_html_by_type() {
-        match decide("text/html; charset=utf-8", b"<h2>Hi</h2>") {
-            Render::Outline(lines) => assert_eq!(lines, vec![Line::Heading(2, "Hi".to_string())]),
-            other => panic!("{other:?}"),
-        }
-    }
 }

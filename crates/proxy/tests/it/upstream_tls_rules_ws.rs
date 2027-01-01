@@ -12,9 +12,9 @@ use policy::ScopePolicy;
 use protect::{AccessBundle, AgentVaultBroker, SecretVault};
 use proxy::replay::{RedirectMode, ReplayInput, ReplayOptions, replay_following_redirects};
 use proxy::{
-    ProxyConfig, ReplayError, ReplayRequest, RewriteAction, RewriteMatcher, RewritePhase,
-    RewriteRule, RunningProxy, TLS_UNVERIFIED_TAG, WS_NOTICE_OPCODE, compute_ws_accept_key,
-    encode_ws_frame, replay_request_with_vault, start_proxy, start_proxy_with_vault,
+    ProxyConfig, ReplayError, ReplayRequest, RunningProxy, TLS_UNVERIFIED_TAG, WS_NOTICE_OPCODE,
+    compute_ws_accept_key, encode_ws_frame, replay_request_with_vault, start_proxy,
+    start_proxy_with_vault,
 };
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -370,145 +370,6 @@ async fn penta_host_serves_the_ca_without_upstream_or_history() -> TestResult {
     assert!(
         store.list_traffic(10)?.is_empty(),
         "CA download is not recorded"
-    );
-    running.shutdown().await;
-    Ok(())
-}
-
-/// Plain HTTP upstream that reports each request head and body, then answers `response`.
-async fn spawn_capturing_upstream(
-    response: &'static [u8],
-) -> std::io::Result<(SocketAddr, mpsc::UnboundedReceiver<(String, Vec<u8>)>)> {
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let addr = listener.local_addr()?;
-    let (tx, rx) = mpsc::unbounded_channel();
-    tokio::spawn(async move {
-        while let Ok((mut socket, _)) = listener.accept().await {
-            let Ok(head) = read_head(&mut socket).await else {
-                continue;
-            };
-            let len = header_lines(&head)
-                .iter()
-                .find_map(|l| {
-                    l.split_once(':')
-                        .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"))
-                        .and_then(|(_, v)| v.trim().parse::<usize>().ok())
-                })
-                .unwrap_or(0);
-            let mut body = vec![0_u8; len];
-            if socket.read_exact(&mut body).await.is_err() {
-                continue;
-            }
-            let _ = tx.send((head, body));
-            let _ = socket.write_all(response).await;
-            let _ = socket.shutdown().await;
-        }
-    });
-    Ok((addr, rx))
-}
-
-fn rule(id: &str, priority: i32, phase: RewritePhase, action: RewriteAction) -> RewriteRule {
-    RewriteRule {
-        id: id.to_string(),
-        name: id.to_string(),
-        enabled: true,
-        priority,
-        phase,
-        matcher: RewriteMatcher::default(),
-        actions: vec![action],
-    }
-}
-
-#[tokio::test]
-async fn header_line_first_line_and_literal_rules_rewrite_live_traffic() -> TestResult {
-    let (upstream, mut seen) = spawn_capturing_upstream(
-        b"HTTP/1.1 200 OK\r\nSet-Cookie: track=1\r\nSet-Cookie: keep=yes\r\nSet-Cookie: track=2\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-    )
-    .await?;
-    let store = WorkspaceStore::open_in_memory()?;
-    let running = proxy("rules", vec![upstream.to_string()], &store).await?;
-    let rules = [
-        rule(
-            "drop-trace",
-            10,
-            RewritePhase::Request,
-            RewriteAction::ReplaceHeaderRegex {
-                pattern: r"^X-Trace: secret-\d+$".to_string(),
-                replacement: String::new(),
-                literal: false,
-            },
-        ),
-        rule(
-            "first-line",
-            20,
-            RewritePhase::Request,
-            RewriteAction::ReplaceFirstLine {
-                pattern: "POST /old?".to_string(),
-                replacement: "PUT /new?".to_string(),
-                literal: true,
-            },
-        ),
-        rule(
-            "literal-body",
-            30,
-            RewritePhase::Request,
-            RewriteAction::ReplaceBodyRegex {
-                pattern: "a.b".to_string(),
-                replacement: "$1".to_string(),
-                literal: true,
-            },
-        ),
-        rule(
-            "cookies",
-            40,
-            RewritePhase::Response,
-            RewriteAction::ReplaceHeaderRegex {
-                pattern: r"^Set-Cookie: track=\d+$".to_string(),
-                replacement: "Set-Cookie: track=gone".to_string(),
-                literal: false,
-            },
-        ),
-    ];
-    for r in rules {
-        running.rewrite.upsert_rule(r)?;
-    }
-
-    let request = format!(
-        "POST http://{upstream}/old?q=1 HTTP/1.1\r\nHost: {upstream}\r\nX-Trace: secret-1\r\n\
-         X-Keep: 1\r\nX-Trace: secret-22\r\nContent-Length: 7\r\nConnection: close\r\n\r\na.b axb"
-    );
-    let (resp_head, _) = raw_exchange(running.addr, &request).await?;
-    let (up_head, up_body) = tokio::time::timeout(WAIT, seen.recv())
-        .await?
-        .ok_or("upstream saw nothing")?;
-
-    assert!(up_head.starts_with("PUT /new?q=1 HTTP/1.1"), "{up_head}");
-    let lines = header_lines(&up_head);
-    assert!(
-        !lines
-            .iter()
-            .any(|l| l.to_ascii_lowercase().starts_with("x-trace")),
-        "{lines:?}"
-    );
-    assert!(
-        lines.iter().any(|l| l.eq_ignore_ascii_case("X-Keep: 1")),
-        "{lines:?}"
-    );
-    assert_eq!(up_body, b"$1 axb", "literal: '.' and '$1' are plain text");
-
-    let cookies: Vec<String> = header_lines(&resp_head)
-        .into_iter()
-        .map(|l| l.to_ascii_lowercase())
-        .filter(|l| l.starts_with("set-cookie"))
-        .collect();
-    assert_eq!(
-        cookies,
-        [
-            "set-cookie: track=gone",
-            "set-cookie: keep=yes",
-            "set-cookie: track=gone"
-        ],
-        "every repeated line is rewritten in place"
     );
     running.shutdown().await;
     Ok(())

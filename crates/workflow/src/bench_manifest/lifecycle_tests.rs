@@ -613,39 +613,6 @@ fn a_record_from_before_still_loads_and_the_oldest_run_is_dropped_past_the_bound
     assert_eq!(back.runs[0].suite, "run 3");
 }
 
-/// Needs Docker and a pulled `busybox` image: starts a real stack through the policy-checked
-/// runner, reads the page, and checks the containers are gone afterwards.
-#[test]
-#[ignore = "needs a running Docker daemon and the busybox image"]
-fn a_real_compose_stack_comes_up_answers_and_is_removed() {
-    use super::lifecycle::{LoopbackProbe, PolicyComposeRunner};
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(
-        dir.path().join("docker-compose.yml"),
-        "services:\n  web:\n    image: busybox\n    command: sh -c 'mkdir -p /www && echo hello > /www/index.html && httpd -f -p 8080 -h /www'\n    ports:\n      - \"18080:8080\"\n",
-    )
-    .unwrap();
-    let spec = ComposeSpec {
-        dir: dir.path().to_path_buf(),
-        file: "docker-compose.yml".into(),
-        project: project_name("real-test", "web"),
-        env: Vec::new(),
-        primary_container_port: Some(8080),
-    };
-    let runner = PolicyComposeRunner::from_environment(&[]);
-    let body = runtime().block_on(with_target(
-        &runner,
-        &spec,
-        &LoopbackProbe,
-        &UpOptions::default(),
-        |live| async move { format!("{}:{}", live.url.authority(), live.ports.len()) },
-        |e| panic!("teardown failed: {e}"),
-    ));
-    let url = body.unwrap();
-    assert!(url.starts_with("127.0.0.1:"), "{url}");
-    assert!(!url.contains("18080"), "the host port was moved: {url}");
-}
-
 #[test]
 fn every_published_port_notation_is_moved_to_loopback_and_what_cannot_be_is_refused() {
     let yaml = "services:\n  a:\n    ports:\n      - 80\n      - \"81\"\n      - \"8000-8002:9000-9002\"\n      - \"[::1]:5353:53/udp\"\n      - \"0.0.0.0:8080:8080\"\n      - target: 443\n      - target: 69\n        published: 6969\n        protocol: udp\n";

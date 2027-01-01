@@ -9,8 +9,6 @@ mod export_reports;
 mod global_stop;
 mod import_cli;
 mod ingest_capture_cli;
-mod juice_shop_binary_samples;
-mod juice_shop_mcp;
 mod juice_shop_text_samples;
 mod live_e2e_pipeline;
 mod live_r3_gate_e2e;
