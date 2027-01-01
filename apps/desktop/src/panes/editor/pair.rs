@@ -317,6 +317,9 @@ enum Body<'a> {
 
 type Copy = Rc<dyn Fn(&App) -> String>;
 
+/// What is done with text selected in a half's body.
+type OnSelection = fn(&mut App, &str);
+
 /// One half of a pair.
 pub struct Half<'a> {
     body: Body<'a>,
@@ -324,6 +327,7 @@ pub struct Half<'a> {
     marks: Option<ui::Marks>,
     menu: Option<Menu<'a>>,
     on_menu: Option<fn(&mut App, weft::Point)>,
+    selection: Option<(String, OnSelection)>,
     copy: Option<Copy>,
     title: Option<String>,
     actions: Vec<El<App>>,
@@ -349,6 +353,7 @@ impl<'a> Half<'a> {
             marks: None,
             menu: None,
             on_menu: None,
+            selection: None,
             copy: None,
             title: None,
             actions: Vec::new(),
@@ -499,6 +504,13 @@ impl<'a> Half<'a> {
         items: Vec<MenuOption<App>>,
     ) -> Self {
         self.menu = Some(Menu { model, get, items });
+        self
+    }
+
+    /// An item added to the menu a secondary click opens on text selected in the body, after
+    /// Copy: `chosen` is given the selection.
+    pub fn on_selection(mut self, label: impl Into<String>, chosen: OnSelection) -> Self {
+        self.selection = Some((label.into(), chosen));
         self
     }
 
@@ -882,6 +894,7 @@ fn side(
         marks,
         menu,
         on_menu,
+        selection,
         copy,
         title,
         actions,
@@ -983,7 +996,17 @@ fn side(
             ),
         },
     };
-    let mut body = body;
+    // Inside the element that holds the message menu, so that a click on the selection opens
+    // the selection's menu and not the message's.
+    let mut body = match selection {
+        Some((label, chosen)) => col().selectable().child(
+            body.w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .selection_action(label, move |s: &mut App, _, text| chosen(s, text)),
+        ),
+        None => body,
+    };
     let hung = if fields { &mut head } else { &mut body };
     if let Some(open) = on_menu {
         let target = std::mem::replace(hung, el());

@@ -72,6 +72,11 @@ impl ClientKey {
     }
 }
 
+/// The password of a Basic credential.
+pub(crate) fn password(value: &HeaderValue) -> Option<Vec<u8>> {
+    credentials(value).map(|(_, password)| password)
+}
+
 /// The name and the password of a Basic credential.
 fn credentials(value: &HeaderValue) -> Option<(Vec<u8>, Vec<u8>)> {
     let (scheme, encoded) = value.to_str().ok()?.trim().split_once(' ')?;

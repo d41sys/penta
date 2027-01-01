@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use super::{StoreError, WorkspaceStore};
 
 /// One sealed document per row. The tables it takes over from were never written by the app.
-pub(super) const PROTECT_SEALED_MIGRATION: &str = "0045_protect_sealed";
+pub(super) const PROTECT_SEALED_MIGRATION: &str = "0047_protect_sealed";
 pub(super) const PROTECT_SEALED_SQL: &str = r#"
 CREATE TABLE protect_sealed (
     name TEXT PRIMARY KEY,

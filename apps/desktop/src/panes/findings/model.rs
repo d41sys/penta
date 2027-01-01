@@ -20,7 +20,7 @@ use domain::{
     RetestVerdict, Screenshots, SlaPolicy, VerdictSource, WorkspaceStore,
     export_executive_report_html_linked, export_findings_csv, export_findings_json,
     export_findings_markdown_linked, export_findings_sarif, export_workspace_attestation,
-    export_workspace_pdf, finding_is_open, redact_enriched_findings,
+    export_workspace_pdf, finding_is_open, recorded_origin, redact_enriched_findings,
 };
 use protect::SecretScanner;
 use protect::screenshot::ScreenshotSanitizer;
@@ -1075,18 +1075,17 @@ pub fn promote_passive_alert_in_store(
         .into_iter()
         .find(|a| a.id == alert_id)
         .ok_or_else(|| format!("passive alert #{alert_id} not found"))?;
-    let method = match alert.traffic_id {
-        Some(id) => store
-            .get_traffic_by_id(id)
-            .map_err(|e| e.to_string())?
-            .map(|r| r.method),
+    let exchange = match alert.traffic_id {
+        Some(id) => store.get_traffic_by_id(id).map_err(|e| e.to_string())?,
         None => None,
     };
-    let target = method.map_or_else(
+    let scheme = exchange.as_ref().map(|r| r.scheme).unwrap_or_default();
+    let target = exchange.map_or_else(
         || alert.path.clone(),
-        |method| format!("{method} {}", alert.path),
+        |exchange| format!("{} {}", exchange.method, alert.path),
     );
-    let fp = compute_finding_fingerprint(&alert.rule_id, &alert.host, &target);
+    let origin = recorded_origin(scheme, &alert.host);
+    let fp = compute_finding_fingerprint(&alert.rule_id, &origin, &target);
 
     if let Some(existing_fid) = store
         .find_finding_by_fingerprint(&fp)
