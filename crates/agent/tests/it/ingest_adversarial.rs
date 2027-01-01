@@ -757,6 +757,84 @@ fn ffuf_rows_of_every_host_are_kept_and_a_repeat_adds_none()
 }
 
 #[test]
+fn httpx_rows_of_one_address_are_kept_apart_by_url() -> Result<(), Box<dyn std::error::Error>> {
+    let store = WorkspaceStore::open_in_memory()?;
+    // httpx names the address it connected to as the host, the same for every site there.
+    let urls = [
+        "http://a.test",
+        "http://a.test:8080",
+        "http://b.test",
+        "https://a.test",
+    ];
+    let file: String = urls
+        .iter()
+        .map(|url| {
+            serde_json::json!({ "url": url, "host": "192.0.2.7", "status_code": 200 }).to_string()
+                + "\n"
+        })
+        .collect();
+    for _ in 0..2 {
+        ingest_scan_output(ScanFormat::HttpxJson, &file, &store)?;
+    }
+    let surfaces: Vec<_> = ledger(&store)?.into_iter().map(|r| r.surface).collect();
+    assert_eq!(surfaces, urls);
+    Ok(())
+}
+
+#[test]
+fn trivy_rows_of_one_target_name_are_kept_apart_by_artifact_and_class()
+-> Result<(), Box<dyn std::error::Error>> {
+    let store = WorkspaceStore::open_in_memory()?;
+    let report = |artifact: &str, results: serde_json::Value| {
+        serde_json::json!({ "SchemaVersion": 2, "ArtifactName": artifact, "Results": results })
+            .to_string()
+    };
+    let bad = serde_json::json!([{
+        "VulnerabilityID": "CVE-2021-44228", "PkgName": "log4j-core", "InstalledVersion": "2.14.1"
+    }]);
+    let jars = |vulns: &serde_json::Value| {
+        serde_json::json!({ "Target": "Java", "Class": "lang-pkgs", "Type": "jar",
+            "Vulnerabilities": vulns })
+    };
+    let secrets = serde_json::json!({ "Target": "Java", "Class": "secret" });
+    for file in [
+        report("shop:1.0", serde_json::json!([jars(&bad), secrets])),
+        report(
+            "blog:1.0",
+            serde_json::json!([jars(&serde_json::json!([]))]),
+        ),
+    ] {
+        for _ in 0..2 {
+            ingest_scan_output(ScanFormat::TrivyJson, &file, &store)?;
+        }
+    }
+    let mut said: Vec<_> = ledger(&store)?
+        .into_iter()
+        .map(|r| (r.evidence, r.outcome))
+        .collect();
+    said.sort();
+    let row = |evidence: &str, outcome: &str| (evidence.to_string(), outcome.to_string());
+    assert_eq!(
+        said,
+        [
+            row(
+                "trivy reported 0 issue(s) on Java (lang-pkgs) of blog:1.0",
+                "no_issue_found"
+            ),
+            row(
+                "trivy reported 0 issue(s) on Java (secret) of shop:1.0",
+                "no_issue_found"
+            ),
+            row(
+                "trivy reported 1 issue(s) on Java (lang-pkgs) of shop:1.0",
+                "reported"
+            ),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
 fn a_sarif_run_is_recorded_as_what_it_says_happened() -> Result<(), Box<dyn std::error::Error>> {
     let failed = serde_json::json!([{
         "executionSuccessful": false,
@@ -795,6 +873,11 @@ fn a_sarif_run_is_recorded_as_what_it_says_happened() -> Result<(), Box<dyn std:
             "the run logged an error: cannot parse a.rs",
         ),
         (serde_json::json!({}), "needs_followup", not_said),
+        (
+            serde_json::json!({ "invocations": logged }),
+            "needs_followup",
+            "the run logged an error: cannot parse a.rs",
+        ),
         (
             serde_json::json!({ "results": null }),
             "needs_followup",

@@ -1,6 +1,6 @@
 //! How an audit or a parameter mining run ended, and which inputs it did not test.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -73,10 +73,16 @@ pub enum UntestedReason {
     /// Part of a body could not be read for inputs: it does not parse, is coded in a way that
     /// is not undone, or nests or runs past what is read.
     Unreadable,
+    /// The answers change by themselves, or with any parameter, so nothing can be compared.
+    Unstable,
+    /// A History row chosen for the scan is no longer there.
+    Gone,
+    /// History could not give a chosen row, or the body it recorded.
+    NotRead,
 }
 
 impl UntestedReason {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 17] = [
         Self::NoAnswer,
         Self::BudgetSpent,
         Self::Stopped,
@@ -91,6 +97,9 @@ impl UntestedReason {
         Self::FormDestroys,
         Self::RequestDestroys,
         Self::Unreadable,
+        Self::Unstable,
+        Self::Gone,
+        Self::NotRead,
     ];
 
     /// The strategy left the input out; the scan is whole without it.
@@ -150,6 +159,26 @@ impl Untested {
         }
         let room = MAX_LISTED_UNTESTED.saturating_sub(self.listed.len());
         self.listed.extend(other.listed.into_iter().take(room));
+    }
+
+    /// [`Self::merge`] with what an earlier phase left out of the same requests: a request
+    /// this one already lists as not tested is not listed twice.
+    pub fn merge_unlisted(&mut self, mut earlier: Self) {
+        let listed: BTreeSet<(&str, &str)> = self
+            .listed
+            .iter()
+            .filter(|left| !left.reason.is_by_strategy())
+            .map(|left| (left.method.as_str(), left.url.as_str()))
+            .collect();
+        earlier.listed.retain(|left| {
+            let twice = listed.contains(&(left.method.as_str(), left.url.as_str()));
+            if twice && let Some(count) = earlier.counts.get_mut(&left.reason) {
+                *count -= 1;
+            }
+            !twice
+        });
+        earlier.counts.retain(|_, count| *count > 0);
+        self.merge(earlier);
     }
 
     pub(crate) fn add(

@@ -66,6 +66,15 @@ async fn check(
     pages: Vec<Page>,
     look_first: bool,
 ) -> Result<(DsarVerificationReport, WorkspaceStore), Box<dyn std::error::Error>> {
+    check_markers(pages, &[], look_first).await
+}
+
+/// [`check`] for [`MARKER`] and then `extra` markers.
+async fn check_markers(
+    pages: Vec<Page>,
+    extra: &[&str],
+    look_first: bool,
+) -> Result<(DsarVerificationReport, WorkspaceStore), Box<dyn std::error::Error>> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let count = pages.len();
@@ -108,7 +117,7 @@ async fn check(
     let config = DsarVerifyConfig {
         subject_id: "CASE-1".to_string(),
         canary_marker: MARKER.to_string(),
-        extra_canary_markers: Vec::new(),
+        extra_canary_markers: extra.iter().map(|m| (*m).to_string()).collect(),
         erasure_method: "DELETE".to_string(),
         erasure_url: format!("http://{addr}/erase"),
         erasure_headers: HeaderList::new(),
@@ -161,6 +170,7 @@ async fn an_error_after_the_deletion_is_not_erasure() -> TestResult {
                 &report.canary_hash,
                 DsarVerdict::Unconfirmed,
                 &report.endpoint_statuses,
+                &[],
             )
         );
     }
@@ -361,5 +371,48 @@ async fn a_page_that_does_not_answer_the_first_look_still_ends_the_check() -> Te
         error.downcast_ref::<PrivacyAuditError>(),
         Some(PrivacyAuditError::Transport(_))
     ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_marker_the_first_look_never_saw_is_named_by_position_and_not_called_erased() -> TestResult
+{
+    let pages = vec![(holds(), status("404 Not Found"))];
+    let (report, _) = check_markers(pages, &["+1-555-0142"], true).await?;
+    assert_eq!(report.verdict, DsarVerdict::Unconfirmed);
+    assert_eq!(report.unseen_markers, [2]);
+    assert!(!serde_json::to_string(&report)?.contains("+1-555-0142"));
+    let receipt = |unseen: &[usize]| {
+        compute_dsar_verification_receipt(
+            "CASE-1",
+            &report.canary_hash,
+            report.verdict,
+            &report.endpoint_statuses,
+            unseen,
+        )
+    };
+    assert_eq!(report.verification_receipt, receipt(&[2]));
+    assert_ne!(report.verification_receipt, receipt(&[]));
+
+    // Seen on another page than the first marker, it is covered.
+    let phone = answer("200 OK", b"phone: +1-555-0142");
+    let pages = vec![
+        (holds(), status("404 Not Found")),
+        (phone, status("404 Not Found")),
+    ];
+    let (report, _) = check_markers(pages, &["+1-555-0142"], true).await?;
+    assert_eq!(report.verdict, DsarVerdict::Erased);
+    assert!(report.unseen_markers.is_empty());
+
+    // A report saved before markers were counted still loads.
+    let mut saved = serde_json::to_value(&report)?;
+    saved
+        .as_object_mut()
+        .ok_or("not an object")?
+        .remove("unseen_markers");
+    assert_eq!(
+        serde_json::from_value::<DsarVerificationReport>(saved)?,
+        report
+    );
     Ok(())
 }

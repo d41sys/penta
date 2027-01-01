@@ -475,16 +475,36 @@ fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
         .w_full()
         .child(form::grid(cx, cell_w, cells));
 
+    // Only a saved name is an account a browser can be opened for.
+    let account = Some(draft.saved_name.clone())
+        .filter(|saved| !saved.is_empty() && *saved == draft.name.trim());
+    let rgb = crate::shell::rgb(theme::highlight_color(t, chosen).unwrap_or(t.colors.text_faint));
+    let browser = ui::icon_button(
+        cx,
+        &format!("authz-id-{idx}-browser"),
+        cx.text("authz.identity.open_browser"),
+        crate::shell::icons::global(),
+    )
+    .disabled(account.is_none() || app.shell.opening_browser)
+    .on_press(move |app: &mut App, _| {
+        if let Some(account) = account.clone() {
+            app.open_account_browser(account, rgb);
+        }
+    })
+    .build(cx);
     ui::part("authz-identity")
         .title(title)
-        .actions([ui::icon_button(
-            cx,
-            &format!("authz-id-{idx}-remove"),
-            cx.text("authz.identity.remove"),
-            Builtin::Trash,
-        )
-        .on_press(move |app: &mut App, _| remove_identity(app, idx))
-        .build(cx)])
+        .actions([
+            browser,
+            ui::icon_button(
+                cx,
+                &format!("authz-id-{idx}-remove"),
+                cx.text("authz.identity.remove"),
+                Builtin::Trash,
+            )
+            .on_press(move |app: &mut App, _| remove_identity(app, idx))
+            .build(cx),
+        ])
         .body([col()
             .w_full()
             .grow(1.0)

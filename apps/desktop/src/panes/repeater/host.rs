@@ -12,7 +12,7 @@ use domain::{
 use plugins::{Tier0ProbeResult, run_tier0_http_probe};
 use proxy::group_send::{GroupRequest, GroupSendMode, GroupSendOutcome, send_group};
 use proxy::race::{LastByteRaceReport, run_last_byte_race};
-use proxy::replay::ReplayOptions;
+use proxy::replay::{ReplayError, ReplayOptions};
 use proxy::{AuthMacroOutcome, ReplayRequest, decode_body_for_text, execute_auth_macro};
 use serde_json::json;
 
@@ -189,11 +189,12 @@ impl Host {
         })
     }
 
-    /// Send `requests` (2-32) on separate HTTP/1.1 connections and release their last bytes
-    /// together (`repeater_race`), under the operator policy. Each lands in History.
+    /// Send `requests` (2-32) so that they arrive together (`repeater_race`,
+    /// [`run_last_byte_race`]), under the operator policy. Each lands in History.
     pub fn race(
         &self,
         requests: Vec<ReplayRequest>,
+        over_http1: bool,
     ) -> impl Future<Output = Result<LastByteRaceReport, String>> + Send + 'static {
         let store = self.store.clone();
         let blobs = self.blobs.clone();
@@ -218,12 +219,18 @@ impl Host {
                     blobs: Some(&blobs),
                     bus: Some(&bus),
                     pipeline: Some(&controls),
+                    race_over_http1: over_http1,
                     ..ReplayOptions::default()
                 },
                 Duration::from_millis(15_000),
             )
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| match e {
+                ReplayError::Http2(_) => {
+                    format!("{e}. {}", crate::i18n::text("repeater.race.use_http1"))
+                }
+                e => e.to_string(),
+            })
         })
     }
 

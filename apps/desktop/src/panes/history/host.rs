@@ -2,7 +2,7 @@
 //! Tauri command React's History uses: `purge_traffic_cmd` and the exchange detail with its
 //! exact body bytes for the Hex view.
 
-use domain::store::DeletedTraffic;
+use domain::store::{CompiledRule, DeletedTraffic, Found};
 use domain::{BlobStore, ExportRedactor, HeaderList, TrafficRecord, WorkspaceStore};
 
 use crate::host::{Detail, Host};
@@ -145,7 +145,35 @@ impl Host {
         }
     }
 
+    /// What each rule finds in each exchange of `ids`.
+    pub fn exchange_values(
+        &self,
+        ids: Vec<i64>,
+        rules: Vec<CompiledRule>,
+    ) -> impl Future<Output = Result<Vec<(i64, Vec<Found>)>, String>> + Send + 'static {
+        let store = self.store.clone();
+        async move {
+            tokio::task::spawn_blocking(move || store.exchange_values(&ids, &rules))
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())
+        }
+    }
+
     /// A saved History setting (filters, columns), `None` when never saved.
+    /// The accounts whose browsers History has exchanges from.
+    pub fn history_accounts(
+        &self,
+    ) -> impl Future<Output = Result<Vec<String>, String>> + Send + 'static {
+        let store = self.store.clone();
+        async move {
+            tokio::task::spawn_blocking(move || store.list_traffic_accounts())
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())
+        }
+    }
+
     pub fn history_setting(
         &self,
         key: String,

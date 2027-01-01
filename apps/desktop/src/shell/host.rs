@@ -1,6 +1,7 @@
 //! The host calls the shell and Settings make beside the shared ones in `crate::host`: the
 //! saved appearance, the testing browser, and the CA and listener details of Settings › Proxy.
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -10,11 +11,15 @@ use plugins::{
     ExportedCaBundle, MobileInterceptWizard, MobileWizardConfig, ProxyEndpoint, WorkspaceCaSummary,
     export_mobile_ca_bundle, generate_mobile_intercept_wizard,
 };
-use proxy::{CaCertFormat, ListenerSettings, WorkspaceCa};
+use proxy::{CaCertFormat, ListenerSettings, RunningProxy, WorkspaceCa};
 use settings::profile::WorkspaceProfile;
+use tokio::sync::Mutex;
+use weft::Strings;
 
 use crate::host::{Host, ProxySettings};
-use crate::shell::browser::{self, BrowserPrefs, BrowserView, ProfileMode};
+use crate::shell::browser::{
+    self, BrowserPrefs, BrowserView, InstalledBrowser, ProfileMode, Start,
+};
 
 pub(crate) const TABS_KV: &str = "weft_tabs";
 /// The last saved tab strip that named a pane this version does not have, as it was.
@@ -29,6 +34,89 @@ fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// The running proxy's address and CA pin, starting it with `start` when it is stopped.
+pub(super) async fn running_proxy(
+    proxy: &Mutex<Option<RunningProxy>>,
+    start: impl Future<Output = Result<String, String>>,
+    words: &Strings,
+) -> Result<(SocketAddr, String), String> {
+    let running = async {
+        proxy
+            .lock()
+            .await
+            .as_ref()
+            .map(|p| (p.addr, p.ca_spki_sha256.clone()))
+    };
+    if let Some(found) = running.await {
+        return Ok(found);
+    }
+    start.await?;
+    proxy
+        .lock()
+        .await
+        .as_ref()
+        .map(|p| (p.addr, p.ca_spki_sha256.clone()))
+        .ok_or_else(|| words.get("shell.browser.proxy_stopped").to_string())
+}
+
+/// Start `chosen` with `args`. A browser of Penta's `own` profile is of no use without Penta's
+/// proxy, so it gets a process group of its own, to be guarded so that it ends with Penta.
+pub(super) fn spawn_browser(
+    chosen: &InstalledBrowser,
+    args: Vec<String>,
+    own: bool,
+    words: &Strings,
+) -> Result<std::process::Child, String> {
+    let mut command = std::process::Command::new(&chosen.path);
+    #[cfg(unix)]
+    if own {
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    }
+    #[cfg(not(unix))]
+    let _ = own;
+    command
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| {
+            words.format(
+                "shell.browser.failed_to_start",
+                &[("name", &chosen.name), ("e", &e)],
+            )
+        })
+}
+
+/// Whether `child` left at once: a browser already running with the same profile took the
+/// launch over.
+pub(super) async fn handed_off(child: &mut std::process::Child) -> Result<bool, String> {
+    let started = Instant::now();
+    while started.elapsed() < HANDOFF_WINDOW {
+        if child.try_wait().map_err(|e| e.to_string())?.is_some() {
+            return Ok(true);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Ok(false)
+}
+
+/// Reap `child` whenever it exits, then run `gone`. The process group of the guard that
+/// returns is ended then; a helper of its can be left running after it, and one that starts
+/// the browser again, as after an update, is given the time to.
+pub(super) fn reap(
+    mut child: std::process::Child,
+    gone: impl FnOnce() -> Option<policy::stop::Guard> + Send + 'static,
+) {
+    std::thread::spawn(move || {
+        let _ = child.wait();
+        if let Some(guard) = gone() {
+            std::thread::sleep(Duration::from_secs(3));
+            guard.end_group();
+        }
+    });
 }
 
 /// What a testing browser launch did (`TestingBrowserLaunch`).
@@ -216,23 +304,7 @@ impl Host {
                     (PathBuf::from(data), Some(profile))
                 }
             };
-            let running = proxy
-                .lock()
-                .await
-                .as_ref()
-                .map(|p| (p.addr, p.ca_spki_sha256.clone()));
-            let (addr, spki) = match running {
-                Some(found) => found,
-                None => {
-                    start.await?;
-                    proxy
-                        .lock()
-                        .await
-                        .as_ref()
-                        .map(|p| (p.addr, p.ca_spki_sha256.clone()))
-                        .ok_or_else(|| words.get("shell.browser.proxy_stopped").to_string())?
-                }
-            };
+            let (addr, spki) = running_proxy(&proxy, start, &words).await?;
             // A proxy on every interface is reached through loopback from this machine.
             let client = if addr.ip().is_unspecified() {
                 std::net::SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), addr.port())
@@ -241,51 +313,22 @@ impl Host {
             };
             let proxy_addr = client.to_string();
             std::fs::create_dir_all(&user_data_dir).map_err(|e| e.to_string())?;
-            let mut command = std::process::Command::new(&chosen.path);
-            // Penta's own browser is of no use without Penta's proxy, so it ends with Penta. The
-            // operator's own one is left to them.
-            let ends_with_penta = profile_directory.is_none();
-            #[cfg(unix)]
-            if ends_with_penta {
-                std::os::unix::process::CommandExt::process_group(&mut command, 0);
+            // The operator's own browser is left to them when Penta stops.
+            let own = profile_directory.is_none();
+            let args = browser::launch_args(
+                &proxy_addr,
+                &spki,
+                &user_data_dir,
+                profile_directory.as_deref(),
+                Start::Page(&url),
+            );
+            let mut child = spawn_browser(&chosen, args, own, &words)?;
+            if !own && handed_off(&mut child).await? {
+                return Err(browser::already_running(&chosen.name, &words));
             }
-            let mut child = command
-                .args(browser::launch_args(
-                    &proxy_addr,
-                    &spki,
-                    &user_data_dir,
-                    profile_directory.as_deref(),
-                    &url,
-                ))
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .map_err(|e| {
-                    words.format(
-                        "shell.browser.failed_to_start",
-                        &[("name", &chosen.name), ("e", &e)],
-                    )
-                })?;
-            if profile_directory.is_some() {
-                let started = Instant::now();
-                while started.elapsed() < HANDOFF_WINDOW {
-                    if child.try_wait().map_err(|e| e.to_string())?.is_some() {
-                        return Err(browser::already_running(&chosen.name, &words));
-                    }
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-            }
-            let guard = ends_with_penta.then(|| policy::stop::guard_group(Some(child.id()), None));
-            // Reap the browser whenever it exits. A helper of its can be left running; one that
-            // starts the browser again, as after an update, is given the time to.
-            std::thread::spawn(move || {
-                let _ = child.wait();
-                if let Some(guard) = guard {
-                    std::thread::sleep(Duration::from_secs(3));
-                    guard.end_group();
-                }
-            });
+            // One of Penta's own ends when Penta stops.
+            let guard = own.then(|| policy::stop::guard_group(Some(child.id()), None));
+            reap(child, move || guard);
             bus.publish(
                 Actor::Operator,
                 EventKind::AssetUpdated,

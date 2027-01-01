@@ -965,7 +965,7 @@ impl<'a> Scan<'a, '_> {
             Err(ReplayError::InvalidUrl(..) | ReplayError::Store(_)) => {
                 return Err(UntestedReason::NotSent);
             }
-            Err(ReplayError::Dns(_) | ReplayError::Transport(_)) => {
+            Err(ReplayError::Dns(_) | ReplayError::Transport(_) | ReplayError::Http2(_)) => {
                 return Err(UntestedReason::NoAnswer);
             }
         };

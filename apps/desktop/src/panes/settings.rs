@@ -49,6 +49,7 @@ use weft::{
 
 use crate::App;
 use crate::backend::user_settings::UserSettings;
+use crate::shell::account_browser::AccountProfile;
 use crate::shell::appearance::Appearance;
 use crate::shell::browser::BrowserView;
 use crate::shell::host::ProxyPage;
@@ -467,6 +468,8 @@ pub struct State {
     bind_input: String,
     port_input: String,
     browsers: Option<BrowserView>,
+    account_profiles: Vec<AccountProfile>,
+    delete_profile: Option<AccountProfile>,
     browser_open: bool,
     profile_open: bool,
     language_open: bool,
@@ -513,6 +516,7 @@ fn close(app: &mut App) {
     app.scope.nav_open = false;
     // A dialog left open, and what was typed in it, goes with the panel.
     app.scope.upstream = upstream::UpstreamState::default();
+    app.scope.delete_profile = None;
 }
 
 /// The panel, while it is open: a dialog over a dim, the nav and the section inside it.
@@ -544,6 +548,7 @@ pub fn dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
         .into_iter()
         .chain(upstream::dialog(app, cx))
         .chain(local_only::dialog(app, cx))
+        .chain(general::dialog(app, cx))
         .collect()
 }
 

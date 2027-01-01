@@ -1,7 +1,7 @@
 //! Tab groups and the actions on several tabs at once: make a group, put a tab in or out of
 //! one, rename, colour, fold; close tabs to a side or all of them and reopen the last closed;
 //! and send a group (or every tab) in sequence over one connection, in sequence over a
-//! connection each, or in parallel through the race engine.
+//! connection each, or in parallel through the race engine, which says how it released them.
 
 use std::sync::Arc;
 
@@ -359,6 +359,10 @@ pub fn send_tabs(app: &mut App, ids: Vec<String>, mode: GroupSendMode) {
                     return;
                 }
             };
+            if let Some(release) = outcomes.iter().find_map(|o| o.release.as_ref()) {
+                let words = super::race::summary(release, &raced_statuses(&outcomes));
+                app.toast(Tone::Neutral, words);
+            }
             for (p, outcome) in prepared.into_iter().zip(outcomes) {
                 let sent = sent_of(sent_at, &p, outcome);
                 if let Some(tab) = app.repeater.tab_by_id(&p.id) {
@@ -374,6 +378,14 @@ pub fn send_tabs(app: &mut App, ids: Vec<String>, mode: GroupSendMode) {
             flush(app);
         },
     );
+}
+
+/// What the race itself got for each request, not where a redirect after it ended.
+fn raced_statuses(outcomes: &[GroupSendOutcome]) -> Vec<Option<u16>> {
+    outcomes
+        .iter()
+        .map(|o| o.hops.first().map(|h| h.status_code))
+        .collect()
 }
 
 /// One tab's part of a group send, a hop per exchange of its redirect chain. The responses
@@ -393,7 +405,7 @@ fn sent_of(sent_at_ms: i64, p: &Prepared, o: GroupSendOutcome) -> Sent {
                 body: Arc::default(),
                 body_len: 0,
                 duration_ms: h.duration_ms,
-                version: None,
+                version: Some(h.http_version),
                 reused: None,
                 restored: Restored::Pending,
             })
@@ -405,7 +417,12 @@ fn sent_of(sent_at_ms: i64, p: &Prepared, o: GroupSendOutcome) -> Sent {
         raw: p.raw.clone(),
         stop: o.stop,
         hops,
-        error: o.error,
+        error: if o.http1_may_work {
+            o.error
+                .map(|e| format!("{e}. {}", crate::i18n::text("repeater.group.use_http1")))
+        } else {
+            o.error
+        },
     }
 }
 
@@ -413,7 +430,7 @@ fn sent_of(sent_at_ms: i64, p: &Prepared, o: GroupSendOutcome) -> Sent {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use proxy::group_send::GroupHop;
-    use proxy::replay::{RedirectMode, RedirectStop};
+    use proxy::replay::{HttpVersion, RedirectMode, RedirectStop};
 
     use super::*;
 
@@ -529,6 +546,7 @@ mod tests {
             status_code,
             traffic_id,
             duration_ms: 3,
+            http_version: HttpVersion::Http2,
         };
         let ok = sent_of(
             1,
@@ -541,6 +559,8 @@ mod tests {
                 ],
                 stop: RedirectStop::Final,
                 error: None,
+                release: None,
+                http1_may_work: false,
             },
         );
         assert_eq!(ok.stop, RedirectStop::Final);
@@ -563,9 +583,46 @@ mod tests {
                 hops: Vec::new(),
                 stop: RedirectStop::Failed,
                 error: Some("closed".into()),
+                release: None,
+                http1_may_work: false,
             },
+        );
+        assert!(
+            ok.hops
+                .iter()
+                .all(|h| h.version == Some(HttpVersion::Http2))
         );
         assert_eq!(failed.stop, RedirectStop::Failed);
         assert_eq!(failed.error.as_deref(), Some("closed"));
+
+        let redirected = GroupSendOutcome {
+            index: 0,
+            hops: vec![
+                hop("http://a.test/", 302, 8),
+                hop("http://a.test/done", 200, 9),
+            ],
+            stop: RedirectStop::Final,
+            error: None,
+            release: None,
+            http1_may_work: false,
+        };
+        assert_eq!(raced_statuses(&[redirected]), [Some(302)]);
+
+        let unfit = sent_of(
+            1,
+            &p,
+            GroupSendOutcome {
+                index: 0,
+                hops: Vec::new(),
+                stop: RedirectStop::Failed,
+                error: Some("HTTP/2: too many".into()),
+                release: None,
+                http1_may_work: true,
+            },
+        );
+        assert_eq!(
+            unfit.error.as_deref(),
+            Some("HTTP/2: too many. You can send it in parallel over HTTP/1.1 from the same menu.")
+        );
     }
 }

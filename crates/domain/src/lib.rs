@@ -115,7 +115,7 @@ pub use export::{
 };
 pub use export::{
     CvssV4Error, CvssV4Score, EnrichedFinding, ExportRedactionGate, ExportRedactor,
-    LivingRemediation, ReportVerdict, VerdictAuthor, deduplicate_enriched_findings,
+    LivingRemediation, ReportVerdict, VerdictAuthor, csv_escape, deduplicate_enriched_findings,
     enrich_findings, export_executive_report_html, export_executive_report_html_linked,
     export_findings_csv, export_findings_json, export_findings_markdown,
     export_findings_markdown_linked, export_findings_sarif, export_findings_sarif_value,
@@ -387,6 +387,7 @@ mod tests {
                 "0038_retest_applied",
                 "0039_session_logins",
                 "0040_finding_identity",
+                "0041_traffic_account",
             ]
         );
 

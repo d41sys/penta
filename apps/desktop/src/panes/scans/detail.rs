@@ -1015,10 +1015,22 @@ fn line_view(app: &App, cx: &Cx, detail: &ScanTaskDetail, line: Line, width: f32
             let cells = [
                 name,
                 grid::words(&ink, kind, ink.muted),
-                grid::mono(&ink, format!("{} {}", left.method, left.url), ink.muted),
+                grid::mono(
+                    &ink,
+                    format!("{} {}", left.method, left.url)
+                        .trim_start()
+                        .to_string(),
+                    ink.muted,
+                ),
             ];
             let row = untested().row(false, cells.into_iter().map(Some));
-            row_menu(row, &left.method, &left.url, None)
+            // A History row that could not be read has no method, and no address to offer.
+            let url = if left.method.is_empty() {
+                ""
+            } else {
+                &left.url
+            };
+            row_menu(row, &left.method, url, None)
         }
         Line::Unlisted(_, more) | Line::SkippedMore(_, more) => {
             grid::note(cx, cx.format("scans.and_more", &[("count", &more)]))

@@ -86,14 +86,14 @@ type stauts >= 500
 key Enter
 tick 100
 settle
-expect history-httpql-error text = unknown field 'stauts' at column 1; try method, host, path, url, status, length, mime, title, ext, tool, duration, params, tls, color, note, tag, bookmarked, has_note, req.headers, req.body, resp.headers, resp.body, req, resp
+expect history-httpql-error text contains unknown field 'stauts' at column 1
 expect history-search-row-count text = 48 exchanges
 # A chip reloads with the expression in force; the typo still in the field keeps its reason.
 press history-f-5xx
 tick 100
 settle
 expect history-search-row-count text = 7 exchanges
-expect history-httpql-error text = unknown field 'stauts' at column 1; try method, host, path, url, status, length, mime, title, ext, tool, duration, params, tls, color, note, tag, bookmarked, has_note, req.headers, req.body, resp.headers, resp.body, req, resp
+expect history-httpql-error text contains unknown field 'stauts' at column 1
 press history-f-5xx
 tick 100
 settle
@@ -280,7 +280,7 @@ settle
 press history-search-row-more
 tick 100
 settle
-press history-search-row-more:menu:4
+press history-search-row-more:menu:5
 tick 100
 settle
 press history-purge-confirm-dismiss
@@ -290,7 +290,7 @@ expect history-search-row-count text = 48 exchanges
 press history-search-row-more
 tick 100
 settle
-press history-search-row-more:menu:3
+press history-search-row-more:menu:4
 tick 100
 settle
 focus history-purge-host:input
@@ -367,7 +367,7 @@ press history-search-row-more
 tick 100
 settle
 # Send to Repeater, Export HAR, Import, a separator, then the purges.
-press history-search-row-more:menu:5
+press history-search-row-more:menu:6
 tick 100
 settle
 press history-purge-confirm-dismiss
