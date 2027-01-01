@@ -569,12 +569,15 @@ async fn an_endpoint_too_slow_to_time_is_counted_as_not_tested() -> TestResult {
 async fn a_cl_0_probe_that_hangs_or_is_turned_away_is_counted_as_not_tested() -> TestResult {
     const MISSING: &str = "404 Not Found";
     const BUSY: &str = "503 Service Unavailable";
-    // The answer to an unknown page, and to the request behind the probe.
-    for (status, behind, reason) in [
-        (MISSING, None, UntestedReason::NoAnswer),
-        (BUSY, None, UntestedReason::Refused),
-        (MISSING, Some(BUSY), UntestedReason::Refused),
-    ] {
+    // The answer to an unknown page, and those to the probe and the request behind it, after
+    // which the connection closes. Without one the probe hangs.
+    let cases: [(&str, &[&str], UntestedReason); 4] = [
+        (MISSING, &[], UntestedReason::NoAnswer),
+        (BUSY, &[], UntestedReason::Refused),
+        (MISSING, &["200 OK", BUSY], UntestedReason::Refused),
+        (MISSING, &[BUSY], UntestedReason::Refused),
+    ];
+    for (status, pair, reason) in cases {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         tokio::spawn(async move {
@@ -586,15 +589,14 @@ async fn a_cl_0_probe_that_hangs_or_is_turned_away_is_counted_as_not_tested() ->
                     };
                     let head = String::from_utf8_lossy(&buf[..n]).into_owned();
                     if head.contains("X-Ignore") {
-                        let Some(behind) = behind else {
+                        if pair.is_empty() {
                             tokio::time::sleep(Duration::from_secs(5)).await;
-                            return;
-                        };
-                        let pair = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n\
-                             HTTP/1.1 {behind}\r\nContent-Length: 0\r\n\r\n"
-                        );
-                        let _ = stream.write_all(pair.as_bytes()).await;
+                        }
+                        let answers: String = pair
+                            .iter()
+                            .map(|one| format!("HTTP/1.1 {one}\r\nContent-Length: 0\r\n\r\n"))
+                            .collect();
+                        let _ = stream.write_all(answers.as_bytes()).await;
                         return;
                     }
                     let known = head.starts_with("GET /app ") || head.starts_with("POST ");
@@ -634,7 +636,7 @@ async fn a_cl_0_probe_that_hangs_or_is_turned_away_is_counted_as_not_tested() ->
         )
         .await;
         assert_eq!(report.findings, 0);
-        assert_eq!(report.untested.count(reason), 1, "{status} {behind:?}");
+        assert_eq!(report.untested.count(reason), 1, "{status} {pair:?}");
         assert_eq!(report.untested.total(), 1);
     }
     Ok(())

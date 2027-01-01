@@ -45,7 +45,7 @@ impl ClientKey {
     }
 }
 
-fn password(value: &HeaderValue) -> Option<Vec<u8>> {
+pub(crate) fn password(value: &HeaderValue) -> Option<Vec<u8>> {
     let (scheme, encoded) = value.to_str().ok()?.trim().split_once(' ')?;
     if !scheme.eq_ignore_ascii_case("basic") {
         return None;

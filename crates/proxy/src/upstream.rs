@@ -789,14 +789,22 @@ pub(crate) fn reaches_ip(ip: IpAddr, bound: IpAddr) -> bool {
 }
 
 /// Whether `ip` is an address of one of this machine's interfaces: only such an address can be
-/// bound. Nothing is sent.
-fn is_interface_address(ip: IpAddr) -> bool {
-    !ip.is_multicast() && std::net::UdpSocket::bind((ip, 0)).is_ok()
+/// bound. Nothing is sent. Another failure, as when no descriptor is left, says nothing about the
+/// address and is not read as "not ours": callers refuse a target, or keep a port, on `true`.
+pub(crate) fn is_interface_address(ip: IpAddr) -> bool {
+    !ip.is_multicast() && binds(std::net::UdpSocket::bind((ip, 0)))
+}
+
+fn binds<T>(bound: std::io::Result<T>) -> bool {
+    bound.map_or_else(
+        |e| e.kind() != std::io::ErrorKind::AddrNotAvailable,
+        |_| true,
+    )
 }
 
 /// Whether `host` is this machine as a listener bound to `bind` sees it: a loopback or
 /// unspecified address in any spelling, `localhost`, or `bind` itself.
-fn is_this_machine(host: &str, bind: IpAddr) -> bool {
+pub(crate) fn is_this_machine(host: &str, bind: IpAddr) -> bool {
     let host = host.trim().trim_matches(['[', ']']).trim_end_matches('.');
     if is_localhost(host) {
         return true;
@@ -1037,5 +1045,15 @@ mod tests {
         assert!(is_own_listener(other.path(), url));
         assert!(!is_own_listener(workspace.path(), url));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod interface_tests {
+    #[test]
+    fn running_out_of_descriptors_does_not_say_the_address_is_gone() {
+        let failed = |kind| super::binds::<()>(Err(std::io::Error::from(kind)));
+        assert!(failed(std::io::ErrorKind::Other));
+        assert!(!failed(std::io::ErrorKind::AddrNotAvailable));
     }
 }
