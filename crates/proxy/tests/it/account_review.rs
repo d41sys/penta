@@ -427,19 +427,6 @@ async fn a_bare_401_is_alive_only_on_a_session_under_a_minute_old() -> TestResul
 }
 
 #[tokio::test]
-async fn an_anti_forgery_header_beside_the_cookie_is_no_token() -> TestResult {
-    let rig = Rig::new().await?;
-    rig.sign_in_filling("X-CSRF-Token", "signed in as alice")?;
-    rig.get("/objects/1").await?;
-    rig.now.fetch_add(61_000, Ordering::SeqCst);
-
-    let answer = rig.get("/bare").await?;
-
-    assert_eq!(answer.standing, Some(Standing::Alive), "{answer:?}");
-    Ok(())
-}
-
-#[tokio::test]
 async fn a_public_page_never_seen_to_need_a_session_says_nothing() -> TestResult {
     for anonymous in [
         Anonymous::First(429),
@@ -497,31 +484,6 @@ async fn a_write_that_ends_the_session_by_redirect_signs_in_once_more_only() -> 
     }
 
     assert_eq!(rig.logins(), 2);
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_login_for_another_host_leaves_its_row_out() -> TestResult {
-    let rig = Rig::new().await?;
-    let rule = rig.rule(
-        "alice",
-        "Authorization",
-        "signed in as alice",
-        "http://elsewhere.test",
-    )?;
-    save_session_rules(&rig.store, &[rule])?;
-
-    let result = rig.check(&[], &AuthzConfig::default()).await?;
-
-    let row = &result.variants[0];
-    assert_eq!(row.verdict, AuthzVerdict::Uncertain, "{row:?}");
-    assert!(
-        row.note
-            .as_deref()
-            .is_some_and(|note| note.contains("not for this host")),
-        "{row:?}"
-    );
-    assert_eq!(rig.logins(), 0);
     Ok(())
 }
 

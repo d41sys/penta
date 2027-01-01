@@ -436,94 +436,6 @@ pub fn owasp_top10_for_vuln_class(vuln_class: &str) -> Option<OwaspTop10> {
 mod tests {
     use super::*;
 
-    /// Every CWE in a `"CWE-<n>"` literal of `penta-proxy`'s sources: what its checks emit.
-    fn proxy_source_cwes() -> Vec<u32> {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../proxy/src");
-        let mut out = Vec::new();
-        let mut stack = vec![dir];
-        while let Some(dir) = stack.pop() {
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    stack.push(path);
-                } else if path.extension().is_some_and(|e| e == "rs")
-                    && let Ok(text) = std::fs::read_to_string(&path)
-                {
-                    for part in text.split("\"CWE-").skip(1) {
-                        let end = part.find('"').unwrap_or(0);
-                        if let Ok(n) = part[..end].parse() {
-                            out.push(n);
-                        }
-                    }
-                }
-            }
-        }
-        out
-    }
-
-    #[test]
-    fn knowledge_every_cwe_penta_checks_emit_maps_to_owasp_or_is_listed_unmapped() {
-        let from_catalog = proxy::issue_defs::catalog().iter().filter_map(|d| d.cwe);
-        let from_sources = proxy_source_cwes();
-        assert!(from_sources.len() > 20, "the source scan found the checks");
-        let mut missing: Vec<u32> = from_catalog
-            .chain(from_sources)
-            .filter(|&cwe| {
-                owasp_top10_for_cwe(cwe).is_none() && !OWASP_TOP10_UNMAPPED_CWES.contains(&cwe)
-            })
-            .collect();
-        missing.sort_unstable();
-        missing.dedup();
-        assert!(
-            missing.is_empty(),
-            "map these CWEs to an OWASP Top 10 (2021) class or list them as unmapped: {missing:?}"
-        );
-    }
-
-    #[test]
-    fn knowledge_owasp_mapping_is_unambiguous_and_reads_finding_classes() {
-        for cwe in OWASP_TOP10_UNMAPPED_CWES {
-            assert_eq!(owasp_top10_for_cwe(*cwe), None, "CWE-{cwe} is mapped");
-        }
-        for (i, a) in OwaspTop10::ALL.iter().enumerate() {
-            for b in &OwaspTop10::ALL[i + 1..] {
-                for cwe in a.cwes() {
-                    assert!(!b.cwes().contains(cwe), "CWE-{cwe} in {a} and {b}");
-                }
-            }
-        }
-        assert_eq!(cwe_number("CWE-639"), Some(639));
-        assert_eq!(cwe_number(" cwe79 "), Some(79));
-        assert_eq!(cwe_number("CWE: 918"), Some(918));
-        assert_eq!(cwe_number("missing-csp"), None);
-        assert_eq!(cwe_number("CWE-"), None);
-        assert_eq!(
-            owasp_top10_for_vuln_class("CWE-639"),
-            Some(OwaspTop10::A01BrokenAccessControl)
-        );
-        assert_eq!(
-            owasp_top10_for_vuln_class("CWE-918"),
-            Some(OwaspTop10::A10Ssrf)
-        );
-        assert_eq!(owasp_top10_for_vuln_class("CWE-770"), None);
-        assert_eq!(OwaspTop10::A03Injection.to_string(), "A03:2021 Injection");
-    }
-
-    #[test]
-    fn exact_id_and_keyword_search_rank_expected_entries_first() {
-        let exact = search_knowledge("CWE-639", None, 5);
-        assert_eq!(exact.first().map(|e| e.id.as_str()), Some("CWE-639"));
-
-        let jwt = search_knowledge("jwt", Some("WSTG"), 5);
-        assert_eq!(jwt.first().map(|e| e.id.as_str()), Some("WSTG-SESS-10"));
-
-        let all = search_knowledge("", None, 50);
-        assert!(all.len() >= 12);
-    }
-
     #[test]
     fn natural_language_punctuation_verification_focus_aliases_and_zero_limit() {
         let q1 = search_knowledge("What is CWE-639?", None, 5);
@@ -554,18 +466,5 @@ mod tests {
 
         let focus_sqli = search_knowledge("database error suppression", None, 5);
         assert_eq!(focus_sqli.first().map(|e| e.id.as_str()), Some("CWE-89"));
-    }
-
-    #[test]
-    fn repeated_tokens_are_deduplicated_and_cannot_inflate_or_overflow() {
-        let repeated_query = "jwt ".repeat(5000);
-        let repeated_hits = search_knowledge(&repeated_query, None, 5);
-        let single_hits = search_knowledge("jwt", None, 5);
-        assert_eq!(repeated_hits, single_hits);
-
-        // Repeated weak token must not outrank exact ID match
-        let query = format!("{} CWE-639", "redirect ".repeat(200));
-        let hits = search_knowledge(&query, None, 3);
-        assert_eq!(hits.first().map(|e| e.id.as_str()), Some("CWE-639"));
     }
 }

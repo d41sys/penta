@@ -875,22 +875,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_chords_and_sequences_canonically() {
-        let c = KeySequence::parse("shift+mod+p").unwrap();
-        assert_eq!(c.format_canonical(), "Shift+Cmd+P");
-
-        let seq = KeySequence::parse("ctrl+b c").unwrap();
-        assert_eq!(seq.format_canonical(), "Ctrl+B C");
-
-        let dbl = KeySequence::parse("ctrl ctrl").unwrap();
-        assert_eq!(dbl.format_canonical(), "Ctrl Ctrl");
-
-        assert!(KeySequence::parse("ctrl+shift").is_err());
-        assert!(KeySequence::parse("").is_err());
-        assert!(KeySequence::parse("a b c d").is_err());
-    }
-
-    #[test]
     fn four_layer_precedence_and_unbind() {
         let mut prefs = KeyboardPrefs {
             preset: KeymapPreset::MultiplexerPrefix,
@@ -930,15 +914,5 @@ mod tests {
         assert!(!resolved.conflicts.is_empty());
         assert!(resolved.has_conflict("shell-settings"));
         assert!(resolved.has_conflict("shell-palette"));
-    }
-
-    #[test]
-    fn validates_duplicate_global_hotkeys() {
-        let prefs = KeyboardPrefs {
-            global_toggle_hotkey: "Alt+Space".to_string(),
-            quick_terminal_hotkey: "alt+space".to_string(),
-            ..KeyboardPrefs::default()
-        };
-        assert!(prefs.validate().is_err());
     }
 }

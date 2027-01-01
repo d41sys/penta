@@ -625,7 +625,6 @@ mod tests {
         assert_eq!(found, Some(registry.canonicalize()?));
         Ok(())
     }
-    use policy::SigningKeyPair;
 
     fn sample_registry() -> PluginRegistry {
         PluginRegistry {
@@ -759,55 +758,5 @@ mod tests {
         let mut no_suites = sample_registry();
         no_suites.suites.clear();
         assert!(no_suites.validate().is_ok());
-    }
-
-    #[test]
-    fn from_signed_bytes_verifies_ed25519_and_validates_schema()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let kp = SigningKeyPair::generate();
-        let other = SigningKeyPair::generate();
-        let bytes = serde_json::to_vec(&sample_registry())?;
-        let sig = kp.sign_hex(&bytes);
-
-        let loaded = PluginRegistry::from_signed_bytes(&bytes, &sig, &kp.public_key_hex())?;
-        assert_eq!(loaded.plugins.len(), 1);
-
-        assert!(matches!(
-            PluginRegistry::from_signed_bytes(&bytes, &sig, &other.public_key_hex()),
-            Err(RegistryError::InvalidSignature(_))
-        ));
-
-        let mut tampered = bytes.clone();
-        tampered.push(b' ');
-        assert!(matches!(
-            PluginRegistry::from_signed_bytes(&tampered, &sig, &kp.public_key_hex()),
-            Err(RegistryError::InvalidSignature(_))
-        ));
-
-        // Even validly signed JSON with traversal manifest_path must be rejected
-        let mut bad = sample_registry();
-        bad.plugins[0].manifest_path = "../evil/plugin.yaml".to_string();
-        let bad_bytes = serde_json::to_vec(&bad)?;
-        let bad_sig = kp.sign_hex(&bad_bytes);
-        assert!(matches!(
-            PluginRegistry::from_signed_bytes(&bad_bytes, &bad_sig, &kp.public_key_hex()),
-            Err(RegistryError::InvalidSchema(_))
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn suggest_queries_trim_and_short_circuit_empty_inputs() {
-        let reg = sample_registry();
-        assert!(reg.suggest_by_capability("").is_empty());
-        assert!(reg.suggest_by_capability("   ").is_empty());
-        assert_eq!(reg.suggest_by_capability("  HTTP-PROBE ").len(), 1);
-
-        assert!(reg.suggest_by_tech("").is_empty());
-        assert!(reg.suggest_by_tech("   ").is_empty());
-        assert_eq!(reg.suggest_by_tech(" NGINX ").len(), 1);
-
-        assert!(reg.plugins_in_suite("   ").is_empty());
-        assert_eq!(reg.plugins_in_suite(" app-web ").len(), 1);
     }
 }

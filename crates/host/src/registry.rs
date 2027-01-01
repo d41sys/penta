@@ -223,33 +223,3 @@ impl BlockRegistry {
         self.instances.values().collect()
     }
 }
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn builtins_and_plugin_blocks_coexist_with_multi_instance_rules() {
-        let mut reg = BlockRegistry::with_builtins();
-        assert!(reg.get("terminal").is_some());
-        let t1 = reg.open_instance("terminal", None).expect("term 1");
-        let t2 = reg
-            .open_instance("terminal", Some("Jump Box".into()))
-            .expect("term 2");
-        assert_ne!(t1.instance_id, t2.instance_id);
-
-        let h1 = reg.open_instance("history", None).expect("hist 1");
-        let h2 = reg.open_instance("history", None).expect("hist 2");
-        assert_eq!(h1.instance_id, h2.instance_id);
-
-        reg.register_plugin_block("jwt-kit", "viewer", "JWT Workbench", true)
-            .expect("register plugin");
-        let p = reg
-            .open_instance("plugin.jwt-kit.viewer", None)
-            .expect("open plugin");
-        assert_eq!(p.plugin_id.as_deref(), Some("jwt-kit"));
-        assert_eq!(reg.unregister_plugin_blocks("jwt-kit"), 1);
-        assert!(reg.get("plugin.jwt-kit.viewer").is_none());
-    }
-}

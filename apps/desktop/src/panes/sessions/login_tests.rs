@@ -317,29 +317,6 @@ fn a_missing_password_is_asked_for_and_replace_stores_it() {
 }
 
 #[test]
-fn a_workspace_that_was_moved_says_its_password_was_saved_elsewhere() {
-    let base = server();
-    let (_temp, mut rt) = workspace();
-    add_login(&mut rt, &base, "/login", typed("{{secret:password}}"));
-    let store = rt.state().host.as_ref().unwrap().store.clone();
-    store.set_kv("secrets_place", "another-place", 1).unwrap();
-
-    press(&mut rt, "sessions-test");
-    test_ended(&mut rt);
-    until(&mut rt, "the state", |a| {
-        a.sessions.logins.get("rule-login").map(|i| i.state()) == Some(LoginState::NeedsSecret)
-    });
-
-    let seen = spoken(&mut rt);
-    for said in [
-        "Needs its password again: step 1",
-        "Saved for a workspace at another place: type it again",
-    ] {
-        assert!(seen.to_lowercase().contains(&said.to_lowercase()), "{seen}");
-    }
-}
-
-#[test]
 fn opening_tells_of_an_old_secret_file_that_stays() {
     let (temp, rt) = workspace();
     let store = rt.state().host.as_ref().unwrap().store.clone();

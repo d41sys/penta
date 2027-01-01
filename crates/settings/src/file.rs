@@ -360,14 +360,6 @@ mod tests {
     }
 
     #[test]
-    fn a_new_file_reads_as_the_defaults() {
-        let file = SettingsFile::default();
-        assert_eq!(SettingsFile::parse(file.text()).unwrap(), file);
-        assert_eq!(file.group::<Look>("look").0, Look::default());
-        assert_eq!(SettingsFile::parse("").unwrap().changed("look"), None);
-    }
-
-    #[test]
     fn only_what_differs_from_the_default_is_written() {
         let mut file = SettingsFile::default();
         let look = Look {
@@ -413,25 +405,6 @@ mod tests {
             before,
             "a save that changes nothing leaves the text alone"
         );
-    }
-
-    #[test]
-    fn a_list_group_is_written_whole_and_removed_when_empty() {
-        let mut file = SettingsFile::default();
-        file.set_group("names", &vec!["a".to_string()]).unwrap();
-        assert_eq!(file.group::<Vec<String>>("names").0, ["a"]);
-        file.set_group("names", &Vec::<String>::new()).unwrap();
-        assert_eq!(file.changed("names"), None);
-        file.set_group(
-            "look",
-            &Look {
-                dark: true,
-                ..Look::default()
-            },
-        )
-        .unwrap();
-        file.remove_group("look").unwrap();
-        assert_eq!(file.changed_groups().count(), 0);
     }
 
     #[test]

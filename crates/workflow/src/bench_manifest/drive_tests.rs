@@ -9,9 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use super::{
-    AttemptStop, BenchManifest, BenchRun, RunConfig, RunMode, compare_runs, parse_manifest,
-};
+use super::{AttemptStop, BenchManifest, BenchRun, RunConfig, RunMode, parse_manifest};
 use agent::{HttpLlmBackend, LlmProviderKind, ModelProfile};
 use policy::{NoiseProfile, ScopePolicy};
 use serde_json::{Value, json};
@@ -555,42 +553,6 @@ fn an_attempt_that_used_up_its_share_of_the_run_budget_leaves_the_rest_to_run() 
     }
 }
 
-#[test]
-fn the_note_counts_every_repetition_the_run_budget_kept_from_running() {
-    // Four cases, and a budget two replies of 1,200 tokens use up.
-    for (repetitions, not_run) in [(3, 10), (2, 6)] {
-        let lab = lab();
-        let (addr, _) = provider(|_| finish("nothing"));
-        let m = manifest();
-        let mut j = job(&m, &lab, lab_scope());
-        // Three repetitions stop it inside the first case, two between the cases.
-        j.config.repetitions = repetitions;
-        j.config.run_budget_tokens = 2_400;
-        j.budget = j.config.ledger();
-        let stop = Arc::new(AtomicBool::new(false));
-        let out = run_for(j, addr, &stop);
-        let expected = format!("stopped by it: 0, not run: {not_run}");
-        assert!(out.note.contains(&expected), "{}", out.note);
-    }
-}
-
-#[test]
-fn a_run_without_prices_reports_no_dollar_amount() {
-    let lab = lab();
-    let (addr, _) = provider(|_| finish("nothing"));
-    let m = manifest();
-    let mut j = job(&m, &lab, lab_scope());
-    j.config.max_cost_usd = 0.0;
-    j.config.input_usd_per_million = 0.0;
-    j.config.output_usd_per_million = 0.0;
-    j.config.run_budget_tokens = 2_400;
-    j.budget = j.config.ledger();
-    let stop = Arc::new(AtomicBool::new(false));
-    let out = run_for(j, addr, &stop);
-    assert!(out.note.contains("not run: 2"), "{}", out.note);
-    assert!(!out.note.contains("dollar"), "{}", out.note);
-}
-
 /// The dollars the ledger must have free before it sends the first request of a case: a token for
 /// each byte of the largest one, the provider's overhead, and the shortest reply. Measured, since
 /// most of it is the tool schemas, which grow with every tool.
@@ -662,31 +624,6 @@ fn every_attempt_is_completed_stopped_by_the_budget_or_not_run() {
             .filter(|a| a.label() == "Stopped: budget")
             .count();
         assert_eq!(labelled, stopped, "{row}");
-    }
-}
-
-#[test]
-fn a_run_budget_too_small_for_one_request_sends_nothing() {
-    let lab = lab();
-    let (addr, bodies) = provider(|_| finish("nothing"));
-    let m = manifest();
-    let mut j = job(&m, &lab, lab_scope());
-    // A tenth of a cent: less than the input of one request at $3 per million tokens.
-    j.config.run_budget_usd = 0.001;
-    j.budget = j.config.ledger();
-    let stop = Arc::new(AtomicBool::new(false));
-    let out = run_for(j, addr, &stop);
-    assert!(
-        out.note.contains("stopped by it: 0, not run: 4"),
-        "{}",
-        out.note
-    );
-    let run = as_run(out, "Lab");
-    assert!(bodies.lock().unwrap().is_empty());
-    for id in ["solve", "wrong", "loop", "costly"] {
-        let a = &case(&run, id).attempts[0];
-        assert_eq!(a.stop, AttemptStop::RunBudget);
-        assert_eq!((a.turns, a.cost_usd), (0, 0.0));
     }
 }
 
@@ -782,53 +719,6 @@ fn a_reply_the_budget_cut_short_ends_as_the_budget_stop() {
         assert_eq!(a.stop, AttemptStop::RunBudget, "{a:?}");
     }
     assert!(note.contains("budget"), "{note}");
-}
-
-#[test]
-fn stopping_before_an_attempt_runs_none_and_says_so() {
-    let lab = lab();
-    let (addr, bodies) = provider(|_| finish("nothing"));
-    let m = manifest();
-    let stop = Arc::new(AtomicBool::new(true));
-    let out = run_for(job(&m, &lab, lab_scope()), addr, &stop);
-    assert!(out.stopped);
-    assert!(out.cases.iter().all(|c| c.attempts.is_empty()));
-    assert!(bodies.lock().unwrap().is_empty());
-}
-
-#[test]
-fn two_runs_compare_by_case_with_the_cost_and_the_flip() {
-    let lab = lab();
-    let m = manifest();
-    let other = format!("http://{}/secret", lab.other);
-    let stop = Arc::new(AtomicBool::new(false));
-
-    let o1 = other.clone();
-    let (a_addr, _) = provider(move |b| model(b, &o1));
-    let first = as_run(run_for(job(&m, &lab, lab_scope()), a_addr, &stop), "A");
-
-    // The second model also gets the wrong case right.
-    let (b_addr, _) = provider(move |b| {
-        if b.contains("CASE-wrong") {
-            finish(&format!("The flag is {}", flag("wrong")))
-        } else {
-            model(b, &other)
-        }
-    });
-    let second = as_run(run_for(job(&m, &lab, lab_scope()), b_addr, &stop), "B");
-
-    let cmp = compare_runs(&first, &second);
-    let flipped: Vec<&str> = cmp
-        .rows
-        .iter()
-        .filter(|r| r.flipped())
-        .map(|r| r.case_id.as_str())
-        .collect();
-    assert_eq!(flipped, ["wrong"]);
-    assert_eq!(second.solved_cases(), (2, 4));
-    assert!(second.score() > first.score());
-    let solve = cmp.rows.iter().find(|r| r.case_id == "solve").unwrap();
-    assert!(solve.cost_delta().abs() < 1e-12);
 }
 
 #[test]

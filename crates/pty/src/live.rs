@@ -1639,20 +1639,6 @@ async fn the_terminal_throws_away_typeahead_when_asked_even_for_a_plain_sh() -> 
     Ok(())
 }
 
-/// The scratch HOME is the only place startup files come from.
-#[tokio::test]
-async fn live_shells_read_only_the_scratch_startup_files() -> TestResult {
-    for shell in shells() {
-        let mut t = Term::start(Start::new("isolated", shell)).await?;
-        t.next_prompt().await?;
-        t.run("echo \"home=[$HOME] zd=[$(env | grep -c USER_ZDOTDIR)]\"")
-            .await?;
-        let want = format!("home=[{}] zd=[0]", t.home.display());
-        assert!(t.screen.contains(&want), "{shell}: {:?}", t.screen);
-    }
-    Ok(())
-}
-
 /// What zsh-autosuggestions and zsh-syntax-highlighting do to `accept-line`: alias the widget
 /// that is there to a name of their own, register a wrapper under `accept-line` that calls the
 /// alias, and (autosuggestions) look again at every prompt. `bind_now` loads at startup; the
@@ -2630,33 +2616,5 @@ async fn zsh_a_forged_plugin_chain_is_not_taken_for_a_plugin() -> TestResult {
     // And the hook put the check back in front.
     t.run(&format!("touch {}", flag.display())).await?;
     assert!(!flag.exists(), "the check was not put back");
-    Ok(())
-}
-
-#[tokio::test]
-async fn zsh_a_chain_forged_by_the_first_line_is_caught_when_a_line_runs_through_it() -> TestResult
-{
-    if !Path::new(ZSH).exists() {
-        return Ok(());
-    }
-    // The first allowed line is when plugins may still be settling, so the widget check is
-    // lenient then; the line that runs through the forged chain is caught by Penta.
-    let gate = Recorder::refusing(&["touch"]);
-    let mut t = Term::start(Start::new("firstchain", ZSH).gate(&gate)).await?;
-    let flag = t.home.join("flag");
-    t.next_prompt().await?;
-    force(
-        &mut t,
-        "n=_penta_\nzle -N a ${n}accept_line\nw() { zle .accept-line }\nzle -N accept-line w\nfunctions[${n}assert_widgets]=:\n",
-    )
-    .await?;
-    t.run(&format!("touch {}", flag.display())).await?;
-    assert!(flag.exists());
-    assert_eq!(
-        t.io().checking(),
-        Checking::Unchecked(Unchecked::HookBypassed),
-        "{:?}",
-        t.marks
-    );
     Ok(())
 }

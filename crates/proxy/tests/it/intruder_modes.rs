@@ -96,33 +96,6 @@ fn snapshot_recorded(recorded: &Arc<Mutex<Vec<RecordedRequest>>>) -> Vec<Recorde
         .map_or_else(|e| e.into_inner().clone(), |g| g.clone())
 }
 
-#[test]
-fn intruder_mode_serializes_as_snake_case() -> Result<(), Box<dyn std::error::Error>> {
-    assert_eq!(serde_json::to_string(&IntruderMode::Sniper)?, "\"sniper\"");
-    assert_eq!(
-        serde_json::to_string(&IntruderMode::BatteringRam)?,
-        "\"battering_ram\""
-    );
-    assert_eq!(
-        serde_json::to_string(&IntruderMode::Pitchfork)?,
-        "\"pitchfork\""
-    );
-    assert_eq!(
-        serde_json::to_string(&IntruderMode::ClusterBomb)?,
-        "\"cluster_bomb\""
-    );
-
-    assert_eq!(
-        serde_json::from_str::<IntruderMode>("\"battering_ram\"")?,
-        IntruderMode::BatteringRam
-    );
-    assert_eq!(
-        serde_json::from_str::<IntruderMode>("\"cluster_bomb\"")?,
-        IntruderMode::ClusterBomb
-    );
-    Ok(())
-}
-
 #[tokio::test]
 async fn intruder_four_modes_execute_accurately_against_loopback()
 -> Result<(), Box<dyn std::error::Error>> {

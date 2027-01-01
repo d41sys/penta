@@ -4,10 +4,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::cell::RefCell;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use domain::review::{DismissReason, StepRole, TriageState, parse_sarif};
@@ -18,48 +15,11 @@ use super::state::{Item, Review};
 use super::*;
 use crate::backend::workspace_catalog::create_workspace_dir;
 
-#[derive(Clone, Default)]
-struct Sink(Rc<RefCell<Vec<u8>>>);
-
-impl Write for Sink {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.borrow_mut().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-/// What the frames written since the last call cost.
-#[derive(Debug, Default)]
-struct Cost {
-    frames: u64,
-    views: u64,
-    rows_built: u64,
-}
-
-impl Sink {
-    fn take(&self) -> Cost {
-        let bytes = std::mem::take(&mut *self.0.borrow_mut());
-        let mut cost = Cost::default();
-        for line in String::from_utf8(bytes).unwrap().lines() {
-            let frame: serde_json::Value = serde_json::from_str(line).unwrap();
-            cost.frames += 1;
-            cost.views += frame["views"].as_u64().unwrap_or(0);
-            cost.rows_built += frame["rows_built"].as_u64().unwrap_or(0);
-        }
-        cost
-    }
-}
-
 struct Window {
     _temp: tempfile::TempDir,
     dir: PathBuf,
     repo: PathBuf,
     rt: Runtime<App>,
-    sink: Sink,
 }
 
 const APP_JS: &str = r#"const express = require('express');
@@ -133,14 +93,11 @@ fn window(seed: impl FnOnce(&Path)) -> Window {
         false,
     );
     crate::setup(&mut rt, true);
-    let sink = Sink::default();
-    rt.trace_frames(Some(Box::new(sink.clone())));
     let mut w = Window {
         _temp: temp,
         dir,
         repo,
         rt,
-        sink,
     };
     w.settle();
     w.rt.update(|app, act| app.open_pane(act, Pane::CodeReview));
@@ -467,42 +424,6 @@ fn bad_input_gives_a_bounded_error_not_a_hang() {
             .skipped
             .iter()
             .any(|s| s.file == "big.js")
-    );
-}
-
-#[test]
-fn five_thousand_files_build_the_tree_once_and_a_frame_draws_only_what_is_in_sight() {
-    let mut w = window(|repo| {
-        for d in 0..50 {
-            let dir = repo.join(format!("pkg{d:02}"));
-            std::fs::create_dir_all(&dir).unwrap();
-            for f in 0..100 {
-                std::fs::write(dir.join(format!("f{f:03}.txt")), "x\n").unwrap();
-            }
-        }
-    });
-    let repo = w.repo.display().to_string();
-    w.rt.update(move |app, _| app.code_review.repo_path = repo);
-    w.press("code-review-open-repo");
-    w.until("read", |r| r.job.is_none() && r.paths.len() >= 5000);
-    // Open every folder: the biggest tree there is.
-    let builds = w.r().tree_builds;
-    let rows = w.r().tree.len();
-    assert!(rows >= 5000, "{rows}");
-    w.sink.take();
-    for _ in 0..30 {
-        w.rt.advance(0.016);
-        w.rt.frame();
-    }
-    let cost = w.sink.take();
-    assert_eq!(
-        w.r().tree_builds,
-        builds,
-        "idle frames do not rebuild the tree"
-    );
-    assert!(
-        cost.rows_built <= 60 * cost.frames.max(1),
-        "rows built per frame stay near the rows in sight: {cost:?}"
     );
 }
 

@@ -5855,6 +5855,7 @@
   "scans.untested.unstable": "Câu trả lời tự thay đổi hoặc đổi theo mọi tham số",
   "scans.untested.gone": "Không còn trong History",
   "scans.untested.not_read": "Không đọc được từ History",
+  "scans.untested.untimed": "Không so sánh được thời gian trả lời",
   "tools.cmd.invisible": "Lệnh có ký tự ẩn ({code}). Hãy bỏ nó trước.",
   "tools.cmd.fill": "Hãy điền {name}.",
   "tools.cmd.control": "{name} chứa ký tự điều khiển hoặc ký tự ẩn.",

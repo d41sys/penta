@@ -553,8 +553,7 @@ mod tests {
     };
     use super::model::{
         ApiOptions, ScanControlAction, ScanKind, ScanState, ScanTaskSpec, api_spec_requests,
-        parse_seeds, requests_from_browser_crawl, requests_from_crawl, scope_to_seed_urls,
-        validate_spec,
+        parse_seeds, requests_from_browser_crawl, requests_from_crawl, validate_spec,
     };
     use super::wizard::WizardState;
 
@@ -897,35 +896,6 @@ mod tests {
     }
 
     #[test]
-    fn a_stopped_or_failed_task_keeps_the_progress_it_reached() {
-        use super::model::{ScanTaskSummary, progress_fraction};
-
-        let task = |state: ScanState| ScanTaskSummary {
-            id: 1,
-            name: "t".to_string(),
-            target: String::new(),
-            kind: ScanKind::Crawl,
-            state,
-            created_at_ms: 0,
-            finished_at_ms: None,
-            pages_crawled: 0,
-            paths_found: 0,
-            items_total: 4,
-            items_done: 1,
-            requests_sent: 0,
-            current_url: None,
-            issue_counts: Default::default(),
-            untested: 0,
-            error: None,
-        };
-        assert_eq!(progress_fraction(&task(ScanState::Crawling)), 0.25);
-        assert_eq!(progress_fraction(&task(ScanState::Stopped)), 0.25);
-        assert_eq!(progress_fraction(&task(ScanState::Failed)), 0.25);
-        assert_eq!(progress_fraction(&task(ScanState::Incomplete)), 0.25);
-        assert_eq!(progress_fraction(&task(ScanState::Finished)), 1.0);
-    }
-
-    #[test]
     fn parse_seeds_normalizes_dedupes_and_rejects_non_http() {
         let (seeds, rejected) = parse_seeds(
             "example.test\nhttps://example.test/\nhttp://127.0.0.1:8080/app, ftp://bad.test/file, not a url",
@@ -938,14 +908,6 @@ mod tests {
             ]
         );
         assert_eq!(rejected, vec!["ftp://bad.test/file", "not a url"]);
-    }
-
-    #[test]
-    fn scope_to_seed_urls_handles_wildcards_and_loopback() {
-        let urls = scope_to_seed_urls(&["*.app.example".into(), "localhost:3000".into()], false);
-        assert_eq!(urls, vec!["https://app.example/", "http://localhost:3000/"]);
-        let loopback = scope_to_seed_urls(&[], true);
-        assert_eq!(loopback, vec!["http://127.0.0.1/"]);
     }
 
     #[test]

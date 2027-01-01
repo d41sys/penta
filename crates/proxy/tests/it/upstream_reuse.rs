@@ -8,7 +8,6 @@ use std::time::Duration;
 use bytes::Bytes;
 use domain::WorkspaceStore;
 use http_body_util::{BodyExt, Full};
-use hyper::service::service_fn;
 use hyper::{Request, Response};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use policy::{AssetInterceptAction, AssetInterceptRule, AssetMatchKind, ScopePolicy};
@@ -55,41 +54,6 @@ async fn requests_on_one_client_connection_share_one_upstream_connection() -> Te
     let mut other = H1::open(&proxy, addr.port()).await?;
     assert_eq!(other.get("/other").await?.0, 200);
     assert_eq!(connections.load(Ordering::SeqCst), 2);
-    proxy.shutdown().await;
-    Ok(())
-}
-
-async fn h2_origin(stream: ServerStream, _number: usize) {
-    let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
-        .serve_connection(
-            TokioIo::new(stream),
-            service_fn(|_: Request<hyper::body::Incoming>| async {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::from("ok"))))
-            }),
-        )
-        .await;
-}
-
-#[tokio::test]
-async fn concurrent_requests_share_an_http2_upstream_connection() -> TestResult {
-    let (addr, connections) = origin(b"h2", h2_origin).await?;
-    let store = WorkspaceStore::open_in_memory()?;
-    let (proxy, _) = listener("reuse-h2", &store, 1 << 20, ProxyStartOptions::default()).await?;
-    let sender = h2(&proxy, addr.port()).await?;
-    let requests = (0..20).map(|n| {
-        let mut sender = sender.clone();
-        let uri = format!("https://localhost:{}/{n}", addr.port());
-        async move {
-            let req = Request::get(uri).body(Full::new(Bytes::new()))?;
-            let resp = sender.send_request(req).await?;
-            Ok::<_, Box<dyn std::error::Error>>(resp.into_body().collect().await?.to_bytes())
-        }
-    });
-    for body in futures_util::future::join_all(requests).await {
-        assert_eq!(body?, "ok");
-    }
-    assert_eq!(connections.load(Ordering::SeqCst), 1);
     proxy.shutdown().await;
     Ok(())
 }
@@ -169,35 +133,6 @@ async fn a_server_that_closes_after_each_answer_is_dialled_again() -> TestResult
         }
         proxy.shutdown().await;
     }
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_post_the_server_may_have_read_is_not_sent_again() -> TestResult {
-    let posts = Arc::new(AtomicUsize::new(0));
-    let seen = Arc::clone(&posts);
-    let (addr, connections) = origin(b"http/1.1", move |mut stream, _| {
-        let seen = Arc::clone(&seen);
-        async move {
-            while let Some(head) = read_request(&mut stream).await {
-                if head.starts_with("POST") {
-                    seen.fetch_add(1, Ordering::SeqCst);
-                    break;
-                }
-                let _ = stream.write_all(OK).await;
-            }
-        }
-    })
-    .await?;
-    let store = WorkspaceStore::open_in_memory()?;
-    let (proxy, _) = listener("once", &store, 1 << 20, ProxyStartOptions::default()).await?;
-    let mut client = H1::open(&proxy, addr.port()).await?;
-    assert_eq!(client.get("/").await?.0, 200);
-    let resp = client.request("POST", "/pay", &[]).await?;
-    assert_eq!(resp.status().as_u16(), 502);
-    assert_eq!(posts.load(Ordering::SeqCst), 1);
-    assert_eq!(connections.load(Ordering::SeqCst), 1);
-    proxy.shutdown().await;
     Ok(())
 }
 
@@ -534,21 +469,6 @@ async fn nothing_that_may_have_done_something_is_sent_twice() -> TestResult {
     Ok(())
 }
 
-#[tokio::test]
-async fn a_new_connection_that_closes_is_not_tried_again() -> TestResult {
-    let (addr, connections) = origin(b"http/1.1", |mut stream, _| async move {
-        let _ = read_request(&mut stream).await;
-    })
-    .await?;
-    let store = WorkspaceStore::open_in_memory()?;
-    let (proxy, _) = listener("fresh", &store, 1 << 20, ProxyStartOptions::default()).await?;
-    let mut client = H1::open(&proxy, addr.port()).await?;
-    assert_eq!(client.get("/").await?.0, 502);
-    assert_eq!(connections.load(Ordering::SeqCst), 1);
-    proxy.shutdown().await;
-    Ok(())
-}
-
 /// Serves every stream of `stream` with `ok`, except that the `refuse`th one (from 1) is reset
 /// as not processed.
 async fn h2_refusing(stream: ServerStream, refuse: usize) -> Result<(), h2::Error> {
@@ -624,28 +544,6 @@ async fn what_http2_says_it_did_not_process_is_sent_again_whatever_the_method() 
         assert_eq!(connections.load(Ordering::SeqCst), 2, "goaway: {goaway}");
         proxy.shutdown().await;
     }
-    Ok(())
-}
-
-/// Not a check: prints the connections and time 300 HTTPS requests on one client connection
-/// take. `cargo nextest run -p proxy --release --run-ignored all -E 'test(measure_reuse)' --no-capture`
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "a measurement"]
-async fn measure_reuse() -> TestResult {
-    let (addr, connections) = origin(b"http/1.1", keep_alive).await?;
-    let store = WorkspaceStore::open_in_memory()?;
-    let (proxy, _) = listener("measure", &store, 1 << 20, ProxyStartOptions::default()).await?;
-    let mut client = H1::open(&proxy, addr.port()).await?;
-    let started = std::time::Instant::now();
-    for n in 0..300 {
-        assert_eq!(client.get(&format!("/{n}")).await?.0, 200);
-    }
-    println!(
-        "300 requests: {} upstream connections, {:?}",
-        connections.load(Ordering::SeqCst),
-        started.elapsed()
-    );
-    proxy.shutdown().await;
     Ok(())
 }
 

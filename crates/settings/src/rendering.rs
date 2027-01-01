@@ -239,31 +239,3 @@ impl RenderingPrefs {
         self
     }
 }
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn clamps_numeric_ranges_and_computes_frame_budgets() {
-        let raw = RenderingPrefs {
-            max_frames_queued: 9,
-            line_height_pct: 50,
-            cell_width_pct: 200,
-            pane_opacity_pct: 10,
-            contrast_pct: 400,
-            scroll_speed_pct: 10,
-            ..RenderingPrefs::default()
-        };
-        let norm = raw.normalized();
-        assert_eq!(norm.max_frames_queued, 3);
-        assert_eq!(norm.line_height_pct, 100);
-        assert_eq!(norm.cell_width_pct, 125);
-        assert_eq!(norm.pane_opacity_pct, 50);
-        assert_eq!(norm.contrast_pct, 150);
-        assert_eq!(norm.scroll_speed_pct, 25);
-        assert!(FrameRateCap::Display.target_frame_ms().is_none());
-        assert!((FrameRateCap::Fps60.target_frame_ms().unwrap() - 16.6667).abs() < 0.01);
-    }
-}

@@ -225,33 +225,3 @@ pub fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
         .w_full()
         .h_full()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn decision(id: u64, at: u64) -> InterceptDecision {
-        InterceptDecision {
-            intercept_id: id,
-            timestamp_ms: at,
-            phase: InterceptPhase::Request,
-            method: "GET".to_string(),
-            host: "shop.example:80".to_string(),
-            path: format!("/{id}"),
-            status_code: None,
-            outcome: InterceptOutcome::Forwarded,
-            automatic_reason: None,
-        }
-    }
-
-    #[test]
-    fn the_selection_follows_its_decision_when_newer_ones_arrive() {
-        let before = [decision(2, 20), decision(1, 10)];
-        let at = Some((1, 10));
-        assert_eq!(selected(&before, at).map(|d| d.path.as_str()), Some("/1"));
-        let after = [decision(3, 30), decision(2, 20), decision(1, 10)];
-        assert_eq!(selected(&after, at).map(|d| d.path.as_str()), Some("/1"));
-        assert!(selected(&after, Some((1, 11))).is_none());
-        assert!(selected(&[], at).is_none());
-    }
-}

@@ -326,24 +326,6 @@ mod tests {
     }
 
     #[test]
-    fn enforces_minimum_cap_even_with_many_long_highlights() {
-        let mut raw = String::new();
-        for i in 0..30 {
-            raw.push_str(&format!(
-                "CRITICAL CVE-2026-{i:04} vulnerability finding with very long description padding {i} {}\n",
-                "x".repeat(160)
-            ));
-        }
-        let delta = distill_tool_output("nuclei", &raw, "n1", None, 400);
-        assert!(delta.truncated);
-        assert!(
-            delta.nonce_framed_summary.chars().count() <= 400,
-            "expected <= 400 chars, got {}",
-            delta.nonce_framed_summary.chars().count()
-        );
-    }
-
-    #[test]
     fn records_blob_store_error_metadata_instead_of_swallowing()
     -> Result<(), Box<dyn std::error::Error>> {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();

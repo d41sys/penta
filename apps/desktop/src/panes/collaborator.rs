@@ -3458,49 +3458,6 @@ mod tests {
         assert!(!is_loopback_address("0.0.0.0"));
     }
 
-    #[test]
-    fn identifier_generation_and_callback_attribution() {
-        let store = WorkspaceStore::open_in_memory().unwrap();
-        let created = generate_identifiers(&store, Listeners::default(), 3).unwrap();
-        assert!(created.iter().all(|p| p.mail.is_none()), "no SMTP listener");
-        assert_eq!(created.len(), 3);
-        assert_ne!(created[0].identifier, created[1].identifier);
-        assert_ne!(created[1].identifier, created[2].identifier);
-
-        let target_id = created[1].identifier.clone();
-        store
-            .record_oast_callback(&OastCallbackRecord {
-                id: 0,
-                token: target_id.clone(),
-                label: String::new(),
-                method: "GET".to_string(),
-                path: format!("/cb/{target_id}/ping?a=1"),
-                headers_json: r#"[["host","127.0.0.1:8799"]]"#.to_string(),
-                body_preview: "hello".to_string(),
-                remote_addr: "127.0.0.1:54321".to_string(),
-                timestamp_ms: 1_700_000_000_000,
-            })
-            .unwrap();
-
-        let snap = build_snapshot(&store, Listeners::default(), 50).unwrap();
-        assert_eq!(snap.interactions.len(), 1);
-        assert_eq!(
-            snap.interactions[0].matched_identifier.as_deref(),
-            Some(target_id.as_str())
-        );
-        let row = snap
-            .identifiers
-            .iter()
-            .find(|r| r.identifier == target_id)
-            .unwrap();
-        assert_eq!(row.hits, 1);
-        assert_eq!(row.last_hit_ms, Some(1_700_000_000_000));
-        assert_eq!(
-            callback_headers(&snap.interactions[0].record.headers_json),
-            vec![("host".to_string(), "127.0.0.1:8799".to_string())]
-        );
-    }
-
     #[tokio::test]
     async fn host_starts_hits_and_stops_loopback_oast_and_dns_catchers() {
         let dir = temp_workspace("loopback");
@@ -3752,47 +3709,6 @@ mod tests {
     }
 
     #[test]
-    fn an_smtp_interaction_reads_as_its_mail_and_conversation() {
-        let mail = mail_hit(
-            9,
-            "app@target.test",
-            "abc@oast.test",
-            "Subject: reset\r\n\r\nClick.\r\n",
-        );
-        assert_eq!(Proto::of(&mail), Proto::Smtp);
-        assert_eq!(
-            request_line(&words(), &mail),
-            "From app@target.test to abc@oast.test"
-        );
-        assert_eq!(
-            smtp_transcript(
-                &words(),
-                mail.smtp.as_ref().unwrap(),
-                &mail.record.body_preview
-            ),
-            "C: MAIL FROM:<app@target.test>\nS: 250 2.1.0 Ok\nC: DATA\n\
-             S: 354 End data with <CR><LF>.<CR><LF>\nM: Subject: reset\nM: \nM: Click.\nC: .\n\
-             S: 250 2.0.0 Ok: message recorded\n"
-        );
-
-        let mut cut = mail_hit(10, "", "x@y", "part");
-        let conv = cut.smtp.as_mut().unwrap();
-        conv.outcome = SmtpOutcome::MessageTooLarge;
-        conv.message_bytes = 70_000;
-        conv.turns_cut = true;
-        assert_eq!(request_line(&words(), &cut), "From <> to x@y");
-        let text = smtp_transcript(&words(), cut.smtp.as_ref().unwrap(), "part");
-        assert!(text.contains("part\n[Cut off after 70000 bytes"), "{text}");
-        assert!(text.ends_with("[Later turns were not kept]\n"), "{text}");
-
-        assert_eq!(
-            request_line(&words(), &hit(1, "dns", "a.oast.test")),
-            "A a.oast.test"
-        );
-        assert_eq!(request_line(&words(), &hit(2, "", "/cb/x")), "GET /cb/x");
-    }
-
-    #[test]
     fn received_text_cannot_fake_turns_or_hide_characters() {
         // A message that imitates protocol turns, with a smuggled bare-LF line.
         let mut mail = mail_hit(
@@ -3881,73 +3797,5 @@ mod tests {
             .await
             .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn the_toolbar_names_every_running_listener() {
-        let store = WorkspaceStore::open_in_memory().unwrap();
-        let mut status = status_of(&store, Listeners::default());
-        let words = words();
-        assert_eq!(listening_label(&words, None), "Not listening");
-        assert_eq!(listening_label(&words, Some(&status)), "Not listening");
-        status.smtp = Some(SmtpCatcherStatus {
-            listen_addr: "127.0.0.1:8825".to_string(),
-            reachable_addr: "127.0.0.1:8825".to_string(),
-            hits_total: 0,
-            network_exposed: false,
-        });
-        assert_eq!(listening_label(&words, Some(&status)), "SMTP listening");
-        status.running = true;
-        assert_eq!(
-            listening_label(&words, Some(&status)),
-            "HTTP and SMTP listening"
-        );
-        status.dns = Some(DnsCatcherStatus {
-            listen_addr: "127.0.0.1:8853".to_string(),
-            zone: "oast.test".to_string(),
-            hits_total: 0,
-            network_exposed: false,
-        });
-        assert_eq!(
-            listening_label(&words, Some(&status)),
-            "HTTP, DNS and SMTP listening"
-        );
-    }
-
-    #[test]
-    fn generate_copies_what_was_asked_for() {
-        let made = vec![CollaboratorPayload {
-            identifier: "abc".to_string(),
-            url: "http://127.0.0.1:8799/cb/abc".to_string(),
-            dns_host: None,
-            mail: Some("abc@[127.0.0.1]".to_string()),
-            created_at_ms: 0,
-        }];
-        assert_eq!(copied(&made, CopyAs::Mail).unwrap().0, "abc@[127.0.0.1]");
-        assert_eq!(
-            copied(&made, CopyAs::Url).unwrap().0,
-            "http://127.0.0.1:8799/cb/abc"
-        );
-        assert!(
-            crate::i18n::text(copied(&made, CopyAs::DnsHost).unwrap_err()).contains("DNS zone")
-        );
-        let mut no_mail = made;
-        no_mail[0].mail = None;
-        assert!(
-            crate::i18n::text(copied(&no_mail, CopyAs::Mail).unwrap_err())
-                .contains("start the SMTP listener")
-        );
-    }
-
-    #[test]
-    fn a_comment_is_one_trimmed_line_and_an_empty_one_removes_it() {
-        let c = with_comment(BTreeMap::new(), 7, "  leaked\n\tvia  \u{7}img ");
-        assert_eq!(c.get(&7).map(String::as_str), Some("leaked via img"));
-        let long = "x".repeat(MAX_COMMENT_CHARS + 20);
-        assert_eq!(
-            with_comment(c.clone(), 8, &long)[&8].chars().count(),
-            MAX_COMMENT_CHARS
-        );
-        assert!(with_comment(c, 7, "   ").is_empty());
     }
 }

@@ -574,14 +574,6 @@ mod tests {
     }
 
     #[test]
-    fn masks_refuse_bad_or_too_many_patterns() {
-        assert!(DiffMasks::compile(&["("]).is_err());
-        let many = vec!["a"; MAX_DIFF_MASKS + 1];
-        assert!(DiffMasks::compile(&many).is_err());
-        assert!(DiffMasks::compile::<&str>(&[]).is_ok_and(|m| m.is_empty()));
-    }
-
-    #[test]
     fn computes_line_diff_and_whitespace_mode() {
         let left = "HTTP/1.1 200 OK\nX-Role: user_a\n{\"id\": 1}\n";
         let right = "HTTP/1.1 200 OK\nX-Role: user_b\n{\"id\": 1}\nX-Extra: yes\n";

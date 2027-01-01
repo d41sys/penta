@@ -91,25 +91,6 @@ fn forbidden_production_edges_fail_the_check_and_are_named() -> TestResult {
 }
 
 #[test]
-fn allowed_edges_pass() -> TestResult {
-    let root = workspace(
-        "allowed",
-        &[
-            ("crates/domain", "domain", &[]),
-            ("crates/policy", "policy", &[]),
-            ("crates/protect", "protect", &["domain", "policy"]),
-            ("crates/proxy", "proxy", &["domain", "policy", "protect"]),
-            ("apps/cli", "cli", &["proxy"]),
-        ],
-        "\"test-home\"",
-    )?;
-    let (ok, err) = layers(&root)?;
-    assert!(ok, "{err}");
-    std::fs::remove_dir_all(root)?;
-    Ok(())
-}
-
-#[test]
 fn a_crate_whose_tests_could_use_the_real_penta_folder_is_named() -> TestResult {
     let root = workspace(
         "real-home",

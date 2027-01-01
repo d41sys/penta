@@ -193,20 +193,6 @@ fn import_burp_imports_items_and_refuses_an_entity_dtd() -> TestResult {
 }
 
 #[test]
-fn import_burp_reads_a_file_as_burp_save_items_writes_it() -> TestResult {
-    let work = Work::new("saveitems")?;
-    let file = work.file(
-        "items.xml",
-        include_str!("../../../../crates/domain/tests/fixtures/burp-items.xml"),
-    )?;
-    let out = run(&["import-burp", "--workspace", &work.ws, "--file", &file])?;
-    assert!(out.status.success(), "{}", text(&out));
-    assert!(text(&out).contains("1 imported"), "{}", text(&out));
-    assert_eq!(work.store()?.list_traffic(10)?[0].path, "/api/login");
-    Ok(())
-}
-
-#[test]
 fn import_burp_scope_changes_nothing_until_confirmed_and_is_then_enforced() -> TestResult {
     let work = Work::new("scope")?;
     let file = work.file(

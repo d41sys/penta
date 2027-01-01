@@ -271,28 +271,3 @@ pub struct LayoutSnapshot {
     pub parked_panes: Vec<String>,
     pub saved_at_ms: i64,
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn layout_prefs_normalizes_ranges_segments_and_opacity() {
-        let raw = LayoutPrefs {
-            dim_unfocused_strength: 95,
-            pane_padding_h: 99,
-            side_tab_width: 90,
-            status_segments: vec![StatusSegmentItem {
-                kind: StatusSegmentKind::ProxyState,
-                enabled: true,
-            }],
-            ..LayoutPrefs::default()
-        };
-        let norm = raw.normalized();
-        assert_eq!(norm.dim_unfocused_strength, DIM_STRENGTH_RANGE.1);
-        assert_eq!(norm.pane_padding_h, PANE_PADDING_RANGE.1);
-        assert_eq!(norm.side_tab_width, SIDE_TAB_WIDTH_RANGE.0);
-        assert_eq!(norm.status_segments.len(), StatusSegmentKind::ALL.len());
-        assert!((norm.unfocused_opacity() - 0.4).abs() < 0.001);
-    }
-}

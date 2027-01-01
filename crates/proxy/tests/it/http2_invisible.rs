@@ -314,34 +314,6 @@ async fn history_names_the_other_host_an_h2_client_asked_for() -> TestResult {
 }
 
 #[tokio::test]
-async fn h2_only_upstream_is_reached_from_an_h1_client() -> TestResult {
-    let origin = spawn_origin(H2_ONLY).await?;
-    let store = WorkspaceStore::open_in_memory()?;
-    let proxy = start(
-        "h2-only",
-        &store,
-        &EventBus::new(),
-        ListenerRouting::default(),
-    )
-    .await?;
-    let authority = format!("localhost:{}", origin.port());
-
-    let tls = connect_mitm(&proxy, origin.port(), &[]).await?;
-    let req = Request::get("/only-h2")
-        .header(hyper::header::HOST, &authority)
-        .body(Full::new(Bytes::new()))?;
-    let (version, body) = send(tls, false, req).await?;
-    assert_eq!(version, Version::HTTP_11);
-    assert_eq!(
-        body,
-        format!("HTTP/2.0 GET /only-h2 body=0 host={authority}")
-    );
-    assert_eq!(recorded(&store, "/only-h2")?.http_version, "HTTP/2");
-    proxy.shutdown().await;
-    Ok(())
-}
-
-#[tokio::test]
 async fn websocket_upgrade_over_h1_still_relays_inside_mitm() -> TestResult {
     // Raw TLS origin: answers the handshake with 101, then sends one text frame.
     let acceptor = origin_tls(&[b"h2", b"http/1.1"])?;

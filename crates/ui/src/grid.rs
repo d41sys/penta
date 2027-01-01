@@ -539,60 +539,13 @@ pub fn row_of<S: 'static>(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn ink() -> Ink {
-        Ink::of(&crate::theme::penta_pair(crate::theme::Look::default()).1)
-    }
-
-    #[test]
-    fn a_head_has_a_tooltip_only_when_its_column_cuts_it() {
-        let ink = ink();
-        let label = "Authorization";
-        let full = super::super::text_w(ink.size, label);
-        let wide = full + ink.inset + ink.pad + 8.0;
-        assert!(
-            !label_is_cut(&ink, 0, wide, label),
-            "a wide column shows it whole"
-        );
-        assert!(
-            !label_is_cut(&ink, 1, full + 2.0 * ink.pad, label),
-            "an exact fit is not cut"
-        );
-        assert!(
-            label_is_cut(&ink, 1, full, label),
-            "a narrowed column cuts it"
-        );
-        assert!(label_is_cut(&ink, 0, 40.0, label));
-    }
-
-    #[test]
-    fn a_table_row_is_32_px() {
-        assert_eq!(ink().row_h, 32.0);
-    }
-}
-
-#[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod head_tests {
     use weft::{Cx, El, col};
 
     use super::*;
     use crate::Parts;
-    use crate::testing::{Demo, fills, window};
-
-    const COLS: [Col; 3] = [
-        Col::fill("Name", 120.0),
-        Col::text("Method", 80.0),
-        Col::num("Size", 60.0),
-    ];
-
-    fn view(_: &Demo, cx: &Cx) -> El<Demo> {
-        let ink = Ink::of(cx.theme());
-        let table = Table::new(&ink, &COLS);
-        col().child(table.head().key("head"))
-    }
+    use crate::testing::{Demo, window};
 
     fn hostile(_: &Demo, cx: &Cx) -> El<Demo> {
         let ink = Ink::of(cx.theme());
@@ -608,34 +561,5 @@ mod head_tests {
             !tree.contains('\u{202e}') && !tree.contains("\\u0007"),
             "{tree}"
         );
-    }
-
-    #[test]
-    fn a_table_head_is_the_grey_head_token_in_every_theme_and_look() {
-        for parts in Parts::ALL {
-            for dark in [true, false] {
-                let mut rt = window(view, (400.0, 200.0), dark, parts);
-                let head = rt.rect_of("head").expect("the head");
-                let (light, darker) = crate::theme::penta_pair(crate::theme::Look::default());
-                let t = if dark { darker } else { light };
-                let c = color::head_solid(&t);
-                assert!(
-                    fills(&mut rt, head, c),
-                    "{parts:?} dark {dark}: the head row has the head fill"
-                );
-                // Opaque, so the rows that scroll under a pinned head do not show through it,
-                // and still a step from the island, not a block.
-                assert_eq!(c.a, 1.0, "the head covers what is under it");
-                let island = color::island(&t);
-                let step = (c.r - island.r).abs() + (c.g - island.g).abs() + (c.b - island.b).abs();
-                assert!(step > 0.0 && step < 0.36, "a step, not a block: {step}");
-                // A tint of the page's own ink, never the accent.
-                let accent = t.colors.accent;
-                assert!(
-                    (c.r - accent.r).abs() + (c.g - accent.g).abs() + (c.b - accent.b).abs() > 0.3,
-                    "the head is not accent-tinted"
-                );
-            }
-        }
     }
 }

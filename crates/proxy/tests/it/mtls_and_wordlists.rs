@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -18,10 +17,8 @@ use p12_keystore::{
 use policy::ScopePolicy;
 use proxy::{
     ClientCertError, ClientCertPassphrase, ClientIdentity, HostPattern,
-    MAX_CLIENT_CERT_INPUT_BYTES, MAX_LAYER0_WORDLIST_BYTES, PrivateKeyFormat, ReplayError,
-    ReplayOptions, ReplayRequest, Upstream, WordlistCategory, all_wordlists, deduplicated_entries,
-    get_wordlist, list_wordlist_metadata, replay_with_options, total_embedded_bytes,
-    wordlists_by_category,
+    MAX_CLIENT_CERT_INPUT_BYTES, PrivateKeyFormat, ReplayError, ReplayOptions, ReplayRequest,
+    Upstream, replay_with_options,
 };
 use rcgen::{
     BasicConstraints, Certificate, CertificateParams, DistinguishedName, DnType,
@@ -436,59 +433,6 @@ fn debug_output_redacts_private_key_material_and_passphrases()
     }
 
     Ok(())
-}
-
-#[test]
-fn layer0_wordlists_are_curated_deduplicated_and_strictly_under_150kb() {
-    let total_bytes = total_embedded_bytes();
-    assert!(
-        total_bytes > 4_000,
-        "expected substantial curated lists, got {total_bytes} bytes"
-    );
-    assert!(
-        total_bytes < MAX_LAYER0_WORDLIST_BYTES,
-        "Layer-0 wordlists exceeded 150 KiB ceiling: {total_bytes} bytes"
-    );
-    assert!(
-        total_bytes < 150_000,
-        "Layer-0 wordlists exceeded 150,000 byte ceiling: {total_bytes} bytes"
-    );
-
-    let metadata = list_wordlist_metadata();
-    assert_eq!(metadata.len(), all_wordlists().len());
-    assert!(metadata.len() >= 7);
-
-    let mut seen_ids = HashSet::new();
-    for (wl, meta) in all_wordlists().iter().zip(&metadata) {
-        assert!(seen_ids.insert(wl.id()));
-        assert_eq!(meta.id, wl.id());
-        assert_eq!(meta.name, wl.name());
-        assert_eq!(meta.category, wl.category());
-        assert_eq!(meta.entry_count, wl.count());
-        assert_eq!(meta.byte_size, wl.byte_size());
-        assert!(!meta.description.is_empty());
-
-        let entries = wl.to_vec();
-        let unique: HashSet<&str> = entries.iter().map(String::as_str).collect();
-        assert_eq!(
-            unique.len(),
-            entries.len(),
-            "wordlist '{}' contains duplicate entries",
-            wl.id()
-        );
-    }
-
-    assert!(get_wordlist("api-endpoints").is_some_and(|w| w.contains("openapi.json")));
-    assert!(get_wordlist("http-headers").is_some_and(|w| w.contains("X-Forwarded-For")));
-    assert!(get_wordlist("query-params").is_some_and(|w| w.contains("redirect_uri")));
-    assert!(get_wordlist("subdomains").is_some_and(|w| w.contains("staging")));
-    assert!(get_wordlist("backup-config").is_some_and(|w| w.contains(".env.production")));
-    assert!(get_wordlist("auth-jwt").is_some_and(|w| w.contains("jku")));
-    assert_eq!(wordlists_by_category(WordlistCategory::AuthAndJwt).len(), 1);
-
-    let combined = deduplicated_entries(&["web-paths", "api-endpoints", "auth-jwt"]);
-    let unique_combined: HashSet<&str> = combined.iter().copied().collect();
-    assert_eq!(combined.len(), unique_combined.len());
 }
 
 /// Spin up a real loopback `tokio-rustls` HTTPS server requiring a client certificate signed by

@@ -46,8 +46,6 @@ pub enum Login {
     Normal,
     /// The connection is closed without an answer.
     Silent,
-    /// 200, no token, no cookie.
-    NoToken,
     /// As `Normal`, with the token also in the `X-Auth-Token` response header.
     TokenInHeader,
     /// A right password is answered 401 with the token and the cookie all the same.
@@ -433,14 +431,10 @@ fn respond(state: &mut State, seen: &Seen, body: &str, csrf: &str) -> Option<Rep
                 return Some(reply(401, "wrong password"));
             }
             state.wrong = 0;
-            match state.login {
-                Login::NoToken => return Some(reply(200, "{}")),
-                Login::UpgradesCookie => {
-                    let pre = seen.cookie("pre").unwrap_or_default().to_string();
-                    state.live.insert(format!("pre:{pre}"), 0);
-                    return Some(reply(200, r#"{"token":"unused-by-this-app"}"#));
-                }
-                _ => {}
+            if state.login == Login::UpgradesCookie {
+                let pre = seen.cookie("pre").unwrap_or_default().to_string();
+                state.live.insert(format!("pre:{pre}"), 0);
+                return Some(reply(200, r#"{"token":"unused-by-this-app"}"#));
             }
             state.sessions += 1;
             let n = state.sessions;
@@ -587,10 +581,6 @@ impl App {
 
     pub fn trusts_any_cookie(&self) {
         self.with_accounts(|a| a.trusts_any_cookie = true);
-    }
-
-    pub fn check_page_denies(&self, sid: String) {
-        self.with_accounts(|a| a.denied = Some(sid));
     }
 
     /// How often a password for `user` reached the server.

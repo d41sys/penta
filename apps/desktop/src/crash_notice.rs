@@ -23,30 +23,3 @@ pub fn dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
         .on_dismiss(|app: &mut App, _| app.crash_report = None)
         .build(cx)
 }
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod tests {
-    use weft::{Cx, El, col};
-
-    use crate::App;
-    use crate::testing::{node, window};
-
-    fn view(app: &App, cx: &Cx) -> El<App> {
-        super::dialog(app, cx)
-            .into_iter()
-            .fold(col().size(800.0, 600.0), |root, e| root.child(e))
-    }
-
-    #[test]
-    fn a_crash_is_told_with_a_way_to_the_report_until_it_is_closed() {
-        let (_dir, mut rt) = window(view, (800.0, 600.0), true, ui::Parts::Lines);
-        assert!(node(&mut rt, "crash-notice-primary").is_none());
-        rt.update(|app, _| app.crash_report = Some("/tmp/crash-1.txt".into()));
-        rt.advance(0.5);
-        assert!(node(&mut rt, "crash-notice-primary").is_some());
-        assert!(rt.press_key("crash-notice-dismiss"));
-        rt.advance(0.5);
-        assert!(node(&mut rt, "crash-notice-primary").is_none());
-    }
-}

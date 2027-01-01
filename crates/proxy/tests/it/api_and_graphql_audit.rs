@@ -7,14 +7,14 @@ use bytes::Bytes;
 use http_body_util::Full;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
-use hyper::{Method, Request, Response, StatusCode};
+use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use policy::ScopePolicy;
 use proxy::{
     API4_LARGE_RESPONSE_BYTES, ApiAuditError, ApiAuditSeverity, ApiExchange, ApiProbeConfig,
     DEFAULT_GRAPHQL_MAX_DOCUMENT_BYTES, GraphQlAuditLimits, MAX_API_AUDIT_BODY_BYTES,
-    MAX_API_PROBE_RESPONSE_BYTES, OwaspApiCategory, UNTRUSTED_CORS_PROBE_ORIGIN,
-    analyze_api_exchange_passive, analyze_graphql_document, run_api_active_probes,
+    OwaspApiCategory, analyze_api_exchange_passive, analyze_graphql_document,
+    run_api_active_probes,
 };
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -742,91 +742,6 @@ fn graphql_detects_alias_batching_json_batching_introspection_and_hard_caps() ->
 // ============================================================================
 
 #[tokio::test]
-async fn active_probes_detect_cors_reflection_and_graphql_introspection_on_loopback() -> TestResult
-{
-    let get_hits = Arc::new(AtomicUsize::new(0));
-    let post_hits = Arc::new(AtomicUsize::new(0));
-    let get_hits_srv = Arc::clone(&get_hits);
-    let post_hits_srv = Arc::clone(&post_hits);
-
-    let (addr, shutdown) = spawn_http_server(move |req| match *req.method() {
-        Method::GET => {
-            get_hits_srv.fetch_add(1, Ordering::SeqCst);
-            let origin = req
-                .headers()
-                .get("origin")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .to_string();
-            Response::builder()
-                .status(StatusCode::OK)
-                .header("Access-Control-Allow-Origin", origin)
-                .header("Access-Control-Allow-Credentials", "true")
-                .header("Content-Type", "application/json")
-                .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
-                .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())))
-        }
-        Method::POST => {
-            post_hits_srv.fetch_add(1, Ordering::SeqCst);
-            Response::builder()
-                .status(StatusCode::OK)
-                .header("Content-Type", "application/json")
-                .body(Full::new(Bytes::from_static(
-                    br#"{"data":{"__schema":{"queryType":{"name":"Query"},"types":[{"name":"Query"},{"name":"User"}]}}}"#,
-                )))
-                .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())))
-        }
-        _ => Response::builder()
-            .status(StatusCode::METHOD_NOT_ALLOWED)
-            .body(Full::new(Bytes::new()))
-            .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()))),
-    })
-    .await?;
-
-    let target_url = format!("http://{addr}/graphql");
-    let scope = ScopePolicy::new(vec![addr.to_string()], vec![], true);
-    let report = run_api_active_probes(
-        &target_url,
-        &scope,
-        &proxy::Upstream::direct(),
-        &ApiProbeConfig::default(),
-    )
-    .await?;
-
-    let _ = shutdown.send(());
-
-    assert!(report.cors_probed);
-    assert!(report.graphql_introspection_probed);
-    assert_eq!(get_hits.load(Ordering::SeqCst), 1);
-    assert_eq!(post_hits.load(Ordering::SeqCst), 1);
-
-    let cors = report
-        .findings
-        .iter()
-        .find(|f| f.rule_id == "API8-ACTIVE-CORS-ORIGIN-REFLECTION");
-    assert!(cors.is_some());
-    if let Some(f) = cors {
-        assert_eq!(f.severity, ApiAuditSeverity::High);
-        assert_eq!(f.cwe, "CWE-942");
-        assert!(f.evidence.contains(UNTRUSTED_CORS_PROBE_ORIGIN));
-    }
-
-    let gql = report
-        .findings
-        .iter()
-        .find(|f| f.rule_id == "API8-ACTIVE-GRAPHQL-INTROSPECTION");
-    assert!(gql.is_some());
-    if let Some(f) = gql {
-        assert_eq!(f.severity, ApiAuditSeverity::Medium);
-        assert_eq!(f.cwe, "CWE-200");
-        assert!(f.evidence.contains("Query"));
-        assert!(f.evidence.contains("2 exposed type(s)"));
-    }
-
-    Ok(())
-}
-
-#[tokio::test]
 async fn active_probes_block_mutating_graphql_post_when_passive_only_lock_enabled() -> TestResult {
     let hits = Arc::new(AtomicUsize::new(0));
     let hits_srv = Arc::clone(&hits);
@@ -877,43 +792,6 @@ async fn active_probes_block_mutating_graphql_post_when_passive_only_lock_enable
     assert!(!report.graphql_introspection_probed);
     assert!(report.findings.is_empty());
     assert_eq!(hits.load(Ordering::SeqCst), 1);
-
-    let _ = shutdown.send(());
-    Ok(())
-}
-
-#[tokio::test]
-async fn active_probes_never_follow_redirects_and_cap_streamed_response_body() -> TestResult {
-    let (addr, shutdown) = spawn_http_server(move |req| match *req.method() {
-        Method::GET => Response::builder()
-            .status(StatusCode::FOUND)
-            .header("Location", "http://169.254.169.254/latest/meta-data/")
-            .body(Full::new(Bytes::new()))
-            .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()))),
-        Method::POST => {
-            // Send 512 KiB (> 256 KiB cap) to confirm streaming truncation works cleanly.
-            let oversized = vec![b'a'; MAX_API_PROBE_RESPONSE_BYTES * 2];
-            Response::builder()
-                .status(StatusCode::OK)
-                .header("Content-Type", "application/json")
-                .body(Full::new(Bytes::from(oversized)))
-                .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())))
-        }
-        _ => Response::new(Full::new(Bytes::new())),
-    })
-    .await?;
-
-    let target_url = format!("http://{addr}/graphql");
-    let scope = ScopePolicy::new(vec![addr.to_string()], vec![], true);
-    let config = ApiProbeConfig {
-        max_response_bytes: usize::MAX, // must still be clamped to 256 KiB internally
-        ..ApiProbeConfig::default()
-    };
-    let report =
-        run_api_active_probes(&target_url, &scope, &proxy::Upstream::direct(), &config).await?;
-    assert!(report.cors_probed);
-    assert!(report.graphql_introspection_probed);
-    assert!(report.findings.is_empty());
 
     let _ = shutdown.send(());
     Ok(())

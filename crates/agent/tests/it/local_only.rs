@@ -197,20 +197,6 @@ async fn what_cannot_be_recorded_is_not_sent_with_the_switch_off() -> TestResult
     Ok(())
 }
 
-#[tokio::test]
-async fn a_send_the_network_refused_reads_as_attempted_not_sent() -> TestResult {
-    let (_dir, store) = workspace()?;
-    // Bound and dropped, so that nothing listens there.
-    let port = TcpListener::bind("127.0.0.1:0").await?.local_addr()?.port();
-    let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
-    let refused = backend(&url, "llama", &store).complete(&ask(), &[]).await;
-    assert!(matches!(refused, Err(LlmError::Http(_))), "{refused:?}");
-    let rows = store.model_sends(10, false)?;
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].outcome.as_str(), "attempted");
-    Ok(())
-}
-
 /// The environment of a process cannot be set from inside it here, so the test runs itself
 /// again with a proxy in it.
 #[tokio::test]

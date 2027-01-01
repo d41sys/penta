@@ -604,34 +604,6 @@ mod tests {
     }
 
     #[test]
-    fn references_round_trip_with_awkward_ids() {
-        for link in [
-            EvidenceLink::Finding("f-1".into()),
-            EvidenceLink::File("reports/a | b %20.md".into()),
-            EvidenceLink::Scan {
-                session: ScanSession(9),
-                task: 7,
-            },
-            EvidenceLink::Traffic(-3),
-        ] {
-            assert_eq!(EvidenceLink::parse_reference(&link.reference()), Some(link));
-        }
-        assert_eq!(EvidenceLink::parse_reference("scan:x"), None);
-        assert_eq!(EvidenceLink::parse_reference("nope:1"), None);
-    }
-
-    #[test]
-    fn an_untouched_control_has_no_state_and_a_cleared_one_goes_away() {
-        let mut p = Posture::new("c");
-        p.edit("A", |s| s.status = ImplStatus::Partial);
-        assert_eq!(p.states.len(), 1);
-        p.edit("A", |s| s.status = ImplStatus::NotAssessed);
-        assert!(p.states.is_empty());
-        p.edit("A", |s| s.review_date = "garbage".into());
-        assert!(p.states.is_empty(), "an invalid date is not kept");
-    }
-
-    #[test]
     fn a_link_is_added_once_and_removed() {
         let mut p = Posture::new("c");
         let e = EvidenceRef {

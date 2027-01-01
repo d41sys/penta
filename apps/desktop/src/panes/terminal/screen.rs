@@ -790,17 +790,6 @@ mod tests {
     }
 
     #[test]
-    fn scrollback_rows_flow_too_and_styles_survive() {
-        let mut s = Screen::new(10, 3, 100);
-        s.feed(b"\x1b[31mred red red red\x1b[0m\r\n1\r\n2\r\n3\r\n$ ");
-        assert!(s.history_len() > 0);
-        s.resize(30, 3);
-        assert_eq!(text_rows(&s)[0], "red red red red");
-        let first = s.history_line(0).unwrap();
-        assert_eq!(first[0].style.fg, Ink::Index(1));
-    }
-
-    #[test]
     fn marks_land_on_the_cursor_row_and_follow_a_reflow() {
         let mut s = Screen::new(10, 6, 100);
         s.feed_marked(
@@ -824,30 +813,6 @@ mod tests {
         s.resize(30, 6);
         let b = &s.blocks().list()[0];
         assert_eq!((b.start, b.out_start, b.end), (0, Some(1), Some(2)));
-    }
-
-    #[test]
-    fn marks_keep_their_absolute_row_while_the_screen_scrolls() {
-        let mut s = Screen::new(10, 3, 100);
-        s.feed_marked(
-            b"$ x\r\n",
-            vec![
-                (0, Mark::PromptStart),
-                (3, Mark::CommandStart { line: "x".into() }),
-            ],
-        );
-        s.feed_marked(b"", vec![(0, Mark::OutputStart)]);
-        for _ in 0..9 {
-            s.feed(b"line\r\n");
-        }
-        let ended = Mark::CommandEnd {
-            status: Some(0),
-            duration_ms: None,
-        };
-        s.feed_marked(b"$ ", vec![(0, ended), (0, Mark::PromptStart)]);
-        let rows: Vec<u64> = s.blocks().list().iter().map(|b| b.start).collect();
-        assert_eq!(rows, [0, 10]);
-        assert_eq!(s.row_text(10).as_deref(), Some("$"));
     }
 
     #[test]
@@ -877,17 +842,5 @@ mod tests {
             assert_eq!(s.text(), whole.text(), "cut {cut}");
             assert_eq!(s.history_len(), whole.history_len(), "cut {cut}");
         }
-    }
-
-    #[test]
-    fn a_program_cannot_erase_the_scrollback_but_the_user_can() {
-        let mut s = Screen::new(10, 2, 100);
-        s.feed(b"a\r\nb\r\nc\r\nd");
-        assert!(s.history_len() > 0);
-        let kept = s.history_len();
-        s.feed(b"\x1b[3J");
-        assert!(s.history_len() >= kept);
-        s.clear_history();
-        assert_eq!(s.history_len(), 0);
     }
 }

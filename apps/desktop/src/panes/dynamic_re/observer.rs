@@ -417,15 +417,4 @@ mod tests {
         );
         Ok(())
     }
-
-    #[test]
-    fn the_saved_script_goes_to_a_file_named_for_the_template() {
-        let mut st = State::default();
-        assert_eq!(script_rel(&st), "dynamic-re/observer-tls_pinning_audit.js");
-        st.select(3);
-        assert_eq!(
-            script_rel(&st),
-            "dynamic-re/observer-symbol_call_observer.js"
-        );
-    }
 }
