@@ -678,6 +678,7 @@ async fn mine_location(
         max_len = max_len.max(p.body.len());
     }
     if statuses.len() != 1 {
+        scan.missed = Some(UntestedReason::Unstable);
         return Vec::new();
     }
     let base = Fingerprint {
@@ -700,6 +701,7 @@ async fn mine_location(
         .iter()
         .any(|v| junk_probe.body.contains(v.as_str()));
     if base.differs(&junk_probe, &junk_values).is_some() {
+        scan.missed = Some(UntestedReason::Unstable);
         return Vec::new();
     }
 

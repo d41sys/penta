@@ -20,7 +20,7 @@ use policy::ActionRisk;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::active::{Confidence, canary};
+use crate::active::{AuditRequest, Confidence, canary};
 use crate::api_audit::ApiAuditSeverity;
 use crate::api_scan::{EndpointFinding, persist_endpoint_finding};
 use crate::group_send::{NO_VAULT, holds_handle};
@@ -29,6 +29,7 @@ use crate::raw_http::{
     RawConn, RawReadError, RawResponse, RawTarget, host_header, parse_verbatim, record_exchange,
 };
 use crate::replay::{Attempt, ReplayError, ReplayRequest};
+use crate::scan_report::{Untested, UntestedReason};
 use crate::suite::ToolSource;
 use crate::upstream::Upstream;
 
@@ -137,6 +138,9 @@ pub struct DesyncReport {
     pub skipped: usize,
     /// Why the scan ended early: a request was sent that History could not record.
     pub error: Option<String>,
+    /// Endpoints a probe got no answer from, or could not be sent to.
+    #[serde(default)]
+    pub untested: Untested,
 }
 
 /// Probe every distinct origin+path in `requests` for request smuggling. Each probe is an
@@ -189,6 +193,7 @@ pub async fn run_desync_scan(
             timeout: Duration::from_millis(options.timeout_ms.max(1_000)),
             sent: 0,
             halted: None,
+            missed: None,
         };
         match prober.probe_all(options, control).await {
             Ok(found) => {
@@ -208,6 +213,20 @@ pub async fn run_desync_scan(
                     reason,
                 });
             }
+        }
+        if prober.halted.is_none()
+            && let Some(mut reason) = prober.missed
+        {
+            if control.is_stopped() {
+                reason = UntestedReason::Stopped;
+            }
+            let endpoint = AuditRequest {
+                method: base.method.clone(),
+                url: base.url.clone(),
+                headers: Default::default(),
+                body: Vec::new(),
+            };
+            report.untested.add_request(&endpoint, reason);
         }
         report.requests_sent += prober.sent;
         report.items_done += 1;
@@ -231,6 +250,8 @@ struct Prober<'a, 'b> {
     sent: usize,
     /// Why an exchange that was sent is missing from History; nothing more is sent after it.
     halted: Option<String>,
+    /// Why a probe that should have been answered was not.
+    missed: Option<UntestedReason>,
 }
 
 /// How one raw exchange ended.
@@ -249,6 +270,7 @@ impl Prober<'_, '_> {
     ) -> Result<Vec<Seen>, String> {
         // Probes are written from these headers, and nothing here fills a handle in.
         if holds_handle(&self.base.url, &self.base.headers, &self.base.body) {
+            self.missed = Some(UntestedReason::NotSent);
             return Err(ReplayError::Vault(NO_VAULT.to_string()).to_string());
         }
         let target = RawTarget::resolve(
@@ -260,7 +282,13 @@ impl Prober<'_, '_> {
             |_| {},
         )
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| {
+            self.missed = Some(match e {
+                ReplayError::Dns(_) | ReplayError::Transport(_) => UntestedReason::NoAnswer,
+                _ => UntestedReason::NotSent,
+            });
+            e.to_string()
+        })?;
         let baseline = self.baseline(&target).await?;
         let mut found = Vec::new();
         if options.probe_cl_te
@@ -294,7 +322,10 @@ impl Prober<'_, '_> {
                 "baseline took {}ms, too slow for timing probes",
                 took.as_millis()
             )),
-            Probe::Hung(_) | Probe::Closed => Err("baseline request got no response".into()),
+            Probe::Hung(_) | Probe::Closed => {
+                self.missed = Some(UntestedReason::NoAnswer);
+                Err("baseline request got no response".into())
+            }
         }
     }
 
@@ -343,9 +374,11 @@ impl Prober<'_, '_> {
         let normal = self.get_request(target, &path);
         let direct_canary = self.get_request(target, &canary);
         let Probe::Answered(normal_resp, _) = self.exchange(target, &normal).await else {
+            self.missed = Some(UntestedReason::NoAnswer);
             return None;
         };
         let Probe::Answered(canary_resp, _) = self.exchange(target, &direct_canary).await else {
+            self.missed = Some(UntestedReason::NoAnswer);
             return None;
         };
         if normal_resp.status == canary_resp.status {
@@ -369,6 +402,7 @@ impl Prober<'_, '_> {
             }
             let _slot = self.control.paced(self.ctx.pacer, &target.host).await?;
             let Ok(mut conn) = target.connect().await else {
+                self.missed = Some(UntestedReason::NoAnswer);
                 return None;
             };
             self.sent += 2;
@@ -474,6 +508,7 @@ impl Prober<'_, '_> {
             return Probe::Closed;
         };
         let Ok(mut conn): Result<RawConn, ReplayError> = target.connect().await else {
+            self.missed = Some(UntestedReason::NoAnswer);
             return Probe::Closed;
         };
         self.sent += 1;

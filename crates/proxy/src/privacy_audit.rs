@@ -236,7 +236,8 @@ const fn default_true() -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DsarVerdict {
-    /// Every surface the marker was seen on before was seen without it, and none still holds it.
+    /// Every marker was seen before, every surface that held one was seen without it, and none
+    /// still holds one.
     Erased,
     /// Erasure request returned 2xx, but one or more surfaces still returned canary PII.
     RetainedPii,
@@ -244,8 +245,8 @@ pub enum DsarVerdict {
     ErasureRequestFailed,
     /// Pre-check enabled and canary was not found on any surface prior to erasure (erasure skipped).
     PreCheckNotFound,
-    /// No surface still shows the marker, but one could not be read, or none was seen to hold it
-    /// before, so nothing was seen to be erased.
+    /// No surface still shows a marker, but one could not be read, none was seen to hold one
+    /// before, or a marker was never seen before, so erasure is not shown.
     Unconfirmed,
 }
 
@@ -318,6 +319,9 @@ pub struct DsarVerificationReport {
     pub erasure_traffic_id: Option<i64>,
     pub endpoint_statuses: Vec<DsarSurfaceStatus>,
     pub retained_locations: Vec<DsarRetainedLocation>,
+    /// Markers no first look saw, by position: 1 is the canary marker, the extra ones follow.
+    #[serde(default)]
+    pub unseen_markers: Vec<usize>,
     pub verification_receipt: String,
 }
 
@@ -639,13 +643,14 @@ pub fn compute_dsar_canary_hash(primary_canary: &str, extra_canaries: &[String])
 }
 
 /// Compute the deterministic, domain-separated BLAKE3 verification receipt over
-/// `(subject_id, canary_hash, verdict, endpoint_statuses)`.
+/// `(subject_id, canary_hash, verdict, endpoint_statuses, unseen_markers)`.
 #[must_use]
 pub fn compute_dsar_verification_receipt(
     subject_id: &str,
     canary_hash: &str,
     verdict: DsarVerdict,
     endpoint_statuses: &[DsarSurfaceStatus],
+    unseen_markers: &[usize],
 ) -> String {
     let mut hasher = blake3::Hasher::new();
     update_len_prefixed(&mut hasher, DSAR_RECEIPT_DOMAIN.as_bytes());
@@ -663,6 +668,10 @@ pub fn compute_dsar_verification_receipt(
         }]);
         hasher.update(&ep.post_erasure_status.unwrap_or(0).to_le_bytes());
         hasher.update(&[u8::from(ep.post_erasure_canary_found)]);
+    }
+    // Nothing is added when there are none, so earlier receipts still check out.
+    for position in unseen_markers {
+        hasher.update(&(*position as u64).to_le_bytes());
     }
     hasher.finalize().to_hex().to_string()
 }
@@ -741,6 +750,7 @@ async fn check_erasure(
 
     // Step 1: Optional pre-erasure canary confirmation
     let mut pre_erasure_found = false;
+    let mut seen = vec![false; normalized_canaries.len()];
     // Why the first look at a surface may have missed the marker.
     let mut first_look_missed = vec![None; endpoint_statuses.len()];
     if config.run_pre_check {
@@ -755,13 +765,18 @@ async fn check_erasure(
                 .await
                 .map_err(map_replay_error)?;
             let body = SearchedBody::of(&resp);
-            let found = detect_canary_in_response(
-                &resp,
-                &body,
-                &normalized_canaries,
-                config.case_insensitive_match,
-            )
-            .is_some();
+            let mut found = false;
+            for (marker, seen) in normalized_canaries.iter().zip(&mut seen) {
+                let here = detect_canary_in_response(
+                    &resp,
+                    &body,
+                    std::slice::from_ref(marker),
+                    config.case_insensitive_match,
+                )
+                .is_some();
+                *seen |= here;
+                found |= here;
+            }
             status.pre_erasure_status = Some(resp.status_code);
             status.pre_erasure_canary_found = Some(found);
             if !found {
@@ -787,6 +802,7 @@ async fn check_erasure(
                 &canary_hash,
                 verdict,
                 &endpoint_statuses,
+                &[],
             );
             let report = DsarVerificationReport {
                 subject_id: config.subject_id.clone(),
@@ -798,6 +814,7 @@ async fn check_erasure(
                 erasure_traffic_id: None,
                 endpoint_statuses,
                 retained_locations: Vec::new(),
+                unseen_markers: Vec::new(),
                 verification_receipt,
             };
             publish_dsar_event(bus, &report);
@@ -825,6 +842,7 @@ async fn check_erasure(
             &canary_hash,
             verdict,
             &endpoint_statuses,
+            &[],
         );
         let report = DsarVerificationReport {
             subject_id: config.subject_id.clone(),
@@ -836,6 +854,7 @@ async fn check_erasure(
             erasure_traffic_id,
             endpoint_statuses,
             retained_locations: Vec::new(),
+            unseen_markers: Vec::new(),
             verification_receipt,
         };
         publish_dsar_event(bus, &report);
@@ -890,10 +909,18 @@ async fn check_erasure(
         }
     }
 
+    let unseen_markers: Vec<usize> = (1..)
+        .zip(&seen)
+        .filter(|(_, seen)| config.run_pre_check && !**seen)
+        .map(|(position, _)| position)
+        .collect();
     let any = |result| endpoint_statuses.iter().any(|s| s.result == Some(result));
     let verdict = if any(DsarSurfaceResult::Kept) {
         DsarVerdict::RetainedPii
-    } else if any(DsarSurfaceResult::Unconfirmed) || !any(DsarSurfaceResult::Gone) {
+    } else if !unseen_markers.is_empty()
+        || any(DsarSurfaceResult::Unconfirmed)
+        || !any(DsarSurfaceResult::Gone)
+    {
         DsarVerdict::Unconfirmed
     } else {
         DsarVerdict::Erased
@@ -903,6 +930,7 @@ async fn check_erasure(
         &canary_hash,
         verdict,
         &endpoint_statuses,
+        &unseen_markers,
     );
     let report = DsarVerificationReport {
         subject_id: config.subject_id.clone(),
@@ -914,6 +942,7 @@ async fn check_erasure(
         erasure_traffic_id,
         endpoint_statuses,
         retained_locations,
+        unseen_markers,
         verification_receipt,
     };
     publish_dsar_event(bus, &report);
@@ -2192,10 +2221,17 @@ mod tests {
             traffic_ids: vec![1, 3],
         }];
 
-        let r1 = compute_dsar_verification_receipt("s1", &canary_hash, DsarVerdict::Erased, &ep);
-        let r2 = compute_dsar_verification_receipt("s1", &canary_hash, DsarVerdict::Erased, &ep);
-        let r_tampered =
-            compute_dsar_verification_receipt("s1", &canary_hash, DsarVerdict::RetainedPii, &ep);
+        let r1 =
+            compute_dsar_verification_receipt("s1", &canary_hash, DsarVerdict::Erased, &ep, &[]);
+        let r2 =
+            compute_dsar_verification_receipt("s1", &canary_hash, DsarVerdict::Erased, &ep, &[]);
+        let r_tampered = compute_dsar_verification_receipt(
+            "s1",
+            &canary_hash,
+            DsarVerdict::RetainedPii,
+            &ep,
+            &[],
+        );
         assert_eq!(r1, r2);
         assert_eq!(r1.len(), 64);
         assert_ne!(r1, r_tampered);
