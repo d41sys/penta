@@ -136,6 +136,13 @@ impl Control {
         c
     }
 
+    /// Start a further analysis under this control, which may hold at most `bytes`. A stop asked
+    /// for already holds for it too.
+    pub fn restart_with_budget(&self, bytes: u64) {
+        self.budget.store(bytes.max(1), Ordering::Relaxed);
+        self.used.store(0, Ordering::Relaxed);
+    }
+
     /// Count `bytes` the analysis is about to keep against its budget.
     pub(crate) fn charge(&self, bytes: u64) -> Result<(), ReError> {
         let budget = match self.budget.load(Ordering::Relaxed) {

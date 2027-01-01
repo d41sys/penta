@@ -16,6 +16,7 @@
 //!   COFF symbol table is not read.
 
 pub mod analysis;
+mod cite;
 pub mod decompile;
 pub mod disasm;
 pub mod loader;
@@ -33,6 +34,10 @@ use crate::static_re::{PagedReQuery, PagedReResult, ReQueryError};
 pub use analysis::{
     Block, Control, FunctionSource, MAX_RE_ANALYSIS_BYTES, MAX_RE_FUNCTIONS, MAX_RE_STRINGS,
     MAX_RE_XREFS, ReString, Stage, Xref, XrefKind,
+};
+pub use cite::{
+    BinaryPlace, MAX_QUOTE_CHARS, MIN_PSEUDO_C_QUOTE_CHARS, MIN_QUOTE_BYTES, MIN_QUOTE_CHARS,
+    QuoteError, is_blake3,
 };
 pub use loader::{Arch, Export, FatSlice, Format, Import, Section, Segment, Symbol, SymbolKind};
 pub use project::{MAX_RE_PROJECT_BYTES, Project, project_path, validate_name};
@@ -379,6 +384,12 @@ impl Binary {
     #[must_use]
     pub fn blake3(&self) -> &str {
         &self.blake3
+    }
+
+    /// The whole file this was read from.
+    #[must_use]
+    pub fn content(&self) -> &[u8] {
+        &self.file
     }
 
     /// About how many bytes of memory this analysis holds once done: the file, the image's

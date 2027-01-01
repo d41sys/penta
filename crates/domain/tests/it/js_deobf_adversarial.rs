@@ -4,8 +4,36 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use domain::js_deobf::{
     JsDeobfError, JsSinkKind, MAX_DEOBF_STEPS, MAX_EXTRACTED_ITEMS, MAX_JS_INPUT_BYTES,
-    MAX_OUTPUT_BYTES, MAX_STRING_TABLE_ENTRIES, deobfuscate_and_analyze_js,
+    MAX_OUTPUT_BYTES, MAX_STRING_TABLE_ENTRIES, deobfuscate_and_analyze_js, deobfuscate_js_masked,
 };
+use domain::re::Control;
+
+/// Texts of which a part is looked through again from each place in it: reading them took hours.
+#[test]
+fn a_script_full_of_open_quotes_or_open_arrays_is_read_in_time() -> Result<(), Box<dyn Error>> {
+    for piece in [
+        "\\\"",
+        "\\\"\\\n",
+        "postMessage(\\\"",
+        "var a=[",
+        "function a(b,",
+        "AGFzbQ=A",
+    ] {
+        let script = piece.repeat(MAX_JS_INPUT_BYTES / piece.len());
+        let started = std::time::Instant::now();
+        deobfuscate_and_analyze_js(&script)?;
+        let took = started.elapsed();
+        assert!(took.as_secs() < 60, "{piece:?} took {took:?}");
+    }
+
+    let stopped = Control::default();
+    stopped.cancel();
+    assert_eq!(
+        deobfuscate_js_masked("var a = 1;", &stopped, &str::to_string),
+        Err(JsDeobfError::Cancelled)
+    );
+    Ok(())
+}
 
 #[test]
 fn multi_layer_obfuscated_js_recovers_urls_routes_and_sinks() -> Result<(), Box<dyn Error>> {

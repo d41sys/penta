@@ -1,24 +1,29 @@
-//! Static reverse-engineering tools (`re_*`) on Penta's MCP server.
+//! Static reverse-engineering tools (`re_*`), for Penta's MCP server and its own agent.
 //!
-//! A [`ReSession`] holds the binaries loaded during one `penta-cli mcp serve` run. Files are read
+//! A [`ReSession`] holds the binaries loaded during one server or agent run. Files are read
 //! and project files written only through `policy::WorkspaceRoot`, so a path outside
 //! the workspace (`..`, absolute, a symlink out of it) is refused. Every list is paged
 //! (`limit` 1..=200) and every response is capped at [`MAX_RE_RESPONSE_BYTES`].
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use domain::re::{
-    Binary, Control, MAX_RE_BINARY_BYTES, MAX_RE_PATTERN_BYTES, MAX_RE_PROJECT_BYTES,
-    MAX_RE_RANGE_BYTES, MAX_RE_SEARCH_HITS, MAX_RE_SEARCH_TEXT, Project, ReError, SearchKind,
-    content_hash, project_path,
+    Binary, BinaryPlace, Control, MAX_QUOTE_CHARS, MAX_RE_BINARY_BYTES, MAX_RE_PATTERN_BYTES,
+    MAX_RE_PROJECT_BYTES, MAX_RE_RANGE_BYTES, MAX_RE_SEARCH_HITS, MAX_RE_SEARCH_TEXT,
+    MIN_PSEUDO_C_QUOTE_CHARS, MIN_QUOTE_BYTES, Project, ReError, SearchKind, content_hash,
+    is_blake3, project_path,
 };
-use domain::static_re::{MAX_RE_PAGE_LIMIT, PagedReQuery};
+use domain::static_re::{MAX_RE_PAGE_LIMIT, PagedReQuery, sanitize_re_text};
+use domain::{BlobStore, WorkspaceStore};
 use policy::{FsConfinementError, WorkspaceRoot};
+use proxy::model_view::ModelView;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use super::{JSONRPC_INVALID_PARAMS, JSONRPC_SERVER_ERROR};
+use crate::re_files;
 
 /// Most binaries one session keeps loaded.
 pub const MAX_RE_LOADED: usize = 8;
@@ -29,10 +34,14 @@ pub const MAX_RE_SESSION_BYTES: usize = 512 * 1024 * 1024;
 pub const MAX_RE_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_RE_PATH_BYTES: usize = 1024;
 const DEFAULT_LIMIT: usize = 50;
+/// Bytes of a script's source one `re_deobfuscate_js` call returns, unless it asks for more.
+const DEFAULT_SOURCE_BYTES: usize = 8 * 1024;
+/// Less than the agent loop keeps of one answer, which holds the report's lists too.
+const MAX_SOURCE_BYTES: usize = 16 * 1024;
 
 type ToolResult = Result<Value, (i64, String)>;
 
-/// Binaries loaded through `re_load` in one MCP server run.
+/// Binaries loaded through `re_load` in one MCP server run or one agent run.
 #[derive(Debug)]
 pub struct ReSession {
     root: PathBuf,
@@ -362,6 +371,34 @@ impl<'a> Args<'a> {
     }
 }
 
+fn path_prop(what: &str) -> Value {
+    json!({ "type": "string", "minLength": 1, "maxLength": MAX_RE_PATH_BYTES, "description": what })
+}
+
+/// The fields of a finding's evidence item that cites an address in a binary.
+pub(super) fn citation_props() -> Map<String, Value> {
+    props(vec![
+        (
+            "file",
+            path_prop(
+                "The cited file: a source file with `line`, or a binary of the workspace with `blake3`, `address` and `quote`.",
+            ),
+        ),
+        (
+            "blake3",
+            json!({ "type": "string", "pattern": "^[0-9a-f]{64}$", "description": "BLAKE3 of the binary, as re_load gives it (binary_blake3)." }),
+        ),
+        (
+            "address",
+            address_prop("The vulnerable address in the binary."),
+        ),
+        (
+            "quote",
+            json!({ "type": "string", "maxLength": 4 * MAX_QUOTE_CHARS, "description": format!("What stands at that address, copied from the tool result: instructions from that address on, the string that starts there, at least {MIN_QUOTE_BYTES} bytes from there as hex pairs, or at least {MIN_PSEUDO_C_QUOTE_CHARS} characters from anywhere in the body of the pseudo-C of the function that starts there.") }),
+        ),
+    ])
+}
+
 fn page_props() -> Value {
     json!({
         "offset": { "type": "integer", "minimum": 0, "default": 0, "description": "Index of the first item to return." },
@@ -400,7 +437,8 @@ fn props(pairs: Vec<(&str, Value)>) -> Map<String, Value> {
 }
 
 /// The `re_*` tool descriptors, in the order `tools/list` shows them.
-pub(super) fn tool_descriptors() -> Vec<Value> {
+#[must_use]
+pub fn re_tool_descriptors() -> Vec<Value> {
     let paged_note = format!(
         "Paged: limit 1 to {MAX_RE_PAGE_LIMIT}; responses over {MAX_RE_RESPONSE_BYTES} bytes are refused."
     );
@@ -495,40 +533,154 @@ pub(super) fn tool_descriptors() -> Vec<Value> {
                 ("comment", json!({ "type": "string", "maxLength": 2048 })),
             ]), false)
         }),
+        json!({
+            "name": "re_deobfuscate_js",
+            "description": format!("Undo the obfuscation of a JavaScript file, or of an HTML page's inline scripts, without running it: escapes, string tables, joined strings and base64. Returns the addresses and API routes it names, DOM sinks, anti-debugging, embedded WebAssembly and the source from source_offset on. {paged_note} The page applies to each list."),
+            "inputSchema": schema(&["path"], props(vec![
+                ("path", path_prop("Workspace-relative path of the .js or .html file.")),
+                ("source_offset", json!({ "type": "integer", "minimum": 0, "default": 0, "description": "Byte of the deobfuscated source to start at." })),
+                ("source_length", json!({ "type": "integer", "minimum": 1, "maximum": MAX_SOURCE_BYTES, "default": DEFAULT_SOURCE_BYTES, "description": "Most bytes of source to return." })),
+            ]), true)
+        }),
+        json!({
+            "name": "re_wasm",
+            "description": format!("Read a WebAssembly module without running it: imports, exports, memories, tables, data segments, source maps and debug data left in, and what in them is risky. {paged_note} The page applies to each list."),
+            "inputSchema": schema(&["path"], props(vec![
+                ("path", path_prop("Workspace-relative path of the .wasm file.")),
+            ]), true)
+        }),
+        json!({
+            "name": "re_android_manifest",
+            "description": format!("Read the manifest of an Android app: package, SDK levels, permissions, exported components, and settings that weaken it (debuggable, backup, cleartext traffic). {paged_note} The page applies to each list."),
+            "inputSchema": schema(&["path"], props(vec![
+                ("path", path_prop("Workspace-relative path of an .apk, or of a binary AndroidManifest.xml.")),
+            ]), true)
+        }),
+        json!({
+            "name": "re_compare",
+            "description": format!("Compare two versions of an executable or library: imports, strings, sections and mitigations that were added, removed or changed. {paged_note} The page applies to each list."),
+            "inputSchema": schema(&["old", "new"], props(vec![
+                ("old", path_prop("Workspace-relative path of the older file.")),
+                ("new", path_prop("Workspace-relative path of the newer file.")),
+            ]), true)
+        }),
     ]
 }
 
-/// Run the `re_*` tool `name`, or `None` when `name` is not one.
-/// The `re_*` tools that change what the server holds or the workspace saves; they run only
-/// after the authorize step.
-pub(super) fn is_gated_tool(name: &str) -> bool {
-    matches!(name, "re_load" | "re_rename" | "re_comment")
+/// What a `re_*` tool needs and does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReToolKind {
+    /// Opens a file of the workspace.
+    File,
+    /// Reads a binary `re_load` opened.
+    Loaded,
+    /// Saves a name or a comment for a loaded binary.
+    Edit,
 }
 
+/// The kind of the `re_*` tool `name`; `None` when it is not one.
+#[must_use]
+pub fn re_tool_kind(name: &str) -> Option<ReToolKind> {
+    Some(match name {
+        "re_load" | "re_deobfuscate_js" | "re_wasm" | "re_android_manifest" | "re_compare" => {
+            ReToolKind::File
+        }
+        "re_functions" | "re_disassemble" | "re_decompile" | "re_xrefs" | "re_strings"
+        | "re_imports" | "re_exports" | "re_search" => ReToolKind::Loaded,
+        "re_rename" | "re_comment" => ReToolKind::Edit,
+        _ => return None,
+    })
+}
+
+/// The `re_*` tools that open a file or save something; they run only after the authorize
+/// step.
+pub(super) fn is_gated_tool(name: &str) -> bool {
+    matches!(
+        re_tool_kind(name),
+        Some(ReToolKind::File | ReToolKind::Edit)
+    )
+}
+
+/// What a `re_*` call runs under: what decides which bytes of a file a model may be shown, and
+/// what stops it.
+pub struct ReGuard<'a> {
+    pub store: &'a WorkspaceStore,
+    pub blobs: Option<&'a BlobStore>,
+    pub view: &'a ModelView,
+    /// Stops the analysis the call runs.
+    pub control: Arc<Control>,
+}
+
+impl std::fmt::Debug for ReGuard<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReGuard").finish_non_exhaustive()
+    }
+}
+
+impl ReGuard<'_> {
+    /// Refuses a body of History that holds a secret, known now or learned since it was loaded.
+    fn allows(&self, blake3: &str, bytes: &[u8]) -> Result<(), (i64, String)> {
+        self.view
+            .may_show_bytes(self.store, self.blobs, blake3, bytes, true)
+            .map_err(|why| (JSONRPC_SERVER_ERROR, why))
+    }
+
+    /// Hides the workspace's secrets in a text.
+    fn masker(&self) -> Result<impl Fn(&str) -> String + '_, (i64, String)> {
+        let scrubber = self
+            .view
+            .masker(self.store, self.blobs)
+            .map_err(|why| (JSONRPC_SERVER_ERROR, why))?;
+        Ok(move |text: &str| scrubber.scrub(text))
+    }
+}
+
+/// A place in a binary that was found to hold the text quoted from it. Only
+/// [`ReSession::cite`] makes one.
+pub(crate) struct CitedAddress {
+    place: BinaryPlace,
+    quote: String,
+}
+
+impl CitedAddress {
+    pub(crate) fn place(&self) -> &BinaryPlace {
+        &self.place
+    }
+
+    pub(crate) fn quote(&self) -> &str {
+        &self.quote
+    }
+}
+
+/// Run the `re_*` tool `name` and return its text, or why it was refused; `None` when `name` is
+/// not one. The caller masks the text.
+pub fn call_re_tool(
+    guard: &ReGuard<'_>,
+    session: &mut ReSession,
+    name: &str,
+    args: &Value,
+) -> Option<Result<String, String>> {
+    let result = call(guard, Some(session), name, Some(args))?;
+    Some(
+        result
+            .map(|r| {
+                r["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .map_err(|(_, why)| why),
+    )
+}
+
+/// Run the `re_*` tool `name`, or `None` when `name` is not one.
 pub(super) fn call(
+    guard: &ReGuard<'_>,
     session: Option<&mut ReSession>,
     name: &str,
     args: Option<&Value>,
 ) -> Option<ToolResult> {
-    if !name.starts_with("re_") {
-        return None;
-    }
-    let known = [
-        "re_load",
-        "re_functions",
-        "re_disassemble",
-        "re_decompile",
-        "re_xrefs",
-        "re_strings",
-        "re_imports",
-        "re_exports",
-        "re_search",
-        "re_rename",
-        "re_comment",
-    ];
-    if !known.contains(&name) {
-        return None;
-    }
+    re_tool_kind(name)?;
     let Some(s) = session else {
         return Some(Err((
             JSONRPC_SERVER_ERROR,
@@ -537,8 +689,23 @@ pub(super) fn call(
             ),
         )));
     };
+    if guard.control.is_cancelled() {
+        return Some(Err((
+            JSONRPC_SERVER_ERROR,
+            "the call was stopped".to_string(),
+        )));
+    }
+    let loaded = args
+        .and_then(|a| a.get("handle"))
+        .and_then(Value::as_str)
+        .and_then(|handle| s.loaded.get(handle));
+    if let Some(l) = loaded
+        && let Err(refused) = guard.allows(l.bin.blake3(), l.bin.content())
+    {
+        return Some(Err(refused));
+    }
     Some(match name {
-        "re_load" => re_load(s, args),
+        "re_load" => re_load(guard, s, args),
         "re_functions" => re_functions(s, args),
         "re_disassemble" => re_disassemble(s, args),
         "re_decompile" => re_decompile(s, args),
@@ -548,80 +715,292 @@ pub(super) fn call(
         "re_exports" => re_exports(s, args),
         "re_search" => re_search(s, args),
         "re_rename" => re_edit(s, args, true),
-        _ => re_edit(s, args, false),
+        "re_comment" => re_edit(s, args, false),
+        "re_deobfuscate_js" => re_deobfuscate_js(guard, s, args),
+        "re_wasm" => re_wasm(guard, s, args),
+        "re_android_manifest" => re_android_manifest(guard, s, args),
+        "re_compare" => re_compare(guard, s, args),
+        _ => return None,
     })
 }
 
 impl ReSession {
-    /// The workspace path the binary of `handle` was loaded from.
-    pub(super) fn path_of(&self, handle: &str) -> Option<&str> {
-        self.loaded.get(handle).map(|loaded| loaded.path.as_str())
+    /// Whether a binary is loaded, which the tools of [`ReToolKind::Loaded`] need.
+    #[must_use]
+    pub fn has_loaded(&self) -> bool {
+        !self.loaded.is_empty()
     }
 
-    /// The bytes of a workspace file, as `re_load` reads them.
-    pub(super) fn read(&self, path: &str) -> Result<Vec<u8>, (i64, String)> {
-        if domain::holds_penta_secrets(&self.root, Path::new(path)) {
-            return Err(invalid(format!(
-                "'{path}' holds secrets that Penta keeps and is not read"
-            )));
+    /// Checks an evidence item `{file, blake3, address, quote}` against the file it cites: the
+    /// file is the one that was read, and the quote stands at the address. `read` keeps the
+    /// BLAKE3 of each file this call has read, so that no other item reads it again.
+    ///
+    /// # Errors
+    /// Why the citation does not hold.
+    pub(crate) fn cite(
+        &mut self,
+        guard: &ReGuard<'_>,
+        read: &mut BTreeMap<String, String>,
+        item: &Value,
+    ) -> Result<CitedAddress, String> {
+        let text = |(_, why): (i64, String)| format!("evidence: {why}");
+        let a = Args::new(
+            "a binary's evidence item",
+            Some(item),
+            &["file", "blake3", "address", "quote"],
+        )
+        .map_err(text)?;
+        let file = a.str_req("file", MAX_RE_PATH_BYTES).map_err(text)?;
+        let blake3 = a.str_req("blake3", 64).map_err(text)?;
+        let address = a.address("address").map_err(text)?;
+        let quote = a.str_req("quote", 4 * MAX_QUOTE_CHARS).map_err(text)?;
+        if !is_blake3(blake3) {
+            return Err("evidence: 'blake3' must be 64 lowercase hex digits".to_string());
         }
-        self.workspace()?
+        let other = |actual: &str| {
+            format!(
+                "evidence {file}: its BLAKE3 is {actual}, not {blake3}. It is another file, or it changed since it was read"
+            )
+        };
+        match read.get(file) {
+            Some(actual) if actual != blake3 => return Err(other(actual)),
+            Some(_) => {}
+            None => {
+                let (bytes, actual) = self.read(guard, file).map_err(text)?;
+                if actual != blake3 {
+                    return Err(other(&actual));
+                }
+                self.load(guard, file, bytes, actual.clone())
+                    .map_err(text)?;
+                read.insert(file.to_string(), actual);
+            }
+        }
+        let mask = guard.masker().map_err(text)?;
+        let quote = self
+            .get(&blake3[..16])
+            .map_err(text)?
+            .bin
+            .check_quote(address, quote, &mask)
+            .map_err(|e| format!("evidence {file}: {e}"))?;
+        Ok(CitedAddress {
+            place: BinaryPlace {
+                file: file.to_string(),
+                blake3: blake3.to_string(),
+                address,
+            },
+            quote,
+        })
+    }
+
+    /// The bytes of a workspace file that a model may be shown, and their BLAKE3. Every tool
+    /// that takes a path reads it here.
+    fn read(&self, guard: &ReGuard<'_>, path: &str) -> Result<(Vec<u8>, String), (i64, String)> {
+        let refused = || {
+            invalid(format!(
+                "'{path}' holds secrets that Penta keeps and is not read"
+            ))
+        };
+        if domain::holds_penta_secrets(&self.root, Path::new(path)) {
+            return Err(refused());
+        }
+        let bytes = self
+            .workspace()?
             .read_bytes(path, MAX_RE_BINARY_BYTES as u64)
-            .map_err(|e| map_fs(path, e))
+            .map_err(|e| map_fs(path, e))?;
+        // A copy of the workspace's database, or of its log, under any name.
+        if [
+            &b"SQLite format 3\0"[..],
+            b"\x37\x7f\x06\x82",
+            b"\x37\x7f\x06\x83",
+        ]
+        .iter()
+        .any(|magic| bytes.starts_with(magic))
+        {
+            return Err(refused());
+        }
+        let blake3 = content_hash(&bytes);
+        guard.allows(&blake3, &bytes)?;
+        Ok((bytes, blake3))
     }
 }
 
-fn re_load(s: &mut ReSession, args: Option<&Value>) -> ToolResult {
+impl ReSession {
+    /// Analyses and keeps `bytes`, the file at `path` whose hash is `blake3`, unless it is
+    /// loaded already. Returns its handle.
+    fn load(
+        &mut self,
+        guard: &ReGuard<'_>,
+        path: &str,
+        bytes: Vec<u8>,
+        blake3: String,
+    ) -> Result<String, (i64, String)> {
+        let root = self.workspace()?;
+        let handle = blake3[..16].to_string();
+        // The caps are checked before the analysis, which is the costly part.
+        if let Some(l) = self.loaded.get_mut(&handle) {
+            l.project = load_re_project(&root, &blake3).map_err(map_project)?;
+            l.path = path.to_string();
+            return Ok(handle);
+        }
+        if self.loaded.len() >= MAX_RE_LOADED {
+            return Err(invalid(format!(
+                "{MAX_RE_LOADED} binaries are already loaded in this session"
+            )));
+        }
+        let used = self.used();
+        let over_budget = |more: usize| used.saturating_add(more) > self.budget;
+        if over_budget(bytes.len()) {
+            return Err(invalid(format!(
+                "the binaries loaded in this session already hold {} MiB of the {} MiB allowed",
+                used >> 20,
+                self.budget >> 20
+            )));
+        }
+        let project = load_re_project(&root, &blake3).map_err(map_project)?;
+        // The analysis charges what it collects to what is left, and stops before passing it.
+        let left = self.budget.saturating_sub(used) as u64;
+        guard.control.restart_with_budget(left);
+        let bin = Binary::analyze(bytes, &guard.control).map_err(map_re)?;
+        let footprint = bin.footprint();
+        if over_budget(footprint) {
+            return Err(invalid(format!(
+                "analysing '{path}' takes {} MiB, more than the {} MiB left in this session",
+                footprint >> 20,
+                self.budget.saturating_sub(used) >> 20
+            )));
+        }
+        self.loaded.insert(
+            handle.clone(),
+            Loaded {
+                path: path.to_string(),
+                bin,
+                project,
+                footprint,
+            },
+        );
+        Ok(handle)
+    }
+}
+
+fn re_load(guard: &ReGuard<'_>, s: &mut ReSession, args: Option<&Value>) -> ToolResult {
     let a = Args::new("re_load", args, &["path"])?;
     let path = a.str_req("path", MAX_RE_PATH_BYTES)?;
-    let root = s.workspace()?;
-    let bytes = s.read(path)?;
-    let blake3 = content_hash(&bytes);
-    let handle = blake3[..16].to_string();
-    // The caps are checked before the analysis, which is the costly part.
-    if let Some(l) = s.loaded.get_mut(&handle) {
-        l.project = load_re_project(&root, &blake3).map_err(map_project)?;
-        l.path = path.to_string();
-        let summary = l.bin.summary();
-        return respond(&json!({ "handle": handle, "path": path, "summary": summary }));
-    }
-    if s.loaded.len() >= MAX_RE_LOADED {
-        return Err(invalid(format!(
-            "{MAX_RE_LOADED} binaries are already loaded in this session"
-        )));
-    }
-    let used = s.used();
-    let over_budget = |more: usize| used.saturating_add(more) > s.budget;
-    if over_budget(bytes.len()) {
-        return Err(invalid(format!(
-            "the binaries loaded in this session already hold {} MiB of the {} MiB allowed",
-            used >> 20,
-            s.budget >> 20
-        )));
-    }
-    let project = load_re_project(&root, &blake3).map_err(map_project)?;
-    // The analysis charges what it collects to what is left, and stops before passing it.
-    let left = s.budget.saturating_sub(used) as u64;
-    let bin = Binary::analyze(bytes, &Control::with_budget(left)).map_err(map_re)?;
-    let footprint = bin.footprint();
-    if over_budget(footprint) {
-        return Err(invalid(format!(
-            "analysing '{path}' takes {} MiB, more than the {} MiB left in this session",
-            footprint >> 20,
-            s.budget.saturating_sub(used) >> 20
-        )));
-    }
-    let summary = bin.summary();
-    s.loaded.insert(
-        handle.clone(),
-        Loaded {
-            path: path.to_string(),
-            bin,
-            project,
-            footprint,
-        },
-    );
+    let (bytes, blake3) = s.read(guard, path)?;
+    let handle = s.load(guard, path, bytes, blake3)?;
+    let summary = s.get(&handle)?.bin.summary();
     respond(&json!({ "handle": handle, "path": path, "summary": summary }))
+}
+
+/// Removes control characters and direction overrides from every text in `value`.
+fn clean(value: &mut Value) {
+    match value {
+        Value::String(s) => *s = sanitize_re_text(s),
+        Value::Array(items) => items.iter_mut().for_each(clean),
+        Value::Object(map) => map.values_mut().for_each(clean),
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+/// `report` as JSON with each of its lists cut to `page` and given with its full length.
+fn paged_lists(
+    report: &impl Serialize,
+    page: PagedReQuery,
+) -> Result<Map<String, Value>, (i64, String)> {
+    let value = serde_json::to_value(report).map_err(|e| (JSONRPC_SERVER_ERROR, e.to_string()))?;
+    let Value::Object(mut fields) = value else {
+        return Err((JSONRPC_SERVER_ERROR, "the report has no fields".to_string()));
+    };
+    for field in fields.values_mut() {
+        if let Value::Array(all) = field {
+            let total = all.len();
+            let mut items = Value::Array(
+                std::mem::take(all)
+                    .into_iter()
+                    .skip(page.offset)
+                    .take(page.limit)
+                    .collect(),
+            );
+            clean(&mut items);
+            *field = json!({ "total": total, "items": items });
+        } else {
+            clean(field);
+        }
+    }
+    Ok(fields)
+}
+
+fn re_deobfuscate_js(guard: &ReGuard<'_>, s: &ReSession, args: Option<&Value>) -> ToolResult {
+    let a = Args::new(
+        "re_deobfuscate_js",
+        args,
+        &["path", "source_offset", "source_length", "offset", "limit"],
+    )?;
+    let page = a.page()?;
+    let from = a.usize_opt("source_offset")?.unwrap_or(0);
+    let length = a
+        .usize_opt("source_length")?
+        .unwrap_or(DEFAULT_SOURCE_BYTES);
+    if length == 0 || length > MAX_SOURCE_BYTES {
+        return Err(invalid(format!(
+            "'source_length' for re_deobfuscate_js must be 1 to {MAX_SOURCE_BYTES}"
+        )));
+    }
+    let (bytes, _) = s.read(guard, a.str_req("path", MAX_RE_PATH_BYTES)?)?;
+    let mask = guard.masker()?;
+    // Masked whole, before the page is cut from it.
+    let mut report = re_files::javascript(&bytes, &guard.control, &mask).map_err(invalid)?;
+    let source = std::mem::take(&mut report.deobfuscated_source);
+    let mut out = paged_lists(&report, page)?;
+    let start = source.floor_char_boundary(from);
+    let mut end = source.floor_char_boundary(start.saturating_add(length));
+    if end == start {
+        end = source.ceil_char_boundary(start.saturating_add(1));
+    }
+    let text: Vec<String> = source[start..end]
+        .split('\n')
+        .map(|line| sanitize_re_text(&line.replace('\t', " ")))
+        .collect();
+    out.insert(
+        "deobfuscated_source".to_string(),
+        json!({
+            "offset": start,
+            "next_offset": (end < source.len()).then_some(end),
+            "total_bytes": source.len(),
+            "text": text.join("\n"),
+        }),
+    );
+    respond(&out)
+}
+
+fn re_wasm(guard: &ReGuard<'_>, s: &ReSession, args: Option<&Value>) -> ToolResult {
+    let a = Args::new("re_wasm", args, &["path", "offset", "limit"])?;
+    let page = a.page()?;
+    let (bytes, _) = s.read(guard, a.str_req("path", MAX_RE_PATH_BYTES)?)?;
+    respond(&paged_lists(
+        &re_files::wasm(&bytes).map_err(invalid)?,
+        page,
+    )?)
+}
+
+fn re_android_manifest(guard: &ReGuard<'_>, s: &ReSession, args: Option<&Value>) -> ToolResult {
+    let a = Args::new("re_android_manifest", args, &["path", "offset", "limit"])?;
+    let page = a.page()?;
+    let (bytes, _) = s.read(guard, a.str_req("path", MAX_RE_PATH_BYTES)?)?;
+    respond(&paged_lists(
+        &re_files::android_manifest(&bytes).map_err(invalid)?,
+        page,
+    )?)
+}
+
+fn re_compare(guard: &ReGuard<'_>, s: &ReSession, args: Option<&Value>) -> ToolResult {
+    let a = Args::new("re_compare", args, &["old", "new", "offset", "limit"])?;
+    let page = a.page()?;
+    let (old, _) = s.read(guard, a.str_req("old", MAX_RE_PATH_BYTES)?)?;
+    let (new, _) = s.read(guard, a.str_req("new", MAX_RE_PATH_BYTES)?)?;
+    respond(&paged_lists(
+        &re_files::compare(&old, &new).map_err(invalid)?,
+        page,
+    )?)
 }
 
 fn re_functions(s: &mut ReSession, args: Option<&Value>) -> ToolResult {
@@ -1000,6 +1379,60 @@ mod tests {
     }
 
     #[test]
+    fn a_finding_stands_only_on_what_the_cited_address_of_the_cited_file_holds() -> TestResult {
+        let mut h = Harness::new("cite")?;
+        let blake3 = content_hash(&tiny_elf());
+        // The call to the helper in `main`.
+        let call = MAIN + 11;
+        let finding = |hash: &str, address: u64, quote: &str| {
+            json!({
+                "title": "Unchecked call",
+                "cwe": "CWE-252",
+                "severity": "low",
+                "summary": "The helper's answer is not checked.",
+                "counterevidence": "none found",
+                "evidence": [{
+                    "file": "bin/tiny",
+                    "blake3": hash,
+                    "address": format!("{address:#x}"),
+                    "quote": quote,
+                }]
+            })
+        };
+        let quote = format!("call FUN_{HELPER:x}");
+        let mut refused = |args: Value| {
+            let reply = h.rpc(
+                "tools/call",
+                json!({ "name": "record_finding", "arguments": args }),
+            );
+            serde_json::to_string(&(reply.result, reply.error)).unwrap_or_default()
+        };
+        let elsewhere = refused(finding(&blake3, MAIN, &quote));
+        assert!(elsewhere.contains("does not stand at"), "{elsewhere}");
+        let other_file = refused(finding(&"0".repeat(64), call, &quote));
+        assert!(other_file.contains("its BLAKE3 is"), "{other_file}");
+        assert!(h.store.list_findings()?.is_empty());
+
+        // A name the agent gave is not something the file says.
+        let handle = h.load()?;
+        h.call(
+            "re_rename",
+            json!({ "handle": handle, "address": format!("{HELPER:#x}"), "name": "unsafe_copy" }),
+        )?;
+        assert!(
+            h.call("record_finding", finding(&blake3, call, "call unsafe_copy"))
+                .is_err()
+        );
+
+        let first = h.call("record_finding", finding(&blake3, call, &quote))?;
+        assert_eq!(first["status"], "candidate", "{first}");
+        let again = h.call("record_finding", finding(&blake3, call, &quote))?;
+        assert_eq!(again["deduplicated"], true, "{again}");
+        assert_eq!(h.store.list_findings()?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
     fn mcp_re_tools_load_list_disassemble_decompile_xrefs_rename_and_persist() -> TestResult {
         let mut h = Harness::new("flow")?;
         let handle = h.load()?;
@@ -1117,14 +1550,55 @@ mod tests {
     }
 
     #[test]
-    fn re_load_refuses_a_file_penta_keeps_secrets_in() -> TestResult {
+    fn no_re_tool_reads_a_file_penta_keeps_secrets_in() -> TestResult {
         let mut h = Harness::new("secrets")?;
-        std::fs::write(h.dir.join(".penta-vault-logins.json"), "hunter2")?;
+        for (name, content) in [
+            (".penta-vault-logins.json", "hunter2"),
+            ("workspace.sqlite", "var a = 1;"),
+            ("workspace.sqlite-wal", "var a = 1;"),
+            ("workspace.sqlite-shm", "var a = 1;"),
+            // A copy of the database under another name.
+            ("copy.js", "SQLite format 3\0 hunter2"),
+        ] {
+            std::fs::write(h.dir.join(name), content)?;
+            for (tool, args) in [
+                ("re_load", json!({ "path": name })),
+                ("re_deobfuscate_js", json!({ "path": name })),
+                ("re_wasm", json!({ "path": name })),
+                ("re_android_manifest", json!({ "path": name })),
+                ("re_compare", json!({ "old": "bin/tiny", "new": name })),
+            ] {
+                let err = h.call(tool, args).err().ok_or("it was read")?;
+                assert!(err.contains("holds secrets"), "{tool} {name}: {err}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_secret_across_the_end_of_a_page_of_source_is_masked_in_both_pages() -> TestResult {
+        let mut h = Harness::new("source")?;
+        let head = format!("// {} DB_PASSWORD=", "x".repeat(DEFAULT_SOURCE_BYTES - 23));
+        let script = format!("{head}hunter2hunter2\nvar url = '/api/' + 'users';\n");
+        std::fs::write(h.dir.join("app.js"), script)?;
+        let first = h.call("re_deobfuscate_js", json!({ "path": "app.js" }))?;
+        assert_eq!(first["api_routes"]["items"][0], "/api/users");
+        let next = &first["deobfuscated_source"]["next_offset"];
+        assert!(next.is_u64(), "{next}");
+        let second = h.call(
+            "re_deobfuscate_js",
+            json!({ "path": "app.js", "source_offset": next }),
+        )?;
+        for page in [&first, &second] {
+            assert!(!page.to_string().contains("hunter2"), "{page}");
+        }
+
+        std::fs::write(h.dir.join("app.js"), b"var a = 1;\0")?;
         let err = h
-            .call("re_load", json!({ "path": ".penta-vault-logins.json" }))
+            .call("re_deobfuscate_js", json!({ "path": "app.js" }))
             .err()
-            .ok_or("it was read")?;
-        assert!(err.contains("holds secrets"), "{err}");
+            .ok_or("a file that is no text was read")?;
+        assert!(err.contains("not UTF-8 text"), "{err}");
         Ok(())
     }
 

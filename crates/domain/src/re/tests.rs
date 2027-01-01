@@ -15,6 +15,54 @@ fn analyze(bytes: Vec<u8>) -> Result<Binary, ReError> {
     Binary::analyze(bytes, &Control::default())
 }
 
+/// A quote is checked against what the file holds at the address, in each form the tools show it.
+#[test]
+fn a_quote_counts_only_where_the_file_itself_holds_it() -> TestResult {
+    let (bytes, fx) = elf_x86();
+    let bin = analyze(bytes)?;
+    let plain = |text: &str| text.to_string();
+    let stands = |address, quote: &str| bin.check_quote(address, quote, &plain).is_ok();
+
+    let strings = bin.string_table();
+    let string = strings.iter().find(|s| s.value == "hello penta");
+    let string = string.ok_or("no string")?;
+    assert!(stands(string.addr, &string.value));
+    assert!(!stands(string.addr, &string.value[1..]), "not its start");
+
+    let code = bin.decompile_lines(&Project::new(bin.blake3()), fx.main)?;
+    let line = code
+        .iter()
+        .find(|line| line.contains(&string.value))
+        .ok_or("main does not show the string")?;
+    assert!(stands(fx.main, line));
+    assert!(!stands(fx.helper, line));
+    assert!(!stands(fx.main, &code[0]), "the heading: {}", code[0]);
+
+    let load = hex_bytes(
+        bin.image
+            .bytes_at(&bin.file, fx.lea_site, 7)
+            .ok_or("bytes")?,
+    );
+    assert!(stands(fx.lea_site, &load));
+    assert!(!stands(fx.call_site, &load));
+    // No instruction of a function starts there, as in code only a jump table leads to.
+    assert!(stands(fx.main + 2, "mov ebp, esp"));
+
+    let masked = |text: &str| text.replace(&string.value, "[REDACTED]");
+    bin.check_quote(string.addr, "[REDACTED]", &masked)?;
+    let why = bin.check_quote(string.addr, "something else", &masked);
+    let why = why.err().ok_or("a false quote was taken")?.to_string();
+    assert!(!why.contains(&string.value), "{why}");
+
+    let hash = bin.blake3();
+    assert!(BinaryPlace::parse(&format!("binary:lib/app@0x10#blake3={hash}")).is_some());
+    for file in ["../app", "lib/../../app", "/bin/app"] {
+        let asset = format!("binary:{file}@0x10#blake3={hash}");
+        assert_eq!(BinaryPlace::parse(&asset), None, "{asset}");
+    }
+    Ok(())
+}
+
 #[test]
 fn re_elf_x86_functions_blocks_xrefs_and_strings() -> TestResult {
     let (bytes, fx) = elf_x86();

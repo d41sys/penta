@@ -151,6 +151,8 @@ pub(super) fn sym_view(bin: &Binary, r: SymRef) -> Option<SymView<'_>> {
 /// Everything the pane keeps of one analysed binary, built off the UI thread.
 pub(super) struct Loaded {
     pub path: PathBuf,
+    /// The slice that was asked for; `None` for the default one.
+    pub asked_slice: Option<usize>,
     pub bin: Arc<Binary>,
     pub project: Project,
     pub summary: Summary,
@@ -197,6 +199,7 @@ pub(super) fn analyse(
     let string_rows = filter_strings(&bin, StringEnc::All, "");
     Ok(Loaded {
         path: path.to_path_buf(),
+        asked_slice: slice,
         summary: bin.summary(),
         bin: Arc::new(bin),
         project,

@@ -551,3 +551,15 @@ fn saving_over_a_report_that_exists_asks_first() {
     assert!(!w.on_screen("findings-overwrite-dialog"));
     assert_ne!(std::fs::read_to_string(&path).unwrap(), "old report");
 }
+
+/// A finding at an address in a binary leads to the Reverse pane.
+#[test]
+fn a_finding_in_a_binary_opens_the_reverse_pane() {
+    let mut w = window(|store| {
+        let mut at_address = finding("bin-1", "high", "CWE-121", None);
+        at_address.asset_id = Some(format!("binary:app@0x401000#blake3={}", "a".repeat(64)));
+        store.upsert_finding_by_hand(&at_address).unwrap();
+    });
+    w.press("findings-open-reverse");
+    assert!(w.on_screen("reverse-pane"));
+}

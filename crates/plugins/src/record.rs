@@ -6,11 +6,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use domain::{
     BlobStore, ConfinedRepo, FindingEvidenceRecord, FindingRecord, MachineResult, TrafficRecord,
-    VerdictSource, WorkspaceStore, compute_finding_fingerprint, compute_source_fingerprint,
-    recorded_origin,
+    VerdictSource, WorkspaceStore, compute_binary_fingerprint, compute_finding_fingerprint,
+    compute_source_fingerprint, recorded_origin,
 };
 use proxy::active::parameter_fingerprint;
 use proxy::model_view::ModelView;
+
+use crate::mcp::CitedAddress;
 
 pub(crate) const MAX_TITLE_CHARS: usize = 200;
 pub(crate) const MAX_PARAMETER_CHARS: usize = 200;
@@ -22,6 +24,7 @@ pub(crate) const MAX_SOURCE_FILE_BYTES: u64 = 1024 * 1024;
 pub(crate) enum Evidence {
     Traffic(i64),
     Source { file: String, line: usize },
+    Binary(CitedAddress),
 }
 
 /// Who reports.
@@ -166,6 +169,20 @@ impl Ledger<'_> {
                         text: format!("{file}:{line}"),
                     });
                     lines.push(format!("- {file}:{line}"));
+                }
+                Evidence::Binary(cited) => {
+                    let at = cited.place();
+                    place.get_or_insert_with(|| Place {
+                        asset: at.to_string(),
+                        fingerprint: compute_binary_fingerprint(&cwe, &at.blake3, at.address),
+                        text: at.label(),
+                    });
+                    lines.push(format!(
+                        "- {} (BLAKE3 {}): `{}`",
+                        at.label(),
+                        at.blake3,
+                        cited.quote().replace('`', "'")
+                    ));
                 }
             }
         }

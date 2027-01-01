@@ -19,6 +19,7 @@ mod own_listener;
 mod plugin_install_cli;
 mod protect_adversarial;
 mod proxy_ca;
+mod re_cli;
 mod review_cli;
 mod script_cli;
 mod secrets_cli;

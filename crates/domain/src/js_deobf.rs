@@ -17,6 +17,8 @@ use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_S
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::re::Control;
+
 /// Maximum input payload size accepted by [`deobfuscate_and_analyze_js`] (4 MiB).
 pub const MAX_JS_INPUT_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum number of entries parsed from a single static JS string-array table.
@@ -37,6 +39,11 @@ const MAX_BASE64_TOKEN_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SNIPPET_BYTES: usize = 160;
 const MAX_INJECTION_PREVIEW_BYTES: usize = 256;
 const MAX_POSTMESSAGE_SCAN_BYTES: usize = 512;
+const MAX_PARAM_LIST_BYTES: usize = 512;
+const MAX_CALL_ARG_BYTES: usize = 4_096;
+/// Most bytes read beyond what one walk over the text reads: to look ahead, and to decode what
+/// is used more than once.
+const MAX_LOOK_AHEAD_BYTES: usize = 64 * 1024 * 1024;
 
 /// Errors returned by the static JavaScript deobfuscator and analyzer.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -44,6 +51,9 @@ pub enum JsDeobfError {
     /// Input exceeds [`MAX_JS_INPUT_BYTES`].
     #[error("JavaScript/HTML input too large: {actual} bytes exceeds hard cap of {max} bytes")]
     InputTooLarge { actual: usize, max: usize },
+    /// The analysis was stopped through its [`Control`].
+    #[error("the analysis was stopped")]
+    Cancelled,
 }
 
 /// Counts of static deobfuscation transforms applied during analysis.
@@ -136,6 +146,17 @@ pub struct JsAnalysisReport {
 /// Never executes JavaScript. Enforces [`MAX_JS_INPUT_BYTES`], [`MAX_STRING_TABLE_ENTRIES`],
 /// [`MAX_DEOBF_STEPS`], [`MAX_OUTPUT_BYTES`], and [`MAX_EXTRACTED_ITEMS`].
 pub fn deobfuscate_and_analyze_js(input: &str) -> Result<JsAnalysisReport, JsDeobfError> {
+    deobfuscate_js_masked(input, &Control::default(), &str::to_string)
+}
+
+/// [`deobfuscate_and_analyze_js`], stopped through `control`, for a reader that may not see every
+/// secret: `mask` is given the whole deobfuscated text, and everything in the report is taken
+/// from what it returns, so no cut can leave half of a secret unmasked.
+pub fn deobfuscate_js_masked(
+    input: &str,
+    control: &Control,
+    mask: &dyn Fn(&str) -> String,
+) -> Result<JsAnalysisReport, JsDeobfError> {
     if input.len() > MAX_JS_INPUT_BYTES {
         return Err(JsDeobfError::InputTooLarge {
             actual: input.len(),
@@ -152,7 +173,7 @@ pub fn deobfuscate_and_analyze_js(input: &str) -> Result<JsAnalysisReport, JsDeo
         input.to_string()
     };
 
-    let mut budget = Budget::new(MAX_DEOBF_STEPS, MAX_OUTPUT_BYTES);
+    let mut budget = Budget::new(MAX_DEOBF_STEPS, MAX_OUTPUT_BYTES, control);
     budget.truncated = stats.truncated;
 
     let mut wasm_seen = BTreeSet::new();
@@ -162,9 +183,12 @@ pub fn deobfuscate_and_analyze_js(input: &str) -> Result<JsAnalysisReport, JsDeo
     // hostile string is inside a string table entry that is never referenced).
     let mut llm_seen = BTreeSet::new();
     let mut llm_injection_strings = Vec::new();
-    collect_llm_injections_from_source(&current, &mut llm_seen, &mut llm_injection_strings);
+    collect_llm_injections_from_source(&mask(&current), &mut llm_seen, &mut llm_injection_strings);
 
     for _round in 0..MAX_PASS_ITERATIONS {
+        if control.is_cancelled() {
+            return Err(JsDeobfError::Cancelled);
+        }
         if budget.truncated {
             break;
         }
@@ -223,16 +247,25 @@ pub fn deobfuscate_and_analyze_js(input: &str) -> Result<JsAnalysisReport, JsDeo
         }
     }
 
-    stats.steps_executed = budget.steps;
-    stats.truncated = budget.truncated;
+    if control.is_cancelled() {
+        return Err(JsDeobfError::Cancelled);
+    }
+    let current = mask(&current);
 
     // Extract security & reversing artifacts from the deobfuscated source.
     let urls = extract_urls(&current);
     let api_routes = extract_api_routes(&current, &urls);
     let dom_sinks = extract_dom_sinks(&current);
     let anti_debug_guards = extract_anti_debug_guards(&current);
-    scan_embedded_wasm_blobs(&current, &mut wasm_seen, &mut embedded_wasm_blobs);
+    scan_embedded_wasm_blobs(
+        &current,
+        &mut budget,
+        &mut wasm_seen,
+        &mut embedded_wasm_blobs,
+    );
     collect_llm_injections_from_source(&current, &mut llm_seen, &mut llm_injection_strings);
+    stats.steps_executed = budget.steps;
+    stats.truncated = budget.truncated;
 
     Ok(JsAnalysisReport {
         deobfuscated_source: current,
@@ -259,20 +292,41 @@ const fn total_transforms(stats: &JsTransformStats) -> usize {
 // Budget & UTF-8-safe helpers
 // ---------------------------------------------------------------------------
 
-struct Budget {
+struct Budget<'a> {
     steps: usize,
     max_steps: usize,
     max_output_bytes: usize,
+    look_ahead: usize,
+    control: &'a Control,
     truncated: bool,
 }
 
-impl Budget {
-    const fn new(max_steps: usize, max_output_bytes: usize) -> Self {
+impl<'a> Budget<'a> {
+    const fn new(max_steps: usize, max_output_bytes: usize, control: &'a Control) -> Self {
         Self {
             steps: 0,
             max_steps,
             max_output_bytes,
+            look_ahead: MAX_LOOK_AHEAD_BYTES,
+            control,
             truncated: false,
+        }
+    }
+
+    /// Charge `bytes` that are read more than once; `false` when no more may be, or the
+    /// analysis was stopped.
+    fn look_ahead(&mut self, bytes: usize) -> bool {
+        match self.look_ahead.checked_sub(bytes) {
+            Some(left) if !self.control.is_cancelled() => {
+                self.look_ahead = left;
+                true
+            }
+            _ => {
+                // Used up, so that no smaller charge is let through after this one.
+                self.look_ahead = 0;
+                self.truncated = true;
+                false
+            }
         }
     }
 
@@ -439,15 +493,60 @@ fn scan_js_comment(bytes: &[u8], i: usize) -> Option<usize> {
     }
 }
 
-/// Scan a single- or double-quoted JS string literal starting at `start`.
-///
-/// Returns `Some((inner_start, inner_end, after_closing_quote))` ONLY when a matching
-/// unescaped closing quote is found before an unescaped newline or EOF.
-fn scan_js_string_literal(bytes: &[u8], start: usize) -> Option<(usize, usize, usize)> {
-    let quote = *bytes.get(start)?;
-    if quote != b'"' && quote != b'\'' {
-        return None;
+/// The quotes of one text. It remembers where a quote has no closing one, so that a text full of
+/// such quotes is still read in time linear in its length.
+#[derive(Default)]
+struct Quotes {
+    /// For `"` and `'`: the last quote found open, and where the search for its end stopped.
+    open: [(usize, usize); 2],
+    /// From where an end of a line was last looked for, and where it was.
+    line: (usize, usize),
+}
+
+impl Quotes {
+    /// Scan a single- or double-quoted JS string literal starting at `start`.
+    ///
+    /// Returns `Some((inner_start, inner_end, after_closing_quote))` ONLY when a matching
+    /// unescaped closing quote is found before an unescaped newline or EOF.
+    fn scan(&mut self, bytes: &[u8], start: usize) -> Option<(usize, usize, usize)> {
+        let quote = *bytes.get(start)?;
+        let open = match quote {
+            b'"' => &mut self.open[0],
+            b'\'' => &mut self.open[1],
+            _ => return None,
+        };
+        // Every later quote of the kind up to there was skipped as an escaped one. A scan from
+        // it goes on as that search did, and ends as it did.
+        if open.0 <= start && start < open.1 {
+            return None;
+        }
+        match scan_js_string_literal(bytes, start, quote) {
+            Ok(end) => Some((start + 1, end, end + 1)),
+            Err(stop) => {
+                *open = (start, stop);
+                None
+            }
+        }
     }
+
+    /// Scan a quoted literal even if unclosed, which then ends with its line (for skipping
+    /// safely while advancing a cursor). Always returns an index greater than `start`.
+    fn advance(&mut self, bytes: &[u8], start: usize) -> usize {
+        if let Some((_, _, end)) = self.scan(bytes, start) {
+            return end;
+        }
+        if !(self.line.0 <= start && start < self.line.1) {
+            let rest = bytes.get(start + 1..).unwrap_or_default();
+            let end = rest.iter().position(|b| matches!(b, b'\n' | b'\r'));
+            self.line = (start, start + 1 + end.unwrap_or(rest.len()));
+        }
+        self.line.1
+    }
+}
+
+/// The closing quote of the literal that `quote` opens at `start`, or where the search for it
+/// stopped: an unescaped newline or the end.
+fn scan_js_string_literal(bytes: &[u8], start: usize, quote: u8) -> Result<usize, usize> {
     let inner_start = start + 1;
     let mut i = inner_start;
     while let Some(&b) = bytes.get(i) {
@@ -458,35 +557,19 @@ fn scan_js_string_literal(bytes: &[u8], start: usize) -> Option<(usize, usize, u
             } else if i + 1 < bytes.len() {
                 i += 2;
             } else {
-                return None;
+                return Err(bytes.len());
             }
             continue;
         }
         if b == quote {
-            return Some((inner_start, i, i + 1));
+            return Ok(i);
         }
         if b == b'\n' || b == b'\r' {
-            return None;
+            return Err(i);
         }
         i += 1;
     }
-    None
-}
-
-/// Scan a quoted literal even if unclosed (for skipping safely while advancing a cursor).
-/// Always returns an index strictly greater than `start`.
-fn advance_past_quote(bytes: &[u8], start: usize) -> usize {
-    if let Some((_, _, end)) = scan_js_string_literal(bytes, start) {
-        return end;
-    }
-    let mut i = start + 1;
-    while let Some(&b) = bytes.get(i) {
-        if b == b'\n' || b == b'\r' {
-            break;
-        }
-        i += 1;
-    }
-    i
+    Err(bytes.len())
 }
 
 fn hex_val(b: u8) -> Option<u32> {
@@ -760,6 +843,7 @@ fn looks_like_html_with_script(input: &str) -> bool {
 
     // Otherwise scan while respecting JS string literals and comments; if `<script`
     // appears outside JS strings/comments, treat as HTML.
+    let mut quotes = Quotes::default();
     let mut i = 0;
     while i < bytes.len() {
         if let Some(end) = scan_js_comment(bytes, i) {
@@ -767,7 +851,7 @@ fn looks_like_html_with_script(input: &str) -> bool {
             continue;
         }
         if bytes[i] == b'"' || bytes[i] == b'\'' {
-            i = advance_past_quote(bytes, i);
+            i = quotes.advance(bytes, i);
             continue;
         }
         if is_script_open_at(bytes, i) {
@@ -897,11 +981,12 @@ fn extract_inline_html_scripts(html: &str) -> Vec<String> {
 
 /// Unescape `\xNN`, `\uNNNN`, `\u{NNNN}`, and redundant quote escapes inside JS string literals,
 /// preserving valid single-line JS string literal syntax so downstream passes remain idempotent.
-fn pass1_unescape_string_literals(src: &str, budget: &mut Budget) -> (String, usize) {
+fn pass1_unescape_string_literals(src: &str, budget: &mut Budget<'_>) -> (String, usize) {
     let bytes = src.as_bytes();
     let mut out = String::with_capacity(src.len().min(budget.max_output_bytes));
     let mut i = 0usize;
     let mut escapes_decoded = 0usize;
+    let mut quotes = Quotes::default();
 
     while i < bytes.len() {
         if let Some(comment_end) = scan_js_comment(bytes, i) {
@@ -913,7 +998,7 @@ fn pass1_unescape_string_literals(src: &str, budget: &mut Budget) -> (String, us
         }
 
         if (bytes[i] == b'"' || bytes[i] == b'\'')
-            && let Some((inner_start, inner_end, lit_end)) = scan_js_string_literal(bytes, i)
+            && let Some((inner_start, inner_end, lit_end)) = quotes.scan(bytes, i)
         {
             let quote = char::from(bytes[i]);
             let inner = safe_slice(src, inner_start, inner_end);
@@ -960,7 +1045,7 @@ fn pass1_unescape_string_literals(src: &str, budget: &mut Budget) -> (String, us
 fn unescape_js_literal_preserving_syntax(
     inner: &str,
     quote: char,
-    budget: &mut Budget,
+    budget: &mut Budget<'_>,
 ) -> (String, usize) {
     let bytes = inner.as_bytes();
     let mut out = String::with_capacity(inner.len());
@@ -1138,7 +1223,7 @@ struct ArrayWrapper {
 
 fn pass2_resolve_string_arrays(
     src: &str,
-    budget: &mut Budget,
+    budget: &mut Budget<'_>,
     wasm_seen: &mut BTreeSet<String>,
     wasm_hits: &mut Vec<EmbeddedWasmHit>,
 ) -> (String, usize, usize) {
@@ -1153,6 +1238,7 @@ fn pass2_resolve_string_arrays(
     let mut out = String::with_capacity(src.len().min(budget.max_output_bytes));
     let mut i = 0usize;
     let mut lookups_resolved = 0usize;
+    let mut quotes = Quotes::default();
     let mut b64_decoded = 0usize;
 
     while i < bytes.len() {
@@ -1165,7 +1251,7 @@ fn pass2_resolve_string_arrays(
         }
 
         if bytes[i] == b'"' || bytes[i] == b'\'' {
-            let end = advance_past_quote(bytes, i);
+            let end = quotes.advance(bytes, i);
             if !budget.try_push_str(&mut out, safe_slice(src, i, end)) {
                 return (out, lookups_resolved, b64_decoded);
             }
@@ -1224,6 +1310,11 @@ fn pass2_resolve_string_arrays(
                 }
 
                 if wrapper.base64 {
+                    // An entry is decoded again for each call that names it.
+                    if !budget.look_ahead(raw_val.len()) {
+                        budget.push_remainder_bounded(&mut out, safe_slice(src, i, src.len()));
+                        return (out, lookups_resolved, b64_decoded);
+                    }
                     match decode_base64_candidate(raw_val) {
                         Some(Base64Decoded::Text(decoded)) => {
                             let formatted = format_js_string_literal(&decoded, '"');
@@ -1281,10 +1372,11 @@ fn pass2_resolve_string_arrays(
 
 fn collect_string_array_tables(
     src: &str,
-    budget: &mut Budget,
+    budget: &mut Budget<'_>,
 ) -> BTreeMap<String, Vec<Option<String>>> {
     let bytes = src.as_bytes();
     let mut tables: BTreeMap<String, Vec<Option<String>>> = BTreeMap::new();
+    let mut quotes = Quotes::default();
     let mut i = 0usize;
 
     while i < bytes.len() && tables.len() < MAX_STRING_TABLES {
@@ -1293,7 +1385,7 @@ fn collect_string_array_tables(
             continue;
         }
         if bytes[i] == b'"' || bytes[i] == b'\'' {
-            i = advance_past_quote(bytes, i);
+            i = quotes.advance(bytes, i);
             continue;
         }
 
@@ -1316,7 +1408,7 @@ fn collect_string_array_tables(
                         let arr_start = skip_ws_and_comments(bytes, eq_pos + 1);
                         if bytes.get(arr_start) == Some(&b'[')
                             && let Some((entries, after_arr)) =
-                                parse_static_string_array(src, arr_start, budget)
+                                parse_static_string_array(src, arr_start, budget, &mut quotes)
                         {
                             if entries.iter().any(Option::is_some) {
                                 tables.entry(name.to_string()).or_insert(entries);
@@ -1340,7 +1432,8 @@ fn collect_string_array_tables(
 fn parse_static_string_array(
     src: &str,
     open_bracket: usize,
-    budget: &mut Budget,
+    budget: &mut Budget<'_>,
+    quotes: &mut Quotes,
 ) -> Option<(Vec<Option<String>>, usize)> {
     let bytes = src.as_bytes();
     if bytes.get(open_bracket) != Some(&b'[') {
@@ -1349,8 +1442,14 @@ fn parse_static_string_array(
 
     let mut entries = Vec::new();
     let mut i = skip_ws_and_comments(bytes, open_bracket + 1);
+    // What is read here is read again when it turns out to be no array.
+    let mut charged = open_bracket;
 
     while i < bytes.len() {
+        if !budget.look_ahead(i - charged) {
+            return None;
+        }
+        charged = i;
         if bytes[i] == b']' {
             return Some((entries, i + 1));
         }
@@ -1360,7 +1459,7 @@ fn parse_static_string_array(
             // Skip to closing `]` without storing further elements.
             while i < bytes.len() {
                 if bytes[i] == b'"' || bytes[i] == b'\'' {
-                    i = advance_past_quote(bytes, i);
+                    i = quotes.advance(bytes, i);
                 } else if bytes[i] == b']' {
                     return Some((entries, i + 1));
                 } else {
@@ -1371,7 +1470,7 @@ fn parse_static_string_array(
         }
 
         if (bytes[i] == b'"' || bytes[i] == b'\'')
-            && let Some((in_s, in_e, after_q)) = scan_js_string_literal(bytes, i)
+            && let Some((in_s, in_e, after_q)) = quotes.scan(bytes, i)
         {
             let (decoded, _) = unescape_js_string_inner(safe_slice(src, in_s, in_e));
             entries.push(Some(decoded));
@@ -1383,12 +1482,13 @@ fn parse_static_string_array(
             while i < bytes.len() {
                 match bytes[i] {
                     b'"' | b'\'' => {
-                        i = advance_past_quote(bytes, i);
+                        i = quotes.advance(bytes, i);
                         continue;
                     }
                     b'[' | b'(' | b'{' => depth += 1,
                     b')' | b'}' => {
                         if depth == 0 {
+                            budget.look_ahead(i - charged);
                             return None;
                         }
                         depth -= 1;
@@ -1418,6 +1518,7 @@ fn parse_static_string_array(
         if bytes.get(i) == Some(&b']') {
             return Some((entries, i + 1));
         }
+        budget.look_ahead(i - charged);
         return None;
     }
 
@@ -1436,6 +1537,7 @@ fn collect_array_wrappers(
 ) -> BTreeMap<String, ArrayWrapper> {
     let bytes = src.as_bytes();
     let mut wrappers: BTreeMap<String, ArrayWrapper> = BTreeMap::new();
+    let quotes = &mut Quotes::default();
     let mut i = 0usize;
 
     while i < bytes.len() && wrappers.len() < MAX_WRAPPERS {
@@ -1444,7 +1546,7 @@ fn collect_array_wrappers(
             continue;
         }
         if bytes[i] == b'"' || bytes[i] == b'\'' {
-            i = advance_past_quote(bytes, i);
+            i = quotes.advance(bytes, i);
             continue;
         }
 
@@ -1458,7 +1560,8 @@ fn collect_array_wrappers(
                 let name_pos = skip_ws_and_comments(bytes, kw_end);
                 if let Some((fn_name, after_name)) = read_ident(src, name_pos)
                     && let Some((param, body_open)) = parse_single_param_list(src, after_name)
-                    && let Some((body_text, after_body)) = extract_braced_block(src, body_open, 512)
+                    && let Some((body_text, after_body)) =
+                        extract_braced_block(src, body_open, 512, quotes)
                 {
                     if let Some(w) = parse_wrapper_body(body_text, param, tables) {
                         wrappers.entry(fn_name.to_string()).or_insert(w);
@@ -1472,7 +1575,7 @@ fn collect_array_wrappers(
                     let eq_pos = skip_ws_and_comments(bytes, after_name);
                     if bytes.get(eq_pos) == Some(&b'=') && bytes.get(eq_pos + 1) != Some(&b'=') {
                         let rhs = skip_ws_and_comments(bytes, eq_pos + 1);
-                        if let Some((w, after_rhs)) = parse_rhs_wrapper(src, rhs, tables) {
+                        if let Some((w, after_rhs)) = parse_rhs_wrapper(src, rhs, tables, quotes) {
                             wrappers.entry(fn_name.to_string()).or_insert(w);
                             i = after_rhs;
                             continue;
@@ -1494,6 +1597,7 @@ fn parse_rhs_wrapper(
     src: &str,
     rhs: usize,
     tables: &BTreeMap<String, Vec<Option<String>>>,
+    quotes: &mut Quotes,
 ) -> Option<(ArrayWrapper, usize)> {
     let bytes = src.as_bytes();
     // Case 1: `function(i) { ... }`
@@ -1501,7 +1605,7 @@ fn parse_rhs_wrapper(
         && kw == "function"
     {
         let (param, body_open) = parse_single_param_list(src, kw_end)?;
-        let (body_text, after_body) = extract_braced_block(src, body_open, 512)?;
+        let (body_text, after_body) = extract_braced_block(src, body_open, 512, quotes)?;
         let w = parse_wrapper_body(body_text, param, tables)?;
         return Some((w, after_body));
     }
@@ -1519,7 +1623,7 @@ fn parse_rhs_wrapper(
     }
     let expr_start = skip_ws_and_comments(bytes, after_param + 2);
     if bytes.get(expr_start) == Some(&b'{') {
-        let (body_text, after_body) = extract_braced_block(src, expr_start, 512)?;
+        let (body_text, after_body) = extract_braced_block(src, expr_start, 512, quotes)?;
         let w = parse_wrapper_body(body_text, param, tables)?;
         return Some((w, after_body));
     }
@@ -1550,7 +1654,8 @@ fn parse_single_param_list(src: &str, start: usize) -> Option<(&str, usize)> {
     // Allow optional extra ignored parameters like `function _0xdec(i, _unused)`.
     if bytes.get(after) == Some(&b',') {
         let mut depth = 0usize;
-        while after < bytes.len() {
+        let limit = after.saturating_add(MAX_PARAM_LIST_BYTES).min(bytes.len());
+        while after < limit {
             match bytes[after] {
                 b'(' => depth += 1,
                 b')' => {
@@ -1570,7 +1675,12 @@ fn parse_single_param_list(src: &str, start: usize) -> Option<(&str, usize)> {
     Some((param, skip_ws_and_comments(bytes, after + 1)))
 }
 
-fn extract_braced_block(src: &str, open_brace: usize, max_len: usize) -> Option<(&str, usize)> {
+fn extract_braced_block<'s>(
+    src: &'s str,
+    open_brace: usize,
+    max_len: usize,
+    quotes: &mut Quotes,
+) -> Option<(&'s str, usize)> {
     let bytes = src.as_bytes();
     if bytes.get(open_brace) != Some(&b'{') {
         return None;
@@ -1581,7 +1691,7 @@ fn extract_braced_block(src: &str, open_brace: usize, max_len: usize) -> Option<
     while i < limit {
         match bytes[i] {
             b'"' | b'\'' => {
-                i = advance_past_quote(bytes, i);
+                i = quotes.advance(bytes, i);
                 continue;
             }
             b'{' => depth += 1,
@@ -1846,11 +1956,12 @@ fn parse_js_int(token: &str) -> Option<i64> {
 // Pass 3a: String.fromCharCode(...) folding
 // ---------------------------------------------------------------------------
 
-fn pass3a_fold_from_char_code(src: &str, budget: &mut Budget) -> (String, usize) {
+fn pass3a_fold_from_char_code(src: &str, budget: &mut Budget<'_>) -> (String, usize) {
     let bytes = src.as_bytes();
     let mut out = String::with_capacity(src.len().min(budget.max_output_bytes));
     let mut i = 0usize;
     let mut folded = 0usize;
+    let mut quotes = Quotes::default();
 
     while i < bytes.len() {
         if let Some(comment_end) = scan_js_comment(bytes, i) {
@@ -1862,7 +1973,7 @@ fn pass3a_fold_from_char_code(src: &str, budget: &mut Budget) -> (String, usize)
         }
 
         if bytes[i] == b'"' || bytes[i] == b'\'' {
-            let end = advance_past_quote(bytes, i);
+            let end = quotes.advance(bytes, i);
             if !budget.try_push_str(&mut out, safe_slice(src, i, end)) {
                 return (out, folded);
             }
@@ -1872,7 +1983,7 @@ fn pass3a_fold_from_char_code(src: &str, budget: &mut Budget) -> (String, usize)
 
         if bytes[i] == b'S'
             && (i == 0 || !is_js_ident_continue(bytes[i - 1]))
-            && let Some((decoded, after_call)) = try_parse_from_char_code(src, i)
+            && let Some((decoded, after_call)) = try_parse_from_char_code(src, i, &mut quotes)
         {
             if !budget.try_step() {
                 budget.push_remainder_bounded(&mut out, safe_slice(src, i, src.len()));
@@ -1900,7 +2011,11 @@ fn pass3a_fold_from_char_code(src: &str, budget: &mut Budget) -> (String, usize)
     (out, folded)
 }
 
-fn try_parse_from_char_code(src: &str, start: usize) -> Option<(String, usize)> {
+fn try_parse_from_char_code(
+    src: &str,
+    start: usize,
+    quotes: &mut Quotes,
+) -> Option<(String, usize)> {
     let bytes = src.as_bytes();
     let (ident, after_string) = read_ident(src, start)?;
     if ident != "String" {
@@ -1917,7 +2032,7 @@ fn try_parse_from_char_code(src: &str, start: usize) -> Option<(String, usize)> 
         m_end
     } else if bytes.get(pos) == Some(&b'[') {
         let q_start = skip_ws(bytes, pos + 1);
-        let (in_s, in_e, after_q) = scan_js_string_literal(bytes, q_start)?;
+        let (in_s, in_e, after_q) = quotes.scan(bytes, q_start)?;
         if safe_slice(src, in_s, in_e) != "fromCharCode" {
             return None;
         }
@@ -1975,11 +2090,12 @@ fn try_parse_from_char_code(src: &str, start: usize) -> Option<(String, usize)> 
 // Pass 3b: Constant string concatenation folding (linear, DoS-safe)
 // ---------------------------------------------------------------------------
 
-fn pass3b_fold_string_concats(src: &str, budget: &mut Budget) -> (String, usize) {
+fn pass3b_fold_string_concats(src: &str, budget: &mut Budget<'_>) -> (String, usize) {
     let bytes = src.as_bytes();
     let mut out = String::with_capacity(src.len().min(budget.max_output_bytes));
     let mut i = 0usize;
     let mut concats_folded = 0usize;
+    let mut quotes = Quotes::default();
 
     while i < bytes.len() {
         if let Some(comment_end) = scan_js_comment(bytes, i) {
@@ -1991,7 +2107,7 @@ fn pass3b_fold_string_concats(src: &str, budget: &mut Budget) -> (String, usize)
         }
 
         if (bytes[i] == b'"' || bytes[i] == b'\'')
-            && let Some((in_s, in_e, lit_end)) = scan_js_string_literal(bytes, i)
+            && let Some((in_s, in_e, lit_end)) = quotes.scan(bytes, i)
         {
             // Check if followed by `+ <string_literal>`.
             let after_first = skip_ws_and_comments(bytes, lit_end);
@@ -2002,7 +2118,7 @@ fn pass3b_fold_string_concats(src: &str, budget: &mut Budget) -> (String, usize)
                 let second_start = skip_ws_and_comments(bytes, after_first + 1);
                 if (bytes.get(second_start) == Some(&b'"')
                     || bytes.get(second_start) == Some(&b'\''))
-                    && let Some((_, _, second_end)) = scan_js_string_literal(bytes, second_start)
+                    && let Some((_, _, second_end)) = quotes.scan(bytes, second_start)
                     && !has_higher_precedence_suffix(bytes, second_end)
                 {
                     let (mut combined, _) = unescape_js_string_inner(safe_slice(src, in_s, in_e));
@@ -2018,8 +2134,7 @@ fn pass3b_fold_string_concats(src: &str, budget: &mut Budget) -> (String, usize)
                             break;
                         }
                         let next_lit_pos = skip_ws_and_comments(bytes, plus_pos + 1);
-                        let Some((ns, ne, n_end)) = scan_js_string_literal(bytes, next_lit_pos)
-                        else {
+                        let Some((ns, ne, n_end)) = quotes.scan(bytes, next_lit_pos) else {
                             break;
                         };
                         if has_higher_precedence_suffix(bytes, n_end) {
@@ -2101,7 +2216,7 @@ enum Base64Decoded {
 
 fn pass4_unpack_atob(
     src: &str,
-    budget: &mut Budget,
+    budget: &mut Budget<'_>,
     wasm_seen: &mut BTreeSet<String>,
     wasm_hits: &mut Vec<EmbeddedWasmHit>,
 ) -> (String, usize) {
@@ -2109,6 +2224,7 @@ fn pass4_unpack_atob(
     let mut out = String::with_capacity(src.len().min(budget.max_output_bytes));
     let mut i = 0usize;
     let mut decoded_count = 0usize;
+    let mut quotes = Quotes::default();
 
     while i < bytes.len() {
         if let Some(comment_end) = scan_js_comment(bytes, i) {
@@ -2120,7 +2236,7 @@ fn pass4_unpack_atob(
         }
 
         if bytes[i] == b'"' || bytes[i] == b'\'' {
-            let end = advance_past_quote(bytes, i);
+            let end = quotes.advance(bytes, i);
             if !budget.try_push_str(&mut out, safe_slice(src, i, end)) {
                 return (out, decoded_count);
             }
@@ -2130,7 +2246,7 @@ fn pass4_unpack_atob(
 
         if is_js_ident_start(bytes[i])
             && (i == 0 || !is_js_ident_continue(bytes[i - 1]))
-            && let Some((raw_b64, after_call)) = try_parse_atob_call(src, i)
+            && let Some((raw_b64, after_call)) = try_parse_atob_call(src, i, &mut quotes)
             && let Some(decoded) = decode_base64_candidate(&raw_b64)
         {
             match decoded {
@@ -2173,7 +2289,7 @@ fn pass4_unpack_atob(
     (out, decoded_count)
 }
 
-fn try_parse_atob_call(src: &str, start: usize) -> Option<(String, usize)> {
+fn try_parse_atob_call(src: &str, start: usize, quotes: &mut Quotes) -> Option<(String, usize)> {
     let bytes = src.as_bytes();
     let (ident, after_ident) = read_ident(src, start)?;
     let after_fn = if ident == "atob" {
@@ -2202,7 +2318,7 @@ fn try_parse_atob_call(src: &str, start: usize) -> Option<(String, usize)> {
         return None;
     }
     let arg_start = skip_ws(bytes, open + 1);
-    let (in_s, in_e, after_q) = scan_js_string_literal(bytes, arg_start)?;
+    let (in_s, in_e, after_q) = quotes.scan(bytes, arg_start)?;
     let close = skip_ws(bytes, after_q);
     if bytes.get(close) != Some(&b')') {
         return None;
@@ -2478,6 +2594,7 @@ fn extract_dom_sinks(src: &str) -> Vec<JsSinkHit> {
     let bytes = src.as_bytes();
     let mut hits = Vec::new();
     let mut seen: BTreeSet<(JsSinkKind, usize)> = BTreeSet::new();
+    let mut quotes = Quotes::default();
     let mut line = 1usize;
     let mut i = 0usize;
 
@@ -2497,7 +2614,7 @@ fn extract_dom_sinks(src: &str) -> Vec<JsSinkHit> {
         // Bracket-string property sinks like `el["innerHTML"] = x` or `window["eval"](code)`
         if bytes[i] == b'[' {
             let q = skip_ws(bytes, i + 1);
-            if let Some((in_s, in_e, after_q)) = scan_js_string_literal(bytes, q) {
+            if let Some((in_s, in_e, after_q)) = quotes.scan(bytes, q) {
                 let close = skip_ws(bytes, after_q);
                 if bytes.get(close) == Some(&b']') {
                     let prop = safe_slice(src, in_s, in_e);
@@ -2539,7 +2656,7 @@ fn extract_dom_sinks(src: &str) -> Vec<JsSinkHit> {
                                 &mut hits,
                             );
                         }
-                        "postMessage" if post_message_has_wildcard(src, after_b) => {
+                        "postMessage" if post_message_has_wildcard(src, after_b, &mut quotes) => {
                             record_sink_hit(
                                 src,
                                 JsSinkKind::PostMessageWildcard,
@@ -2678,7 +2795,7 @@ fn extract_dom_sinks(src: &str) -> Vec<JsSinkHit> {
                     }
                 }
                 "postMessage" => {
-                    if post_message_has_wildcard(src, ident_end) {
+                    if post_message_has_wildcard(src, ident_end, &mut quotes) {
                         record_sink_hit(
                             src,
                             JsSinkKind::PostMessageWildcard,
@@ -2770,7 +2887,7 @@ fn preceded_by_ident(src: &str, pos: usize, expected: &str) -> bool {
     start == 0 || !is_js_ident_continue(bytes[start - 1])
 }
 
-fn post_message_has_wildcard(src: &str, after_name: usize) -> bool {
+fn post_message_has_wildcard(src: &str, after_name: usize, quotes: &mut Quotes) -> bool {
     let bytes = src.as_bytes();
     let open = skip_ws(bytes, after_name);
     if bytes.get(open) != Some(&b'(') {
@@ -2786,14 +2903,14 @@ fn post_message_has_wildcard(src: &str, after_name: usize) -> bool {
     while i < limit {
         match bytes[i] {
             b'"' | b'\'' => {
-                if let Some((in_s, in_e, after_q)) = scan_js_string_literal(bytes, i) {
+                if let Some((in_s, in_e, after_q)) = quotes.scan(bytes, i) {
                     if saw_comma && depth == 1 && safe_slice(src, in_s, in_e) == "*" {
                         return true;
                     }
                     i = after_q;
                     continue;
                 }
-                i = advance_past_quote(bytes, i);
+                i = quotes.advance(bytes, i);
                 continue;
             }
             b'(' | b'[' | b'{' => depth += 1,
@@ -2818,18 +2935,23 @@ fn extract_snippet(src: &str, byte_offset: usize) -> String {
     let bytes = src.as_bytes();
     let pos = floor_char_boundary(src, byte_offset);
 
+    // No further than a snippet is long: a minified script is one line of megabytes.
+    let (first, last) = (
+        pos.saturating_sub(MAX_SNIPPET_BYTES),
+        pos.saturating_add(MAX_SNIPPET_BYTES).min(bytes.len()),
+    );
     let mut line_start = pos;
-    while line_start > 0 && bytes[line_start - 1] != b'\n' {
+    while line_start > first && bytes[line_start - 1] != b'\n' {
         line_start -= 1;
     }
     let mut line_end = pos;
-    while line_end < bytes.len() && bytes[line_end] != b'\n' && bytes[line_end] != b'\r' {
+    while line_end < last && bytes[line_end] != b'\n' && bytes[line_end] != b'\r' {
         line_end += 1;
     }
 
-    let line_str = safe_slice(src, line_start, line_end).trim();
-    if line_str.len() <= MAX_SNIPPET_BYTES {
-        return line_str.to_string();
+    // A longer stretch may have been cut inside a character, and is not shown.
+    if line_end - line_start <= MAX_SNIPPET_BYTES {
+        return safe_slice(src, line_start, line_end).trim().to_string();
     }
 
     // Center window around `pos` on valid UTF-8 char boundaries.
@@ -2844,6 +2966,7 @@ fn extract_anti_debug_guards(src: &str) -> Vec<String> {
     let bytes = src.as_bytes();
     let mut seen = BTreeSet::new();
     let mut guards = Vec::new();
+    let mut quotes = Quotes::default();
 
     let mut i = 0usize;
     while i < bytes.len() && guards.len() < MAX_EXTRACTED_ITEMS {
@@ -2852,18 +2975,20 @@ fn extract_anti_debug_guards(src: &str) -> Vec<String> {
             continue;
         }
         if bytes[i] == b'"' || bytes[i] == b'\'' {
-            i = advance_past_quote(bytes, i);
+            i = quotes.advance(bytes, i);
             continue;
         }
 
         // Check `["constructor"]("debugger")`
         if bytes[i] == b'[' {
             let q = skip_ws(bytes, i + 1);
-            if let Some((in_s, in_e, after_q)) = scan_js_string_literal(bytes, q) {
+            if let Some((in_s, in_e, after_q)) = quotes.scan(bytes, q) {
                 let close = skip_ws(bytes, after_q);
                 if bytes.get(close) == Some(&b']') {
                     let prop = safe_slice(src, in_s, in_e);
-                    if prop == "constructor" && call_arg_contains_debugger(src, close + 1) {
+                    if prop == "constructor"
+                        && call_arg_contains_debugger(src, close + 1, &mut quotes)
+                    {
                         record_anti_debug_guard(
                             "constructor(\"debugger\")",
                             &mut seen,
@@ -2895,7 +3020,7 @@ fn extract_anti_debug_guards(src: &str) -> Vec<String> {
                     }
                 }
                 "constructor" => {
-                    if call_arg_contains_debugger(src, ident_end) {
+                    if call_arg_contains_debugger(src, ident_end, &mut quotes) {
                         record_anti_debug_guard(
                             "constructor(\"debugger\")",
                             &mut seen,
@@ -2904,16 +3029,16 @@ fn extract_anti_debug_guards(src: &str) -> Vec<String> {
                     }
                 }
                 "Function" => {
-                    if call_arg_contains_debugger(src, ident_end) {
+                    if call_arg_contains_debugger(src, ident_end, &mut quotes) {
                         record_anti_debug_guard("Function(\"debugger\")", &mut seen, &mut guards);
                     }
                 }
                 "eval" => {
-                    if call_arg_contains_debugger(src, ident_end) {
+                    if call_arg_contains_debugger(src, ident_end, &mut quotes) {
                         record_anti_debug_guard("eval(\"debugger\")", &mut seen, &mut guards);
                     }
                 }
-                "toString" if has_tostring_search_chain(src, ident_end) => {
+                "toString" if has_tostring_search_chain(src, ident_end, &mut quotes) => {
                     record_anti_debug_guard("toString().search(...)", &mut seen, &mut guards);
                 }
                 _ => {}
@@ -2935,7 +3060,7 @@ fn record_anti_debug_guard(label: &str, seen: &mut BTreeSet<String>, guards: &mu
     }
 }
 
-fn call_arg_contains_debugger(src: &str, after_ident: usize) -> bool {
+fn call_arg_contains_debugger(src: &str, after_ident: usize, quotes: &mut Quotes) -> bool {
     let bytes = src.as_bytes();
     let open = skip_ws(bytes, after_ident);
     if bytes.get(open) != Some(&b'(') {
@@ -2947,15 +3072,15 @@ fn call_arg_contains_debugger(src: &str, after_ident: usize) -> bool {
     while i < limit {
         match bytes[i] {
             b'"' | b'\'' => {
-                if let Some((in_s, in_e, after_q)) = scan_js_string_literal(bytes, i) {
-                    let (decoded, _) = unescape_js_string_inner(safe_slice(src, in_s, in_e));
-                    if decoded.contains("debugger") {
+                if let Some((in_s, in_e, after_q)) = quotes.scan(bytes, i) {
+                    let inner = truncate_utf8(safe_slice(src, in_s, in_e), MAX_CALL_ARG_BYTES);
+                    if unescape_js_string_inner(inner).0.contains("debugger") {
                         return true;
                     }
                     i = after_q;
                     continue;
                 }
-                i = advance_past_quote(bytes, i);
+                i = quotes.advance(bytes, i);
                 continue;
             }
             b'(' => depth += 1,
@@ -2972,7 +3097,7 @@ fn call_arg_contains_debugger(src: &str, after_ident: usize) -> bool {
     false
 }
 
-fn has_tostring_search_chain(src: &str, after_tostring: usize) -> bool {
+fn has_tostring_search_chain(src: &str, after_tostring: usize, quotes: &mut Quotes) -> bool {
     let bytes = src.as_bytes();
     let open = skip_ws(bytes, after_tostring);
     if bytes.get(open) != Some(&b'(') {
@@ -2989,7 +3114,7 @@ fn has_tostring_search_chain(src: &str, after_tostring: usize) -> bool {
         }
     } else if bytes.get(after_call) == Some(&b'[') {
         let q = skip_ws(bytes, after_call + 1);
-        if let Some((in_s, in_e, after_q)) = scan_js_string_literal(bytes, q) {
+        if let Some((in_s, in_e, after_q)) = quotes.scan(bytes, q) {
             let cb = skip_ws(bytes, after_q);
             if bytes.get(cb) == Some(&b']') && safe_slice(src, in_s, in_e) == "search" {
                 return next_non_ws_is(bytes, cb + 1, b'(');
@@ -3002,16 +3127,18 @@ fn has_tostring_search_chain(src: &str, after_tostring: usize) -> bool {
 /// Scan deobfuscated source for Base64-encoded WebAssembly binaries (`AGFzbQ...` -> `\0asm\x01\0\0\0`).
 fn scan_embedded_wasm_blobs(
     src: &str,
+    budget: &mut Budget<'_>,
     seen: &mut BTreeSet<String>,
     hits: &mut Vec<EmbeddedWasmHit>,
 ) {
     let bytes = src.as_bytes();
+    let mut quotes = Quotes::default();
     let mut i = 0usize;
 
     // 1. Scan quoted string literals first (supports internal whitespace/newlines in Base64).
     while i < bytes.len() && hits.len() < MAX_EXTRACTED_ITEMS {
         if (bytes[i] == b'"' || bytes[i] == b'\'')
-            && let Some((in_s, in_e, after_q)) = scan_js_string_literal(bytes, i)
+            && let Some((in_s, in_e, after_q)) = quotes.scan(bytes, i)
         {
             let inner = safe_slice(src, in_s, in_e);
             if let Some(rel) = inner.find("AGFzb") {
@@ -3039,8 +3166,16 @@ fn scan_embedded_wasm_blobs(
             while end < limit && is_strict_base64_byte(bytes[end]) {
                 end += 1;
             }
+            // The run is read again from the next mark in it.
+            if !budget.look_ahead(end - j) {
+                break;
+            }
             let raw = safe_slice(src, j, end);
             if raw.len() >= 11
+                && raw
+                    .as_bytes()
+                    .get(5)
+                    .is_some_and(|b| matches!(b, b'Q'..=b'Z' | b'a'..=b'f'))
                 && let Some(decoded) = decode_base64_bytes(raw)
                 && decoded.len() >= 8
                 && decoded.starts_with(b"\x00asm")
@@ -3067,6 +3202,7 @@ fn collect_llm_injections_from_source(
     out: &mut Vec<String>,
 ) {
     let bytes = src.as_bytes();
+    let mut quotes = Quotes::default();
     let mut i = 0usize;
 
     while i < bytes.len() && out.len() < MAX_EXTRACTED_ITEMS {
@@ -3078,7 +3214,7 @@ fn collect_llm_injections_from_source(
         }
 
         if (bytes[i] == b'"' || bytes[i] == b'\'')
-            && let Some((in_s, in_e, after_q)) = scan_js_string_literal(bytes, i)
+            && let Some((in_s, in_e, after_q)) = quotes.scan(bytes, i)
         {
             let (decoded, _) = unescape_js_string_inner(safe_slice(src, in_s, in_e));
             maybe_record_llm_injection(&decoded, seen, out);

@@ -623,6 +623,13 @@ pub fn build_capability_manifest() -> CapabilityManifest {
             false,
         ),
         cmd(
+            "re",
+            "Read a binary, Android app or script without running it, or compare two versions of one.",
+            true,
+            false,
+            false,
+        ),
+        cmd(
             "re-query",
             "Run bounded byte-offset-grounded binary RE queries (sections, strings, slice).",
             true,

@@ -1162,6 +1162,54 @@ pub fn extract_zip_safe(
     Ok(extracted)
 }
 
+/// Most files an archive [`read_zip_member`] reads may list; large Android apps hold tens of
+/// thousands.
+const MAX_LISTED_ENTRIES: usize = 100_000;
+
+/// One file of a zip archive, read into memory and never written. An archive that names any
+/// file outside itself is refused whole, and so is a file longer than `max_bytes`, whatever size
+/// the archive gives for it.
+pub(crate) fn read_zip_member(
+    archive_bytes: &[u8],
+    member: &str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, InstallError> {
+    // Opening it builds every entry, so they are counted before. Each has a header in the
+    // directory, and that count is an upper bound whatever number the archive gives for it.
+    if memchr::memmem::find_iter(archive_bytes, b"PK\x01\x02")
+        .nth(MAX_LISTED_ENTRIES)
+        .is_some()
+    {
+        return Err(InstallError::ArchiveLimitExceeded(format!(
+            "zip archive contains more entries than the limit of {MAX_LISTED_ENTRIES}"
+        )));
+    }
+    let mut archive = zip::ZipArchive::new(Cursor::new(archive_bytes))
+        .map_err(|e| InstallError::Archive(e.to_string()))?;
+    for name in archive.file_names() {
+        let name = name.map_err(|e| InstallError::Archive(e.to_string()))?;
+        sanitize_relative_path(Path::new(name.as_ref()))?;
+    }
+    let file = archive
+        .by_name(member)
+        .map_err(|e| InstallError::Archive(format!("{member}: {e}")))?;
+    let too_large = |size: u64| {
+        InstallError::ArchiveLimitExceeded(format!(
+            "zip entry '{member}' is {size} bytes or more, over the limit of {max_bytes}"
+        ))
+    };
+    if file.size() > max_bytes {
+        return Err(too_large(file.size()));
+    }
+    let mut content = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut content)?;
+    if content.len() as u64 > max_bytes {
+        return Err(too_large(content.len() as u64));
+    }
+    Ok(content)
+}
+
 // ---- Install into the workspace plugin area (bundles and Git sources) ---------------------
 
 static INCOMING_COUNTER: AtomicU64 = AtomicU64::new(0);

@@ -121,8 +121,8 @@ pub use export::{
     lookup_living_remediation, parse_and_score_cvss4, redact_enriched_findings, redact_export_text,
 };
 pub use fingerprint::{
-    compute_finding_fingerprint, compute_source_fingerprint, finding_origin, fingerprint_id,
-    normalize_vuln_class, recorded_origin,
+    compute_binary_fingerprint, compute_finding_fingerprint, compute_source_fingerprint,
+    finding_origin, fingerprint_id, normalize_vuln_class, recorded_origin,
 };
 pub use forensics::{
     AuditLogSource, AuditOutcome, CompromiseAssessmentReport, CompromiseFinding, ForensicSeverity,
@@ -166,7 +166,7 @@ pub use import::{
 pub use js_deobf::{
     EmbeddedWasmHit, JsAnalysisReport, JsDeobfError, JsSinkHit, JsSinkKind, JsTransformStats,
     MAX_DEOBF_STEPS, MAX_EXTRACTED_ITEMS, MAX_JS_INPUT_BYTES, MAX_OUTPUT_BYTES,
-    MAX_STRING_TABLE_ENTRIES, deobfuscate_and_analyze_js,
+    MAX_STRING_TABLE_ENTRIES, deobfuscate_and_analyze_js, deobfuscate_js_masked,
 };
 pub use monitor::{
     ChromeTraceEvent, FRAME_HISTORY_CAPACITY, FrameBudgetPreset, FramePhaseSample, FrameWakeReason,
