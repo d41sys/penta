@@ -71,7 +71,7 @@ impl Books {
 
 /// What a confirmation ends for good.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Ending {
+pub(in crate::panes::protect) enum Ending {
     Program { id: String, name: String },
     Lease { id: String, secret: String },
     Certificate { serial: String, name: String },

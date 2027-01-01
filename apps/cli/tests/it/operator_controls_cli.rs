@@ -881,6 +881,7 @@ impl Vaulted {
         .map(|_| ())
     }
 
+    #[cfg(unix)]
     fn path(&self, name: &str) -> String {
         path_str(&self.dir.join(name))
     }
@@ -939,15 +940,16 @@ async fn an_audit_log_whose_end_was_cut_off_is_found() -> Result<(), Box<dyn std
     Ok(())
 }
 
+/// The paths a server was asked for.
+type Asked = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
 /// An Infisical server with one secret; it keeps the path of each request. With `redirects` it
 /// answers the sign-in with a redirect to itself.
-async fn infisical(
-    redirects: bool,
-) -> Result<(String, std::sync::Arc<std::sync::Mutex<Vec<String>>>), Box<dyn std::error::Error>> {
+async fn infisical(redirects: bool) -> Result<(String, Asked), Box<dyn std::error::Error>> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let server = format!("http://{}", listener.local_addr()?);
-    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let asked = Asked::default();
     let seen = std::sync::Arc::clone(&asked);
     let to = format!("{server}/elsewhere");
     tokio::spawn(async move {

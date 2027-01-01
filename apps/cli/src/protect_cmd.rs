@@ -27,7 +27,8 @@ const MAX_INPUT_BYTES: u64 = 64 * 1024 * 1024;
 /// An input of that size, encrypted.
 const MAX_ENVELOPE_BYTES: u64 = 96 * 1024 * 1024;
 
-/// The workspace whose vault a command opens.
+// The workspace whose vault a command opens. No doc comment: clap would take it for the help of
+// a command that has none of its own.
 #[derive(Debug, Args)]
 pub(crate) struct VaultAt {
     #[arg(long)]
@@ -165,6 +166,7 @@ pub(crate) enum KmsCommands {
         #[arg(long)]
         key: String,
     },
+    /// Let a disabled key be used again.
     Enable {
         #[command(flatten)]
         at: VaultAt,
