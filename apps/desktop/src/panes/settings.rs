@@ -29,6 +29,7 @@ mod local_only;
 mod logs;
 mod monitoring;
 mod network;
+mod phone;
 mod prefs;
 mod rendering;
 mod sessions;
@@ -455,7 +456,7 @@ pub struct State {
     open: bool,
     section: Section,
     /// The nav's search.
-    query: String,
+    pub(crate) query: String,
     /// The section select of a folded nav.
     nav_open: bool,
     /// The nav's share of the panel, as last dragged.

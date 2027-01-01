@@ -819,6 +819,19 @@ impl AgentVaultBroker {
         Ok(handle_for(&key))
     }
 
+    /// Whether every handle `value` names still stands for a credential here: a handle lasts
+    /// only as long as the vault that sealed it.
+    #[must_use]
+    pub fn knows(&self, value: &str) -> bool {
+        let vault = self
+            .vault
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        extract_vault_handles(value)
+            .iter()
+            .all(|key| vault.unseal_active(key).is_ok())
+    }
+
     /// Remember that the recorded exchange `id` was sent as no role.
     pub fn note_anonymous(&self, id: i64) {
         self.lock_bindings().anonymous.insert(id);
