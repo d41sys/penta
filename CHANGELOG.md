@@ -11,8 +11,17 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 - **A browser for each account, signed in side by side.** With accounts in Authz or Sessions, Open browser offers one for each, with its own profile that keeps its sign-in between runs; History shows which account sent each request and filters by it. Each window gets the account's name as its profile name and a light tint of its colour. The profiles stay in Penta’s own folder on your computer, not in the workspace, and nothing removes one but Delete in Settings › General
 - **Messages get the view that fits them.** Beside Pretty, Headers, Raw and Hex, a message shows GraphQL (operation, query and variables), Protobuf read without a schema (gRPC and gRPC-web frames too) or ASP.NET ViewState (the object tree and whether a MAC follows it) when it has one. A Luau script can add its own: a `view` hook with `on_view(msg)`, saved in Match and replace or with `penta-cli hook`.
 
+- **Lend a vault secret to a program for a limited time.** Protect › Vault has Programs and Leases: a program signs in to `penta-cli proxy --vault` with its own credentials and is refused once the lease ran out or you revoke it. Also as `penta-cli protect identity` and `lease`.
+- **A private CA you can use.** Issue certificates into a folder, list and revoke them and save the revocation list, in Protect › Vault › Certificates or with `penta-cli protect pki`, which takes the place of `protect pki-issue`.
+- **Import secrets from Infisical.** You see the names and what would change before anything is stored, in Protect › Vault or with `penta-cli protect vault import-infisical`.
+- **Named keys on the command line.** `penta-cli protect kms` encrypts, decrypts, signs and verifies files with keys sealed in the workspace, and rotates them.
+- A saved honeytoken also raises the alarm when recorded traffic or a model's answer holds it. Planting it yourself is no alarm, and Honeytokens shows when and where each was last seen.
+- `penta-cli protect vault exposure` finds secrets of the vault in plain text in your folders.
+
 ### Changed
 
+- `penta-cli protect vault audit-verify` checks the workspace's own log and notices entries cut from its end, and `audit-export` writes it to a file.
+- What you do in the vault is kept in the workspace's audit log.
 - **A scan that got no answer ends Incomplete.** API scan, content discovery and smuggling probes said Finished when the server did not answer. What got no answer, or was not sent, is now listed as not tested. Content discovery reports nothing in a directory where it cannot learn what a missing page looks like.
 - **An erasure check says Erased only when it saw every marker before the deletion.** An extra marker that was never there makes it Not confirmed, and the check names the marker by its position.
 - The active audit and Intruder's Auto § also test a JSON `null`.
