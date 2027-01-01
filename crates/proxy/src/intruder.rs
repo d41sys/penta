@@ -1826,7 +1826,7 @@ async fn send_one(shared: &AttackShared<'_>, index: usize, item: ExpandedIntrude
         traffic_id: Some(resp.traffic_id),
         anomaly: baseline_status != resp.status_code,
         odd: None,
-        error: resp.cut.clone(),
+        error: resp.cut.as_ref().map(ToString::to_string),
         matches,
         extracts,
         reflected,
@@ -2007,6 +2007,11 @@ where
                     )),
                 };
                 let next = match response {
+                    // The value may be cut off in the middle, or not be there yet.
+                    Some(resp) if resp.cut.is_some() => Err(
+                        "only the start of the response came, so no payload is taken from it"
+                            .into(),
+                    ),
                     Some(resp) => {
                         let headers: String = resp
                             .headers

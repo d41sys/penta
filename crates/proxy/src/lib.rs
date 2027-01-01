@@ -252,7 +252,7 @@ pub use race::{
     run_race_burst_with_config,
 };
 pub use replay::{
-    ForeignHost, Held, HttpVersion, ReplayError, ReplayOptions, ReplayRequest, ReplayResponse,
+    Cut, ForeignHost, Held, HttpVersion, ReplayError, ReplayOptions, ReplayRequest, ReplayResponse,
     asks_for_host, hold, replay_request, replay_request_with_vault, replay_traffic_by_id,
     replay_with_options, replay_with_pipeline,
 };

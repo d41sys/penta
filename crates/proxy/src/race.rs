@@ -58,6 +58,10 @@ pub struct RaceAttemptOutcome {
     pub error: Option<String>,
     #[serde(default)]
     pub timed_out: bool,
+    /// `error` is why the body is only the start of the answer: the status came, and what came
+    /// is in History.
+    #[serde(default)]
+    pub cut: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -228,7 +232,8 @@ async fn run_race_burst_with_config_now(
                     body_len: resp.body.len(),
                     duration_ms: resp.duration_ms,
                     traffic_id: resp.traffic_id,
-                    error: resp.cut,
+                    cut: resp.cut.is_some(),
+                    error: resp.cut.map(|cut| cut.to_string()),
                     timed_out: false,
                 },
                 Ok(Err(err)) => RaceAttemptOutcome {
@@ -243,6 +248,7 @@ async fn run_race_burst_with_config_now(
                     traffic_id: err.traffic_id().unwrap_or(0),
                     error: Some(err.to_string()),
                     timed_out: false,
+                    cut: false,
                 },
                 Err(_) => RaceAttemptOutcome {
                     index: idx,
@@ -253,6 +259,7 @@ async fn run_race_burst_with_config_now(
                     traffic_id: 0,
                     error: Some(format!("request timed out after {timeout_ms}ms")),
                     timed_out: true,
+                    cut: false,
                 },
             }
         }));
@@ -276,6 +283,7 @@ async fn run_race_burst_with_config_now(
                 traffic_id: 0,
                 error: Some(format!("race worker panicked: {join_err}")),
                 timed_out: false,
+                cut: false,
             },
         };
         if outcome.error.is_some() {

@@ -1622,7 +1622,7 @@ fn wire_request(req: &PocRequest) -> ReplayRequest {
 
 /// What an oracle reads of an answer the replay engine got, with its History row.
 fn observed(resp: ReplayResponse) -> Result<(Observation, i64), VerifyError> {
-    if let Some(reason) = resp.withheld.or(resp.cut) {
+    if let Some(reason) = resp.withheld.or(resp.cut.map(|cut| cut.to_string())) {
         return Err(unverifiable(&reason));
     }
     if resp.body.len() > MAX_POC_RESPONSE_BYTES {

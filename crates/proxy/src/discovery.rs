@@ -16,8 +16,7 @@ use url::Url;
 use crate::active::{AuditRequest, canary};
 use crate::intruder::{AttackContext, AttackControl};
 use crate::replay::{
-    ForeignHost, Refusals, ReplayError, ReplayOptions, ReplayRequest, ReplayResponse,
-    replay_with_options,
+    ForeignHost, Refusals, ReplayError, ReplayOptions, ReplayRequest, replay_with_options,
 };
 use crate::scan_report::{Untested, UntestedReason};
 use crate::suite::ToolSource;
@@ -329,7 +328,6 @@ async fn fetch(
     let resp = match control
         .in_flight(replay_with_options(&req, ctx.policy, ctx.store, options))
         .await
-        .and_then(ReplayResponse::whole)
     {
         Ok(resp) => resp,
         Err(err @ (ReplayError::Unrecorded { .. } | ReplayError::Vault(_))) => {
@@ -345,6 +343,9 @@ async fn fetch(
     };
     ctx.pacer
         .record_status(&host, resp.status_code, resp.headers.get("retry-after"));
+    if resp.broke_off() {
+        return Ok(Fetched::NoAnswer);
+    }
     let location = resp.headers.get("location").map(str::to_string);
     Ok(Fetched::Reply(Reply {
         status: resp.status_code,

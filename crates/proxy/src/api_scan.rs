@@ -320,7 +320,6 @@ impl Sender<'_, '_> {
                 options,
             ))
             .await
-            .and_then(ReplayResponse::whole)
         {
             Ok(resp) => resp,
             Err(err @ (ReplayError::Unrecorded { .. } | ReplayError::Vault(_))) => {
@@ -351,6 +350,11 @@ impl Sender<'_, '_> {
             self.ctx
                 .pacer
                 .record_status(host, resp.status_code, resp.headers.get("retry-after"));
+        }
+        if resp.broke_off() {
+            self.not_sent += 1;
+            self.miss(req, UntestedReason::NoAnswer);
+            return None;
         }
         if dead.into_inner() {
             self.miss(req, UntestedReason::SignInFailed);

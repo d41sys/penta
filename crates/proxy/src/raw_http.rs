@@ -21,7 +21,7 @@ use crate::egress::{
 use crate::group_send::{NO_VAULT, holds_handle};
 use crate::reach::{AnswerBy, TargetTimeouts, Until};
 use crate::replay::{
-    Attempt, HttpVersion, ReplayError, ReplayOptions, ReplayRequest, ReplayResponse,
+    Attempt, Cut, HttpVersion, ReplayError, ReplayOptions, ReplayRequest, ReplayResponse,
 };
 use crate::suite::ToolSource;
 use crate::upstream::Upstream;
@@ -866,7 +866,7 @@ pub(crate) async fn send_verbatim(
             http_version: HttpVersion::Http11,
             connection_reused: false,
             withheld: None,
-            cut: resp.cut,
+            cut: resp.cut.map(Cut::BrokeOff),
         },
     ))
 }

@@ -374,8 +374,14 @@ async fn run_abuse_control_test_with_pacer_now(
         // never leak onto live audit streams; `publish_ace_event` emits the redacted summary.
         let resp = match replay_request(&probe_req, policy, store, blobs, None)
             .await
-            .and_then(ReplayResponse::whole)
-        {
+            .and_then(|resp| {
+                // A status that blocks came whole, whatever became of the body.
+                if config.block_statuses.contains(&resp.status_code) {
+                    Ok(resp)
+                } else {
+                    resp.whole()
+                }
+            }) {
             Ok(resp) => resp,
             Err(err) => {
                 if matches!(err, ReplayError::Transport(_) | ReplayError::TimedOut(_)) {

@@ -1015,8 +1015,9 @@ impl<'a> Scan<'a, '_> {
                 .pacer
                 .record_status(&host, resp.status_code, resp.headers.get("retry-after"));
         }
-        // What a check looks for may be in the part that never came.
-        if resp.cut.is_some() {
+        // What a check looks for may be in the part that never came. A longer answer than is
+        // read is judged on its start, as any body over the limit below.
+        if resp.broke_off() {
             self.unanswered = Some(resp.traffic_id);
             return Err(UntestedReason::NoAnswer);
         }

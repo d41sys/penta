@@ -113,7 +113,7 @@ impl Sent {
                     duration_ms: r.duration_ms,
                     version: Some(r.http_version),
                     reused: Some(r.connection_reused),
-                    cut: r.cut,
+                    cut: r.cut.map(|cut| cut.to_string()),
                     restored: Restored::Live,
                 })
             })

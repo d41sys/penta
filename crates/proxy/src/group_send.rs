@@ -19,10 +19,10 @@ use crate::egress::{
 use crate::race::{RaceRelease, run_last_byte_race};
 use crate::raw_http::{RawConn, RawResponse, RawTarget, record_exchange, serialize_request};
 use crate::replay::{
-    Attempt, FollowRules, HttpVersion, MAX_REDIRECT_HOPS, NextHop, RedirectChain, RedirectMode,
-    RedirectStop, ReplayError, ReplayInput, ReplayOptions, ReplayRequest, ReplayResponse,
-    asks_to_close, follow_redirects_from, is_redirect_status, next_hop, replay_following_redirects,
-    replay_written, vault_refusal,
+    Attempt, Cut, FollowRules, HttpVersion, MAX_REDIRECT_HOPS, NextHop, RedirectChain,
+    RedirectMode, RedirectStop, ReplayError, ReplayInput, ReplayOptions, ReplayRequest,
+    ReplayResponse, asks_to_close, follow_redirects_from, is_redirect_status, next_hop,
+    replay_following_redirects, replay_written, vault_refusal,
 };
 use crate::upstream::Upstream;
 
@@ -93,7 +93,7 @@ impl GroupHop {
             traffic_id: resp.traffic_id,
             duration_ms: resp.duration_ms,
             http_version: resp.http_version,
-            cut: resp.cut.clone(),
+            cut: resp.cut.as_ref().map(Cut::to_string),
         }
     }
 }
@@ -138,7 +138,7 @@ impl GroupSendOutcome {
                     traffic_id: h.response.traffic_id,
                     duration_ms: h.response.duration_ms,
                     http_version: h.response.http_version,
-                    cut: h.response.cut.clone(),
+                    cut: h.response.cut.as_ref().map(Cut::to_string),
                 })
                 .collect(),
             stop: chain.stop,
@@ -305,7 +305,7 @@ pub async fn send_group(
                     http_version: version,
                     connection_reused: false,
                     withheld: None,
-                    cut: o.error,
+                    cut: o.error.map(Cut::BrokeOff),
                 };
                 let mut outcome = follow_raced(o.index, req, first, policy, store, &options)
                     .await

@@ -594,7 +594,7 @@ async fn execute_custom_tool_on_host(
                         status_code: Some(resp.status_code),
                         stdout,
                         truncated: truncated || resp.cut.is_some(),
-                        stderr: resp.cut.unwrap_or_default(),
+                        stderr: resp.cut.map(|cut| cut.to_string()).unwrap_or_default(),
                         duration_ms,
                     },
                 }

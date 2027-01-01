@@ -102,7 +102,14 @@ impl RetestRun {
             return Self {
                 verdict: RetestVerdict::ExecutionFailed,
                 status_code: Some(resp.status_code),
-                summary: format!("The answer broke off, so nothing was tested: {why}"),
+                summary: format!(
+                    "{}, so nothing was tested: {why}",
+                    if resp.broke_off() {
+                        "The answer broke off"
+                    } else {
+                        "The answer is too long to read whole"
+                    }
+                ),
                 evidence: None,
             };
         }

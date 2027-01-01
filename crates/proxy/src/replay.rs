@@ -10,8 +10,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use domain::{
-    Actor, BlobError, BlobStore, CUT_BODY_REASON, EventBus, EventKind, HeaderList, TrafficRecord,
-    TrafficScheme, WorkspaceStore,
+    Actor, BlobError, BlobStore, CAPTURE_CUT_REASON, CUT_BODY_REASON, EventBus, EventKind,
+    HeaderList, TrafficRecord, TrafficScheme, WorkspaceStore,
 };
 use http_body_util::Full;
 use hyper::Request;
@@ -153,20 +153,50 @@ pub struct ReplayResponse {
     /// Why the body is a placeholder: it could not be scrubbed of an injected secret.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub withheld: Option<String>,
-    /// Why the body is only the start of the answer: it broke off, or is longer than what is
-    /// read. Nothing may be concluded from what is missing in it.
+    /// Why the body is only the start of the answer. Nothing may be concluded from what is
+    /// missing in it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cut: Option<String>,
+    pub cut: Option<Cut>,
+}
+
+/// Why a body is only the start of the answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Cut {
+    /// It broke off, for this reason.
+    BrokeOff(String),
+    /// It is longer than the `limit` bytes that are read.
+    TooLong { limit: usize },
+}
+
+impl std::fmt::Display for Cut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BrokeOff(why) => f.write_str(why),
+            Self::TooLong { limit } => {
+                write!(
+                    f,
+                    "{CAPTURE_CUT_REASON}: only its first {limit} bytes were read"
+                )
+            }
+        }
+    }
 }
 
 impl ReplayResponse {
+    /// Whether the answer ended before all of it came.
+    #[must_use]
+    pub fn broke_off(&self) -> bool {
+        matches!(self.cut, Some(Cut::BrokeOff(_)))
+    }
+
     /// This answer for a reader that judges by its body: one that was cut counts as none.
     ///
     /// # Errors
     /// [`ReplayError::Transport`] with why it was cut.
     pub fn whole(self) -> Result<Self, ReplayError> {
         match self.cut {
-            Some(why) => Err(ReplayError::Transport(why)),
+            Some(why) => Err(ReplayError::Transport(why.to_string())),
             None => Ok(self),
         }
     }
@@ -969,8 +999,6 @@ async fn exchange(
             (p.sse_capture_max_bytes, p.sse_capture_duration)
         });
     let mut cut = None;
-    // The answer broke off: what there is of it is kept, as a failed exchange.
-    let mut broke_off = false;
     let network = async {
         if let Some(mut conn) = slot.and_then(|slot| slot.take(&key, Instant::now())) {
             guard_tls(conn.cert_error.as_deref())?;
@@ -1017,13 +1045,12 @@ async fn exchange(
                     ))
                     .await?;
                     if resp.body.len() >= MAX_RAW_RESPONSE_BYTES {
-                        cut = Some(format!(
-                            "response body cut at {MAX_RAW_RESPONSE_BYTES} bytes"
-                        ));
+                        cut = Some(Cut::TooLong {
+                            limit: MAX_RAW_RESPONSE_BYTES,
+                        });
                     }
-                    if resp.cut.is_some() {
-                        cut.clone_from(&resp.cut);
-                        broke_off = true;
+                    if let Some(why) = &resp.cut {
+                        cut = Some(Cut::BrokeOff(why.clone()));
                     }
                     Answer::Own(resp)
                 } else {
@@ -1063,11 +1090,10 @@ async fn exchange(
                             .await
                             .map_err(|why| broken(&resp_body, why))?;
                     if let Some(why) = captured.broke_off {
-                        cut = Some(format!(
+                        cut = Some(Cut::BrokeOff(format!(
                             "{CUT_BODY_REASON} after {} bytes: {why}",
                             captured.bytes.len()
-                        ));
-                        broke_off = true;
+                        )));
                     }
                     captured.bytes
                 } else {
@@ -1239,12 +1265,13 @@ async fn exchange(
         scheme: TrafficScheme::from_scheme(&scheme),
         tool: options.tool_source.traffic_tool(),
         http_version: http_version.name().to_string(),
-        state: if broke_off {
+        // What came of an answer that broke off is kept, as a failed exchange.
+        state: if matches!(cut, Some(Cut::BrokeOff(_))) {
             domain::TrafficState::Failed
         } else {
             domain::TrafficState::Complete
         },
-        state_reason: [cut.as_deref(), withheld.as_deref()]
+        state_reason: [cut.as_ref().map(Cut::to_string), withheld.clone()]
             .into_iter()
             .flatten()
             .collect::<Vec<_>>()

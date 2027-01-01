@@ -4596,11 +4596,12 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 .map_err(|e| e.to_string())?;
                 let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
                 println!("{text}");
-                // An error beside a status: the request was answered but not recorded.
+                // An error beside a status: the request was answered but not recorded, unless
+                // the error is that the answer was cut.
                 let unrecorded = report
                     .attempts
                     .iter()
-                    .filter(|a| a.error.is_some() && a.status_code != 0)
+                    .filter(|a| a.error.is_some() && a.status_code != 0 && !a.cut)
                     .count();
                 if unrecorded > 0 {
                     return Err(format!(

@@ -11,16 +11,19 @@ use std::time::{Duration, Instant};
 use domain::store::{TrafficPage, TrafficQueryFilter, TrafficSort};
 use domain::{BlobStore, CUT_BODY_REASON, EventBus, HeaderList, TrafficState, WorkspaceStore};
 use policy::{ActionRisk, EgressPacer, NoiseProfile, PinnedResolver, ScopePolicy};
+use proxy::abuse_control::{AceConfig, AceScenarioKind};
 use proxy::active::{ActiveAuditConfig, AuditRequest, CheckId, run_active_audit};
 use proxy::api_scan::{ApiScanOptions, requests_from_spec, run_api_scan};
 use proxy::desync::{DesyncOptions, run_desync_scan};
 use proxy::group_send::{GroupRequest, GroupSendMode, send_group};
 use proxy::intruder::{
-    AttackContext, AttackControl, IntruderConfig, IntruderMode, run_intruder_batch,
+    AttackContext, AttackControl, GrepSettings, IntruderAttack, IntruderConfig, IntruderMode,
+    ResourcePool, run_intruder_attack, run_intruder_batch,
 };
+use proxy::payloads::{PayloadSet, PayloadSource, RecursiveGrep};
 use proxy::race::run_last_byte_race;
 use proxy::replay::{
-    ConnectionSlot, RedirectMode, ReplayInput, ReplayOptions, ReplayRequest,
+    ConnectionSlot, Cut, RedirectMode, ReplayInput, ReplayOptions, ReplayRequest,
     replay_following_redirects, replay_with_options,
 };
 use proxy::scan_report::UntestedReason;
@@ -1025,6 +1028,150 @@ async fn intruder_keeps_a_cut_answer_and_compares_nothing_with_it() -> TestResul
         "{part:?}"
     );
     assert_eq!(whole.error, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_extraction_chain_takes_no_payload_from_a_cut_answer() -> TestResult {
+    let addr = breaking("/whole").await?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let pacer = EgressPacer::from_profile(NoiseProfile::Off);
+    let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+    let attack = IntruderAttack {
+        request: IntruderConfig {
+            method: "GET".to_string(),
+            url_template: format!("http://{addr}/§n§"),
+            headers: HeaderList::new(),
+            body_template: String::new(),
+            mode: IntruderMode::Sniper,
+            payload_lists: Vec::new(),
+            max_requests: 5,
+        },
+        payload_sets: vec![PayloadSet {
+            source: PayloadSource::RecursiveGrep(RecursiveGrep {
+                initial: "first".to_string(),
+                start_after: "you ".to_string(),
+                end_at: String::new(),
+                regex: String::new(),
+                stop_on_duplicate: false,
+                exclude_headers: true,
+            }),
+            processing: Vec::new(),
+            url_encode_chars: None,
+        }],
+        grep: GrepSettings::default(),
+        pool: ResourcePool::default(),
+        send_baseline: false,
+    };
+    let ctx = AttackContext {
+        policy: &policy,
+        pacer: &pacer,
+        store: &store,
+        blobs: None,
+        bus: None,
+        sessions: None,
+    };
+    let result = run_intruder_attack(&attack, ctx, &AttackControl::default(), |_| {}).await;
+    let [only] = result.rows.as_slice() else {
+        return Err(format!("{:?}", result.rows).into());
+    };
+    let why = only.chain_stop.as_deref().unwrap_or_default();
+    assert!(why.contains("only the start of the response came"), "{why}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_race_burst_says_that_an_answer_was_cut() -> TestResult {
+    let addr = breaking("/whole").await?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+    for (path, cut) in [("part", true), ("whole", false)] {
+        let request = get(format!("http://{addr}/{path}"));
+        let report = proxy::run_race_burst(&request, 2, &policy, &store, None, None).await?;
+        for attempt in &report.attempts {
+            assert_eq!(attempt.status_code, 200);
+            assert_eq!(attempt.cut, cut, "{attempt:?}");
+            assert_eq!(attempt.error.is_some(), cut, "{attempt:?}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_cut_answer_with_a_blocking_status_is_a_block() -> TestResult {
+    let (addr, _) = plain(
+        b"HTTP/1.1 429 Too Many Requests\r\nContent-Type: text/event-stream\r\n\
+          Content-Length: 900\r\n\r\ndata: wait",
+    )
+    .await?;
+    let (store, _) = saved(&limits(|t| t.idle = Some(1)))?;
+    let report = proxy::abuse_control::run_abuse_control_test(
+        &AceConfig::new(AceScenarioKind::RateLimit, format!("http://{addr}/")),
+        &scope(),
+        &store,
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!(report.first_block_status, Some(429));
+    assert_eq!(store.list_traffic(10)?[0].state, TrafficState::Failed);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_answer_longer_than_is_read_is_judged_on_its_start() -> TestResult {
+    let mut long = b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 3000000\r\n\
+        Connection: close\r\n\r\n"
+        .to_vec();
+    long.resize(long.len() + 3_000_000, b'a');
+    let (addr, _) = plain(long.leak()).await?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let pacer = EgressPacer::from_profile(NoiseProfile::Off);
+    let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+    // A raw `<` makes Penta write the request itself, which reads 2 MiB at most.
+    let url = format!("http://{addr}/a<b?q=shoes");
+    let sent =
+        replay_with_options(&get(url.clone()), &policy, &store, ReplayOptions::default()).await?;
+    assert!(matches!(sent.cut, Some(Cut::TooLong { .. })));
+    let row = store
+        .get_traffic_by_id(sent.traffic_id)?
+        .ok_or("not recorded")?;
+    assert_eq!(row.state, TrafficState::Complete);
+    assert!(row.response_body_cut(), "{}", row.state_reason);
+
+    let report = run_active_audit(
+        &[AuditRequest {
+            method: "GET".to_string(),
+            url,
+            headers: HeaderList::new(),
+            body: Vec::new(),
+        }],
+        &ActiveAuditConfig {
+            checks: vec![CheckId::XssReflected],
+            test_headers: Vec::new(),
+            ..ActiveAuditConfig::default()
+        },
+        AttackContext {
+            policy: &policy,
+            pacer: &pacer,
+            store: &store,
+            blobs: None,
+            bus: None,
+            sessions: None,
+        },
+        &AttackControl::default(),
+        |_| {},
+    )
+    .await;
+    assert!(report.requests_sent > 0);
+    assert!(
+        store
+            .list_traffic(1)?
+            .iter()
+            .all(|row| row.response_body_cut()),
+        "the probes were cut too"
+    );
+    assert_eq!(report.untested.count(UntestedReason::NoAnswer), 0);
     Ok(())
 }
 
