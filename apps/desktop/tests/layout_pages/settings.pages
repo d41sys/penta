@@ -30,7 +30,19 @@ settle
 press settings-nav-proxy
 tick 100
 settle
+== proxy-phone
+scroll settings-scroll 500
+tick 100
+settle
+press settings-phone-open
+tick 100
+settle
+== proxy-phone-device
+scroll settings-scroll 500
+tick 100
+settle
 == proxy-upstream
+scroll settings-scroll -1000
 scroll settings-scroll 900
 tick 100
 settle

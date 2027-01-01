@@ -25,7 +25,7 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use weft::kit::Tone;
 use weft::{Cx, Proxy};
 
-use super::autonomous::{client_proxy_addr, persist, set_backend, sync};
+use super::autonomous::{persist, set_backend, sync};
 use super::backend::Linked;
 use super::chats::{AcpResume, TaskRecord, TaskRegistry};
 use super::grants;
@@ -894,7 +894,7 @@ async fn agent_launch(host: &Host, agent: &AcpAgentConfig) -> Result<AcpLaunch, 
         .lock()
         .await
         .as_ref()
-        .map(|p| format!("http://{}", client_proxy_addr(p.addr)));
+        .map(|p| format!("http://{}", p.addr));
     let ca_cert_path = proxy_url
         .as_ref()
         .and_then(|_| proxy_ca_cert_path(&host.workspace_dir));

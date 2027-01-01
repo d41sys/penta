@@ -7,7 +7,7 @@ use weft::{Act, Align, Cx, El, FileChoice, OpenOptions, SaveOptions, col, row};
 use super::{upstream, workspace_page};
 use crate::App;
 use crate::shell::host::ProxyPage;
-use crate::shell::icons;
+use crate::shell::{icons, system_proxy};
 use settings_ui::page::{self, Group, Row, controls};
 use ui::{self, Kind, Size, Tokens, space, text};
 
@@ -24,6 +24,8 @@ pub(super) fn load(app: &mut App) {
         load_proxy(app);
     }
     workspace_page::load(app);
+    crate::shell::phone::read_addresses(app);
+    crate::shell::phone::refresh(app);
 }
 
 pub(super) fn load_proxy(app: &mut App) {
@@ -365,7 +367,25 @@ fn trust_rows(cx: &Cx, page: &ProxyPage) -> Vec<Row<App>> {
             })
             .build(cx),
         );
-    let mut rows = vec![
+    let mut rows = Vec::new();
+    if system_proxy::offered() {
+        rows.push(Row::stacked(
+            cx,
+            "settings-ca-mac",
+            cx.text("settings.network.this_mac"),
+            cx.text("settings.network.mac_keychain"),
+            steps(
+                cx,
+                "settings-ca-mac-steps",
+                [
+                    say("settings.network.mac_open_file"),
+                    say("settings.network.mac_find_certificate"),
+                    say("settings.network.mac_always_trust"),
+                ],
+            ),
+        ));
+    }
+    rows.extend([
         Row::stacked(
             cx,
             "settings-ca-download",
@@ -388,7 +408,7 @@ fn trust_rows(cx: &Cx, page: &ProxyPage) -> Vec<Row<App>> {
                 ],
             ),
         ),
-    ];
+    ]);
     match &page.mobile {
         Ok(wizard) => {
             rows.push(Row::stacked(
@@ -455,7 +475,25 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
     let t = cx.theme();
     let s = &app.scope;
     let listener = match (&s.proxy, &s.proxy_error) {
-        (Some(page), _) => vec![listener_row(app, cx, page), ca_row(cx, page)],
+        (Some(page), _) => {
+            let mut rows = vec![listener_row(app, cx, page)];
+            if system_proxy::offered() {
+                rows.push(page::switch(
+                    cx,
+                    "mac-proxy",
+                    cx.text("shell.mac_proxy.use"),
+                    cx.text(if app.mac_proxy.is_on() {
+                        "settings.network.mac_proxy_help_on"
+                    } else {
+                        "settings.network.mac_proxy_help"
+                    }),
+                    app.mac_proxy.is_on(),
+                    |s: &mut App, _, _| s.toggle_mac_proxy(),
+                ));
+            }
+            rows.push(ca_row(cx, page));
+            rows
+        }
         (None, Some(err)) => vec![Row::stacked(
             cx,
             "settings-row-listener",
@@ -532,6 +570,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                 trust_rows(cx, page),
             ),
         );
+        groups.insert(2, super::phone::group(app, cx, page));
     }
     // After the listener and its certificate, before SOCKS5.
     let at = groups.len() - 2;

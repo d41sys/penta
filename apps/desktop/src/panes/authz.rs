@@ -3726,7 +3726,7 @@ mod tests {
             return;
         };
         let dir = PathBuf::from(dir);
-        crate::end_on_signals().unwrap();
+        crate::end_on_signals(crate::shell::system_proxy::SystemProxy::detached()).unwrap();
         let mut profile = policy::SandboxProfile::for_workspace(dir.clone(), None);
         profile.use_os_sandbox = false;
         profile.timeout_secs = 600;

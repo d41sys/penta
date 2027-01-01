@@ -32,6 +32,8 @@ pub struct SmallDialog<S> {
     danger: bool,
     dismiss: Option<Press<S>>,
     close_only: Option<(String, Kind)>,
+    dismiss_label: Option<String>,
+    notice: Option<El<S>>,
     scroll: bool,
 }
 
@@ -49,6 +51,8 @@ pub fn dialog<S: 'static>(key: impl Into<String>, title: impl Into<String>) -> S
         danger: false,
         dismiss: None,
         close_only: None,
+        dismiss_label: None,
+        notice: None,
         scroll: false,
     }
 }
@@ -63,6 +67,13 @@ impl<S: 'static> SmallDialog<S> {
     /// A field or a block of the dialog's body (see [`super::form::field`]).
     pub fn field(mut self, field: El<S>) -> Self {
         self.fields.push(field);
+        self
+    }
+
+    /// What the dialog says about its last try, between the fields and the buttons: it does not
+    /// scroll with the fields, so it is in view wherever they are.
+    pub fn notice(mut self, notice: El<S>) -> Self {
+        self.notice = Some(notice);
         self
     }
 
@@ -118,6 +129,13 @@ impl<S: 'static> SmallDialog<S> {
         self
     }
 
+    /// What the dismiss button reads in place of "Cancel": "Close", when what the dialog did
+    /// is done and nothing is left to call off.
+    pub fn dismiss_label(mut self, label: impl Into<String>) -> Self {
+        self.dismiss_label = Some(label.into());
+        self
+    }
+
     /// What Cancel, Escape and a press outside do.
     pub fn on_dismiss(mut self, f: impl Fn(&mut S, &mut Act) + 'static) -> Self {
         self.dismiss = Some(Rc::new(f));
@@ -136,7 +154,12 @@ impl<S: 'static> SmallDialog<S> {
         let d = Rc::clone(&dismiss);
         let (label, kind) = match &self.close_only {
             Some((label, kind)) => (label.as_str(), *kind),
-            None => (cx.text("ui.cancel"), Kind::Quiet),
+            None => (
+                self.dismiss_label
+                    .as_deref()
+                    .unwrap_or_else(|| cx.text("ui.cancel")),
+                Kind::Quiet,
+            ),
         };
         let mut actions = button_row(&format!("{}-actions", self.key))
             .at_end()
@@ -156,7 +179,12 @@ impl<S: 'static> SmallDialog<S> {
                 },
             );
         }
-        let room = (cx.size().1 - CHROME).max(tk.control_h);
+        let notice_key = format!("{}-notice-probe", self.key);
+        let said = self
+            .notice
+            .is_some()
+            .then(|| probed(cx, &notice_key).map_or(tk.control_h, |(_, height)| height + tk.block));
+        let room = (cx.size().1 - CHROME - said.unwrap_or_default()).max(tk.control_h);
         let probe_key = format!("{}-probe", self.key);
         let too_tall = probed(cx, &probe_key).is_some_and(|(_, h)| h > room);
         // The probe is in the content, not in the view that scrolls it: it says how tall the
@@ -179,6 +207,13 @@ impl<S: 'static> SmallDialog<S> {
             .w_full()
             .gap(tk.block)
             .child(fields)
+            .children(self.notice.map(|notice| {
+                col()
+                    .w_full()
+                    .shrink(0.0)
+                    .child(probe(&notice_key))
+                    .child(notice)
+            }))
             .child(actions.build(cx));
         let mut d = Dialog::new(self.key.as_str(), self.title)
             .size(self.width)

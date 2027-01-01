@@ -17,6 +17,8 @@ use crate::App;
 use crate::panes::Pane;
 use ui::{self, FadeScroll, Kind, Tokens, space, text};
 
+/// How often an open phone port is asked how it is.
+const PHONE_TICK: f32 = 1.0;
 /// A tab's widest.
 const TAB_MAX_W: f32 = 220.0;
 /// A tab's close button.
@@ -826,11 +828,21 @@ fn proxy_items(app: &App) -> Vec<MenuOption<App>> {
     } else {
         app.text("shell.topbar.start_proxy")
     };
-    vec![
+    let mut items = vec![
         MenuOption::new(toggle)
             .icon(icons::radio())
             .disabled(app.proxy_busy)
             .on_press(|s: &mut App, _| s.toggle_proxy()),
+    ];
+    if super::system_proxy::offered() {
+        items.push(
+            MenuOption::new(app.text("shell.mac_proxy.use"))
+                .checked(app.mac_proxy.is_on())
+                .disabled(app.proxy_busy || app.host.is_none())
+                .on_press(|s: &mut App, _| s.toggle_mac_proxy()),
+        );
+    }
+    items.extend([
         MenuOption::separator(),
         MenuOption::new(app.text("shell.topbar.copy_ca_certificate_pem"))
             .icon(icons::copy())
@@ -843,7 +855,49 @@ fn proxy_items(app: &App) -> Vec<MenuOption<App>> {
             .on_press(|s: &mut App, a| {
                 crate::panes::settings::open_section(s, a, crate::panes::settings::Section::Proxy)
             }),
-    ]
+    ]);
+    items
+}
+
+/// The mark that a port is open to the network, there for as long as it is, with the way to
+/// close it. It also keeps the window up to date with the port.
+fn phone_tool(app: &App, cx: &Cx, status: &proxy::PhoneStatus) -> El<App> {
+    let t = cx.theme();
+    let key = if status.waiting.is_empty() {
+        "phone.mark"
+    } else {
+        "phone.mark_waiting"
+    };
+    let label = cx.format(key, &[("addr", &status.addr.to_string())]);
+    let button = tool(
+        cx,
+        "shell-phone",
+        &label,
+        icons::smartphone(),
+        Some(t.colors.warning),
+    )
+    .fill(t.colors.warning.with_alpha(0.14))
+    .on_interval_with(PHONE_TICK, super::phone::tick);
+    ui::dropdown(
+        cx,
+        "shell-phone",
+        label.as_str(),
+        button,
+        app.phone.menu.is_open(),
+    )
+    .items(vec![
+        MenuOption::new(cx.text("phone.close"))
+            .icon(icons::radio())
+            .on_press(|s: &mut App, _| super::phone::close(s)),
+        MenuOption::new(cx.text("phone.manage"))
+            .icon(icons::settings())
+            .on_press(|s: &mut App, a| {
+                crate::panes::settings::open_section(s, a, crate::panes::settings::Section::Proxy)
+            }),
+    ])
+    .bind(&app.phone.menu, |s: &mut App| &mut s.phone.menu)
+    .placement(Side::Bottom, Cross::End)
+    .build(cx)
 }
 
 /// Open browser: with accounts to open one for, a menu of them.
@@ -1010,7 +1064,14 @@ fn tools(app: &App, cx: &Cx) -> El<App> {
     }
     let (proxy_label, proxy_ink) = match &app.proxy_addr {
         Some(addr) => (
-            cx.format("shell.topbar.proxy_listening_on", &[("addr", &addr)]),
+            cx.format(
+                if app.mac_proxy.is_on() {
+                    "shell.topbar.proxy_used_by_mac"
+                } else {
+                    "shell.topbar.proxy_listening_on"
+                },
+                &[("addr", &addr)],
+            ),
             Some(t.colors.success),
         ),
         None => (cx.text("shell.topbar.proxy_off").to_string(), None),
@@ -1028,6 +1089,9 @@ fn tools(app: &App, cx: &Cx) -> El<App> {
         .placement(Side::Bottom, Cross::End)
         .build(cx),
     );
+    if let Some(status) = &app.phone.status {
+        out = out.child(phone_tool(app, cx, status));
+    }
     out = out.child(browser_tool(app, cx)).child(vsep(cx));
     out = out
         .child(

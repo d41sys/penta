@@ -135,8 +135,9 @@ pub use tabletop::{
 pub use verifier::access::further_sends;
 pub use verifier::{
     DismissalReason, Filled, FindingStage, Observation, Oracle, PageScripts, PocProof, PocRequest,
-    ProofLevel, ProofReport, ProxyRoute, RecordedControl, RetestCheck, RetestReport, SavedAccounts,
-    ScriptHistory, SendVia, ServedScript, VerifyError, Victim, run_proof, run_retest, send_once,
+    ProofLevel, ProofReport, ProxyRoute, ReadAs, RecordedControl, RetestCheck, RetestReport,
+    SavedAccounts, ScriptHistory, SendVia, ServedScript, VerifyError, Victim, run_proof,
+    run_retest, send_once,
 };
 pub use workbench_settings::{
     AGENT_WORKBENCH_SETTINGS_KV, AgentNotificationPrefs, AgentPlacement, AgentSettingsError,
