@@ -295,6 +295,28 @@ impl<'a> Secrets<'a> {
         Ok(())
     }
 
+    /// Keep `name` under another name beside it, as if none were saved. Returns where.
+    ///
+    /// # Errors
+    /// It cannot be read, written or removed.
+    pub(crate) fn set_aside(&self, name: &str) -> Result<PathBuf, String> {
+        let (Some(folder), Some(path)) = (self.folder()?, &self.new) else {
+            return Err(NO_HOME.to_string());
+        };
+        let _lock = Self::locked(&folder)?;
+        let failed = |e: &dyn std::fmt::Display| format!("cannot set {name} aside: {e}");
+        let held = read_optional(&folder, name)
+            .map_err(|e| failed(&e))?
+            .ok_or_else(|| failed(&"it is gone"))?;
+        let aside = format!("{name}.damaged-{}", crate::now_ms());
+        folder
+            .write_private_atomic(&aside, &held)
+            .map_err(|e| failed(&e))?;
+        self.sync().map_err(|e| failed(&e))?;
+        remove_optional(&folder, name).map_err(|e| failed(&e))?;
+        Ok(path.join(aside))
+    }
+
     /// Whether there is a home folder to save in.
     pub(crate) fn can_save(&self) -> Result<(), String> {
         let why = if self.relative {

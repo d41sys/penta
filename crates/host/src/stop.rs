@@ -76,6 +76,12 @@ pub struct StopEndpoint {
 }
 
 impl StopEndpoint {
+    /// The registration. A process that exits without dropping this removes it itself.
+    #[must_use]
+    pub fn file(&self) -> &Path {
+        &self.file
+    }
+
     /// Stop taking requests once those being answered have their answer.
     pub async fn finish(self) {
         let all = self.clients.acquire_many(MAX_CLIENTS);

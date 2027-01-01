@@ -10,12 +10,13 @@
 
 use std::collections::BTreeSet;
 use std::net::IpAddr;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use domain::{
-    AlertChannelConfig, AlertChannelKind, AlertDeliveryRecord, AlertOutcome, AlertSnapshot,
-    FindingRecord, WorkspaceStore, finding_is_resolved, mask_alert_endpoint, render_alert_payload,
-    severity_rank, should_dispatch_alert,
+    AlertChannelConfig, AlertChannelKind, AlertDeliveryRecord, AlertOutcome, AlertPlan,
+    AlertSnapshot, FindingRecord, StoreError, WorkspaceStore, finding_is_resolved,
+    mask_alert_endpoint, render_alert_payload, severity_rank, should_dispatch_alert,
 };
 use policy::stop::{self, Ticket, WorkKind};
 use policy::{ActionRisk, DnsPinError, PinnedResolver, PolicyDecision, ScopePolicy, ScopeRuleKind};
@@ -221,17 +222,69 @@ fn held<'a>(
     found.ok_or_else(|| "this channel is gone".to_string())
 }
 
+fn parse(text: &[u8]) -> Result<Kept, String> {
+    // Serde's message may quote what it read.
+    serde_json::from_slice(text).map_err(|e| {
+        format!(
+            "the file with the alert channels is damaged ({ALERT_CHANNELS}, line {}), so no \
+             alert is sent; start anew in Settings › General or with `penta-cli alerts reset`",
+            e.line()
+        )
+    })
+}
+
 fn read(store: &WorkspaceStore, secrets: &Secrets) -> Result<Vec<AlertChannelConfig>, String> {
     let Some(text) = secrets.read(ALERT_CHANNELS)? else {
         return Ok(Vec::new());
     };
-    // Serde's message may quote what it read.
-    let kept: Kept = serde_json::from_slice(&text)
-        .map_err(|e| format!("{ALERT_CHANNELS} is not valid (line {})", e.line()))?;
+    let kept = parse(&text)?;
     let ours = store
         .is_workspace(&kept.workspace)
         .map_err(|e| e.to_string())?;
     Ok(if ours { kept.channels } else { Vec::new() })
+}
+
+fn damaged(secrets: &Secrets) -> Result<bool, String> {
+    let text = secrets.read(ALERT_CHANNELS)?;
+    Ok(text.is_some_and(|text| parse(&text).is_err()))
+}
+
+/// Whether the channels were saved and their file no longer reads.
+#[must_use]
+pub fn alert_channels_damaged(store: &WorkspaceStore) -> bool {
+    Secrets::of(store)
+        .ok()
+        .flatten()
+        .is_some_and(|secrets| damaged(&secrets).unwrap_or(false))
+}
+
+/// Start without channels where their file is damaged. The file, which may hold addresses, is
+/// kept beside it. Returns where.
+///
+/// # Errors
+/// The file is not damaged, or cannot be set aside.
+pub fn reset_alert_channels(store: &WorkspaceStore) -> Result<PathBuf, String> {
+    let secrets = to_change(store)?;
+    let _lock = secrets.lock(ALERT_CHANNELS)?;
+    if !damaged(&secrets)? {
+        return Err("the file with the alert channels is not damaged".to_string());
+    }
+    let aside = secrets.set_aside(ALERT_CHANNELS)?;
+    store.set_alerts_on(false).map_err(|e| e.to_string())?;
+    Ok(aside)
+}
+
+/// The secrets of `store`, when they are this user's to change.
+fn to_change(store: &WorkspaceStore) -> Result<Secrets<'_>, String> {
+    let secrets = Secrets::of(store)?.ok_or("this workspace has no folder to keep channels for")?;
+    if !secrets.are_ours() {
+        return Err(
+            "the workspace or Penta's folder belongs to another user; run Penta as that user"
+                .to_string(),
+        );
+    }
+    secrets.can_save()?;
+    Ok(secrets)
 }
 
 fn queue_for(store: &WorkspaceStore, channels: &[AlertChannelConfig]) -> Result<(), String> {
@@ -244,14 +297,7 @@ fn edit(
     store: &WorkspaceStore,
     change: impl FnOnce(&mut Vec<AlertChannelConfig>) -> Result<(), String>,
 ) -> Result<Vec<AlertChannelConfig>, String> {
-    let secrets = Secrets::of(store)?.ok_or("this workspace has no folder to keep channels for")?;
-    if !secrets.are_ours() {
-        return Err(
-            "the workspace or Penta's folder belongs to another user; run Penta as that user"
-                .to_string(),
-        );
-    }
-    secrets.can_save()?;
+    let secrets = to_change(store)?;
     let _lock = secrets.lock(ALERT_CHANNELS)?;
     let mut channels = read(store, &secrets)?;
     if channels.is_empty() {
@@ -357,12 +403,9 @@ fn safe(text: &str, max: usize) -> String {
 
 /// The host a finding is about: of its exchange, else of its asset. Empty for what names no
 /// host, such as a bare path.
-fn host_of(store: &WorkspaceStore, finding: &FindingRecord) -> String {
-    let exchange = finding
-        .traffic_id
-        .and_then(|id| store.get_traffic_by_id(id).ok().flatten());
-    if let Some(exchange) = exchange {
-        return exchange.host;
+fn host_of(finding: &FindingRecord, exchange_host: Option<&str>) -> String {
+    if let Some(host) = exchange_host {
+        return host.to_string();
     }
     let asset = finding.asset_id.as_deref().unwrap_or_default();
     if let Some((_, rest)) = asset.split_once("://") {
@@ -380,12 +423,12 @@ fn host_of(store: &WorkspaceStore, finding: &FindingRecord) -> String {
     named.to_string()
 }
 
-fn snapshot(store: &WorkspaceStore, finding: &FindingRecord) -> AlertSnapshot {
+fn snapshot(finding: &FindingRecord, exchange_host: Option<&str>) -> AlertSnapshot {
     AlertSnapshot {
         title: safe(&finding.title, MAX_TITLE_CHARS),
         severity: safe(&finding.severity, MAX_NAME_CHARS),
         vuln_class: safe(&finding.vuln_class, MAX_NAME_CHARS),
-        asset: safe(&host_of(store, finding), MAX_NAME_CHARS),
+        asset: safe(&host_of(finding, exchange_host), MAX_NAME_CHARS),
     }
 }
 
@@ -407,21 +450,19 @@ fn listed<'a>(names: impl Iterator<Item = &'a str>) -> String {
 /// The alerts of `alerts`, each with its finding's id, that `channel` asks for and was not told
 /// of. From now on it was.
 fn claimed<'a>(
-    store: &WorkspaceStore,
+    plan: &AlertPlan<'_>,
     channel: &AlertChannelConfig,
-    alerts: &'a [(String, AlertSnapshot)],
-) -> Result<Vec<&'a AlertSnapshot>, String> {
-    let wanted: Vec<&(String, AlertSnapshot)> = alerts
+    alerts: &'a [(&str, AlertSnapshot)],
+) -> Result<Vec<&'a AlertSnapshot>, StoreError> {
+    let wanted: Vec<&(&str, AlertSnapshot)> = alerts
         .iter()
         .filter(|(_, alert)| should_dispatch_alert(channel, alert))
         .collect();
     let ranks: Vec<(&str, u8)> = wanted
         .iter()
-        .map(|(id, alert)| (id.as_str(), severity_rank(&alert.severity)))
+        .map(|(id, alert)| (*id, severity_rank(&alert.severity)))
         .collect();
-    let new = store
-        .claim_finding_alerts(&channel.id, &ranks)
-        .map_err(|e| e.to_string())?;
+    let new = plan.claim(&channel.id, &ranks)?;
     Ok(wanted
         .into_iter()
         .zip(new)
@@ -507,12 +548,12 @@ impl AlertRetryPolicy {
 }
 
 /// Send the findings that wait to the channels that ask for them, and keep what became of each
-/// message. Returns those. A finding is taken off the queue, and each message recorded, before
-/// it is sent: a channel is told once at most, and one that was cut off is still listed.
+/// message. Returns those. The findings are taken off the queue, and each message recorded, in
+/// one step before the first is sent: a channel is told once at most, and a message that was
+/// cut off is still listed.
 ///
 /// # Errors
-/// The queue or the channels cannot be read, and what waits keeps waiting; or the database
-/// cannot be written once it was taken, and nothing is sent.
+/// The channels cannot be read, or the database not written: what waits keeps waiting.
 pub async fn deliver_new_findings(
     store: &WorkspaceStore,
     scope: &ScopePolicy,
@@ -523,34 +564,63 @@ pub async fn deliver_new_findings(
         return Ok(Vec::new());
     }
     let channels = alert_channels(store)?;
-    let alerts: Vec<(String, AlertSnapshot)> = store
-        .take_finding_alerts()
-        .map_err(|e| e.to_string())?
-        .iter()
-        .filter(|finding| !finding_is_resolved(&finding.status, ""))
-        .map(|finding| (finding.id.clone(), snapshot(store, finding)))
-        .collect();
-    let mut outgoing = Vec::with_capacity(channels.len());
-    for channel in &channels {
-        let begun: Vec<_> = messages(claimed(store, channel, &alerts)?)
-            .iter()
-            .map(|message| begin(store, channel, message))
-            .collect();
-        outgoing.push((channel, begun));
-    }
+    let planned = store
+        .take_finding_alerts(|waiting, plan| {
+            let alerts: Vec<(&str, AlertSnapshot)> = waiting
+                .iter()
+                .filter(|waits| !finding_is_resolved(&waits.finding.status, ""))
+                .map(|waits| {
+                    let alert = snapshot(&waits.finding, waits.exchange_host.as_deref());
+                    (waits.finding.id.as_str(), alert)
+                })
+                .collect();
+            let mut planned = Vec::with_capacity(channels.len());
+            for channel in &channels {
+                let mut messages = messages(claimed(plan, channel, &alerts)?)
+                    .iter()
+                    .map(|message| draft(channel, message))
+                    .collect::<Vec<_>>();
+                for (record, _) in &mut messages {
+                    record.id = plan.record(record)?;
+                }
+                planned.push(messages);
+            }
+            Ok(planned)
+        })
+        .map_err(|e| e.to_string())?;
     // Beside one another: a channel that does not answer holds up no other.
-    let sends = outgoing.into_iter().map(|(channel, begun)| async move {
-        let mut records = Vec::with_capacity(begun.len());
-        for message in begun {
-            records.push(deliver(store, scope, channel, message, retry, ticket).await);
-        }
-        records
-    });
+    let mut sends = Vec::with_capacity(channels.len());
+    for (channel, messages) in channels.iter().zip(planned) {
+        let messages: Vec<Outgoing<'_>> = messages
+            .into_iter()
+            .map(|(record, payload)| Outgoing {
+                store,
+                record,
+                payload,
+            })
+            .collect();
+        sends.push(send_in_turn(scope, channel, messages, retry, ticket));
+    }
     Ok(futures_util::future::join_all(sends)
         .await
         .into_iter()
         .flatten()
         .collect())
+}
+
+/// Send `channel` its messages, one after the other.
+async fn send_in_turn(
+    scope: &ScopePolicy,
+    channel: &AlertChannelConfig,
+    messages: Vec<Outgoing<'_>>,
+    retry: &AlertRetryPolicy,
+    ticket: Ticket,
+) -> Vec<AlertDeliveryRecord> {
+    let mut records = Vec::with_capacity(messages.len());
+    for message in messages {
+        records.push(deliver(scope, channel, message, retry, ticket).await);
+    }
+    records
 }
 
 /// Send the channel `id` a message that says it is a test, whatever its severity or switch.
@@ -571,8 +641,15 @@ pub async fn send_test_alert(
         asset: String::new(),
     };
     let once = AlertRetryPolicy::ONCE;
-    let message = begin(store, channel, &message);
-    Ok(deliver(store, scope, channel, message, &once, Ticket::now()).await)
+    let (mut record, payload) = draft(channel, &message);
+    // A database that cannot be written loses the record and not the message.
+    record.id = store.record_alert_delivery(&record).unwrap_or_default();
+    let message = Outgoing {
+        store,
+        record,
+        payload,
+    };
+    Ok(deliver(scope, channel, message, &once, Ticket::now()).await)
 }
 
 /// How one message ended.
@@ -592,14 +669,26 @@ impl End {
     }
 }
 
-/// Record `message` as on its way to `channel`.
-fn begin(
-    store: &WorkspaceStore,
-    channel: &AlertChannelConfig,
-    message: &AlertSnapshot,
-) -> (AlertDeliveryRecord, Value) {
+/// A recorded message on its way. Dropped before it has an end, it is recorded as cut off.
+struct Outgoing<'a> {
+    store: &'a WorkspaceStore,
+    record: AlertDeliveryRecord,
+    payload: Value,
+}
+
+impl Drop for Outgoing<'_> {
+    fn drop(&mut self) {
+        if self.record.status == AlertOutcome::Sending {
+            // Not written, it reads as unsure later.
+            let _ = self.store.leave_alert_delivery(self.record.id);
+        }
+    }
+}
+
+/// `message` as `channel` is sent it, and its record, which has no id yet.
+fn draft(channel: &AlertChannelConfig, message: &AlertSnapshot) -> (AlertDeliveryRecord, Value) {
     let payload = render_alert_payload(channel.kind, message);
-    let mut record = AlertDeliveryRecord {
+    let record = AlertDeliveryRecord {
         id: 0,
         channel_id: channel.id.clone(),
         channel_name: channel.name.clone(),
@@ -610,43 +699,43 @@ fn begin(
         error_text: String::new(),
         payload_json: payload.to_string(),
     };
-    // A database that cannot be written loses the record and not the message.
-    record.id = store.record_alert_delivery(&record).unwrap_or_default();
     (record, payload)
 }
 
 async fn deliver(
-    store: &WorkspaceStore,
     scope: &ScopePolicy,
     channel: &AlertChannelConfig,
-    (mut record, payload): (AlertDeliveryRecord, Value),
+    mut message: Outgoing<'_>,
     retry: &AlertRetryPolicy,
     ticket: Ticket,
 ) -> AlertDeliveryRecord {
     let started = Instant::now();
+    let store = message.store;
     // A stop ends the message under way, its retries and those behind it.
     let end = if ticket.is_stopped() {
         End::without_answer(AlertOutcome::Stopped, stop::Stopped.to_string())
     } else {
-        let sending = send_with_retry(store, scope, channel, &payload, retry);
+        let sending = send_with_retry(store, scope, channel, &message.payload, retry);
         stop::run(WorkKind::Request, sending)
             .await
             .unwrap_or_else(|stopped| {
                 End::without_answer(AlertOutcome::Stopped, stopped.to_string())
             })
     };
+    let record = &mut message.record;
     record.status = end.outcome;
     record.http_status = end.http_status;
     record.latency_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
     record.error_text = end.error;
     // Not written, it reads as unsure later; the caller has what became of it.
-    let _ = store.finish_alert_delivery(&record);
-    record
+    let _ = store.finish_alert_delivery(record);
+    record.clone()
 }
 
 /// Try until the channel takes the message, backing off after what may pass: HTTP 429 and 5xx,
 /// a failed lookup or connection. A refused address, a redirect or another 4xx is final, and so
-/// is a missing answer: the message may have arrived.
+/// is a missing answer: the message may have arrived. A wait the service asks for is kept to, and
+/// one longer than [`MAX_ALERT_RETRY_BACKOFF_MS`] ends the tries.
 async fn send_with_retry(
     store: &WorkspaceStore,
     scope: &ScopePolicy,
@@ -680,7 +769,8 @@ async fn send_with_retry(
                 error: failure.why,
             };
         }
-        tokio::time::sleep(retry.backoff_duration(attempt - 1)).await;
+        let wait = failure.wait.unwrap_or_default();
+        tokio::time::sleep(wait.max(retry.backoff_duration(attempt - 1))).await;
     }
 }
 
@@ -690,6 +780,8 @@ struct Failure {
     why: String,
     /// Whether another try may do better.
     may_pass: bool,
+    /// How long the service asks to be left alone.
+    wait: Option<Duration>,
 }
 
 impl Failure {
@@ -699,6 +791,7 @@ impl Failure {
             http_status: None,
             why: why.into(),
             may_pass: false,
+            wait: None,
         }
     }
 
@@ -786,8 +879,9 @@ async fn post(
     let unsure = |http_status| Failure {
         outcome: AlertOutcome::Unsure,
         http_status,
-        why: format!("{masked} did not answer; the message may have arrived"),
+        why: format!("{masked} gave no clear answer; the message may have arrived"),
         may_pass: false,
+        wait: None,
     };
     let client = builder
         .build()
@@ -810,53 +904,75 @@ async fn post(
         return Err(unsure(Some(status)));
     }
     if !answer.status().is_success() {
+        let wait = answer
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok()?.trim().parse::<u64>().ok())
+            .map(Duration::from_secs);
+        let too_long =
+            wait.filter(|wait| *wait > Duration::from_millis(MAX_ALERT_RETRY_BACKOFF_MS));
         return Err(Failure {
             outcome: AlertOutcome::Failed,
             http_status: Some(status),
-            why: format!("{masked} answered HTTP {status}"),
-            may_pass: matches!(status, 429 | 500..=599),
+            why: match too_long {
+                Some(wait) => format!(
+                    "{masked} answered HTTP {status} and asks to wait {} s",
+                    wait.as_secs()
+                ),
+                None => format!("{masked} answered HTTP {status}"),
+            },
+            may_pass: matches!(status, 429 | 500..=599) && too_long.is_none(),
+            wait,
         });
     }
+    let Some(fields) = verdict_fields(channel.kind) else {
+        return Ok(status);
+    };
     let mut body = Vec::new();
-    while let Ok(Some(chunk)) = answer.chunk().await {
-        body.extend_from_slice(&chunk);
-        if body.len() > MAX_ANSWER_BYTES {
-            break;
+    loop {
+        match answer.chunk().await {
+            Ok(Some(chunk)) if body.len() <= MAX_ANSWER_BYTES => body.extend_from_slice(&chunk),
+            Ok(None) => break,
+            _ => return Err(unsure(Some(status))),
         }
     }
-    match refusal_in(channel.kind, &body) {
+    let Ok(said) = serde_json::from_slice::<Value>(&body) else {
+        return Err(unsure(Some(status)));
+    };
+    match refusal_in(fields, &said) {
         Some(why) => Err(Failure {
-            outcome: AlertOutcome::Failed,
             http_status: Some(status),
-            why: format!("{masked} refused the message: {why}"),
-            may_pass: false,
+            ..Failure::last(format!("{masked} refused the message: {why}"))
         }),
         None => Ok(status),
     }
 }
 
-/// Why the service did not take the message though it answered 200: DingTalk, WeCom and Feishu
-/// say so in the body.
-fn refusal_in(kind: AlertChannelKind, body: &[u8]) -> Option<String> {
-    let (code, words) = match kind {
-        AlertChannelKind::DingTalk | AlertChannelKind::WeCom => ("errcode", "errmsg"),
-        AlertChannelKind::Feishu => ("code", "msg"),
-        _ => return None,
-    };
-    let answer: Value = serde_json::from_slice(body).ok()?;
-    let number = answer[code].as_i64().filter(|number| *number != 0)?;
-    let words = safe(answer[words].as_str().unwrap_or_default(), MAX_NAME_CHARS);
+/// Where DingTalk, WeCom and Feishu, which answer 200 also to what they did not take, say so:
+/// a number that is 0 for what they took, and the reason.
+fn verdict_fields(kind: AlertChannelKind) -> Option<[&'static str; 2]> {
+    match kind {
+        AlertChannelKind::DingTalk | AlertChannelKind::WeCom => Some(["errcode", "errmsg"]),
+        AlertChannelKind::Feishu => Some(["code", "msg"]),
+        _ => None,
+    }
+}
+
+/// Why the service did not take the message, by its answer `said`.
+fn refusal_in([code, words]: [&str; 2], said: &Value) -> Option<String> {
+    let number = said[code].as_i64().filter(|number| *number != 0)?;
+    let words = safe(said[words].as_str().unwrap_or_default(), MAX_NAME_CHARS);
     Some(format!("{words} ({number})"))
 }
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     #[test]
-    fn a_message_names_the_host_and_never_a_path_a_query_or_a_secret()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let store = WorkspaceStore::open_in_memory()?;
+    fn a_message_names_the_host_and_never_a_path_a_query_or_a_secret() {
         let token = format!("ghp_{}", "a8Kd03Lm56Qr9sTu2VwX4yZ7bC1eF0gHiJ5k");
         let about = |asset: &str| FindingRecord {
             id: "f".to_string(),
@@ -879,10 +995,10 @@ mod tests {
             ("shop.test:443", "shop.test:443"),
             ("endpoint:/api/invoices/101", ""),
         ] {
-            assert_eq!(snapshot(&store, &about(asset)).asset, host, "{asset}");
+            assert_eq!(snapshot(&about(asset), None).asset, host, "{asset}");
         }
         for kind in AlertChannelKind::ALL {
-            let said = render_alert_payload(kind, &snapshot(&store, &about("origin:a.test")));
+            let said = render_alert_payload(kind, &snapshot(&about("origin:a.test"), None));
             let said = said.to_string();
             assert!(
                 !said.contains(&token) && !said.contains("hunter2"),
@@ -890,17 +1006,17 @@ mod tests {
             );
             assert!(said.contains("a.test"), "{said}");
         }
-        Ok(())
     }
 
     #[test]
     fn a_service_that_refuses_inside_a_200_did_not_take_the_message() {
-        let refused = br#"{"errcode":310000,"errmsg":"keywords not in content"}"#;
-        let why = refusal_in(AlertChannelKind::DingTalk, refused);
+        let refusal = |kind, said: Value| refusal_in(verdict_fields(kind)?, &said);
+        let refused = json!({ "errcode": 310_000, "errmsg": "keywords not in content" });
+        let why = refusal(AlertChannelKind::DingTalk, refused);
         assert!(why.is_some_and(|why| why.contains("keywords not in content")));
-        let taken = br#"{"errcode":0,"errmsg":"ok"}"#;
-        assert_eq!(refusal_in(AlertChannelKind::WeCom, taken), None);
-        let refused = br#"{"code":19001,"msg":"param invalid"}"#;
-        assert!(refusal_in(AlertChannelKind::Feishu, refused).is_some());
+        let taken = json!({ "errcode": 0, "errmsg": "ok" });
+        assert_eq!(refusal(AlertChannelKind::WeCom, taken), None);
+        let refused = json!({ "code": 19001, "msg": "param invalid" });
+        assert!(refusal(AlertChannelKind::Feishu, refused).is_some());
     }
 }

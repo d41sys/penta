@@ -5446,9 +5446,15 @@ fn interrupted() -> Option<i32> {
     Some(SIGNAL.load(std::sync::atomic::Ordering::SeqCst)).filter(|signal| *signal != 0)
 }
 
+/// This process's entry among those `penta-cli stop` asks, while it has one.
+static STOP_ENTRY: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
 /// End the children and leave, as a process a signal ended.
 fn end_now(signal: i32) -> ! {
     policy::stop::end_children();
+    if let Some(file) = STOP_ENTRY.get() {
+        let _ = std::fs::remove_file(file);
+    }
     std::process::exit(128 + signal);
 }
 
@@ -5502,6 +5508,9 @@ async fn execute_stoppable(cli: Cli) -> Result<ExitCode, String> {
     let endpoint = endpoint
         .inspect_err(|err| eprintln!("warning: `penta-cli stop` cannot reach this command: {err}"))
         .ok();
+    if let Some(endpoint) = &endpoint {
+        let _ = STOP_ENTRY.set(endpoint.file().to_path_buf());
+    }
     let command = Box::pin(async {
         // A signal that arrived before the work was registered is not lost.
         if STARTED.is_stopped() {

@@ -568,7 +568,7 @@ pub fn build_capability_manifest() -> CapabilityManifest {
         ),
         cmd(
             "alerts",
-            "Tell Slack, Discord, Telegram, DingTalk, Feishu, WeCom or your own webhook of new findings: list, add, test, on, off, remove.",
+            "Tell Slack, Discord, Telegram, DingTalk, Feishu, WeCom or your own webhook of new findings: list, add, test, on, off, remove, and reset for a damaged channel file.",
             true,
             true,
             true,

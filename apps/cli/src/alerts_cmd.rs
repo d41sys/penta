@@ -96,6 +96,11 @@ pub enum AlertsAction {
     Off(Named),
     /// Remove a channel and its address.
     Remove(Named),
+    /// Start without channels when their file is damaged. The damaged file is kept.
+    Reset {
+        #[arg(long)]
+        workspace: PathBuf,
+    },
 }
 
 impl AlertsAction {
@@ -108,6 +113,7 @@ impl AlertsAction {
             | Self::On(channel)
             | Self::Off(channel)
             | Self::Remove(channel) => Some(&channel.workspace),
+            Self::Reset { workspace } => Some(workspace),
         }
     }
 }
@@ -158,6 +164,16 @@ pub async fn run(action: AlertsAction) -> Result<(), String> {
             let id = find(&alerts::alert_channels(&store)?, &name)?.id.clone();
             alerts::remove_alert_channel(&store, &id)?;
             println!("Removed {} and its address.", printable(&name));
+            Ok(())
+        }
+        AlertsAction::Reset { workspace } => {
+            let (store, _) = open(&workspace)?;
+            let kept = alerts::reset_alert_channels(&store)?;
+            println!(
+                "This workspace has no alert channels now. The damaged file, which may hold \
+                 addresses, is kept as {}.",
+                kept.display()
+            );
             Ok(())
         }
     }
@@ -327,15 +343,16 @@ impl Sending {
 
     /// Send what the command left waiting. After a stop that stays queued, and goes out with
     /// the next command or in the desktop app.
-    pub async fn finish(self) {
+    pub async fn finish(mut self) {
         drop(self.ended);
-        let sending = self.task.abort_handle();
         // It only ends early by a panic, which has been reported.
-        if tokio::time::timeout(FINISH_WITHIN, self.task)
+        if tokio::time::timeout(FINISH_WITHIN, &mut self.task)
             .await
             .is_err()
         {
-            sending.abort();
+            self.task.abort();
+            // Until what was cut off is recorded as that.
+            let _ = self.task.await;
             eprintln!(
                 "warning: an alert channel does not answer, so some alerts may not have been \
                  sent: see `penta-cli alerts list`"

@@ -71,7 +71,7 @@ pub use organizer::{
 };
 pub use recording::{LOW_DISK_BYTES, RecordingNotice, RecordingStatus, RecordingWatch};
 mod alerts;
-pub use alerts::{AlertDeliveryRecord, AlertOutcome};
+pub use alerts::{AlertDeliveryRecord, AlertOutcome, AlertPlan, WaitingAlert};
 mod code_review;
 mod finding_priority;
 mod identity;

@@ -223,7 +223,7 @@ pub use static_re::{
     triage_binary, triage_binary_with_corpus, verify_byte_ground_proof,
 };
 pub use store::{
-    AUTHZ_SETTINGS_KEY, AlertDeliveryRecord, AlertOutcome, ApprovalHistoryRecord,
+    AUTHZ_SETTINGS_KEY, AlertDeliveryRecord, AlertOutcome, AlertPlan, ApprovalHistoryRecord,
     ApprovalRuleRecord, AssetInterceptRuleRecord, AttackCheck, AuditTemplateRecord,
     AuthMacroRecord, BodyReader, CAPTURE_CUT_REASON, CUT_BODY_REASON, CatalogStatus,
     CommandAuditRecord, ControlCheck, CoverageEntryRecord, CustomToolRecord, EPSS_CATALOG,
@@ -239,9 +239,9 @@ pub use store::{
     RetestTransitionOutcome, RetestVerdict, RsiLessonRecord, RunHistoryHit, RunHistoryKind,
     SearchProbe, SessionCookieRecord, SseEventRecord, StoreError, StoredBinaryTriageRecord,
     TaskGoalRecord, TestedSystem, TrafficAnnotationRecord, TrafficRecord, TrafficScheme,
-    TrafficSearchHit, TrafficState, TrafficTool, VaultSecretRow, VerdictBy, WebSocketFrameRecord,
-    WorkflowRunRow, WorkspaceStore, WsConnectionRecord, finding_is_open, finding_is_resolved,
-    given_by_words, triage_label,
+    TrafficSearchHit, TrafficState, TrafficTool, VaultSecretRow, VerdictBy, WaitingAlert,
+    WebSocketFrameRecord, WorkflowRunRow, WorkspaceStore, WsConnectionRecord, finding_is_open,
+    finding_is_resolved, given_by_words, triage_label,
 };
 pub use store::{
     AttachmentError, FindingAttachment, MAX_ALT_TEXT_CHARS, MAX_CAPTION_CHARS, MAX_MASKS,

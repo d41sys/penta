@@ -10,10 +10,11 @@ use policy::{ScopePolicy, ScopeProtocol, ScopeRule, ScopeRuleKind, ScopeRuleSpec
 use proxy::ProxyPipelineControls;
 use proxy::alerts::{
     AlertRetryPolicy, NewAlertChannel, add_alert_channel, alert_channels, deliver_new_findings,
-    send_test_alert, sync_alert_channels,
+    reset_alert_channels, send_test_alert, sync_alert_channels,
 };
 use proxy::api_import::{MAX_REPEATER_SEEDS, build_repeater_seeds_from_spec, import_api_schema};
 use proxy::enrich::{AutoEnricher, AutoEnricherConfig, enrich_asset_target};
+use proxy::secret_folder;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -50,8 +51,13 @@ async fn webhook(
                 silent.push(sock);
                 continue;
             }
+            let wait = if status == 429 {
+                "Retry-After: 1\r\n"
+            } else {
+                ""
+            };
             let answer = format!(
-                "HTTP/1.1 {status} X\r\nLocation: /elsewhere\r\nContent-Length: 2\r\n\
+                "HTTP/1.1 {status} X\r\nLocation: /elsewhere\r\n{wait}Content-Length: 2\r\n\
                  Connection: close\r\n\r\nok"
             );
             let _ = sock.write_all(answer.as_bytes()).await;
@@ -116,7 +122,12 @@ async fn a_finding_is_told_of_once_at_each_severity_from_the_chosen_one()
     add_alert_channel(&store, &lab(), channel(&address))?;
     record(&store, "first", "high")?;
     record(&store, "minor", "medium")?;
+    let started = std::time::Instant::now();
     let sent = deliver_new_findings(&store, &lab(), &FAST).await?;
+    assert!(
+        started.elapsed() >= Duration::from_secs(1),
+        "the wait the service asked for was not kept"
+    );
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].status, AlertOutcome::Sent, "{}", sent[0].error_text);
     let bodies = hits(&got);
@@ -199,6 +210,61 @@ async fn a_message_that_may_have_arrived_or_was_redirected_is_not_sent_again()
     assert_eq!(sent[0].status, AlertOutcome::Failed);
     assert_eq!(sent[0].http_status, Some(302));
     assert_eq!(hits(&got).len(), 2, "the redirect was followed");
+
+    // DingTalk says in the body whether it took the message, and this body says nothing.
+    let ding = NewAlertChannel {
+        name: "ding".to_string(),
+        kind: AlertChannelKind::DingTalk,
+        ..channel(&address)
+    };
+    let channels = add_alert_channel(&store, &lab(), ding)?;
+    let test = send_test_alert(&store, &lab(), &channels[1].id).await?;
+    assert_eq!(test.status, AlertOutcome::Unsure);
+    Ok(())
+}
+
+#[tokio::test]
+async fn messages_cut_off_are_listed_as_that_at_once() -> Result<(), Box<dyn std::error::Error>> {
+    let folder = tempfile::tempdir()?;
+    let store = WorkspaceStore::open(folder.path().join("workspace.sqlite"))?;
+    let (address, got) = webhook(&[NO_ANSWER]).await?;
+    add_alert_channel(&store, &lab(), channel(&address))?;
+    record(&store, "first", "high")?;
+    record(&store, "second", "high")?;
+    let sending = store.clone();
+    let sending = tokio::spawn(async move { deliver_new_findings(&sending, &lab(), &FAST).await });
+    until("the first message", || hits(&got).len() == 1).await?;
+    sending.abort();
+    assert!(sending.await.is_err());
+    let listed = store.list_alert_deliveries(5)?;
+    assert_eq!(listed.len(), 2);
+    assert!(listed.iter().all(|one| one.status == AlertOutcome::Unsure));
+    Ok(())
+}
+
+#[test]
+fn a_damaged_channel_file_is_told_of_and_can_be_set_aside() -> Result<(), Box<dyn std::error::Error>>
+{
+    let folder = tempfile::tempdir()?;
+    let store = WorkspaceStore::open(folder.path().join("workspace.sqlite"))?;
+    let new = || channel("https://hooks.slack.com/services/S3CRET");
+    add_alert_channel(&store, &lab(), new())?;
+    assert!(reset_alert_channels(&store).is_err(), "nothing is damaged");
+    let kept = secret_folder(folder.path())
+        .ok_or("no secrets folder")?
+        .join(".penta-vault-alert-channels.json");
+    std::fs::write(&kept, "[{\"endpoint_url\": \"S3CRET")?;
+
+    let said = alert_channels(&store).err().ok_or("it was read")?;
+    assert!(
+        said.contains("damaged") && !said.contains("S3CRET"),
+        "{said}"
+    );
+    assert!(add_alert_channel(&store, &lab(), new()).is_err());
+    let aside = reset_alert_channels(&store)?;
+    assert!(std::fs::read_to_string(aside)?.contains("S3CRET"));
+    assert!(alert_channels(&store)?.is_empty());
+    assert_eq!(add_alert_channel(&store, &lab(), new())?.len(), 1);
     Ok(())
 }
 

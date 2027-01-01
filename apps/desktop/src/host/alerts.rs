@@ -17,6 +17,8 @@ pub(crate) struct AlertsView {
     pub deliveries: Vec<AlertDeliveryRecord>,
     /// The workspace came here without the channels it had.
     pub left_behind: bool,
+    /// The file with the channels does not read, so nobody is told.
+    pub damaged: bool,
     /// Nothing is sent, because the workspace's data is kept local.
     pub held: bool,
     /// The passive-only lock is on, which does not hold alerts back.
@@ -31,6 +33,8 @@ pub(crate) enum AlertChange {
     Remove(String),
     /// Stop asking for the channels a moved workspace had.
     Forget,
+    /// Put a damaged channel file aside.
+    Reset,
 }
 
 /// Send new findings to their channels for as long as the workspace is open. It looks at the
@@ -59,12 +63,15 @@ pub(super) async fn watch(store: WorkspaceStore, scope: Arc<tokio::sync::Mutex<S
 }
 
 fn view(store: &WorkspaceStore, scope: &ScopePolicy) -> Result<AlertsView, String> {
-    let channels = alerts::alert_channels(store)?;
+    let read = alerts::alert_channels(store);
+    let damaged = read.is_err() && alerts::alert_channels_damaged(store);
+    let channels = if damaged { Vec::new() } else { read? };
     Ok(AlertsView {
         deliveries: store
             .list_alert_deliveries(DELIVERIES_SHOWN)
             .map_err(|e| e.to_string())?,
-        left_behind: alerts::alert_channels_left_behind(store, &channels),
+        left_behind: !damaged && alerts::alert_channels_left_behind(store, &channels),
+        damaged,
         held: store.local_only().on,
         passive_only: scope.passive_only_lock(),
         channels,
@@ -103,6 +110,10 @@ impl Host {
                     AlertChange::Remove(id) => alerts::remove_alert_channel(&store, &id)?,
                     AlertChange::Forget => {
                         store.set_alerts_on(false).map_err(|e| e.to_string())?;
+                        Vec::new()
+                    }
+                    AlertChange::Reset => {
+                        alerts::reset_alert_channels(&store)?;
                         Vec::new()
                     }
                 };

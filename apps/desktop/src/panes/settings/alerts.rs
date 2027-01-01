@@ -361,31 +361,60 @@ pub(super) fn group(app: &App, cx: &Cx) -> Group<App> {
             cx.text("settings.alerts.held_words"),
         ));
     }
+    let damaged = view.is_some_and(|view| view.damaged);
     if view.is_some_and(|view| view.left_behind) {
-        body = body.child(form::warning(
-            t,
-            "settings-alerts-left",
-            cx.text("settings.alerts.left_behind"),
-        ));
-        body = body.child(
-            row().child(
-                ui::button(
-                    cx,
-                    "settings-alerts-forget",
-                    cx.text("settings.alerts.forget"),
-                    Kind::Quiet,
-                )
-                .on_press(|app: &mut App, _| change(app, AlertChange::Forget, None, |_| {}))
-                .build(cx),
-            ),
-        );
+        body = body
+            .child(form::warning(
+                t,
+                "settings-alerts-left",
+                cx.text("settings.alerts.left_behind"),
+            ))
+            .child(
+                row().child(
+                    ui::button(
+                        cx,
+                        "settings-alerts-forget",
+                        cx.text("settings.alerts.forget"),
+                        Kind::Quiet,
+                    )
+                    .on_press(|app: &mut App, _| change(app, AlertChange::Forget, None, |_| {}))
+                    .build(cx),
+                ),
+            );
+    }
+    if damaged {
+        body = body
+            .child(form::warning(
+                t,
+                "settings-alerts-damaged",
+                cx.text("settings.alerts.damaged"),
+            ))
+            .child(
+                row().child(
+                    ui::button(
+                        cx,
+                        "settings-alerts-reset",
+                        cx.text("settings.alerts.reset"),
+                        Kind::Quiet,
+                    )
+                    .on_press(|app: &mut App, _| {
+                        let done = app.text("settings.alerts.reset_done");
+                        change(app, AlertChange::Reset, Some(done), |_| {});
+                    })
+                    .build(cx),
+                ),
+            );
     }
     let channels = view.map_or(&[][..], |view| &view.channels);
-    if channels.is_empty() {
+    if channels.is_empty() && !damaged {
         body = body.child(text::label(t, cx.text("settings.alerts.none")));
     }
     for (i, channel) in channels.iter().enumerate() {
         body = body.child(channel_row(cx, s, i, channel));
+    }
+    // Nothing can be added to a file that does not read.
+    if !damaged {
+        body = body.children(add_form(cx, s));
     }
     let mut rows = vec![
         Row::stacked(
@@ -393,7 +422,7 @@ pub(super) fn group(app: &App, cx: &Cx) -> Group<App> {
             "settings-row-alerts",
             cx.text("settings.alerts.channels"),
             cx.text("settings.alerts.channels_help"),
-            body.children(add_form(cx, s)),
+            body,
         )
         .also("slack discord telegram dingtalk feishu lark wecom webhook notify"),
     ];
