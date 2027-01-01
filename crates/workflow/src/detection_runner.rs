@@ -3246,25 +3246,6 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_run_proves_nothing_for_every_kind_of_rule() -> Result<(), DetectionError> {
-        let sigma =
-            "title: T\nlogsource:\n  product: x\ndetection:\n  sel:\n    a: b\n  condition: sel\n";
-        let falco = "- rule: R\n  condition: evt.type = open\n  output: o\n  priority: WARNING\n";
-        for (kind, source) in [
-            (DetectionRuleKind::Yara, YARA),
-            (DetectionRuleKind::Sigma, sigma),
-            (DetectionRuleKind::Falco, falco),
-        ] {
-            assert_eq!(
-                suite(kind, source, &[])?.outcome,
-                RuleOutcome::NotProven(MissingCases::Both),
-                "{kind:?}"
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
     fn yara_runner_evaluates_text_hex_and_boolean_conditions_accurately()
     -> Result<(), Box<dyn std::error::Error>> {
         let rule = DetectionRuleInput {

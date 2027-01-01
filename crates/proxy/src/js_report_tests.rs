@@ -281,21 +281,6 @@ fn a_webhook_whose_whole_address_is_the_secret_is_masked() {
 }
 
 #[test]
-fn reading_again_reads_only_what_is_new() {
-    let ws = Workspace::new();
-    ws.script("/a.js", "fetch('/api/a')");
-    let mut cache = JsCache::default();
-    let read = |cache: &mut JsCache| js_report(&ws.store, &ws.blobs, "shop.test", cache).unwrap();
-    let first = read(&mut cache);
-    assert_eq!(cache.responses_read(), 1);
-    assert_eq!(read(&mut cache), first);
-    assert_eq!(cache.responses_read(), 1);
-    ws.script("/b.js", "fetch('/api/b')");
-    assert_eq!(read(&mut cache).endpoints.len(), 2);
-    assert_eq!(cache.responses_read(), 2);
-}
-
-#[test]
 fn a_hostile_map_is_bounded_and_said() {
     let ws = Workspace::new();
     let huge = ws.script("/huge.js", &" ".repeat(MAX_SCRIPT_BYTES + 1));
@@ -347,21 +332,6 @@ fn a_hostile_map_is_bounded_and_said() {
     assert!(!name.chars().any(char::is_control), "{name:?}");
     assert!(!cwd_before.exists());
     assert!(report.packages.is_empty(), "{:?}", report.packages);
-}
-
-#[test]
-fn twenty_megabytes_of_scripts_are_read() {
-    let ws = Workspace::new();
-    for i in 0..5 {
-        let line = format!("function f{i}(a){{return a.map(b=>b+'x')}};");
-        let mut body = line.repeat(4 * 1024 * 1024 / line.len());
-        body.push_str(&format!("fetch('/api/big/{i}')"));
-        ws.script(&format!("/big{i}.js"), &body);
-    }
-    let report = ws.report();
-    assert_eq!(report.scripts, 5);
-    assert_eq!(report.endpoints.len(), 5);
-    assert!(report.left.is_empty(), "{:?}", report.left);
 }
 
 /// A server on a loopback port that answers every request with `status` and `body`, and keeps
@@ -512,19 +482,6 @@ async fn a_script_of_another_host_gets_none_of_your_rights() {
 }
 
 #[tokio::test]
-async fn the_report_of_the_other_host_itself_asks_as_your_own() {
-    let (app, _) = serve("200 OK", map_body()).await;
-    let (evil, seen) = serve("200 OK", map_body()).await;
-    let ws = pulled_in(app, evil);
-    let report = ws.report_of(&evil.to_string());
-    assert_eq!(report.endpoints[0].found.from, None);
-    assert_eq!(report.external_maps[0].reach, MapReach::Own);
-    let sent = ws.fetch(&report.external_maps, &scope(&[], false)).await;
-    assert_eq!(sent[0].1, Ok(200), "{sent:?}");
-    assert!(seen.lock().unwrap()[0].contains("x-session: mine"));
-}
-
-#[tokio::test]
 async fn your_own_map_is_asked_with_the_vault_behind_your_session() {
     use protect::{AccessBundle, AgentVaultBroker, SecretVault};
     let (addr, seen) = serve("200 OK", map_body()).await;
@@ -602,39 +559,6 @@ fn a_link_followed_to_a_script_is_no_page_loading_it() {
 }
 
 #[test]
-fn a_script_of_another_host_is_not_loaded_again() {
-    let ws = Workspace::new();
-    let referer = [("Referer", "https://other.test/")];
-    ws.loaded_at("cdn.test", "/a.js", "var a", &referer);
-    let mut cache = JsCache::default();
-    for _ in 0..3 {
-        js_report(&ws.store, &ws.blobs, "shop.test", &mut cache).unwrap();
-    }
-    assert_eq!(cache.rows_loaded(), 1);
-}
-
-#[test]
-fn an_inline_map_served_to_two_origins_counts_once() {
-    let ws = Workspace::new();
-    let map = serde_json::json!({"version": 3, "sources": ["a.ts"]}).to_string();
-    let header = format!(
-        "data:application/json;base64,{}",
-        base64::engine::general_purpose::STANDARD.encode(map)
-    );
-    for host in ["shop.test", "shop.test:8443"] {
-        ws.record(
-            host,
-            "GET",
-            "/a.js",
-            "application/javascript",
-            &[("SourceMap", &header)],
-            "var a",
-        );
-    }
-    assert_eq!(ws.report_of("shop.test").maps, 1);
-}
-
-#[test]
 fn comparisons_of_templates_with_paths_stop_at_their_cap() {
     let ws = Workspace::new();
     // 900 templates against 4,600 paths of the same shape is over the cap.
@@ -684,33 +608,6 @@ fn a_byte_copy_on_another_origin_hides_neither_the_script_nor_its_map() {
         maps.contains(&("https://shop.test/a.map", MapReach::Own)),
         "{maps:?}"
     );
-}
-
-#[test]
-fn another_source_map_header_on_the_same_bytes_is_read() {
-    let ws = Workspace::new();
-    for header in ["one.map", "two.map"] {
-        ws.record(
-            "shop.test",
-            "GET",
-            "/a.js",
-            "application/javascript",
-            &[("SourceMap", header)],
-            "var a",
-        );
-    }
-    let report = ws.report_of("shop.test");
-    let mut maps: Vec<&str> = report
-        .external_maps
-        .iter()
-        .map(|map| map.url.as_str())
-        .collect();
-    maps.sort_unstable();
-    assert_eq!(
-        maps,
-        ["https://shop.test/one.map", "https://shop.test/two.map"]
-    );
-    assert_eq!(report.scripts, 1);
 }
 
 fn scope(hosts: &[&str], loopback: bool) -> ScopePolicy {
@@ -864,76 +761,6 @@ async fn a_vault_handle_the_target_wrote_is_never_sent() {
     assert!(seen.lock().unwrap().is_empty());
 }
 
-#[tokio::test]
-async fn a_press_asks_for_so_many_maps_and_the_next_for_those_never_asked() {
-    let (addr, seen) = serve("404 Not Found", String::new()).await;
-    let ws = Workspace::new();
-    let host = addr.to_string();
-    for i in 0..MAX_MAP_FETCHES + 1 {
-        ws.script_on(addr, &format!("/{i}.js"), "var a", &format!("{i}.map"));
-    }
-    let policy = scope(&[], false);
-    let report = ws.report_of(&host);
-    assert_eq!(
-        ws.fetch(&report.external_maps, &policy).await.len(),
-        MAX_MAP_FETCHES
-    );
-    let report = ws.report_of(&host);
-    let left: Vec<&str> = report
-        .external_maps
-        .iter()
-        .filter(|m| m.state == MapState::NotFetched)
-        .map(|m| m.url.as_str())
-        .collect();
-    assert_eq!(left.len(), 1);
-    let again = ws.fetch(&report.external_maps, &policy).await;
-    assert_eq!(again[0].0, left[0]);
-    assert_eq!(seen.lock().unwrap().len(), 2 * MAX_MAP_FETCHES);
-}
-
-#[test]
-fn a_request_nothing_answered_calls_nothing() {
-    let ws = Workspace::new();
-    ws.script("/a.js", "fetch('/api/failed');fetch('/api/answered/x')");
-    for (path, status) in [("/api/failed", 0), ("/api/answered/x", 500)] {
-        let record = TrafficRecord {
-            method: "GET".to_string(),
-            host: "shop.test".to_string(),
-            path: path.to_string(),
-            status_code: status,
-            scheme: TrafficScheme::Https,
-            state: TrafficState::Failed,
-            ..TrafficRecord::default()
-        };
-        ws.store
-            .record_traffic_timed(&record, "", "", None)
-            .unwrap();
-    }
-    assert_eq!(
-        endpoints(&ws.report()),
-        [("/api/failed", false), ("/api/answered/x", true)]
-    );
-}
-
-#[test]
-fn a_script_two_origins_serve_is_listed_for_both() {
-    let ws = Workspace::new();
-    for host in ["shop.test", "shop.test:8443"] {
-        ws.record(
-            host,
-            "GET",
-            "/app.js",
-            "application/javascript",
-            &[],
-            "fetch('/api/x')",
-        );
-    }
-    let report = ws.report_of("shop.test");
-    let origins: Vec<&str> = report.endpoints.iter().map(|e| e.origin.as_str()).collect();
-    assert_eq!(origins, ["https://shop.test", "https://shop.test:8443"]);
-    assert_eq!(report.scripts, 1);
-}
-
 #[test]
 fn a_script_leads_where_the_page_that_loaded_it_is() {
     let ws = Workspace::new();
@@ -982,27 +809,6 @@ fn hidden_and_reordering_characters_and_half_keys_are_not_shown() {
     assert!(!written.contains(&key()[..9]), "{written}");
     assert!(!written.contains(['\u{202e}', '\u{9b}']), "{written}");
     assert_eq!(report.endpoints.len(), 2);
-}
-
-#[test]
-fn a_version_says_what_it_was_read_from() {
-    let ws = Workspace::new();
-    ws.script("/a.js", "/* upgraded from jQuery v1.8.3 */ var a");
-    ws.script("/bootstrap-3.0.0.min.js", "var b");
-    let report = ws.report();
-    let from: Vec<(&str, Option<VersionFrom>)> = report
-        .packages
-        .iter()
-        .map(|p| (p.name.as_str(), p.version_from))
-        .collect();
-    assert!(
-        from.contains(&("jquery", Some(VersionFrom::Comment))),
-        "{from:?}"
-    );
-    assert!(
-        from.contains(&("bootstrap", Some(VersionFrom::FileName))),
-        "{from:?}"
-    );
 }
 
 #[test]

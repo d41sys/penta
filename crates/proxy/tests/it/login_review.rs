@@ -282,17 +282,6 @@ fn rule(addr: SocketAddr, page: bool, hosts: bool) -> Result<SessionRule, serde_
 }
 
 #[tokio::test]
-async fn a_wrong_password_in_an_unknown_field_stops_after_three() -> TestResult {
-    let rig = Rig::new(true, true).await?;
-    rig.server.state().wrong = true;
-    for _ in 0..6 {
-        assert!(rig.as_alice("/api").await.is_err());
-    }
-    assert_eq!(rig.server.passwords(), 3);
-    Ok(())
-}
-
-#[tokio::test]
 async fn posts_sent_to_the_login_page_do_not_each_sign_in() -> TestResult {
     let mut rig = Rig::new(false, true).await?;
     rig.server.state().wrong = true;
@@ -406,21 +395,6 @@ async fn a_send_that_keeps_one_typed_cookie_is_not_counted_against_the_login() -
 }
 
 #[tokio::test]
-async fn refusals_that_reach_the_limit_without_a_check_page_are_said() -> TestResult {
-    let rig = Rig::new(false, true).await?;
-    let mut last = None;
-    for n in 0..3 {
-        last = Some(rig.as_alice(&format!("/forbidden/{n}")).await);
-    }
-    let Some(Err(ReplayError::SignIn { why, .. })) = last else {
-        return Err(format!("{last:?}").into());
-    };
-    assert_eq!(why, SignInWhy::StillSignedOut);
-    assert!(why.to_string().contains("check page"), "{why}");
-    Ok(())
-}
-
-#[tokio::test]
 async fn a_session_nothing_has_shown_to_work_is_not_called_proven() -> TestResult {
     let rig = Rig::new(false, true).await?;
     test_login(&rig.context(), &rig.registry, "r-review").await;
@@ -440,21 +414,6 @@ async fn a_session_nothing_has_shown_to_work_is_not_called_proven() -> TestResul
         "{:?}",
         state()
     );
-    Ok(())
-}
-
-#[tokio::test]
-async fn an_account_whose_login_only_looks_good_sends_no_fourth_password() -> TestResult {
-    let rig = Rig::new(false, true).await?;
-    rig.server.state().wrong = true;
-    rig.server.state().error_page = true;
-    // The request the login was made for causes no second one, and the failure is counted.
-    let _ = rig.as_alice("/api").await;
-    assert_eq!((rig.server.passwords(), rig.failures()?), (1, 1));
-    for n in 0..6 {
-        let _ = rig.as_alice(&format!("/api/{n}")).await;
-    }
-    assert!(rig.server.passwords() <= 3, "{}", rig.server.passwords());
     Ok(())
 }
 

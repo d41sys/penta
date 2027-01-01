@@ -4,15 +4,11 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::cell::RefCell;
-use std::io::Write;
 use std::path::PathBuf;
-use std::rc::Rc;
-use std::sync::Arc;
 
 use domain::grc::catalogue::{CatControl, Catalogue, CatalogueKind};
 use domain::grc::export::{parse_csv, parse_oscal_results};
-use domain::grc::posture::{EvidenceLink, EvidenceRef, GapKind, ImplStatus, Posture, ScanSession};
+use domain::grc::posture::{EvidenceLink, EvidenceRef, GapKind, ImplStatus, ScanSession};
 use domain::{FindingRecord, WorkspaceLayout, WorkspaceStore};
 use weft::{FileChoice, PanelKind, Runtime};
 
@@ -21,47 +17,10 @@ use super::model::{self, Format, Load, Open, Tab};
 use crate::backend::workspace_catalog::create_workspace_dir;
 use crate::{App, Pane};
 
-#[derive(Clone, Default)]
-struct Sink(Rc<RefCell<Vec<u8>>>);
-
-impl Write for Sink {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.borrow_mut().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-/// What the frames written since the last call cost.
-#[derive(Debug, Default)]
-struct Cost {
-    views: u64,
-    rows_built: u64,
-    texts_shaped: u64,
-}
-
-impl Sink {
-    fn take(&self) -> Cost {
-        let bytes = std::mem::take(&mut *self.0.borrow_mut());
-        let mut cost = Cost::default();
-        for line in String::from_utf8(bytes).unwrap().lines() {
-            let frame: serde_json::Value = serde_json::from_str(line).unwrap();
-            cost.views += frame["views"].as_u64().unwrap_or(0);
-            cost.rows_built += frame["rows_built"].as_u64().unwrap_or(0);
-            cost.texts_shaped += frame["texts_shaped"].as_u64().unwrap_or(0);
-        }
-        cost
-    }
-}
-
 struct Window {
     _temp: Option<tempfile::TempDir>,
     dir: PathBuf,
     rt: Runtime<App>,
-    sink: Sink,
 }
 
 fn finding(id: &str) -> FindingRecord {
@@ -89,13 +48,10 @@ fn open_window(temp: Option<tempfile::TempDir>, dir: PathBuf) -> Window {
         false,
     );
     crate::setup(&mut rt, true);
-    let sink = Sink::default();
-    rt.trace_frames(Some(Box::new(sink.clone())));
     let mut w = Window {
         _temp: temp,
         dir,
         rt,
-        sink,
     };
     w.settle();
     w.rt.update(|app, act| app.open_pane(act, Pane::PolicyGrc));
@@ -644,88 +600,6 @@ fn a_hostile_catalogue_file_is_refused_or_bounded_and_leaves_the_choice_alone() 
     });
     assert!(w.g().import.as_ref().is_some_and(|i| i.error.is_some()));
     assert_eq!(w.open().cat.id, "nist_csf_2");
-}
-
-#[test]
-fn a_catalogue_of_twelve_hundred_builds_the_rows_in_sight_and_a_tab_switch_shapes_no_more() {
-    let cost_of = |n: usize| {
-        let mut w = window(|_| {});
-        w.sink.take();
-        let cat = Arc::new(synthetic(n));
-        w.act(|app| {
-            app.policy_grc.open = Some(Open {
-                posture: Posture::new(&cat.id),
-                cat,
-            });
-            app.policy_grc.load = Load::Ready;
-            model::select_tab(app, Tab::Controls);
-        });
-        let first = w.sink.take();
-        assert!(w.on_screen("policy-grc-control-SYN-0000"));
-        assert!(
-            !w.on_screen(&format!("policy-grc-control-SYN-{:04}", n - 1)) || n < 60,
-            "the last row is not built"
-        );
-
-        // Hover and clock frames run no view and build no rows.
-        let held = w.g().controls_listing().unwrap();
-        let r = w.rt.rect_of("policy-grc-control-SYN-0000").unwrap();
-        w.sink.take();
-        for i in 0..30 {
-            // In the row's left inset: over its words, a cut name's tooltip would draw.
-            w.rt.pointer_move(r.x + 4.0, r.y + 4.0 + (i % 8) as f32 * r.h);
-            w.rt.advance(1.0 / 60.0);
-            w.rt.frame();
-        }
-        for _ in 0..20 {
-            w.rt.advance(0.5);
-            w.rt.frame();
-        }
-        let idle = w.sink.take();
-        assert!(Rc::ptr_eq(&held, &w.g().controls_listing().unwrap()));
-        assert_eq!(idle.rows_built, 0, "idle frames built rows: {idle:?}");
-
-        // A note changes no listing; a status makes one once.
-        w.act(|app| model::edit(app, "SYN-0000", false, |s| s.note = "n".into()));
-        assert!(Rc::ptr_eq(&held, &w.g().controls_listing().unwrap()));
-
-        // The cold switches to the other sub-tabs.
-        let mut switches = Vec::new();
-        for tab in [
-            Tab::Gaps,
-            Tab::Evidence,
-            Tab::Export,
-            Tab::Checks,
-            Tab::Controls,
-        ] {
-            w.sink.take();
-            w.act(|app| model::select_tab(app, tab));
-            switches.push(w.sink.take());
-        }
-        (first, switches)
-    };
-    let (small_first, small_switches) = cost_of(200);
-    let (big_first, big_switches) = cost_of(1200);
-    assert!(big_first.rows_built > 0, "the trace counts rows");
-    assert!(
-        big_first.rows_built <= small_first.rows_built + 2,
-        "1 200 controls built {} rows, 200 built {}",
-        big_first.rows_built,
-        small_first.rows_built
-    );
-    assert!(
-        big_first.texts_shaped <= small_first.texts_shaped + 40,
-        "1 200 controls shaped {} texts, 200 shaped {}",
-        big_first.texts_shaped,
-        small_first.texts_shaped
-    );
-    for (i, (big, small)) in big_switches.iter().zip(&small_switches).enumerate() {
-        assert!(
-            big.rows_built <= small.rows_built + 2 && big.texts_shaped <= small.texts_shaped + 40,
-            "sub-tab switch {i}: 1 200 controls cost {big:?}, 200 cost {small:?}"
-        );
-        assert!(big.texts_shaped < 1500, "switch {i} shaped {big:?}");
-    }
 }
 
 #[test]

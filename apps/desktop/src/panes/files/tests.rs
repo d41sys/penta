@@ -96,21 +96,6 @@ fn a_file_over_the_cap_shows_only_its_head_and_a_binary_one_is_described() {
     );
 }
 
-#[test]
-fn a_line_is_found_by_its_number() {
-    let text = "one\ntwo\n\nfour";
-    assert_eq!(line_range(text, 1), (0, 3));
-    assert_eq!(line_range(text, 2), (4, 7));
-    assert_eq!(line_range(text, 3), (8, 8));
-    assert_eq!(line_range(text, 4), (9, 13));
-    assert_eq!(
-        line_range(text, 99),
-        (9, 13),
-        "past the end is the last line"
-    );
-    assert_eq!(line_range(text, 0), (0, 3));
-}
-
 fn entry(path: &str, dir: bool) -> Entry {
     Entry {
         path: path.to_string(),

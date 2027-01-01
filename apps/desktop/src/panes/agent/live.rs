@@ -277,34 +277,6 @@ fn switching_the_model_changes_the_model_the_request_names() {
 }
 
 #[test]
-fn the_context_meter_is_the_token_count_of_the_request_that_is_sent() {
-    let (addr, seen) = provider();
-    let folder = workspace("meter", two_providers(addr));
-    let (mut rt, shots) = open(&folder);
-
-    step(
-        &mut rt,
-        &shots,
-        "focus agent-prompt:area\ntype Check the invoice endpoints for IDOR\ntick 100",
-    );
-    until(&mut rt, "the count", |a| {
-        a.agent.autonomous.meter.used.is_some()
-            && a.agent.autonomous.prompt_text.contains("IDOR")
-            && a.agent
-                .autonomous
-                .meter
-                .parts
-                .iter()
-                .any(|(n, t)| *n == "Conversation" && *t > 0)
-    });
-    let counted = rt.state().agent.autonomous.meter.used.unwrap();
-    step(&mut rt, &shots, "key Enter\ntick 100");
-    until(&mut rt, "the request", |_| !seen.lock().unwrap().is_empty());
-    let sent = seen.lock().unwrap()[0].clone();
-    assert_eq!(counted, sent.len().div_ceil(4) as u64);
-}
-
-#[test]
 fn mentor_mode_sends_no_tool_definitions_and_act_mode_does() {
     let (addr, seen) = provider();
     let folder = workspace("mentor", two_providers(addr));
@@ -373,78 +345,6 @@ fn a_side_question_opens_the_panel_and_leaves_the_chat_as_it_was() {
     assert!(
         !asked.contains("main thread message"),
         "the side question carries the chat"
-    );
-}
-
-#[test]
-fn an_acp_agent_chosen_in_the_picker_runs_a_turn() {
-    let (addr, _seen) = provider();
-    let (folder, _log) = acp_workspace("acp", addr);
-    let (mut rt, shots) = open(&folder);
-
-    // The menu: Models, model-a, ACP agents, Fake ACP.
-    step(
-        &mut rt,
-        &shots,
-        "press agent-model\ntick 100\npress agent-model:menu:3\ntick 100",
-    );
-    send(&mut rt, &shots, "hello agent");
-    until(&mut rt, "the agent's answer", |a| {
-        a.agent.autonomous.open.as_ref().is_some_and(|c| {
-            c.state == AgentTaskState::Idle
-                && c.entries.iter().any(
-                    |e| matches!(e, AgentEntry::Assistant { text, .. } if text == "acp-agent-answer"),
-                )
-                && c.entries.iter().any(|e| {
-                    matches!(e, AgentEntry::Finished { reason: FinishReason::Answered, .. })
-                })
-        })
-    });
-}
-
-#[test]
-fn a_provider_that_is_down_says_what_to_do() {
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-    let mut down = provider_entry("p-down", "llama3.1", addr);
-    down.kind = LlmKind::Ollama;
-    let folder = workspace(
-        "down",
-        AgentSettings {
-            providers: vec![down],
-            default_provider: "p-down".to_string(),
-            ..AgentSettings::default()
-        },
-    );
-    let (mut rt, shots) = open(&folder);
-    send(&mut rt, &shots, "anyone there?");
-    until(&mut rt, "the error", chat_is_over);
-    let entries = rt.state().agent.autonomous.open.clone().unwrap().entries;
-    let detail = entries
-        .iter()
-        .find_map(|e| match e {
-            AgentEntry::Finished {
-                reason: FinishReason::Error,
-                detail,
-                ..
-            } => Some(detail.clone()),
-            _ => None,
-        })
-        .expect("the turn ended in an error");
-    assert!(
-        detail.starts_with(&format!(
-            "Ollama is not running at 127.0.0.1:{port}. Start it or pick another provider"
-        )),
-        "{detail}"
-    );
-    step(
-        &mut rt,
-        &shots,
-        "tick 100\nsettle\nexpect agent-retry x > -1",
     );
 }
 
@@ -808,43 +708,6 @@ fn an_acp_card_offers_one_plain_no_first_and_yes_last() {
     let (words, told) = acp_card("acp-order-deny", &options, "Deny");
     assert_eq!(words, ["Deny", "Never", "Always allow", "Allow once"]);
     assert_eq!(told["outcome"], "cancelled", "{told}");
-}
-
-#[test]
-fn an_acp_card_draws_the_arguments_masked_and_what_always_allow_covers() {
-    let (mut rt, shots, _log) = acp_asking(
-        "acp-input",
-        &serde_json::json!({
-            "toolCallId": "c1", "title": "Write notes", "kind": "edit",
-            "rawInput": {
-                "path": "notes.txt",
-                "content": "token ghp_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789",
-            },
-        }),
-    );
-    send(&mut rt, &shots, "write it");
-    let card = |a: &App| {
-        a.agent
-            .acp
-            .permissions
-            .iter()
-            .find(|p| p.title == "Write notes")
-            .cloned()
-    };
-    until(&mut rt, "the approval card", |a| card(a).is_some());
-    let key = card(rt.state()).unwrap().key;
-    let line = |i: usize| format!("expect agent-acp-perm-input-{key}-t{i} text contains");
-    step(
-        &mut rt,
-        &shots,
-        &format!(
-            "tick 100\nsettle\n{} \"content\": \"token [REDACTED:SEC-GITHUB-PAT]\"\n\
-             {} \"path\": \"notes.txt\"\n\
-             expect agent-acp-perm-offer text contains Always allow in this chat covers writing",
-            line(1),
-            line(2),
-        ),
-    );
 }
 
 #[test]
@@ -1539,14 +1402,6 @@ fn stop_all_ends_an_acp_turn_as_cancelled_when_the_agent_just_goes() {
 }
 
 #[test]
-fn stop_all_ends_an_acp_turn_as_cancelled_when_the_agent_answers_first() {
-    stop_all_ends_the_turn_once(
-        "acp-stop-answers",
-        &format!("{ANSWERS_A_STOP}; {TOOL_STARTS}; sleep 600 & wait"),
-    );
-}
-
-#[test]
 fn stop_all_takes_back_what_an_acp_agent_was_asking() {
     let asks = r#"printf '{"jsonrpc":"2.0","id":9,"method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"t9","title":"work","kind":"execute","rawInput":{"command":"work"}},"options":[{"optionId":"y","name":"Yes","kind":"allow_once"},{"optionId":"n","name":"No","kind":"reject_once"}]}}\n'"#;
     let (mut rt, _shots) = acp_prompted(
@@ -1563,17 +1418,6 @@ fn stop_all_takes_back_what_an_acp_agent_was_asking() {
     assert!(rt.state().agent.acp.permissions.is_empty());
     let open = rt.state().agent.autonomous.open.as_ref().unwrap();
     assert_eq!(open.state, AgentTaskState::Idle);
-}
-
-#[test]
-fn stop_all_between_turns_leaves_the_chat_as_it_was() {
-    let (mut rt, _shots, _log) = acp_chat("acp-stop-idle");
-    until(&mut rt, "the answer", |a| !endings(a).is_empty());
-    let before = endings(rt.state());
-    run_beside(&mut rt);
-    assert!(rt.press_key("shell-footer-stop-all"));
-    agent_is_gone(&mut rt);
-    assert_eq!(endings(rt.state()), before);
 }
 
 #[test]

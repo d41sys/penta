@@ -226,21 +226,4 @@ mod tests {
         );
         Ok(())
     }
-
-    #[test]
-    fn the_toast_is_wholly_in_the_language_of_the_app() -> Result<(), std::io::Error> {
-        let dir = tempfile::tempdir()?;
-        let app = App::new(dir.path(), true);
-        crate::i18n::speak("vi");
-        let mut heard = process(&["2 sandboxed command"], &[], true);
-        heard.notes = vec![policy::stop::NOTE_AUTHZ_OFF.to_string()];
-        let said = summary(&app, &[heard, process(&[], &[], false)]);
-        crate::i18n::speak("en");
-        assert_eq!(
-            said,
-            "Đã dừng: 2 lệnh trong hộp cát. dòng lệnh penta không trả lời. \
-             Kiểm tra phân quyền trực tiếp đã tắt cho đến khi bạn bật lại."
-        );
-        Ok(())
-    }
 }

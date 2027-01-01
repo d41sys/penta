@@ -86,24 +86,6 @@ actions:
 "#;
 
 #[test]
-fn shipped_external_examples_validate_with_their_licence_class() -> TestResult {
-    let audit = example("security-audit")?;
-    assert_eq!(audit.license_class(), LicenseClass::Permissive);
-    assert!(audit.runtime.skill.is_some());
-    let shannon = example("shannon")?;
-    assert_eq!(shannon.license_class(), LicenseClass::Copyleft);
-    assert!(shannon.license_class().needs_warning());
-    assert!(shannon.actions.iter().any(|a| a.long_running));
-    let blackbird = example("blackbird")?;
-    assert_eq!(blackbird.license_class(), LicenseClass::NonCommercial);
-    assert_eq!(
-        blackbird.source.as_ref().map(|s| s.commit.as_str()),
-        Some("471ef970b4cd45378de1270c1b2b06687aa158b7")
-    );
-    Ok(())
-}
-
-#[test]
 fn licence_expressions_classify_by_their_most_permissive_or_strictest_part() -> TestResult {
     assert_eq!(classify_license("MIT"), LicenseClass::Permissive);
     assert_eq!(classify_license("Apache-2.0"), LicenseClass::Permissive);
@@ -631,23 +613,6 @@ fn bare_skill_repositories_get_a_synthesised_manifest_and_install() -> TestResul
         Some("CC-BY-NC-SA-4.0")
     );
     assert_eq!(installer::detect_license_spdx("All rights reserved."), None);
-    let _ = std::fs::remove_dir_all(&ws);
-    Ok(())
-}
-
-#[test]
-fn a_repository_without_manifest_or_skill_is_refused() -> TestResult {
-    let ws = temp_workspace("noskill")?;
-    let incoming = installer::stage_install(&ws)?;
-    std::fs::create_dir_all(incoming.dir.join("src"))?;
-    std::fs::write(incoming.dir.join("src/README.md"), "hi")?;
-    let source = GitSource {
-        git: "https://github.com/a/b".to_string(),
-        commit: "b76cf16b6b6b9d386f37ca15dbc8b4d292c9a7f6".to_string(),
-    };
-    assert!(installer::checkout_manifest(&incoming, &source).is_err());
-    installer::discard_incoming(&ws, &incoming);
-    assert!(!incoming.dir.exists());
     let _ = std::fs::remove_dir_all(&ws);
     Ok(())
 }

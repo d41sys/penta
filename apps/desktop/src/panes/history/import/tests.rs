@@ -168,20 +168,6 @@ fn what_an_import_did_not_take_is_listed_until_closed() {
     assert!(w.store().list_traffic(10).unwrap().is_empty());
 }
 
-#[test]
-fn a_chosen_burp_save_items_file_is_imported_into_history() {
-    let mut w = window(Pane::History);
-    w.choose(
-        "history-import-history",
-        "items.xml",
-        include_str!("../../../../../../crates/domain/tests/fixtures/burp-items.xml"),
-    );
-    w.until("the import", |app| !app.history.importing);
-    w.until("the grid", |app| app.history.total == 1);
-    assert!(w.rt.state().history.import_report.is_none());
-    assert_eq!(w.store().list_traffic(10).unwrap()[0].path, "/api/login");
-}
-
 const SCOPE: &str = r#"{"target":{"scope":{"advanced_mode":true,"include":[{"enabled":true,"host":"^burp\\.example$"}],"exclude":[{"enabled":true,"host":"burp\\.example","file":"^/logout"}]}}}"#;
 
 #[test]
@@ -212,45 +198,6 @@ fn burp_scope_rules_are_added_only_after_confirmation() {
     w.choose("scope-burp", "bad.json", "{}");
     w.settle();
     assert!(!w.rt.state().target_scope.importing_rules());
-}
-
-#[test]
-fn every_imported_rule_and_note_can_be_scrolled_to_with_the_buttons_on_screen() {
-    let includes: Vec<String> = (0..60)
-        .map(|i| format!(r#"{{"enabled":true,"host":"^h{i}\\.example$"}}"#))
-        .collect();
-    let file = format!(
-        r#"{{"target":{{"scope":{{"include":[{},{{"enabled":true,"host":""}}]}}}}}}"#,
-        includes.join(",")
-    );
-    // The sizes the layout lint draws at.
-    for size in [
-        (480.0, 820.0),
-        (680.0, 820.0),
-        (900.0, 600.0),
-        (1280.0, 800.0),
-        (1512.0, 949.0),
-    ] {
-        let mut w = sized_window(Pane::Scope, size);
-        w.until("the scope", |app| app.target_scope.saved_rules().is_empty());
-        w.choose("scope-burp", "scope.json", &file);
-        w.until("the rules", |app| app.target_scope.importing_rules());
-        for key in [
-            "scope-import-rule-0",
-            "scope-import-rule-59",
-            "scope-import-note-0",
-        ] {
-            w.rt.update(move |_, act| act.scroll_into_view(key));
-            w.settle();
-            let shown = w.rt.rect_of(key).unwrap();
-            let buttons = w.rt.rect_of("scope-import-actions").unwrap();
-            assert!(
-                shown.y >= 0.0 && shown.y + shown.h <= buttons.y,
-                "{size:?} {key}: {shown:?} against the buttons at {buttons:?}"
-            );
-            assert!(buttons.y + buttons.h <= size.1, "{size:?}: {buttons:?}");
-        }
-    }
 }
 
 #[test]

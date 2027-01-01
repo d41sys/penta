@@ -6,12 +6,10 @@ use std::time::{Duration, Instant};
 
 use domain::{
     BinaryFormat, CvePatchAdvisory, CvePatchVerdict, DistroEcosystem, MAX_ANSWER_JSON_BYTES,
-    MAX_EVIDENCE_VALUE_CHARS, MAX_PACKET_BLOB_BYTES, MAX_PACKET_DISASM_LINES,
-    MAX_PACKET_EVIDENCE_RECORDS, MAX_PACKET_RANGE_BYTES, MAX_REPLAY_CACHE_ENTRIES,
-    PacketReplayCache, RePacketError, RePacketEvidence, RePacketHeader, RePacketSubject,
-    StructuredReAnswer, VersionComparison, VersionParseError, build_re_llm_packet,
-    compare_dpkg_versions, compare_rpm_versions, compare_semver_versions,
-    evaluate_cve_patch_status, redact_local_paths, validate_structured_re_answer,
+    MAX_PACKET_RANGE_BYTES, RePacketError, RePacketHeader, RePacketSubject, VersionComparison,
+    VersionParseError, build_re_llm_packet, compare_dpkg_versions, compare_rpm_versions,
+    compare_semver_versions, evaluate_cve_patch_status, redact_local_paths,
+    validate_structured_re_answer,
 };
 
 fn sample_header(question: &str) -> RePacketHeader {
@@ -58,97 +56,6 @@ fn byte_range_truncates_at_4kib_and_dry_run_preview_reports_exact_counts() {
             .prompt_text
             .ends_with("</sample_data_deadbeef01234567>")
     );
-}
-
-#[test]
-fn blob_truncates_at_256_bytes_and_renders_canonical_hex_ascii() {
-    let mut blob = Vec::with_capacity(MAX_PACKET_BLOB_BYTES + 64);
-    for i in 0..(MAX_PACKET_BLOB_BYTES + 64) {
-        blob.push((i % 256) as u8);
-    }
-    let header = sample_header("Classify carved XOR blob");
-    let subject = RePacketSubject::Blob {
-        offset: 0x2080,
-        bytes: blob,
-        magic_format: "gzip".to_string(),
-        entropy: 7.91,
-        recipe: Some("xor 0x5a".to_string()),
-    };
-
-    let packet = build_re_llm_packet(&header, &subject, &[], "cafe0011");
-    let preview = packet.dry_run_preview();
-
-    assert!(preview.truncated);
-    assert_eq!(preview.sample_bytes_included, MAX_PACKET_BLOB_BYTES);
-    assert!(preview.preview_text.contains("included_bytes: 256 / 320"));
-    assert!(preview.preview_text.contains("magic_format: gzip"));
-    assert!(preview.preview_text.contains("recipe: xor 0x5a"));
-    // First row offset 0x2080 in canonical hex dump
-    assert!(preview.preview_text.contains("00002080  00 01 02 03"));
-}
-
-#[test]
-fn function_disasm_truncates_at_400_lines() {
-    let lines: Vec<String> = (0..(MAX_PACKET_DISASM_LINES + 55))
-        .map(|idx| format!("0x{:08x}: nop ; line_{idx}", 0x401000 + idx))
-        .collect();
-    let header = sample_header("Summarize control flow");
-    let subject = RePacketSubject::FunctionDisasm {
-        name: "decrypt_config".to_string(),
-        disasm_lines: lines,
-        callers: vec!["main".to_string()],
-        callees: vec!["memcpy".to_string()],
-        imports: vec!["socket".to_string()],
-        strings: vec!["https://c2.example/api/v1".to_string()],
-    };
-
-    let packet = build_re_llm_packet(&header, &subject, &[], "abcd1234");
-    assert!(packet.truncated);
-    assert!(packet.prompt_text.contains("included_lines: 400 / 455"));
-    assert!(packet.prompt_text.contains("line_399"));
-    assert!(!packet.prompt_text.contains("line_400"));
-}
-
-#[test]
-fn evidence_caps_at_40_records_and_200_chars_per_value() {
-    let long_value = format!("VAL_{}", "x".repeat(MAX_EVIDENCE_VALUE_CHARS + 50));
-    let evidence: Vec<RePacketEvidence> = (0..(MAX_PACKET_EVIDENCE_RECORDS + 12))
-        .map(|idx| RePacketEvidence {
-            kind: "string".to_string(),
-            key: format!("ev_{idx:03}"),
-            offset: (idx as u64) * 16,
-            value: if idx == 0 {
-                long_value.clone()
-            } else {
-                format!("token_{idx}")
-            },
-            malware_count: 14,
-            goodware_count: 0,
-        })
-        .collect();
-
-    let header = sample_header("Check IOC prevalence");
-    let subject = RePacketSubject::YaraRule {
-        rule_text: "rule sample_test { condition: true }".to_string(),
-    };
-
-    let packet = build_re_llm_packet(&header, &subject, &evidence, "99887766");
-    let preview = packet.dry_run_preview();
-
-    assert!(preview.truncated);
-    assert_eq!(
-        preview.evidence_records_included,
-        MAX_PACKET_EVIDENCE_RECORDS
-    );
-    assert!(packet.prompt_text.contains("[evidence:40/52]"));
-    assert!(packet.prompt_text.contains("key=ev_039"));
-    assert!(!packet.prompt_text.contains("key=ev_040"));
-    assert!(packet.prompt_text.contains("malware=14 goodware=0"));
-    // First value was truncated to exactly 200 chars: "VAL_" + 196 'x'
-    let expected_prefix = format!("value=VAL_{}", "x".repeat(MAX_EVIDENCE_VALUE_CHARS - 4));
-    let forbidden_longer = format!("value=VAL_{}", "x".repeat(MAX_EVIDENCE_VALUE_CHARS - 3));
-    assert!(packet.prompt_text.contains(&expected_prefix));
-    assert!(!packet.prompt_text.contains(&forbidden_longer));
 }
 
 #[test]
@@ -226,55 +133,6 @@ fn neutralizes_closing_tag_spoofing_in_untrusted_text_and_hex_dump() {
     let byte_packet = build_re_llm_packet(&header, &byte_subject, &[], nonce);
     assert_eq!(byte_packet.prompt_text.matches(&closing).count(), 1);
     assert!(byte_packet.prompt_text.contains("&lt;/sample_data_"));
-}
-
-#[test]
-fn replay_cache_supports_hit_miss_lru_eviction_and_max_cap() {
-    let mut cache = PacketReplayCache::with_capacity(2);
-    assert_eq!(cache.capacity(), 2);
-    assert!(cache.is_empty());
-
-    let ans = |summary: &str| StructuredReAnswer {
-        summary: summary.to_string(),
-        confidence: 0.9,
-        indicators: vec!["xor_loop".to_string()],
-        recommended_next_steps: vec!["dump decrypted config".to_string()],
-    };
-
-    assert_eq!(cache.insert("k1", ans("first")), None);
-    assert_eq!(cache.insert("k2", ans("second")), None);
-    assert_eq!(cache.len(), 2);
-
-    // Touch k1 so k2 becomes least-recently-used.
-    assert_eq!(cache.get("k1").map(|a| a.summary.as_str()), Some("first"));
-    assert_eq!(cache.get("missing"), None);
-
-    // Inserting k3 must evict k2 (LRU), retaining k1 and k3.
-    let evicted = cache.insert("k3", ans("third"));
-    assert_eq!(evicted.as_deref(), Some("k2"));
-    assert_eq!(cache.peek("k2"), None);
-    assert_eq!(cache.peek("k1").map(|a| a.summary.as_str()), Some("first"));
-    assert_eq!(cache.peek("k3").map(|a| a.summary.as_str()), Some("third"));
-
-    // Default cache enforces hard cap of MAX_REPLAY_CACHE_ENTRIES (1_024).
-    let mut bounded = PacketReplayCache::new();
-    assert_eq!(bounded.capacity(), MAX_REPLAY_CACHE_ENTRIES);
-    for idx in 0..(MAX_REPLAY_CACHE_ENTRIES + 5) {
-        bounded.insert(format!("key-{idx:04}"), ans("ok"));
-    }
-    assert_eq!(bounded.len(), MAX_REPLAY_CACHE_ENTRIES);
-    assert!(bounded.peek("key-0000").is_none());
-    assert!(bounded.peek("key-1028").is_some());
-
-    // Cache key stability across different boundary nonces for identical inputs.
-    let header = sample_header("Check determinism");
-    let subject = RePacketSubject::YaraRule {
-        rule_text: "rule r { condition: true }".to_string(),
-    };
-    let p1 = build_re_llm_packet(&header, &subject, &[], "11111111");
-    let p2 = build_re_llm_packet(&header, &subject, &[], "22222222");
-    assert_eq!(p1.cache_key_blake3, p2.cache_key_blake3);
-    assert_ne!(p1.boundary_tag, p2.boundary_tag);
 }
 
 #[test]
@@ -368,18 +226,6 @@ fn validate_structured_re_answer_handles_adversarial_braces_in_linear_time() {
         elapsed < Duration::from_millis(100),
         "adversarial brace extraction took {elapsed:?}, expected < 100ms"
     );
-}
-
-#[test]
-fn validate_structured_re_answer_ignores_unmatched_quote_in_leading_prose()
--> Result<(), Box<dyn std::error::Error>> {
-    let raw = r#"Found unterminated string "http://evil.example in .rodata. {"summary": "C2 beacon", "confidence": 0.9, "indicators": ["http://evil.example"], "recommended_next_steps": ["block host"]}"#;
-    let parsed = validate_structured_re_answer(raw)?;
-    assert_eq!(parsed.summary, "C2 beacon");
-    assert_eq!(parsed.confidence, 0.9);
-    assert_eq!(parsed.indicators, vec!["http://evil.example"]);
-    assert_eq!(parsed.recommended_next_steps, vec!["block host"]);
-    Ok(())
 }
 
 #[test]

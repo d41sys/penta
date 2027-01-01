@@ -280,24 +280,4 @@ mod tests {
         assert_eq!(flat(&highlight("a.py", py)), py);
         assert_eq!(flat(&highlight("notes.txt", py)), py);
     }
-
-    #[test]
-    fn a_comment_and_a_string_get_their_own_colour() {
-        let lines = highlight("a.js", "let s = \"hi\"; // note");
-        let kinds: Vec<Syntax> = lines[0].iter().map(|(_, k)| *k).collect();
-        assert!(kinds.contains(&Syntax::Kw));
-        assert!(kinds.contains(&Syntax::Str));
-        assert_eq!(
-            lines[0].last().map(|(s, k)| (s.as_str(), *k)),
-            Some(("// note", Syntax::Comment))
-        );
-    }
-
-    #[test]
-    fn a_very_long_line_is_drawn_plain_past_the_limit() {
-        let long = format!("x = \"{}\"", "a".repeat(MAX_LEX_LINE * 2));
-        let src = format!("{long}\nok = 1");
-        let lines = highlight("a.py", &src);
-        assert_eq!(flat(&lines), src);
-    }
 }

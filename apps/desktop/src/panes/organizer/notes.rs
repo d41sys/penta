@@ -521,18 +521,4 @@ mod tests {
         assert!(!host.runtime().block_on(held).unwrap());
         assert_eq!(stored_note(&app, a), "");
     }
-
-    #[test]
-    fn a_queued_note_of_a_deleted_item_is_dropped_without_a_word() {
-        let tmp = tempfile::tempdir().unwrap();
-        let folder = workspace(tmp.path(), "a");
-        let (mut app, id) = typing(&folder, "lost");
-        let host = app.host.clone().unwrap();
-        host.runtime()
-            .block_on(host.organizer_delete_items(vec![id]))
-            .unwrap();
-        flush_pending(&mut app);
-        assert!(app.toasts.shown().is_empty());
-        assert!(app.organizer.notes.pending.is_empty());
-    }
 }

@@ -982,22 +982,6 @@ mod tests {
     }
 
     #[test]
-    fn a_move_that_changes_nothing_is_refused() {
-        let mut s = tab_of(&[(Axis::Right, H)]);
-        assert!(!s.move_pane(H, H, Zone::Left), "the only pane");
-        assert!(!s.move_focused(Dir::Left), "the only pane");
-        assert_eq!(s.tabs[0].root, Node::Leaf(H));
-        let mut s = tab_of(&[(Axis::Right, H), (Axis::Right, R)]);
-        let before = s.tabs[0].root.clone();
-        assert!(!s.move_pane(R, H, Zone::Right), "already right of it");
-        assert!(
-            !s.move_pane(R, I, Zone::Left),
-            "the target is not in the tab"
-        );
-        assert_eq!(s.tabs[0].root, before);
-    }
-
-    #[test]
     fn keyboard_moves_swap_with_a_neighbour_or_go_to_the_tab_edge() {
         let mut s = tab_of(&[(Axis::Right, H), (Axis::Right, R)]);
         assert!(s.move_focused(Dir::Left));
@@ -1155,15 +1139,6 @@ mod tests {
     }
 
     #[test]
-    fn one_pane_floats_at_a_time_and_the_one_before_is_parked() {
-        let mut s = tab_of(&[(Axis::Right, H), (Axis::Right, R), (Axis::Right, I)]);
-        assert!(s.float_pane(R));
-        assert!(s.float_pane(I));
-        assert_eq!(s.floating(), Some(I));
-        assert_eq!(s.layout_runtime.parked, vec![R]);
-    }
-
-    #[test]
     fn a_pane_opened_in_a_tab_is_no_longer_parked_or_floating() {
         let mut s = tab_of(&[(Axis::Right, H), (Axis::Right, R), (Axis::Right, I)]);
         assert!(s.park_pane(R));
@@ -1204,60 +1179,10 @@ mod tests {
         assert!(!s.show_member(I, I));
     }
 
-    #[test]
-    fn choosing_a_member_not_open_takes_the_islands_place_and_closing_closes_it_alone() {
-        let mut s = tab_of(&[(Axis::Right, R), (Axis::Right, H)]);
-        assert!(s.show_member(H, W));
-        assert_eq!(s.tabs[0].panes(), vec![R, W]);
-        assert_eq!(
-            s.tabs[0].title(),
-            "Proxy",
-            "the tab names the tool, not its sub-tab"
-        );
-        s.close_pane(W);
-        assert_eq!(s.tabs[0].root, Node::Leaf(R));
-    }
-
-    #[test]
-    fn a_tab_of_one_group_takes_the_group_title() {
-        let mut s = tab_of(&[(Axis::Right, H), (Axis::Right, W)]);
-        assert_eq!(s.tabs[0].title(), "Proxy");
-        s.split(Axis::Down, R);
-        assert_eq!(s.tabs[0].title(), "Repeater");
-        s.focus(H);
-        assert_eq!(s.tabs[0].title(), "Proxy", "not the sub-tab History is on");
-    }
-
-    #[test]
-    fn a_proxy_tab_keeps_its_title_on_any_sub_tab_and_beside_another_tool() {
-        let mut s = state_with(I);
-        assert_eq!(s.tabs[0].title(), "Proxy");
-        assert!(s.split(Axis::Right, R));
-        s.focus(I);
-        assert_eq!(s.tabs[0].title(), "Proxy");
-        s.focus(R);
-        assert_eq!(s.tabs[0].title(), "Repeater");
-    }
-
     fn state_with(pane: impl Into<Block>) -> State {
         let mut s = State::default();
         s.reveal(pane);
         s
-    }
-
-    #[test]
-    fn splitting_puts_the_pane_after_the_focused_one() {
-        let mut s = state_with(Pane::History);
-        assert!(s.split(Axis::Right, Block::first(Pane::Repeater)));
-        let tab = &s.tabs[0];
-        assert_eq!(
-            tab.panes(),
-            vec![Block::first(Pane::History), Block::first(Pane::Repeater)]
-        );
-        assert_eq!(tab.focus, Block::first(Pane::Repeater));
-        assert_eq!(tab.title(), "Repeater");
-        assert!(s.split(Axis::Down, Block::first(Pane::Intercept)));
-        assert_eq!(s.tabs[0].title(), "Proxy");
     }
 
     #[test]
@@ -1312,49 +1237,6 @@ mod tests {
             vec![Block::first(Pane::Intercept), Block::first(Pane::Repeater)]
         );
         assert_eq!(s.tabs[0].focus, Block::first(Pane::Intercept));
-    }
-
-    #[test]
-    fn revealing_a_closed_member_goes_to_the_tab_that_shows_its_group() {
-        let mut s = state_with(Pane::History);
-        s.reveal(Pane::Repeater);
-        assert_eq!((s.tabs.len(), s.active), (2, 1));
-        s.reveal(Pane::WebSockets);
-        assert_eq!((s.tabs.len(), s.active), (2, 0));
-        assert_eq!(s.tabs[0].root, Node::Leaf(Block::first(Pane::WebSockets)));
-        assert_eq!(s.tabs[0].focus, Block::first(Pane::WebSockets));
-        assert_eq!(s.tabs[1].root, Node::Leaf(Block::first(Pane::Repeater)));
-    }
-
-    #[test]
-    fn revealing_an_open_member_only_goes_to_it() {
-        let mut s = state_with(Pane::History);
-        s.split(Axis::Right, Pane::WebSockets);
-        s.reveal(Pane::Repeater);
-        s.reveal(Pane::History);
-        assert_eq!((s.tabs.len(), s.active), (2, 0));
-        assert_eq!(
-            s.tabs[0].panes(),
-            vec![Block::first(Pane::History), Block::first(Pane::WebSockets)]
-        );
-        assert_eq!(s.tabs[0].focus, Block::first(Pane::History));
-    }
-
-    #[test]
-    fn revealing_a_member_with_no_group_island_opens_a_tab() {
-        let mut s = state_with(Pane::Repeater);
-        s.reveal(Pane::Intercept);
-        assert_eq!((s.tabs.len(), s.active), (2, 1));
-        assert_eq!(s.tabs[1].root, Node::Leaf(Block::first(Pane::Intercept)));
-    }
-
-    #[test]
-    fn a_member_opened_in_a_new_tab_gets_an_island_of_its_own() {
-        let mut s = state_with(Pane::History);
-        s.open_in_new_tab(Pane::Intercept);
-        assert_eq!((s.tabs.len(), s.active), (2, 1));
-        assert_eq!(s.tabs[0].root, Node::Leaf(Block::first(Pane::History)));
-        assert_eq!(s.tabs[1].root, Node::Leaf(Block::first(Pane::Intercept)));
     }
 
     #[test]

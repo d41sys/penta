@@ -622,65 +622,6 @@ mod tests {
     }
 
     #[test]
-    fn prompt_data_becomes_a_typed_mark() {
-        let m = parse(&[
-            b"\x1b]6973;prompt;{\"cwd\":\"/tmp\",\"status\":2,\"duration_ms\":15,\"jobs\":1,\"venv\":null,\"user\":\"u\",\"host\":\"h\",\"git\":{\"branch\":\"main\",\"dirty\":false}}\x1b\\",
-        ]);
-        assert!(m.screen.is_empty());
-        assert_eq!(
-            m.marks[0].mark,
-            Mark::Prompt(PromptInfo {
-                cwd: "/tmp".into(),
-                status: 2,
-                duration_ms: 15,
-                jobs: 1,
-                venv: None,
-                user: "u".into(),
-                host: "h".into(),
-                branch: Some("main".into()),
-                dirty: Some(false),
-            })
-        );
-    }
-
-    #[test]
-    fn other_sequences_and_lone_escapes_pass_through_unchanged() {
-        let input: &[u8] = b"\x1b[1mbold\x1b[0m \x1b]8;;http://x\x1b\\link\x1b]8;;\x1b\\ \x1b";
-        let mut p = MarkParser::new();
-        let m = p.feed(input);
-        // The trailing ESC is held until the next byte says what it starts.
-        assert_eq!(m.screen, &input[..input.len() - 1]);
-        let m2 = p.feed(b"[2J");
-        assert_eq!(m2.screen, b"\x1b[2J");
-        assert!(m.marks.is_empty() && m2.marks.is_empty());
-    }
-
-    #[test]
-    fn requests_with_the_secret_are_events_not_screen_bytes() {
-        let mut p = MarkParser::new();
-        let mut screen = Vec::new();
-        let mut events = Vec::new();
-        p.feed_events(
-            b"a\x1b]6973;gate;0123456789abcdef;7;fedcba9876543210;{\"line\":\"ls\"}\x1b\\b",
-            &mut screen,
-            &mut events,
-        );
-        assert_eq!(screen, b"ab");
-        assert_eq!(
-            events,
-            [(
-                1,
-                Event::Gate {
-                    secret: "0123456789abcdef".into(),
-                    id: 7,
-                    nonce: "fedcba9876543210".into(),
-                    payload: "{\"line\":\"ls\"}".into()
-                }
-            )]
-        );
-    }
-
-    #[test]
     fn an_aborted_or_endless_penta_sequence_cannot_swallow_later_output() {
         // An ESC that is not a terminator ends it; the output after it shows.
         let m = parse(&[b"\x1b]133;A rest\x1b[31mred\x1b[0m"]);

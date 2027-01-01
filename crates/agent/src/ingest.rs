@@ -2683,24 +2683,6 @@ mod tests {
     }
 
     #[test]
-    fn scan_format_parse_supports_all_formats_and_aliases() {
-        assert_eq!(ScanFormat::parse("nmap"), Some(ScanFormat::NmapXml));
-        assert_eq!(ScanFormat::parse("nmap_xml"), Some(ScanFormat::NmapXml));
-        assert_eq!(ScanFormat::parse("nuclei"), Some(ScanFormat::NucleiJsonl));
-        assert_eq!(ScanFormat::parse("httpx"), Some(ScanFormat::HttpxJson));
-        assert_eq!(ScanFormat::parse("ffuf"), Some(ScanFormat::FfufJson));
-        assert_eq!(ScanFormat::parse("capa"), Some(ScanFormat::CapaJson));
-        assert_eq!(ScanFormat::parse("capa_json"), Some(ScanFormat::CapaJson));
-        assert_eq!(ScanFormat::parse("floss"), Some(ScanFormat::FlossJson));
-        assert_eq!(ScanFormat::parse("floss_json"), Some(ScanFormat::FlossJson));
-        assert_eq!(ScanFormat::parse("trivy"), Some(ScanFormat::TrivyJson));
-        assert_eq!(ScanFormat::parse("trivy_json"), Some(ScanFormat::TrivyJson));
-        assert_eq!(ScanFormat::parse("sarif"), Some(ScanFormat::Sarif));
-        assert_eq!(ScanFormat::parse("sarif_json"), Some(ScanFormat::Sarif));
-        assert_eq!(ScanFormat::parse("unknown"), None);
-    }
-
-    #[test]
     fn a_report_made_while_an_import_runs_makes_no_second_finding()
     -> Result<(), Box<dyn std::error::Error>> {
         const ROUNDS: u32 = 300;

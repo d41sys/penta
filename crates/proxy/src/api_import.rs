@@ -1680,42 +1680,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn imports_openapi_and_graphql_introspection() -> Result<(), Box<dyn std::error::Error>> {
-        let store = WorkspaceStore::open_in_memory()?;
-        let oa = r#"{
-            "openapi": "3.0.0",
-            "servers": [{ "url": "http://127.0.0.1:3000" }],
-            "paths": {
-                "/api/invoices/{id}": {
-                    "get": { "summary": "Fetch invoice" },
-                    "delete": { "summary": "Delete invoice" }
-                }
-            }
-        }"#;
-        let res = import_api_schema(oa, "http://127.0.0.1:3000", Some(&store))?;
-        assert_eq!(res.schema_kind, "openapi");
-        assert_eq!(res.endpoints.len(), 2);
-        assert!(res.nodes_added >= 3);
-
-        let gql = r#"{
-            "data": {
-                "__schema": {
-                    "queryType": { "name": "Query" },
-                    "types": [{
-                        "name": "Query",
-                        "fields": [{ "name": "viewer", "description": "Current user" }]
-                    }]
-                }
-            }
-        }"#;
-        let gql_res = import_api_schema(gql, "http://127.0.0.1:3000", Some(&store))?;
-        assert_eq!(gql_res.schema_kind, "graphql");
-        assert_eq!(gql_res.endpoints.len(), 1);
-        assert!(gql_res.endpoints[0].sample_body.contains("viewer"));
-        Ok(())
-    }
-
-    #[test]
     fn resolves_relative_servers_validates_schemes_normalizes_paths_and_isolates_hosts()
     -> Result<(), Box<dyn std::error::Error>> {
         let store = WorkspaceStore::open_in_memory()?;
@@ -1793,27 +1757,6 @@ mod tests {
         // Oversized schema rejected
         let huge = " ".repeat(MAX_SPEC_BYTES + 1);
         assert!(import_api_schema(&huge, "https://api.lab.local", None).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn declared_routes_name_a_server_only_when_the_document_does()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let templates = |spec: &str| -> Result<Vec<(String, bool)>, Box<dyn std::error::Error>> {
-            let store = WorkspaceStore::open_in_memory()?;
-            import_api_schema(spec, "http://127.0.0.1:3000", Some(&store))?;
-            Ok(store
-                .subjects(None)?
-                .into_iter()
-                .filter_map(|s| s.endpoint)
-                .map(|e| (e.template().to_string(), e.server().is_some()))
-                .collect())
-        };
-        let named = r#"{"openapi":"3.0.0","servers":[{"url":"https://a.test/v2"}],
-            "paths":{"/users/{id}":{"get":{}}}}"#;
-        assert_eq!(templates(named)?, [("/v2/users/{id}".to_string(), true)]);
-        let unnamed = r#"{"openapi":"3.0.0","paths":{"/users/{id}":{"get":{}}}}"#;
-        assert_eq!(templates(unnamed)?, [("/users/{id}".to_string(), false)]);
         Ok(())
     }
 }

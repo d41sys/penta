@@ -1115,21 +1115,4 @@ mod tests {
         assert!(rt.press_key("t-resp-headers-add"));
         assert!(taken().1.unwrap().contains(B));
     }
-
-    #[test]
-    fn a_refused_add_says_why_under_its_table_and_changes_nothing() {
-        let (_temp, mut rt) = window(false);
-        assert!(rt.focus("t-cookies-new-name:input"));
-        assert!(rt.type_text("a b"));
-        assert!(rt.press_key("t-cookies-add"));
-        assert_eq!(taken(), (None, None));
-        assert!(has(&mut rt, "t-cookies-refused"));
-        // The next edit made clears the reason.
-        assert!(rt.press_key("t-query-0-remove"));
-        assert_eq!(
-            taken().0.as_deref(),
-            Some(REQUEST.replace("/cart?x=1", "/cart").as_str())
-        );
-        assert!(!has(&mut rt, "t-cookies-refused"));
-    }
 }

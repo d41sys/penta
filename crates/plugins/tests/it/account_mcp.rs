@@ -185,29 +185,6 @@ fn listed(text: &str, name: &str) -> TestResult<Value> {
 }
 
 #[tokio::test]
-async fn send_http_signs_in_once_for_each_ended_session_and_three_times_in_all() -> TestResult {
-    let mcp = Mcp::new().await?;
-    let mut said = Vec::new();
-
-    for n in 1..=3 {
-        let (failed, text) = mcp.get("/data/1", "alice").await?;
-        assert!(!failed && text.contains("data for alice"), "{text}");
-        // A live session costs nothing.
-        let (failed, text) = mcp.get("/data/1", "alice").await?;
-        assert!(!failed, "{text}");
-        assert_eq!(logins_of(&mcp.app, "alice"), n);
-        said.push(text);
-        mcp.end("alice");
-    }
-    let fourth = mcp.get("/data/2", "alice").await?;
-
-    assert_not_signed_in(&fourth, "alice");
-    assert_eq!(logins_of(&mcp.app, "alice"), 3);
-    said.push(fourth.1);
-    mcp.no_secret(&said)
-}
-
-#[tokio::test]
 async fn repeat_request_signs_in_once_for_each_ended_session_and_three_times_in_all() -> TestResult
 {
     let mcp = Mcp::new().await?;

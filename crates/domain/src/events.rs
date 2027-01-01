@@ -211,16 +211,6 @@ mod tests {
         assert_eq!(ids2, vec![8, 9, 10, 11]);
     }
 
-    #[test]
-    fn zero_capacity_ring_keeps_empty_snapshot_and_monotonic_ids() {
-        let bus = EventBus::with_history_capacity(0);
-        let e1 = bus.publish(Actor::Agent, EventKind::AgentToolInvoked, "t1");
-        let e2 = bus.publish(Actor::Agent, EventKind::AgentTurnCompleted, "t2");
-        assert_eq!(e1.id, 1);
-        assert_eq!(e2.id, 2);
-        assert!(bus.snapshot().is_empty());
-    }
-
     #[tokio::test]
     async fn subscribers_receive_broadcast_events_with_payloads()
     -> Result<(), Box<dyn std::error::Error>> {

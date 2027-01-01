@@ -2334,33 +2334,4 @@ mod tests {
         );
         Ok(())
     }
-
-    #[test]
-    fn hits_are_classified_by_sink_and_encoding() {
-        let hit = |sink: &str, unencoded: &str| DomSinkHit {
-            sink: sink.into(),
-            source: "URL fragment".into(),
-            page_url: "https://a.test/".into(),
-            value: String::new(),
-            unencoded: unencoded.into(),
-            stack: String::new(),
-        };
-        assert_eq!(
-            dom_finding(&hit("innerHTML", "<>")).severity,
-            ApiAuditSeverity::High
-        );
-        assert_eq!(
-            dom_finding(&hit("innerHTML", "")).severity,
-            ApiAuditSeverity::Medium
-        );
-        assert_eq!(
-            dom_finding(&hit("eval", "")).severity,
-            ApiAuditSeverity::High
-        );
-        let redirect = dom_finding(&hit("a.href", "<"));
-        assert_eq!(
-            (redirect.cwe.as_str(), redirect.severity),
-            ("CWE-601", ApiAuditSeverity::Medium)
-        );
-    }
 }

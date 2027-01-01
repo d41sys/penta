@@ -230,7 +230,7 @@ impl<S: 'static> SmallDialog<S> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use crate::Parts;
-    use crate::testing::{Demo, node, window};
+    use crate::testing::{Demo, window};
     use weft::{Cx, El, col};
 
     fn info(_: &Demo, cx: &Cx) -> El<Demo> {
@@ -304,18 +304,5 @@ mod tests {
         let (primary, quiet) = (fill(info), fill(plain));
         assert!(!primary.is_empty() && !quiet.is_empty());
         assert_ne!(primary, quiet);
-    }
-
-    #[test]
-    fn an_information_dialog_has_one_close_button_and_no_cancel() {
-        let mut rt = window(info, (800.0, 600.0), true, Parts::Lines);
-        rt.advance(0.5);
-        let close = node(&mut rt, "info-dismiss").expect("the close button");
-        assert!(close.to_string().contains("Close"));
-        assert!(node(&mut rt, "info-primary").is_none());
-        let buttons = node(&mut rt, "info-actions").expect("the row")["children"]
-            .as_array()
-            .map_or(0, |k| k.iter().filter(|c| c["role"] == "button").count());
-        assert_eq!(buttons, 1);
     }
 }

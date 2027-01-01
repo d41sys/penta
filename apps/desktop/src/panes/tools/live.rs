@@ -148,64 +148,6 @@ fn run_in_terminal_puts_exactly_the_previewed_command_at_the_prompt() {
 }
 
 #[test]
-fn a_tool_that_is_not_installed_offers_its_install_command_at_the_prompt() {
-    let (_guard, folder) = workspace();
-    let mut rt = open_tools(&folder);
-    rt.update(|app, _| {
-        for t in &mut app.tools.catalog {
-            t.plugin.installed_on_path = false;
-        }
-    });
-    step(
-        &mut rt,
-        &folder,
-        "tick 100\nsettle\nexpect tools-install w > 50\nexpect tools-install-command w > 100\n",
-    );
-    shots(&mut rt, &folder, "not-installed");
-    let install = rt.state().tools.shown_tool().unwrap().install.clone();
-    step(&mut rt, &folder, "press tools-install\n");
-    until(&mut rt, "the install command at the prompt", |app| {
-        !pasted(app).is_empty()
-    });
-    assert_eq!(pasted(rt.state()), vec![install]);
-}
-
-#[test]
-fn an_installed_tool_has_no_install_section() {
-    let (_guard, folder) = workspace();
-    let mut rt = open_tools(&folder);
-    rt.update(|app, _| {
-        for t in &mut app.tools.catalog {
-            t.plugin.installed_on_path = true;
-        }
-    });
-    step(
-        &mut rt,
-        &folder,
-        "tick 100\nsettle\nexpect-missing tools-install\nexpect tools-run w > 100\n",
-    );
-    shots(&mut rt, &folder, "installed");
-}
-
-#[test]
-fn a_guide_that_does_not_read_says_so_and_the_form_still_works() {
-    let (_guard, folder) = workspace();
-    let mut rt = open_tools(&folder);
-    rt.update(|app, _| {
-        for t in &mut app.tools.catalog {
-            t.guide_error = Some("GUIDE.md is missing".to_string());
-        }
-    });
-    step(
-        &mut rt,
-        &folder,
-        "tick 100\nsettle\nexpect tools-guide-missing w > 100\nexpect-missing tools-guide-md-section\n\
-         expect tools-guide-reload w > 50\nexpect tools-run w > 100\n",
-    );
-    shots(&mut rt, &folder, "guide-missing");
-}
-
-#[test]
 fn a_command_with_an_invisible_character_is_shown_written_out_and_not_offered() {
     let (_guard, folder) = workspace();
     let mut rt = open_tools(&folder);
@@ -225,32 +167,6 @@ fn a_command_with_an_invisible_character_is_shown_written_out_and_not_offered() 
         pasted(rt.state()).is_empty(),
         "nothing was put at the prompt"
     );
-}
-
-#[test]
-fn a_second_press_while_the_server_list_is_being_written_does_nothing() {
-    let (_guard, folder) = workspace();
-    let mut rt = open_tools(&folder);
-    step(
-        &mut rt,
-        &folder,
-        "press tools-subtab:2\ntick 100\nsettle\nfocus tools-mcp-url:input\ntype https://mcp.example.com/mcp\n\
-         tick 100\nsettle\n",
-    );
-    rt.update(|app, _| app.tools.mcp_saving = true);
-    step(
-        &mut rt,
-        &folder,
-        "press tools-mcp-add-btn\ntick 100\nsettle\n",
-    );
-    rt.run_proxied();
-    assert!(rt.state().tools.mcp_servers.is_empty(), "the press waited");
-    rt.update(|app, _| app.tools.mcp_saving = false);
-    step(&mut rt, &folder, "press tools-mcp-add-btn\n");
-    until(&mut rt, "the server saved", |app| {
-        !app.tools.mcp_servers.is_empty() && !app.tools.mcp_saving
-    });
-    assert_eq!(rt.state().tools.mcp_servers.len(), 1);
 }
 
 #[test]

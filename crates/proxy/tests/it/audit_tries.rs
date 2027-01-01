@@ -248,8 +248,11 @@ fn called_names(text: &str) -> Vec<String> {
 }
 
 /// A server that runs what it is sent: it calls back for every address a request names, the
-/// commands' first.
-async fn calling(db: std::path::PathBuf) -> Result<SocketAddr, Box<dyn std::error::Error>> {
+/// commands' first. Unless it `replies`, it then drops the connection.
+async fn calling(
+    db: std::path::PathBuf,
+    replies: bool,
+) -> Result<SocketAddr, Box<dyn std::error::Error>> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let store = std::sync::Arc::new(WorkspaceStore::open(db)?);
@@ -264,6 +267,7 @@ async fn calling(db: std::path::PathBuf) -> Result<SocketAddr, Box<dyn std::erro
                 let text = String::from_utf8_lossy(&head[..read]);
                 let target = text.split(' ').nth(1).unwrap_or_default();
                 let query = target.split_once('?').map_or("", |(_, query)| query);
+                let mut called = false;
                 for (_, value) in url::form_urlencoded::parse(query.as_bytes()) {
                     for token in called_names(&value) {
                         let callback = domain::OastCallbackRecord {
@@ -280,7 +284,11 @@ async fn calling(db: std::path::PathBuf) -> Result<SocketAddr, Box<dyn std::erro
                         if store.record_oast_callback(&callback).is_err() {
                             return;
                         }
+                        called = true;
                     }
+                }
+                if called && !replies {
+                    return;
                 }
                 let _ = stream
                     .write_all(
@@ -347,17 +355,30 @@ async fn out_of_band(
 
 #[tokio::test]
 async fn every_callback_of_one_input_is_recorded_on_the_request_it_came_from() -> TestResult {
-    let dir = tempfile::tempdir()?;
-    let db = dir.path().join("workspace.sqlite");
-    let store = WorkspaceStore::open(&db)?;
-    let app = calling(db).await?;
-    assert_eq!(
-        out_of_band(&store, format!("http://{app}/fetch?q=1")).await?,
-        [
-            "os_command_injection issue  true",
-            "out_of_band_interaction issue  true"
-        ]
-    );
+    for replies in [true, false] {
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("workspace.sqlite");
+        let store = WorkspaceStore::open(&db)?;
+        let app = calling(db, replies).await?;
+        assert_eq!(
+            out_of_band(&store, format!("http://{app}/fetch?q=1")).await?,
+            [
+                "os_command_injection issue  true",
+                "out_of_band_interaction issue  true"
+            ],
+            "replies: {replies}"
+        );
+        // Each opens the request that caused the call, answered or not.
+        let findings = store.list_findings()?;
+        assert_eq!(findings.len(), 2);
+        for finding in findings {
+            let row = store
+                .get_traffic_by_id(finding.traffic_id.ok_or("no exchange")?)?
+                .ok_or("exchange not in History")?;
+            assert!(row.path.contains("oob.test"), "{}", row.path);
+            assert_eq!(row.state == domain::TrafficState::Failed, !replies);
+        }
+    }
     Ok(())
 }
 

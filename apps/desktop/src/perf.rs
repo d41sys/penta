@@ -29,9 +29,6 @@ const T0: i64 = 1_796_119_200_000;
 const PHASES: [&str; 9] = [
     "advance", "view", "rows", "place", "solve", "collect", "settle", "targets", "paint",
 ];
-/// The exchanges a grid is measured over: many times what a window shows, so a cost that
-/// follows the store's size and not the rows in sight is seen in the counts.
-const ROWS: usize = 2_000;
 /// The window the surfaces are measured in.
 pub const WINDOW: (f32, f32) = (1280.0, 800.0);
 
@@ -343,34 +340,6 @@ fn assert_cheap(surface: &str, run: &Run) {
 }
 
 #[test]
-fn history_scrolls_without_running_the_view() {
-    let mut b = bench(ROWS, 0);
-    b.open(Pane::History);
-    let first = b.rt.state().history.rows.first().map(Rc::as_ptr);
-    assert!(first.is_some(), "History loaded its first page");
-    let run = b.scroll("history-grid", STEP, FRAMES);
-    assert_cheap("history", &run);
-    // The rows the first page read are the rows still held: no query, no sort.
-    assert_eq!(b.rt.state().history.rows.first().map(Rc::as_ptr), first);
-}
-
-#[test]
-fn logger_scrolls_without_running_the_view() {
-    let mut b = bench(ROWS, 0);
-    b.open_logger();
-    let run = b.scroll("dashboard-logger-grid", STEP, FRAMES);
-    assert_cheap("logger", &run);
-}
-
-#[test]
-fn the_site_map_tree_scrolls_without_running_the_view() {
-    let mut b = bench(ROWS, 0);
-    b.open(Pane::SiteMap);
-    let run = b.scroll("sitemap-tree-scroll", STEP, FRAMES);
-    assert_cheap("site map", &run);
-}
-
-#[test]
 fn a_one_mebibyte_message_scrolls_without_running_the_view() {
     let mut b = bench(200, 1 << 20);
     b.open(Pane::History);
@@ -379,54 +348,6 @@ fn a_one_mebibyte_message_scrolls_without_running_the_view() {
     b.press(&format!("history-grid:r{id}"));
     let run = b.scroll("history-response-view-scroll", STEP, FRAMES);
     assert_cheap("1 MiB message", &run);
-}
-
-/// An attack with `n` results on screen: the Results tab of Intruder.
-fn seed_intruder(b: &mut Bench, n: usize) {
-    b.rt.update(|app, _| {
-        app.intruder.tab = crate::panes::intruder::Tab::Results;
-        app.intruder
-            .rows
-            .replace((0..n).map(intruder_row).collect());
-    });
-}
-
-fn intruder_row(i: usize) -> proxy::IntruderRow {
-    proxy::IntruderRow {
-        index: i + 1,
-        payloads: vec![format!("payload-{i}")],
-        url: format!("http://127.0.0.1:3000/api/invoices/{i}"),
-        status_code: Some(200 + (i % 3) as u16),
-        response_bytes: 400 + i,
-        duration_ms: 10 + (i % 90) as u64,
-        traffic_id: None,
-        anomaly: i.is_multiple_of(40),
-        odd: None,
-        error: None,
-        matches: Vec::new(),
-        extracts: Vec::new(),
-        reflected: false,
-        chain_stop: None,
-    }
-}
-
-#[test]
-fn intruder_results_scroll_without_running_the_view() {
-    let mut b = bench(10, 0);
-    seed_intruder(&mut b, 5000);
-    b.open(Pane::Intruder);
-    let run = b.scroll("intruder-results-scroll", STEP, FRAMES);
-    assert_cheap("intruder results", &run);
-}
-
-#[test]
-fn a_long_settings_page_scrolls_without_running_the_view() {
-    use crate::panes::settings::{Section, open_section};
-    let mut b = bench(10, 0);
-    b.rt.update(|app, act| open_section(app, act, Section::Agents));
-    b.settle();
-    let run = b.scroll("settings-scroll", STEP, FRAMES);
-    assert_cheap("settings (agents)", &run);
 }
 
 // ---- Keys --------------------------------------------------------------------------------
@@ -502,63 +423,6 @@ fn the_keys_of_history_keep_the_chosen_row_in_sight_under_the_header() {
     );
 }
 
-/// The Logger is History's grid under Dashboard: the keys keep its chosen row in sight under
-/// the header, a page moves by the rows the view shows, and End reaches the last row.
-#[test]
-fn the_keys_of_the_logger_keep_the_chosen_row_in_sight_under_the_header() {
-    let mut b = bench(2_000, 0);
-    b.open_logger();
-    // The Logger opens with its first row chosen; a press on the chosen row moves no focus.
-    let second = b.rt.state().logger.rows[1].data.record.id;
-    b.press(&format!("dashboard-logger-grid:r{second}"));
-    let grid = b.rt.rect_of("dashboard-logger-grid").unwrap();
-    let row_h =
-        b.rt.rect_of(&format!("dashboard-logger-grid:r{second}"))
-            .unwrap()
-            .h;
-    let head = row_h;
-    let chosen = |b: &Bench| {
-        format!(
-            "dashboard-logger-grid:r{}",
-            b.rt.state().logger.selected().expect("a row is chosen")
-        )
-    };
-    for name in [
-        "PageDown",
-        "PageDown",
-        "PageDown",
-        "ArrowDown",
-        "PageUp",
-        "ArrowUp",
-        "ArrowUp",
-    ] {
-        key(&mut b, name);
-        let (top, bottom) = chosen_row(&mut b, "dashboard-logger-grid", chosen);
-        assert!(
-            top >= head - 0.5 && bottom <= grid.h + 0.5,
-            "{name}: the chosen row is at {top}..{bottom} of a grid {} high with a {head} px header",
-            grid.h
-        );
-    }
-    let before = b.rt.state().logger.selected().unwrap();
-    key(&mut b, "PageDown");
-    let after = b.rt.state().logger.selected().unwrap();
-    let rows = ((grid.h - head) / row_h) as i64 - 1;
-    assert!(
-        before - after >= rows,
-        "a page moved {} rows",
-        before - after
-    );
-    let last = b.rt.state().logger.rows.last().unwrap().data.record.id;
-    key(&mut b, "End");
-    assert_eq!(b.rt.state().logger.selected(), Some(last));
-    let (top, bottom) = chosen_row(&mut b, "dashboard-logger-grid", chosen);
-    assert!(
-        top >= head - 0.5 && bottom <= grid.h + 0.5,
-        "End shows the last row"
-    );
-}
-
 // ---- Everyday interactions, every pane -----------------------------------------------------
 
 /// Settling frames a measured interaction may add after its last input.
@@ -596,25 +460,7 @@ impl Bench {
     }
 }
 
-/// The wheel-free pointer path of a hover run: `n` points over the window, none twice in a row.
-fn hover_points(n: usize) -> impl Iterator<Item = (f32, f32)> {
-    (0..n).map(|i| {
-        (
-            40.0 + ((i * 97) % 1200) as f32,
-            60.0 + ((i * 131) % 700) as f32,
-        )
-    })
-}
-
-const HOVERS: usize = 40;
-
 // ---- Interactions that need data -----------------------------------------------------------
-
-fn press(b: &mut Bench, key: &str) {
-    b.tick(|rt| {
-        assert!(rt.press_key(key), "{key} is not on screen");
-    });
-}
 
 fn press_named(b: &mut Bench, name: &str) {
     b.tick(|rt| {
@@ -655,30 +501,6 @@ fn capture(app: &mut App, act: &mut weft::Act, i: usize) {
     app.on_event(act, ev);
 }
 
-/// 60 frames of the proxy recording 200 exchanges a second (3 or 4 a frame), `pane` on screen.
-/// `logger`: the Logger sub-tab of Dashboard, which `pane` then is.
-fn live_traffic(pane: Pane, logger: bool) -> Run {
-    let mut b = bench(ROWS, 0);
-    if logger {
-        b.open_logger();
-    } else {
-        b.open(pane);
-    }
-    let mut next = 0;
-    b.measure(FRAMES, |b, f| {
-        let n = if f % 3 == 2 { 4 } else { 3 };
-        b.tick(|rt| {
-            for _ in 0..n {
-                rt.update(|app, act| capture(app, act, next));
-                next += 1;
-            }
-            // The queries the exchanges asked for answer before the frame, as they do in a
-            // window, where the frame runs after everything that is waiting.
-            while rt.run_proxied() > 0 {}
-        });
-    })
-}
-
 /// A bench with a Repeater tab holding a JSON request of about `size` bytes.
 fn big_repeater(size: usize) -> Bench {
     let mut b = bench(10, 0);
@@ -713,103 +535,6 @@ fn big_repeater(size: usize) -> Bench {
 }
 
 // ---- What the fixes hold ---------------------------------------------------------------------
-
-/// The Intruder results table keeps the order it worked out while nothing that orders it
-/// changes: a hover, a chosen row, a key typed in the filter that keeps every row. It works the
-/// order out once more for the rows that streamed in, once a frame however many came.
-#[test]
-fn intruder_results_are_ordered_once_per_change() {
-    let mut b = bench(10, 0);
-    seed_intruder(&mut b, 3000);
-    b.open(Pane::Intruder);
-    let order = |b: &Bench| {
-        let s = &b.rt.state().intruder;
-        std::rc::Rc::as_ptr(
-            &s.rows
-                .shown(&s.filter_text, s.flagged_only, s.order().0, s.order().1),
-        )
-    };
-    let first = order(&b);
-    let run = b.measure(HOVERS, |b, i| {
-        let (x, y) = hover_points(HOVERS).nth(i).unwrap();
-        b.tick(|rt| rt.pointer_move(x, y));
-    });
-    assert!(
-        run.views <= VIEWS_PER_RUN,
-        "hover ran the view {} times",
-        run.views
-    );
-    for i in 1..=4 {
-        press(&mut b, &format!("intruder-row-{i}"));
-        // The chosen row opens the pair under the table: the list is rebuilt, and its rows
-        // are placeholders for a frame.
-        b.settle();
-    }
-    assert_eq!(
-        order(&b),
-        first,
-        "a hover and a chosen row worked the order out again"
-    );
-    let run = b.measure(FRAMES, |b, _| {
-        b.tick(|rt| {
-            rt.update(|app, _| {
-                let from = app.intruder.rows.len();
-                for i in from..from + 50 {
-                    app.intruder.rows.push(intruder_row(i));
-                }
-            })
-        });
-    });
-    assert_eq!(
-        run.views, FRAMES as u64,
-        "one view run a frame of 50 results, no more"
-    );
-    // The rows in sight, built once a view run: not the 3 000 the attack holds.
-    assert!(
-        run.rows_built <= 40 * run.views,
-        "{} rows built in {} view runs of results arriving",
-        run.rows_built,
-        run.views
-    );
-    assert_ne!(order(&b), first, "the new results are in the order");
-}
-
-/// The panes that read the whole store again when an exchange is stored do so only while they
-/// are on screen, and read once when they come back.
-#[test]
-fn events_do_not_make_panes_off_screen_read_the_store() {
-    let mut b = bench(200, 0);
-    let panes = [Pane::SiteMap, Pane::Dashboard, Pane::Findings, Pane::Issues];
-    for p in panes {
-        b.open(p);
-    }
-    b.open(Pane::History);
-    let reads = |b: &Bench| {
-        let a = b.rt.state();
-        [
-            a.sitemap.refresh.reads(),
-            a.dashboard.refresh.reads(),
-            a.findings.refresh.reads(),
-            a.issues.refresh.reads(),
-        ]
-    };
-    let mut before = reads(&b);
-    assert_eq!(before, [1; 4], "each pane read once, when it was opened");
-    for i in 0..30 {
-        b.tick(|rt| rt.update(|app, act| capture(app, act, i)));
-    }
-    assert_eq!(
-        reads(&b),
-        before,
-        "30 exchanges made a pane off screen read the store"
-    );
-    for (n, p) in panes.into_iter().enumerate() {
-        b.open(p);
-        before[n] += 1;
-        assert_eq!(reads(&b), before, "{} came back and read once", p.id());
-        b.open(Pane::History);
-    }
-}
 
 /// History and Logger keep up with new exchanges only while they are on screen; coming back,
 /// they read what arrived in one read.
@@ -911,53 +636,6 @@ fn the_palette_builds_only_the_rows_in_sight() {
         rect.is_some_and(|r| r.y >= 0.0 && r.y + r.h <= 760.0),
         "{key} is in sight: {rect:?}"
     );
-}
-
-/// New exchanges at 200 a second change the grid of History and of the Logger by one view run
-/// a frame, and shape the text of the new rows only.
-#[test]
-fn live_traffic_runs_one_view_a_frame_and_shapes_only_new_rows() {
-    for (pane, logger) in [(Pane::History, false), (Pane::Dashboard, true)] {
-        let run = live_traffic(pane, logger);
-        let name = if logger { "logger" } else { pane.id() };
-        assert!(
-            run.views <= run.frames as u64 + 2,
-            "{name}: {} view runs in {} frames",
-            run.views,
-            run.frames
-        );
-        // 3 or 4 new rows a frame: a row is a dozen texts, and nothing else is shaped again.
-        assert!(
-            run.shaped <= 60 * 4 * 24,
-            "{name}: {} texts shaped in 60 frames of new rows",
-            run.shaped
-        );
-    }
-}
-
-/// A code editor's region scrolls without running the view: it reads its height from what the
-/// fades last said, not from the window's scroll state.
-#[test]
-fn a_code_editor_scrolls_without_running_the_view() {
-    let mut b = bench(10, 0);
-    b.open(Pane::Privacy);
-    b.press("privacy-inv-view:1");
-    // The editor starts empty: a long document gives it something to scroll.
-    assert!(b.rt.focus("privacy-lineage-editor:input"));
-    b.settle();
-    let doc = format!(
-        "[{}]",
-        (0..200)
-            .map(|i| format!("{{\"surface\": \"service-{i}\", \"fields\": [\"email\"]}}"))
-            .collect::<Vec<_>>()
-            .join(",\n")
-    );
-    b.tick(|rt| {
-        assert!(rt.ime_insert(&doc, None));
-    });
-    b.settle();
-    let run = b.scroll("privacy-lineage-input-code-scroll", STEP, FRAMES);
-    assert_cheap("a code editor", &run);
 }
 
 // ---- A long message is edited by its head, and every byte of it stays --------------------

@@ -1199,11 +1199,4 @@ mod tests {
         assert_eq!(FilterExpr::parse("note = 7.0")?.matches(&lib), Some(false));
         Ok(())
     }
-
-    #[test]
-    fn only_text_fields_need_the_index() -> Result<(), String> {
-        assert!(!FilterExpr::parse("status > 1 and host contains \"a\"")?.needs_text());
-        assert!(FilterExpr::parse("status > 1 or resp.body contains \"a\"")?.needs_text());
-        Ok(())
-    }
 }

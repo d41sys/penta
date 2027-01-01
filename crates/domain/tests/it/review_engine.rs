@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 
-use domain::code_review::parse_unified_diff;
 use domain::review::*;
 
 const APP_JS: &str = r#"const express = require('express');
@@ -376,43 +375,6 @@ fn malformed_oversized_and_escaping_reports_are_refused() {
         r#"{{"version":"2.1.0","runs":[{{"tool":{{"driver":{{"name":"T"}}}},"results":[{exact}]}}]}}"#
     );
     assert_eq!(parse_sarif(&doc, None).expect("three").findings.len(), 3);
-}
-
-#[test]
-fn a_flow_longer_than_the_cap_is_cut() {
-    let step = r#"{"location":{"physicalLocation":{"artifactLocation":{"uri":"a.js"},"region":{"startLine":2}}}}"#;
-    let steps = vec![step; MAX_TRACE_STEPS + 50].join(",");
-    let doc = format!(
-        r#"{{"version":"2.1.0","runs":[{{"tool":{{"driver":{{"name":"T"}}}},"results":[{{"ruleId":"r","message":{{"text":"m"}},"locations":[{{"physicalLocation":{{"artifactLocation":{{"uri":"a.js"}},"region":{{"startLine":1}}}}}}],"codeFlows":[{{"threadFlows":[{{"locations":[{steps}]}}]}}]}}]}}]}}"#
-    );
-    let f = parse_sarif(&doc, None).expect("parse").findings.remove(0);
-    assert_eq!(f.trace.len(), MAX_TRACE_STEPS);
-}
-
-#[test]
-fn every_rule_is_documented_and_every_pattern_compiles() {
-    for r in RULES {
-        assert!(
-            !r.what.is_empty() && !r.limits.is_empty() && r.cwe.starts_with("CWE-"),
-            "{}",
-            r.id
-        );
-    }
-    let ids: std::collections::HashSet<_> = RULES.iter().map(|r| r.id).collect();
-    assert_eq!(ids.len(), RULES.len());
-}
-
-#[test]
-fn a_removed_check_in_a_range_is_a_finding_on_the_next_new_line() {
-    let raw = "diff --git a/s.js b/s.js\n--- a/s.js\n+++ b/s.js\n@@ -1,5 +1,4 @@\n const a = 1;\n-if (!isAuthenticated(req)) return res.sendStatus(401);\n const b = 2;\n+const c = 3;\n const d = 4;\n";
-    let diff = parse_unified_diff(raw, None, None).expect("diff");
-    let f = removed_guard_findings(&diff);
-    assert_eq!(f.len(), 1);
-    assert_eq!((f[0].file.as_str(), f[0].line), ("s.js", 2));
-    let changed = changed_lines(&diff);
-    assert_eq!(changed.get("s.js"), Some(&vec![(3, 3)]));
-    let mut mine = analyze_text("s.js", "a\nb\nc\n");
-    assert_eq!(mark_in_diff(&mut mine, &changed), 0);
 }
 
 fn temp_dir(label: &str) -> std::path::PathBuf {

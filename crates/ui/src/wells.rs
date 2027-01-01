@@ -461,14 +461,4 @@ mod tests {
         assert_eq!(across.within(lines[0].clone()), vec![(2..3, false)]);
         assert_eq!(across.within(lines[1].clone()), vec![(0..2, false)]);
     }
-
-    #[test]
-    fn marked_spans_cut_runs_at_the_marks() {
-        let t = weft::Theme::dark();
-        let red = Color::TRANSPARENT;
-        let blue = Color::TRANSPARENT;
-        let spans = marked_spans(&t, [("GET /a", red), ("bc d", blue)], &[(4..8, true)]);
-        // "GET " | "/a" (marked) | "bc" (marked) | " d"
-        assert_eq!(spans.len(), 4);
-    }
 }

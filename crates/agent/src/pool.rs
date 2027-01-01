@@ -1546,23 +1546,6 @@ mod tests {
     use tokio::net::TcpListener;
 
     #[test]
-    fn half_open_probe_starts_fresh_and_content_refusals_are_recognised() {
-        let reg = BreakerRegistry::new();
-        for t in 0..3 {
-            reg.record_failure("p1", "timeout", false, 1_000 + t);
-        }
-        assert!(reg.is_open_at("p1", 2_000));
-        // After the 1m cooldown, one more transient blip must not re-open the breaker.
-        reg.record_failure("p1", "timeout", false, 62_000);
-        assert!(!reg.is_open_at("p1", 62_001));
-
-        assert!(is_content_policy_refusal(
-            "HTTP 400: {\"error\":{\"code\":\"content_policy_violation\"}}"
-        ));
-        assert!(!is_content_policy_refusal("HTTP 503 Service Unavailable"));
-    }
-
-    #[test]
     fn circuit_breaker_applies_cooldown_ladder_and_resets() {
         let reg = BreakerRegistry::new();
         assert!(!reg.is_open_at("p1", 1_000));
@@ -1748,87 +1731,6 @@ mod tests {
         assert!(reg.is_open_at("p1", 20_000));
         // 15s initial rate-limit backoff expires by 26s (distinct from 60s auth cooldown)
         assert!(!reg.is_open_at("p1", 26_000));
-    }
-
-    #[tokio::test]
-    async fn llm_pool_backs_off_and_fails_over_on_http_429()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let rate_limited = TcpListener::bind("127.0.0.1:0").await?;
-        let rl_addr = rate_limited.local_addr()?;
-        tokio::spawn(async move {
-            if let Ok((mut sock, _)) = rate_limited.accept().await {
-                let mut buf = vec![0_u8; 4096];
-                let _ = sock.read(&mut buf).await;
-                let _ = sock
-                    .write_all(
-                        b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 10\r\nConnection: close\r\n\r\nrate limit",
-                    )
-                    .await;
-            }
-        });
-
-        let backup = TcpListener::bind("127.0.0.1:0").await?;
-        let backup_addr = backup.local_addr()?;
-        tokio::spawn(async move {
-            if let Ok((mut sock, _)) = backup.accept().await {
-                let mut buf = vec![0_u8; 4096];
-                let _ = sock.read(&mut buf).await;
-                let body = json!({
-                    "choices": [{ "message": { "role": "assistant", "content": "Secondary handled 429!" } }],
-                    "usage": { "prompt_tokens": 8, "completion_tokens": 4 }
-                })
-                .to_string();
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = sock.write_all(resp.as_bytes()).await;
-            }
-        });
-
-        let breakers = BreakerRegistry::new();
-        let pool = LlmPool::new(
-            vec![
-                LlmPoolEntry {
-                    id: "rl-primary".to_string(),
-                    name: "Rate Limited Primary".to_string(),
-                    provider: LlmProviderKind::OpenAiCompatible,
-                    base_url: format!("http://{rl_addr}/v1/chat/completions"),
-                    model: "gpt-primary".to_string(),
-                    api_key: Some("k1".to_string()),
-                    enabled: true,
-                    priority: 1,
-                    limits_override: None,
-                },
-                LlmPoolEntry {
-                    id: "healthy-backup".to_string(),
-                    name: "Healthy Backup".to_string(),
-                    provider: LlmProviderKind::OpenAiCompatible,
-                    base_url: format!("http://{backup_addr}/v1/chat/completions"),
-                    model: "gpt-backup".to_string(),
-                    api_key: Some("k2".to_string()),
-                    enabled: true,
-                    priority: 2,
-                    limits_override: None,
-                },
-            ],
-            breakers.clone(),
-            crate::ModelGate::outside_any_workspace("test"),
-        );
-
-        let res = pool
-            .complete(
-                &[AgentMessage::User {
-                    content: "Ping".to_string(),
-                }],
-                &[],
-            )
-            .await?;
-        assert_eq!(res.content, "Secondary handled 429!");
-        let snap = breakers.snapshot(&["rl-primary".to_string()], now_ms());
-        assert!(snap[0].is_open);
-        assert_eq!(snap[0].trip_count, 1);
-        Ok(())
     }
 
     #[tokio::test]

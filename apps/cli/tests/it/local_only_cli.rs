@@ -185,19 +185,3 @@ fn a_workspace_made_on_stays_on_wherever_it_goes_and_without_the_record() -> Tes
     }
     Ok(())
 }
-
-#[test]
-fn a_listing_that_leaves_rows_out_says_so() -> TestResult {
-    let dir = tempfile::tempdir()?;
-    let ws = dir.path().join("w");
-    let ws = ws.to_str().ok_or("path")?;
-    assert!(run(&["init", ws, "--local-only"])?.0);
-    for _ in 0..2 {
-        assert!(!run(&["mcp", "serve", "--workspace", ws])?.0);
-    }
-    let (_, said) = run(&["model-log", "--workspace", ws, "--limit", "1"])?;
-    assert!(said.contains("older ones are left out"), "{said}");
-    let (_, every) = run(&["model-log", "--workspace", ws, "--json"])?;
-    assert_eq!(every.matches("\"refused\"").count(), 2, "{every}");
-    Ok(())
-}

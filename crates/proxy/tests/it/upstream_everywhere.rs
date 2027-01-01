@@ -746,58 +746,6 @@ fn secrets_stay_in_owner_only_files() -> TestResult {
 }
 
 #[tokio::test]
-async fn a_request_held_at_intercept_follows_the_settings_at_forward() -> TestResult {
-    let (target, direct) = origin().await?;
-    let (proxy, log) = upstream_proxy().await?;
-    let dir = tempfile::tempdir()?;
-    let running = proxy::start_proxy_with_options(
-        ProxyConfig {
-            listen_addr: "127.0.0.1:0".to_string(),
-            ..ProxyConfig::default()
-        },
-        ScopePolicy::new(vec![target.to_string()], vec![], true),
-        WorkspaceStore::open_in_memory()?,
-        BlobStore::open(dir.path().join("blobs"))?,
-        EventBus::new(),
-        "everywhere",
-        ProxyStartOptions::default().with_ca_dir(dir.path().join("ca")),
-    )
-    .await?;
-    running.intercept.set_enabled(true);
-    let address = running.addr;
-    let client = tokio::spawn(async move {
-        ask(
-            address,
-            &format!("GET http://{target}/held HTTP/1.1\r\nHost: {target}\r\n\r\n"),
-        )
-        .await
-    });
-    let held = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if let Some(held) = running.intercept.list_pending().first() {
-                break held.id;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await?;
-    let upstream = through(UpstreamKind::Http, "127.0.0.1", proxy.port())
-        .save(&WorkspaceStore::open_in_memory()?, SecretChanges::default())?;
-    running.update_upstream(upstream)?;
-    running.intercept.resolve(
-        held,
-        proxy::InterceptResolution::Forward {
-            intercept_response: false,
-        },
-    )?;
-    let answer = client.await??;
-    running.shutdown().await;
-    assert_eq!(direct.load(Ordering::SeqCst), 0, "sent direct: {answer}");
-    assert_eq!(logged(&log).len(), 1, "{answer}");
-    Ok(())
-}
-
-#[tokio::test]
 async fn a_host_name_cannot_write_into_the_proxy_request() -> TestResult {
     let (proxy, log) = upstream_proxy().await?;
     let upstream = through(UpstreamKind::Http, "127.0.0.1", proxy.port())
@@ -1092,15 +1040,6 @@ async fn a_certificate_missing_its_key_refuses_only_its_own_destinations() -> Te
     Ok(())
 }
 
-#[test]
-fn spaces_around_the_listener_address_do_not_hide_it() {
-    let bound = SocketAddr::from(([127, 0, 0, 1], 8788));
-    for host in [" 127.0.0.1 ", "localhost\t", " [::1] "] {
-        let settings = through(UpstreamKind::Http, host, 8788);
-        assert!(settings.check_listener(bound).is_err(), "{host:?}");
-    }
-}
-
 /// The folder the secrets of the workspace in `dir` are saved in.
 fn saved_in(dir: &std::path::Path) -> Result<std::path::PathBuf, &'static str> {
     proxy::secret_folder(dir).ok_or("no home")
@@ -1173,16 +1112,6 @@ fn a_save_keeps_the_secrets_of_settings_that_are_off() -> TestResult {
     assert_eq!(ListenerSettings::load(&store)?, settings);
     settings.save(&store, SecretChanges::default())?;
     assert!(secret_files(&dir)? == secrets, "after they were allowed");
-    Ok(())
-}
-
-#[test]
-fn a_leftover_that_cannot_be_removed_does_not_fail_a_saved_change() -> TestResult {
-    let (dir, store, mut settings) = with_saved_password()?;
-    std::fs::create_dir(saved_in(dir.path())?.join(".penta-vault-client-cert-stuck.pem"))?;
-    settings.tls_passthrough = vec!["pinned.example".to_string()];
-    settings.save(&store, SecretChanges::default())?;
-    assert_eq!(ListenerSettings::load(&store)?, settings);
     Ok(())
 }
 

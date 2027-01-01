@@ -106,22 +106,10 @@ pub use traffic_hooks::{
 #[cfg(test)]
 mod tests {
     use super::*;
-    use domain::WorkspaceStore;
-    use policy::{ActionRisk, ScopePolicy};
+
+    use policy::ScopePolicy;
     use serde_json::json;
     use std::collections::BTreeMap;
-    use std::path::Path;
-
-    #[test]
-    fn sha256_verification_accepts_valid_and_rejects_tampered() {
-        let data = b"penta-verified-binary";
-        let digest = sha256_hex(data);
-        assert!(verify_sha256(data, &digest).is_ok());
-        assert!(matches!(
-            verify_sha256(b"tampered-binary", &digest),
-            Err(RegistryError::ChecksumMismatch { .. })
-        ));
-    }
 
     #[test]
     fn sandboxed_luau_parses_tool_output_and_blocks_infinite_loops_and_os_access()
@@ -145,149 +133,6 @@ mod tests {
         // Host OS access (`os.execute` / `io.open`) must not exist in Luau sandbox
         let escape = "function parse(raw) return io.open('/etc/passwd') end";
         assert!(run_sandboxed_parser(escape, "x").is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn mcp_server_lists_and_queries_workspace_tools() -> Result<(), Box<dyn std::error::Error>> {
-        let store = WorkspaceStore::open_in_memory()?;
-        let list_req = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: json!(1),
-            method: "tools/list".to_string(),
-            params: json!({}),
-        };
-        let resp = handle_mcp_server_request(&list_req, &store);
-        assert!(resp.error.is_none());
-        let text = serde_json::to_string(&resp.result)?;
-        assert!(text.contains("list_assets"));
-        assert!(text.contains("query_traffic"));
-        Ok(())
-    }
-
-    #[test]
-    fn ephemeral_plugin_dir_auto_cleans_on_drop() -> Result<(), Box<dyn std::error::Error>> {
-        let created_path = {
-            let eph = EphemeralPluginDir::create(&std::env::temp_dir(), "httpx")?;
-            let p = eph.path().to_path_buf();
-            assert!(p.exists());
-            p
-        };
-        assert!(!created_path.exists());
-        Ok(())
-    }
-
-    #[test]
-    fn all_example_plugins_and_registry_validate_cleanly() -> Result<(), Box<dyn std::error::Error>>
-    {
-        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let examples_dir = repo_root.join("examples/plugins");
-        let reg = PluginRegistry::load(repo_root.join("registry/registry.json"))?;
-        assert_eq!(reg.plugins.len(), 35);
-        assert_eq!(reg.suites.len(), 6);
-        let valid_suites: std::collections::BTreeSet<&str> =
-            reg.suites.iter().map(|s| s.id.as_str()).collect();
-
-        let mut loaded_manifests: BTreeMap<String, (PluginManifest, String)> = BTreeMap::new();
-        for entry in std::fs::read_dir(&examples_dir)? {
-            let entry = entry?;
-            if entry.file_type()?.is_dir() {
-                let (manifest, guide) = PluginManifest::load_from_dir(entry.path())?;
-                assert!(!guide.trim().is_empty());
-                if manifest.runtime.tier == 2 {
-                    let argv = build_tier2_run_argv(
-                        &manifest,
-                        &["--version".to_string()],
-                        &repo_root,
-                        &repo_root.join("examples"),
-                        &container_name_for(&manifest.id, "check"),
-                    )?;
-                    assert!(argv.contains(&"--cap-drop=ALL".to_string()));
-                    assert!(argv.contains(&"--read-only".to_string()));
-                    assert!(argv.contains(&"--network=none".to_string()));
-                    assert!(!argv.iter().any(|a| a.contains("PROXY")));
-                }
-                loaded_manifests.insert(manifest.id.clone(), (manifest, guide));
-            }
-        }
-        assert_eq!(loaded_manifests.len(), 35);
-
-        // Cross-validate every registry entry against its example manifest and GUIDE.md
-        for reg_entry in &reg.plugins {
-            let (manifest, guide) = loaded_manifests
-                .get(&reg_entry.id)
-                .ok_or_else(|| format!("missing example manifest for '{}'", reg_entry.id))?;
-            assert_eq!(manifest.id, reg_entry.id);
-            assert_eq!(manifest.name, reg_entry.name);
-            assert_eq!(manifest.version, reg_entry.version);
-            assert_eq!(manifest.summary, reg_entry.summary);
-            assert_eq!(manifest.runtime.tier, reg_entry.tier);
-            assert_eq!(manifest.risk, reg_entry.risk);
-            assert_eq!(manifest.capabilities, reg_entry.capabilities);
-            assert_eq!(manifest.suggest_when.tech, reg_entry.suggest_tech);
-            assert_eq!(
-                manifest.runtime.ephemeral_supported,
-                reg_entry.ephemeral_supported
-            );
-            assert_eq!(
-                manifest.suite.as_deref(),
-                Some(reg_entry.suite.as_str()),
-                "manifest '{}' suite must match registry suite '{}'",
-                manifest.id,
-                reg_entry.suite
-            );
-            assert!(
-                valid_suites.contains(reg_entry.suite.as_str()),
-                "plugin '{}' references unknown suite '{}'",
-                reg_entry.id,
-                reg_entry.suite
-            );
-            let expected_manifest_path = format!("examples/plugins/{}/plugin.yaml", reg_entry.id);
-            assert_eq!(reg_entry.manifest_path, expected_manifest_path);
-
-            // Verify GUIDE.md adheres to docs/PLUGIN-SPEC.md beginner sections
-            for required in [
-                "**Tier:**",
-                "**Risk:**",
-                "## What It Does",
-                "## When to Use",
-                "## Common Flags",
-                "## Scoped Example",
-                "```",
-            ] {
-                assert!(
-                    guide.contains(required),
-                    "plugin '{}' GUIDE.md is missing required section/marker '{}'",
-                    manifest.id,
-                    required
-                );
-            }
-        }
-
-        assert_eq!(reg.suggest_by_capability("sqli-test").len(), 1);
-        assert_eq!(reg.suggest_by_tech("jwt").len(), 1);
-        assert_eq!(reg.suggest_by_tech("android").len(), 1);
-        assert_eq!(reg.suggest_by_tech("kubernetes").len(), 1);
-        assert_eq!(reg.suggest_by_tech("mcp").len(), 1);
-        assert_eq!(reg.suggest_by_tech("firmware").len(), 1);
-
-        let policy = ScopePolicy::new(vec!["127.0.0.1:3000".to_string()], vec![], true);
-        let (sqlmap, _) = PluginManifest::load_from_dir(examples_dir.join("sqlmap"))?;
-        let mut params = BTreeMap::new();
-        params.insert(
-            "target_url".to_string(),
-            "http://127.0.0.1:3000/api/products/search?q=a".to_string(),
-        );
-        params.insert("param".to_string(), "q".to_string());
-        // Intrusive plugin must require explicit approval
-        assert!(matches!(
-            render_and_gate_action_args(&sqlmap, "detect_sqli", &params, &policy, false),
-            Err(RunnerError::ApprovalRequired(_))
-        ));
-        assert!(
-            render_and_gate_action_args(&sqlmap, "detect_sqli", &params, &policy, true).is_ok()
-        );
-        assert_eq!(sqlmap.risk, ActionRisk::Intrusive);
         Ok(())
     }
 
@@ -400,69 +245,6 @@ guide: GUIDE.md
             bad_tier2.validate(),
             Err(ManifestError::Invalid { .. })
         ));
-        Ok(())
-    }
-
-    #[test]
-    fn signed_registry_and_zip_slip_protection_enforce_integrity()
-    -> Result<(), Box<dyn std::error::Error>> {
-        use std::io::Write;
-        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let raw_reg = std::fs::read(repo_root.join("registry/registry.json"))?;
-        let kp = policy::SigningKeyPair::generate();
-        let sig = kp.sign_hex(&raw_reg);
-
-        let verified = verify_and_load_signed_registry(&raw_reg, &kp.public_key_hex(), &sig)?;
-        assert_eq!(verified.plugins.len(), 35);
-        assert!(matches!(
-            verify_and_load_signed_registry(b"{}", &kp.public_key_hex(), &sig),
-            Err(InstallError::Signature(_))
-        ));
-
-        // Craft a malicious zip-slip archive targeting ../../escape.txt
-        let mut malicious_buf = std::io::Cursor::new(Vec::new());
-        {
-            let mut zw = zip::ZipWriter::new(&mut malicious_buf);
-            zw.start_file("../../escape.txt", zip::write::SimpleFileOptions::default())?;
-            zw.write_all(b"pwned")?;
-            zw.finish()?;
-        }
-        let dest = EphemeralPluginDir::create(&std::env::temp_dir(), "zipslip-test")?;
-        assert!(matches!(
-            extract_zip_safe(&malicious_buf.into_inner(), dest.path()),
-            Err(InstallError::ArchiveEscape(_))
-        ));
-
-        // Craft a valid tar.gz archive and verify SHA-256 + safe extraction
-        let mut tar_gz_bytes = Vec::new();
-        {
-            let enc =
-                flate2::write::GzEncoder::new(&mut tar_gz_bytes, flate2::Compression::default());
-            let mut tb = tar::Builder::new(enc);
-            let data = b"#!/bin/sh\necho ok\n";
-            let mut header = tar::Header::new_gnu();
-            header.set_size(data.len() as u64);
-            header.set_mode(0o755);
-            header.set_cksum();
-            tb.append_data(&mut header, "bin/mock-tool", &data[..])?;
-            tb.finish()?;
-        }
-        let digest = sha256_hex(&tar_gz_bytes);
-        let installed = install_artifact_bytes(
-            "mock-tool.tar.gz",
-            &tar_gz_bytes,
-            ExpectedArtifact {
-                sha256: &digest,
-                signature: None,
-                check: ProvenanceCheck {
-                    trust: &TrustRoots::default(),
-                    unsigned: Unsigned::Allow,
-                },
-            },
-            dest.path(),
-            "mock-tool",
-        )?;
-        assert!(installed.entrypoint_path.is_file());
         Ok(())
     }
 

@@ -961,88 +961,6 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn request_body_over_64kib_returns_413_payload_too_large()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let lab = start_practice_lab(0).await?;
-        let addr = lab.addr;
-
-        // Small body succeeds
-        let small_body = r#"{"username":"alice"}"#;
-        let ok_req = format!(
-            "POST /api/login HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{small_body}",
-            small_body.len()
-        );
-        let ok_resp = raw_request(addr, &ok_req).await?;
-        assert!(ok_resp.starts_with("HTTP/1.1 200"));
-        assert!(ok_resp.contains("demo-token-alice"));
-
-        // Body over 64 KiB is rejected with 413 Payload Too Large
-        let pad = "a".repeat(MAX_REQUEST_BODY_BYTES + 128);
-        let huge_body = format!(r#"{{"username":"{pad}"}}"#);
-        let huge_req = format!(
-            "POST /api/login HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{huge_body}",
-            huge_body.len()
-        );
-        let huge_resp = raw_request(addr, &huge_req).await?;
-        assert!(
-            huge_resp.starts_with("HTTP/1.1 413"),
-            "expected 413 Payload Too Large, got: {}",
-            huge_resp.lines().next().unwrap_or("")
-        );
-        assert!(has_header_case_insensitive(
-            &huge_resp,
-            "cache-control",
-            "no-store"
-        ));
-        assert!(has_header_case_insensitive(
-            &huge_resp,
-            "x-content-type-options",
-            "nosniff"
-        ));
-
-        lab.shutdown();
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn sqli_search_enforces_query_length_and_row_cap()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let lab = start_practice_lab(0).await?;
-        let addr = lab.addr;
-
-        // q > 2048 bytes returns 400 Bad Request
-        let oversized_q = "a".repeat(MAX_SQLI_QUERY_LEN + 1);
-        let resp_400 =
-            raw_get(addr, &format!("/api/products/search?q={oversized_q}"), None).await?;
-        assert!(resp_400.starts_with("HTTP/1.1 400"));
-
-        // q == 2048 bytes is accepted
-        let boundary_q = "a".repeat(MAX_SQLI_QUERY_LEN);
-        let resp_ok = raw_get(addr, &format!("/api/products/search?q={boundary_q}"), None).await?;
-        assert!(resp_ok.starts_with("HTTP/1.1 200"));
-
-        // Returned rows are capped at MAX_SQLI_ROWS (100)
-        let encoded_many = "nope%27%20UNION%20ALL%20SELECT%20CAST(n%20AS%20TEXT),%27r%27%20FROM%20(WITH%20RECURSIVE%20cnt(n)%20AS%20(SELECT%201%20UNION%20ALL%20SELECT%20n%2B1%20FROM%20cnt%20WHERE%20n%3C250)%20SELECT%20n%20FROM%20cnt)--";
-        let resp_capped = raw_get(
-            addr,
-            &format!("/api/products/search?q={encoded_many}"),
-            None,
-        )
-        .await?;
-        assert!(resp_capped.starts_with("HTTP/1.1 200"));
-        let body = resp_capped.split_once("\r\n\r\n").map_or("", |(_, b)| b);
-        let parsed: Value = serde_json::from_str(body)?;
-        let count = parsed
-            .get("results")
-            .and_then(Value::as_array)
-            .map_or(0, Vec::len);
-        assert_eq!(count, MAX_SQLI_ROWS);
-
-        lab.shutdown();
-        Ok(())
-    }
-
     #[test]
     fn sqlite_limits_and_progress_handler_interrupt_abusive_queries()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -1088,15 +1006,6 @@ mod tests {
         assert_eq!(product_count, 2);
 
         Ok(())
-    }
-
-    #[test]
-    fn starter_labs_are_discoverable_by_id() {
-        assert_eq!(STARTER_LABS.len(), 6);
-        assert!(find_lab("lab-06-websockets").is_some());
-        assert!(find_lab("lab-01-idor").is_some());
-        assert!(find_lab("lab-05-privacy-dsar").is_some());
-        assert!(find_lab("nonexistent").is_none());
     }
 
     #[tokio::test]

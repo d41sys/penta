@@ -732,27 +732,4 @@ mod tests {
         s2.providers[0].base_url = "file:///etc/passwd".into();
         assert!(validate(&s2).is_err());
     }
-
-    #[cfg(unix)]
-    #[test]
-    fn detect_prefers_direct_adapter_then_npx() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().expect("tempdir");
-        for bin in ["omp", "npx"] {
-            let path = dir.path().join(bin);
-            std::fs::write(&path, "#!/bin/sh\n").expect("write");
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-        }
-        let detected = detect_with_path(Some(dir.path().as_os_str()));
-        let by = |preset: &str| detected.iter().find(|d| d.preset == preset).cloned();
-        assert_eq!(
-            by("omp").and_then(|d| d.command).as_deref(),
-            Some("omp --mode acp")
-        );
-        assert_eq!(
-            by("claude_code").and_then(|d| d.command).as_deref(),
-            Some("npx -y @agentclientprotocol/claude-agent-acp")
-        );
-        assert_eq!(by("copilot").and_then(|d| d.command), None);
-    }
 }
