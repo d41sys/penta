@@ -100,6 +100,7 @@ async fn dsar_verifier_detects_retained_cache_pii_and_passes_after_purge() -> Te
         &expected_canary_hash,
         DsarVerdict::RetainedPii,
         &retained_report.endpoint_statuses,
+        &retained_report.unseen_markers,
     );
     assert_eq!(retained_report.verification_receipt, expected_receipt);
 
@@ -179,6 +180,7 @@ async fn dsar_verifier_detects_retained_cache_pii_and_passes_after_purge() -> Te
             &clean_report.canary_hash,
             DsarVerdict::Erased,
             &clean_report.endpoint_statuses,
+            &clean_report.unseen_markers,
         )
     );
 

@@ -13,9 +13,23 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 - **A browser for each account, signed in side by side.** With accounts in Authz or Sessions, Open browser offers one for each, with its own profile that keeps its sign-in between runs; History shows which account sent each request and filters by it. Each window gets the account's name as its profile name and a light tint of its colour. The profiles stay in Penta’s own folder on your computer, not in the workspace, and nothing removes one but Delete in Settings › General
 - **Messages get the view that fits them.** Beside Pretty, Headers, Raw and Hex, a message shows GraphQL (operation, query and variables), Protobuf read without a schema (gRPC and gRPC-web frames too) or ASP.NET ViewState (the object tree and whether a MAC follows it) when it has one. A Luau script can add its own: a `view` hook with `on_view(msg)`, saved in Match and replace or with `penta-cli hook`.
 
+### Changed
+
+- **A scan that got no answer ends Incomplete.** API scan, content discovery and smuggling probes said Finished when the server did not answer. What got no answer, or was not sent, is now listed as not tested. Content discovery reports nothing in a directory where it cannot learn what a missing page looks like.
+- **An erasure check says Erased only when it saw every marker before the deletion.** An extra marker that was never there makes it Not confirmed, and the check names the marker by its position.
+- The active audit and Intruder's Auto § also test a JSON `null`.
+
 ### Fixed
 
 - **A Retest of a proof made with a saved role works after a restart.** The check names the role and signs in with what is saved for it at that time, for agents' findings too. A check whose sign-in cannot be had again says so and asks for a new proof.
+- Counted as not tested instead of left out in silence: History rows that are gone or cannot be read when a scan starts, multipart bodies other than form data, and requests whose parameters cannot be searched for because their answers change by themselves.
+- A browser crawl finds an open redirect whose parameter is a bare address, such as `?next=https://partner.example`, no longer says a value came from storage or cookies before it put one there, and says so when a page that keeps starting over slowly was left.
+- Coverage keeps one row for each address of an httpx file, and for each image and kind of scan of a Trivy file; rows of the same host or target name replaced each other. A file imported before gets its new rows beside the old ones when you import it again.
+- A SARIF run without results shows the error it logged.
+- A proof takes a page's script from the newest answer to a request with a browser's usual headers only, no longer from the answer to a probe with a header such as `X-Forwarded-Host`.
+- The note of a dismissed finding says when scripts of its page were missing from History.
+- Agents in a bench run can prove a finding: `verify_poc` was refused there, and had no recorded pages to read. It stays on the case's own address.
+- The switch that records out-of-scope traffic no longer flips back when the scope is read again while it changes.
 
 ## 0.1.1 - 2027-01-01
 

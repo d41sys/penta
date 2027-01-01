@@ -710,10 +710,15 @@ async fn submit_finding_in(
             None,
             ctx.now_ms,
         );
-        let write = match store_dismissed(ctx, &fp, &finding, &score.vector, &reason, level) {
+        let mut note = format!("Dismissed: {}", reason.note());
+        if let Some(scripts) = report.as_ref().and_then(ProofReport::scripts_note) {
+            note.push(' ');
+            note.push_str(&scripts);
+        }
+        let write = match store_dismissed(ctx, &fp, &finding, &score.vector, &note, level) {
             Err(StoreError::FindingHeld { .. }) => {
                 finding.id = format!("{}-dismissed-{}", draft.id, ctx.now_ms);
-                store_dismissed(ctx, &fp, &finding, &score.vector, &reason, level)?
+                store_dismissed(ctx, &fp, &finding, &score.vector, &note, level)?
             }
             write => write?,
         };
@@ -1296,7 +1301,7 @@ fn store_dismissed(
     fingerprint: &str,
     finding: &FindingRecord,
     vector: &str,
-    reason: &DismissalReason,
+    note: &str,
     level: ProofLevel,
 ) -> Result<ProvenWrite, StoreError> {
     ctx.store.record_gated_finding(&ProvenFinding {
@@ -1308,7 +1313,7 @@ fn store_dismissed(
             fingerprint: fingerprint.to_string(),
             poe_level: level.as_str().to_string(),
             triage_status: "pending".to_string(),
-            verification_note: format!("Dismissed: {}", reason.note()),
+            verification_note: note.to_string(),
             updated_at_ms: ctx.now_ms,
         },
         evidence: &[],
@@ -2056,6 +2061,12 @@ mod tests {
                 .as_str()
                 .is_some_and(|note| note.starts_with("1 of the page's scripts")),
             "{told}"
+        );
+        // Whoever opens the finding later reads it too.
+        let kept = store.list_finding_triages()?.remove(0).verification_note;
+        assert!(
+            kept.starts_with("Dismissed: ") && kept.contains("1 of the page's scripts"),
+            "{kept}"
         );
 
         let pin = domain::blobs::pin();
