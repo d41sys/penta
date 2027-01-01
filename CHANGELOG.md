@@ -6,6 +6,9 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 
 ### Added
 
+- **Pick a model for small jobs and one for plans and code review.** Settings › Agents has both, next to the default provider; until you choose, the chat's own model does them. `penta-cli agent` takes `--small-model`.
+- **Fork a chat.** Type `/fork` (with or without the next message), press Fork from here under a reply, or use the chat's menu: a new chat starts with the messages so far and the original stays as it was.
+- **Save a terminal's transcript.** More › Save transcript as text or as JSON writes what the terminal still holds to the workspace's `exports` folder, readable by you only, without escape sequences and with secrets masked.
 - **Ask History over thousands of exchanges.** The filter reaches account, in scope, header, cookie and parameter names and values, JSON paths in either body and cookies set without Secure, HttpOnly or SameSite (`resp.cookie_without:secure`). Add columns of your own (header, cookie, parameter, JSON path or regex) and sort by them; Values lists every distinct value of one over the rows shown, with counts, narrows History to one, and copies or exports CSV. `penta-cli search` takes `--filter`, `--column`, `--values` and `--csv`.
 - **Parallel sends can arrive in one packet over HTTP/2.** A group sent in parallel, or a race, whose requests all go to one HTTPS origin that offers HTTP/2 shares one connection and releases the final frames in one write: over a direct connection that is one packet, so network jitter cannot pull them apart. The result says which way was taken and when it was not one packet. To keep to last bytes over HTTP/1.1, use "In parallel over HTTP/1.1" for a group, "Send all in parallel over HTTP/1.1" for all tabs, or "Race over HTTP/1.1" in Request settings.
 - **A browser for each account, signed in side by side.** With accounts in Authz or Sessions, Open browser offers one for each, with its own profile that keeps its sign-in between runs; History shows which account sent each request and filters by it. Each window gets the account's name as its profile name and a light tint of its colour. The profiles stay in Penta’s own folder on your computer, not in the workspace, and nothing removes one but Delete in Settings › General
@@ -17,6 +20,7 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 - **An erasure check says Erased only when it saw every marker before the deletion.** An extra marker that was never there makes it Not confirmed, and the check names the marker by its position.
 - The active audit and Intruder's Auto § also test a JSON `null`.
 - A finding of the active audit also keeps the request as it was, before any payload, as evidence to compare with.
+- CSV files exported from History and Logger are readable by you only.
 
 ### Fixed
 
