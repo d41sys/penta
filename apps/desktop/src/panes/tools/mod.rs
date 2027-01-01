@@ -31,8 +31,6 @@ pub(crate) use mcp::load_remote_mcp_servers;
 pub use registry::{LoadedPlugin, load_registry_plugins, resolve_penta_cli};
 pub use registry::{find_on_path, is_binary_on_path};
 
-pub(crate) const REMOTE_MCP_KV: &str = "remote_mcp_servers_json";
-
 const HTTP_METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
 const CUSTOM_KINDS: [&str; 2] = ["http", "command"];
 
@@ -361,8 +359,12 @@ fn refresh_all(app: &mut App) {
                     }
                 }
                 match mcp_servers {
-                    Ok(list) => {
+                    Ok((list, headers_error)) => {
                         app.tools.mcp_servers = list;
+                        if let Some(err) = headers_error {
+                            let words = app.format("tools.mcp.headers_unread", &[("error", &err)]);
+                            app.toast(Tone::Danger, words);
+                        }
                         app.tools.mcp_load_error = None;
                         app.tools.mcp_discard_armed = false;
                     }
