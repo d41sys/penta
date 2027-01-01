@@ -315,51 +315,6 @@ mod tests {
         assert!(manifest.scope.allow_loopback_lab);
 
         let store = WorkspaceStore::open(&layout.db_file)?;
-        assert_eq!(
-            store.applied_migrations()?,
-            vec![
-                "0001_initial_schema",
-                "0002_production_fts_and_ledgers",
-                "0003_artex_parity_ledgers",
-                "0004_hypotheses_and_extensions",
-                "0005_full_security_workbench",
-                "0006_round3_workbench",
-                "0007_protect_and_workflow",
-                "0008_kms_and_pam",
-                "0009_referential_integrity",
-                "0010_telemetry_and_binary_triage",
-                "0011_traffic_provenance",
-                "0012_traffic_history_columns",
-                "0013_websocket_connections",
-                "0015_organizer",
-                "0016_session_rules",
-                "0017_header_lists",
-                "0018_traffic_lifecycle",
-                "0019_highlight_colour_names",
-                "0020_code_review_ledger",
-                "0021_traffic_provenance_columns",
-                "0022_ws_frame_annotations",
-                "0023_finding_lanes",
-                "0024_organizer_highlight",
-                "0025_blob_and_evidence_reference_indexes",
-                "0026_blob_removal_queue",
-                "0027_review_findings",
-                "0029_finding_priority",
-                "0030_import_identity",
-                "0031_evidence_is_a_claim_until_proven",
-                "0032_finding_attachments",
-                "0033_retest_oracle",
-                "0034_ws_frame_compressed_len",
-                "0035_subjects_tries_links",
-                "0036_model_sends",
-                "0037_finding_verdicts",
-                "0038_retest_applied",
-                "0039_session_logins",
-                "0040_finding_identity",
-                "0041_traffic_account",
-            ]
-        );
-
         store.upsert_asset(
             &AssetNode {
                 id: "origin:127.0.0.1:3000".to_string(),

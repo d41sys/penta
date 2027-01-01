@@ -834,8 +834,8 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (MIGRATION_0040_NAME, MIGRATION_0040_SQL),
     (MIGRATION_0041_NAME, MIGRATION_0041_SQL),
     (
-        protect_state::MIGRATION_0045_NAME,
-        protect_state::MIGRATION_0045_SQL,
+        protect_state::PROTECT_SEALED_MIGRATION,
+        protect_state::PROTECT_SEALED_SQL,
     ),
 ];
 
