@@ -20,6 +20,7 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 
 ### Fixed
 
+- Quitting, closing the window or changing workspace no longer throws away unsaved edits in the File pane: Penta asks to save them first. If a save fails, or the file changed on disk, nothing closes and a message says why. Closing one file offers Save too.
 - Counted as not tested instead of left out in silence: History rows that are gone or cannot be read when a scan starts, multipart bodies other than form data, and requests whose parameters cannot be searched for because their answers change by themselves.
 - Listed as not tested, so that the scan ends Incomplete: an input whose answers change by themselves, when the boolean SQL check could not compare them; a timing check in which Penta had to sign in again; and an endpoint too slow for the timing probes of request smuggling, which now still gets the CL.0 probe. A CL.0 probe that hangs, or that a busy server turns away, counts as not tested too.
 - A callback to the callback catcher is a finding also when the request that caused it got no answer.

@@ -4,11 +4,12 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use domain::code_review::GitMarks;
-use weft::Act;
+use weft::{Act, QuitReason, Runtime};
 
 use super::doc::{Content, HEAD_LIMIT, VIEW_LIMIT, read_view};
 use super::tree::{Entry, Git, View, list, rows};
 use super::*;
+use crate::backend::workspace_catalog::create_workspace_dir;
 use crate::panes::notes::write_confined_workspace_file;
 
 /// A workspace folder with a file outside it that must never be reached.
@@ -232,41 +233,183 @@ fn a_printed_path_opens_only_inside_the_workspace() {
     assert_eq!(app.files.docs.len(), 1);
 }
 
-/// Edits are kept until saved; closing with unsaved edits asks first; saving writes the file
-/// and reopening shows the saved text.
-#[test]
-fn edits_are_guarded_saved_and_read_back() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = app_over(&tmp.path().join("x"));
-    let ws = app.host.as_ref().unwrap().workspace_dir.clone();
+/// The app over a new workspace whose file `a.txt` says "one" on disk and, with `edited`, "two"
+/// in the editor.
+fn editing(home: &Path, edited: bool) -> (Runtime<App>, PathBuf) {
+    let folder = create_workspace_dir(&home.join("w"), "W").unwrap();
+    let app = App::new(&folder, true);
+    let mut rt = Runtime::new(app, crate::view, (1280.0, 800.0), 1.0, false);
+    crate::setup(&mut rt, true);
+    let ws = rt.state().host.as_ref().unwrap().workspace_dir.clone();
     std::fs::write(ws.join("a.txt"), "one").unwrap();
-    let act = &mut Act::default();
-    open_in_tab(&mut app, act, "a.txt");
-    // The read runs on the runtime in the app; here it is applied as it would be.
-    let doc = &mut app.files.docs[0];
-    apply_read(doc, read_view(&ws, "a.txt"));
-    assert_eq!(doc.text, "one");
+    rt.update(|app, act| open_in_tab(app, act, "a.txt"));
+    settle(&mut rt);
+    if edited {
+        rt.update(|app, _| edit(app, "two".to_string()));
+    }
+    (rt, ws)
+}
 
-    edit(&mut app, "two".to_string());
-    assert!(app.files.docs[0].dirty);
-    close_doc(&mut app, 0);
-    assert_eq!(
-        app.files.closing.as_deref(),
-        Some("a.txt"),
-        "closing asks first"
-    );
-    assert_eq!(app.files.docs.len(), 1);
+fn settle(rt: &mut Runtime<App>) {
+    while rt.run_proxied() > 0 {}
+    rt.advance(0.5);
+}
 
-    write_confined_workspace_file(&ws, "a.txt", &app.files.docs[0].text.clone()).unwrap();
-    app.files.docs[0].saved = "two".to_string();
-    app.files.docs[0].dirty = false;
-    app.files.closing = None;
-    close_doc(&mut app, 0);
-    assert!(app.files.docs.is_empty(), "a saved file closes at once");
+fn press(rt: &mut Runtime<App>, key: &str) {
+    assert!(rt.press_key(key), "{key} is there to press");
+    settle(rt);
+}
 
-    open_in_tab(&mut app, act, "a.txt");
-    apply_read(&mut app.files.docs[0], read_view(&ws, "a.txt"));
-    assert_eq!(app.files.docs[0].text, "two");
+/// A way to lose the open files: how it is asked for, and whether it happened.
+struct Way {
+    name: &'static str,
+    ask: fn(&mut Runtime<App>, &Path),
+    done: fn(&App, &Path) -> bool,
+}
+
+const WAYS: [Way; 6] = [
+    Way {
+        name: "quit",
+        ask: |rt, _| {
+            rt.quit_for(QuitReason::User);
+        },
+        done: |app, _| app.exited,
+    },
+    Way {
+        name: "log out",
+        ask: |rt, _| {
+            rt.quit_for(QuitReason::Logout);
+        },
+        done: |app, _| app.exited,
+    },
+    Way {
+        name: "close the window",
+        ask: |rt, _| {
+            rt.close_by_person();
+        },
+        done: |app, _| app.exited,
+    },
+    Way {
+        name: "switch workspace",
+        ask: |rt, home| {
+            let other = home.join("other");
+            if !other.exists() {
+                create_workspace_dir(&other, "Other").unwrap();
+            }
+            rt.update(|app, act| app.switch_workspace(act, other));
+        },
+        done: |app, _| app.host.as_ref().unwrap().name() == "Other",
+    },
+    Way {
+        name: "create a workspace",
+        ask: |rt, home| {
+            let new = home.join("new").display().to_string();
+            rt.update(|app, act| {
+                app.set_new_workspace_name("New".to_string());
+                app.set_new_workspace_path(new);
+                app.create_and_open_workspace(act);
+            });
+        },
+        done: |_, home| home.join("new").exists(),
+    },
+    Way {
+        name: "close the file",
+        ask: |rt, _| rt.update(|app, act| close_doc(app, act, 0)),
+        done: |app, _| app.files.docs.is_empty(),
+    },
+];
+
+#[test]
+fn unsaved_edits_are_never_lost_without_asking() {
+    for Way { name, ask, done } in WAYS {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let (mut rt, ws) = editing(home, true);
+        let disk = || std::fs::read_to_string(ws.join("a.txt")).unwrap();
+        let kept = |rt: &Runtime<App>, what: &str| {
+            let app = rt.state();
+            assert!(!done(app, home), "{name}: {what} stays");
+            assert_eq!(app.files.docs[0].text, "two", "{name}: {what}");
+            assert!(app.files.docs[0].dirty, "{name}: {what}");
+            assert!(app.files.leaving.is_none(), "{name}: {what}");
+        };
+
+        ask(&mut rt, home);
+        settle(&mut rt);
+        assert!(!done(rt.state(), home), "{name} asks first");
+        press(&mut rt, "files-unsaved-dismiss");
+        kept(&rt, "Cancel");
+        assert_eq!(disk(), "one", "{name}");
+
+        // Another program wrote the file: its version is not replaced.
+        std::fs::write(ws.join("a.txt"), "theirs").unwrap();
+        ask(&mut rt, home);
+        settle(&mut rt);
+        press(&mut rt, "files-unsaved-primary");
+        kept(&rt, "a file changed on disk");
+        assert_eq!(disk(), "theirs", "{name}");
+        let said = |rt: &Runtime<App>| rt.state().toasts.shown().last().unwrap().text.clone();
+        assert!(said(&rt).contains("changed on disk"), "{name}");
+
+        // The file cannot be written.
+        std::fs::remove_file(ws.join("a.txt")).unwrap();
+        std::fs::create_dir(ws.join("a.txt")).unwrap();
+        ask(&mut rt, home);
+        settle(&mut rt);
+        press(&mut rt, "files-unsaved-primary");
+        kept(&rt, "a failed write");
+        std::fs::remove_dir(ws.join("a.txt")).unwrap();
+        std::fs::write(ws.join("a.txt"), "one").unwrap();
+
+        ask(&mut rt, home);
+        settle(&mut rt);
+        press(&mut rt, "files-unsaved-primary");
+        assert!(done(rt.state(), home), "{name} goes on after Save");
+        assert_eq!(disk(), "two", "{name}");
+
+        // Also with the File pane closed, where the edits are out of sight.
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let (mut rt, ws) = editing(home, true);
+        rt.update(|app, act| app.close_pane(act, Pane::File));
+        ask(&mut rt, home);
+        settle(&mut rt);
+        assert!(!done(rt.state(), home), "{name} asks first");
+        press(&mut rt, "files-unsaved-secondary");
+        assert!(done(rt.state(), home), "{name} goes on without saving");
+        assert_eq!(std::fs::read_to_string(ws.join("a.txt")).unwrap(), "one");
+
+        let temp = tempfile::tempdir().unwrap();
+        let (mut rt, _ws) = editing(temp.path(), false);
+        ask(&mut rt, temp.path());
+        assert!(done(rt.state(), temp.path()), "{name}: nothing to ask");
+    }
+}
+
+/// Save saves every open file, and one that fails keeps the app open with the others saved.
+#[test]
+fn quitting_saves_every_edited_file_or_stays() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut rt, ws) = editing(temp.path(), true);
+    std::fs::write(ws.join("b.txt"), "one").unwrap();
+    rt.update(|app, act| open_in_tab(app, act, "b.txt"));
+    settle(&mut rt);
+    rt.update(|app, _| edit(app, "two".to_string()));
+    std::fs::write(ws.join("a.txt"), "theirs").unwrap();
+
+    rt.quit_for(QuitReason::User);
+    settle(&mut rt);
+    press(&mut rt, "files-unsaved-primary");
+    let app = rt.state();
+    assert!(!app.exited);
+    assert_eq!(tab_title(app), "a.txt", "the file not saved is shown");
+    assert!(app.files.docs[0].dirty && !app.files.docs[1].dirty);
+    assert_eq!(std::fs::read_to_string(ws.join("b.txt")).unwrap(), "two");
+
+    // Save on the file itself replaces the other version, and nothing is left to ask.
+    press(&mut rt, "files-save");
+    assert_eq!(std::fs::read_to_string(ws.join("a.txt")).unwrap(), "two");
+    assert!(rt.quit_for(QuitReason::User));
 }
 
 /// What is written is the file's own text: a byte order mark comes back, and a file with
@@ -283,9 +426,9 @@ fn a_save_is_byte_exact_for_a_bom_and_for_feff_inside() {
     apply_read(&mut doc, read_view(&ws, "bom.md"));
     assert_eq!(doc.text, "# title\nbody\n", "the mark is not shown");
     assert!(!doc.locked);
-    assert_eq!(on_disk(&doc), with_bom);
+    assert_eq!(on_disk(&doc, &doc.text), with_bom);
     doc.text.push_str("more\n");
-    write_confined_workspace_file(&ws, "bom.md", &on_disk(&doc)).unwrap();
+    write_confined_workspace_file(&ws, "bom.md", &on_disk(&doc, &doc.text)).unwrap();
     assert_eq!(
         std::fs::read(ws.join("bom.md")).unwrap(),
         format!("{with_bom}more\n").into_bytes()
@@ -309,5 +452,5 @@ fn a_save_is_byte_exact_for_a_bom_and_for_feff_inside() {
     std::fs::write(ws.join("plain.txt"), "plain \u{2603}\n").unwrap();
     let mut plain = Doc::new("plain.txt");
     apply_read(&mut plain, read_view(&ws, "plain.txt"));
-    assert_eq!(on_disk(&plain), "plain \u{2603}\n");
+    assert_eq!(on_disk(&plain, &plain.text), "plain \u{2603}\n");
 }

@@ -29,6 +29,7 @@ pub struct SmallDialog<S> {
     focus: Option<String>,
     primary: Option<(String, Press<S>)>,
     primary_enabled: bool,
+    secondary: Option<(String, Press<S>)>,
     danger: bool,
     dismiss: Option<Press<S>>,
     close_only: Option<(String, Kind)>,
@@ -46,6 +47,7 @@ pub fn dialog<S: 'static>(key: impl Into<String>, title: impl Into<String>) -> S
         focus: None,
         primary: None,
         primary_enabled: true,
+        secondary: None,
         danger: false,
         dismiss: None,
         close_only: None,
@@ -97,6 +99,17 @@ impl<S: 'static> SmallDialog<S> {
         self
     }
 
+    /// A second action, between Cancel and the primary, keyed `<key>-secondary`: "Don't save"
+    /// beside "Save".
+    pub fn secondary(
+        mut self,
+        label: impl Into<String>,
+        on_press: impl Fn(&mut S, &mut Act) + 'static,
+    ) -> Self {
+        self.secondary = Some((label.into(), Rc::new(on_press)));
+        self
+    }
+
     /// The primary action deletes or clears: it is drawn as a danger button (same key).
     pub fn danger(mut self, on: bool) -> Self {
         self.danger = on;
@@ -143,6 +156,14 @@ impl<S: 'static> SmallDialog<S> {
             .button(&format!("{}-dismiss", self.key), label, kind, {
                 move |b| b.on_press(move |s: &mut S, a| d(s, a))
             });
+        if let Some((label, press)) = self.secondary {
+            actions = actions.button(
+                &format!("{}-secondary", self.key),
+                &label,
+                Kind::Quiet,
+                move |b| b.on_press(move |s: &mut S, a| press(s, a)),
+            );
+        }
         let primary = self.primary.filter(|_| self.close_only.is_none());
         if let Some((label, press)) = primary {
             let enabled = self.primary_enabled;

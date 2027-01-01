@@ -4,11 +4,13 @@
 //! `policy::WorkspaceRoot`, so a path outside the workspace is refused.
 
 mod doc;
+mod leave;
 mod pane;
 mod panel;
 mod tree;
 
 use std::collections::BTreeSet;
+use std::path::Path;
 
 use weft::kit::Tone;
 use weft::{Act, Cx, El};
@@ -17,11 +19,13 @@ use crate::App;
 use crate::panes::Pane;
 use crate::panes::editor::field::InField;
 use crate::panes::notes::{
-    create_confined_workspace_file, delete_confined_workspace_file, write_confined_workspace_file,
+    create_confined_workspace_file, delete_confined_workspace_file, read_confined_workspace_file,
+    write_confined_workspace_file,
 };
 use ui::SubTab;
 
 pub(crate) use doc::{Content, HEAD_LIMIT, VIEW_LIMIT, read_view};
+pub(crate) use leave::{Leave, close, dialog, may_leave};
 use tree::{Entry, Git};
 
 /// The panel's width when none was saved, and the range it can be dragged to.
@@ -122,8 +126,8 @@ pub struct State {
     preview: Preview,
     docs: Vec<Doc>,
     active: usize,
-    /// The open file a close was asked of while it has unsaved edits.
-    closing: Option<String>,
+    /// What was asked for while files have unsaved edits.
+    leaving: Option<leave::Leaving>,
     /// The New file dialog: the name typed.
     creating: Option<String>,
     delete_armed: Option<String>,
@@ -151,7 +155,7 @@ impl Default for State {
             preview: Preview::None,
             docs: Vec::new(),
             active: 0,
-            closing: None,
+            leaving: None,
             creating: None,
             delete_armed: None,
         }
@@ -165,11 +169,6 @@ impl State {
 
     fn current(&self) -> Option<&Doc> {
         self.docs.get(self.active)
-    }
-
-    /// Open files with edits the file does not have.
-    pub fn unsaved(&self) -> usize {
-        self.docs.iter().filter(|d| d.dirty).count()
     }
 }
 
@@ -369,7 +368,7 @@ pub(crate) fn open_file(app: &mut App, act: &mut Act, rel_path: &str) {
 pub fn open_path(
     app: &mut App,
     act: &mut Act,
-    path: &std::path::Path,
+    path: &Path,
     line: Option<u32>,
 ) -> Result<(), String> {
     let host = app
@@ -447,14 +446,38 @@ fn read_doc(app: &mut App, path: &str) {
 
 const FEFF: char = '\u{feff}';
 
-/// What the file holds on disk for `doc`'s text: the text as edited, behind its byte order mark
-/// when it had one.
-fn on_disk(doc: &Doc) -> String {
+/// What `doc`'s file holds on disk for `text`: the text, behind its byte order mark when it had
+/// one.
+fn on_disk(doc: &Doc, text: &str) -> String {
     if doc.bom {
-        format!("{FEFF}{}", doc.text)
+        format!("{FEFF}{text}")
     } else {
-        doc.text.clone()
+        text.to_string()
     }
+}
+
+enum WriteError {
+    /// The file no longer holds what it did when it was read or last saved.
+    Changed,
+    Failed(String),
+}
+
+/// Writes `content` to the file; with `was`, only over a file that still holds that, or is gone.
+fn write_doc(ws: &Path, rel: &str, content: &str, was: Option<&str>) -> Result<(), WriteError> {
+    let now = read_confined_workspace_file(ws, rel);
+    if let Some(was) = was
+        && let Some(now) = now.as_ref().map_err(|e| WriteError::Failed(e.clone()))?
+        && now != was
+    {
+        return Err(WriteError::Changed);
+    }
+    write_confined_workspace_file(ws, rel, content).map_err(|e| {
+        // A full disk cuts the file short: what it held goes back.
+        if let Ok(Some(now)) = now {
+            let _ = write_confined_workspace_file(ws, rel, &now);
+        }
+        WriteError::Failed(e)
+    })
 }
 
 fn apply_read(doc: &mut Doc, res: Result<Content, String>) {
@@ -492,13 +515,19 @@ fn edit(app: &mut App, text: String) {
     }
 }
 
-/// Writes the open file through the confined writer.
+/// Save on the shown file: it replaces what is on disk.
 pub(super) fn save(app: &mut App) {
+    write(app, app.files.active, false);
+}
+
+/// Writes the open file at `at` through the confined writer; `keep_newer` refuses to replace a
+/// file that changed on disk.
+fn write(app: &mut App, at: usize, keep_newer: bool) {
     let Some(host) = app.host.clone() else {
         app.toast(Tone::Danger, app.text("files.no_workspace_dir"));
         return;
     };
-    let Some(doc) = app.files.docs.get_mut(app.files.active) else {
+    let Some(doc) = app.files.docs.get_mut(at) else {
         return;
     };
     if doc.saving || doc.body != Body::Text || doc.locked {
@@ -506,21 +535,23 @@ pub(super) fn save(app: &mut App) {
     }
     doc.saving = true;
     let (path, text) = (doc.path.clone(), doc.text.clone());
-    let content = on_disk(doc);
+    let content = on_disk(doc, &doc.text);
+    let was = keep_newer.then(|| on_disk(doc, &doc.saved));
     let ws = host.workspace_dir.clone();
     let rel = path.clone();
     app.spawn(
         async move {
-            tokio::task::spawn_blocking(move || write_confined_workspace_file(&ws, &rel, &content))
+            tokio::task::spawn_blocking(move || write_doc(&ws, &rel, &content, was.as_deref()))
                 .await
-                .map_err(|e| e.to_string())?
+                .map_err(|e| WriteError::Failed(e.to_string()))?
         },
-        move |app, _, res| {
+        move |app, act, res| {
             let Some(at) = app.files.doc_at(&path) else {
                 return;
             };
             let doc = &mut app.files.docs[at];
             doc.saving = false;
+            let worked = res.is_ok();
             match res {
                 Ok(()) => {
                     doc.saved = text;
@@ -529,32 +560,28 @@ pub(super) fn save(app: &mut App) {
                     app.toast(Tone::Success, app.format("files.saved", &[("name", &name)]));
                     refresh(app);
                 }
-                Err(err) => app.toast(
-                    Tone::Danger,
-                    app.format("files.not_saved", &[("path", &path), ("err", &err)]),
-                ),
+                Err(err) => {
+                    let err = match err {
+                        WriteError::Changed => app.text("files.changed_on_disk"),
+                        WriteError::Failed(err) => err,
+                    };
+                    app.toast(
+                        Tone::Danger,
+                        app.format("files.not_saved", &[("path", &path), ("err", &err)]),
+                    );
+                }
             }
+            leave::save_ended(app, act, at, worked);
         },
     );
 }
 
 /// Close the open file at `at`; with unsaved edits it first asks.
-pub(super) fn close_doc(app: &mut App, at: usize) {
-    let Some(doc) = app.files.docs.get(at) else {
+pub(super) fn close_doc(app: &mut App, act: &mut Act, at: usize) {
+    let Some(path) = app.files.docs.get(at).map(|d| d.path.clone()) else {
         return;
     };
-    if doc.dirty {
-        app.files.closing = Some(doc.path.clone());
-        return;
-    }
-    drop_doc(app, at);
-}
-
-/// The file's edits are given up.
-pub(super) fn discard_closing(app: &mut App) {
-    if let Some(path) = app.files.closing.take()
-        && let Some(at) = app.files.doc_at(&path)
-    {
+    if may_leave(app, act, Leave::File(path)) {
         drop_doc(app, at);
     }
 }
