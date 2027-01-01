@@ -127,10 +127,10 @@ pub(crate) fn dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
     };
     ui::dialog("files-unsaved", title)
         .field(ui::text::body(cx.theme(), detail))
-        .focus("files-unsaved-primary")
         .secondary(cx.text("files.dont_save"), go)
         .primary(cx.text("ui.save"), |s: &mut App, _| save_all(s))
         .primary_enabled(!leaving.saving)
+        .focus_primary()
         .on_dismiss(|s: &mut App, _| s.files.leaving = None)
         .build(cx)
 }

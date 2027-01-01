@@ -82,6 +82,12 @@ impl<S: 'static> SmallDialog<S> {
         self
     }
 
+    /// The primary action takes the focus when the dialog opens, so Return does it.
+    pub fn focus_primary(mut self) -> Self {
+        self.focus = Some(format!("{}-primary", self.key));
+        self
+    }
+
     /// The primary action, at the end: `label` names what it does ("Create", "Import").
     pub fn primary(
         mut self,
