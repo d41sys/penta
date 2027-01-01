@@ -15,10 +15,11 @@ use crate::backend::workspace_catalog::{desktop_config_path, home_folder};
 use crate::panes::authz::LiveAuthz;
 use agent::{BreakerRegistry, MentorLens};
 use domain::store::{
-    TrafficAnnotationPatch, TrafficPage, TrafficQueryFilter, TrafficQueryResult, TrafficSort,
+    FilterExpr, ScopeCheck, TrafficAnnotationPatch, TrafficPage, TrafficQueryFilter,
+    TrafficQueryResult, TrafficSort, ValueRule,
 };
 use domain::{
-    Actor, BlobStore, EventBus, EventKind, HeaderList, TrafficRecord, TrafficScheme,
+    Actor, BlobStore, EventBus, EventKind, HeaderList, StoreError, TrafficRecord, TrafficScheme,
     WorkspaceLayout, WorkspaceStore, init_workspace, load_manifest,
 };
 use lab::RunningLab;
@@ -198,7 +199,7 @@ impl Host {
             WorkspaceStore::open_current(&db_file)
         }
         .map_err(|err| match err {
-            domain::StoreError::NeedsUpgrade => format!(
+            StoreError::NeedsUpgrade => format!(
                 "Cannot upgrade the workspace database yet. {}",
                 policy::WorkspaceLockError::InUse {
                     workspace: data_dir.clone()
@@ -413,7 +414,7 @@ impl Host {
     }
 
     /// Filter, sort and page stored traffic; `in_scope_only` keeps exchanges whose full URL the
-    /// workspace scope allows.
+    /// workspace scope allows. With `sort_by` the order is the values that rule reads.
     pub fn query_traffic(
         &self,
         filter: TrafficQueryFilter,
@@ -421,20 +422,61 @@ impl Host {
         sort: TrafficSort,
         page: TrafficPage,
     ) -> impl Future<Output = Result<TrafficQueryResult, String>> + Send + 'static {
+        self.query_traffic_sorted(filter, in_scope_only, sort, None, page)
+    }
+
+    pub fn query_traffic_sorted(
+        &self,
+        filter: TrafficQueryFilter,
+        in_scope_only: bool,
+        sort: TrafficSort,
+        sort_by: Option<ValueRule>,
+        page: TrafficPage,
+    ) -> impl Future<Output = Result<TrafficQueryResult, String>> + Send + 'static {
+        self.with_scope(
+            filter.expression.clone(),
+            in_scope_only,
+            move |store, scope| match &sort_by {
+                Some(rule) => {
+                    store.query_traffic_by_value(&filter, rule, sort.descending, page, scope)
+                }
+                None => store.query_traffic_where(&filter, sort, page, scope),
+            },
+        )
+    }
+
+    /// Runs `read` off the UI thread, with the workspace scope when the filter asks for it.
+    pub fn with_scope<T, F>(
+        &self,
+        expression: Option<String>,
+        in_scope_only: bool,
+        read: F,
+    ) -> impl Future<Output = Result<T, String>> + Send + 'static + use<T, F>
+    where
+        T: Send + 'static,
+        F: FnOnce(&WorkspaceStore, Option<ScopeCheck<'_>>) -> Result<T, StoreError>
+            + Send
+            + 'static,
+    {
         let store = self.store.clone();
         let scope = Arc::clone(&self.scope);
+        let wanted = in_scope_only
+            || expression
+                .is_some_and(|e| FilterExpr::parse(e.trim()).is_ok_and(|e| e.uses_scope()));
         async move {
-            let scope = if in_scope_only {
+            let scope = if wanted {
                 Some(scope.lock().await.clone())
             } else {
                 None
             };
-            tokio::task::spawn_blocking(move || match &scope {
-                Some(scope) => {
-                    let keep = |url: &str| scope.url_in_scope(url);
-                    store.query_traffic_where(&filter, sort, page, Some(&keep))
-                }
-                None => store.query_traffic(&filter, sort, page),
+            tokio::task::spawn_blocking(move || {
+                let contains =
+                    |url: &str| scope.as_ref().is_some_and(|scope| scope.url_in_scope(url));
+                let check = wanted.then_some(ScopeCheck {
+                    contains: &contains,
+                    only: in_scope_only,
+                });
+                read(&store, check)
             })
             .await
             .map_err(|e| e.to_string())?

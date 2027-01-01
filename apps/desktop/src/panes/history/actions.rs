@@ -6,7 +6,7 @@ use weft::kit::{MenuOption, Tone};
 use weft::{Act, ContextEvent, Cx};
 
 use super::filter::{self, FilterPreset, SavedExpression};
-use super::{HarRows, Log, NoteEdit, grid, reload};
+use super::{HarRows, Log, NoteEdit, grid, own, reload};
 use crate::App;
 use crate::panes::Pane;
 use crate::panes::message::{self, MenuKind, Message, Part};
@@ -561,7 +561,7 @@ pub fn purge(app: &mut App, log: Log, host_name: Option<String>) {
     );
 }
 
-fn save_setting(app: &mut App, key: String, value: String) {
+pub(super) fn save_setting(app: &mut App, key: String, value: String) {
     let Some(host) = app.host.clone() else { return };
     app.spawn(
         host.save_history_setting(key, value),
@@ -576,7 +576,7 @@ fn save_setting(app: &mut App, key: String, value: String) {
     );
 }
 
-fn workspace(app: &App) -> String {
+pub(super) fn workspace(app: &App) -> String {
     app.host
         .as_ref()
         .map(|h| h.name().to_string())
@@ -592,6 +592,7 @@ pub fn load_settings(app: &mut App, log: Log) {
     let columns = host.history_setting(filter::columns_key(log));
     let presets = host.history_setting(filter::presets_key(log, &ws));
     let expressions = host.history_setting(filter::expressions_key(log, &ws));
+    let own_columns = host.history_setting(own::key(log, &ws));
     // Every account and device recorded, not only those in the loaded page.
     app.spawn(host.history_senders(), move |app, _, senders| {
         if let Ok((accounts, devices)) = senders {
@@ -601,8 +602,15 @@ pub fn load_settings(app: &mut App, log: Log) {
         }
     });
     app.spawn(
-        async move { (columns.await, presets.await, expressions.await) },
-        move |app, _, (columns, presets, expressions)| {
+        async move {
+            (
+                columns.await,
+                presets.await,
+                expressions.await,
+                own_columns.await,
+            )
+        },
+        move |app, _, (columns, presets, expressions, own_columns)| {
             let h = log.of_mut(app);
             if let Ok(Some(raw)) = columns {
                 let ids: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
@@ -615,6 +623,10 @@ pub fn load_settings(app: &mut App, log: Log) {
             }
             if let Ok(Some(raw)) = expressions {
                 h.expressions = filter::parse_expressions(&raw);
+            }
+            if let Ok(Some(raw)) = own_columns {
+                h.load_own(own::parse(&raw));
+                own::compute(app, log);
             }
         },
     );
@@ -731,6 +743,7 @@ pub fn choose_preset(app: &mut App, log: Log, at: usize) {
     h.preset_name = preset.name;
     h.httpql_draft.clone_from(&preset.filter.expression);
     h.filter = preset.filter;
+    h.picked = None;
     reload(app, log);
 }
 
@@ -741,6 +754,7 @@ pub fn set_filter(app: &mut App, log: Log, change: impl FnOnce(&mut filter::Hist
 }
 
 pub fn reset_filter(app: &mut App, log: Log) {
+    log.of_mut(app).picked = None;
     log.of_mut(app).filter = filter::HistoryFilter::default();
     log.of_mut(app).httpql_draft.clear();
     reload(app, log);

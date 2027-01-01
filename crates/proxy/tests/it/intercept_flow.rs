@@ -542,7 +542,10 @@ async fn history_scope_filter_reads_the_full_url() -> TestResult {
         &TrafficQueryFilter::default(),
         TrafficSort::default(),
         TrafficPage::default(),
-        Some(&keep),
+        Some(domain::store::ScopeCheck {
+            contains: &keep,
+            only: true,
+        }),
     )?;
     let paths: Vec<&str> = result.rows.iter().map(|r| r.record.path.as_str()).collect();
     assert_eq!(paths, ["/api/users"]);

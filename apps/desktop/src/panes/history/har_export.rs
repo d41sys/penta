@@ -1,7 +1,7 @@
 //! History's HAR export: the chosen exchanges, or every one the filter matches, written to the
 //! workspace's `exports` folder as it is read, so that none is left out.
 
-use domain::store::{TrafficQueryFilter, TrafficSort};
+use domain::store::{ScopeCheck, TrafficQueryFilter, TrafficSort};
 use domain::{ExportRedactor, export_traffic_har_redacted, save_traffic_har};
 
 use super::host::EXPORT_DIR;
@@ -50,9 +50,12 @@ impl Host {
                         sort,
                     } => {
                         let keep = |url: &str| scope.url_in_scope(url);
-                        let keep: Option<&dyn Fn(&str) -> bool> = in_scope_only.then_some(&keep);
+                        let check = ScopeCheck {
+                            contains: &keep,
+                            only: in_scope_only,
+                        };
                         let (ids, unjudged) = store
-                            .matching_traffic_ids(&filter, sort, keep)
+                            .matching_traffic_ids(&filter, sort, Some(check))
                             .map_err(|e| e.to_string())?;
                         unread = unjudged;
                         ids

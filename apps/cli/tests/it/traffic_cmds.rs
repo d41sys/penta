@@ -104,3 +104,72 @@ async fn a_saved_hook_and_host_rule_hold_for_what_is_sent() -> TestResult {
     assert!(!seen.recv().await.ok_or("nothing sent")?.contains("x-tag"));
     Ok(())
 }
+
+#[test]
+fn search_filters_shows_columns_and_tallies_values() -> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().join("w");
+    let layout = domain::init_workspace(&dir, "w", &["127.0.0.1:3000".to_string()])?;
+    let store = domain::WorkspaceStore::open(&layout.db_file)?;
+    for (path, cookie) in [
+        ("/weak?user=7", "sid=a"),
+        ("/safe?user=7", "sid=b; Secure"),
+        ("/formula?user=%3D1%2B1", "sid=c"),
+    ] {
+        store.record_traffic(&domain::TrafficRecord {
+            method: "GET".into(),
+            host: "127.0.0.1:3000".into(),
+            path: path.into(),
+            status_code: 200,
+            response_headers_json: serde_json::json!([
+                ["Set-Cookie", cookie],
+                ["X-Name", "a\u{202e}b"]
+            ])
+            .to_string(),
+            ..domain::TrafficRecord::default()
+        })?;
+    }
+    drop(store);
+    let run = |args: &[&str]| -> std::io::Result<(bool, String, String)> {
+        let out = crate::cli()
+            .args(["search", "--workspace"])
+            .arg(&dir)
+            .args(args)
+            .output()?;
+        Ok((
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        ))
+    };
+    let (ok, out, err) = run(&[
+        "--filter",
+        "resp.cookie_without:secure",
+        "--column",
+        "req.param.user",
+    ])?;
+    assert!(ok, "{err}");
+    assert!(
+        out.contains("/weak") && out.contains("req.param.user=7"),
+        "{out}"
+    );
+    assert!(!out.contains("/safe"), "{out}");
+    let (ok, out, err) = run(&["--values", "req.param.user", "--csv"])?;
+    assert!(ok, "{err}");
+    assert_eq!(out, "value,count,exchanges\r\n7,2,2 1\r\n\"'=1+1\",1,3\r\n");
+    // A value that turns the line around is spelled out, beside its exchange and on its own.
+    for args in [
+        &["--column", "resp.header.x-name"][..],
+        &["--values", "resp.header.x-name"],
+    ] {
+        let (ok, out, err) = run(args)?;
+        assert!(ok, "{err}");
+        assert!(
+            out.contains("a\\u{202e}b") && !out.contains('\u{202e}'),
+            "{out}"
+        );
+    }
+    let (ok, _, err) = run(&["--filter", "stauts == 1"])?;
+    assert!(!ok && err.contains("unknown field 'stauts'"), "{err}");
+    Ok(())
+}
