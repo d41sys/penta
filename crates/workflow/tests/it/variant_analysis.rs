@@ -1,12 +1,12 @@
 //! Integration and security tests for PR-11 (`S3-3` / `W13`):
 //! - Canonical workflow `W13` catalog registration
 //! - Multi-framework white-box route extraction (linear O(N), zero regexes)
-//! - White-box route to black-box traffic & AssetGraph matching
+//! - Bidirectional white-box <-> black-box route-to-traffic & AssetGraph matching
 
 use domain::{AssetGraph, AssetKind, AssetNode, TrafficRecord};
 use serde_json::json;
 use workflow::{
-    HttpMethod, RouteFramework, VariantFindingInput, VariantSinkKind,
+    HttpMethod, RouteFramework, VariantFindingInput, VariantSinkKind, build_opengrep_cli_args,
     correlate_routes_with_blackbox, extract_routes_from_source, generate_opengrep_variant_rule,
     normalize_concrete_path, normalize_route_template, parse_opengrep_rule_yaml,
 };
@@ -231,7 +231,7 @@ fn extracts_routes_across_major_web_frameworks_deterministically() {
 }
 
 #[test]
-fn route_matching_handles_params_queries_slashes_methods_and_non_matches() {
+fn bidirectional_route_matching_handles_params_queries_slashes_methods_and_non_matches() {
     assert_eq!(
         normalize_concrete_path("https://api.example.com/api/v1/users/42/?expand=roles#top"),
         "/api/v1/users/42"
@@ -284,63 +284,55 @@ fn route_matching_handles_params_queries_slashes_methods_and_non_matches() {
 
     let index = correlate_routes_with_blackbox(&routes, &graph, &traffic);
 
-    // Correlations are sorted by file and line: `/users/me`, `/users/:id`, `/users/:id/roles`.
-    let [me, by_id, roles] = index.correlations.as_slice() else {
-        panic!("one correlation per route: {:?}", index.correlations);
-    };
-    assert_eq!(by_id.route.normalized_path, "/api/v1/users/{id}");
-    assert_eq!(by_id.route.file_path, "src/routes/users.ts");
-    assert_eq!(by_id.route.line, 3);
-
-    // The literal route takes only its own path, at full confidence.
-    assert_eq!(me.route.normalized_path, "/api/v1/users/me");
-    assert_eq!(me.matched_traffic.len(), 1);
-    assert_eq!(me.matched_traffic[0].traffic_id, 104);
-    assert_eq!(me.matched_traffic[0].confidence, 100);
-
-    // Traffic 101, 102 and 104 match GET /api/v1/users/:id. The method mismatch (103, DELETE) and
-    // the unrelated path (106) match nothing.
-    let mut ids: Vec<i64> = by_id.matched_traffic.iter().map(|t| t.traffic_id).collect();
-    ids.sort_unstable();
-    assert_eq!(ids, [101, 102, 104]);
-    for hit in &by_id.matched_traffic {
-        assert_eq!(hit.confidence, 92);
-        let id = if hit.traffic_id == 104 { "me" } else { "42" };
-        assert_eq!(hit.captured_params.get("id").map(String::as_str), Some(id));
-    }
-
-    let Some(asset) = by_id
-        .matched_assets
-        .iter()
-        .find(|a| a.asset_id == "endpoint:GET:/api/v1/users/42")
-    else {
-        panic!("the asset matches the parameterized route");
-    };
+    // Black-box -> White-box: traffic 101 and 102 map cleanly to GET /api/v1/users/:id with captured id="42"
+    let jump_101 = index.jump_traffic_to_source(101);
+    assert_eq!(jump_101.len(), 1);
+    assert_eq!(jump_101[0].route.normalized_path, "/api/v1/users/{id}");
+    assert_eq!(jump_101[0].route.file_path, "src/routes/users.ts");
+    assert_eq!(jump_101[0].route.line, 3);
+    assert_eq!(jump_101[0].confidence, 92);
     assert_eq!(
-        asset.captured_params.get("id").map(String::as_str),
+        jump_101[0].captured_params.get("id").map(String::as_str),
         Some("42")
     );
-    for correlation in [me, roles] {
-        assert!(
-            correlation
-                .matched_assets
-                .iter()
-                .all(|a| a.asset_id != "endpoint:GET:/api/v1/users/42")
-        );
-    }
+
+    let jump_102 = index.jump_traffic_to_source(102);
+    assert_eq!(jump_102.len(), 1);
+    assert_eq!(jump_102[0].route.normalized_path, "/api/v1/users/{id}");
+
+    // Method mismatch (DELETE) and unrelated path must produce zero matches
+    assert!(index.jump_traffic_to_source(103).is_empty());
+    assert!(index.jump_traffic_to_source(106).is_empty());
     assert!(
         index
-            .correlations
-            .iter()
-            .flat_map(|c| &c.matched_assets)
-            .all(|a| a.asset_id != "endpoint:/api/v1/unrelated")
+            .jump_asset_to_source("endpoint:/api/v1/unrelated")
+            .is_empty()
     );
 
-    assert_eq!(roles.route.line, 4);
-    assert_eq!(roles.matched_traffic.len(), 1);
-    assert_eq!(roles.matched_traffic[0].traffic_id, 105);
+    // Specificity ranking: exact literal `/api/v1/users/me` (100) outranks `/api/v1/users/{id}` (92)
+    let jump_104 = index.jump_traffic_to_source(104);
+    assert_eq!(jump_104.len(), 2);
+    assert_eq!(jump_104[0].route.normalized_path, "/api/v1/users/me");
+    assert_eq!(jump_104[0].confidence, 100);
+    assert_eq!(jump_104[1].route.normalized_path, "/api/v1/users/{id}");
+    assert_eq!(jump_104[1].confidence, 92);
+
+    // AssetGraph -> White-box jump
+    let asset_jump = index.jump_asset_to_source("endpoint:GET:/api/v1/users/42");
+    assert_eq!(asset_jump.len(), 1);
+    assert_eq!(asset_jump[0].route.line, 3);
     assert_eq!(
-        roles.matched_traffic[0]
+        asset_jump[0].captured_params.get("id").map(String::as_str),
+        Some("42")
+    );
+
+    // White-box -> Black-box jump from source file + line
+    let source_jump = index.jump_source_to_blackbox("src/routes/users.ts", Some(4));
+    assert_eq!(source_jump.len(), 1);
+    assert_eq!(source_jump[0].matched_traffic.len(), 1);
+    assert_eq!(source_jump[0].matched_traffic[0].traffic_id, 105);
+    assert_eq!(
+        source_jump[0].matched_traffic[0]
             .captured_params
             .get("id")
             .map(String::as_str),
@@ -414,7 +406,55 @@ fn opengrep_yaml_generation_prevents_yaml_injection_across_adversarial_payloads(
             assert!(!trimmed.starts_with("- id: evil"));
         }
     }
+
+    let args = build_opengrep_cli_args(
+        std::path::Path::new("/tmp/rule.yaml"),
+        std::path::Path::new("/tmp/repo"),
+    )?;
+    assert_eq!(args.first().map(String::as_str), Some("scan"));
+    assert!(args.iter().any(|a| a == "--"));
     Ok(())
+}
+
+#[test]
+fn build_opengrep_cli_args_rejects_option_injection_urls_and_control_bytes() {
+    use std::path::Path;
+
+    let valid_rule = Path::new("/tmp/rule.yaml");
+    let valid_repo = Path::new("/tmp/repo");
+
+    let bad_rules = [
+        "--config=https://evil.test/r.yml",
+        "-",
+        "-repo",
+        "https://evil.test/r.yml",
+        "/tmp/rule\0.yaml",
+        "/tmp/rule\n.yaml",
+        "",
+        "   ",
+    ];
+    for bad in bad_rules {
+        assert!(
+            build_opengrep_cli_args(Path::new(bad), valid_repo).is_err(),
+            "expected rule_file={bad:?} to be rejected"
+        );
+    }
+
+    let bad_targets = [
+        "--config=https://evil.test/r.yml",
+        "-",
+        "-repo",
+        "/tmp/repo\0dir",
+        "/tmp/repo\ndir",
+        "",
+        "   ",
+    ];
+    for bad in bad_targets {
+        assert!(
+            build_opengrep_cli_args(valid_rule, Path::new(bad)).is_err(),
+            "expected target_dir={bad:?} to be rejected"
+        );
+    }
 }
 
 #[test]
@@ -451,36 +491,26 @@ fn unknown_http_methods_only_match_wildcard_routes_never_typed_verbs() {
 
     let index = correlate_routes_with_blackbox(&routes, &graph, &traffic);
 
-    for correlation in &index.correlations {
-        let traffic: Vec<i64> = correlation
-            .matched_traffic
-            .iter()
-            .map(|t| t.traffic_id)
-            .collect();
-        let assets: Vec<&str> = correlation
-            .matched_assets
-            .iter()
-            .map(|a| a.asset_id.as_str())
-            .collect();
-        if correlation.route.method == HttpMethod::Any {
-            // An explicit unrecognized verb matches ONLY the HttpMethod::Any route, with the
-            // non-exact penalty.
-            assert_eq!(traffic, [204]);
-            assert!(correlation.matched_traffic[0].confidence < 92);
-            assert_eq!(assets, ["endpoint:TRACE:/api/v1/users/42/audit"]);
-        } else {
-            // Explicit unrecognized verbs must NOT match GET/POST routes. An empty method remains
-            // wildcard Any and matches typed routes.
-            assert_eq!(traffic, [205]);
-            assert!(assets.is_empty());
-        }
-    }
-    assert_eq!(
+    // Explicit unrecognized verbs must NOT match GET/POST routes.
+    assert!(index.jump_traffic_to_source(201).is_empty());
+    assert!(index.jump_traffic_to_source(202).is_empty());
+    assert!(index.jump_traffic_to_source(203).is_empty());
+    assert!(
         index
-            .correlations
-            .iter()
-            .filter(|c| c.route.method == HttpMethod::Any)
-            .count(),
-        1
+            .jump_asset_to_source("endpoint:TRACE:/api/v1/users/42")
+            .is_empty()
     );
+
+    // Explicit unrecognized verb matches ONLY HttpMethod::Any route with non-exact penalty.
+    let trace_any = index.jump_traffic_to_source(204);
+    assert_eq!(trace_any.len(), 1);
+    assert_eq!(trace_any[0].route.method, HttpMethod::Any);
+    assert!(trace_any[0].confidence < 92);
+
+    let trace_asset_any = index.jump_asset_to_source("endpoint:TRACE:/api/v1/users/42/audit");
+    assert_eq!(trace_asset_any.len(), 1);
+    assert_eq!(trace_asset_any[0].route.method, HttpMethod::Any);
+
+    // Empty method remains wildcard Any and matches typed routes.
+    assert_eq!(index.jump_traffic_to_source(205).len(), 2);
 }

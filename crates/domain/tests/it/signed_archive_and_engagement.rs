@@ -1,6 +1,7 @@
 //! Integration tests for Issue #147:
 //! - Real `WorkspaceStore` (`workspace.sqlite`) archive export, verification, and full SQLite row restoration
 //! - Deterministic lexicographical tar ordering and normalized tar/gzip headers
+//! - `ArchiveIntegrityReceipt`, `compute_archive_integrity_receipt`, and `canonical_archive_receipt_bytes`
 
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -8,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use domain::archive::{
+    ARCHIVE_RECEIPT_DOMAIN, canonical_archive_receipt_bytes, compute_archive_integrity_receipt,
     export_workspace_archive, restore_workspace_archive, verify_workspace_archive,
 };
 use domain::{
@@ -212,9 +214,9 @@ fn real_workspace_sqlite_exports_verifies_and_restores_all_rows_intact()
 }
 
 #[test]
-fn reproducible_archive_exports_are_identical_and_detect_one_byte_tamper()
+fn reproducible_archive_exports_yield_identical_receipts_and_detect_one_byte_tamper()
 -> Result<(), Box<dyn std::error::Error>> {
-    let sandbox = unique_tmp("reproducible-export");
+    let sandbox = unique_tmp("reproducible-receipt");
     let ws_a = sandbox.join("ws-a");
     let ws_b = sandbox.join("ws-b");
     let archive_a = sandbox.join("a.tar.gz");
@@ -256,10 +258,37 @@ fn reproducible_archive_exports_are_identical_and_detect_one_byte_tamper()
     assert_eq!(sum_a.archive_blake3, sum_b.archive_blake3);
     assert_eq!(fs::read(&archive_a)?, fs::read(&archive_b)?);
 
-    // 1-byte change in workspace content alters archive_blake3
+    let receipt_a =
+        compute_archive_integrity_receipt(&archive_a, "evidence-key-1", 1_700_000_200_000)?;
+    let receipt_b =
+        compute_archive_integrity_receipt(&archive_b, "evidence-key-1", 1_700_000_200_000)?;
+    assert_eq!(receipt_a, receipt_b);
+    assert_eq!(receipt_a.archive_blake3, sum_a.archive_blake3);
+    assert_eq!(receipt_a.file_count, 6);
+
+    let canonical_a = canonical_archive_receipt_bytes(&receipt_a);
+    let canonical_b = canonical_archive_receipt_bytes(&receipt_b);
+    assert_eq!(canonical_a, canonical_b);
+    let expected_prefix = format!("{ARCHIVE_RECEIPT_DOMAIN}\0");
+    assert!(canonical_a.starts_with(expected_prefix.as_bytes()));
+
+    // Mutating receipt metadata changes canonical bytes
+    let mut different_key_receipt = receipt_a.clone();
+    different_key_receipt.key_id = "evidence-key-2".to_string();
+    assert_ne!(
+        canonical_a,
+        canonical_archive_receipt_bytes(&different_key_receipt)
+    );
+
+    // 1-byte change in workspace content alters archive_blake3, manifest_blake3, and canonical receipt bytes
     fs::write(ws_b.join("notes.md"), b"# NoteS\n")?;
     let sum_mod = export_workspace_archive(&ws_b, &archive_modified, created_at_ms)?;
     assert_ne!(sum_mod.archive_blake3, sum_a.archive_blake3);
+    let receipt_mod =
+        compute_archive_integrity_receipt(&archive_modified, "evidence-key-1", 1_700_000_200_000)?;
+    assert_ne!(receipt_mod.archive_blake3, receipt_a.archive_blake3);
+    assert_ne!(receipt_mod.manifest_blake3, receipt_a.manifest_blake3);
+    assert_ne!(canonical_archive_receipt_bytes(&receipt_mod), canonical_a);
 
     // 1-byte tamper directly on the exported `.tar.gz` alters raw archive BLAKE3 and fails closed
     let mut tampered_bytes = fs::read(&archive_a)?;
@@ -268,8 +297,12 @@ fn reproducible_archive_exports_are_identical_and_detect_one_byte_tamper()
     let tampered_archive = sandbox.join("tampered-raw.tar.gz");
     fs::write(&tampered_archive, &tampered_bytes)?;
     let tampered_digest = blake3::hash(&tampered_bytes).to_hex().to_string();
-    assert_ne!(tampered_digest, sum_a.archive_blake3);
+    assert_ne!(tampered_digest, receipt_a.archive_blake3);
     assert!(verify_workspace_archive(&tampered_archive).is_err());
+    assert!(
+        compute_archive_integrity_receipt(&tampered_archive, "evidence-key-1", 1_700_000_200_000)
+            .is_err()
+    );
 
     let _ = fs::remove_dir_all(&sandbox);
     Ok(())
