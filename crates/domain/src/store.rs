@@ -2528,23 +2528,31 @@ impl WorkspaceStore {
         Ok(conn.last_insert_rowid())
     }
 
-    /// What was sent to the model and what it answered in one turn of a run, as JSON; the last
-    /// one recorded when the run was resumed.
-    pub fn llm_turn_texts(
-        &self,
-        session_id: &str,
-        turn_index: i64,
-    ) -> Result<Option<(String, String)>, StoreError> {
+    /// The id of the newest turn with a model; 0 when there is none.
+    pub fn last_llm_turn_id(&self) -> Result<i64, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(
+            conn.query_row("SELECT COALESCE(MAX(id), 0) FROM llm_sessions", [], |row| {
+                row.get(0)
+            })?,
+        )
+    }
+
+    /// The first turn with a model recorded after the turn `id`.
+    pub fn llm_turn_after(&self, id: i64) -> Result<Option<LlmTurnRecord>, StoreError> {
         let conn = self
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         Ok(conn
             .query_row(
-                "SELECT request_json, response_json FROM llm_sessions
-                 WHERE session_id = ?1 AND turn_index = ?2 ORDER BY id DESC LIMIT 1",
-                params![session_id, turn_index],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                "SELECT id, session_id, turn_index, timestamp_ms, provider, model, request_json, response_json, prompt_tokens, completion_tokens
+                 FROM llm_sessions WHERE id > ?1 ORDER BY id LIMIT 1",
+                params![id],
+                llm_turn_row,
             )
             .optional()?)
     }
@@ -2558,22 +2566,7 @@ impl WorkspaceStore {
             "SELECT id, session_id, turn_index, timestamp_ms, provider, model, request_json, response_json, prompt_tokens, completion_tokens
              FROM llm_sessions WHERE session_id = ?1 ORDER BY turn_index ASC, id ASC",
         )?;
-        let rows = stmt.query_map(params![session_id], |row| {
-            let pt: i64 = row.get(8)?;
-            let ct: i64 = row.get(9)?;
-            Ok(LlmTurnRecord {
-                id: row.get(0)?,
-                session_id: row.get(1)?,
-                turn_index: row.get(2)?,
-                timestamp_ms: row.get(3)?,
-                provider: row.get(4)?,
-                model: row.get(5)?,
-                request_json: row.get(6)?,
-                response_json: row.get(7)?,
-                prompt_tokens: u64::try_from(pt).unwrap_or(0),
-                completion_tokens: u64::try_from(ct).unwrap_or(0),
-            })
-        })?;
+        let rows = stmt.query_map(params![session_id], llm_turn_row)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
@@ -3246,6 +3239,20 @@ impl WorkspaceStore {
             params![key, value, updated_at_ms],
         )?;
         refused
+    }
+
+    /// What follows `start` in each key that begins with it.
+    pub fn kv_keys_after(&self, start: &str) -> Result<Vec<String>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT substr(key, length(?1) + 1) FROM workspace_kv
+             WHERE substr(key, 1, length(?1)) = ?1",
+        )?;
+        let keys = stmt.query_map(params![start], |row| row.get(0))?;
+        Ok(keys.collect::<Result<_, _>>()?)
     }
 
     /// Forget `key` and whatever it holds, so its default applies. Only for a person who asks
@@ -5388,36 +5395,47 @@ impl WorkspaceStore {
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let changed = match expected {
-            None => conn.execute(
-                "INSERT INTO vault_secrets (canonical_key, env, folder, name, sealed_record_json, updated_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(canonical_key) DO NOTHING",
-                params![
-                    row.canonical_key,
-                    row.env,
-                    row.folder,
-                    row.name,
-                    row.sealed_record_json,
-                    row.updated_at_ms
-                ],
-            )?,
-            Some(old) => conn.execute(
-                "UPDATE vault_secrets SET env = ?2, folder = ?3, name = ?4,
-                   sealed_record_json = ?5, updated_at_ms = ?6
-                 WHERE canonical_key = ?1 AND sealed_record_json = ?7",
-                params![
-                    row.canonical_key,
-                    row.env,
-                    row.folder,
-                    row.name,
-                    row.sealed_record_json,
-                    row.updated_at_ms,
-                    old
-                ],
-            )?,
-        };
-        Ok(changed == 1)
+        swap_vault_row(&conn, expected, row)
+    }
+
+    /// [`Self::swap_vault_secret_row`] for several rows, each with what is expected to be stored
+    /// under its key: all are written, or, when one of them changed meanwhile, none.
+    pub fn swap_vault_secret_rows(
+        &self,
+        rows: &[(Option<String>, VaultSecretRow)],
+    ) -> Result<bool, StoreError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (expected, row) in rows {
+            if !swap_vault_row(&tx, expected.as_deref(), row)? {
+                // Dropped, the transaction takes the rows before this one back.
+                return Ok(false);
+            }
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// The sealed Vault secret row of `canonical_key`, if there is one.
+    pub fn vault_secret_row(
+        &self,
+        canonical_key: &str,
+    ) -> Result<Option<VaultSecretRow>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(conn
+            .query_row(
+                "SELECT canonical_key, env, folder, name, sealed_record_json, updated_at_ms
+                 FROM vault_secrets WHERE canonical_key = ?1",
+                params![canonical_key],
+                vault_secret_row,
+            )
+            .optional()?)
     }
 
     /// Remove one sealed Vault secret row (the whole record, every version).
@@ -5443,16 +5461,7 @@ impl WorkspaceStore {
              FROM vault_secrets ORDER BY canonical_key ASC",
         )?;
         let rows = stmt
-            .query_map([], |r| {
-                Ok(VaultSecretRow {
-                    canonical_key: r.get(0)?,
-                    env: r.get(1)?,
-                    folder: r.get(2)?,
-                    name: r.get(3)?,
-                    sealed_record_json: r.get(4)?,
-                    updated_at_ms: r.get(5)?,
-                })
-            })?
+            .query_map([], vault_secret_row)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
@@ -6687,6 +6696,74 @@ fn ensure_private_db_file(path: &Path) -> Result<(), StoreError> {
         }
     }
     Ok(())
+}
+
+/// The columns of `llm_sessions`, in the order of [`LlmTurnRecord`].
+fn llm_turn_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LlmTurnRecord> {
+    let pt: i64 = row.get(8)?;
+    let ct: i64 = row.get(9)?;
+    Ok(LlmTurnRecord {
+        id: row.get(0)?,
+        session_id: row.get(1)?,
+        turn_index: row.get(2)?,
+        timestamp_ms: row.get(3)?,
+        provider: row.get(4)?,
+        model: row.get(5)?,
+        request_json: row.get(6)?,
+        response_json: row.get(7)?,
+        prompt_tokens: u64::try_from(pt).unwrap_or(0),
+        completion_tokens: u64::try_from(ct).unwrap_or(0),
+    })
+}
+
+/// The six columns of `vault_secrets`, in the order every query here names them.
+fn vault_secret_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<VaultSecretRow> {
+    Ok(VaultSecretRow {
+        canonical_key: r.get(0)?,
+        env: r.get(1)?,
+        folder: r.get(2)?,
+        name: r.get(3)?,
+        sealed_record_json: r.get(4)?,
+        updated_at_ms: r.get(5)?,
+    })
+}
+
+/// See [`WorkspaceStore::swap_vault_secret_row`].
+fn swap_vault_row(
+    conn: &Connection,
+    expected: Option<&str>,
+    row: &VaultSecretRow,
+) -> Result<bool, StoreError> {
+    let changed = match expected {
+        None => conn.execute(
+            "INSERT INTO vault_secrets (canonical_key, env, folder, name, sealed_record_json, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(canonical_key) DO NOTHING",
+            params![
+                row.canonical_key,
+                row.env,
+                row.folder,
+                row.name,
+                row.sealed_record_json,
+                row.updated_at_ms
+            ],
+        )?,
+        Some(old) => conn.execute(
+            "UPDATE vault_secrets SET env = ?2, folder = ?3, name = ?4,
+               sealed_record_json = ?5, updated_at_ms = ?6
+             WHERE canonical_key = ?1 AND sealed_record_json = ?7",
+            params![
+                row.canonical_key,
+                row.env,
+                row.folder,
+                row.name,
+                row.sealed_record_json,
+                row.updated_at_ms,
+                old
+            ],
+        )?,
+    };
+    Ok(changed == 1)
 }
 
 fn protection_audit_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProtectionAuditRow> {

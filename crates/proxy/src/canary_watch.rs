@@ -6,25 +6,34 @@
 //!
 //! What plants a honeytoken is no leak. A request the person makes with a tool of theirs
 //! (Repeater, Intruder, a script, …) marks the canary as planted at that host, and from then on
-//! that host may show it. So may a host the canary's placement names, which is how to say that
-//! it was planted some other way. Anything else raises the alarm, requests of an agent and
-//! through the proxy included. WebSocket messages and terminal output are not looked at.
+//! that host may show it, and a model may quote it from there. So it is with a host the canary's
+//! placement names, which is how to say that it was planted some other way. Anything else raises
+//! the alarm, requests of an agent and through the proxy included. WebSocket messages and terminal output are not looked at.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::collections::BTreeSet;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use domain::{
-    BlobStore, EventBus, EventKind, HeaderList, HoneytokenRow, StoreError, TrafficRecord,
-    TrafficTool, WorkspaceEvent, WorkspaceStore,
+    BlobStore, EventBus, EventKind, HeaderList, HoneytokenRow, LlmTurnRecord, StoreError,
+    TrafficRecord, TrafficState, TrafficTool, WorkspaceEvent, WorkspaceStore,
 };
-use protect::StoredHoneytokens;
+use protect::{SavedCanary, StoredHoneytokens};
+use serde_json::Value;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::oneshot;
 
 use crate::encoding::decode_body_for_text;
 
-/// The hosts each canary was planted at, by its id.
-const PLANTED_KEY: &str = "honeytokens_planted";
+/// Before the id of a canary and, after a colon, a host it was planted at: a key for each, so that
+/// two processes never write over what the other noted.
+const PLANTED_START: &str = "honeytokens_planted:";
+
+/// How long after a read that failed the next try is made.
+const RETRY: Duration = Duration::from_secs(1);
+/// Tries at the end, before what could not be read is given up.
+const LAST_TRIES: usize = 3;
+/// Exchanges remembered as looked at.
+const DONE_KEPT: usize = 4_096;
 
 /// The running watch. Dropping it ends it once it has looked at what was already recorded.
 #[derive(Debug)]
@@ -41,32 +50,51 @@ impl CanaryWatch {
         let (stop, mut stopped) = oneshot::channel();
         let mut watch = Watch {
             honeytokens: StoredHoneytokens::new(store.clone(), bus.clone()),
-            newest: store.last_traffic_id().unwrap_or(0),
+            waiting: BTreeSet::new(),
+            missed: false,
+            done: BTreeSet::new(),
+            done_to: store.last_traffic_id().unwrap_or(0),
+            last_turn: store.last_llm_turn_id().unwrap_or(0),
             store,
             blobs,
         };
         let task = tokio::spawn(async move {
+            // Something could not be read: it is tried again.
+            let mut behind = false;
             loop {
                 let seen = tokio::select! {
                     biased;
                     event = events.recv() => match event {
                         Ok(event) => match Seen::of(&event) {
-                            Some(seen) => seen,
-                            None => continue,
+                            None if !behind => continue,
+                            seen => seen,
                         },
-                        Err(RecvError::Lagged(_)) => Seen::Missed,
+                        Err(RecvError::Lagged(_)) => Some(Seen::Missed),
                         Err(RecvError::Closed) => break,
                     },
                     _ = &mut stopped => break,
+                    () = tokio::time::sleep(RETRY), if behind => None,
                 };
-                let looked = tokio::task::spawn_blocking(move || {
-                    // The next event reads the store again, so a failed read is not the end.
-                    let _ = watch.look(&seen);
-                    watch
-                });
-                match looked.await {
-                    Ok(back) => watch = back,
-                    Err(_) => break,
+                match seen {
+                    Some(Seen::Exchange(id)) if !watch.done.contains(&id) => {
+                        watch.waiting.insert(id);
+                    }
+                    Some(Seen::Missed) => watch.missed = true,
+                    _ => {}
+                }
+                match looked(watch).await {
+                    Some((back, failed)) => (watch, behind) = (back, failed),
+                    None => return,
+                }
+            }
+            for _ in 0..LAST_TRIES {
+                if !behind {
+                    return;
+                }
+                tokio::time::sleep(RETRY / 4).await;
+                match looked(watch).await {
+                    Some((back, failed)) => (watch, behind) = (back, failed),
+                    None => return,
                 }
             }
         });
@@ -80,12 +108,20 @@ impl CanaryWatch {
     }
 }
 
+/// [`Watch::look`] off the async threads; with the watch, whether something is left to read.
+async fn looked(mut watch: Watch) -> Option<(Watch, bool)> {
+    tokio::task::spawn_blocking(move || {
+        let failed = watch.look().is_err();
+        (watch, failed)
+    })
+    .await
+    .ok()
+}
+
 enum Seen {
     Exchange(i64),
-    Answer {
-        session: String,
-        turn: i64,
-    },
+    /// A model answered: its turn is found by its number.
+    Answer,
     /// More events than the bus holds went by.
     Missed,
 }
@@ -96,11 +132,7 @@ impl Seen {
             EventKind::TrafficExchangeCaptured => {
                 event.payload["traffic_id"].as_i64().map(Self::Exchange)
             }
-            EventKind::AgentTurnCompleted => Some(Self::Answer {
-                session: event.payload["session_id"].as_str()?.to_string(),
-                // The event counts turns from one.
-                turn: event.payload["turn"].as_i64()? - 1,
-            }),
+            EventKind::AgentTurnCompleted => Some(Self::Answer),
             _ => None,
         }
     }
@@ -110,39 +142,70 @@ struct Watch {
     honeytokens: StoredHoneytokens,
     store: WorkspaceStore,
     blobs: BlobStore,
-    /// The newest exchange looked at.
-    newest: i64,
+    /// Exchanges to look at.
+    waiting: BTreeSet<i64>,
+    /// Exchanges may have been recorded that no event named.
+    missed: bool,
+    /// Exchanges looked at, so that none counts twice. Those up to `done_to` are not kept here.
+    done: BTreeSet<i64>,
+    done_to: i64,
+    /// The last turn with a model looked at.
+    last_turn: i64,
 }
 
 impl Watch {
-    fn look(&mut self, seen: &Seen) -> Result<(), StoreError> {
-        match seen {
-            Seen::Exchange(id) => {
-                self.newest = self.newest.max(*id);
-                self.exchange(*id)
-            }
-            Seen::Answer { session, turn } => self.answer(session, *turn),
-            Seen::Missed => {
-                let missed = self.store.traffic_ids_after(self.newest)?;
-                for id in missed.into_iter().rev() {
-                    self.newest = id;
-                    self.exchange(id)?;
+    /// Look at all that is new. What could not be read stays for the next call, and the first
+    /// reason is returned.
+    fn look(&mut self) -> Result<(), StoreError> {
+        if self.missed {
+            let ids = self.store.traffic_ids_after(self.done_to)?;
+            self.waiting
+                .extend(ids.into_iter().filter(|id| !self.done.contains(id)));
+            self.missed = false;
+        }
+        let saved = self.honeytokens.saved()?;
+        let mut result = Ok(());
+        for id in std::mem::take(&mut self.waiting) {
+            match self.exchange(id, &saved) {
+                // Its event comes once it is complete.
+                Ok(Looked::TooEarly) => {}
+                Ok(Looked::Done) => {
+                    self.done.insert(id);
                 }
-                Ok(())
+                Err(why) => {
+                    self.waiting.insert(id);
+                    result = result.and(Err(why));
+                }
             }
         }
+        while self.done.len() > DONE_KEPT {
+            self.done_to = self
+                .done
+                .pop_first()
+                .map_or(self.done_to, |id| id.max(self.done_to));
+        }
+        if saved.is_empty() {
+            self.last_turn = self.store.last_llm_turn_id()?;
+        }
+        while let Some(turn) = self.store.llm_turn_after(self.last_turn)? {
+            self.answer(&turn, &saved)?;
+            self.last_turn = turn.id;
+        }
+        result
     }
 
-    fn exchange(&self, id: i64) -> Result<(), StoreError> {
-        let saved = self.honeytokens.saved()?;
+    fn exchange(&self, id: i64, saved: &[SavedCanary]) -> Result<Looked, StoreError> {
         if saved.is_empty() {
-            return Ok(());
+            return Ok(Looked::Done);
         }
         let Some(row) = self.store.get_traffic_by_id(id)? else {
-            return Ok(());
+            return Ok(Looked::Done);
         };
+        if row.state == TrafficState::Pending {
+            return Ok(Looked::TooEarly);
+        }
         if row.tool == TrafficTool::Import {
-            return Ok(());
+            return Ok(Looked::Done);
         }
         let request = [
             row.path.clone(),
@@ -156,40 +219,56 @@ impl Watch {
                 &row.response_headers_json,
             ),
         ];
-        for canary in &saved {
+        // Counted only once all of them are judged: an exchange tried again counts once.
+        let mut alarms = Vec::new();
+        let mut result = Ok(Looked::Done);
+        for canary in saved {
             let sent = request.iter().any(|part| canary.is_in(part));
             if !sent && !response.iter().any(|part| canary.is_in(part)) {
                 continue;
             }
             let canary = canary.row();
-            if sent && by_the_person(row.tool) {
-                self.note_planted(&canary.id, &row.host)?;
-            } else if !self.belongs_at(canary, &row)? {
-                let way = if sent { "request to" } else { "response from" };
-                self.honeytokens
-                    .hit(canary, &format!("{way} {} (History #{id})", row.host));
+            let judged = if sent && by_the_person(row.tool) {
+                self.note_planted(&canary.id, &row.host).map(|()| true)
+            } else {
+                self.belongs_at(canary, &row)
+            };
+            match judged {
+                Ok(true) => {}
+                Ok(false) => {
+                    let way = if sent { "request to" } else { "response from" };
+                    alarms.push((canary, format!("{way} {} (History #{id})", row.host)));
+                }
+                // One canary that cannot be noted does not keep the others from it.
+                Err(why) => result = Err(why),
             }
         }
-        Ok(())
+        if result.is_ok() {
+            for (canary, surface) in alarms {
+                self.honeytokens.hit(canary, &surface);
+            }
+        }
+        result
     }
 
-    fn answer(&self, session: &str, turn: i64) -> Result<(), StoreError> {
-        let saved = self.honeytokens.saved()?;
-        if saved.is_empty() {
+    fn answer(&self, turn: &LlmTurnRecord, saved: &[SavedCanary]) -> Result<(), StoreError> {
+        let quoted: Vec<_> = saved
+            .iter()
+            .filter(|canary| canary.is_in(&turn.response_json))
+            .collect();
+        if quoted.is_empty() {
             return Ok(());
         }
-        let Some((asked, answered)) = self.store.llm_turn_texts(session, turn)? else {
-            return Ok(());
-        };
-        for canary in saved.iter().filter(|canary| canary.is_in(&answered)) {
-            // What the person wrote to the model it may say back.
-            if !person_messages(&asked)
-                .iter()
-                .any(|text| canary.is_in(text))
-            {
-                self.honeytokens
-                    .hit(canary.row(), &format!("model answer in chat {session}"));
+        let asked: Vec<Value> = serde_json::from_str(&turn.request_json).unwrap_or_default();
+        let mut leaked = Vec::new();
+        for canary in quoted {
+            if !may_say(canary, &asked, &self.homes(canary.row())?) {
+                leaked.push(canary.row());
             }
+        }
+        for canary in leaked {
+            self.honeytokens
+                .hit(canary, &format!("model answer in chat {}", turn.session_id));
         }
         Ok(())
     }
@@ -202,37 +281,39 @@ impl Watch {
         decode_body_for_text(headers.get("content-encoding"), &raw)
     }
 
-    fn planted(&self) -> Result<BTreeMap<String, BTreeSet<String>>, StoreError> {
-        Ok(self
-            .store
-            .get_kv(PLANTED_KEY)?
-            .and_then(|stored| serde_json::from_str(&stored).ok())
-            .unwrap_or_default())
-    }
-
     fn note_planted(&self, id: &str, host: &str) -> Result<(), StoreError> {
-        let mut planted = self.planted()?;
-        if planted
-            .entry(id.to_string())
-            .or_default()
-            .insert(host.to_string())
-        {
+        let key = format!("{PLANTED_START}{id}:{host}");
+        if self.store.get_kv(&key)?.is_none() {
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(0));
-            self.store
-                .set_kv(PLANTED_KEY, &serde_json::to_string(&planted)?, now)?;
+            self.store.set_kv(&key, "", now)?;
         }
         Ok(())
+    }
+
+    /// The names of the hosts the canary may be seen at: where it was planted and what its
+    /// placement says.
+    fn homes(&self, canary: &HoneytokenRow) -> Result<BTreeSet<String>, StoreError> {
+        let planted = self
+            .store
+            .kv_keys_after(&format!("{PLANTED_START}{}:", canary.id))?;
+        let placement = canary.placement.to_ascii_lowercase();
+        Ok(planted
+            .iter()
+            .map(|host| without_port(host).to_ascii_lowercase())
+            .chain(
+                host_words(&placement)
+                    .filter(|word| word.contains('.') || *word == "localhost")
+                    .map(str::to_string),
+            )
+            .collect())
     }
 
     /// Whether the canary may be seen at the host of `row`.
     fn belongs_at(&self, canary: &HoneytokenRow, row: &TrafficRecord) -> Result<bool, StoreError> {
         let host = row.host.to_ascii_lowercase();
-        let name = host
-            .rsplit_once(':')
-            .filter(|(_, port)| port.bytes().all(|b| b.is_ascii_digit()))
-            .map_or(host.as_str(), |(name, _)| name);
+        let name = without_port(&host);
         // The collaborator it calls back to raises that alarm itself.
         let own_address = url::Url::parse(&canary.decoy_value).is_ok_and(|url| {
             url.host_str() == Some(name) && url.port_or_known_default() == port_of(row)
@@ -240,10 +321,52 @@ impl Watch {
         Ok(own_address
             || names_host(&canary.placement, name)
             || self
-                .planted()?
-                .get(&canary.id)
-                .is_some_and(|hosts| hosts.contains(&row.host)))
+                .store
+                .get_kv(&format!("{PLANTED_START}{}:{}", canary.id, row.host))?
+                .is_some())
     }
+}
+
+enum Looked {
+    Done,
+    TooEarly,
+}
+
+fn without_port(host: &str) -> &str {
+    host.rsplit_once(':')
+        .filter(|(_, port)| port.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(host, |(name, _)| name)
+}
+
+/// Whether the model may say the canary in answer to `messages`: the person wrote it there, or
+/// every result that held it comes with the name of a host in `homes`, in itself or in the call
+/// that asked for it. What the model said before was judged then.
+fn may_say(canary: &SavedCanary, messages: &[Value], homes: &BTreeSet<String>) -> bool {
+    let mut call = String::new();
+    let (mut said, mut read_at_home) = (false, false);
+    for message in messages {
+        // A line break next to a host name must not read as a letter of it.
+        let text = message.to_string().replace("\\n", " ");
+        let holds = canary.is_in(&text);
+        match message["role"].as_str() {
+            Some("user") if holds => return true,
+            Some("assistant") => {
+                said |= holds;
+                call = text;
+            }
+            _ if holds => {
+                let named = [&call, &text].iter().any(|part| {
+                    host_words(&part.to_ascii_lowercase()).any(|word| homes.contains(word))
+                });
+                if !named {
+                    return false;
+                }
+                read_at_home = true;
+            }
+            _ => {}
+        }
+    }
+    said || read_at_home
 }
 
 fn port_of(row: &TrafficRecord) -> Option<u16> {
@@ -253,23 +376,24 @@ fn port_of(row: &TrafficRecord) -> Option<u16> {
         .port_or_known_default()
 }
 
+/// The words of `text` a host name could be.
+fn host_words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_')))
+}
+
 /// Whether the words of a placement name `host` as a whole: `shop.test/admin` does `shop.test`,
 /// `old-shop.test` does not.
 fn names_host(placement: &str, host: &str) -> bool {
-    let part_of_name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_');
-    placement
-        .to_ascii_lowercase()
-        .split(|c| !part_of_name(c))
-        .any(|word| word == host)
+    host_words(&placement.to_ascii_lowercase()).any(|word| word == host)
 }
 
-/// The tools whose requests the person writes or starts by hand.
+/// The tools whose requests the person writes or starts by hand. An agent compares accounts with
+/// Authz too, so that one does not count.
 fn by_the_person(tool: TrafficTool) -> bool {
     match tool {
         TrafficTool::Repeater
         | TrafficTool::Intruder
         | TrafficTool::Sequencer
-        | TrafficTool::Authz
         | TrafficTool::Login
         | TrafficTool::Script => true,
         TrafficTool::Proxy
@@ -277,31 +401,16 @@ fn by_the_person(tool: TrafficTool) -> bool {
         | TrafficTool::Crawler
         | TrafficTool::Discovery
         | TrafficTool::Agent
+        | TrafficTool::Authz
         | TrafficTool::Import
         | TrafficTool::Unknown => false,
     }
 }
 
-/// What the person wrote in the messages sent to a model.
-fn person_messages(messages_json: &str) -> Vec<String> {
-    #[derive(serde::Deserialize)]
-    struct Message {
-        role: String,
-        #[serde(default)]
-        content: String,
-    }
-    serde_json::from_str::<Vec<Message>>(messages_json)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|message| message.role == "user")
-        .map(|message| message.content)
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use domain::{Actor, LlmTurnRecord};
+    use domain::Actor;
     use serde_json::json;
 
     const DECOY: &str = "penta_canary_tok_5f2a";
@@ -416,13 +525,15 @@ mod tests {
         lab.exchange(TrafficTool::Proxy, "shop.test", "/", DECOY)?;
         lab.exchange(TrafficTool::Proxy, "wiki.test:443", "/keys", DECOY)?;
         lab.answer(0, &format!("What is {DECOY}?"), "")?;
+        let page = format!("GET http://shop.test:8080/ 200: {DECOY}");
+        lab.answer(1, "What does the shop say?", &page)?;
         watch.finish().await;
         assert_eq!(lab.hits()?, 0);
 
         let watch = CanaryWatch::start(lab.store.clone(), lab.blobs.clone(), &lab.bus);
         lab.exchange(TrafficTool::Agent, "evil.test", &planting, "")?;
         lab.exchange(TrafficTool::Repeater, "other.test", "/", DECOY)?;
-        lab.answer(1, "Read the keys", DECOY)?;
+        lab.answer(2, "Read the keys", DECOY)?;
         watch.finish().await;
         assert_eq!(lab.hits()?, 3);
         let alarms = lab

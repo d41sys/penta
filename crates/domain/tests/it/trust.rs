@@ -515,6 +515,10 @@ const KEYS: &[(&str, Result<&str, &str>)] = &[
     ("noise_profile", Err("how fast, not what")),
     ("privacy.v1", Err("privacy review state")),
     (
+        "honeytokens_planted:*",
+        Err("where a decoy may be seen without an alarm; it lets nothing out"),
+    ),
+    (
         "protect_vault_idle_lock",
         Err("when this workspace's own vault locks"),
     ),
