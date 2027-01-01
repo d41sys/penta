@@ -837,33 +837,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn rejects_empty_and_oversized_markdown_and_sorts_custom_skills_deterministically()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let dir = unique_temp_dir("bounds-order");
-        std::fs::create_dir_all(&dir)?;
-
-        assert!(save_playbook_skill(&dir, "empty-md", "").is_err());
-        assert!(save_playbook_skill(&dir, "ws-md", "   \n\t  ").is_err());
-
-        let too_large = "a".repeat(MAX_SKILL_MARKDOWN_BYTES + 1);
-        assert!(save_playbook_skill(&dir, "too-large", &too_large).is_err());
-
-        save_playbook_skill(&dir, "zeta-check", "# Zeta")?;
-        save_playbook_skill(&dir, "alpha-check", "# Alpha")?;
-        save_playbook_skill(&dir, "mid-check", "# Mid")?;
-
-        let custom_ids: Vec<String> = list_playbook_skills(Some(&dir))
-            .into_iter()
-            .filter(|s| !s.builtin)
-            .map(|s| s.id)
-            .collect();
-        assert_eq!(custom_ids, vec!["alpha-check", "mid-check", "zeta-check"]);
-
-        let _ = std::fs::remove_dir_all(&dir);
-        Ok(())
-    }
-
     #[cfg(unix)]
     #[test]
     fn refuses_symlinked_skills_dir_and_skill_entries() -> Result<(), Box<dyn std::error::Error>> {

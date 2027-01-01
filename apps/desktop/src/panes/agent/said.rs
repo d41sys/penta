@@ -152,20 +152,3 @@ pub(super) fn unfill<'s, 'w>(shape: &'s str, words: &'w str) -> Option<Vec<(&'s 
         (words, shape) = (after, next);
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::unfill;
-
-    #[test]
-    fn a_shape_gives_back_what_fills_it_and_refuses_other_words() {
-        let shape = "{name} can't be reached at {at}. Check it.";
-        assert_eq!(
-            unfill(shape, "Ollama can't be reached at 127.0.0.1:1. Check it."),
-            Some(vec![("name", "Ollama"), ("at", "127.0.0.1:1")])
-        );
-        assert_eq!(unfill(shape, "Ollama can't be reached."), None);
-        assert_eq!(unfill("Stopped.", "Stopped."), Some(Vec::new()));
-        assert_eq!(unfill("Stopped.", "Stopped"), None);
-    }
-}

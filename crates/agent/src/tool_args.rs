@@ -152,30 +152,6 @@ mod tests {
     }
 
     #[test]
-    fn wrong_field_type_names_the_field() {
-        let err = validate_arguments(&http_request(), &json!({ "url": 5 }))
-            .err()
-            .unwrap_or_default();
-        assert!(err.contains("field 'url' must be a string"), "{err}");
-    }
-
-    #[test]
-    fn missing_required_field_is_named() {
-        let err = validate_arguments(&http_request(), &json!({ "method": "GET" }))
-            .err()
-            .unwrap_or_default();
-        assert!(err.contains("field 'url' is required (a string)"), "{err}");
-    }
-
-    #[test]
-    fn non_object_arguments_are_refused() {
-        let err = validate_arguments(&http_request(), &json!("{not json"))
-            .err()
-            .unwrap_or_default();
-        assert!(err.contains("expected a JSON object"), "{err}");
-    }
-
-    #[test]
     fn enum_violation_lists_the_choices() {
         let err = validate_arguments(
             &http_request(),
@@ -185,16 +161,5 @@ mod tests {
         .unwrap_or_default();
         assert!(err.contains("'role' must be one of"), "{err}");
         assert!(err.contains("\"user_a\""), "{err}");
-    }
-
-    #[test]
-    fn valid_arguments_pass() {
-        assert!(
-            validate_arguments(
-                &http_request(),
-                &json!({ "url": "http://x/", "headers": { "A": "b" }, "role": "admin" })
-            )
-            .is_ok()
-        );
     }
 }

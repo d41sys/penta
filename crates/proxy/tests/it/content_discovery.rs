@@ -1,6 +1,7 @@
 //! Content discovery against an app that answers unknown paths with a soft 404.
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use domain::{TrafficTool, WorkspaceStore};
@@ -12,7 +13,9 @@ use hyper_util::rt::TokioIo;
 use policy::{EgressPacer, NoiseProfile, PaceConfig, ScopePolicy};
 use proxy::discovery::{DiscoveryConfig, run_content_discovery};
 use proxy::intruder::{AttackContext, AttackControl};
+use proxy::scan_report::UntestedReason;
 use proxy::wordlists::WordSource;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 fn route(path: &str) -> (u16, Option<&'static str>, String) {
@@ -146,5 +149,114 @@ async fn refuses_an_out_of_scope_base() -> Result<(), Box<dyn std::error::Error>
     let report = run_content_discovery(&cfg, ctx, &AttackControl::default(), |_| {}).await;
     assert!(report.error.is_some_and(|e| e.contains("out of scope")));
     assert_eq!(report.requests_sent, 0);
+    Ok(())
+}
+
+/// A server that hangs up without answering the paths `answered` turns down.
+async fn start_dropping(
+    answered: fn(&str) -> bool,
+) -> Result<SocketAddr, Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0_u8; 4096];
+                let Ok(n) = stream.read(&mut buf).await else {
+                    return;
+                };
+                let head = String::from_utf8_lossy(&buf[..n]);
+                let path = head.split(' ').nth(1).unwrap_or_default();
+                if !answered(path) {
+                    return;
+                }
+                let body = if path == "/admin" {
+                    "the admin panel, which is a much longer page than the other one".repeat(3)
+                } else {
+                    "sorry".to_string()
+                };
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(reply.as_bytes()).await;
+            });
+        }
+    });
+    Ok(addr)
+}
+
+#[tokio::test]
+async fn paths_with_no_answer_are_counted_and_nothing_is_claimed_without_a_not_found()
+-> Result<(), Box<dyn std::error::Error>> {
+    static DROPPED_ONE: AtomicBool = AtomicBool::new(false);
+    // The first drops one name, the second the "not found" probes too, the third only the first
+    // connection; the last answers all, and scope refuses one name.
+    let no_answer = UntestedReason::NoAnswer;
+    let not_sent = UntestedReason::NotSent;
+    type Case = (
+        fn(&str) -> bool,
+        &'static [&'static str],
+        Option<(&'static str, UntestedReason)>,
+    );
+    let servers: [Case; 4] = [
+        (
+            |path| path != "/slow",
+            &["/admin"],
+            Some(("/slow", no_answer)),
+        ),
+        (|path| path == "/admin", &[], Some(("/", no_answer))),
+        (
+            |_| DROPPED_ONE.swap(true, Ordering::SeqCst),
+            &["/admin"],
+            None,
+        ),
+        (|_| true, &["/admin"], Some(("/slow", not_sent))),
+    ];
+    for (answered, found, left_out) in servers {
+        let addr = start_dropping(answered).await?;
+        let refused = match left_out {
+            Some((path, UntestedReason::NotSent)) => vec![path.to_string()],
+            _ => Vec::new(),
+        };
+        let policy =
+            ScopePolicy::new(vec![addr.to_string()], vec![], true).with_deny_paths(refused);
+        let pacer = EgressPacer::from_profile(NoiseProfile::Off);
+        let store = WorkspaceStore::open_in_memory()?;
+        let ctx = AttackContext {
+            policy: &policy,
+            pacer: &pacer,
+            store: &store,
+            blobs: None,
+            bus: None,
+            sessions: None,
+        };
+        let cfg = DiscoveryConfig {
+            base_url: format!("http://{addr}/"),
+            wordlist: WordSource::Words(vec!["admin".into(), "slow".into()]),
+            max_depth: 0,
+            max_requests: 20,
+            concurrency: 1,
+            ..DiscoveryConfig::default()
+        };
+        let report = run_content_discovery(&cfg, ctx, &AttackControl::default(), |_| {}).await;
+        let paths: Vec<String> = report
+            .found
+            .iter()
+            .map(|f| f.url.replace(&format!("http://{addr}"), ""))
+            .collect();
+        assert_eq!(paths, found);
+        let listed: Vec<_> = report
+            .untested
+            .listed()
+            .iter()
+            .map(|left| (left.url.replace(&format!("http://{addr}"), ""), left.reason))
+            .collect();
+        let expected: Vec<_> = left_out
+            .iter()
+            .map(|(path, reason)| (path.to_string(), *reason))
+            .collect();
+        assert_eq!(listed, expected);
+    }
     Ok(())
 }

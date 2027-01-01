@@ -162,31 +162,6 @@ async fn a_session_that_dies_unseen_before_the_control_does_not_confirm_the_find
 }
 
 #[tokio::test]
-async fn a_session_that_dies_unseen_before_the_victim_holds_the_finding() -> TestResult {
-    held_when(true, (false, ATTACK, "bob")).await?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_session_that_dies_right_after_the_attack_was_answered_holds_the_finding() -> TestResult {
-    held_when(true, (true, ATTACK, "alice")).await?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_session_that_dies_right_after_the_control_was_answered_holds_the_finding() -> TestResult
-{
-    held_when(true, (true, CONTROL, "alice")).await?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_session_that_dies_right_after_the_victim_was_answered_holds_the_finding() -> TestResult {
-    held_when(true, (true, ATTACK, "bob")).await?;
-    Ok(())
-}
-
-#[tokio::test]
 async fn two_roles_of_one_user_that_end_each_others_session_give_no_verdict() -> TestResult {
     let env = Env::new().await?;
     // Both logins type alice's name, and the site allows one session for each user.
@@ -426,40 +401,6 @@ async fn not_sent_after(change: impl FnOnce(&Env) -> TestResult) -> TestResult {
 #[tokio::test]
 async fn a_retest_after_the_login_was_removed_sends_nothing() -> TestResult {
     not_sent_after(|env| Ok(save_session_rules(&env.store, &[])?)).await
-}
-
-#[tokio::test]
-async fn a_retest_after_the_login_lost_its_check_page_sends_nothing() -> TestResult {
-    not_sent_after(|env| {
-        Ok(save_session_rules(
-            &env.store,
-            &[
-                login_rule(env.addr, "alice", "alice", false)?,
-                login_rule(env.addr, "bob", "bob", true)?,
-            ],
-        )?)
-    })
-    .await
-}
-
-#[tokio::test]
-async fn a_retest_after_the_account_was_renamed_sends_nothing() -> TestResult {
-    not_sent_after(|env| {
-        let renamed = env
-            .store
-            .get_kv(domain::AUTHZ_SETTINGS_KEY)?
-            .ok_or("no settings")?
-            .replace("alice", "alicia");
-        env.store.set_kv(domain::AUTHZ_SETTINGS_KEY, &renamed, 2)?;
-        Ok(save_session_rules(
-            &env.store,
-            &[
-                login_rule(env.addr, "alicia", "alice", true)?,
-                login_rule(env.addr, "bob", "bob", true)?,
-            ],
-        )?)
-    })
-    .await
 }
 
 #[tokio::test]

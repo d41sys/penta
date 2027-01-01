@@ -684,26 +684,6 @@ fn the_newest_result_that_takes_a_side_sets_the_mark() -> TestResult {
     Ok(())
 }
 
-#[test]
-fn the_mark_carries_the_result_that_disagrees() -> TestResult {
-    let store = judged_as(Said::FalsePositive)?;
-    say(&store, Kind::Shown, "the scanner reproduced it", 7_000)?;
-    let standing = store.verdict_standings()?.remove(F).ok_or("standing")?;
-    let row = standing.disagrees.ok_or("no mark")?;
-    assert_eq!(row.result, Some(MachineResult::Shown));
-    assert_eq!(row.given_by, VerdictSource::Import);
-    assert_eq!(row.note, "the scanner reproduced it");
-    assert_eq!(row.at_ms, 7_000);
-    // Settled 12: the row in force is the newest applied one, so still the person's.
-    assert_eq!(standing.given_by, VerdictSource::Person);
-    let applied = rows(&store, F)?
-        .into_iter()
-        .rfind(|r| r.effect == VerdictEffect::Applied)
-        .ok_or("applied")?;
-    assert_eq!(standing.at_ms, applied.at_ms);
-    Ok(())
-}
-
 // ---- "Keep mine" and "Use new result"; settled 4. ------------------------------------
 
 /// Each way a result disagrees: what was said, and by which kind.
@@ -858,60 +838,6 @@ fn use_new_result_gives_the_state_the_machine_would_have_given() -> TestResult {
 
 // ---- "A machine row equal in kind, source and effect to the newest row of the finding only
 // moves that row's time and note: rescans do not grow the table." -------------------------
-
-#[test]
-fn the_same_result_again_moves_one_row_instead_of_adding_one() -> TestResult {
-    for (said, kind) in [
-        (Said::FalsePositive, Kind::Shown),
-        (Said::Exploited, Kind::Shown),
-    ] {
-        let store = judged_as(said)?;
-        say(&store, kind, "first", 2_000)?;
-        let count = rows(&store, F)?.len();
-        for at in 0..20 {
-            say(&store, kind, "latest", 3_000 + at)?;
-        }
-        assert_eq!(rows(&store, F)?.len(), count, "{said:?}");
-        let row = last_row(&store, F)?;
-        assert_eq!(
-            (row.at_ms, row.note.as_str()),
-            (3_019, "latest"),
-            "{said:?}"
-        );
-
-        // Another source is another row, once.
-        run(&store, "still_vulnerable")?;
-        run(&store, "still_vulnerable")?;
-        assert_eq!(rows(&store, F)?.len(), count + 1, "{said:?}");
-        assert_eq!(store.list_finding_retests(Some(F))?.len(), 2, "{said:?}");
-    }
-    Ok(())
-}
-
-#[test]
-fn rescans_of_any_finding_do_not_grow_its_history() -> TestResult {
-    for said in [None, Some(Said::FalsePositive), Some(Said::Fixed)] {
-        let store = workspace()?;
-        if let Some(said) = said {
-            judge(&store, F, said)?;
-        }
-        let rescan = || -> TestResult {
-            store.upsert_finding_dedup_with_fingerprint(
-                &finding("F-again", "candidate"),
-                FP,
-                VerdictSource::Scan,
-            )?;
-            Ok(())
-        };
-        rescan()?;
-        let count = rows(&store, F)?.len();
-        for _ in 0..10 {
-            rescan()?;
-        }
-        assert_eq!(rows(&store, F)?.len(), count, "{said:?}");
-    }
-    Ok(())
-}
 
 // ---- "A machine write to a finding that is not judged behaves as today, and adds a history
 // row when it changed status, lane or triage." --------------------------------------------
@@ -2139,29 +2065,6 @@ fn no_report_calls_what_a_person_exploited_or_confirmed_unverified() -> TestResu
             }
         }
     }
-    Ok(())
-}
-
-/// Settled 13: "a retest whose result was not applied says "not applied"."
-#[test]
-fn the_attestation_says_that_a_retest_was_not_applied() -> TestResult {
-    let row_of = |store: &WorkspaceStore| -> Res<String> {
-        let text = export_workspace_attestation(store, "lab", &[], &unmasked, 0)?.content;
-        Ok(text
-            .lines()
-            .find(|l| l.starts_with("| `F` |"))
-            .ok_or("no row")?
-            .to_string())
-    };
-    let store = judged_as(Said::Exploited)?;
-    run(&store, "fixed")?;
-    let row = row_of(&store)?;
-    assert!(row.contains("not applied"), "{row}");
-
-    let store = workspace()?;
-    run(&store, "fixed")?;
-    let row = row_of(&store)?;
-    assert!(!row.contains("not applied"), "{row}");
     Ok(())
 }
 

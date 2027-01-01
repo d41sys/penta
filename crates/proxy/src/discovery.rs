@@ -21,7 +21,7 @@ use policy::{ActionRisk, PolicyDecision};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::active::canary;
+use crate::active::{AuditRequest, canary};
 use crate::calibrate::{
     AnswerFilter, CompiledFilter, Learned, Look, Nothing, Shape, is_throttled, turns_away,
 };
@@ -30,7 +30,7 @@ use crate::intruder_rank::hash64;
 use crate::replay::{
     ForeignHost, Refusals, ReplayError, ReplayOptions, ReplayRequest, replay_with_options,
 };
-use crate::scan_report::Halt;
+use crate::scan_report::{Halt, Untested, UntestedReason};
 use crate::suite::ToolSource;
 use crate::wordlists::{FileState, WordReader, WordSource, unreadable};
 
@@ -214,6 +214,9 @@ pub struct DiscoveryReport {
     pub warning: Option<String>,
     /// The budget ended the run.
     pub spent: bool,
+    /// Names that got no answer or were not sent, and a folder nothing can be said of, over
+    /// every part of a run that went on. One that got its answer since is no longer here.
+    pub untested: Untested,
     /// Where the run goes on from; `None` when every name got an answer.
     pub checkpoint: Option<Box<DiscoveryCheckpoint>>,
 }
@@ -227,6 +230,8 @@ pub struct DiscoveryCheckpoint {
     visited: BTreeSet<String>,
     book: Book,
     tally: Tally,
+    /// The names that were refused.
+    refused: Untested,
     directories_scanned: usize,
     file: Option<FileState>,
 }
@@ -242,8 +247,8 @@ struct Folder {
 struct Done {
     next: usize,
     left: BTreeSet<usize>,
-    /// Those of `left` that were sent and got no answer.
-    silent: BTreeSet<usize>,
+    /// Those of `left` that were sent and got no answer, with the URL of each.
+    silent: BTreeMap<usize, String>,
 }
 
 impl Done {
@@ -262,13 +267,13 @@ impl Done {
     fn insert(&mut self, at: usize) -> bool {
         self.reach(at);
         self.left.remove(&at);
-        self.silent.remove(&at)
+        self.silent.remove(&at).is_some()
     }
 
-    /// `at` got no answer; false when it had got none before either.
-    fn no_answer(&mut self, at: usize) -> bool {
+    /// `at`, which asked for `url`, got no answer; false when it had got none before either.
+    fn no_answer(&mut self, at: usize, url: String) -> bool {
         self.reach(at);
-        self.silent.insert(at)
+        self.silent.insert(at, url).is_none()
     }
 }
 
@@ -465,8 +470,10 @@ enum Verdict {
     /// Not tried to the end: the run is over.
     Undone,
     Missing,
-    Silent,
-    Refused,
+    /// The URL that got no answer.
+    Silent(String),
+    /// The URL that was not sent.
+    Refused(String),
     Unusable,
     Nothing(Target, Reply),
     Real {
@@ -502,6 +509,8 @@ struct Run<'a> {
     last_failure: Mutex<Option<String>>,
     refused: Refusals,
     halt: Mutex<Option<Halt>>,
+    /// The folder whose names that cannot exist got no answer.
+    unlearned: Mutex<Option<String>>,
     error: Mutex<Option<(String, bool)>>,
     book: Mutex<Book>,
     /// How often what was learned about a kind of name changed.
@@ -694,6 +703,24 @@ impl<'a> Run<'a> {
         url.to_string()
     }
 
+    /// What `target` asks for, as a URL.
+    fn asked_url(&self, target: &Target) -> String {
+        match &target.host {
+            Some(name) => self.url_as(name),
+            None => target.url.clone(),
+        }
+    }
+
+    /// The request for `url`, as a list of what was not tested names it.
+    fn request(&self, url: &str) -> AuditRequest {
+        AuditRequest {
+            method: self.cfg.method.clone(),
+            url: url.to_string(),
+            headers: HeaderList::new(),
+            body: Vec::new(),
+        }
+    }
+
     /// The `Host` value for `name` at the port connected to.
     fn authority(&self, name: &str) -> String {
         match self.base.port() {
@@ -881,7 +908,10 @@ impl<'a> Run<'a> {
                         ),
                         false,
                     ),
-                    _ => self.end(Halt::NoAnswer),
+                    _ => {
+                        *lock(&self.unlearned) = Some(folder.url.to_string());
+                        self.end(Halt::NoAnswer);
+                    }
                 }
                 return;
             }
@@ -1042,8 +1072,8 @@ impl<'a> Run<'a> {
         };
         let reply = match self.ask(&target).await {
             Asked::Got(reply) => reply,
-            Asked::Silent => return Verdict::Silent,
-            Asked::Refused => return Verdict::Refused,
+            Asked::Silent => return Verdict::Silent(self.asked_url(&target)),
+            Asked::Refused => return Verdict::Refused(self.asked_url(&target)),
             Asked::Over => return Verdict::Undone,
         };
         // One page may have a limit of its own; the server as a whole has one when a name that
@@ -1092,10 +1122,7 @@ impl<'a> Run<'a> {
     }
 
     fn item(&self, target: Target, reply: &Reply, hidden: Option<Hidden>) -> DiscoveredPath {
-        let asked = match &target.host {
-            Some(name) => self.url_as(name),
-            None => target.url.clone(),
-        };
+        let asked = self.asked_url(&target);
         DiscoveredPath {
             method: self.cfg.method.clone(),
             is_directory: target.host.is_none() && looks_like_directory(&target.url, reply),
@@ -1159,6 +1186,7 @@ where
         visited: BTreeSet::new(),
         book: Book::default(),
         tally: Tally::default(),
+        refused: Untested::default(),
         directories_scanned: 0,
         file: file.clone(),
     });
@@ -1181,6 +1209,7 @@ where
         last_failure: Mutex::default(),
         refused: Refusals::default(),
         halt: Mutex::default(),
+        unlearned: Mutex::default(),
         error: Mutex::default(),
         book: Mutex::new(std::mem::take(&mut state.book)),
         relearned: Mutex::default(),
@@ -1239,6 +1268,17 @@ where
     }
     state.book = std::mem::take(&mut *lock(&run.book));
     report.learned = state.book.learned();
+    report.untested = state.refused.clone();
+    let silent = state
+        .begun
+        .iter()
+        .flat_map(|(_, done)| done.silent.values());
+    for url in silent.chain(lock(&run.unlearned).iter()) {
+        let request = run.request(url);
+        report
+            .untested
+            .add_request(&request, UntestedReason::NoAnswer);
+    }
     report.tally = state.tally;
     report.directories_scanned = state.directories_scanned;
     on_event(DiscoveryEvent::Progress {
@@ -1358,12 +1398,15 @@ async fn search(
                 tally.missing += 1;
                 None
             }
-            Verdict::Silent => {
-                tally.unanswered += usize::from(done.no_answer(at));
+            Verdict::Silent(url) => {
+                tally.unanswered += usize::from(done.no_answer(at, url));
                 continue;
             }
-            Verdict::Refused => {
+            Verdict::Refused(url) => {
                 tally.refused += 1;
+                state
+                    .refused
+                    .add_request(&run.request(&url), UntestedReason::NotSent);
                 None
             }
             Verdict::Unusable => {
@@ -1520,7 +1563,7 @@ mod tests {
         }
         assert_eq!((done.next, done.left.len()), (4, 1));
         assert!(done.holds(1) && !done.holds(2) && done.holds(3) && !done.holds(4));
-        assert!(done.no_answer(2) && !done.no_answer(2));
+        assert!(done.no_answer(2, "/2".into()) && !done.no_answer(2, "/2".into()));
         assert!(!done.holds(2), "one without an answer is not done");
         assert!(done.insert(2));
         assert_eq!((done.next, done.left.len()), (4, 0));

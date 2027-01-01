@@ -384,9 +384,6 @@ pub struct ScanTaskSummary {
     /// Guessed names whose answers look like nothing is there.
     #[serde(default)]
     pub hidden: usize,
-    /// Guessed names that got no answer; they are tried again when the scan goes on.
-    #[serde(default)]
-    pub unanswered: usize,
     pub items_total: usize,
     pub items_done: usize,
     pub requests_sent: usize,
@@ -661,6 +658,10 @@ pub const fn untested_key(reason: UntestedReason) -> &'static str {
         UntestedReason::FormDestroys => "scans.untested.form_destroys",
         UntestedReason::RequestDestroys => "scans.untested.request_destroys",
         UntestedReason::Unreadable => "scans.untested.unreadable",
+        UntestedReason::Unstable => "scans.untested.unstable",
+        UntestedReason::Untimed => "scans.untested.untimed",
+        UntestedReason::Gone => "scans.untested.gone",
+        UntestedReason::NotRead => "scans.untested.not_read",
     }
 }
 
@@ -696,13 +697,12 @@ pub fn ending_toast(task: &ScanTaskSummary) -> Option<(Tone, String)> {
         let counts: [(&str, &dyn std::fmt::Display); 2] =
             [("found", &task.paths_found), ("hidden", &task.hidden)];
         let mut words = crate::i18n::format(key, &counts);
-        if task.unanswered > 0 {
-            let silent = task.unanswered;
+        if task.untested > 0 {
             words.push(' ');
             words.push_str(&crate::i18n::plural(
-                "scans.guessed.unanswered",
-                silent as f64,
-                &[("count", &silent)],
+                "scans.guessed.not_tested",
+                task.untested as f64,
+                &[("count", &task.untested)],
             ));
         }
         words
@@ -712,7 +712,7 @@ pub fn ending_toast(task: &ScanTaskSummary) -> Option<(Tone, String)> {
         return Some((Tone::Warning, format!("{} {found}", halt_words(halt))));
     }
     let n = task.untested;
-    if task.kind.guesses_names() || (n == 0 && task.unanswered > 0) {
+    if task.kind.guesses_names() {
         return match task.state {
             ScanState::Finished => Some((Tone::Success, counted("scans.ending.guessed"))),
             ScanState::Incomplete => Some((Tone::Warning, counted("scans.ending.limit"))),

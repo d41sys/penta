@@ -700,11 +700,6 @@ impl EgressPacer {
         self.current().profile
     }
 
-    #[must_use]
-    pub fn governor_config(&self) -> GovernorConfig {
-        self.current().governor
-    }
-
     /// Record an HTTP response from `host`: its status, as [`Self::record_outcome`] with no
     /// latency, and its `Retry-After` header, as [`Self::honor_retry_after`].
     pub fn record_status(&self, host: &str, status_code: u16, retry_after: Option<&str>) {
@@ -1844,32 +1839,6 @@ mod tests {
         assert!(
             !two.try_acquire("b.lab.local"),
             "the circuit was written over"
-        );
-        Ok(())
-    }
-
-    /// Not a check: what one token costs on this disk.
-    #[test]
-    #[ignore = "a measurement, run by hand with --release"]
-    fn measure_a_shared_token() -> std::io::Result<()> {
-        let folder = std::env::var_os("PACE_MEASURE_DIR");
-        let temp = tempfile::tempdir()?;
-        let folder = folder.map_or_else(|| temp.path().to_path_buf(), Into::into);
-        let pacer = EgressPacer::new(PaceConfig {
-            requests_per_second: MAX_RPS,
-            burst: MAX_BURST,
-        })
-        .shared(&folder);
-        let mut samples = Vec::with_capacity(5000);
-        for _ in 0..5000 {
-            let started = std::time::Instant::now();
-            let _ = pacer.try_acquire("a.lab.local");
-            samples.push(started.elapsed());
-        }
-        samples.sort_unstable();
-        println!(
-            "token: median {:?} p99 {:?} max {:?}",
-            samples[2500], samples[4950], samples[4999]
         );
         Ok(())
     }

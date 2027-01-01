@@ -186,6 +186,9 @@ impl RetestCheck {
             let role = apply(&victim.role, &proof.attack.url)?;
             granted.extend(role.headers.iter().map(|(_, handle)| handle.clone()));
             victim.headers = role.headers.into_iter().collect();
+            if let Some(account) = &role.account {
+                victim.account = Some(account.name().to_string());
+            }
         }
         let handles: Vec<&str> = granted.iter().map(String::as_str).collect();
         Ok((proof, Some(vault.granting(&handles))))

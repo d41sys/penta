@@ -3,10 +3,10 @@
 //!
 //! 1. `static_re` (`triage_binary`, `detect_format`, `extract_strings`, `scan_single_byte_xor`, `generate_yara_x_rule`)
 //! 2. `wasm_re` (`analyze_wasm_binary`, LEB128 decoders)
-//! 3. `js_deobf` (`deobfuscate_and_analyze_js`, `extract_script_blocks`)
+//! 3. `js_deobf` (`deobfuscate_and_analyze_js`)
 //! 4. `apk_axml` (`parse_apk_manifest_axml`)
 //! 5. `binary_diff` (`diff_binary_reports`, `CorpusPivotIndex`)
-//! 6. `re_llm_packet` (`build_re_llm_packet`, `redact_local_paths`, `validate_structured_re_answer`, `PacketReplayCache`)
+//! 6. `re_llm_packet` (`build_re_llm_packet`, `redact_local_paths`, `validate_structured_re_answer`)
 //! 7. `cve_patch_check` (`compare_dpkg_versions`, `compare_rpm_versions`, `compare_semver_versions`, `evaluate_cve_patch_status`)
 //!
 //! All mutations are driven by a zero-dependency deterministic `Xorshift64` PRNG seeded with
@@ -19,14 +19,14 @@ use std::time::{Duration, Instant};
 use domain::{
     BinaryFormat, BinaryMitigations, ChaffCorpus, CorpusPivotIndex, CvePatchAdvisory,
     DistroEcosystem, ExtractedString, MAX_ANSWER_JSON_BYTES, MAX_AXML_DEPTH, MAX_VERSION_LEN,
-    PacketReplayCache, RES_STRING_POOL_TYPE, RES_XML_END_ELEMENT_TYPE, RES_XML_RESOURCE_MAP_TYPE,
+    RES_STRING_POOL_TYPE, RES_XML_END_ELEMENT_TYPE, RES_XML_RESOURCE_MAP_TYPE,
     RES_XML_START_ELEMENT_TYPE, RES_XML_TYPE, RePacketEvidence, RePacketHeader, RePacketSubject,
     SectionSummary, StringEncoding, TYPE_INT_BOOLEAN, TYPE_INT_DEC, TYPE_STRING, UTF8_FLAG,
     YaraCartItem, analyze_wasm_binary, build_re_llm_packet, compare_dpkg_versions,
     compare_rpm_versions, compare_semver_versions, deobfuscate_and_analyze_js, detect_format,
-    diff_binary_reports, evaluate_cve_patch_status, extract_script_blocks, extract_strings,
-    generate_yara_x_rule, parse_apk_manifest_axml, read_sleb128_i32, read_sleb128_i64,
-    read_uleb128_u32, read_uleb128_u64, redact_local_paths, scan_single_byte_xor, triage_binary,
+    diff_binary_reports, evaluate_cve_patch_status, extract_strings, generate_yara_x_rule,
+    parse_apk_manifest_axml, read_sleb128_i32, read_sleb128_i64, read_uleb128_u32,
+    read_uleb128_u64, redact_local_paths, scan_single_byte_xor, triage_binary,
     validate_structured_re_answer,
 };
 
@@ -1198,7 +1198,6 @@ fn fuzz_family_3_js_deobf() {
         };
 
         run_no_panic("js_deobf", case_idx, || {
-            let _blocks = extract_script_blocks(&payload);
             let _report = deobfuscate_and_analyze_js(&payload);
         });
     }
@@ -1454,7 +1453,6 @@ fn fuzz_family_5_binary_diff() {
 fn fuzz_family_6_re_llm_packet() {
     let start = Instant::now();
     let mut rng = Xorshift64::derive_family(6);
-    let mut cache = PacketReplayCache::with_capacity(32);
 
     let host_posix_path = "/Users/alice/secret.bin";
     let host_win_path = r"C:\Users\bob\key.pem";
@@ -1581,7 +1579,6 @@ fn fuzz_family_6_re_llm_packet() {
 
         run_no_panic("re_llm_packet", case_idx, || {
             let packet = build_re_llm_packet(&header, &subject, &evidence, &raw_nonce);
-            let _preview = packet.dry_run_preview();
             let _redacted = redact_local_paths(&llm_response);
 
             assert!(
@@ -1608,8 +1605,6 @@ fn fuzz_family_6_re_llm_packet() {
                 assert!(answer.confidence.is_finite());
                 assert!((0.0..=1.0).contains(&answer.confidence));
                 assert!(!answer.summary.is_empty());
-                let _ = cache.insert(packet.cache_key_blake3.clone(), answer);
-                let _ = cache.get(&packet.cache_key_blake3);
             }
         });
     }

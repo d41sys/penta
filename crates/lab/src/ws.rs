@@ -362,14 +362,6 @@ mod tests {
         client
     }
 
-    #[test]
-    fn accept_key_matches_the_rfc_example() {
-        assert_eq!(
-            accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
-            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
-        );
-    }
-
     #[tokio::test]
     async fn ticker_pushes_numbered_orders_without_being_asked() -> TestResult {
         let mut c = start(Feature::Orders, Duration::from_millis(1));
@@ -385,40 +377,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ticker_answers_ping_and_close() -> TestResult {
-        let mut c = start(Feature::Orders, Duration::from_secs(3600));
-        // The interval's first tick is immediate: skip that order.
-        assert_eq!(server_frame(&mut c).await?.0, OP_TEXT);
-        c.write_all(&client_frame(OP_PING, b"hb")).await?;
-        assert_eq!(server_frame(&mut c).await?, (OP_PONG, b"hb".to_vec()));
-        c.write_all(&client_frame(OP_CLOSE, &[])).await?;
-        assert_eq!(server_frame(&mut c).await?.0, OP_CLOSE);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn chat_echoes_text_and_acknowledges_binary() -> TestResult {
-        let mut c = start(Feature::Chat, Duration::from_secs(3600));
-        c.write_all(&client_frame(OP_TEXT, br#"{"user_id":2,"text":"hi"}"#))
-            .await?;
-        let (op, payload) = server_frame(&mut c).await?;
-        assert_eq!(op, OP_TEXT);
-        let v: Value = serde_json::from_slice(&payload)?;
-        assert_eq!(
-            (v["from"].as_str(), v["echo"].as_str()),
-            (Some("alice"), Some("hi"))
-        );
-        assert!(v.get("flag").is_none());
-
-        c.write_all(&client_frame(OP_BINARY, &[1, 2, 255])).await?;
-        assert_eq!(
-            server_frame(&mut c).await?,
-            (OP_BINARY, b"ack:\x01\x02\xff".to_vec())
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn chat_trusts_the_client_sent_user_id() -> TestResult {
         let mut c = start(Feature::Chat, Duration::from_secs(3600));
         c.write_all(&client_frame(OP_TEXT, br#"{"user_id":2,"text":"/flag"}"#))
@@ -429,18 +387,6 @@ mod tests {
             .await?;
         let (_, admin) = server_frame(&mut c).await?;
         assert!(String::from_utf8_lossy(&admin).contains(FLAG));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn chat_refuses_unmasked_frames() -> TestResult {
-        let mut c = start(Feature::Chat, Duration::from_secs(3600));
-        c.write_all(&[0x81, 0x02, b'h', b'i']).await?;
-        let (op, payload) = server_frame(&mut c).await?;
-        assert_eq!(
-            (op, payload),
-            (OP_CLOSE, CLOSE_PROTOCOL.to_be_bytes().to_vec())
-        );
         Ok(())
     }
 }

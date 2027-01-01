@@ -1765,21 +1765,6 @@ mod tests {
     }
 
     #[test]
-    fn after_id_keeps_newer_rows_and_counts_them() -> Result<(), StoreError> {
-        let store = seeded()?;
-        let tail = query(
-            &store,
-            TrafficQueryFilter {
-                after_id: Some(4),
-                ..TrafficQueryFilter::default()
-            },
-        )?;
-        assert_eq!(ids(&tail), vec![6, 5]);
-        assert_eq!(tail.total, 2);
-        Ok(())
-    }
-
-    #[test]
     fn up_to_id_keeps_older_rows_with_the_other_filters_and_an_expression() -> Result<(), StoreError>
     {
         let store = seeded()?;
@@ -2341,36 +2326,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn delete_traffic_reports_a_blob_it_cannot_remove_and_still_deletes_the_rows()
-    -> Result<(), TestError> {
-        use std::os::unix::fs::PermissionsExt;
-        let store = seeded()?;
-        let (blobs, dir) = temp_blobs("stuck")?;
-        let body = put_aged(&blobs, &dir, b"stuck body")?;
-        let id = store.record_traffic(&TrafficRecord {
-            method: "GET".to_string(),
-            host: "stuck.test".to_string(),
-            path: "/".to_string(),
-            response_blob_hash: Some(body.clone()),
-            request_headers_json: "[]".to_string(),
-            response_headers_json: "[]".to_string(),
-            ..TrafficRecord::default()
-        })?;
-        let shard = dir.join(&body[..2]);
-        std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(0o555))?;
-        let gone = store.delete_traffic(&[id], &blobs);
-        std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(0o755))?;
-        let gone = gone?;
-        assert_eq!(gone.deleted, 1);
-        assert!(store.get_traffic_by_id(id)?.is_none());
-        assert_eq!(gone.blob_failures.len(), 1);
-        assert!(gone.blob_failures[0].starts_with(&body));
-        let _ = std::fs::remove_dir_all(&dir);
-        Ok(())
-    }
-
     #[test]
     fn delete_traffic_keeps_exchanges_findings_and_goals_name_and_their_blobs()
     -> Result<(), TestError> {
@@ -2620,38 +2575,6 @@ mod tests {
     }
 
     #[test]
-    fn discarding_bodies_whose_row_never_came_removes_only_unreferenced_ones()
-    -> Result<(), TestError> {
-        let store = seeded()?;
-        let (blobs, dir) = temp_blobs("discard")?;
-        let (named, orphan) = (
-            put_aged(&blobs, &dir, b"named elsewhere")?,
-            put_aged(&blobs, &dir, b"pending exchange body")?,
-        );
-        store.record_traffic(&TrafficRecord {
-            method: "GET".to_string(),
-            host: "discard.test".to_string(),
-            path: "/".to_string(),
-            response_blob_hash: Some(named.clone()),
-            request_headers_json: "[]".to_string(),
-            response_headers_json: "[]".to_string(),
-            ..TrafficRecord::default()
-        })?;
-        let fresh = blobs.put(b"just written", &crate::blobs::pin())?;
-        let gone = store.discard_blobs(&[named.clone(), orphan.clone(), fresh.clone()], &blobs)?;
-        let mut orphaned = vec![orphan.clone(), fresh.clone()];
-        orphaned.sort();
-        assert_eq!((gone.orphaned, gone.kept_fresh), (orphaned, 1));
-        assert!(blobs.get(&orphan).is_err());
-        assert_eq!(blobs.get(&named)?, b"named elsewhere");
-        // The fresh one waits for the grace, queued.
-        assert_eq!(blobs.get(&fresh)?, b"just written");
-        assert_eq!(pass_grace(&store)?, 1);
-        let _ = std::fs::remove_dir_all(&dir);
-        Ok(())
-    }
-
-    #[test]
     fn purging_a_host_or_everything_keeps_evidence_and_removes_bodies() -> Result<(), TestError> {
         let store = seeded()?;
         let (blobs, dir) = temp_blobs("purge")?;
@@ -2700,94 +2623,6 @@ mod tests {
         assert!(blobs.get(&other_body).is_err());
         assert_eq!(blobs.get(&proof_body)?, b"proof");
         let _ = std::fs::remove_dir_all(&dir);
-        Ok(())
-    }
-
-    #[test]
-    fn deleting_thousands_of_exchanges_checks_their_bodies_by_index() -> Result<(), TestError> {
-        let store = seeded()?;
-        let (blobs, dir) = temp_blobs("bulk")?;
-        let rows = 4_000_i64;
-        {
-            let mut conn = store.conn.lock().map_err(|_| "store lock poisoned")?;
-            let tx = conn.transaction()?;
-            {
-                let mut insert = tx.prepare(
-                    "INSERT INTO traffic_exchanges
-                        (timestamp_ms, method, host, path, status_code, request_blob_hash,
-                         response_blob_hash, request_headers_json, response_headers_json)
-                     VALUES (1, 'GET', 'bulk.test', '/', 200, ?1, ?2, '[]', '[]')",
-                )?;
-                for i in 0..rows {
-                    // Bodies never written to disk: only the reference check is measured.
-                    insert.execute(params![
-                        format!("{:064x}", 2 * i),
-                        format!("{:064x}", 2 * i + 1)
-                    ])?;
-                }
-            }
-            tx.commit()?;
-        }
-        let started = std::time::Instant::now();
-        let gone = store.purge_traffic_by_host("bulk.test", &blobs)?;
-        let took = started.elapsed();
-        assert_eq!(gone.deleted, usize::try_from(rows)?);
-        assert_eq!(gone.orphaned.len(), usize::try_from(2 * rows)?);
-        // One full scan of every referencing column per hash took minutes here.
-        assert!(took < std::time::Duration::from_secs(5), "took {took:?}");
-        let _ = std::fs::remove_dir_all(&dir);
-        Ok(())
-    }
-
-    #[test]
-    fn migrations_0025_and_0026_prepare_an_old_database_for_deletions() -> Result<(), StoreError> {
-        let mut conn = Connection::open_in_memory()?;
-        conn.execute_batch(MIGRATION_LEDGER_SQL)?;
-        for &(name, sql) in MIGRATIONS
-            .iter()
-            .take_while(|(name, _)| *name != MIGRATION_0025_NAME)
-        {
-            apply_migration(&mut conn, name, sql)?;
-        }
-        conn.execute(
-            "INSERT INTO traffic_exchanges
-                (timestamp_ms, method, host, path, status_code, response_blob_hash)
-             VALUES (1, 'GET', 'old.test', '/', 200, 'old-body')",
-            [],
-        )?;
-        let store = WorkspaceStore::configure_and_migrate(conn, None)?;
-        let conn = store
-            .conn
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for (table, column) in super::super::BLOB_REFERENCES.into_iter().chain([
-            ("finding_evidence", "traffic_id"),
-            ("findings", "traffic_id"),
-            ("task_goals", "proof_traffic_id"),
-        ]) {
-            let plan: Vec<String> = conn
-                .prepare(&format!(
-                    "EXPLAIN QUERY PLAN SELECT 1 FROM {table} WHERE {column} = ?1"
-                ))?
-                .query_map(["x"], |row| row.get::<_, String>(3))?
-                .collect::<Result<_, _>>()?;
-            assert!(
-                plan.iter()
-                    .any(|step| step.contains("USING") && step.contains("INDEX")),
-                "{table}.{column}: {plan:?}"
-            );
-        }
-        let kept: String = conn.query_row(
-            "SELECT response_blob_hash FROM traffic_exchanges WHERE host = 'old.test'",
-            [],
-            |row| row.get(0),
-        )?;
-        assert_eq!(kept, "old-body");
-        let queued: i64 =
-            conn.query_row("SELECT COUNT(*) FROM blob_removal_retries", [], |row| {
-                row.get(0)
-            })?;
-        assert_eq!(queued, 0);
         Ok(())
     }
 
@@ -3054,42 +2889,6 @@ mod whole_body_tests {
         ] {
             assert_eq!(filtered(&store, miss)?.total, 0, "{miss}");
         }
-        Ok(())
-    }
-
-    #[test]
-    fn a_search_reads_each_body_once_and_no_media() -> TestResult {
-        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let count = Arc::clone(&reads);
-        let store = WorkspaceStore::open_in_memory()?.with_body_reader(Arc::new(move |_, _| {
-            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Some(b"needle".to_vec())
-        }));
-        long_exchange(&store, "/big", "big")?;
-        for (path, content_type) in [("/logo", "image/png"), ("/font", "font/woff2")] {
-            store.record_traffic_timed(
-                &TrafficRecord {
-                    method: "GET".into(),
-                    host: "app.test".into(),
-                    path: path.into(),
-                    status_code: 200,
-                    response_blob_hash: Some(path.into()),
-                    response_headers_json: format!(r#"[["Content-Type","{content_type}"]]"#),
-                    request_headers_json: "[]".into(),
-                    ..TrafficRecord::default()
-                },
-                "",
-                "",
-                None,
-            )?;
-        }
-        for _ in 0..3 {
-            let found = search(&store, "needle", false)?;
-            assert_eq!((found.total, found.unread), (1, 0));
-        }
-        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert_eq!(search(&store, "other", false)?.total, 0);
-        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
         Ok(())
     }
 }

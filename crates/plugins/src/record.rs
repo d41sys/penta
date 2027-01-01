@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use domain::{
     BlobStore, ConfinedRepo, FindingEvidenceRecord, FindingRecord, MachineResult, TrafficRecord,
     VerdictSource, WorkspaceStore, compute_finding_fingerprint, compute_source_fingerprint,
+    recorded_origin,
 };
 use proxy::active::parameter_fingerprint;
 use proxy::model_view::ModelView;
@@ -66,14 +67,6 @@ pub(crate) struct Recorded {
     pub person_verdict: Option<String>,
     /// Where the finding this report joined is.
     pub place: Option<String>,
-}
-
-/// `host` of a History row without its port, as the scanner names a host in a fingerprint.
-fn host_without_port(host: &str) -> String {
-    url::Url::parse(&format!("http://{host}"))
-        .ok()
-        .and_then(|url| url.host_str().map(ToString::to_string))
-        .unwrap_or_else(|| host.to_string())
 }
 
 /// Where a finding is: its asset, its fingerprint and the words for it.
@@ -141,13 +134,13 @@ impl Ledger<'_> {
                         .map_err(|e| e.to_string())?
                         .ok_or_else(|| format!("evidence: no History item with id {id}"))?;
                     place.get_or_insert_with(|| {
-                        let host = host_without_port(&record.host);
+                        let origin = recorded_origin(record.scheme, &record.host);
                         let target = format!("{} {}", record.method, record.path);
                         Place {
                             asset: format!("host:{}", record.host),
                             fingerprint: match parameter {
-                                Some(name) => parameter_fingerprint(&cwe, &host, &target, name),
-                                None => compute_finding_fingerprint(&cwe, &host, &target),
+                                Some(name) => parameter_fingerprint(&cwe, &origin, &target, name),
+                                None => compute_finding_fingerprint(&cwe, &origin, &target),
                             },
                             text: self.exchange_place(&record),
                         }

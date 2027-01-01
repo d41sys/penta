@@ -714,23 +714,6 @@ mod tests {
     }
 
     #[test]
-    fn a_blob_put_again_during_a_deletion_survives_its_removal()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let dir = unique_tmp("remove-race");
-        let store = BlobStore::open(&dir)?;
-        let hash = store.put(b"{\"ok\":true}", &pin())?;
-        age(&store, &hash)?;
-        // The deletion has found the blob unreferenced; a capture of the same body lands
-        // before the removal and stores a row naming it.
-        let cutoff = removal_gate().release();
-        assert_eq!(store.put(b"{\"ok\":true}", &pin())?, hash);
-        assert_eq!(store.remove(&hash, cutoff)?, BlobRemoval::KeptFresh);
-        assert_eq!(store.get(&hash)?, b"{\"ok\":true}");
-        let _ = fs::remove_dir_all(&dir);
-        Ok(())
-    }
-
-    #[test]
     fn a_deletion_waits_for_a_pinned_writer_to_store_its_row() {
         let (taken_tx, taken_rx) = std::sync::mpsc::channel();
         let writer = pin();

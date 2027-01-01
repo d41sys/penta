@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use domain::store::{TrafficPage, TrafficQueryFilter, TrafficSort};
-use domain::{BlobStore, EventBus, HeaderList, WorkspaceStore};
+use domain::{BlobStore, EventBus, HeaderList, TrafficRecord, WorkspaceStore};
 use policy::{EgressPacer, ScopePolicy};
 use proxy::LoginBudget;
 use proxy::SessionRegistry;
@@ -147,11 +147,7 @@ impl TaskEntry {
             }
             Some(ScanEnding::BudgetSpent | ScanEnding::Halted { .. }) => ScanState::Incomplete,
             Some(ScanEnding::Stopped) => ScanState::Stopped,
-            Some(ScanEnding::Completed)
-                if self.untested.is_incomplete() || self.summary.unanswered > 0 =>
-            {
-                ScanState::Incomplete
-            }
+            Some(ScanEnding::Completed) if self.untested.is_incomplete() => ScanState::Incomplete,
             Some(ScanEnding::Completed) => ScanState::Finished,
             None if self.control.is_stopped() => ScanState::Stopped,
             None => ScanState::Finished,
@@ -236,7 +232,6 @@ impl ScanRegistry {
             pages_crawled: 0,
             paths_found: 0,
             hidden: 0,
-            unanswered: 0,
             items_total: if spec.kind.guesses_names() {
                 spec.seeds.len()
             } else {
@@ -285,6 +280,13 @@ impl ScanRegistry {
             },
         );
         Ok((id, summary, control))
+    }
+
+    /// Task `id`, which runs, begins where an earlier run of it ended.
+    fn goes_on(&self, id: u64) -> bool {
+        self.lock()
+            .get(&id)
+            .is_some_and(|entry| entry.guessed.can_go_on())
     }
 
     /// A task that ended early runs again from where it was; `None` when it cannot.
@@ -403,6 +405,48 @@ fn log_held_as_destructive(entry: &mut TaskEntry, held_back: &Untested) {
     }
 }
 
+/// Say which requests may have left the crawl's test value on the server.
+pub(crate) fn log_marked_requests(entry: &mut TaskEntry, report: &BrowserCrawlReport) {
+    if report.second_visits == 0 {
+        return;
+    }
+    entry.log(
+        "info",
+        format!(
+            "Pages opened a second time, with a test value in the storage and cookies they read: \
+             {}. What they sent over a WebSocket, from workers, from other windows or sites' \
+             frames, or while they were left is not seen, so it is not listed.",
+            report.second_visits
+        ),
+    );
+    let marked = &report.marked_requests;
+    if marked.is_empty() {
+        return;
+    }
+    entry.log(
+        "warn",
+        "They sent the test value, or may have, and the server may have saved it. Check what \
+         these requests changed:",
+    );
+    for request in marked {
+        let unsure = if request.body_unread {
+            " (not sure: its body could not be read)"
+        } else {
+            ""
+        };
+        entry.log(
+            "warn",
+            format!("{} {}{unsure}", request.method, request.url),
+        );
+    }
+    if report.marked_requests_unlisted > 0 {
+        entry.log(
+            "warn",
+            format!("and {} more", report.marked_requests_unlisted),
+        );
+    }
+}
+
 /// Enabled custom checks with an `active` section from the workspace store.
 pub(crate) fn enabled_active_checks(store: &WorkspaceStore) -> Vec<AuditTemplate> {
     store
@@ -454,21 +498,83 @@ fn proxy_browser_flags(proxy_addr: SocketAddr, ca_spki_sha256: &str) -> Vec<Stri
     ]
 }
 
-/// The request History holds under `id`; `Err` is one whose body is larger than
-/// [`DEFAULT_MAX_DECODED_BYTES`], without it.
+/// A chosen History row the scan leaves out, and what the log says of it.
+pub(super) struct LeftOut {
+    request: AuditRequest,
+    reason: UntestedReason,
+    why: String,
+}
+
+impl LeftOut {
+    fn new(
+        method: String,
+        url: String,
+        headers: HeaderList,
+        reason: UntestedReason,
+        why: &str,
+    ) -> Box<Self> {
+        let named = if method.is_empty() {
+            url.clone()
+        } else {
+            format!("{method} {}", proxy::shown_url(&url))
+        };
+        Box::new(Self {
+            why: format!("{named}: {why}, so it is not tested"),
+            request: AuditRequest {
+                method,
+                url,
+                headers,
+                body: Vec::new(),
+            },
+            reason,
+        })
+    }
+}
+
+/// The History row `id`. One that is not there, or cannot be read, is named `History #id`.
+fn history_record(store: &WorkspaceStore, id: i64) -> Result<TrafficRecord, Box<LeftOut>> {
+    let left = |reason, why: &str| {
+        let name = format!("History #{id}");
+        LeftOut::new(String::new(), name, HeaderList::default(), reason, why)
+    };
+    match store.get_traffic_by_id(id) {
+        Ok(Some(record)) => Ok(record),
+        Ok(None) => Err(left(UntestedReason::Gone, "no longer in History")),
+        Err(err) => Err(left(
+            UntestedReason::NotRead,
+            &format!("History could not be read: {err}"),
+        )),
+    }
+}
+
+/// The request History holds under `id`.
 pub(super) fn request_from_traffic(
     store: &WorkspaceStore,
     blobs: &BlobStore,
     id: i64,
-) -> Option<Result<AuditRequest, AuditRequest>> {
-    let record = store.get_traffic_by_id(id).ok()??;
+) -> Result<AuditRequest, Box<LeftOut>> {
+    let record = history_record(store, id)?;
     let url = crate::host::record_url(&record);
     let request_headers = HeaderList::from_json(&record.request_headers_json).unwrap_or_default();
-    let raw_body = record
-        .request_blob_hash
-        .as_deref()
-        .and_then(|h| blobs.get(h).ok())
-        .unwrap_or_default();
+    let raw_body = match record.request_blob_hash.as_deref() {
+        _ if record.request_body_missing => Err("History does not hold its body".to_string()),
+        Some(hash) => blobs
+            .get(hash)
+            .map_err(|err| format!("its body could not be read: {err}")),
+        None => Ok(Vec::new()),
+    };
+    let raw_body = match raw_body {
+        Ok(body) => body,
+        Err(why) => {
+            return Err(LeftOut::new(
+                record.method,
+                url,
+                request_headers,
+                UntestedReason::NotRead,
+                &why,
+            ));
+        }
+    };
     // The bytes as the application reads them: decompressed where that can be done, and as
     // they were sent, still saying how they are coded, where it cannot.
     let coding = request_headers.get_joined("content-encoding");
@@ -476,12 +582,13 @@ pub(super) fn request_from_traffic(
         match decode_http_body(coding.as_deref(), &raw_body, DEFAULT_MAX_DECODED_BYTES) {
             Ok(decoded) => (decoded.bytes, true),
             Err(EncodingError::LimitExceeded { .. }) => {
-                return Some(Err(AuditRequest {
-                    method: record.method,
+                return Err(LeftOut::new(
+                    record.method,
                     url,
-                    headers: request_headers,
-                    body: Vec::new(),
-                }));
+                    request_headers,
+                    UntestedReason::Unreadable,
+                    &format!("its body is larger than {DEFAULT_MAX_DECODED_BYTES} bytes"),
+                ));
             }
             Err(_) => (raw_body, false),
         };
@@ -504,12 +611,24 @@ pub(super) fn request_from_traffic(
                 || decoded && k.eq_ignore_ascii_case("content-encoding"))
         })
         .collect();
-    Some(Ok(AuditRequest {
+    Ok(AuditRequest {
         method: record.method,
         url,
         headers,
         body,
-    }))
+    })
+}
+
+/// Count a History row the scan leaves out, and say why.
+fn hold_back(
+    registry: &ScanRegistry,
+    ui: &Option<Proxy<App>>,
+    id: u64,
+    held_back: &mut Untested,
+    left: &LeftOut,
+) {
+    held_back.add_request(&left.request, left.reason);
+    update_and_emit(registry, ui, id, |e| e.log("error", left.why.clone()));
 }
 
 /// The first of `items`, and how many are not named.
@@ -669,17 +788,25 @@ fn passive_from_traffic(
     store: &WorkspaceStore,
     blobs: &BlobStore,
     id: i64,
-) -> Option<PassiveInput> {
-    let record = store.get_traffic_by_id(id).ok()??;
+) -> Result<PassiveInput, Box<LeftOut>> {
+    let record = history_record(store, id)?;
     let headers = HeaderList::from_json(&record.response_headers_json).unwrap_or_default();
     let request_headers = HeaderList::from_json(&record.request_headers_json).unwrap_or_default();
-    let raw_body = record
-        .response_blob_hash
-        .as_deref()
-        .and_then(|h| blobs.get(h).ok())
-        .unwrap_or_default();
+    let raw_body = match record.response_blob_hash.as_deref().map(|h| blobs.get(h)) {
+        Some(Ok(body)) => body,
+        None => Vec::new(),
+        Some(Err(err)) => {
+            return Err(LeftOut::new(
+                record.method.clone(),
+                crate::host::record_url(&record),
+                request_headers,
+                UntestedReason::NotRead,
+                &format!("its response body could not be read: {err}"),
+            ));
+        }
+    };
     let body = decode_body_for_text(headers.get_joined("content-encoding").as_deref(), &raw_body);
-    Some(PassiveInput {
+    Ok(PassiveInput {
         traffic_id: Some(id),
         host: record.host.clone(),
         path: record.path.clone(),
@@ -731,11 +858,14 @@ fn run_passive_scan(
     id: u64,
     spec: &ScanTaskSpec,
 ) {
-    let mut inputs: Vec<PassiveInput> = spec
-        .traffic_ids
-        .iter()
-        .filter_map(|tid| passive_from_traffic(&deps.store, &deps.blobs, *tid))
-        .collect();
+    let mut inputs = Vec::new();
+    let mut left_out = Untested::default();
+    for tid in &spec.traffic_ids {
+        match passive_from_traffic(&deps.store, &deps.blobs, *tid) {
+            Ok(input) => inputs.push(input),
+            Err(left) => hold_back(registry, ui, id, &mut left_out, &left),
+        }
+    }
     if let (Some(response), Some(request)) = (&spec.response, spec.requests.first()) {
         inputs.push(passive_from_raw(
             &request.url,
@@ -804,9 +934,19 @@ fn run_passive_scan(
         });
     }
     if inputs.is_empty() {
+        let error = if left_out.count(UntestedReason::NotRead) > 0 {
+            "The exchange could not be read from History."
+        } else {
+            "The exchange is no longer in History."
+        };
         update_and_emit(registry, ui, id, |e| {
-            e.summary.error = Some("The exchange is no longer in History.".to_string());
-            e.log("error", "The exchange is no longer in History.");
+            e.summary.error = Some(error.to_string());
+            e.log("error", error);
+        });
+    }
+    if left_out.total() > 0 {
+        update_and_emit(registry, ui, id, |e| {
+            e.end(ending_of(&e.control), left_out);
         });
     }
 }
@@ -839,25 +979,15 @@ pub(crate) async fn run_task_in_registry(
     let mut requests: Vec<AuditRequest> = Vec::new();
     // What was left out before the last phase, listed with what that one leaves.
     let mut held_back = Untested::default();
+    // What a run that goes on left out was said before, and it may be through with a row that
+    // is gone since.
+    let goes_on = registry.goes_on(id);
     if spec.kind != ScanKind::Passive {
         for tid in &spec.traffic_ids {
             match request_from_traffic(&deps.store, &deps.blobs, *tid) {
-                Some(Ok(request)) => requests.push(request),
-                Some(Err(left)) => {
-                    held_back.add_request(&left, UntestedReason::Unreadable);
-                    update_and_emit(&registry, &ui, id, |e| {
-                        e.log(
-                            "error",
-                            format!(
-                                "{} {}: its body is larger than {DEFAULT_MAX_DECODED_BYTES} \
-                                 bytes, so it is not tested",
-                                left.method,
-                                proxy::shown_url(&left.url)
-                            ),
-                        );
-                    });
-                }
-                None => {}
+                Ok(request) => requests.push(request),
+                Err(_) if goes_on => {}
+                Err(left) => hold_back(&registry, &ui, id, &mut held_back, &left),
             }
         }
     }
@@ -1056,6 +1186,7 @@ pub(crate) async fn run_task_in_registry(
                 }
                 update_and_emit(&registry, &ui, id, |e| {
                     log_held_as_destructive(e, &held_back);
+                    log_marked_requests(e, &report);
                     e.log(
                         "info",
                         format!(
@@ -1098,6 +1229,8 @@ pub(crate) async fn run_task_in_registry(
     }
 
     let mut api_sent = 0usize;
+    // What the API scan left out: the audit after it may list the same requests.
+    let mut api_untested = Untested::default();
     if spec.kind == ScanKind::Api {
         update_and_emit(&registry, &ui, id, |e| {
             e.summary.items_total = requests.len();
@@ -1132,7 +1265,10 @@ pub(crate) async fn run_task_in_registry(
         api_sent = report.requests_sent;
         failed = report.error.is_some();
         signed_out = report.signed_out;
-        held_back.merge(report.untested);
+        api_untested = report.untested;
+        if signed_out || !spec.kind.uses_audit(spec.api.active_audit) {
+            held_back.merge(std::mem::take(&mut api_untested));
+        }
         update_and_emit(&registry, &ui, id, |e| {
             e.summary.items_done = report.items_done;
             e.summary.requests_sent = report.requests_sent;
@@ -1205,6 +1341,7 @@ pub(crate) async fn run_task_in_registry(
             }
         })
         .await;
+        held_back.merge(report.untested);
         update_and_emit(&registry, &ui, id, |e| {
             e.summary.items_done = report.items_done;
             e.summary.requests_sent = report.requests_sent;
@@ -1246,6 +1383,7 @@ pub(crate) async fn run_task_in_registry(
             untested.add_request(request, UntestedReason::Stopped);
         }
         untested.merge(held_back);
+        untested.merge_unlisted(api_untested);
         update_and_emit(&registry, &ui, id, |e| {
             e.summary.untested = untested.total();
             e.untested = untested;
@@ -1341,6 +1479,7 @@ pub(crate) async fn run_task_in_registry(
         .await;
         let mut report = report;
         report.untested.merge(held_back);
+        report.untested.merge_unlisted(api_untested);
         update_and_emit(&registry, &ui, id, |e| {
             if spec.account.is_some() && report.untested.count(UntestedReason::SignInFailed) > 0 {
                 e.audit_signed_out.clone_from(&report.warning);

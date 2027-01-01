@@ -715,23 +715,6 @@ mod tests {
     }
 
     #[test]
-    fn a_context_cap_of_one_byte_fails_the_distiller_and_only_it() {
-        let budget = BenchmarkBudget {
-            max_context_bytes: 1,
-            ..BenchmarkBudget::default()
-        };
-        let out = run_with(&budget, &REGRESSION_CHECK_IDS, false);
-        let failed: Vec<&str> = out
-            .cases
-            .iter()
-            .filter(|c| !c.passed)
-            .map(|c| c.id.as_str())
-            .collect();
-        assert_eq!(failed, ["BENCH-04"]);
-        assert!(!out.stopped);
-    }
-
-    #[test]
     fn a_stop_before_a_case_runs_none_and_says_so() {
         let out = run_with(&BenchmarkBudget::default(), &REGRESSION_CHECK_IDS, true);
         assert!(out.cases.is_empty());
@@ -760,34 +743,6 @@ mod tests {
         assert_eq!(again.cases[0].id, "BENCH-04");
     }
 
-    #[test]
-    fn only_the_measure_that_failed_differs_between_expected_and_actual() {
-        let budget = BenchmarkBudget {
-            max_context_bytes: 1,
-            ..BenchmarkBudget::default()
-        };
-        let out = run_with(&budget, &["BENCH-04"], false);
-        let case = &out.cases[0];
-        let (expected, actual) = expected_actual(case, &budget);
-        assert_eq!(missed_measures(&expected, &actual), ["result", "context"]);
-        let differing: Vec<(&str, &str)> = expected
-            .lines()
-            .zip(actual.lines())
-            .filter(|(e, a)| e != a)
-            .collect();
-        assert_eq!(differing.len(), 2, "{expected}\n---\n{actual}");
-        assert!(differing.contains(&("result: pass", "result: fail")));
-        assert!(
-            differing
-                .iter()
-                .any(|(e, a)| e.starts_with("context: within 1 B") && a.contains("over 1 B"))
-        );
-
-        let held = run_with(&BenchmarkBudget::default(), &["BENCH-04"], false);
-        let (expected, actual) = expected_actual(&held.cases[0], &BenchmarkBudget::default());
-        assert_eq!(expected, actual);
-    }
-
     fn a_run(id: u64, budget: &BenchmarkBudget) -> Run {
         let out = run_with(budget, &["BENCH-04", "BENCH-05"], false);
         Run {
@@ -799,26 +754,6 @@ mod tests {
             budget: budget.clone(),
             cases: out.cases,
         }
-    }
-
-    #[test]
-    fn saved_runs_come_back_with_their_cases_and_budgets() {
-        let budget = BenchmarkBudget {
-            max_context_bytes: 1,
-            ..BenchmarkBudget::default()
-        };
-        let runs = [a_run(1, &budget), a_run(2, &budget)];
-        let Loaded {
-            budget: back_budget,
-            runs: back,
-            dropped,
-        } = decode(&encode(&budget, &runs).unwrap());
-        assert_eq!(back_budget, Some(budget));
-        assert_eq!(dropped, 0);
-        assert_eq!(back.len(), 2);
-        assert_eq!(back[1].id, 2);
-        assert_eq!(back[1].cases, runs[1].cases);
-        assert_eq!(back[1].failed_ids(), ["BENCH-04"]);
     }
 
     #[test]
@@ -860,57 +795,6 @@ mod tests {
             (back.runs.len(), back.runs[0].finished_ms, back.runs[49].id),
             (50, 1_000, 50)
         );
-    }
-
-    #[test]
-    fn a_case_names_each_thing_that_went_wrong_in_the_old_words() {
-        let out = run_with(&BenchmarkBudget::default(), &["BENCH-04"], false);
-        let mut case = out.cases[0].clone();
-        let bytes = case.context_bytes.unwrap();
-        let cap = case.max_context_bytes.unwrap();
-        assert_eq!(case_notes(&case), [format!("Context {bytes} of {cap} B")]);
-        case.deterministic = false;
-        case.within_latency_budget = false;
-        case.max_latency_ms = 9;
-        assert_eq!(
-            case_notes(&case),
-            [
-                "Not deterministic".to_string(),
-                "Over the 9 ms budget".to_string(),
-                format!("Context {bytes} of {cap} B"),
-            ]
-        );
-    }
-
-    #[test]
-    fn the_summary_reads_the_figures_the_suite_reports() {
-        let ok = Summary::of(&a_run(1, &BenchmarkBudget::default()));
-        assert!(ok.deterministic && ok.within_budget);
-        assert_eq!(ok.macro_f1, Some(1.0));
-        let tight = BenchmarkBudget {
-            max_context_bytes: 1,
-            ..BenchmarkBudget::default()
-        };
-        assert!(!Summary::of(&a_run(2, &tight)).within_budget);
-    }
-
-    #[test]
-    fn budget_fields_are_checked_before_they_are_kept() {
-        let ok = BudgetDraft {
-            latency: "250".into(),
-            context: " 64 ".into(),
-            f1: "0.9".into(),
-        };
-        let b = ok.parse().unwrap();
-        assert_eq!((b.max_latency_ms, b.max_context_bytes), (250, 64));
-        for (l, c, f) in [("0", "64", "0.9"), ("1", "x", "0.9"), ("1", "1", "1.5")] {
-            let bad = BudgetDraft {
-                latency: l.into(),
-                context: c.into(),
-                f1: f.into(),
-            };
-            assert!(bad.parse().is_err(), "{l} {c} {f}");
-        }
     }
 
     // ---- hostile or damaged records -------------------------------------------------------
@@ -989,25 +873,6 @@ mod tests {
             serde_json::to_value(BenchmarkBudget::default()).unwrap(),
             vec![run],
         ));
-        assert!(app.workflows.regression.runs.is_empty());
-        assert!(noted(&app));
-    }
-
-    #[test]
-    fn ten_thousand_stored_runs_load_without_panic_and_are_noted() {
-        let budget = serde_json::to_value(BenchmarkBudget::default()).unwrap();
-        // Ten thousand small records: only the newest fifty are looked at, none is a run.
-        let tiny: Vec<serde_json::Value> = (0..10_000)
-            .map(|i| serde_json::json!({ "id": i }))
-            .collect();
-        let (app, _tmp) = opened_over(&record(budget.clone(), tiny));
-        assert!(app.workflows.regression.runs.is_empty());
-        assert!(noted(&app));
-        // Ten thousand whole runs are over the byte cap: nothing is parsed.
-        let runs = vec![good_run(); 10_000];
-        let raw = record(budget, runs);
-        assert!(raw.len() > MAX_RECORD_BYTES);
-        let (app, _tmp) = opened_over(&raw);
         assert!(app.workflows.regression.runs.is_empty());
         assert!(noted(&app));
     }

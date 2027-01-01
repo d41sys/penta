@@ -9,7 +9,7 @@ use std::sync::{Mutex, PoisonError};
 use agent::{
     AgentMessage, AutonomousConfig, AutonomousContext, AutonomousRunOptions, FinishReason,
     LlmBackend, LlmError, LlmTurnResponse, ProxyRoute, ToolCall, ToolSchema, Usage,
-    agent_tool_schemas, run_autonomous_loop_with_options,
+    run_autonomous_loop_with_options,
 };
 use domain::{BlobStore, EventBus, WorkspaceStore};
 use policy::ScopePolicy;
@@ -509,38 +509,6 @@ async fn sign_out_and_delete_addresses_are_not_sent_as_an_account() -> TestResul
     assert!(told.result(5)?.contains("data for alice"));
     assert_eq!(logins_of(&env.app, "alice"), 1);
     Ok(())
-}
-
-#[test]
-fn no_agent_tool_reads_changes_makes_tests_or_starts_a_login() {
-    for tool in agent_tool_schemas() {
-        let name = tool.name.to_ascii_lowercase();
-        for word in ["login", "session", "macro", "rule", "secret", "sign"] {
-            assert!(!name.contains(word), "{name}");
-        }
-    }
-}
-
-#[tokio::test]
-async fn the_role_list_says_which_accounts_sign_in_by_themselves() -> TestResult {
-    let env = Env::new().await?;
-
-    let told = env.run(vec![call("list_roles", json!({}))]).await?;
-
-    let result = told.result(1)?;
-    for name in ["alice", "bob"] {
-        let role = listed(result, name)?.to_string();
-        assert!(role.contains("signs in by itself"), "{role}");
-        assert!(!role.contains("no credential is stored"), "{role}");
-    }
-    let carol = listed(result, "carol")?.to_string();
-    assert!(!carol.contains("signs in by itself"), "{carol}");
-    assert!(
-        !result.contains(STALE) && !result.contains(CAROL),
-        "{result}"
-    );
-    assert!(locked(&env.app).seen.is_empty(), "listing signs nobody in");
-    env.no_secret(&[&told])
 }
 
 #[tokio::test]

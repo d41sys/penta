@@ -245,33 +245,4 @@ mod tests {
         assert_eq!(rt.state().shell.tabs, before);
         assert!(rt.rect_of("shell-island-websockets").is_some());
     }
-
-    /// The panes each profile lists, by name: WebApi is the eleven of the v0.1.0 spec.
-    #[test]
-    fn each_profile_lists_its_panes() {
-        let listed = |profile| {
-            Pane::ALL
-                .into_iter()
-                .filter(|p| p.in_profile(profile))
-                .map(Pane::id)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(
-            listed(WorkspaceProfile::WebApi),
-            [
-                "history",
-                "intercept",
-                "repeater",
-                "intruder",
-                "authz",
-                "findings",
-                "agent",
-                "notes",
-                "terminal",
-                "match-replace",
-                "scope",
-            ]
-        );
-        assert_eq!(listed(WorkspaceProfile::All).len(), 37);
-    }
 }

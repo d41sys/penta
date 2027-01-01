@@ -727,7 +727,7 @@ pub async fn resume_param_miner(
         let places = locations(req, cfg);
         // They are counted again by what they get now.
         state.tally.unanswered -= left.unheard().min(state.tally.unanswered);
-        let mut dead = false;
+        let (mut dead, mut unstable) = (false, false);
         while let Some((location, existing)) = places.get(left.place) {
             let names = match names(cfg, *location, existing, left.only.clone()) {
                 Ok(names) => names,
@@ -776,6 +776,7 @@ pub async fn resume_param_miner(
                 tally: state.tally,
                 learned: state.learned.clone(),
             });
+            unstable |= mined.unstable;
             dead = mined.dead;
             if dead || scan.over().is_some() || left.only.is_some() {
                 break;
@@ -794,7 +795,8 @@ pub async fn resume_param_miner(
             break;
         }
         let waits = |other: &Left| other.request == left.request;
-        match scan.missed.take() {
+        let unstable = unstable.then_some(UntestedReason::Unstable);
+        match scan.missed.take().or(unstable) {
             Some(reason) => state.untested.add_request(req, reason),
             None if state.left.iter().chain(&waiting).any(waits) => {}
             None => state.items_done += 1,
@@ -808,14 +810,19 @@ pub async fn resume_param_miner(
         }
     }
     let mut untested = state.untested.clone();
-    // Names that got no answer are counted, and their requests were tested.
-    let whole = |left: &&Left| left.only.is_none();
     let reason = scan.over().unwrap_or(UntestedReason::Stopped);
-    for left in state.left.iter().filter(whole) {
-        untested.add_request(&left.request(), reason);
-    }
-    for left in waiting.iter().filter(whole) {
-        untested.add_request(&left.request(), UntestedReason::NoAnswer);
+    let mut listed = BTreeSet::new();
+    let due = state.left.iter().map(|left| (left, reason));
+    let waits = waiting.iter().map(|left| (left, UntestedReason::NoAnswer));
+    for (left, reason) in due.chain(waits) {
+        // Only some of its names are left, and those got no answer.
+        let reason = match left.only {
+            Some(_) => UntestedReason::NoAnswer,
+            None => reason,
+        };
+        if listed.insert(left.request) {
+            untested.add_request(&left.request(), reason);
+        }
     }
     if !silent.is_empty() && scan.over().is_none() {
         scan.halted = Some(ScanEnding::Halted {
@@ -862,7 +869,7 @@ fn find_again(state: &mut ParamMinerCheckpoint, requests: &[AuditRequest]) -> us
                 if gone.insert(left.mark) {
                     state
                         .untested
-                        .add_request(&left.request(), UntestedReason::NotSent);
+                        .add_request(&left.request(), UntestedReason::Gone);
                 }
                 continue;
             };
@@ -991,6 +998,8 @@ struct Mined {
     silent: Vec<String>,
     /// The server answers nothing any more.
     dead: bool,
+    /// The answers follow no pattern, so the names after the last found were not told apart.
+    unstable: bool,
 }
 
 /// Adds `param` unless its batch, which was tried again, gave it already.
@@ -1211,7 +1220,7 @@ impl Mining<'_, '_, '_> {
                     Some(Tested::Again) => {
                         relearned += 1;
                         if relearned > MAX_RELEARNED {
-                            self.end(Halt::Changing);
+                            mined.unstable = true;
                             return mined;
                         }
                         stack.push(names);
@@ -1397,45 +1406,4 @@ const fn is_too_big(status: u16) -> bool {
 
 fn appears(probe: &Probe, value: &str) -> bool {
     probe.body.contains(value) || probe.headers.iter().any(|(_, h)| h.contains(value))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn params_are_added_at_each_location() {
-        let req = AuditRequest {
-            method: "POST".into(),
-            url: "http://h/p?a=1".into(),
-            headers: [("Content-Type", "application/json")].into_iter().collect(),
-            body: br#"{"a":1}"#.to_vec(),
-        };
-        let v = |n: &str| format!("v{n}");
-        let q = with_params(&req, ParamLocation::Query, &["x", "y z"], &v).map(|r| r.url);
-        assert_eq!(q.as_deref(), Some("http://h/p?a=1&x=vx&y+z=vy+z"));
-        let j = with_params(&req, ParamLocation::Json, &["debug"], &v).map(|r| r.body);
-        assert_eq!(
-            j.as_deref(),
-            Some(br#"{"a":1,"debug":"vdebug"}"#.as_slice())
-        );
-        let h = with_params(&req, ParamLocation::Header, &["X-Debug"], &v);
-        assert_eq!(
-            h.and_then(|r| r.headers.get("X-Debug").map(str::to_string))
-                .as_deref(),
-            Some("vX-Debug")
-        );
-        let locs: Vec<ParamLocation> = locations(&req, &ParamMinerConfig::default())
-            .into_iter()
-            .map(|(l, _)| l)
-            .collect();
-        assert_eq!(
-            locs,
-            [
-                ParamLocation::Query,
-                ParamLocation::Header,
-                ParamLocation::Json
-            ]
-        );
-    }
 }

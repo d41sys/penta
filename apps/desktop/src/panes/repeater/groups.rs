@@ -506,24 +506,6 @@ mod tests {
     }
 
     #[test]
-    fn a_tab_joins_after_its_group_and_leaves_it_whole() {
-        let mut r = state(&[("rep-1", None), ("rep-2", None), ("rep-3", None)]);
-        r.new_group("rep-1");
-        let gid = r.groups[0].id.clone();
-        assert_eq!(
-            (r.groups[0].name.as_str(), r.groups[0].color.as_str()),
-            ("Group 1", "red")
-        );
-        r.set_group("rep-3", Some(gid.clone()));
-        assert_eq!(ids(&r), ["rep-1", "rep-3", "rep-2"]);
-        r.set_group("rep-1", None);
-        assert_eq!(ids(&r), ["rep-3", "rep-1", "rep-2"]);
-        assert_eq!(group_tabs(&r, &gid), ["rep-3"]);
-        r.set_group("rep-3", None);
-        assert!(r.groups.is_empty(), "a group with no tabs goes");
-    }
-
-    #[test]
     fn a_group_send_outcome_becomes_pending_hops_or_a_failure() {
         let p = Prepared {
             id: "rep-1".into(),

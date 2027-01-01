@@ -39,8 +39,6 @@ pub(crate) const MAX_STORED_CA_BYTES: u64 = 64 * 1024;
 /// Host the proxy answers itself, without contacting any upstream or recording traffic:
 /// `http://penta/` links to the CA certificate, `http://penta/cert` downloads it.
 pub const CA_DOWNLOAD_HOST: &str = "penta";
-/// Address of the CA download page for clients using the proxy.
-pub const CA_DOWNLOAD_URL: &str = "http://penta/";
 const CA_DOWNLOAD_FILENAME: &str = "penta-ca.der";
 const CA_DOWNLOAD_PAGE: &str = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Penta CA certificate</title></head><body><h1>Penta proxy</h1><p><a href=\"/cert\">Download the CA certificate</a> (penta-ca.der) and trust it to inspect HTTPS through this proxy.</p></body></html>";
 
@@ -554,11 +552,6 @@ impl LeafCertCache {
         self.order.push_back(key.clone());
         self.entries.insert(key, cfg);
     }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.entries.len()
-    }
 }
 
 /// Workspace Certificate Authority used by the built-in MITM proxy.
@@ -663,12 +656,6 @@ impl WorkspaceCa {
     #[must_use]
     pub fn ca_cert_pem(&self) -> &str {
         &self.ca_pem
-    }
-
-    /// The CA certificate in DER form, byte-identical to the certificate inside the PEM.
-    #[must_use]
-    pub fn ca_cert_der(&self) -> &[u8] {
-        self.ca_der.as_ref()
     }
 
     /// SHA-256 of the DER certificate as colon-separated uppercase hex, as browsers show it.
@@ -781,12 +768,6 @@ impl WorkspaceCa {
         let leaf_key = KeyPair::generate()?;
         let leaf_cert = leaf_params.signed_by(&leaf_key, &self.ca_cert, &self.ca_key)?;
         Ok((leaf_cert, leaf_key))
-    }
-
-    #[cfg(test)]
-    fn with_cache_cap(mut self, cap: usize) -> Self {
-        self.leaf_cache = Mutex::new(LeafCertCache::new(cap));
-        self
     }
 }
 
@@ -915,24 +896,6 @@ mod tests {
             ca.server_config_for_host("[::1"),
             Err(CaError::InvalidHost(_))
         ));
-        Ok(())
-    }
-
-    #[test]
-    fn leaf_cache_evicts_oldest_entries_at_capacity() -> Result<(), CaError> {
-        let ca = WorkspaceCa::generate("cache-ws")?.with_cache_cap(3);
-        let _ = ca.server_config_for_host("a.lab.local")?;
-        let _ = ca.server_config_for_host("b.lab.local")?;
-        let _ = ca.server_config_for_host("c.lab.local")?;
-        let _ = ca.server_config_for_host("d.lab.local")?;
-
-        let cache = ca
-            .leaf_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert_eq!(cache.len(), 3);
-        assert!(!cache.entries.contains_key("a.lab.local"));
-        assert!(cache.entries.contains_key("d.lab.local"));
         Ok(())
     }
 

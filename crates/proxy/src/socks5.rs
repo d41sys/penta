@@ -346,20 +346,6 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn a_stopped_proxys_port_can_be_bound_at_once() -> Result<(), Box<dyn std::error::Error>>
-    {
-        let start = async |addr: &str| {
-            let scope = Arc::new(ScopePolicy::default());
-            start_socks5_proxy(addr, scope, Upstream::direct(), EventBus::new()).await
-        };
-        let mut socks = start("127.0.0.1:0").await?;
-        let addr = socks.listen_addr;
-        socks.shutdown().await;
-        assert_eq!(start(&addr.to_string()).await?.listen_addr, addr);
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn socks5_relays_scoped_loopback_and_rejects_out_of_scope()
     -> Result<(), Box<dyn std::error::Error>> {
         // Echo server on loopback

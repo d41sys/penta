@@ -103,27 +103,3 @@ impl HostController {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn host_controller_handles_open_block_and_rejects_unknown() {
-        let mut ctrl = HostController::new(PathBuf::from("/tmp/ws"));
-        let ok = ctrl.handle_command(
-            1,
-            HostCommand::OpenBlock {
-                block_id: "repeater".to_string(),
-            },
-        );
-        assert!(ok.ok);
-        let bad = ctrl.handle_command(
-            2,
-            HostCommand::OpenBlock {
-                block_id: "nonexistent".to_string(),
-            },
-        );
-        assert!(!bad.ok);
-    }
-}

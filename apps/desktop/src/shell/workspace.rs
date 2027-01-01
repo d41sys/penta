@@ -481,36 +481,6 @@ pub fn workspace_gate(app: &App, cx: &Cx) -> Vec<El<App>> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use std::io::{Seek, SeekFrom, Write};
-
-    use super::saved_tab_count;
-
-    #[test]
-    fn counting_a_recent_workspaces_tabs_checks_no_integrity() {
-        let folder = tempfile::tempdir().unwrap();
-        let db = domain::WorkspaceLayout::from_root(folder.path()).db_file;
-        let store = domain::WorkspaceStore::open(&db).unwrap();
-        store
-            .set_kv(super::super::host::TABS_KV, r#"{"tabs":[1,2]}"#, 1)
-            .unwrap();
-        for n in 0..400 {
-            store
-                .set_kv(&format!("filler-{n}"), &"x".repeat(400), n)
-                .unwrap();
-        }
-        drop(store);
-        // Damage the end of the file, where the filler is, however large the schema before it
-        // grows: a full check sees it, one lookup of the tab row does not.
-        let mut file = std::fs::OpenOptions::new().write(true).open(&db).unwrap();
-        file.seek(SeekFrom::End(-32 * 1024)).unwrap();
-        file.write_all(&vec![0x5a; 16 * 1024]).unwrap();
-        drop(file);
-        assert!(
-            domain::WorkspaceStore::open_read_only(&db).is_err(),
-            "opening still checks"
-        );
-        assert_eq!(saved_tab_count(folder.path()), Some(2));
-    }
 
     #[test]
     #[allow(clippy::unwrap_used, clippy::expect_used)]

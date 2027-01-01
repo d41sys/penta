@@ -71,11 +71,8 @@ juice:
 
 # Penta's own checks against the running lab (`just juice` first)
 juice-test:
-    mkdir -p target && rm -rf target/juice-samples
-    docker compose -f examples/juice-shop/compose.yaml cp shop:/lab/samples/binary target/juice-samples
     PENTA_JUICE=http://127.0.0.1:3000 cargo test -p proxy --test it juice_ -- --ignored
-    PENTA_JUICE=http://127.0.0.1:3000 PENTA_JUICE_SAMPLES={{justfile_directory()}}/target/juice-samples \
-        cargo test -p cli --test it juice_shop_ -- --include-ignored
+    PENTA_JUICE=http://127.0.0.1:3000 cargo test -p cli --test it juice_shop_ -- --include-ignored
 
 # How much of the running lab each tool finds, wrongly reports and misses (six minutes, on a lab just started with `just juice-stop juice`)
 juice-score:

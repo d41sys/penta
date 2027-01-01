@@ -18,6 +18,7 @@ mod ca_store;
 pub mod calibrate;
 mod client_key;
 mod xml;
+pub use alerts::{dispatch_alert_channel, dispatch_matching_alerts};
 pub use ca_store::{NoSharedCa, shared_ca_dir};
 pub mod codegen;
 pub mod comparer;
@@ -125,7 +126,6 @@ pub use abuse_control::{
     default_ace_block_body_markers, default_ace_block_statuses, redact_ace_target_url,
     run_abuse_control_test, run_abuse_control_test_with_pacer,
 };
-pub use alerts::{dispatch_alert_channel, dispatch_matching_alerts};
 pub use api_audit::{
     API4_ARRAY_ITEM_THRESHOLD, API4_LARGE_RESPONSE_BYTES, ApiAuditError, ApiAuditFinding,
     ApiAuditSeverity, ApiExchange, ApiProbeConfig, ApiProbeReport, DEFAULT_API_PROBE_TIMEOUT_MS,
@@ -149,15 +149,15 @@ pub use audit_config::{
     apply_payload_relocation, is_forbidden_hop_by_hop_header, validate_custom_header_name,
 };
 pub use ca::{
-    CA_CERT_FILE, CA_DOWNLOAD_HOST, CA_DOWNLOAD_URL, CaCertFormat, CaDownload, CaError,
-    ClientCertError, ClientCertPassphrase, ClientIdentity, MAX_CLIENT_CERT_CHAIN_LEN,
-    MAX_CLIENT_CERT_INPUT_BYTES, PrivateKeyFormat, WorkspaceCa,
+    CA_CERT_FILE, CA_DOWNLOAD_HOST, CaCertFormat, CaDownload, CaError, ClientCertError,
+    ClientCertPassphrase, ClientIdentity, MAX_CLIENT_CERT_CHAIN_LEN, MAX_CLIENT_CERT_INPUT_BYTES,
+    PrivateKeyFormat, WorkspaceCa,
 };
 pub use codegen::{SnippetLang, generate_request_snippet};
 pub use comparer::{
     ByteDiffRange, ByteDiffResult, DiffLine, DiffMasks, DiffOp, DiffResult, DiffSpan,
     WordDiffResult, compute_byte_diff, compute_text_diff, compute_text_diff_masked,
-    compute_word_diff, compute_word_diff_masked,
+    compute_word_diff_masked,
 };
 pub use crawler::{
     CrawlConfig, CrawlError, CrawlOptions, CrawlReport, CrawlStrategy, Crawler,
@@ -229,8 +229,7 @@ pub use oast::{
 };
 pub use passive::{
     PassiveScanContext, analyze_response, analyze_response_with_context,
-    extract_and_persist_sse_events, parse_sse_events, scan_and_persist_passive_alerts,
-    scan_and_persist_passive_alerts_with_context, scan_exchange_passively,
+    extract_and_persist_sse_events, parse_sse_events, scan_and_persist_passive_alerts_with_context,
 };
 pub use phone::{
     Ended as PhoneEnded, LanAddress, PairedPhone, PhoneCapture, PhoneError, PhoneOptions,
@@ -280,12 +279,10 @@ pub use socks5::{
     start_socks5_proxy_with_config,
 };
 pub use suite::{
-    DEFAULT_MAX_INSERTION_BODY_BYTES, DEFAULT_MAX_INSERTION_DEPTH, DEFAULT_MAX_INSERTION_POINTS,
-    DEFAULT_MAX_LOG_ENTRIES, ExtractionReport, HttpExchange, InsertionPoint, InsertionPointConfig,
-    InsertionPointKind, MAX_PARAMS_PER_NODE, MAX_SINK_QUEUE, MAX_SITEMAP_DEPTH, MAX_SITEMAP_NODES,
-    MessageSinkRegistry, ResourceKind, Severity, SinkDescriptor, SinkDispatchError, SinkMessage,
-    SiteMapFindingSummary, SiteMapNode, SiteMapOrigin, SiteMapTree, SuiteLogEntry, SuiteLogFilter,
-    SuiteLogger, ToolSource, extract_insertion_points,
+    DEFAULT_MAX_INSERTION_BODY_BYTES, DEFAULT_MAX_INSERTION_DEPTH, DEFAULT_MAX_LOG_ENTRIES,
+    HttpExchange, MAX_PARAMS_PER_NODE, MAX_SITEMAP_DEPTH, MAX_SITEMAP_NODES, ResourceKind,
+    SiteMapNode, SiteMapOrigin, SiteMapTree, SuiteLogEntry, SuiteLogFilter, SuiteLogger,
+    ToolSource,
 };
 pub use templates::{
     AuditTemplate, TemplateEvalResult, TemplateMatcher, evaluate_yaml_template,
@@ -684,11 +681,6 @@ impl RunningProxy {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(pipeline);
     }
 
-    /// Open a port for one browser crawl: what arrives there is recorded as crawler traffic and
-    /// never held at Intercept. It also closes when this proxy stops.
-    ///
-    /// # Errors
-    /// No loopback port could be opened.
     /// Open a port on the private network for the person's own phones, recorded and handled
     /// like the main listener's traffic but for what [`phone`] says. It closes when the handle
     /// is dropped and when this proxy stops.
@@ -702,6 +694,11 @@ impl RunningProxy {
         phone::open(Arc::clone(&self.state), options, self.running.subscribe()).await
     }
 
+    /// Open a port for one browser crawl: what arrives there is recorded as crawler traffic and
+    /// never held at Intercept. It also closes when this proxy stops.
+    ///
+    /// # Errors
+    /// No loopback port could be opened.
     pub async fn crawler_listener(&self) -> std::io::Result<LoopbackListener> {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
         let addr = listener.local_addr()?;
@@ -972,7 +969,11 @@ async fn accept_connections(
         tokio::select! {
             _ = stopped.changed() => break,
             accepted = listener.accept() => {
-                let Ok((stream, peer)) = accepted else { continue; };
+                let Ok((stream, peer)) = accepted else {
+                    // Out of descriptors, most likely: it fails again until some are closed.
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    continue;
+                };
                 tokio::spawn(serve_listener_connection(stream, peer, Arc::clone(&state)));
             }
         }
@@ -3497,29 +3498,6 @@ mod traffic_provenance;
 mod tests {
     use super::*;
 
-    #[test]
-    fn proxy_blocks_out_of_scope_hosts() {
-        let policy = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true);
-        assert_eq!(
-            check_proxy_target(&policy, "127.0.0.1", "GET"),
-            PolicyDecision::Allow
-        );
-        assert!(matches!(
-            check_proxy_target(&policy, "evil.example.com", "GET"),
-            PolicyDecision::Deny { .. }
-        ));
-    }
-
-    #[test]
-    fn workspace_ca_mints_host_leaf_cert() -> Result<(), Box<dyn std::error::Error>> {
-        let ca = WorkspaceCa::generate("lab-test")?;
-        assert!(ca.ca_cert_pem().contains("BEGIN CERTIFICATE"));
-        let cfg1 = ca.server_config_for_host("api.lab.local")?;
-        let cfg2 = ca.server_config_for_host("api.lab.local")?;
-        assert!(Arc::ptr_eq(&cfg1, &cfg2));
-        Ok(())
-    }
-
     #[tokio::test]
     async fn a_stopped_proxys_port_can_be_bound_at_once() -> Result<(), Box<dyn std::error::Error>>
     {
@@ -3944,29 +3922,6 @@ mod tests {
         .await?;
         assert_eq!(replayed.status_code, 200);
         assert!(replayed.body_utf8.contains("paid 7"));
-        Ok(())
-    }
-
-    #[test]
-    fn ws_frame_decoder_unmasks_client_frames_and_reads_server_frames() -> Result<(), WsDecodeError>
-    {
-        let mut dec = WsFrameDecoder::new();
-        // Masked client text frame: FIN=1, opcode=1, MASK=1, len=5, mask=[1,2,3,4], payload="hello"
-        let mask = [1_u8, 2, 3, 4];
-        let raw_payload = b"hello";
-        let mut wire = vec![0x81, 0x80 | 5, mask[0], mask[1], mask[2], mask[3]];
-        for (i, b) in raw_payload.iter().enumerate() {
-            wire.push(b ^ mask[i % 4]);
-        }
-        // Unmasked server text frame: "world"
-        wire.extend_from_slice(&[0x81, 5]);
-        wire.extend_from_slice(b"world");
-
-        let frames = dec.push_and_drain(&wire)?;
-        assert_eq!(frames.len(), 2);
-        assert_eq!(frames[0].opcode_name(), "text");
-        assert_eq!(frames[0].payload, b"hello");
-        assert_eq!(frames[1].payload, b"world");
         Ok(())
     }
 

@@ -280,20 +280,20 @@ async fn names_without_an_answer_leave_the_scan_incomplete_until_they_get_one() 
         .await;
     assert_eq!(first.summary.state, ScanState::Incomplete);
     assert!(first.summary.can_go_on);
-    assert_eq!(first.summary.unanswered, 1);
+    assert_eq!(first.summary.untested, 1);
     assert_eq!(shown(&first), ["help"]);
     assert_eq!(
         ending_toast(&first.summary),
         Some((
             Tone::Warning,
-            "Incomplete: 1 found, 3 hidden as not there. 1 got no answer.".into()
+            "Incomplete: 1 found, 3 hidden as not there. 1 not tested.".into()
         ))
     );
 
     down.store(0, Ordering::SeqCst);
     let last = tasks.go_on(first.summary.id).await;
     assert_eq!(last.summary.state, ScanState::Finished);
-    assert_eq!(last.summary.unanswered, 0);
+    assert_eq!(last.summary.untested, 0);
     assert_eq!(shown(&last), ["help", "admin"]);
     assert_eq!(server.times("/help"), 1);
 }
@@ -511,7 +511,7 @@ async fn a_virtual_host_found_is_audited_by_its_name() {
     );
 
     let request = request_from_traffic(&tasks.deps.store, &tasks.deps.blobs, found.traffic_id)
-        .unwrap()
+        .ok()
         .unwrap();
     let port = server.addr.rsplit(':').next().unwrap();
     assert_eq!(

@@ -46,6 +46,10 @@ pub(crate) struct Guessed {
     seeds: BTreeMap<usize, (Tally, Vec<Learned>)>,
     /// The same of the requests whose parameters are guessed.
     requests: (Tally, Vec<Learned>),
+    /// What each seed left out.
+    untested: BTreeMap<usize, Untested>,
+    /// What was left out of the requests before the first run.
+    held_back: Untested,
     left: Option<Left>,
 }
 
@@ -95,7 +99,6 @@ impl TaskEntry {
             + self.params.iter().filter(|param| !param.hidden).count();
         let tally = self.guessed.tally();
         self.summary.hidden = tally.nothing;
-        self.summary.unanswered = tally.unanswered;
     }
 
     fn log_learned(&mut self) {
@@ -224,6 +227,7 @@ pub(super) async fn search(
             e.summary.items_done += usize::from(!failed && report.checkpoint.is_none());
             if !failed {
                 e.guessed.seeds.insert(seed, (report.tally, report.learned));
+                e.guessed.untested.insert(seed, report.untested);
                 e.recount();
             }
             if let Some(warning) = &report.warning {
@@ -253,7 +257,11 @@ pub(super) async fn search(
     update_and_emit(registry, ui, id, |e| {
         e.log_learned();
         e.guessed.left = (!unfinished.is_empty()).then_some(Left::Seeds(unfinished));
-        e.end(ending, Untested::default());
+        let mut untested = Untested::default();
+        for left_out in e.guessed.untested.values() {
+            untested.merge(left_out.clone());
+        }
+        e.end(ending, untested);
     });
 }
 
@@ -284,7 +292,7 @@ pub(super) async fn mine(
     ui: &Option<Proxy<App>>,
     id: u64,
     spec: &ScanTaskSpec,
-    (requests, held_back): (&[AuditRequest], Untested),
+    (requests, mut held_back): (&[AuditRequest], Untested),
     ctx: AttackContext<'_>,
     control: &AttackControl,
 ) {
@@ -292,6 +300,11 @@ pub(super) async fn mine(
     let mut sent = 0;
     update_and_emit(registry, ui, id, |e| {
         left = e.guessed.left.take();
+        if left.is_some() {
+            held_back = e.guessed.held_back.clone();
+        } else {
+            e.guessed.held_back = held_back.clone();
+        }
         sent = e.summary.requests_sent;
         e.summary.items_total = requests.len();
         e.log(
@@ -410,8 +423,7 @@ fn asks_first(store: &WorkspaceStore, blobs: &BlobStore, spec: &ScanTaskSpec) ->
     }
     let recorded = spec.traffic_ids.iter();
     let recorded = recorded
-        .filter_map(|id| request_from_traffic(store, blobs, *id))
-        .filter_map(Result::ok)
+        .filter_map(|id| request_from_traffic(store, blobs, *id).ok())
         .filter(needs_confirming);
     let given = spec.requests.iter().filter(|req| needs_confirming(req));
     let seeds = seed_requests(&spec.seeds);

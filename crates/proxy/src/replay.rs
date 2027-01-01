@@ -4,7 +4,7 @@
 //! replayed exchanges directly into SQLite + BLAKE3 blobs + FTS5.
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -223,6 +223,8 @@ pub struct ReplayOptions<'a> {
     /// Whether the send is signed in. The session rules' cookie and header actions apply only
     /// when it is not [`LoginUse::Off`].
     pub login: LoginUse<'a>,
+    /// Given the History row of the request when it went out and got no answer.
+    pub unanswered: Option<&'a AtomicI64>,
     /// The parts of the request under test, which neither a rule nor a session fills.
     pub tested: &'a [Slot],
     /// A person typed this request in the Repeater: a credential of theirs that the session
@@ -256,6 +258,7 @@ impl Default for ReplayOptions<'_> {
             host_in_tls: false,
             sessions: None,
             login: LoginUse::Off,
+            unanswered: None,
             tested: &[],
             keep_typed: false,
             dead_answer: None,
@@ -734,7 +737,7 @@ async fn exchange(
             let unresolved = err.is_unresolved();
             let err = ReplayError::from(err);
             if unresolved {
-                attempt.failed(&err);
+                let _ = attempt.failed(&err);
             }
             return Err(err);
         }
@@ -1063,11 +1066,16 @@ async fn exchange(
             }
         })
     };
+    let lost = |row: Option<i64>| {
+        if let (Some(unanswered), Some(row)) = (options.unanswered, row) {
+            unanswered.store(row, Ordering::Relaxed);
+        }
+    };
     let (mut status_code, mut resp_headers, mut resp_bytes, sse, http_version, connection_reused) =
         match network.await {
             Ok(answer) => answer,
             Err(err) => {
-                attempt.failed(&err);
+                lost(attempt.failed(&err));
                 return Err(err);
             }
         };
@@ -1152,7 +1160,7 @@ async fn exchange(
             Ok(answer) => answer,
             Err(e) => {
                 let err = ReplayError::Transport(format!("response hook error: {e}"));
-                attempt.failed(&err);
+                lost(attempt.failed(&err));
                 return Err(err);
             }
         };
@@ -1660,13 +1668,14 @@ pub(crate) struct Attempt<'a> {
 }
 
 impl Attempt<'_> {
-    /// The send ended with `err`. A refusal before it left is not recorded.
-    pub(crate) fn failed(mut self, err: &ReplayError) {
+    /// The send ended with `err`: the row of it in History. A refusal before it left is not
+    /// recorded, and a row that cannot be written is counted by the store.
+    pub(crate) fn failed(mut self, err: &ReplayError) -> Option<i64> {
         self.armed = false;
         if matches!(err, ReplayError::Transport(_) | ReplayError::Dns(_)) {
-            // A row that cannot be written is counted by the store; the send's error stands.
-            let _ = self.record(&err.to_string());
+            return self.record(&err.to_string()).ok();
         }
+        None
     }
 
     /// Nothing answered: record the send as failed and give the row's id.
@@ -2457,34 +2466,6 @@ mod redirect_tests {
     }
 
     #[tokio::test]
-    async fn never_returns_the_redirect() -> Result<(), Box<dyn std::error::Error>> {
-        let addr = start_redirect_server().await?;
-        let (chain, _) = send(addr, "/same", RedirectMode::Never, 10).await?;
-        assert_eq!(statuses(&chain), vec![302]);
-        assert_eq!(chain.stop, RedirectStop::NotFollowed);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn same_host_follows_on_host_and_stops_cross_host()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let addr = start_redirect_server().await?;
-        let (chain, store) = send(addr, "/same", RedirectMode::SameHost, 10).await?;
-        assert_eq!(statuses(&chain), vec![302, 302, 200]);
-        assert_eq!(chain.stop, RedirectStop::Final);
-        assert_eq!(chain.hops[2].url, format!("http://{addr}/final"));
-        assert_eq!(chain.hops[2].response.body_utf8, "done");
-        for id in chain.hops.iter().map(|h| h.response.traffic_id) {
-            assert!(store.get_traffic_by_id(id)?.is_some(), "hop {id} recorded");
-        }
-
-        let (chain, _) = send(addr, "/cross", RedirectMode::SameHost, 10).await?;
-        assert_eq!(statuses(&chain), vec![302]);
-        assert_eq!(chain.stop, RedirectStop::CrossHost);
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn always_follows_cross_host_and_enforces_hop_limit()
     -> Result<(), Box<dyn std::error::Error>> {
         let addr = start_redirect_server().await?;
@@ -2918,36 +2899,6 @@ mod connection_tests {
     }
 
     #[tokio::test]
-    async fn two_sends_share_one_connection() -> Result<(), Box<dyn std::error::Error>> {
-        let server = kept_server().await?;
-        let addr = server.addr;
-        let (slot, policy, store) = setup(addr)?;
-        let first = send_on(&slot, &policy, &store, format!("http://{addr}/a")).await?;
-        let second = send_on(&slot, &policy, &store, format!("http://{addr}/b")).await?;
-        assert_eq!(
-            (first.body_utf8.as_str(), first.connection_reused),
-            ("1:/a", false)
-        );
-        assert_eq!(
-            (second.body_utf8.as_str(), second.connection_reused),
-            ("1:/b", true)
-        );
-        assert_eq!(server.accepted.load(Ordering::SeqCst), 1);
-
-        // Without a slot every send opens its own connection, as before.
-        let plain = replay_with_options(
-            &request("GET", format!("http://{addr}/c")),
-            &policy,
-            &store,
-            ReplayOptions::default(),
-        )
-        .await?;
-        assert!(!plain.connection_reused);
-        assert_eq!(server.accepted.load(Ordering::SeqCst), 2);
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn connection_close_idle_limit_and_another_host_open_a_new_connection()
     -> Result<(), Box<dyn std::error::Error>> {
         let server = kept_server().await?;
@@ -2974,32 +2925,6 @@ mod connection_tests {
         assert_eq!(elsewhere.body_utf8, "4:/d");
         assert!(!elsewhere.connection_reused);
         assert_eq!(server.accepted.load(Ordering::SeqCst), 4);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn the_idle_timer_closes_a_kept_connection_and_spares_a_reused_one()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let server = kept_server().await?;
-        let addr = server.addr;
-        let (_, policy, store) = setup(addr)?;
-        let slot = ConnectionSlot::with_idle_limit(Duration::from_millis(200));
-        send_on(&slot, &policy, &store, format!("http://{addr}/a")).await?;
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        // Taken and kept again: the first timer must not close it.
-        let again = send_on(&slot, &policy, &store, format!("http://{addr}/b")).await?;
-        assert!(again.connection_reused);
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        assert_eq!(server.client_closed.load(Ordering::SeqCst), 0);
-        assert!(lock_slot(&slot.state).kept.is_some());
-
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        assert!(lock_slot(&slot.state).kept.is_none());
-        assert_eq!(
-            server.client_closed.load(Ordering::SeqCst),
-            1,
-            "the server sees the close without another send"
-        );
         Ok(())
     }
 

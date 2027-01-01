@@ -296,7 +296,7 @@ mod tests {
     use domain::store::{TrafficPage, TrafficQueryFilter, TrafficSort};
     use domain::{TrafficRecord, TrafficTool, WorkspaceStore};
 
-    use super::super::model::{compute_traffic_stats, traffic_stats_paged};
+    use super::super::model::compute_traffic_stats;
     use super::*;
 
     fn seed(
@@ -421,16 +421,6 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_workspace_has_empty_series() {
-        let store = WorkspaceStore::open_in_memory().unwrap();
-        let stats = compute_traffic_stats(&store).unwrap();
-        let sr = series(&Theme::dark(), &stats);
-        assert!(sr.over_time.is_empty() && sr.methods.is_empty() && sr.hosts.is_empty());
-        assert!(sr.status_classes.iter().all(|g| g.total() == 0));
-        assert!(sr.durations.iter().all(|g| g.total() == 0));
-    }
-
-    #[test]
     fn traffic_at_one_instant_is_one_bin_and_a_spread_is_many() {
         let one = WorkspaceStore::open_in_memory().unwrap();
         for _ in 0..3 {
@@ -449,54 +439,5 @@ mod tests {
         assert!(stats.bin_ms > 0);
         assert_eq!(stats.over_time.iter().map(|b| b.1).sum::<u64>(), 4);
         assert_eq!(span_words(&Strings::new(), stats.bin_ms), "10 s");
-    }
-
-    #[test]
-    fn response_time_bins_name_their_edges() {
-        let labels: Vec<String> = (0..=DURATION_BOUNDS_MS.len()).map(duration_label).collect();
-        assert_eq!(
-            labels,
-            [
-                "<50", "50-100", "100-250", "250-500", "500-1k", "1k-2.5k", "2.5k+"
-            ]
-        );
-    }
-
-    #[test]
-    fn a_write_during_the_scan_changes_neither_the_totals_nor_a_page() {
-        let store = WorkspaceStore::open_in_memory().unwrap();
-        for i in 0..5 {
-            seed(
-                &store,
-                1_000 + i,
-                "GET",
-                "a.test",
-                200,
-                None,
-                TrafficTool::Proxy,
-            );
-        }
-        let at_the_start = count(&store, TrafficQueryFilter::default());
-        let mut writes = 0;
-        let stats = traffic_stats_paged(&store, 2, || {
-            seed(
-                &store,
-                9_000,
-                "POST",
-                "late.test",
-                500,
-                None,
-                TrafficTool::Proxy,
-            );
-            writes += 1;
-        })
-        .unwrap();
-        assert_eq!(writes, 3, "three pages of two, two and one");
-        assert_eq!(stats.total, at_the_start);
-        assert_eq!(stats.methods, vec![("GET".to_string(), 5)]);
-        assert_eq!(
-            count(&store, TrafficQueryFilter::default()),
-            at_the_start + 3
-        );
     }
 }

@@ -17,9 +17,6 @@ protocol = { path = "../protocol" }
 settings = { path = "../settings" }
 serde.workspace = true
 
-[dev-dependencies]
-serde_json.workspace = true
-
 [lints.rust]
 unsafe_code = "forbid"
 

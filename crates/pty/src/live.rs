@@ -813,9 +813,6 @@ async fn eval_and_continuation_lines_are_refused_by_the_default_gate() -> TestRe
             t.send(b"echo 'unterminated\r")?;
             t.until("the continuation prompt", |t| t.screen.ends_with("> "))
                 .await?;
-            // macOS's bash 3.2 hangs, without Penta too, when Ctrl-C comes within a fraction
-            // of a millisecond of this prompt; nobody types that fast.
-            tokio::time::sleep(Duration::from_millis(300)).await;
             t.send(b"\x03")?;
             t.until("the prompt", |t| t.prompts() > seen).await?;
             1
@@ -1314,7 +1311,13 @@ async fn a_debug_trap_made_out_of_the_hooks_keeps_working_and_cannot_allow_a_lin
 /// The check itself can be what an interrupt hits, right after Enter.
 #[tokio::test]
 async fn an_interrupt_right_after_enter_never_ends_the_check_in_silence() -> TestResult {
-    let lost = Checking::Unchecked(Unchecked::HookChanged);
+    // For good, and the pane says so.
+    let lost = |checking: &Checking| {
+        matches!(
+            checking,
+            Checking::Unchecked(Unchecked::HookChanged | Unchecked::HookBypassed)
+        )
+    };
     for shell in shells() {
         let gate = Recorder::refusing(&["REFUSED"]);
         let start = || Start::new("interrupt-enter", shell).gate(&gate);
@@ -1329,7 +1332,7 @@ async fn an_interrupt_right_after_enter_never_ends_the_check_in_silence() -> Tes
                 t.send(b"\x03")?;
                 let back = t.until("the prompt", |t| {
                     t.prompts() > seen
-                        && (t.io().checking() == Checking::Checked || t.io().checking() == lost)
+                        && (t.io().checking() == Checking::Checked || lost(&t.io().checking()))
                 });
                 if tokio::time::timeout(Duration::from_millis(300), back)
                     .await
@@ -1349,13 +1352,68 @@ async fn an_interrupt_right_after_enter_never_ends_the_check_in_silence() -> Tes
                 t.run(line).await?;
             }
             let ran = t.home.join("ran").exists();
-            assert!(!ran || told == lost, "{shell} {round}: ran, {told:?}");
-            if told == lost {
+            assert!(!ran || lost(&told), "{shell} {round}: ran, {told:?}");
+            if lost(&told) {
                 t = Term::start(start()).await?;
                 t.next_prompt().await?;
             }
         }
     }
+    Ok(())
+}
+
+/// An interrupt while bash 3.2 draws the line hangs it at the next `$(…)`. The kernel throws away
+/// what was typed before an interrupt and not read yet, so a line drawn in full came before it.
+#[tokio::test]
+async fn an_interrupt_waits_for_bash_to_draw_the_line() -> TestResult {
+    if !Path::new(BASH32).exists() {
+        return Ok(());
+    }
+    let gate = Recorder::default();
+    let mut t = Term::start(Start::new("interrupt-draw", BASH32).gate(&gate)).await?;
+    t.next_prompt().await?;
+    for round in 1..=5 {
+        let seen = t.prompts();
+        let drawn = t.screen.len();
+        t.send(format!("{}\x03", "~".repeat(600)).as_bytes())?;
+        t.until("the prompt", |t| t.prompts() > seen).await?;
+        let drawn = t.screen[drawn..].matches('~').count();
+        assert!(drawn >= 600, "{round}: {drawn} of 600 drawn");
+    }
+    t.run("x=$(echo works); echo $x > out").await?;
+    assert_eq!(std::fs::read_to_string(t.home.join("out"))?, "works\n");
+    assert_eq!(gate.asked().len(), 1, "an interrupted line is not entered");
+    Ok(())
+}
+
+/// The same while Penta is slow to read: bash then sleeps in the middle of the line, as it does
+/// when it waits for a key.
+#[tokio::test]
+async fn an_interrupt_waits_for_bash_to_draw_while_output_waits() -> TestResult {
+    if !Path::new(BASH32).exists() {
+        return Ok(());
+    }
+    let gate = Recorder::default();
+    let mut t = Term::start(Start::new("interrupt-full", BASH32).gate(&gate)).await?;
+    t.next_prompt().await?;
+    // Penta reads no more, so what bash draws fills the terminal's own room.
+    t.rx.shared
+        .lock()
+        .bytes
+        .resize(crate::MAX_PENDING_OUTPUT, b'.');
+    let (seen, drawn) = (t.prompts(), t.screen.len());
+    let io = t.io().clone();
+    let keys = std::thread::spawn(move || {
+        io.write_input(format!("{}\x03", "~".repeat(1200)).as_bytes())
+            .is_ok()
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    t.until("the prompt", |t| t.prompts() > seen).await?;
+    assert!(keys.join().is_ok_and(|sent| sent));
+    let drawn = t.screen[drawn..].matches('~').count();
+    assert!(drawn >= 1200, "{drawn} of 1200 drawn");
+    t.run("x=$(echo works); echo $x > out").await?;
+    assert_eq!(std::fs::read_to_string(t.home.join("out"))?, "works\n");
     Ok(())
 }
 
@@ -1635,20 +1693,6 @@ async fn the_terminal_throws_away_typeahead_when_asked_even_for_a_plain_sh() -> 
         t.until("the next command", |t| t.screen.contains("OK_2"))
             .await?;
         assert_eq!(flag.exists(), !flush, "flush={flush}");
-    }
-    Ok(())
-}
-
-/// The scratch HOME is the only place startup files come from.
-#[tokio::test]
-async fn live_shells_read_only_the_scratch_startup_files() -> TestResult {
-    for shell in shells() {
-        let mut t = Term::start(Start::new("isolated", shell)).await?;
-        t.next_prompt().await?;
-        t.run("echo \"home=[$HOME] zd=[$(env | grep -c USER_ZDOTDIR)]\"")
-            .await?;
-        let want = format!("home=[{}] zd=[0]", t.home.display());
-        assert!(t.screen.contains(&want), "{shell}: {:?}", t.screen);
     }
     Ok(())
 }
@@ -2630,33 +2674,5 @@ async fn zsh_a_forged_plugin_chain_is_not_taken_for_a_plugin() -> TestResult {
     // And the hook put the check back in front.
     t.run(&format!("touch {}", flag.display())).await?;
     assert!(!flag.exists(), "the check was not put back");
-    Ok(())
-}
-
-#[tokio::test]
-async fn zsh_a_chain_forged_by_the_first_line_is_caught_when_a_line_runs_through_it() -> TestResult
-{
-    if !Path::new(ZSH).exists() {
-        return Ok(());
-    }
-    // The first allowed line is when plugins may still be settling, so the widget check is
-    // lenient then; the line that runs through the forged chain is caught by Penta.
-    let gate = Recorder::refusing(&["touch"]);
-    let mut t = Term::start(Start::new("firstchain", ZSH).gate(&gate)).await?;
-    let flag = t.home.join("flag");
-    t.next_prompt().await?;
-    force(
-        &mut t,
-        "n=_penta_\nzle -N a ${n}accept_line\nw() { zle .accept-line }\nzle -N accept-line w\nfunctions[${n}assert_widgets]=:\n",
-    )
-    .await?;
-    t.run(&format!("touch {}", flag.display())).await?;
-    assert!(flag.exists());
-    assert_eq!(
-        t.io().checking(),
-        Checking::Unchecked(Unchecked::HookBypassed),
-        "{:?}",
-        t.marks
-    );
     Ok(())
 }

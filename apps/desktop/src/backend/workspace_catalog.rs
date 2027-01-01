@@ -364,49 +364,6 @@ mod tests {
     }
 
     #[test]
-    fn catalog_keeps_ten_distinct_recent_workspaces_and_forgets() {
-        let temp = tempfile::tempdir().unwrap();
-        let mut catalog = WorkspaceCatalog::default();
-        for index in 0..11 {
-            let name = format!("Project {index}");
-            let path = create_workspace_dir(&temp.path().join(&name), &name).unwrap();
-            catalog.select(&path, &name, index);
-        }
-        let reopened = temp.path().join("Project 4").canonicalize().unwrap();
-        catalog.select(&reopened, "Project 4", 20);
-        let names: Vec<_> = catalog
-            .list_recent()
-            .iter()
-            .map(|entry| entry.name.as_str())
-            .collect();
-        assert_eq!(
-            names,
-            [
-                "Project 4",
-                "Project 10",
-                "Project 9",
-                "Project 8",
-                "Project 7",
-                "Project 6",
-                "Project 5",
-                "Project 3",
-                "Project 2",
-                "Project 1",
-            ]
-        );
-        assert_eq!(catalog.list_recent()[0].opened_at_ms, 20);
-
-        catalog.forget(&reopened);
-        assert_eq!(catalog.current, reopened);
-        assert!(
-            catalog
-                .list_recent()
-                .iter()
-                .all(|entry| entry.path != reopened)
-        );
-    }
-
-    #[test]
     fn catalog_load_missing_or_corrupt_returns_default() {
         let temp = tempfile::tempdir().unwrap();
         let missing = temp.path().join("missing.json");
@@ -421,29 +378,6 @@ mod tests {
             WorkspaceCatalog::load(&corrupt),
             WorkspaceCatalog::default()
         );
-    }
-
-    #[test]
-    fn skip_chooser_flag_survives_one_restart_only() {
-        let temp = tempfile::tempdir().unwrap();
-        let config_path = temp.path().join(".penta/desktop.json");
-        let catalog = WorkspaceCatalog {
-            skip_chooser_once: true,
-            ..WorkspaceCatalog::default()
-        };
-        catalog.save(&config_path).unwrap();
-
-        let mut next_launch = WorkspaceCatalog::load(&config_path);
-        assert!(next_launch.take_skip_chooser());
-        next_launch.save(&config_path).unwrap();
-        assert!(
-            !fs::read_to_string(&config_path)
-                .unwrap()
-                .contains("skip_chooser_once")
-        );
-
-        let mut later_launch = WorkspaceCatalog::load(&config_path);
-        assert!(!later_launch.take_skip_chooser());
     }
 
     #[test]

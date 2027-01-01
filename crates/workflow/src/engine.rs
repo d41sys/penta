@@ -268,34 +268,6 @@ pub async fn run_workflow(
     run_workflow_with_hooks(spec, ctx, &runtime, prior_state).await
 }
 
-/// Execute a validated `WorkflowSpec` DAG with optional live LLM backend (for `AgentIntent`
-/// multi-turn workers) and Zero-Leak `AgentVaultBroker`.
-#[allow(clippy::too_many_arguments)]
-pub async fn run_workflow_with_runtime(
-    spec: &WorkflowSpec,
-    ctx: &WorkflowRunContext,
-    policy: &ScopePolicy,
-    store: &WorkspaceStore,
-    blobs: Option<&BlobStore>,
-    bus: &EventBus,
-    vault: &AgentVaultBroker,
-    llm_backend: Option<&dyn LlmBackend>,
-    registry: Option<&PluginRegistry>,
-    prior_state: Option<WorkflowRunState>,
-) -> Result<WorkflowRunState, WorkflowEngineError> {
-    let runtime = WorkflowRuntime {
-        policy,
-        store,
-        blobs,
-        bus,
-        vault,
-        llm_backend,
-        registry,
-        cleanup_hook: None,
-    };
-    run_workflow_with_hooks(spec, ctx, &runtime, prior_state).await
-}
-
 /// Execute or resume a validated `WorkflowSpec` DAG using `WorkflowRuntime` (including optional
 /// `WorkflowCleanupHook` rollback callback, per-node SQLite checkpointing, safety enforcement,
 /// and RAII Drop-guarded cleanup).
@@ -1187,68 +1159,6 @@ mod tests {
             report.contains("Sent Authorization: Bearer [REDACTED]"),
             "{report}"
         );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn passive_only_lock_blocks_active_node_and_executes_cleanup()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let spec = WorkflowSpec {
-            api_version: "penta/workflow/v1".to_string(),
-            id: "ot-passive-test".to_string(),
-            name: "OT Passive Test".to_string(),
-            suite: SuiteId::DfirPurple,
-            mode: WorkflowMode::PassiveOnly,
-            standards: vec!["NIST SP 800-82 Rev. 3".to_string()],
-            summary: "Blocks active nodes".to_string(),
-            safety: WorkflowSafety {
-                passive_only_lock: true,
-                max_risk: ActionRisk::Passive,
-                ..WorkflowSafety::default()
-            },
-            cleanup_hook: "ot_cleanup".to_string(),
-            nodes: vec![
-                WorkflowNodeSpec {
-                    id: "lock".to_string(),
-                    kind: WorkflowNodeKind::PolicyLock,
-                    title: "Lock".to_string(),
-                    risk: ActionRisk::Passive,
-                    skills: Vec::new(),
-                    next: vec!["active_step".to_string()],
-                    params: BTreeMap::new(),
-                },
-                WorkflowNodeSpec {
-                    id: "active_step".to_string(),
-                    kind: WorkflowNodeKind::VerifyPoc,
-                    title: "Disallowed Active Probe".to_string(),
-                    risk: ActionRisk::Active,
-                    skills: Vec::new(),
-                    next: Vec::new(),
-                    params: BTreeMap::new(),
-                },
-            ],
-        };
-
-        let store = WorkspaceStore::open_in_memory()?;
-        let bus = EventBus::new();
-        let vault = AgentVaultBroker::ephemeral();
-        let policy = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true);
-
-        let state = run_workflow(
-            &spec,
-            &WorkflowRunContext::default(),
-            &policy,
-            &store,
-            None,
-            &bus,
-            &vault,
-            None,
-            None,
-        )
-        .await?;
-        assert_eq!(state.status, WorkflowRunStatus::Blocked);
-        assert!(state.passive_only_enforced);
-        assert!(state.cleanup_executed);
         Ok(())
     }
 

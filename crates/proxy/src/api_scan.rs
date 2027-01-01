@@ -7,7 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::AtomicBool;
 
 use domain::{
-    FindingRecord, HeaderList, VerdictSource, compute_finding_fingerprint, fingerprint_id,
+    FindingRecord, HeaderList, VerdictSource, compute_finding_fingerprint, finding_origin,
+    fingerprint_id,
 };
 use policy::PolicyDecision;
 use serde::{Deserialize, Serialize};
@@ -98,7 +99,7 @@ pub struct ApiScanReport {
     /// How many requests scope or a `Host` rule refused, and why the first one was; also why a
     /// login could not sign in.
     pub warning: Option<String>,
-    /// Requests nothing can be said of, because of their login.
+    /// Requests nothing can be said of: not sent, not answered, or because of their login.
     #[serde(default)]
     pub untested: Untested,
     /// A login could not sign in, so the rest was not sent.
@@ -177,6 +178,7 @@ pub fn changes_state(request: &AuditRequest) -> bool {
             .iter()
             .any(|point| {
                 matches!(point.name.as_str(), "_method" | "/_method")
+                    && point.base_value != "null"
                     && names_unsafe(&point.base_value)
             })
 }
@@ -211,7 +213,8 @@ pub(crate) fn persist_endpoint_finding(
     let parsed = Url::parse(&finding.url).ok()?;
     let asset = parsed.host_str().unwrap_or_default().to_string();
     let endpoint = format!("{} {}", finding.method, parsed.path());
-    let fingerprint = compute_finding_fingerprint(&finding.rule_id, &asset, &endpoint);
+    let fingerprint =
+        compute_finding_fingerprint(&finding.rule_id, &finding_origin(&finding.url), &endpoint);
     let record = FindingRecord {
         id: format!("{id_prefix}-{}", fingerprint_id(&fingerprint)),
         title: finding.title.clone(),
@@ -257,9 +260,19 @@ struct Sender<'a, 'c> {
     /// Why a login could not sign in; nothing more is sent after it.
     signed_out: Option<String>,
     untested: Untested,
+    /// Method, address and body of each request in `untested`.
+    missed: BTreeSet<(String, String, Vec<u8>)>,
 }
 
 impl Sender<'_, '_> {
+    /// List `req` once, though a probe may repeat it.
+    fn miss(&mut self, req: &AuditRequest, reason: UntestedReason) {
+        let named = (req.method.clone(), req.url.clone(), req.body.clone());
+        if self.missed.insert(named) {
+            self.untested.add_request(req, reason);
+        }
+    }
+
     async fn send(&mut self, req: &AuditRequest) -> Option<ReplayResponse> {
         if self.halted.is_some() || self.signed_out.is_some() || !self.control.proceed().await {
             return None;
@@ -270,6 +283,7 @@ impl Sender<'_, '_> {
         {
             self.refused.note(reason);
             self.not_sent += 1;
+            self.miss(req, UntestedReason::NotSent);
             return None;
         }
         let host = Url::parse(&req.url)
@@ -317,10 +331,16 @@ impl Sender<'_, '_> {
                 return None;
             }
             Err(err) => {
-                if let ReplayError::PolicyDenied(reason) = err {
-                    self.refused.note(reason);
+                let reason = match &err {
+                    _ if self.control.is_stopped() => UntestedReason::Stopped,
+                    ReplayError::Dns(_) | ReplayError::Transport(_) => UntestedReason::NoAnswer,
+                    _ => UntestedReason::NotSent,
+                };
+                if let ReplayError::PolicyDenied(why) = err {
+                    self.refused.note(why);
                 }
                 self.not_sent += 1;
+                self.miss(req, reason);
                 return None;
             }
         };
@@ -330,7 +350,7 @@ impl Sender<'_, '_> {
                 .record_status(host, resp.status_code, resp.headers.get("retry-after"));
         }
         if dead.into_inner() {
-            self.untested.add_request(req, UntestedReason::SignInFailed);
+            self.miss(req, UntestedReason::SignInFailed);
         }
         Some(resp)
     }
@@ -389,6 +409,7 @@ where
         halted: None,
         signed_out: None,
         untested: Untested::default(),
+        missed: BTreeSet::new(),
     };
     let mut report = ApiScanReport::default();
     let mut cors_targets: BTreeMap<String, &AuditRequest> = BTreeMap::new();
@@ -539,33 +560,42 @@ where
 mod tests {
     use super::*;
 
-    fn req(method: &str, url: &str, body: &str) -> AuditRequest {
-        AuditRequest {
-            method: method.into(),
-            url: url.into(),
-            headers: HeaderList::new(),
-            body: body.into(),
-        }
-    }
-
     #[test]
-    fn graphql_calls_are_recognised_by_path_or_body() {
-        assert!(is_graphql(&req("POST", "https://a.test/graphql", "")));
-        assert!(is_graphql(&req(
-            "POST",
-            "https://a.test/api",
-            r#"{"query":"{ me { id } }"}"#
-        )));
-        assert!(is_graphql(&req(
-            "POST",
-            "https://a.test/api",
-            r#"[{"query":"{ a }"}]"#
-        )));
-        assert!(!is_graphql(&req(
-            "POST",
-            "https://a.test/api",
-            r#"{"q":"x"}"#
-        )));
+    fn an_endpoint_flaw_on_two_ports_is_two_findings() -> Result<(), Box<dyn std::error::Error>> {
+        let policy = policy::ScopePolicy::new(Vec::new(), Vec::new(), true);
+        let pacer = policy::EgressPacer::from_profile(policy::NoiseProfile::Off);
+        let store = domain::WorkspaceStore::open_in_memory()?;
+        let ctx = AttackContext {
+            policy: &policy,
+            pacer: &pacer,
+            store: &store,
+            blobs: None,
+            bus: None,
+            sessions: None,
+        };
+        let stored = |server: &str| {
+            let finding = EndpointFinding {
+                rule_id: "jwt-none".into(),
+                category: "API2:2023".into(),
+                cwe: "CWE-347".into(),
+                severity: ApiAuditSeverity::High,
+                confidence: None,
+                title: "Unsigned token accepted".into(),
+                evidence: "200".into(),
+                remediation: "Check the signature".into(),
+                method: "GET".into(),
+                url: format!("{server}/me"),
+                traffic_id: None,
+                finding_id: None,
+            };
+            persist_endpoint_finding(ctx, &finding, "jwt").ok_or("not stored")
+        };
+        let ids = [stored("http://a.test:3000")?, stored("http://a.test:8080")?];
+        assert_ne!(ids[0], ids[1]);
+        assert_eq!(stored("https://a.test")?, stored("https://a.test:443")?);
+        assert_eq!(stored("http://a.test:3000")?, ids[0]);
+        assert_eq!(store.list_findings()?.len(), 3);
+        Ok(())
     }
 
     #[test]

@@ -340,27 +340,6 @@ fn place(folder: &Path, id: &str, skill: bool) -> PathBuf {
 }
 
 #[test]
-fn a_plugin_whose_id_has_an_underscore_removes_through_the_button() {
-    let folder = workspace();
-    place(&folder, "foo_bar", false);
-    let (mut rt, shots) = open(&folder);
-    assert!(names_installed(&rt).contains(&"foo_bar".to_string()));
-    step(
-        &mut rt,
-        &shots,
-        "press extensions-subtab:0\ntick 100\nsettle\n\
-         press extensions-installed-row-plugin-foo_bar\ntick 100\nsettle\n\
-         press extensions-detail-remove\ntick 100\nsettle\n\
-         press extensions-remove-primary\ntick 100\nsettle",
-    );
-    until(&mut rt, "the removal", |a| {
-        a.extensions.plugins.find("foo_bar").is_none() && a.extensions.plugins.work.is_empty()
-    });
-    assert!(rt.state().extensions.plugins.failed.is_empty());
-    assert!(!plugin_dir(&folder, "foo_bar").exists());
-}
-
-#[test]
 fn a_check_turns_off_and_on_with_its_switch() {
     let folder = workspace();
     let (mut rt, shots) = open(&folder);

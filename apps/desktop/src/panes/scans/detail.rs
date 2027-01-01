@@ -158,6 +158,16 @@ fn request_rows(cx: &Cx, detail: &ScanTaskDetail) -> (Vec<RequestRow>, String) {
                 if b.truncated {
                     summary = cx.format("scans.disc.page_limit", &[("summary", &summary)]);
                 }
+                if b.marked_requests_unlisted > 0 {
+                    summary = cx.plural(
+                        "scans.disc.marked_more",
+                        b.marked_requests_unlisted as f64,
+                        &[
+                            ("summary", &summary),
+                            ("count", &b.marked_requests_unlisted),
+                        ],
+                    );
+                }
                 for p in &b.pages {
                     let note = cx.format("scans.disc.page", &[("title", &p.title)]);
                     rows.push(get(&p.url, String::new(), note));
@@ -171,6 +181,21 @@ fn request_rows(cx: &Cx, detail: &ScanTaskDetail) -> (Vec<RequestRow>, String) {
                             "scans.disc.from",
                             &[("kind", &r.kind), ("page", &r.page_url)],
                         ),
+                        record: None,
+                    });
+                }
+                for r in &b.marked_requests {
+                    rows.push(RequestRow {
+                        method: r.method.clone(),
+                        url: r.url.clone(),
+                        status: String::new(),
+                        note: cx
+                            .text(if r.body_unread {
+                                "scans.disc.marked_unsure"
+                            } else {
+                                "scans.disc.marked"
+                            })
+                            .to_string(),
                         record: None,
                     });
                 }
@@ -1019,10 +1044,22 @@ fn line_view(app: &App, cx: &Cx, detail: &ScanTaskDetail, line: Line, width: f32
             let cells = [
                 name,
                 grid::words(&ink, kind, ink.muted),
-                grid::mono(&ink, format!("{} {}", left.method, left.url), ink.muted),
+                grid::mono(
+                    &ink,
+                    format!("{} {}", left.method, left.url)
+                        .trim_start()
+                        .to_string(),
+                    ink.muted,
+                ),
             ];
             let row = untested().row(false, cells.into_iter().map(Some));
-            row_menu(row, &left.method, &left.url, None)
+            // A History row that could not be read has no method, and no address to offer.
+            let url = if left.method.is_empty() {
+                ""
+            } else {
+                &left.url
+            };
+            row_menu(row, &left.method, url, None)
         }
         Line::Unlisted(_, more) | Line::SkippedMore(_, more) => {
             grid::note(cx, cx.format("scans.and_more", &[("count", &more)]))

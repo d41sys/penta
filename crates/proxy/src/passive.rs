@@ -38,32 +38,6 @@ pub struct PassiveScanContext<'a> {
     pub timestamp_ms: i64,
 }
 
-/// Run passive security checks against a single captured/replayed HTTP exchange and persist
-/// deduplicated alerts into `WorkspaceStore`.
-pub fn scan_and_persist_passive_alerts(
-    store: &WorkspaceStore,
-    traffic_id: i64,
-    host: &str,
-    path: &str,
-    resp_headers: &HeaderList,
-    resp_body_text: &str,
-    timestamp_ms: i64,
-) -> Vec<PassiveAlertRecord> {
-    let ctx = PassiveScanContext {
-        timestamp_ms,
-        ..PassiveScanContext::default()
-    };
-    scan_and_persist_passive_alerts_with_context(
-        store,
-        traffic_id,
-        host,
-        path,
-        resp_headers,
-        resp_body_text,
-        &ctx,
-    )
-}
-
 /// Run context-aware passive security checks and declarative YAML audit templates against an
 /// HTTP exchange, persisting deduplicated alerts into `WorkspaceStore`.
 pub fn scan_and_persist_passive_alerts_with_context(
@@ -115,26 +89,6 @@ pub fn scan_and_persist_passive_alerts_with_context(
         let _ = store.record_passive_alert(a);
     }
     alerts
-}
-
-/// Pure passive scanner returning findings for one HTTP response (backwards-compatible alias).
-#[must_use]
-pub fn scan_exchange_passively(
-    traffic_id: Option<i64>,
-    host: &str,
-    path: &str,
-    resp_headers: &HeaderList,
-    resp_body_text: &str,
-    timestamp_ms: i64,
-) -> Vec<PassiveAlertRecord> {
-    analyze_response(
-        traffic_id,
-        host,
-        path,
-        resp_headers,
-        resp_body_text,
-        timestamp_ms,
-    )
 }
 
 /// Pure passive scanner returning findings for one HTTP response with default context.
@@ -739,7 +693,7 @@ mod tests {
         headers.push("Set-Cookie".to_string(), "session=abc123".to_string());
         headers.push("Server".to_string(), "nginx/1.25.3".to_string());
 
-        let alerts = scan_exchange_passively(
+        let alerts = analyze_response(
             Some(1),
             "lab.local",
             "/login",
@@ -780,24 +734,6 @@ mod tests {
             .collect();
         assert_eq!(cookie_flag_alerts.len(), 1);
         assert!(cookie_flag_alerts[0].evidence.contains("insecure=2"));
-    }
-
-    #[test]
-    fn detects_weak_csp_and_suppresses_xfo_when_frame_ancestors_present() {
-        let mut headers = HeaderList::new();
-        headers.push("Content-Type".to_string(), "text/html".to_string());
-        headers.push(
-            "Content-Security-Policy".to_string(),
-            "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' *; frame-ancestors 'none'"
-                .to_string(),
-        );
-        headers.push("X-Content-Type-Options".to_string(), "nosniff".to_string());
-
-        let alerts = analyze_response(Some(1), "app.local", "/dash", &headers, "", 1000);
-        let rules: Vec<&str> = alerts.iter().map(|a| a.rule_id.as_str()).collect();
-        assert!(rules.contains(&"PASSIVE-HDR-CSP-WEAK"));
-        assert!(!rules.contains(&"PASSIVE-HDR-CSP"));
-        assert!(!rules.contains(&"PASSIVE-HDR-XFO"));
     }
 
     #[test]

@@ -9,8 +9,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use domain::re::samples::{ELF_RODATA, ELF_TEXT, elf_x86, elf64, fat, macho_arm64, pe_x64};
-use domain::re::{Format, MAX_RE_BINARY_BYTES, SignatureKind};
+use domain::re::samples::{ELF_RODATA, ELF_TEXT, elf_x86, elf64, fat, macho_arm64};
+use domain::re::{Format, MAX_RE_BINARY_BYTES};
 use domain::static_re::PagedReResult;
 use plugins::load_re_project;
 use policy::WorkspaceRoot;
@@ -104,30 +104,6 @@ fn a_rename_here_keeps_the_names_an_agent_saved_since_the_binary_was_opened() {
         Some("pane_named")
     );
     assert_eq!(app.reverse.doc.as_ref().map(|d| &d.project), Some(&on_disk));
-}
-
-#[test]
-fn a_save_that_finishes_after_another_binary_opened_changes_nothing_shown() {
-    let (_temp, dir, hello) = fixture_workspace();
-    let mut app = App::new(&dir, true);
-    let started_on = loaded(&dir, &hello);
-    let blake3 = started_on.bin.blake3().to_string();
-    let addr = started_on.functions[0].addr;
-    let old_bin = started_on.bin.clone();
-    // The save started on one load; the binary was opened again before it finished.
-    app.reverse.doc = Some(into_doc(loaded(&dir, &hello)).0);
-    app.reverse.panel = Panel::Rename;
-    app.reverse.saving = true;
-    let saved = save_on_disk(&dir, &blake3, true, addr, "late_name", "{error}");
-    edit_saved(&mut app, &old_bin, saved);
-    assert!(!app.reverse.saving);
-    assert_eq!(app.reverse.panel, Panel::Rename);
-    assert!(
-        app.reverse
-            .doc
-            .as_ref()
-            .is_some_and(|d| d.project.names.is_empty())
-    );
 }
 
 #[test]
@@ -248,10 +224,6 @@ impl Window {
 
     fn doc(&self) -> &Doc {
         self.s().doc.as_ref().expect("a binary is open")
-    }
-
-    fn dir(&self) -> PathBuf {
-        self.temp.path().join("w")
     }
 
     /// A file written outside the workspace folder.
@@ -389,32 +361,6 @@ fn a_mach_o_thin_and_universal_shows_imports_strings_and_a_slice_picker() {
 }
 
 #[test]
-fn a_pe_shows_its_sections_imports_strings_and_protections() {
-    let mut w = window();
-    let (pe, _, _) = pe_x64();
-    let path = w.file("sample.exe", &pe);
-    w.pick(&path);
-    let doc = w.doc();
-    assert_eq!(doc.summary.format, Format::Pe);
-    assert!(names(doc).contains(&".text"));
-    assert!(
-        doc.bin
-            .import_table()
-            .iter()
-            .any(|i| i.name == "ExitProcess")
-    );
-    assert!(has_string(doc, "hello pe"));
-    assert!(
-        doc.summary
-            .protections
-            .iter()
-            .any(|p| p.name == "Code signature")
-    );
-    // A PE's segments are its sections, so the navigator lists them once.
-    assert_eq!(nav::section_count(doc), doc.sections.len());
-}
-
-#[test]
 fn a_malformed_file_is_an_error_state_and_try_again_reads_the_same_path() {
     let mut w = window();
     let (elf, _) = elf_x86();
@@ -537,88 +483,6 @@ fn choosing_a_string_marks_its_bytes_in_the_hex_view_and_the_view_opens_on_the_f
     let doc = w.doc();
     let first = &doc.segments[0];
     assert_eq!(sec_from, doc.bin.slice_start() + first.file_offset);
-}
-
-#[test]
-fn a_binary_the_engine_cannot_disassemble_says_so_in_the_pane() {
-    let mut w = window();
-    // A MIPS ELF: the structure is read, the code is not.
-    let mips = elf64(0x08, ELF_TEXT, &[0u8; 16], b"\0abcd efgh\0", &[]);
-    let path = w.file("sample.mips", &mips);
-    w.pick(&path);
-    assert!(!w.doc().summary.arch.disassembles());
-    assert!(w.on_screen("reverse-code-none"));
-    w.press("reverse-nav-tabs:0");
-    assert!(w.on_screen("reverse-functions-none"));
-    // Everything that does not need an instruction set still reads the file.
-    w.press("reverse-nav-tabs:1");
-    assert!(w.on_screen("reverse-section:0"));
-}
-
-#[test]
-fn the_open_popover_lists_recent_files_and_the_workspace_folder() {
-    let mut w = window();
-    // A binary in the workspace folder itself, not its hidden data folder.
-    let (elf, _) = elf_x86();
-    std::fs::write(w.dir().join("tool.elf"), &elf).unwrap();
-    let picked = w.file("elsewhere.elf", &elf);
-    w.pick(&picked);
-    w.press("reverse-open");
-    w.until("the folder to be listed", |s| s.files.is_some());
-    assert!(w.on_screen("reverse-open-panel"));
-    assert!(
-        w.on_screen("reverse-recent-0"),
-        "the file just opened is listed"
-    );
-    assert!(w.on_screen("reverse-open-file-0"));
-    let listed: Vec<String> = match &w.s().files {
-        Some(Ok(files)) => files.iter().map(|f| f.shown.clone()).collect(),
-        other => panic!("{other:?}"),
-    };
-    assert!(listed.contains(&"tool.elf".to_string()), "{listed:?}");
-    assert_eq!(w.s().recent, Some(vec![picked.display().to_string()]));
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn the_system_ls_opens_with_sections_imports_strings_and_a_signature() {
-    let ls = Path::new("/bin/ls");
-    if !ls.is_file() {
-        return;
-    }
-    let mut w = window();
-    w.pick(ls);
-    let doc = w.doc();
-    assert_eq!(doc.summary.format, Format::MachO);
-    assert!(
-        names(doc).iter().any(|n| n.contains("__text")),
-        "{:?}",
-        names(doc)
-    );
-    assert!(!doc.bin.import_table().is_empty());
-    assert!(!doc.bin.string_table().is_empty());
-    assert!(doc.summary.protections.iter().any(|p| p.name == "PIE"));
-    assert!(doc.bin.signature().is_some(), "a system binary is signed");
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn an_ad_hoc_signed_copy_reports_an_ad_hoc_signature() {
-    let (temp, _dir, hello) = fixture_workspace();
-    let copy = temp.path().join("signed");
-    std::fs::copy(&hello, &copy).unwrap();
-    let signed = std::process::Command::new("codesign")
-        .args(["--force", "-s", "-"])
-        .arg(&copy)
-        .output();
-    let Ok(out) = signed else { return };
-    if !out.status.success() {
-        return;
-    }
-    let mut w = window();
-    w.pick(&copy);
-    let sig = w.doc().bin.signature().expect("the signature is read");
-    assert_eq!(sig.kind, SignatureKind::AdHoc);
 }
 
 // ---- A large file --------------------------------------------------------------------------

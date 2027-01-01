@@ -33,36 +33,6 @@ pub fn window(
     (temp, rt)
 }
 
-/// Every element's role, key and bounds, and where every text and picture is drawn, as
-/// strings: two equal scenes have nothing moved.
-pub fn scene(rt: &mut Runtime<App>) -> Vec<String> {
-    fn walk(v: &serde_json::Value, path: &str, out: &mut Vec<String>) {
-        let at = |k: &str| v.get(k).map(ToString::to_string).unwrap_or_default();
-        out.push(format!(
-            "{path} {} {} {}",
-            at("role"),
-            at("key"),
-            at("bounds")
-        ));
-        if let Some(kids) = v.get("children").and_then(|c| c.as_array()) {
-            for (i, k) in kids.iter().enumerate() {
-                walk(k, &format!("{path}/{i}"), out);
-            }
-        }
-    }
-    let mut out = Vec::new();
-    walk(&rt.tree(), "", &mut out);
-    for c in &rt.frame().cmds {
-        let d = format!("{c:?}");
-        if d.starts_with("Text {") {
-            out.push(d.split(" layout:").next().unwrap_or_default().to_string());
-        } else if d.starts_with("Image {") {
-            out.push(d.split(" radii:").next().unwrap_or_default().to_string());
-        }
-    }
-    out
-}
-
 /// The node with `key` in the tree, as JSON.
 pub fn node(rt: &mut Runtime<App>, key: &str) -> Option<serde_json::Value> {
     fn find(v: &serde_json::Value, key: &str) -> Option<serde_json::Value> {

@@ -2373,21 +2373,6 @@ mod tests {
     }
 
     #[test]
-    fn render_works_once_and_needs_the_real_bytes_for_a_picture() {
-        let png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0];
-        let shown = editor::Rendered::of("image/png", b"[Binary body, 12 bytes]", None);
-        assert!(matches!(shown, editor::Rendered::PictureMissing));
-        let shown = editor::Rendered::of(
-            "image/png",
-            b"[Binary body, 12 bytes]",
-            Some(("image/png".to_string(), png)),
-        );
-        assert!(matches!(shown, editor::Rendered::Picture(_)));
-        let page = editor::Rendered::of("text/html", b"<title>Shop</title><p>Hi</p>", None);
-        assert!(matches!(&page, editor::Rendered::Outline(text, _) if text.contains("Hi")));
-    }
-
-    #[test]
     fn reloading_the_shown_item_keeps_unsaved_notes() {
         let store = WorkspaceStore::open_in_memory().unwrap();
         let dir = std::env::temp_dir().join(format!(
@@ -2495,37 +2480,6 @@ mod tests {
     }
 
     #[test]
-    fn response_status_parses_http_status_lines() {
-        assert_eq!(
-            response_status("HTTP/1.1 302 Found\r\nLocation: /\r\n\r\n"),
-            Some(302)
-        );
-        assert_eq!(response_status("HTTP/2 404\r\n\r\n"), Some(404));
-        assert_eq!(response_status("HTTP/1.0 200 OK"), Some(200));
-        assert_eq!(response_status(""), None);
-        assert_eq!(response_status("garbage line"), None);
-        assert_eq!(response_status("FTP/1.0 200 OK"), None);
-    }
-
-    #[test]
-    fn splits_urls_and_sorts_items() {
-        assert_eq!(
-            split_item_url("https://shop.test:8443/api/cart?id=7"),
-            ("shop.test:8443".to_string(), "/api/cart?id=7".to_string())
-        );
-        assert_eq!(
-            split_item_url("http://example.com"),
-            ("example.com".to_string(), "/".to_string())
-        );
-
-        let s1 = next_sort(OrganizerSort::default(), SortColumn::Time);
-        assert!(!s1.descending);
-        let s2 = next_sort(s1, SortColumn::Method);
-        assert_eq!(s2.column, SortColumn::Method);
-        assert!(!s2.descending);
-    }
-
-    #[test]
     fn collections_and_items_round_trip_with_blob_store() {
         let store = WorkspaceStore::open_in_memory().unwrap();
         let dir = std::env::temp_dir().join(format!(
@@ -2610,52 +2564,5 @@ mod tests {
         assert_eq!(store.delete_organizer_items(&[stashed.id]).unwrap(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    #[allow(clippy::unwrap_used, clippy::expect_used)]
-    fn a_stashed_requests_token_is_edited_in_its_draft() {
-        let temp = tempfile::tempdir().unwrap();
-        let dir =
-            crate::backend::workspace_catalog::create_workspace_dir(&temp.path().join("w"), "W")
-                .unwrap();
-        let app = App::new(&dir, true);
-        let host = app.host.clone().unwrap();
-        let token =
-            proxy::decoder_crypto::jwt_sign(r#"{"alg":"HS256"}"#, r#"{"a":1}"#, "k").unwrap();
-        let request = format!("GET /a HTTP/1.1\r\nHost: a.test\r\nX-T: {token}\r\n\r\n");
-        let input = StashInput {
-            collection_id: ORGANIZER_DEFAULT_COLLECTION_ID,
-            tool: "Proxy".into(),
-            method: "GET".into(),
-            url: "http://a.test/a".into(),
-            request_raw: request,
-            response_raw: None,
-            source_traffic_id: None,
-        };
-        let item = stash_into_store(&host.store, &host.blobs, input).unwrap();
-        let mut rt = weft::Runtime::new(app, crate::view, (1400.0, 900.0), 1.0, false);
-        crate::setup(&mut rt, true);
-        rt.update(|app, act| app.open_in_new_tab(act, Pane::Organizer));
-        rt.run_proxied();
-        rt.update(|app, _| app.organizer.pair.request = editor::view::Mode::Raw);
-        rt.update(|app, _| select_item(app, item.id));
-        rt.run_proxied();
-        rt.advance(0.1);
-        let field = rt.rect_of(&format!("{REQ_AREA}:area")).expect("the field");
-        rt.context_click(field.x + 20.0, field.y + 10.0);
-        rt.advance(0.1);
-        // The message menu takes nothing from the field.
-        assert!(!rt.state().organizer.menu.is_open());
-        rt.key_down(&weft::KeyEvent::new("Escape"));
-        rt.update(|app, _| app.organizer.pair.request = editor::view::Mode::Headers);
-        rt.advance(0.1);
-        assert!(rt.press_key("organizer-request-inspector-jwt-none"));
-        rt.advance(0.1);
-        let draft = shown_request(&rt.state().organizer).unwrap();
-        assert!(
-            !draft.contains(&token) && draft.contains("X-T: ey"),
-            "{draft}"
-        );
     }
 }

@@ -524,12 +524,6 @@ thread_local! {
     static CHAIN_COMPILATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Processing chains compiled on this thread so far.
-#[cfg(test)]
-pub(crate) fn chain_compilations() -> usize {
-    CHAIN_COMPILATIONS.with(std::cell::Cell::get)
-}
-
 /// Whether the set's payloads depend on the base value of the position they go in.
 #[must_use]
 pub fn uses_base(set: &PayloadSet) -> bool {

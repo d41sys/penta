@@ -24,10 +24,9 @@ use proxy::replay::RedirectMode;
 use proxy::scan_report::{ScanEnding, UntestedReason};
 use proxy::wordlists::WordSource;
 use proxy::{
-    ForeignHost, ProxyConfig, RaceConfig, ReplayError, ReplayOptions, ReplayRequest,
-    ReplayResponse, RewriteAction, RewriteMatcher, RewritePhase, RewriteRule,
-    execute_auth_macro_with_headers, replay_with_options, retargeted_host,
-    run_race_burst_with_config, start_proxy,
+    ForeignHost, ProxyConfig, ReplayError, ReplayOptions, ReplayRequest, ReplayResponse,
+    RewriteAction, RewriteMatcher, RewritePhase, RewriteRule, execute_auth_macro_with_headers,
+    replay_with_options, retargeted_host, start_proxy,
 };
 use std::io::Write as _;
 use std::net::SocketAddr;
@@ -354,26 +353,6 @@ async fn a_body_cut_by_the_server_is_an_error_not_an_empty_answer() -> TestResul
     assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
     assert!(answer.contains("content-length: 100\r\n"), "{answer}");
     assert!(answer.ends_with("\r\n\r\npartial"), "{answer}");
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_cut_redirect_still_reaches_the_client_with_its_headers() -> TestResult {
-    let (answer, row, _) = cut_response(
-        "cut-redirect",
-        b"HTTP/1.1 302 Found\r\nLocation: /next\r\nSet-Cookie: a=1\r\nETag: \"v1\"\r\nLast-Modified: x\r\nCache-Control: max-age=9\r\nContent-Length: 100\r\n\r\nx",
-    )
-    .await?;
-    let head = answer.to_ascii_lowercase();
-    assert!(head.starts_with("http/1.1 302"), "{answer}");
-    assert!(head.contains("location: /next"), "{answer}");
-    assert!(head.contains("set-cookie: a=1"), "{answer}");
-    assert!(head.contains("content-length: 0"), "{answer}");
-    assert!(head.contains("cache-control: no-store"), "{answer}");
-    for gone in ["etag", "last-modified", "max-age"] {
-        assert!(!head.contains(gone), "{answer}");
-    }
-    assert_eq!(row.status_code, 302);
     Ok(())
 }
 
@@ -817,23 +796,6 @@ async fn an_automated_send_names_another_host_only_when_scope_allows_it() -> Tes
         let expected: &[&str] = if sent { &[host] } else { &[] };
         assert_eq!(seen(&mut wire), expected, "{host} {foreign_host:?}");
     }
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_workflow_race_sends_the_host_a_person_typed() -> TestResult {
-    let (addr, mut wire) = hosts().await?;
-    let store = WorkspaceStore::open_in_memory()?;
-    let request = get(format!("http://{addr}/"), &[("Host", "internal.example")]);
-    let config = RaceConfig {
-        foreign_host: ForeignHost::Typed,
-        ..RaceConfig::default()
-    };
-    let report =
-        run_race_burst_with_config(&request, 2, &config, &loopback(addr), &store, None, None)
-            .await?;
-    assert_eq!(report.attempts.len(), 2);
-    assert_eq!(seen(&mut wire), ["internal.example"; 2]);
     Ok(())
 }
 

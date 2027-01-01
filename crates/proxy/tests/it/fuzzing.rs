@@ -604,6 +604,7 @@ async fn a_name_without_an_answer_is_tried_again_when_the_run_goes_on() -> TestR
     assert_eq!((report.halt, report.spent), (None, false));
     assert!(report.found.is_empty());
     assert_eq!((report.tally.unanswered, report.tally.tried), (2, 39));
+    assert_eq!(report.untested.count(UntestedReason::NoAnswer), 2);
 
     // Still silent: they are counted once.
     let control = AttackControl::default();
@@ -611,12 +612,14 @@ async fn a_name_without_an_answer_is_tried_again_when_the_run_goes_on() -> TestR
     let again =
         resume_content_discovery(&cfg, Some(*checkpoint), lab.ctx(), &control, |_| {}).await;
     assert_eq!((again.tally.unanswered, again.tally.tried), (2, 39));
+    assert_eq!(again.untested, report.untested);
 
     mood.from(0);
     let checkpoint = again.checkpoint.ok_or("the run cannot go on")?;
     let rest = resume_content_discovery(&cfg, Some(*checkpoint), lab.ctx(), &control, |_| {}).await;
     assert_eq!(found(&rest), ["/late"]);
     assert_eq!((rest.tally.unanswered, rest.tally.tried), (0, 41));
+    assert_eq!(rest.untested.total(), 0);
     assert!(rest.checkpoint.is_none());
     for i in (0..40).filter(|i| *i != 10) {
         assert_eq!(lab.times(&format!("/guess-{i}")), 1);
@@ -726,6 +729,10 @@ async fn virtual_hosts_are_told_from_a_wildcard_and_scope_judges_the_name() -> T
     assert_eq!(report.tally.unusable, 2);
     // The denied name is counted and nothing is sent for it.
     assert_eq!(report.tally.refused, 1);
+    let listed = report.untested.listed();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0].reason, UntestedReason::NotSent);
+    assert!(listed[0].url.starts_with("http://secret.example.test:"));
     assert!(report.warning.is_some());
     let port = lab.addr.port();
     let seen = lab.seen();
@@ -1245,6 +1252,7 @@ async fn a_parameter_without_an_answer_is_found_out_and_tried_again() -> TestRes
     assert_eq!(report.ending, ScanEnding::Completed);
     assert_eq!(named(&report), [("debug", "status")]);
     assert_eq!((report.tally.unanswered, report.tally.tried), (1, 15));
+    assert_eq!(report.untested.count(UntestedReason::NoAnswer), 1);
     assert_eq!(report.tally.nothing, 14);
     assert_eq!(report.items_done, 0);
 
@@ -1263,6 +1271,7 @@ async fn a_parameter_without_an_answer_is_found_out_and_tried_again() -> TestRes
     .await;
     assert_eq!(named(&rest), [("token", "status")]);
     assert_eq!((rest.tally.unanswered, rest.tally.tried), (0, 16));
+    assert_eq!(rest.untested.total(), 0);
     let hidden: usize = rest.learned.iter().map(|l| l.hidden).sum();
     assert_eq!((rest.tally.nothing, hidden), (14, 14));
     assert_eq!(rest.items_done, 1);
@@ -1338,7 +1347,7 @@ async fn a_server_that_dies_while_mining_keeps_its_place_and_the_others_go_on() 
     assert_eq!(rest.ending, ScanEnding::Completed);
     assert_eq!(named(&rest), [("w70", "status")]);
     assert_eq!(rest.items_done, 2);
-    assert_eq!(rest.untested.count(UntestedReason::NotSent), 1);
+    assert_eq!(rest.untested.count(UntestedReason::Gone), 1);
     assert!(
         rest.warning.is_some_and(|w| w.contains("History")),
         "it says that one is gone"

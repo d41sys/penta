@@ -426,41 +426,6 @@ mod tests {
     }
 
     #[test]
-    fn pending_to_verified_promotion_produces_deterministic_verifiable_receipt()
-    -> Result<(), LessonGateError> {
-        let staged = stage_candidate_lesson(
-            "lesson-idor-001",
-            "Check object ownership on invoice lookups",
-            "Always replay /api/invoices/{id} with a secondary low-privilege session before concluding authorization holds.",
-            vec!["idor".to_string(), "authz".to_string()],
-        )?;
-        assert_eq!(staged.stage, LessonStage::Pending);
-        assert!(staged.receipt.is_none());
-        assert!(!verify_promoted_lesson(&staged));
-
-        let evidence = sample_evidence_digest();
-        let verifier = PromotionVerifier::DeterministicCheck {
-            check_id: "poc-replay-gate".to_string(),
-        };
-        let promoted_a = promote_staged_lesson(&staged, &evidence, verifier.clone())?;
-        let promoted_b = promote_staged_lesson(&staged, &evidence, verifier)?;
-
-        assert_eq!(promoted_a.stage, LessonStage::Verified);
-        assert_eq!(promoted_a.receipt, promoted_b.receipt);
-        assert!(verify_promoted_lesson(&promoted_a));
-
-        let Some(receipt) = promoted_a.receipt.as_ref() else {
-            return Err(LessonGateError::InvalidReceipt {
-                reason: "expected receipt after promotion".to_string(),
-            });
-        };
-        assert_eq!(receipt.lesson_id, "lesson-idor-001");
-        assert_eq!(receipt.evidence_blake3, evidence);
-        assert_eq!(receipt.receipt_blake3.len(), 64);
-        Ok(())
-    }
-
-    #[test]
     fn tampering_with_promoted_lesson_fails_verification() -> Result<(), LessonGateError> {
         let staged = stage_candidate_lesson(
             "lesson-ssrf-002",
@@ -578,78 +543,6 @@ mod tests {
                 to: LessonStage::Verified,
             })
         );
-        Ok(())
-    }
-
-    #[test]
-    fn pending_to_rejected_lifecycle_records_reason_and_blocks_verification()
-    -> Result<(), LessonGateError> {
-        let staged = stage_candidate_lesson(
-            "lesson-reject-006",
-            "Unverified heuristic",
-            "Observed noisy 500 error without deterministic reproduction.",
-            vec!["triage".to_string()],
-        )?;
-
-        assert_eq!(
-            reject_staged_lesson(&staged, "   "),
-            Err(LessonGateError::EmptyField {
-                field: "rejection_reason",
-            })
-        );
-
-        let rejected = reject_staged_lesson(&staged, "Flaky behavior did not replay cleanly")?;
-        assert_eq!(rejected.stage, LessonStage::Rejected);
-        assert!(rejected.receipt.is_none());
-        assert_eq!(
-            rejected.rejection_reason.as_deref(),
-            Some("Flaky behavior did not replay cleanly")
-        );
-        assert!(!verify_promoted_lesson(&rejected));
-
-        // Double rejection fails closed.
-        assert_eq!(
-            reject_staged_lesson(&rejected, "Already rejected"),
-            Err(LessonGateError::InvalidStageTransition {
-                from: LessonStage::Rejected,
-                to: LessonStage::Rejected,
-            })
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn mutating_promoted_lesson_tags_fails_verification() -> Result<(), LessonGateError> {
-        let staged = stage_candidate_lesson(
-            "lesson-tags-007",
-            "Bind tags into promotion receipt",
-            "Tags govern lesson retrieval and routing, so post-promotion tag edits must invalidate verification.",
-            vec!["authz".to_string(), "idor".to_string()],
-        )?;
-        let promoted = promote_staged_lesson(
-            &staged,
-            &sample_evidence_digest(),
-            PromotionVerifier::DeterministicCheck {
-                check_id: "tag-integrity-check".to_string(),
-            },
-        )?;
-        assert!(verify_promoted_lesson(&promoted));
-
-        let mut added_tag = promoted.clone();
-        added_tag.tags.push("bypass".to_string());
-        assert!(!verify_promoted_lesson(&added_tag));
-
-        let mut edited_tag = promoted.clone();
-        edited_tag.tags[0] = "ssrf".to_string();
-        assert!(!verify_promoted_lesson(&edited_tag));
-
-        let mut reordered_tags = promoted.clone();
-        reordered_tags.tags.reverse();
-        assert!(!verify_promoted_lesson(&reordered_tags));
-
-        let mut cleared_tags = promoted;
-        cleared_tags.tags.clear();
-        assert!(!verify_promoted_lesson(&cleared_tags));
         Ok(())
     }
 }

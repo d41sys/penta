@@ -231,17 +231,6 @@ impl CorpusPivotIndex {
         }
     }
 
-    /// Attach or replace the optional [`ChaffCorpus`] used to filter goodware chaff.
-    pub fn set_chaff_corpus(&mut self, chaff: Option<ChaffCorpus>) {
-        self.chaff = chaff;
-    }
-
-    /// Borrow the configured [`ChaffCorpus`], if any.
-    #[must_use]
-    pub fn chaff_corpus(&self) -> Option<&ChaffCorpus> {
-        self.chaff.as_ref()
-    }
-
     /// Number of indexed binary samples.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -258,12 +247,6 @@ impl CorpusPivotIndex {
     #[must_use]
     pub fn contains(&self, sha256: &str) -> bool {
         self.samples.contains_key(sha256)
-    }
-
-    /// Return the indexed indicator set for a sample, if present.
-    #[must_use]
-    pub fn sample_indicators(&self, sha256: &str) -> Option<&BTreeSet<String>> {
-        self.samples.get(sha256).map(|entry| &entry.indicators)
     }
 
     /// Index a [`StaticTriageReport`]'s non-chaff strings, imports, and section names.

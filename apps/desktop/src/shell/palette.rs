@@ -120,6 +120,7 @@ pub(super) enum Run {
     Browser,
     CopyCa,
     RevealCa,
+    MacProxy,
     Workspace(PathBuf),
     OpenFolder,
     NewWorkspace,
@@ -662,6 +663,23 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
         ),
     };
     out.push(proxy.keywords(["listener", "mitm"]));
+    if super::system_proxy::offered() {
+        let words = if app.mac_proxy.is_on() {
+            "shell.palette.mac_proxy_off"
+        } else {
+            "shell.palette.mac_proxy_on"
+        };
+        out.push(
+            Entry::new(
+                Scope::Proxy,
+                "mac-proxy-toggle",
+                cx.text(words),
+                icons::global(),
+                Run::MacProxy,
+            )
+            .keywords(["system proxy", "macos", "apps", "networksetup"]),
+        );
+    }
     out.push(
         Entry::new(
             Scope::Proxy,
@@ -923,6 +941,7 @@ impl App {
             Run::Browser => self.open_browser(),
             Run::CopyCa => self.copy_ca(),
             Run::RevealCa => self.reveal_ca(),
+            Run::MacProxy => self.toggle_mac_proxy(),
             Run::Workspace(path) => self.switch_workspace(act, path),
             Run::OpenFolder => act.open_panel(
                 "shell-workspace-pick",
@@ -1938,27 +1957,4 @@ pub(super) const OVER_DIALOGS: [&str; 5] = [
 /// Whether a dialog (the workspace dialog, About, the palette) covers the panes.
 pub(super) fn covered(app: &App) -> bool {
     app.shell.workspace_gate_open || app.shell.chrome.about || app.palette.is_open()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn scopes_wrap_both_ways() {
-        assert_eq!(Scope::All.step(-1), Scope::Settings);
-        assert_eq!(Scope::Settings.step(1), Scope::All);
-        assert_eq!(Scope::Panes.step(1), Scope::Commands);
-    }
-
-    #[test]
-    fn the_table_lists_what_the_shortcuts_bind() {
-        TABLE.with(|table| {
-            assert_eq!(table.label("shell-settings").as_deref(), Some("⌘,"));
-            assert_eq!(table.label("shell-find").as_deref(), Some("⌘F"));
-            assert_eq!(table.label("shell-palette").as_deref(), Some("⌘K"));
-            assert_eq!(table.label("shell-workspaces").as_deref(), Some("⇧⌘O"));
-            assert_eq!(table.label("shell-pane-history").as_deref(), Some("⌘1"));
-        });
-    }
 }

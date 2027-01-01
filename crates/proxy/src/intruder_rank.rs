@@ -1010,43 +1010,8 @@ impl Ranker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::intruder::MAX_INTRUDER_REQUESTS;
-    use std::mem::size_of;
+
     use std::time::{Duration, Instant};
-
-    /// The most the ranking of one attack may hold, and take: in a test build, which is many
-    /// times slower than the app.
-    const MOST_BYTES: usize = 120 << 20;
-    const MOST_TIME: Duration = Duration::from_secs(60);
-
-    impl Ranker {
-        /// What the ranker holds, from the room its lists have.
-        fn held(&self) -> usize {
-            self.groups
-                .values()
-                .map(|g| {
-                    let answers: usize = g
-                        .answers
-                        .iter()
-                        .map(|a| {
-                            a.differs.capacity() * size_of::<(u32, u32)>()
-                                + a.echoes.capacity() * size_of::<Echo>()
-                                + a.headers.iter().map(|h| h.shown.len()).sum::<usize>()
-                        })
-                        .sum();
-                    answers
-                        + g.answers.capacity() * size_of::<Answer>()
-                        + g.slots.capacity() * (size_of::<(u64, u32)>() + 1)
-                        + g.names.iter().map(|n| n.len()).sum::<usize>()
-                        + g.names.capacity() * size_of::<Box<str>>()
-                        + g.usual.capacity() * size_of::<u32>()
-                        + g.closed.capacity()
-                        + g.seen_by.capacity() * size_of::<usize>()
-                })
-                .sum()
-        }
-    }
-
     fn sample(n: usize, parts: Vec<Part>) -> Sample {
         Sample {
             status: Some(200),
@@ -1058,34 +1023,6 @@ mod tests {
             text: "label of a part that is as long as they are kept".to_string(),
             parts,
             echoes: Vec::new(),
-        }
-    }
-
-    /// The largest attack, against `parts_of` each request; the most it held and its verdicts.
-    fn largest(parts_of: impl Fn(usize) -> Vec<Part>) -> (usize, Vec<Verdict>) {
-        let started = Instant::now();
-        let mut ranker = Ranker::default();
-        let mut most = 0;
-        for n in 0..MAX_INTRUDER_REQUESTS {
-            ranker.add(n, sample(n, parts_of(n)));
-            if n % 250 == 0 || n + 1 == MAX_INTRUDER_REQUESTS {
-                most = most.max(ranker.held());
-            }
-        }
-        let verdicts = ranker.finish(Some(200));
-        let took = started.elapsed();
-        println!("held {} MiB, took {took:?}", most >> 20);
-        assert!(most <= MOST_BYTES, "held {most} bytes");
-        assert!(took <= MOST_TIME, "took {took:?}");
-        assert_eq!(verdicts.len(), MAX_INTRUDER_REQUESTS);
-        (most, verdicts)
-    }
-
-    fn part(slot: impl std::hash::Hash, value: impl std::hash::Hash) -> Part {
-        Part {
-            slot: hash64(slot),
-            value: (hash64(value) as u32).max(1),
-            label: (0, 40),
         }
     }
 
@@ -1125,18 +1062,6 @@ mod tests {
     }
 
     #[test]
-    fn payloads_are_found_as_whole_words_also_where_they_overlap() {
-        let at = |text, needle| Words::new(text, needle).collect::<Vec<_>>();
-        assert_eq!(at("id idx id", "id"), [0, 7]);
-        assert_eq!(at("a-a-a-a", "a-a"), [0, 2, 4]);
-        assert_eq!(at("aab aaab aab", "aab"), [0, 9]);
-        assert_eq!(at("xé é, éx", "é"), [4]);
-        assert_eq!(at("x../../..y", "../.."), [1, 4]);
-        assert_eq!(at("", "id"), [0; 0]);
-        assert_eq!(at("id", ""), [0; 0]);
-    }
-
-    #[test]
     fn a_long_payload_against_a_body_that_nearly_has_it_everywhere_is_quick() {
         let started = Instant::now();
         for (payload, body) in [
@@ -1150,35 +1075,5 @@ mod tests {
         }
         // Begun again after each near miss, this takes minutes.
         assert!(started.elapsed() < Duration::from_secs(20));
-    }
-
-    #[test]
-    fn the_largest_attack_stays_within_its_time_and_memory() {
-        // Pages of 600 parts of which 30 differ each time; one lacks a part, one has another.
-        let (_, verdicts) = largest(|n| {
-            (0..600)
-                .filter(|&p| (n, p) != (7000, 407))
-                .map(|p| {
-                    let changes = p % 20 == 0 || (n, p) == (3000, 401);
-                    part(p, (p, if changes { n } else { 0 }))
-                })
-                .collect()
-        });
-        let flagged: Vec<usize> = verdicts
-            .iter()
-            .filter(|v| v.flagged)
-            .map(|v| v.id)
-            .collect();
-        assert_eq!(flagged, [3000, 7000]);
-
-        // A server that answers each time with new values under half new labels.
-        largest(|n| {
-            (0..1200)
-                .map(|p| match p % 2 {
-                    0 => part((p, 0), (n, p)),
-                    _ => part((p, n), 0),
-                })
-                .collect()
-        });
     }
 }

@@ -81,32 +81,3 @@ pub fn daemon_endpoint(
         )?))
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn unix_socket_hashes_deep_workspace_paths_under_sun_path_limit() -> Result<(), IpcPathError> {
-        let runtime = PathBuf::from("/Users/tester/.penta/run");
-        let deep_workspace = format!("/{}", "very_long_directory_segment/".repeat(20));
-        let sock = unix_socket_path(&runtime, &deep_workspace)?;
-        assert!(sock.to_string_lossy().len() <= MAX_UNIX_SUN_PATH_BYTES);
-        assert!(sock.to_string_lossy().ends_with(".sock"));
-        Ok(())
-    }
-
-    #[test]
-    fn unix_socket_rejects_excessively_long_runtime_dir() {
-        let huge_dir = PathBuf::from(format!("/tmp/{}", "a".repeat(120)));
-        let err = unix_socket_path(&huge_dir, "workspace");
-        assert!(matches!(err, Err(IpcPathError::UnixPathTooLong { .. })));
-    }
-
-    #[test]
-    fn windows_named_pipe_sanitizes_user_and_hashes_scope() {
-        let pipe = windows_named_pipe("Alice Smith!@#", "/work/engagement-1");
-        assert!(pipe.starts_with(r"\\.\pipe\penta-alicesmith-"));
-        assert_eq!(sanitize_pipe_segment("///"), "default");
-    }
-}

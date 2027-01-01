@@ -37,11 +37,6 @@ impl CorpusInfo {
     pub fn revision(&self) -> String {
         format!("{} v{} ({})", self.name, self.version, self.date)
     }
-
-    #[must_use]
-    pub fn total_planted(&self) -> usize {
-        self.planted.values().sum()
-    }
 }
 
 fn io(e: CodeReviewError) -> ManifestError {

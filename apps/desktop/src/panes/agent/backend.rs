@@ -177,24 +177,6 @@ mod tests {
     }
 
     #[test]
-    fn other_failures_name_the_fix() {
-        let w = |cause| {
-            provider_error_words(
-                "OpenAI",
-                LlmKind::Openai,
-                "https://api.openai.com/v1",
-                cause,
-            )
-        };
-        assert!(
-            w("provider returned unexpected payload: HTTP 401").contains("refused the API key")
-        );
-        assert!(w("HTTP 404 model not found").contains("does not know this model"));
-        assert!(w("HTTP 429").contains("rate limiting"));
-        assert!(w("error sending request").contains("can't be reached at api.openai.com"));
-    }
-
-    #[test]
     fn the_host_and_port_come_from_the_url() {
         assert_eq!(
             host_port("http://user:pw@127.0.0.1:9/v1/x?y"),

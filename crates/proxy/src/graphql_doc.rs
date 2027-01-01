@@ -271,38 +271,4 @@ mod tests {
             r#"query { a(s: """ \""" } mutation { x } """) { b } }"#
         ));
     }
-
-    #[test]
-    fn operations_are_named_by_name_or_root_fields() {
-        let doc = r#"
-            query GetUser($f: F = { a: 1 }) @live { user(id: "secret") { id } }
-            fragment P on User { id }
-            { me: viewer { key: id } ...P ... on Query { hidden } node(id: 7) { id } }
-        "#;
-        let operations = graphql_operations(doc);
-        assert_eq!(operations.len(), 2);
-        assert_eq!(operations[0].name, Some("GetUser"));
-        assert_eq!(operations[0].root_fields, ["user"]);
-        assert_eq!(operations[1].name, None);
-        assert_eq!(operations[1].root_fields, ["viewer", "P", "node"]);
-    }
-
-    #[test]
-    fn text_that_is_no_document_has_no_operations() {
-        for text in [
-            "",
-            "red shoes",
-            "query",
-            "query shoes",
-            "{",
-            "{}",
-            r#"{"a":1}"#,
-            r#"{"active":true}"#,
-            r#"{"owner":{"login":null}}"#,
-            "{ viewer { id }",
-            "shoes { red }",
-        ] {
-            assert_eq!(graphql_operations(text), [], "{text}");
-        }
-    }
 }

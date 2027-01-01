@@ -21,6 +21,7 @@ use tokio::net::TcpListener;
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 static NONCE: AtomicUsize = AtomicUsize::new(0);
+static FLAKY: AtomicUsize = AtomicUsize::new(0);
 
 async fn start_app() -> Result<SocketAddr, Box<dyn std::error::Error>> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -72,6 +73,13 @@ async fn start_app() -> Result<SocketAddr, Box<dyn std::error::Error>> {
                         }
                         // Echoes the whole query string, so every name changes the response.
                         "/echo" => (200, format!("<p>{}</p>", query.replace('<', ""))),
+                        // Another status every time.
+                        "/flaky" => {
+                            let n = FLAKY.fetch_add(1, Ordering::Relaxed) % 80;
+                            (210 + u16::try_from(n).unwrap_or_default(), String::new())
+                        }
+                        "/strict" if query.is_empty() => (200, String::new()),
+                        "/strict" => (400, String::new()),
                         _ => (404, String::new()),
                     };
                     Ok::<_, std::convert::Infallible>(
@@ -136,7 +144,9 @@ async fn hidden_query_header_and_json_names_are_found() -> TestResult {
     )
     .await;
     assert_eq!(report.ending, ScanEnding::Completed);
+    // /echo repeats any name, which is told from a name that does something.
     assert_eq!(report.items_done, requests.len());
+    assert_eq!(report.untested.total(), 0);
     let mut found: Vec<(String, ParamLocation, String, String)> = report
         .discovered
         .iter()
@@ -218,6 +228,42 @@ async fn a_spent_budget_or_a_silent_server_leaves_mining_unfinished() -> TestRes
     );
     assert_eq!(report.items_done, 1);
     assert_eq!(report.untested.count(UntestedReason::NoAnswer), 1);
+    assert!(report.untested.is_incomplete());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_request_whose_answers_cannot_be_compared_is_listed_as_not_tested() -> TestResult {
+    let addr = start_app().await?;
+    let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+    let pacer = EgressPacer::from_profile(NoiseProfile::Off);
+    let store = WorkspaceStore::open_in_memory()?;
+    let ctx = AttackContext {
+        policy: &policy,
+        pacer: &pacer,
+        store: &store,
+        blobs: None,
+        bus: None,
+        sessions: None,
+    };
+    let cfg = ParamMinerConfig {
+        headers: false,
+        body: false,
+        ..ParamMinerConfig::default()
+    };
+    // One path's status changes between identical requests. The other refuses any parameter it
+    // does not know, so one that it knows would show.
+    let requests = ["flaky", "strict"].map(|path| AuditRequest {
+        method: "GET".into(),
+        url: format!("http://{addr}/{path}"),
+        headers: HeaderList::new(),
+        body: Vec::new(),
+    });
+    let report = run_param_miner(&requests, &cfg, ctx, &AttackControl::default(), |_| {}).await;
+    assert_eq!(report.ending, ScanEnding::Completed);
+    assert_eq!(report.items_done, 1);
+    assert_eq!(report.untested.count(UntestedReason::Unstable), 1);
+    assert!(report.untested.listed()[0].url.ends_with("/flaky"));
     assert!(report.untested.is_incomplete());
     Ok(())
 }
