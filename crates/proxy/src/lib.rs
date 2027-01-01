@@ -155,7 +155,7 @@ pub use ca::{
     ClientCertPassphrase, ClientIdentity, MAX_CLIENT_CERT_CHAIN_LEN, MAX_CLIENT_CERT_INPUT_BYTES,
     PrivateKeyFormat, WorkspaceCa,
 };
-use client_key::Sender;
+use client_key::{NotSignedIn, Sender};
 pub use codegen::{SnippetLang, generate_request_snippet};
 pub use comparer::{
     ByteDiffRange, ByteDiffResult, DiffLine, DiffMasks, DiffOp, DiffResult, DiffSpan,
@@ -1030,8 +1030,8 @@ async fn handle_proxy_request(
         return Ok(handle_connect(req, state, peer).await);
     }
     let sender = state.sender(req.headers()).await;
-    if matches!(sender, Sender::Refused) {
-        return Ok(identity_refused());
+    if let Sender::Refused(why) = sender {
+        return Ok(identity_refused(why));
     }
     // It is for this proxy: neither the target nor History sees it.
     req.headers_mut().remove(hyper::header::PROXY_AUTHORIZATION);
@@ -1783,7 +1783,7 @@ async fn forward_http_exchange(
     let broker = match &sender {
         Sender::Machine(lent) => Some(&**lent),
         Sender::Unknown | Sender::Person => state.vault_broker.as_ref(),
-        Sender::Refused => None,
+        Sender::Refused(_) => None,
     };
     let vault_injected = if let Some(broker) = broker {
         let written = if has_key {
@@ -2121,15 +2121,23 @@ async fn forward_http_exchange(
             notes,
             response_cut: false,
         };
-        let redactor = vault_injected
+        let filled = vault_injected
             .filter(|inj| !inj.injected_handles.is_empty())
-            .map(|mut inj| std::mem::take(&mut inj.redactor));
+            .map(|mut inj| relay::Filled {
+                redactor: std::mem::take(&mut inj.redactor),
+                lent: match &sender {
+                    Sender::Machine(vault) => {
+                        Some((Arc::clone(vault), std::mem::take(&mut inj.injected_handles)))
+                    }
+                    _ => None,
+                },
+            });
         return relay::stream(
             exchange,
             work,
             resp_body,
             checkin,
-            redactor,
+            filled,
             status,
             &client_headers,
         );
@@ -2820,8 +2828,8 @@ async fn handle_connect(
     peer: SocketAddr,
 ) -> Response<ProxyBody> {
     let sender = state.sender(req.headers()).await;
-    if matches!(sender, Sender::Refused) {
-        return identity_refused();
+    if let Sender::Refused(why) = sender {
+        return identity_refused(why);
     }
     req.headers_mut().remove(hyper::header::PROXY_AUTHORIZATION);
     let Some(authority) = req.uri().authority() else {
@@ -2992,8 +3000,8 @@ async fn serve_mitm<S>(
         async move {
             // Some clients repeat it inside the tunnel. Another one is the target's business.
             let repeated = state.sender(req.headers()).await;
-            if matches!(repeated, Sender::Refused) {
-                return Ok(identity_refused());
+            if let Sender::Refused(why) = repeated {
+                return Ok(identity_refused(why));
             }
             if state.device.is_some() || !matches!(repeated, Sender::Unknown) {
                 req.headers_mut().remove(hyper::header::PROXY_AUTHORIZATION);
@@ -3438,11 +3446,24 @@ fn build_upstream_request(
     })
 }
 
-fn identity_refused() -> Response<ProxyBody> {
-    error_response(
-        StatusCode::PROXY_AUTHENTICATION_REQUIRED,
-        "this machine identity was revoked, is not one of this workspace, or its secret is wrong",
-    )
+fn identity_refused(why: NotSignedIn) -> Response<ProxyBody> {
+    match why {
+        NotSignedIn::Credentials => {
+            let mut resp = error_response(
+                StatusCode::PROXY_AUTHENTICATION_REQUIRED,
+                "this machine identity was revoked, is not one of this workspace, or its secret is wrong",
+            );
+            resp.headers_mut().insert(
+                hyper::header::PROXY_AUTHENTICATE,
+                hyper::header::HeaderValue::from_static("Basic realm=\"Penta\""),
+            );
+            resp
+        }
+        NotSignedIn::Unreadable => error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Penta could not read its workspace to check this machine identity; try again",
+        ),
+    }
 }
 
 fn denied_response(reason: &str) -> Response<ProxyBody> {

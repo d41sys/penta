@@ -57,15 +57,12 @@ pub(super) struct Books {
 }
 
 impl Books {
-    /// Shows the states at `now_ms`; whether one is another than before.
+    /// Shows the states at `now_ms`, leases as the proxy takes them; whether one is another than
+    /// before.
     pub(super) fn tick(&mut self, now_ms: u64) -> bool {
-        let was = self.now_ms;
-        let changed = self.leases.iter().any(|l| l.state(was) != l.state(now_ms))
-            || self.certs.iter().any(|c| c.state(was) != c.state(now_ms));
-        if changed {
-            self.now_ms = now_ms;
-        }
-        changed
+        let was = std::mem::replace(&mut self.now_ms, now_ms);
+        let ended = protect::end_leases(&mut self.leases, was, now_ms);
+        !ended.is_empty() || self.certs.iter().any(|c| c.state(was) != c.state(now_ms))
     }
 }
 

@@ -707,12 +707,14 @@ fn write_audit(app: &mut App) {
     if unwritten.is_empty() {
         return;
     }
+    let audit = app.protect.vault.audit.clone();
     app.spawn(
         async move {
             let _ = tokio::task::spawn_blocking(move || {
                 for entry in unwritten {
                     entry.write();
                 }
+                audit.write_left_out();
             })
             .await;
         },

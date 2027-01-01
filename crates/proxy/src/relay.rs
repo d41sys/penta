@@ -2,7 +2,8 @@
 //! as it arrives and History keeps its start, up to the capture limit; it is read whole first
 //! only when something has to read it (Intercept, a body rule, a hook, an injected secret).
 //! A `text/event-stream` never ends, so it is never read whole, its row is finished at the
-//! capture limits, and Stop all ends it.
+//! capture limits, and Stop all ends it. So does the end of the lease of a secret it was asked
+//! for with.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -31,6 +32,9 @@ use crate::{
 
 /// The longest line of an event stream held back to be searched for injected secrets.
 const MAX_HELD_LINE: usize = 1024 * 1024;
+
+/// How often the lease behind an open event stream is looked at.
+const LEASE_CHECK: Duration = Duration::from_secs(5);
 
 const NOT_RECORDED: &str = "event stream: what arrived later is not recorded";
 /// How long the end of a body may take to follow the last byte its length promised.
@@ -422,13 +426,20 @@ impl Exchange {
     }
 }
 
+/// The secrets filled into the request of an event stream.
+pub(crate) struct Filled {
+    pub redactor: protect::ResponseRedactor,
+    /// The vault of the program they are lent to, and their handles.
+    pub lent: Option<(Arc<protect::AgentVaultBroker>, Vec<String>)>,
+}
+
 /// Answer with the event stream `upstream` as it arrives; `work` is the request's.
 pub(crate) fn stream(
     exchange: Exchange,
     work: Work,
     upstream: Incoming,
     checkin: Checkin,
-    redactor: Option<protect::ResponseRedactor>,
+    filled: Option<Filled>,
     status: StatusCode,
     client_headers: &HeaderList,
 ) -> Response<ProxyBody> {
@@ -436,7 +447,7 @@ pub(crate) fn stream(
     tokio::spawn(async move {
         // Held while the stream is open: it counts against its connection's window.
         let _checkin = checkin;
-        relay(exchange, work, upstream, redactor, client).await;
+        relay(exchange, work, upstream, filled, client).await;
     });
     answer(status, client_headers, Either::Right(body))
 }
@@ -720,13 +731,55 @@ fn left_stream() -> String {
     format!("{CAPTURE_CUT_REASON}: the client left the event stream")
 }
 
+/// Ends, with why, once one of the secrets `lent` for a request may no longer be used.
+async fn lease_end(
+    lent: Option<(Arc<protect::AgentVaultBroker>, Vec<String>)>,
+    (method, host_port, path): (String, String, String),
+) -> String {
+    let Some((vault, handles)) = lent else {
+        return std::future::pending().await;
+    };
+    let asked = Arc::new((handles, method, host_port, path));
+    loop {
+        tokio::time::sleep(LEASE_CHECK).await;
+        let (vault, asked) = (Arc::clone(&vault), Arc::clone(&asked));
+        // Reads the workspace.
+        let lasts = tokio::task::spawn_blocking(move || {
+            let (handles, method, host_port, path) = &*asked;
+            vault.still_lent(handles, method, host_port, path)
+        });
+        let why = match lasts.await {
+            Ok(Ok(())) => continue,
+            Ok(Err(why)) => why.to_string(),
+            Err(_) => "its lease could not be checked".to_string(),
+        };
+        return format!("{CAPTURE_CUT_REASON}: the event stream was ended: {why}");
+    }
+}
+
 async fn relay(
     exchange: Exchange,
     work: Work,
     mut upstream: Incoming,
-    redactor: Option<protect::ResponseRedactor>,
+    filled: Option<Filled>,
     client: Outlet,
 ) {
+    let (redactor, lent) = filled.map_or((None, None), |f| (Some(f.redactor), f.lent));
+    let over = lease_end(
+        lent,
+        (
+            exchange.method.clone(),
+            exchange.host_port.clone(),
+            // Without the query, as where the secret was filled in.
+            exchange
+                .path_and_query
+                .split('?')
+                .next()
+                .unwrap_or_default()
+                .to_string(),
+        ),
+    );
+    tokio::pin!(over);
     let max_bytes = exchange.pipeline.sse_capture_max_bytes;
     let until = tokio::time::sleep(exchange.pipeline.sse_capture_duration);
     tokio::pin!(until);
@@ -746,6 +799,10 @@ async fn relay(
             biased;
             () = work.stopped() => {
                 cut = Some((stopped_stream(), true));
+                break;
+            }
+            why = &mut over => {
+                cut = Some((why, true));
                 break;
             }
             () = client.frames.closed() => {
@@ -803,6 +860,10 @@ async fn relay(
                 biased;
                 () = work.stopped() => {
                     cut = Some((stopped_stream(), true));
+                    break 'relay;
+                }
+                why = &mut over => {
+                    cut = Some((why, true));
                     break 'relay;
                 }
                 sent = &mut send => match sent {

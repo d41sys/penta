@@ -225,14 +225,48 @@ pub struct ProtectionAuditLog {
     refusals: Arc<Mutex<Refusals>>,
 }
 
-/// When each kind of refusal was last written, and how many were left out since.
-type Refusals = BTreeMap<String, (Instant, u64)>;
+/// The kinds of refusal written lately.
+type Refusals = BTreeMap<String, Refusal>;
+
+/// A refusal that was written, and how many like it were left out since.
+#[derive(Debug)]
+struct Refusal {
+    at: Instant,
+    left_out: u64,
+    actor: String,
+    action: String,
+    resource: String,
+    detail: String,
+}
+
+impl Refusal {
+    fn is_recent(&self) -> bool {
+        self.at.elapsed() < REFUSAL_QUIET
+    }
+
+    /// Write how many were left out.
+    fn write_left_out(&self, store: &WorkspaceStore) -> Result<(), StoreError> {
+        append_to_store(
+            store,
+            (&self.actor, &self.action, &self.resource),
+            AuditDecision::Blocked,
+            &format!(
+                "{} ({} more like it were not written)",
+                self.detail, self.left_out
+            ),
+        )
+    }
+}
 
 /// An entry that is in the log held in memory and, with [`Self::write`], in the workspace's.
 #[must_use = "the entry is not in the workspace yet"]
 #[derive(Debug)]
 pub struct AuditWrite {
     entry: ProtectionAuditEntry,
+    /// The entry is one of many refusals alike and only counted.
+    left_out: bool,
+    /// Refusals of a minute ago and more, with others like them still to be told of.
+    earlier: Vec<Refusal>,
     store: Option<WorkspaceStore>,
     lost: Arc<AtomicBool>,
 }
@@ -242,16 +276,23 @@ impl AuditWrite {
     /// [`ProtectionAuditLog::take_lost`].
     pub fn write(self) -> ProtectionAuditEntry {
         let entry = self.entry;
-        if let Some(store) = &self.store
-            && append_to_store(
-                store,
-                (&entry.actor, &entry.action, &entry.resource),
-                entry.decision,
-                &entry.detail,
-            )
-            .is_err()
-        {
-            self.lost.store(true, Ordering::Relaxed);
+        if let Some(store) = &self.store {
+            let mut written: Vec<_> = self
+                .earlier
+                .iter()
+                .map(|refusal| refusal.write_left_out(store))
+                .collect();
+            if !self.left_out {
+                written.push(append_to_store(
+                    store,
+                    (&entry.actor, &entry.action, &entry.resource),
+                    entry.decision,
+                    &entry.detail,
+                ));
+            }
+            if written.iter().any(Result::is_err) {
+                self.lost.store(true, Ordering::Relaxed);
+            }
         }
         entry
     }
@@ -299,18 +340,59 @@ impl ProtectionAuditLog {
         decision: AuditDecision,
         detail: impl Into<String>,
     ) -> AuditWrite {
-        let (actor, action, resource) = (actor.into(), action.into(), resource.into());
-        let mut detail = detail.into();
-        let mut kept = true;
-        if self.store.is_some() && decision == AuditDecision::Blocked {
-            match self.refusal(format!("{actor}\n{action}\n{resource}")) {
-                Some(0) => {}
-                Some(left_out) => {
-                    detail.push_str(&format!(" ({left_out} more like it were not written)"));
-                }
-                None => kept = false,
-            }
-        }
+        self.add(
+            actor.into(),
+            action.into(),
+            resource.into(),
+            decision,
+            detail.into(),
+            "",
+        )
+    }
+
+    /// [`Self::record`] for a refusal. In a workspace's log, one in a minute is written of those
+    /// by one actor, of one action on one resource, that are also `alike` in this.
+    pub(crate) fn record_refusal(
+        &self,
+        (actor, action, resource): (&str, &str, &str),
+        alike: &str,
+        detail: String,
+    ) {
+        self.add(
+            actor.to_string(),
+            action.to_string(),
+            resource.to_string(),
+            AuditDecision::Blocked,
+            detail,
+            alike,
+        )
+        .write();
+    }
+
+    fn add(
+        &self,
+        actor: String,
+        action: String,
+        resource: String,
+        decision: AuditDecision,
+        detail: String,
+        alike: &str,
+    ) -> AuditWrite {
+        let (left_out, earlier) = if self.store.is_some() && decision == AuditDecision::Blocked {
+            self.refusal(
+                format!("{actor}\n{action}\n{resource}\n{alike}"),
+                Refusal {
+                    at: Instant::now(),
+                    left_out: 0,
+                    actor: actor.clone(),
+                    action: action.clone(),
+                    resource: resource.clone(),
+                    detail: detail.clone(),
+                },
+            )
+        } else {
+            (false, Vec::new())
+        };
         let mut guard = self
             .entries
             .lock()
@@ -319,40 +401,62 @@ impl ProtectionAuditLog {
             .last()
             .map(|e| (e.seq, e.timestamp_ms, e.entry_hash.as_str()));
         let entry = ProtectionAuditEntry::after(tip, actor, action, resource, decision, detail);
-        if kept {
+        if !left_out {
             guard.push(entry.clone());
         }
         drop(guard);
         AuditWrite {
             entry,
-            store: self.store.clone().filter(|_| kept),
+            left_out,
+            earlier,
+            store: self.store.clone(),
             lost: Arc::clone(&self.lost),
         }
     }
 
-    /// How many refusals of `kind` were left out before this one, or `None` to leave it out too.
-    fn refusal(&self, kind: String) -> Option<u64> {
+    /// Whether `refusal` is only counted, as one of its `kind` was written lately; and the
+    /// refusals whose time is over and that were counted for.
+    fn refusal(&self, kind: String, refusal: Refusal) -> (bool, Vec<Refusal>) {
         let mut kinds = self
             .refusals
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if kinds.len() >= REFUSAL_KINDS && !kinds.contains_key(&kind) {
-            kinds.retain(|_, (at, _)| at.elapsed() < REFUSAL_QUIET);
-        }
+        let earlier = kinds
+            .extract_if(.., |_, past| !past.is_recent())
+            .map(|(_, past)| past)
+            .filter(|past| past.left_out > 0)
+            .collect();
         let kind = if kinds.len() < REFUSAL_KINDS || kinds.contains_key(&kind) {
             kind
         } else {
             String::new()
         };
         match kinds.get_mut(&kind) {
-            Some((at, left_out)) if at.elapsed() < REFUSAL_QUIET => {
-                *left_out += 1;
-                None
+            Some(past) => {
+                past.left_out += 1;
+                (true, earlier)
             }
-            Some(last) => Some(std::mem::replace(last, (Instant::now(), 0)).1),
             None => {
-                kinds.insert(kind, (Instant::now(), 0));
-                Some(0)
+                kinds.insert(kind, refusal);
+                (false, earlier)
+            }
+        }
+    }
+
+    /// Write how many refusals were left out so far: before the process ends, for one.
+    pub fn write_left_out(&self) {
+        let Some(store) = &self.store else {
+            return;
+        };
+        let kinds = std::mem::take(
+            &mut *self
+                .refusals
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for refusal in kinds.values().filter(|past| past.left_out > 0) {
+            if refusal.write_left_out(store).is_err() {
+                self.lost.store(true, Ordering::Relaxed);
             }
         }
     }
@@ -603,6 +707,31 @@ mod tests {
 
         store.reset_protection_audit_anchor()?;
         assert_eq!(check_stored_audit(&store)?.1, StoredAudit::Whole);
+        Ok(())
+    }
+
+    #[test]
+    fn a_refusal_for_another_host_is_written_and_the_rest_are_counted()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = WorkspaceStore::open_in_memory()?;
+        let log = ProtectionAuditLog::kept_in(store.clone());
+        for host in ["api.test", "evil.test", "evil.test", "evil.test"] {
+            log.record_refusal(("mi_1", "inject", "prod/x"), host, format!("{host} denied"));
+        }
+        log.write_left_out();
+        let details: Vec<_> = store
+            .list_protection_audit_rows()?
+            .into_iter()
+            .map(|row| row.detail)
+            .collect();
+        assert_eq!(
+            details,
+            [
+                "api.test denied",
+                "evil.test denied",
+                "evil.test denied (2 more like it were not written)",
+            ]
+        );
         Ok(())
     }
 

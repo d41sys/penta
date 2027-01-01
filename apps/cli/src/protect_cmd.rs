@@ -77,9 +77,13 @@ pub(crate) fn audit_log(store: &WorkspaceStore) -> ProtectionAuditLog {
         .clone()
 }
 
-/// Say that an entry is missing from the audit log.
-pub(crate) fn warn_lost_audit() {
-    if AUDIT.get().is_some_and(ProtectionAuditLog::take_lost) {
+/// Write what the audit log still holds back, and say so if an entry is missing from it.
+pub(crate) fn finish_audit() {
+    let Some(audit) = AUDIT.get() else {
+        return;
+    };
+    audit.write_left_out();
+    if audit.take_lost() {
         eprintln!("warning: what was done could not be written to the workspace's audit log");
     }
 }

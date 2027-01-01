@@ -58,7 +58,9 @@ pub use keychain::{InMemoryKeySealer, KeychainError, MasterKeySealer, OsKeychain
 pub use kms::{DetachedSignature, EnvelopeCiphertext, KeyKind, KmsError, KmsKeyMetadata, LocalKms};
 pub use known::{KnownSecrets, SecretMatcher};
 pub use model_visible::{ModelVisibleScrubber, header_secrets, is_ordinary_cookie};
-pub use pam::{Lease, LeaseBroker, LeaseError, LeaseRefusal, LeaseState, MachineIdentity};
+pub use pam::{
+    Lease, LeaseBroker, LeaseError, LeaseRefusal, LeaseState, MachineIdentity, end_leases,
+};
 pub use pki::{
     CertState, CertTemplate, IssuedCertBundle, IssuedCertRecord, PkiError, PrivatePkiCa,
     RevocationReason,

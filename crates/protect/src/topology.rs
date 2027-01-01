@@ -723,23 +723,26 @@ mod tests {
     #[test]
     fn a_server_is_reached_only_over_https_or_on_this_computer() {
         let workspace = ScopePolicy::new(vec![], vec!["denied.example".to_string()], true);
-        let allowed = |base_url: &str| {
+        let reached = |base_url: &str, local_only: bool| {
             let cfg = InfisicalSyncConfig {
                 base_url: base_url.to_string(),
                 project_id: "p".to_string(),
                 environment: "dev".to_string(),
                 secret_path: "/".to_string(),
             };
-            infisical_policy(base_url, &workspace)
+            infisical_policy(base_url, &workspace, local_only)
                 .and_then(|policy| build_infisical_sync_plan(&cfg, &policy))
                 .is_ok()
         };
+        let allowed = |base_url: &str| reached(base_url, false);
         assert!(allowed("https://infisical.example"));
         assert!(allowed("http://127.0.0.1:8080"));
         assert!(!allowed("http://infisical.example"));
         assert!(!allowed("https://denied.example"));
         assert!(!allowed("https://10.0.0.4"));
         assert!(!allowed("https://169.254.169.254"));
+        assert!(!reached("https://infisical.example", true));
+        assert!(reached("http://127.0.0.1:8080", true));
     }
 
     #[tokio::test]

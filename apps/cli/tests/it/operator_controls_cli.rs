@@ -903,6 +903,18 @@ fn assert_owner_only(path: &str) -> Result<(), Box<dyn std::error::Error>> {
 
 #[tokio::test]
 async fn an_audit_log_whose_end_was_cut_off_is_found() -> Result<(), Box<dyn std::error::Error>> {
+    let home = crate::cli()
+        .get_envs()
+        .find(|(name, _)| *name == "PENTA_HOME")
+        .and_then(|(_, home)| home.map(PathBuf::from))
+        .ok_or("no PENTA_HOME")?;
+    let anchors = || -> Vec<PathBuf> {
+        fs::read_dir(home.join("audit-anchors"))
+            .map(|found| found.flatten().map(|entry| entry.path()).collect())
+            .unwrap_or_default()
+    };
+    // Other tests may have kept theirs there.
+    let others = anchors();
     let ws = Vaulted::new("audit-cut")?;
     ws.put("first").await?;
     ws.put("second").await?;
@@ -939,14 +951,12 @@ async fn an_audit_log_whose_end_was_cut_off_is_found() -> Result<(), Box<dyn std
     assert!(verify(&[])?.status.success());
 
     // What the computer keeps about the log can be damaged itself; that is said and put right.
-    let home = crate::cli()
-        .get_envs()
-        .find(|(name, _)| *name == "PENTA_HOME")
-        .and_then(|(_, home)| home.map(PathBuf::from))
-        .ok_or("no PENTA_HOME")?;
-    for anchor in fs::read_dir(home.join("audit-anchors"))? {
-        fs::write(anchor?.path(), "{")?;
-    }
+    let own: Vec<_> = anchors()
+        .into_iter()
+        .filter(|anchor| !others.contains(anchor))
+        .collect();
+    assert_eq!(own.len(), 1);
+    fs::write(&own[0], "{")?;
     assert!(stderr_str(&verify(&[])?).contains("damaged"));
     assert!(verify(&["--accept"])?.status.success());
     assert!(verify(&[])?.status.success());

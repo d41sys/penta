@@ -3957,7 +3957,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             }
             running.shutdown().await;
             canaries.finish().await;
-            protect_cmd::warn_lost_audit();
+            protect_cmd::finish_audit();
             drop(serving);
             recording.abort();
             backups.abort();
@@ -4491,7 +4491,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 action,
             } => execute_vault_cmd(keyfile_passphrase_env.as_deref(), action).await,
         }
-        .inspect(|()| protect_cmd::warn_lost_audit()),
+        .inspect(|()| protect_cmd::finish_audit()),
         Commands::Workflow { action } => match action {
             WorkflowCommands::List => {
                 let workflows = builtin_workflows();

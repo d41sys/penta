@@ -25,7 +25,16 @@ pub(crate) enum Sender {
     Machine(Arc<AgentVaultBroker>),
     /// It names a machine identity and may not sign in as that: it was revoked, say. Taken for
     /// anyone, it would get what a rule fills in for everyone.
-    Refused,
+    Refused(NotSignedIn),
+}
+
+/// Why a machine identity does not sign in.
+#[derive(Clone, Copy)]
+pub(crate) enum NotSignedIn {
+    /// It was revoked, is not known, or its secret is wrong.
+    Credentials,
+    /// The workspace could not be read, so nobody can say.
+    Unreadable,
 }
 
 /// The key of one run of a proxy that has a vault.
@@ -80,11 +89,11 @@ impl ClientKey {
         };
         let vault = vault.clone();
         // Reads the workspace.
-        tokio::task::spawn_blocking(move || vault.for_machine(&id, &secret))
-            .await
-            .ok()
-            .flatten()
-            .map_or(Sender::Refused, |lent| Sender::Machine(Arc::new(lent)))
+        match tokio::task::spawn_blocking(move || vault.for_machine(&id, &secret)).await {
+            Ok(Ok(Some(lent))) => Sender::Machine(Arc::new(lent)),
+            Ok(Ok(None)) => Sender::Refused(NotSignedIn::Credentials),
+            Ok(Err(_)) | Err(_) => Sender::Refused(NotSignedIn::Unreadable),
+        }
     }
 }
 

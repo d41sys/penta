@@ -5,6 +5,7 @@ use std::io::Write;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use domain::{BlobStore, EventBus, HeaderList, WorkspaceStore};
 use flate2::Compression;
@@ -178,10 +179,21 @@ async fn a_program_is_refused_by_the_proxy_once_its_lease_is_revoked() -> TestRe
         while let Ok((mut sock, _)) = listener.accept().await {
             let mut buf = vec![0_u8; 8192];
             let n = sock.read(&mut buf).await.unwrap_or(0);
-            if String::from_utf8_lossy(&buf[..n]).contains(SECRET) {
+            let request = String::from_utf8_lossy(&buf[..n]);
+            if request.contains(SECRET) {
                 count.fetch_add(1, Ordering::SeqCst);
             } else {
                 count.fetch_add(100, Ordering::SeqCst);
+            }
+            if request.starts_with("GET /events") {
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n";
+                let _ = sock.write_all(head.as_bytes()).await;
+                tokio::spawn(async move {
+                    while sock.write_all(b"data: tick\n\n").await.is_ok() {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                });
+                continue;
             }
             let _ = sock
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
@@ -223,33 +235,48 @@ async fn a_program_is_refused_by_the_proxy_once_its_lease_is_revoked() -> TestRe
     .await?;
     let credentials =
         proxy::encode_body_b64(format!("{}:{}", program.client_id, secret.as_str()).as_bytes());
-    let ask = async || -> Result<String, std::io::Error> {
+    let send = async |path: &str| -> Result<TcpStream, std::io::Error> {
         let mut client = TcpStream::connect(running.addr).await?;
         client
             .write_all(
                 format!(
-                    "GET http://{addr}/ HTTP/1.1\r\nHost: {addr}\r\n\
+                    "GET http://{addr}{path} HTTP/1.1\r\nHost: {addr}\r\n\
                      Proxy-Authorization: Basic {credentials}\r\n\
                      X-Key: {{{{vault:env/key}}}}\r\nConnection: close\r\n\r\n"
                 )
                 .as_bytes(),
             )
             .await?;
+        Ok(client)
+    };
+    let ask = async || -> Result<String, std::io::Error> {
         let mut answer = String::new();
-        client.read_to_string(&mut answer).await?;
+        send("/").await?.read_to_string(&mut answer).await?;
         Ok(answer)
     };
 
     let lent = ask().await?;
     assert!(lent.starts_with("HTTP/1.1 200"), "{lent}");
+    let mut events = send("/events").await?;
+    let mut start = [0_u8; 12];
+    events.read_exact(&mut start).await?;
+    assert_eq!(&start, b"HTTP/1.1 200");
     outside.revoke_lease(&lease.lease_id)?;
+    // An event stream that is open is ended; the server itself never does.
+    let mut rest = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(30), events.read_to_end(&mut rest)).await?;
     let refused = ask().await?;
     assert!(!refused.starts_with("HTTP/1.1 200"), "{refused}");
     // One shut out is not served as someone unknown, whom a rule may give a secret.
     outside.revoke_identity(&program.client_id)?;
     let refused = ask().await?;
     assert!(refused.starts_with("HTTP/1.1 407"), "{refused}");
-    assert_eq!(reached.load(Ordering::SeqCst), 1);
+    assert!(
+        refused
+            .to_ascii_lowercase()
+            .contains("proxy-authenticate: basic")
+    );
+    assert_eq!(reached.load(Ordering::SeqCst), 2);
     running.shutdown().await;
     Ok(())
 }
@@ -418,7 +445,7 @@ async fn a_handle_no_vault_fills_in_never_reaches_the_server() -> TestResult {
         &env.policy,
         &env.store,
         &proxy::ReplayOptions::default(),
-        std::time::Duration::from_secs(2),
+        Duration::from_secs(2),
     )
     .await;
     assert!(race.is_err());

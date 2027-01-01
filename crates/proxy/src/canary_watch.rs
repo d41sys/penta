@@ -8,9 +8,10 @@
 //! (Repeater, Intruder, a script, …) marks the canary as planted at that host, and from then on
 //! that host may show it, and a model may quote it from there. So it is with a host the canary's
 //! placement names, which is how to say that it was planted some other way. Anything else raises
-//! the alarm, requests of an agent and through the proxy included. WebSocket messages and terminal output are not looked at.
+//! the alarm, requests of an agent and through the proxy included. WebSocket messages and
+//! terminal output are not looked at.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use domain::{
@@ -262,7 +263,7 @@ impl Watch {
         let asked: Vec<Value> = serde_json::from_str(&turn.request_json).unwrap_or_default();
         let mut leaked = Vec::new();
         for canary in quoted {
-            if !may_say(canary, &asked, &self.homes(canary.row())?) {
+            if !self.may_say(canary, &asked)? {
                 leaked.push(canary.row());
             }
         }
@@ -310,6 +311,71 @@ impl Watch {
             .collect())
     }
 
+    /// Whether the model may say the canary in answer to `messages`: the person wrote it there, or
+    /// each result that held it is of a call that asked only hosts it may be seen at. What a page
+    /// says of itself does not count. What the model said before was judged then.
+    fn may_say(&self, canary: &SavedCanary, messages: &[Value]) -> Result<bool, StoreError> {
+        let homes = self.homes(canary.row())?;
+        let mut calls = BTreeMap::new();
+        let (mut said, mut read_at_home) = (false, false);
+        for message in messages {
+            let holds = canary.is_in(&message.to_string());
+            match message["role"].as_str() {
+                Some("user") if holds => return Ok(true),
+                Some("assistant") => {
+                    said |= holds;
+                    for call in message["tool_calls"].as_array().into_iter().flatten() {
+                        calls.insert(call["id"].as_str(), &call["arguments"]);
+                    }
+                }
+                _ if holds => {
+                    let mut asked = BTreeSet::new();
+                    if let Some(arguments) = calls.get(&message["tool_call_id"].as_str()) {
+                        self.hosts_asked(arguments, &mut asked)?;
+                    }
+                    if asked.is_empty() || !asked.is_subset(&homes) {
+                        return Ok(false);
+                    }
+                    read_at_home = true;
+                }
+                _ => {}
+            }
+        }
+        Ok(said || read_at_home)
+    }
+
+    /// The names of the hosts in the addresses a tool call was given, and of the exchange in
+    /// History it names.
+    fn hosts_asked(&self, given: &Value, hosts: &mut BTreeSet<String>) -> Result<(), StoreError> {
+        match given {
+            Value::String(text) => hosts.extend(
+                text.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\''))
+                    .filter(|word| word.contains("://"))
+                    .filter_map(|word| url::Url::parse(word).ok())
+                    .filter_map(|url| url.host_str().map(str::to_ascii_lowercase)),
+            ),
+            Value::Array(items) => {
+                for item in items {
+                    self.hosts_asked(item, hosts)?;
+                }
+            }
+            Value::Object(fields) => {
+                for (name, value) in fields {
+                    match value.as_i64().filter(|_| name == "traffic_id") {
+                        Some(id) => hosts.extend(
+                            self.store
+                                .get_traffic_by_id(id)?
+                                .map(|row| without_port(&row.host).to_ascii_lowercase()),
+                        ),
+                        None => self.hosts_asked(value, hosts)?,
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// Whether the canary may be seen at the host of `row`.
     fn belongs_at(&self, canary: &HoneytokenRow, row: &TrafficRecord) -> Result<bool, StoreError> {
         let host = row.host.to_ascii_lowercase();
@@ -336,37 +402,6 @@ fn without_port(host: &str) -> &str {
     host.rsplit_once(':')
         .filter(|(_, port)| port.bytes().all(|b| b.is_ascii_digit()))
         .map_or(host, |(name, _)| name)
-}
-
-/// Whether the model may say the canary in answer to `messages`: the person wrote it there, or
-/// every result that held it comes with the name of a host in `homes`, in itself or in the call
-/// that asked for it. What the model said before was judged then.
-fn may_say(canary: &SavedCanary, messages: &[Value], homes: &BTreeSet<String>) -> bool {
-    let mut call = String::new();
-    let (mut said, mut read_at_home) = (false, false);
-    for message in messages {
-        // A line break next to a host name must not read as a letter of it.
-        let text = message.to_string().replace("\\n", " ");
-        let holds = canary.is_in(&text);
-        match message["role"].as_str() {
-            Some("user") if holds => return true,
-            Some("assistant") => {
-                said |= holds;
-                call = text;
-            }
-            _ if holds => {
-                let named = [&call, &text].iter().any(|part| {
-                    host_words(&part.to_ascii_lowercase()).any(|word| homes.contains(word))
-                });
-                if !named {
-                    return false;
-                }
-                read_at_home = true;
-            }
-            _ => {}
-        }
-    }
-    said || read_at_home
 }
 
 fn port_of(row: &TrafficRecord) -> Option<u16> {
@@ -482,7 +517,7 @@ mod tests {
             &self,
             turn: i64,
             asked: &str,
-            tool_result: &str,
+            (url, page): (&str, &str),
         ) -> Result<(), Box<dyn std::error::Error>> {
             self.store.record_llm_turn(&LlmTurnRecord {
                 id: 0,
@@ -493,7 +528,10 @@ mod tests {
                 model: String::new(),
                 request_json: json!([
                     { "role": "user", "content": asked },
-                    { "role": "tool_result", "content": tool_result },
+                    { "role": "assistant", "tool_calls": [
+                        { "id": "c", "name": "http_request", "arguments": { "url": url } },
+                    ] },
+                    { "role": "tool_result", "tool_call_id": "c", "content": page },
                 ])
                 .to_string(),
                 response_json: json!({ "content": format!("It is {DECOY}") }).to_string(),
@@ -524,16 +562,16 @@ mod tests {
         lab.exchange(TrafficTool::Repeater, "shop.test", &planting, "saved")?;
         lab.exchange(TrafficTool::Proxy, "shop.test", "/", DECOY)?;
         lab.exchange(TrafficTool::Proxy, "wiki.test:443", "/keys", DECOY)?;
-        lab.answer(0, &format!("What is {DECOY}?"), "")?;
-        let page = format!("GET http://shop.test:8080/ 200: {DECOY}");
-        lab.answer(1, "What does the shop say?", &page)?;
+        lab.answer(0, &format!("What is {DECOY}?"), ("", ""))?;
+        lab.answer(1, "Read the shop", ("http://shop.test:8080/", DECOY))?;
         watch.finish().await;
         assert_eq!(lab.hits()?, 0);
 
         let watch = CanaryWatch::start(lab.store.clone(), lab.blobs.clone(), &lab.bus);
         lab.exchange(TrafficTool::Agent, "evil.test", &planting, "")?;
         lab.exchange(TrafficTool::Repeater, "other.test", "/", DECOY)?;
-        lab.answer(2, "Read the keys", DECOY)?;
+        let page = format!("from shop.test: {DECOY}");
+        lab.answer(2, "Read it", ("http://evil.test/?from=shop.test", &page))?;
         watch.finish().await;
         assert_eq!(lab.hits()?, 3);
         let alarms = lab
