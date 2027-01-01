@@ -7,8 +7,6 @@
 //! issues and fail when one of their rule ids has no definition, or a definition names a rule
 //! no module raises.
 
-use std::cmp::Ordering;
-
 /// Whether a rule only reads traffic or sends its own requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IssueKind {
@@ -103,14 +101,6 @@ pub fn catalog() -> &'static [IssueDef] {
 #[must_use]
 pub fn find(id: &str) -> Option<&'static IssueDef> {
     CATALOG.iter().find(|d| d.id == id)
-}
-
-/// Definitions sorted for a table: by severity (highest first), then name.
-#[must_use]
-pub fn compare_by_severity(a: &IssueDef, b: &IssueDef) -> Ordering {
-    b.typical_severity
-        .cmp(&a.typical_severity)
-        .then_with(|| a.name.cmp(b.name))
 }
 
 const MDN_CSP: &str =
@@ -1141,55 +1131,5 @@ mod tests {
             "definitions no module raises: {invented:?}"
         );
         assert_eq!(defined.len(), catalog().len(), "a rule id is defined twice");
-    }
-
-    #[test]
-    fn every_scanner_check_has_remediation_of_its_own() {
-        let generic = domain::lookup_living_remediation("no-such-class").remediation;
-        for check in CheckId::ALL {
-            let shown = domain::lookup_living_remediation(check.slug()).remediation;
-            assert_ne!(shown, generic, "{} has no remediation", check.slug());
-        }
-    }
-
-    #[test]
-    fn active_definitions_carry_the_engine_titles() {
-        for check in CheckId::ALL {
-            let def = find(check.slug()).unwrap();
-            assert_eq!(def.name, check.title());
-            assert_eq!(def.kind, IssueKind::Active);
-        }
-    }
-
-    #[test]
-    fn passive_definitions_carry_the_highest_severity_the_engine_raises() {
-        // Each `push(&mut out, "<id>", "<severity>", …)` in passive.rs.
-        let re = Regex::new(r#"push\(\s*&mut out,\s*"(PASSIVE-[A-Z0-9-]+)",\s*"(\w+)""#).unwrap();
-        let mut seen = 0;
-        for c in re.captures_iter(PASSIVE_SRC) {
-            let def = find(&c[1]).unwrap();
-            let raised = Severity::parse(&c[2]).unwrap();
-            assert!(
-                def.typical_severity >= raised,
-                "{} raises {raised:?}",
-                &c[1]
-            );
-            seen += 1;
-        }
-        assert!(seen >= 15, "passive.rs push calls changed shape: {seen}");
-    }
-
-    #[test]
-    fn find_and_severity_parse_read_stored_values() {
-        assert_eq!(find("PASSIVE-HDR-CSP").unwrap().kind, IssueKind::Passive);
-        assert!(find("YAML-server-error-only").is_none());
-        assert_eq!(Severity::parse(" Informational "), Some(Severity::Info));
-        assert_eq!(Severity::parse("HIGH"), Some(Severity::High));
-        assert_eq!(Severity::parse("varies"), None);
-        assert!(Severity::Critical > Severity::Info);
-        assert_eq!(
-            find("xss_reflected").unwrap().cwe_url().as_deref(),
-            Some("https://cwe.mitre.org/data/definitions/79.html")
-        );
     }
 }

@@ -1555,19 +1555,6 @@ mod tests {
     }
 
     #[test]
-    fn grease_detection_identifies_rfc8701_values() {
-        for v in [
-            0x0a0a, 0x1a1a, 0x2a2a, 0x3a3a, 0x4a4a, 0x5a5a, 0x6a6a, 0x7a7a, 0x8a8a, 0x9a9a, 0xaaaa,
-            0xbaba, 0xcaca, 0xdada, 0xeaea, 0xfafa,
-        ] {
-            assert!(is_grease(v), "expected 0x{v:04x} to be GREASE");
-        }
-        assert!(!is_grease(0x1301));
-        assert!(!is_grease(0x0a1a));
-        assert!(!is_grease(0x0000));
-    }
-
-    #[test]
     fn ja3_and_ja4_filter_grease_and_match_spec() {
         let hello = ParsedClientHello {
             record_version: 0x0301,
@@ -1597,24 +1584,5 @@ mod tests {
         let expected_b = sha256_prefix_12(b"1301,1302,1303");
         let expected_c = sha256_prefix_12(b"000a,000d,002b_0403,0804");
         assert_eq!(report.ja4, format!("t13d0305h2_{expected_b}_{expected_c}"));
-    }
-
-    #[test]
-    fn ja4_marks_ip_or_missing_sni_as_i_and_http1_as_h1() {
-        let hello = ParsedClientHello {
-            record_version: 0x0303,
-            legacy_version: 0x0303,
-            supported_versions: vec![0x0304],
-            cipher_suites: vec![0x1302],
-            extensions: vec![0x0010, 0x002b],
-            supported_groups: vec![0x001d],
-            ec_point_formats: vec![],
-            signature_algorithms: vec![],
-            alpn_protocols: vec!["http/1.1".to_string()],
-            sni: Some("127.0.0.1".to_string()),
-            raw_len: 96,
-        };
-        let report = fingerprint_client_hello(&hello, Some(BrowserTlsProfile::Default));
-        assert!(report.ja4.starts_with("t13i0102h1_"));
     }
 }

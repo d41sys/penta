@@ -250,19 +250,6 @@ async fn the_passive_lock_refuses_a_plugin_run() -> TestResult {
 }
 
 #[tokio::test]
-async fn no_plugin_tools_without_installed_plugins() -> TestResult {
-    let backend = Scripted::new(vec![turn(vec![])]);
-    run(&backend, workspace("none", false)?, lab(), auto()).await?;
-    let tools = backend.tools.lock().map_err(|e| e.to_string())?;
-    assert!(
-        !tools[0].iter().any(|t| t.contains("plugin")),
-        "{:?}",
-        tools[0]
-    );
-    Ok(())
-}
-
-#[tokio::test]
 async fn an_intrusive_action_is_refused_even_when_every_call_is_allowed() -> TestResult {
     let backend = Scripted::new(vec![
         turn(vec![

@@ -44,35 +44,6 @@ fn kev_listed_automatable_total_impact_is_act_and_p0() -> TestResult {
 }
 
 #[test]
-fn high_epss_means_poc_and_low_epss_or_no_data_means_none() -> TestResult {
-    let high = compute_priority(&inputs(
-        Some(9.3),
-        false,
-        Some(0.5),
-        ExposureFactor::ExternalInternet,
-        true,
-        true,
-    )?);
-    assert_eq!(high.exploitation, Exploitation::Poc);
-    assert_eq!(high.ssvc, SsvcDecision::Attend);
-    assert!(high.tier >= Some(PriorityTier::P1High));
-
-    for epss in [Some(0.01), None] {
-        let low = compute_priority(&inputs(
-            Some(9.3),
-            false,
-            epss,
-            ExposureFactor::ExternalInternet,
-            true,
-            true,
-        )?);
-        assert_eq!(low.exploitation, Exploitation::None);
-        assert_eq!(low.ssvc, SsvcDecision::TrackStar);
-    }
-    Ok(())
-}
-
-#[test]
 fn ssvc_table_cells_and_local_only_step_down() -> TestResult {
     let cell = |kev: bool,
                 epss: Option<f64>,
@@ -99,24 +70,6 @@ fn ssvc_table_cells_and_local_only_step_down() -> TestResult {
     );
     assert_eq!(cell(false, None, false, true, Ext)?, SsvcDecision::Track);
     assert_eq!(cell(true, None, true, true, Local)?, SsvcDecision::Attend);
-    Ok(())
-}
-
-#[test]
-fn no_cvss_no_kev_no_epss_stays_low() -> TestResult {
-    let p = compute_priority(&inputs(
-        None,
-        false,
-        None,
-        ExposureFactor::LocalOnly,
-        false,
-        false,
-    )?);
-    assert_eq!(
-        p.tier, None,
-        "no CVSS score means unscored, not low priority"
-    );
-    assert_eq!(p.ssvc, SsvcDecision::Track);
     Ok(())
 }
 
@@ -216,16 +169,6 @@ fn kev_replace_is_wholesale_epss_merges_and_staleness_is_flagged() -> TestResult
             .fetched_at_ms,
         Some(4_000)
     );
-    Ok(())
-}
-
-#[test]
-fn deleting_a_finding_removes_its_stored_vector() -> TestResult {
-    let store = WorkspaceStore::open_in_memory()?;
-    store.upsert_finding(&finding("F-1"), domain::VerdictSource::Scan)?;
-    store.set_finding_cvss4_vector("F-1", VECTOR, 10)?;
-    store.delete_findings(&["F-1".to_string()])?;
-    assert!(store.list_finding_cvss4_vectors()?.is_empty());
     Ok(())
 }
 

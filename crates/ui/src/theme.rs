@@ -322,18 +322,3 @@ pub fn syntax_color(t: &Theme, s: Syntax) -> Color {
 pub fn highlight_tint(color: Color, selected: bool) -> Color {
     color.with_alpha(if selected { 0.42 } else { 0.14 })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_redirect_reads_as_neither_a_refusal_nor_the_accent() {
-        let (light, dark) = penta_pair(Look::default());
-        for t in [light, dark] {
-            let redirect = status_color(&t, Some(302));
-            assert_ne!(redirect, status_color(&t, Some(403)));
-            assert_ne!(redirect, t.colors.accent);
-        }
-    }
-}

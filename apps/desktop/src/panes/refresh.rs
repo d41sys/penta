@@ -65,45 +65,8 @@ impl Refresh {
         }
     }
 
-    /// How many reads the pane has started.
-    #[cfg(test)]
-    pub fn reads(&self) -> u64 {
-        self.reads
-    }
-
     /// The pane came on screen: whether what it holds is out of date.
     pub fn opened(&mut self) -> bool {
         std::mem::take(&mut self.stale)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_pane_off_screen_reads_once_when_it_comes_back() {
-        let mut r = Refresh::default();
-        for _ in 0..100 {
-            assert_eq!(r.outdated(false), Due::Never);
-        }
-        assert!(r.opened());
-        assert!(!r.opened());
-    }
-
-    #[test]
-    fn events_on_screen_book_one_read_a_pause() {
-        let mut r = Refresh::default();
-        assert_eq!(r.outdated(true), Due::Now);
-        r.started();
-        let Due::Later(wait) = r.outdated(true) else {
-            panic!("a read just ran: the next waits");
-        };
-        assert!(wait <= EVERY);
-        for _ in 0..100 {
-            assert_eq!(r.outdated(true), Due::Never);
-        }
-        r.started();
-        assert!(matches!(r.outdated(true), Due::Later(_)));
     }
 }

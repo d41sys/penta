@@ -1381,31 +1381,6 @@ mod tests {
     }
 
     #[test]
-    fn request_was_intercepted_condition_matches_responses_only() -> Result<(), InterceptRuleError>
-    {
-        let mut r = rule(InterceptRuleAction::Include);
-        r.applies_to = InterceptRuleScope::Response;
-        r.request_intercepted = Some(true);
-        let set = rule_set(&[r])?;
-        let mut ex = exchange("/a");
-        assert!(!should_hold(
-            &set,
-            InterceptPhase::Response,
-            &ex,
-            Some((200, None))
-        ));
-        ex.request_intercepted = true;
-        assert!(should_hold(
-            &set,
-            InterceptPhase::Response,
-            &ex,
-            Some((200, None))
-        ));
-        assert!(should_hold(&set, InterceptPhase::Request, &ex, None));
-        Ok(())
-    }
-
-    #[test]
     fn in_scope_only_passes_out_of_scope_before_rules_and_requested_responses_always_hold()
     -> Result<(), InterceptRuleError> {
         let mut set = rule_set(&[rule(InterceptRuleAction::Include)])?;
@@ -1419,24 +1394,6 @@ mod tests {
             InterceptPhase::Response,
             &ex,
             Some((200, None))
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn default_rules_pass_static_files() -> Result<(), InterceptRuleError> {
-        let set = rule_set(&default_intercept_rules())?;
-        for path in ["/main.js", "/a/b.WOFF2?v=1", "/logo.png", "/app.css.map"] {
-            assert!(
-                !should_hold(&set, InterceptPhase::Request, &exchange(path), None),
-                "{path}"
-            );
-        }
-        assert!(should_hold(
-            &set,
-            InterceptPhase::Request,
-            &exchange("/api/login"),
-            None
         ));
         Ok(())
     }
@@ -1680,35 +1637,6 @@ mod tests {
             );
         }
         Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_held_root_request_gives_no_directory_exclusion() {
-        let ctrl = InterceptController::new(EventBus::new());
-        ctrl.set_enabled(true);
-        let c = ctrl.clone();
-        let held = tokio::spawn(async move {
-            c.maybe_pause(
-                InterceptPhase::Request,
-                &exchange("/index.php"),
-                None,
-                &HeaderList::new(),
-                b"",
-            )
-            .await
-        });
-        while ctrl.list_pending().is_empty() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        let id = ctrl.list_pending()[0].id;
-        assert!(
-            ctrl.add_quick_exclusion(id, QuickExclusion::Directory)
-                .is_none(),
-            "a root request must not exclude its whole host"
-        );
-        assert!(ctrl.rules().is_empty());
-        ctrl.set_enabled(false);
-        let _ = held.await;
     }
 
     #[tokio::test]

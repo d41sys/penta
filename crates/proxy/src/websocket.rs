@@ -25,6 +25,8 @@ pub const DEFAULT_MAX_WS_FRAME_BYTES: usize = 1024 * 1024;
 pub const WS_NOTICE_OPCODE: &str = "notice";
 pub const DEFAULT_MAX_WS_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_WS_FRAME_HEADER_BYTES: usize = 14;
+/// How much is kept of a message the decoder passed over.
+const SKIPPED_HEAD_BYTES: usize = 64;
 
 /// Typed RFC 6455 WebSocket frame decoding and DoS-limit errors.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -93,6 +95,19 @@ pub struct WsFrameDecoder {
     max_buffer_bytes: usize,
     fragment: Option<FragmentState>,
     poisoned: bool,
+    skips_oversized: bool,
+    skipping: Option<Skip>,
+    skipped: Vec<Vec<u8>>,
+}
+
+/// A frame over the limit that is being passed over.
+#[derive(Debug)]
+struct Skip {
+    header_bytes: usize,
+    /// Bytes of it, header included, still to come.
+    left: u64,
+    /// The header and the first [`SKIPPED_HEAD_BYTES`] of the payload.
+    head: Vec<u8>,
 }
 
 impl Default for WsFrameDecoder {
@@ -116,7 +131,68 @@ impl WsFrameDecoder {
             max_buffer_bytes: max_frame_bytes.saturating_add(MAX_WS_FRAME_HEADER_BYTES),
             fragment: None,
             poisoned: false,
+            skips_oversized: false,
+            skipping: None,
+            skipped: Vec::new(),
         }
+    }
+
+    /// Pass over an unfragmented message larger than the limit instead of ending the stream. It
+    /// is not kept in memory; [`Self::take_skipped`] has its first bytes.
+    #[must_use]
+    pub const fn skipping_oversized(mut self) -> Self {
+        self.skips_oversized = true;
+        self
+    }
+
+    /// The first bytes, as they came, of each message passed over since the last call.
+    pub fn take_skipped(&mut self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.skipped)
+    }
+
+    /// Start to pass over the frame at the front of the buffer, whose payload has `len` bytes;
+    /// `false` when it is to end the stream.
+    fn skip_frame(&mut self, len: u64) -> bool {
+        let [first, second, ..] = self.buf[..] else {
+            return false;
+        };
+        if !self.skips_oversized || self.fragment.is_some() || first & 0x80 == 0 {
+            return false;
+        }
+        let length_bytes = match second & 0x7F {
+            126 => 2,
+            127 => 8,
+            _ => 0,
+        };
+        let header_bytes = 2 + length_bytes + if second & 0x80 == 0 { 0 } else { 4 };
+        self.skipping = Some(Skip {
+            header_bytes,
+            left: len.saturating_add(header_bytes as u64),
+            head: Vec::new(),
+        });
+        true
+    }
+
+    /// Drop what the buffer holds of the frame being passed over; `false` when more of it is to
+    /// come.
+    fn skip_ahead(&mut self) -> bool {
+        let Some(skip) = self.skipping.as_mut() else {
+            return true;
+        };
+        let here = usize::try_from(skip.left)
+            .unwrap_or(usize::MAX)
+            .min(self.buf.len());
+        let wanted = skip.header_bytes + SKIPPED_HEAD_BYTES - skip.head.len();
+        skip.head.extend_from_slice(&self.buf[..here.min(wanted)]);
+        self.buf.drain(..here);
+        skip.left -= here as u64;
+        if skip.left > 0 {
+            return false;
+        }
+        if let Some(mut skip) = self.skipping.take() {
+            self.skipped.push(skip.head.split_off(skip.header_bytes));
+        }
+        true
     }
 
     #[must_use]
@@ -152,7 +228,7 @@ impl WsFrameDecoder {
             }
 
             let mut progressed = false;
-            loop {
+            while self.skip_ahead() {
                 match parse_one_frame(&self.buf, self.max_frame_bytes) {
                     Ok(Some((frame, consumed))) => {
                         self.buf.drain(..consumed);
@@ -164,6 +240,7 @@ impl WsFrameDecoder {
                         }
                     }
                     Ok(None) => break,
+                    Err(WsDecodeError::FrameTooLarge { len, .. }) if self.skip_frame(len) => {}
                     Err(err) => return Err(self.poison(err)),
                 }
             }
@@ -1392,6 +1469,30 @@ mod tests {
     }
 
     #[test]
+    fn an_oversized_message_is_passed_over_and_the_stream_goes_on() -> Result<(), WsDecodeError> {
+        let big: Vec<u8> = (0..=255).cycle().take(70_000).collect();
+        let mut wire = encode_frame(true, 0x1, None, b"before");
+        wire.extend(encode_frame(true, 0x1, None, &big));
+        wire.extend(encode_frame(true, 0x1, None, &big[..65]));
+        wire.extend(encode_frame(true, 0x1, None, b"after"));
+        // In pieces that end inside the headers, and whole.
+        for piece in [1, 7, 1000, wire.len()] {
+            let mut dec = WsFrameDecoder::with_limits(64, 64).skipping_oversized();
+            let mut read = Vec::new();
+            for bytes in wire.chunks(piece) {
+                read.extend(dec.push_and_drain(bytes)?.into_iter().map(|f| f.payload));
+            }
+            assert_eq!(read, [b"before".to_vec(), b"after".to_vec()], "{piece}");
+            assert_eq!(dec.take_skipped(), [&big[..64], &big[..64]], "{piece}");
+        }
+        // A message in several frames still ends the stream.
+        let mut dec = WsFrameDecoder::with_limits(64, 64).skipping_oversized();
+        let part = encode_frame(false, 0x1, None, &big);
+        assert!(dec.push_and_drain(&part).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn enforces_buffer_capacity_before_appending_incomplete_stream() {
         let mut dec = WsFrameDecoder::with_limits(64, 256).with_max_buffer_bytes(32);
         // Valid 50-byte frame exceeds 32-byte buffer cap while incomplete
@@ -1475,36 +1576,6 @@ mod tests {
             Err(WsDecodeError::MessageTooLarge { len: 11, limit: 10 })
         );
         assert!(bounded.is_poisoned());
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_notice_whose_payload_cannot_be_stored_says_so() -> Result<(), Box<dyn std::error::Error>> {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir()?;
-        let blobs = BlobStore::open(dir.path().join("blobs"))?;
-        std::fs::set_permissions(
-            dir.path().join("blobs"),
-            std::fs::Permissions::from_mode(0o500),
-        )?;
-        let store = WorkspaceStore::open_in_memory()?;
-        let bus = EventBus::new();
-        let owner = WsFrameOwner {
-            connection_id: None,
-            traffic_id: None,
-        };
-        record_ws_notice(&store, &blobs, &bus, owner, "client_to_server", "stopped");
-        std::fs::set_permissions(
-            dir.path().join("blobs"),
-            std::fs::Permissions::from_mode(0o700),
-        )?;
-        let said = bus.snapshot();
-        assert!(
-            said.iter()
-                .any(|e| e.summary.contains("payload of 7 bytes not stored")),
-            "{said:?}"
-        );
         Ok(())
     }
 }

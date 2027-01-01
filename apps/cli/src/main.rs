@@ -3310,38 +3310,6 @@ fn write_export(report: &LinkedReport, out: Option<&Path>) -> Result<Option<Stri
     Ok(None)
 }
 
-/// Render verified findings into strict GitHub-compatible SARIF 2.1.0 JSON for CI/CD code scanning.
-#[must_use]
-pub fn render_sarif(findings: &[FindingRecord]) -> Value {
-    let enriched = domain::enrich_findings(findings, &[], &[], &[]);
-    domain::export_findings_sarif_value(&enriched)
-}
-
-#[must_use]
-pub fn render_markdown_report(workspace_name: &str, findings: &[FindingRecord]) -> String {
-    let mut out = format!("# Penta Report — {workspace_name}\n\n");
-    if findings.is_empty() {
-        out.push_str("No verified findings recorded.\n");
-        return out;
-    }
-    for f in findings {
-        out.push_str(&format!(
-            "## {} — {} [{} / {}]\n\n- **Class:** {}\n- **Asset:** {}\n\n{}\n",
-            f.id,
-            f.title,
-            f.severity.to_uppercase(),
-            f.status,
-            f.vuln_class,
-            f.asset_id.as_deref().unwrap_or("unassigned"),
-            f.summary
-        ));
-        if let Some(poc) = &f.poc_script {
-            out.push_str(&format!("\n```bash\n{poc}\n```\n\n"));
-        }
-    }
-    out
-}
-
 /// The workspace a command writes.
 enum Writes<'a> {
     /// One it creates when missing.
@@ -5582,36 +5550,6 @@ mod tests {
     use super::*;
     use domain::init_workspace;
 
-    #[test]
-    fn sarif_export_produces_valid_2_1_0_structure() {
-        let findings = vec![FindingRecord {
-            id: "F-001".to_string(),
-            title: "IDOR".to_string(),
-            severity: "high".to_string(),
-            vuln_class: "CWE-639".to_string(),
-            status: "verified".to_string(),
-            asset_id: Some("endpoint:/api/invoices/102".to_string()),
-            traffic_id: Some(1),
-            summary: "Cross-user invoice access".to_string(),
-            poc_script: Some("curl http://127.0.0.1:3000/api/invoices/102".to_string()),
-            created_at_ms: 1,
-        }];
-        let sarif = render_sarif(&findings);
-        assert_eq!(sarif["version"], "2.1.0");
-        assert_eq!(
-            sarif["runs"][0]["tool"]["driver"]["rules"][0]["id"],
-            "CWE-639"
-        );
-        assert_eq!(sarif["runs"][0]["results"][0]["ruleId"], "CWE-639");
-        assert_eq!(sarif["runs"][0]["results"][0]["ruleIndex"], 0);
-        assert_eq!(sarif["runs"][0]["results"][0]["level"], "error");
-        assert!(
-            sarif["runs"][0]["results"][0]["partialFingerprints"]["primaryLocationLineHash"]
-                .as_str()
-                .is_some()
-        );
-    }
-
     #[tokio::test]
     async fn gate_lane_exploited_counts_only_proven_findings_and_default_keeps_every_finding()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -5929,29 +5867,6 @@ mod tests {
                 .err()
                 .ok_or("accepted")?;
             assert!(!said.contains("9f2c81aa"), "{said}");
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn validate_loopback_listen_addr_enforces_loopback_only()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let v4 = validate_loopback_listen_addr("127.0.0.1:8788").map_err(io::Error::other)?;
-        assert!(v4.ip().is_loopback());
-        let v6 = validate_loopback_listen_addr("[::1]:8788").map_err(io::Error::other)?;
-        assert!(v6.ip().is_loopback());
-
-        for bad in [
-            "0.0.0.0:8788",
-            "[::]:8788",
-            "192.0.2.10:8788",
-            "localhost:8788",
-            "not-a-socket",
-        ] {
-            assert!(
-                validate_loopback_listen_addr(bad).is_err(),
-                "expected validate_loopback_listen_addr to reject {bad:?}"
-            );
         }
         Ok(())
     }

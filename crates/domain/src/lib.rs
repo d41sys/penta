@@ -55,8 +55,8 @@ pub use apk_axml::{
 };
 pub use app_log::{
     APP_LOG_PREFS_KV, AppLogEntry, AppLogError, AppLogLevel, AppLogPrefs, AppLogRingBuffer,
-    DEFAULT_LOG_CAPACITY, DEFAULT_ROTATE_BACKUPS, DEFAULT_ROTATE_BYTES, DiagnosticsBundle,
-    LOG_CAPACITY_RANGE, LogFilterDirective, LogRedactor, RotatingLogWriter,
+    DEFAULT_LOG_CAPACITY, DiagnosticsBundle, LOG_CAPACITY_RANGE, LogFilterDirective, LogRedactor,
+    RotatingLogWriter,
 };
 pub use archive::{
     ArchiveError, ArchiveManifest, ArchiveSummary, export_workspace_archive,
@@ -88,7 +88,6 @@ pub use cti::{
     MAX_IOCS_PER_PATTERN, RansomwareCampaignUse, StixBundleSummary, StixIndicator, StixIoc,
     StixIocKind, StixMalware, StixThreatActor, StixVulnerability, correlate_cti_with_assets,
     normalize_cve_id, parse_epss_feed, parse_kev_catalog, parse_stix_bundle,
-    validate_epss_probability,
 };
 pub use cve_patch_check::{
     CvePatchAdvisory, CvePatchAssessment, CvePatchVerdict, DistroEcosystem, MAX_ADVISORY_PATTERNS,
@@ -122,7 +121,8 @@ pub use export::{
     lookup_living_remediation, parse_and_score_cvss4, redact_enriched_findings, redact_export_text,
 };
 pub use fingerprint::{
-    compute_finding_fingerprint, compute_source_fingerprint, fingerprint_id, normalize_vuln_class,
+    compute_finding_fingerprint, compute_source_fingerprint, finding_origin, fingerprint_id,
+    normalize_vuln_class, recorded_origin,
 };
 pub use forensics::{
     AuditLogSource, AuditOutcome, CompromiseAssessmentReport, CompromiseFinding, ForensicSeverity,
@@ -166,7 +166,7 @@ pub use import::{
 pub use js_deobf::{
     EmbeddedWasmHit, JsAnalysisReport, JsDeobfError, JsSinkHit, JsSinkKind, JsTransformStats,
     MAX_DEOBF_STEPS, MAX_EXTRACTED_ITEMS, MAX_JS_INPUT_BYTES, MAX_OUTPUT_BYTES,
-    MAX_STRING_TABLE_ENTRIES, deobfuscate_and_analyze_js, extract_script_blocks,
+    MAX_STRING_TABLE_ENTRIES, deobfuscate_and_analyze_js,
 };
 pub use monitor::{
     ChromeTraceEvent, FRAME_HISTORY_CAPACITY, FrameBudgetPreset, FramePhaseSample, FrameWakeReason,
@@ -274,10 +274,8 @@ pub use triage::{
     SlaAssessment, SlaPolicy, SlaStatus, SsvcDecision, TriageError, TriageFinding, TriagePriority,
     TriageQueueEntry, TriageSeverity, build_triage_queue, compute_priority,
     compute_triage_priority, detect_intake_source, escape_html, evaluate_sla_staleness,
-    export_triage_queue_csv, export_triage_queue_html, export_triage_queue_markdown,
-    parse_bugcrowd_json, parse_hackerone_json, parse_intake_json, parse_sarif_json,
-    sanitize_csv_cell, sanitize_markdown_cell, sort_triage_queue, validate_epss_value,
-    validate_safe_reference_url,
+    export_triage_queue_csv, export_triage_queue_markdown, parse_intake_json, sanitize_csv_cell,
+    sanitize_markdown_cell, sort_triage_queue, validate_epss_value, validate_safe_reference_url,
 };
 pub use wasm_re::{
     MAX_WASM_BYTES, MAX_WASM_DATA_SCAN_BYTES, MAX_WASM_DATA_SEGMENTS, MAX_WASM_EXPORTS,
@@ -307,33 +305,6 @@ mod tests {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         std::env::temp_dir().join(format!("penta-{label}-{nanos}"))
-    }
-
-    #[tokio::test]
-    async fn event_bus_broadcasts_and_assigns_monotonic_ids() {
-        let bus = EventBus::new();
-        let mut rx = bus.subscribe();
-        let e1 = bus.publish(
-            Actor::Operator,
-            EventKind::TerminalCommandStarted,
-            "curl -I http://127.0.0.1:3000",
-        );
-        let received = rx.recv().await;
-        assert!(received.is_ok());
-        assert_eq!(e1.id, 1);
-        assert_eq!(bus.snapshot().len(), 1);
-    }
-
-    #[test]
-    fn blob_store_hashes_dedups_and_verifies() -> Result<(), Box<dyn std::error::Error>> {
-        let dir = unique_tmp("blobs");
-        let store = BlobStore::open(&dir)?;
-        let h1 = store.put(b"HTTP/1.1 200 OK\r\n\r\nhello", &crate::blobs::pin())?;
-        let h2 = store.put(b"HTTP/1.1 200 OK\r\n\r\nhello", &crate::blobs::pin())?;
-        assert_eq!(h1, h2);
-        assert_eq!(store.get(&h1)?, b"HTTP/1.1 200 OK\r\n\r\nhello");
-        let _ = fs::remove_dir_all(&dir);
-        Ok(())
     }
 
     #[test]
@@ -389,6 +360,7 @@ mod tests {
                 "0040_finding_identity",
                 "0041_traffic_account",
                 "0042_traffic_device",
+                "0044_finding_evidence_index",
             ]
         );
 

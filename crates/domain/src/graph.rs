@@ -227,22 +227,6 @@ impl ExplorationGraph {
         true
     }
 
-    /// Count open (`Pending` or `Running`) `Goal` and `Intent` nodes to detect
-    /// quiet/stagnation states.
-    #[must_use]
-    pub fn open_work_count(&self) -> usize {
-        self.graph
-            .node_weights()
-            .filter(|n| {
-                matches!(n.kind, ExplorationKind::Goal | ExplorationKind::Intent)
-                    && matches!(
-                        n.status,
-                        ExplorationStatus::Pending | ExplorationStatus::Running
-                    )
-            })
-            .count()
-    }
-
     #[must_use]
     pub fn export_snapshot(&self) -> GraphSnapshot<ExplorationNode> {
         let nodes = self.graph.node_weights().cloned().collect();
@@ -333,65 +317,5 @@ mod tests {
             snap.edges.len(),
             "edge IDs must be unambiguous even with ':' in node IDs or relations"
         );
-    }
-
-    #[test]
-    fn exploration_graph_counts_only_open_goals_and_intents() {
-        let mut g = ExplorationGraph::new();
-        assert!(g.upsert_node(ExplorationNode {
-            id: "goal-1".to_string(),
-            kind: ExplorationKind::Goal,
-            title: "Map authz".to_string(),
-            status: ExplorationStatus::Pending,
-            asset_anchor: Some("origin:1".to_string()),
-        }));
-        assert!(g.upsert_node(ExplorationNode {
-            id: "intent-1".to_string(),
-            kind: ExplorationKind::Intent,
-            title: "Probe IDOR".to_string(),
-            status: ExplorationStatus::Running,
-            asset_anchor: Some("endpoint:/invoices".to_string()),
-        }));
-        assert!(g.upsert_node(ExplorationNode {
-            id: "goal-done".to_string(),
-            kind: ExplorationKind::Goal,
-            title: "Done goal".to_string(),
-            status: ExplorationStatus::Completed,
-            asset_anchor: None,
-        }));
-        // Non-Goal/Intent nodes in Pending/Running must NOT inflate open_work_count
-        assert!(g.upsert_node(ExplorationNode {
-            id: "action-1".to_string(),
-            kind: ExplorationKind::Action,
-            title: "curl".to_string(),
-            status: ExplorationStatus::Running,
-            asset_anchor: None,
-        }));
-        assert!(g.upsert_node(ExplorationNode {
-            id: "finding-1".to_string(),
-            kind: ExplorationKind::Finding,
-            title: "Candidate IDOR".to_string(),
-            status: ExplorationStatus::Pending,
-            asset_anchor: None,
-        }));
-
-        assert_eq!(g.open_work_count(), 2);
-
-        // Transitioning intent-1 to Blocked drops open_work_count to 1
-        assert!(!g.upsert_node(ExplorationNode {
-            id: "intent-1".to_string(),
-            kind: ExplorationKind::Intent,
-            title: "Probe IDOR".to_string(),
-            status: ExplorationStatus::Blocked,
-            asset_anchor: Some("endpoint:/invoices".to_string()),
-        }));
-        assert_eq!(g.open_work_count(), 1);
-
-        assert!(g.connect("goal-1", "intent-1", "spawns"));
-        assert!(!g.connect("goal-1", "intent-1", "spawns"));
-        let snap = g.export_snapshot();
-        assert_eq!(snap.edges.len(), 1);
-        assert_eq!(snap.edges[0].source, "goal-1");
-        assert_eq!(snap.edges[0].target, "intent-1");
     }
 }

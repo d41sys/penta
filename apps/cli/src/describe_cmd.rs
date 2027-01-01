@@ -98,33 +98,6 @@ impl<T> CliEnvelope<T> {
             error: Some(CliErrorDetail::new(code, message, hint)),
         }
     }
-
-    /// Serialize this envelope to a `serde_json::Value` using `render_data` on the success branch.
-    pub fn to_json_with<F>(&self, render_data: F) -> Result<Value, String>
-    where
-        F: FnOnce(&T) -> Result<Value, String>,
-    {
-        if self.ok {
-            let data = self
-                .data
-                .as_ref()
-                .ok_or_else(|| "internal error: ok envelope missing data payload".to_string())?;
-            let rendered = render_data(data)?;
-            Ok(json!({
-                "ok": true,
-                "data": rendered,
-            }))
-        } else {
-            let err = self
-                .error
-                .as_ref()
-                .ok_or_else(|| "internal error: error envelope missing detail".to_string())?;
-            Ok(json!({
-                "ok": false,
-                "error": err.to_json(),
-            }))
-        }
-    }
 }
 
 impl CliEnvelope<Value> {
@@ -1178,63 +1151,6 @@ mod tests {
             "penta-describe-{label}-{}-{nanos}.bin",
             std::process::id()
         ))
-    }
-
-    #[test]
-    fn capability_manifest_is_offline_tracks_all_20_workflows_and_leaks_no_local_paths()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let manifest = build_capability_manifest();
-        assert!(manifest.offline_read_only);
-        assert_eq!(manifest.domain_suites.len(), 6);
-        assert_eq!(manifest.workflows.len(), 20);
-        assert_eq!(manifest.workflows.len(), builtin_workflows().len());
-
-        let suite_sum: usize = manifest
-            .domain_suites
-            .iter()
-            .map(|s| s.workflow_count)
-            .sum();
-        assert_eq!(suite_sum, 20);
-
-        let inv_names: Vec<&str> = manifest
-            .safety_invariants
-            .iter()
-            .map(|i| i.name.as_str())
-            .collect();
-        assert!(inv_names.contains(&"ScopePolicy"));
-        assert!(inv_names.contains(&"passive_only_lock"));
-        assert!(inv_names.contains(&"PinnedResolver"));
-        assert!(inv_names.contains(&"ExportRedactionGate"));
-
-        let envelope = CliEnvelope::ok(manifest);
-        let val = envelope.to_json();
-        assert_eq!(val["ok"], Value::Bool(true));
-        assert!(val.get("error").is_none());
-        assert_eq!(val["data"]["workflows"].as_array().map(Vec::len), Some(20));
-
-        let serialized = serde_json::to_string(&val)?;
-        assert!(!serialized.contains("/Users/"));
-        assert!(!serialized.contains("/home/"));
-        assert!(!serialized.contains("C:\\Users\\"));
-        Ok(())
-    }
-
-    #[test]
-    fn error_envelope_has_exact_shape() {
-        let env: CliEnvelope<Value> = CliEnvelope::err(
-            "invalid_query_kind",
-            "unsupported RE query kind 'bogus'",
-            "specify one of sections, strings, slice",
-        );
-        let val = env.to_json();
-        assert_eq!(val["ok"], Value::Bool(false));
-        assert!(val.get("data").is_none());
-        assert_eq!(val["error"]["code"], "invalid_query_kind");
-        assert_eq!(val["error"]["message"], "unsupported RE query kind 'bogus'");
-        assert_eq!(
-            val["error"]["hint"],
-            "specify one of sections, strings, slice"
-        );
     }
 
     #[test]

@@ -8,7 +8,8 @@
 //!   handles strictly at the network/MCP boundary and redacting echoed secrets from responses.
 //! - [`SecretScanner`]: 3-stage multi-surface Secret & PII/DSPM scanner with contextual
 //!   false-positive filtering and mandatory report export redaction.
-//! - [`HoneytokenRegistry`]: Canary credential generator & zero-false-positive trigger monitor.
+//! - [`HoneytokenRegistry`] & [`StoredHoneytokens`]: Canary credential generator &
+//!   zero-false-positive trigger monitor.
 //! - [`LocalKms`]: Pure-Rust envelope encryption (KEK/DEK rotation) and Ed25519 signing/verification.
 //! - [`PrivatePkiCa`]: Pure-Rust internal Private Root CA, X.509 issuance, expiry alerts, and CRL.
 //! - [`PamAndLeaseBroker`]: Machine Identities (Universal Auth), TTL Dynamic Leases, and JIT PAM.
@@ -47,9 +48,7 @@ pub use audit::{
     AuditDecision, ProtectionAuditEntry, ProtectionAuditLog, verify_audit_entries,
     verify_audit_entries_with_anchor,
 };
-pub use honeytokens::{
-    HoneytokenKind, HoneytokenRecord, HoneytokenRegistry, HoneytokenTrigger, StoredHoneytokens,
-};
+pub use honeytokens::{HoneytokenKind, HoneytokenRecord, HoneytokenRegistry, StoredHoneytokens};
 pub use keychain::{InMemoryKeySealer, KeychainError, MasterKeySealer, OsKeychainSealer};
 pub use kms::{EnvelopeCiphertext, KmsError, KmsKeyMetadata, LocalKms};
 pub use known::{KnownSecrets, SecretMatcher};
@@ -63,9 +62,8 @@ pub use privacy_lineage::{
     ConsentBasis, LinddunCategory, LinddunCategorySummary, MAX_LINEAGE_JSON_BYTES,
     MAX_SURFACE_ITEMS, PiiCategory, PiiLineageFlow, PiiMatch, PrivacyFinding, PrivacyLineageError,
     PrivacyLineageInput, PrivacyLineageReport, PrivacySeverity, PrivacySurfaceInput, SchemaColumn,
-    SchemaKind, SchemaTable, TrafficDirection, analyze_privacy_lineage,
-    analyze_privacy_lineage_json, find_pii_matches, parse_privacy_lineage_input_json,
-    sanitize_mermaid_label,
+    SchemaKind, SchemaTable, TrafficDirection, analyze_privacy_lineage, find_pii_matches,
+    parse_privacy_lineage_input_json, sanitize_mermaid_label,
 };
 pub use scanner::{
     FindingCategory, ScanSurface, SecretConfidence, SecretScanHit, SecretScanner, iban_mod97_valid,

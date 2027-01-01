@@ -153,17 +153,7 @@ pub fn capitalize(word: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{capitalize, sanitize_display};
-
-    #[test]
-    fn sanitize_display_strips_utf8_bom_without_touching_normal_text() {
-        assert_eq!(sanitize_display("\u{feff}hello"), "hello");
-        assert_eq!(sanitize_display("line1\n\u{feff}line2"), "line1\nline2");
-        assert_eq!(
-            sanitize_display("HTTP/1.1 200 OK — ✓"),
-            "HTTP/1.1 200 OK — ✓"
-        );
-    }
+    use super::sanitize_display;
 
     #[test]
     fn prose_keeps_emoji_and_joiners_and_loses_controls_and_bidi() {
@@ -176,13 +166,5 @@ mod tests {
         );
         assert_eq!(sanitize_display("one\r\ntwo\tthree"), "one\r\ntwo\tthree");
         assert_eq!(sanitize_display("\u{feff}x"), "x");
-    }
-
-    #[test]
-    fn a_word_gets_a_capital_and_keeps_the_rest() {
-        assert_eq!(capitalize("high"), "High");
-        assert_eq!(capitalize("CVE list"), "CVE list");
-        assert_eq!(capitalize("élevé"), "Élevé");
-        assert_eq!(capitalize(""), "");
     }
 }

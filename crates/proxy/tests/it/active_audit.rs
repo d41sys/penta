@@ -154,6 +154,37 @@ fn get(url: String) -> AuditRequest {
 }
 
 #[tokio::test]
+async fn one_flaw_on_two_ports_is_two_findings() -> Result<(), Box<dyn std::error::Error>> {
+    let apps = [start_app().await?, start_app().await?];
+    let policy = ScopePolicy::new(apps.iter().map(ToString::to_string).collect(), vec![], true);
+    let pacer = EgressPacer::from_profile(NoiseProfile::Off);
+    let store = WorkspaceStore::open_in_memory()?;
+    let ctx = AttackContext {
+        policy: &policy,
+        pacer: &pacer,
+        store: &store,
+        blobs: None,
+        bus: None,
+        sessions: None,
+    };
+    let cfg = ActiveAuditConfig {
+        checks: vec![CheckId::XssReflected],
+        test_headers: Vec::new(),
+        ..ActiveAuditConfig::default()
+    };
+    let requests = apps.map(|addr| get(format!("http://{addr}/search?q=shoes")));
+    // Scanned again, each is found again.
+    for _ in 0..2 {
+        let control = AttackControl::default();
+        let report = run_active_audit(&requests, &cfg, ctx, &control, |_| {}).await;
+        assert_eq!(report.issues.len(), 2);
+        assert_ne!(report.issues[0].finding_id, report.issues[1].finding_id);
+        assert_eq!(store.list_findings()?.len(), 2);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn active_audit_finds_each_flaw_and_stays_quiet_on_the_safe_endpoint()
 -> Result<(), Box<dyn std::error::Error>> {
     let addr = start_app().await?;
@@ -310,7 +341,7 @@ async fn time_delay_is_confirmed_against_a_zero_delay_control()
         .collect();
     let slow_url = format!("http://{addr}/slow?id=7");
     assert_eq!(hits, [(slow_url.as_str(), "id")]);
-    assert_eq!(report.issues[0].exchanges.len(), 3);
+    assert_eq!(report.issues[0].exchanges.len(), 4);
     Ok(())
 }
 

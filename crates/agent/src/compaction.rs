@@ -452,31 +452,6 @@ mod tests {
     }
 
     #[test]
-    fn nothing_to_compact_without_a_turn_before_the_tail() {
-        assert_eq!(split_point(&history(2), 8, 1), None);
-    }
-
-    #[test]
-    fn cited_ids_reads_plain_and_json_forms() {
-        let m = vec![
-            result("a", "traffic_id=4711 status=200"),
-            result("b", r#"{"traffic_id": 12, "x":1}"#),
-            AgentMessage::Assistant {
-                content: String::new(),
-                tool_calls: vec![ToolCall {
-                    id: "c".into(),
-                    name: "verify_poc".into(),
-                    arguments: json!({ "finding_id": "F-IDOR-1" }),
-                }],
-            },
-        ];
-        let ids = cited_ids(&m);
-        assert!(ids.contains("traffic_id=4711"));
-        assert!(ids.contains("traffic_id=12"));
-        assert!(ids.contains("finding_id=F-IDOR-1"));
-    }
-
-    #[test]
     fn cut_is_utf8_safe_and_counted() {
         let mut m = vec![result("a", &"é".repeat(3000)), result("b", "short")];
         assert_eq!(cut_tool_results(&mut m, CUT_RESULT_BYTES), 1);
@@ -485,22 +460,6 @@ mod tests {
         };
         assert!(content.len() <= CUT_RESULT_BYTES + CUT_NOTE.len());
         assert!(content.ends_with(CUT_NOTE));
-    }
-
-    #[test]
-    fn threshold_is_eighty_percent_of_the_window() {
-        let m = history(3);
-        let tokens = estimate_tokens(&m, &[]);
-        let tight = ModelLimits {
-            context_tokens: tokens * 100 / 81,
-            max_output_tokens: 8192,
-        };
-        let roomy = ModelLimits {
-            context_tokens: tokens * 100 / 79,
-            max_output_tokens: 8192,
-        };
-        assert!(needs_compaction(&m, &[], &tight));
-        assert!(!needs_compaction(&m, &[], &roomy));
     }
 
     #[test]

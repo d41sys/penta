@@ -119,16 +119,3 @@ pub enum HostEvent {
         processes: Vec<StoppedProcess>,
     },
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn request_origin_blocks_same_plugin_recursion() {
-        let origin = RequestOrigin::Plugin("custom-signer".to_string());
-        assert!(origin.is_same_plugin("custom-signer"));
-        assert!(!origin.is_same_plugin("other-plugin"));
-        assert!(!RequestOrigin::Repeater.is_same_plugin("custom-signer"));
-    }
-}

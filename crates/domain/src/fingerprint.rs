@@ -2,6 +2,10 @@
 //! shared across Penta's autonomous agent, external scanner ingestion (`nuclei`, etc.),
 //! passive proxy alerts, and multi-format report deduplication.
 
+use url::Url;
+
+use crate::store::TrafficScheme;
+
 /// Normalize a vulnerability class or scanner template ID into a canonical token.
 ///
 /// Extracts canonical `cwe-<num>` when a CWE identifier is present, maps common
@@ -108,25 +112,68 @@ pub fn normalize_vuln_class(raw: &str) -> String {
 /// dropping values, and normalizes `vuln_class` aliases so Nuclei, passive alerts, and Penta
 /// autonomous findings collapse cleanly under a single root issue. The path keeps its case.
 ///
+/// Two ports of one host are two applications. `asset` says the port, or else `path_or_url` when
+/// it is a URL of the same host; [`finding_origin`] makes an `asset` that also says the scheme,
+/// without which 80 and 443 are both taken for the default.
+///
 /// The key reads `<place>:<METHOD>`, the method empty when unknown; the store lets an unknown
 /// method meet a known one. A path with capitals adds `:<hash of the lowercased path>`, under
-/// which older workspaces hold the same finding.
+/// which older workspaces hold the same finding. A port that is not the default adds itself and
+/// the same hashes without it, `:<lowercased or empty>:<port>:<place>[:<lowercased>]`, for the
+/// same reason.
 #[must_use]
 pub fn compute_finding_fingerprint(vuln_class: &str, asset: &str, path_or_url: &str) -> String {
     let class_norm = normalize_vuln_class(vuln_class);
     let (method, endpoint) = split_method(path_or_url.trim());
     let (asset_norm, norm_path, sorted_params) = canonicalize_target(asset, endpoint);
-    let hash = |path: &str| {
-        let canonical = format!("{class_norm}|{asset_norm}|{path}|{sorted_params}");
+    let hash = |host: &str, path: &str| {
+        let canonical = format!("{class_norm}|{host}|{path}|{sorted_params}");
         blake3::hash(canonical.as_bytes()).to_hex()
     };
-    let place = hash(&norm_path);
-    let folded = norm_path.to_ascii_lowercase();
-    if folded == norm_path {
-        format!("{place}:{method}")
-    } else {
-        format!("{place}:{method}:{}", hash(&folded))
+    let mut key = format!("{}:{method}", hash(&asset_norm, &norm_path));
+    let folded = Some(norm_path.to_ascii_lowercase()).filter(|folded| *folded != norm_path);
+    if let Some(folded) = &folded {
+        key.push(':');
+        key.push_str(&hash(&asset_norm, folded));
     }
+    if let Some((host, port)) = split_port(&asset_norm) {
+        if folded.is_none() {
+            key.push(':');
+        }
+        key.push_str(&format!(":{port}:{}", hash(host, &norm_path)));
+        if let Some(folded) = &folded {
+            key.push(':');
+            key.push_str(&hash(host, folded));
+        }
+    }
+    key
+}
+
+/// The server of `url` as every finding's key names it, to be given as the `asset` of
+/// [`compute_finding_fingerprint`]: `scheme://host`, and the port when it is not the scheme's
+/// default. No path, query or login is in it. What is no web address comes back as given.
+#[must_use]
+pub fn finding_origin(url: &str) -> String {
+    let Ok(parsed) = Url::parse(url) else {
+        return url.to_string();
+    };
+    match (parsed.scheme(), parsed.host_str()) {
+        ("http" | "https" | "ws" | "wss", Some(_)) => parsed.origin().ascii_serialization(),
+        (_, Some(host)) => host.to_string(),
+        (_, None) => url.to_string(),
+    }
+}
+
+/// [`finding_origin`] of a recorded exchange. An old row may not say its scheme: 443 is then
+/// taken for https and every other port for http, so 80 and 443 are both the default.
+#[must_use]
+pub fn recorded_origin(scheme: TrafficScheme, host: &str) -> String {
+    let scheme = scheme.as_http_str().unwrap_or(if host.ends_with(":443") {
+        "https"
+    } else {
+        "http"
+    });
+    finding_origin(&format!("{scheme}://{host}"))
 }
 
 /// The parts of a key made by [`compute_finding_fingerprint`].
@@ -134,8 +181,29 @@ pub(crate) struct FingerprintParts<'a> {
     pub(crate) place: &'a str,
     /// Empty when unknown.
     pub(crate) method: &'a str,
+    /// What follows the method, its colon included.
+    tail: &'a str,
     /// What older workspaces stored for this place: the lowercased path, and no method.
     pub(crate) legacy: &'a str,
+    /// The port, when it is not the default.
+    pub(crate) port: Option<&'a str>,
+    /// `place` and `legacy` without the port, as older workspaces stored them. `None` beside a
+    /// port in a key [`Self::on_port`] made.
+    pub(crate) portless: Option<(&'a str, &'a str)>,
+}
+
+impl FingerprintParts<'_> {
+    /// This key with `method`.
+    pub(crate) fn with_method(&self, method: &str) -> String {
+        format!("{}:{method}{}", self.place, self.tail)
+    }
+
+    /// This key, made without a port, for a finding found to be on `port`: no key of a report
+    /// equals it.
+    pub(crate) fn on_port(&self, port: &str) -> String {
+        let empty = if self.tail.is_empty() { ":" } else { "" };
+        format!("{}:{}{}{empty}:{port}", self.place, self.method, self.tail)
+    }
 }
 
 /// `None` for every other fingerprint: a source line's, a crash's, or an older workspace's.
@@ -144,21 +212,50 @@ pub(crate) fn fingerprint_parts(fingerprint: &str) -> Option<FingerprintParts<'_
     if place.len() != 64 {
         return None;
     }
-    let (method, legacy) = rest.split_once(':').unwrap_or((rest, place));
+    let (method, _) = rest.split_once(':').unwrap_or((rest, ""));
+    let mut more = rest.split(':').skip(1);
+    let legacy = more.next().filter(|hash| !hash.is_empty()).unwrap_or(place);
+    let port = more.next();
+    let portless = more
+        .next()
+        .map(|place| (place, more.next().unwrap_or(place)));
     Some(FingerprintParts {
         place,
         method,
+        tail: &rest[method.len()..],
         legacy,
+        port,
+        portless,
     })
 }
 
+/// `fingerprint` as a report writes it and tells findings apart by: as stored, or the key
+/// without a port followed by the port. That is the same for a key [`FingerprintParts::on_port`]
+/// made and for the one that follows it.
+pub(crate) fn exported_fingerprint(fingerprint: &str) -> String {
+    match fingerprint_parts(fingerprint) {
+        Some(FingerprintParts {
+            place,
+            method,
+            port: Some(port),
+            portless,
+            ..
+        }) => format!(
+            "{}:{method}:{port}",
+            portless.map_or(place, |(place, _)| place)
+        ),
+        _ => fingerprint.to_string(),
+    }
+}
+
 /// The 16 characters that name a new finding after its fingerprint. Two methods on one path get
-/// two ids.
+/// two ids, and so do two ports: `origin` keeps them from the ids of an earlier Penta, whose
+/// finding on another port may have the id this place had then.
 #[must_use]
 pub fn fingerprint_id(fingerprint: &str) -> String {
     match fingerprint_parts(fingerprint) {
         Some(parts) => {
-            let identity = format!("{}:{}", parts.place, parts.method);
+            let identity = format!("origin:{}:{}", parts.place, parts.method);
             blake3::hash(identity.as_bytes()).to_hex()[..16].to_string()
         }
         None => fingerprint.chars().take(16).collect(),
@@ -208,7 +305,9 @@ fn canonicalize_target(asset: &str, path_or_url: &str) -> (String, String, Strin
     let (endpoint_host, endpoint_path_query) = split_url_components(raw_endpoint);
 
     let canonical_asset = match asset_host_from_arg.as_deref() {
-        Some(h) if !h.is_empty() && h != "workspace" => h.to_string(),
+        Some(h) if !h.is_empty() && h != "workspace" => endpoint_host
+            .filter(|full| split_port(full).is_some_and(|(host, _)| host == h))
+            .unwrap_or_else(|| h.to_string()),
         _ => endpoint_host
             .filter(|h| !h.is_empty())
             .unwrap_or_else(|| "workspace".to_string()),
@@ -331,6 +430,21 @@ fn canonicalize_authority(authority: &str, scheme: Option<&str>) -> Option<Strin
     } else {
         Some(clean_host.to_string())
     }
+}
+
+/// The host and the port of a canonical authority that names one. An IPv6 address without
+/// brackets names none.
+fn split_port(authority: &str) -> Option<(&str, &str)> {
+    let (host, port) = authority.rsplit_once(':')?;
+    let named = !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit());
+    (named && (host.ends_with(']') || !host.contains(':'))).then_some((host, port))
+}
+
+/// The host `asset` names, and its port: empty for the default.
+pub(crate) fn host_and_port(asset: &str) -> (String, String) {
+    let (authority, _, _) = canonicalize_target(asset, "/");
+    let (host, port) = split_port(&authority).unwrap_or((&authority, ""));
+    (host.to_string(), port.to_string())
 }
 
 fn should_drop_default_port(port: Option<&str>, scheme: Option<&str>) -> bool {

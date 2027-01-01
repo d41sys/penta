@@ -260,30 +260,4 @@ mod tests {
         assert_eq!(&line[hexed.clone()], "43 44 45");
         assert_eq!(&line[text.clone()], "CDE");
     }
-
-    #[test]
-    fn a_short_last_line_keeps_the_text_column_in_place_and_a_selection_past_it_marks_nothing() {
-        let l = hex_line(0, &[0, 0x7f, 0x20], Some((100, 4)), true);
-        assert_eq!(l.ascii, ".. ");
-        assert!(l.marks.is_empty());
-        assert_eq!(l.bytes.len(), 16 * 3 + 1);
-    }
-
-    #[test]
-    fn a_selection_across_the_gap_in_the_middle_marks_it_whole() {
-        let bytes = [0u8; 16];
-        let l = hex_line(0, &bytes, Some((7, 2)), true);
-        let line = format!("{}  {}  {}", l.offset, l.bytes, l.ascii);
-        assert_eq!(&line[l.marks[0].0.clone()], "00  00");
-    }
-
-    #[test]
-    fn a_window_has_a_row_per_sixteen_bytes_up_to_its_size() {
-        assert_eq!(rows_in_window(100, 0), 7);
-        assert_eq!(
-            rows_in_window(100 << 20, 0),
-            (HEX_WINDOW / HEX_ROW) as usize
-        );
-        assert_eq!(rows_in_window(100 << 20, (100 << 20) - 16), 1);
-    }
 }

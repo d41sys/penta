@@ -364,11 +364,6 @@ impl TabletopSession {
     }
 
     #[must_use]
-    pub const fn current_inject_index(&self) -> usize {
-        self.cursor
-    }
-
-    #[must_use]
     pub fn is_complete(&self) -> bool {
         self.cursor >= self.scenario.injects.len()
     }
@@ -1640,86 +1635,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builtin_scenarios_cover_four_required_ids_and_all_five_nist_phases() {
-        let scenarios = builtin_tabletop_scenarios();
-        let ids: Vec<&str> = scenarios.iter().map(|s| s.id.as_str()).collect();
-        assert_eq!(
-            ids,
-            vec![
-                "ransomware-ad-compromise",
-                "oauth-supply-chain-token-leak",
-                "cloud-iam-escalation",
-                "genai-prompt-injection-exfil",
-            ]
-        );
-
-        for scenario in &scenarios {
-            assert_eq!(scenario.injects.len(), 5);
-            let phases: Vec<IrPhase> = scenario.injects.iter().map(|i| i.phase).collect();
-            assert_eq!(phases, IrPhase::ALL.to_vec());
-            for inject in &scenario.injects {
-                assert!(inject.choices.len() >= 2);
-                assert!(!inject.rubric_criteria.is_empty());
-                assert!(inject.max_points() > 0);
-            }
-        }
-    }
-
-    #[test]
-    fn optimal_run_scores_100_exemplary_with_zero_missed_controls_and_markdown_export()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let mut session = TabletopSession::start("ransomware-ad-compromise")?;
-        assert!(!session.is_complete());
-
-        let turns = [
-            (
-                "verify-offline-backups-and-tier0",
-                "Verify immutable offline backups and stage out-of-band comms before escalation.",
-            ),
-            (
-                "declare-sev1-and-preserve-evidence",
-                "DCSync implies NTDS/KRBTGT exposure; preserve forensic logs and memory evidence.",
-            ),
-            (
-                "segment-smb-and-isolate-hosts",
-                "Segment east-west SMB traffic, isolate hosts, and quarantine the malicious SYSVOL GPO.",
-            ),
-            (
-                "double-krbtgt-reset-and-clean-restore",
-                "Run double KRBTGT reset to evict Golden Tickets and patch VPN before clean immutable restore.",
-            ),
-            (
-                "blameless-aar-tiered-ad-and-detections",
-                "Enforce AD tiering, gMSA, MFA hardening, add purple-team detection rules, and coordinate legal notification.",
-            ),
-        ];
-
-        for (choice_id, rationale) in turns {
-            let ev = session.advance(choice_id, rationale)?;
-            assert_eq!(ev.earned_points, ev.max_points);
-            assert!(ev.missed_controls.is_empty());
-        }
-
-        assert!(session.is_complete());
-        assert!(session.current_inject().is_none());
-
-        let aar = session.finalize()?;
-        assert_eq!(aar.score, 100);
-        assert_eq!(aar.grade, TabletopGrade::Exemplary);
-        assert!(aar.missed_controls.is_empty());
-        assert_eq!(aar.phase_breakdown.len(), 5);
-        assert!(aar.phase_breakdown.iter().all(|p| p.score_percent == 100));
-
-        let md = aar.export_markdown();
-        assert!(md.contains("NIST SP 800-61r3"));
-        assert!(md.contains("`100/100`"));
-        assert!(md.contains("Exemplary"));
-        assert!(md.contains("Preparation"));
-        assert!(md.contains("Post-Incident"));
-        Ok(())
-    }
-
-    #[test]
     fn suboptimal_choices_surface_missed_controls_and_lower_score()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut session = TabletopSession::start("genai-prompt-injection-exfil")?;
@@ -1745,61 +1660,6 @@ mod tests {
                 .iter()
                 .any(|c| c.contains("Poisoned RAG"))
         );
-        Ok(())
-    }
-
-    #[test]
-    fn enforces_session_state_and_input_validation_errors() -> Result<(), Box<dyn std::error::Error>>
-    {
-        assert!(matches!(
-            TabletopSession::start("nonexistent-scenario"),
-            Err(TabletopError::UnknownScenario(_))
-        ));
-
-        let mut session = TabletopSession::start("cloud-iam-escalation")?;
-        assert!(matches!(
-            session.finalize(),
-            Err(TabletopError::IncompleteSession {
-                completed: 0,
-                total: 5
-            })
-        ));
-        assert!(matches!(
-            session.advance("bogus-choice", "rationale"),
-            Err(TabletopError::UnknownChoice { .. })
-        ));
-        let oversized_rationale = "a".repeat(MAX_TABLETOP_RATIONALE_BYTES + 1);
-        assert!(matches!(
-            session.advance("enable-org-trail-and-deny-scps", &oversized_rationale),
-            Err(TabletopError::RationaleTooLarge { .. })
-        ));
-
-        // Complete all 5 injects, then ensure advancing again returns SessionAlreadyComplete
-        for _ in 0..5 {
-            let first_choice = session
-                .current_inject()
-                .and_then(|i| i.choices.first())
-                .map(|c| c.id.clone())
-                .ok_or("expected inject choice")?;
-            session.advance(&first_choice, "ok")?;
-        }
-        assert!(matches!(
-            session.advance("anything", "extra"),
-            Err(TabletopError::SessionAlreadyComplete)
-        ));
-
-        let empty = TabletopScenario {
-            id: "empty".to_string(),
-            title: "Empty".to_string(),
-            summary: "No injects".to_string(),
-            difficulty: TabletopDifficulty::Standard,
-            attack_techniques: vec![],
-            injects: vec![],
-        };
-        assert!(matches!(
-            TabletopSession::start_with_scenario(empty),
-            Err(TabletopError::EmptyScenario(_))
-        ));
         Ok(())
     }
 

@@ -541,7 +541,7 @@ mod tests {
 
     use domain::{BlobStore, EventBus, WorkspaceStore};
     use policy::{EgressPacer, NoiseProfile, ScopePolicy};
-    use proxy::browser::{BrowserCrawlReport, CrawledPage, PageForm, ScriptRequest};
+    use proxy::browser::{BrowserCrawlReport, CrawledPage, MarkedRequest, PageForm, ScriptRequest};
     use proxy::crawler::{CrawlReport, DiscoveredForm};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -549,12 +549,11 @@ mod tests {
 
     use super::host::{
         MAX_LOG_LINES, MAX_TASKS, ScanDeps, ScanRegistry, enabled_active_checks,
-        run_task_in_registry,
+        log_marked_requests, run_task_in_registry,
     };
     use super::model::{
         ApiOptions, ScanControlAction, ScanKind, ScanState, ScanTaskSpec, api_spec_requests,
-        parse_seeds, requests_from_browser_crawl, requests_from_crawl, scope_to_seed_urls,
-        validate_spec,
+        parse_seeds, requests_from_browser_crawl, requests_from_crawl, validate_spec,
     };
     use super::wizard::WizardState;
 
@@ -718,6 +717,111 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn chosen_history_rows_that_cannot_be_read_are_counted_as_not_tested() {
+        use proxy::scan_report::UntestedReason;
+
+        let (deps, dir) = test_deps(ScopePolicy::new(vec![], vec![], true));
+        let record = |request_blob_hash: Option<String>, response_blob_hash: Option<String>| {
+            deps.store
+                .record_traffic(&domain::TrafficRecord {
+                    id: 0,
+                    timestamp_ms: 1,
+                    method: "POST".into(),
+                    host: "127.0.0.1:9".into(),
+                    path: "/lost".into(),
+                    status_code: 200,
+                    request_blob_hash,
+                    response_blob_hash,
+                    request_headers_json: "[]".into(),
+                    response_headers_json: "[]".into(),
+                    scheme: domain::TrafficScheme::Http,
+                    tool: domain::TrafficTool::Proxy,
+                    http_version: String::new(),
+                    state: domain::TrafficState::Complete,
+                    state_reason: String::new(),
+                    request_body_missing: false,
+                })
+                .unwrap()
+        };
+        let lost = Some("0".repeat(64));
+        let whole = record(None, None);
+        let reg = Arc::new(ScanRegistry::new());
+        for (kind, traffic_ids) in [
+            (ScanKind::Audit, vec![999, record(lost.clone(), None)]),
+            (ScanKind::Passive, vec![whole, 999, record(None, lost)]),
+        ] {
+            let mut spec = ScanTaskSpec::default_for(kind);
+            spec.traffic_ids = traffic_ids;
+            let (id, _, control) = reg.insert_task(spec.clone()).unwrap();
+            let deps = deps.clone();
+            run_task_in_registry(Arc::clone(&reg), None, deps, id, spec, Vec::new(), control).await;
+            let detail = reg.get(id).unwrap();
+            assert_eq!(detail.summary.state, ScanState::Incomplete, "{kind:?}");
+            assert_eq!(detail.summary.untested, 2, "{kind:?}");
+            assert_eq!(detail.untested.count(UntestedReason::Gone), 1);
+            assert_eq!(detail.untested.count(UntestedReason::NotRead), 1);
+            assert_eq!(detail.untested.listed()[0].url, "History #999");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_scan_that_got_no_answer_ends_incomplete() {
+        use proxy::scan_report::UntestedReason;
+
+        let (deps, dir) = test_deps(ScopePolicy::new(vec![], vec![], true));
+        // A port nothing listens on.
+        let closed = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let url = format!("http://{closed}/api?q=1");
+        let reg = Arc::new(ScanRegistry::new());
+        let run = async |spec: ScanTaskSpec| {
+            let (id, _, control) = reg.insert_task(spec.clone()).unwrap();
+            let deps = deps.clone();
+            run_task_in_registry(Arc::clone(&reg), None, deps, id, spec, Vec::new(), control).await;
+            reg.get(id).unwrap()
+        };
+        let mut ended = Vec::new();
+        for (kind, active_audit) in [
+            (ScanKind::Api, false),
+            (ScanKind::Api, true),
+            (ScanKind::Discovery, false),
+            (ScanKind::Desync, false),
+        ] {
+            let mut spec = ScanTaskSpec::default_for(kind);
+            spec.api.active_audit = active_audit;
+            if kind == ScanKind::Discovery {
+                spec.seeds = vec![format!("http://{closed}/")];
+            } else {
+                spec.requests = vec![proxy::active::AuditRequest {
+                    method: "GET".to_string(),
+                    url: url.clone(),
+                    headers: Default::default(),
+                    body: Vec::new(),
+                }];
+            }
+            ended.push((kind, active_audit, run(spec).await));
+        }
+        let states: Vec<_> = ended.iter().map(|(.., d)| d.summary.state).collect();
+        assert_eq!(states, [ScanState::Incomplete; 4]);
+        for (kind, active_audit, detail) in ended {
+            let listed = detail.untested.listed();
+            assert!(detail.untested.count(UntestedReason::NoAnswer) > 0);
+            assert_eq!(detail.summary.untested, listed.len(), "{kind:?}");
+            if active_audit {
+                // The audit lists the request by its inputs; the API scan adds no second line.
+                assert!(listed.iter().all(|left| left.input.is_some()), "{listed:?}");
+            } else {
+                assert_eq!(listed.len(), 1, "{kind:?}: {listed:?}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn a_scan_that_left_inputs_untested_ends_incomplete() {
         use proxy::scan_report::UntestedReason;
         use weft::kit::Tone;
@@ -792,35 +896,6 @@ mod tests {
     }
 
     #[test]
-    fn a_stopped_or_failed_task_keeps_the_progress_it_reached() {
-        use super::model::{ScanTaskSummary, progress_fraction};
-
-        let task = |state: ScanState| ScanTaskSummary {
-            id: 1,
-            name: "t".to_string(),
-            target: String::new(),
-            kind: ScanKind::Crawl,
-            state,
-            created_at_ms: 0,
-            finished_at_ms: None,
-            pages_crawled: 0,
-            paths_found: 0,
-            items_total: 4,
-            items_done: 1,
-            requests_sent: 0,
-            current_url: None,
-            issue_counts: Default::default(),
-            untested: 0,
-            error: None,
-        };
-        assert_eq!(progress_fraction(&task(ScanState::Crawling)), 0.25);
-        assert_eq!(progress_fraction(&task(ScanState::Stopped)), 0.25);
-        assert_eq!(progress_fraction(&task(ScanState::Failed)), 0.25);
-        assert_eq!(progress_fraction(&task(ScanState::Incomplete)), 0.25);
-        assert_eq!(progress_fraction(&task(ScanState::Finished)), 1.0);
-    }
-
-    #[test]
     fn parse_seeds_normalizes_dedupes_and_rejects_non_http() {
         let (seeds, rejected) = parse_seeds(
             "example.test\nhttps://example.test/\nhttp://127.0.0.1:8080/app, ftp://bad.test/file, not a url",
@@ -833,14 +908,6 @@ mod tests {
             ]
         );
         assert_eq!(rejected, vec!["ftp://bad.test/file", "not a url"]);
-    }
-
-    #[test]
-    fn scope_to_seed_urls_handles_wildcards_and_loopback() {
-        let urls = scope_to_seed_urls(&["*.app.example".into(), "localhost:3000".into()], false);
-        assert_eq!(urls, vec!["https://app.example/", "http://localhost:3000/"]);
-        let loopback = scope_to_seed_urls(&[], true);
-        assert_eq!(loopback, vec!["http://127.0.0.1/"]);
     }
 
     #[test]
@@ -1349,6 +1416,55 @@ mod tests {
                 .count(proxy::scan_report::UntestedReason::FormDestroys),
             3
         );
+    }
+
+    #[test]
+    fn the_log_names_the_requests_that_may_have_saved_the_crawls_test_value() {
+        let reg = ScanRegistry::new();
+        let mut spec = ScanTaskSpec::default_for(ScanKind::BrowserCrawlAndAudit);
+        spec.seeds = vec!["http://t/".into()];
+        let (id, _, _) = reg.insert_task(spec).unwrap();
+        let marked = |method: &str, url: &str, body_unread| MarkedRequest {
+            method: method.into(),
+            url: url.into(),
+            body_unread,
+        };
+        let report = BrowserCrawlReport {
+            marked_requests: vec![
+                marked("POST", "http://t/save", false),
+                marked("PUT", "http://t/upload", true),
+            ],
+            marked_requests_unlisted: 7,
+            second_visits: 2,
+            ..BrowserCrawlReport::default()
+        };
+        let lines = |report: &BrowserCrawlReport| {
+            let before = reg.get(id).unwrap().log.len();
+            reg.update(id, |e| log_marked_requests(e, report));
+            reg.get(id).unwrap().log.split_off(before)
+        };
+        let said = lines(&report);
+        assert!(said[2].message.ends_with("POST http://t/save"), "{said:?}");
+        assert!(
+            said[3].message.contains("PUT http://t/upload (not sure"),
+            "{said:?}"
+        );
+        assert!(said[4].message.contains("7 more"), "{said:?}");
+        // What cannot be seen is said when nothing was.
+        let unseen = lines(&BrowserCrawlReport {
+            second_visits: 2,
+            ..BrowserCrawlReport::default()
+        });
+        assert_eq!(unseen.len(), 1);
+        assert_eq!(unseen[0].message, said[0].message);
+        assert!(unseen[0].message.contains("WebSocket"), "{unseen:?}");
+        // What may have been saved is no request for the audit to send again.
+        assert!(
+            requests_from_browser_crawl(&report, &[])
+                .requests
+                .is_empty()
+        );
+        assert!(lines(&BrowserCrawlReport::default()).is_empty());
     }
 
     #[test]

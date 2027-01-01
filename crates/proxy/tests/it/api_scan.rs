@@ -13,6 +13,7 @@ use hyper_util::rt::TokioIo;
 use policy::{EgressPacer, NoiseProfile, PaceConfig, ScopePolicy};
 use proxy::api_scan::{ApiScanEvent, ApiScanOptions, requests_from_spec, run_api_scan};
 use proxy::intruder::{AttackContext, AttackControl};
+use proxy::scan_report::UntestedReason;
 use tokio::net::TcpListener;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -163,6 +164,47 @@ async fn out_of_scope_endpoints_are_not_sent() -> TestResult {
     .await;
     assert_eq!(report.requests_sent, 0);
     assert!(report.not_sent >= 1);
+    // The request and the CORS probe that repeats it are one line.
+    assert_eq!(report.untested.count(UntestedReason::NotSent), 1);
     assert!(store.list_traffic(10)?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_request_with_no_answer_is_listed_as_not_tested() -> TestResult {
+    // A port nothing listens on.
+    let closed = TcpListener::bind("127.0.0.1:0").await?.local_addr()?;
+    let spec = r#"{"openapi":"3.0.0","info":{"title":"t","version":"1"},
+        "paths":{"/users/1":{"get":{}}}}"#;
+    let mut requests =
+        requests_from_spec(spec, &format!("http://{closed}"), &HeaderList::new())?.requests;
+    // Two operations at one address are two requests.
+    for body in ["a", "b"] {
+        let mut post = requests[0].clone();
+        post.method = "POST".into();
+        post.body = body.into();
+        requests.push(post);
+    }
+    let policy = ScopePolicy::new(vec![closed.to_string()], vec![], true);
+    let pacer = EgressPacer::from_profile(NoiseProfile::Off);
+    let store = WorkspaceStore::open_in_memory()?;
+    let ctx = AttackContext {
+        policy: &policy,
+        pacer: &pacer,
+        store: &store,
+        blobs: None,
+        bus: None,
+        sessions: None,
+    };
+    let report = run_api_scan(
+        &requests,
+        ApiScanOptions::default(),
+        ctx,
+        &AttackControl::default(),
+        |_| {},
+    )
+    .await;
+    assert_eq!(report.untested.count(UntestedReason::NoAnswer), 3);
+    assert_eq!(report.untested.total(), 3);
     Ok(())
 }

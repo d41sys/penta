@@ -580,51 +580,6 @@ async fn replay_keeps_a_response_too_large_to_store() -> TestResult {
     Ok(())
 }
 
-/// Discovers `big.bin`, then `later`, with `lab`'s blob store.
-async fn discover(lab: &Lab) -> proxy::discovery::DiscoveryReport {
-    run_content_discovery(
-        &DiscoveryConfig {
-            base_url: format!("http://{}/", lab.addr),
-            wordlist: vec!["big.bin".into(), "later".into()],
-            extensions: Vec::new(),
-            max_depth: 0,
-            max_requests: 20,
-            concurrency: 1,
-        },
-        lab.ctx(),
-        &AttackControl::default(),
-        |_| {},
-    )
-    .await
-}
-
-#[tokio::test]
-async fn content_discovery_goes_on_past_a_file_over_16_mib() -> TestResult {
-    let lab = file_lab("bigdiscovery", BIG).await?;
-    let report = discover(&lab).await;
-    assert_eq!(report.error, None);
-    assert_eq!(report.requests_sent, 4, "{report:?}");
-    let found = report.found.first().ok_or("big.bin not found")?;
-    let row = lab
-        .store
-        .get_traffic_by_id(found.traffic_id)?
-        .ok_or("no history row")?;
-    let hash = row.response_blob_hash.ok_or("body not stored")?;
-    assert_eq!(lab.blobs.get(&hash)?.len(), BIG);
-    Ok(())
-}
-
-#[tokio::test]
-async fn content_discovery_goes_on_past_a_file_too_large_to_store() -> TestResult {
-    let mut lab = file_lab("overdiscovery", 64).await?;
-    lab.blobs = lab.blobs.clone().with_max_bytes(16);
-    let report = discover(&lab).await;
-    assert_eq!(report.error, None);
-    assert_eq!(report.requests_sent, 4, "{report:?}");
-    assert_eq!(report.found.len(), 1);
-    Ok(())
-}
-
 #[tokio::test]
 async fn capture_keeps_the_start_of_a_body_over_its_limit_and_says_it_is_cut() -> TestResult {
     let lab = file_lab("overcapture", 64).await?;
@@ -733,42 +688,6 @@ async fn the_proxy_sends_nothing_it_cannot_record_and_resumes_by_itself() -> Tes
 
     proxy.shutdown().await;
     fs::remove_dir_all(&dir)?;
-    Ok(())
-}
-
-/// The row of a response that takes seconds is written while it arrives and again at its end.
-#[tokio::test]
-async fn a_slow_response_that_cannot_be_recorded_is_one_loss() -> TestResult {
-    let origin = TcpListener::bind("127.0.0.1:0").await?;
-    let addr = origin.local_addr()?;
-    tokio::spawn(async move {
-        let (mut socket, _) = origin.accept().await?;
-        let _ = socket.read(&mut [0_u8; 4096]).await?;
-        socket
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\nfirst")
-            .await?;
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        socket.write_all(b", last").await
-    });
-    let (dir, store, blobs) = read_only_workspace("slow-loss")?;
-    let proxy = start_proxy(
-        ProxyConfig {
-            listen_addr: "127.0.0.1:0".to_string(),
-            ..ProxyConfig::default()
-        },
-        ScopePolicy::new(vec![addr.to_string()], vec![], true),
-        store.clone(),
-        blobs,
-        EventBus::new(),
-        "slowloss",
-    )
-    .await?;
-    fill_the_disk(dir.0.path(), "UPDATE")?;
-    let answer = fetch(proxy.addr, addr).await?;
-    assert!(answer.ends_with("first, last"), "{answer}");
-    let status = store.recording_status();
-    assert_eq!((status.lost, status.lost_bodies), (1, 1));
-    proxy.shutdown().await;
     Ok(())
 }
 

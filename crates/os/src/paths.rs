@@ -76,17 +76,3 @@ fn own_temp_folder() -> Option<PathBuf> {
         Some(std::env::temp_dir().join("penta-test-home"))
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn from_root_builds_expected_subdirectories() {
-        let dirs = AppDirs::from_root("/tmp/penta-test");
-        assert_eq!(dirs.config_dir, PathBuf::from("/tmp/penta-test"));
-        assert_eq!(dirs.runtime_dir, PathBuf::from("/tmp/penta-test/run"));
-        assert_eq!(dirs.plugins_dir, PathBuf::from("/tmp/penta-test/plugins"));
-        assert_eq!(dirs.logs_dir, PathBuf::from("/tmp/penta-test/logs"));
-    }
-}

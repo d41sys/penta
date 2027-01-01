@@ -2,21 +2,15 @@
 //!
 //! 1. **Hierarchical Target Site Map Tree** (`SiteMapTree`, `SiteMapOrigin`, `SiteMapNode`)
 //!    with deterministic `(scheme, host, port)` ordering, TLS padlock & `ScopePolicy` tagging,
-//!    resource classification, finding severity rollup, and strict CWE-400 depth/node/param bounds.
-//! 2. **Unified Tool-Tagged Request Logger & Message Sink Router** (`ToolSource`, `SuiteLogger`,
-//!    `MessageSinkRegistry`) with bounded FIFO eviction accounting, newest-first multi-predicate
-//!    filtering, and typed backpressure errors instead of silent drops.
-//! 3. **Bounded Multi-Surface Insertion Point Extractor** (`extract_insertion_points`)
-//!    covering path segments, query names/values, non-hop-by-hop headers, cookies,
-//!    form-urlencoded names/values, and iteratively parsed nested JSON objects/arrays with
-//!    explicit depth, point, and body-size caps (zero recursion / stack-overflow safe).
+//!    resource classification, and strict CWE-400 depth/node/param bounds.
+//! 2. **Unified Tool-Tagged Request Logger** (`ToolSource`, `SuiteLogger`) with bounded FIFO
+//!    eviction accounting and newest-first multi-predicate filtering.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use domain::{FindingRecord, HeaderList, PassiveAlertRecord, TrafficRecord, TrafficTool};
+use domain::{HeaderList, TrafficTool};
 use policy::{ActionRisk, PolicyDecision, ScopePolicy};
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
 
 /// Maximum hierarchical path depth tracked in [`SiteMapTree`].
 pub const MAX_SITEMAP_DEPTH: usize = 32;
@@ -30,56 +24,13 @@ pub const MAX_PARAMS_PER_NODE: usize = 128;
 /// Default bounded capacity of [`SuiteLogger`].
 pub const DEFAULT_MAX_LOG_ENTRIES: usize = 10_000;
 
-/// Maximum queued messages per sink in [`MessageSinkRegistry`].
-pub const MAX_SINK_QUEUE: usize = 256;
-
-/// Default maximum JSON nesting depth for [`extract_insertion_points`].
+/// Maximum JSON nesting depth read for parameter names.
 pub const DEFAULT_MAX_INSERTION_DEPTH: usize = 16;
 
-/// Default maximum total insertion points extracted per exchange.
-pub const DEFAULT_MAX_INSERTION_POINTS: usize = 256;
-
-/// Default maximum request body size inspected for insertion points (512 KiB).
+/// Maximum request body size inspected for parameter names (512 KiB).
 pub const DEFAULT_MAX_INSERTION_BODY_BYTES: usize = 512 * 1024;
 
-/// Ordered severity level for workbench findings and Site Map rollups.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Severity {
-    Info,
-    Low,
-    Medium,
-    High,
-    Critical,
-}
-
-impl Severity {
-    /// Parse a severity label case-insensitively, defaulting unknown values to [`Severity::Info`].
-    #[must_use]
-    pub fn parse(raw: &str) -> Self {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "critical" | "crit" => Self::Critical,
-            "high" => Self::High,
-            "medium" | "med" => Self::Medium,
-            "low" => Self::Low,
-            _ => Self::Info,
-        }
-    }
-
-    /// Return the canonical lowercase string label for this severity.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Info => "info",
-            Self::Low => "low",
-            Self::Medium => "medium",
-            Self::High => "high",
-            Self::Critical => "critical",
-        }
-    }
-}
-
-/// Self-contained HTTP exchange model used across Site Map, Logger, Sinks, and Insertion Points.
+/// Self-contained HTTP exchange model used across Site Map and Logger.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HttpExchange {
     pub id: Option<String>,
@@ -104,39 +55,6 @@ pub struct HttpExchange {
 }
 
 impl HttpExchange {
-    /// Convert a persisted `domain::TrafficRecord` (plus optional decoded/raw bodies) into
-    /// an [`HttpExchange`].
-    #[must_use]
-    pub fn from_traffic_record(
-        record: &TrafficRecord,
-        is_https: bool,
-        request_body: Vec<u8>,
-        response_body: Vec<u8>,
-    ) -> Self {
-        let scheme = if is_https { "https" } else { "http" }.to_string();
-        let default_port = if is_https { 443 } else { 80 };
-        let (host, port) = split_host_and_port(&record.host, default_port);
-        let request_headers =
-            HeaderList::from_json(&record.request_headers_json).unwrap_or_default();
-        let response_headers =
-            HeaderList::from_json(&record.response_headers_json).unwrap_or_default();
-        Self {
-            id: Some(record.id.to_string()),
-            timestamp_ms: record.timestamp_ms,
-            scheme,
-            host,
-            port,
-            method: record.method.clone(),
-            path: record.path.clone(),
-            request_headers,
-            request_body,
-            status_code: Some(record.status_code),
-            response_headers,
-            response_body,
-            duration_ms: 0,
-        }
-    }
-
     /// Deterministic `(scheme, host, port)` origin tuple with lowercased scheme and host.
     #[must_use]
     pub fn origin_key(&self) -> (String, String, u16) {
@@ -145,57 +63,6 @@ impl HttpExchange {
             normalize_host(&self.host),
             self.port,
         )
-    }
-}
-
-/// Finding summary linked into a [`SiteMapTree`] origin and path hierarchy.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SiteMapFindingSummary {
-    pub id: String,
-    pub title: String,
-    pub severity: Severity,
-    pub scheme: String,
-    pub host: String,
-    pub port: u16,
-    pub path: String,
-    pub exchange_id: Option<String>,
-}
-
-impl SiteMapFindingSummary {
-    /// Build a [`SiteMapFindingSummary`] from a persisted `FindingRecord` and its anchor exchange.
-    #[must_use]
-    pub fn from_finding_record(finding: &FindingRecord, exchange: &HttpExchange) -> Self {
-        Self {
-            id: finding.id.clone(),
-            title: finding.title.clone(),
-            severity: Severity::parse(&finding.severity),
-            scheme: exchange.scheme.clone(),
-            host: exchange.host.clone(),
-            port: exchange.port,
-            path: exchange.path.clone(),
-            exchange_id: finding
-                .traffic_id
-                .map(|id| id.to_string())
-                .or_else(|| exchange.id.clone()),
-        }
-    }
-
-    /// Build a [`SiteMapFindingSummary`] from a `PassiveAlertRecord`.
-    #[must_use]
-    pub fn from_passive_alert(alert: &PassiveAlertRecord, is_https: bool) -> Self {
-        let scheme = if is_https { "https" } else { "http" }.to_string();
-        let default_port = if is_https { 443 } else { 80 };
-        let (host, port) = split_host_and_port(&alert.host, default_port);
-        Self {
-            id: format!("passive-{}", alert.id),
-            title: alert.title.clone(),
-            severity: Severity::parse(&alert.severity),
-            scheme,
-            host,
-            port,
-            path: alert.path.clone(),
-            exchange_id: alert.traffic_id.map(|id| id.to_string()),
-        }
     }
 }
 
@@ -224,8 +91,6 @@ pub struct SiteMapNode {
     pub status_codes: BTreeSet<u16>,
     pub params: BTreeSet<String>,
     pub request_count: u64,
-    pub finding_count: usize,
-    pub max_severity: Option<Severity>,
     pub resource_kind: ResourceKind,
     pub children: BTreeMap<String, SiteMapNode>,
 }
@@ -239,8 +104,6 @@ impl SiteMapNode {
             status_codes: BTreeSet::new(),
             params: BTreeSet::new(),
             request_count: 0,
-            finding_count: 0,
-            max_severity: None,
             resource_kind: ResourceKind::Other,
             children: BTreeMap::new(),
         }
@@ -253,14 +116,6 @@ impl SiteMapNode {
             self.resource_kind = ResourceKind::WebSocket;
         }
     }
-
-    fn record_finding(&mut self, severity: Severity) {
-        self.finding_count = self.finding_count.saturating_add(1);
-        self.max_severity = Some(match self.max_severity {
-            Some(prev) => prev.max(severity),
-            None => severity,
-        });
-    }
 }
 
 /// Top-level origin node keyed by `(scheme, host, port)` in [`SiteMapTree`].
@@ -272,8 +127,6 @@ pub struct SiteMapOrigin {
     pub tls_padlock: bool,
     pub in_scope: bool,
     pub total_requests: u64,
-    pub finding_count: usize,
-    pub max_severity: Option<Severity>,
     pub methods: BTreeSet<String>,
     pub status_codes: BTreeSet<u16>,
     pub params: BTreeSet<String>,
@@ -291,8 +144,6 @@ impl SiteMapOrigin {
             tls_padlock,
             in_scope,
             total_requests: 0,
-            finding_count: 0,
-            max_severity: None,
             methods: BTreeSet::new(),
             status_codes: BTreeSet::new(),
             params: BTreeSet::new(),
@@ -320,14 +171,6 @@ impl SiteMapOrigin {
         } else if observed == ResourceKind::WebSocket {
             self.resource_kind = ResourceKind::WebSocket;
         }
-    }
-
-    fn record_finding(&mut self, severity: Severity) {
-        self.finding_count = self.finding_count.saturating_add(1);
-        self.max_severity = Some(match self.max_severity {
-            Some(prev) => prev.max(severity),
-            None => severity,
-        });
     }
 }
 
@@ -367,23 +210,6 @@ impl SiteMapTree {
             max_nodes: max_nodes.max(1),
             max_params_per_node: max_params_per_node.max(1),
         }
-    }
-
-    /// Build a [`SiteMapTree`] from exchanges and linked finding summaries evaluated against `policy`.
-    #[must_use]
-    pub fn build(
-        exchanges: &[HttpExchange],
-        findings: &[SiteMapFindingSummary],
-        policy: &ScopePolicy,
-    ) -> Self {
-        let mut tree = Self::new();
-        for exchange in exchanges {
-            tree.ingest_exchange(exchange, policy);
-        }
-        for finding in findings {
-            tree.ingest_finding(finding, policy);
-        }
-        tree
     }
 
     /// Ingest one [`HttpExchange`] into the tree, updating origin and hierarchical path metadata.
@@ -489,67 +315,6 @@ impl SiteMapTree {
                 self.max_params_per_node,
                 &mut self.truncated_count,
             );
-        }
-    }
-
-    /// Link a [`SiteMapFindingSummary`] into the matching origin and roll up finding count and
-    /// max severity along every ancestor segment down to the target node.
-    pub fn ingest_finding(&mut self, finding: &SiteMapFindingSummary, policy: &ScopePolicy) {
-        let scheme = normalize_scheme(&finding.scheme);
-        let host = normalize_host(&finding.host);
-        let port = finding.port;
-        let in_scope = evaluate_origin_in_scope(policy, &host, port);
-        let key = (scheme.clone(), host.clone(), port);
-
-        if !self.origins.contains_key(&key) {
-            if self.origins.len() >= self.max_nodes {
-                self.truncated_count = self.truncated_count.saturating_add(1);
-                return;
-            }
-            self.origins.insert(
-                key.clone(),
-                SiteMapOrigin::new(scheme, host, port, in_scope),
-            );
-        }
-
-        let Some(origin) = self.origins.get_mut(&key) else {
-            return;
-        };
-        origin.record_finding(finding.severity);
-
-        let segments = normalize_path_segments(&finding.path);
-        if segments.is_empty() {
-            return;
-        }
-
-        let effective_len = if segments.len() > self.max_depth {
-            self.truncated_count = self.truncated_count.saturating_add(1);
-            self.max_depth
-        } else {
-            segments.len()
-        };
-
-        let mut current_map = &mut origin.children;
-        let mut full_path = String::new();
-        for seg in segments.iter().take(effective_len) {
-            full_path.push('/');
-            full_path.push_str(seg);
-            if !current_map.contains_key(seg) {
-                if self.total_nodes >= self.max_nodes {
-                    self.truncated_count = self.truncated_count.saturating_add(1);
-                    break;
-                }
-                current_map.insert(
-                    seg.clone(),
-                    SiteMapNode::new(seg.clone(), full_path.clone()),
-                );
-                self.total_nodes += 1;
-            }
-            let Some(node) = current_map.get_mut(seg) else {
-                break;
-            };
-            node.record_finding(finding.severity);
-            current_map = &mut node.children;
         }
     }
 
@@ -736,10 +501,10 @@ fn classify_resource_kind(exchange: &HttpExchange, segments: &[String]) -> Resou
 }
 
 // ============================================================================
-// 2. Unified Tool-Tagged Request Logger & Message Sink Router
+// 2. Unified Tool-Tagged Request Logger
 // ============================================================================
 
-/// Originating workbench tool that produced a logged request or sink dispatch.
+/// Originating workbench tool that produced a logged request.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolSource {
@@ -1015,600 +780,6 @@ impl SuiteLogger {
     /// Remove all retained entries (preserving sequential IDs and cumulative `evicted_count`).
     pub fn clear(&mut self) {
         self.entries.clear();
-    }
-}
-
-/// Registered workbench message sink metadata (models Open Suite `registerSink`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SinkDescriptor {
-    pub name: String,
-    pub single_item: bool,
-}
-
-/// Payload envelope routed between workbench tools via [`MessageSinkRegistry`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SinkMessage {
-    pub source_tool: ToolSource,
-    pub exchange: HttpExchange,
-    pub note: Option<String>,
-    pub dispatched_at_ms: i64,
-}
-
-/// Typed dispatch errors returned by [`MessageSinkRegistry`] instead of silent drops.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum SinkDispatchError {
-    #[error("unknown message sink '{0}'")]
-    UnknownSink(String),
-    #[error("message sink '{sink}' queue is full (capacity {capacity})")]
-    QueueFull { sink: String, capacity: usize },
-    #[error("message sink '{sink}' accepts single items only (attempted batch of {attempted})")]
-    SingleItemOnly { sink: String, attempted: usize },
-    #[error("sink name must be non-empty")]
-    InvalidSinkName,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct RegisteredSink {
-    descriptor: SinkDescriptor,
-    queue: VecDeque<SinkMessage>,
-    dropped_count: u64,
-}
-
-/// Deterministic workbench message sink router (`registerSink` / `sendTo` / `drain`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MessageSinkRegistry {
-    sinks: BTreeMap<String, RegisteredSink>,
-    dropped_count: u64,
-}
-
-impl MessageSinkRegistry {
-    /// Create an empty registry with no pre-registered sinks.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Create a registry pre-populated with Open Suite built-in workbench sinks:
-    /// `"repeater"`, `"intruder"`, `"comparer"` (`single_item = true`), `"decoder"`, and `"sequencer"`.
-    #[must_use]
-    pub fn with_builtin_sinks() -> Self {
-        let mut registry = Self::new();
-        for (name, single_item) in [
-            ("repeater", false),
-            ("intruder", false),
-            ("comparer", true),
-            ("decoder", false),
-            ("sequencer", false),
-        ] {
-            let _ = registry.register_sink(SinkDescriptor {
-                name: name.to_string(),
-                single_item,
-            });
-        }
-        registry
-    }
-
-    /// Register a new sink (or update an existing sink's descriptor while preserving queued items).
-    pub fn register_sink(
-        &mut self,
-        mut descriptor: SinkDescriptor,
-    ) -> Result<(), SinkDispatchError> {
-        let normalized = descriptor.name.trim().to_ascii_lowercase();
-        if normalized.is_empty() {
-            return Err(SinkDispatchError::InvalidSinkName);
-        }
-        descriptor.name = normalized.clone();
-
-        if let Some(existing) = self.sinks.get_mut(&normalized) {
-            existing.descriptor = descriptor;
-        } else {
-            self.sinks.insert(
-                normalized,
-                RegisteredSink {
-                    descriptor,
-                    queue: VecDeque::new(),
-                    dropped_count: 0,
-                },
-            );
-        }
-        Ok(())
-    }
-
-    /// Look up a sink descriptor by name (case-insensitive).
-    #[must_use]
-    pub fn descriptor(&self, sink_name: &str) -> Option<&SinkDescriptor> {
-        let key = sink_name.trim().to_ascii_lowercase();
-        self.sinks.get(&key).map(|s| &s.descriptor)
-    }
-
-    /// List all registered sink descriptors in deterministic alphabetical order.
-    #[must_use]
-    pub fn list_sinks(&self) -> Vec<&SinkDescriptor> {
-        self.sinks.values().map(|s| &s.descriptor).collect()
-    }
-
-    /// Enqueue one [`SinkMessage`] onto `sink_name`.
-    ///
-    /// Returns [`SinkDispatchError::UnknownSink`] if unregistered, or
-    /// [`SinkDispatchError::QueueFull`] (while incrementing `dropped_count`) when the sink has
-    /// reached [`MAX_SINK_QUEUE`].
-    pub fn send_to(
-        &mut self,
-        sink_name: &str,
-        message: SinkMessage,
-    ) -> Result<(), SinkDispatchError> {
-        let key = sink_name.trim().to_ascii_lowercase();
-        let Some(sink) = self.sinks.get_mut(&key) else {
-            return Err(SinkDispatchError::UnknownSink(sink_name.to_string()));
-        };
-        if sink.queue.len() >= MAX_SINK_QUEUE {
-            sink.dropped_count = sink.dropped_count.saturating_add(1);
-            self.dropped_count = self.dropped_count.saturating_add(1);
-            return Err(SinkDispatchError::QueueFull {
-                sink: key,
-                capacity: MAX_SINK_QUEUE,
-            });
-        }
-        sink.queue.push_back(message);
-        Ok(())
-    }
-
-    /// Enqueue a batch of messages onto `sink_name`, rejecting multi-item batches for sinks with
-    /// `single_item == true`.
-    pub fn send_batch_to(
-        &mut self,
-        sink_name: &str,
-        messages: Vec<SinkMessage>,
-    ) -> Result<usize, SinkDispatchError> {
-        let key = sink_name.trim().to_ascii_lowercase();
-        let Some(sink) = self.sinks.get(&key) else {
-            return Err(SinkDispatchError::UnknownSink(sink_name.to_string()));
-        };
-        if sink.descriptor.single_item && messages.len() > 1 {
-            return Err(SinkDispatchError::SingleItemOnly {
-                sink: key,
-                attempted: messages.len(),
-            });
-        }
-        let mut sent = 0;
-        for msg in messages {
-            self.send_to(&key, msg)?;
-            sent += 1;
-        }
-        Ok(sent)
-    }
-
-    /// Drain all queued messages for `sink_name` in FIFO order.
-    pub fn drain(&mut self, sink_name: &str) -> Result<Vec<SinkMessage>, SinkDispatchError> {
-        let key = sink_name.trim().to_ascii_lowercase();
-        let Some(sink) = self.sinks.get_mut(&key) else {
-            return Err(SinkDispatchError::UnknownSink(sink_name.to_string()));
-        };
-        Ok(sink.queue.drain(..).collect())
-    }
-
-    /// Return the current queue length for `sink_name`, or `None` if unregistered.
-    #[must_use]
-    pub fn pending_count(&self, sink_name: &str) -> Option<usize> {
-        let key = sink_name.trim().to_ascii_lowercase();
-        self.sinks.get(&key).map(|s| s.queue.len())
-    }
-
-    /// Cumulative messages rejected across all sinks due to [`MAX_SINK_QUEUE`] overflow.
-    #[must_use]
-    pub const fn dropped_count(&self) -> u64 {
-        self.dropped_count
-    }
-
-    /// Cumulative messages rejected for a specific sink due to [`MAX_SINK_QUEUE`] overflow.
-    #[must_use]
-    pub fn sink_dropped_count(&self, sink_name: &str) -> Option<u64> {
-        let key = sink_name.trim().to_ascii_lowercase();
-        self.sinks.get(&key).map(|s| s.dropped_count)
-    }
-}
-
-// ============================================================================
-// 3. Bounded Multi-Surface Insertion Point Extractor
-// ============================================================================
-
-/// Surface kind of an extracted HTTP request insertion point.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum InsertionPointKind {
-    PathSegment,
-    QueryParamName,
-    QueryParamValue,
-    HeaderValue,
-    CookieValue,
-    FormParamName,
-    FormParamValue,
-    JsonKey,
-    JsonStringValue,
-    JsonPrimitiveValue,
-    JsonArrayElement,
-}
-
-/// Bounds and surface toggles controlling [`extract_insertion_points`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InsertionPointConfig {
-    pub max_depth: usize,
-    pub max_points: usize,
-    pub max_body_bytes: usize,
-    pub include_param_names: bool,
-    pub include_headers: bool,
-    pub include_cookies: bool,
-}
-
-impl Default for InsertionPointConfig {
-    fn default() -> Self {
-        Self {
-            max_depth: DEFAULT_MAX_INSERTION_DEPTH,
-            max_points: DEFAULT_MAX_INSERTION_POINTS,
-            max_body_bytes: DEFAULT_MAX_INSERTION_BODY_BYTES,
-            include_param_names: true,
-            include_headers: true,
-            include_cookies: true,
-        }
-    }
-}
-
-/// Single deterministic parameter/surface location extracted from an [`HttpExchange`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InsertionPoint {
-    pub kind: InsertionPointKind,
-    pub location: String,
-    pub original_value: String,
-}
-
-/// Extraction outcome with explicit truncation indicator.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ExtractionReport {
-    pub points: Vec<InsertionPoint>,
-    pub truncated: bool,
-}
-
-const SKIPPED_HEADERS: &[&str] = &[
-    "host",
-    "content-length",
-    "transfer-encoding",
-    "connection",
-    "upgrade",
-    "keep-alive",
-    "proxy-connection",
-    "te",
-    "trailer",
-    "cookie",
-];
-
-/// Extract deterministic, bounded insertion points across path segments, query parameters,
-/// non-hop-by-hop headers, cookies, form bodies, and nested JSON bodies.
-///
-/// Uses a non-recursive bounded JSON parser so deeply nested payloads (e.g. 10,000+ levels)
-/// never risk stack overflow and saturate cleanly with `truncated = true`.
-#[must_use]
-pub fn extract_insertion_points(
-    exchange: &HttpExchange,
-    config: &InsertionPointConfig,
-) -> ExtractionReport {
-    let mut points = Vec::new();
-    let mut truncated = false;
-
-    // 1. Path segments
-    let segments = normalize_path_segments(&exchange.path);
-    for (idx, seg) in segments.iter().enumerate() {
-        if !push_point(
-            &mut points,
-            config.max_points,
-            &mut truncated,
-            InsertionPoint {
-                kind: InsertionPointKind::PathSegment,
-                location: format!("path[{idx}]"),
-                original_value: seg.clone(),
-            },
-        ) {
-            return ExtractionReport { points, truncated };
-        }
-    }
-
-    // 2. Query parameter names & values
-    if let Some(query) = extract_query_string(&exchange.path) {
-        for (name, value) in url::form_urlencoded::parse(query.as_bytes()) {
-            let name_owned = name.into_owned();
-            let value_owned = value.into_owned();
-            if name_owned.is_empty() && value_owned.is_empty() {
-                continue;
-            }
-            let loc = format!("query.{name_owned}");
-            if config.include_param_names
-                && !push_point(
-                    &mut points,
-                    config.max_points,
-                    &mut truncated,
-                    InsertionPoint {
-                        kind: InsertionPointKind::QueryParamName,
-                        location: loc.clone(),
-                        original_value: name_owned,
-                    },
-                )
-            {
-                return ExtractionReport { points, truncated };
-            }
-            if !push_point(
-                &mut points,
-                config.max_points,
-                &mut truncated,
-                InsertionPoint {
-                    kind: InsertionPointKind::QueryParamValue,
-                    location: loc,
-                    original_value: value_owned,
-                },
-            ) {
-                return ExtractionReport { points, truncated };
-            }
-        }
-    }
-
-    // 3. Headers (excluding hop-by-hop / framing headers and Cookie)
-    if config.include_headers {
-        for (name, value) in exchange.request_headers.iter() {
-            let lower = name.trim().to_ascii_lowercase();
-            if lower.is_empty() || SKIPPED_HEADERS.contains(&lower.as_str()) {
-                continue;
-            }
-            if !push_point(
-                &mut points,
-                config.max_points,
-                &mut truncated,
-                InsertionPoint {
-                    kind: InsertionPointKind::HeaderValue,
-                    location: format!("header.{name}"),
-                    original_value: value.to_string(),
-                },
-            ) {
-                return ExtractionReport { points, truncated };
-            }
-        }
-    }
-
-    // 4. Cookie pairs
-    if config.include_cookies {
-        for (name, value) in exchange.request_headers.iter() {
-            if !name.eq_ignore_ascii_case("cookie") {
-                continue;
-            }
-            for part in value.split(';') {
-                let trimmed = part.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let (cookie_name, cookie_val) = match trimmed.split_once('=') {
-                    Some((k, v)) => (k.trim(), v.trim()),
-                    None => (trimmed, ""),
-                };
-                if cookie_name.is_empty() {
-                    continue;
-                }
-                if !push_point(
-                    &mut points,
-                    config.max_points,
-                    &mut truncated,
-                    InsertionPoint {
-                        kind: InsertionPointKind::CookieValue,
-                        location: format!("cookie.{cookie_name}"),
-                        original_value: cookie_val.to_string(),
-                    },
-                ) {
-                    return ExtractionReport { points, truncated };
-                }
-            }
-        }
-    }
-
-    // 5. Request body (form-urlencoded or JSON)
-    if exchange.request_body.is_empty() {
-        return ExtractionReport { points, truncated };
-    }
-    if exchange.request_body.len() > config.max_body_bytes {
-        truncated = true;
-        return ExtractionReport { points, truncated };
-    }
-
-    let Some(media_type) = request_media_type(&exchange.request_headers) else {
-        return ExtractionReport { points, truncated };
-    };
-
-    if media_type == "application/x-www-form-urlencoded" {
-        let Ok(body_str) = std::str::from_utf8(&exchange.request_body) else {
-            return ExtractionReport { points, truncated };
-        };
-        for (name, value) in url::form_urlencoded::parse(body_str.as_bytes()) {
-            let name_owned = name.into_owned();
-            let value_owned = value.into_owned();
-            if name_owned.is_empty() && value_owned.is_empty() {
-                continue;
-            }
-            let loc = format!("form.{name_owned}");
-            if config.include_param_names
-                && !push_point(
-                    &mut points,
-                    config.max_points,
-                    &mut truncated,
-                    InsertionPoint {
-                        kind: InsertionPointKind::FormParamName,
-                        location: loc.clone(),
-                        original_value: name_owned,
-                    },
-                )
-            {
-                return ExtractionReport { points, truncated };
-            }
-            if !push_point(
-                &mut points,
-                config.max_points,
-                &mut truncated,
-                InsertionPoint {
-                    kind: InsertionPointKind::FormParamValue,
-                    location: loc,
-                    original_value: value_owned,
-                },
-            ) {
-                return ExtractionReport { points, truncated };
-            }
-        }
-    } else if is_json_media_type(&media_type)
-        && let Ok((root, json_truncated)) =
-            parse_json_bounded(&exchange.request_body, config.max_depth)
-    {
-        if json_truncated {
-            truncated = true;
-        }
-        walk_json_insertion_points(&root, config, &mut points, &mut truncated);
-    }
-
-    ExtractionReport { points, truncated }
-}
-
-fn push_point(
-    points: &mut Vec<InsertionPoint>,
-    max_points: usize,
-    truncated: &mut bool,
-    point: InsertionPoint,
-) -> bool {
-    if points.len() >= max_points {
-        *truncated = true;
-        return false;
-    }
-    points.push(point);
-    true
-}
-
-enum JsonWalkTask<'a> {
-    Value {
-        path: String,
-        node: &'a JsonNode,
-        in_array: bool,
-    },
-    ObjectKey {
-        path: String,
-        key: &'a str,
-    },
-}
-
-fn walk_json_insertion_points(
-    root: &JsonNode,
-    config: &InsertionPointConfig,
-    points: &mut Vec<InsertionPoint>,
-    truncated: &mut bool,
-) {
-    let mut stack = vec![JsonWalkTask::Value {
-        path: "$".to_string(),
-        node: root,
-        in_array: false,
-    }];
-
-    while let Some(task) = stack.pop() {
-        match task {
-            JsonWalkTask::ObjectKey { path, key } => {
-                if !push_point(
-                    points,
-                    config.max_points,
-                    truncated,
-                    InsertionPoint {
-                        kind: InsertionPointKind::JsonKey,
-                        location: format!("json:{path}"),
-                        original_value: key.to_string(),
-                    },
-                ) {
-                    return;
-                }
-            }
-            JsonWalkTask::Value {
-                path,
-                node,
-                in_array,
-            } => match node {
-                JsonNode::Object(map) => {
-                    for (key, val) in map.iter().rev() {
-                        let child_path = format_json_child_path(&path, key);
-                        stack.push(JsonWalkTask::Value {
-                            path: child_path.clone(),
-                            node: val,
-                            in_array: false,
-                        });
-                        if config.include_param_names {
-                            stack.push(JsonWalkTask::ObjectKey {
-                                path: child_path,
-                                key: key.as_str(),
-                            });
-                        }
-                    }
-                }
-                JsonNode::Array(items) => {
-                    for (idx, item) in items.iter().enumerate().rev() {
-                        stack.push(JsonWalkTask::Value {
-                            path: format!("{path}[{idx}]"),
-                            node: item,
-                            in_array: true,
-                        });
-                    }
-                }
-                JsonNode::String(s) => {
-                    let kind = if in_array {
-                        InsertionPointKind::JsonArrayElement
-                    } else {
-                        InsertionPointKind::JsonStringValue
-                    };
-                    if !push_point(
-                        points,
-                        config.max_points,
-                        truncated,
-                        InsertionPoint {
-                            kind,
-                            location: format!("json:{path}"),
-                            original_value: s.clone(),
-                        },
-                    ) {
-                        return;
-                    }
-                }
-                JsonNode::Primitive(p) => {
-                    let kind = if in_array {
-                        InsertionPointKind::JsonArrayElement
-                    } else {
-                        InsertionPointKind::JsonPrimitiveValue
-                    };
-                    if !push_point(
-                        points,
-                        config.max_points,
-                        truncated,
-                        InsertionPoint {
-                            kind,
-                            location: format!("json:{path}"),
-                            original_value: p.clone(),
-                        },
-                    ) {
-                        return;
-                    }
-                }
-                JsonNode::Truncated => {
-                    *truncated = true;
-                }
-            },
-        }
-    }
-}
-
-fn format_json_child_path(parent: &str, key: &str) -> String {
-    let is_simple_ident = !key.is_empty()
-        && key
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
-    if is_simple_ident {
-        format!("{parent}.{key}")
-    } else {
-        let escaped = key.replace('\\', "\\\\").replace('"', "\\\"");
-        format!("{parent}[\"{escaped}\"]")
     }
 }
 
@@ -2084,26 +1255,6 @@ fn evaluate_origin_in_scope(policy: &ScopePolicy, host: &str, port: u16) -> bool
         policy.evaluate_host(&host_port, ActionRisk::Passive),
         PolicyDecision::Allow
     )
-}
-
-fn split_host_and_port(raw_host: &str, default_port: u16) -> (String, u16) {
-    let trimmed = raw_host.trim();
-    if let Some(rest) = trimmed.strip_prefix('[')
-        && let Some((ipv6, after)) = rest.split_once(']')
-    {
-        let port = after
-            .strip_prefix(':')
-            .and_then(|p| p.parse::<u16>().ok())
-            .unwrap_or(default_port);
-        return (normalize_host(ipv6), port);
-    }
-    if let Some((h, p)) = trimmed.rsplit_once(':')
-        && !h.contains(':')
-        && let Ok(port) = p.parse::<u16>()
-    {
-        return (normalize_host(h), port);
-    }
-    (normalize_host(trimmed), default_port)
 }
 
 fn extract_query_string(raw_path: &str) -> Option<&str> {

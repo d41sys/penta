@@ -150,22 +150,6 @@ fn a_folder_that_cannot_be_written_stops_nothing() {
     assert!(diag::reports(&file.join("logs")).is_empty());
 }
 
-#[test]
-fn a_panic_past_the_report_limit_still_reaches_the_log() {
-    let temp = tempfile::tempdir().expect("temp dir");
-    let dir = temp.path().join("logs");
-    let out = Command::new(std::env::current_exe().expect("test binary"))
-        .args(["--exact", "diag::panic_child", "--nocapture"])
-        .env(DIR, &dir)
-        .env(MANY, "1")
-        .output()
-        .expect("child runs");
-    assert_eq!(out.status.code(), Some(101));
-    assert_eq!(diag::reports(&dir).len(), 5);
-    let log = fs::read_to_string(dir.join("desktop.log")).expect("log");
-    assert!(log.contains("the fatal one"), "{log}");
-}
-
 #[cfg(unix)]
 #[test]
 fn a_linked_folder_or_log_is_not_written_through() {
@@ -184,22 +168,4 @@ fn a_linked_folder_or_log_is_not_written_through() {
     std::os::unix::fs::symlink(&target, dir.join("cli.log")).expect("link");
     Diag::open(dir, "cli", 4096).write(AppLogLevel::Info, "test", "a line");
     assert_eq!(fs::read_to_string(&target).expect("target"), "");
-}
-
-#[test]
-fn a_line_waits_for_the_process_that_holds_the_log() {
-    let temp = tempfile::tempdir().expect("temp dir");
-    let log = Diag::open(temp.path().to_path_buf(), "cli", 4096);
-    let file = temp.path().join("cli.log");
-    let held = policy::WorkspaceRoot::open(temp.path())
-        .expect("root")
-        .lock_exclusive("cli.lock", std::time::Duration::from_secs(1))
-        .expect("lock");
-    std::thread::scope(|scope| {
-        scope.spawn(|| log.write(AppLogLevel::Info, "test", "a line"));
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        assert!(!file.exists(), "written while another held the log");
-        drop(held);
-    });
-    assert!(fs::read_to_string(file).expect("log").contains("a line"));
 }

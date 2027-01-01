@@ -81,27 +81,32 @@ async fn blocking<T: Send + 'static>(
 }
 
 impl Host {
-    /// The saved roles a proof's control can be sent as; none when they cannot be read.
-    pub fn proof_roles(&self) -> Vec<String> {
-        roles::list(&self.store, &self.vault, &self.sessions)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|role| role.unusable.is_none())
-            .map(|role| role.name)
-            .collect()
-    }
-
-    /// The saved account whose credential `request` holds.
-    pub fn proof_account(&self, roles: &[String], request: &PocRequest) -> Option<String> {
-        // Held only while a run reads the scope; nothing is filled in then.
-        let policy = self.scope.try_lock().ok()?.for_operator();
-        person::account_of(
-            roles,
-            request,
-            &self.store,
-            &self.vault.for_operator(),
-            &policy,
-        )
+    /// The saved roles a proof's control can be sent as, none when they cannot be read, and the
+    /// one whose credential `request` holds.
+    pub fn proof_roles(
+        &self,
+        request: Option<PocRequest>,
+    ) -> impl Future<Output = Result<(Vec<String>, Option<String>), String>> + Send + 'static {
+        let store = self.store.clone();
+        let vault = self.vault.clone();
+        let scope = Arc::clone(&self.scope);
+        let sessions = Arc::clone(&self.sessions);
+        async move {
+            let policy = scope.lock().await.for_operator();
+            blocking(move || {
+                let roles: Vec<String> = roles::list(&store, &vault, &sessions)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|role| role.unusable.is_none())
+                    .map(|role| role.name)
+                    .collect();
+                let held = request.and_then(|request| {
+                    person::account_of(&roles, &request, &store, &vault.for_operator(), &policy)
+                });
+                Ok((roles, held))
+            })
+            .await
+        }
     }
 
     /// Check a person's proof without sending it.

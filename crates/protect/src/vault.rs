@@ -975,16 +975,6 @@ impl SecretVault {
         }
     }
 
-    /// Seal this vault's 256-bit master key into a [`MasterKeySealer`] (e.g., OS Keychain).
-    pub fn seal_master_key(
-        &self,
-        workspace_id: &str,
-        sealer: &dyn MasterKeySealer,
-    ) -> Result<(), ProtectVaultError> {
-        sealer.store_master_key(workspace_id, &self.master_key)?;
-        Ok(())
-    }
-
     /// Open a workspace Vault using a [`MasterKeySealer`]: loads the sealed master key if present,
     /// or generates & seals a fresh 256-bit master key on first run, then restores SQLite rows.
     pub fn load_or_create_with_sealer(
@@ -999,18 +989,6 @@ impl SecretVault {
             }
             Err(err) => return Err(ProtectVaultError::Keychain(err)),
         };
-        Self::load_from_store(master_key, store)
-    }
-
-    /// Open a workspace Vault whose master key already exists in `sealer`; never creates one.
-    ///
-    /// A missing key is `Keychain(KeyNotFound)`. Use [`Self::create_with_sealer`] to start a new vault.
-    pub fn load_existing_with_sealer(
-        workspace_id: &str,
-        sealer: &dyn MasterKeySealer,
-        store: &domain::WorkspaceStore,
-    ) -> Result<Self, ProtectVaultError> {
-        let master_key = sealer.load_master_key(workspace_id)?;
         Self::load_from_store(master_key, store)
     }
 
@@ -1870,23 +1848,17 @@ mod tests {
     }
 
     #[test]
-    fn load_existing_never_creates_and_create_never_overwrites()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn create_never_overwrites() -> Result<(), Box<dyn std::error::Error>> {
         let store = domain::WorkspaceStore::open_in_memory()?;
         let sealer = crate::keychain::InMemoryKeySealer::new();
-        assert!(matches!(
-            SecretVault::load_existing_with_sealer("ws-x", &sealer, &store),
-            Err(ProtectVaultError::Keychain(KeychainError::KeyNotFound(_)))
-        ));
         assert!(matches!(
             sealer.load_master_key("ws-x"),
             Err(KeychainError::KeyNotFound(_))
         ));
-
         let mut created = SecretVault::create_with_sealer("ws-x", &sealer, &store)?;
         created.put_secret("prod", "api", "k", "v", AccessBundle::deny_all())?;
         created.save_to_store(&store)?;
-        let opened = SecretVault::load_existing_with_sealer("ws-x", &sealer, &store)?;
+        let opened = SecretVault::load_from_store(sealer.load_master_key("ws-x")?, &store)?;
         assert_eq!(opened.unseal_active("prod/api/k")?.as_str(), "v");
         assert!(matches!(
             SecretVault::create_with_sealer(
@@ -1896,7 +1868,7 @@ mod tests {
             ),
             Err(ProtectVaultError::Keychain(KeychainError::AlreadyExists(_)))
         ));
-        let again = SecretVault::load_existing_with_sealer("ws-x", &sealer, &store)?;
+        let again = SecretVault::load_from_store(sealer.load_master_key("ws-x")?, &store)?;
         assert_eq!(again.unseal_active("prod/api/k")?.as_str(), "v");
         Ok(())
     }
@@ -2142,13 +2114,11 @@ mod tests {
 
         std::fs::write(&path, b"{\"version\": 2, \"kdf\": \"scr")?;
         assert!(matches!(
-            SecretVault::load_existing_with_sealer("ws", &sealer, &store),
-            Err(ProtectVaultError::Keychain(
-                KeychainError::KeyFileIncomplete
-            ))
+            sealer.load_master_key("ws"),
+            Err(KeychainError::KeyFileIncomplete)
         ));
         SecretVault::create_with_sealer("ws", &sealer, &store)?;
-        SecretVault::load_existing_with_sealer("ws", &sealer, &store)?;
+        SecretVault::load_from_store(sealer.load_master_key("ws")?, &store)?;
 
         // a complete or garbage file is never replaced
         std::fs::write(&path, b"garbage")?;

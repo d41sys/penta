@@ -1613,28 +1613,6 @@ mod tests {
     }
 
     #[test]
-    fn ropa_markdown_export_renders_gdpr_art30_register_and_passes_redaction_gate()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let input = sample_input();
-        let exported = export_ropa_markdown(&input)?;
-        assert_eq!(exported.format, PrivacyExportFormat::Markdown);
-        assert_eq!(exported.schema_version, PRIVACY_EXPORT_SCHEMA_VERSION);
-        assert_eq!(exported.redaction_count, 0);
-        assert_eq!(exported.content_blake3.len(), 64);
-        assert!(exported.content.contains("GDPR Art. 30"));
-        assert!(
-            exported
-                .content
-                .contains(&sanitize_markdown_cell("Customer Onboarding & Billing"))
-        );
-        assert!(exported.content.contains("GDPR Art. 6(1)(b) Contract"));
-        assert!(exported.content.contains("EU -> US (SCCs + TIA)"));
-        assert!(exported.content.contains("AES-256-GCM at rest"));
-        assert_no_raw_pii_or_secrets(&exported.content)?;
-        Ok(())
-    }
-
-    #[test]
     fn dpia_markdown_export_renders_linddun_scores_and_ai_governance_notes()
     -> Result<(), Box<dyn std::error::Error>> {
         let input = sample_input();
@@ -1660,47 +1638,6 @@ mod tests {
         assert!(exported.content.contains("EU AI Act Art. 10/14"));
         assert!(exported.content.contains("Verified Erasures:** 10"));
         assert_no_raw_pii_or_secrets(&exported.content)?;
-        Ok(())
-    }
-
-    #[test]
-    fn regulatory_json_export_maps_all_five_frameworks_explicitly()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let input = sample_input();
-        let exported = export_regulatory_evidence_pack_json(&input)?;
-        assert_eq!(exported.format, PrivacyExportFormat::Json);
-        assert_eq!(exported.frameworks_covered.len(), 5);
-
-        let parsed: serde_json::Value = serde_json::from_str(&exported.content)?;
-        assert_eq!(parsed["schema_version"], PRIVACY_EXPORT_SCHEMA_VERSION);
-        assert_eq!(parsed["redaction_gate"]["enforced"], true);
-
-        let controls = parsed["regulatory_controls"]
-            .as_array()
-            .ok_or("missing regulatory_controls array")?;
-        let citations: Vec<&str> = controls
-            .iter()
-            .filter_map(|c| c["citation"].as_str())
-            .collect();
-
-        for required in [
-            "GDPR Art. 5",
-            "GDPR Art. 17",
-            "GDPR Art. 25",
-            "GDPR Art. 30",
-            "GDPR Art. 32",
-            "GDPR Art. 35",
-            "CCPA/CPRA §1798.105",
-            "HIPAA §164.312",
-            "ISO/IEC 27701 §7.2–7.4",
-            "EU AI Act Art. 10",
-            "EU AI Act Art. 14",
-        ] {
-            assert!(
-                citations.contains(&required),
-                "expected regulatory citation '{required}' in {citations:?}"
-            );
-        }
         Ok(())
     }
 

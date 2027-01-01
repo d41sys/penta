@@ -13,8 +13,8 @@ pub use block::{
 };
 pub use capability::{PluginCapability, capability_diff};
 pub use ui::{
-    DEFAULT_FRAME_CREDITS, MAX_UI_DEPTH, MAX_UI_NODES, MAX_UI_STATE_BYTES, UiAction, UiEvent,
-    UiKind, UiLimits, UiNode, UiSpan, UiTone, UiValidationError,
+    DEFAULT_FRAME_CREDITS, MAX_UI_DEPTH, MAX_UI_NODES, MAX_UI_STATE_BYTES, UiAction, UiKind,
+    UiLimits, UiNode, UiSpan, UiTone, UiValidationError,
 };
 
 /// Decoupled plugin & host wire-protocol version (independent of Penta's application release).

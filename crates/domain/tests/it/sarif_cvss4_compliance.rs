@@ -1,6 +1,6 @@
 use domain::export::{
     EnrichedFinding, csv_escape, export_findings_csv, export_findings_sarif_value,
-    normalize_sarif_artifact_uri, validate_cvss4_vector,
+    validate_cvss4_vector,
 };
 use domain::{FindingEvidenceRecord, FindingRecord, FindingRetestRecord, FindingTriageRecord};
 use serde_json::Value;
@@ -354,56 +354,6 @@ fn sarif_2_1_0_deduplicates_case_insensitive_rules_and_keeps_max_security_severi
     assert_eq!(results[1]["ruleIndex"], 0);
 
     Ok(())
-}
-
-#[test]
-fn sarif_artifact_uri_normalizer_enforces_rfc_3986_relative_uris() {
-    assert_eq!(normalize_sarif_artifact_uri(None), "workspace");
-    assert_eq!(normalize_sarif_artifact_uri(Some("   ")), "workspace");
-    assert_eq!(
-        normalize_sarif_artifact_uri(Some("endpoint:/api/invoices/102")),
-        "endpoints/api/invoices/102"
-    );
-    assert_eq!(
-        normalize_sarif_artifact_uri(Some("origin:https://app.example.com/login")),
-        "origins/app.example.com/login"
-    );
-    assert_eq!(
-        normalize_sarif_artifact_uri(Some("origin:http://127.0.0.1:8080/v1/my file?a=1")),
-        "origins/127.0.0.1%3A8080/v1/my%20file%3Fa%3D1"
-    );
-    assert_eq!(
-        normalize_sarif_artifact_uri(Some("src/handlers/auth.rs")),
-        "src/handlers/auth.rs"
-    );
-
-    let tricky_inputs = [
-        "endpoint:/api/users/john doe",
-        "origin:https://api.lab.local:8443/v2/items",
-        "service:redis:6379",
-        "custom:weird scheme/path with spaces",
-        "https://app.example.com/a/../b#frag",
-    ];
-    for raw in tricky_inputs {
-        let uri = normalize_sarif_artifact_uri(Some(raw));
-        assert!(!uri.is_empty(), "empty URI for {raw}");
-        assert!(
-            !uri.contains(':'),
-            "unescaped colon in relative URI '{uri}' from '{raw}'"
-        );
-        assert!(
-            !uri.contains(' '),
-            "unescaped space in relative URI '{uri}' from '{raw}'"
-        );
-        assert!(
-            !uri.starts_with('/'),
-            "leading slash in relative URI '{uri}' from '{raw}'"
-        );
-        assert!(
-            !uri.contains("://"),
-            "scheme emitted in relative URI '{uri}' from '{raw}'"
-        );
-    }
 }
 
 #[test]

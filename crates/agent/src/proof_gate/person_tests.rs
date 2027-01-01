@@ -1223,6 +1223,20 @@ async fn a_control_holding_the_accounts_live_session_is_sent_as_the_account() ->
         .await?
         .map_err(|why| format!("{why:?}"))?;
     assert!(again.joined && !again.retest_kept);
+
+    // Bob had a saved header when it was proven, and signs in by a login now.
+    let saved = bench
+        .store
+        .finding_retest_check(&again.finding.id)?
+        .ok_or("no retest check")?;
+    let mut check: serde_json::Value = serde_json::from_str(&saved)?;
+    check["proof"]["victim"]["headers"] = json!({ "Authorization": "{{vault:role/bob_0}}" });
+    check["proof"]["victim"]["account"] = serde_json::Value::Null;
+    let check: RetestCheck = serde_json::from_value(check)?;
+    let (proof, _) = check.signed_in(Some(&bench.store), Some(&bench.vault), &bench.sessions)?;
+    let victim = proof.victim.ok_or("no victim")?;
+    assert_eq!(victim.account.as_deref(), Some("bob"));
+    assert!(victim.headers.is_empty(), "{:?}", victim.headers);
     Ok(())
 }
 
@@ -1245,6 +1259,7 @@ async fn a_role_that_names_a_vault_secret_is_put_on_once() -> TestResult {
         .ok_or("no retest check")?;
     let mut check: serde_json::Value = serde_json::from_str(&saved)?;
     check["proof"]["control"]["headers"]["Cookie"] = json!("{{vault:env/carol}}");
+    check["proof"]["control"]["headers"]["X-User-Id"] = json!("");
     bench.store.set_kv(
         domain::AUTHZ_SETTINGS_KEY,
         &json!({ "config": {
@@ -1257,5 +1272,7 @@ async fn a_role_that_names_a_vault_secret_is_put_on_once() -> TestResult {
     let check: RetestCheck = serde_json::from_value(check)?;
     let (proof, _) = check.signed_in(Some(&bench.store), Some(&bench.vault), &bench.sessions)?;
     assert_eq!(proof.control.headers["Cookie"], "{{vault:env/carol}}");
+    // What was sent empty is sent empty again: the flaw may need it.
+    assert_eq!(proof.control.headers["X-User-Id"], "");
     Ok(())
 }

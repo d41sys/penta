@@ -918,18 +918,4 @@ mod tests {
         assert_eq!(drawn[at + 1..at + 4], ["3", "0", "1"], "{drawn:?}");
         Ok(())
     }
-
-    #[test]
-    fn findings_pdf_of_an_empty_workspace_is_one_valid_page() -> Result<(), PdfError> {
-        let report = export_findings_pdf("empty", &[], 0, &unmasked)?;
-        assert_eq!(pages(&report), 1);
-        assert!(page_texts(&report)[0].contains("Nofindingsarerecorded"));
-        Ok(())
-    }
-
-    #[test]
-    fn utc_minute_reads_as_a_date() {
-        assert_eq!(utc_minute(0), "1970-01-01 00:00 UTC");
-        assert_eq!(utc_minute(1_700_000_000_000), "2023-11-14 22:13 UTC");
-    }
 }

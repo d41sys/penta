@@ -48,9 +48,6 @@ pub struct AssetEnrichmentResult {
     pub edges_added: usize,
 }
 
-/// Alias for `AssetEnrichmentResult`.
-pub type EnrichmentResult = AssetEnrichmentResult;
-
 /// Bounded configuration for scope-gated background `AutoEnricher`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AutoEnricherConfig {

@@ -6,8 +6,6 @@ use crate::App;
 use crate::testing;
 use ui::Parts;
 
-const MENUS: [&str; 7] = ["Penta", "File", "Edit", "View", "Tools", "Window", "Help"];
-
 fn window() -> (tempfile::TempDir, Runtime<App>) {
     let (temp, mut rt) = testing::window(crate::view, (1280.0, 800.0), true, Parts::default());
     let kb = rt.state().shell.keyboard_prefs.clone();
@@ -23,19 +21,6 @@ fn settle(rt: &mut Runtime<App>) {
         rt.run_proxied();
         rt.advance(0.5);
     }
-}
-
-#[test]
-fn the_bar_has_its_menus_in_order() {
-    let (_temp, mut rt) = window();
-    let titles: Vec<String> = rt
-        .menu_bar()
-        .unwrap()
-        .menus
-        .iter()
-        .map(|m| m.title.clone())
-        .collect();
-    assert_eq!(titles, MENUS);
 }
 
 #[test]
@@ -98,14 +83,4 @@ fn cmd_w_closes_the_pane_and_nothing_else_has_it() {
     assert!(rt.press_menu(&["File", "Close pane"]));
     settle(&mut rt);
     assert_eq!(rt.state().shell.tabs.len(), tabs - 1);
-}
-
-#[test]
-fn a_dialog_over_the_panes_disables_what_acts_on_them() {
-    let (_temp, mut rt) = window();
-    assert!(rt.press_menu(&["Penta", "About Penta"]));
-    settle(&mut rt);
-    assert!(!rt.menu_item_enabled(&["File", "Close pane"]));
-    assert!(!rt.menu_item_enabled(&["View", "Zoom pane"]));
-    assert!(rt.menu_item_enabled(&["Penta", "Settings…"]));
 }

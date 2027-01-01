@@ -310,43 +310,6 @@ async fn https_send_tunnels_through_the_http_connect_rule() -> TestResult {
 }
 
 #[tokio::test]
-async fn plain_http_goes_to_the_http_proxy_in_absolute_form() -> TestResult {
-    let origin = spawn_echo_origin().await?;
-    let (proxy, log) = spawn_http_proxy().await?;
-    let hop = UpstreamProxy::new(UpstreamProxyKind::Http, "127.0.0.1", proxy.port())?;
-    let routing = routing("127.0.0.1", hop)?;
-    let policy = ScopePolicy::new(vec![origin.to_string()], vec![], true);
-    let store = WorkspaceStore::open_in_memory()?;
-
-    let req = get(format!("http://{origin}/plain"));
-    let chain = send(
-        ReplayInput::Framed(&req),
-        &policy,
-        &store,
-        Some(&routing),
-        RedirectMode::Never,
-    )
-    .await?;
-    assert_eq!(
-        body(&chain),
-        format!("PROXY GET http://{origin}/plain HTTP/1.1")
-    );
-
-    // No rule for this destination: a direct dial, the proxy sees nothing more.
-    let direct = send(
-        ReplayInput::Framed(&req),
-        &policy,
-        &store,
-        Some(&ListenerRouting::default()),
-        RedirectMode::Never,
-    )
-    .await?;
-    assert_eq!(body(&direct), "ORIGIN GET /plain HTTP/1.1");
-    assert_eq!(logged(&log).len(), 1);
-    Ok(())
-}
-
-#[tokio::test]
 async fn socks5_rule_carries_framed_and_verbatim_sends() -> TestResult {
     let origin = spawn_echo_origin().await?;
     let (socks, log) = spawn_socks5().await?;

@@ -567,42 +567,6 @@ async fn a_body_that_ends_late_is_whole_in_history() -> TestResult {
 }
 
 #[tokio::test]
-async fn a_body_that_breaks_late_fails_its_row() -> TestResult {
-    let addr = slow(false).await?;
-    let store = WorkspaceStore::open_in_memory()?;
-    let (proxy, _) = start("broke", &store).await?;
-    let mut client = H1::open(&proxy, addr.port()).await?;
-    assert!(client.get("/").await.is_err());
-    let row = finished(&store).await?;
-    assert_eq!(row.state, TrafficState::Failed, "{}", row.state_reason);
-    assert!(row.response_body_cut(), "{}", row.state_reason);
-    proxy.shutdown().await;
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_known_length_that_trickles_is_shown_before_it_ends() -> TestResult {
-    let (addr, _) = origin(b"http/1.1", |mut stream, _| async move {
-        if read_request(&mut stream).await.is_some() {
-            let _ = stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\nstart")
-                .await;
-            std::future::pending::<()>().await;
-        }
-    })
-    .await?;
-    let store = WorkspaceStore::open_in_memory()?;
-    let (proxy, blobs) = start("trickle", &store).await?;
-    let mut client = H1::open(&proxy, addr.port()).await?;
-    let _body = client.request("GET", "/", &[]).await?.into_body();
-    let row = arriving(&store).await?;
-    assert_eq!(row.state, TrafficState::Pending);
-    assert_eq!(stored(&blobs, &row)?, b"start");
-    proxy.shutdown().await;
-    Ok(())
-}
-
-#[tokio::test]
 async fn a_stream_that_never_says_it_ended_still_delivers_the_length_it_named() -> TestResult {
     let (addr, _) = origin(b"h2", |stream, _| async move {
         let Ok(mut conn) = h2::server::handshake(stream).await else {

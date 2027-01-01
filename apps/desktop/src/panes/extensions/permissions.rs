@@ -553,27 +553,6 @@ mod tests {
     }
 
     #[test]
-    fn a_plugin_that_reaches_further_on_update_lists_only_the_new_lines() {
-        let old = of(&manifest("proxy_required", "none"));
-        let new = of(&manifest("direct", "workspace_rw"));
-        let more = added(&old, &new);
-        assert_eq!(
-            more.iter().map(|p| p.area).collect::<Vec<_>>(),
-            [Area::Network, Area::Files]
-        );
-        assert!(more.iter().all(|p| p.wide));
-        assert!(added(&new, &new).is_empty());
-    }
-
-    #[test]
-    fn a_row_says_each_kind_of_access_once_and_marks_the_wide_ones() {
-        assert_eq!(
-            short(&of(&manifest("direct", "workspace_ro"))),
-            "network (wide), files, shell (wide)"
-        );
-    }
-
-    #[test]
     fn a_setup_step_that_downloads_directly_is_listed() {
         let mut m = manifest("proxy_required", "none");
         assert!(!of(&m).iter().any(|p| p.words().contains("setup steps")));

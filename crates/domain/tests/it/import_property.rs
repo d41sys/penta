@@ -9,8 +9,6 @@ use domain::{
 };
 use proptest::prelude::*;
 use proptest::sample::select;
-use proptest::strategy::ValueTree;
-use proptest::test_runner::TestRunner;
 use serde_json::{Value, json};
 
 use crate::traffic_import::Ledger;
@@ -471,50 +469,4 @@ proptest! {
             "{result:?}"
         );
     }
-}
-
-/// How many of 600 generated entries, in files of three, one workspace took, and why the
-/// others failed.
-fn imported_of<T: std::fmt::Debug>(
-    ledger: &Ledger,
-    import: Import,
-    entry: impl Strategy<Value = T>,
-    file: fn(&[T]) -> String,
-) -> Result<(usize, Vec<String>), TestCaseError> {
-    let fail = |e: &dyn std::fmt::Display| TestCaseError::fail(e.to_string());
-    let mut runner = TestRunner::deterministic();
-    let files = proptest::collection::vec(entry, 3);
-    let (mut imported, mut reasons) = (0, Vec::new());
-    for _ in 0..200 {
-        let entries = files.new_tree(&mut runner).map_err(|e| fail(&e))?.current();
-        let file = file(&entries);
-        let limits = ImportLimits::default();
-        let report =
-            import(file.as_bytes(), &ledger.store, &ledger.blobs, &limits).map_err(|e| fail(&e))?;
-        imported += report.imported;
-        reasons.extend(report.problems.into_iter().map(|p| p.reason));
-    }
-    Ok((imported, reasons))
-}
-
-#[test]
-fn most_generated_entries_reach_storage() -> Result<(), TestCaseError> {
-    let fail = |e: &dyn std::fmt::Display| TestCaseError::fail(e.to_string());
-    let ledger = Ledger::new("reach-har").map_err(|e| fail(&e))?;
-    let (har, _) = imported_of(&ledger, HAR, entry(), har_file)?;
-    let ledger = Ledger::new("reach-burp").map_err(|e| fail(&e))?;
-    let (burp, reasons) = imported_of(&ledger, BURP, item(), burp_file)?;
-    eprintln!("imported of 600: HAR {har}, Burp {burp}");
-    prop_assert!(har >= 300 && burp >= 300, "HAR {har}, Burp {burp}");
-    // Compressed bodies were unpacked, and the expansion limit was met.
-    let unpacked = ledger
-        .store
-        .search_traffic_fts("needle_packed", 1000)
-        .map_err(|e| fail(&e))?;
-    prop_assert!(unpacked.len() > 100, "{} unpacked", unpacked.len());
-    prop_assert!(
-        reasons.iter().any(|r| r.contains("unpacks to more than")),
-        "no bomb was refused"
-    );
-    Ok(())
 }

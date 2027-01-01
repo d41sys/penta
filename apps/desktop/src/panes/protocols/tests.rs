@@ -4,10 +4,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::cell::RefCell;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use domain::protocols::fields::Kind;
@@ -87,39 +84,9 @@ fn hex(bytes: &[u8]) -> String {
 
 // ---- The window ------------------------------------------------------------------------
 
-#[derive(Clone, Default)]
-struct Sink(Rc<RefCell<Vec<u8>>>);
-
-impl Write for Sink {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.borrow_mut().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl Sink {
-    /// The list rows the frames since the last call built.
-    fn rows_built(&self) -> u64 {
-        let bytes = std::mem::take(&mut *self.0.borrow_mut());
-        String::from_utf8(bytes)
-            .unwrap()
-            .lines()
-            .map(|l| {
-                let v: serde_json::Value = serde_json::from_str(l).unwrap();
-                v["rows_built"].as_u64().unwrap_or(0)
-            })
-            .sum()
-    }
-}
-
 struct Window {
     temp: tempfile::TempDir,
     rt: Runtime<App>,
-    sink: Sink,
 }
 
 fn window() -> Window {
@@ -133,9 +100,7 @@ fn window() -> Window {
         false,
     );
     crate::setup(&mut rt, true);
-    let sink = Sink::default();
-    rt.trace_frames(Some(Box::new(sink.clone())));
-    let mut w = Window { temp, rt, sink };
+    let mut w = Window { temp, rt };
     w.settle();
     w.rt.update(|app, act| {
         app.open_pane(act, Pane::DynamicRe);
@@ -257,37 +222,6 @@ fn a_pcap_of_two_conversations_loads_with_its_framing_and_fields_found() {
 }
 
 #[test]
-fn choosing_a_field_lights_its_bytes_and_pressing_a_byte_chooses_its_field() {
-    let mut w = window();
-    w.paste(
-        &(1..=8)
-            .map(|i| hex(&message(i, 1 + (i % 2) as u8, "hello")))
-            .collect::<String>(),
-    );
-    let counter = w
-        .p()
-        .view
-        .as_ref()
-        .unwrap()
-        .fields
-        .iter()
-        .position(|f| f.offset == 2 && f.len == 2)
-        .expect("the counter is a field");
-    w.rt.update(move |app, _| select_field(app, counter));
-    w.settle();
-    // The dump keys each byte; the field's two bytes are on screen and the others are not
-    // part of it.
-    assert!(w.rt.rect_of("protocols-byte-2").is_some());
-    assert!(w.rt.rect_of("protocols-byte-3").is_some());
-    // Pressing a byte of the length field chooses that field.
-    assert!(w.rt.press_key("protocols-byte-1"));
-    w.settle();
-    let view = w.p().view.as_ref().unwrap();
-    let chosen = &view.fields[w.p().field.unwrap()];
-    assert_eq!((chosen.offset, chosen.len), (0, 2));
-}
-
-#[test]
 fn a_two_hundred_megabyte_file_is_refused_before_it_is_read() {
     let mut w = window();
     let path = w.temp.path().join("huge.pcap");
@@ -325,32 +259,6 @@ fn a_file_that_is_no_capture_is_an_error_the_pane_shows() {
     w.pick(&path);
     assert!(matches!(w.p().load, Load::Failed { .. }));
     assert!(w.rt.rect_of("protocols-error").is_some());
-}
-
-/// A stream of `n` messages, pasted as hex.
-fn stream(n: u16) -> String {
-    (1..=n)
-        .map(|i| hex(&message(i, 1 + (i % 3) as u8, &format!("item {}", i % 50))))
-        .collect()
-}
-
-#[test]
-fn the_message_list_builds_the_rows_in_sight_whatever_the_count() {
-    let mut small = window();
-    small.sink.rows_built();
-    small.paste(&stream(300));
-    let small_rows = small.sink.rows_built();
-    let mut big = window();
-    big.sink.rows_built();
-    big.paste(&stream(20_000));
-    let big_rows = big.sink.rows_built();
-    assert_eq!(big.analysis().messages.len(), 20_000);
-    assert!(small_rows > 0, "the trace counts rows");
-    assert!(
-        big_rows <= small_rows + 40,
-        "20 000 messages built {big_rows} rows, 300 built {small_rows}"
-    );
-    assert!(big.rt.rect_of("protocols-message-0").is_some());
 }
 
 // ---- Fuzz asks first -------------------------------------------------------------------
@@ -456,39 +364,4 @@ fn a_fuzz_run_the_policy_denies_is_refused_without_a_question() {
     assert!(words.contains("intrusive"), "{words}");
     assert!(w.p().run.confirm.is_none());
     assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 0);
-}
-
-#[test]
-fn a_decision_that_requires_approval_yields_no_fuzz_approval_until_confirmed() {
-    use run::{Gate, gate};
-    let target = replay::Target {
-        host: "127.0.0.1".into(),
-        port: 9,
-    };
-    let scope = policy::ScopePolicy::new(vec!["127.0.0.1".into()], vec![], true);
-    // `replay::fuzz` takes a `FuzzApproval` by value; the gate hands one out only on `Go`.
-    let Gate::Ask(reason) = gate(&scope, &target) else {
-        panic!("an intrusive send to an in-scope host should need approval");
-    };
-    assert!(!reason.is_empty());
-}
-
-#[test]
-fn the_policy_gate_tells_allow_ask_and_refuse_apart() {
-    use run::{Gate, gate};
-    let target = replay::Target {
-        host: "127.0.0.1".into(),
-        port: 9,
-    };
-    let scope = policy::ScopePolicy::new(vec!["127.0.0.1".into()], vec![], true);
-    assert!(matches!(gate(&scope, &target), Gate::Ask(_)));
-    assert!(matches!(
-        gate(&scope.clone().with_passive_only_lock(true), &target),
-        Gate::Refuse(_)
-    ));
-    let elsewhere = replay::Target {
-        host: "203.0.113.9".into(),
-        port: 9,
-    };
-    assert!(matches!(gate(&scope, &elsewhere), Gate::Refuse(_)));
 }

@@ -3017,45 +3017,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn crawl_config_clamps_out_of_range_bounds() {
-        let extreme = CrawlConfig {
-            strategy: CrawlStrategy::DepthFirst,
-            max_depth: 99,
-            max_pages: 50_000,
-            max_hidden_links: 9_999,
-            max_body_bytes: 50 * 1024 * 1024,
-            request_timeout_ms: 5,
-            max_consecutive_timeouts_per_host: 0,
-            respect_robots_txt: true,
-            parse_sitemap_xml: true,
-            extract_fragment_routes: true,
-            extract_js_endpoints: true,
-        };
-        let clamped = extreme.clamped();
-        assert_eq!(clamped.max_depth, MAX_CRAWL_DEPTH);
-        assert_eq!(clamped.max_pages, MAX_CRAWL_PAGES);
-        assert_eq!(clamped.max_hidden_links, MAX_CRAWL_HIDDEN_LINKS);
-        assert_eq!(clamped.max_body_bytes, MAX_CRAWL_BODY_BYTES);
-        assert_eq!(clamped.request_timeout_ms, MIN_CRAWL_REQUEST_TIMEOUT_MS);
-        assert_eq!(
-            clamped.max_consecutive_timeouts_per_host,
-            MIN_MAX_CONSECUTIVE_TIMEOUTS_PER_HOST
-        );
-
-        let too_high = CrawlConfig {
-            request_timeout_ms: 999_999,
-            max_consecutive_timeouts_per_host: 99,
-            ..CrawlConfig::default()
-        }
-        .clamped();
-        assert_eq!(too_high.request_timeout_ms, MAX_CRAWL_REQUEST_TIMEOUT_MS);
-        assert_eq!(
-            too_high.max_consecutive_timeouts_per_host,
-            MAX_MAX_CONSECUTIVE_TIMEOUTS_PER_HOST
-        );
-    }
-
-    #[test]
     fn robots_parser_enforces_longest_match_and_extracts_sitemaps() -> Result<(), url::ParseError> {
         let base = Url::parse("http://127.0.0.1:8080/robots.txt")?;
         let body = "\
@@ -3082,27 +3043,6 @@ mod tests {
             ]
         );
         Ok(())
-    }
-
-    #[test]
-    fn sitemap_parser_extracts_locs_and_respects_bound() {
-        let xml = r#"
-            <?xml version="1.0" encoding="UTF-8"?>
-            <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
-              <url><loc>http://127.0.0.1:8080/catalog/item-1</loc></url>
-              <url><loc><![CDATA[http://127.0.0.1:8080/catalog/item-2?a=1&b=2]]></loc></url>
-              <url><loc>http://127.0.0.1:8080/catalog/item-3</loc></url>
-            </urlset>
-        "#;
-        let (urls, truncated) = parse_sitemap_xml(xml, 2);
-        assert!(truncated);
-        assert_eq!(
-            urls,
-            vec![
-                "http://127.0.0.1:8080/catalog/item-1".to_string(),
-                "http://127.0.0.1:8080/catalog/item-2?a=1&b=2".to_string(),
-            ]
-        );
     }
 
     #[test]

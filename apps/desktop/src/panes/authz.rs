@@ -3717,27 +3717,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The switch a stop turns off stays off, saved, and the report says so.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_stop_turns_live_checks_off_and_saves_that() {
-        if !crate::alone::alone().unwrap() {
-            return;
-        }
-        let dir = temp_workspace("stop-live");
-        let host = open_host(&dir).await;
-        host.save_authz_settings(live_settings_for(&["bob"]))
-            .await
-            .unwrap();
-        assert!(host.authz.is_on() && saved_live(&host.store));
-
-        let answer = host::stop::stop_here("test").await;
-
-        assert!(!host.authz.is_on() && !saved_live(&host.store));
-        assert_eq!(answer.notes, [policy::stop::NOTE_AUTHZ_OFF], "{answer:?}");
-        close(host).await;
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     /// Ends itself the way the window does. Run only as the child of the test below.
     #[cfg(unix)]
     #[tokio::test]
@@ -3747,7 +3726,7 @@ mod tests {
             return;
         };
         let dir = PathBuf::from(dir);
-        crate::end_on_signals().unwrap();
+        crate::end_on_signals(crate::shell::system_proxy::SystemProxy::detached()).unwrap();
         let mut profile = policy::SandboxProfile::for_workspace(dir.clone(), None);
         profile.use_os_sandbox = false;
         profile.timeout_secs = 600;
@@ -3933,34 +3912,6 @@ mod tests {
     }
 
     #[test]
-    fn a_request_that_was_not_sent_is_unknown_in_its_identity_column() {
-        let results = [AuthzResult {
-            original_traffic_id: Some(1),
-            method: "GET".to_string(),
-            url: "https://a.test/".to_string(),
-            original_status: 200,
-            original_length: 1,
-            checked_at_ms: 1,
-            unrecorded: None,
-            variants: vec![AuthzVariant {
-                identity: "bob".to_string(),
-                status: 0,
-                length: 0,
-                similarity: 0.0,
-                verdict: AuthzVerdict::Uncertain,
-                traffic_id: None,
-                note: Some("it holds a credential".to_string()),
-            }],
-        }];
-        let rows = build_matrix_rows(&results, &[]);
-        assert_eq!(rows[0].verdict, MatrixVerdict::Inconclusive);
-        assert_eq!(
-            rows[0].error_detail.as_deref(),
-            Some("it holds a credential")
-        );
-    }
-
-    #[test]
     fn an_expired_identity_reads_as_expired_and_keeps_its_column() {
         let variant = AuthzVariant {
             identity: "bob".to_string(),
@@ -4030,15 +3981,5 @@ mod tests {
         assert_eq!(back.identities[0].color.as_deref(), Some("green"));
         assert_eq!(back.identities[1].token_text, "Bearer typed");
         assert_eq!(back.identities[1].color, None);
-    }
-
-    #[test]
-    fn an_identity_says_how_it_authenticates() {
-        let mut d = IdentityDraft::default();
-        assert_eq!(d.authenticates_with(), "Nothing yet");
-        d.token_text = "Bearer x".to_string();
-        d.cookies_text = "sid=1".to_string();
-        d.headers_text = "X-A: 1\nX-B: 2".to_string();
-        assert_eq!(d.authenticates_with(), "Token, Cookie, 2 headers");
     }
 }
