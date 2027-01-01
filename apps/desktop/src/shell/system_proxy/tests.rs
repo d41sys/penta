@@ -222,6 +222,35 @@ fn a_service_that_could_not_be_found_again_is_not_changed() {
 }
 
 #[test]
+fn a_service_without_an_id_does_not_keep_the_others_on_penta() {
+    let mac = Mac::new();
+    let before = mac.all();
+    let places = std::fs::read_to_string(mac.0.path().join("places")).unwrap();
+    let penta = mac.penta();
+    on(&penta).unwrap();
+    mac.service("Phone", "172.20.10.2", "No||0|0", "No||0|0", "No", "Off");
+    mac.write("places", &format!("{places}A5|home||Phone|Another name\n"));
+    assert_eq!(penta.turn_off(), Ok(Back::All));
+    std::fs::remove_dir_all(mac.0.path().join("services/Phone")).unwrap();
+    assert_eq!(mac.all(), before);
+}
+
+#[test]
+fn a_service_of_this_location_that_is_not_found_is_a_failure() {
+    let mac = Mac::new();
+    let before = mac.all();
+    let places = std::fs::read_to_string(mac.0.path().join("places")).unwrap();
+    let penta = mac.penta();
+    on(&penta).unwrap();
+    mac.write("places", &places.replace("en10|USB Dock", "|USB Dock"));
+    assert!(matches!(penta.turn_off(), Err(Fault::NotBack(_))));
+    assert_eq!(mac.setting("Wi-Fi", "webproxy"), "No||0|0");
+    mac.write("places", &places);
+    assert_eq!(penta.turn_off(), Ok(Back::All));
+    assert_eq!(mac.all(), before);
+}
+
+#[test]
 fn preferences_that_cannot_be_read_are_a_failure_not_another_location() {
     let mac = Mac::new();
     let penta = mac.penta();
@@ -427,7 +456,12 @@ fn the_switch_starts_the_proxy_and_stopping_it_or_leaving_puts_the_mac_back() {
     settled(&mut rt, App::toggle_mac_proxy);
     assert_eq!(mac.all(), before);
 
-    // Once it was off, the next failure is told again.
+    // Once it was off, by a stop too, the next failure is told again.
+    settled(&mut rt, App::toggle_mac_proxy);
+    mac.refuse("-setwebproxystate Wi-Fi");
+    rt.update(|app, _| assert!(!app.mac_proxy_lets_go()));
+    mac.refuse("");
+    assert_eq!(rt.state().mac_proxy.turn_off(), Ok(Back::All));
     settled(&mut rt, App::toggle_mac_proxy);
     mac.refuse("-setwebproxystate Wi-Fi");
     rt.update(|app, _| assert!(!app.mac_proxy_lets_go()));

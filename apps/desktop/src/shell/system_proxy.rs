@@ -153,6 +153,11 @@ struct Saved {
 struct Network {
     /// Those of the current network location that `networksetup` can change.
     here: Vec<Listed>,
+    /// The names of more of those, which no id was found for: with a new name they could not
+    /// be found again.
+    without_id: Vec<String>,
+    /// The ids of the current location's, those macOS hides among them.
+    location: HashSet<String>,
     /// The ids of every location's.
     exist: HashSet<String>,
 }
@@ -251,19 +256,19 @@ impl Tool<'_> {
             Some(ids[at].to_string())
         };
         let mut here = Vec::new();
+        let mut without_id = Vec::new();
         for (name, device, enabled) in self.listed()? {
             match id_of(&name, &device) {
                 Some(id) => here.push(Listed { id, name, enabled }),
-                // It could not be found again once it has another name.
-                None if enabled && self.in_use(&name) => {
-                    return Err(format!("macOS does not tell the id of {name}"));
-                }
+                None if enabled => without_id.push(name),
                 None => {}
             }
         }
         let exist = needed("NetworkServices")?;
         Ok(Network {
             here,
+            without_id,
+            location: ids.iter().map(ToString::to_string).collect(),
             exist: exist.lines().map(str::to_string).collect(),
         })
     }
@@ -460,13 +465,16 @@ impl Tool<'_> {
         let network = self.network()?;
         let mut failed = None;
         saved.services.retain(|entry| {
-            let Some(here) = network.here.iter().find(|here| here.id == entry.id) else {
+            let back = match network.here.iter().find(|here| here.id == entry.id) {
+                Some(here) => self.put_back(&here.name, entry),
+                None if network.location.contains(&entry.id) => Err(format!(
+                    "macOS does not tell the name of {}",
+                    entry.old.name
+                )),
                 // Of another location, or removed since: then nothing is to be put back.
-                return network.exist.contains(&entry.id);
+                None => return network.exist.contains(&entry.id),
             };
-            self.put_back(&here.name, entry)
-                .map_err(|e| failed.get_or_insert(e))
-                .is_err()
+            back.map_err(|e| failed.get_or_insert(e)).is_err()
         });
         if !saved.services.is_empty() {
             let _ = save(root, &saved);
@@ -632,6 +640,11 @@ impl SystemProxy {
             port: penta.port(),
         };
         let network = tool.network().map_err(Fault::Refused)?;
+        if let Some(name) = network.without_id.iter().find(|name| tool.in_use(name)) {
+            return Err(Fault::Refused(format!(
+                "macOS does not tell the id of {name}"
+            )));
+        }
         let read = each(&network.here, |service| {
             (service.enabled && tool.in_use(&service.name)).then(|| tool.read(&service.name))
         });
@@ -798,6 +811,7 @@ impl App {
             app.proxy_busy = false;
             match result {
                 Ok(had_proxy) => {
+                    app.mac_proxy_warned = false;
                     app.toast(Tone::Success, app.text("shell.mac_proxy.on"));
                     if had_proxy {
                         app.toast(Tone::Warning, app.text("shell.mac_proxy.old_proxy"));
