@@ -5021,7 +5021,7 @@
   "scope.signed.known_as": "Lần đầu bạn tin khóa này với tên “{known}”. Tệp này lại ghi người cấp là “{issuer}”.",
   "scope.signed.take_first": "Những gì đang chạy vẫn tiếp tục theo phạm vi lúc nó bắt đầu, kể cả tới các host mà phạm vi này không nêu.",
   "scope.signed.take_stops": "Những gì Penta đang gửi theo phạm vi có chữ ký hiện tại sẽ dừng lại.",
-  "scope.signed.take_end": "Khi hết thời hạn, hoặc khi một phạm vi có chữ ký khác thay phạm vi này, Penta dừng các lượt quét, tấn công và phát lại, lượt của tác tử và công cụ của nó, trình duyệt, lệnh SSH, script và quy trình, cùng những chương trình mạng mà nó biết trong terminal. Các chương trình khác trong terminal vẫn chạy, và kiểm tra phân quyền trực tiếp vẫn bật.",
+  "scope.signed.take_end": "Khi hết thời hạn, hoặc khi một phạm vi có chữ ký khác thay phạm vi này, Penta dừng các lượt quét, tấn công và phát lại, lượt của tác tử và công cụ của nó, trình duyệt, lệnh SSH, script và quy trình, cùng những chương trình mạng mà nó biết trong terminal, trừ chương trình chạy bằng sudo hoặc trong subshell. Các chương trình khác trong terminal vẫn chạy, và kiểm tra phân quyền trực tiếp vẫn bật.",
   "scope.signed.clock": "Đồng hồ bị lùi",
   "scope.signed.clock_why": "Penta đã thấy thời điểm {time} khi không gian làm việc này theo phạm vi có chữ ký, mà đồng hồ máy này đang chậm hơn. Penta không gửi gì cho đến khi đồng hồ qua thời điểm đó hoặc bạn xác nhận đồng hồ hiện đã đúng.",
   "scope.signed.no_clock_why": "Không đọc được đồng hồ của máy này, nên Penta không kiểm tra được thời hạn và không gửi gì.",

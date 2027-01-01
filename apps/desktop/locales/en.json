@@ -4921,7 +4921,7 @@
   "scope.signed.known_as": "You first trusted this key as “{known}”. This file calls its issuer “{issuer}”.",
   "scope.signed.take_first": "What is running now goes on under the scope it was started with, also to hosts this scope does not name.",
   "scope.signed.take_stops": "What Penta is sending under the signed scope you have now stops.",
-  "scope.signed.take_end": "At the end of the dates, and when another signed scope replaces this one, Penta stops its scans, attacks and replays, agent turns and their tools, browsers, SSH commands, scripts and workflows, and the network programs it knows in its terminals. Other terminal programs go on, and live authorization checks stay on.",
+  "scope.signed.take_end": "At the end of the dates, and when another signed scope replaces this one, Penta stops its scans, attacks and replays, agent turns and their tools, browsers, SSH commands, scripts and workflows, and the network programs it knows in its terminals, except those started with sudo or inside a subshell. Other terminal programs go on, and live authorization checks stay on.",
   "scope.signed.clock": "Clock went back",
   "scope.signed.clock_why": "Penta already saw {time} while this workspace was held to its signed scope, and this computer's clock is behind that. Penta sends nothing until the clock is past that time or you say that it is right now.",
   "scope.signed.no_clock_why": "This computer's clock cannot be read, so Penta cannot check the dates and sends nothing.",

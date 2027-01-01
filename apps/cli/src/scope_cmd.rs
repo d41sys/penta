@@ -275,7 +275,8 @@ fn import(file: &Path, workspace: &Path, trust_key: Option<&str>) -> Result<(), 
     println!(
         "{} At the end of its dates, and when another one replaces it, Penta stops what it is \
          sending: penta commands, scans, agent turns and their tools, browsers, SSH commands, and \
-         the network programs it knows in its terminals. Nothing else is stopped.",
+         the network programs it knows in its terminals, except those started with sudo or inside \
+         a subshell. Nothing else is stopped.",
         if replaces {
             "Work that runs under the signed scope it replaces is stopped now."
         } else if signed.outside_dates(now_ms()).is_some() {
