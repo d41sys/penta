@@ -7,7 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::AtomicBool;
 
 use domain::{
-    FindingRecord, HeaderList, VerdictSource, compute_finding_fingerprint, fingerprint_id,
+    FindingRecord, HeaderList, VerdictSource, compute_finding_fingerprint, finding_origin,
+    fingerprint_id,
 };
 use policy::PolicyDecision;
 use serde::{Deserialize, Serialize};
@@ -212,7 +213,8 @@ pub(crate) fn persist_endpoint_finding(
     let parsed = Url::parse(&finding.url).ok()?;
     let asset = parsed.host_str().unwrap_or_default().to_string();
     let endpoint = format!("{} {}", finding.method, parsed.path());
-    let fingerprint = compute_finding_fingerprint(&finding.rule_id, &asset, &endpoint);
+    let fingerprint =
+        compute_finding_fingerprint(&finding.rule_id, &finding_origin(&finding.url), &endpoint);
     let record = FindingRecord {
         id: format!("{id_prefix}-{}", fingerprint_id(&fingerprint)),
         title: finding.title.clone(),
@@ -565,6 +567,44 @@ mod tests {
             headers: HeaderList::new(),
             body: body.into(),
         }
+    }
+
+    #[test]
+    fn an_endpoint_flaw_on_two_ports_is_two_findings() -> Result<(), Box<dyn std::error::Error>> {
+        let policy = policy::ScopePolicy::new(Vec::new(), Vec::new(), true);
+        let pacer = policy::EgressPacer::from_profile(policy::NoiseProfile::Off);
+        let store = domain::WorkspaceStore::open_in_memory()?;
+        let ctx = AttackContext {
+            policy: &policy,
+            pacer: &pacer,
+            store: &store,
+            blobs: None,
+            bus: None,
+            sessions: None,
+        };
+        let stored = |server: &str| {
+            let finding = EndpointFinding {
+                rule_id: "jwt-none".into(),
+                category: "API2:2023".into(),
+                cwe: "CWE-347".into(),
+                severity: ApiAuditSeverity::High,
+                confidence: None,
+                title: "Unsigned token accepted".into(),
+                evidence: "200".into(),
+                remediation: "Check the signature".into(),
+                method: "GET".into(),
+                url: format!("{server}/me"),
+                traffic_id: None,
+                finding_id: None,
+            };
+            persist_endpoint_finding(ctx, &finding, "jwt").ok_or("not stored")
+        };
+        let ids = [stored("http://a.test:3000")?, stored("http://a.test:8080")?];
+        assert_ne!(ids[0], ids[1]);
+        assert_eq!(stored("https://a.test")?, stored("https://a.test:443")?);
+        assert_eq!(stored("http://a.test:3000")?, ids[0]);
+        assert_eq!(store.list_findings()?.len(), 3);
+        Ok(())
     }
 
     #[test]

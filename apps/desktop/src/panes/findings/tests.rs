@@ -769,6 +769,45 @@ fn passive_alert_promotion_creates_finding_evidence_and_deduplicates() {
 }
 
 #[test]
+fn an_alert_over_http_on_port_443_is_not_promoted_into_the_one_of_the_site() {
+    let store = WorkspaceStore::open_in_memory().unwrap();
+    for (scheme, host) in [
+        (domain::TrafficScheme::Https, "app.example.test"),
+        (domain::TrafficScheme::Http, "app.example.test:443"),
+    ] {
+        let traffic_id = store
+            .record_traffic(&TrafficRecord {
+                method: "GET".into(),
+                host: host.into(),
+                path: "/".into(),
+                scheme,
+                ..TrafficRecord::default()
+            })
+            .unwrap();
+        store
+            .record_passive_alert(&PassiveAlertRecord {
+                id: 0,
+                traffic_id: Some(traffic_id),
+                rule_id: "missing-csp".into(),
+                severity: "medium".into(),
+                title: "Missing Content-Security-Policy Header".into(),
+                host: host.into(),
+                path: "/".into(),
+                evidence: String::new(),
+                promoted_finding_id: None,
+                created_at_ms: 1,
+            })
+            .unwrap();
+    }
+    let mut alerts = store.list_passive_alerts(10).unwrap();
+    alerts.sort_by_key(|alert| alert.id);
+    assert_eq!(alerts.len(), 2);
+    for alert in alerts {
+        assert!(promote_passive_alert_in_store(&store, alert.id).unwrap().1);
+    }
+}
+
+#[test]
 fn coverage_entry_validation_enforces_canonical_outcomes() {
     let ok = validate_coverage_entry(
         "cov-1".into(),

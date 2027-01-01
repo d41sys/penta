@@ -2698,6 +2698,7 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for (table, column) in super::super::BLOB_REFERENCES.into_iter().chain([
             ("finding_evidence", "traffic_id"),
+            ("finding_evidence", "finding_id"),
             ("findings", "traffic_id"),
             ("task_goals", "proof_traffic_id"),
         ]) {

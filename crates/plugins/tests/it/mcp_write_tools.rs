@@ -1444,6 +1444,63 @@ async fn a_finding_is_where_its_first_exchange_went() -> TestResult {
 }
 
 #[tokio::test]
+async fn two_ports_of_one_host_are_two_findings() -> TestResult {
+    let h = Harness::new("ports")?;
+    let (one, _) = target().await?;
+    let (two, _) = target().await?;
+    let ctx = h.ctx(lab_scope(), None)?;
+    let mut sent = exchanges(&ctx, one, &["/login?u=1"]).await?;
+    sent.extend(exchanges(&ctx, two, &["/login?u=1"]).await?);
+    let at = |id: i64| json!({ "traffic_id": id });
+
+    // What an earlier Penta kept of the first port, under a key without it.
+    let old = domain::FindingRecord {
+        id: "mcp-old".into(),
+        title: "Reflected XSS".into(),
+        severity: "low".into(),
+        vuln_class: "CWE-79".into(),
+        status: "candidate".into(),
+        asset_id: Some(format!("host:127.0.0.1:{one}")),
+        traffic_id: Some(sent[0]),
+        summary: "echoed".into(),
+        poc_script: None,
+        created_at_ms: 1,
+    };
+    let key = proxy::active::parameter_fingerprint("CWE-79", "127.0.0.1", "GET /login", "u");
+    h.store
+        .report_finding(&old, &key, domain::VerdictSource::Agent)?;
+    h.store
+        .set_findings_triage_state(&["mcp-old".into()], "false_positive")?;
+
+    let other = report_xss(&ctx, at(sent[1]), Some("u")).await?;
+    assert_eq!(other["deduplicated"], false);
+    let again = report_xss(&ctx, at(sent[0]), Some("u")).await?;
+    assert_eq!(
+        (&again["finding_id"], &again["status"]),
+        (&json!("mcp-old"), &json!("false_positive"))
+    );
+    let other_again = report_xss(&ctx, at(sent[1]), Some("u")).await?;
+    assert_eq!(other_again["finding_id"], other["finding_id"]);
+    assert_eq!(h.store.list_findings()?.len(), 2);
+
+    // A port written out that is the scheme's own is no other server.
+    let mut ids = Vec::new();
+    for host in ["shop.lab", "shop.lab:443"] {
+        let id = h.store.record_traffic(&domain::TrafficRecord {
+            method: "GET".into(),
+            host: host.into(),
+            path: "/".into(),
+            scheme: domain::TrafficScheme::Https,
+            ..domain::TrafficRecord::default()
+        })?;
+        let out = report_xss(&ctx, at(id), None).await?;
+        ids.push(out["finding_id"].clone());
+    }
+    assert_eq!(ids[0], ids[1]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn two_lines_of_a_file_are_two_findings() -> TestResult {
     let h = Harness::new("lines")?;
     let ctx = h.ctx(lab_scope(), None)?;
@@ -1576,7 +1633,7 @@ async fn a_scan_adds_its_evidence_to_an_agents_finding_and_keeps_its_words() -> 
 }
 
 /// Stores what the proof gate leaves of a proof on `/search` that did not hold.
-fn gate_dismissed(h: &Harness, id: &str, parameter: &str) -> TestResult {
+fn gate_dismissed(h: &Harness, port: u16, id: &str, parameter: &str) -> TestResult {
     h.store.record_proven_finding(&domain::ProvenFinding {
         finding: &domain::FindingRecord {
             id: id.into(),
@@ -1596,7 +1653,7 @@ fn gate_dismissed(h: &Harness, id: &str, parameter: &str) -> TestResult {
             finding_id: id.into(),
             fingerprint: proxy::active::parameter_fingerprint(
                 "CWE-79",
-                "127.0.0.1",
+                &format!("http://127.0.0.1:{port}"),
                 "/search",
                 parameter,
             ),
@@ -1629,7 +1686,7 @@ async fn a_new_report_reopens_what_only_the_gate_dismissed() -> TestResult {
     let sent = exchanges(&ctx, port, &["/search?q=1&sort=2&page=3"]).await?;
     let at = json!({ "traffic_id": sent[0] });
 
-    gate_dismissed(&h, "F-gate", "q")?;
+    gate_dismissed(&h, port, "F-gate", "q")?;
     let out = report_xss(&ctx, at.clone(), Some("q")).await?;
     assert_eq!(
         (&out["finding_id"], &out["status"], &out["title"]),
@@ -1655,7 +1712,7 @@ async fn a_new_report_reopens_what_only_the_gate_dismissed() -> TestResult {
     );
 
     // One a person closed stays closed.
-    gate_dismissed(&h, "F-person", "sort")?;
+    gate_dismissed(&h, port, "F-person", "sort")?;
     h.store
         .set_findings_triage_state(&["F-person".into()], "false_positive")?;
     let out = report_xss(&ctx, at.clone(), Some("sort")).await?;
@@ -1669,7 +1726,7 @@ async fn a_new_report_reopens_what_only_the_gate_dismissed() -> TestResult {
     );
 
     // A failed proof of an open finding leaves a second row; the report joins the open one.
-    gate_dismissed(&h, "F-open-dismissed-1", "page")?;
+    gate_dismissed(&h, port, "F-open-dismissed-1", "page")?;
     let mut open = h
         .store
         .get_finding("F-open-dismissed-1")?
@@ -1682,7 +1739,7 @@ async fn a_new_report_reopens_what_only_the_gate_dismissed() -> TestResult {
             finding_id: "F-open".into(),
             fingerprint: proxy::active::parameter_fingerprint(
                 "CWE-79",
-                "127.0.0.1",
+                &format!("http://127.0.0.1:{port}"),
                 "/search",
                 "page",
             ),
@@ -1706,7 +1763,7 @@ async fn a_new_report_reopens_what_only_the_gate_dismissed() -> TestResult {
 async fn a_scan_reopens_what_only_the_gate_dismissed() -> TestResult {
     let h = Harness::new("scan-reopens")?;
     let port = echoing_target().await?;
-    gate_dismissed(&h, "F-gate", "item[name]")?;
+    gate_dismissed(&h, port, "F-gate", "item[name]")?;
     assert_eq!(scan_for_xss(&h, port).await?, "F-gate");
     let stored = h.store.get_finding("F-gate")?.ok_or("finding")?;
     assert_eq!(stored.status, "candidate");

@@ -17,12 +17,14 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 - **An erasure check says Erased only when it saw every marker before the deletion.** An extra marker that was never there makes it Not confirmed, and the check names the marker by its position.
 - The active audit and Intruder's Auto § also test a JSON `null`.
 - A finding of the active audit also keeps the request as it was, before any payload, as evidence to compare with.
+- **The same flaw on two ports of one host is two findings.** `:3000` and `:8080` are two applications; before, the second was merged into the first. A finding you already have keeps its verdict, notes and evidence on the port it was found on. A code host that reads Penta's SARIF may reopen the alert of such a finding once, and an alert you dismissed there for an old finding on another port may cover the new finding on the default port. An older Penta cannot open a workspace this version has opened.
 
 ### Fixed
 
 - Counted as not tested instead of left out in silence: History rows that are gone or cannot be read when a scan starts, multipart bodies other than form data, and requests whose parameters cannot be searched for because their answers change by themselves.
 - Listed as not tested, so that the scan ends Incomplete: an input whose answers change by themselves, when the boolean SQL check could not compare them; a timing check in which Penta had to sign in again; and an endpoint too slow for the timing probes of request smuggling, which now still gets the CL.0 probe. A CL.0 probe that hangs, or that a busy server turns away, counts as not tested too.
 - A callback to the callback catcher is a finding also when the request that caused it got no answer.
+- A later scan that proves a finding with more certainty updates its text and adds the new evidence.
 - A rescan no longer makes the text of a finding name other requests than its evidence.
 - A browser crawl finds an open redirect whose parameter is a bare address, such as `?next=https://partner.example`, no longer says a value came from storage or cookies before it put one there, and says so when a page that keeps starting over slowly was left.
 - Coverage keeps one row for each address of an httpx file, and for each image and kind of scan of a Trivy file; rows of the same host or target name replaced each other. A file imported before gets its new rows beside the old ones when you import it again.

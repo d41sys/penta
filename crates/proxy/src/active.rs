@@ -22,7 +22,7 @@ use std::sync::{Arc, LazyLock};
 
 use domain::{
     FindingEvidenceRecord, FindingRecord, HeaderList, MachineResult, Role, StoreError, TryReason,
-    VerdictSource, WorkspaceStore, compute_finding_fingerprint, fingerprint_id,
+    VerdictSource, WorkspaceStore, compute_finding_fingerprint, finding_origin, fingerprint_id,
 };
 use policy::{ActionRisk, PolicyDecision};
 use regex::{Regex, RegexBuilder};
@@ -165,7 +165,8 @@ impl CheckId {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// The surest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Confidence {
     Certain,
@@ -1935,7 +1936,7 @@ fn fingerprint_of(issue: &AuditIssue) -> Option<(String, String)> {
     let asset = parsed.host_str().unwrap_or_default().to_string();
     let fingerprint = parameter_fingerprint(
         &issue.class(),
-        &asset,
+        &finding_origin(&issue.url),
         &format!("{} {}", issue.method, parsed.path()),
         &issue.insertion_point.name,
     );
@@ -2206,16 +2207,27 @@ fn script_context(body: &str, needle: &str) -> bool {
 
 /// Fingerprint of a finding in one parameter of a page. The parameter rides in the query, so two
 /// vulnerable parameters on one path stay separate; the query the page was asked with does not
-/// count. `host` is without its port.
+/// count. `origin` is the server as [`finding_origin`] gives it.
 #[must_use]
-pub fn parameter_fingerprint(class: &str, host: &str, path: &str, parameter: &str) -> String {
+pub fn parameter_fingerprint(class: &str, origin: &str, path: &str, parameter: &str) -> String {
     let path = path.split('?').next().unwrap_or(path);
     let parameter: String = url::form_urlencoded::byte_serialize(parameter.as_bytes()).collect();
-    compute_finding_fingerprint(class, host, &format!("{path}?{parameter}="))
+    compute_finding_fingerprint(class, origin, &format!("{path}?{parameter}="))
 }
 
 /// In the summary of every finding this scan writes, and of no other.
 const SCAN_SUMMARY: &str = "\nInsertion point: ";
+
+/// How sure a summary this scan wrote says it is.
+fn told_confidence(summary: &str) -> Option<Confidence> {
+    let (_, written) = summary.split_once(SCAN_SUMMARY)?;
+    let said = written
+        .lines()
+        .find_map(|line| line.strip_prefix("Confidence: "))?;
+    [Confidence::Certain, Confidence::Firm, Confidence::Tentative]
+        .into_iter()
+        .find(|one| format!("{one:?}") == said)
+}
 
 /// Store `issue` as a finding, or as one more sighting of the finding it repeats, and attach its
 /// exchanges. The finding's id, and whether its evidence could be stored.
@@ -2261,11 +2273,12 @@ fn persist(ctx: AttackContext<'_>, issue: &AuditIssue) -> Option<(String, Result
         return Some((known.id.clone(), stored));
     }
     // The text names exchanges kept as evidence, of this check or of another that proved the
-    // same. Seen again, text and evidence stay as they are; where they came apart, or the finding
-    // opens again, both are the new ones.
+    // same. Seen again, text and evidence stay as they are; where they came apart, where this
+    // proof is surer, or where the finding opens again, both are the new ones.
     let told = known.as_ref().filter(|known| {
         let shown = |row: &FindingEvidenceRecord| Some(row.traffic_id) == known.traffic_id;
-        kept && !dismissed && evidence.iter().any(shown)
+        let surer = told_confidence(&known.summary).is_some_and(|was| issue.confidence < was);
+        kept && !dismissed && !surer && evidence.iter().any(shown)
     });
     let told = told.map(|known| (known.summary.clone(), known.traffic_id));
     let known_is_lead = known
