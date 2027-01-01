@@ -424,7 +424,7 @@ fn path_note(cx: &Cx, path: &DiscoveredPath) -> String {
         };
         note = cx.format(key, &[("note", &note), ("location", location)]);
     }
-    if path.unchecked {
+    if path.unchecked.is_some() {
         note = cx.format("scans.disc.unchecked", &[("note", &note)]);
     }
     note

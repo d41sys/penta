@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use domain::{HeaderList, WorkspaceStore};
@@ -752,7 +752,163 @@ async fn a_result_whose_comparison_gets_no_answer_says_so() -> TestResult {
     .await?;
     let report = lab.discover(&lab.paths(&["one", "admin"])).await;
     assert_eq!(found(&report), ["/admin"]);
-    assert!(report.found[0].unchecked);
+    assert_eq!(report.found[0].unchecked, Some(UntestedReason::NoAnswer));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_run_that_goes_on_against_a_block_keeps_its_place() -> TestResult {
+    let ends: [(fn() -> Page, Halt); 2] = [
+        (|| page(429, "slow down"), Halt::RateLimited),
+        (silence, Halt::NoAnswer),
+    ];
+    let blocks: [(fn() -> Page, u16); 2] = [
+        (|| page(403, "Forbidden"), 403),
+        (|| page(200, "<h1>Prove that you are human</h1>"), 200),
+    ];
+    for (end, halt) in ends {
+        for (block, status) in blocks {
+            let (mood, blocks_now) = (Mood::default(), Arc::new(AtomicBool::new(false)));
+            let (held, blocking) = (mood.clone(), Arc::clone(&blocks_now));
+            let lab = Lab::start(move |asked| {
+                if held.is_bad(asked) {
+                    return if blocking.load(Ordering::SeqCst) {
+                        block()
+                    } else {
+                        end()
+                    };
+                }
+                match asked.target.as_str() {
+                    "/" => page(200, "<h1>The front page</h1>"),
+                    "/late" => page(200, "the late page"),
+                    _ => page(404, "not found"),
+                }
+            })
+            .await?;
+            let cfg = DiscoveryConfig {
+                wordlist: among(&["soon", "late"]),
+                ..lab.paths(&[])
+            };
+            mood.from(25);
+            let first = lab.discover(&cfg).await;
+            assert_eq!(first.halt, Some(halt));
+
+            blocks_now.store(true, Ordering::SeqCst);
+            let control = AttackControl::default();
+            let from = first.checkpoint.ok_or("the run cannot go on")?;
+            let again =
+                resume_content_discovery(&cfg, Some(*from), lab.ctx(), &control, |_| {}).await;
+            assert_eq!(again.halt, Some(Halt::Blocked { status }), "after {halt:?}");
+            assert_eq!(again.tally.nothing, 0);
+            assert_eq!(again.tally.tried, first.tally.tried);
+
+            mood.from(0);
+            let from = again.checkpoint.ok_or("the run cannot go on")?;
+            let rest =
+                resume_content_discovery(&cfg, Some(*from), lab.ctx(), &control, |_| {}).await;
+            assert_eq!(rest.halt, None);
+            assert_eq!(found(&rest), ["/late"]);
+            assert_eq!(rest.tally.tried, 42);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_folder_that_refuses_all_is_told_from_a_server_that_starts_to() -> TestResult {
+    for server_wide in [false, true] {
+        let blocked = AtomicBool::new(false);
+        let lab = Lab::start(move |asked| {
+            let inside = asked.target.starts_with("/dir/");
+            if inside && server_wide {
+                blocked.store(true, Ordering::SeqCst);
+            }
+            if inside || blocked.load(Ordering::SeqCst) {
+                return page(403, "Forbidden");
+            }
+            match asked.target.as_str() {
+                "/dir" => to("/dir/"),
+                _ => page(404, "not found"),
+            }
+        })
+        .await?;
+        let report = lab
+            .discover(&DiscoveryConfig {
+                max_depth: 1,
+                ..lab.paths(&["dir", "one", "two"])
+            })
+            .await;
+        assert_eq!(found(&report), ["/dir"]);
+        if server_wide {
+            assert_eq!(report.halt, Some(Halt::Blocked { status: 403 }));
+            assert_eq!(report.tally.nothing, 0);
+            assert!(report.checkpoint.is_some());
+        } else {
+            assert_eq!(report.halt, None);
+            assert_eq!(report.tally.nothing, 3);
+            assert!(report.checkpoint.is_none());
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_run_that_could_tell_nothing_says_so() -> TestResult {
+    let says = |warning: Option<String>, what: &str| warning.is_some_and(|w| w.contains(what));
+    for status in [200, 403] {
+        let lab = Lab::start(move |_| page(status, "Prove that you are human")).await?;
+        let report = lab.discover(&lab.paths(&["one", "two"])).await;
+        assert_eq!((report.halt, report.tally.nothing), (None, 2));
+        let what = format!("itself is answered {status}");
+        assert!(says(report.warning, &what), "{status}");
+    }
+    let lab = Lab::start(|asked| match asked.target.as_str() {
+        "/" => page(200, "<h1>The front page</h1>"),
+        "/items?a=1" => page(200, "items"),
+        _ => page(403, "no"),
+    })
+    .await?;
+    let report = lab.discover(&lab.paths(&["one", "two"])).await;
+    assert_eq!(report.warning, None, "the front page is there");
+
+    let empty = ["# a list with a comment only"];
+    let report = lab.discover(&lab.paths(&empty)).await;
+    assert!(says(report.warning, "no names"));
+    let report = lab
+        .mine(&[get(lab.url("/items?a=1"))], &query_of(&empty))
+        .await;
+    assert!(says(report.warning, "no names"));
+    let report = lab
+        .mine(&[get(lab.url("/closed?a=1"))], &query_of(&["one"]))
+        .await;
+    assert_eq!(report.items_done, 1);
+    assert!(says(report.warning, "turned 1 request(s) away"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_folder_is_never_asked_for_with_a_method_that_may_change_it() -> TestResult {
+    let lab = Lab::start(|asked| {
+        if asked.before < 5 {
+            page(404, "not found")
+        } else {
+            page(200, "done")
+        }
+    })
+    .await?;
+    let report = lab
+        .discover(&DiscoveryConfig {
+            method: "DELETE".into(),
+            confirmed: true,
+            ..lab.paths(&["one", "two", "three", "four"])
+        })
+        .await;
+    assert_eq!(lab.times("/"), 0);
+    // Without its page a block cannot be told from a new answer, so they are shown.
+    assert_eq!(found(&report), ["/four", "/three"]);
+    for item in &report.found {
+        assert_eq!(item.unchecked, Some(UntestedReason::NotSent));
+    }
     Ok(())
 }
 
@@ -1379,6 +1535,53 @@ async fn mining_ends_when_the_server_turns_it_away_and_goes_on_later() -> TestRe
         assert_eq!(rest.items_done, 1);
         assert!(!rest.untested.is_incomplete());
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn mining_that_goes_on_against_a_block_keeps_its_place() -> TestResult {
+    let (mood, blocks_now) = (Mood::default(), Arc::new(AtomicBool::new(false)));
+    let (held, blocking) = (mood.clone(), Arc::clone(&blocks_now));
+    let lab = Lab::start(move |asked| {
+        if held.is_bad(asked) {
+            return if blocking.load(Ordering::SeqCst) {
+                page(403, "Forbidden")
+            } else {
+                page(429, "slow down")
+            };
+        }
+        if query(asked).contains_key("w70") {
+            page(500, "broken")
+        } else {
+            page(200, "items")
+        }
+    })
+    .await?;
+    let words: Vec<String> = (0..80).map(|i| format!("w{i}")).collect();
+    let cfg = ParamMinerConfig {
+        batch_size: 8,
+        ..query_of(&words.iter().map(String::as_str).collect::<Vec<_>>())
+    };
+    let requests = [get(lab.url("/items?a=1"))];
+    mood.from(8);
+    let first = lab.mine(&requests, &cfg).await;
+    let halted = |halt| ScanEnding::Halted { halt };
+    assert_eq!(first.ending, halted(Halt::RateLimited));
+
+    blocks_now.store(true, Ordering::SeqCst);
+    let control = AttackControl::default();
+    let from = first.checkpoint.ok_or("the run cannot go on")?;
+    let again = resume_param_miner(&requests, &cfg, Some(*from), lab.ctx(), &control, |_| {}).await;
+    assert_eq!(again.ending, halted(Halt::Blocked { status: 403 }));
+    assert_eq!(again.tally.tried, first.tally.tried);
+    assert_eq!(again.items_done, 0);
+
+    mood.from(0);
+    let from = again.checkpoint.ok_or("the run cannot go on")?;
+    let rest = resume_param_miner(&requests, &cfg, Some(*from), lab.ctx(), &control, |_| {}).await;
+    assert_eq!(rest.ending, ScanEnding::Completed);
+    assert_eq!(named(&rest), [("w70", "status")]);
+    assert_eq!(rest.items_done, 1);
     Ok(())
 }
 

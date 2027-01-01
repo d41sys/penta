@@ -17,7 +17,7 @@ use proxy::intruder::{AttackContext, AttackControl};
 use proxy::param_miner::{
     ParamMinerCheckpoint, ParamMinerEvent, needs_confirming, resume_param_miner,
 };
-use proxy::scan_report::{ScanEnding, Untested};
+use proxy::scan_report::{ScanEnding, Untested, UntestedReason};
 use proxy::wordlists::WordSource;
 use weft::Proxy;
 
@@ -292,8 +292,12 @@ fn found_line(item: &DiscoveredPath) -> String {
             ": redirects out of scope to {location}, not followed"
         ));
     }
-    if item.unchecked {
-        line.push_str(" (not compared: a name that cannot exist got no answer)");
+    match item.unchecked {
+        None => {}
+        Some(UntestedReason::NotSent) => {
+            line.push_str(" (not compared: the request that would tell was not sent)");
+        }
+        Some(_) => line.push_str(" (not compared: a name that cannot exist got no answer)"),
     }
     line
 }

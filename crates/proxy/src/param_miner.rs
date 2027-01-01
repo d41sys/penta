@@ -174,6 +174,8 @@ struct Left {
     only: Option<Vec<String>>,
     /// Why another of its places was not tested, which is said once it is worked through.
     missed: Option<UntestedReason>,
+    /// The status it was last answered with as it is, without a name added.
+    status: Option<u16>,
     /// The login's session was dead for what came after this.
     signed_out: bool,
     /// It could not be read for this part of the run.
@@ -692,6 +694,7 @@ pub async fn resume_param_miner(
                 names: 0,
                 only: None,
                 missed: None,
+                status: None,
                 signed_out: false,
                 unread: false,
             })
@@ -716,6 +719,9 @@ pub async fn resume_param_miner(
     };
     let mut discovered = Vec::new();
     let mut unheard = false;
+    // A name was due, and the requests the server turns away with any name and without.
+    let mut named = false;
+    let mut barred = BTreeSet::new();
     // What waits for the run to go on: names without an answer, and every request to a server
     // that gave none.
     let mut waiting: VecDeque<Left> = VecDeque::new();
@@ -773,6 +779,8 @@ pub async fn resume_param_miner(
                 block: &mut state.block,
                 tally: &mut state.tally,
                 done: &mut left.names,
+                status: &mut left.status,
+                barred: false,
                 nothing: Vec::new(),
                 learned_at: 0,
                 repeats: false,
@@ -805,6 +813,10 @@ pub async fn resume_param_miner(
                 });
             }
             dead = mined.dead;
+            named |= mined.named;
+            if mined.barred {
+                barred.insert(left.request);
+            }
             let missed = scan.missed.take();
             if dead || scan.over().is_some() {
                 break;
@@ -867,6 +879,8 @@ pub async fn resume_param_miner(
     }
     state.left.extend(waiting);
     let ending = scan.ending();
+    let tried = state.tally.tried + state.tally.unanswered;
+    let no_names = ending == ScanEnding::Completed && state.items_done > 0 && !named && tried == 0;
     let begun = resumed || scan.sent > 0 || !matches!(ending, ScanEnding::Refused { .. });
     let warnings: Vec<String> = [
         scan.signed_out.take(),
@@ -878,6 +892,14 @@ pub async fn resume_param_miner(
         }),
         (unread > 0)
             .then(|| format!("{unread} request(s) left to try could not be read from History")),
+        (!barred.is_empty()).then(|| {
+            format!(
+                "The server turned {} request(s) away with any name and without, so hidden \
+                 parameters may be missed",
+                barred.len()
+            )
+        }),
+        no_names.then(|| "The wordlist has no names to try".to_string()),
     ]
     .into_iter()
     .flatten()
@@ -1028,6 +1050,10 @@ struct Mining<'m, 'a, 'c> {
     tally: &'m mut Tally,
     /// How many names were done, here and by a run before this one.
     done: &'m mut usize,
+    /// The status the request was last answered with as it is.
+    status: &'m mut Option<u16>,
+    /// The server turns the request away, whatever the name and also without one.
+    barred: bool,
     /// What the response is with names that cannot exist.
     nothing: Vec<Nothing>,
     /// Where `nothing` stands in `learned`.
@@ -1046,6 +1072,10 @@ struct Mined {
     dead: bool,
     /// The answers follow no pattern, so the names after the last found were not told apart.
     unstable: bool,
+    /// There was a name to try.
+    named: bool,
+    /// As [`Mining::barred`].
+    barred: bool,
 }
 
 /// Adds `param` unless its batch, which was tried again, gave it already.
@@ -1167,11 +1197,26 @@ impl Mining<'_, '_, '_> {
     /// Learns what names that cannot exist do, and how many names go in one request. `None`:
     /// there is nothing to compare with.
     async fn calibrate(&mut self, mut batch: usize) -> Option<usize> {
-        let (_, as_is) = self.ask_up_to(SILENT_TRIES, &[]).await?;
+        let (mut plain, mut as_is) = self.ask_up_to(SILENT_TRIES, &[]).await?;
         if let Some(block) = self.block.iter().find(|n| n.matches(&as_is)) {
             let status = block.status();
             self.end(Halt::Blocked { status });
             return None;
+        }
+        // The same request got another answer before. Once more, as one failure is no block.
+        if self.is_turned_away(&plain) {
+            (plain, as_is) = self.ask_up_to(SILENT_TRIES, &[]).await?;
+            if self.is_turned_away(&plain) {
+                let status = plain.status;
+                self.block.extend(Nothing::of(&[as_is]));
+                self.end(Halt::Blocked { status });
+                return None;
+            }
+        }
+        // What a limit or a dead session answers says nothing about the request.
+        let heard = !throttled(&plain) && !self.scan.dead;
+        if heard {
+            *self.status = Some(plain.status);
         }
         let whole = loop {
             match self.ask_junk(batch).await {
@@ -1194,12 +1239,24 @@ impl Mining<'_, '_, '_> {
             nothing.truncate(1);
         }
         match nothing.iter_mut().find(|n| n.matches(&as_is)) {
-            Some(known) => known.absorb(&as_is),
+            Some(known) => {
+                known.absorb(&as_is);
+                self.barred = heard && turns_away(plain.status);
+            }
             // An unknown name changes the response by itself: beside one, no other shows.
             None => batch = 1,
         }
         self.learn(nothing);
         Some(batch)
+    }
+
+    /// Whether `plain`, the answer to the request as it is, turns it away with a status it did
+    /// not have before.
+    fn is_turned_away(&self, plain: &Probe) -> bool {
+        turns_away(plain.status)
+            && !throttled(plain)
+            && !self.scan.dead
+            && self.status.is_some_and(|before| before != plain.status)
     }
 
     /// The names that do something, from the `done`th on.
@@ -1239,10 +1296,12 @@ impl Mining<'_, '_, '_> {
             self.pass(0, unusable, 0, 0);
             return mined;
         }
+        mined.named = true;
         let Some(batch) = self.calibrate(group.len()).await else {
             mined.dead = self.is_dead();
             return mined;
         };
+        mined.barred = self.barred;
         let mut relearned = 0;
         loop {
             let found_before = mined.found.len();

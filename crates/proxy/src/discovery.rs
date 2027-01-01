@@ -151,9 +151,10 @@ pub struct DiscoveredPath {
     pub leaves_scope: bool,
     pub traffic_id: i64,
     pub hidden: Option<Hidden>,
-    /// The name beside it that cannot exist got no answer, so it was compared with none.
+    /// Why it was compared with no name that cannot exist: that one got no answer, or what it
+    /// takes was not sent.
     #[serde(default)]
-    pub unchecked: bool,
+    pub unchecked: Option<UntestedReason>,
 }
 
 /// How many names got which answer.
@@ -382,15 +383,49 @@ struct Entry {
     block: bool,
 }
 
-/// What was learned, in the order it was.
+/// What was learned about names that cannot exist.
 #[derive(Debug, Clone, Default)]
-struct Book(Vec<Entry>);
+struct Book {
+    /// In the order it was learned.
+    entries: Vec<Entry>,
+    /// The kinds of names that were answered 404 or 410, for which there is no entry.
+    missing: BTreeSet<Key>,
+}
 
 impl Book {
+    /// Whether anything was learned about names of `key`.
+    fn knows(&self, key: &Key) -> bool {
+        self.missing.contains(key) || self.of_key(key).next().is_some()
+    }
+
+    /// Whether one of `looks`, got for names of `key`, is known for names of any kind there or
+    /// in a folder above.
+    fn explains(&self, key: &Key, looks: &[Look]) -> bool {
+        self.entries
+            .iter()
+            .filter(|e| e.live && !e.block && key.place.starts_with(&e.key.place))
+            .any(|e| looks.iter().any(|look| e.nothing.matches(look)))
+    }
+
+    /// Learns names of `key` anew: some are `missing`, and the others are answered as `learned`.
+    fn learn_anew(&mut self, key: &Key, learned: Vec<Nothing>, missing: bool) {
+        for entry in &mut self.entries {
+            entry.live &= entry.key != *key;
+        }
+        if missing {
+            self.missing.insert(key.clone());
+        } else {
+            self.missing.remove(key);
+        }
+        for nothing in learned {
+            self.learn(key, nothing, false);
+        }
+    }
+
     /// What `look` is like of what was learned about this kind of name, in its place or in a
     /// folder above it. Never a block page: it says nothing about the name.
     fn find(&mut self, key: &Key, look: &Look) -> Option<&mut Entry> {
-        self.0.iter_mut().rev().find(|e| {
+        self.entries.iter_mut().rev().find(|e| {
             e.live
                 && !e.block
                 && e.key.kind == key.kind
@@ -407,22 +442,22 @@ impl Book {
     }
 
     fn of_key(&self, key: &Key) -> impl Iterator<Item = &Entry> {
-        self.0
+        self.entries
             .iter()
             .filter(move |e| e.live && !e.block && e.key == *key)
     }
 
     fn learn(&mut self, key: &Key, nothing: Nothing, block: bool) {
         // A list of many folders does not keep them all: what is above this one stays.
-        if self.0.len() >= MAX_LEARNED
+        if self.entries.len() >= MAX_LEARNED
             && let Some(at) = self
-                .0
+                .entries
                 .iter()
                 .position(|e| !e.block && !key.place.starts_with(&e.key.place))
         {
-            self.0.remove(at);
+            self.entries.remove(at);
         }
-        self.0.push(Entry {
+        self.entries.push(Entry {
             learned: nothing.learned(key.place.clone(), key.kind.shown()),
             key: key.clone(),
             nothing,
@@ -433,7 +468,7 @@ impl Book {
 
     /// For a person: what was learned, with the answers hidden by it.
     fn learned(&self) -> Vec<Learned> {
-        self.0
+        self.entries
             .iter()
             .filter(|e| !e.block && (e.live || e.learned.hidden > 0))
             .map(|e| Learned {
@@ -499,7 +534,7 @@ enum Turned {
     Away,
     /// It answers other requests as before.
     No,
-    /// The request that would say so is out of scope.
+    /// The request that would say so is not one to send.
     Unsure,
     Over,
 }
@@ -518,15 +553,15 @@ enum Verdict {
     Real {
         target: Target,
         reply: Reply,
-        checked: bool,
+        unchecked: Option<UntestedReason>,
     },
 }
 
 /// Whether a name that got an answer is there.
 enum Judged {
-    /// `checked`: a name that cannot exist was answered otherwise.
+    /// A name that cannot exist was answered otherwise, or why that is not known.
     Real {
-        checked: bool,
+        unchecked: Option<UntestedReason>,
     },
     Nothing,
     Over,
@@ -923,8 +958,16 @@ impl<'a> Run<'a> {
     /// when its names are out of scope, which ends the run when it is the one asked for.
     async fn calibrate(&self, folder: &Folder) -> bool {
         let plain = self.plain(folder);
-        for entry in &mut lock(&self.book).0 {
-            entry.live &= entry.key.place != plain.place;
+        let root = self.root();
+        // What is asked for below stays known until it is learned anew: a server that turns the
+        // run away since is told by it.
+        for entry in &mut lock(&self.book).entries {
+            let asked_for = match &entry.key.kind {
+                NameKind::Plain => true,
+                NameKind::Extension(extension) => self.extensions.contains(extension),
+                NameKind::Dotted(_) => false,
+            };
+            entry.live &= asked_for || entry.key.place != plain.place;
         }
         let kinds = std::iter::once((NameKind::Plain, 3)).chain(
             self.extensions
@@ -969,9 +1012,8 @@ impl<'a> Run<'a> {
                 }
                 return false;
             }
-            let mut book = lock(&self.book);
-            let blocked = book
-                .0
+            let blocked = lock(&self.book)
+                .entries
                 .iter()
                 .filter(|e| e.block && e.key.kind == key.kind)
                 .find(|e| looks.iter().any(|look| e.nothing.matches(look)))
@@ -980,11 +1022,94 @@ impl<'a> Run<'a> {
                 self.end(Halt::Blocked { status });
                 return true;
             }
-            for nothing in Nothing::of(&looks) {
-                book.learn(&key, nothing, false);
+            let learned = Nothing::of(&looks);
+            // An answer not seen before may be a rule of this folder, or the server turning the
+            // run away since: what is known here says which, or else the folder it began with.
+            let compared_in = {
+                let book = lock(&self.book);
+                if answered || book.explains(&key, &looks) {
+                    None
+                } else if book.knows(&key) {
+                    Some(folder)
+                } else {
+                    book.knows(&self.plain(&root)).then_some(&root)
+                }
+            };
+            if let Some(known) = compared_in {
+                match self.turned_away(&key, &learned, known).await {
+                    Turned::Over => return true,
+                    Turned::Away => {
+                        self.blocked(learned, folder);
+                        return true;
+                    }
+                    // Not learned, so that each name is compared and none is hidden by it.
+                    Turned::Unsure => continue,
+                    Turned::No => {}
+                }
             }
+            lock(&self.book).learn_anew(&key, learned, answered);
         }
         true
+    }
+
+    /// The folder the run began with.
+    fn root(&self) -> Folder {
+        Folder {
+            url: self.base.clone(),
+            depth: 0,
+        }
+    }
+
+    /// The page of `folder` itself. `None` when asking for it may change it.
+    fn page_of(&self, folder: &Folder) -> Option<Target> {
+        only_reads(&self.cfg.method).then(|| Target {
+            url: folder.url.to_string(),
+            host: None,
+            sent: vec![folder.url.path().to_string()],
+        })
+    }
+
+    /// Ends the run: the server answers everything in `folder` as `learned`, and did not before.
+    fn blocked(&self, learned: Vec<Nothing>, folder: &Folder) {
+        let status = learned.first().map_or(0, Nothing::status);
+        let plain = self.plain(folder);
+        let mut book = lock(&self.book);
+        for nothing in learned {
+            book.learn(&plain, nothing, true);
+        }
+        self.end(Halt::Blocked { status });
+    }
+
+    /// Why a run that went through all its names may have missed what is there.
+    async fn doubt(&self, tally: &Tally) -> Option<String> {
+        if tally.tried + tally.unanswered == 0 {
+            return Some("the wordlist has no names".into());
+        }
+        // Every name got the answer for nothing, and so may what is there. Each host has a page
+        // of its own, so the one of the address says nothing.
+        let all_hidden =
+            tally.nothing > 0 && tally.nothing + tally.refused + tally.unusable == tally.tried;
+        if !all_hidden
+            || self.cfg.hosts.is_some()
+            || self.sent.load(Ordering::Relaxed) >= self.budget
+        {
+            return None;
+        }
+        let root = self.root();
+        let page = self.page_of(&root)?;
+        let Asked::Got(reply) = self.ask(&page).await else {
+            return None;
+        };
+        let same = lock(&self.book)
+            .find(&self.plain(&root), &reply.look(&page.sent))
+            .is_some();
+        same.then(|| {
+            format!(
+                "{} itself is answered {} like names that do not exist, so what is there may be \
+                 hidden",
+                root.url, reply.shape.status
+            )
+        })
     }
 
     /// Judges the answer `look` to a name of `key` that nothing learned explains, by a name next
@@ -999,7 +1124,7 @@ impl<'a> Run<'a> {
             if book.hides(key, look) {
                 Judged::Nothing
             } else {
-                Judged::Real { checked: true }
+                Judged::Real { unchecked: None }
             }
         };
         if lock(&self.book).hides(key, look) {
@@ -1007,8 +1132,17 @@ impl<'a> Run<'a> {
         }
         let first = match self.probe(key, 1).await {
             Probed::Over => return Judged::Over,
-            Probed::Missing => return Judged::Real { checked: true },
-            Probed::Unknown | Probed::Refused => return Judged::Real { checked: false },
+            Probed::Missing => return Judged::Real { unchecked: None },
+            Probed::Unknown => {
+                return Judged::Real {
+                    unchecked: Some(UntestedReason::NoAnswer),
+                };
+            }
+            Probed::Refused => {
+                return Judged::Real {
+                    unchecked: Some(UntestedReason::NotSent),
+                };
+            }
             Probed::Look(first) => first,
         };
         {
@@ -1040,15 +1174,13 @@ impl<'a> Run<'a> {
         if !as_before {
             match self.turned_away(key, &learned, folder).await {
                 Turned::Over => return Judged::Over,
-                Turned::Unsure => return Judged::Real { checked: false },
+                Turned::Unsure => {
+                    return Judged::Real {
+                        unchecked: Some(UntestedReason::NotSent),
+                    };
+                }
                 Turned::Away => {
-                    let status = learned.first().map_or(0, Nothing::status);
-                    let plain = self.plain(folder);
-                    let mut book = lock(&self.book);
-                    for nothing in learned {
-                        book.learn(&plain, nothing, true);
-                    }
-                    self.end(Halt::Blocked { status });
+                    self.blocked(learned, folder);
                     return Judged::Over;
                 }
                 Turned::No => {}
@@ -1100,10 +1232,8 @@ impl<'a> Run<'a> {
             return Turned::Away;
         }
         // Another page with an ordinary status: the same one for what is surely there is a block.
-        let there = Target {
-            url: folder.url.to_string(),
-            host: None,
-            sent: vec![folder.url.path().to_string()],
+        let Some(there) = self.page_of(folder) else {
+            return Turned::Unsure;
         };
         match self.ask_firmly(&there).await {
             Asked::Got(reply) if reply.throttled => {
@@ -1166,10 +1296,10 @@ impl<'a> Run<'a> {
         match judged {
             Judged::Over => Verdict::Undone,
             Judged::Nothing => Verdict::Nothing(target, reply),
-            Judged::Real { checked } => Verdict::Real {
+            Judged::Real { unchecked } => Verdict::Real {
                 target,
                 reply,
-                checked,
+                unchecked,
             },
         }
     }
@@ -1208,7 +1338,7 @@ impl<'a> Run<'a> {
             location: reply.location.clone(),
             traffic_id: reply.traffic_id,
             hidden,
-            unchecked: false,
+            unchecked: None,
         }
     }
 }
@@ -1341,6 +1471,11 @@ where
         }
     }
     state.begun.extend(silent);
+    let doubt = if run.over() {
+        None
+    } else {
+        run.doubt(&state.tally).await
+    };
     report.requests_sent = run.sent.load(Ordering::Relaxed);
     report.stopped = control.is_stopped();
     report.spent = run.spent.load(Ordering::Relaxed);
@@ -1349,7 +1484,10 @@ where
         report.error = Some(error);
         report.history_failed = history;
     }
-    report.warning = run.refused.warning();
+    report.warning = match (run.refused.warning(), doubt) {
+        (Some(refused), Some(doubt)) => Some(format!("{refused}. {doubt}")),
+        (refused, doubt) => refused.or(doubt),
+    };
     if report.halt == Some(Halt::NoAnswer) {
         let why = lock(&run.last_failure).take();
         report.warning = report.warning.or(why);
@@ -1476,7 +1614,7 @@ async fn search(
         .buffer_unordered(run.cfg.concurrency.clamp(1, MAX_DISCOVERY_CONCURRENCY));
     while let Some((at, verdict)) = under_way.next().await {
         let tally = &mut state.tally;
-        let mut unchecked = false;
+        let mut unchecked = None;
         let answer = match verdict {
             Verdict::Undone => continue,
             Verdict::Missing => {
@@ -1505,9 +1643,9 @@ async fn search(
             Verdict::Real {
                 target,
                 reply,
-                checked,
+                unchecked: why,
             } => {
-                unchecked = !checked;
+                unchecked = why;
                 let shown = filter.shows(&reply.shape, &reply.body);
                 tally.filtered += usize::from(!shown);
                 Some((target, reply, (!shown).then_some(Hidden::Filter)))
@@ -1679,7 +1817,7 @@ mod tests {
                 false,
             );
         }
-        assert_eq!(book.0.len(), MAX_LEARNED);
+        assert_eq!(book.entries.len(), MAX_LEARNED);
         assert!(book.hides(&key("x/y/"), &look("nobody lives here")));
         assert!(!book.hides(&key(""), &look("you are blocked by us")));
         assert!(!book.hides(&key("f0/"), &look("an empty folder of files")));
