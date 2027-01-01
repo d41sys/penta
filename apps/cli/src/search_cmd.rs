@@ -4,11 +4,13 @@
 use std::io::Write as _;
 
 use domain::store::{
-    CompiledRule, MAX_DISTINCT, MAX_MATCHES, ScopeCheck, TrafficPage, TrafficQueryFilter,
-    TrafficSort, VALUE_BODY_LIMIT, ValueRule, ValueTally,
+    CompiledRule, MAX_DISTINCT, MAX_MATCHES, MAX_PARAMS, ScopeCheck, TrafficPage,
+    TrafficQueryFilter, TrafficSort, VALUE_BODY_LIMIT, ValueRule, ValueTally,
 };
 use domain::{WorkspaceStore, csv_escape};
 use policy::ScopePolicy;
+
+use crate::printable;
 
 /// The most exchanges `--values` reads: the newest the filter keeps.
 const MAX_VALUE_ROWS: usize = 50_000;
@@ -23,13 +25,6 @@ pub struct Options<'a> {
 
 fn rule(spec: &str) -> Result<CompiledRule, String> {
     ValueRule::parse(spec).and_then(CompiledRule::new)
-}
-
-/// Text from a target, with nothing a terminal would act on.
-fn plain(text: &str) -> String {
-    text.chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect()
 }
 
 /// Prints the matching exchanges, newest first, or the values `--values` finds over all of
@@ -77,8 +72,14 @@ pub fn run(
             None => {
                 for e in &entries {
                     let ids: Vec<String> = e.ids.iter().map(|id| format!("#{id}")).collect();
-                    writeln!(out, "{}\t{}\t{}", plain(&e.value), e.count, ids.join(" "))
-                        .map_err(failed)?;
+                    writeln!(
+                        out,
+                        "{}\t{}\t{}",
+                        printable(&e.value),
+                        e.count,
+                        ids.join(" ")
+                    )
+                    .map_err(failed)?;
                 }
             }
         }
@@ -112,8 +113,27 @@ pub fn run(
                 ),
             ),
             (
+                tally.held_cut > 0,
+                format!("only part of {} bodies was stored", tally.held_cut),
+            ),
+            (
                 tally.unread > 0,
                 format!("{} bodies are not stored", tally.unread),
+            ),
+            (
+                tally.unreadable > 0,
+                format!("{} bodies could not be read", tally.unreadable),
+            ),
+            (
+                tally.unparsed > 0,
+                format!("{} bodies are not valid JSON", tally.unparsed),
+            ),
+            (
+                tally.params_cut > 0,
+                format!(
+                    "{} exchange(s) had more than {MAX_PARAMS} parameters",
+                    tally.params_cut
+                ),
             ),
         ] {
             if reached {
@@ -161,8 +181,16 @@ pub fn run(
         let cells = values.remove(&r.id).unwrap_or_default();
         let cells = cells.iter().map(|f| {
             let mut text = f.values.join(", ");
-            if f.unread {
-                text.push_str(" (body not stored)");
+            for (hit, words) in [
+                (f.unread, " (body not stored)"),
+                (f.unreadable, " (body could not be read)"),
+                (f.held_cut, " (only part was stored)"),
+                (f.unparsed, " (not valid JSON)"),
+                (f.params_cut, " (too many parameters)"),
+            ] {
+                if hit {
+                    text.push_str(words);
+                }
             }
             if f.body_cut {
                 text.push_str(&format!(" (first {} MiB read)", VALUE_BODY_LIMIT >> 20));
@@ -187,13 +215,13 @@ pub fn run(
             let mut line = format!(
                 "#{} {} {}{} -> {}",
                 r.id,
-                plain(&r.method),
-                plain(&r.host),
-                plain(&r.path),
+                printable(&r.method),
+                printable(&r.host),
+                printable(&r.path),
                 r.status_code
             );
             for (spec, cell) in options.columns.iter().zip(cells) {
-                line.push_str(&format!("  |  {spec}={}", plain(&cell)));
+                line.push_str(&format!("  |  {spec}={}", printable(&cell)));
             }
             table.push_str(&line);
             table.push('\n');

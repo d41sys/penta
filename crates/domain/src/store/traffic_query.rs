@@ -668,12 +668,6 @@ impl WorkspaceStore {
             }));
         }
 
-        let [req_headers_sql, resp_headers_sql] =
-            if expression.as_ref().is_some_and(FilterExpr::needs_headers) {
-                ["t.request_headers_json", "t.response_headers_json"]
-            } else {
-                ["''", "''"]
-            };
         let ordered = {
             let mut stmt = conn.prepare(&format!(
                 "SELECT t.id, t.method, t.host, t.path, t.scheme, t.status_code, t.response_length,
@@ -683,7 +677,7 @@ impl WorkspaceStore {
                     t.request_body_missing,
                     instr(t.state_reason, '{CUT_BODY_REASON}') > 0
                         OR instr(t.state_reason, '{CAPTURE_CUT_REASON}') > 0,
-                    t.account, {req_headers_sql}, {resp_headers_sql}
+                    t.account, t.state
                  {QUERY_FROM} {where_sql} ORDER BY {order_sql}"
             ))?;
             stmt.query_map(rusqlite::params_from_iter(args.iter()), |row| {
@@ -710,12 +704,25 @@ impl WorkspaceStore {
                     request_body_missing: row.get::<_, i64>(19)? != 0,
                     response_cut: row.get::<_, i64>(20)? != 0,
                     account: row.get(21)?,
-                    headers: [row.get(22)?, row.get(23)?],
+                    state: row.get(22)?,
                     in_scope: false,
                 })
             })?
             .collect::<Result<Vec<RowFields>, _>>()?
         };
+        let needs_text =
+            search.is_some() || expression.as_ref().is_some_and(FilterExpr::needs_text);
+        // Where each row's indexed texts are.
+        let mut indexed: HashMap<i64, i64> = HashMap::new();
+        if needs_text {
+            let mut stmt = conn.prepare("SELECT traffic_id, rowid FROM traffic_fts")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                indexed.insert(row.get(0)?, row.get(1)?);
+            }
+        }
+        // Judging takes as long as the rows and the disk do: recording goes on meanwhile.
+        drop(conn);
         let mut ordered: Vec<RowFields> = ordered
             .into_iter()
             .filter(|r| keep_url.is_none_or(|keep| keep(&row_url(r))))
@@ -725,79 +732,48 @@ impl WorkspaceStore {
                 r.in_scope = contains(&row_url(r));
             }
         }
-        let candidates: HashMap<i64, &RowFields> = ordered.iter().map(|r| (r.id, r)).collect();
-        let needs_text = expression.as_ref().is_some_and(FilterExpr::needs_text);
         let judge = Judge {
             search: search.as_ref(),
             expression: expression.as_ref(),
         };
+        let from_store = needs_text || expression.as_ref().is_some_and(FilterExpr::needs_headers);
         // Whether each row is kept; a row without an entry could not be decided.
         let mut verdicts: HashMap<i64, bool> = HashMap::with_capacity(ordered.len());
-        // What the bodies say does not change between pages or captures, so each row is read
-        // once per query. The row's own columns say when an answer is out of date.
+        // What an exchange says does not change between pages or captures, so each row is
+        // judged once per query. The row's own columns say when an answer is out of date.
         let asked = hash_of(&format!("{:?}{:?}", filter.search, filter.expression));
-        // Rows whose bodies are read from the blobs, after the database is let go.
-        let mut pending: Vec<(i64, i64)> = Vec::new();
-        if search.is_some() || needs_text {
-            let mut stmt = conn.prepare(
-                "SELECT traffic_id, method, host, path, req_headers, resp_headers, req_body_text, resp_body_text, rowid
-                 FROM traffic_fts",
-            )?;
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                let id: i64 = row.get(0)?;
-                let Some(&fields) = candidates.get(&id) else {
-                    continue;
-                };
-                let texts = Texts::of(row, fields)?;
-                let hit = search
-                    .as_ref()
-                    .map(|(pattern, _)| fts_row_matches(row, pattern))
-                    .transpose()?;
-                match judge.verdict(fields, hit, &texts) {
-                    Some(keep) => {
-                        verdicts.insert(id, keep);
-                    }
-                    None => pending.push((id, row.get(8)?)),
-                }
-            }
-        } else {
-            for r in &ordered {
-                if let Some(keep) = judge.verdict(r, None, &Texts::default()) {
-                    verdicts.insert(r.id, keep);
-                }
-            }
-        }
-        // Reading bodies takes as long as the disk does: recording goes on meanwhile.
-        drop(conn);
-        for (id, rowid) in pending {
-            let Some(&fields) = candidates.get(&id) else {
-                continue;
-            };
-            let key = (asked, id);
-            let columns = hash_of(fields);
-            let known = self
-                .body_verdicts
+        let cache = || {
+            self.body_verdicts
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(&key)
-                .filter(|(seen, _)| *seen == columns)
-                .map(|(_, verdict)| *verdict);
-            let verdict = match known {
-                Some(verdict) => verdict,
-                None => {
-                    let verdict = self.verdict_on_bodies(&judge, fields, rowid)?;
-                    let mut cache = self
-                        .body_verdicts
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    make_room(&mut cache);
-                    cache.insert(key, (columns, verdict));
-                    verdict
+        };
+        for fields in &ordered {
+            let verdict = if from_store {
+                let key = (asked, fields.id);
+                let columns = hash_of(fields);
+                let known = cache()
+                    .get(&key)
+                    .filter(|(seen, _)| *seen == columns)
+                    .map(|(_, verdict)| *verdict);
+                match known {
+                    Some(verdict) => verdict,
+                    None => {
+                        let rowid = indexed.get(&fields.id).copied();
+                        let verdict = self.judge_stored(&judge, fields, rowid, needs_text)?;
+                        // A pending row is still being written.
+                        if fields.state != "pending" {
+                            let mut cache = cache();
+                            make_room(&mut cache);
+                            cache.insert(key, (columns, verdict));
+                        }
+                        verdict
+                    }
                 }
+            } else {
+                judge.verdict(fields, None, &Texts::default())
             };
             if let Some(keep) = verdict {
-                verdicts.insert(id, keep);
+                verdicts.insert(fields.id, keep);
             }
         }
         let unread = ordered.len().saturating_sub(verdicts.len());
@@ -876,35 +852,28 @@ struct Texts<'a> {
     resp_headers: &'a str,
     req_body: &'a str,
     resp_body: &'a str,
+    /// The headers as stored, empty unless the expression reads one.
+    stored_headers: [&'a str; 2],
     req_partial: bool,
     resp_partial: bool,
 }
 
 impl<'a> Texts<'a> {
-    /// The indexed texts of a `traffic_fts` row selected as
-    /// `traffic_id, method, host, path, req_headers, resp_headers, req_body_text, resp_body_text`.
-    fn of(row: &'a rusqlite::Row<'_>, r: &RowFields) -> rusqlite::Result<Self> {
-        let text = |i: usize| -> rusqlite::Result<&'a str> {
-            Ok(match row.get_ref(i)? {
-                rusqlite::types::ValueRef::Text(bytes) => {
-                    std::str::from_utf8(bytes).unwrap_or_default()
-                }
-                _ => "",
-            })
-        };
-        let (req_body, resp_body) = (text(6)?, text(7)?);
-        let (req_headers, resp_headers) = (text(4)?, text(5)?);
+    /// The indexed request and response headers and bodies, and the headers as stored.
+    fn of(indexed: [&'a str; 4], headers: &'a [String; 2], r: &RowFields) -> Self {
+        let [req_headers, resp_headers, req_body, resp_body] = indexed;
         // A media body the index took no text from is left out of the search, not unread.
         let media = |body: &str, headers: &str| body.is_empty() && is_media(headers);
-        Ok(Self {
+        Self {
             req_headers,
             resp_headers,
             req_body,
             resp_body,
+            stored_headers: [&headers[0], &headers[1]],
             req_partial: r.req_body_partial(req_body) && !media(req_body, req_headers),
             resp_partial: r.response_cut
                 || r.resp_body_partial(resp_body) && !media(resp_body, resp_headers),
-        })
+        }
     }
 }
 
@@ -949,8 +918,8 @@ impl Judge<'_> {
                 resp_body: texts.resp_body,
                 account: &r.account,
                 in_scope: r.in_scope,
-                req_headers_json: &r.headers[0],
-                resp_headers_json: &r.headers[1],
+                req_headers_json: texts.stored_headers[0],
+                resp_headers_json: texts.stored_headers[1],
                 req_partial: texts.req_partial,
                 resp_partial: texts.resp_partial,
             })
@@ -1001,8 +970,7 @@ struct RowFields {
     /// History holds only the start of the response body.
     response_cut: bool,
     account: String,
-    /// Request and response, empty unless the expression reads them.
-    headers: [String; 2],
+    state: String,
     /// Set only when the expression asks.
     in_scope: bool,
 }
@@ -1027,66 +995,139 @@ impl RowFields {
 }
 
 impl WorkspaceStore {
-    /// [`Judge::verdict`] with each partial body read whole from where it is stored, one row at
-    /// a time. A body that cannot be read leaves the indexed start.
-    fn verdict_on_bodies(
+    /// [`Judge::verdict`] over what is stored of one row: its headers and indexed texts, and,
+    /// where those leave it open, each partial body read whole. The database is held only
+    /// while the row is copied. A body that cannot be read leaves the indexed start.
+    fn judge_stored(
         &self,
         judge: &Judge<'_>,
         r: &RowFields,
-        rowid: i64,
+        rowid: Option<i64>,
+        needs_text: bool,
     ) -> Result<Option<bool>, StoreError> {
-        // The database is held only while the indexed texts are copied.
-        let indexed: Option<([String; 4], bool, bool)> = {
+        let needs_headers = judge.expression.is_some_and(FilterExpr::needs_headers);
+        let mut headers = [String::new(), String::new()];
+        // The indexed method, host, path, headers and bodies, in that order.
+        let mut row_texts: [String; 7] = Default::default();
+        {
             let conn = self
                 .conn
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            conn.query_row(
-                "SELECT traffic_id, method, host, path, req_headers, resp_headers, req_body_text, resp_body_text
-                 FROM traffic_fts WHERE rowid = ?1 AND traffic_id = ?2",
-                [rowid, r.id],
-                |row| {
-                    let t = Texts::of(row, r)?;
-                    let texts = [t.req_headers, t.resp_headers, t.req_body, t.resp_body];
-                    Ok((texts.map(String::from), t.req_partial, t.resp_partial))
-                },
+            if needs_headers {
+                let found = conn
+                    .prepare_cached(
+                        "SELECT request_headers_json, response_headers_json
+                         FROM traffic_exchanges WHERE id = ?1",
+                    )?
+                    .query_row([r.id], |row| Ok([row.get(0)?, row.get(1)?]))
+                    .optional()?;
+                let Some(found) = found else {
+                    return Ok(None);
+                };
+                headers = found;
+            }
+            if needs_text {
+                let Some(rowid) = rowid else {
+                    return Ok(None);
+                };
+                let texts_of = |row: &rusqlite::Row<'_>| {
+                    let mut texts: [String; 7] = Default::default();
+                    for (at, text) in texts.iter_mut().enumerate() {
+                        if let rusqlite::types::ValueRef::Text(bytes) = row.get_ref(at)? {
+                            *text = String::from_utf8_lossy(bytes).into_owned();
+                        }
+                    }
+                    Ok(texts)
+                };
+                const TEXTS: &str = "SELECT method, host, path, req_headers, resp_headers,
+                    req_body_text, resp_body_text FROM traffic_fts";
+                let mut found = conn
+                    .prepare_cached(&format!("{TEXTS} WHERE rowid = ?1 AND traffic_id = ?2"))?
+                    .query_row([rowid, r.id], texts_of)
+                    .optional()?;
+                // A row written again since its rowid was read has its texts under another:
+                // only then is the index, which has none on the exchange, looked through.
+                if found.is_none() {
+                    found = conn
+                        .prepare_cached(&format!("{TEXTS} WHERE traffic_id = ?1"))?
+                        .query_row([r.id], texts_of)
+                        .optional()?;
+                }
+                let Some(found) = found else {
+                    return Ok(None);
+                };
+                row_texts = found;
+            }
+        }
+        let [
+            _,
+            host,
+            path,
+            req_headers,
+            resp_headers,
+            req_indexed,
+            resp_indexed,
+        ] = &row_texts;
+        let indexed_hit = judge.search.map(|(pattern, _)| {
+            row_texts
+                .iter()
+                .any(|text| pattern.is_match(text.as_bytes()))
+                || pattern.is_match(format!("{host}{path}").as_bytes())
+        });
+        let texts = if needs_text {
+            Texts::of(
+                [req_headers, resp_headers, req_indexed, resp_indexed],
+                &headers,
+                r,
             )
-            .optional()?
+        } else {
+            Texts {
+                stored_headers: [&headers[0], &headers[1]],
+                ..Texts::default()
+            }
         };
-        let Some(([req_headers, resp_headers, req_indexed, resp_indexed], req_cut, resp_cut)) =
-            indexed
-        else {
+        if let Some(verdict) = judge.verdict(r, indexed_hit, &texts) {
+            return Ok(Some(verdict));
+        }
+        if !needs_text {
             return Ok(None);
-        };
+        }
         let read = |hash: &Option<String>, headers: &str| -> Option<Vec<u8>> {
             let encoding = crate::HeaderList::from_json(headers)
                 .ok()
                 .and_then(|h| h.get_joined("content-encoding"));
             (self.body_reader.as_ref()?)(hash.as_deref()?, encoding.as_deref())
         };
-        let req_whole = req_cut.then(|| read(&r.req_blob, &req_headers));
-        let resp_whole = resp_cut.then(|| read(&r.resp_blob, &resp_headers));
+        let req_whole = texts.req_partial.then(|| read(&r.req_blob, req_headers));
+        let resp_whole = texts.resp_partial.then(|| read(&r.resp_blob, resp_headers));
         let search_hit = judge.search.map(|(pattern, _)| {
-            [&req_whole, &resp_whole]
-                .into_iter()
-                .any(|body| matches!(body, Some(Some(bytes)) if pattern.is_match(bytes)))
+            indexed_hit == Some(true)
+                || [&req_whole, &resp_whole]
+                    .into_iter()
+                    .any(|body| matches!(body, Some(Some(bytes)) if pattern.is_match(bytes)))
         });
         // The expression reads text; only it pays for the conversion.
-        let text = |whole: &Option<Option<Vec<u8>>>, indexed: String| match whole {
+        let text = |whole: &Option<Option<Vec<u8>>>, indexed: &str| match whole {
             Some(Some(bytes)) if judge.expression.is_some() => {
                 String::from_utf8_lossy(bytes).into_owned()
             }
-            _ => indexed,
+            _ => indexed.to_string(),
         };
-        let texts = Texts {
-            req_headers: &req_headers,
-            resp_headers: &resp_headers,
+        let (req_body, resp_body) = (
+            text(&req_whole, req_indexed),
+            text(&resp_whole, resp_indexed),
+        );
+        let whole = Texts {
+            req_headers,
+            resp_headers,
+            stored_headers: texts.stored_headers,
             req_partial: matches!(req_whole, Some(None)),
             resp_partial: r.response_cut || matches!(resp_whole, Some(None)),
-            req_body: &text(&req_whole, req_indexed),
-            resp_body: &text(&resp_whole, resp_indexed),
+            req_body: &req_body,
+            resp_body: &resp_body,
         };
-        Ok(judge.verdict(r, search_hit, &texts))
+        Ok(judge.verdict(r, search_hit, &whole))
     }
 }
 
@@ -1262,27 +1303,6 @@ fn compile_search(search: &TrafficSearch) -> Result<regex::bytes::Regex, StoreEr
         .size_limit(MAX_SEARCH_REGEX_BYTES)
         .build()
         .map_err(|err| StoreError::InvalidInput(format!("search pattern: {err}")))
-}
-
-/// Whether any indexed text of a `traffic_fts` row (columns 1..=7) matches, plus `host + path`
-/// so a pasted URL fragment spanning both still hits.
-fn fts_row_matches(
-    row: &rusqlite::Row<'_>,
-    pattern: &regex::bytes::Regex,
-) -> rusqlite::Result<bool> {
-    let text = |idx: usize| -> rusqlite::Result<&[u8]> {
-        Ok(match row.get_ref(idx)? {
-            rusqlite::types::ValueRef::Text(bytes) => bytes,
-            _ => &[],
-        })
-    };
-    for idx in 1..=7 {
-        if pattern.is_match(text(idx)?) {
-            return Ok(true);
-        }
-    }
-    let url = [text(2)?, text(3)?].concat();
-    Ok(pattern.is_match(&url))
 }
 
 /// History columns derived from a stored exchange.

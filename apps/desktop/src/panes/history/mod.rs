@@ -422,8 +422,15 @@ impl State {
     /// The filter in force; while paused, only what was stored up to the pause.
     fn query(&self) -> TrafficQueryFilter {
         TrafficQueryFilter {
-            up_to_id: self.paused.map(|p| p.up_to),
             ids: self.picked.as_ref().map(|p| p.ids.clone()),
+            ..self.unpicked_query()
+        }
+    }
+
+    /// [`Self::query`] before a chosen value narrows it.
+    fn unpicked_query(&self) -> TrafficQueryFilter {
+        TrafficQueryFilter {
+            up_to_id: self.paused.map(|p| p.up_to),
             ..self.filter.to_native()
         }
     }
@@ -1434,6 +1441,87 @@ mod tests {
             h.traffic_stored();
             assert!(h.want_count && !h.want_tail);
         }
+    }
+
+    #[test]
+    fn a_live_exchange_takes_its_place_in_a_sort_by_an_own_column() {
+        use super::{Log, Picked};
+        use domain::store::TrafficSortColumn;
+        use domain::{TrafficRecord, WorkspaceLayout, WorkspaceStore};
+        use std::time::{Duration, Instant};
+        fn ids(app: &App) -> Vec<i64> {
+            app.history.rows.iter().map(|r| r.data.record.id).collect()
+        }
+        fn until(rt: &mut weft::Runtime<App>, want: &[i64]) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while ids(rt.state()) != want {
+                assert!(Instant::now() < deadline, "{:?}", ids(rt.state()));
+                rt.run_proxied();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let dir = create_workspace_dir(&temp.path().join("w"), "W").unwrap();
+        let store = WorkspaceStore::open(WorkspaceLayout::from_root(&dir).db_file).unwrap();
+        let record = |n: u32| {
+            store
+                .record_traffic(&TrafficRecord {
+                    method: "GET".into(),
+                    host: "app.test".into(),
+                    path: "/".into(),
+                    status_code: 200,
+                    response_headers_json: serde_json::json!([["X-N", n.to_string()]]).to_string(),
+                    ..TrafficRecord::default()
+                })
+                .unwrap()
+        };
+        for n in [5, 9] {
+            record(n);
+        }
+        let mut rt = weft::Runtime::new(
+            App::new(&dir, true),
+            crate::view,
+            (1280.0, 800.0),
+            1.0,
+            false,
+        );
+        crate::setup(&mut rt, true);
+        rt.update(|app, act| app.open_in_new_tab(act, crate::panes::Pane::History));
+        until(&mut rt, &[2, 1]);
+        rt.update(|app, _| {
+            super::own::add(app, Log::History, "N", "resp.header.x-n");
+            let h = &mut app.history;
+            h.sort.column = TrafficSortColumn::Value;
+            h.sort.descending = false;
+            h.sort_by = Some(0);
+            super::reload(app, Log::History);
+        });
+        until(&mut rt, &[1, 2]);
+        let arrive = |rt: &mut weft::Runtime<App>| {
+            rt.update(|app, _| {
+                app.history.traffic_stored();
+                super::pump(app, Log::History);
+            });
+        };
+        record(1);
+        arrive(&mut rt);
+        until(&mut rt, &[3, 1, 2]);
+        // With a value chosen, only its exchanges: one that arrives is not among them.
+        rt.update(|app, _| {
+            app.history.picked = Some(Picked {
+                value: "x".into(),
+                ids: vec![1, 2],
+            });
+            super::reload(app, Log::History);
+        });
+        until(&mut rt, &[1, 2]);
+        record(0);
+        arrive(&mut rt);
+        for _ in 0..20 {
+            rt.run_proxied();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(ids(rt.state()), [1, 2]);
     }
 
     fn open_filter() -> (tempfile::TempDir, weft::Runtime<App>) {

@@ -48,8 +48,8 @@ pub use traffic_query::{
     TrafficSort, TrafficSortColumn,
 };
 pub use traffic_values::{
-    CompiledRule, Found, MAX_DISTINCT, MAX_MATCHES, MAX_RULE_BYTES, Message, VALUE_BODY_LIMIT,
-    VALUE_CHARS, ValueCount, ValueKind, ValueRule, ValueSide, ValueTally,
+    CompiledRule, Found, MAX_DISTINCT, MAX_MATCHES, MAX_PARAMS, MAX_RULE_BYTES, Message,
+    VALUE_BODY_LIMIT, VALUE_CHARS, ValueCount, ValueKind, ValueRule, ValueSide, ValueTally,
 };
 mod backup;
 pub use backup::{
@@ -1515,8 +1515,9 @@ fn asset_feed() -> tokio::sync::broadcast::Sender<AssetNode> {
 /// `(query, traffic id)` to the hash of the row's columns and whether the row is kept.
 type BodyVerdicts = Arc<Mutex<HashMap<(u64, i64), (u64, Option<bool>)>>>;
 
-/// `(rule, traffic id)` to the hash of what it was read from and the value.
-type FirstValues = Arc<Mutex<HashMap<(u64, i64), (u64, Option<String>)>>>;
+/// `(rule, traffic id)` to the value; with the hash of what it was read from while the row can
+/// still change.
+type FirstValues = Arc<Mutex<HashMap<(u64, i64), (Option<u64>, Option<String>)>>>;
 
 /// Given a stored body's blob hash and its `Content-Encoding`: the whole decoded body, or
 /// `None` when it cannot be read to its last byte.

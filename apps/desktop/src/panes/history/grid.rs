@@ -753,10 +753,9 @@ fn header(app: &App, cx: &Cx, log: Log, fit: &Fit) -> El<App> {
         .iter()
         .map(|&(ci, _)| match COLS.get(ci) {
             Some(c) => cx.text(c.title_key).to_string(),
-            None => h
-                .own
-                .get(ci - COLS.len())
-                .map_or_else(String::new, |c| c.title.clone()),
+            None => h.own.get(ci - COLS.len()).map_or_else(String::new, |c| {
+                ui::text::sanitize_display(c.title.as_str())
+            }),
         })
         .collect();
 

@@ -282,9 +282,10 @@ enum Commands {
         #[arg(long)]
         column: Vec<String>,
         /// Every distinct value of one rule over the matching exchanges, with counts and ids.
+        /// Values print as recorded unless `--csv` is given.
         #[arg(long, conflicts_with = "column")]
         values: Option<String>,
-        /// Print CSV, masked as every export is.
+        /// Print CSV, masked as every export is. Without it, what is printed is as recorded.
         #[arg(long, conflicts_with = "query")]
         csv: bool,
         #[arg(long, default_value_t = 20)]
@@ -2822,7 +2823,7 @@ fn saved_scope(store: &WorkspaceStore) -> Result<Option<SavedScope>, String> {
 
 /// The text with control and direction characters spelled out, so that what a file holds cannot
 /// forge or hide a line of output.
-fn printable(text: &str) -> String {
+pub(crate) fn printable(text: &str) -> String {
     text.chars()
         .map(|c| {
             if c.is_control()

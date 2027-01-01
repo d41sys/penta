@@ -121,7 +121,11 @@ fn search_filters_shows_columns_and_tallies_values() -> Result<(), Box<dyn std::
             host: "127.0.0.1:3000".into(),
             path: path.into(),
             status_code: 200,
-            response_headers_json: serde_json::json!([["Set-Cookie", cookie]]).to_string(),
+            response_headers_json: serde_json::json!([
+                ["Set-Cookie", cookie],
+                ["X-Name", "a\u{202e}b"]
+            ])
+            .to_string(),
             ..domain::TrafficRecord::default()
         })?;
     }
@@ -153,6 +157,18 @@ fn search_filters_shows_columns_and_tallies_values() -> Result<(), Box<dyn std::
     let (ok, out, err) = run(&["--values", "req.param.user", "--csv"])?;
     assert!(ok, "{err}");
     assert_eq!(out, "value,count,exchanges\r\n7,2,2 1\r\n\"'=1+1\",1,3\r\n");
+    // A value that turns the line around is spelled out, beside its exchange and on its own.
+    for args in [
+        &["--column", "resp.header.x-name"][..],
+        &["--values", "resp.header.x-name"],
+    ] {
+        let (ok, out, err) = run(args)?;
+        assert!(ok, "{err}");
+        assert!(
+            out.contains("a\\u{202e}b") && !out.contains('\u{202e}'),
+            "{out}"
+        );
+    }
     let (ok, _, err) = run(&["--filter", "stauts == 1"])?;
     assert!(!ok && err.contains("unknown field 'stauts'"), "{err}");
     Ok(())

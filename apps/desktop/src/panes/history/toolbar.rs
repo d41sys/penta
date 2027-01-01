@@ -252,8 +252,7 @@ pub fn view(app: &App, cx: &Cx, log: Log) -> El<App> {
 fn picked_line(cx: &Cx, log: Log, picked: &super::Picked) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let value: String = picked
-        .value
+    let value: String = ui::text::sanitize_display(picked.value.as_str())
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();

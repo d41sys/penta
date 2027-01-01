@@ -5,8 +5,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use domain::store::{
-    CompiledRule, MAX_DISTINCT, MAX_MATCHES, TrafficSort, VALUE_BODY_LIMIT, VALUE_CHARS,
-    ValueCount, ValueTally,
+    CompiledRule, MAX_DISTINCT, MAX_MATCHES, TrafficQueryFilter, TrafficSort, VALUE_BODY_LIMIT,
+    VALUE_CHARS, ValueCount, ValueRule, ValueTally,
 };
 use weft::kit::Tone;
 use weft::{Act, Align, Builtin, Cursor, Cx, El, col, list, row};
@@ -35,7 +35,21 @@ pub struct State {
     generation: u64,
 }
 
+/// What results were collected with.
+struct Of {
+    /// Without the ids of a chosen value, which are kept apart so comparing copies none.
+    filter: TrafficQueryFilter,
+    picked: Option<Vec<i64>>,
+    in_scope_only: bool,
+    rule: ValueRule,
+}
+
 struct Run {
+    of: Of,
+    /// The filter has said which exchanges it shows.
+    matched: bool,
+    /// A value was cut to [`VALUE_CHARS`].
+    long: bool,
     /// Exchanges to read, and how many were.
     total: usize,
     done: usize,
@@ -47,6 +61,25 @@ struct Run {
     tally: Box<ValueTally>,
     /// The values, once the run ends.
     entries: Rc<[ValueCount]>,
+}
+
+fn of(h: &super::State) -> Of {
+    Of {
+        filter: h.unpicked_query(),
+        picked: h.picked.as_ref().map(|p| p.ids.clone()),
+        in_scope_only: h.filter.in_scope_only,
+        rule: h.values.draft.rule(),
+    }
+}
+
+/// The run, while its results belong to the filter and the rule now in force.
+fn current(h: &super::State) -> Option<&Run> {
+    h.values.run.as_ref().filter(|run| {
+        run.of.picked.as_deref() == h.picked.as_ref().map(|p| p.ids.as_slice())
+            && run.of.in_scope_only == h.filter.in_scope_only
+            && run.of.rule == h.values.draft.rule()
+            && run.of.filter == h.unpicked_query()
+    })
 }
 
 pub fn open(app: &mut App, log: Log) {
@@ -84,7 +117,13 @@ pub fn collect(app: &mut App, log: Log) {
     h.values.error = None;
     h.values.generation += 1;
     let generation = h.values.generation;
+    let of = of(h);
+    let filter = h.query();
+    let in_scope_only = of.in_scope_only;
     h.values.run = Some(Run {
+        of,
+        matched: false,
+        long: false,
         total: 0,
         done: 0,
         running: true,
@@ -93,10 +132,9 @@ pub fn collect(app: &mut App, log: Log) {
         tally: Box::default(),
         entries: Rc::from([]),
     });
-    let filter = h.query();
     let ids = host.with_scope(
         filter.expression.clone(),
-        h.filter.in_scope_only,
+        in_scope_only,
         move |store, scope| store.matching_traffic_ids(&filter, TrafficSort::default(), scope),
     );
     app.spawn(ids, move |app, _, result| {
@@ -111,6 +149,7 @@ pub fn collect(app: &mut App, log: Log) {
                 run.rows_cut = ids.len() > MAX_ROWS;
                 ids.truncate(MAX_ROWS);
                 run.total = ids.len();
+                run.matched = true;
                 run.unjudged = unjudged;
                 step(app, log, Arc::new((rule, ids)), generation);
             }
@@ -126,7 +165,13 @@ pub fn collect(app: &mut App, log: Log) {
 /// Reads the next exchanges, then asks for the ones after until all are read or Stop.
 fn step(app: &mut App, log: Log, job: Arc<(CompiledRule, Vec<i64>)>, generation: u64) {
     let Some(host) = app.host.clone() else { return };
-    let Some(run) = log.of_mut(app).values.run.as_mut() else {
+    let h = log.of_mut(app);
+    // The filter or the rule changed: what is left to read answers another question.
+    if current(h).is_none() {
+        h.values.run = None;
+        return;
+    }
+    let Some(run) = h.values.run.as_mut() else {
         return;
     };
     let from = run.done;
@@ -164,6 +209,10 @@ fn finish(app: &mut App, log: Log) {
     if let Some(run) = log.of_mut(app).values.run.as_mut() {
         run.running = false;
         run.entries = run.tally.sorted().into();
+        run.long = run
+            .entries
+            .iter()
+            .any(|e| e.value.chars().count() >= VALUE_CHARS);
     }
 }
 
@@ -179,7 +228,7 @@ pub fn stop(app: &mut App, log: Log) {
 /// Shows only the exchanges value `at` was found in.
 fn pick(app: &mut App, log: Log, at: usize) {
     let h = log.of_mut(app);
-    let Some(entry) = h.values.run.as_ref().and_then(|r| r.entries.get(at)) else {
+    let Some(entry) = current(h).and_then(|r| r.entries.get(at)) else {
         return;
     };
     let mut ids = entry.ids.clone();
@@ -194,7 +243,7 @@ fn pick(app: &mut App, log: Log, at: usize) {
 
 /// The values as tab-separated lines with their counts.
 fn copy(app: &mut App, act: &mut Act, log: Log) {
-    let Some(run) = &log.of(app).values.run else {
+    let Some(run) = current(log.of(app)) else {
         return;
     };
     let mut out = String::new();
@@ -217,7 +266,7 @@ fn copy(app: &mut App, act: &mut Act, log: Log) {
 /// The values as `exports/values-<ms>.csv` in the workspace, redacted as every export is.
 fn export(app: &mut App, log: Log) {
     let Some(host) = app.host.clone() else { return };
-    let Some(run) = &log.of(app).values.run else {
+    let Some(run) = current(log.of(app)) else {
         return;
     };
     let csv = ValueTally::csv(&run.entries);
@@ -245,6 +294,8 @@ fn report(cx: &Cx, run: &Run) -> Vec<String> {
             "history.values.progress",
             &[("done", &run.done), ("total", &run.total)],
         )
+    } else if !run.matched {
+        cx.text("history.values.stopped_early").to_string()
     } else {
         let t = &run.tally;
         let mut words = count("history.values.read", t.rows);
@@ -281,14 +332,18 @@ fn report(cx: &Cx, run: &Run) -> Vec<String> {
             ],
         ));
     }
-    if t.unread > 0 {
-        lines.push(count("history.values.unread", t.unread));
+    for (n, key) in [
+        (t.held_cut, "history.values.held_cut"),
+        (t.unread, "history.values.unread"),
+        (t.unreadable, "history.values.unreadable"),
+        (t.unparsed, "history.values.unparsed"),
+        (t.params_cut, "history.values.params_cut"),
+    ] {
+        if n > 0 {
+            lines.push(count(key, n));
+        }
     }
-    if run
-        .entries
-        .iter()
-        .any(|e| e.value.chars().count() >= VALUE_CHARS)
-    {
+    if run.long {
         lines.push(cx.format("history.values.long", &[("count", &VALUE_CHARS)]));
     }
     lines
@@ -313,8 +368,7 @@ fn table(cx: &Cx, log: Log, entries: &Rc<[ValueCount]>) -> El<App> {
             let Some(entry) = rows.get(i) else {
                 return weft::el();
             };
-            let value: String = entry
-                .value
+            let value: String = ui::text::sanitize_display(entry.value.as_str())
                 .chars()
                 .map(|c| if c.is_control() { ' ' } else { c })
                 .collect();
@@ -363,8 +417,9 @@ pub fn dialog(app: &App, cx: &Cx, log: Log) -> Vec<El<App>> {
     for field in rule_fields(app, cx, log, &log.key("values"), &values.draft, draft) {
         dialog = dialog.field(field);
     }
-    let running = values.run.as_ref().is_some_and(|r| r.running);
-    let found = values.run.as_ref().is_some_and(|r| !r.entries.is_empty());
+    let run = current(log.of(app));
+    let running = run.is_some_and(|r| r.running);
+    let found = run.is_some_and(|r| !r.entries.is_empty());
     let act = if running {
         ui::button(cx, &log.key("values-stop"), cx.text("ui.stop"), Kind::Quiet)
             .on_press(move |s: &mut App, _| stop(s, log))
@@ -414,7 +469,7 @@ pub fn dialog(app: &App, cx: &Cx, log: Log) -> Vec<El<App>> {
                 .w_full(),
         );
     }
-    if let Some(run) = &values.run {
+    if let Some(run) = run {
         dialog = dialog.field(
             col()
                 .key(log.key("values-report"))
@@ -428,12 +483,183 @@ pub fn dialog(app: &App, cx: &Cx, log: Log) -> Vec<El<App>> {
         );
         if !run.entries.is_empty() {
             dialog = dialog.field(table(cx, log, &run.entries));
-        } else if !run.running {
+        } else if !run.running && run.matched {
             dialog = dialog.field(ui::text::body(t, cx.text("history.values.none")));
         }
     }
     dialog
-        .close_only(cx.text("ui.close"))
+        .close_plain(cx.text("ui.close"))
         .on_dismiss(move |s: &mut App, _| close(s, log))
         .build(cx)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+
+    use domain::{TrafficRecord, WorkspaceLayout, WorkspaceStore};
+
+    use super::*;
+    use crate::backend::workspace_catalog::create_workspace_dir;
+
+    fn record(store: &WorkspaceStore, status: u16, token: &str) -> i64 {
+        store
+            .record_traffic(&TrafficRecord {
+                method: "GET".into(),
+                host: "app.test".into(),
+                path: "/".into(),
+                status_code: status,
+                response_headers_json: serde_json::json!([["X-Token", token]]).to_string(),
+                ..TrafficRecord::default()
+            })
+            .unwrap()
+    }
+
+    fn until(rt: &mut weft::Runtime<App>, what: &str, done: impl Fn(&App) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done(rt.state()) {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            rt.run_proxied();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn settle(rt: &mut weft::Runtime<App>) {
+        for _ in 0..20 {
+            rt.run_proxied();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// History open on three exchanges, with the rule of the value table on their token.
+    fn opened(temp: &Path) -> (PathBuf, weft::Runtime<App>) {
+        let dir = create_workspace_dir(&temp.join("w"), "W").unwrap();
+        let store = WorkspaceStore::open(WorkspaceLayout::from_root(&dir).db_file).unwrap();
+        for (status, token) in [(200, "a"), (200, "a"), (404, "=b")] {
+            record(&store, status, token);
+        }
+        let mut rt = weft::Runtime::new(
+            App::new(&dir, true),
+            crate::view,
+            (1280.0, 800.0),
+            1.0,
+            false,
+        );
+        crate::setup(&mut rt, true);
+        rt.update(|app, act| app.open_in_new_tab(act, crate::panes::Pane::History));
+        until(&mut rt, "the first load", |a| a.history.loaded);
+        rt.update(|app, _| {
+            app.history.values.open = true;
+            app.history.values.draft.name = "x-token".into();
+        });
+        (dir, rt)
+    }
+
+    fn collected(rt: &mut weft::Runtime<App>) {
+        rt.update(|app, _| collect(app, Log::History));
+        until(rt, "the values", |a| {
+            a.history.values.run.as_ref().is_some_and(|r| !r.running)
+        });
+    }
+
+    fn values(app: &App) -> Vec<(String, u64)> {
+        current(&app.history).map_or_else(Vec::new, |run| {
+            run.entries
+                .iter()
+                .map(|e| (e.value.clone(), e.count))
+                .collect()
+        })
+    }
+
+    fn exports(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir.join("exports"))
+            .into_iter()
+            .flatten()
+            .filter_map(|f| std::fs::read_to_string(f.ok()?.path()).ok())
+            .collect()
+    }
+
+    #[test]
+    fn values_are_collected_copied_exported_and_shown_by_value() {
+        let temp = tempfile::tempdir().unwrap();
+        let (dir, mut rt) = opened(temp.path());
+        collected(&mut rt);
+        assert_eq!(values(rt.state()), [("a".into(), 2), ("=b".into(), 1)]);
+        rt.update(|app, act| copy(app, act, Log::History));
+        assert_eq!(rt.clipboard().as_deref(), Some("a\t2\n=b\t1\n"));
+        rt.update(|app, _| export(app, Log::History));
+        settle(&mut rt);
+        assert_eq!(
+            exports(&dir),
+            ["value,count,exchanges\r\na,2,2 1\r\n\"'=b\",1,3\r\n"]
+        );
+        rt.update(|app, _| pick(app, Log::History, 1));
+        until(&mut rt, "the picked rows", |a| a.history.total == 1);
+        assert!(!rt.state().history.values.open);
+        assert_eq!(rt.state().history.rows[0].data.record.id, 3);
+        // Reopened over the narrowed list, what was read over all of it is not shown.
+        rt.update(|app, _| open(app, Log::History));
+        assert!(values(rt.state()).is_empty());
+    }
+
+    #[test]
+    fn values_of_another_filter_or_rule_are_not_shown_copied_exported_or_picked() {
+        let temp = tempfile::tempdir().unwrap();
+        let (dir, mut rt) = opened(temp.path());
+        for change in [
+            (|app: &mut App| app.history.filter.expression = "status == 404".into())
+                as fn(&mut App),
+            |app| app.history.values.draft.name = "server".into(),
+        ] {
+            rt.update(|app, _| {
+                app.history.filter.expression.clear();
+                app.history.values.draft.name = "x-token".into();
+                app.history.values.open = true;
+            });
+            collected(&mut rt);
+            rt.update(|app, act| {
+                change(app);
+                copy(app, act, Log::History);
+                export(app, Log::History);
+                pick(app, Log::History, 0);
+            });
+            settle(&mut rt);
+            assert!(values(rt.state()).is_empty());
+            assert!(rt.state().history.picked.is_none());
+            assert!(rt.clipboard().is_none() && exports(&dir).is_empty());
+            rt.advance(0.3);
+            rt.frame();
+            assert!(rt.rect_of("history-values-report").is_none());
+        }
+    }
+
+    #[test]
+    fn a_collection_stops_when_asked_or_when_its_question_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_dir, mut rt) = opened(temp.path());
+        rt.update(|app, _| {
+            collect(app, Log::History);
+            stop(app, Log::History);
+        });
+        settle(&mut rt);
+        let run = rt.state().history.values.run.as_ref().unwrap();
+        assert!(!run.running && !run.matched && run.done == 0);
+        rt.advance(0.3);
+        rt.frame();
+        let tree = rt.tree().to_string();
+        assert!(
+            tree.contains("Stopped before any exchange was read"),
+            "{tree}"
+        );
+        assert!(!tree.contains("No values found"), "{tree}");
+
+        rt.update(|app, _| {
+            collect(app, Log::History);
+            app.history.values.draft.name = "server".into();
+        });
+        settle(&mut rt);
+        assert!(rt.state().history.values.run.is_none());
+    }
 }

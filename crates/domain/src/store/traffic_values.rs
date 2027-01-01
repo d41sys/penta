@@ -8,6 +8,7 @@
 //! limit is reported when it is reached.
 
 use std::collections::{BTreeSet, HashMap};
+use std::ops::ControlFlow;
 
 use rusqlite::{OptionalExtension as _, params};
 use serde::{Deserialize, Serialize};
@@ -124,20 +125,6 @@ impl ValueRule {
         };
         format!("{side}.{}{sep}{}", self.kind.word(), self.name)
     }
-
-    /// The filter expression field that reads the same values, for the start of a condition.
-    #[must_use]
-    pub fn filter_field(&self) -> String {
-        if self.kind == ValueKind::Regex {
-            let side = match self.side {
-                ValueSide::Request => "req",
-                ValueSide::Response => "resp",
-            };
-            format!("{side} matches /{}/", self.name.replace('/', "\\/"))
-        } else {
-            self.spec()
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -244,56 +231,121 @@ impl CompiledRule {
     #[must_use]
     pub fn values(&self, message: &Message<'_>, chars: usize) -> Found {
         let mut out = Collect::new(chars);
+        let gaps = self.visit(message, chars, &mut |value| out.push(value));
+        let mut found = out.found;
+        found.body_cut = gaps.body_cut;
+        found.unparsed = gaps.unparsed;
+        found.params_cut = gaps.params_cut;
+        found
+    }
+
+    /// Gives `each` every value `message` holds, until it breaks, and says what could not be
+    /// looked at. A regex match is converted to text only as far as `chars` characters reach.
+    pub(super) fn visit(&self, message: &Message<'_>, chars: usize, each: Each<'_>) -> Gaps {
+        let mut gaps = Gaps::default();
         let body = message.body;
         let body = &body[..body.len().min(VALUE_BODY_LIMIT)];
-        if self.needs_body() && body.len() < message.body.len() {
-            out.found.body_cut = true;
-        }
+        gaps.body_cut = self.needs_body() && body.len() < message.body.len();
         let name = self.rule.name.as_str();
         match self.rule.kind {
             ValueKind::Header => {
-                for (key, value) in message.headers.iter() {
-                    if key.eq_ignore_ascii_case(name) {
-                        out.push(value);
-                    }
-                }
+                let _ = message
+                    .headers
+                    .iter()
+                    .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+                    .try_for_each(|(_, value)| each(value));
             }
             ValueKind::Cookie => {
-                for (key, value) in cookies(message.side, message.headers) {
-                    if key.eq_ignore_ascii_case(name) {
-                        out.push(value);
-                    }
-                }
+                let _ = cookies(message.side, message.headers)
+                    .into_iter()
+                    .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+                    .try_for_each(|(_, value)| each(value));
             }
             ValueKind::Param => {
-                params_of(message.path, message.headers, body, &mut |key, value| {
+                let read = params_of(message.path, message.headers, body, &mut |key, value| {
                     if key.eq_ignore_ascii_case(name) {
-                        out.push(value);
+                        each(value)
+                    } else {
+                        ControlFlow::Continue(())
                     }
                 });
+                gaps.unparsed = read.unparsed && !gaps.body_cut;
+                gaps.params_cut = read.cut;
             }
             ValueKind::Json => {
-                if let Ok(json) = serde_json::from_slice::<serde_json::Value>(body) {
-                    select(&json, &self.path, &mut out);
+                let content_type = message.headers.get("content-type").unwrap_or_default();
+                match parse_json(content_type, body) {
+                    Ok(Some(json)) => {
+                        let _ = select(&json, &self.path, each);
+                    }
+                    Ok(None) => {}
+                    // A cut body does not parse for being cut.
+                    Err(Unparsed) => gaps.unparsed = !gaps.body_cut,
                 }
             }
             ValueKind::Regex => {
                 if let Some(regex) = &self.regex {
                     let head = head_lines(message.headers);
-                    for text in [head.as_bytes(), body] {
-                        for found in regex.captures_iter(text) {
-                            if let Some(group) = found.get(usize::from(regex.captures_len() > 1)) {
-                                out.push_bytes(group.as_bytes());
-                            }
-                            if out.found.more {
-                                break;
-                            }
-                        }
-                    }
+                    // No more bytes than `chars` characters can take are converted.
+                    let most = chars.saturating_add(1).saturating_mul(4);
+                    let group = usize::from(regex.captures_len() > 1);
+                    let _ = [head.as_bytes(), body]
+                        .into_iter()
+                        .flat_map(|text| regex.captures_iter(text))
+                        .filter_map(|found| found.get(group))
+                        .try_for_each(|found| {
+                            let bytes = found.as_bytes();
+                            each(&String::from_utf8_lossy(&bytes[..bytes.len().min(most)]))
+                        });
                 }
             }
         }
-        out.found
+        gaps
+    }
+}
+
+/// Takes one value at a time; breaks when it wants no more.
+pub(super) type Each<'a> = &'a mut dyn FnMut(&str) -> ControlFlow<()>;
+
+/// What a rule could not look at in one message.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Gaps {
+    /// The body was longer than what was read of it.
+    pub body_cut: bool,
+    /// The body says or looks it is JSON and does not parse as it.
+    pub unparsed: bool,
+    /// There were parameters past the ones that are looked at.
+    pub params_cut: bool,
+}
+
+impl Gaps {
+    pub const fn any(self) -> bool {
+        self.body_cut || self.unparsed || self.params_cut
+    }
+}
+
+/// A body that is meant to be JSON and is not.
+pub(super) struct Unparsed;
+
+/// `body` as JSON, without a byte order mark or an anti-XSSI `)]}'` line. `None` when it is
+/// nothing that claims to be JSON.
+fn parse_json(content_type: &str, body: &[u8]) -> Result<Option<serde_json::Value>, Unparsed> {
+    let text = body.strip_prefix(b"\xef\xbb\xbf").unwrap_or(body);
+    let text = text
+        .strip_prefix(b")]}'")
+        .map_or(text, |rest| rest.strip_prefix(b",").unwrap_or(rest));
+    let Some(first) = text.iter().find(|b| !b.is_ascii_whitespace()) else {
+        return Ok(None);
+    };
+    match serde_json::from_slice(text) {
+        Ok(json) => Ok(Some(json)),
+        Err(_)
+            if matches!(first, b'{' | b'[')
+                || content_type.to_ascii_lowercase().contains("json") =>
+        {
+            Err(Unparsed)
+        }
+        Err(_) => Ok(None),
     }
 }
 
@@ -316,39 +368,42 @@ pub struct Found {
     pub more: bool,
     /// The body was longer than what was read of it.
     pub body_cut: bool,
-    /// The body is not held, so the rule could not look.
+    /// History holds only the start of the body.
+    pub held_cut: bool,
+    /// The body is not stored, so the rule could not look.
     pub unread: bool,
+    /// The body is stored and could not be read or decoded.
+    pub unreadable: bool,
+    /// The body says or looks it is JSON and does not parse as it.
+    pub unparsed: bool,
+    /// There were parameters past the [`MAX_PARAMS`] that are looked at.
+    pub params_cut: bool,
 }
 
-pub(super) struct Collect {
-    pub found: Found,
+struct Collect {
+    found: Found,
     chars: usize,
 }
 
 impl Collect {
-    pub fn new(chars: usize) -> Self {
+    fn new(chars: usize) -> Self {
         Self {
             found: Found::default(),
             chars,
         }
     }
 
-    pub fn push(&mut self, value: &str) {
+    fn push(&mut self, value: &str) -> ControlFlow<()> {
         if self.found.values.len() >= MAX_MATCHES {
             self.found.more = true;
-            return;
+            return ControlFlow::Break(());
         }
         let end = value
             .char_indices()
             .nth(self.chars)
             .map_or(value.len(), |(at, _)| at);
         self.found.values.push(value[..end].to_string());
-    }
-
-    fn push_bytes(&mut self, value: &[u8]) {
-        // No more bytes than `chars` characters can take are converted.
-        let most = self.chars.saturating_add(1).saturating_mul(4);
-        self.push(&String::from_utf8_lossy(&value[..value.len().min(most)]));
+        ControlFlow::Continue(())
     }
 }
 
@@ -358,7 +413,13 @@ fn head_lines(headers: &HeaderList) -> String {
 
 /// `(name, value)` of the request's `Cookie` pairs, or of each response `Set-Cookie`.
 pub(super) fn cookies(side: ValueSide, headers: &HeaderList) -> Vec<(&str, &str)> {
-    let pair = |s| str::split_once(s, '=').map(|(k, v): (&str, &str)| (k.trim(), v.trim()));
+    let pair = |s| {
+        str::split_once(s, '=').map(|(k, v): (&str, &str)| {
+            let v = v.trim();
+            let bare = v.strip_prefix('"').and_then(|v| v.strip_suffix('"'));
+            (k.trim(), bare.unwrap_or(v))
+        })
+    };
     let mut out = Vec::new();
     for (key, value) in headers.iter() {
         match side {
@@ -419,7 +480,39 @@ fn percent_decode(text: &[u8]) -> String {
 }
 
 /// The most parameters of one request that are looked at.
-const MAX_PARAMS: usize = 10_000;
+pub const MAX_PARAMS: usize = 10_000;
+
+/// How far [`params_of`] got.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct ParamsRead {
+    /// There were more than [`MAX_PARAMS`].
+    pub cut: bool,
+    /// The body is a form of parts or JSON and does not read as one.
+    pub unparsed: bool,
+}
+
+type EachParam<'a> = &'a mut dyn FnMut(&str, &str) -> ControlFlow<()>;
+
+/// The parameters still looked at, and whether one past them was met.
+struct Budget {
+    left: usize,
+    cut: bool,
+}
+
+impl Budget {
+    fn take(&mut self) -> ControlFlow<()> {
+        match self.left.checked_sub(1) {
+            Some(left) => {
+                self.left = left;
+                ControlFlow::Continue(())
+            }
+            None => {
+                self.cut = true;
+                ControlFlow::Break(())
+            }
+        }
+    }
+}
 
 /// Every parameter of a request: the URL query, then the body read as a form, a multipart form
 /// or JSON (each leaf under its own key).
@@ -427,54 +520,72 @@ pub(super) fn params_of(
     path: &str,
     headers: &HeaderList,
     body: &[u8],
-    each: &mut dyn FnMut(&str, &str),
-) {
-    let mut left = MAX_PARAMS;
-    let pairs = |text: &[u8], each: &mut dyn FnMut(&str, &str), left: &mut usize| {
+    each: EachParam<'_>,
+) -> ParamsRead {
+    let mut budget = Budget {
+        left: MAX_PARAMS,
+        cut: false,
+    };
+    let mut unparsed = false;
+    let pairs = |text: &[u8], each: EachParam<'_>, budget: &mut Budget| -> ControlFlow<()> {
         for pair in text.split(|&b| b == b'&').filter(|p| !p.is_empty()) {
-            let Some(rest) = left.checked_sub(1) else {
-                return;
-            };
-            *left = rest;
+            budget.take()?;
             let mut halves = pair.splitn(2, |&b| b == b'=');
             let name = percent_decode(halves.next().unwrap_or_default());
-            each(&name, &percent_decode(halves.next().unwrap_or_default()));
+            each(&name, &percent_decode(halves.next().unwrap_or_default()))?;
         }
+        ControlFlow::Continue(())
     };
     let query = path.split('#').next().unwrap_or_default();
-    if let Some((_, query)) = query.split_once('?') {
-        pairs(query.as_bytes(), each, &mut left);
+    let mut on = match query.split_once('?') {
+        Some((_, query)) => pairs(query.as_bytes(), each, &mut budget),
+        None => ControlFlow::Continue(()),
+    };
+    if on.is_continue() && !body.is_empty() {
+        let content_type = headers.get("content-type").unwrap_or_default();
+        let kind = content_type.to_ascii_lowercase();
+        on = if kind.contains("x-www-form-urlencoded") {
+            pairs(body, each, &mut budget)
+        } else if kind.contains("multipart/form-data") {
+            multipart(content_type, body, each, &mut budget).unwrap_or_else(|| {
+                unparsed = true;
+                ControlFlow::Continue(())
+            })
+        } else {
+            match parse_json(content_type, body) {
+                // A bare number or word is a parameter only of a body that says it is JSON.
+                Ok(Some(json)) if json.is_object() || json.is_array() || kind.contains("json") => {
+                    leaves(&json, "", each, &mut budget)
+                }
+                Ok(_) => ControlFlow::Continue(()),
+                Err(Unparsed) => {
+                    unparsed = true;
+                    ControlFlow::Continue(())
+                }
+            }
+        };
     }
-    if body.is_empty() {
-        return;
-    }
-    let content_type = headers.get("content-type").unwrap_or_default();
-    let kind = content_type.to_ascii_lowercase();
-    let first = body.iter().find(|b| !b.is_ascii_whitespace());
-    if kind.contains("x-www-form-urlencoded") {
-        pairs(body, each, &mut left);
-    } else if kind.contains("multipart/form-data") {
-        multipart(content_type, body, each, &mut left);
-    } else if (kind.contains("json") || matches!(first, Some(b'{' | b'[')))
-        && let Ok(json) = serde_json::from_slice::<serde_json::Value>(body)
-    {
-        leaves(&json, "", each, &mut left);
+    let _ = on;
+    ParamsRead {
+        cut: budget.cut,
+        unparsed,
     }
 }
 
-fn multipart(content_type: &str, body: &[u8], each: &mut dyn FnMut(&str, &str), left: &mut usize) {
-    let Some(boundary) = content_type
+/// `None` when the parts cannot be told apart.
+fn multipart(
+    content_type: &str,
+    body: &[u8],
+    each: EachParam<'_>,
+    budget: &mut Budget,
+) -> Option<ControlFlow<()>> {
+    let boundary = content_type
         .split(';')
         .filter_map(|p| p.trim().split_once('='))
         .find(|(k, _)| k.eq_ignore_ascii_case("boundary"))
         .map(|(_, v)| v.trim_matches('"'))
-        .filter(|v| !v.is_empty() && v.len() <= 200)
-    else {
-        return;
-    };
-    let Ok(delimiter) = regex::bytes::Regex::new(&regex::escape(&format!("--{boundary}"))) else {
-        return;
-    };
+        .filter(|v| !v.is_empty() && v.len() <= 200)?;
+    let delimiter = regex::bytes::Regex::new(&regex::escape(&format!("--{boundary}"))).ok()?;
     for part in delimiter.split(body).skip(1) {
         let Some(head_end) = part.windows(4).position(|w| w == b"\r\n\r\n") else {
             continue;
@@ -488,14 +599,17 @@ fn multipart(content_type: &str, body: &[u8], each: &mut dyn FnMut(&str, &str), 
         else {
             continue;
         };
-        let Some(rest) = left.checked_sub(1) else {
-            return;
-        };
-        *left = rest;
         let value = &part[head_end + 4..];
         let value = value.strip_suffix(b"\r\n").unwrap_or(value);
-        each(name, &String::from_utf8_lossy(value));
+        let on = budget
+            .take()
+            .is_continue()
+            .then(|| each(name, &String::from_utf8_lossy(value)));
+        if on != Some(ControlFlow::Continue(())) {
+            return Some(ControlFlow::Break(()));
+        }
     }
+    Some(ControlFlow::Continue(()))
 }
 
 /// The text of a JSON value as it is shown and compared: a string as it is, the rest as JSON.
@@ -510,59 +624,41 @@ fn json_text(value: &serde_json::Value) -> std::borrow::Cow<'_, str> {
 fn leaves(
     value: &serde_json::Value,
     key: &str,
-    each: &mut dyn FnMut(&str, &str),
-    left: &mut usize,
-) {
+    each: EachParam<'_>,
+    budget: &mut Budget,
+) -> ControlFlow<()> {
     match value {
         serde_json::Value::Object(map) => {
-            for (k, v) in map {
-                leaves(v, k, each, left);
-            }
+            map.iter().try_for_each(|(k, v)| leaves(v, k, each, budget))
         }
         serde_json::Value::Array(items) => {
-            for v in items {
-                leaves(v, key, each, left);
-            }
+            items.iter().try_for_each(|v| leaves(v, key, each, budget))
         }
         scalar => {
-            if let Some(rest) = left.checked_sub(1) {
-                *left = rest;
-                each(key, &json_text(scalar));
-            }
+            budget.take()?;
+            each(key, &json_text(scalar))
         }
     }
 }
 
-fn select(value: &serde_json::Value, path: &[Step], out: &mut Collect) {
-    if out.found.more {
-        return;
-    }
+fn select(value: &serde_json::Value, path: &[Step], each: Each<'_>) -> ControlFlow<()> {
     let Some((step, rest)) = path.split_first() else {
-        out.push(&json_text(value));
-        return;
+        return each(&json_text(value));
     };
     match (step, value) {
-        (Step::Key(key), serde_json::Value::Object(map)) => {
-            if let Some(v) = map.get(key) {
-                select(v, rest, out);
-            }
-        }
-        (Step::Index(at), serde_json::Value::Array(items)) => {
-            if let Some(v) = items.get(*at) {
-                select(v, rest, out);
-            }
-        }
+        (Step::Key(key), serde_json::Value::Object(map)) => map
+            .get(key)
+            .map_or(ControlFlow::Continue(()), |v| select(v, rest, each)),
+        (Step::Index(at), serde_json::Value::Array(items)) => items
+            .get(*at)
+            .map_or(ControlFlow::Continue(()), |v| select(v, rest, each)),
         (Step::Each, serde_json::Value::Array(items)) => {
-            for v in items {
-                select(v, rest, out);
-            }
+            items.iter().try_for_each(|v| select(v, rest, each))
         }
         (Step::Each, serde_json::Value::Object(map)) => {
-            for v in map.values() {
-                select(v, rest, out);
-            }
+            map.values().try_for_each(|v| select(v, rest, each))
         }
-        _ => {}
+        _ => ControlFlow::Continue(()),
     }
 }
 
@@ -590,8 +686,16 @@ pub struct ValueTally {
     pub matches_cut: u64,
     /// Exchanges whose body was read only up to [`VALUE_BODY_LIMIT`].
     pub bodies_cut: u64,
-    /// Exchanges whose body is not held.
+    /// Exchanges whose body History holds only the start of.
+    pub held_cut: u64,
+    /// Exchanges whose body is not stored.
     pub unread: u64,
+    /// Exchanges whose stored body could not be read or decoded.
+    pub unreadable: u64,
+    /// Exchanges whose JSON does not parse.
+    pub unparsed: u64,
+    /// Exchanges with more than [`MAX_PARAMS`] parameters.
+    pub params_cut: u64,
 }
 
 impl ValueTally {
@@ -599,7 +703,11 @@ impl ValueTally {
         self.rows += 1;
         self.matches_cut += u64::from(found.more);
         self.bodies_cut += u64::from(found.body_cut);
+        self.held_cut += u64::from(found.held_cut);
         self.unread += u64::from(found.unread);
+        self.unreadable += u64::from(found.unreadable);
+        self.unparsed += u64::from(found.unparsed);
+        self.params_cut += u64::from(found.params_cut);
         for value in &found.values {
             let at = match self.at.get(value) {
                 Some(&at) => at,
@@ -662,6 +770,14 @@ struct Stored {
     blobs: [Option<String>; 2],
     request_body_missing: bool,
     response_cut: bool,
+    state: String,
+}
+
+impl Stored {
+    /// Whether the row can no longer change: only a pending or interrupted one is written again.
+    fn settled(&self) -> bool {
+        !matches!(self.state.as_str(), "pending" | "interrupted")
+    }
 }
 
 /// Rows read from the database at one taking of its lock.
@@ -676,7 +792,7 @@ impl WorkspaceStore {
         let mut stmt = conn.prepare_cached(
             "SELECT path, status_code, method, request_headers_json, response_headers_json,
                     request_blob_hash, response_blob_hash, request_body_missing,
-                    instr(state_reason, ?2) > 0 OR instr(state_reason, ?3) > 0
+                    instr(state_reason, ?2) > 0 OR instr(state_reason, ?3) > 0, state
              FROM traffic_exchanges WHERE id = ?1",
         )?;
         let mut out = Vec::with_capacity(ids.len());
@@ -692,6 +808,7 @@ impl WorkspaceStore {
                         blobs: [row.get(5)?, row.get(6)?],
                         request_body_missing: row.get(7)?,
                         response_cut: row.get(8)?,
+                        state: row.get(9)?,
                     })
                 })
                 .optional()?,
@@ -703,19 +820,18 @@ impl WorkspaceStore {
     fn found_in(&self, row: &Stored, rule: &CompiledRule) -> Found {
         let at = usize::from(rule.rule.side == ValueSide::Response);
         let headers = HeaderList::from_json(&row.headers[at]).unwrap_or_default();
-        let mut unread = false;
+        let (mut unread, mut unreadable) = (false, false);
         let mut body = Vec::new();
         // A `HEAD` or `304` answer names a body it does not send.
         if rule.needs_body() {
             match (&row.blobs[at], &self.body_reader) {
-                (Some(hash), Some(reader)) => {
+                (Some(hash), reader) => {
                     let encoding = headers.get_joined("content-encoding");
-                    match reader(hash, encoding.as_deref()) {
+                    match reader.as_ref().and_then(|r| r(hash, encoding.as_deref())) {
                         Some(bytes) => body = bytes,
-                        None => unread = true,
+                        None => unreadable = true,
                     }
                 }
-                (Some(_), None) => unread = true,
                 (None, _) => {
                     unread = at == 0 && row.request_body_missing
                         || at == 1
@@ -727,6 +843,7 @@ impl WorkspaceStore {
                 }
             }
         }
+        let held_cut = at == 1 && row.response_cut && rule.needs_body();
         let mut found = rule.values(
             &Message {
                 side: rule.rule.side,
@@ -737,7 +854,10 @@ impl WorkspaceStore {
             VALUE_CHARS,
         );
         found.unread = unread;
-        found.body_cut |= at == 1 && row.response_cut && rule.needs_body();
+        found.unreadable = unreadable;
+        found.held_cut = held_cut;
+        // Only the start is there: that it does not parse says nothing.
+        found.unparsed &= !held_cut;
         found
     }
 
@@ -758,27 +878,40 @@ impl WorkspaceStore {
         Ok(out)
     }
 
-    /// The first value `rule` finds in each of `ids`, remembered until the row changes.
+    /// The first value `rule` finds in each of `ids`. A row that can no longer change is read
+    /// once and not fetched again.
     pub(super) fn first_values(
         &self,
         ids: &[i64],
         rule: &CompiledRule,
     ) -> Result<HashMap<i64, String>, StoreError> {
         let asked = super::traffic_query::hash_of(&rule.rule);
+        let cache = || {
+            self.first_values
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
         let mut out = HashMap::with_capacity(ids.len());
-        for chunk in ids.chunks(READ_CHUNK) {
+        let mut fetch = Vec::new();
+        {
+            let cache = cache();
+            for &id in ids {
+                match cache.get(&(asked, id)) {
+                    Some((None, value)) => out.extend(value.clone().map(|v| (id, v))),
+                    _ => fetch.push(id),
+                }
+            }
+        }
+        for chunk in fetch.chunks(READ_CHUNK) {
             for row in self.stored_rows(chunk)? {
-                let seen = super::traffic_query::hash_of(&row);
+                let seen = (!row.settled()).then(|| super::traffic_query::hash_of(&row));
                 let key = (asked, row.id);
-                let cache = || {
-                    self.first_values
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                };
-                let known = cache()
-                    .get(&key)
-                    .filter(|(at, _)| *at == seen)
-                    .map(|(_, value)| value.clone());
+                let known = seen.and_then(|seen| {
+                    cache()
+                        .get(&key)
+                        .filter(|(at, _)| *at == Some(seen))
+                        .map(|(_, value)| value.clone())
+                });
                 let value = known.unwrap_or_else(|| {
                     let value = self.found_in(&row, rule).values.into_iter().next();
                     let mut cache = cache();
@@ -1017,10 +1150,9 @@ mod tests {
             ("resp.json.items[0].id == 1", &[1]),
             ("resp.json.$.user.id < 10", &[1]),
             ("resp.json.user.id.eq:7", &[1]),
-            ("resp matches /set-cookie: sid=/i", &[1]),
             ("note contains idor", &[2]),
             ("color == red", &[2]),
-            ("in_scope", &[1, 2]),
+            ("in_scope == true", &[1, 2]),
         ];
         for (expression, expected) in cases {
             assert_eq!(bench.ids(expression)?, *expected, "{expression}");
@@ -1053,7 +1185,7 @@ mod tests {
         assert_eq!(bench.ids("resp.cookie.sid != xyz")?, [2, 3]);
         // Without a scope the condition is refused rather than guessed.
         let filter = TrafficQueryFilter {
-            expression: Some("in_scope".into()),
+            expression: Some("in_scope:true".into()),
             ..TrafficQueryFilter::default()
         };
         let err = bench
@@ -1210,7 +1342,9 @@ mod tests {
         assert_eq!(big[0].values.len(), MAX_MATCHES);
         assert!(big[0].more && big[0].body_cut);
         assert!(big[1].values.is_empty() && big[1].body_cut);
-        assert_eq!(found[1].1[2], Found::default());
+        // Nested past what is parsed: said, not "no value".
+        let deep = &found[1].1[2];
+        assert!(deep.values.is_empty() && deep.unparsed);
         assert_eq!(found[2].1[3].values, ["a", "ok"]);
         let long = rule("resp.regex:(?s)(a.*)").values(
             &Message {
@@ -1241,7 +1375,8 @@ mod tests {
             TrafficSort::default(),
             None,
         )?;
-        assert_eq!((ids, unread), (vec![], 1));
+        // The cut body and the one nested too deep.
+        assert_eq!((ids, unread), (vec![], 2));
         Ok(())
     }
 
@@ -1280,6 +1415,286 @@ mod tests {
         assert_eq!(sorted(false, 3)?, [3, 4]);
         assert_eq!(sorted(true, 0)?, [3, 5, 2]);
         assert_eq!(sorted(true, 3)?, [1, 4]);
+        Ok(())
+    }
+
+    fn answer(body: impl Into<Vec<u8>>, headers: &'static [(&str, &str)]) -> Seed {
+        Seed {
+            response: headers,
+            response_body: body.into(),
+            ..Seed::default()
+        }
+    }
+
+    /// The ids `expression` keeps and how many rows it could not decide.
+    fn judged(bench: &Bench, expression: &str) -> Result<(Vec<i64>, u64), StoreError> {
+        let filter = TrafficQueryFilter {
+            expression: Some(expression.into()),
+            ..TrafficQueryFilter::default()
+        };
+        let (mut ids, unread) =
+            bench
+                .store
+                .matching_traffic_ids(&filter, TrafficSort::default(), None)?;
+        ids.sort_unstable();
+        Ok((ids, unread))
+    }
+
+    #[test]
+    fn a_filter_tests_every_value_past_the_match_limit() -> TestResult {
+        let bench = Bench::new()?;
+        let items: Vec<String> = (0..1500).map(|i| i.to_string()).collect();
+        bench.add("", &answer(format!("{{\"n\":[{}]}}", items.join(",")), &[]))?;
+        assert_eq!(judged(&bench, "resp.json.n[*] == 1400")?, (vec![1], 0));
+        assert_eq!(judged(&bench, "resp.json.n[*] != 1400")?, (vec![], 0));
+        assert_eq!(judged(&bench, "resp.json.n[*] == 9999")?, (vec![], 0));
+        assert_eq!(judged(&bench, "resp.json.n[*] != 9999")?, (vec![1], 0));
+        Ok(())
+    }
+
+    #[test]
+    fn what_was_not_fully_read_is_undecided_either_way() -> TestResult {
+        let bench = Bench::new()?;
+        bench.add("", &answer(&b"{\"role\":\"admin\",}"[..], &[]))?;
+        bench.add("", &answer(&b"\xef\xbb\xbf{\"role\":\"admin\"}"[..], &[]))?;
+        bench.add("", &answer(&b")]}',\n{\"role\":\"admin\"}"[..], &[]))?;
+        bench.add("", &answer(&b"<p>hello</p>"[..], &[]))?;
+        assert_eq!(judged(&bench, "resp.json.role == admin")?, (vec![2, 3], 1));
+        assert_eq!(judged(&bench, "resp.json.role != admin")?, (vec![4], 1));
+        let found = bench
+            .store
+            .exchange_values(&[1], &[rule("resp.json.role")])?;
+        assert!(found[0].1[0].unparsed);
+
+        let bench = Bench::new()?;
+        let query = "a=1&".repeat(MAX_PARAMS) + "late=1";
+        let path: &'static str = Box::leak(format!("/?{query}").into_boxed_str());
+        bench.add(
+            "",
+            &Seed {
+                path,
+                ..Seed::default()
+            },
+        )?;
+        assert_eq!(judged(&bench, "req.param.late == 1")?, (vec![], 1));
+        assert_eq!(judged(&bench, "req.param.late != 1")?, (vec![], 1));
+        assert_eq!(judged(&bench, "req.param.a == 1")?, (vec![1], 0));
+        let found = bench
+            .store
+            .exchange_values(&[1], &[rule("req.param.late")])?;
+        assert!(found[0].1[0].params_cut);
+        Ok(())
+    }
+
+    #[test]
+    fn what_a_value_could_not_be_read_from_is_told_apart() -> TestResult {
+        let bench = Bench::new()?;
+        bench.add(
+            "",
+            &answer(&b"token=1"[..], &[("Set-Cookie", "sid=\"a b\"; Path=/")]),
+        )?;
+        let cut = bench.add("", &answer(&b"token=2"[..], &[]))?;
+        bench.add("", &answer(&b"token=3"[..], &[]))?;
+        bench.store.conn.lock().map_err(|_| "poisoned")?.execute(
+            "UPDATE traffic_exchanges SET state_reason = ?2 WHERE id = ?1",
+            rusqlite::params![cut, super::super::CUT_BODY_REASON],
+        )?;
+        bench
+            .blobs
+            .lock()
+            .map_err(|_| "poisoned")?
+            .remove(blake3::hash(b"token=3").to_hex().as_str());
+        let found = bench.store.exchange_values(
+            &[1, 2, 3],
+            &[rule(r"resp.regex:token=\d"), rule("resp.cookie.sid")],
+        )?;
+        assert_eq!(found[0].1[1].values, ["a b"]);
+        assert!(found[1].1[0].held_cut && !found[1].1[0].body_cut);
+        assert!(found[2].1[0].unreadable && !found[2].1[0].unread);
+        Ok(())
+    }
+
+    #[test]
+    fn a_long_json_body_is_cut_not_invalid() -> TestResult {
+        let bench = Bench::new()?;
+        let long = format!(r#"{{"pad":"{}","n":1}}"#, "x".repeat(5 << 20));
+        bench.add("", &answer(long, &[]))?;
+        let found = bench
+            .store
+            .exchange_values(&[1], &[rule("resp.json.n"), rule("resp.json.pad")])?;
+        for found in &found[0].1 {
+            assert!(found.body_cut && !found.unparsed, "{:?}", found.unparsed);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_bare_word_or_number_is_a_parameter_only_of_a_json_body() -> TestResult {
+        let bench = Bench::new()?;
+        for kind in [
+            &[("Content-Type", "text/plain")][..],
+            &[("Content-Type", "application/json")],
+        ] {
+            bench.add(
+                "",
+                &Seed {
+                    request: kind,
+                    request_body: b"42".to_vec(),
+                    ..Seed::default()
+                },
+            )?;
+        }
+        assert_eq!(bench.ids("req.param_value == 42")?, [2]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_row_written_again_while_it_is_judged_stays_in_the_result() -> TestResult {
+        let bench = Bench::new()?;
+        let record = TrafficRecord {
+            host: "app.test".into(),
+            path: "/needle".into(),
+            request_headers_json: "[]".into(),
+            response_headers_json: "[]".into(),
+            state: crate::store::TrafficState::Pending,
+            ..TrafficRecord::default()
+        };
+        let first = bench.store.record_traffic_with_fts(&record, "", "")?;
+        // A second row, so the first one's texts do not take the same place again.
+        bench
+            .store
+            .record_traffic_with_fts(&TrafficRecord::default(), "", "")?;
+        let once = std::sync::atomic::AtomicBool::new(false);
+        // Asked between the two reads, with the database free.
+        let scope = |_: &str| {
+            if !once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                let shown = bench
+                    .store
+                    .show_arriving_traffic(first, &record, "", "more", None);
+                assert!(matches!(shown, Ok(true)), "{shown:?}");
+            }
+            true
+        };
+        let filter = TrafficQueryFilter {
+            expression: Some("path contains needle and resp contains more".into()),
+            ..TrafficQueryFilter::default()
+        };
+        let found = bench.store.matching_traffic_ids(
+            &filter,
+            TrafficSort::default(),
+            Some(ScopeCheck {
+                contains: &scope,
+                only: true,
+            }),
+        )?;
+        assert_eq!(found, (vec![first], 0));
+        Ok(())
+    }
+
+    #[test]
+    fn older_words_and_the_response_text_filter_as_before() -> TestResult {
+        let bench = Bench::new()?;
+        bench.add(
+            "alice",
+            &Seed {
+                path: "/account/size/in_scope",
+                ..Seed::default()
+            },
+        )?;
+        bench.add("alice", &answer(&b"x"[..], &[("X-A", "1")]))?;
+        // New with the columns, so it is a field on its own as `tls` is.
+        assert_eq!(bench.ids("in_scope")?, [1, 2]);
+        assert_eq!(bench.ids("!in_scope")?, Vec::<i64>::new());
+        for word in ["account", "size"] {
+            assert_eq!(bench.ids(word)?, [1], "{word}");
+        }
+        assert_eq!(bench.ids("size > 0")?, [2]);
+        assert_eq!(bench.ids("in_scope == true")?, [1, 2]);
+        assert_eq!(bench.ids("account == alice")?, [1, 2]);
+        // The status, the headers as stored, a blank line and the body.
+        assert_eq!(bench.ids(r#"resp matches /^200 \[\[.*\]\]\n\nx$/"#)?, [2]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_row_that_completes_takes_its_new_place_in_a_value_sort() -> TestResult {
+        let bench = Bench::new()?;
+        bench.add("", &answer(&br#"{"n":5}"#[..], &[]))?;
+        let mut record = TrafficRecord {
+            method: "GET".into(),
+            host: "app.test".into(),
+            path: "/late".into(),
+            response_headers_json: "[]".into(),
+            request_headers_json: "[]".into(),
+            state: crate::store::TrafficState::Pending,
+            ..TrafficRecord::default()
+        };
+        let late = bench.store.record_traffic_with_fts(&record, "", "")?;
+        let rule = ValueRule::parse("resp.json.n").unwrap();
+        let sorted = || {
+            bench
+                .store
+                .query_traffic_by_value(
+                    &TrafficQueryFilter::default(),
+                    &rule,
+                    false,
+                    TrafficPage {
+                        offset: 0,
+                        limit: 9,
+                    },
+                    None,
+                )
+                .map(|r| r.rows.iter().map(|r| r.record.id).collect::<Vec<_>>())
+        };
+        assert_eq!(sorted()?, [1, late]);
+        let body = br#"{"n":1}"#;
+        let hash = blake3::hash(body).to_hex().to_string();
+        bench
+            .blobs
+            .lock()
+            .map_err(|_| "poisoned")?
+            .insert(hash.clone(), body.to_vec());
+        record.status_code = 200;
+        record.response_blob_hash = Some(hash);
+        record.state = crate::store::TrafficState::Complete;
+        assert!(
+            bench
+                .store
+                .complete_traffic(late, &record, "", "{}", None)?
+        );
+        assert_eq!(sorted()?, [late, 1]);
+        Ok(())
+    }
+
+    #[test]
+    fn recording_goes_on_while_rows_are_judged() -> TestResult {
+        let bench = Bench::new()?;
+        bench.add("", &Seed::default())?;
+        let recorded = std::sync::atomic::AtomicBool::new(false);
+        let scope = |_: &str| {
+            let store = bench.store.clone();
+            let (done, wait) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = done.send(store.record_traffic_with_fts(&TrafficRecord::default(), "", ""));
+            });
+            if wait.recv_timeout(std::time::Duration::from_secs(5)).is_ok() {
+                recorded.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            true
+        };
+        let filter = TrafficQueryFilter {
+            expression: Some("req.header.x == 1".into()),
+            ..TrafficQueryFilter::default()
+        };
+        bench.store.matching_traffic_ids(
+            &filter,
+            TrafficSort::default(),
+            Some(ScopeCheck {
+                contains: &scope,
+                only: true,
+            }),
+        )?;
+        assert!(recorded.into_inner());
         Ok(())
     }
 
@@ -1328,6 +1743,29 @@ mod tests {
             let n = bench.ids(expression)?.len();
             println!("filter {expression}: {n} in {:?}", started.elapsed());
         }
+        let sort_rule = ValueRule::parse("resp.json.user.id").unwrap();
+        let sort = || {
+            bench.store.query_traffic_by_value(
+                &TrafficQueryFilter::default(),
+                &sort_rule,
+                false,
+                TrafficPage {
+                    offset: 0,
+                    limit: 200,
+                },
+                None,
+            )
+        };
+        let started = std::time::Instant::now();
+        sort()?;
+        println!("sort by own column, first: {:?}", started.elapsed());
+        bench.add("", &answer(&br#"{"user":{"id":3}}"#[..], &[]))?;
+        let started = std::time::Instant::now();
+        sort()?;
+        println!(
+            "sort by own column, one row arrived: {:?}",
+            started.elapsed()
+        );
         let ids: Vec<i64> = (1..=20_000).collect();
         let started = std::time::Instant::now();
         let mut tally = ValueTally::default();

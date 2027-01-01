@@ -115,6 +115,7 @@ pub fn cell_text(strings: &Strings, found: &Found) -> String {
         if at > 0 {
             text.push_str(", ");
         }
+        let value = ui::text::sanitize_display(value.as_str());
         text.extend(value.chars().map(|c| if c.is_control() { ' ' } else { c }));
     }
     let mut note = |words: String| {
@@ -123,8 +124,16 @@ pub fn cell_text(strings: &Strings, found: &Found) -> String {
         }
         text.push_str(&words);
     };
-    if found.unread {
-        note(strings.get("history.own.unread").to_string());
+    for (hit, key) in [
+        (found.unread, "history.own.unread"),
+        (found.unreadable, "history.own.unreadable"),
+        (found.held_cut, "history.own.held_cut"),
+        (found.unparsed, "history.own.unparsed"),
+        (found.params_cut, "history.own.params_cut"),
+    ] {
+        if hit {
+            note(strings.get(key).to_string());
+        }
     }
     if found.body_cut {
         note(strings.format("history.own.cut", &[("size", &(VALUE_BODY_LIMIT >> 20))]));
@@ -142,13 +151,15 @@ pub fn compute(app: &mut App, log: Log) {
     if h.own.is_empty() || h.own_busy {
         return;
     }
-    let ids: Vec<i64> = h
+    // Each row with the number of its reading: what is found belongs to that reading.
+    let asked: Vec<(i64, u64)> = h
         .rows
         .iter()
         .filter(|r| r.own.is_none())
         .take(CHUNK)
-        .map(|r| r.data.record.id)
+        .map(|r| (r.data.record.id, r.rev))
         .collect();
+    let ids: Vec<i64> = asked.iter().map(|&(id, _)| id).collect();
     if ids.is_empty() {
         return;
     }
@@ -159,35 +170,33 @@ pub fn compute(app: &mut App, log: Log) {
         .collect();
     h.own_busy = true;
     let generation = h.own_generation;
-    app.spawn(
-        host.exchange_values(ids.clone(), rules),
-        move |app, _, result| {
-            let h = log.of_mut(app);
-            h.own_busy = false;
-            if h.own_generation != generation {
-                return compute(app, log);
+    app.spawn(host.exchange_values(ids, rules), move |app, _, result| {
+        let h = log.of_mut(app);
+        h.own_busy = false;
+        if h.own_generation != generation {
+            return compute(app, log);
+        }
+        match result {
+            Ok(found) => {
+                h.set_cells(&asked, found);
+                compute(app, log);
             }
-            match result {
-                Ok(found) => {
-                    h.set_cells(&ids, found);
-                    compute(app, log);
-                }
-                Err(e) => app.toast(
-                    Tone::Danger,
-                    app.format("history.own.failed", &[("error", &e)]),
-                ),
-            }
-        },
-    );
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format("history.own.failed", &[("error", &e)]),
+            ),
+        }
+    });
 }
 
 impl super::State {
-    /// Gives each row of `ids` what was found for it; one deleted meanwhile gets none.
-    fn set_cells(&mut self, ids: &[i64], found: Vec<(i64, Vec<Found>)>) {
+    /// Gives each row of `asked` what was found for it. One deleted meanwhile gets none, and
+    /// one read again meanwhile is asked about again.
+    fn set_cells(&mut self, asked: &[(i64, u64)], found: Vec<(i64, Vec<Found>)>) {
         let mut found: std::collections::HashMap<i64, Vec<Found>> = found.into_iter().collect();
         for at in 0..self.rows.len() {
             let id = self.rows[at].data.record.id;
-            if !ids.contains(&id) {
+            if !asked.contains(&(id, self.rows[at].rev)) {
                 continue;
             }
             let cells: Rc<[Found]> = found.remove(&id).unwrap_or_default().into();
@@ -423,7 +432,7 @@ pub fn editor(app: &App, cx: &Cx, log: Log) -> Vec<El<App>> {
         &log.key("own-title-field"),
         title_label,
         ui::field(cx, &log.key("own-title"), title_label, e.title.clone())
-            .placeholder(e.draft.name.clone())
+            .placeholder(ui::text::sanitize_display(e.draft.name.as_str()))
             .on_change(move |s: &mut App, _, v| {
                 if let Some(e) = log.of_mut(s).column_editor.as_mut() {
                     e.title = v;
@@ -447,11 +456,12 @@ pub fn editor(app: &App, cx: &Cx, log: Log) -> Vec<El<App>> {
     for field in rule_fields(app, cx, log, &log.key("own"), &e.draft, editor_draft) {
         dialog = dialog.field(field);
     }
-    if !e.draft.name.trim().is_empty() {
-        // The same values in the filter.
+    // The same values in the filter. A regex of a column reads header lines, which the
+    // filter's `matches` does not, so it has no such line.
+    if !e.draft.name.trim().is_empty() && e.draft.kind != ValueKind::Regex {
         let words = cx.format(
             "history.own.in_filter",
-            &[("field", &e.draft.rule().filter_field())],
+            &[("field", &e.draft.rule().spec())],
         );
         dialog = dialog.field(
             ui::text::caption(t, words)
@@ -488,11 +498,12 @@ pub fn manage(app: &App, cx: &Cx, log: Log) -> El<App> {
         .child(ui::text::label(t, cx.text("history.own.heading")));
     let last = h.own.len().saturating_sub(1);
     for (i, column) in h.own.iter().enumerate() {
+        let title = ui::text::sanitize_display(column.title.as_str());
         let button = |what: &str, words: &str, icon: Builtin| {
             ui::icon_button(
                 cx,
                 &log.key(&format!("own-{what}-{i}")),
-                &cx.format(words, &[("title", &column.title)]),
+                &cx.format(words, &[("title", &title)]),
                 icon,
             )
         };
@@ -507,9 +518,12 @@ pub fn manage(app: &App, cx: &Cx, log: Log) -> El<App> {
                 .w_full()
                 .align(Align::Center)
                 .child(
-                    ui::text::body(t, column.title.clone())
+                    ui::text::body(t, title.clone())
                         .max_lines(1)
-                        .tooltip(format!("{} · {}", column.title, column.rule.spec()))
+                        .tooltip(ui::text::sanitize_display(format!(
+                            "{title} · {}",
+                            column.rule.spec()
+                        )))
                         .w(0.0)
                         .grow(1.0),
                 )
@@ -584,6 +598,42 @@ impl super::State {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    fn rows(state: &mut super::super::State, status: u16) {
+        let store = domain::WorkspaceStore::open_in_memory().unwrap();
+        store
+            .record_traffic(&domain::TrafficRecord {
+                status_code: status,
+                ..domain::TrafficRecord::default()
+            })
+            .unwrap();
+        let page = domain::store::TrafficPage {
+            offset: 0,
+            limit: 1,
+        };
+        let read = store
+            .query_traffic(
+                &domain::store::TrafficQueryFilter::default(),
+                domain::store::TrafficSort::default(),
+                page,
+            )
+            .unwrap();
+        state.rows = state.wrap_all(read.rows);
+    }
+
+    #[test]
+    fn what_was_read_for_a_row_since_replaced_is_dropped() {
+        let mut state = super::super::State::new(Log::History);
+        rows(&mut state, 0);
+        let asked = [(1, state.rows[0].rev)];
+        // The answer arrived while the column's values were being read.
+        rows(&mut state, 200);
+        state.set_cells(&asked, vec![(1, vec![Found::default()])]);
+        assert!(state.rows[0].own.is_none(), "it is asked about again");
+        let asked = [(1, state.rows[0].rev)];
+        state.set_cells(&asked, vec![(1, vec![Found::default()])]);
+        assert!(state.rows[0].own.is_some());
+    }
 
     #[test]
     fn a_saved_list_brings_only_the_rules_that_read() {
