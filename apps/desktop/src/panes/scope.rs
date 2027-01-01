@@ -295,6 +295,10 @@ pub struct State {
     editing: Option<usize>,
     /// `None` until read.
     record: Option<bool>,
+    /// How many times the record switch was set, and how many of those are not stored yet: a
+    /// read that either overlaps may hold the value from before.
+    record_changes: u32,
+    record_writes: u32,
     saving: bool,
     /// Rules read from a Burp options file, waiting for the operator to confirm them.
     import: Option<BurpScope>,
@@ -410,7 +414,15 @@ pub fn on_lag(app: &mut App) {
 pub fn revert(app: &mut App) {
     let Some(host) = app.host.clone() else { return };
     app.target_scope.loading = true;
-    app.spawn(host.scope_load(), |app, _, loaded| {
+    let apply = reading(app);
+    app.spawn(host.scope_load(), move |app, _, loaded| apply(app, loaded));
+}
+
+/// What to do with the scope a read that starts now brings back.
+fn reading(app: &App) -> impl FnOnce(&mut App, Loaded) + Send + 'static {
+    let changes = app.target_scope.record_changes;
+    let writing = app.target_scope.record_writes > 0;
+    move |app, loaded| {
         let policy = loaded.policy;
         let saved = Saved {
             hosts: Hosts {
@@ -427,9 +439,11 @@ pub fn revert(app: &mut App) {
         s.deny_text = saved.hosts.deny.join(", ");
         s.loopback = saved.hosts.allow_loopback_lab;
         s.set_rules(saved.rules.clone());
-        s.record = Some(loaded.record_out_of_scope);
+        if !writing && s.record_changes == changes {
+            s.record = Some(loaded.record_out_of_scope);
+        }
         s.saved = Some(saved);
-    });
+    }
 }
 
 /// Save the draft: hosts, switches and rules together.
@@ -621,9 +635,12 @@ pub fn set_record(app: &mut App, record: bool) {
     let Some(host) = app.host.clone() else { return };
     let before = app.target_scope.record;
     app.target_scope.record = Some(record);
+    app.target_scope.record_changes += 1;
+    app.target_scope.record_writes += 1;
     app.spawn(
         host.set_record_out_of_scope(record),
         move |app, _, result| {
+            app.target_scope.record_writes -= 1;
             if let Err(e) = result {
                 app.target_scope.record = before;
                 app.toast(
@@ -1419,6 +1436,42 @@ mod tests {
             deny: deny.iter().map(|h| (*h).to_string()).collect(),
             allow_loopback_lab: false,
         }
+    }
+
+    #[test]
+    fn a_scope_read_overlapping_a_change_of_the_record_switch_does_not_undo_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir =
+            crate::backend::workspace_catalog::create_workspace_dir(&temp.path().join("w"), "W")
+                .unwrap();
+        let app = App::new(&dir, true);
+        let mut rt = weft::Runtime::new(app, crate::view, (1280.0, 800.0), 1.0, false);
+        crate::setup(&mut rt, true);
+        // What a read finds while the store still holds `record`.
+        let found = |record| Loaded {
+            policy: ScopePolicy::new(Vec::new(), Vec::new(), false),
+            record_out_of_scope: record,
+        };
+
+        let before = reading(rt.state());
+        rt.update(|app, _| set_record(app, true));
+        let between = reading(rt.state());
+        rt.update(|app, _| before(app, found(false)));
+        assert_eq!(records(rt.state()), Some(true), "read before the change");
+
+        for _ in 0..500 {
+            rt.run_proxied();
+            if rt.state().target_scope.record_writes == 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        rt.update(|app, _| between(app, found(false)));
+        assert_eq!(records(rt.state()), Some(true), "read before it was stored");
+
+        let after = reading(rt.state());
+        rt.update(|app, _| after(app, found(false)));
+        assert_eq!(records(rt.state()), Some(false), "a later read is shown");
     }
 
     #[test]

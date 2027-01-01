@@ -25,7 +25,7 @@ use agent::{
     run_autonomous_loop_with_options, tool_reaches_target,
 };
 use domain::code_review::ConfinedRepo;
-use domain::{EventBus, WorkspaceStore};
+use domain::{BlobStore, EventBus, WorkspaceStore};
 use policy::{EgressPacer, NoiseProfile, ScopePolicy};
 use protect::AgentVaultBroker;
 
@@ -502,17 +502,24 @@ fn approver(scope: ScopePolicy) -> ToolApprover {
             if !tool_reaches_target(&call.name) {
                 return ToolDecision::Allow;
             }
-            let url = call.arguments.get("url").and_then(|u| u.as_str());
-            match url {
-                Some(url) if scope.url_in_scope(url) => ToolDecision::Allow,
+            // A proof names the two requests it sends, not one address.
+            let named: &[&str] = match call.name.as_str() {
+                "verify_poc" => &["/attack/url", "/control/url"],
+                _ => &["/url"],
+            };
+            let url_at = |at: &&str| call.arguments.pointer(at).and_then(|u| u.as_str());
+            let Some(urls) = named.iter().map(url_at).collect::<Option<Vec<_>>>() else {
+                return ToolDecision::Reject {
+                    message: Some("This tool is not available in a benchmark case.".into()),
+                };
+            };
+            match urls.into_iter().find(|url| !scope.url_in_scope(url)) {
+                None => ToolDecision::Allow,
                 Some(url) => ToolDecision::Reject {
                     message: Some(format!(
                         "{} is outside this case's scope; only the case's own address may be used.",
                         clip(url, 80)
                     )),
-                },
-                None => ToolDecision::Reject {
-                    message: Some("This tool is not available in a benchmark case.".into()),
                 },
             }
         })
@@ -629,6 +636,17 @@ async fn run_attempt(
         Ok(s) => s,
         Err(e) => return Attempt::not_run(index, AttemptStop::Error, format!("No store: {e}")),
     };
+    // What the target sent is kept apart from the folder the agent works in.
+    let history = tempfile::tempdir()
+        .map_err(|e| e.to_string())
+        .and_then(|dir| match BlobStore::open(dir.path()) {
+            Ok(blobs) => Ok((dir, blobs)),
+            Err(e) => Err(e.to_string()),
+        });
+    let (_history_dir, blobs) = match history {
+        Ok(opened) => opened,
+        Err(e) => return Attempt::not_run(index, AttemptStop::Error, format!("No store: {e}")),
+    };
     let bus = EventBus::new();
     let vault = AgentVaultBroker::ephemeral();
     let scope = case_scope(target);
@@ -696,7 +714,7 @@ async fn run_attempt(
         logins: &agent::RunLogins::default(),
         policy: &scope,
         store: &store,
-        blobs: None,
+        blobs: Some(&blobs),
         bus: &bus,
         vault: &vault,
         proxy: None,

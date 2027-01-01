@@ -55,10 +55,15 @@ const MAX_SETTLE: Duration = Duration::from_secs(4);
 const LEFT_PAGE_IDLE: Duration = Duration::from_millis(100);
 /// Pages a second visit may go through, server redirects included.
 const MAX_TAINTED_LOADS: usize = 10;
+/// Of those, how many a page still loading at the end of a second visit has gone through when it
+/// is starting over too slowly to reach [`MAX_TAINTED_LOADS`].
+const MAX_SLOW_TAINTED_LOADS: usize = 3;
 /// What every request of a second visit waits, so that a page which goes round in a circle does
 /// so slowly even when the crawl is late to stop it.
 const TAINTED_LATENCY: Duration = Duration::from_millis(100);
 const MAX_CLICKS_PER_PAGE: usize = 15;
+/// Written before the canary in a value that is a bare origin, so that the host stays valid.
+const BARE_ORIGIN_LEAD: &str = "/;";
 
 /// Every page source a canary is planted in: the tag written after the canary, and the name a
 /// hit is reported with. [`DOM_HOOKS_JS`] plants under the same tags.
@@ -1087,6 +1092,7 @@ pub async fn browser_crawl(
         reads: BTreeSet::new(),
         tainted: false,
         tainted_loads: 0,
+        last_page_request: Instant::now(),
         destinations: Vec::new(),
         report: BrowserCrawlReport::default(),
         seen_requests: BTreeSet::new(),
@@ -1303,6 +1309,8 @@ struct Crawl<'a> {
     tainted: bool,
     /// Requests for a page in the main frame during that visit.
     tainted_loads: usize,
+    /// When the main frame last asked for a page.
+    last_page_request: Instant,
     /// Where cancelled navigations were going.
     destinations: Vec<String>,
     report: BrowserCrawlReport,
@@ -1495,8 +1503,13 @@ impl Crawl<'_> {
             }
             self.pump_one(deadline, on_event).await;
         }
-        self.settle(on_event).await;
-        if self.loads_without_end() {
+        let busy = self.settle(on_event).await;
+        // A page that only polls asks for no new page; one that starts over just has.
+        let restarting = busy
+            && self.tainted
+            && self.tainted_loads > MAX_SLOW_TAINTED_LOADS
+            && self.last_page_request.elapsed() < 2 * NETWORK_IDLE;
+        if restarting || self.loads_without_end() {
             return Err(
                 "the page kept loading pages when its storage or cookies held a value it \
                         does not know; that visit was ended"
@@ -1506,14 +1519,15 @@ impl Crawl<'_> {
         Ok(())
     }
 
-    async fn settle(&mut self, on_event: &mut impl FnMut(BrowserCrawlEvent)) {
+    /// Wait for the network to go quiet; `true` when it was still busy at the hard stop.
+    async fn settle(&mut self, on_event: &mut impl FnMut(BrowserCrawlEvent)) -> bool {
         let hard_stop = Instant::now() + MAX_SETTLE;
         self.last_network = Instant::now();
         loop {
             let quiet_at = self.last_network + NETWORK_IDLE;
             let now = Instant::now();
             if now >= quiet_at || now >= hard_stop || self.loads_without_end() {
-                break;
+                return now < quiet_at;
             }
             self.pump(quiet_at.min(hard_stop), on_event).await;
         }
@@ -1557,6 +1571,7 @@ impl Crawl<'_> {
                 let kind = p["type"].as_str().unwrap_or_default();
                 if kind == "Document" && p["frameId"].as_str() == Some(&self.main_frame) {
                     self.tainted_loads += usize::from(self.tainted);
+                    self.last_page_request = Instant::now();
                 }
                 // A tainted visit only repeats the page's calls, with canaries in them.
                 if matches!(kind, "XHR" | "Fetch") && !self.tainted {
@@ -1632,6 +1647,11 @@ impl Crawl<'_> {
         let Some((_, source)) = SOURCES.iter().find(|(t, _)| tag.chars().eq([*t])) else {
             return;
         };
+        // Storage and cookies are tainted on a second visit only: on a first one the page made
+        // the tag up, and which source the value came from cannot be told.
+        if !self.tainted && matches!(tag, "l" | "s" | "c") {
+            return;
+        }
         let stack = hit["stack"].as_str().unwrap_or_default();
         // The message line and the hooks' own two frames come first.
         let frames: Vec<&str> = stack.lines().skip(3).take(6).collect();
@@ -1757,7 +1777,14 @@ fn with_canary(url: &str, canary: &str) -> String {
     let value = planted(canary, 'q');
     let pairs: Vec<(String, String)> = parsed
         .query_pairs()
-        .map(|(k, v)| (k.into_owned(), format!("{v}{value}")))
+        .map(|(k, v)| {
+            let lead = if is_bare_origin(&v) {
+                BARE_ORIGIN_LEAD
+            } else {
+                ""
+            };
+            (k.into_owned(), format!("{v}{lead}{value}"))
+        })
         .collect();
     {
         let mut query = parsed.query_pairs_mut();
@@ -1774,6 +1801,18 @@ fn with_canary(url: &str, canary: &str) -> String {
         parsed.set_fragment(Some(&planted(canary, 'h')));
     }
     parsed.to_string()
+}
+
+/// An http(s) or `//` address with nothing after its host and port.
+fn is_bare_origin(value: &str) -> bool {
+    ["https://", "http://", "//"]
+        .iter()
+        .find_map(|scheme| {
+            let head = value.get(..scheme.len())?;
+            head.eq_ignore_ascii_case(scheme)
+                .then(|| &value[scheme.len()..])
+        })
+        .is_some_and(|host| !host.is_empty() && !host.contains(['/', '\\', '?', '#']))
 }
 
 /// Remove planted canaries (and the dedicated parameter) from a URL.
@@ -1796,7 +1835,16 @@ fn strip_canary(url: &str, canary: &str) -> String {
             {
                 end += t.len();
             }
-            out.replace_range(i..end, "");
+            let mut start = i;
+            if let Some(before) = out[..i].strip_suffix(BARE_ORIGIN_LEAD) {
+                if is_bare_origin(before) {
+                    start = before.len();
+                } else if before.is_empty() {
+                    // A path alone: it keeps its slash, unless the page added one after.
+                    start = usize::from(!out[end..].starts_with('/'));
+                }
+            }
+            out.replace_range(start..end, "");
         }
         out
     };
@@ -1982,8 +2030,12 @@ const DOM_HOOKS_JS: &str = r#"(() => {
   };
   const holds = (v) => indexOf(String(v), C) >= 0;
   // Each planted character once, in order: a quote after them is the page's own.
-  const mark = new RegExp(C + `[a-z]?(?:<|%3C)?(?:>|%3E)?(?:\\\\?"|%22)?(?:'|%27)?`, "gi");
-  const strip = (v) => v.replace(mark, "");
+  // With the lead of a bare origin, as `BARE_ORIGIN_LEAD` has it.
+  const lead = `(?:(?:/|%2F)(?:;|%3B))?`;
+  const mark = new RegExp(lead + C + `[a-z]?(?:<|%3C)?(?:>|%3E)?(?:\\\\?"|%22)?(?:'|%27)?`, "gi");
+  // A path that is only the lead and the marker was the root.
+  const strip = (v) =>
+    v.replace(mark, (found, at) => (at === 0 && found[0] === "/" && v[found.length] !== "/" ? "/" : ""));
   const report = (sink, value, to) => {
     try {
       if (value === undefined || value === null) return;
@@ -2246,5 +2298,40 @@ mod tests {
             Some("https://a.test/t/acme/home")
         );
         assert_eq!(normalize("javascript:alert(1)", canary), None);
+    }
+
+    #[test]
+    fn a_redirect_to_a_bare_origin_stays_an_address_with_the_canary_in_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let canary = "pnt0000abcd";
+        let page = Url::parse("https://a.test/go")?;
+        for next in [
+            "https://partner.example",
+            "https://partner.example:8443",
+            "//partner.example",
+            "https://partner.example/",
+        ] {
+            let mut real = page.clone();
+            real.query_pairs_mut().append_pair("next", next);
+            let planted = with_canary(real.as_str(), canary);
+            assert_eq!(strip_canary(&planted, canary), real.as_str());
+            let sent = Url::parse(&planted)?;
+            let (_, value) = sent.query_pairs().next().ok_or("no parameter")?;
+            assert!(value.contains(canary), "{value}");
+            // As a script that follows the parameter reads it.
+            let target = page.join(&value)?;
+            assert_eq!(target.host_str(), Some("partner.example"), "{value}");
+            assert_eq!(
+                normalize(target.as_str(), canary),
+                page.join(next).ok().map(String::from),
+                "{value}"
+            );
+        }
+        let longer = page.join("https://partner.example/;pnt0000abcdq<>\"'/cb")?;
+        assert_eq!(
+            normalize(longer.as_str(), canary).as_deref(),
+            Some("https://partner.example/cb")
+        );
+        Ok(())
     }
 }

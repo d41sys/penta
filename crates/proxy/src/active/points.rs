@@ -489,7 +489,7 @@ impl<F: FnMut(&mut Slots, JsonValue<'_>)> JsonWalk<'_, F> {
                     Err(_) => self.slots.unreadable += 1,
                 }
             }
-            Some(b't' | b'f' | b'-' | b'0'..=b'9') => {
+            Some(b't' | b'f' | b'n' | b'-' | b'0'..=b'9') => {
                 let end = self.end(at);
                 let found = JsonValue {
                     pointer: &self.pointer,
@@ -930,6 +930,10 @@ fn body_kind<'a>(content_type: &'a str, body: &[u8]) -> Option<BodyKind<'a>> {
     if lower.contains("multipart/form-data") {
         return boundary(content_type).map(BodyKind::Multipart);
     }
+    // No other multipart body is read, whatever types its parts or parameters name.
+    if lower.trim_start().starts_with("multipart/") {
+        return None;
+    }
     if lower.contains("json")
         || (matches!(start.first(), Some(b'{' | b'[')) && !lower.contains("form"))
     {
@@ -993,7 +997,7 @@ fn body_slots(slots: &mut Slots, content_type: &str, body: &[u8]) {
         None => {
             // What says it is one of these kinds and cannot be read as it is not tested.
             let lower = content_type.to_ascii_lowercase();
-            let claims = lower.contains("json") || lower.contains("multipart/form-data");
+            let claims = lower.contains("json") || lower.trim_start().starts_with("multipart/");
             slots.unreadable += usize::from(claims && !body.trim_ascii().is_empty());
         }
     }
@@ -1362,6 +1366,44 @@ mod tests {
             "{} bytes of work for {length} bytes",
             slots.work
         );
+    }
+
+    #[test]
+    fn a_multipart_body_of_another_kind_is_counted_as_not_read() {
+        let body = b"--b\r\nContent-Type: text/plain\r\n\r\nv\r\n--b--\r\n";
+        for content_type in [
+            "multipart/mixed; boundary=b",
+            "multipart/related; boundary=b; type=\"text/xml\"",
+        ] {
+            let slots = read(content_type, body);
+            assert_eq!(
+                (slots.list.len(), slots.unreadable),
+                (0, 1),
+                "{content_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_json_null_is_a_test_point_and_is_marked() {
+        let req = AuditRequest {
+            method: "GET".into(),
+            url: "http://h/".into(),
+            headers: [("Content-Type", "application/json")].into_iter().collect(),
+            body: br#"{"_method":null}"#.to_vec(),
+        };
+        let points = insertion_points(&req, &[], 10);
+        let point = points.iter().find(|p| p.name == "/_method");
+        assert_eq!(point.map(|p| p.base_value.as_str()), Some("null"));
+        let put = |value| point.and_then(|p| inject(&req, p, value)).map(|r| r.body);
+        assert_eq!(put("null'"), Some(br#"{"_method":"null'"}"#.to_vec()));
+        assert_eq!(put("5"), Some(br#"{"_method":5}"#.to_vec()));
+        assert_eq!(
+            body_value_spans("application/json", r#"{"a":null}"#).spans,
+            std::iter::once(5..9).collect::<Vec<_>>()
+        );
+        // A method override that is null still names nothing.
+        assert!(!crate::api_scan::changes_state(&req));
     }
 
     #[test]

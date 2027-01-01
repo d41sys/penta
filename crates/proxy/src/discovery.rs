@@ -13,11 +13,12 @@ use policy::{ActionRisk, PolicyDecision};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::active::canary;
+use crate::active::{AuditRequest, canary};
 use crate::intruder::{AttackContext, AttackControl};
 use crate::replay::{
     ForeignHost, Refusals, ReplayError, ReplayOptions, ReplayRequest, replay_with_options,
 };
+use crate::scan_report::{Untested, UntestedReason};
 use crate::suite::ToolSource;
 
 pub const MAX_DISCOVERY_REQUESTS: usize = 100_000;
@@ -201,6 +202,9 @@ pub struct DiscoveryReport {
     pub history_failed: bool,
     /// How many requests scope or a `Host` rule refused, and why the first one was.
     pub warning: Option<String>,
+    /// Paths that got no answer or were not sent, and directories nothing can be said of.
+    #[serde(default)]
+    pub untested: Untested,
 }
 
 struct Reply {
@@ -268,28 +272,45 @@ fn random_name() -> String {
     canary(&format!("missing{n}"))
 }
 
-/// The reply to a GET of `url`, or `None` when there is none; the error says why a request
-/// that was sent is missing from History.
+/// What a GET came to.
+enum Fetched {
+    Reply(Reply),
+    /// It was sent, and nothing came back.
+    NoAnswer,
+    /// Scope or a `Host` rule refused it, or the run was stopped.
+    NotSent,
+}
+
+fn get_of(url: &Url) -> AuditRequest {
+    AuditRequest {
+        method: "GET".into(),
+        url: url.to_string(),
+        headers: Default::default(),
+        body: Vec::new(),
+    }
+}
+
+/// A GET of `url`; the error says why a request that was sent is missing from History.
 async fn fetch(
     ctx: AttackContext<'_>,
     control: &AttackControl,
     url: &str,
     refused: &Refusals,
-) -> Result<Option<Reply>, String> {
+) -> Result<Fetched, String> {
     if let PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } =
         ctx.policy.evaluate_url(url, ActionRisk::Active)
     {
         refused.note(reason);
-        return Ok(None);
+        return Ok(Fetched::NotSent);
     }
     let Some(host) = Url::parse(url)
         .ok()
         .and_then(|u| u.host_str().map(str::to_string))
     else {
-        return Ok(None);
+        return Ok(Fetched::NotSent);
     };
     let Some(_slot) = control.paced(ctx.pacer, &host).await else {
-        return Ok(None);
+        return Ok(Fetched::NotSent);
     };
     let req = ReplayRequest {
         method: "GET".into(),
@@ -315,14 +336,15 @@ async fn fetch(
         Err(err) => {
             if let ReplayError::PolicyDenied(reason) = err {
                 refused.note(reason);
+                return Ok(Fetched::NotSent);
             }
-            return Ok(None);
+            return Ok(Fetched::NoAnswer);
         }
     };
     ctx.pacer
         .record_status(&host, resp.status_code, resp.headers.get("retry-after"));
     let location = resp.headers.get("location").map(str::to_string);
-    Ok(Some(Reply {
+    Ok(Fetched::Reply(Reply {
         status: resp.status_code,
         body: resp.body_utf8,
         location,
@@ -415,11 +437,18 @@ where
         });
         // Fingerprint "not found" for bare names and for names with an extension.
         let mut not_found = Vec::new();
+        let mut unknown = None;
         for probe in [random_name(), format!("{}.html", random_name())] {
             let Ok(url) = dir.join(&probe) else { continue };
             report.requests_sent += 1;
-            match fetch(ctx, control, url.as_str(), refused).await {
-                Ok(Some(reply)) => {
+            let mut fetched = fetch(ctx, control, url.as_str(), refused).await;
+            // The whole directory rests on this answer: one lost connection is not enough.
+            if matches!(fetched, Ok(Fetched::NoAnswer)) && !control.is_stopped() {
+                report.requests_sent += 1;
+                fetched = fetch(ctx, control, url.as_str(), refused).await;
+            }
+            match fetched {
+                Ok(Fetched::Reply(reply)) => {
                     let length =
                         reply.body.len() - reply.body.matches(&probe).count() * probe.len();
                     not_found.push(NotFound {
@@ -427,7 +456,8 @@ where
                         length,
                     });
                 }
-                Ok(None) => {}
+                Ok(Fetched::NoAnswer) => unknown = Some(UntestedReason::NoAnswer),
+                Ok(Fetched::NotSent) => unknown = Some(UntestedReason::NotSent),
                 Err(err) => {
                     report.error = Some(err);
                     report.history_failed = true;
@@ -437,6 +467,13 @@ where
         }
         if report.history_failed {
             break;
+        }
+        // Without both answers a reply cannot be told from "not found": claim none.
+        if let Some(reason) = unknown {
+            if !control.is_stopped() {
+                report.untested.add_request(&get_of(&dir), reason);
+            }
+            continue;
         }
         let remaining = budget.saturating_sub(report.requests_sent);
         // Owned items: a closure over `&String` makes the future non-`Send` for spawners.
@@ -467,9 +504,17 @@ where
                 continue;
             };
             report.requests_sent += 1;
+            let missed = match &reply {
+                Ok(Fetched::NoAnswer) => Some(UntestedReason::NoAnswer),
+                Ok(Fetched::NotSent) => Some(UntestedReason::NotSent),
+                _ => None,
+            };
+            if let Some(reason) = missed.filter(|_| !control.is_stopped()) {
+                report.untested.add_request(&get_of(&url), reason);
+            }
             let reply = match reply {
-                Ok(Some(reply)) => reply,
-                Ok(None) => continue,
+                Ok(Fetched::Reply(reply)) => reply,
+                Ok(Fetched::NoAnswer | Fetched::NotSent) => continue,
                 Err(err) => {
                     report.error.get_or_insert(err);
                     report.history_failed = true;

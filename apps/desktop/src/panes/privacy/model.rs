@@ -713,6 +713,9 @@ pub struct ErasureCheck {
     pub verdict: proxy::DsarVerdict,
     pub receipt: String,
     pub retained: u32,
+    /// Markers never seen before the erasure, by position: 1 is the canary marker.
+    #[serde(default)]
+    pub unseen_markers: Vec<usize>,
 }
 
 /// A data-subject request. It names its subject by a reference the person chose, never by

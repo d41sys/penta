@@ -914,6 +914,7 @@ fn a_page_that_refuses_after_the_deletion_shows_as_not_confirmed_with_the_reason
         &format!("http://127.0.0.1:{port}/erase"),
     );
     w.fill("privacy-check-canary", "made-up-marker");
+    w.fill("privacy-check-extra", "never-shown-marker");
     w.rt.focus("privacy-check-verify:area");
     assert!(w.rt.type_text(&format!("http://127.0.0.1:{port}/profile")));
     w.settle();
@@ -933,6 +934,9 @@ fn a_page_that_refuses_after_the_deletion_shows_as_not_confirmed_with_the_reason
     );
     assert!(w.on_screen("privacy-check-saved"));
     assert!(w.on_screen("privacy-check-url-0"));
+    // The second marker was never on the page, and the saved check says which one by position.
+    assert_eq!(check.unseen_markers, [2]);
+    assert!(w.on_screen("privacy-check-unseen"));
     let surface = proxy::DsarSurfaceStatus {
         url: "https://app.test/me".into(),
         pre_erasure_status: Some(200),
@@ -967,6 +971,7 @@ fn a_saved_check_keeps_the_verdict_it_was_given() {
             verdict,
             receipt: "r".into(),
             retained: 0,
+            unseen_markers: Vec::new(),
         };
         let saved = serde_json::to_value(&check).unwrap();
         assert_eq!(saved["verdict"], words);
