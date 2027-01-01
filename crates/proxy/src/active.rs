@@ -48,7 +48,7 @@ use crate::login::{
     strip_all_sessions,
 };
 use crate::oast::generate_oast_identifier;
-use crate::oast_server::{CallbackServer, ServerZone};
+use crate::oast_server::{CallbackServer, ServerZone, Unheard};
 use crate::replay::{
     ForeignHost, Refusals, ReplayError, ReplayOptions, ReplayRequest, replay_with_options,
 };
@@ -1153,8 +1153,6 @@ struct OastToken {
     check: CheckId,
     /// Index of the request probed.
     request: usize,
-    /// The probe that carried the token was answered.
-    answered: bool,
     /// The exchange of the request as it was.
     base: Option<i64>,
     point: InsertionPoint,
@@ -1305,7 +1303,6 @@ impl OastWatch<'_> {
             token: token.to_string(),
             check,
             request: self.request,
-            answered: false,
             base: self.base,
             point: point.clone(),
             payload: payload.to_string(),
@@ -1315,13 +1312,10 @@ impl OastWatch<'_> {
     }
 
     /// The probe of the token expected last went out in the exchange `traffic_id`.
-    fn sent(&mut self, store: &WorkspaceStore, traffic_id: Option<i64>, answered: bool) {
-        if let Some(expected) = self.tokens.last_mut() {
-            expected.answered = answered;
-            // History finds it by itself unless the input hides it (encoded, say).
-            if let Some(id) = traffic_id {
-                let _ = store.link_oast_attempt(&expected.token, id);
-            }
+    fn sent(&self, store: &WorkspaceStore, traffic_id: Option<i64>) {
+        // History finds it by itself unless the input hides it (encoded, say).
+        if let (Some(expected), Some(id)) = (self.tokens.last(), traffic_id) {
+            let _ = store.link_oast_attempt(&expected.token, id);
         }
     }
 }
@@ -1370,7 +1364,7 @@ async fn out_of_band(
             _ => scan.probe(req, point, &payload).await,
         };
         // A server busy calling back may leave the request itself unanswered.
-        oast.sent(store, scan.exchange(probe.as_ref()), probe.is_some());
+        oast.sent(store, scan.exchange(probe.as_ref()));
     }
 }
 
@@ -2655,8 +2649,10 @@ where
     // From now on it is asked as often as callbacks may come.
     let lost = match &oast.source {
         Some(OastSource::Server(server, _)) => server.scan_begins(),
-        _ => 0,
+        _ => ctx.store.missed_oast_callbacks(),
     };
+    // The inputs counted as not tested before their callbacks are looked at.
+    let mut listed: Vec<(usize, InsertionPoint)> = Vec::new();
     let (request_checks, point_checks): (Vec<&AuditTemplate>, Vec<&AuditTemplate>) = cfg
         .custom_checks
         .iter()
@@ -3050,6 +3046,7 @@ where
                 report
                     .untested
                     .add(req, std::slice::from_ref(point), reason);
+                listed.push((index, point.clone()));
                 // One answered in part was a try, or a target that drops some probes would lift
                 // the limit.
                 if (scan.answered == answered || reason == UntestedReason::Refused)
@@ -3090,6 +3087,7 @@ where
                 tokio::time::sleep(std::time::Duration::from_secs(moment)).await;
                 match asked {
                     Some((server, zone)) => server.caught_up(zone, lost).await,
+                    None if ctx.store.missed_oast_callbacks() != lost => Err(Unheard::Unwritten),
                     None => Ok(()),
                 }
             };
@@ -3185,13 +3183,17 @@ where
         }
 
         // Nobody knows who else called, so nothing that was not called for is clean.
-        if unheard.is_some() {
+        let stopped = control.is_stopped();
+        if stopped || unheard.is_some() {
+            let reason = if stopped {
+                UntestedReason::Stopped
+            } else {
+                UntestedReason::CallbacksUnknown
+            };
             let mut unsure: Vec<(usize, &InsertionPoint)> = Vec::new();
             for expected in silent {
                 let of = (expected.request, &expected.point);
-                // One that got no answer is listed as that.
-                if !expected.answered
-                    || unsure.contains(&of)
+                if unsure.contains(&of)
                     || called.iter().any(|(check, request, point, _)| {
                         (*check, *request, point) == (expected.check, of.0, of.1)
                     })
@@ -3199,21 +3201,24 @@ where
                     continue;
                 }
                 unsure.push(of);
+                if listed
+                    .iter()
+                    .any(|(request, point)| (*request, point) == of)
+                {
+                    continue;
+                }
                 report.untested.add(
                     expected
                         .moved
                         .as_ref()
                         .map_or(&requests[expected.request], |m| &m.req),
                     std::slice::from_ref(&expected.point),
-                    UntestedReason::CallbacksUnknown,
+                    reason,
                 );
             }
             finished.retain(|index| unsure.iter().all(|(request, _)| request != index));
             for waited in &mut waiting {
-                waited
-                    .watch
-                    .missed
-                    .get_or_insert(UntestedReason::CallbacksUnknown);
+                waited.watch.missed.get_or_insert(reason);
             }
         }
     }

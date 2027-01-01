@@ -1237,6 +1237,12 @@ pub fn on_event(app: &mut App, _act: &mut Act, ev: &WorkspaceEvent) {
     {
         origin::tell_late(app, id);
     }
+    if ev.payload["unwritten"] == true {
+        app.toast(
+            Tone::Danger,
+            app.text("collaborator.toast.callback_unwritten"),
+        );
+    }
     let of_server = ev.payload["server"] == true;
     if of_server {
         server::heard(app, ev);
@@ -2782,6 +2788,11 @@ fn fact(cx: &Cx, key: &str, name: &str, value: &str) -> El<App> {
         )
 }
 
+/// The height of [`comment_field`].
+fn comment_h(tk: &Tokens) -> f32 {
+    tk.control_h + 2.0 * space::XXS
+}
+
 /// The width of a fact's name.
 const FACT_W: f32 = 112.0;
 
@@ -2998,7 +3009,7 @@ fn interactions_view(app: &App, cx: &Cx, size: Size, span: (f32, f32)) -> El<App
         grid::Col::text(cx.text("collaborator.col.type"), 72.0),
         grid::Col::fill(cx.text("collaborator.payload"), 120.0).drops(2),
         grid::Col::fill("Request", 160.0),
-        grid::Col::fill(cx.text("collaborator.col.sent_by"), 180.0),
+        grid::Col::fill(cx.text("collaborator.col.sent_by"), 144.0),
         grid::Col::text(cx.text("collaborator.col.from"), 190.0).drops(3),
         grid::Col::fill(cx.text("collaborator.comment.label"), 140.0).drops(1),
     ];
@@ -3065,6 +3076,19 @@ fn interactions_view(app: &App, cx: &Cx, size: Size, span: (f32, f32)) -> El<App
     split.build(cx, list, detail, |app| &mut app.collaborator.split_list)
 }
 
+/// The height of as many of the first `rows` as fit in `room`, one at least: a list that scrolls
+/// does not begin with its last line cut in two.
+fn whole_rows(rows: impl Iterator<Item = f32>, room: f32) -> f32 {
+    let mut whole = 0.0;
+    for row in rows {
+        if whole > 0.0 && whole + row > room {
+            break;
+        }
+        whole += row;
+    }
+    whole
+}
+
 /// The chosen interaction: its facts and its comment as a part, and beside it the request or
 /// the mail conversation on the shared pair (a DNS lookup has only the facts).
 fn interaction_detail(
@@ -3077,19 +3101,15 @@ fn interaction_detail(
     let t = cx.theme();
     let tk = Tokens::of(t);
     let proto = Proto::of(hit);
-    let mut facts = col()
-        .key("collaborator-detail-facts")
-        .w_full()
-        .shrink(0.0)
-        .pad_xy(tk.inset, space::SM)
-        .child(fact(
-            cx,
+    let plain = |key: &str, name: &str, value: &str| (tk.row_h, fact(cx, key, name, value));
+    // Each fact with its height.
+    let mut facts = vec![
+        plain(
             "collaborator-d-time",
             cx.text("collaborator.col.time"),
             &ui::clock_or(hit.record.timestamp_ms, "—"),
-        ))
-        .child(fact(
-            cx,
+        ),
+        plain(
             "collaborator-d-peer",
             cx.text(match proto {
                 Proto::Dns => "collaborator.fact.resolver",
@@ -3097,18 +3117,16 @@ fn interaction_detail(
                 Proto::Http | Proto::Other => "collaborator.col.from",
             }),
             &hit.record.remote_addr,
-        ));
+        ),
+    ];
     if let Some(id) = &hit.matched_identifier {
-        facts = facts.child(fact(
-            cx,
+        facts.push(plain(
             "collaborator-d-id",
             cx.text("collaborator.payload"),
             id,
         ));
     }
-    facts = facts
-        .children(origin::facts(app, cx, hit))
-        .child(comment_field(app, cx, hit.record.id, size != Size::Regular));
+    facts.extend(origin::facts(app, cx, hit));
     let conv = hit.smtp.as_ref().filter(|_| proto == Proto::Smtp);
     if let Some(conv) = conv {
         let sender = if conv.mail_from.is_empty() {
@@ -3116,52 +3134,43 @@ fn interaction_detail(
         } else {
             &conv.mail_from
         };
-        facts = facts
-            .child(fact(
-                cx,
+        facts.extend([
+            plain(
                 "collaborator-smtp-d-outcome",
                 cx.text("collaborator.fact.result"),
                 conv.outcome.describe(),
-            ))
-            .child(fact(
-                cx,
+            ),
+            plain(
                 "collaborator-smtp-d-from",
                 cx.text("collaborator.fact.sender"),
                 sender,
-            ))
-            .child(fact(
-                cx,
+            ),
+            plain(
                 "collaborator-smtp-d-to",
                 cx.text("collaborator.fact.recipients"),
                 &hit.record.path,
-            ))
-            .child(fact(
-                cx,
+            ),
+            plain(
                 "collaborator-smtp-d-helo",
                 cx.text("collaborator.fact.greeting"),
                 &conv.helo,
-            ));
+            ),
+        ]);
     } else if proto == Proto::Dns {
-        facts = facts
-            .child(fact(
-                cx,
+        facts.extend([
+            plain(
                 "collaborator-dns-d-qtype",
                 cx.text("collaborator.fact.query_type"),
                 &dns_query_type(hit),
-            ))
-            .child(fact(
-                cx,
+            ),
+            plain(
                 "collaborator-dns-d-name",
                 cx.text("collaborator.fact.name"),
                 &hit.record.path,
-            ));
+            ),
+        ]);
     } else if proto == Proto::Http && !hit.record.label.is_empty() {
-        facts = facts.child(fact(
-            cx,
-            "collaborator-d-canary",
-            "Canary",
-            &hit.record.label,
-        ));
+        facts.push(plain("collaborator-d-canary", "Canary", &hit.record.label));
     }
     let title = match proto {
         Proto::Dns => format!("DNS {}", shown(&hit.record.path)),
@@ -3176,10 +3185,55 @@ fn interaction_detail(
     )
     .on_press(|app: &mut App, _| app.collaborator.selected_interaction_id = None)
     .build(cx);
+    let split = ui::split(
+        "collaborator-detail-split",
+        cx.text(if conv.is_some() {
+            "collaborator.split.conversation"
+        } else {
+            "collaborator.split.request"
+        }),
+        &app.collaborator.split_detail,
+        span,
+    )
+    .stack(size == Size::Compact)
+    .initial(0.35)
+    .min(280.0, 320.0);
+    let side_h = if proto == Proto::Dns {
+        span.1
+    } else {
+        split.layout().first.1
+    };
+    let facts_h = whole_rows(
+        facts.iter().map(|(h, _)| *h),
+        side_h - ui::part::strip_h(t) - comment_h(&tk) - 2.0 * space::SM,
+    );
     let facts_part = ui::part("collaborator-detail")
         .title(title)
         .actions([hide])
-        .body([facts.fade_scroll_y(cx, "collaborator-facts-scroll", ui::Surface::Island)])
+        .body([
+            col()
+                .key("collaborator-detail-facts")
+                .w_full()
+                .shrink(0.0)
+                .pad_edges(weft::Edges {
+                    top: space::SM,
+                    ..weft::Edges::default()
+                })
+                .child(
+                    col()
+                        .w_full()
+                        .h(facts_h)
+                        .pad_xy(tk.inset, 0.0)
+                        .children(facts.into_iter().map(|(_, fact)| fact))
+                        .fade_scroll_y(cx, "collaborator-facts-scroll", ui::Surface::Island),
+                ),
+            // Under the facts, not among them: it is there to be written in however many they are.
+            col()
+                .w_full()
+                .shrink(0.0)
+                .pad_xy(tk.inset, 0.0)
+                .child(comment_field(app, cx, hit.record.id, size != Size::Regular)),
+        ])
         .build(t);
     if proto == Proto::Dns {
         return facts_part;
@@ -3200,19 +3254,6 @@ fn interaction_detail(
             ("Request", text)
         }
     };
-    let split = ui::split(
-        "collaborator-detail-split",
-        cx.text(if conv.is_some() {
-            "collaborator.split.conversation"
-        } else {
-            "collaborator.split.request"
-        }),
-        &app.collaborator.split_detail,
-        span,
-    )
-    .stack(size == Size::Compact)
-    .initial(0.35)
-    .min(280.0, 320.0);
     let pair_w = split.layout().second.0;
     let copied = text.clone();
     let pair = Pair::new("collaborator", &app.collaborator.pair, |app| {

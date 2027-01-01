@@ -137,6 +137,11 @@ impl<S: 'static> Part<S> {
     }
 }
 
+/// The height of a part's title strip.
+pub fn strip_h(t: &Theme) -> f32 {
+    Tokens::of(t).control_h + 2.0 * space::XS
+}
+
 /// A title strip: a tinted row, `title` and a muted `count` or a toned `status` at its start,
 /// `actions` at its end. Parts draw theirs through [`Part`]; this is the one place a strip is
 /// made, and what [`super::section_header`] returns.
@@ -153,7 +158,7 @@ pub fn title_strip<S: 'static>(
         .key(key)
         .w_full()
         .shrink(0.0)
-        .h(tk.control_h + 2.0 * space::XS)
+        .h(strip_h(t))
         // Trailing icons of every bar end on one line, 8 px from the edge.
         .pad_edges(Edges {
             top: 0.0,

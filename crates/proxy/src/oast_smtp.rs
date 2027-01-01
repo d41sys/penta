@@ -504,15 +504,13 @@ impl Conn {
                 .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(0)),
         };
         self.sink.hits.fetch_add(1, Ordering::Relaxed);
-        if let Ok(id) = self.sink.store.record_oast_callback(&record) {
-            crate::oast_hit::tell(
-                &self.sink.store,
-                &self.sink.bus,
-                id,
-                &summary,
-                json!({ "smtp": true, "recipients": path }),
-            );
-        }
+        crate::oast_hit::caught(
+            &self.sink.store,
+            &self.sink.bus,
+            &record,
+            &summary,
+            json!({ "smtp": true, "recipients": path }),
+        );
     }
 
     /// Reply to a rejected command; `false` once the client has sent too many.

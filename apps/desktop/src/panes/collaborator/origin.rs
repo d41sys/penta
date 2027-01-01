@@ -180,8 +180,10 @@ pub(super) fn choose(app: &mut App, id: i64) {
 }
 
 /// The facts of the chosen interaction that say where it came from, each request with a way to
-/// open it.
-pub(super) fn facts(app: &App, cx: &Cx, hit: &CollaboratorInteraction) -> Vec<El<App>> {
+/// open it, and its height.
+pub(super) fn facts(app: &App, cx: &Cx, hit: &CollaboratorInteraction) -> Vec<(f32, El<App>)> {
+    let tk = Tokens::of(cx.theme());
+    let (plain_h, open_h) = (tk.row_h, tk.control_h + 2.0 * space::XXS);
     let name = cx.text("collaborator.col.sent_by");
     let s = &app.collaborator;
     let sender = s
@@ -191,26 +193,34 @@ pub(super) fn facts(app: &App, cx: &Cx, hit: &CollaboratorInteraction) -> Vec<El
         .and_then(|(snapshot, id)| snapshot.senders.get(id));
     let Some(sender) = sender.filter(|sender| !sender.attempts.is_empty()) else {
         let words = sent_by(cx.strings(), s.snapshot.as_ref(), hit);
-        return vec![fact(cx, "collaborator-d-sent", name, &words)];
+        return vec![(plain_h, fact(cx, "collaborator-d-sent", name, &words))];
     };
     let possible = sender.possible(&hit.record);
     let only = match possible[..] {
         [only] => Some(only),
         _ => None,
     };
-    let mut rows: Vec<El<App>> = possible
+    let mut rows: Vec<(f32, El<App>)> = possible
         .iter()
         .take(MAX_NAMED)
         .enumerate()
-        .map(|(at, sent)| request_fact(cx, if at == 0 { name } else { "" }, sent))
+        .map(|(at, sent)| {
+            (
+                open_h,
+                request_fact(cx, if at == 0 { name } else { "" }, sent),
+            )
+        })
         .collect();
     let more = possible.len().saturating_sub(MAX_NAMED);
     if more > 0 {
-        rows.push(fact(
-            cx,
-            "collaborator-d-sent-more",
-            "",
-            &cx.plural("collaborator.sent.more", more as f64, &[("n", &more)]),
+        rows.push((
+            plain_h,
+            fact(
+                cx,
+                "collaborator-d-sent-more",
+                "",
+                &cx.plural("collaborator.sent.more", more as f64, &[("n", &more)]),
+            ),
         ));
     }
     let input = match (&sender.test, only, &s.place) {
@@ -223,19 +233,25 @@ pub(super) fn facts(app: &App, cx: &Cx, hit: &CollaboratorInteraction) -> Vec<El
         _ => None,
     };
     if let Some(input) = input {
-        rows.push(fact(
-            cx,
-            "collaborator-d-input",
-            cx.text("collaborator.fact.input"),
-            &input,
+        rows.push((
+            plain_h,
+            fact(
+                cx,
+                "collaborator-d-input",
+                cx.text("collaborator.fact.input"),
+                &input,
+            ),
         ));
     }
     if let Some(test) = &sender.test {
-        rows.push(fact(
-            cx,
-            "collaborator-d-test",
-            cx.text("collaborator.fact.check"),
-            cx.text(check_key(test.check)),
+        rows.push((
+            plain_h,
+            fact(
+                cx,
+                "collaborator-d-test",
+                cx.text("collaborator.fact.check"),
+                cx.text(check_key(test.check)),
+            ),
         ));
     }
     rows

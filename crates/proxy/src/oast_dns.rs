@@ -137,15 +137,13 @@ pub async fn start_dns_catcher(
                     .duration_since(UNIX_EPOCH)
                     .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(0)),
             };
-            if let Ok(id) = store.record_oast_callback(&record) {
-                crate::oast_hit::tell(
-                    &store,
-                    &bus,
-                    id,
-                    &format!("DNS callback {qtype} {} from {peer}", query.name),
-                    json!({ "dns": true, "name": query.name, "qtype": qtype }),
-                );
-            }
+            crate::oast_hit::caught(
+                &store,
+                &bus,
+                &record,
+                &format!("DNS callback {qtype} {} from {peer}", query.name),
+                json!({ "dns": true, "name": query.name, "qtype": qtype }),
+            );
         }
     });
     Ok(RunningDnsCatcher {

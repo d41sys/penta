@@ -46,6 +46,8 @@ enum Answers {
     NotJson,
     /// Ends in the middle of what it hands over.
     BreaksOff,
+    /// Ends the connection before any answer.
+    HangsUp,
     Status(u16),
 }
 
@@ -58,6 +60,10 @@ struct Registered {
 struct Serving {
     token: String,
     answers: Answers,
+    /// How the next poll ends that has something to hand over, and forgets it.
+    loses: Option<Answers>,
+    /// Polls turned away before it answers again.
+    busy: usize,
     sessions: HashMap<String, Registered>,
     polls: usize,
     connections: usize,
@@ -123,7 +129,7 @@ fn sealed(session: &mut Registered, answers: Answers) -> Option<Value> {
 async fn serve(
     state: Arc<Mutex<Serving>>,
     request: Request<Incoming>,
-) -> Result<Response<Full<Bytes>>, hyper::Error> {
+) -> Result<Response<Full<Bytes>>, Box<dyn Error + Send + Sync>> {
     let token = request
         .headers()
         .get("authorization")
@@ -150,7 +156,29 @@ async fn serve(
     if token != state.token {
         return Ok(said(401, "\n"));
     }
-    let answers = state.answers;
+    let mut answers = state.answers;
+    if path == "/poll" {
+        if state.busy > 0 {
+            state.busy -= 1;
+            answers = Answers::Status(503);
+        }
+        let waiting = state
+            .sessions
+            .get_mut(&query["id"])
+            .map(|session| &mut session.waiting)
+            .filter(|waiting| !waiting.is_empty());
+        if let Some(waiting) = waiting {
+            let gone = std::mem::take(waiting);
+            match state.loses.take() {
+                Some(how) => answers = how,
+                None => {
+                    if let Some(session) = state.sessions.get_mut(&query["id"]) {
+                        session.waiting = gone;
+                    }
+                }
+            }
+        }
+    }
     let id = text(&body, "correlation-id");
     Ok(match path.as_str() {
         "/register" => {
@@ -183,6 +211,7 @@ async fn serve(
         "/poll" => match (answers, state.sessions.get_mut(&query["id"])) {
             (Answers::NotJson, _) => said(200, "<html>A parked page</html>"),
             (Answers::BreaksOff, _) => said(200, r#"{"data":["AAAA","AA"#),
+            (Answers::HangsUp, _) => return Err("no answer".into()),
             (Answers::Status(status), _) => said(status, r#"{"error":"busy\u001b[31m"}"#),
             (_, Some(session)) if session.secret == query["secret"] => {
                 match sealed(session, answers) {
@@ -206,6 +235,8 @@ impl Fake {
         let state = Arc::new(Mutex::new(Serving {
             token: token.to_string(),
             answers: Answers::Ctr,
+            loses: None,
+            busy: 0,
             sessions: HashMap::new(),
             polls: 0,
             connections: 0,
@@ -803,9 +834,18 @@ async fn pausing_and_removing_lose_nothing_that_came() -> TestResult {
     Ok(())
 }
 
-/// An app that requests whatever address its `url` input holds, through `fake`. With `hangs_up`
-/// it then ends the connection without an answer.
-async fn calling_app(fake: &Fake, hangs_up: bool) -> Result<SocketAddr, Box<dyn Error>> {
+/// Which requests an app ends without an answer.
+#[derive(Clone, Copy, PartialEq)]
+enum HangsUp {
+    Never,
+    /// Those that made it call.
+    Called,
+    /// Those with a command in `$(`.
+    Substitution,
+}
+
+/// An app that requests whatever address its `url` input holds, through `fake`.
+async fn calling_app(fake: &Fake, hangs_up: HangsUp) -> Result<SocketAddr, Box<dyn Error>> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let fake = fake.clone();
@@ -823,9 +863,17 @@ async fn calling_app(fake: &Fake, hangs_up: bool) -> Result<SocketAddr, Box<dyn 
                     .map(|(id, _)| id.to_string());
                 if let Some(id) = called {
                     fake.called(&id, http("/"));
-                    if hangs_up {
+                    if hangs_up == HangsUp::Called {
                         return;
                     }
+                }
+                if hangs_up == HangsUp::Substitution
+                    && line
+                        .replace("%24", "$")
+                        .replace("%28", "(")
+                        .contains("$(nslookup")
+                {
+                    return;
                 }
                 let _ = stream
                     .write_all(
@@ -838,8 +886,25 @@ async fn calling_app(fake: &Fake, hangs_up: bool) -> Result<SocketAddr, Box<dyn 
     Ok(addr)
 }
 
-/// Scan the inputs `url` and `name` of `app` with payloads of `server`.
+/// The inputs of the request [`audit`] scans: its path, `url` and `name`.
+const INPUTS: usize = 3;
+
+/// Scan the inputs of a request to `app` with payloads of `server`.
 async fn audit(store: &WorkspaceStore, server: &CallbackServer, app: SocketAddr) -> AuditReport {
+    let source = ActiveAuditConfig {
+        oast_server: Some(server.clone()),
+        ..ActiveAuditConfig::default()
+    };
+    audit_by(store, source, app, &AttackControl::default()).await
+}
+
+/// [`audit`] with the callbacks `source` names, under `control`.
+async fn audit_by(
+    store: &WorkspaceStore,
+    source: ActiveAuditConfig,
+    app: SocketAddr,
+    control: &AttackControl,
+) -> AuditReport {
     let policy = ScopePolicy::new(vec![app.to_string()], vec![], true);
     let pacer = Arc::new(EgressPacer::new(PaceConfig {
         requests_per_second: 10_000.0,
@@ -855,8 +920,7 @@ async fn audit(store: &WorkspaceStore, server: &CallbackServer, app: SocketAddr)
         &ActiveAuditConfig {
             checks: vec![CheckId::OutOfBand],
             test_headers: Vec::new(),
-            oast_server: Some(server.clone()),
-            ..ActiveAuditConfig::default()
+            ..source
         },
         AttackContext {
             policy: &policy,
@@ -866,10 +930,25 @@ async fn audit(store: &WorkspaceStore, server: &CallbackServer, app: SocketAddr)
             bus: None,
             sessions: None,
         },
-        &AttackControl::default(),
+        control,
         |_| {},
     )
     .await
+}
+
+/// Once the probes of a scan are out.
+async fn probes_are_out(store: &WorkspaceStore) -> TestResult {
+    let sent = || store.list_traffic(1000).map_or(0, |sent| sent.len());
+    let mut before = 0;
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let now = sent();
+        if now > 0 && now == before {
+            return Ok(());
+        }
+        before = now;
+    }
+    Err("the probes never ended".into())
 }
 
 /// What the out-of-band check says of the input `name`.
@@ -886,7 +965,8 @@ fn verdict(store: &WorkspaceStore, name: &str) -> Result<Option<Verdict>, Box<dy
         .map(|t| t.verdict))
 }
 
-/// The server was asked just before, so that it would not be again while the scan runs.
+/// The server is busy when the scan begins, so it is not asked again by itself before the scan is
+/// over: only the scan's own last question brings the callback.
 #[tokio::test]
 async fn a_scan_asks_for_its_callbacks_before_it_calls_an_input_clean() -> TestResult {
     let fake = Fake::start("").await?;
@@ -898,8 +978,18 @@ async fn a_scan_asks_for_its_callbacks_before_it_calls_an_input_clean() -> TestR
         standing(&server) == Some(ServerStanding::Listening)
     })
     .await?;
-    let app = calling_app(&fake, false).await?;
+    let app = calling_app(&fake, HangsUp::Never).await?;
+    let polls = {
+        let mut state = fake.state();
+        state.busy = 1;
+        state.polls
+    };
     let report = audit(&store, &server, app).await;
+    assert_eq!(
+        fake.state().polls,
+        polls + 2,
+        "turned away, then asked last"
+    );
     let found: Vec<_> = report
         .issues
         .iter()
@@ -953,13 +1043,16 @@ async fn a_scan_that_cannot_hear_of_its_callbacks_says_so_and_calls_nothing_clea
             Some(answers) => fake.answer(answers),
             None => server.set_paused(true)?,
         }
-        let app = calling_app(&fake, false).await?;
+        let app = calling_app(&fake, HangsUp::Never).await?;
         let polls = fake.state().polls;
         let report = audit(&store, &server, app).await;
         assert!(report.issues.is_empty());
         let warning = report.warning.unwrap_or_default();
         assert!(warning.contains(why), "{warning}");
-        assert_eq!(report.untested.count(UntestedReason::CallbacksUnknown), 2);
+        assert_eq!(
+            report.untested.count(UntestedReason::CallbacksUnknown),
+            INPUTS
+        );
         assert!(report.untested.is_incomplete());
         assert_eq!(report.items_done, 0);
         for name in ["query url", "query name"] {
@@ -988,7 +1081,7 @@ async fn a_server_that_lost_the_session_leaves_no_input_clean() -> TestResult {
     })
     .await?;
     fake.state().sessions.clear();
-    let app = calling_app(&fake, false).await?;
+    let app = calling_app(&fake, HangsUp::Never).await?;
     let report = audit(&store, &server, app).await;
     let warning = report.warning.unwrap_or_default();
     assert!(warning.contains("lost the session"), "{warning}");
@@ -1013,7 +1106,7 @@ async fn an_unanswered_probe_makes_its_finding_once_it_can_be_stored() -> TestRe
         "CREATE TRIGGER full BEFORE INSERT ON finding_evidence
          BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
     )?;
-    let app = calling_app(&fake, true).await?;
+    let app = calling_app(&fake, HangsUp::Called).await?;
     let report = audit(&store, &server, app).await;
     assert_eq!(report.issues.len(), 1);
     let finding = store.list_findings()?[0].id.clone();
@@ -1036,5 +1129,219 @@ async fn an_unanswered_probe_makes_its_finding_once_it_can_be_stored() -> TestRe
         carrier.path
     );
     assert_eq!(carrier.state, domain::TrafficState::Failed);
+    Ok(())
+}
+
+/// The server took the callback out of what waits, and its answer never came or came from a
+/// gateway that got none. The next answers are whole and empty.
+#[tokio::test]
+async fn an_answer_that_never_arrives_leaves_no_input_clean() -> TestResult {
+    for how in [Answers::HangsUp, Answers::Status(504)] {
+        let fake = Fake::start("").await?;
+        let dir = tempfile::tempdir()?;
+        let store = store(dir.path())?;
+        let bus = EventBus::new();
+        let server = server(&store, &bus);
+        server.connect(&fake.url(), "").await?;
+        until("listening", || {
+            standing(&server) == Some(ServerStanding::Listening)
+        })
+        .await?;
+        fake.state().loses = Some(how);
+        let app = calling_app(&fake, HangsUp::Never).await?;
+        let report = audit(&store, &server, app).await;
+        assert!(fake.state().loses.is_none(), "nothing was lost");
+        assert!(report.issues.is_empty());
+        let warning = report.warning.unwrap_or_default();
+        assert!(warning.contains("did not arrive whole"), "{warning}");
+        assert_eq!(
+            report.untested.count(UntestedReason::CallbacksUnknown),
+            INPUTS
+        );
+        assert_eq!(report.items_done, 0);
+        for name in ["query url", "query name"] {
+            assert_eq!(
+                verdict(&store, name)?,
+                Some(Verdict::Unclear(TryReason::CallbacksUnknown)),
+                "{name}"
+            );
+        }
+        let told = bus
+            .snapshot()
+            .iter()
+            .filter(|event| event.payload["lost"] == true)
+            .count();
+        assert_eq!(told, 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_input_answered_in_part_is_counted_as_not_tested_once() -> TestResult {
+    let fake = Fake::start("").await?;
+    let dir = tempfile::tempdir()?;
+    let store = store(dir.path())?;
+    let server = server(&store, &EventBus::new());
+    server.connect(&fake.url(), "").await?;
+    server.set_paused(true)?;
+    let app = calling_app(&fake, HangsUp::Substitution).await?;
+    let report = audit(&store, &server, app).await;
+    assert_eq!(report.untested.count(UntestedReason::NoAnswer), INPUTS);
+    assert_eq!(report.untested.total(), INPUTS);
+    assert_eq!(report.items_done, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_scan_stopped_while_it_waits_for_callbacks_says_what_it_did_not_hear_of() -> TestResult {
+    let fake = Fake::start("").await?;
+    let dir = tempfile::tempdir()?;
+    let store = store(dir.path())?;
+    let server = server(&store, &EventBus::new());
+    server.connect(&fake.url(), "").await?;
+    server.set_paused(true)?;
+    let app = calling_app(&fake, HangsUp::Never).await?;
+    let control = AttackControl::default();
+    let source = ActiveAuditConfig {
+        oast_server: Some(server.clone()),
+        ..ActiveAuditConfig::default()
+    };
+    let (report, stopped) = tokio::join!(audit_by(&store, source, app, &control), async {
+        let out = probes_are_out(&store).await;
+        control.stop();
+        out
+    });
+    stopped?;
+    assert_eq!(report.untested.count(UntestedReason::Stopped), INPUTS);
+    assert_eq!(report.untested.total(), INPUTS);
+    assert_eq!(report.items_done, 0);
+    Ok(())
+}
+
+/// The disk is full when callbacks come to this computer's own listeners.
+#[tokio::test]
+async fn a_callback_to_this_computer_that_cannot_be_stored_is_told_and_leaves_nothing_clean()
+-> TestResult {
+    let fake = Fake::start("").await?;
+    let dir = tempfile::tempdir()?;
+    let store = store(dir.path())?;
+    let bus = EventBus::new();
+    let http =
+        proxy::oast::start_loopback_oast_catcher("127.0.0.1:0", store.clone(), bus.clone()).await?;
+    let dns = proxy::oast_dns::start_dns_catcher(
+        "127.0.0.1:0",
+        false,
+        "cb.test",
+        std::net::Ipv4Addr::LOCALHOST,
+        store.clone(),
+        bus.clone(),
+    )
+    .await?;
+    let db = rusqlite::Connection::open(dir.path().join("workspace.sqlite"))?;
+    db.execute_batch(
+        "CREATE TRIGGER full BEFORE INSERT ON oast_callbacks
+         BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+    )?;
+    let app = calling_app(&fake, HangsUp::Never).await?;
+    let source = ActiveAuditConfig {
+        oast_callback_base: Some(format!("http://{}/cb", http.listen_addr)),
+        ..ActiveAuditConfig::default()
+    };
+    let control = AttackControl::default();
+    let (report, called) = tokio::join!(audit_by(&store, source, app, &control), async {
+        until("a probe", || {
+            store.list_traffic(10).is_ok_and(|sent| !sent.is_empty())
+        })
+        .await?;
+        let mut call = tokio::net::TcpStream::connect(http.listen_addr).await?;
+        call.write_all(b"GET /cb/any HTTP/1.1\r\nHost: cb\r\nConnection: close\r\n\r\n")
+            .await?;
+        call.read_to_end(&mut Vec::new()).await?;
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let query = b"\x00\x07\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x03any\x02cb\x04test\x00\x00\x01\x00\x01";
+        socket.send_to(query, dns.listen_addr).await?;
+        until("both", || store.missed_oast_callbacks() == 2).await
+    });
+    called?;
+    let warning = report.warning.unwrap_or_default();
+    assert!(warning.contains("could not be written"), "{warning}");
+    assert_eq!(
+        report.untested.count(UntestedReason::CallbacksUnknown),
+        INPUTS
+    );
+    assert_eq!(report.items_done, 0);
+    let told = bus
+        .snapshot()
+        .iter()
+        .filter(|event| event.payload["unwritten"] == true)
+        .count();
+    assert_eq!(told, 1, "once until one can be written again");
+    Ok(())
+}
+
+/// A stop comes while the last callbacks are fetched: the session stays, paused, and the server
+/// is asked nothing more, also by one who would remove it anyway.
+#[tokio::test]
+async fn stopping_everything_ends_a_removal_and_pauses_the_server() -> TestResult {
+    if !alone()? {
+        return Ok(());
+    }
+    let fake = Fake::start("").await?;
+    let dir = tempfile::tempdir()?;
+    let store = store(dir.path())?;
+    let server = server(&store, &EventBus::new());
+    let _hook = server.pause_at_stop();
+    server.connect(&fake.url(), "").await?;
+    for anyway in [false, true] {
+        server.set_paused(false)?;
+        until("listening", || {
+            standing(&server) == Some(ServerStanding::Listening)
+        })
+        .await?;
+        fake.answer(Answers::Slow);
+        let polls = fake.state().polls;
+        let (removed, asked) = tokio::join!(server.remove(anyway), async {
+            let asked = until("the last poll", || fake.state().polls > polls).await;
+            policy::stop::stop_all(Duration::from_secs(2)).await;
+            asked
+        });
+        asked?;
+        assert_eq!(removed, Err(ServerTrouble::Stopped), "anyway: {anyway}");
+        assert_eq!(standing(&server), Some(ServerStanding::Paused));
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(fake.state().polls, polls + 1, "asked after the stop");
+        assert_eq!(fake.state().sessions.len(), 1, "the server was told");
+        fake.answer(Answers::Ctr);
+    }
+    Ok(())
+}
+
+/// That proxy would look the name up itself, where nobody here sees what it leads to.
+#[tokio::test]
+async fn a_private_server_is_not_asked_through_a_proxy_elsewhere() -> TestResult {
+    let fake = Fake::start("").await?;
+    let dir = tempfile::tempdir()?;
+    let store = store(dir.path())?;
+    proxy::ListenerSettings {
+        upstream_rules: vec![proxy::UpstreamRuleSetting {
+            id: "corp".to_string(),
+            enabled: true,
+            destination: "*".to_string(),
+            kind: proxy::UpstreamKind::Socks5,
+            proxy_host: "8.8.8.8".to_string(),
+            proxy_port: 1080,
+            username: String::new(),
+            proxy_ca: String::new(),
+        }],
+        ..proxy::ListenerSettings::default()
+    }
+    .save(&store, proxy::SecretChanges::default())?;
+    let server = server(&store, &EventBus::new());
+    let refused = server.connect(&fake.url(), "").await;
+    assert!(
+        matches!(&refused, Err(ServerTrouble::Refused(why)) if why.contains("another computer")),
+        "{refused:?}"
+    );
+    assert_eq!(server.status(), Ok(None));
     Ok(())
 }

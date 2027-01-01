@@ -189,7 +189,7 @@ pub(super) fn mend(text: &[u8]) -> Vec<u8> {
     for (at, byte) in text.iter().enumerate() {
         if in_text {
             match (*byte, escape) {
-                (b'u', Some((from, 1))) => escape = Some((from, 5)),
+                (b'u', Some((from, 1))) => escape = Some((from, 4)),
                 (_, Some((_, 1))) => escape = None,
                 (_, Some((from, left))) => escape = Some((from, left - 1)),
                 (b'\\', None) => escape = Some((at, 1)),
@@ -200,7 +200,13 @@ pub(super) fn mend(text: &[u8]) -> Vec<u8> {
         }
         match byte {
             b'"' => in_text = true,
-            b'{' | b'[' => depth += 1,
+            b'{' | b'[' => {
+                depth += 1;
+                // Before its first field is whole, the object is an empty one.
+                if depth == 1 {
+                    whole = Some(at + 1);
+                }
+            }
             b'}' | b']' => depth = depth.saturating_sub(1),
             b':' if depth == 1 => value = true,
             b',' if depth == 1 => (whole, value) = (Some(at), false),
@@ -281,7 +287,7 @@ mod tests {
     #[test]
     fn a_callback_cut_anywhere_keeps_what_came_before() -> serde_json::Result<()> {
         let text =
-            r#"{"protocol":"http","raw":"GET /\u00e9 \\ \"é","from":{"a":[1,2]},"at":"now"}"#;
+            r#"{"protocol":"http","raw":"GET /\u00e9 \\ \"é\u00e9","from":{"a":[1,2]},"at":"now"}"#;
         for end in 1..text.len() {
             let mended: serde_json::Value = serde_json::from_slice(&mend(&text.as_bytes()[..end]))?;
             let whole: serde_json::Value = serde_json::from_str(text)?;

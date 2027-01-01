@@ -19,7 +19,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, oneshot};
 
 use crate::listener_task::ListenerTask;
-use crate::oast_hit::{Arrived, keep, record_of};
+use crate::oast_hit::{Arrived, caught, record_of, summary_of};
 
 /// Maximum OAST callback request body size buffered in memory (64 KiB).
 pub const MAX_OAST_CALLBACK_BODY_BYTES: usize = 64 * 1024;
@@ -192,7 +192,13 @@ pub async fn start_oast_catcher(
                                         at_ms: crate::now_ms(),
                                     },
                                 );
-                                let _ = keep(&st, &ev_bus, &record, None);
+                                caught(
+                                    &st,
+                                    &ev_bus,
+                                    &record,
+                                    &summary_of(&record),
+                                    serde_json::json!({}),
+                                );
                                 hits.fetch_add(1, Ordering::Relaxed);
                                 Ok::<_, hyper::Error>(answer)
                             }

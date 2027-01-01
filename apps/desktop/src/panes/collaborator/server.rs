@@ -175,7 +175,9 @@ fn remove(app: &mut App, anyway: bool) {
             Ok(()) => app.toast(Tone::Success, app.text("collaborator.toast.server_removed")),
             Err(e) => {
                 failed(app, "collaborator.toast.server_failed", &e);
-                app.collaborator.server.asks = Some(Asks::Forget);
+                if e != ServerTrouble::Stopped {
+                    app.collaborator.server.asks = Some(Asks::Forget);
+                }
             }
         },
     );

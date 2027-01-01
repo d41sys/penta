@@ -108,46 +108,59 @@ pub(crate) fn record_of(
     }
 }
 
-/// Write `record` down and tell of it. `seen_key` is what makes two reports of one callback the
-/// same, for a source that may repeat itself. `false` when it was a repeat.
+/// A callback to one of this computer's own listeners: written down and told of with `summary` and
+/// what `more` says. One that cannot be written is lost: the person is told once until one can be
+/// again, and no scan under way takes silence for an answer.
+pub(crate) fn caught(
+    store: &WorkspaceStore,
+    bus: &EventBus,
+    record: &OastCallbackRecord,
+    summary: &str,
+    more: Value,
+) {
+    let written = store.record_oast_callback(record);
+    if store.note_oast_callback(written.is_ok()) {
+        bus.publish_with_payload(
+            Actor::System,
+            EventKind::TrafficExchangeCaptured,
+            "A callback could not be written to the workspace".to_string(),
+            json!({ "oast": true, "unwritten": true }),
+        );
+    }
+    if let Ok(id) = written {
+        tell(store, bus, id, summary, more);
+    }
+}
+
+/// What a callback is told of as, when its listener says nothing more of it.
+pub(crate) fn summary_of(record: &OastCallbackRecord) -> String {
+    format!(
+        "Callback: {} {} (id {})",
+        record.method, record.path, record.token
+    )
+}
+
+/// Write down a callback a server handed over, and tell of it. `seen_key` is what makes two
+/// reports of one callback the same. `false` when it was a repeat.
 ///
 /// # Errors
-/// It could not be written.
+/// It could not be written, and is to be kept until it can.
 pub(crate) fn keep(
     store: &WorkspaceStore,
     bus: &EventBus,
     record: &OastCallbackRecord,
-    seen_key: Option<&str>,
+    seen_key: &str,
 ) -> Result<bool, StoreError> {
-    let written = match seen_key {
-        Some(key) => store.record_oast_callback_once(record, key)?,
-        None => Some(store.record_oast_callback(record)?),
-    };
-    let Some(id) = written else {
+    let Some(id) = store.record_oast_callback_once(record, seen_key)? else {
         return Ok(false);
     };
-    tell(
-        store,
-        bus,
-        id,
-        &format!(
-            "Callback: {} {} (id {})",
-            record.method, record.path, record.token
-        ),
-        json!({}),
-    );
+    tell(store, bus, id, &summary_of(record), json!({}));
     Ok(true)
 }
 
 /// Publish the callback just written as `id`, after making the issue it proves when its scan is
 /// over.
-pub(crate) fn tell(
-    store: &WorkspaceStore,
-    bus: &EventBus,
-    id: i64,
-    summary: &str,
-    mut payload: Value,
-) {
+fn tell(store: &WorkspaceStore, bus: &EventBus, id: i64, summary: &str, mut payload: Value) {
     let late = crate::active::callback_came(store, bus, id);
     payload["oast"] = json!(true);
     payload["callback"] = json!(id);

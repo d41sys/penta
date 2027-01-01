@@ -1519,6 +1519,8 @@ pub struct WorkspaceStore {
     oast_ids: Arc<std::sync::Mutex<oast::KnownIds>>,
     /// The scans under way that wait for their callbacks.
     oast_runs: oast::Runs,
+    /// Callbacks to this computer that could not be written down.
+    oast_misses: Arc<oast::Misses>,
     /// Shared by every clone: what recording has lost.
     health: Arc<recording::Health>,
     purge_notice: Arc<std::sync::Mutex<Option<PurgedBackups>>>,
@@ -1670,6 +1672,7 @@ impl WorkspaceStore {
             first_values: FirstValues::default(),
             oast_ids: Arc::default(),
             oast_runs: Arc::default(),
+            oast_misses: Arc::default(),
             health: Arc::default(),
             purge_notice: Arc::default(),
             damage: Arc::default(),
@@ -1701,6 +1704,7 @@ impl WorkspaceStore {
             first_values: FirstValues::default(),
             oast_ids: Arc::default(),
             oast_runs: Arc::default(),
+            oast_misses: Arc::default(),
             health: Arc::default(),
             purge_notice: Arc::default(),
             damage: Arc::default(),
@@ -1793,6 +1797,7 @@ impl WorkspaceStore {
             first_values: FirstValues::default(),
             oast_ids: Arc::default(),
             oast_runs: Arc::default(),
+            oast_misses: Arc::default(),
             health: Arc::default(),
             purge_notice: Arc::default(),
             damage: Arc::default(),

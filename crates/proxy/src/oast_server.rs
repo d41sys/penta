@@ -58,6 +58,8 @@ const ASK_EVERY: Duration = Duration::from_secs(5);
 const ASK_IDLE: Duration = Duration::from_secs(60);
 const RETRY_FIRST: Duration = Duration::from_secs(10);
 const RETRY_MAX: Duration = Duration::from_secs(600);
+/// To be connected, the way through an upstream proxy included.
+const CONNECTED_WITHIN: Duration = Duration::from_secs(15);
 /// For an answer, and between two parts of a long one.
 const ANSWER_WITHIN: Duration = Duration::from_secs(30);
 /// For all that a poll hands over.
@@ -134,7 +136,7 @@ pub enum ServerTrouble {
     Status { status: u16, said: String },
     #[error("the answer is not that of a callback server")]
     Malformed,
-    #[error("the answer broke off, and the callbacks in it are lost")]
+    #[error("its answer did not arrive whole, and callbacks may be lost with it")]
     BrokenOff,
     #[error("{0} callbacks could not be written to the workspace yet")]
     Unwritten(usize),
@@ -157,6 +159,8 @@ pub enum Unheard {
     Lost(Loss),
     #[error("the callback server did not answer in time")]
     Late,
+    #[error("a callback to this computer could not be written to the workspace")]
+    Unwritten,
 }
 
 /// How callbacks were lost.
@@ -166,7 +170,9 @@ pub enum Loss {
     Renewed,
     #[error("some callbacks could not be read")]
     Unreadable,
-    #[error("part of what the callback server handed over was lost")]
+    #[error(
+        "an answer of the callback server did not arrive whole, and callbacks may be lost with it"
+    )]
     BrokenOff,
 }
 
@@ -460,6 +466,11 @@ fn network_words(error: reqwest::Error) -> String {
     shown_received(&words, 300)
 }
 
+/// Whether a gateway says with `status` that it asked the server and got no whole answer.
+const fn lost_behind_gateway(status: u16) -> bool {
+    matches!(status, 502 | 504 | 520 | 524)
+}
+
 /// The scope a callback server is judged by: it is the one destination, and what the workspace
 /// excludes stays excluded.
 fn scope_for(session: &Session, scope: &ScopePolicy) -> ScopePolicy {
@@ -510,18 +521,33 @@ async fn ask(inner: &Inner, session: &Session, what: Ask<'_>) -> Result<Answered
         e if e.is_unresolved() => ServerTrouble::Unreachable(e.to_string()),
         e => ServerTrouble::Refused(e.to_string()),
     })?;
-    if session.place != Place::Public
-        && !route
+    if session.place != Place::Public {
+        // It looks the name up again on its side, where nothing here sees what it leads to.
+        if route.proxy().is_some() && !route.proxy_is_here() {
+            return Err(ServerTrouble::Refused(
+                "a server on a private network is not asked through an upstream proxy on another \
+                 computer"
+                    .to_string(),
+            ));
+        }
+        if route.addrs().is_empty() {
+            return Err(ServerTrouble::Unreachable(
+                "its name leads to no address here".to_string(),
+            ));
+        }
+        if !route
             .addrs()
             .iter()
             .all(|addr| Place::of(addr.ip()) == Some(session.place))
-    {
-        return Err(ServerTrouble::Private);
+        {
+            return Err(ServerTrouble::Private);
+        }
     }
     let polls = matches!(what, Ask::Poll);
     let client = route
         .http_client()
         .map_err(ServerTrouble::Refused)?
+        .connect_timeout(CONNECTED_WITHIN)
         .read_timeout(ANSWER_WITHIN)
         .timeout(if polls { HANDED_WITHIN } else { ANSWER_WITHIN })
         .build()
@@ -553,10 +579,15 @@ async fn ask(inner: &Inner, session: &Session, what: Ask<'_>) -> Result<Answered
     };
     let host_key = format!("{host}:{port}");
     let slot = controls.pace_egress(&host_key).await;
-    let mut response = request
-        .send()
-        .await
-        .map_err(|e| ServerTrouble::Unreachable(network_words(e)))?;
+    // A server forgets what it hands over when it begins to answer: a poll that reached it and
+    // brought nothing back may have taken callbacks with it.
+    let mut response = request.send().await.map_err(|e| {
+        if polls && !e.is_connect() && !e.is_builder() {
+            ServerTrouble::BrokenOff
+        } else {
+            ServerTrouble::Unreachable(network_words(e))
+        }
+    })?;
     let status = response.status().as_u16();
     let retry_after = response
         .headers()
@@ -564,6 +595,9 @@ async fn ask(inner: &Inner, session: &Session, what: Ask<'_>) -> Result<Answered
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
     controls.record_egress_status(&host_key, status, retry_after.as_deref());
+    if polls && lost_behind_gateway(status) {
+        return Err(ServerTrouble::BrokenOff);
+    }
     let mut body = Vec::new();
     let mut reader = (polls && status == 200).then(Reader::default);
     let mut read = 0_usize;
@@ -854,13 +888,16 @@ impl Inner {
         self.tell(json!({}));
     }
 
-    /// Callbacks are gone: the person is told, and no scan under way takes silence for an answer.
+    /// Callbacks are gone: no scan under way takes silence for an answer.
+    fn count_lost(&self, loss: Loss) {
+        let mut live = self.live();
+        live.lost += 1;
+        live.loss = Some(loss);
+    }
+
+    /// [`Self::count_lost`], and the person is told.
     fn lose(&self, loss: Loss, how_many: usize) {
-        {
-            let mut live = self.live();
-            live.lost += 1;
-            live.loss = Some(loss);
-        }
+        self.count_lost(loss);
         self.tell(match loss {
             Loss::Renewed => json!({ "renewed": true }),
             Loss::Unreadable => json!({ "unreadable": how_many }),
@@ -874,8 +911,7 @@ impl Inner {
             .unwritten
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        unwritten
-            .retain(|(record, seen)| keep(&self.store, &self.bus, record, Some(seen)).is_err());
+        unwritten.retain(|(record, seen)| keep(&self.store, &self.bus, record, seen).is_err());
         unwritten.len()
     }
 
@@ -889,16 +925,27 @@ impl Inner {
             live.polls
         };
         let round = self.ask_for_callbacks(session).await;
-        {
+        let broke_off_before = {
             let mut live = self.live();
             match &round {
                 Ok(Round::Told(_)) => live.heard = number,
                 Ok(Round::Forgotten) => {}
                 Err((what, _)) => live.failed = Some((number, what.clone())),
             }
-        }
+            matches!(
+                live.standing,
+                ServerStanding::Trouble {
+                    what: ServerTrouble::BrokenOff,
+                    ..
+                }
+            )
+        };
         match &round {
             Ok(Round::Forgotten) => self.lose(Loss::Renewed, 0),
+            // Told once, not at every try: the pane says it for as long as it lasts.
+            Err((ServerTrouble::BrokenOff, _)) if broke_off_before => {
+                self.count_lost(Loss::BrokenOff);
+            }
             Err((ServerTrouble::BrokenOff, _)) => self.lose(Loss::BrokenOff, 0),
             _ => {}
         }
@@ -971,7 +1018,7 @@ impl Inner {
             };
             let (arrived, seen) = arrived(&session.zone, told, item.cut);
             let record = record_of(&self.store, &self.canaries, arrived);
-            match keep(&self.store, &self.bus, &record, Some(&seen)) {
+            match keep(&self.store, &self.bus, &record, &seen) {
                 Ok(is_new) => new += usize::from(is_new),
                 Err(_) => left.push((record, seen)),
             }
@@ -1007,7 +1054,11 @@ impl Inner {
                 // that was told to end.
                 Ok(Round::Forgotten) if self.live().run == run => register(self, &session)
                     .await
-                    .map(|()| 0)
+                    // Again: what came up to now is lost to a scan that began meanwhile, too.
+                    .map(|()| {
+                        self.count_lost(Loss::Renewed);
+                        0
+                    })
                     .map_err(|e| (e, None)),
                 Ok(Round::Forgotten) => return,
                 Ok(Round::Told(new)) => Ok(new),
@@ -1175,8 +1226,9 @@ impl CallbackServer {
     /// A scan is to send payloads of this session: it is asked as often as callbacks may come.
     /// What to give [`Self::caught_up`].
     pub(crate) fn scan_begins(&self) -> u64 {
+        let lost = self.inner.live().lost;
         self.wake();
-        self.inner.live().lost
+        lost
     }
 
     /// Ask now, unless the session is paused or waits for the person.
@@ -1314,18 +1366,29 @@ impl CallbackServer {
         }
     }
 
-    /// Fetch what is there, then have the server forget the session.
-    async fn end_session(&self, session: &Session) -> Result<(), ServerTrouble> {
-        self.inner.poll(session).await.map_err(|(what, _)| what)?;
-        self.deregister(session).await
+    /// Fetch what is there, then have the server forget the session. With `anyway` only a stop
+    /// keeps it from going on.
+    async fn end_session(&self, session: &Session, anyway: bool) -> Result<(), ServerTrouble> {
+        let go_on = |ended: Result<(), ServerTrouble>| match ended {
+            Err(e) if !anyway || e == ServerTrouble::Stopped => Err(e),
+            _ => Ok(()),
+        };
+        go_on(
+            self.inner
+                .poll(session)
+                .await
+                .map(drop)
+                .map_err(|(what, _)| what),
+        )?;
+        go_on(self.deregister(session).await)
     }
 
     /// End the session: what came is fetched a last time, the server forgets the session, then
     /// so does this computer. With `anyway`, also when the server cannot be told.
     ///
     /// # Errors
-    /// The server could not be asked or told, and the session goes on; or it could not be
-    /// removed here.
+    /// The server could not be asked or told, and the session goes on; everything was stopped,
+    /// and the session stays, paused; or it could not be removed here.
     pub async fn remove(&self, anyway: bool) -> Result<(), ServerTrouble> {
         // Not asked meanwhile: a session it finds gone is registered anew.
         let session = {
@@ -1333,15 +1396,18 @@ impl CallbackServer {
             Self::end(&mut live);
             live.session.clone()
         };
-        if let Some(session) = session
-            && let Err(e) = self.end_session(&session).await
-        {
-            if !anyway {
-                self.start(&mut self.inner.live());
+        if let Some(session) = session {
+            // One piece of work: a stop between its two requests ends it, too.
+            let ended = policy::stop::run(WorkKind::Request, self.end_session(&session, anyway))
+                .await
+                .unwrap_or(Err(ServerTrouble::Stopped));
+            if let Err(e) = ended {
+                // The stop pauses it.
+                if e != ServerTrouble::Stopped {
+                    self.start(&mut self.inner.live());
+                }
                 return Err(e);
             }
-            // A failed poll need not keep the server from forgetting the session.
-            let _ = self.deregister(&session).await;
         }
         {
             let mut live = self.inner.live();
@@ -1404,17 +1470,18 @@ impl CallbackServer {
         let server = self.clone();
         policy::stop::on_stop(move || {
             let mut live = server.inner.live();
-            if live.running.is_none() {
-                return Vec::new();
-            }
-            Self::end(&mut live);
-            live.standing = ServerStanding::Paused;
-            server.inner.turned.send_replace(());
-            let Some(session) = &mut live.session else {
+            // Whether or not it is asked right now: it may be about to be.
+            let Some(mut session) = live.session.clone().filter(|session| !session.paused) else {
                 return Vec::new();
             };
+            Self::end(&mut live);
             session.paused = true;
-            match save(&server.inner.store, Some(session)) {
+            let saved = save(&server.inner.store, Some(&session));
+            live.session = Some(session);
+            live.standing = ServerStanding::Paused;
+            drop(live);
+            server.inner.turned.send_replace(());
+            match saved {
                 Ok(()) => vec![NOTE_CALLBACKS_PAUSED.to_string()],
                 Err(e) => vec![e.to_string()],
             }

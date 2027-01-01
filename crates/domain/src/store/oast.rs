@@ -5,6 +5,7 @@
 //! and when, is known however late the callback comes.
 
 use std::collections::{BTreeSet, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -213,6 +214,14 @@ pub(super) fn link_payloads(
 /// The scans under way that wait for their callbacks, by the name of their run.
 pub(super) type Runs = Arc<Mutex<BTreeSet<String>>>;
 
+/// Callbacks the workspace did not take since it was opened.
+#[derive(Debug, Default)]
+pub(super) struct Misses {
+    count: AtomicU64,
+    /// The last one was missed.
+    missing: AtomicBool,
+}
+
 /// A scan under way that makes the issues of its callbacks itself, until this is dropped.
 #[derive(Debug)]
 #[must_use]
@@ -278,6 +287,21 @@ impl WorkspaceStore {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .is_empty()
+    }
+
+    /// Whether a callback to this computer could be written down. `true` when it is the first in
+    /// a row that could not.
+    pub fn note_oast_callback(&self, written: bool) -> bool {
+        if !written {
+            self.oast_misses.count.fetch_add(1, Ordering::SeqCst);
+        }
+        !self.oast_misses.missing.swap(!written, Ordering::SeqCst) && !written
+    }
+
+    /// Callbacks to this computer that could not be written down since the workspace was opened.
+    #[must_use]
+    pub fn missed_oast_callbacks(&self) -> u64 {
+        self.oast_misses.count.load(Ordering::SeqCst)
     }
 
     /// Write down payloads before they are handed out or sent.

@@ -81,8 +81,8 @@ async fn scanned(dir: &Path) -> Result<(String, i64), Box<dyn Error>> {
         let id = &sent.path[end - 20..end];
         let payload = store.oast_payload(id)?.ok_or("not written down")?;
         let test = callback_test(&payload).ok_or("what it tests is not known")?;
-        if test.check == CheckId::OutOfBand {
-            assert_eq!(test.param.to_string(), "query url");
+        // The path is an input too.
+        if test.check == CheckId::OutOfBand && test.param.to_string() == "query url" {
             return Ok((id.to_string(), sent.id));
         }
     }
