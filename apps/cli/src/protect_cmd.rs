@@ -254,9 +254,7 @@ pub(crate) fn kms(action: KmsCommands) -> Result<(), String> {
             print_json(&open(&at)?.create(&key, kind).map_err(failed)?)
         }
         KmsCommands::List { at } => print_json(&open(&at)?.list().map_err(failed)?),
-        KmsCommands::Rotate { at, key } => {
-            print_json(&open(&at)?.rotate(&key).map_err(failed)?)
-        }
+        KmsCommands::Rotate { at, key } => print_json(&open(&at)?.rotate(&key).map_err(failed)?),
         KmsCommands::Disable { at, key } => {
             print_json(&open(&at)?.set_enabled(&key, false).map_err(failed)?)
         }

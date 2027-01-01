@@ -18,6 +18,9 @@ use crate::blobs::BlobStore;
 /// Expected `manifest.json` schema identifier.
 pub const EXPECTED_ARCHIVE_SCHEMA: &str = "penta.archive.v1";
 
+/// Domain separation prefix for [`canonical_archive_receipt_bytes`].
+pub const ARCHIVE_RECEIPT_DOMAIN: &str = "penta-archive-receipt-v1";
+
 /// An archive may always unpack to this much, however small it is.
 pub const ARCHIVE_ALWAYS_UNPACKS_BYTES: u64 = 256 * 1024 * 1024;
 /// Past that, an archive may unpack to no more than this many times its own size: what
@@ -93,6 +96,19 @@ pub struct ArchiveVerificationReport {
     /// The size and BLAKE3 digest of the archive file itself.
     pub archive_bytes: u64,
     pub archive_blake3: String,
+}
+
+/// Deterministic integrity receipt over a verified workspace `.tar.gz` archive, suitable for
+/// detached Ed25519 signing via [`canonical_archive_receipt_bytes`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveIntegrityReceipt {
+    pub archive_blake3: String,
+    pub manifest_blake3: String,
+    pub file_count: usize,
+    /// Total uncompressed bytes across all verified files declared in `manifest.json`.
+    pub total_bytes: u64,
+    pub signed_at_ms: i64,
+    pub key_id: String,
 }
 
 /// How much an archive may unpack to.
@@ -297,6 +313,50 @@ fn write_archive(
     }
     builder.into_inner()?.finish()?.sync_all()?;
     Ok(())
+}
+
+/// Verify a workspace `.tar.gz` archive via [`verify_workspace_archive`], hash the archive file
+/// with BLAKE3, and return an [`ArchiveIntegrityReceipt`] ready for Ed25519 signing.
+pub fn compute_archive_integrity_receipt(
+    archive_path: &Path,
+    key_id: &str,
+    signed_at_ms: i64,
+) -> Result<ArchiveIntegrityReceipt, ArchiveError> {
+    let unpacked = unpack(archive_path, ArchiveLimits::DEFAULT, None, &mut |_| {
+        Ok(None)
+    })?;
+    let (_archive_bytes, archive_blake3) = hash_file_streaming(archive_path)?;
+    Ok(ArchiveIntegrityReceipt {
+        archive_blake3,
+        manifest_blake3: unpacked.manifest_blake3,
+        file_count: unpacked.manifest.file_digests.len(),
+        total_bytes: unpacked.total_bytes,
+        signed_at_ms,
+        key_id: key_id.to_string(),
+    })
+}
+
+/// Build deterministic, domain-separated, length-framed canonical bytes for signing an
+/// [`ArchiveIntegrityReceipt`].
+#[must_use]
+pub fn canonical_archive_receipt_bytes(receipt: &ArchiveIntegrityReceipt) -> Vec<u8> {
+    let mut out = Vec::with_capacity(256);
+    out.extend_from_slice(ARCHIVE_RECEIPT_DOMAIN.as_bytes());
+    out.push(0);
+    push_len_prefixed_str(&mut out, &receipt.archive_blake3);
+    push_len_prefixed_str(&mut out, &receipt.manifest_blake3);
+    let file_count = u64::try_from(receipt.file_count).unwrap_or(u64::MAX);
+    out.extend_from_slice(&file_count.to_be_bytes());
+    out.extend_from_slice(&receipt.total_bytes.to_be_bytes());
+    out.extend_from_slice(&receipt.signed_at_ms.to_be_bytes());
+    push_len_prefixed_str(&mut out, &receipt.key_id);
+    out
+}
+
+fn push_len_prefixed_str(buf: &mut Vec<u8>, value: &str) {
+    let len = u64::try_from(value.len()).unwrap_or(u64::MAX);
+    buf.extend_from_slice(&len.to_be_bytes());
+    buf.extend_from_slice(value.as_bytes());
 }
 
 /// The database snapshots one export wrote, removed when the export ends, however it ends.
@@ -516,6 +576,7 @@ fn verify_with_limits(
 /// What reading a whole archive found.
 struct Unpacked {
     manifest: ArchiveManifest,
+    manifest_blake3: String,
     /// The bytes of the files the manifest lists.
     total_bytes: u64,
     penta_yaml: Option<Vec<u8>>,
@@ -551,7 +612,7 @@ fn unpack(
         );
     };
 
-    let mut manifest: Option<ArchiveManifest> = None;
+    let mut manifest: Option<(ArchiveManifest, String)> = None;
     let mut penta_yaml = None;
     let mut seen: HashSet<String> = HashSet::new();
     let mut files = 0_usize;
@@ -566,7 +627,7 @@ fn unpack(
         if entry_type.is_dir() {
             let norm = validate_archive_rel_path(&raw_path, true)?;
             directories += 1;
-            let listed = manifest.as_ref().map_or(0, |m| m.file_digests.len());
+            let listed = manifest.as_ref().map_or(0, |(m, _)| m.file_digests.len());
             if directories > listed.saturating_add(1024) || !seen.insert(norm.clone()) {
                 return Err(ArchiveError::DuplicateEntry(norm));
             }
@@ -585,7 +646,7 @@ fn unpack(
         }
         let size = entry.size();
 
-        let Some(listed) = &manifest else {
+        let Some((listed, _)) = &manifest else {
             if rel != "manifest.json" {
                 return Err(ArchiveError::MissingManifest);
             }
@@ -604,7 +665,7 @@ fn unpack(
             for listed in parsed.file_digests.keys() {
                 validate_archive_rel_path(Path::new(listed), false)?;
             }
-            manifest = Some(parsed);
+            manifest = Some((parsed, blake3::hash(&raw).to_hex().to_string()));
             allow(0);
             continue;
         };
@@ -670,7 +731,7 @@ fn unpack(
     allow(0);
     while trailing.read(&mut chunk)? != 0 {}
 
-    let manifest = manifest.ok_or(ArchiveError::MissingManifest)?;
+    let (manifest, manifest_blake3) = manifest.ok_or(ArchiveError::MissingManifest)?;
     if files != manifest.file_digests.len() {
         let missing = manifest
             .file_digests
@@ -682,6 +743,7 @@ fn unpack(
     }
     Ok(Unpacked {
         manifest,
+        manifest_blake3,
         total_bytes,
         penta_yaml,
     })
