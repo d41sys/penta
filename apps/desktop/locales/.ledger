@@ -8326,6 +8326,7 @@
   "settings.workspace_page.stopped_loopback_127_0_0": "8cd9c4034ed5",
   "settings.workspace_page.storage_and_integrity": "c48f7e15402a",
   "settings.workspace_page.storage_compacted_and_unreferenced_b": "4d931e220dbc",
+  "settings.workspace_page.storage_usage": "3d5ada0c5482",
   "settings.workspace_page.user_agent_per_allowed_origin": "a9d97e815d6e",
   "settings.workspace_page.vault_seal_failed": "3bc357cc1dc9",
   "settings.workspace_page.verify_blake3_integrity": "a09bd87b2bbb",
