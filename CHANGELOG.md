@@ -4,6 +4,10 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 
 ## Unreleased
 
+### Added
+
+- **Messages get the view that fits them.** Beside Pretty, Headers, Raw and Hex, a message shows GraphQL (operation, query and variables), Protobuf read without a schema (gRPC and gRPC-web frames too) or ASP.NET ViewState (the object tree and whether a MAC follows it) when it has one. A Luau script can add its own: a `view` hook with `on_view(msg)`, saved in Match and replace or with `penta-cli hook`.
+
 ## 0.1.1 - 2027-01-01
 
 For macOS 13 or later on Apple silicon.

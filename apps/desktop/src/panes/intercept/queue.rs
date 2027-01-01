@@ -31,6 +31,10 @@ pub struct Held {
     text: String,
     /// For a held response, the request it answers as it went upstream.
     sent: Option<String>,
+    /// The bytes of a body that is not text, decoded once: the held message's, and those of
+    /// the request it answers.
+    binary: Option<Vec<u8>>,
+    sent_binary: Option<Vec<u8>>,
     /// How long its body is.
     bytes: usize,
 }
@@ -68,6 +72,16 @@ impl State {
                 _ => Held {
                     text: message_text(&item),
                     sent: sent_request_text(&item),
+                    binary: item
+                        .body_text
+                        .is_none()
+                        .then(|| decode_body_b64(&item.body_b64).ok())
+                        .flatten(),
+                    sent_binary: item
+                        .request
+                        .as_ref()
+                        .filter(|sent| sent.body_text.is_none())
+                        .and_then(|sent| decode_body_b64(&sent.body_b64).ok()),
                     bytes: body_len(&item.body_b64),
                     item,
                 },
@@ -1092,6 +1106,11 @@ fn http_editor(app: &App, cx: &Cx, held: &Held) -> El<App> {
     .button(edits)
     .actions([action])
     .overlay(editor_notes(cx, held, draft, target_words(app)));
+    // A body that is not text is left out of the editor's: the extra views read its bytes.
+    let edit = match &held.binary {
+        Some(bytes) => edit.held_body("", bytes),
+        None => edit,
+    };
     let mut pair = Pair::new("intercept", &s.pair, |s| &mut s.intercept.pair)
         .width(app.pane_width(cx, Pane::Intercept));
     if request {
@@ -1103,20 +1122,23 @@ fn http_editor(app: &App, cx: &Cx, held: &Held) -> El<App> {
             } else {
                 "intercept.editor.request_sent"
             });
-            pair = pair.request(
-                Half::text(sent, |app| {
-                    app.intercept
-                        .queue
-                        .selected_held()
-                        .and_then(|h| h.sent.clone())
-                        .unwrap_or_default()
-                })
-                .title(title),
-            );
+            let half = Half::text(sent, |app| {
+                app.intercept
+                    .queue
+                    .selected_held()
+                    .and_then(|h| h.sent.clone())
+                    .unwrap_or_default()
+            })
+            .title(title);
+            pair = pair.request(match &held.sent_binary {
+                // The text ends in the note that stands for the body.
+                Some(bytes) => half.held_body(sent.rsplit('\n').next().unwrap_or_default(), bytes),
+                None => half,
+            });
         }
         pair = pair.response(edit);
     }
-    pair.build(cx)
+    pair.build(app, cx)
 }
 
 /// The held frame's payload as Text or Hex, in a part.
@@ -1496,6 +1518,38 @@ mod tests {
     }
 
     const FIELD: &str = "intercept-request-edit:input";
+
+    /// A freed buffer's address is given to the next one: other bytes at the same place and of
+    /// the same length are another message.
+    #[test]
+    fn other_bytes_at_the_same_address_are_read_again() {
+        let (_temp, mut rt) = holding(held(
+            InterceptPhase::Request,
+            &[("Content-Type", "application/x-protobuf")],
+            Some(&[0x08, 0x96, 0x01]),
+        ));
+        let settle = |rt: &mut weft::Runtime<App>| {
+            for _ in 0..6 {
+                rt.run_proxied();
+                rt.advance(0.1);
+                rt.frame();
+            }
+        };
+        settle(&mut rt);
+        if !rt.press_key("intercept-request-mode:4") {
+            assert!(rt.press_key("intercept-request-mode"));
+            settle(&mut rt);
+            assert!(rt.press_key("intercept-request-mode:menu:4"), "Protobuf");
+        }
+        settle(&mut rt);
+        assert!(rt.tree().to_string().contains("1: varint 150"));
+        rt.update(|app, _| {
+            let bytes = app.intercept.queue.items[0].binary.as_mut().unwrap();
+            bytes.copy_from_slice(&[0x08, 0x97, 0x01]);
+        });
+        settle(&mut rt);
+        assert!(rt.tree().to_string().contains("1: varint 151"));
+    }
 
     /// Opens Edit selection decoded over `what` and types `i` for the value's second letter.
     fn edit_decoded(rt: &mut weft::Runtime<App>, what: &str) {

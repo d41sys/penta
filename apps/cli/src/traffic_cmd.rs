@@ -9,6 +9,7 @@ use clap::{Args, Subcommand};
 use domain::{
     AssetInterceptRuleRecord, BlobStore, EventBus, LuauHookRecord, WorkspaceLayout, WorkspaceStore,
 };
+use plugins::HookTrial;
 use policy::{EgressPacer, StatefulLeaseRegistry};
 use proxy::ProxyPipelineControls;
 
@@ -39,14 +40,17 @@ pub enum HookAction {
         workspace: PathBuf,
         #[arg(long)]
         name: String,
-        /// `request` runs `on_request(msg)`, `response` runs `on_response(msg)`.
-        #[arg(long, value_parser = ["request", "response"])]
+        /// `request` runs `on_request(msg)`, `response` runs `on_response(msg)`; `view` runs
+        /// `on_view(msg)`, which only adds a view to messages in the window. Its `msg.encoded`
+        /// is true when `msg.body` could not be unpacked and is as sent.
+        #[arg(long, value_parser = ["request", "response", "view"])]
         phase: String,
         /// The Luau script.
         #[arg(long)]
         file: PathBuf,
     },
-    /// Run a hook over a recorded exchange and show the message before and after. Sends nothing.
+    /// Run a hook over a recorded exchange and show the message before and after, or a view
+    /// hook's views. Sends nothing.
     Test {
         #[command(flatten)]
         hook: Named,
@@ -54,7 +58,8 @@ pub enum HookAction {
         #[arg(long)]
         exchange: i64,
     },
-    /// Run it on what the proxy, `replay` and the agent send.
+    /// Run it on what the proxy, `replay` and the agent send; a view hook, on the messages
+    /// the window shows.
     On(Named),
     Off(Named),
     Delete(Named),
@@ -228,7 +233,17 @@ pub fn hook(action: HookAction) -> Result<(), String> {
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| format!("exchange {exchange} is not in the workspace"))?;
             let trial = plugins::try_hook(&h.phase, &h.script, &record, &blobs)?;
-            for (title, text) in [("before", trial.before), ("after", trial.after)] {
+            let shown = match trial {
+                HookTrial::Rewrite { before, after } => [("before", before), ("after", after)],
+                HookTrial::View { request, response } => {
+                    let words = |view: Result<Option<String>, String>| match view {
+                        Ok(text) => text.unwrap_or_else(|| "(no view)".to_string()),
+                        Err(why) => format!("The script failed: {why}"),
+                    };
+                    [("request", words(request)), ("response", words(response))]
+                }
+            };
+            for (title, text) in shown {
                 println!("--- {title}");
                 for line in text.lines() {
                     println!("{}", printable(line));

@@ -117,7 +117,7 @@ pub struct Detail {
     pub url: String,
     pub request_headers: HeaderList,
     /// Request body bytes as stored.
-    pub request_body: Vec<u8>,
+    pub request_body: Arc<Vec<u8>>,
     pub request_text: String,
     /// Empty when the exchange has no response.
     pub response_text: String,
@@ -1129,7 +1129,7 @@ fn detail_from(blobs: &BlobStore, record: TrafficRecord) -> Detail {
         url: record_url(&record),
         record,
         request_headers,
-        request_body,
+        request_body: Arc::new(request_body),
         request_text,
         response_text,
         request_binary,

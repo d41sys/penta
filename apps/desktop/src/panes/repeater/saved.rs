@@ -238,7 +238,7 @@ fn read_hop(value: &Value) -> Option<Hop> {
         status: num("statusCode")? as u16,
         headers: HeaderList::new(),
         body_text: String::new(),
-        body: Vec::new(),
+        body: Arc::default(),
         body_len: num("bodyLen").unwrap_or(0.0) as usize,
         duration_ms: num("durationMs").unwrap_or(0.0) as u64,
         version,
