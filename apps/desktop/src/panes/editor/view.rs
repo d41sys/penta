@@ -69,6 +69,8 @@ pub struct SideView {
     pub widest: [String; 3],
     /// The JWTs of a request: the Headers view starts with their section.
     pub tokens: Vec<Found>,
+    /// The body's bytes as stored, shared with whoever read them: what the extra views read.
+    pub body: Arc<Vec<u8>>,
 }
 
 pub struct DetailView {
@@ -77,10 +79,16 @@ pub struct DetailView {
 }
 
 impl DetailView {
-    pub fn new(d: &crate::host::Detail, response_body: &[u8]) -> DetailView {
+    pub fn new(d: &crate::host::Detail, response_body: &Arc<Vec<u8>>) -> DetailView {
         DetailView {
-            request: SideView::new(&d.request_text, &d.request_body, d.request_binary),
-            response: SideView::new(&d.response_text, response_body, d.response_binary),
+            request: SideView {
+                body: Arc::clone(&d.request_body),
+                ..SideView::new(&d.request_text, &d.request_body, d.request_binary)
+            },
+            response: SideView {
+                body: Arc::clone(response_body),
+                ..SideView::new(&d.response_text, response_body, d.response_binary)
+            },
         }
     }
 }
@@ -173,6 +181,21 @@ impl SideView {
             binary_note: None,
             binary_len: binary.then_some(body.len()),
             widest,
+            body: Arc::default(),
+        }
+    }
+
+    /// Plain lines as the Pretty view shows them: an extra view's.
+    pub fn of_lines(lines: Vec<String>) -> SideView {
+        let widest = lines
+            .iter()
+            .max_by_key(|l| l.chars().count())
+            .cloned()
+            .unwrap_or_default();
+        SideView {
+            pretty: lines.into_iter().map(|l| vec![(l, Syntax::Val)]).collect(),
+            widest: [widest, String::new(), String::new()],
+            ..SideView::default()
         }
     }
 

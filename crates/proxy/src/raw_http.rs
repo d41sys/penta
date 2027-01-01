@@ -99,7 +99,38 @@ impl RawTarget {
         })
     }
 
+    /// Whether an upstream proxy carries the connection.
+    pub(crate) fn proxied(&self) -> bool {
+        self.route.proxy().is_some()
+    }
+
+    /// Whether `other` is reached the same way, so that one connection carries both.
+    pub(crate) fn same_way(&self, other: &Self) -> bool {
+        self.https == other.https && self.route.reuse_key() == other.route.reuse_key()
+    }
+
     pub(crate) async fn connect(&self) -> Result<RawConn, ReplayError> {
+        let (io, cert_error, _) = self.open(&[b"http/1.1"]).await?;
+        Ok(RawConn::new(io, cert_error))
+    }
+
+    /// A connection that agreed on HTTP/2 by ALPN, with why its certificate was not trusted;
+    /// `None` when the server does not speak it.
+    pub(crate) async fn connect_h2(
+        &self,
+    ) -> Result<Option<(Box<dyn RawIo>, Option<String>)>, ReplayError> {
+        if !self.https {
+            return Ok(None);
+        }
+        let (io, cert_error, h2) = self.open(&[b"h2", b"http/1.1"]).await?;
+        Ok(h2.then_some((io, cert_error)))
+    }
+
+    /// The stream to the target, TLS done, and whether `h2` was agreed on.
+    async fn open(
+        &self,
+        alpn: &[&[u8]],
+    ) -> Result<(Box<dyn RawIo>, Option<String>, bool), ReplayError> {
         let tcp = tokio::time::timeout(CONNECT_TIMEOUT, self.route.connect(true))
             .await
             .map_err(|_| ReplayError::Transport("connect timed out".into()))?
@@ -107,17 +138,15 @@ impl RawTarget {
         tcp.tcp()
             .set_nodelay(true)
             .map_err(|e| ReplayError::Transport(e.to_string()))?;
-        let (io, cert_error): (Box<dyn RawIo>, _) = if self.https {
-            let tls = self
-                .route
-                .tls(tcp, &[b"http/1.1"])
-                .await
-                .map_err(|e| ReplayError::Transport(format!("TLS handshake failed: {e}")))?;
-            (Box::new(tls.stream), tls.cert_error)
-        } else {
-            (Box::new(tcp), None)
-        };
-        Ok(RawConn::new(io, cert_error))
+        if !self.https {
+            return Ok((Box::new(tcp), None, false));
+        }
+        let tls = tokio::time::timeout(CONNECT_TIMEOUT, self.route.tls(tcp, alpn))
+            .await
+            .map_err(|_| ReplayError::Transport("TLS handshake timed out".into()))?
+            .map_err(|e| ReplayError::Transport(format!("TLS handshake failed: {e}")))?;
+        let h2 = tls.stream.get_ref().1.alpn_protocol() == Some(b"h2");
+        Ok((Box::new(tls.stream), tls.cert_error, h2))
     }
 }
 
@@ -192,6 +221,8 @@ pub(crate) struct RawResponse {
     /// at [`MAX_RAW_RESPONSE_BYTES`] (the rest is still unread), ran to the close, or the
     /// response switched protocols: nothing more may be read from it as HTTP/1.1.
     pub reusable: bool,
+    /// The protocol it came over.
+    pub version: HttpVersion,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -358,6 +389,7 @@ impl RawConn {
             body,
             cert_error: self.cert_error.clone(),
             reusable,
+            version: HttpVersion::Http11,
         })
     }
 
@@ -489,7 +521,7 @@ pub(crate) fn record_exchange(
         response_headers_json: resp.headers.to_json(),
         scheme: TrafficScheme::from_scheme(if target.https { "https" } else { "http" }),
         tool: tool.traffic_tool(),
-        http_version: String::new(),
+        http_version: resp.version.name().to_string(),
         state: domain::TrafficState::Complete,
         state_reason,
     };

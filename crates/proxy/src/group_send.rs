@@ -16,7 +16,7 @@ use crate::egress::{
     HookHttpRequest, HookHttpResponse, ProxyPipelineControls, evaluate_typed_url,
     typed_request_target, validate_request_target_path,
 };
-use crate::race::run_last_byte_race;
+use crate::race::{RaceRelease, run_last_byte_race};
 use crate::raw_http::{RawConn, RawResponse, RawTarget, record_exchange, serialize_request};
 use crate::replay::{
     Attempt, FollowRules, HttpVersion, MAX_REDIRECT_HOPS, NextHop, RedirectChain, RedirectMode,
@@ -35,8 +35,19 @@ pub enum GroupSendMode {
     SingleConnection,
     /// One after another, each on its own connection.
     SeparateConnections,
-    /// All at once, their last bytes released together (the race engine).
+    /// All at once through the race engine: one packet over HTTP/2 where the server speaks
+    /// it, else their last bytes released together.
     Parallel,
+    /// [`GroupSendMode::Parallel`] that keeps to last bytes over HTTP/1.1.
+    ParallelHttp1,
+}
+
+impl GroupSendMode {
+    /// Whether the requests go all at once, through the race engine.
+    #[must_use]
+    pub const fn is_parallel(self) -> bool {
+        matches!(self, Self::Parallel | Self::ParallelHttp1)
+    }
 }
 
 /// One request of a group, with the redirect settings of its tab.
@@ -67,6 +78,7 @@ pub struct GroupHop {
     /// The history row of the exchange.
     pub traffic_id: i64,
     pub duration_ms: u64,
+    pub http_version: HttpVersion,
 }
 
 impl GroupHop {
@@ -77,6 +89,7 @@ impl GroupHop {
             status_code: resp.status_code,
             traffic_id: resp.traffic_id,
             duration_ms: resp.duration_ms,
+            http_version: resp.http_version,
         }
     }
 }
@@ -90,6 +103,10 @@ pub struct GroupSendOutcome {
     /// Why the chain ended; [`RedirectStop::Failed`] with `error` when a send failed.
     pub stop: RedirectStop,
     pub error: Option<String>,
+    /// How a parallel group was released; the same for all of its requests.
+    pub release: Option<RaceRelease>,
+    /// Nothing was released over HTTP/2: [`GroupSendMode::ParallelHttp1`] may still run it.
+    pub http1_may_work: bool,
 }
 
 impl GroupSendOutcome {
@@ -99,6 +116,8 @@ impl GroupSendOutcome {
             hops: Vec::new(),
             stop: RedirectStop::Failed,
             error: Some(error),
+            release: None,
+            http1_may_work: false,
         }
     }
 
@@ -114,10 +133,13 @@ impl GroupSendOutcome {
                     status_code: h.response.status_code,
                     traffic_id: h.response.traffic_id,
                     duration_ms: h.response.duration_ms,
+                    http_version: h.response.http_version,
                 })
                 .collect(),
             stop: chain.stop,
             error: chain.error,
+            release: None,
+            http1_may_work: false,
         }
     }
 
@@ -172,9 +194,10 @@ pub async fn send_group(
     store: &WorkspaceStore,
     options: ReplayOptions<'_>,
 ) -> Vec<GroupSendOutcome> {
-    // A group is Repeater tabs: each goes out as typed, on any of the three ways.
+    // A group is Repeater tabs: each goes out as typed, whichever way it goes.
     let options = ReplayOptions {
         typed_target: true,
+        race_over_http1: mode == GroupSendMode::ParallelHttp1,
         ..options
     };
     if mode != GroupSendMode::SingleConnection
@@ -217,7 +240,7 @@ pub async fn send_group(
             }
             out
         }
-        GroupSendMode::Parallel => {
+        GroupSendMode::Parallel | GroupSendMode::ParallelHttp1 => {
             if requests.len() == 1 {
                 return Box::pin(send_group(
                     requests,
@@ -235,11 +258,20 @@ pub async fn send_group(
                 {
                     Ok(report) => report,
                     Err(e) => {
+                        let http1_may_work = matches!(e, ReplayError::Http2(_));
                         return (0..requests.len())
-                            .map(|i| GroupSendOutcome::failed(i, e.to_string()))
+                            .map(|i| GroupSendOutcome {
+                                http1_may_work,
+                                ..GroupSendOutcome::failed(i, e.to_string())
+                            })
                             .collect();
                     }
                 };
+            let release = report.release;
+            let version = match release {
+                RaceRelease::Http2 { .. } => HttpVersion::Http2,
+                RaceRelease::LastByte { .. } => HttpVersion::Http11,
+            };
             let mut raced = report.outcomes;
             raced.sort_by_key(|o| o.index);
             let mut out = Vec::with_capacity(raced.len());
@@ -247,10 +279,12 @@ pub async fn send_group(
                 let (Some(req), Some(status_code), Some(traffic_id), None) =
                     (requests.get(o.index), o.status_code, o.traffic_id, &o.error)
                 else {
-                    out.push(GroupSendOutcome::failed(
+                    let mut failed = GroupSendOutcome::failed(
                         o.index,
                         o.error.unwrap_or_else(|| "no response".to_string()),
-                    ));
+                    );
+                    failed.release = Some(release.clone());
+                    out.push(failed);
                     continue;
                 };
                 let first = ReplayResponse {
@@ -260,15 +294,15 @@ pub async fn send_group(
                     body: Vec::new(),
                     body_utf8: String::new(),
                     duration_ms: o.response_ms,
-                    http_version: HttpVersion::Http11,
+                    http_version: version,
                     connection_reused: false,
                     withheld: None,
                 };
-                out.push(
-                    follow_raced(o.index, req, first, policy, store, &options)
-                        .await
-                        .unwrap_or_else(|e| GroupSendOutcome::failed(o.index, e)),
-                );
+                let mut outcome = follow_raced(o.index, req, first, policy, store, &options)
+                    .await
+                    .unwrap_or_else(|e| GroupSendOutcome::failed(o.index, e));
+                outcome.release = Some(release.clone());
+                out.push(outcome);
             }
             out
         }
@@ -403,6 +437,7 @@ async fn exchange(
                 status_code: resp.status,
                 traffic_id,
                 duration_ms,
+                http_version: HttpVersion::Http11,
             },
             resp.headers,
         )
@@ -628,6 +663,8 @@ impl Chains<'_, '_> {
             hops: vec![hop],
             stop: RedirectStop::Final,
             error: None,
+            release: None,
+            http1_may_work: false,
         };
         let mut current = req.request.clone();
         // What a redirect may fill: the address and new cookies are the server's.

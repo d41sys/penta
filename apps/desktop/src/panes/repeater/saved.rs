@@ -36,6 +36,7 @@ pub struct SavedTab {
     pub auto_length: bool,
     pub http2: bool,
     pub reuse_connection: bool,
+    pub race_http1: bool,
     pub sends: Vec<Sent>,
     pub cursor: Option<usize>,
 }
@@ -156,6 +157,9 @@ fn tab_json(tab: &Tab) -> Value {
     );
     t.insert("processCookies".into(), json!(tab.redirect_cookies));
     t.insert("unpack".into(), json!(tab.unpack));
+    if tab.race_http1 {
+        t.insert("raceHttp1".into(), json!(true));
+    }
     t.insert("group".into(), json!(tab.group));
     Value::Object(t)
 }
@@ -217,6 +221,7 @@ fn read_draft(row: &Map<String, Value>) -> Option<SavedTab> {
         group: str_of(row, "group").map(str::to_string),
         http2: row.get("http2") == Some(&Value::Bool(true)),
         reuse_connection: row.get("reuseConnection") != Some(&Value::Bool(false)),
+        race_http1: row.get("raceHttp1") == Some(&Value::Bool(true)),
         auto_length: row.get("autoContentLength") != Some(&Value::Bool(false)),
         sends,
         cursor,
@@ -238,7 +243,7 @@ fn read_hop(value: &Value) -> Option<Hop> {
         status: num("statusCode")? as u16,
         headers: HeaderList::new(),
         body_text: String::new(),
-        body: Vec::new(),
+        body: Arc::default(),
         body_len: num("bodyLen").unwrap_or(0.0) as usize,
         duration_ms: num("durationMs").unwrap_or(0.0) as u64,
         version,
@@ -357,6 +362,7 @@ mod tests {
         tab.auto_length = saved.auto_length;
         tab.http2 = saved.http2;
         tab.reuse_connection = saved.reuse_connection;
+        tab.race_http1 = saved.race_http1;
         tab.sends = saved.sends;
         tab.cursor = saved.cursor;
         tab
@@ -416,6 +422,7 @@ mod tests {
         tabs[1].redirect_cookies = false;
         tabs[1].unpack = false;
         tabs[1].reuse_connection = false;
+        tabs[1].race_http1 = true;
         Arc::make_mut(&mut tabs[1].sends[1].hops[0]).reused = Some(true);
         let groups = vec![TabGroup {
             id: "grp-1".into(),
@@ -430,6 +437,7 @@ mod tests {
         assert_eq!(login.redirect, RedirectMode::InScope);
         assert!(!login.redirect_cookies && !login.unpack);
         assert!(!login.reuse_connection && again.tabs[0].reuse_connection);
+        assert!(login.race_http1 && !again.tabs[0].race_http1);
         let hops = &login.sends[1].hops;
         assert_eq!((hops[0].reused, hops[1].reused), (Some(true), None));
         let junk = deserialize(

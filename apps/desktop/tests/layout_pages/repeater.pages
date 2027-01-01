@@ -42,6 +42,34 @@ tick 100
 press repeater-settings
 tick 100
 settle
+== race-options
+focus repeater-race-count:input
+tick 100
+settle
+== race-result
+focus repeater-race-count:input
+key Enter
+tick 1500
+settle
+key Escape
+tick 100
+settle
+== race-http1
+press repeater-settings
+tick 100
+focus repeater-race-count:input
+press repeater-race-http1
+tick 100
+settle
+press repeater-race-http1
+tick 100
+key Escape
+tick 100
+press repeater-race-close
+tick 100
+press repeater-settings
+tick 100
+settle
 == reuse-off
 press repeater-reuse-connection
 tick 100

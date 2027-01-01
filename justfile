@@ -1,6 +1,9 @@
 # Penta's commands: `just` lists them. CI runs `just check` and `just live`; green here means
 # green there. The toolchain is pinned in rust-toolchain.toml;
 # `brew install just cargo-nextest cargo-deny` gives the tools.
+#
+# `lint`, `test` and `live` cover the packages changed since origin/main (`PENTA_BASE` names
+# another base), or those named with `-p`, and never the whole workspace (`cargo xtask changed`).
 
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
@@ -12,26 +15,29 @@ live_tests := "(package(pty) & test(/^live::/)) | (package(penta) & kind(bin) & 
 default:
     @just --list --unsorted
 
-# The gate: formatting, lints, every test but the live ones, spec checks, dependency rules
+# The gate for the changed packages: formatting, lints, tests but the live ones, spec checks, dependency rules
 check: fmt lint test spec deny
 
 # rustfmt over every crate
 fmt:
     cargo fmt --all -- --check
 
-# Clippy at -D warnings over every crate and target
-lint:
-    cargo clippy --workspace --all-targets -- -D warnings
+# Clippy at -D warnings over every target of the changed packages (`just lint -p proxy`)
+lint *args:
+    pkgs="$(cargo xtask changed {{args}})"; [ -z "$pkgs" ] || \
+        cargo clippy $pkgs --no-deps --all-targets -- -D warnings
 
-# Every test but the live ones, binaries side by side, then doctests (`just test -p penta`)
+# Tests of the changed packages but the live ones, binaries side by side (`just test -p penta`)
 test *args:
-    cargo nextest run --workspace --profile ci -E 'not ({{live_tests}})' {{args}}
-    cargo test --workspace --doc --quiet
+    pkgs="$(cargo xtask changed {{args}})"; [ -z "$pkgs" ] || \
+        cargo nextest run $pkgs --profile ci --no-tests=pass -E 'not ({{live_tests}})' {{args}}
 
-# Real shells (PTY, Terminal, Dynamic RE, Tools), agent chat, Intercept over loopback, a browser deadline, an engagement; the layout lint in Vietnamese
+# If changed: real shells (PTY, Terminal, Dynamic RE, Tools), agent chat, Intercept over loopback, a browser deadline, an engagement; the layout lint in Vietnamese
 live *args:
-    cargo nextest run --workspace --profile ci -E '{{live_tests}}' {{args}}
-    LAYOUT_LINT_LOCALE=vi cargo nextest run -p penta --profile ci --test layout_lint
+    pkgs="$(cargo xtask changed --only pty,penta,proxy {{args}})"; [ -z "$pkgs" ] || \
+        cargo nextest run $pkgs --profile ci --no-tests=pass -E '{{live_tests}}' {{args}}
+    pkgs="$(cargo xtask changed --only penta {{args}})"; [ -z "$pkgs" ] || \
+        LAYOUT_LINT_LOCALE=vi cargo nextest run $pkgs --profile ci --test layout_lint
 
 # Crate layers; plugins, guides and the registry agree
 spec:

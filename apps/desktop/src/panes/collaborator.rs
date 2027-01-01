@@ -3114,7 +3114,7 @@ fn interaction_detail(
     })
     .width(pair_w)
     .request(Half::text(&text, move |_| copied.clone()).title(name))
-    .build(cx);
+    .build(app, cx);
     split.build(cx, facts_part, pair, |app| {
         &mut app.collaborator.split_detail
     })
