@@ -417,7 +417,10 @@ pub(super) fn marks_for(app: &App, which: Which, g: &Group, at: usize) -> Option
         Which::Response => Dir::Response,
     };
     let mode = tr.pair.mode(which);
-    if g.dir != dir || matches!(mode, Mode::Headers | Mode::Hex) {
+    if g.dir != dir
+        || matches!(mode, Mode::Headers | Mode::Hex)
+        || tr.pair.extra_view(which).is_some()
+    {
         return None;
     }
     let key = (tr.detail_rev, at, which == Which::Request, mode as u8);
@@ -623,7 +626,7 @@ fn detail(app: &App, cx: &Cx, width: f32, at: usize) -> Option<El<App>> {
         .width(width)
         .request(half(Which::Request))
         .response(half(Which::Response))
-        .build(cx)
+        .build(app, cx)
         .grow(1.0)
         .h(0.0)
         .min_h(pair::MIN_H);
