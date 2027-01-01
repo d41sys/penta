@@ -4,13 +4,16 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 
 ## Unreleased
 
+### Added
+
+- **Parallel sends can arrive in one packet over HTTP/2.** A group sent in parallel, or a race, whose requests all go to one HTTPS origin that offers HTTP/2 shares one connection and releases the final frames in one write: over a direct connection that is one packet, so network jitter cannot pull them apart. The result says which way was taken and when it was not one packet. To keep to last bytes over HTTP/1.1, use "In parallel over HTTP/1.1" for a group, "Send all in parallel over HTTP/1.1" for all tabs, or "Race over HTTP/1.1" in Request settings.
+
 ## 0.1.1 - 2027-01-01
 
 For macOS 13 or later on Apple silicon.
 
 ### Added
 
-- **Parallel sends can arrive in one packet over HTTP/2.** A group sent in parallel, or a race, whose requests all go to one HTTPS origin that offers HTTP/2 shares one connection and releases the final frames in one write: over a direct connection that is one packet, so network jitter cannot pull them apart. The result says which way was taken and when it was not one packet. To keep to last bytes over HTTP/1.1, use "In parallel over HTTP/1.1" for a group, "Send all in parallel over HTTP/1.1" for all tabs, or "Race over HTTP/1.1" in Request settings.
 - **A Luau script can send requests and record findings when you run it.** `penta.send` and `penta.finding` work from Extensions › Luau Scripts › Run and `penta-cli script run`, never in traffic hooks: every request is checked against scope, paced and kept in History, a run has limits and a Stop, and findings are candidates.
 - **Work on a request where it stands.** JWTs in a request show in its Headers view with their times spelled out; in the Repeater, Intercept and Organizer editors their header and claims can be edited and signed again, changing the token and a Content-Length that counted it. Repeater, Intercept and Organizer have an Edit menu that converts a selection, or edits it decoded and encodes it back. The message menu has Agent › Ask, Explain and Prove.
 - **See what a host's JavaScript says.** Site map › JavaScript and `penta-cli js --workspace <dir> --host <host>` list the endpoints the recorded scripts name that nobody has called, the secrets in them (masked) and the third-party packages, with known-vulnerable versions. Inline source maps are read; an external one is asked for only when you press Fetch source maps: from the origin of the host's own script, or from a scope you declared. Nothing is looked up in a public registry.
