@@ -122,6 +122,101 @@ async fn running_proxy_applies_scope_updates_and_rechecks_paused_requests()
     Ok(())
 }
 
+/// The dates of a signed scope hold where the traffic leaves: the running proxy forwards to a host
+/// of the scope only between them, and nothing once the record was changed.
+#[tokio::test]
+async fn running_proxy_sends_only_between_the_dates_of_a_signed_scope()
+-> Result<(), Box<dyn std::error::Error>> {
+    const HOUR: i64 = 3_600_000;
+    let upstream = TcpListener::bind("127.0.0.1:0").await?;
+    let upstream_addr = upstream.local_addr()?;
+    let reached = Arc::new(AtomicUsize::new(0));
+    let hits = Arc::clone(&reached);
+    let server = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = upstream.accept().await {
+            hits.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0; 1024];
+            let _request_len = socket.read(&mut buf).await;
+            let _sent = socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await;
+        }
+    });
+
+    let key = policy::SigningKeyPair::generate();
+    let now = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis(),
+    )?;
+    let signed = |from: i64, until: i64| {
+        policy::sign_engagement_scope(
+            policy::EngagementScopeSpec {
+                engagement_id: "ENG-1".to_string(),
+                issuer: "Shop".to_string(),
+                not_before_ms: now + from * HOUR,
+                not_after_ms: now + until * HOUR,
+                allow_hosts: vec![upstream_addr.to_string()],
+                deny_hosts: Vec::new(),
+                allow_loopback_lab: true,
+                passive_only_lock: false,
+            },
+            &key,
+        )
+    };
+    let current = signed(-1, 1)?;
+    policy::trust_scope_signer(&current)?;
+    let hosts = ScopePolicy::new(vec![upstream_addr.to_string()], vec![], true);
+    let held = |record: String| {
+        hosts
+            .clone()
+            .with_signed_scope(Ok::<_, String>(Some(record)))
+    };
+
+    let dir = tempfile::tempdir()?;
+    let running = start_proxy(
+        ProxyConfig {
+            listen_addr: "127.0.0.1:0".to_string(),
+            ..ProxyConfig::default()
+        },
+        ScopePolicy::default(),
+        WorkspaceStore::open_in_memory()?,
+        BlobStore::open(dir.path().join("blobs"))?,
+        EventBus::new(),
+        "signed-scope",
+    )
+    .await?;
+    let addr = running.addr;
+    let request = format!(
+        "GET http://{upstream_addr}/ HTTP/1.1\r\nHost: {upstream_addr}\r\nConnection: close\r\n\r\n"
+    );
+    let record = current.to_json()?;
+    let widened = record.replace(
+        &current.spec.not_after_ms.to_string(),
+        &i64::MAX.to_string(),
+    );
+    assert_ne!(widened, record);
+    for (what, record, sent) in [
+        ("before the start", signed(1, 2)?.to_json()?, 0),
+        ("between", record, 1),
+        ("after the end", signed(-2, -1)?.to_json()?, 1),
+        ("changed", widened, 1),
+    ] {
+        running.update_scope(held(record));
+        let answer = send_raw_http_via_proxy(addr, &request).await?;
+        let status = if what == "between" { "200" } else { "403" };
+        assert!(
+            answer.starts_with(&format!("HTTP/1.1 {status}")),
+            "{what}: {answer}"
+        );
+        assert_eq!(reached.load(Ordering::SeqCst), sent, "{what}");
+    }
+
+    running.shutdown().await;
+    server.abort();
+    Ok(())
+}
+
 #[derive(Debug)]
 struct HeaderTamperHook;
 

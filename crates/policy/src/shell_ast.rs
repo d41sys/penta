@@ -239,7 +239,25 @@ pub fn evaluate_shell_command_with_policy(
     command_line: &str,
     policy: &ScopePolicy,
 ) -> PolicyDecision {
-    evaluate_shell_command_inner(command_line, policy.passive_only_lock())
+    within_signed_scope(policy, |locked| {
+        evaluate_shell_command_inner(command_line, locked)
+    })
+}
+
+/// `judge`'s decision under `policy`'s passive-only lock. While its signed scope lets nothing
+/// be sent, what the lock would refuse is refused too, with the signed scope's reason.
+fn within_signed_scope(
+    policy: &ScopePolicy,
+    judge: impl Fn(bool) -> PolicyDecision,
+) -> PolicyDecision {
+    let refused = |decision: &PolicyDecision| matches!(decision, PolicyDecision::Deny { .. });
+    let decision = judge(policy.passive_only_lock());
+    match policy.signed_refusal() {
+        Some(reason) if !refused(&decision) && refused(&judge(true)) => {
+            PolicyDecision::Deny { reason }
+        }
+        _ => decision,
+    }
 }
 
 fn evaluate_shell_command_inner(command_line: &str, passive_only_lock: bool) -> PolicyDecision {
@@ -357,7 +375,7 @@ pub fn evaluate_argv_with_policy(
             reason: format!("command rejected (fail-closed): {err}"),
         };
     }
-    evaluate_parsed(&ast, policy.passive_only_lock())
+    within_signed_scope(policy, |locked| evaluate_parsed(&ast, locked))
 }
 
 /// `basename` lowercased, with a versioned interpreter folded onto its family name

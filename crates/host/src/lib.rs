@@ -4,6 +4,7 @@
 pub mod diag;
 pub mod ipc;
 pub mod registry;
+mod signed_scope;
 pub mod stop;
 
 pub use ipc::{
@@ -11,6 +12,7 @@ pub use ipc::{
     verify_token,
 };
 pub use registry::{BlockInstance, BlockInstanceId, BlockRegistry, RegistryError};
+pub use signed_scope::{drop_signed_scope, take_signed_scope};
 
 use std::path::PathBuf;
 
