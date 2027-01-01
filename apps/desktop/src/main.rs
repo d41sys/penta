@@ -827,6 +827,7 @@ impl ui::UiState for App {
 
 fn start_bus_bridge(host: &Host, ui: &Proxy<App>, epoch: u64) {
     authz::follow_live(host, ui, epoch);
+    shell::stop::watch_signed_scope(host, ui, epoch);
     let mut rx = host.bus().subscribe();
     let bridge = ui.clone();
     host.runtime().spawn(async move {

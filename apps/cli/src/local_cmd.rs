@@ -63,7 +63,7 @@ pub(crate) fn ask(question: &str) -> Result<(), String> {
     let stdin = io::stdin();
     if !stdin.is_terminal() {
         return Err(
-            "this lets more leave the machine, so it is asked on a terminal and there is none"
+            "this loosens what Penta holds to, so it is asked on a terminal and there is none"
                 .to_string(),
         );
     }

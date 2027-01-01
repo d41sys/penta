@@ -74,6 +74,105 @@ const INTRUSIVE_BINARIES: &[&str] = &[
     "zmap",
 ];
 
+/// Programs that exist to talk to another computer, besides [`INTRUSIVE_BINARIES`]. They are
+/// refused while a signed scope lets nothing be sent. `git` and `openssl` are judged by their
+/// subcommand ([`reaches_network`]).
+const NETWORK_PROGRAMS: &[&str] = &[
+    "amass",
+    "aria2c",
+    "arp-scan",
+    "arping",
+    "arjun",
+    "aws",
+    "axel",
+    "az",
+    "curl",
+    "curlie",
+    "dalfox",
+    "dig",
+    "dirb",
+    "dnsenum",
+    "dnsrecon",
+    "dnsx",
+    "dog",
+    "doggo",
+    "drill",
+    "enum4linux",
+    "enum4linux-ng",
+    "evil-winrm",
+    "finger",
+    "fping",
+    "ftp",
+    "gau",
+    "gcloud",
+    "gh",
+    "grpcurl",
+    "hakrawler",
+    "host",
+    "http",
+    "https",
+    "httpie",
+    "httpx",
+    "iperf",
+    "iperf3",
+    "katana",
+    "kubectl",
+    "ldapsearch",
+    "lftp",
+    "links",
+    "lynx",
+    "mongosh",
+    "mosh",
+    "mtr",
+    "mysql",
+    "naabu",
+    "nc",
+    "ncat",
+    "netcat",
+    "nslookup",
+    "ping",
+    "ping6",
+    "psql",
+    "rclone",
+    "redis-cli",
+    "responder",
+    "rpcclient",
+    "rsh",
+    "rsync",
+    "rustscan",
+    "scp",
+    "sftp",
+    "smbclient",
+    "smbmap",
+    "snmpget",
+    "snmpwalk",
+    "socat",
+    "ssh",
+    "ssh-keyscan",
+    "sslscan",
+    "sslyze",
+    "subfinder",
+    "telnet",
+    "testssl.sh",
+    "tftp",
+    "theharvester",
+    "tlsx",
+    "tracepath",
+    "traceroute",
+    "w3m",
+    "wafw00f",
+    "waybackurls",
+    "websocat",
+    "wget",
+    "wget2",
+    "whatweb",
+    "whois",
+    "wscat",
+    "xh",
+    "xhs",
+    "yt-dlp",
+];
+
 const SENSITIVE_PATHS: &[&str] = &[
     "/etc/shadow",
     "/etc/sudoers",
@@ -216,7 +315,10 @@ fn unchecked_tool_name(ast: &ParsedShellAst) -> Option<&'static str> {
 /// Evaluate a shell command string uniformly using `brush-parser` AST traversal.
 #[must_use]
 pub fn evaluate_shell_command(command_line: &str) -> PolicyDecision {
-    evaluate_shell_command_inner(command_line, false)
+    match parse_command_line(command_line) {
+        Ok(ast) => evaluate_parsed(&ast, false),
+        Err(refused) => refused,
+    }
 }
 
 /// Evaluate a shell command string against `ScopePolicy` (fail-closed under `passive_only_lock`).
@@ -234,48 +336,87 @@ pub fn evaluate_shell_command(command_line: &str) -> PolicyDecision {
 /// The lock checks the commands as written, not the files they run: a script or program file
 /// written by an earlier, separate command, or run by `make`, `npm run`, `cargo` or git hooks,
 /// cannot be inspected.
+///
+/// While a signed scope lets nothing be sent, what the lock refuses and every known network
+/// program is refused. A program Penta does not know is not; where Penta starts it itself, it
+/// runs offline ([`ScopePolicy::lets_programs_online`]).
 #[must_use]
 pub fn evaluate_shell_command_with_policy(
     command_line: &str,
     policy: &ScopePolicy,
 ) -> PolicyDecision {
-    within_signed_scope(policy, |locked| {
-        evaluate_shell_command_inner(command_line, locked)
-    })
+    match parse_command_line(command_line) {
+        Ok(ast) => evaluate_under(&ast, policy),
+        Err(refused) => refused,
+    }
 }
 
-/// `judge`'s decision under `policy`'s passive-only lock. While its signed scope lets nothing
-/// be sent, what the lock would refuse is refused too, with the signed scope's reason.
-fn within_signed_scope(
-    policy: &ScopePolicy,
-    judge: impl Fn(bool) -> PolicyDecision,
-) -> PolicyDecision {
+/// The decision under `policy`'s passive-only lock and its signed scope.
+fn evaluate_under(ast: &ParsedShellAst, policy: &ScopePolicy) -> PolicyDecision {
     let refused = |decision: &PolicyDecision| matches!(decision, PolicyDecision::Deny { .. });
-    let decision = judge(policy.passive_only_lock());
+    let decision = evaluate_parsed(ast, policy.passive_only_lock());
     match policy.signed_refusal() {
-        Some(reason) if !refused(&decision) && refused(&judge(true)) => {
+        Some(reason)
+            if !refused(&decision)
+                && (reaches_network(ast) || refused(&evaluate_parsed(ast, true))) =>
+        {
             PolicyDecision::Deny { reason }
         }
         _ => decision,
     }
 }
 
-fn evaluate_shell_command_inner(command_line: &str, passive_only_lock: bool) -> PolicyDecision {
-    if command_line.trim().is_empty() {
-        return PolicyDecision::Deny {
-            reason: "empty shell command rejected".to_string(),
-        };
-    }
-
-    let ast = match parse_shell_ast(command_line, 0) {
-        Ok(ast) => ast,
-        Err(err) => {
-            return PolicyDecision::Deny {
-                reason: format!("unparseable shell command rejected (fail-closed): {err}"),
-            };
+/// Whether the command runs a program known to talk to another computer, or opens a socket
+/// through the shell itself.
+fn reaches_network(ast: &ParsedShellAst) -> bool {
+    let runs = ast.commands.iter().any(|cmd| {
+        let base = program_base(&cmd.program);
+        let base = base.strip_suffix(".exe").unwrap_or(&base);
+        match base {
+            "git" => git_subcommand(&cmd.args).is_some_and(|sub| {
+                matches!(
+                    sub,
+                    "clone" | "fetch" | "pull" | "push" | "ls-remote" | "submodule" | "send-email"
+                )
+            }),
+            "openssl" => cmd
+                .args
+                .first()
+                .is_some_and(|sub| matches!(sub.as_str(), "s_client" | "s_time" | "ocsp")),
+            base => NETWORK_PROGRAMS.contains(&base),
         }
-    };
-    evaluate_parsed(&ast, passive_only_lock)
+    });
+    runs || ast
+        .inspected_operands
+        .iter()
+        .chain(&ast.written_words)
+        .any(|word| word.contains("/dev/tcp/") || word.contains("/dev/udp/"))
+}
+
+/// The first word of `git`'s arguments that is neither an option nor the value of one.
+fn git_subcommand(args: &[String]) -> Option<&str> {
+    let mut words = args.iter().map(String::as_str);
+    while let Some(word) = words.next() {
+        match word {
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" => {
+                words.next();
+            }
+            option if option.starts_with('-') => {}
+            subcommand => return Some(subcommand),
+        }
+    }
+    None
+}
+
+fn parse_command_line(command_line: &str) -> Result<ParsedShellAst, PolicyDecision> {
+    if command_line.trim().is_empty() {
+        return Err(PolicyDecision::Deny {
+            reason: "empty shell command rejected".to_string(),
+        });
+    }
+    parse_shell_ast(command_line, 0).map_err(|err| PolicyDecision::Deny {
+        reason: format!("unparseable shell command rejected (fail-closed): {err}"),
+    })
 }
 
 fn evaluate_parsed(ast: &ParsedShellAst, passive_only_lock: bool) -> PolicyDecision {
@@ -375,7 +516,7 @@ pub fn evaluate_argv_with_policy(
             reason: format!("command rejected (fail-closed): {err}"),
         };
     }
-    within_signed_scope(policy, |locked| evaluate_parsed(&ast, locked))
+    evaluate_under(&ast, policy)
 }
 
 /// `basename` lowercased, with a versioned interpreter folded onto its family name

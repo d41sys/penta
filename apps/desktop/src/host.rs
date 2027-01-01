@@ -537,12 +537,16 @@ impl Host {
         let bus = self.bus.clone();
         let scope = Arc::clone(&self.scope);
         let proxy = Arc::clone(&self.proxy);
+        let socks5 = Arc::clone(&self.active_socks5);
         async move {
             {
                 let mut guard = scope.lock().await;
                 *guard = with_clean_hosts(&guard, allow, deny, allow_loopback_lab);
                 if let Some(running) = proxy.lock().await.as_ref() {
                     running.update_scope(proxy_scope(&store, &guard));
+                }
+                if let Some(running) = socks5.lock().await.as_ref() {
+                    running.update_scope(guard.for_operator());
                 }
                 save_desktop_scope(&store, &guard)?;
             }
@@ -565,6 +569,7 @@ impl Host {
         let bus = self.bus.clone();
         let scope = Arc::clone(&self.scope);
         let proxy = Arc::clone(&self.proxy);
+        let socks5 = Arc::clone(&self.active_socks5);
         let workspace_dir = self.workspace_dir.clone();
         async move {
             let mut guard = scope.lock().await;
@@ -579,6 +584,9 @@ impl Host {
             *guard = held;
             if let Some(running) = proxy.lock().await.as_ref() {
                 running.update_scope(for_proxy);
+            }
+            if let Some(running) = socks5.lock().await.as_ref() {
+                running.update_scope(guard.for_operator());
             }
             drop(guard);
             bus.publish(
@@ -603,7 +611,9 @@ impl Host {
 
     /// Keep the hosts of the workspace's signed scope without its dates.
     pub fn drop_signed_scope(&self) -> impl Future<Output = Result<(), String>> + Send + 'static {
-        self.change_signed_scope(|_, store| ::host::drop_signed_scope(store).map(|_| ()))
+        self.change_signed_scope(|layout, store| {
+            ::host::drop_signed_scope(layout, store).map(|_| ())
+        })
     }
 
     /// The Proxy section of Settings: the saved listener address, the shared CA (created on first
@@ -655,15 +665,16 @@ impl Host {
         let bus = self.bus.clone();
         let socks5 = Arc::clone(&self.active_socks5);
         async move {
-            let scope = Arc::new(scope.lock().await.for_operator());
-            // Held from the load until the listener is stored, so no change falls between.
+            // Both are held until the listener is stored, so no change falls between.
+            let scope = scope.lock().await;
             let mut guard = socks5.lock().await;
+            let policy = Arc::new(scope.for_operator());
             let upstream = proxy::Upstream::load(&store)?;
             if let Some(mut prev) = guard.take() {
                 prev.shutdown().await;
             }
             let running =
-                proxy::start_socks5_proxy(&format!("127.0.0.1:{port}"), scope, upstream, bus)
+                proxy::start_socks5_proxy(&format!("127.0.0.1:{port}"), policy, upstream, bus)
                     .await
                     .map_err(|e| e.to_string())?;
             let addr = running.listen_addr.to_string();
@@ -1015,7 +1026,7 @@ fn load_desktop_scope(workspace_dir: &Path, store: &WorkspaceStore) -> ScopePoli
         Some(hosts) => with_clean_hosts(&base, hosts.allow, hosts.deny, hosts.allow_loopback_lab),
         None => base,
     }
-    .with_signed_scope(store.get_kv(SIGNED_SCOPE_KEY))
+    .with_signed_scope(workspace_dir, store.get_kv(SIGNED_SCOPE_KEY))
 }
 
 pub(crate) fn save_desktop_scope(

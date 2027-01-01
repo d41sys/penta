@@ -67,6 +67,8 @@ async fn run_penta_async(
     for (k, v) in envs {
         cmd.env(k, v);
     }
+    // Never the terminal the tests were started from: a question must find none.
+    cmd.stdin(std::process::Stdio::null());
     Ok(cmd.output().await?)
 }
 
@@ -813,22 +815,25 @@ fn protect_vault_does_not_create_a_key_for_a_workspace_with_sealed_secrets()
     Ok(())
 }
 
-/// `penta-cli scope`: a scope signed for next year stops `replay` of its own host, one for now
-/// lets it through, and a file changed after it was signed is not taken over.
+/// `penta-cli scope`: a scope signed for later stops `replay` of its own host, one for now lets
+/// it through, and a file changed after it was signed is not taken over. With nobody to ask, no
+/// new key is trusted and no signed scope is replaced.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_signed_scope_is_imported_by_its_key_and_holds_replay_to_its_dates()
 -> Result<(), Box<dyn std::error::Error>> {
     let lab = start_practice_lab(0).await?;
     let dir = tempfile::tempdir()?;
     let at = |name: &str| path_str(&dir.path().join(name));
-    let (ws, key) = (at("ws"), at("signer.key"));
+    let (ws, other_ws, key) = (at("ws"), at("other-ws"), at("signer.key"));
     let host = lab.addr.to_string();
     let url = format!("http://{host}/");
     let ok = |out: &Output| {
         assert!(out.status.success(), "{}", stderr_str(out));
     };
 
-    ok(&run_penta_async(&["init", &ws, "--scope", "other.example"], &[]).await?);
+    for ws in [&ws, &other_ws] {
+        ok(&run_penta_async(&["init", ws, "--scope", "other.example"], &[]).await?);
+    }
     let made = run_penta_async(&["scope", "new-key", "--out", &key], &[]).await?;
     ok(&made);
     let seed = fs::read_to_string(&key)?;
@@ -872,20 +877,20 @@ async fn a_signed_scope_is_imported_by_its_key_and_holds_replay_to_its_dates()
     let changed = fs::read_to_string(at("later.json"))?.replace("ENG-1", "ENG-2");
     fs::write(at("changed.json"), changed)?;
 
-    let import = async |file: &str, trust: bool| {
+    let import = async |ws: &str, file: &str, trust: bool| {
         let file = at(file);
-        let mut args = vec!["scope", "import", &file, "--workspace", &ws];
+        let mut args = vec!["scope", "import", &file, "--workspace", ws];
         if trust {
             args.extend(["--trust-key", public_key]);
         }
         run_penta_async(&args, &[]).await
     };
-    let replay = async || {
+    let replay = async |ws: &str| {
         run_penta_async(
             &[
                 "replay",
                 "--workspace",
-                &ws,
+                ws,
                 "--method",
                 "GET",
                 "--url",
@@ -896,16 +901,35 @@ async fn a_signed_scope_is_imported_by_its_key_and_holds_replay_to_its_dates()
         .await
     };
 
-    // Nobody trusts the key yet, and a changed file is refused even with it.
-    assert!(!import("later.json", false).await?.status.success());
-    assert!(!import("changed.json", true).await?.status.success());
+    // Nobody trusts the key yet, and there is no terminal to ask at.
+    assert!(!import(&ws, "later.json", false).await?.status.success());
+    assert!(!import(&ws, "later.json", true).await?.status.success());
+    assert!(!import(&ws, "changed.json", true).await?.status.success());
+
+    // As after a yes at the terminal.
+    let home = crate::cli()
+        .get_envs()
+        .find_map(|(name, value)| (name == "PENTA_HOME").then_some(value?.to_owned()))
+        .ok_or("no PENTA_HOME")?;
+    let signers = Path::new(&home).join("scope-signers.json");
+    assert!(!signers.exists(), "the key was not trusted without a yes");
+    fs::write(
+        &signers,
+        serde_json::json!([{ "public_key": public_key, "name": "Shop" }]).to_string(),
+    )?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&signers, fs::Permissions::from_mode(0o600))?;
+    }
+    assert!(!import(&ws, "changed.json", false).await?.status.success());
     assert!(
-        !replay().await?.status.success(),
+        !replay(&ws).await?.status.success(),
         "other.example is still the scope"
     );
 
-    ok(&import("later.json", true).await?);
-    let refused = replay().await?;
+    ok(&import(&ws, "later.json", false).await?);
+    let refused = replay(&ws).await?;
     assert!(!refused.status.success());
     assert!(
         stderr_str(&refused).contains("2090-01-01"),
@@ -913,7 +937,11 @@ async fn a_signed_scope_is_imported_by_its_key_and_holds_replay_to_its_dates()
         stderr_str(&refused)
     );
 
-    ok(&import("now.json", false).await?);
-    ok(&replay().await?);
+    let replaced = import(&ws, "now.json", false).await?;
+    assert!(!replaced.status.success(), "replacing one is asked");
+    assert!(!replay(&ws).await?.status.success());
+
+    ok(&import(&other_ws, "now.json", false).await?);
+    ok(&replay(&other_ws).await?);
     Ok(())
 }

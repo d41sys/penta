@@ -8,7 +8,7 @@ use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::signed_scope::SignedScope;
+use crate::signed_scope::{Held, SignedScope};
 
 /// Compiled-size cap for operator-written scope regexes.
 const RULE_REGEX_SIZE_LIMIT: usize = 1 << 20;
@@ -726,7 +726,7 @@ pub struct ScopePolicy {
     rules: Vec<ScopeRule>,
     /// The signed scope this policy is held to ([`Self::with_signed_scope`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    signed: Option<SignedScope>,
+    signed: Option<Held>,
     /// Set by [`Self::for_operator`]; never persisted.
     #[serde(skip)]
     operator: bool,
@@ -788,29 +788,38 @@ impl ScopePolicy {
         }
     }
 
-    pub(crate) fn held_to(mut self, signed: Option<SignedScope>) -> Self {
+    pub(crate) fn held_to(mut self, signed: Option<Held>) -> Self {
         self.signed = signed;
         self
     }
 
     /// The signed scope this policy is held to.
     #[must_use]
-    pub const fn signed_scope(&self) -> Option<&SignedScope> {
-        self.signed.as_ref()
+    pub fn signed_scope(&self) -> Option<&SignedScope> {
+        self.signed.as_ref().map(Held::scope)
     }
 
     /// Why a signed scope lets nothing be sent now: its dates do not hold, or it cannot be
-    /// relied on. Every decision on a target asks this.
+    /// relied on. Every decision on a target asks this, and so does whatever starts something
+    /// that can reach the network without naming a target: while there is a reason, a known
+    /// network program ([`crate::evaluate_shell_command_with_policy`]) and a plugin action with
+    /// a network are refused, and other programs run offline ([`Self::lets_programs_online`]).
     #[must_use]
     pub fn signed_refusal(&self) -> Option<String> {
         self.signed.as_ref()?.refusal()
+    }
+
+    /// Whether a program Penta starts without knowing what it does may have the network.
+    #[must_use]
+    pub fn lets_programs_online(&self) -> bool {
+        !self.passive_only_lock() && self.signed_refusal().is_none()
     }
 
     /// Whether the hosts in effect are still those of the signed scope. Somebody who changes
     /// them by hand no longer has a signature for them; the dates go on holding.
     #[must_use]
     pub fn is_as_signed(&self) -> bool {
-        let Some(SignedScope::Trusted(signed)) = &self.signed else {
+        let Some(SignedScope::Trusted(signed)) = self.signed_scope() else {
             return false;
         };
         let signed = signed.spec.hosts();
@@ -1028,8 +1037,7 @@ impl ScopePolicy {
     pub fn passive_only_lock(&self) -> bool {
         self.passive_only_lock
             || self
-                .signed
-                .as_ref()
+                .signed_scope()
                 .and_then(SignedScope::scope)
                 .is_some_and(|signed| signed.spec.passive_only_lock)
     }

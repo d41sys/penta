@@ -16,8 +16,9 @@ fn now_ms() -> i64 {
 /// Make `signed` the scope of a workspace: its hosts replace those in `penta.yaml` and the
 /// saved scope, and the advanced rules go. A passive-only lock already set stays.
 ///
-/// The signed scope is stored first, so that a failure on the way leaves a workspace held to
-/// its dates with hosts that are not as signed, never new hosts without dates.
+/// That the workspace is held is recorded first and the signed scope stored next, so that a
+/// failure on the way leaves a workspace that sends nothing or is held to the dates, never new
+/// hosts without dates.
 pub fn take_signed_scope(
     layout: &WorkspaceLayout,
     store: &WorkspaceStore,
@@ -25,6 +26,8 @@ pub fn take_signed_scope(
 ) -> Result<(), String> {
     let record = signed.to_json().map_err(|e| e.to_string())?;
     let saved = serde_json::to_string(&signed.spec.saved_scope()).map_err(|e| e.to_string())?;
+    policy::hold_workspace(&layout.root, signed)
+        .map_err(|e| format!("Penta cannot record that this workspace is held: {e}"))?;
     for (key, value) in [(SIGNED_SCOPE_KEY, record), (SAVED_SCOPE_KEY, saved)] {
         store
             .set_kv(key, &value, now_ms())
@@ -47,7 +50,7 @@ pub fn take_signed_scope(
 }
 
 /// Stop holding a workspace to its signed scope. The hosts stay. Returns whether it had one.
-pub fn drop_signed_scope(store: &WorkspaceStore) -> Result<bool, String> {
+pub fn drop_signed_scope(layout: &WorkspaceLayout, store: &WorkspaceStore) -> Result<bool, String> {
     let had = store
         .get_kv(SIGNED_SCOPE_KEY)
         .map_err(|e| e.to_string())?
@@ -55,5 +58,7 @@ pub fn drop_signed_scope(store: &WorkspaceStore) -> Result<bool, String> {
     store
         .delete_kv(SIGNED_SCOPE_KEY)
         .map_err(|e| e.to_string())?;
-    Ok(had)
+    let held = policy::release_workspace(&layout.root)
+        .map_err(|e| format!("this workspace still counts as held: {e}"))?;
+    Ok(had || held)
 }

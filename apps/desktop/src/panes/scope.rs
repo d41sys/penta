@@ -87,10 +87,10 @@ async fn read_scope_file<T: Send + 'static>(
     .map_err(|e| e.to_string())?
 }
 
-/// A signed scope to confirm, and whether its key is one the person trusts already.
+/// A signed scope to confirm, and the name its key was first trusted under, if it was.
 struct SignedImport {
     signed: SignedEngagementScope,
-    trusted: bool,
+    known: Option<String>,
 }
 
 /// The signed scope in `raw`, unless it can never be used.
@@ -102,8 +102,8 @@ fn parse_signed_scope(raw: &str) -> Result<SignedImport, String> {
         return Err(ended);
     }
     let signers = policy::scope_signers().map_err(|e| e.to_string())?;
-    let trusted = signed.signer(&signers).is_some();
-    Ok(SignedImport { signed, trusted })
+    let known = signed.signer(&signers).map(|signer| signer.name.clone());
+    Ok(SignedImport { signed, known })
 }
 
 impl Host {
@@ -135,6 +135,7 @@ impl Host {
         let bus = self.bus.clone();
         let scope = Arc::clone(&self.scope);
         let proxy = Arc::clone(&self.proxy);
+        let socks5 = Arc::clone(&self.active_socks5);
         async move {
             {
                 let mut guard = scope.lock().await;
@@ -146,6 +147,9 @@ impl Host {
                 *guard = candidate;
                 if let Some(running) = proxy.lock().await.as_ref() {
                     running.update_scope(proxy_scope(&store, &guard));
+                }
+                if let Some(running) = socks5.lock().await.as_ref() {
+                    running.update_scope(guard.for_operator());
                 }
             }
             bus.publish(
@@ -777,7 +781,7 @@ fn signed_group(app: &App, cx: &Cx, size: Size) -> El<App> {
             .on_press(move |app: &mut App, _| {
                 app.target_scope.signed_import = Some(SignedImport {
                     signed: signed.clone(),
-                    trusted: false,
+                    known: None,
                 });
             })
             .build(cx)
@@ -839,12 +843,7 @@ fn signed_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
     };
     let spec = &found.signed.spec;
     let fact = |key: &str, label: &str, text: String| {
-        form::field(
-            cx,
-            key,
-            label,
-            ui::text::body(t, text).w_full().max_lines(12),
-        )
+        form::field(cx, key, label, ui::text::body(t, text).w_full())
     };
     let mut dialog = ui::dialog("scope-signed-take", cx.text("scope.signed.take_title"))
         .width(560.0)
@@ -896,9 +895,23 @@ fn signed_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
         cx.text("scope.signed.key"),
         ui::text::data(t, found.signed.public_key.clone())
             .w_full()
-            .max_lines(3),
+            .max_lines(u32::MAX),
     ));
-    let action = if found.trusted {
+    let action = if let Some(known) = &found.known {
+        // A trusted key can sign under any name: the one the person checked is said too.
+        if *known != spec.issuer {
+            dialog = dialog.field(
+                ui::text::body(
+                    t,
+                    cx.format(
+                        "scope.signed.known_as",
+                        &[("known", known), ("issuer", &spec.issuer)],
+                    ),
+                )
+                .key("scope-signed-take-known")
+                .w_full(),
+            );
+        }
         "scope.signed.take"
     } else {
         dialog = dialog.field(

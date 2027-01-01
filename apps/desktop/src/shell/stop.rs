@@ -1,6 +1,7 @@
 //! Stop all: the desktop's Global Stop, pressed here or asked for by `penta-cli stop`.
 
 use std::path::PathBuf;
+use std::sync::{Arc, PoisonError};
 
 use policy::stop::WorkKind;
 use protocol::StoppedProcess;
@@ -9,6 +10,7 @@ use weft::kit::Tone;
 
 use super::system_proxy;
 use crate::App;
+use crate::host::Host;
 
 const PROGRAM: &str = "Penta desktop";
 
@@ -80,15 +82,82 @@ pub(crate) fn stop_everything(app: &mut App) {
     }
 }
 
-/// Bring the window in line after a stop and say what happened.
+/// Keep what is already running in `host`'s workspace to the scope in force, once a second:
+/// WebSocket connections it no longer allows are closed, and when its signed scope begins to
+/// let nothing be sent, or another one takes its place, everything this window runs is stopped
+/// (that work holds the scope it was started with). Ends with the host's runtime.
+pub(crate) fn watch_signed_scope(host: &Host, ui: &Proxy<App>, epoch: u64) {
+    let scope = Arc::clone(&host.scope);
+    let sessions = Arc::clone(&host.ws_sessions);
+    let ui = ui.clone();
+    let signature = |policy: &policy::ScopePolicy| {
+        let signed = policy.signed_scope()?.scope()?;
+        Some(signed.signature_hex.clone())
+    };
+    host.runtime().spawn(async move {
+        let (mut refused, mut held) = {
+            let policy = scope.lock().await;
+            (policy.signed_refusal().is_some(), signature(&policy))
+        };
+        loop {
+            tokio::time::sleep(policy::SENDING_CHECK).await;
+            let (reason, now_held, over) = {
+                let policy = scope.lock().await;
+                let mut open = sessions.lock().unwrap_or_else(PoisonError::into_inner);
+                let over: Vec<_> = if open.is_empty() {
+                    Vec::new()
+                } else {
+                    let asked = policy.for_operator();
+                    let ids: Vec<i64> = open
+                        .iter()
+                        .filter(|(_, session)| session.refusal(&asked).is_some())
+                        .map(|(id, _)| *id)
+                        .collect();
+                    ids.iter().filter_map(|id| open.remove(id)).collect()
+                };
+                (policy.signed_refusal(), signature(&policy), over)
+            };
+            for session in over {
+                session.close().await;
+            }
+            let begins = reason.is_some() && !refused;
+            let replaced = now_held.is_some() && now_held != held;
+            refused = reason.is_some();
+            held = now_held;
+            if !begins && !replaced {
+                continue;
+            }
+            let did = host::stop::stop_here(PROGRAM).await;
+            ui.send(move |app: &mut App, _| {
+                if app.workspace_epoch != epoch {
+                    return;
+                }
+                let (_, did) = settle(app, &[did]);
+                let reason = reason.unwrap_or_else(|| app.text("scope.signed.replaced"));
+                let words = app.format(
+                    "scope.signed.stopped",
+                    &[("reason", &reason), ("did", &did)],
+                );
+                app.toast(Tone::Warning, words);
+            });
+        }
+    });
+}
+
+/// Say what a stop did.
 fn stopped(app: &mut App, processes: &[StoppedProcess]) {
+    let (tone, words) = settle(app, processes);
+    app.toast(tone, words);
+}
+
+/// Bring the window in line after a stop; returns what happened, in words.
+fn settle(app: &mut App, processes: &[StoppedProcess]) -> (Tone, String) {
     // What waited for a session to start is not sent after a stop.
     app.agent.acp.queued = None;
     crate::panes::authz::after_stop(app);
     let ok = processes.iter().all(|p| p.answered && p.running.is_empty());
     let tone = if ok { Tone::Success } else { Tone::Warning };
-    let words = summary(app, processes);
-    app.toast(tone, words);
+    (tone, summary(app, processes))
 }
 
 /// `what` as a process reports it, such as `2 scan`, in the app's language. What this version

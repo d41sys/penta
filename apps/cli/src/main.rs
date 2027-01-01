@@ -61,7 +61,7 @@ use plugins::{
 };
 use policy::{
     AgentGrants, Entry, MAX_BURP_SCOPE_BYTES, SAVED_SCOPE_KEY, SIGNED_SCOPE_KEY, SavedScope,
-    ScopePolicy, ScopeRuleKind, SigningKeyPair, StatefulLeaseRegistry, WorkspaceHold,
+    ScopePolicy, ScopeRuleKind, SignedScope, SigningKeyPair, StatefulLeaseRegistry, WorkspaceHold,
     WorkspaceRoot, parse_burp_scope,
 };
 use protect::keychain::EncryptedFileKeySealer;
@@ -2670,7 +2670,7 @@ fn execute_import_api_cmd(
     let layout = WorkspaceLayout::from_root(workspace);
     let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
     let store = open_store(&layout.db_file)?;
-    let policy = scope_policy(&manifest, &store)?;
+    let policy = scope_policy(&layout, &manifest, &store)?;
     let found = proxy::import_api_schema(&text, base_url.unwrap_or_default(), Some(&store))
         .map_err(cannot)?;
     let outside = proxy::out_of_scope(
@@ -2816,7 +2816,7 @@ fn live_scope(
     let (layout, store) = (layout.clone(), store.clone());
     move || {
         let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
-        scope_policy(&manifest, &store)
+        sending_scope(&layout, &manifest, &store)
     }
 }
 
@@ -2851,6 +2851,7 @@ pub(crate) fn printable(text: &str) -> String {
 /// saved in the workspace (from the desktop app or `import-burp`), and held to its signed scope.
 /// Nothing saved widens it.
 fn scope_policy(
+    layout: &WorkspaceLayout,
     manifest: &WorkspaceManifest,
     store: &WorkspaceStore,
 ) -> Result<ScopePolicy, String> {
@@ -2867,7 +2868,59 @@ fn scope_policy(
         .collect();
     Ok(scope_policy_from_manifest(&narrowed)
         .with_rules(excludes)
-        .with_signed_scope(store.get_kv(SIGNED_SCOPE_KEY)))
+        .with_signed_scope(&layout.root, store.get_kv(SIGNED_SCOPE_KEY)))
+}
+
+/// [`scope_policy`] for a command that sends: says once when the scope is no longer the signed
+/// one, and stops the command when the signed scope begins to let nothing be sent.
+fn sending_scope(
+    layout: &WorkspaceLayout,
+    manifest: &WorkspaceManifest,
+    store: &WorkspaceStore,
+) -> Result<ScopePolicy, String> {
+    static WATCHED: std::sync::Once = std::sync::Once::new();
+    let policy = scope_policy(layout, manifest, store)?;
+    WATCHED.call_once(|| {
+        if matches!(policy.signed_scope(), Some(SignedScope::Trusted(_))) && !policy.is_as_signed()
+        {
+            eprintln!(
+                "warning: the scope was changed by hand, so it is no longer the signed one. The \
+                 dates still hold."
+            );
+        }
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(stop_with_signed_scope(
+                layout.root.clone(),
+                store.clone(),
+                policy.clone(),
+            ));
+        }
+    });
+    Ok(policy)
+}
+
+/// Stop what this process is doing when the workspace's signed scope begins to let nothing be
+/// sent, or another one takes its place: that work holds the scope it was started with.
+async fn stop_with_signed_scope(root: PathBuf, store: WorkspaceStore, first: ScopePolicy) {
+    let signature = |policy: &ScopePolicy| {
+        let signed = policy.signed_scope()?.scope()?;
+        Some(signed.signature_hex.clone())
+    };
+    let (mut refused, mut held) = (first.signed_refusal().is_some(), signature(&first));
+    loop {
+        tokio::time::sleep(policy::SENDING_CHECK).await;
+        let now = ScopePolicy::default().with_signed_scope(&root, store.get_kv(SIGNED_SCOPE_KEY));
+        let (reason, now_held) = (now.signed_refusal(), signature(&now));
+        let begins = reason.is_some() && !refused;
+        let replaced = now_held.is_some() && now_held != held;
+        refused = reason.is_some();
+        held = now_held;
+        if begins || replaced {
+            let reason = reason.unwrap_or_else(|| "another signed scope was imported".to_string());
+            eprintln!("Stopping: {}.", printable(&reason));
+            policy::stop::stop_all(policy::stop::STOP_WAIT).await;
+        }
+    }
 }
 
 fn execute_ingest_cmd(
@@ -3438,15 +3491,41 @@ fn writer_workspace(command: &Commands) -> Option<Writes<'_>> {
     }
 }
 
-/// The registry in `file`, or the one Penta came with.
-fn load_plugin_registry(
-    file: Option<PathBuf>,
-) -> Result<(PluginRegistry, RegistrySignature), String> {
+/// The registry in `file`, or the one Penta came with, without the plugins whose files are not
+/// the ones it lists. Prints who signed it and what was left out.
+fn open_plugin_registry(file: Option<PathBuf>) -> Result<PluginRegistry, String> {
     let file = file.or_else(plugins::resolve_registry_path).ok_or(
         "the plugin registry that comes with Penta is not beside this program; keep the \
          `resources` folder of the download with it, or name a file with --registry",
     )?;
-    PluginRegistry::load(&file).map_err(|e| format!("{}: {e}", file.display()))
+    let (mut registry, signature) =
+        PluginRegistry::load(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+    match signature {
+        RegistrySignature::Signed { key_id } => {
+            println!("Registry: signed by '{}'.", printable(&key_id));
+        }
+        RegistrySignature::Unsigned | RegistrySignature::NoKey => {
+            println!("Registry: not signed.");
+        }
+    }
+    let root = file
+        .parent()
+        .and_then(Path::parent)
+        .unwrap_or(Path::new("."));
+    registry.plugins.retain(|plugin| {
+        let manifest = root.join(&plugin.manifest_path);
+        let changed = manifest
+            .parent()
+            .is_some_and(|dir| dir.is_dir() && plugins::bundle_sha256(dir) != plugin.bundle_sha256);
+        if changed {
+            println!(
+                "Left out '{}': its files are not the ones the registry lists.",
+                printable(&plugin.id)
+            );
+        }
+        !changed
+    });
+    Ok(registry)
 }
 
 /// `penta-cli plugin install`: stage the bundle, pass it through the provenance gate, publish it
@@ -3458,7 +3537,6 @@ async fn install_plugin_bundle(
     replace: bool,
 ) -> Result<(), String> {
     let layout = WorkspaceLayout::from_root(workspace);
-    let policy = scope_policy_from_manifest(&load_manifest(&layout).map_err(|e| e.to_string())?);
     let (manifest, _) = PluginManifest::load_from_dir(bundle).map_err(|e| e.to_string())?;
     if manifest.runtime.skill.is_some() && agent::is_builtin_skill_id(&manifest.id) {
         return Err(format!(
@@ -3468,13 +3546,19 @@ async fn install_plugin_bundle(
     }
     if let Some(source) = &manifest.source
         && plugins::git_host_is_private(&source.git)
-        && !policy.url_in_scope(&source.git)
     {
-        return Err(format!(
-            "{} is on this computer or a private network. Add its host to the workspace scope \
-             to fetch from it.",
-            source.git
-        ));
+        let workspace = load_manifest(&layout).map_err(|e| e.to_string())?;
+        let policy = scope_policy(&layout, &workspace, &open_reader(&layout)?)?;
+        if !policy.url_in_scope(&source.git) {
+            return Err(format!(
+                "{} is on this computer or a private network. Add its host to the workspace \
+                 scope to fetch from it.",
+                source.git
+            ));
+        }
+        if let Some(reason) = policy.signed_refusal() {
+            return Err(reason);
+        }
     }
     let trust = TrustRoots::bundled().map_err(|e| e.to_string())?;
     let check = ProvenanceCheck {
@@ -3844,7 +3928,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             let blobs = BlobStore::for_workspace(&layout).map_err(|e| e.to_string())?;
             let bus = EventBus::new();
             let mut events = bus.subscribe();
-            let policy = scope_policy(&manifest, &store)?;
+            let policy = sending_scope(&layout, &manifest, &store)?;
             let (controls, pacer) = traffic_cmd::controls(&store, &bus, &layout.root)?;
             let mut options = ProxyStartOptions::default()
                 .with_pipeline(controls)
@@ -3934,7 +4018,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
         }
         Commands::Plugin { action } => match action {
             PluginCommands::List { registry } => {
-                let (reg, signature) = load_plugin_registry(registry)?;
+                let reg = open_plugin_registry(registry)?;
                 println!("Available zero-bloat plugins ({}):", reg.plugins.len());
                 for p in &reg.plugins {
                     println!(
@@ -3942,21 +4026,13 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                         p.id, p.tier, p.risk, p.version, p.summary
                     );
                 }
-                match signature {
-                    RegistrySignature::Signed { key_id } => {
-                        println!("Registry: signed by '{key_id}'.");
-                    }
-                    RegistrySignature::Unsigned | RegistrySignature::NoKey => {
-                        println!("Registry: not signed.");
-                    }
-                }
                 Ok(())
             }
             PluginCommands::Search {
                 capability,
                 registry,
             } => {
-                let (reg, _) = load_plugin_registry(registry)?;
+                let reg = open_plugin_registry(registry)?;
                 let hits = reg.suggest_by_capability(&capability);
                 if hits.is_empty() {
                     println!("No plugins matched capability '{capability}'.");
@@ -4126,7 +4202,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             let blobs = BlobStore::for_workspace(&layout).map_err(|e| e.to_string())?;
             let store =
                 open_reader(&layout)?.with_body_reader(proxy::encoding::stored_body_reader(blobs));
-            let scope = scope_policy(&manifest, &store)?;
+            let scope = scope_policy(&layout, &manifest, &store)?;
             let redactor = csv.then(|| CliExportRedactor::new(Vec::new()));
             let mask = redactor
                 .as_ref()
@@ -4181,7 +4257,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             let store = open_guest_store(&layout.db_file)?;
             let blobs = BlobStore::for_workspace(&layout).map_err(|e| e.to_string())?;
             let bus = EventBus::new();
-            let policy = scope_policy(&manifest, &store)?;
+            let policy = sending_scope(&layout, &manifest, &store)?;
             let req = ReplayRequest {
                 method,
                 url,
@@ -4524,7 +4600,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 let bus = EventBus::new();
                 let vault =
                     AgentVaultBroker::ephemeral().with_mask_key(plugins::mask_key(&workspace));
-                let policy = scope_policy(&manifest, &store)?;
+                let policy = sending_scope(&layout, &manifest, &store)?;
                 let prior_state = if let Some(ref run_id) = resume {
                     let prior = load_workflow_checkpoint(&store, run_id)
                         .map_err(|e| format!("failed to load workflow checkpoint '{run_id}': {e}"))?
@@ -4608,7 +4684,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 let store = open_store(&layout.db_file)?;
                 let blobs = BlobStore::for_workspace(&layout).ok();
                 let bus = EventBus::new();
-                let policy = scope_policy(&manifest, &store)?;
+                let policy = sending_scope(&layout, &manifest, &store)?;
                 let hdr_map = parse_cli_headers(&headers)?;
                 let req = ReplayRequest {
                     method,
@@ -4654,7 +4730,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 let layout = WorkspaceLayout::from_root(&workspace);
                 let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
                 let store = open_reader(&layout)?;
-                let policy = scope_policy(&manifest, &store)?;
+                let policy = sending_scope(&layout, &manifest, &store)?;
                 let upstream = Upstream::load(&store)?;
                 let inspection = probe_tls_endpoint_cbom(&host, port, &policy, &upstream)
                     .await
@@ -4666,7 +4742,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
         },
         Commands::Suite { action } => match action {
             SuiteCommands::List { registry } => {
-                let (reg, _) = load_plugin_registry(registry)?;
+                let reg = open_plugin_registry(registry)?;
                 println!(
                     "Penta Domain Suites (registry v{}, {} suites, {} JIT plugins, {} Layer-0 data packs):",
                     reg.registry_version,
@@ -5211,7 +5287,9 @@ fn trust_command(workspace: &Path, accept: &[String], all: bool) -> Result<(), S
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(err) => return Err(format!("cannot read this workspace's scope: {err}")),
         };
-        let hosts = scope_policy(&manifest, &store)?.allow_hosts().join(", ");
+        let hosts = scope_policy(&layout, &manifest, &store)?
+            .allow_hosts()
+            .join(", ");
         if !hosts.is_empty() {
             println!(
                 "This workspace's scope lets Penta send to: {}",

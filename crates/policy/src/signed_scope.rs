@@ -3,15 +3,19 @@
 //!
 //! The file ([`SignedEngagementScope`]) names the public key that signed it. A workspace keeps
 //! the one it imported under [`SIGNED_SCOPE_KEY`], and [`ScopePolicy::with_signed_scope`] puts
-//! it on the policy, where every decision on a target asks [`SignedScope::refusal_at`]. Whom a
-//! person trusts to sign ([`scope_signers`]) is kept in Penta's own folder, not in the
-//! workspace, so a workspace from somebody else cannot bring its own signer.
+//! it on the policy, where every decision on a target asks [`ScopePolicy::signed_refusal`]. Whom
+//! a person trusts to sign ([`scope_signers`]) and which workspaces are held
+//! ([`hold_workspace`]) are kept in Penta's own folder, not in the workspace, so a workspace
+//! from somebody else cannot bring its own signer and a changed one cannot drop its dates.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use time::OffsetDateTime;
@@ -32,6 +36,12 @@ pub const MAX_SIGNED_SCOPE_BYTES: u64 = 1024 * 1024;
 const SIGNING_DOMAIN: &str = "penta-engagement-scope-v1";
 const MAX_NAME_CHARS: usize = 200;
 const SIGNERS_FILE: &str = "scope-signers.json";
+const HELD_FILE: &str = "scope-held.json";
+/// How far the clock may be behind a time already seen: a clock that is set right now and then
+/// moves a little.
+const CLOCK_SLACK_MS: i64 = 5 * 60 * 1000;
+/// How often the latest time seen is written down.
+const SEEN_SAVE_MS: i64 = 60 * 1000;
 
 #[derive(Debug, Error)]
 pub enum SignedScopeError {
@@ -208,7 +218,7 @@ impl SignedEngagementScope {
     }
 }
 
-/// The signed scope a [`ScopePolicy`] is held to, as checked when it was put there.
+/// The signed scope a [`ScopePolicy`] is held to, as read when it was put there.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SignedScope {
     /// Its signature matches, by a key the person trusts.
@@ -243,8 +253,7 @@ impl SignedScope {
 
     /// Why nothing may be sent at `now_ms`. Only a scope by a trusted key, within its dates,
     /// lets anything through.
-    #[must_use]
-    pub fn refusal_at(&self, now_ms: i64) -> Option<String> {
+    fn refusal_at(&self, now_ms: i64) -> Option<String> {
         match self {
             Self::Trusted(scope) => scope.outside_dates(now_ms),
             Self::Untrusted(scope) => Some(format!(
@@ -259,30 +268,151 @@ impl SignedScope {
             )),
         }
     }
+}
 
-    /// [`Self::refusal_at`] the computer's clock; a clock that cannot be read refuses.
+/// The signed scope of one workspace, with what it takes to see that it still holds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Held {
+    scope: SignedScope,
+    /// The workspace as [`HeldRecords`] names it.
+    workspace: String,
+    /// The latest time [`HeldRecords`] had seen when this was read.
+    seen_ms: i64,
+}
+
+impl Held {
+    pub(crate) const fn scope(&self) -> &SignedScope {
+        &self.scope
+    }
+
+    /// Why nothing may be sent now. Asked at each decision, so a policy kept for hours still
+    /// learns that the dates are over, that its key was forgotten or that the clock went back.
     pub(crate) fn refusal(&self) -> Option<String> {
-        match now_ms() {
-            Some(now) => self.refusal_at(now),
-            None => Some("the computer's clock cannot be read, so the dates of the signed scope cannot be checked".to_string()),
+        let Some(now) = now_ms() else {
+            return Some(
+                "the computer's clock cannot be read, so the dates of the signed scope cannot be \
+                 checked"
+                    .to_string(),
+            );
+        };
+        let clock = self.clock_refusal(now);
+        match &self.scope {
+            SignedScope::Trusted(signed) if !is_trusted_now(&signed.public_key) => {
+                SignedScope::Untrusted(signed.clone()).refusal_at(now)
+            }
+            scope => scope.refusal_at(now),
         }
+        .or(clock)
+    }
+
+    /// Why the clock cannot be relied on: it is well behind a time Penta already saw while the
+    /// workspace was held. Also notes `now`, in memory at each call and on disk once a minute.
+    fn clock_refusal(&self, now: i64) -> Option<String> {
+        let save = {
+            let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+            let times = seen.entry(self.workspace.clone()).or_insert(Seen {
+                latest: self.seen_ms,
+                saved: self.seen_ms,
+            });
+            if now.saturating_add(CLOCK_SLACK_MS) < times.latest {
+                return Some(format!(
+                    "this computer's clock says {}, but Penta already saw {} while this workspace \
+                     was held to its signed scope. Set the clock right, or import the signed \
+                     scope again",
+                    scope_time_text(now),
+                    scope_time_text(times.latest)
+                ));
+            }
+            times.latest = times.latest.max(now);
+            let due = times.latest.saturating_sub(times.saved) >= SEEN_SAVE_MS;
+            if due {
+                times.saved = times.latest;
+            }
+            due.then_some(times.latest)
+        };
+        if let Some(latest) = save {
+            // When it cannot be written now, the next minute tries again; the time in memory
+            // holds for this process. A workspace released meanwhile is not recorded again.
+            let _ = signers_dir().and_then(|dir| {
+                change_own(&dir, HELD_FILE, |records: &mut HeldRecords| {
+                    if let Some(record) = records.get_mut(&self.workspace) {
+                        record.seen_ms = record.seen_ms.max(latest);
+                    }
+                })
+            });
+        }
+        None
     }
 }
 
 impl ScopePolicy {
-    /// Hold this policy to the signed scope a workspace stores, given what reading
-    /// [`SIGNED_SCOPE_KEY`] answered. A store that could not be read is not a store without a
-    /// signed scope: everything is refused then.
+    /// Hold this policy to the signed scope `workspace` stores, given what reading
+    /// [`SIGNED_SCOPE_KEY`] answered. Everything is refused when the store could not be read,
+    /// and when it holds another signed scope, or none, where Penta's own folder says the
+    /// workspace is held to one.
     #[must_use]
     pub fn with_signed_scope<E: std::fmt::Display>(
         self,
+        workspace: &Path,
         stored: Result<Option<String>, E>,
     ) -> Self {
-        self.held_to(match stored {
-            Ok(None) => None,
-            Ok(Some(raw)) => Some(SignedScope::read(&raw, &scope_signers())),
-            Err(err) => Some(SignedScope::Unusable(format!("it cannot be read: {err}"))),
-        })
+        let name = record_name(workspace);
+        let record = match held_records() {
+            Ok(mut records) => Ok(records.remove(&name)),
+            Err(err) => Err(err),
+        };
+        let unusable = SignedScope::Unusable;
+        let (scope, seen_ms) = match (stored, record) {
+            (Ok(None), Ok(None)) => return self.held_to(None),
+            (Err(err), _) => (unusable(format!("it cannot be read: {err}")), 0),
+            (_, Err(err)) => (
+                unusable(format!("what Penta keeps about it cannot be read: {err}")),
+                0,
+            ),
+            (Ok(None), Ok(Some(record))) => (
+                unusable("it is missing from the workspace's data".to_string()),
+                record.seen_ms,
+            ),
+            (Ok(Some(raw)), Ok(record)) => {
+                let scope = SignedScope::read(&raw, &scope_signers());
+                let signed = scope.scope().map(|signed| &signed.signature_hex);
+                let kept = record.as_ref().map(|record| &record.signature_hex);
+                let seen_ms = record.as_ref().map_or(0, |record| record.seen_ms);
+                if signed.is_some() && kept.is_some() && signed != kept {
+                    let why = "it is not the one that was imported here, as when an older backup \
+                               of the workspace was restored";
+                    (unusable(why.to_string()), seen_ms)
+                } else {
+                    if record.is_none()
+                        && let SignedScope::Trusted(signed) = &scope
+                    {
+                        // A workspace that came with its signed scope. Without the record the
+                        // dates hold all the same, so failing to write it refuses nothing.
+                        let _ = hold_workspace(workspace, signed);
+                    }
+                    (scope, seen_ms)
+                }
+            }
+        };
+        self.held_to(Some(Held {
+            scope,
+            workspace: name,
+            seen_ms,
+        }))
+    }
+}
+
+/// How often what goes on sending looks again whether it still may.
+pub const SENDING_CHECK: Duration = Duration::from_secs(1);
+
+/// Resolves with the reason once `refusal` gives one: for a connection that was let through when
+/// it was opened and sends for as long as it stays open.
+pub async fn until_refused(refusal: impl Fn() -> Option<String>) -> String {
+    loop {
+        if let Some(reason) = refusal() {
+            return reason;
+        }
+        tokio::time::sleep(SENDING_CHECK).await;
     }
 }
 
@@ -375,11 +505,135 @@ pub fn forget_scope_signer(public_key: &str) -> io::Result<bool> {
 }
 
 fn read_signers(dir: &Path) -> io::Result<Vec<ScopeSigner>> {
+    read_own(dir, SIGNERS_FILE)
+}
+
+fn change_signers(dir: &Path, change: impl FnOnce(&mut Vec<ScopeSigner>)) -> io::Result<()> {
+    change_own(dir, SIGNERS_FILE, change)
+}
+
+/// The trusted keys as last read, and the file and its state they were read from.
+struct TrustedKeys {
+    path: PathBuf,
+    state: Option<(SystemTime, u64)>,
+    keys: BTreeSet<String>,
+}
+
+static TRUSTED: Mutex<Option<TrustedKeys>> = Mutex::new(None);
+
+/// Whether the person trusts `public_key` at this moment. The list is read again when its file
+/// changed; one that cannot be read trusts nobody.
+fn is_trusted_now(public_key: &str) -> bool {
+    let Ok(dir) = signers_dir() else {
+        return false;
+    };
     let path = dir.join(SIGNERS_FILE);
+    let state = fs::symlink_metadata(&path)
+        .and_then(|meta| Ok((meta.modified()?, meta.len())))
+        .ok();
+    let mut trusted = TRUSTED.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(known) = trusted.as_ref()
+        && known.path == path
+        && known.state == state
+    {
+        return known.keys.contains(public_key);
+    }
+    let keys: BTreeSet<String> = read_signers(&dir)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|signer| signer.public_key)
+        .collect();
+    let found = keys.contains(public_key);
+    *trusted = Some(TrustedKeys { path, state, keys });
+    found
+}
+
+// ---- Which workspaces are held -------------------------------------------------------------
+
+/// That a workspace is held to a signed scope, kept in Penta's own folder: taking the signed
+/// scope out of the workspace, restoring an older copy of it or setting the clock back then
+/// refuses everything instead of lifting the dates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct HeldRecord {
+    /// The signature of the signed scope, which names it: it covers all the scope says.
+    signature_hex: String,
+    /// The latest time seen while the workspace was held.
+    seen_ms: i64,
+}
+
+/// By the workspace's folder.
+type HeldRecords = BTreeMap<String, HeldRecord>;
+
+/// The times this process saw, by workspace.
+struct Seen {
+    latest: i64,
+    saved: i64,
+}
+
+static SEEN: Mutex<BTreeMap<String, Seen>> = Mutex::new(BTreeMap::new());
+
+fn record_name(workspace: &Path) -> String {
+    fs::canonicalize(workspace)
+        .as_deref()
+        .unwrap_or(workspace)
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Without a home folder nothing was ever recorded.
+fn held_records() -> io::Result<HeldRecords> {
+    match os::penta_home() {
+        Some(dir) => read_own(&dir, HELD_FILE),
+        None => Ok(HeldRecords::new()),
+    }
+}
+
+/// Record that `workspace` is held to `signed` from now on. The clock counts from now too, so
+/// importing again is the way on after the clock was wrong.
+pub fn hold_workspace(workspace: &Path, signed: &SignedEngagementScope) -> io::Result<()> {
+    let name = record_name(workspace);
+    let now = now_ms().ok_or_else(|| io::Error::other("the computer's clock cannot be read"))?;
+    change_own(&signers_dir()?, HELD_FILE, |records: &mut HeldRecords| {
+        records.insert(
+            name.clone(),
+            HeldRecord {
+                signature_hex: signed.signature_hex.clone(),
+                seen_ms: now,
+            },
+        );
+    })?;
+    SEEN.lock().unwrap_or_else(PoisonError::into_inner).insert(
+        name,
+        Seen {
+            latest: now,
+            saved: now,
+        },
+    );
+    Ok(())
+}
+
+/// Forget that `workspace` is held. Returns whether it was recorded.
+pub fn release_workspace(workspace: &Path) -> io::Result<bool> {
+    let name = record_name(workspace);
+    if !held_records()?.contains_key(&name) {
+        return Ok(false);
+    }
+    change_own(&signers_dir()?, HELD_FILE, |records: &mut HeldRecords| {
+        records.remove(&name);
+    })?;
+    Ok(true)
+}
+
+// ---- Files of Penta's own folder -----------------------------------------------------------
+
+/// What `file` of Penta's own folder holds; the default when there is none. A file that is not
+/// plain, or that other users can write to, is refused.
+fn read_own<T: DeserializeOwned + Default>(dir: &Path, file: &str) -> io::Result<T> {
+    let path = dir.join(file);
     let refused = |why: String| io::Error::other(format!("{}: {why}", path.display()));
     let meta = match fs::symlink_metadata(&path) {
         Ok(meta) => meta,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(T::default()),
         Err(err) => return Err(refused(err.to_string())),
     };
     if !meta.is_file() {
@@ -396,8 +650,13 @@ fn read_signers(dir: &Path) -> io::Result<Vec<ScopeSigner>> {
     serde_json::from_slice(&raw).map_err(|err| refused(err.to_string()))
 }
 
-/// Change the list under an exclusive lock and replace it atomically, for its owner only.
-fn change_signers(dir: &Path, change: impl FnOnce(&mut Vec<ScopeSigner>)) -> io::Result<()> {
+/// Change what `file` holds under an exclusive lock and replace it atomically, for its owner
+/// only.
+fn change_own<T: Serialize + DeserializeOwned + Default>(
+    dir: &Path,
+    file: &str,
+    change: impl FnOnce(&mut T),
+) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
     let mut options = fs::OpenOptions::new();
@@ -409,15 +668,15 @@ fn change_signers(dir: &Path, change: impl FnOnce(&mut Vec<ScopeSigner>)) -> io:
         options.mode(0o600);
     }
     builder.create(dir)?;
-    let lock = options.open(dir.join(format!("{SIGNERS_FILE}.lock")))?;
+    let lock = options.open(dir.join(format!("{file}.lock")))?;
     lock.lock()?;
-    let mut signers = read_signers(dir)?;
-    change(&mut signers);
-    let tmp = dir.join(format!("{SIGNERS_FILE}.tmp"));
-    let mut file = options.truncate(true).open(&tmp)?;
-    file.write_all(&serde_json::to_vec_pretty(&signers)?)?;
-    file.sync_all()?;
-    fs::rename(tmp, dir.join(SIGNERS_FILE))
+    let mut held = read_own(dir, file)?;
+    change(&mut held);
+    let tmp = dir.join(format!("{file}.tmp"));
+    let mut out = options.truncate(true).open(&tmp)?;
+    out.write_all(&serde_json::to_vec_pretty(&held)?)?;
+    out.sync_all()?;
+    fs::rename(tmp, dir.join(file))
 }
 
 #[cfg(test)]
@@ -448,10 +707,11 @@ mod tests {
     fn held(spec: EngagementScopeSpec) -> ScopePolicy {
         let signed = sign_engagement_scope(spec, &SigningKeyPair::generate()).unwrap();
         trust_scope_signer(&signed).unwrap();
-        signed
-            .spec
-            .hosts()
-            .with_signed_scope(Ok::<_, String>(Some(signed.to_json().unwrap())))
+        let workspace = tempfile::tempdir().unwrap();
+        signed.spec.hosts().with_signed_scope(
+            workspace.path(),
+            Ok::<_, String>(Some(signed.to_json().unwrap())),
+        )
     }
 
     fn refusal(decision: PolicyDecision) -> String {
@@ -502,6 +762,22 @@ mod tests {
                     .contains(words)
                 );
             }
+            for command in [
+                "curl https://app.example/",
+                "ls && wget -q app.example",
+                "timeout 5 dig app.example",
+                "git -C repo fetch",
+                "sh -c 'nc app.example 80'",
+                "echo hi > /dev/tcp/10.0.0.5/80",
+            ] {
+                let why = refusal(evaluate_shell_command_with_policy(command, &early_or_late));
+                assert!(why.contains(words), "{command}: {why}");
+            }
+            assert!(!early_or_late.lets_programs_online());
+            assert_eq!(
+                evaluate_shell_command_with_policy("git status", &early_or_late),
+                ALLOW
+            );
             // Reading what is there already is not sending.
             assert_eq!(
                 early_or_late.evaluate_action_risk(ActionRisk::Passive, "report"),
@@ -537,6 +813,7 @@ mod tests {
         swapped.public_key = other.public_key_hex();
         trust_scope_signer(&signed).unwrap();
         trust_scope_signer(&swapped).unwrap();
+        let workspace = tempfile::tempdir().unwrap();
         for changed in [later, wider, swapped] {
             let raw = changed.to_json().unwrap();
             assert!(matches!(
@@ -546,18 +823,26 @@ mod tests {
             let policy = changed
                 .spec
                 .hosts()
-                .with_signed_scope(Ok::<_, String>(Some(raw)));
+                .with_signed_scope(workspace.path(), Ok::<_, String>(Some(raw)));
             refusal(policy.evaluate_host("app.example", ActionRisk::Passive));
         }
 
         let raw = signed.to_json().unwrap();
-        let policy =
-            |raw: Result<Option<String>, String>| signed.spec.hosts().with_signed_scope(raw);
+        let policy = |raw: Result<Option<String>, String>| {
+            let hosts = signed.spec.hosts();
+            hosts.with_signed_scope(workspace.path(), raw)
+        };
+        let running = policy(Ok(Some(raw.clone())));
         assert_eq!(
-            policy(Ok(Some(raw.clone()))).evaluate_host("app.example", ActionRisk::Passive),
+            running.evaluate_host("app.example", ActionRisk::Passive),
             ALLOW
         );
         assert!(forget_scope_signer(&signed.public_key).unwrap());
+        assert!(
+            refusal(running.evaluate_host("app.example", ActionRisk::Passive))
+                .contains("do not trust"),
+            "what runs already learns that the key was forgotten"
+        );
         assert!(
             refusal(policy(Ok(Some(raw))).evaluate_host("app.example", ActionRisk::Passive))
                 .contains("do not trust")
@@ -568,6 +853,44 @@ mod tests {
         refusal(
             policy(Err("disk error".to_string())).evaluate_host("app.example", ActionRisk::Passive),
         );
+    }
+
+    #[test]
+    fn a_held_workspace_without_its_signed_scope_or_with_the_clock_set_back_sends_nothing() {
+        let key = SigningKeyPair::generate();
+        let signed = sign_engagement_scope(spec(-1, 1), &key).unwrap();
+        let older = sign_engagement_scope(spec(-1, 2), &key).unwrap();
+        trust_scope_signer(&signed).unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        hold_workspace(workspace.path(), &signed).unwrap();
+        let stored = |row: Option<&SignedEngagementScope>| {
+            signed
+                .spec
+                .hosts()
+                .with_signed_scope(
+                    workspace.path(),
+                    Ok::<_, String>(row.map(|s| s.to_json().unwrap())),
+                )
+                .evaluate_host("app.example", ActionRisk::Passive)
+        };
+        assert_eq!(stored(Some(&signed)), ALLOW);
+        assert!(refusal(stored(None)).contains("missing"));
+        assert!(refusal(stored(Some(&older))).contains("not the one"));
+
+        // An hour that was seen already, as after the clock was set back by one.
+        let later = now_ms().unwrap() + HOUR;
+        let name = record_name(workspace.path());
+        SEEN.lock().unwrap().get_mut(&name).unwrap().latest = later;
+        assert!(refusal(stored(Some(&signed))).contains("clock"));
+        hold_workspace(workspace.path(), &signed).unwrap();
+        assert_eq!(
+            stored(Some(&signed)),
+            ALLOW,
+            "importing again is the way on"
+        );
+
+        assert!(release_workspace(workspace.path()).unwrap());
+        assert_eq!(stored(None), ALLOW);
     }
 
     #[test]

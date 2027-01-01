@@ -9,9 +9,9 @@ use std::path::{Path, PathBuf};
 use clap::{Args, Subcommand};
 use domain::{WorkspaceLayout, load_manifest};
 use policy::{
-    EngagementScopeSpec, MAX_SIGNED_SCOPE_BYTES, ScopeSigner, SignedEngagementScope, SignedScope,
-    SigningKeyPair, forget_scope_signer, parse_scope_time, scope_signers, scope_time_text,
-    sign_engagement_scope, trust_scope_signer,
+    EngagementScopeSpec, MAX_SIGNED_SCOPE_BYTES, SIGNED_SCOPE_KEY, ScopePolicy, ScopeSigner,
+    SignedEngagementScope, SignedScope, SigningKeyPair, forget_scope_signer, parse_scope_time,
+    scope_signers, scope_time_text, sign_engagement_scope, trust_scope_signer,
 };
 use zeroize::Zeroizing;
 
@@ -232,13 +232,11 @@ fn import(file: &Path, workspace: &Path, trust_key: Option<&str>) -> Result<(), 
             .outside_dates(now_ms())
             .unwrap_or_else(|| "the signed scope has ended".to_string()));
     }
+    let signers = signers()?;
+    let known = signed.signer(&signers);
     match trust_key {
-        Some(key) => {
-            same_key(key, &signed)?;
-            trust_scope_signer(&signed)
-                .map_err(|e| format!("the key was not added to those you trust: {e}"))?;
-        }
-        None if signed.signer(&signers()?).is_none() => {
+        Some(key) => same_key(key, &signed)?,
+        None if known.is_none() => {
             return Err(format!(
                 "you do not trust the key that signed it. Ask {} for their public key; if it is \
                  the one below, run this again with --trust-key {}",
@@ -250,9 +248,40 @@ fn import(file: &Path, workspace: &Path, trust_key: Option<&str>) -> Result<(), 
     }
     let layout = WorkspaceLayout::from_root(workspace);
     let store = crate::open_store(&layout.db_file)?;
-    host::take_signed_scope(&layout, &store, &signed)?;
-    println!("The workspace is held to this signed scope:");
+    let now =
+        ScopePolicy::default().with_signed_scope(&layout.root, store.get_kv(SIGNED_SCOPE_KEY));
+    // Also when the same scope lets nothing be sent: taking it again restarts its clock.
+    let replaces = now.signed_scope().is_some_and(|held| {
+        now.signed_refusal().is_some()
+            || held
+                .scope()
+                .is_none_or(|held| held.signature_hex != signed.signature_hex)
+    });
+    println!("The signed scope in this file:");
     describe(&signed);
+    if let Some(known) = known.filter(|known| known.name != signed.spec.issuer) {
+        println!(
+            "You first trusted this key as '{}'; this file calls its issuer '{}'.",
+            printable(&known.name),
+            printable(&signed.spec.issuer)
+        );
+    }
+    let mut question = String::new();
+    if known.is_none() {
+        question.push_str("Trust this key to sign scopes on this computer? ");
+    }
+    if replaces {
+        question.push_str("Replace the signed scope this workspace is held to? ");
+    }
+    if !question.is_empty() {
+        ask(question.trim_end())?;
+    }
+    if known.is_none() {
+        trust_scope_signer(&signed)
+            .map_err(|e| format!("the key was not added to those you trust: {e}"))?;
+    }
+    host::take_signed_scope(&layout, &store, &signed)?;
+    println!("The workspace is held to this signed scope.");
     if let Some(why) = signed.outside_dates(now_ms()) {
         println!("Not in force yet: {}.", printable(&why));
     }
@@ -263,7 +292,7 @@ fn show(workspace: &Path) -> Result<(), String> {
     let layout = WorkspaceLayout::from_root(workspace);
     let store = crate::open_reader(&layout)?;
     let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
-    let policy = crate::scope_policy(&manifest, &store)?;
+    let policy = crate::scope_policy(&layout, &manifest, &store)?;
     println!("Allowed: {}", printable(&policy.allow_hosts().join(", ")));
     println!("Denied:  {}", printable(&policy.deny_hosts().join(", ")));
     let Some(held) = policy.signed_scope() else {
@@ -306,7 +335,7 @@ pub fn run(command: ScopeCommands) -> Result<(), String> {
             ask("Keep the hosts of this workspace's signed scope without its dates?")?;
             println!(
                 "{}",
-                if host::drop_signed_scope(&store)? {
+                if host::drop_signed_scope(&layout, &store)? {
                     "The signed scope was removed. The hosts stay."
                 } else {
                     "This workspace has no signed scope."

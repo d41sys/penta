@@ -227,6 +227,24 @@ fn values(pairs: &[(&str, ParamValue)]) -> BTreeMap<String, ParamValue> {
         .collect()
 }
 
+/// Blackbird names no target the scope could judge, and asks hundreds of sites.
+#[test]
+fn a_plugin_with_a_network_does_not_start_while_the_signed_scope_lets_nothing_be_sent() -> TestResult
+{
+    let dir = tempfile::tempdir()?;
+    let held = policy().with_signed_scope(dir.path(), Err::<Option<String>, _>("unreadable"));
+    let ran = render_action_argv(
+        &example("blackbird")?,
+        "search",
+        &values(&[("username", ParamValue::List(vec!["alice".into()]))]),
+        &BTreeMap::new(),
+        &held,
+        true,
+    );
+    assert!(matches!(ran, Err(RunnerError::PolicyDenied(_))), "{ran:?}");
+    Ok(())
+}
+
 #[test]
 fn typed_params_render_flags_lists_and_drop_empty_optionals() -> TestResult {
     let m = example("blackbird")?;

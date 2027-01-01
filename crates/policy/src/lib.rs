@@ -77,9 +77,10 @@ pub use shell_ast::{
 };
 pub use shell_launch::{ShellLaunch, ShellLaunchError, resolve_shell_launch, resolve_start_folder};
 pub use signed_scope::{
-    EngagementScopeSpec, MAX_SIGNED_SCOPE_BYTES, SIGNED_SCOPE_KEY, ScopeSigner,
-    SignedEngagementScope, SignedScope, SignedScopeError, forget_scope_signer, parse_scope_time,
-    scope_signers, scope_time_text, sign_engagement_scope, trust_scope_signer,
+    EngagementScopeSpec, MAX_SIGNED_SCOPE_BYTES, SENDING_CHECK, SIGNED_SCOPE_KEY, ScopeSigner,
+    SignedEngagementScope, SignedScope, SignedScopeError, forget_scope_signer, hold_workspace,
+    parse_scope_time, release_workspace, scope_signers, scope_time_text, sign_engagement_scope,
+    trust_scope_signer, until_refused,
 };
 pub use signing::{
     SignatureError, SigningKeyPair, public_key_from_hex, sign_domain_payload,
