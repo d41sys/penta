@@ -320,8 +320,9 @@ What each system has, from the code and CI. CI runs `just check` and `just live`
 
 ### Tests and the gate
 
-- **`just check`** runs `fmt`, `lint` (clippy at `-D warnings`), `test` and `spec`. CI runs it on macOS ([`justfile`](justfile), [`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
-- **nextest.** Every test runs in its own process, binaries side by side, with a 60-second slow warning. Desktop integration tests share four slots, and `authz_live` runs one at a time ([`.config/nextest.toml`](.config/nextest.toml)).
+- **`just check`** runs `fmt`, `lint` (clippy at `-D warnings`), `test`, `spec` and `deny`. CI runs it on macOS ([`justfile`](justfile), [`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
+- **Changed packages only.** `lint`, `test` and `live` cover the packages a change touches, and those that name a dependency whose locked version changed, never the whole workspace ([`xtask/src/changed.rs`](xtask/src/changed.rs)).
+- **nextest.** Every test runs in its own process, binaries side by side, with a 60-second slow warning. Desktop integration tests share four slots ([`.config/nextest.toml`](.config/nextest.toml)).
 - **Live tests apart.** Tests that drive real shells, agents, a browser or sockets on the wall clock run in `just live`, a separate CI job ([`justfile`](justfile)).
 - **An engagement end to end.** One live test takes a new workspace through scope, capture through the proxy, Authz per identity, Intercept and replay, a finding proven by the proof gate, all five Retest verdicts, a masked screenshot, the Vietnamese PDF and Stop all, against a lab on loopback ([`apps/desktop/src/walkthrough/live.rs`](apps/desktop/src/walkthrough/live.rs)). The finding is submitted by the test, standing in for a model, and the captured requests are sent by the test, not a browser.
 - **One integration binary per crate.** Integration tests are modules of `tests/it/main.rs`, and `cargo xtask layers` rejects more than one binary ([`crates/proxy/tests/it/main.rs`](crates/proxy/tests/it/main.rs), [`xtask/src/main.rs`](xtask/src/main.rs)).
