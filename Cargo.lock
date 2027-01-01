@@ -5002,6 +5002,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "proc_pidinfo"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29492a7b48a00ab80202528e235d2f80a04ccff3747540b4ec6881f2f2bc42d1"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "profiling"
 version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5134,6 +5143,7 @@ dependencies = [
  "os",
  "policy",
  "portable-pty",
+ "proc_pidinfo",
  "rand 0.9.5",
  "serde",
  "serde_json",
