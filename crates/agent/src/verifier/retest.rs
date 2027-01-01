@@ -4,19 +4,23 @@
 
 use std::collections::BTreeSet;
 
-use domain::{AttackCheck, ControlCheck, RetestVerdict};
+use domain::{AttackCheck, ControlCheck, RetestVerdict, WorkspaceStore};
 use policy::ScopePolicy;
 use protect::AgentVaultBroker;
+use proxy::authz::roles;
 use proxy::{Caller, SessionRegistry};
 use serde::{Deserialize, Serialize};
 
 use super::access::{self, Held, SavedAccounts, Shown};
 use super::acting::{self, Acting};
 use super::{
-    CompiledOracle, Observation, PageScripts, PocProof, PocRequest, ProxyRoute, ScriptCheck,
-    ScriptHistory, Sending, VerifyError, Via, check_proof, extract_vault_handles, holds_handle,
-    is_sensitive_header, is_success, route, sample, served_from_cache, uncached,
+    CompiledOracle, Observation, PageScripts, PocProof, PocRequest, ProxyRoute, ReadAs,
+    ScriptCheck, ScriptHistory, Sending, VerifyError, Via, check_proof, extract_vault_handles,
+    holds_handle, is_sensitive_header, is_success, route, sample, served_from_cache, uncached,
 };
+
+/// What a retest says when what the proof signed in with cannot be had again.
+const SIGN_IN_GONE: &str = "The saved sign-in is gone: prove it again.";
 
 /// Words of an answer that asks to sign in.
 const SIGN_IN_WORDS: [&str; 7] = [
@@ -97,6 +101,116 @@ impl RetestCheck {
             accounts: None,
         }
     }
+
+    /// The proof as it is to be sent now, and the vault that fills it in. A role's handle
+    /// lasts only as long as the app runs, so each role's credential is put on again, as the
+    /// workspace has it at this moment. A check saved before it named its roles names them in
+    /// its handles, which is read only once a handle is dead.
+    ///
+    /// # Errors
+    /// A sign-in that cannot be had again, in words to show: nothing may be sent then.
+    pub(crate) fn signed_in(
+        &self,
+        store: Option<&WorkspaceStore>,
+        vault: Option<&AgentVaultBroker>,
+        sessions: &SessionRegistry,
+    ) -> Result<(PocProof, Option<AgentVaultBroker>), String> {
+        let mut proof = self.proof.clone();
+        let mut granted = Vec::new();
+        let (Some(store), Some(vault)) = (store, vault) else {
+            let dead = |value: &String| {
+                value.contains("{{vault:") && !vault.is_some_and(|vault| vault.knows(value))
+            };
+            return if [&proof.attack, &proof.control]
+                .into_iter()
+                .flat_map(|request| request.headers.values())
+                .chain(
+                    proof
+                        .victim
+                        .iter()
+                        .flat_map(|victim| victim.headers.values()),
+                )
+                .any(dead)
+            {
+                Err(SIGN_IN_GONE.to_string())
+            } else {
+                Ok((proof, vault.cloned()))
+            };
+        };
+        let apply = |name: &str, url: &str| {
+            let roles = roles::list(store, vault, sessions)?;
+            if !roles
+                .iter()
+                .any(|role| role.name.eq_ignore_ascii_case(name))
+            {
+                return Err(format!(
+                    "The saved role '{name}' no longer exists. Prove it again."
+                ));
+            }
+            roles::apply(store, vault, name, url)
+                .map_err(|why| format!("{SIGN_IN_GONE} ({name}: {why})"))
+        };
+        let sent_as = proof.sent_as.clone();
+        for (request, recorded) in [
+            (&mut proof.attack, sent_as.attack),
+            (&mut proof.control, sent_as.control),
+        ] {
+            let dead: Vec<String> = request
+                .headers
+                .values()
+                .filter(|value| !vault.knows(value))
+                .flat_map(|value| extract_vault_handles(value))
+                .collect();
+            let name = match recorded {
+                Some(name) => name,
+                None if dead.is_empty() => continue,
+                None => dead
+                    .iter()
+                    .find_map(|key| role_of_handle(store, vault, sessions, key))
+                    .ok_or_else(|| SIGN_IN_GONE.to_string())?,
+            };
+            let role = apply(&name, &request.url)?;
+            request.drop_role(&role.headers);
+            if let Some(account) = &role.account {
+                request.account = Some(account.name().to_string());
+            }
+            granted.extend(request.put_role(role.headers));
+        }
+        // A credential given as it is needs no role to be had again.
+        if let Some(victim) = &mut proof.victim
+            && victim
+                .headers
+                .values()
+                .any(|value| !extract_vault_handles(value).is_empty())
+        {
+            let role = apply(&victim.role, &proof.attack.url)?;
+            granted.extend(role.headers.iter().map(|(_, handle)| handle.clone()));
+            victim.headers = role.headers.into_iter().collect();
+            if let Some(account) = &role.account {
+                victim.account = Some(account.name().to_string());
+            }
+        }
+        let handles: Vec<&str> = granted.iter().map(String::as_str).collect();
+        Ok((proof, Some(vault.granting(&handles))))
+    }
+}
+
+/// The saved role the handle `key` (`role/<label>_<random>`) was sealed for. A label spells
+/// several names alike, so only the role whose name is the label itself is taken.
+fn role_of_handle(
+    store: &WorkspaceStore,
+    vault: &AgentVaultBroker,
+    sessions: &SessionRegistry,
+    key: &str,
+) -> Option<String> {
+    let (label, _) = key.strip_prefix("role/")?.rsplit_once('_')?;
+    let mut found = roles::list(store, vault, sessions)
+        .ok()?
+        .into_iter()
+        .map(|role| role.name)
+        .filter(|name| name.eq_ignore_ascii_case(label));
+    let first = found.next()?;
+    found.next().is_none().then_some(first)
 }
 
 /// `seen` with its body decoded per `Content-Encoding`, and whether it could be read. A body
@@ -115,10 +229,12 @@ fn decoded(mut seen: Observation) -> (Observation, bool) {
     match proxy::encoding::unpack_for_export(&codings, &seen.body) {
         Some(body) => {
             seen.body = body;
+            seen.read_as = ReadAs::AsSent;
             (seen, true)
         }
         None => {
             seen.body = Vec::new();
+            seen.read_as = ReadAs::AsSent;
             (seen, false)
         }
     }
@@ -207,7 +323,6 @@ pub async fn run_retest(
     history: Option<ScriptHistory<'_>>,
     sessions: &SessionRegistry,
 ) -> RetestReport {
-    let proof = &check.proof;
     // Logins and the record of their attempts are in History.
     let kept = match proxy {
         ProxyRoute::History { store, blobs } | ProxyRoute::Listener { store, blobs, .. } => {
@@ -217,6 +332,17 @@ pub async fn run_retest(
             history.map(|history| (history.store, Some(history.blobs)))
         }
     };
+    let (proof, vault) = match check.signed_in(kept.map(|(store, _)| store), vault, sessions) {
+        Ok(signed_in) => signed_in,
+        Err(why) => {
+            return RetestReport::new(ControlCheck::ExecutionFailed, None, None, why);
+        }
+    };
+    let check = &RetestCheck {
+        proof,
+        ..check.clone()
+    };
+    let (proof, vault) = (&check.proof, vault.as_ref());
     let oracle = match check_proof(proof) {
         Ok(oracle) => oracle,
         Err(err) => {
