@@ -20,6 +20,7 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 
 ### Fixed
 
+- **Ctrl-C no longer hangs a bash terminal.** In macOS's bash 3.2, a Ctrl-C that came while bash drew its prompt or what was typed could leave the tab dead, with no way out but to close it. One that came while Penta checked a line or made the prompt could switch the check off. Penta now holds the key until bash is ready for it, a second at most. This does not cover a bash started inside another shell.
 - Counted as not tested instead of left out in silence: History rows that are gone or cannot be read when a scan starts, multipart bodies other than form data, and requests whose parameters cannot be searched for because their answers change by themselves.
 - Listed as not tested, so that the scan ends Incomplete: an input whose answers change by themselves, when the boolean SQL check could not compare them; a timing check in which Penta had to sign in again; and an endpoint too slow for the timing probes of request smuggling, which now still gets the CL.0 probe. A CL.0 probe that hangs, or that a busy server turns away, counts as not tested too.
 - A callback to the callback catcher is a finding also when the request that caused it got no answer.
