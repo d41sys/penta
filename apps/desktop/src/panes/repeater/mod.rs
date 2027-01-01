@@ -9,6 +9,7 @@ mod curl;
 mod dialog;
 mod groups;
 pub(crate) mod host;
+mod prove;
 mod race;
 mod saved;
 mod settings;
@@ -233,6 +234,8 @@ pub enum Busy {
     Race,
     /// Several tabs going out together ([`groups::send_tabs`]).
     Group,
+    /// A proof being checked or sent ([`prove`]).
+    Prove,
 }
 
 /// The select that is open.
@@ -318,6 +321,8 @@ pub struct State {
     renaming: Option<(String, String)>,
     /// The From cURL dialog's command, while it is open.
     curl: Option<String>,
+    /// The Prove… dialog, while it is open.
+    prove: Option<prove::Form>,
     session: Session,
 }
 
@@ -363,6 +368,7 @@ impl Default for State {
             race_split: ui::SplitState::new(0.7),
             renaming: None,
             curl: None,
+            prove: None,
             session: Session::default(),
         }
     }

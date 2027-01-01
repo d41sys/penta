@@ -93,6 +93,7 @@ fn proof(addr: SocketAddr, path: &str) -> PocProof {
         control: get(format!("http://{addr}{path}?q=shoes")),
         oracle: Oracle::ScriptExecuted,
         expected_control_status: None,
+        sent_as: Default::default(),
     }
 }
 

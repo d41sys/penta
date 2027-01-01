@@ -265,7 +265,7 @@ fn a_proven_finding_is_written_whole_or_not_at_all() -> TestResult {
     let bad = replay("F-404");
     let failed = store.record_proven_finding(&ProvenFinding {
         finding: &f,
-        cvss4_vector: VECTOR,
+        cvss4_vector: Some(VECTOR),
         lane: FindingLane::Exploited,
         triage: &t,
         evidence: &evidence,
@@ -280,7 +280,7 @@ fn a_proven_finding_is_written_whole_or_not_at_all() -> TestResult {
     let good = replay("F-1");
     store.record_proven_finding(&ProvenFinding {
         finding: &f,
-        cvss4_vector: VECTOR,
+        cvss4_vector: Some(VECTOR),
         lane: FindingLane::Exploited,
         triage: &t,
         evidence: &evidence,

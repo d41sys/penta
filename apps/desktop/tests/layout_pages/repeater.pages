@@ -320,6 +320,94 @@ tick 100
 press shell-tab-3-close
 tick 200
 settle
+== prove-dialog
+key Escape
+tick 200
+press repeater-new
+tick 200
+focus repeater-target:input
+key a cmd
+type http://127.0.0.1:{echo}
+focus repeater-request-edit:area
+key a cmd
+type GET /session/me HTTP/1.1
+key Enter
+type Host: 127.0.0.1:{echo}
+key Enter
+key Enter
+press repeater-send
+tick 1500
+focus repeater-request-edit:area
+key a cmd
+type GET /session/me HTTP/1.1
+key Enter
+type Host: 127.0.0.1:{echo}
+key Enter
+type Cookie: sid=1
+key Enter
+key Enter
+press repeater-send
+tick 1500
+press repeater-toolbar-more
+tick 100
+press repeater-toolbar-more:menu:3
+tick 300
+settle
+== prove-access
+focus repeater-prove-cwe:input
+type CWE-639
+tick 100
+settle
+== prove-refused
+press repeater-prove-primary
+tick 300
+settle
+== prove-done
+focus repeater-prove-cwe:input
+key a cmd
+type CWE-209
+focus repeater-prove-value:input
+key a cmd
+type Sign out
+focus repeater-prove-control-status:input
+type 401
+focus repeater-prove-name:input
+type Account page answers with a session cookie
+press repeater-prove-primary
+tick 1500
+settle
+== prove-write
+press repeater-prove-done-dismiss
+tick 100
+focus repeater-request-edit:area
+key a cmd
+type POST /session/me HTTP/1.1
+key Enter
+type Host: 127.0.0.1:{echo}
+key Enter
+type Cookie: sid=1
+key Enter
+key Enter
+press repeater-toolbar-more
+tick 100
+press repeater-toolbar-more:menu:3
+tick 300
+focus repeater-prove-cwe:input
+type CWE-209
+focus repeater-prove-value:input
+key a cmd
+type only an administrator sees this
+focus repeater-prove-name:input
+type Account page answers with a session cookie
+press repeater-prove-primary
+tick 500
+settle
+== prove-closed
+press repeater-prove-send-dismiss
+tick 100
+press repeater-prove-dismiss
+tick 100
+settle
 == many-tabs
 press repeater-new
 press repeater-new

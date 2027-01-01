@@ -6,6 +6,8 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 
 ### Added
 
+- **A Retest of a proof made with a saved role works after a restart.** The check names the role and signs in with what is saved for it at that time, for agents' findings too. A check whose sign-in cannot be had again says so and asks for a new proof.
+- **Prove a finding from Repeater.** Prove… takes the tab as the attack, asks for a control and what shows the problem, and runs the same proof gate an agent goes through. A proof that holds becomes a finding with its evidence and a Retest; one that does not says why and changes nothing.
 - **Parallel sends can arrive in one packet over HTTP/2.** A group sent in parallel, or a race, whose requests all go to one HTTPS origin that offers HTTP/2 shares one connection and releases the final frames in one write: over a direct connection that is one packet, so network jitter cannot pull them apart. The result says which way was taken and when it was not one packet. To keep to last bytes over HTTP/1.1, use "In parallel over HTTP/1.1" for a group, "Send all in parallel over HTTP/1.1" for all tabs, or "Race over HTTP/1.1" in Request settings.
 
 ## 0.1.1 - 2027-01-01

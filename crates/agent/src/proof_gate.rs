@@ -190,99 +190,97 @@ impl ParsedSubmission {
         store: &WorkspaceStore,
         vault: &AgentVaultBroker,
     ) -> Result<ProofRoles, String> {
-        let mut granted = Vec::new();
-        let mut notes = Vec::new();
-        let mut tried_as = Role::Unknown;
-        for (side, request, name) in [
-            (
-                "attack",
-                &mut self.proof.attack,
-                self.attack_role.as_deref(),
-            ),
-            (
-                "control",
-                &mut self.proof.control,
-                self.control_role.as_deref(),
-            ),
-        ] {
-            let Some(name) = name else { continue };
-            let role = roles::apply(store, vault, name, &request.url)?;
-            role.refuse_conflict(
-                request
-                    .headers
-                    .iter()
-                    .map(|(name, value)| (name.as_str(), value.as_str())),
-            )?;
-            let expired = if role.expired() {
-                " (its session looks expired)"
-            } else {
-                ""
-            };
-            notes.push(format!("{side} sent as {}{expired}", role.name));
-            if side == "attack" {
-                tried_as = if role.name == roles::ANONYMOUS {
-                    Role::Anonymous
-                } else {
-                    Role::Named(role.name)
-                };
-            }
-            request.account = role
-                .account
-                .as_ref()
-                .map(|account| account.name().to_string());
-            for (header, handle) in role.headers {
-                granted.push(handle.clone());
-                // The call's anti-forgery cookies, which the conflict check let through, stay.
-                let own = header
-                    .eq_ignore_ascii_case("cookie")
-                    .then(|| {
-                        let key = request
-                            .headers
-                            .keys()
-                            .find(|key| key.eq_ignore_ascii_case("cookie"))?
-                            .clone();
-                        request.headers.remove(&key)
-                    })
-                    .flatten();
-                let value = match own {
-                    Some(own) => format!("{handle}; {own}"),
-                    None => handle,
-                };
-                request.headers.insert(header, value);
-            }
-        }
-        if let Some(victim) = &mut self.proof.victim {
-            if victim.role.trim().eq_ignore_ascii_case(roles::ANONYMOUS) {
-                return Err(format!(
-                    "victim_role names the account the data belongs to, and '{}' is none; \
-                     nothing was sent",
-                    roles::ANONYMOUS
-                ));
-            }
-            let role = roles::apply(store, vault, &victim.role, &self.proof.attack.url)
-                .map_err(|e| format!("victim_role: {e}"))?;
-            let expired = if role.expired() {
-                " (its session looks expired)"
-            } else {
-                ""
-            };
-            notes.push(format!("victim is {}{expired}", role.name));
-            granted.extend(role.headers.iter().map(|(_, handle)| handle.clone()));
-            victim.headers = role.headers.into_iter().collect();
-            victim.account = role.account.map(|account| account.name().to_string());
-            victim.attacker = match &tried_as {
-                Role::Named(name) => Some(name.clone()),
-                Role::Anonymous | Role::Unknown => None,
-            };
-            victim.role = role.name;
-        }
-        let handles: Vec<&str> = granted.iter().map(String::as_str).collect();
-        Ok(ProofRoles {
-            vault: vault.granting(&handles),
-            note: notes.join(", "),
-            tried_as,
-        })
+        put_roles(
+            &mut self.proof,
+            self.attack_role.as_deref(),
+            self.control_role.as_deref(),
+            store,
+            vault,
+        )
     }
+}
+
+/// [`ParsedSubmission::apply_roles`] on a proof that came from no call.
+fn put_roles(
+    proof: &mut PocProof,
+    attack_role: Option<&str>,
+    control_role: Option<&str>,
+    store: &WorkspaceStore,
+    vault: &AgentVaultBroker,
+) -> Result<ProofRoles, String> {
+    let mut granted = Vec::new();
+    let mut notes = Vec::new();
+    let mut tried_as = Role::Unknown;
+    for (side, request, name) in [
+        ("attack", &mut proof.attack, attack_role),
+        ("control", &mut proof.control, control_role),
+    ] {
+        let Some(name) = name else { continue };
+        let role = roles::apply(store, vault, name, &request.url)?;
+        let role_name = role.name.clone();
+        role.refuse_conflict(
+            request
+                .headers
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str())),
+        )?;
+        let expired = if role.expired() {
+            " (its session looks expired)"
+        } else {
+            ""
+        };
+        notes.push(format!("{side} sent as {}{expired}", role.name));
+        if side == "attack" {
+            tried_as = if role.name == roles::ANONYMOUS {
+                Role::Anonymous
+            } else {
+                Role::Named(role.name)
+            };
+        }
+        request.account = role
+            .account
+            .as_ref()
+            .map(|account| account.name().to_string());
+        if !role.headers.is_empty() {
+            let sent_as = match side {
+                "attack" => &mut proof.sent_as.attack,
+                _ => &mut proof.sent_as.control,
+            };
+            *sent_as = Some(role_name);
+        }
+        granted.extend(request.put_role(role.headers));
+    }
+    if let Some(victim) = &mut proof.victim {
+        if victim.role.trim().eq_ignore_ascii_case(roles::ANONYMOUS) {
+            return Err(format!(
+                "victim_role names the account the data belongs to, and '{}' is none; \
+                 nothing was sent",
+                roles::ANONYMOUS
+            ));
+        }
+        let role = roles::apply(store, vault, &victim.role, &proof.attack.url)
+            .map_err(|e| format!("victim_role: {e}"))?;
+        let expired = if role.expired() {
+            " (its session looks expired)"
+        } else {
+            ""
+        };
+        notes.push(format!("victim is {}{expired}", role.name));
+        granted.extend(role.headers.iter().map(|(_, handle)| handle.clone()));
+        victim.headers = role.headers.into_iter().collect();
+        victim.account = role.account.map(|account| account.name().to_string());
+        victim.attacker = match &tried_as {
+            Role::Named(name) => Some(name.clone()),
+            Role::Anonymous | Role::Unknown => None,
+        };
+        victim.role = role.name;
+    }
+    let handles: Vec<&str> = granted.iter().map(String::as_str).collect();
+    Ok(ProofRoles {
+        vault: vault.granting(&handles),
+        note: notes.join(", "),
+        tried_as,
+    })
 }
 
 fn request_part(
@@ -385,6 +383,7 @@ pub fn parse_submission(args: &Value) -> Result<ParsedSubmission, DraftError> {
         ) if problems.is_empty() => Ok(ParsedSubmission {
             proof: PocProof {
                 expected_control_status,
+                sent_as: Default::default(),
                 attack,
                 control,
                 oracle,
@@ -805,10 +804,130 @@ async fn submit_finding_in(
         return hold_open(why.into(), None, &[]);
     }
 
+    let acting = Acting::new(
+        ctx.store,
+        ctx.blobs,
+        &ctx.logins.sessions,
+        Caller::Agent(Arc::clone(&ctx.logins.budget)),
+    );
+    let (report, others) = match judge(browser, ctx, &draft.cwe, proof, &acting).await? {
+        Judged::Held {
+            why,
+            curl,
+            exchanges,
+        } => return hold_open(why.note(), curl, &exchanges),
+        Judged::Dismissed { reason, report } => {
+            return Ok(dismiss(reason, ProofLevel::L1Claim, Some(*report))?);
+        }
+        Judged::Proven { report, others } => (*report, *others),
+    };
+    let finding = record(
+        draft,
+        &severity,
+        FindingStage::Verified,
+        proof,
+        claim,
+        Some(report.curl_command.clone()),
+        ctx.now_ms,
+    );
+    let write = match store_verified(
+        ctx,
+        &fp,
+        &finding,
+        Some(&score.vector),
+        claim,
+        &report,
+        &others,
+    ) {
+        Err(GateError::Store(StoreError::FindingHeld { id, .. })) => {
+            return Err(GateError::IdInUse(id));
+        }
+        write => write?,
+    };
+    let (finding, person) = stored(ctx, &write, finding)?;
+    Ok(GateOutcome::Verified {
+        finding,
+        report,
+        person,
+    })
+}
+
+/// Why a proof that could have held verifies nothing.
+enum Why {
+    /// Proving it would delete data: nothing was sent.
+    Destroys,
+    /// An account the proof signs in did not get in, or did not stay in.
+    NotSignedIn(VerifyError),
+    /// A script oracle had no browser to run in.
+    NoBrowser,
+    /// The undelayed answer of a timed proof was slow too.
+    Slow,
+    /// The proof held but is not of the kind the weakness needs: what is missing.
+    Missing(&'static str),
+    /// The control is another request, differing in these parts.
+    Differs(String),
+    /// Access control: whose data came back, or who else gets it, is not shown.
+    Access(Cow<'static, str>),
+}
+
+impl Why {
+    /// The note stored with the finding that is held open.
+    fn note(self) -> Cow<'static, str> {
+        match self {
+            Self::Destroys => DESTRUCTIVE_PROOF_NOTE.into(),
+            Self::NotSignedIn(error) => error.to_string().into(),
+            Self::NoBrowser => NO_BROWSER_NOTE.into(),
+            Self::Slow => SLOW_UNDELAYED_NOTE.into(),
+            Self::Missing(note) => note.into(),
+            Self::Differs(differ) => format!(
+                "Not verified: the control is another request, differing in its {differ}. Send \
+                 the attack again with only the payload changed."
+            )
+            .into(),
+            Self::Access(note) => note,
+        }
+    }
+}
+
+/// What came of running a proof, before anything is stored.
+enum Judged {
+    Held {
+        why: Why,
+        /// The attack as it was sent; `None` when none was.
+        curl: Option<String>,
+        /// The History rows of the requests sent besides the proof's own.
+        exchanges: Vec<(String, i64)>,
+    },
+    Dismissed {
+        reason: DismissalReason,
+        report: Box<ProofReport>,
+    },
+    Proven {
+        report: Box<ProofReport>,
+        others: Box<Others>,
+    },
+}
+
+/// Send `proof` and decide what it shows of a finding of `cwe`. An `Err` means nothing was
+/// decided. An agent's proof and a person's are judged here alike.
+async fn judge(
+    browser: Option<PathBuf>,
+    ctx: &GateContext<'_>,
+    cwe: &str,
+    proof: &PocProof,
+    acting: &Acting<'_>,
+) -> Result<Judged, GateError> {
+    let held = |why: Why, curl: Option<String>| {
+        Ok(Judged::Held {
+            why,
+            curl,
+            exchanges: Vec::new(),
+        })
+    };
     // The gate sends the attack twice. A second deletion finds nothing and would refute a
     // finding that is true, so none is sent.
     if proof.destroys() {
-        return hold_open(DESTRUCTIVE_PROOF_NOTE.into(), None, &[]);
+        return held(Why::Destroys, None);
     }
 
     // With no proxy named, the proof leaves as the workspace saved.
@@ -820,19 +939,13 @@ async fn submit_finding_in(
             ProxyRoute::Direct(&saved)
         }
     };
-    let acting = Acting::new(
-        ctx.store,
-        ctx.blobs,
-        &ctx.logins.sessions,
-        Caller::Agent(Arc::clone(&ctx.logins.budget)),
-    );
     let ran = run_proof_in(
         browser,
         ctx.policy,
         proof,
         proxy,
         ctx.vault,
-        Some(&acting),
+        Some(acting),
         ctx.scripts(),
     )
     .await;
@@ -843,48 +956,44 @@ async fn submit_finding_in(
     };
     let report = match ran {
         Err(error @ VerifyError::NotSignedIn { .. }) => {
-            return hold_open(error.to_string().into(), None, &[]);
+            return held(Why::NotSignedIn(error), None);
         }
-        Err(VerifyError::NoBrowser)
-            if NeededProof::of(&draft.cwe) == Some(NeededProof::ScriptRan) =>
-        {
-            return hold_open(NO_BROWSER_NOTE.into(), None, &[]);
+        Err(VerifyError::NoBrowser) if NeededProof::of(cwe) == Some(NeededProof::ScriptRan) => {
+            return held(Why::NoBrowser, None);
         }
         ran => ran?,
     };
+    let curl = || Some(report.curl_command.clone());
     if delay_not_refuted(proof, &report)? {
-        return hold_open(SLOW_UNDELAYED_NOTE.into(), Some(report.curl_command), &[]);
+        return held(Why::Slow, curl());
     }
     if let Some(reason) = report.dismissal.clone() {
-        return Ok(dismiss(reason, ProofLevel::L1Claim, Some(report))?);
+        return Ok(Judged::Dismissed {
+            reason,
+            report: Box::new(report),
+        });
     }
-    if let Some(note) = missing(&draft.cwe, proof, &report)? {
-        return hold_open(note.into(), Some(report.curl_command), &[]);
+    if let Some(note) = missing(cwe, proof, &report)? {
+        return held(Why::Missing(note), curl());
     }
     let differed = match control_fit(proof) {
         Ok(differed) => differed,
-        Err(differ) => {
-            let note = format!(
-                "Not verified: the control is another request, differing in its {differ}. Send \
-                 the attack again with only the payload changed."
-            );
-            return hold_open(note.into(), Some(report.curl_command), &[]);
-        }
+        Err(differ) => return held(Why::Differs(differ), curl()),
     };
     // Access control: the answer has to show whose data came back, and that somebody without a
     // login does not get it.
     let mut accounts = None;
     let mut others = Others::default();
-    if is_access_control(&draft.cwe) {
+    if is_access_control(cwe) {
         let saved = SavedAccounts::of(saved_config(ctx.store));
-        let looked = look_at_access(ctx, proof, &report, proxy, &saved, &acting).await;
+        let looked = look_at_access(ctx, proof, &report, proxy, &saved, acting).await;
         let looked = match looked {
             Ok(looked) => acting.confirm_all(ctx.policy).await.map(|()| looked),
             failed => failed,
         };
         let looked = match looked {
             Err(error @ VerifyError::NotSignedIn { .. }) => {
-                return hold_open(error.to_string().into(), Some(report.curl_command), &[]);
+                return held(Why::NotSignedIn(error), curl());
             }
             looked => looked?,
         };
@@ -892,20 +1001,15 @@ async fn submit_finding_in(
         match looked.shown {
             Shown::Flaw(what) => others.seen = Some(what),
             Shown::Held(note) => {
-                return hold_open(note, Some(report.curl_command), &others.exchanges);
+                return Ok(Judged::Held {
+                    why: Why::Access(note),
+                    curl: curl(),
+                    exchanges: others.exchanges,
+                });
             }
         }
         accounts = Some(saved);
     }
-    let finding = record(
-        draft,
-        &severity,
-        FindingStage::Verified,
-        proof,
-        claim,
-        Some(report.curl_command.clone()),
-        ctx.now_ms,
-    );
     // What a retest runs later: the attack, control and oracle that proved it.
     others.differed = differed;
     others.check = report
@@ -918,17 +1022,9 @@ async fn submit_finding_in(
         })
         .transpose()
         .map_err(StoreError::from)?;
-    let write = match store_verified(ctx, &fp, &finding, &score.vector, claim, &report, &others) {
-        Err(GateError::Store(StoreError::FindingHeld { id, .. })) => {
-            return Err(GateError::IdInUse(id));
-        }
-        write => write?,
-    };
-    let (finding, person) = stored(ctx, &write, finding)?;
-    Ok(GateOutcome::Verified {
-        finding,
-        report,
-        person,
+    Ok(Judged::Proven {
+        report: Box::new(report),
+        others: Box::new(others),
     })
 }
 
@@ -1205,7 +1301,7 @@ fn store_dismissed(
 ) -> Result<ProvenWrite, StoreError> {
     ctx.store.record_gated_finding(&ProvenFinding {
         finding,
-        cvss4_vector: vector,
+        cvss4_vector: Some(vector),
         lane: FindingLane::Refuted,
         triage: &FindingTriageRecord {
             finding_id: finding.id.clone(),
@@ -1257,7 +1353,7 @@ fn store_open(
     ));
     ctx.store.record_gated_finding(&ProvenFinding {
         finding,
-        cvss4_vector: vector,
+        cvss4_vector: Some(vector),
         lane: FindingLane::Candidate,
         triage: &FindingTriageRecord {
             finding_id: finding.id.clone(),
@@ -1283,6 +1379,8 @@ struct Others {
     /// Whose data the answer showed.
     seen: Option<String>,
     exchanges: Vec<(String, i64)>,
+    /// The note the finding keeps in place of this proof's.
+    note: Option<String>,
 }
 
 /// The requests the gate sent besides the proof's own, bound to `finding` with what each was.
@@ -1335,7 +1433,7 @@ fn store_verified(
     ctx: &GateContext<'_>,
     fingerprint: &str,
     finding: &FindingRecord,
-    vector: &str,
+    vector: Option<&str>,
     claim: &EvidenceClaim,
     report: &ProofReport,
     others: &Others,
@@ -1376,6 +1474,9 @@ fn store_verified(
     if let Some(seen) = &others.seen {
         note = format!("{note} {seen}");
     }
+    if let Some(kept) = &others.note {
+        note.clone_from(kept);
+    }
     let write = ctx.store.record_gated_finding(&ProvenFinding {
         finding,
         cvss4_vector: vector,
@@ -1402,6 +1503,8 @@ fn store_verified(
     drop(pin);
     Ok(write)
 }
+
+pub mod person;
 
 #[cfg(test)]
 mod tests {

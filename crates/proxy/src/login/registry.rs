@@ -373,6 +373,38 @@ impl SessionRegistry {
         entry
     }
 
+    /// Whether `headers` carry a value of the session `account`'s login holds now: a cookie
+    /// or a token, whole. Values under 8 characters are shared by too much to tell by.
+    #[must_use]
+    pub fn holds_session_of(&self, account: &super::AccountLogin, headers: &HeaderList) -> bool {
+        let login = account.login();
+        let Some(entry) = locked(&self.logins).get(&login.rule_id).cloned() else {
+            return false;
+        };
+        if entry.digest != login.digest {
+            return false;
+        }
+        let Some(session) = locked(&entry.state).session.clone() else {
+            return false;
+        };
+        let sent: Vec<&str> = headers
+            .iter()
+            .flat_map(|(_, value)| value.split(';'))
+            .flat_map(|part| {
+                let part = part.trim();
+                [
+                    Some(part),
+                    part.split_once('=').map(|(_, value)| value),
+                    part.split_once(' ').map(|(_, token)| token.trim()),
+                ]
+            })
+            .flatten()
+            .collect();
+        session
+            .values()
+            .any(|held| held.len() >= 8 && sent.contains(&held))
+    }
+
     pub(crate) fn signed_in_at(&self, login: &Login) -> Option<(i64, bool)> {
         let entry = locked(&self.logins).get(&login.rule_id).cloned()?;
         if entry.digest != login.digest {

@@ -10,6 +10,7 @@ use domain::{
     Actor, AssetKind, AssetNode, AuthMacroRecord, EventKind, HeaderList, SessionCookieRecord,
 };
 use plugins::{Tier0ProbeResult, run_tier0_http_probe};
+use proxy::authz::roles;
 use proxy::group_send::{GroupRequest, GroupSendMode, GroupSendOutcome, send_group};
 use proxy::race::{LastByteRaceReport, run_last_byte_race};
 use proxy::replay::{ReplayError, ReplayOptions};
@@ -17,6 +18,8 @@ use proxy::{AuthMacroOutcome, ReplayRequest, decode_body_for_text, execute_auth_
 use serde_json::json;
 
 use crate::host::Host;
+use agent::proof_gate::person::{self, Claim, Proven, Ready, Unproven};
+use agent::verifier::PocRequest;
 
 /// Workspace KV key of the saved Repeater tabs, shared with React (`REPEATER_TABS_KV`).
 const REPEATER_TABS_KV: &str = "repeater_tabs_v2";
@@ -78,6 +81,74 @@ async fn blocking<T: Send + 'static>(
 }
 
 impl Host {
+    /// The saved roles a proof's control can be sent as; none when they cannot be read.
+    pub fn proof_roles(&self) -> Vec<String> {
+        roles::list(&self.store, &self.vault, &self.sessions)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|role| role.unusable.is_none())
+            .map(|role| role.name)
+            .collect()
+    }
+
+    /// The saved account whose credential `request` holds.
+    pub fn proof_account(&self, roles: &[String], request: &PocRequest) -> Option<String> {
+        // Held only while a run reads the scope; nothing is filled in then.
+        let policy = self.scope.try_lock().ok()?.for_operator();
+        person::account_of(
+            roles,
+            request,
+            &self.store,
+            &self.vault.for_operator(),
+            &policy,
+        )
+    }
+
+    /// Check a person's proof without sending it.
+    pub fn proof_ready(
+        &self,
+        claim: Claim,
+    ) -> impl Future<Output = Result<Result<Ready, Unproven>, String>> + Send + 'static {
+        let store = self.store.clone();
+        let vault = self.vault.for_operator();
+        let scope = Arc::clone(&self.scope);
+        let sessions = Arc::clone(&self.sessions);
+        async move {
+            let policy = scope.lock().await.for_operator();
+            Ok(person::ready(claim, &store, &vault, &sessions, &policy))
+        }
+    }
+
+    /// Send a person's proof through the gate; one that holds is kept as a finding.
+    pub fn proof_run(
+        &self,
+        ready: Ready,
+    ) -> impl Future<Output = Result<Result<Proven, Unproven>, String>> + Send + 'static {
+        let store = self.store.clone();
+        let blobs = self.blobs.clone();
+        let bus = self.bus.clone();
+        let scope = Arc::clone(&self.scope);
+        let sessions = Arc::clone(&self.sessions);
+        let run = async move {
+            let policy = scope.lock().await.for_operator();
+            let url = ready.attack().1.to_string();
+            let proven = person::prove(ready, &policy, &store, &blobs, &sessions, now_ms())
+                .await
+                .map_err(|e| e.to_string())?;
+            // History has the requests, whatever came of them.
+            bus.publish(Actor::Operator, EventKind::TrafficExchangeCaptured, &url);
+            if let Ok(proven) = &proven {
+                bus.publish(
+                    Actor::Operator,
+                    EventKind::FindingVerified,
+                    &proven.finding.title,
+                );
+            }
+            Ok(proven)
+        };
+        caught(crate::host::stoppable(policy::stop::WorkKind::Replay, run))
+    }
+
     /// The workspace's saved Repeater tabs (JSON), `None` before the first save.
     pub fn load_repeater_tabs(
         &self,

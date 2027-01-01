@@ -7,8 +7,8 @@ use weft::kit::MenuOption;
 
 use super::settings;
 use super::{
-    Busy, Open, SNIPPETS, Sent, cancel, copy_code, new_tab, race, race_count, refresh_session,
-    send, set_target, show_send, step,
+    Busy, Open, SNIPPETS, Sent, cancel, copy_code, new_tab, prove, race, race_count,
+    refresh_session, send, set_target, show_send, step,
 };
 use crate::App;
 use crate::panes::Pane;
@@ -206,6 +206,11 @@ pub(super) fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
             .icon(Builtin::Play)
             .disabled(busy)
             .on_press(|s: &mut App, _| race(s)),
+        )
+        .more(
+            MenuOption::new(cx.text("repeater.prove.menu"))
+                .disabled(busy || app.host.is_none())
+                .on_press(|s: &mut App, _| prove::open(s, "")),
         );
     if sending {
         bar.hint("repeater-cancel", cx.text("repeater.cancel_hint"))

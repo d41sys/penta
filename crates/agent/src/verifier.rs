@@ -52,7 +52,7 @@ pub use scripts::{PageScripts, ScriptHistory, ServedScript};
 pub const MAX_POC_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Per-request timeout. A timing oracle may not ask for a delay at or above it.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_TIME_ORACLE_MS: u64 = 8_000;
 const MAX_REGEX_BYTES: usize = 1 << 20;
 const MAX_ORACLE_DEPTH: usize = 4;
@@ -83,6 +83,11 @@ pub enum VerifyError {
     NoBrowser,
     #[error("{}", proxy::not_signed_in(account, why))]
     NotSignedIn { account: String, why: String },
+    #[error(
+        "the response cannot be verified: its compression cannot be undone, or it is over the \
+         limit once undone"
+    )]
+    Unreadable,
 }
 
 /// Lifecycle of a finding in the store (`findings.status`).
@@ -229,7 +234,7 @@ pub enum Oracle {
     },
 }
 
-enum CompiledOracle {
+pub(crate) enum CompiledOracle {
     Status(u16),
     Body(Regex),
     Header(String, Regex),
@@ -376,7 +381,7 @@ impl CompiledOracle {
     fn holds(&self, obs: &Observation) -> bool {
         match self {
             Self::Status(s) => obs.status == *s,
-            Self::Body(re) => re.is_match(&String::from_utf8_lossy(&obs.body)),
+            Self::Body(re) => re.is_match(&String::from_utf8_lossy(obs.read())),
             Self::Header(name, re) => obs
                 .headers
                 .iter()
@@ -384,7 +389,7 @@ impl CompiledOracle {
             Self::Time(min) => obs.elapsed >= *min,
             Self::Computed => obs.filled.calc.is_some_and(|(a, b)| {
                 let product = u64::from(a) * u64::from(b);
-                fill::holds_number(&obs.body, product)
+                fill::holds_number(obs.read(), product)
                     || obs
                         .headers
                         .iter()
@@ -420,6 +425,75 @@ pub struct PocProof {
     /// or 3xx, or the attack's status class.
     #[serde(default)]
     pub expected_control_status: Option<u16>,
+    /// The saved roles whose credentials the requests carry. A handle lasts only as long as
+    /// the app runs, so a saved check puts the role's credential on again by this name.
+    #[serde(default, skip_serializing_if = "SentRoles::is_empty")]
+    pub sent_as: SentRoles,
+}
+
+/// [`PocProof::sent_as`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SentRoles {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attack: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control: Option<String>,
+}
+
+impl SentRoles {
+    fn is_empty(&self) -> bool {
+        self.attack.is_none() && self.control.is_none()
+    }
+}
+
+/// Whether `part` is the handle that stands for a role's credential.
+pub(crate) fn is_role_handle(part: &str) -> bool {
+    part.starts_with("{{vault:role/") && part.ends_with("}}")
+}
+
+impl PocRequest {
+    /// Put a role's credential, as handles, on the request; returns the handles. Cookies the
+    /// request holds itself (anti-forgery ones, which the conflict check let through) stay.
+    pub(crate) fn put_role(&mut self, headers: Vec<(String, String)>) -> Vec<String> {
+        headers
+            .into_iter()
+            .map(|(header, handle)| {
+                let own = header
+                    .eq_ignore_ascii_case("cookie")
+                    .then(|| {
+                        let key = self
+                            .headers
+                            .keys()
+                            .find(|key| key.eq_ignore_ascii_case("cookie"))?
+                            .clone();
+                        self.headers.remove(&key)
+                    })
+                    .flatten();
+                let value = match own {
+                    Some(own) => format!("{handle}; {own}"),
+                    None => handle.clone(),
+                };
+                self.headers.insert(header, value);
+                handle
+            })
+            .collect()
+    }
+
+    /// Take off what [`Self::put_role`] added: a role's own handles, and the values of `role`
+    /// as saved now, which are handles of another kind when the role names a Vault secret.
+    pub(crate) fn drop_role(&mut self, role: &[(String, String)]) {
+        let added = |part: &str| is_role_handle(part) || role.iter().any(|(_, held)| held == part);
+        self.headers.retain(|_, value| {
+            if value.split("; ").any(added) {
+                *value = value
+                    .split("; ")
+                    .filter(|part| !added(part))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+            }
+            !value.is_empty()
+        });
+    }
 }
 
 /// One response as the harness saw it.
@@ -436,9 +510,62 @@ pub struct Observation {
     pub scripts: PageScripts,
     /// What the gate put into the request, and the times of a timed proof.
     pub filled: Filled,
+    /// The History row of the exchange, when History keeps it.
+    pub traffic_id: Option<i64>,
+    /// How [`Self::body`] reads: it stays as it arrived.
+    pub read_as: ReadAs,
+}
+
+/// The body of an answer once the compression it names is undone.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ReadAs {
+    /// It names none.
+    #[default]
+    AsSent,
+    Unpacked(Vec<u8>),
+    /// It cannot be undone, or is past the limit once undone.
+    Unreadable,
 }
 
 impl Observation {
+    /// The body as a person reads it, which is what an oracle judges; empty when it cannot be
+    /// read.
+    #[must_use]
+    pub fn read(&self) -> &[u8] {
+        match &self.read_as {
+            ReadAs::AsSent => &self.body,
+            ReadAs::Unpacked(body) => body,
+            ReadAs::Unreadable => &[],
+        }
+    }
+
+    /// With [`Self::read_as`] worked out, by the limit the response view has.
+    fn unpacked(mut self) -> Self {
+        let encoding = self
+            .headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("content-encoding"))
+            .map(|(_, value)| value.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        let plain = encoding
+            .split(',')
+            .all(|e| matches!(e.trim().to_ascii_lowercase().as_str(), "" | "identity"));
+        self.read_as = if plain || self.body.is_empty() {
+            ReadAs::AsSent
+        } else {
+            proxy::encoding::decode_http_body(
+                Some(&encoding),
+                &self.body,
+                proxy::encoding::DEFAULT_MAX_DECODED_BYTES,
+            )
+            .map_or(ReadAs::Unreadable, |decoded| {
+                ReadAs::Unpacked(decoded.bytes)
+            })
+        };
+        self
+    }
+
     /// JSON for storage as a blob: status, headers, elapsed and the body in base64, and what the
     /// gate put into the request, so a person can send it again.
     #[must_use]
@@ -825,7 +952,10 @@ async fn send_limited_now(
         script_ran: None,
         scripts: PageScripts::default(),
         filled: Filled::default(),
-    })
+        traffic_id: None,
+        read_as: ReadAs::AsSent,
+    }
+    .unpacked())
 }
 
 /// Apply the host rules and request hooks of `controls` to `request`, and wait for their leave
@@ -893,7 +1023,7 @@ async fn prepare_under(
     Ok(held)
 }
 
-fn check_proof(proof: &PocProof) -> Result<CompiledOracle, VerifyError> {
+pub(crate) fn check_proof(proof: &PocProof) -> Result<CompiledOracle, VerifyError> {
     if proof.attack == proof.control {
         return Err(VerifyError::InvalidSpec(
             "the control request must differ from the attack request".to_string(),
@@ -1048,6 +1178,54 @@ fn check_placeholders(proof: &PocProof, oracle: &CompiledOracle) -> Result<(), V
 /// [`check_placeholders`] before the gate stores anything about the proof.
 pub(crate) fn check_filled_in(proof: &PocProof) -> Result<(), VerifyError> {
     check_placeholders(proof, &proof.oracle.compile(0)?)
+}
+
+/// Whether `oracle`, which reads only what an answer says, holds on one.
+pub(crate) fn holds_on(
+    oracle: &Oracle,
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+) -> bool {
+    let seen = Observation {
+        status,
+        headers,
+        body,
+        elapsed: Duration::ZERO,
+        script_ran: None,
+        scripts: PageScripts::default(),
+        filled: Filled::default(),
+        traffic_id: None,
+        read_as: ReadAs::AsSent,
+    }
+    .unpacked();
+    oracle.compile(0).is_ok_and(|oracle| oracle.holds(&seen))
+}
+
+/// Whether `text` is only what `attack` itself sends: a page that repeated its input would hold
+/// it, so it shows nothing. The rule the proof is judged by afterwards.
+pub(crate) fn text_is_input(
+    cwe: &str,
+    text: &str,
+    attack: &PocRequest,
+    control: &PocRequest,
+) -> bool {
+    let page = |body: &str| Observation {
+        status: 200,
+        headers: Vec::new(),
+        body: body.as_bytes().to_vec(),
+        elapsed: Duration::ZERO,
+        script_ran: None,
+        scripts: PageScripts::default(),
+        filled: Filled::default(),
+        traffic_id: None,
+        read_as: ReadAs::AsSent,
+    };
+    let oracle = CompiledOracle::Body(match Regex::new(&regex::escape(text)) {
+        Ok(pattern) => pattern,
+        Err(_) => return false,
+    });
+    !echo::holds_beyond_echo(cwe, &oracle, attack, control, &page(text), &page(""))
 }
 
 /// Whether the oracle of `proof` tells the attack from the control by more than the status: it
@@ -1253,6 +1431,16 @@ enum Via<'a> {
 async fn send_vaulted(
     policy: &ScopePolicy,
     req: &PocRequest,
+    sending: Sending<'_>,
+) -> Result<Observation, VerifyError> {
+    send_filled(policy, req, sending)
+        .await
+        .map(Observation::unpacked)
+}
+
+async fn send_filled(
+    policy: &ScopePolicy,
+    req: &PocRequest,
     Sending { via, vault, acting }: Sending<'_>,
 ) -> Result<Observation, VerifyError> {
     let headers: HeaderList = req
@@ -1349,7 +1537,7 @@ fn refuse_range(req: &PocRequest) -> Result<(), VerifyError> {
     })
 }
 
-fn holds_handle(req: &PocRequest) -> bool {
+pub(crate) fn holds_handle(req: &PocRequest) -> bool {
     std::iter::once(&req.url)
         .chain(req.headers.values())
         .chain(req.body.iter())
@@ -1358,7 +1546,7 @@ fn holds_handle(req: &PocRequest) -> bool {
 
 /// Send `req` straight to its target as Repeater does: the vault fills the handles in, and
 /// History keeps the exchange with the handles.
-async fn send_recorded(
+pub(crate) async fn send_recorded(
     policy: &ScopePolicy,
     req: &PocRequest,
     vault: Option<&AgentVaultBroker>,
@@ -1420,7 +1608,10 @@ fn observed(resp: ReplayResponse) -> Result<(Observation, i64), VerifyError> {
         script_ran: None,
         scripts: PageScripts::default(),
         filled: Filled::default(),
-    };
+        traffic_id: Some(resp.traffic_id),
+        read_as: ReadAs::AsSent,
+    }
+    .unpacked();
     Ok((observation, resp.traffic_id))
 }
 
@@ -1723,6 +1914,7 @@ async fn prove(
 ) -> Result<ProofReport, VerifyError> {
     let (delays, replay_delays) = fill::delays();
     let attack = sample(policy, &proof.attack, sending, oracle, scripts, delays).await?;
+    readable(oracle, &attack)?;
     if !oracle.holds(&attack) {
         return Ok(dismissed(
             attack,
@@ -1745,6 +1937,7 @@ async fn prove(
         ));
     }
     let mut control = sample(policy, &proof.control, sending, oracle, scripts, delays).await?;
+    readable(oracle, &control)?;
     if !control_is_valid(attack.status, control.status, proof.expected_control_status) {
         let status = control.status;
         return Ok(dismissed(
@@ -1779,6 +1972,7 @@ async fn prove(
         replay_delays,
     )
     .await?;
+    readable(oracle, &replay)?;
     if served_from_cache(&replay) {
         return Ok(dismissed(
             attack,
@@ -1810,11 +2004,22 @@ async fn prove(
     })
 }
 
+/// A body that cannot be read says nothing about an oracle that reads it: neither that it
+/// holds nor that the control lacks it.
+fn readable(oracle: &CompiledOracle, seen: &Observation) -> Result<(), VerifyError> {
+    let reads =
+        |o: &CompiledOracle| matches!(o, CompiledOracle::Body(_) | CompiledOracle::Computed);
+    if seen.read_as == ReadAs::Unreadable && oracle.any(&reads) {
+        return Err(VerifyError::Unreadable);
+    }
+    Ok(())
+}
+
 fn shell_single_quote(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', "'\\''"))
 }
 
-fn is_sensitive_header(name: &str) -> bool {
+pub(crate) fn is_sensitive_header(name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();
     matches!(
         lower.as_str(),
@@ -1919,6 +2124,7 @@ mod tests {
         let proof = |oracle: Oracle| PocProof {
             victim: None,
             expected_control_status: None,
+            sent_as: Default::default(),
             attack: attack.clone(),
             control: control.clone(),
             oracle,
@@ -1978,6 +2184,7 @@ mod tests {
         let same = PocProof {
             victim: None,
             expected_control_status: None,
+            sent_as: Default::default(),
             attack: attack.clone(),
             control: attack.clone(),
             oracle: body_has("ok"),
@@ -2027,6 +2234,7 @@ mod tests {
         let metadata = PocProof {
             victim: None,
             expected_control_status: None,
+            sent_as: Default::default(),
             attack: get("http://169.254.169.254/latest/meta-data/".to_string()),
             control: get("http://169.254.169.254/latest/".to_string()),
             oracle: body_has("ami-id"),
@@ -2110,6 +2318,7 @@ mod tests {
         let proof = PocProof {
             victim: None,
             expected_control_status: None,
+            sent_as: Default::default(),
             attack: get(format!("http://{addr}/p?q=PENTA-MARK")),
             control: get(format!("http://{addr}/p?q=benign")),
             oracle: body_has("PENTA-MARK"),
@@ -2142,6 +2351,7 @@ mod tests {
         let proof = PocProof {
             victim: None,
             expected_control_status: None,
+            sent_as: Default::default(),
             attack: get(format!(
                 "http://{addr}/search?q=%3Csvg%2Fonload%3Dalert(1)%3E"
             )),
@@ -2178,6 +2388,7 @@ mod tests {
         let proof = PocProof {
             victim: None,
             expected_control_status: None,
+            sent_as: Default::default(),
             attack: get(format!("http://{addr}/?v=attack")),
             control: get(format!("http://{addr}/?v=control")),
             oracle: body_has("HIT"),
@@ -2207,6 +2418,7 @@ mod tests {
         let proof = PocProof {
             victim: None,
             expected_control_status: None,
+            sent_as: Default::default(),
             attack: get(format!("http://{addr}/?v=attack")),
             control: get(format!("http://{addr}/?v=control")),
             oracle: body_has("HIT"),
@@ -2230,6 +2442,7 @@ mod tests {
         let proof = PocProof {
             victim: None,
             expected_control_status: None,
+            sent_as: Default::default(),
             attack: get(format!("http://{addr}/?v=attack")),
             control: get(format!("http://{addr}/?v=control")),
             oracle: body_has("HIT"),
@@ -2264,6 +2477,7 @@ mod tests {
         let proof = PocProof {
             victim: None,
             expected_control_status: None,
+            sent_as: Default::default(),
             attack: get(format!("http://{addr}/?v=slow")),
             control: get(format!("http://{addr}/?v=fast")),
             oracle: Oracle::TimeAtLeastMs { ms: 300 },
@@ -2286,6 +2500,7 @@ mod tests {
         let proof = PocProof {
             victim: None,
             expected_control_status: None,
+            sent_as: Default::default(),
             attack: get(format!("http://{addr}/?v=a")),
             control: get(format!("http://{addr}/?v=b")),
             oracle: Oracle::All {
@@ -2359,6 +2574,7 @@ mod tests {
         PocProof {
             victim: None,
             expected_control_status: None,
+            sent_as: Default::default(),
             attack: signed_in("attack"),
             control: signed_in("control"),
             oracle,
@@ -2459,6 +2675,7 @@ mod tests {
             let proof = PocProof {
                 victim: None,
                 expected_control_status: None,
+                sent_as: Default::default(),
                 control: get(format!("http://{addr}{control}")),
                 attack: get(format!("http://{addr}{attack}")),
                 oracle: body_has("HIT"),
@@ -2839,6 +3056,8 @@ mod tests {
                     script_ran: None,
                     scripts: PageScripts::default(),
                     filled: Filled::default(),
+                    traffic_id: None,
+                    read_as: ReadAs::AsSent,
                 };
                 let check = RetestCheck::new(
                     retest_proof(addr, body_has("HIT")),
@@ -3088,6 +3307,7 @@ mod tests {
         let proof = PocProof {
             victim: None,
             expected_control_status: None,
+            sent_as: Default::default(),
             control: get(format!("http://{addr}/public")),
             attack: get(format!("http://{addr}/private")),
             oracle: body_has("HIT"),
@@ -3158,6 +3378,7 @@ mod tests {
         PocProof {
             victim: None,
             expected_control_status: None,
+            sent_as: Default::default(),
             attack: get(format!("http://{addr}/?v=attack")),
             control: get(format!("http://{addr}/?v=control")),
             oracle: body_has("PENTA-MARK"),
@@ -3273,6 +3494,7 @@ mod tests {
         let proof = PocProof {
             victim: None,
             expected_control_status: None,
+            sent_as: Default::default(),
             attack: get(format!("http://{addr}/?v=slow")),
             control: get(format!("http://{addr}/?v=fast")),
             oracle: Oracle::TimeAtLeastMs { ms: 300 },
@@ -3426,6 +3648,7 @@ mod tests {
             let proof = PocProof {
                 victim: None,
                 expected_control_status: None,
+                sent_as: Default::default(),
                 attack: get(format!("http://{addr}/?q={attack}")),
                 control: get(format!("http://{addr}/?q={control}")),
                 oracle,
@@ -3505,6 +3728,7 @@ mod tests {
         let proof = PocProof {
             victim: None,
             expected_control_status: None,
+            sent_as: Default::default(),
             attack: get(format!("http://{addr}/?q={{{{calc_a}}}}*{{{{calc_b}}}}")),
             control: get(format!("http://{addr}/?q=1")),
             oracle: Oracle::Computed,
@@ -3586,6 +3810,7 @@ mod tests {
         PocProof {
             victim: None,
             expected_control_status: None,
+            sent_as: Default::default(),
             attack: get(format!("http://{addr}/s?q=1;{{{{delay_s}}}}")),
             control: get(format!("http://{addr}/c")),
             oracle: Oracle::Timed,
@@ -3628,6 +3853,8 @@ mod tests {
             script_ran: None,
             scripts: PageScripts::default(),
             filled: Filled::default(),
+            traffic_id: None,
+            read_as: ReadAs::AsSent,
         };
         let check = RetestCheck::new(proof, &control, &PageScripts::default());
         let direct = Upstream::direct();
@@ -3662,6 +3889,8 @@ mod tests {
             script_ran: None,
             scripts: PageScripts::default(),
             filled: Filled::default(),
+            traffic_id: None,
+            read_as: ReadAs::AsSent,
         };
         let check = RetestCheck::new(timed_proof(addr), &control, &PageScripts::default());
         let direct = Upstream::direct();
@@ -3701,6 +3930,8 @@ mod tests {
             script_ran: None,
             scripts: PageScripts::default(),
             filled: Filled::default(),
+            traffic_id: None,
+            read_as: ReadAs::AsSent,
         };
         let check = RetestCheck::new(proof, &then, &then.scripts);
         let retest = run_retest(
