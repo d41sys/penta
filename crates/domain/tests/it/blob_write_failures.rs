@@ -88,7 +88,7 @@ fn bytes_in(dir: &std::path::Path) -> std::io::Result<u64> {
 fn concurrent_writers_are_counted_once_per_stored_body() -> TestResult {
     const SIZE: usize = 64 * 1024;
     const THREADS: usize = 16;
-    let body = |n: usize| vec![u8::try_from(n % 251).unwrap_or(0); SIZE];
+    let body = |n: usize| crate::blob_compression::noise(n, SIZE);
     for round in 0..8 {
         let dir = dir(&format!("quota-race-{round}"))?;
         let limit = u64::try_from(8 * SIZE)?;
