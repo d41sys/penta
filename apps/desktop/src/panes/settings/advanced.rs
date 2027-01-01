@@ -16,6 +16,7 @@ use ui::{self, Kind, Size, Tokens, text};
 
 pub(super) fn load(app: &mut App) {
     workspace_page::load(app);
+    workspace_page::load_usage(app);
     backups::load(app);
 }
 

@@ -14,6 +14,7 @@ use crate::App;
 use crate::backend::approval_gate;
 use crate::backend::rest_api::RestApiStatus;
 use crate::host::{VaultRoleSummary, load_noise_profile, now_ms};
+use crate::panes::files::size_words;
 use ui::{self, Kind, Size, Tokens, space, text};
 
 use super::prefs::{
@@ -46,6 +47,12 @@ pub(super) struct WorkspacePageState {
     pub gc_summary: Option<(Tone, String)>,
     pub archive_summary: Option<(Tone, String)>,
     pub storage_busy: bool,
+    /// What the recorded bodies take and hold, once counted.
+    usage: Option<domain::BlobUsage>,
+    /// The bodies are being counted.
+    counting: bool,
+    /// They changed since that count began.
+    count_again: bool,
 
     // Database backups
     pub backup: Option<domain::BackupSettings>,
@@ -164,6 +171,34 @@ fn load_host_figures(app: &mut App) {
         figures.sort_by_key(|f| std::cmp::Reverse(f.requests_total));
         app.scope.workspace_page.host_figures = figures;
     });
+}
+
+/// Counts what the recorded bodies take and hold, which opens every one of them: one count at a
+/// time, and none for each letter typed in the search.
+pub(super) fn load_usage(app: &mut App) {
+    let page = &app.scope.workspace_page;
+    if page.counting || (app.scope.searching() && page.usage.is_some()) {
+        return;
+    }
+    let Some(host) = app.host.clone() else { return };
+    app.scope.workspace_page.counting = true;
+    app.spawn(
+        async move {
+            tokio::task::spawn_blocking(move || host.blobs.usage())
+                .await
+                .ok()?
+                .ok()
+        },
+        |app, _, usage| {
+            let page = &mut app.scope.workspace_page;
+            page.counting = false;
+            if std::mem::take(&mut page.count_again) {
+                load_usage(app);
+            } else {
+                page.usage = usage;
+            }
+        },
+    );
 }
 
 fn read(app: &mut App) {
@@ -498,6 +533,10 @@ fn compact_and_gc(app: &mut App) {
                         ],
                     );
                     app.scope.workspace_page.gc_summary = Some((Tone::Success, msg));
+                    let page = &mut app.scope.workspace_page;
+                    page.usage = None;
+                    page.count_again = page.counting;
+                    load_usage(app);
                     app.toast(
                         Tone::Success,
                         app.text("settings.workspace_page.storage_compacted_and_unreferenced_b"),
@@ -1150,6 +1189,23 @@ pub(super) fn storage_row(app: &App, cx: &Cx) -> Row<App> {
                 .build(cx),
             ),
     );
+
+    if let Some(usage) = s.usage.filter(|usage| usage.held > 0) {
+        body = body.child(
+            text::label(
+                t,
+                cx.format(
+                    "settings.workspace_page.storage_usage",
+                    &[
+                        ("taken", &size_words(usage.on_disk)),
+                        ("held", &size_words(usage.held)),
+                    ],
+                ),
+            )
+            .max_lines(2)
+            .key("settings-storage-usage"),
+        );
+    }
 
     for (key, item) in [
         ("settings-storage-integrity-out", &s.integrity_summary),
