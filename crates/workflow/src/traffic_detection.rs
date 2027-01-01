@@ -59,6 +59,8 @@ pub struct RuleInfo {
     pub title: String,
     pub id: Option<String>,
     pub level: Option<String>,
+    /// The ATT&CK techniques its tags name.
+    pub techniques: Vec<String>,
 }
 
 /// A document that did not load.
@@ -120,7 +122,7 @@ fn documents(text: &str) -> Vec<&str> {
 /// lines can ask for gigabytes. The text is scanned token by token, in block style and in
 /// flow style (`[&a x, *a]`, `{k: *a}`), and an indicator that starts a token outside quoted
 /// strings, comments and block scalars (`|`, `>`) is refused.
-fn uses_anchor(doc: &str) -> bool {
+pub(crate) fn uses_anchor(doc: &str) -> bool {
     let mut quote: Option<char> = None;
     // The indent a running block scalar's lines must exceed.
     let mut block: Option<usize> = None;
@@ -228,6 +230,9 @@ impl RuleSet {
                         title: rule.title.clone(),
                         id: rule.id.clone(),
                         level: rule.level.as_ref().map(|l| format!("{l:?}").to_lowercase()),
+                        techniques: domain::attack_techniques_in(
+                            &rule.tags.as_deref().unwrap_or_default().join(" "),
+                        ),
                     };
                     rules.push((info, rule));
                 }

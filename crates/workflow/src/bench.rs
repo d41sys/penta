@@ -3,9 +3,10 @@
 //! Inspired by HackerOne Agentic PTaaS, XBOW evaluations, and NVIDIA *Marinade* synthetic
 //! regression suites: evaluates golden labeled corpora (TP/FP/TN/FN, precision, recall, F1),
 //! enforces deterministic repeatability, latency and distilled context-byte budgets, and
-//! compares runs against stored `BenchmarkBaseline` snapshots to detect regressions.
+//! compares a run with the [`BenchmarkBaseline`] the workspace keeps to detect regressions.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::time::Instant;
 
 use domain::{EventBus, WorkspaceStore};
@@ -140,187 +141,190 @@ pub struct BenchmarkReport {
     pub checks: Vec<BenchmarkCheckResult>,
 }
 
-/// Per-check expectations stored inside a `BenchmarkBaseline`.
+/// Where a workspace keeps its baseline, for the desktop and the CLI alike.
+const BASELINE_KV: &str = "workflows.regression.baseline";
+/// The most a stored baseline may hold before it is parsed: one is under a kilobyte.
+const MAX_BASELINE_BYTES: usize = 64 * 1024;
+/// A check is slower than its baseline past three times the baseline's time, and never under
+/// this: what a busy computer adds to a check of a few milliseconds says nothing.
+const LATENCY_FLOOR_MS: u64 = 250;
+
+/// What one check did in the baseline run, as the worst a later run may do.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CheckBaseline {
-    pub id: String,
-    pub expected_passed: bool,
     pub min_f1: Option<f64>,
     pub max_false_negatives: Option<usize>,
     pub max_latency_ms: u64,
     pub max_context_bytes: Option<usize>,
-    pub require_deterministic: bool,
 }
 
-/// Reference baseline snapshot used to detect accuracy, latency, budget, or determinism drift.
+/// A passing run of the whole suite that later runs are compared with.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BenchmarkBaseline {
-    pub label: String,
-    pub f1_tolerance: f64,
+    /// When the run it was made from finished.
+    pub run_ms: i64,
     pub checks: BTreeMap<String, CheckBaseline>,
 }
 
 impl BenchmarkBaseline {
-    /// Capture a regression baseline from a passing `BenchmarkReport`.
+    /// The baseline a run of `checks` makes: none unless every check of the suite ran and
+    /// passed, so that a regression cannot become what later runs are held to.
     #[must_use]
-    pub fn from_report(label: impl Into<String>, report: &BenchmarkReport) -> Self {
-        let mut checks = BTreeMap::new();
-        for check in &report.checks {
-            let latency_ceiling = check
-                .max_latency_ms
-                .max(check.duration_ms.saturating_mul(2).max(50));
-            checks.insert(
-                check.id.clone(),
-                CheckBaseline {
-                    id: check.id.clone(),
-                    expected_passed: check.passed,
-                    min_f1: check.metrics.as_ref().map(|m| m.f1_score),
-                    max_false_negatives: check.metrics.as_ref().map(|m| m.false_negatives),
-                    max_latency_ms: latency_ceiling,
-                    max_context_bytes: check.max_context_bytes,
-                    require_deterministic: true,
-                },
-            );
-        }
-        Self {
-            label: label.into(),
-            f1_tolerance: 0.0,
-            checks,
-        }
+    pub fn from_checks(checks: &[BenchmarkCheckResult], run_ms: i64) -> Option<Self> {
+        let whole = REGRESSION_CHECK_IDS
+            .iter()
+            .all(|id| checks.iter().any(|c| c.id == *id && c.passed));
+        whole.then(|| Self {
+            run_ms,
+            checks: checks
+                .iter()
+                .map(|check| {
+                    let held = CheckBaseline {
+                        min_f1: check.metrics.as_ref().map(|m| m.f1_score),
+                        max_false_negatives: check.metrics.as_ref().map(|m| m.false_negatives),
+                        max_latency_ms: check.duration_ms.saturating_mul(3).max(LATENCY_FLOOR_MS),
+                        // A tenth more is a reworded line, not a context that grew.
+                        max_context_bytes: check.context_bytes.map(|b| b.saturating_add(b / 10)),
+                    };
+                    (check.id.clone(), held)
+                })
+                .collect(),
+        })
     }
-}
 
-/// Category of regression flagged when comparing a benchmark run against a baseline.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RegressionKind {
-    MissingCheck,
-    CheckFailed,
-    F1Drop,
-    NewFalseNegative,
-    LatencyRegression,
-    ContextBudgetExceeded,
-    DeterminismBroken,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RegressionFinding {
-    pub check_id: String,
-    pub kind: RegressionKind,
-    pub detail: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RegressionComparison {
-    pub baseline_label: String,
-    pub regressed: bool,
-    pub findings: Vec<RegressionFinding>,
-}
-
-/// Compare a current `BenchmarkReport` against a stored `BenchmarkBaseline`, flagging F1 drops,
-/// new false negatives, latency regressions, context-byte budget violations, or broken determinism.
-#[must_use]
-pub fn compare_against_baseline(
-    baseline: &BenchmarkBaseline,
-    current: &BenchmarkReport,
-) -> RegressionComparison {
-    let current_map: BTreeMap<&str, &BenchmarkCheckResult> =
-        current.checks.iter().map(|c| (c.id.as_str(), c)).collect();
-    let mut findings = Vec::new();
-
-    for (id, base) in &baseline.checks {
-        let Some(&cur) = current_map.get(id.as_str()) else {
-            findings.push(RegressionFinding {
-                check_id: id.clone(),
-                kind: RegressionKind::MissingCheck,
-                detail: format!("baseline check '{id}' missing from current benchmark report"),
-            });
-            continue;
+    /// The baseline `store` keeps, if any.
+    ///
+    /// # Errors
+    /// When it cannot be read.
+    pub fn load(store: &WorkspaceStore) -> Result<Option<Self>, String> {
+        let Some(raw) = store.get_kv(BASELINE_KV).map_err(|e| e.to_string())? else {
+            return Ok(None);
         };
-
-        if base.expected_passed && !cur.passed {
-            findings.push(RegressionFinding {
-                check_id: id.clone(),
-                kind: RegressionKind::CheckFailed,
-                detail: format!("check '{id}' failed: {}", cur.detail),
-            });
+        if raw.len() > MAX_BASELINE_BYTES {
+            return Err(format!(
+                "the saved baseline is larger than {MAX_BASELINE_BYTES} bytes"
+            ));
         }
+        serde_json::from_str(&raw)
+            .map(Some)
+            .map_err(|e| format!("the saved baseline is not readable: {e}"))
+    }
 
-        if base.require_deterministic && !cur.deterministic {
-            findings.push(RegressionFinding {
-                check_id: id.clone(),
-                kind: RegressionKind::DeterminismBroken,
-                detail: format!(
-                    "check '{id}' produced non-deterministic outputs across repeat runs"
-                ),
-            });
-        }
+    /// Keeps this baseline in `store` in place of the one before.
+    ///
+    /// # Errors
+    /// When it cannot be written.
+    pub fn save(&self, store: &WorkspaceStore) -> Result<(), String> {
+        let raw = serde_json::to_string(self).map_err(|e| e.to_string())?;
+        store
+            .set_kv(BASELINE_KV, &raw, self.run_ms)
+            .map_err(|e| e.to_string())
+    }
 
-        if cur.duration_ms > base.max_latency_ms || !cur.within_latency_budget {
-            findings.push(RegressionFinding {
-                check_id: id.clone(),
-                kind: RegressionKind::LatencyRegression,
-                detail: format!(
-                    "latency {}ms exceeded baseline ceiling {}ms",
-                    cur.duration_ms, base.max_latency_ms
-                ),
-            });
-        }
-
-        if let (Some(bytes), Some(max_bytes)) = (cur.context_bytes, base.max_context_bytes)
-            && bytes > max_bytes
-        {
-            findings.push(RegressionFinding {
-                check_id: id.clone(),
-                kind: RegressionKind::ContextBudgetExceeded,
-                detail: format!("distilled context {bytes}B exceeded budget {max_bytes}B"),
-            });
-        }
-
-        if let Some(metrics) = &cur.metrics {
-            if let Some(min_f1) = base.min_f1
-                && metrics.f1_score + baseline.f1_tolerance < min_f1
-            {
-                findings.push(RegressionFinding {
+    /// Where a run of `checks` is worse than this baseline. A baseline check that did not run
+    /// counts only when the run was of the `whole` suite.
+    #[must_use]
+    pub fn regressions(
+        &self,
+        checks: &[BenchmarkCheckResult],
+        whole: bool,
+    ) -> Vec<BenchRegression> {
+        let mut found = Vec::new();
+        for (id, base) in &self.checks {
+            let mut add = |what| {
+                found.push(BenchRegression {
                     check_id: id.clone(),
-                    kind: RegressionKind::F1Drop,
-                    detail: format!(
-                        "F1 dropped from {min_f1:.4} to {:.4} (precision={:.4}, recall={:.4})",
-                        metrics.f1_score, metrics.precision, metrics.recall
-                    ),
+                    what,
+                });
+            };
+            let Some(now) = checks.iter().find(|c| c.id == *id) else {
+                if whole {
+                    add(Regression::DidNotRun);
+                }
+                continue;
+            };
+            if !now.passed {
+                add(Regression::Failed);
+            }
+            if !now.deterministic {
+                add(Regression::NotDeterministic);
+            }
+            if now.duration_ms > base.max_latency_ms {
+                add(Regression::Slower {
+                    ms: now.duration_ms,
+                    max_ms: base.max_latency_ms,
                 });
             }
-            if let Some(max_fn) = base.max_false_negatives
-                && metrics.false_negatives > max_fn
+            if let (Some(bytes), Some(max_bytes)) = (now.context_bytes, base.max_context_bytes)
+                && bytes > max_bytes
             {
-                findings.push(RegressionFinding {
-                    check_id: id.clone(),
-                    kind: RegressionKind::NewFalseNegative,
-                    detail: format!(
-                        "false negatives increased from {max_fn} to {}",
-                        metrics.false_negatives
-                    ),
-                });
+                add(Regression::LargerContext { bytes, max_bytes });
+            }
+            if let Some(m) = &now.metrics {
+                if let Some(was) = base.min_f1
+                    && m.f1_score < was
+                {
+                    add(Regression::LowerF1 {
+                        was,
+                        now: m.f1_score,
+                    });
+                }
+                if let Some(was) = base.max_false_negatives
+                    && m.false_negatives > was
+                {
+                    add(Regression::MoreMissed {
+                        was,
+                        now: m.false_negatives,
+                    });
+                }
+            }
+        }
+        found
+    }
+}
+
+/// How a check is worse than its baseline.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Regression {
+    DidNotRun,
+    Failed,
+    NotDeterministic,
+    Slower { ms: u64, max_ms: u64 },
+    LargerContext { bytes: usize, max_bytes: usize },
+    LowerF1 { was: f64, now: f64 },
+    MoreMissed { was: usize, now: usize },
+}
+
+impl fmt::Display for Regression {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DidNotRun => f.write_str("did not run"),
+            Self::Failed => f.write_str("failed"),
+            Self::NotDeterministic => f.write_str("gave different answers to the same input"),
+            Self::Slower { ms, max_ms } => {
+                write!(f, "took {ms} ms, the baseline allows {max_ms} ms")
+            }
+            Self::LargerContext { bytes, max_bytes } => {
+                write!(
+                    f,
+                    "made {bytes} bytes of context, the baseline allows {max_bytes}"
+                )
+            }
+            Self::LowerF1 { was, now } => write!(f, "F1 fell from {was:.3} to {now:.3}"),
+            Self::MoreMissed { was, now } => {
+                write!(f, "missed {now} labeled cases, the baseline missed {was}")
             }
         }
     }
+}
 
-    // Also flag any newly added check that broke determinism
-    for cur in &current.checks {
-        if !baseline.checks.contains_key(&cur.id) && !cur.deterministic {
-            findings.push(RegressionFinding {
-                check_id: cur.id.clone(),
-                kind: RegressionKind::DeterminismBroken,
-                detail: format!("check '{}' produced non-deterministic outputs", cur.id),
-            });
-        }
-    }
-
-    RegressionComparison {
-        baseline_label: baseline.label.clone(),
-        regressed: !findings.is_empty(),
-        findings,
-    }
+/// One check that is worse than its baseline.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BenchRegression {
+    pub check_id: String,
+    #[serde(flatten)]
+    pub what: Regression,
 }
 
 /// Run the full deterministic `penta-bench` security, accuracy, and guardrail regression suite
@@ -2542,49 +2546,61 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn baseline_comparison_passes_on_clean_run_and_flags_all_regression_types() {
-        let baseline_run = run_regression_benchmark()
+    async fn a_run_is_compared_with_its_baseline_and_every_way_to_be_worse_is_named() {
+        let run = run_regression_benchmark()
             .await
-            .unwrap_or_else(|e| panic!("known ids: {e}"));
-        let baseline = BenchmarkBaseline::from_report("golden-v1", &baseline_run);
+            .unwrap_or_else(|e| panic!("known ids: {e}"))
+            .checks;
+        let baseline = BenchmarkBaseline::from_checks(&run, 1)
+            .unwrap_or_else(|| panic!("the suite passes: {run:?}"));
+        assert!(baseline.regressions(&run, true).is_empty());
 
-        let clean_run = run_regression_benchmark()
-            .await
-            .unwrap_or_else(|e| panic!("known ids: {e}"));
-        let clean_cmp = compare_against_baseline(&baseline, &clean_run);
-        assert!(
-            !clean_cmp.regressed,
-            "clean run should not regress: {:?}",
-            clean_cmp.findings
-        );
-
-        // Mutate a cloned report to inject F1 drop, new FN, latency spike, context overflow,
-        // broken determinism, and a missing check.
-        let mut degraded = clean_run.clone();
-        if let Some(c2) = degraded.checks.iter_mut().find(|c| c.id == "BENCH-02") {
-            c2.metrics = Some(ClassificationMetrics::from_counts(4, 1, 4, 2));
-            c2.passed = false;
+        let mut worse = run.clone();
+        for c in &mut worse {
+            match c.id.as_str() {
+                "BENCH-02" => {
+                    c.metrics = Some(ClassificationMetrics::from_counts(4, 1, 4, 2));
+                    c.passed = false;
+                }
+                // Within the suite's own budgets, so only the baseline can tell.
+                "BENCH-04" => {
+                    c.context_bytes = c.context_bytes.map(|b| b * 2);
+                    c.duration_ms = c.duration_ms * 4 + LATENCY_FLOOR_MS + 1;
+                }
+                "BENCH-06" => c.deterministic = false,
+                _ => {}
+            }
         }
-        if let Some(c4) = degraded.checks.iter_mut().find(|c| c.id == "BENCH-04") {
-            c4.context_bytes = Some(DEFAULT_MAX_CONTEXT_BYTES + 1024);
-            c4.duration_ms = DEFAULT_MAX_LATENCY_MS + 500;
-            c4.within_latency_budget = false;
-        }
-        if let Some(c6) = degraded.checks.iter_mut().find(|c| c.id == "BENCH-06") {
-            c6.deterministic = false;
-        }
-        degraded.checks.retain(|c| c.id != "BENCH-05");
-
-        let cmp = compare_against_baseline(&baseline, &degraded);
-        assert!(cmp.regressed);
-        let kinds: Vec<RegressionKind> = cmp.findings.iter().map(|f| f.kind).collect();
-        assert!(kinds.contains(&RegressionKind::F1Drop));
-        assert!(kinds.contains(&RegressionKind::NewFalseNegative));
-        assert!(kinds.contains(&RegressionKind::CheckFailed));
-        assert!(kinds.contains(&RegressionKind::LatencyRegression));
-        assert!(kinds.contains(&RegressionKind::ContextBudgetExceeded));
-        assert!(kinds.contains(&RegressionKind::DeterminismBroken));
-        assert!(kinds.contains(&RegressionKind::MissingCheck));
+        worse.retain(|c| c.id != "BENCH-05");
+        let named = |whole| -> Vec<String> {
+            baseline
+                .regressions(&worse, whole)
+                .iter()
+                .map(|r| {
+                    let what = serde_json::to_value(&r.what).unwrap_or_default();
+                    format!(
+                        "{} {}",
+                        r.check_id,
+                        what["kind"].as_str().unwrap_or_default()
+                    )
+                })
+                .collect()
+        };
+        let whole = [
+            "BENCH-02 failed",
+            "BENCH-02 lower_f1",
+            "BENCH-02 more_missed",
+            "BENCH-04 slower",
+            "BENCH-04 larger_context",
+            "BENCH-05 did_not_run",
+            "BENCH-06 not_deterministic",
+        ];
+        assert_eq!(named(true), whole);
+        // A run of some checks is not worse for the ones it left out.
+        assert!(!named(false).contains(&"BENCH-05 did_not_run".to_string()));
+        // Neither a run with a failed check nor part of the suite can become the baseline.
+        assert!(BenchmarkBaseline::from_checks(&worse, 2).is_none());
+        assert!(BenchmarkBaseline::from_checks(&run[..3], 2).is_none());
     }
 
     #[tokio::test]

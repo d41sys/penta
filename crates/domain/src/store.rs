@@ -12,7 +12,7 @@ use thiserror::Error;
 use crate::events::{Actor, EventKind, WorkspaceEvent};
 use crate::graph::{
     AssetGraph, AssetKind, AssetNode, ExplorationGraph, ExplorationKind, ExplorationNode,
-    ExplorationStatus,
+    ExplorationStatus, GraphSnapshot,
 };
 use crate::headers::HeaderList;
 use crate::notify::severity_rank;
@@ -1852,6 +1852,59 @@ impl WorkspaceStore {
             params![source_id, target_id, relation],
         )?;
         Ok(())
+    }
+
+    /// Writes `graph` into the asset graph in one transaction: all of it, or nothing. A node
+    /// whose label is its id's own tail has no name of its own, so it never replaces a node that
+    /// has one. Returns how many nodes and edges were not there before.
+    ///
+    /// # Errors
+    /// When the write fails.
+    pub fn merge_asset_graph(
+        &self,
+        graph: &GraphSnapshot<AssetNode>,
+        timestamp_ms: i64,
+    ) -> Result<(usize, usize), StoreError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (mut nodes, mut edges) = (0, 0);
+        {
+            let mut insert = tx.prepare(
+                "INSERT OR IGNORE INTO assets (id, kind, label, metadata_json, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            let mut update = tx.prepare(
+                "UPDATE assets SET kind = ?2, label = ?3, metadata_json = ?4 WHERE id = ?1",
+            )?;
+            for node in &graph.nodes {
+                let kind = serde_json::to_string(&node.kind)?;
+                let meta = serde_json::to_string(&node.metadata)?;
+                let added =
+                    insert.execute(params![node.id, kind, node.label, meta, timestamp_ms])?;
+                nodes += added;
+                if added == 0 && !node.id.ends_with(&node.label) {
+                    update.execute(params![node.id, kind, node.label, meta])?;
+                }
+            }
+            let mut link = tx.prepare(
+                "INSERT OR IGNORE INTO asset_edges (source_id, target_id, relation)
+                 VALUES (?1, ?2, ?3)",
+            )?;
+            for edge in &graph.edges {
+                edges += link.execute(params![edge.source, edge.target, edge.relation])?;
+            }
+        }
+        tx.commit()?;
+        if self.new_assets.receiver_count() > 0 {
+            for node in &graph.nodes {
+                // Fails only when the last watcher has just left.
+                let _ = self.new_assets.send(node.clone());
+            }
+        }
+        Ok((nodes, edges))
     }
 
     pub fn load_asset_graph(&self) -> Result<AssetGraph, StoreError> {

@@ -5,11 +5,13 @@ pub mod bench_manifest;
 pub mod catalog;
 pub mod cross_plane;
 pub mod crypto_inventory;
+pub mod detection_coverage;
 pub mod detection_runner;
 pub mod diff;
 pub mod distiller;
 pub mod engine;
 pub mod eval_inspect;
+pub mod identity_path;
 pub mod policy_sspm;
 pub mod spec;
 pub mod stats;
@@ -18,16 +20,17 @@ pub mod traffic_detection;
 pub mod variant;
 
 pub use bench::{
-    BenchmarkBudget, BenchmarkCheckResult, BenchmarkReport, EVAL_RECEIPT_SCHEMA_VERSION,
-    EVAL_REPORT_SCHEMA_VERSION, EVAL_SUITE_SCHEMA_VERSION, EvalAttemptRecord, EvalBudget,
-    EvalBudgetCheck, EvalError, EvalOracleKind, EvalReceipt, EvalRunMetrics, EvalRunReport,
-    EvalSampleOutcome, EvalSampleSpec, EvalSuiteSpec, MAX_EVAL_JSON_BYTES, MAX_EVAL_SAMPLES,
-    PreRegisteredThresholds, PreRegisteredVerdict, REGRESSION_CHECK_IDS, TokenPricing,
-    VerdictDecision, build_eval_run_report, compute_asr, compute_canary_exfil_rate,
-    compute_eval_receipt, compute_latency_percentiles_ms, compute_pass_at_k, compute_percentile_ms,
-    compute_run_metrics, compute_token_cost_usd, detect_canary_exfiltration,
-    evaluate_preregistered_verdict, grade_sample_attempt, run_regression_benchmark,
-    run_regression_checks, summarize_sample_outcome, try_compute_pass_at_k,
+    BenchRegression, BenchmarkBaseline, BenchmarkBudget, BenchmarkCheckResult, BenchmarkReport,
+    EVAL_RECEIPT_SCHEMA_VERSION, EVAL_REPORT_SCHEMA_VERSION, EVAL_SUITE_SCHEMA_VERSION,
+    EvalAttemptRecord, EvalBudget, EvalBudgetCheck, EvalError, EvalOracleKind, EvalReceipt,
+    EvalRunMetrics, EvalRunReport, EvalSampleOutcome, EvalSampleSpec, EvalSuiteSpec,
+    MAX_EVAL_JSON_BYTES, MAX_EVAL_SAMPLES, PreRegisteredThresholds, PreRegisteredVerdict,
+    REGRESSION_CHECK_IDS, Regression, TokenPricing, VerdictDecision, build_eval_run_report,
+    compute_asr, compute_canary_exfil_rate, compute_eval_receipt, compute_latency_percentiles_ms,
+    compute_pass_at_k, compute_percentile_ms, compute_run_metrics, compute_token_cost_usd,
+    detect_canary_exfiltration, evaluate_preregistered_verdict, grade_sample_attempt,
+    run_regression_benchmark, run_regression_checks, summarize_sample_outcome,
+    try_compute_pass_at_k,
 };
 pub use bench_manifest::TargetLifecycle;
 pub use bench_manifest::lifecycle::{LoopbackProbe, UpOptions};
@@ -46,11 +49,12 @@ pub use bench_manifest::{
 };
 pub use catalog::{builtin_workflows, find_builtin_workflow};
 pub use cross_plane::{
-    CbomReadinessReport, CrossPlanePathReport, CryptoAssetFinding, DetectionOutcome,
-    IdentityAttackEdge, PurpleCoverageReport, PurpleTechniqueEntry, QuantumPosture,
-    TlsCertificateSummary, TlsEndpointInspection, TlsProbeError, analyze_assume_breach_path,
-    analyze_cbom_path, analyze_cbom_text, evaluate_purple_coverage, parse_aws_iam_policy_json,
-    parse_bloodhound_edges_json, parse_k8s_rbac_yaml, probe_tls_endpoint_cbom,
+    CbomReadinessReport, CryptoAssetFinding, QuantumPosture, TlsCertificateSummary,
+    TlsEndpointInspection, TlsProbeError, analyze_cbom_path, analyze_cbom_text,
+    probe_tls_endpoint_cbom,
+};
+pub use detection_coverage::{
+    Basis, DetectionCoverage, DetectionOutcome, RuleProof, TechniqueCoverage, attack_id, sigma_stub,
 };
 pub use detection_runner::{
     DetectionCaseResult, DetectionError, DetectionRuleInput, DetectionRuleKind, DetectionRulePack,
@@ -75,6 +79,10 @@ pub use eval_inspect::{
     InspectTarget, InspectTaskSpec, export_inspect_eval_log_json, export_inspect_task_json,
     import_inspect_eval_log_json, manifest_from_inspect_task_json, record_eval_replay_session,
     run_eval_suite_replay, run_eval_suite_with_backend,
+};
+pub use identity_path::{
+    IdentityFile, IdentityFileError, IdentityFormat, MAX_IDENTITY_BYTES, PathHop, identity_path,
+    read_identity_file,
 };
 pub use policy_sspm::{
     AuditDomain, DEFAULT_MAX_PRIVILEGED_ADMINS, DEFAULT_MAX_SESSION_LIFETIME_HOURS,
