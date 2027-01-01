@@ -1171,7 +1171,7 @@ pub(super) fn storage_row(app: &App, cx: &Cx) -> Row<App> {
 
     if let Some(usage) = s.usage.filter(|usage| usage.held > 0) {
         body = body.child(
-            text::data_muted(
+            text::label(
                 t,
                 cx.format(
                     "settings.workspace_page.storage_usage",
@@ -1181,6 +1181,7 @@ pub(super) fn storage_row(app: &App, cx: &Cx) -> Row<App> {
                     ],
                 ),
             )
+            .max_lines(2)
             .key("settings-storage-usage"),
         );
     }
