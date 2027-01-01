@@ -102,6 +102,14 @@ impl GateShared {
         (!self.lost()).then_some(true)
     }
 
+    /// Whether the hook may be at work: no line that Penta allowed has started. So also at the
+    /// prompt, and before the first one.
+    pub(crate) fn no_line_started(&self) -> bool {
+        !self.lost()
+            && !(self.line_runs.load(Ordering::Acquire)
+                && self.output_started.load(Ordering::Acquire))
+    }
+
     fn phase(&self) -> Phase {
         Phase::from_u8(self.phase.load(Ordering::Acquire))
     }

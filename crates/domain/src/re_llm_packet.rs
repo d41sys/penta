@@ -1,12 +1,13 @@
-//! Bounded, zero-path-leak LLM evidence packet builder.
+//! Bounded, zero-path-leak LLM evidence packet builder and local replay cache.
 //!
 //! Inspired by `stvemillertime/staticbench/docs/AGENT.md`, this module constructs strictly bounded
 //! analysis prompts for reverse-engineering LLM workflows without leaking local analyst filesystem
 //! paths or cross-sample metadata, isolates all attacker-controlled binary content inside a
-//! nonce-tagged boundary that neutralizes closing-tag spoofing, and validates structured JSON
-//! answers while stripping extraneous prose.
+//! nonce-tagged boundary that neutralizes closing-tag spoofing, exposes a deterministic dry-run
+//! preview with BLAKE3 cache key, validates structured JSON answers while stripping extraneous
+//! prose, and caches validated answers in a bounded LRU replay cache.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
@@ -24,6 +25,8 @@ pub const MAX_PACKET_DISASM_LINES: usize = 400;
 pub const MAX_PACKET_EVIDENCE_RECORDS: usize = 40;
 /// Maximum Unicode scalar characters retained per evidence value field.
 pub const MAX_EVIDENCE_VALUE_CHARS: usize = 200;
+/// Maximum number of validated answers retained in [`PacketReplayCache`].
+pub const MAX_REPLAY_CACHE_ENTRIES: usize = 1_024;
 /// Maximum raw response size accepted by [`validate_structured_re_answer`] (32 KiB).
 pub const MAX_ANSWER_JSON_BYTES: usize = 32 * 1024;
 
@@ -143,7 +146,18 @@ pub enum RePacketSubject {
     YaraRule { rule_text: String },
 }
 
-/// Bounded, path-redacted, boundary-isolated LLM prompt packet ready for dispatch.
+/// Deterministic preview emitted before sending a packet to an external or local model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PacketDryRunPreview {
+    pub total_prompt_bytes: usize,
+    pub sample_bytes_included: usize,
+    pub evidence_records_included: usize,
+    pub truncated: bool,
+    pub cache_key_blake3: String,
+    pub preview_text: String,
+}
+
+/// Bounded, path-redacted, boundary-isolated LLM prompt packet ready for dry-run or dispatch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoundedReLlmPacket {
     pub header: RePacketHeader,
@@ -155,6 +169,21 @@ pub struct BoundedReLlmPacket {
     pub cache_key_blake3: String,
 }
 
+impl BoundedReLlmPacket {
+    /// Return a deterministic dry-run preview with exact prompt and sample byte counts.
+    #[must_use]
+    pub fn dry_run_preview(&self) -> PacketDryRunPreview {
+        PacketDryRunPreview {
+            total_prompt_bytes: self.prompt_text.len(),
+            sample_bytes_included: self.sample_bytes_included,
+            evidence_records_included: self.evidence_records_included,
+            truncated: self.truncated,
+            cache_key_blake3: self.cache_key_blake3.clone(),
+            preview_text: self.prompt_text.clone(),
+        }
+    }
+}
+
 /// Validated structured response returned by an LLM for a reverse-engineering packet.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StructuredReAnswer {
@@ -162,6 +191,123 @@ pub struct StructuredReAnswer {
     pub confidence: f64,
     pub indicators: Vec<String>,
     pub recommended_next_steps: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct CacheEntry {
+    answer: StructuredReAnswer,
+    last_used_seq: u64,
+}
+
+/// Bounded in-memory LRU replay cache keyed by `cache_key_blake3`.
+#[derive(Debug, Clone)]
+pub struct PacketReplayCache {
+    max_entries: usize,
+    next_seq: u64,
+    entries: BTreeMap<String, CacheEntry>,
+}
+
+impl Default for PacketReplayCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PacketReplayCache {
+    /// Create a replay cache bounded at [`MAX_REPLAY_CACHE_ENTRIES`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_capacity(MAX_REPLAY_CACHE_ENTRIES)
+    }
+
+    /// Create a replay cache with an explicit maximum entry cap, clamped to [`MAX_REPLAY_CACHE_ENTRIES`].
+    #[must_use]
+    pub fn with_capacity(max_entries: usize) -> Self {
+        Self {
+            max_entries: max_entries.min(MAX_REPLAY_CACHE_ENTRIES),
+            next_seq: 0,
+            entries: BTreeMap::new(),
+        }
+    }
+
+    /// Maximum number of cached answers this instance will hold.
+    #[must_use]
+    pub const fn capacity(&self) -> usize {
+        self.max_entries
+    }
+
+    /// Current number of cached answers.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` when no answers are cached.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Look up a cached answer by BLAKE3 cache key and update its LRU recency.
+    pub fn get(&mut self, cache_key_blake3: &str) -> Option<&StructuredReAnswer> {
+        self.next_seq = self.next_seq.saturating_add(1);
+        let seq = self.next_seq;
+        let entry = self.entries.get_mut(cache_key_blake3)?;
+        entry.last_used_seq = seq;
+        Some(&entry.answer)
+    }
+
+    /// Look up a cached answer without mutating LRU recency.
+    #[must_use]
+    pub fn peek(&self, cache_key_blake3: &str) -> Option<&StructuredReAnswer> {
+        self.entries
+            .get(cache_key_blake3)
+            .map(|entry| &entry.answer)
+    }
+
+    /// Insert or refresh a validated answer, evicting the least-recently-used entry when full.
+    ///
+    /// Returns the evicted cache key if an eviction occurred.
+    pub fn insert(
+        &mut self,
+        cache_key_blake3: impl Into<String>,
+        answer: StructuredReAnswer,
+    ) -> Option<String> {
+        if self.max_entries == 0 {
+            return None;
+        }
+        let key = cache_key_blake3.into();
+        self.next_seq = self.next_seq.saturating_add(1);
+        let seq = self.next_seq;
+
+        let mut evicted_key = None;
+        if !self.entries.contains_key(&key) && self.entries.len() >= self.max_entries {
+            let lru_key = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used_seq)
+                .map(|(k, _)| k.clone());
+            if let Some(evict) = lru_key {
+                self.entries.remove(&evict);
+                evicted_key = Some(evict);
+            }
+        }
+
+        self.entries.insert(
+            key,
+            CacheEntry {
+                answer,
+                last_used_seq: seq,
+            },
+        );
+        evicted_key
+    }
+
+    /// Remove all entries from the cache.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.next_seq = 0;
+    }
 }
 
 /// Build a bounded, path-redacted, boundary-isolated reverse-engineering LLM prompt packet.

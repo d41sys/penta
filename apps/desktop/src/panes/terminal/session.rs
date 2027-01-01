@@ -87,6 +87,12 @@ pub(super) enum Outgoing {
     },
 }
 
+impl Outgoing {
+    fn is_interrupt(&self) -> bool {
+        matches!(self, Self::Bytes(_, bytes) if bytes == &[3])
+    }
+}
+
 /// A session that opened: the proxy its shell was given, and its terminal.
 pub(super) struct Started {
     pub proxy_url: Option<String>,
@@ -345,7 +351,19 @@ pub(super) async fn spawn_pty_session_on_host(
         // One word per run of refused input, not one per queued write.
         let mut told = false;
         let mut told_held = false;
-        while let Some(item) = queue.blocking_recv() {
+        let mut next = None;
+        while let Some(item) = next.take().or_else(|| queue.blocking_recv()) {
+            // Ctrl-C held down while one waits for bash is one more, not a prompt for each.
+            while next.is_none()
+                && item.is_interrupt()
+                && writer.shell_in_foreground() == Some(true)
+            {
+                match queue.try_recv() {
+                    Ok(after) if after.is_interrupt() => {}
+                    Ok(after) => next = Some(after),
+                    Err(_) => break,
+                }
+            }
             let kind = match &item {
                 Outgoing::Bytes(k, _) | Outgoing::Paste { kind: k, .. } => *k,
                 Outgoing::Line { .. } => Input::Keys,

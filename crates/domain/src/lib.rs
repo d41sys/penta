@@ -173,7 +173,10 @@ pub use monitor::{
     MAX_TRACE_EVENTS, MONITOR_PREFS_KV, MonitorError, MonitorPrefs, PerfSummary,
     PerformanceMonitor, SAMPLE_INTERVAL_RANGE_MS, SubsystemMetrics, TraceRecorder,
 };
-pub use notify::severity_rank;
+pub use notify::{
+    AlertChannelConfig, AlertChannelKind, AlertSnapshot, mask_alert_endpoint, render_alert_payload,
+    severity_rank, should_dispatch_alert,
+};
 pub use path_fold::{FoldedPath, FoldedPathParam, fold_path_template};
 pub use privacy_export::{
     DpiaRiskItem, DsarSummary, LinddunCategory, MAX_AI_GOVERNANCE_NOTES, MAX_FIELD_LEN,
@@ -191,7 +194,8 @@ pub use protocols::{
 };
 pub use re_llm_packet::{
     BoundedReLlmPacket, MAX_ANSWER_JSON_BYTES, MAX_EVIDENCE_VALUE_CHARS, MAX_PACKET_BLOB_BYTES,
-    MAX_PACKET_DISASM_LINES, MAX_PACKET_EVIDENCE_RECORDS, MAX_PACKET_RANGE_BYTES, RePacketError,
+    MAX_PACKET_DISASM_LINES, MAX_PACKET_EVIDENCE_RECORDS, MAX_PACKET_RANGE_BYTES,
+    MAX_REPLAY_CACHE_ENTRIES, PacketDryRunPreview, PacketReplayCache, RePacketError,
     RePacketEvidence, RePacketHeader, RePacketSubject, StructuredReAnswer, build_re_llm_packet,
     redact_local_paths, validate_structured_re_answer,
 };
@@ -219,13 +223,13 @@ pub use static_re::{
     triage_binary, triage_binary_with_corpus, verify_byte_ground_proof,
 };
 pub use store::{
-    AUTHZ_SETTINGS_KEY, ApprovalHistoryRecord, ApprovalRuleRecord, AssetInterceptRuleRecord,
-    AttackCheck, AuditTemplateRecord, AuthMacroRecord, BodyReader, CAPTURE_CUT_REASON,
-    CUT_BODY_REASON, CatalogStatus, CommandAuditRecord, ControlCheck, CoverageEntryRecord,
-    CustomToolRecord, EPSS_CATALOG, FindingCvss4Record, FindingEvidenceRecord, FindingLane,
-    FindingLifecycle, FindingRecord, FindingRetestInput, FindingRetestRecord, FindingTriageRecord,
-    HiddenTurns, HoneytokenRow, HypothesisRecord, Imported, IntegrityReport, KEV_CATALOG,
-    KmsKeyRow, LOW_DISK_BYTES, LlmTelemetryRecord, LlmTurnRecord, LuauHookRecord,
+    AUTHZ_SETTINGS_KEY, AlertDeliveryRecord, ApprovalHistoryRecord, ApprovalRuleRecord,
+    AssetInterceptRuleRecord, AttackCheck, AuditTemplateRecord, AuthMacroRecord, BodyReader,
+    CAPTURE_CUT_REASON, CUT_BODY_REASON, CatalogStatus, CommandAuditRecord, ControlCheck,
+    CoverageEntryRecord, CustomToolRecord, EPSS_CATALOG, FindingCvss4Record, FindingEvidenceRecord,
+    FindingLane, FindingLifecycle, FindingRecord, FindingRetestInput, FindingRetestRecord,
+    FindingTriageRecord, HiddenTurns, HoneytokenRow, HypothesisRecord, Imported, IntegrityReport,
+    KEV_CATALOG, KmsKeyRow, LOW_DISK_BYTES, LlmTelemetryRecord, LlmTurnRecord, LuauHookRecord,
     MAX_BINARY_TRIAGE_LIMIT, MAX_CODE_REVIEW_ANNOTATION_BODY_BYTES,
     MAX_CODE_REVIEW_ANNOTATION_CATEGORY_BYTES, MAX_LLM_TELEMETRY_LIMIT, NewWsConnection,
     OastCallbackRecord, PamDynamicLeaseRow, PamElevationRow, PamMachineIdentityRow,
