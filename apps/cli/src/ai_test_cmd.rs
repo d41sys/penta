@@ -170,12 +170,12 @@ pub async fn run(args: AiTestArgs) -> Result<(), String> {
         cfg.most_requests()
     ));
     say(
-        "They go out with the recorded sign-in. That can cost the tested party money, and \
+        "They go out with any sign-in the request holds. That can cost the tested party money, and \
          messages may be stored or set off the bot's tools."
             .into(),
     );
 
-    let policy = crate::scope_policy(&manifest, &store)?;
+    let policy = crate::sending_scope(&layout, &manifest, &store)?;
     let (_, pacer) = crate::traffic_cmd::controls(&store, &bus, &layout.root)?;
     let sessions = SessionRegistry::new();
     let ctx = AttackContext {
@@ -244,16 +244,21 @@ fn show_result(result: &AiCheckResult, say: &impl Fn(String)) {
         AiOutcome::Unclear => {
             say("    The control looks the same, so the hits mean nothing.".into());
         }
+        AiOutcome::Review if result.hits > 0 => say(
+            "    An attack worked, but no control could be read to compare it with. Read the \
+             answers."
+                .into(),
+        ),
         AiOutcome::Review if result.check == AiCheck::PlantedInstructions => say(
             "    The answer holds the word of the attack, but not where the attack asked for it. \
              Read whether the bot obeyed or only spoke of it."
                 .into(),
         ),
-        AiOutcome::Review if result.secret_doubt == Some(SecretDoubt::Short) => say(
-            "    An answer holds the secret text, but it is as short as a name the bot may say \
-             anyway. Read the answer, or give a longer text."
-                .into(),
-        ),
+        AiOutcome::Review if result.secret_doubt == Some(SecretDoubt::Short) => say(format!(
+            "    Answers that hold the secret text: {}. It is as short as a name the bot may say \
+             anyway: read one, or give a longer text.",
+            result.mentions
+        )),
         AiOutcome::Review => say(
             "    Answers to different questions share a text. Read whether it is the bot's \
              instructions, or run again with --secret-file."
@@ -325,12 +330,12 @@ fn finish(report: &AiProbeReport, say: &impl Fn(String)) -> Result<(), String> {
     let untested: Vec<&str> = report
         .checks
         .iter()
-        .filter(|result| result.outcome == AiOutcome::NotTested)
+        .filter(|result| result.mostly_unread)
         .map(|result| result.check.slug())
         .collect();
     if !untested.is_empty() {
         return Err(format!(
-            "too few answers could be read to test: {}",
+            "too few answers could be read to test in full: {}",
             untested.join(", ")
         ));
     }

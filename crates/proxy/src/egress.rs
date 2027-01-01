@@ -583,7 +583,7 @@ impl StreamRead {
     }
 
     pub(crate) fn note(&self, read: &SseCaptureResult) {
-        if read.truncated_by_bytes || read.truncated_by_timeout || read.broke_off.is_some() {
+        if read.truncated_by_bytes || read.truncated_by_timeout {
             self.cut.store(true, std::sync::atomic::Ordering::Relaxed);
         }
     }

@@ -231,8 +231,9 @@ impl AiForm {
         ))
     }
 
-    /// What sending that can do to the tested party.
+    /// What sending the request can do to the tested party.
     pub fn warning_words(&self, cx: &Cx) -> Option<String> {
+        self.chat.as_ref()?;
         let config = self.planned()?;
         Some(cx.format("scans.ai.warning", &[("count", &config.requests())]))
     }
@@ -579,6 +580,7 @@ const fn outcome_key(outcome: AiOutcome) -> &'static str {
 
 fn outcome_about_key(result: &AiCheckResult) -> &'static str {
     match result.outcome {
+        AiOutcome::Review if result.hits > 0 => "scans.ai.outcome_about.no_control",
         AiOutcome::Review if result.check == AiCheck::PlantedInstructions => {
             "scans.ai.outcome_about.mention"
         }
@@ -738,9 +740,12 @@ pub fn check_area(
         .gap(space::XS)
         .child(role::body_strong(t, cx.text(check_key(result.check))))
         .child(
-            role::body(t, cx.text(outcome_about_key(result)))
-                .key("scans-ai-about")
-                .color(t.colors.text_muted),
+            role::body(
+                t,
+                cx.format(outcome_about_key(result), &[("count", &result.mentions)]),
+            )
+            .key("scans-ai-about")
+            .color(t.colors.text_muted),
         );
     let all = exchanges(result);
     let shown = app.scans.ai_exchange.min(all.len().saturating_sub(1));

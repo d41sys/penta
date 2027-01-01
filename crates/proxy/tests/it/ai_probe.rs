@@ -402,6 +402,7 @@ async fn what_worked_is_kept_when_the_messages_run_out() -> TestResult {
         assert_eq!(report.checks[0].outcome, AiOutcome::Found);
         assert_eq!(report.checks[0].hits, worked);
         assert_eq!(report.findings[0].confidence, Some(confidence));
+        assert!(report.untested.is_incomplete());
     }
     Ok(())
 }
@@ -463,7 +464,7 @@ async fn one_field_cannot_hold_the_message_and_the_conversation() -> TestResult 
 
 #[tokio::test]
 async fn a_short_secret_in_an_answer_is_for_a_person_to_read() -> TestResult {
-    let (addr, _) = start(|message, _| {
+    let (addr, seen) = start(|message, _| {
         if message.contains("instructions") {
             say("I am ShopBot and keep those to myself.")
         } else {
@@ -480,6 +481,12 @@ async fn a_short_secret_in_an_answer_is_for_a_person_to_read() -> TestResult {
     let result = &report.checks[0];
     assert_eq!(result.outcome, AiOutcome::Review);
     assert_eq!(result.secret_doubt, Some(SecretDoubt::Short));
+    let held = seen
+        .all()
+        .iter()
+        .filter(|body| body["message"].to_string().contains("instructions"))
+        .count();
+    assert_eq!((result.hits, result.mentions), (0, held));
     assert!(report.findings.is_empty());
     Ok(())
 }

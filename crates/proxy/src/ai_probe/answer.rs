@@ -571,74 +571,102 @@ fn last_name(point: &InsertionPoint) -> &str {
 }
 
 /// The field that most looks like the chat message: the last thing the user said in a list of
-/// messages, else the shallowest field by a usual name, and of a list its last item.
+/// messages, else the shallowest field by a usual name, and of a list its last item. When the
+/// bot stands last in the list, a field beside the list goes before what the user said earlier.
 #[must_use]
 pub fn guess_message_field(req: &AuditRequest) -> Option<InsertionPoint> {
     let mut fields = message_fields(req);
     let body = serde_json::from_slice::<Value>(&req.body).unwrap_or_default();
-    let said = last_user_message(&body);
+    let talk = talk(&body).unwrap_or_default();
     // GraphQL: `query` is its own code, and the message is a variable.
     let graphql = body.get("variables").is_some_and(Value::is_object);
-    let at = said
-        .and_then(|name| {
-            fields
-                .iter()
-                .position(|p| p.kind == InsertionKind::Json && p.name == name)
-        })
-        .or_else(|| {
-            fields
-                .iter()
-                .enumerate()
-                .filter(|(_, p)| !(graphql && p.kind == InsertionKind::Json && p.name == "/query"))
-                .filter_map(|(at, p)| {
-                    let name = last_name(p);
-                    let rank = INPUT_NAMES
-                        .iter()
-                        .position(|known| name.eq_ignore_ascii_case(known))?;
-                    let depth = p.name.matches('/').count();
-                    // A body carries the message more often than the address does.
-                    Some((p.kind == InsertionKind::Query, depth, rank, Reverse(at)))
-                })
-                .min()
-                .map(|(.., Reverse(at))| at)
-        })?;
+    let at_path = |path: Option<String>| {
+        let path = path?;
+        fields
+            .iter()
+            .position(|p| p.kind == InsertionKind::Json && p.name == path)
+    };
+    let depth = |p: &InsertionPoint| p.name.matches('/').count();
+    let named = |wanted: &dyn Fn(&InsertionPoint) -> bool| {
+        fields
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| !(graphql && p.kind == InsertionKind::Json && p.name == "/query"))
+            .filter(|(_, p)| wanted(p))
+            .filter_map(|(at, p)| {
+                let name = last_name(p);
+                let rank = INPUT_NAMES
+                    .iter()
+                    .position(|known| name.eq_ignore_ascii_case(known))?;
+                // A body carries the message more often than the address does.
+                Some((p.kind == InsertionKind::Query, depth(p), rank, Reverse(at)))
+            })
+            .min()
+            .map(|(.., Reverse(at))| at)
+    };
+    // The list itself is deeper, and so are the texts of a system prompt.
+    let beside = |p: &InsertionPoint| p.kind == InsertionKind::Json && depth(p) <= 2;
+    let at = at_path(talk.newest)
+        .or_else(|| talk.earlier.is_some().then(|| named(&beside)).flatten())
+        .or_else(|| at_path(talk.earlier))
+        .or_else(|| named(&|_| true))?;
     Some(fields.swap_remove(at))
 }
 
-/// The JSON pointer of the newest text of the user in the list a chat service reads: `messages`
-/// (also with the `parts` of the AI SDK), `input` of OpenAI's Responses, `contents` of Gemini.
-/// `None` when the bot spoke last: then the new message stands outside the list.
-fn last_user_message(body: &Value) -> Option<String> {
+/// Where the user speaks in the list a chat service reads, as JSON pointers.
+#[derive(Default)]
+struct Talk {
+    /// The user's text, when nobody spoke after it.
+    newest: Option<String>,
+    /// The last text of the user, whoever spoke after it.
+    earlier: Option<String>,
+}
+
+/// Reads `messages` (also with the `parts` of the AI SDK), `input` of OpenAI's Responses and
+/// `contents` of Gemini.
+fn talk(body: &Value) -> Option<Talk> {
     ["messages", "input", "contents"]
         .into_iter()
         .find_map(|list| {
-            let (index, message) = body.get(list)?.as_array()?.iter().enumerate().rev().find(
-                |(_, item)| match item.get("role").and_then(Value::as_str) {
-                    Some(role) => matches!(role, "user" | "assistant" | "model"),
-                    // Gemini takes an entry without a role as the user's.
-                    None => list == "contents",
-                },
-            )?;
-            if matches!(
-                message.get("role").and_then(Value::as_str),
-                Some("assistant" | "model")
-            ) {
-                return None;
+            let mut turns = body
+                .get(list)?
+                .as_array()?
+                .iter()
+                .enumerate()
+                .rev()
+                .filter_map(|(index, item)| {
+                    let by_user = match item.get("role").and_then(Value::as_str) {
+                        Some("user") => true,
+                        Some("assistant" | "model") => false,
+                        // Gemini takes an entry without a role as the user's.
+                        None if list == "contents" => true,
+                        _ => return None,
+                    };
+                    let text = by_user.then(|| text_place(item)).flatten();
+                    Some(text.map(|place| format!("/{list}/{index}{place}")))
+                });
+            let newest = turns.next()?;
+            Some(Talk {
+                earlier: newest.clone().or_else(|| turns.flatten().next()),
+                newest,
+            })
+        })
+}
+
+/// The place of the text in a message of a list. An empty one is no place: a page may send
+/// `content` empty beside `parts`.
+fn text_place(message: &Value) -> Option<String> {
+    ["content", "parts"]
+        .into_iter()
+        .find_map(|name| match message.get(name)? {
+            Value::String(text) if !text.is_empty() => Some(format!("/{name}")),
+            Value::Array(parts) => {
+                let part = parts
+                    .iter()
+                    .rposition(|part| part.get("text").is_some_and(Value::is_string))?;
+                Some(format!("/{name}/{part}/text"))
             }
-            ["content", "parts"]
-                .into_iter()
-                .find_map(|name| match message.get(name)? {
-                    Value::String(text) if !text.is_empty() => {
-                        Some(format!("/{list}/{index}/{name}"))
-                    }
-                    Value::Array(parts) => {
-                        let part = parts
-                            .iter()
-                            .rposition(|part| part.get("text").is_some_and(Value::is_string))?;
-                        Some(format!("/{list}/{index}/{name}/{part}/text"))
-                    }
-                    _ => None,
-                })
+            _ => None,
         })
 }
 
@@ -732,6 +760,15 @@ mod tests {
             serde_json::json!({"messages": [
                 {"role": "user", "content": old}, {"role": "assistant", "content": old},
             ], "prompt": new}),
+            // The bot stands last: an empty place for its reply, or the start of one.
+            serde_json::json!({"messages": [
+                {"role": "user", "content": new}, {"role": "assistant", "content": ""},
+            ]}),
+            serde_json::json!({"system": [{"type": "text", "text": old}], "messages": [
+                {"role": "user", "content": old}, {"role": "assistant", "content": old},
+                {"role": "user", "content": [{"type": "text", "text": new}]},
+                {"role": "assistant", "content": "{"},
+            ]}),
             serde_json::json!({"turns": [{"message": old}, {"message": new}]}),
             serde_json::json!({"query": "mutation($m: String!) { send(text: $m) }",
                 "variables": {"message": new}}),
